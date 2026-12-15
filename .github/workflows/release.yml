@@ -57,11 +57,34 @@ jobs:
               exit 1
             fi
             mode=release
-          elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" > /dev/null 2>&1; then
-            echo "v$version is already tagged: no release"
-            mode=skip
           else
-            mode=release
+            if ! tags_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" 2>/dev/null); then
+              echo "::error::could not list tags from the GitHub API; refusing to release"
+              exit 1
+            fi
+            tagged=$(printf '%s' "$tags_json" | jq -s -r --arg ref "refs/tags/v$version" '(add // []) | any(.[]?; .ref == $ref)')
+            if [ "$tagged" = true ]; then
+              echo "v$version is already tagged: no release"
+              mode=skip
+            else
+              if ! all_tags_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" 2>/dev/null); then
+                echo "::error::could not list tags from the GitHub API; refusing to release"
+                exit 1
+              fi
+              versions=$(printf '%s' "$all_tags_json" | jq -s -r '(add // []) | .[]?.ref | if test("^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$") then capture("^refs/tags/v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$").version else "INVALID" end')
+              if printf '%s\n' "$versions" | grep -q '^INVALID$'; then
+                echo "::error::could not parse an existing version tag; refusing to release"
+                exit 1
+              fi
+              latest=$(printf '%s\n' "$versions" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              if [ -z "$latest" ]; then
+                latest=
+              elif [ "$version" = "$latest" ] || [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]; then
+                echo "::error::workspace version $version is not strictly greater than latest tag v$latest"
+                exit 1
+              fi
+              mode=release
+            fi
           fi
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
 
