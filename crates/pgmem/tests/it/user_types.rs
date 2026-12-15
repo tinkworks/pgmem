@@ -573,7 +573,105 @@ fn domain_default_over_enum_on_search_path_is_unqualified() {
     c.batch_execute("SET search_path = pg_catalog").expect("set path");
     // typdefault is stored text written under the creation search_path; only typdefaultbin
     // deparses under the reading session's search_path.
-    assert_eq!(rows(&mut c, "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd'"), vec!["'sad'::public.mood"]);
+    assert_eq!(rows(&mut c, q), vec!["'sad'::mood|'sad'::public.mood"]);
+    assert_eq!(rows(&mut c, "SELECT domain_default FROM information_schema.domains WHERE domain_name = 'd'"), vec!["'sad'::mood"]);
+}
+
+#[test]
+fn domain_default_text_follows_the_setting_search_path() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'happy'); \
+         SET search_path = app; \
+         CREATE DOMAIN app.d AS mood DEFAULT 'sad'; \
+         SET search_path = pg_catalog",
+    )
+    .expect("setup");
+    let q = "SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd'";
+    assert_eq!(rows(&mut c, q), vec!["d|'sad'::mood|'sad'::app.mood"]);
+    assert_eq!(
+        rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd'"),
+        vec!["d|'sad'::mood"]
+    );
+
+    // ALTER DOMAIN SET DEFAULT stores text under the ALTER session's search_path.
+    c.batch_execute("SET search_path = app; ALTER DOMAIN app.d SET DEFAULT 'happy'; SET search_path = pg_catalog").expect("set default");
+    assert_eq!(rows(&mut c, q), vec!["d|'happy'::mood|'happy'::app.mood"]);
+    assert_eq!(
+        rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd'"),
+        vec!["d|'happy'::mood"]
+    );
+    c.batch_execute("SET search_path = public; ALTER DOMAIN app.d SET DEFAULT 'sad'; SET search_path = pg_catalog").expect("set default");
+    assert_eq!(rows(&mut c, q), vec!["d|'sad'::app.mood|'sad'::app.mood"]);
+    assert_eq!(
+        rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd'"),
+        vec!["d|'sad'::app.mood"]
+    );
+
+    c.batch_execute("ALTER DOMAIN app.d DROP DEFAULT").expect("drop default");
+    assert_eq!(rows(&mut c, q), vec!["d|NULL|NULL"]);
+    assert_eq!(rows(&mut c, "SELECT typdefaultbin IS NULL FROM pg_type WHERE typname = 'd'"), vec!["t"]);
+    assert_eq!(rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd'"), vec!["d|NULL"]);
+}
+
+#[test]
+fn domain_over_domain_copies_stored_default_text() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); \
+         CREATE DOMAIN d_base AS mood DEFAULT 'sad'; \
+         CREATE DOMAIN d_copy AS d_base; \
+         CREATE SCHEMA other; \
+         SET search_path = other; \
+         CREATE DOMAIN other.d_copy2 AS public.d_base; \
+         SET search_path = pg_catalog",
+    )
+    .expect("setup");
+    // The copy carries the base's stored typdefault text, not text reformatted under the
+    // copy's creation search_path; typdefaultbin still deparses under the reading path.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type \
+             WHERE typname IN ('d_base', 'd_copy', 'd_copy2') ORDER BY 1"
+        ),
+        vec!["d_base|'sad'::mood|'sad'::public.mood", "d_copy|'sad'::mood|'sad'::public.mood", "d_copy2|'sad'::mood|'sad'::public.mood",]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT domain_name, domain_default FROM information_schema.domains \
+             WHERE domain_name IN ('d_base', 'd_copy', 'd_copy2') ORDER BY 1"
+        ),
+        vec!["d_base|'sad'::mood", "d_copy|'sad'::mood", "d_copy2|'sad'::mood"]
+    );
+}
+
+#[test]
+fn domain_default_text_stays_stale_across_renames_and_moves() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); \
+         CREATE DOMAIN d AS mood DEFAULT 'sad'; \
+         ALTER DOMAIN d RENAME TO d2; \
+         CREATE SCHEMA app; \
+         ALTER DOMAIN d2 SET SCHEMA app; \
+         SET search_path = pg_catalog",
+    )
+    .expect("setup");
+    let q = "SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd2'";
+    assert_eq!(rows(&mut c, q), vec!["d2|'sad'::mood|'sad'::public.mood"]);
+    assert_eq!(
+        rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd2'"),
+        vec!["d2|'sad'::mood"]
+    );
+    c.batch_execute("SET search_path = public; ALTER TYPE mood RENAME TO feeling").expect("rename type");
+    assert_eq!(rows(&mut c, q), vec!["d2|'sad'::mood|'sad'::feeling"]);
+    assert_eq!(
+        rows(&mut c, "SELECT domain_name, domain_default FROM information_schema.domains WHERE domain_name = 'd2'"),
+        vec!["d2|'sad'::mood"]
+    );
 }
 
 /// Explicit casts to a renamed type deparse with the new name, as Postgres stores expressions

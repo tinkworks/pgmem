@@ -182,7 +182,7 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let cat = catalog_name(ctx);
     let mut rows = Vec::new();
     for t in m.catalog.types() {
-        let pgmem_catalog::TypeDefKind::Domain { base, typmod, default, collation, .. } = &t.kind else { continue };
+        let pgmem_catalog::TypeDefKind::Domain { base, typmod, typdefault, collation, .. } = &t.kind else { continue };
         // A domain over a domain is USER-DEFINED (its immediate base is a user type).
         let mut vals = match base {
             Type::Domain(_) => {
@@ -204,30 +204,13 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         if let Some(coll) = crate::bind::ddl::collation_name(*collation) {
             vals.extend([("collation_catalog", cat.clone()), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
         }
-        let default_text = default.as_ref().and_then(|d| {
-            let empty = TableDef {
-                oid: 0,
-                schema: String::new(),
-                name: String::new(),
-                columns: vec![],
-                constraints: vec![],
-                indexes: vec![],
-                matview: None,
-                unlogged: false,
-                replident: 'd',
-                reloptions: Vec::new(),
-            };
-            // Print the default against the ultimate base type, as pg_type's typdefault does.
-            let mut col = pgmem_catalog::ColumnDef::new("value", base.base());
-            col.typmod = *typmod;
-            col.default = Some(d.clone());
-            crate::deparse::deparse_default(m.catalog, &empty, &col).ok().flatten()
-        });
+        // The view selects `t.typdefault`, the text stored when the default was set (not
+        // deparsed under the reading session's search_path).
         vals.extend([
             ("domain_catalog", cat.clone()),
             ("domain_schema", name(&t.schema)),
             ("domain_name", name(&t.name)),
-            ("domain_default", default_text.map_or(Value::Null, txt)),
+            ("domain_default", typdefault.clone().map_or(Value::Null, txt)),
             ("udt_catalog", cat.clone()),
             ("dtd_identifier", name("1")),
         ]);
