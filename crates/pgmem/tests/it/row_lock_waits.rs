@@ -111,10 +111,13 @@ fn pg_locks_identifies_row_and_transactionid_waits() {
     // This is a non-key UPDATE, hence NoKeyUpdate.
     assert_eq!(tuple.get::<_, String>(2), "ExclusiveLock");
     let xid = observer
-        .query_one("SELECT transactionid, database FROM pg_locks WHERE pid = $1 AND locktype = 'transactionid' AND NOT granted", &[&pid])
+        .query_one(
+            "SELECT (transactionid::text <> '0'), (database IS NOT NULL) FROM pg_locks WHERE pid = $1 AND locktype = 'transactionid' AND NOT granted",
+            &[&pid],
+        )
         .expect("transaction waiter row");
-    assert_ne!(xid.get::<_, Option<u32>>(0), Some(0));
-    assert!(xid.get::<_, Option<u32>>(1).is_some());
+    assert!(xid.get::<_, bool>(0));
+    assert!(xid.get::<_, bool>(1));
 
     holder.batch_execute("COMMIT").expect("release");
     assert_eq!(waiter.outcome(), Ok(vec![2]));
