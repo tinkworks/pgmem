@@ -27,13 +27,18 @@ use pgmem_catalog::{Catalog, Oid, SequenceDef, TableDef};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 pub type RowId = u64;
 /// A stored tuple: one value per physical column slot (dropped columns included). Rows written
 /// before an ADD COLUMN are shorter; readers pad them with the column's missing value.
 pub type Row = Vec<Value>;
+
+type DatabaseRegistry = Arc<RwLock<HashMap<String, (u32, Arc<Database>)>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatabaseExists;
 
 /// A table's committed rows, with the hash indexes built over them so far.
 #[derive(Debug, Default)]
@@ -174,6 +179,10 @@ const FIRST_BACKEND_PID: i32 = 10_000;
 /// The shared database. One per pgmem server.
 #[derive(Debug)]
 pub struct Database {
+    databases: DatabaseRegistry,
+    next_database_oid: Arc<AtomicU32>,
+    live_sessions: AtomicUsize,
+    dropped: AtomicBool,
     state: RwLock<Arc<DbState>>,
     commit_lock: Mutex<()>,
     next_row_id: AtomicU64,
@@ -219,7 +228,15 @@ impl Default for Database {
 
 impl Database {
     pub fn new() -> Database {
+        Self::new_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)))
+    }
+
+    fn new_with_registry(databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>) -> Database {
         Database {
+            databases,
+            next_database_oid,
+            live_sessions: AtomicUsize::new(0),
+            dropped: AtomicBool::new(false),
             state: RwLock::new(Arc::new(DbState { catalog: Arc::new(Catalog::new()), ..Default::default() })),
             commit_lock: Mutex::new(()),
             next_row_id: AtomicU64::new(1),
@@ -235,16 +252,76 @@ impl Database {
         }
     }
 
+    /// Registers a database name, allocating a stable server-local OID.
+    pub fn register_database(&self, name: impl Into<String>, db: Arc<Database>) -> Result<u32, DatabaseExists> {
+        let name = name.into();
+        let mut databases = self.databases.write().unwrap_or_else(PoisonError::into_inner);
+        if databases.contains_key(&name) {
+            return Err(DatabaseExists);
+        }
+        let oid = if name == "pgmem" { 5 } else { self.next_database_oid.fetch_add(1, Ordering::Relaxed) };
+        databases.insert(name, (oid, db));
+        Ok(oid)
+    }
+
+    pub fn database_by_name(&self, name: &str) -> Option<(u32, Arc<Database>)> {
+        self.databases.read().unwrap_or_else(PoisonError::into_inner).get(name).map(|(oid, db)| (*oid, Arc::clone(db)))
+    }
+
+    pub fn new_database(&self) -> Arc<Database> {
+        Arc::new(Database::new_with_registry(Arc::clone(&self.databases), Arc::clone(&self.next_database_oid)))
+    }
+
+    pub fn database_names(&self) -> Vec<(u32, String, bool)> {
+        let mut names: Vec<_> = self
+            .databases
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(name, (oid, _))| (*oid, name.clone(), name.starts_with("template")))
+            .collect();
+        names.sort_by_key(|(oid, _, _)| *oid);
+        names
+    }
+
+    pub fn drop_database(&self, name: &str) -> Option<Arc<Database>> {
+        let (_, db) = self.databases.write().unwrap_or_else(PoisonError::into_inner).remove(name)?;
+        db.dropped.store(true, Ordering::Release);
+        Some(db)
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+    pub fn live_sessions(&self) -> usize {
+        self.live_sessions.load(Ordering::Acquire)
+    }
+    pub fn session_started(&self) {
+        self.live_sessions.fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn session_ended(&self) {
+        self.live_sessions.fetch_sub(1, Ordering::AcqRel);
+    }
+
     /// An independent copy of the committed state: catalog (schemas, tables, views, types,
     /// functions, roles, grants...), table contents and sequence values. Cheap: the committed
     /// state is immutable and shared until either copy writes to it (copy-on-write per
     /// table). Work in transactions that have not committed is not included, nor are session
-    /// state, LISTEN registrations, advisory or row locks. Afterwards the two databases are
-    /// fully independent.
+    /// state, LISTEN registrations, advisory or row locks. The resulting database states and
+    /// name registries are independent.
     pub fn fork(&self) -> Database {
+        self.fork_with_registry(Arc::new(RwLock::new(HashMap::new())), Arc::new(AtomicU32::new(6)))
+    }
+
+    /// Forks committed state while retaining this server's database registry.
+    pub fn fork_registered(&self) -> Arc<Database> {
+        Arc::new(self.fork_with_registry(Arc::clone(&self.databases), Arc::clone(&self.next_database_oid)))
+    }
+
+    fn fork_with_registry(&self, databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>) -> Database {
         // Under the commit lock, so the state and the sequences come from the same moment.
         let _guard = lock(&self.commit_lock);
-        let fork = Database::new();
+        let fork = Database::new_with_registry(databases, next_database_oid);
         *fork.state.write().unwrap_or_else(PoisonError::into_inner) = self.current();
         *lock(&fork.sequences) = lock(&self.sequences).clone();
         // Row ids only need to be unique within a database: continue after the source's.

@@ -331,6 +331,7 @@ const MAX_RESTARTS: u32 = 1000;
 
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
+        db.session_started();
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         Session {
@@ -601,6 +602,9 @@ impl Session {
     /// Executes one statement with bound parameter values.
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let _ctx = pgmem_types::context::enter(self.format_context());
+        if self.db.is_dropped() {
+            return Err(SqlError::new("57P01", "terminating connection due to administrator command"));
+        }
         if let Statement::Transaction(t) = stmt {
             return self.transaction(t);
         }
@@ -609,6 +613,21 @@ impl Session {
                 code::IN_FAILED_SQL_TRANSACTION,
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
+        }
+        match stmt {
+            Statement::CreateDatabase { name, template } => {
+                if self.in_block() {
+                    return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot run inside a transaction block"));
+                }
+                return self.create_database(name, template.as_deref());
+            }
+            Statement::DropDatabase { names, if_exists, force } => {
+                if self.in_block() {
+                    return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot run inside a transaction block"));
+                }
+                return self.drop_database(names, *if_exists, *force);
+            }
+            _ => {}
         }
         match stmt {
             Statement::Empty => return Ok(QueryResult { empty: true, ..Default::default() }),
@@ -668,6 +687,49 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    fn create_database(&self, name: &str, template: Option<&str>) -> SqlResult<QueryResult> {
+        let registry = &self.db;
+        if registry.database_by_name(name).is_some() {
+            return Err(SqlError::new("42P04", format!("database \"{name}\" already exists")));
+        }
+        let db = match template {
+            Some(template) => registry
+                .database_by_name(template)
+                .map(|(_, db)| db.fork_registered())
+                .ok_or_else(|| SqlError::new("28000", format!("database \"{template}\" does not exist")))?,
+            None => registry.new_database(),
+        };
+        registry
+            .register_database(name.to_owned(), db)
+            .map_err(|_| SqlError::new("42P04", format!("database \"{name}\" already exists")))?;
+        Ok(QueryResult { tag: "CREATE DATABASE".into(), ..Default::default() })
+    }
+
+    fn drop_database(&self, names: &[String], if_exists: bool, force: bool) -> SqlResult<QueryResult> {
+        let mut result = QueryResult { tag: "DROP DATABASE".into(), ..Default::default() };
+        for name in names {
+            let Some((_, db)) = self.db.database_by_name(name) else {
+                if if_exists {
+                    result.notices.push(Notice {
+                        severity: "NOTICE",
+                        code: "42P06",
+                        message: format!("database \"{name}\" does not exist, skipping"),
+                    });
+                    continue;
+                }
+                return Err(SqlError::new("28000", format!("database \"{name}\" does not exist")));
+            };
+            if Arc::ptr_eq(&db, &self.db) {
+                return Err(SqlError::new("55006", "cannot drop the currently open database"));
+            }
+            if db.live_sessions() > 0 && !force {
+                return Err(SqlError::new("55006", format!("database \"{name}\" is being accessed by other users")));
+            }
+            self.db.drop_database(name);
+        }
+        Ok(result)
     }
 
     /// How long the statement starting now may wait for locks: `lock_timeout`,
@@ -1626,5 +1688,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.unregister_listener();
         self.drop_temp_objects();
+        self.db.session_ended();
     }
 }

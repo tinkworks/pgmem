@@ -75,8 +75,16 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
         return Ok(());
     };
     let database = get("database").unwrap_or_else(|| user.clone());
+    let selected = shared.db.database_by_name(&database);
+    let Some((_, db)) = selected else {
+        let mut w = Writer::default();
+        w.fatal("28000", &format!("database \"{database}\" does not exist"));
+        wr.write_all(&w.buf).await?;
+        wr.flush().await?;
+        return Ok(());
+    };
     let pid = shared.next_pid();
-    let mut session = Session::new(Arc::clone(&shared.db), shared.clock(), &user, &database, pid);
+    let mut session = Session::new(Arc::clone(&db), shared.clock(), &user, &database, pid);
     session.server_addr = server_addr;
     session.client_addr = client_addr;
     // A lock wait blocks the thread: only a multi-thread runtime can run the holder meanwhile.
@@ -109,7 +117,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     // Notifications for this session wake the connection while it waits for a message.
     let wake = Arc::new(Notify::new());
     let waker = Arc::clone(&wake);
-    shared.db.notifications().set_waker(pid, Arc::new(move || waker.notify_one()));
+    db.notifications().set_waker(pid, Arc::new(move || waker.notify_one()));
     // Messages are read by their own task, so waiting for one can be interrupted safely.
     let (tx, mut rx) = mpsc::channel::<io::Result<Option<crate::codec::Message>>>(16);
     let reader = tokio::spawn(async move {

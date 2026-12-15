@@ -248,10 +248,7 @@ fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 fn database_oid(ctx: &EvalCtx, name: &str) -> Option<u32> {
     match name {
         "" => Some(0),
-        n if n == ctx.env.database => Some(5),
-        "template1" => Some(1),
-        "template0" => Some(4),
-        _ => None,
+        _ => ctx.txn.database().database_by_name(name).map(|(oid, _)| oid),
     }
 }
 
@@ -1323,12 +1320,7 @@ fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let current = ctx.env.database.clone();
-    let mut dbs = vec![(5, current.clone(), false)];
-    if current != "template1" {
-        dbs.push((1, "template1".to_owned(), true));
-    }
-    dbs.push((4, "template0".to_owned(), true));
+    let dbs = ctx.txn.database().database_names();
     Ok(rows_of(PG_DATABASE, |s| {
         dbs.into_iter()
             .map(|(o, n, template)| {

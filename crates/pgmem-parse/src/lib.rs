@@ -70,6 +70,8 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
     CONFLICT_EXPRS.with(|c| c.borrow_mut().clear());
     INDEX_ONLY.with(|c| c.borrow_mut().clear());
     DROP_CONCURRENTLY.with(|c| c.borrow_mut().clear());
+    CREATE_DATABASE_TEMPLATE.with(|c| c.borrow_mut().clear());
+    DROP_DATABASE_FORCE.with(|c| c.borrow_mut().clear());
     if sql.trim().trim_matches(';').trim().is_empty() {
         return Ok(vec![(Statement::Empty, SourceRefs::default())]);
     }
@@ -328,6 +330,8 @@ thread_local! {
     static INDEX_ONLY: std::cell::RefCell<std::collections::VecDeque<bool>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// Whether each DROP INDEX had `CONCURRENTLY` (stripped by the rewrite), in statement order.
     static DROP_CONCURRENTLY: std::cell::RefCell<std::collections::VecDeque<bool>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static CREATE_DATABASE_TEMPLATE: std::cell::RefCell<std::collections::VecDeque<Option<String>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static DROP_DATABASE_FORCE: std::cell::RefCell<std::collections::VecDeque<bool>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// The text the statements being lowered were parsed from (spans point into it).
     static POSITIONS: std::cell::RefCell<Positions> = std::cell::RefCell::new(Positions::default());
     static PARSED_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -356,6 +360,14 @@ pub(crate) fn take_index_only() -> bool {
 /// Whether the next DROP INDEX being lowered had `CONCURRENTLY` (see `rewrite_unsupported`).
 pub(crate) fn take_drop_concurrently() -> bool {
     DROP_CONCURRENTLY.with(|c| c.borrow_mut().pop_front()).unwrap_or(false)
+}
+
+fn take_create_database_template() -> Option<String> {
+    CREATE_DATABASE_TEMPLATE.with(|c| c.borrow_mut().pop_front().flatten())
+}
+
+fn take_drop_database_force() -> bool {
+    DROP_DATABASE_FORCE.with(|c| c.borrow_mut().pop_front()).unwrap_or(false)
 }
 
 /// The options the rewrite stripped from CREATE VIEW `name`: (check option, with data).
@@ -1083,6 +1095,46 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
     let mut insert_after: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     let mut replace: Vec<Option<&str>> = vec![None; tokens.len()];
     for (k, &i) in sig.iter().enumerate() {
+        if word(&tokens[i], "CREATE") && sig.get(k + 1).is_some_and(|&j| word(&tokens[j], "DATABASE")) {
+            let template =
+                (k + 2..sig.len()).take_while(|&n| tokens[sig[n]] != Token::SemiColon).find(|&n| word(&tokens[sig[n]], "TEMPLATE"));
+            let mut template_name = None;
+            if let Some(n) = template {
+                let after_eq = sig.get(n + 1).is_some_and(|&j| tokens[j] == Token::Eq);
+                let name_pos = n + 1 + usize::from(after_eq);
+                if let Some(&name_idx) = sig.get(name_pos)
+                    && let Token::Word(template) = &tokens[name_idx]
+                {
+                    template_name =
+                        Some(if template.quote_style.is_some() { template.value.clone() } else { template.value.to_ascii_lowercase() });
+                    for &j in &sig[n..=name_pos] {
+                        drop[j] = true;
+                    }
+                    if n > k + 2 && word(&tokens[sig[n - 1]], "WITH") {
+                        drop[sig[n - 1]] = true;
+                    }
+                }
+            }
+            CREATE_DATABASE_TEMPLATE.with(|q| q.borrow_mut().push_back(template_name));
+        }
+        if word(&tokens[i], "DROP") && sig.get(k + 1).is_some_and(|&j| word(&tokens[j], "DATABASE")) {
+            let force = (k + 2..sig.len())
+                .take_while(|&n| tokens[sig[n]] != Token::SemiColon)
+                .find(|&n| word(&tokens[sig[n]], "WITH"))
+                .and_then(|n| {
+                    (n + 3 < sig.len()
+                        && tokens[sig[n + 1]] == Token::LParen
+                        && word(&tokens[sig[n + 2]], "FORCE")
+                        && tokens[sig[n + 3]] == Token::RParen)
+                        .then_some(n)
+                });
+            if let Some(n) = force {
+                for &j in &sig[n..=n + 3] {
+                    drop[j] = true;
+                }
+            }
+            DROP_DATABASE_FORCE.with(|q| q.borrow_mut().push_back(force.is_some()));
+        }
         // `(expr).*` → `__pgmem_field_star((expr))`.
         if tokens[i] == Token::RParen
             && sig.get(k + 1).is_some_and(|&j| tokens[j] == Token::Period)
@@ -1700,6 +1752,10 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             Statement::CreateSequence(Box::new(ddl::lower_create_sequence(&name, if_not_exists, &sequence_options)?))
         }
         S::Drop { object_type, if_exists, names, cascade, .. } => {
+            if object_type == sq::ObjectType::Database {
+                let names = names.iter().map(|n| object_name(n).map(|n| n.base().to_owned())).collect::<SqlResult<Vec<_>>>()?;
+                return Ok(Statement::DropDatabase { names, if_exists, force: take_drop_database_force() });
+            }
             let object_type = match object_type {
                 sq::ObjectType::Table => ObjectType::Table,
                 sq::ObjectType::View => ObjectType::View,
@@ -1874,6 +1930,56 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             if_exists: d.if_exists,
             cascade: matches!(d.cascade_or_restrict, Some(sq::ReferentialAction::Cascade)),
         },
+        S::CreateDatabase {
+            db_name,
+            if_not_exists,
+            location,
+            managed_location,
+            or_replace,
+            transient,
+            clone,
+            data_retention_time_in_days,
+            max_data_extension_time_in_days,
+            external_volume,
+            catalog,
+            replace_invalid_characters,
+            default_ddl_collation,
+            storage_serialization_policy,
+            comment,
+            default_charset,
+            default_collation,
+            catalog_sync,
+            catalog_sync_namespace_mode,
+            catalog_sync_namespace_flatten_delimiter,
+            with_tags,
+            with_contacts,
+        } => {
+            if if_not_exists
+                || location.is_some()
+                || managed_location.is_some()
+                || or_replace
+                || transient
+                || clone.is_some()
+                || data_retention_time_in_days.is_some()
+                || max_data_extension_time_in_days.is_some()
+                || external_volume.is_some()
+                || catalog.is_some()
+                || replace_invalid_characters.is_some()
+                || default_ddl_collation.is_some()
+                || storage_serialization_policy.is_some()
+                || comment.is_some()
+                || default_charset.is_some()
+                || default_collation.is_some()
+                || catalog_sync.is_some()
+                || catalog_sync_namespace_mode.is_some()
+                || catalog_sync_namespace_flatten_delimiter.is_some()
+                || with_tags.is_some()
+                || with_contacts.is_some()
+            {
+                return Err(unsupported("CREATE DATABASE options"));
+            }
+            Statement::CreateDatabase { name: object_name(&db_name)?.base().to_owned(), template: take_create_database_template() }
+        }
         S::CreateSchema { schema_name, if_not_exists, .. } => lower_create_schema(schema_name, if_not_exists, Vec::new())?,
         S::Grant(_) | S::GrantRole(_) => Statement::NoOp { tag: "GRANT".into() },
         S::Revoke(_) | S::RevokeRole(_) => Statement::NoOp { tag: "REVOKE".into() },

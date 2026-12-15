@@ -6,6 +6,17 @@ use super::*;
 use pgmem_catalog::{ColumnDef, TableDef};
 use pgmem_types::Type;
 
+#[test]
+fn pgmem_database_oid_is_reserved() {
+    let server = Database::new();
+    let postgres = Arc::new(Database::new());
+    let pgmem = Arc::new(Database::new());
+    let postgres_oid = server.register_database("postgres", postgres).expect("register postgres");
+    let pgmem_oid = server.register_database("pgmem", pgmem).expect("register pgmem");
+    assert_eq!(pgmem_oid, 5);
+    assert_ne!(postgres_oid, 5);
+}
+
 fn db_with_tables(names: &[&str], seed: &[(i32, &str)]) -> (Arc<Database>, Vec<Oid>) {
     let db = Arc::new(Database::new());
     let mut tx = db.begin(Isolation::ReadCommitted);

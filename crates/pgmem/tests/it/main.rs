@@ -39,6 +39,7 @@ mod correlated;
 mod cte;
 mod current_setting;
 mod current_timestamp;
+mod databases;
 mod date_trunc;
 mod datetime_fidelity;
 mod datetime_funcs;

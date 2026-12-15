@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- Multiple databases per server: startup `dbname` selects `pgmem`, `postgres`, or a database created with `CREATE DATABASE`; `DROP DATABASE [WITH (FORCE)]` removes it and terminates remaining sessions. `CREATE DATABASE ... TEMPLATE` copies the template database's committed state, and `pg_database` lists the registry.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

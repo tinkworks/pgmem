@@ -49,6 +49,13 @@ impl Builder {
     }
 
     fn serve(self, db: Arc<Database>, clock: Arc<ServerClock>) -> Result<Server, Error> {
+        if db.database_by_name("pgmem").is_none() {
+            let _ = db.register_database("pgmem", Arc::clone(&db));
+        }
+        if db.database_by_name("postgres").is_none() {
+            let postgres = db.new_database();
+            let _ = db.register_database("postgres", postgres);
+        }
         let host = self.host.unwrap_or_else(|| "127.0.0.1".into());
         let listener = TcpListener::bind((host.as_str(), self.port))?;
         listener.set_nonblocking(true)?;

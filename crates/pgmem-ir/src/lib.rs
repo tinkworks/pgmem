@@ -113,6 +113,15 @@ pub enum Statement {
     Drop(Box<Drop>),
     Truncate(Box<Truncate>),
     CreateSchema(Box<CreateSchema>),
+    CreateDatabase {
+        name: String,
+        template: Option<String>,
+    },
+    DropDatabase {
+        names: Vec<String>,
+        if_exists: bool,
+        force: bool,
+    },
     /// `ALTER {TABLE|VIEW|SEQUENCE|TYPE|DOMAIN} name SET SCHEMA schema`.
     SetSchema {
         object_type: ObjectType,
