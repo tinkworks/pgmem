@@ -1,0 +1,6 @@
+# Tools CI downloads at the versions and SHA-256s below (read by scripts/pinned-binary.sh).
+# Bump the version here and its archives' SHA-256s in ci/tools.sha256 together.
+# tool                 version   -
+lock-rules             0.5.1     -
+release-plan           0.4.2     -
+repo-rules             0.4.0     -

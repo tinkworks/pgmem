@@ -1,2 +1,63 @@
+# typos: spelling in code, docs and configs, in US English.
 [default]
 locale = "en-us"
+
+[default.extend-words]
+# PostgreSQL index access method, range operators and SQL keywords.
+brin = "brin"
+overright = "overright"
+ANALYSE = "ANALYSE"
+analyse = "analyse"
+# Identifiers and abbreviations in the code and tests.
+inh = "inh"
+Inh = "Inh"
+pn = "pn"
+fo = "fo"
+ot = "ot"
+nd = "nd"
+ND = "ND"
+tyo = "tyo"
+IY = "IY"
+iy = "iy"
+numer = "numer"
+lowd = "lowd"
+byt = "byt"
+hel = "hel"
+clude = "clude"
+Ded = "Ded"
+Ned = "Ned"
+tru = "tru"
+fals = "fals"
+UNIO = "UNIO"
+RETUR = "RETUR"
+EXCLUD = "EXCLUD"
+CHEC = "CHEC"
+SELEC = "SELEC"
+UPDAT = "UPDAT"
+alikes = "alikes"
+Millenium = "Millenium"
+onn = "onn"
+# British spellings used in the project's prose.
+behaviour = "behaviour"
+behavioural = "behavioural"
+behaviours = "behaviours"
+Behaviour = "Behaviour"
+Behavioural = "Behavioural"
+honours = "honours"
+honoured = "honoured"
+modelled = "modelled"
+centres = "centres"
+Neighbouring = "Neighbouring"
+Signalled = "Signalled"
+normalised = "normalised"
+labelled = "labelled"
+
+[files]
+extend-exclude = [
+    "*.lock",
+    # Recorded PostgreSQL outputs and SQL test scripts.
+    "conformance/",
+    "clients/",
+    # Builtin catalog data recorded from PostgreSQL.
+    "*.tsv",
+]

@@ -1,0 +1,387 @@
+name: CI
+
+# Pushes to main share one group that never cancels: while a run goes, the newest push waits and
+# replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
+# own superseded runs. The Release workflow picks the commit it tags by this workflow's push runs on
+# main. To find which commit broke one test, run it alone at a commit:
+#   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job to run
+        type: choice
+        options: [all, rust, policy]
+        default: all
+      ref:
+        description: Full commit SHA
+        type: string
+      test:
+        description: "rust job only: run just the tests matching this nextest filter"
+        type: string
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The Release workflow's bump pull request (branch release-bump) only moves versions after a release, and
+  # holds the release lock until it merges: when its diff is only that (`release-plan scope`), the build
+  # is skipped, so a red main can't hold the lock. Anything else in it is a full run.
+  scope:
+    if: github.event_name == 'pull_request' && github.head_ref == 'release-bump' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only: ${{ steps.scope.outputs.only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the pull request merged into main, and that main
+          fetch-tags: true # the released tag's binary.json
+      # main's pinned release-plan (its ci/tools.txt, ci/tools.sha256 and scripts/pinned-binary.sh), never the
+      # pull request's: the diff it judges can't change the judge. A main without one that has `scope` yet is a
+      # full run. A tool with an action (binary.json and scripts/pin-binary.sh on main) may change binary.json
+      # only to the released tag's copy, the highest vX.Y.Z; any other tool not at all.
+      - id: scope
+        run: |
+          set -euo pipefail
+          full() { echo "$*: a full run"; echo "only=false" >>"$GITHUB_OUTPUT"; exit 0; }
+          main="$RUNNER_TEMP/main"
+          mkdir -p "$main/ci" "$main/scripts"
+          for f in ci/tools.txt ci/tools.sha256 scripts/pinned-binary.sh; do
+            git show "HEAD^1:$f" >"$main/$f" 2>/dev/null || full "main has no $f yet"
+          done
+          grep -q '^release-plan ' "$main/ci/tools.txt" || full "main pins no release-plan yet"
+          plan=$(PINNED_DIR="$RUNNER_TEMP/tools" bash "$main/scripts/pinned-binary.sh" tinkworks/release-plan)
+          "$plan" scope --help >/dev/null 2>&1 || full "main's release-plan has no scope yet (0.4.0 has)"
+          args=(scope --base HEAD^1 --head HEAD)
+          if git cat-file -e HEAD^1:binary.json 2>/dev/null && git cat-file -e HEAD^1:scripts/pin-binary.sh 2>/dev/null; then
+            released=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+            if [[ -n "$released" ]]; then args+=(--binary-json "$released:binary.json"); fi
+          fi
+          "$plan" "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+
+  rust:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
+      # warns and the job goes on. The last steps save what it didn't find.
+      - uses: tinkworks/ci-setup@8ce5b2eabbefc963f45377bf8befe4baad3a087a # v0.3.8
+        id: setup
+        with:
+          sha: ${{ inputs.ref }}
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+      - if: ${{ !inputs.test }}
+        run: cargo fmt --all --check
+      - if: ${{ !inputs.test }}
+        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      - if: ${{ !inputs.test }}
+        run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
+      # A filter that matches no test fails the run.
+      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"
+        env:
+          TEST: ${{ inputs.test }}
+      # Main saves for everyone, after the tests passed.
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      # What tests left behind: ci-setup refuses an entry with a symlink that leads out of `target`.
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        run: rm -rf target/tmp
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
+
+  # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
+  policy:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Nothing here compiles, so the runner's own Rust does: the pinned one takes 8 s to install.
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
+      - name: Install actionlint
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
+      - run: cargo deny --locked check
+      # Released binaries, at the versions and SHA-256s in ci/tools.txt and ci/tools.sha256.
+      # Rules about this repository's own files: repo-rules.toml.
+      - name: repo-rules
+        run: |
+          bin=$(scripts/pinned-binary.sh tinkworks/repo-rules)
+          "$bin" check
+      # cargo-deny judges duplicates and sources. This shows what the change did to Cargo.lock, and fails on
+      # a checksum that changed under one version. A first commit has nothing to compare with.
+      - name: lock-rules
+        if: github.event_name == 'pull_request'
+        run: |
+          bin=$(scripts/pinned-binary.sh tinkworks/lock-rules)
+          "$bin" --base HEAD^1 --lock Cargo.lock --lock clients/rust/Cargo.lock --warn duplicate --warn source --github
+      - run: cargo shear
+      - run: actionlint
+      - run: zizmor --offline --quiet --min-severity medium .github/workflows
+      - run: shellcheck scripts/*.sh
+      - run: typos
+
+  pgx-examples:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          cache-on-failure: true
+          save-if: false
+      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: examples/go.mod
+          cache-dependency-path: examples/go.sum
+      - run: go vet ./...
+        working-directory: examples
+      - run: go test -count=1 ./...
+        working-directory: examples
+        env:
+          PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
+
+  # Client compatibility: psql's output (describe commands, \copy, variables) must match
+  # PostgreSQL's for the same scripts, and the tokio-postgres and sqlx suites (clients/rust, a
+  # crate outside the workspace), node-postgres (clients/node) and psycopg 3 (clients/python)
+  # suites pass against both pgmem and PostgreSQL.
+
+  clients:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clients
+          workspaces: |
+            . -> target
+            clients/rust -> target
+          cache-on-failure: true
+      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - name: Install psql 18
+        run: |
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+      - run: psql --version
+      - run: clients/psql/compare.sh target/release/pgmem postgres://postgres@127.0.0.1:5432/postgres
+      - run: cargo fmt --manifest-path clients/rust/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path clients/rust/Cargo.toml --all-targets -- -D warnings
+      - name: tokio-postgres and sqlx against pgmem
+        run: cargo test --locked --manifest-path clients/rust/Cargo.toml
+        env:
+          PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
+      - name: tokio-postgres and sqlx against PostgreSQL
+        run: cargo test --locked --manifest-path clients/rust/Cargo.toml
+        env:
+          PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: clients/node/package-lock.json
+      - run: npm ci --prefix clients/node
+      - name: node-postgres against pgmem
+        run: npm test --prefix clients/node
+        env:
+          PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
+      - name: node-postgres against PostgreSQL
+        run: npm test --prefix clients/node
+        env:
+          PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv venv clients/python/.venv && uv pip install --python clients/python/.venv/bin/python -r clients/python/requirements.txt
+      - name: psycopg against pgmem
+        run: clients/python/.venv/bin/pytest clients/python
+        env:
+          PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
+      - name: psycopg against PostgreSQL
+        run: clients/python/.venv/bin/pytest clients/python
+        env:
+          PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
+
+  # Dependency policy (deny.toml): one version per crate, RustSec advisories, licenses, sources.
+
+  postgres-fidelity:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          cache-on-failure: true
+          save-if: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --locked -p pgmem --test it --cargo-profile ci --profile ci
+        env:
+          PGMEM_TEST_DSN: host=127.0.0.1 port=5432 user=postgres
+      # The conformance corpus must describe real PostgreSQL exactly: every record passes.
+      - run: cargo run --locked --profile ci -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres"
+
+  # The conformance corpus against pgmem. Fails on a regression (a record outside
+  # conformance/known_failures.txt fails) and on an unrecorded improvement (a known failure
+  # passes, or CONFORMANCE.md is stale): run `cargo run -p pgmem-conformance -- --update`.
+
+  conformance:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          cache-on-failure: true
+          save-if: false
+      - run: cargo run --locked --profile ci -p pgmem-conformance
+
+  # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv).
+
+  parity:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/parity.py check
+
+
+  build:
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgmem-linux-x86_64
+          path: target/release/pgmem
+
+  # The one check to require. On main it also lists the merges this run covers.
+  ci:
+    if: always()
+    needs: [scope, rust, policy, pgx-examples, clients, postgres-fidelity, conformance, parity, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - run: scripts/ci-result.sh
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW: ci.yml
+          REPO: ${{ github.repository }}
+          SHA: ${{ inputs.ref || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+      # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
+      - if: failure() && github.event_name == 'push'
+        uses: tinkworks/ci-verdict/red-main@38f75cd6a29e5fd3393d48d3dba03b40645efd57 # v0.4.1

@@ -72,7 +72,7 @@ jobs:
                 exit 1
               fi
               versions=$(printf '%s' "$all_tags_json" | jq -s -r '(add // []) | .[]?.ref | if test("^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$") then capture("^refs/tags/v(?<version>[0-9]+\\.[0-9]+\\.[0-9]+)$").version else "INVALID" end')
-              if printf '%s\n' "$versions" | grep -q '^INVALID$'; then
+              if grep -q '^INVALID$' <<<"$versions"; then
                 echo "::error::could not parse an existing version tag; refusing to release"
                 exit 1
               fi
