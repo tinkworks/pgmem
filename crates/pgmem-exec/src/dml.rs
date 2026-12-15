@@ -1012,6 +1012,10 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         if let Some(horizon) = state.moved_rows.borrow().as_ref().map(|m| m.horizon).filter(|_| is_partition) {
             targets.retain(|(id, _, _)| *id < horizon);
         }
+        // A row version this transaction already replaced or deleted in this statement (a
+        // data-modifying WITH run after it): Postgres finds it self-modified before firing
+        // BEFORE ROW triggers or checking unique indexes, and skips it.
+        targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
         for (id, old, combined) in targets {
             let mut new_row = old.clone();
@@ -1130,6 +1134,10 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
     {
         let ctx = EvalCtx::new(txn, params, env, state);
         for (id, row, combined) in matching_rows(&table, plan.using.as_ref(), plan.filter.as_ref(), &ctx)? {
+            // Self-modified in this statement: skipped before any trigger, as in Postgres.
+            if ctx.txn.self_modified(table.oid, id) {
+                continue;
+            }
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
                 if triggers::fire_row(&trig.before_row, &table, Event::Delete, None, Some(&row), &mut exec)?.is_none() {

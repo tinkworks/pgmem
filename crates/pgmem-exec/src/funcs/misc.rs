@@ -177,7 +177,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "pg_advisory_unlock_all" if n == 0 => resolved(
             lenient("pg_advisory_unlock_all", |_, c| {
-                c.txn.database().advisory().release(c.env.backend_pid, false);
+                c.txn.database().advisory_release(c.env.backend_pid, false);
                 Ok(Value::Text(String::new()))
             }),
             vec![],
@@ -481,7 +481,7 @@ fn advisory_lock(a: &[Value], ctx: &EvalCtx, shared: bool, xact: bool) -> SqlRes
 }
 
 fn advisory_unlock(a: &[Value], ctx: &EvalCtx, shared: bool) -> SqlResult<Value> {
-    Ok(Value::Bool(ctx.txn.database().advisory().unlock(advisory_key(a), ctx.env.backend_pid, shared)))
+    Ok(Value::Bool(ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared)))
 }
 
 /// `pg_notify(channel, payload)`: queued for the transaction's commit.

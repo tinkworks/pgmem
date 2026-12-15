@@ -406,24 +406,42 @@ fn finishes(c: Client, sql: &'static str) -> (Result<Vec<i32>, String>, Client) 
     (r, w.join())
 }
 
-/// #318 review, finding 1: a row this transaction already replaced or deleted in the same
-/// statement (through a data-modifying WITH) is skipped, as Postgres skips a self-modified
-/// row; it used to restart the statement forever.
+/// #318 review, finding 1, as Postgres 18 behaves (CI `postgres-fidelity` on 34c1233): a
+/// data-modifying WITH that nothing reads runs after the main statement, so the main
+/// statement changes the row and the WITH then finds it self-modified and skips it. pgmem
+/// used to run the WITH first and then restart forever on the row it had changed.
 #[test]
-fn a_row_changed_earlier_in_the_same_statement_is_skipped() {
+fn a_with_query_nothing_reads_runs_after_the_main_statement() {
     let (db, mut c) = setup();
     c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (10, 0)").expect("setup");
     c.batch_execute("BEGIN; INSERT INTO t VALUES (1, 0), (2, 0)").expect("own rows");
     let (r, c) = finishes(c, "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) UPDATE t SET v = 1 WHERE id = 1 RETURNING id");
-    assert_eq!(r, Ok(vec![]), "the UPDATE skips the row its WITH deleted");
+    assert_eq!(r, Ok(vec![1]), "the UPDATE runs first; the WITH's DELETE skips the replaced row");
     let (r, c) = finishes(c, "WITH d AS (UPDATE t SET v = 5 WHERE id = 2 RETURNING id) SELECT id FROM t WHERE id = 2 FOR UPDATE");
-    assert_eq!(r, Ok(vec![]), "FOR UPDATE skips the version its WITH replaced");
+    assert_eq!(r, Ok(vec![2]), "the SELECT locks the row; the WITH then updates it");
     let (r, mut c) = finishes(c, "WITH d AS (DELETE FROM t WHERE id = 10 RETURNING id) DELETE FROM t WHERE id = 10 RETURNING id");
-    assert_eq!(r, Ok(vec![]), "a committed row deleted by the WITH");
-    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [2]);
-    assert_eq!(ints(&mut c, "SELECT v FROM t"), [5]);
+    assert_eq!(r, Ok(vec![10]), "the main DELETE wins; the WITH skips the deleted row");
+    assert_eq!(ints(&mut c, "SELECT v FROM t ORDER BY id"), [1, 5]);
     c.batch_execute("COMMIT").expect("COMMIT");
     drop(db);
+}
+
+/// #318 delta review, finding A: the WITH meets a row the main statement already changed;
+/// as in Postgres, the row is skipped before its BEFORE ROW triggers fire and before its
+/// new key is checked against the unique index.
+#[test]
+fn a_self_modified_row_fires_no_trigger_and_no_unique_check() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0);
+         CREATE TABLE log (id int);
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (OLD.id); RETURN NEW; END $$;
+         CREATE TRIGGER t_note BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION note()",
+    )
+    .expect("setup");
+    assert_eq!(ints(&mut c, "WITH d AS (UPDATE t SET id = 2 WHERE id = 1 RETURNING id) DELETE FROM t WHERE id = 1 RETURNING id"), [1]);
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [2], "no 23505 for the skipped row's key");
+    assert_eq!(ints(&mut c, "SELECT count(*)::int4 FROM log"), [0], "the BEFORE UPDATE trigger did not fire");
 }
 
 /// #318 review, finding 1: the restart loop is capped. With the cap at 0
@@ -474,19 +492,25 @@ fn repeatable_read_insert_of_a_concurrent_key_fails_with_23505() {
     w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
 }
 
-/// #318 review, finding 4: `DECLARE CURSOR ... FOR UPDATE` reports a lock timeout once,
-/// instead of discarding it and waiting a second `lock_timeout`.
+/// #318 review, finding 4, as Postgres 18 behaves (CI `postgres-fidelity` on 34c1233):
+/// `DECLARE ... FOR UPDATE` returns at once and the first FETCH takes the row locks, so the
+/// lock wait and its timeout come at FETCH, once.
 #[test]
-fn declare_cursor_reports_a_lock_wait_error_once() {
+fn a_locking_cursor_waits_at_fetch_and_reports_a_timeout_once() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("A");
     let mut b = db.connect();
-    b.batch_execute("SET lock_timeout = '1s'; BEGIN").expect("BEGIN");
+    b.batch_execute("SET lock_timeout = '2s'; BEGIN").expect("BEGIN");
+    b.batch_execute("DECLARE c CURSOR FOR SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("DECLARE does not lock");
     let start = std::time::Instant::now();
-    let e = expect_code(b.batch_execute("DECLARE c CURSOR FOR SELECT id FROM item WHERE id = 1 FOR UPDATE"), "55P03");
+    let e = expect_code(b.batch_execute("FETCH 1 FROM c"), "55P03");
     assert_eq!(message(&e), "canceling statement due to lock timeout");
-    assert!(start.elapsed() < Duration::from_millis(1900), "waited {:?}: the wait ran twice", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(3500), "waited {:?}: the wait ran twice", start.elapsed());
     b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Once the holder is gone, the cursor's FETCH locks and returns the row.
     a.batch_execute("COMMIT").expect("COMMIT");
+    b.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("DECLARE");
+    assert_eq!(ints(&mut b, "FETCH 1 FROM c"), [1]);
+    b.batch_execute("COMMIT").expect("COMMIT");
 }

@@ -269,6 +269,16 @@ impl Database {
         self.advisory.lock(key, pid, shared, xact, limits, &self.waits)
     }
 
+    /// `pg_advisory_unlock[_shared]` for backend `pid`; false if it held no such lock.
+    pub fn advisory_unlock(&self, key: advisory::AdvisoryKey, pid: i32, shared: bool) -> bool {
+        self.advisory.unlock(key, pid, shared, &self.waits)
+    }
+
+    /// Releases backend `pid`'s transaction-level (`xact`) or session-level advisory locks.
+    pub fn advisory_release(&self, pid: i32, xact: bool) {
+        self.advisory.release(pid, xact, &self.waits);
+    }
+
     /// The backends waiting for a lock (`pg_locks` rows with `granted = false`): (pid,
     /// advisory?, mode).
     pub fn lock_waits(&self) -> Vec<(i32, bool, String)> {
@@ -1069,7 +1079,7 @@ impl Txn {
     /// Whether row version `id` is gone because this transaction removed it: a committed
     /// one it deleted, or one it inserted itself (not in the committed snapshot) and no
     /// longer has.
-    fn self_modified(&self, table: Oid, id: RowId) -> bool {
+    pub fn self_modified(&self, table: Oid, id: RowId) -> bool {
         let changes = self.changes.get(&table);
         if changes.is_some_and(|c| c.deleted.contains(&id)) {
             return true;
@@ -1202,7 +1212,7 @@ impl Txn {
             self.held_keys.get_mut().clear();
             self.db.locks.release_all(self.id, self.pid, &self.db.waits);
             // Transaction-level advisory locks go with the aborted transaction too.
-            self.db.advisory.release(self.pid, true);
+            self.db.advisory_release(self.pid, true);
             return;
         };
         let (rows, keys, tables) = (sp.row_locks, sp.keys, sp.table_locks);
