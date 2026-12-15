@@ -10,7 +10,7 @@ fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> Timestamp {
 fn pinned_now(db: &TestDb) -> &'static str {
     match db.server() {
         Some(server) => {
-            server.set_now(Some(utc(2024, 7, 15, 12, 0).into()));
+            server.set_now(Some(std::time::SystemTime::try_from(utc(2024, 7, 15, 12, 0)).expect("timestamp in range")));
             "now()"
         }
         None => "'2024-07-15 12:00:00+00'::timestamptz",

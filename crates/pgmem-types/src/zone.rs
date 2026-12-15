@@ -170,7 +170,7 @@ impl Zone {
             Kind::Fixed(s) => *s,
             Kind::Tz(tz) => {
                 // Treat the local time as if it were UTC to get its civil fields.
-                let civil = to_jiff(local_micros).to_zoned(TimeZone::UTC).datetime();
+                let civil = to_jiff(local_micros).to_zoned_datetime(TimeZone::UTC).datetime();
                 match tz.to_ambiguous_timestamp(civil).offset() {
                     AmbiguousOffset::Unambiguous { offset } => offset.seconds(),
                     AmbiguousOffset::Gap { before, .. } => before.seconds(),

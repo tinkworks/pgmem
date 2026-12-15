@@ -82,7 +82,7 @@ fn pg_sleep_until_counts_from_the_server_clock() {
     let db = crate::support::TestDb::new();
     let Some(server) = db.server() else { return };
     let pinned = crate::support::utc_ts(2025, 6, 15, 12, 0, 0);
-    server.set_now(Some(std::time::SystemTime::from(pinned)));
+    server.set_now(Some(std::time::SystemTime::try_from(pinned).expect("timestamp in range")));
     let mut c = db.connect();
     // The pinned clock does not advance: a deadline 0.3 s ahead of it is a 0.3 s sleep...
     let d = timed(&mut c, "SELECT pg_sleep_until('2025-06-15 12:00:00.3+00')");

@@ -16,7 +16,7 @@ fn set_now_pins_clock_for_builtins() {
     let db = TestDb::new();
     let Some(server) = db.server() else { return };
     let pinned = utc(2025, 6, 15, 12);
-    server.set_now(Some(SystemTime::from(pinned)));
+    server.set_now(Some(SystemTime::try_from(pinned).expect("timestamp in range")));
     assert_eq!(now(&mut db.connect()), pinned);
 }
 
@@ -24,7 +24,7 @@ fn set_now_pins_clock_for_builtins() {
 fn set_now_zero_time_reverts_to_wall_clock() {
     let db = TestDb::new();
     let Some(server) = db.server() else { return };
-    server.set_now(Some(SystemTime::from(utc(2025, 6, 15, 12))));
+    server.set_now(Some(SystemTime::try_from(utc(2025, 6, 15, 12)).expect("timestamp in range")));
     server.set_now(None);
     let mut c = db.connect();
     // now() has microsecond precision; truncate the lower bound accordingly.
@@ -42,8 +42,8 @@ fn set_now_two_servers_independent() {
     let a = pgmem::Server::start().expect("start A");
     let b = pgmem::Server::start().expect("start B");
     let (ta, tb) = (utc(2020, 1, 1, 0), utc(2030, 1, 1, 0));
-    a.set_now(Some(SystemTime::from(ta)));
-    b.set_now(Some(SystemTime::from(tb)));
+    a.set_now(Some(SystemTime::try_from(ta).expect("timestamp in range")));
+    b.set_now(Some(SystemTime::try_from(tb).expect("timestamp in range")));
     for (server, want) in [(&a, ta), (&b, tb)] {
         let mut c = Client::connect(&server.conninfo(), NoTls).expect("connect");
         assert_eq!(now(&mut c), want);
