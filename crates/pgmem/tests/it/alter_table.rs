@@ -445,3 +445,401 @@ fn alter_table_missing_table() {
     let (_db, mut c) = alter_setup();
     expect_code(c.batch_execute("ALTER TABLE nope ADD COLUMN x int"), "42P01");
 }
+
+/// The live columns of `t` as `name|attcollation`.
+fn collations(c: &mut Client, t: &str) -> Vec<String> {
+    texts(
+        c,
+        &format!(
+            "SELECT attname, attcollation::int FROM pg_attribute \
+             WHERE attrelid = '{t}'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+        ),
+    )
+    .into_iter()
+    .map(|r| format!("{}|{}", r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default()))
+    .collect()
+}
+
+// ALTER COLUMN TYPE accepts COLLATE and resets the collation to the new type's default when
+// omitted, even for a change to the same type (#360).
+#[test]
+fn alter_column_type_collate_and_reset() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (a text COLLATE \"C\", b text)").expect("create");
+    assert_eq!(collations(&mut c, "t"), ["a|950", "b|100"]);
+    c.batch_execute("ALTER TABLE t ALTER COLUMN a TYPE text").expect("reset collation");
+    assert_eq!(collations(&mut c, "t"), ["a|100", "b|100"]);
+    c.batch_execute("ALTER TABLE t ALTER COLUMN b TYPE text COLLATE \"C\"").expect("set collation");
+    assert_eq!(collations(&mut c, "t"), ["a|100", "b|950"]);
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT column_name, coalesce(collation_name::text, '-') FROM information_schema.columns \
+             WHERE table_name = 't' ORDER BY ordinal_position"
+        ),
+        [[Some("a".into()), Some("-".into())], [Some("b".into()), Some("C".into())]]
+    );
+    // SET DATA TYPE and an explicit `USING` expression work with COLLATE.
+    c.batch_execute("ALTER TABLE t ALTER COLUMN b SET DATA TYPE text COLLATE \"POSIX\" USING b::text COLLATE \"POSIX\"")
+        .expect("set data type with using");
+    assert_eq!(collations(&mut c, "t")[1], "b|951");
+    c.batch_execute("ALTER TABLE t ALTER COLUMN b TYPE text COLLATE \"default\"").expect("explicit default");
+    assert_eq!(collations(&mut c, "t")[1], "b|100");
+    c.batch_execute("ALTER TABLE t ALTER COLUMN b TYPE text COLLATE \"C\"; ALTER TABLE t ALTER COLUMN b TYPE text").expect("reset again");
+    assert_eq!(collations(&mut c, "t")[1], "b|100");
+}
+
+// COLLATE on a type that has no collations, an unknown collation, and their order against
+// type resolution, missing columns, automatic casts and view dependencies.
+#[test]
+fn alter_column_type_collate_errors_and_ordering() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a text COLLATE \"C\");
+         CREATE VIEW tv AS SELECT a FROM t;
+         CREATE DOMAIN di AS int;
+         CREATE TABLE d (x text);",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("ALTER TABLE t ALTER COLUMN a TYPE int COLLATE \"C\""), "42804");
+    assert_eq!(message(&e), "collations are not supported by type integer");
+    let e = expect_code(c.batch_execute("ALTER TABLE d ALTER COLUMN x TYPE di COLLATE \"C\""), "42804");
+    assert_eq!(message(&e), "collations are not supported by type di");
+    let e = expect_code(c.batch_execute("ALTER TABLE t ALTER COLUMN a TYPE text COLLATE nosuch"), "42704");
+    assert_eq!(message(&e), "collation \"nosuch\" for encoding \"UTF8\" does not exist");
+    // Unknown collations and unsupported types are checked before the automatic-cast error.
+    let e = expect_code(c.batch_execute("ALTER TABLE d ALTER COLUMN x TYPE int COLLATE nosuch"), "42704");
+    assert_eq!(message(&e), "collation \"nosuch\" for encoding \"UTF8\" does not exist");
+    let e = expect_code(c.batch_execute("ALTER TABLE d ALTER COLUMN x TYPE int COLLATE \"C\""), "42804");
+    assert_eq!(message(&e), "collations are not supported by type integer");
+    // Type resolution and column existence come first.
+    let e = expect_code(c.batch_execute("ALTER TABLE t ALTER COLUMN a TYPE nosuchtype COLLATE nosuch"), "42704");
+    assert_eq!(message(&e), "type \"nosuchtype\" does not exist");
+    let e = expect_code(c.batch_execute("ALTER TABLE t ALTER COLUMN missing TYPE nosuchtype COLLATE nosuch"), "42703");
+    assert_eq!(message(&e), "column \"missing\" of relation \"t\" does not exist");
+    // A view on the column still blocks the change.
+    let e = expect_code(c.batch_execute("ALTER TABLE t ALTER COLUMN a TYPE text COLLATE \"POSIX\""), "0A000");
+    assert_eq!(message(&e), "cannot alter type of a column used by a view or rule");
+    // A second COLLATE is a syntax error at the second COLLATE.
+    let e = expect_code(c.simple_query("ALTER TABLE d ALTER COLUMN x TYPE text COLLATE \"C\" COLLATE \"POSIX\""), "42601");
+    assert_eq!(message(&e), "syntax error at or near \"COLLATE\"");
+    // A failed statement leaves the collation untouched.
+    assert_eq!(collations(&mut c, "t"), ["a|950"]);
+}
+
+// Domains restore their own collation as the default; arrays carry their element's; USING
+// changes the type and collation together.
+#[test]
+fn alter_column_type_collate_domains_arrays_and_using() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN dc AS text COLLATE \"C\";
+         CREATE TABLE d (x text, y text);
+         CREATE TABLE arr (a text[] COLLATE \"C\");
+         CREATE TABLE u (a text COLLATE \"C\");",
+    )
+    .expect("setup");
+    c.batch_execute("ALTER TABLE d ALTER COLUMN x TYPE dc").expect("to domain");
+    assert_eq!(collations(&mut c, "d"), ["x|950", "y|100"]);
+    c.batch_execute("ALTER TABLE d ALTER COLUMN x TYPE text").expect("from domain");
+    assert_eq!(collations(&mut c, "d"), ["x|100", "y|100"]);
+    c.batch_execute("ALTER TABLE d ALTER COLUMN y TYPE dc COLLATE \"POSIX\"").expect("domain with collate");
+    assert_eq!(collations(&mut c, "d")[1], "y|951");
+    c.batch_execute("ALTER TABLE d ALTER COLUMN y TYPE dc").expect("domain reset");
+    assert_eq!(collations(&mut c, "d")[1], "y|950");
+    c.batch_execute("ALTER TABLE arr ALTER COLUMN a TYPE text[]").expect("array reset");
+    assert_eq!(collations(&mut c, "arr"), ["a|100"]);
+    c.batch_execute("ALTER TABLE arr ALTER COLUMN a TYPE text[] COLLATE \"POSIX\"").expect("array collate");
+    assert_eq!(collations(&mut c, "arr"), ["a|951"]);
+    c.batch_execute("ALTER TABLE u ALTER COLUMN a TYPE varchar(5) COLLATE \"POSIX\" USING a::varchar(5)").expect("using with collate");
+    assert_eq!(collations(&mut c, "u"), ["a|951"]);
+    assert_eq!(
+        texts(&mut c, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'u'::regclass AND attname = 'a'"),
+        [[Some("character varying(5)".into())]]
+    );
+}
+
+// TYPE changes recurse to inheritance children and partitions, carrying the COLLATE (or the
+// reset) to them too.
+#[test]
+fn alter_column_type_collate_recurses_inheritance_and_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a text COLLATE \"C\", b text);
+         CREATE TABLE ch () INHERITS (p);
+         CREATE TABLE pt (a text COLLATE \"C\", b text, k int) PARTITION BY RANGE (k);
+         CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10);
+         ALTER TABLE p ALTER COLUMN a TYPE text, ALTER COLUMN b TYPE text COLLATE \"C\";
+         ALTER TABLE pt ALTER COLUMN a TYPE text, ALTER COLUMN b TYPE text COLLATE \"POSIX\";",
+    )
+    .expect("setup and alter");
+    let got: Vec<String> = texts(
+        &mut c,
+        "SELECT c.relname, a.attname, a.attcollation::int FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+         WHERE c.relname IN ('p', 'ch', 'pt', 'pt1') AND a.attnum > 0 ORDER BY c.relname, a.attname",
+    )
+    .into_iter()
+    .map(|r| format!("{}|{}|{}", r[0].clone().expect("relname"), r[1].clone().expect("attname"), r[2].clone().expect("collation")))
+    .collect();
+    assert_eq!(got, ["ch|a|100", "ch|b|950", "p|a|100", "p|b|950", "pt|a|100", "pt|b|951", "pt|k|0", "pt1|a|100", "pt1|b|951", "pt1|k|0",]);
+}
+
+// Defaults and CHECK constraints keep their deparse; indexes rebuild with the column's new
+// collation, preserving an explicit COLLATE only while it differs.
+#[test]
+fn alter_column_type_collate_deparse_and_indexes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE dep (x text COLLATE \"C\" DEFAULT 'a' CHECK (x <> 'z'));
+         CREATE INDEX dep_x ON dep (x);
+         ALTER TABLE dep ALTER COLUMN x TYPE text COLLATE \"POSIX\";",
+    )
+    .expect("setup and alter");
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'dep'::regclass"),
+        [[Some("'a'::text".into())]]
+    );
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'dep'::regclass"),
+        [[Some("CHECK ((x <> 'z'::text))".into())]]
+    );
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_indexdef(indexrelid), indcollation::text FROM pg_index WHERE indrelid = 'dep'::regclass"),
+        [[Some("CREATE INDEX dep_x ON public.dep USING btree (x)".into()), Some("951".into())]]
+    );
+    c.batch_execute("ALTER TABLE dep ALTER COLUMN x TYPE text").expect("reset");
+    assert_eq!(collations(&mut c, "dep"), ["x|100"]);
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_indexdef(indexrelid), indcollation::text FROM pg_index WHERE indrelid = 'dep'::regclass"),
+        [[Some("CREATE INDEX dep_x ON public.dep USING btree (x)".into()), Some("100".into())]]
+    );
+    // An explicit index collation that differs stays; one that becomes the column's is folded.
+    c.batch_execute(
+        "CREATE TABLE ix (a text COLLATE \"C\");
+         CREATE INDEX ix_posix ON ix (a COLLATE \"POSIX\");
+         CREATE INDEX ix_c ON ix (a COLLATE \"C\");
+         ALTER TABLE ix ALTER COLUMN a TYPE text;",
+    )
+    .expect("explicit collations");
+    let got = |c: &mut Client| -> Vec<String> {
+        texts(
+            c,
+            "SELECT indexrelid::regclass::text, pg_get_indexdef(indexrelid), indcollation::text \
+             FROM pg_index WHERE indrelid = 'ix'::regclass ORDER BY 1",
+        )
+        .into_iter()
+        .map(|r| format!("{}|{}|{}", r[0].clone().expect("index"), r[1].clone().expect("def"), r[2].clone().expect("collation")))
+        .collect()
+    };
+    assert_eq!(
+        got(&mut c),
+        [
+            "ix_c|CREATE INDEX ix_c ON public.ix USING btree (a)|100",
+            "ix_posix|CREATE INDEX ix_posix ON public.ix USING btree (a COLLATE \"POSIX\")|951",
+        ]
+    );
+    c.batch_execute("ALTER TABLE ix ALTER COLUMN a TYPE text COLLATE \"POSIX\"").expect("match explicit");
+    assert_eq!(
+        got(&mut c),
+        ["ix_c|CREATE INDEX ix_c ON public.ix USING btree (a)|951", "ix_posix|CREATE INDEX ix_posix ON public.ix USING btree (a)|951",]
+    );
+    c.batch_execute("ALTER TABLE ix ALTER COLUMN a TYPE text").expect("follow column");
+    assert_eq!(
+        got(&mut c),
+        ["ix_c|CREATE INDEX ix_c ON public.ix USING btree (a)|100", "ix_posix|CREATE INDEX ix_posix ON public.ix USING btree (a)|100",]
+    );
+}
+
+fn err_position(e: &postgres::Error) -> Option<u32> {
+    match e.as_db_error()?.position()? {
+        postgres::error::ErrorPosition::Original(p) => Some(*p),
+        postgres::error::ErrorPosition::Internal { .. } => None,
+    }
+}
+
+// The rewrite tracks action parentheses (including empty parens and nested calls) so a
+// later COLLATE is still stripped and attached to its own action.
+#[test]
+fn alter_column_type_collate_after_nested_parens_and_multiple_actions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a text COLLATE \"C\", b text, c text, ts timestamp);
+         ALTER TABLE t
+           ALTER COLUMN ts SET DEFAULT now(),
+           ADD CHECK (length(coalesce(a, 'x')) > 0),
+           ALTER COLUMN a TYPE text COLLATE \"POSIX\";
+         ALTER TABLE t
+           ALTER COLUMN b SET DEFAULT upper(lower(concat('a', 'b'))),
+           ALTER COLUMN c TYPE text COLLATE \"C\";",
+    )
+    .expect("multi-action alter");
+    assert_eq!(collations(&mut c, "t"), ["a|951", "b|100", "c|950", "ts|0"]);
+    assert_eq!(
+        texts(&mut c, "SELECT count(*)::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c'"),
+        [[Some("1".into())]]
+    );
+    c.batch_execute("INSERT INTO t (a, c) VALUES ('x', 'z')").expect("insert");
+    assert_eq!(texts(&mut c, "SELECT b FROM t"), [[Some("AB".into())]]);
+}
+
+// Schema-qualified collations resolve like Postgres: builtins live in pg_catalog, missing
+// schemas fail with 3F000, and existing schemas without that collation with 42704.
+#[test]
+fn alter_column_type_collate_schema_qualified() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE sch (a text COLLATE \"C\")").expect("setup");
+    c.batch_execute("ALTER TABLE sch ALTER COLUMN a TYPE text COLLATE pg_catalog.\"C\"").expect("qualified C");
+    assert_eq!(collations(&mut c, "sch"), ["a|950"]);
+    c.batch_execute("ALTER TABLE sch ALTER COLUMN a TYPE text COLLATE pg_catalog.\"POSIX\"").expect("qualified POSIX");
+    assert_eq!(collations(&mut c, "sch"), ["a|951"]);
+    let e = expect_code(c.batch_execute("ALTER TABLE sch ALTER COLUMN a TYPE text COLLATE noschema.\"C\""), "3F000");
+    assert_eq!(message(&e), "schema \"noschema\" does not exist");
+    let e = expect_code(c.batch_execute("ALTER TABLE sch ALTER COLUMN a TYPE text COLLATE pg_catalog.nosuch"), "42704");
+    assert_eq!(message(&e), "collation \"pg_catalog.nosuch\" for encoding \"UTF8\" does not exist");
+    let e = expect_code(c.batch_execute("ALTER TABLE sch ALTER COLUMN a TYPE text COLLATE public.\"C\""), "42704");
+    assert_eq!(message(&e), "collation \"public.C\" for encoding \"UTF8\" does not exist");
+    c.batch_execute("CREATE TABLE sch_ok (a text COLLATE pg_catalog.\"C\")").expect("create qualified");
+    assert_eq!(collations(&mut c, "sch_ok"), ["a|950"]);
+    let e = expect_code(c.batch_execute("CREATE TABLE sch_bad (a text COLLATE noschema.\"C\")"), "3F000");
+    assert_eq!(message(&e), "schema \"noschema\" does not exist");
+    let e = expect_code(c.batch_execute("CREATE TABLE sch_bad2 (a text COLLATE public.\"C\")"), "42704");
+    assert_eq!(message(&e), "collation \"public.C\" for encoding \"UTF8\" does not exist");
+    assert_eq!(collations(&mut c, "sch"), ["a|951"]);
+}
+
+// A duplicate COLLATE is a syntax error at the second clause, not the first.
+#[test]
+fn alter_column_type_collate_duplicate_position() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE dup (a text COLLATE \"C\")").expect("setup");
+    let sql = "ALTER TABLE dup ALTER COLUMN a TYPE text COLLATE \"C\" COLLATE \"POSIX\"";
+    let e = expect_code(c.simple_query(sql), "42601");
+    assert_eq!(message(&e), "syntax error at or near \"COLLATE\"");
+    let second = u32::try_from(sql.rfind("COLLATE").expect("second COLLATE") + 1).expect("position");
+    assert_eq!(err_position(&e), Some(second));
+    assert_eq!(collations(&mut c, "dup"), ["a|950"]);
+}
+
+// An explicit COLLATE "default" overrides a domain's typcollation (100, not 950), and indexes
+// on domain columns take the domain's collation when the column has none.
+#[test]
+fn alter_column_type_collate_domain_explicit_default_and_indexes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN dc AS text COLLATE \"C\";
+         CREATE TABLE dt (a dc, b dc COLLATE \"default\", c dc COLLATE \"C\", d dc COLLATE \"POSIX\");
+         CREATE TABLE dtp (a dc PRIMARY KEY);
+         CREATE INDEX dt_a ON dt (a);
+         CREATE INDEX dt_b ON dt (b);
+         CREATE INDEX dt_d ON dt (d);",
+    )
+    .expect("setup");
+    assert_eq!(collations(&mut c, "dt"), ["a|950", "b|100", "c|950", "d|951"]);
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT column_name, coalesce(collation_name::text, '-') FROM information_schema.columns \
+             WHERE table_name = 'dt' ORDER BY ordinal_position"
+        ),
+        [
+            [Some("a".into()), Some("C".into())],
+            [Some("b".into()), Some("-".into())],
+            [Some("c".into()), Some("C".into())],
+            [Some("d".into()), Some("POSIX".into())],
+        ]
+    );
+    let index_collations = |c: &mut Client| -> Vec<String> {
+        texts(
+            c,
+            "SELECT indexrelid::regclass::text, indcollation::text FROM pg_index \
+             WHERE indrelid = 'dt'::regclass ORDER BY 1",
+        )
+        .into_iter()
+        .map(|r| format!("{}|{}", r[0].clone().expect("index"), r[1].clone().expect("collation")))
+        .collect()
+    };
+    assert_eq!(index_collations(&mut c), ["dt_a|950", "dt_b|100", "dt_d|951"]);
+    assert_eq!(texts(&mut c, "SELECT indcollation::text FROM pg_index WHERE indrelid = 'dtp'::regclass"), [[Some("950".into())]]);
+    c.batch_execute(
+        "ALTER TABLE dt ALTER COLUMN a TYPE dc COLLATE \"default\";
+         ALTER TABLE dt ALTER COLUMN b TYPE dc;
+         ALTER TABLE dt ALTER COLUMN d TYPE dc;",
+    )
+    .expect("alter domain collations");
+    assert_eq!(collations(&mut c, "dt"), ["a|100", "b|950", "c|950", "d|950"]);
+    assert_eq!(index_collations(&mut c), ["dt_a|100", "dt_b|950", "dt_d|950"]);
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT column_name, coalesce(collation_name::text, '-') FROM information_schema.columns \
+             WHERE table_name = 'dt' ORDER BY ordinal_position"
+        ),
+        [
+            [Some("a".into()), Some("-".into())],
+            [Some("b".into()), Some("C".into())],
+            [Some("c".into()), Some("C".into())],
+            [Some("d".into()), Some("C".into())],
+        ]
+    );
+}
+
+// Expression index keys take the changed column's collation only when the expression's own
+// type is collatable, and a column retyped to a non-collatable type loses stale explicit
+// index collations.
+#[test]
+fn alter_column_type_collate_expression_indexes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE ex (a text COLLATE \"C\");
+         CREATE INDEX ex_lower ON ex ((lower(a)));
+         CREATE INDEX ex_cast ON ex ((a::int));
+         CREATE INDEX ex_mixed ON ex ((lower(a)), (a::int));
+         ALTER TABLE ex ALTER COLUMN a TYPE text COLLATE \"POSIX\";",
+    )
+    .expect("expression indexes");
+    let got: Vec<String> =
+        texts(&mut c, "SELECT indexrelid::regclass::text, indcollation::text FROM pg_index WHERE indrelid = 'ex'::regclass ORDER BY 1")
+            .into_iter()
+            .map(|r| format!("{}|{}", r[0].clone().expect("index"), r[1].clone().expect("collation")))
+            .collect();
+    assert_eq!(got, ["ex_cast|0", "ex_lower|951", "ex_mixed|951 0"]);
+    // An explicit index collation on a column retyped to a non-collatable type is an error,
+    // as in Postgres' index rebuild.
+    c.batch_execute(
+        "CREATE TABLE nx (a text COLLATE \"C\");
+         CREATE INDEX nx_explicit ON nx (a COLLATE \"POSIX\");
+         CREATE INDEX nx_plain ON nx (a);",
+    )
+    .expect("non-collatable column setup");
+    let e = expect_code(c.batch_execute("ALTER TABLE nx ALTER COLUMN a TYPE int USING a::int"), "42804");
+    assert_eq!(message(&e), "collations are not supported by type integer");
+    assert_eq!(collations(&mut c, "nx"), ["a|950"]);
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT indexrelid::regclass::text, pg_get_indexdef(indexrelid), indcollation::text \
+             FROM pg_index WHERE indrelid = 'nx'::regclass ORDER BY 1"
+        ),
+        [
+            [
+                Some("nx_explicit".into()),
+                Some("CREATE INDEX nx_explicit ON public.nx USING btree (a COLLATE \"POSIX\")".into()),
+                Some("951".into())
+            ],
+            [Some("nx_plain".into()), Some("CREATE INDEX nx_plain ON public.nx USING btree (a)".into()), Some("950".into())],
+        ]
+    );
+    // Once the explicit collation has been folded away by a matching column change, retyping
+    // to a non-collatable type clears the index key's collation.
+    c.batch_execute(
+        "CREATE TABLE fe (a text COLLATE \"C\");
+         CREATE INDEX fe_exp ON fe (a COLLATE \"POSIX\");
+         ALTER TABLE fe ALTER COLUMN a TYPE text COLLATE \"POSIX\";
+         ALTER TABLE fe ALTER COLUMN a TYPE int USING a::int;",
+    )
+    .expect("folded explicit collation");
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_indexdef(indexrelid), indcollation::text FROM pg_index WHERE indrelid = 'fe'::regclass"),
+        [[Some("CREATE INDEX fe_exp ON public.fe USING btree (a)".into()), Some("0".into())]]
+    );
+}

@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE ... COLLATE name [USING ...]` is accepted, setting the column's collation; without `COLLATE` the type change resets it to the new type's default collation (including for the same type, domains and inherited or partitioned tables), and indexes on the column rebuild with the new collation (#360).
 - `pg_type.typdefault` and `information_schema.domains.domain_default` keep the default text stored when `CREATE DOMAIN` or `ALTER DOMAIN SET DEFAULT` ran (under that statement's `search_path`), instead of re-qualifying it under the reading session's `search_path`; `typdefaultbin` still follows the reading `search_path`, and ALTER DOMAIN copies keep the base's stored text (#359).
 
 ## [0.2.1] - 2026-12-15

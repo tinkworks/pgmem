@@ -1301,7 +1301,7 @@ pub enum ColumnConstraintKind {
     /// `GENERATED ALWAYS AS (expr) STORED`.
     Generated(Expr),
     /// `COLLATE name`.
-    Collate(String),
+    Collate(ObjectName),
     /// `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`.
     Identity {
         always: bool,
@@ -1814,6 +1814,8 @@ pub enum AlterTableAction {
     AlterType {
         column: String,
         ty: TypeName,
+        /// `COLLATE name` given after the new type (None resets to the type's default).
+        collation: Option<ObjectName>,
         using: Option<Expr>,
     },
     AddConstraint(TableConstraint),
@@ -1870,7 +1872,7 @@ pub enum CreateTypeKind {
     /// `AS ENUM ('a', 'b')`.
     Enum(Vec<String>),
     /// `AS (field type [COLLATE collation], ...)`.
-    Composite(Vec<(String, TypeName, Option<String>)>),
+    Composite(Vec<(String, TypeName, Option<ObjectName>)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1879,7 +1881,7 @@ pub struct CreateDomain {
     pub ty: TypeName,
     pub default: Option<Expr>,
     /// `COLLATE name`.
-    pub collation: Option<String>,
+    pub collation: Option<ObjectName>,
     pub not_null: bool,
     /// CHECK constraints (optional name, expression over `VALUE`), in declaration order.
     pub checks: Vec<(Option<String>, Expr)>,
@@ -1921,11 +1923,11 @@ pub enum AlterTypeAction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeAttributeAction {
     /// `ADD ATTRIBUTE name type [COLLATE collation]`.
-    Add { name: String, ty: TypeName, collation: Option<String> },
+    Add { name: String, ty: TypeName, collation: Option<ObjectName> },
     /// `DROP ATTRIBUTE [IF EXISTS] name [CASCADE]`.
     Drop { name: String, if_exists: bool, cascade: bool },
     /// `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE collation]`.
-    AlterType { name: String, ty: TypeName, collation: Option<String> },
+    AlterType { name: String, ty: TypeName, collation: Option<ObjectName> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

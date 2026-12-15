@@ -393,7 +393,7 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     vals.extend(type_columns(&a.ty, a.typmod, &catalog_name(ctx)));
     // attcollation: the column's COLLATE, else its type's (a domain's own collation).
     let own = a.column.and_then(|c| c.collation.as_deref());
-    if let Some(coll) = own.or_else(|| crate::bind::ddl::collation_name(super::type_storage(&a.ty).4)) {
+    if let Some(coll) = crate::bind::ddl::collation_name(crate::bind::ddl::column_collation_oid(&a.ty, own)) {
         vals.extend([("collation_catalog", catalog_name(ctx)), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
     }
     if let (Some(t), Some(c)) = (table, a.column) {

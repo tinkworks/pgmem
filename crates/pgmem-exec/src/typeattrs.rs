@@ -55,9 +55,9 @@ struct Resolved {
 
 /// Resolves the type and `COLLATE` of an attribute being added or retyped; a composite type
 /// cannot hold itself.
-fn attribute_type(cat: &Catalog, def: &TypeDef, ty: &ir::TypeName, collation: Option<&str>) -> SqlResult<Resolved> {
+fn attribute_type(cat: &Catalog, def: &TypeDef, ty: &ir::TypeName, collation: Option<&ir::ObjectName>) -> SqlResult<Resolved> {
     let (t, typmod) = resolve_type_name(cat, ty)?;
-    let collation = collation.map(|c| crate::bind::ddl::column_collation(&t, c)).transpose()?.flatten();
+    let collation = collation.map(|c| crate::bind::ddl::resolve_column_collation(cat, &t, c)).transpose()?.flatten();
     if crate::rowtype_deps::contains_rowtype(cat, &t, def.oid) {
         return Err(SqlError::new(
             code::INVALID_TABLE_DEFINITION,
@@ -84,12 +84,12 @@ pub(crate) fn alter_attributes(
     let mut resolved: Vec<Option<Resolved>> = Vec::with_capacity(actions.len());
     for a in actions {
         resolved.push(match a {
-            Action::Add { ty, collation, .. } => Some(attribute_type(binder.catalog, &def, ty, collation.as_deref())?),
+            Action::Add { ty, collation, .. } => Some(attribute_type(binder.catalog, &def, ty, collation.as_ref())?),
             Action::AlterType { name: attr, ty, collation } => {
                 if !fields_of(&def).iter().any(|f| f.name == *attr) {
                     return Err(missing_column(attr, &ty_name));
                 }
-                Some(attribute_type(binder.catalog, &def, ty, collation.as_deref())?)
+                Some(attribute_type(binder.catalog, &def, ty, collation.as_ref())?)
             }
             Action::Drop { .. } => None,
         });

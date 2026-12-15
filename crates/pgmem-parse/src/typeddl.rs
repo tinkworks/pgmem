@@ -388,7 +388,7 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                 name: object_name(&name)?,
                 ty,
                 default: default.map(lower_expr).transpose()?,
-                collation: collation.as_ref().map(|c| object_name(c).map(|o| o.base().to_owned())).transpose()?,
+                collation: collation.as_ref().map(object_name).transpose()?,
                 not_null,
                 checks: checks
                     .into_iter()
@@ -431,7 +431,7 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                     actions
                         .into_iter()
                         .map(|a| {
-                            let collation = |c: Option<sq::ObjectName>| c.map(|c| object_name(&c).map(|o| o.base().to_owned())).transpose();
+                            let collation = |c: Option<sq::ObjectName>| c.map(|c| object_name(&c)).transpose();
                             Ok(match a {
                                 AttributeAction::Add { name, ty, collation: c } => {
                                     TypeAttributeAction::Add { name: ident(&name), ty: lower_type(&ty)?, collation: collation(c)? }

@@ -194,10 +194,10 @@ fn alter_type_attribute_actions() {
          ALTER ATTRIBUTE x SET DATA TYPE bigint COLLATE pg_catalog.\"POSIX\", ALTER ATTRIBUTE w TYPE int",
     );
     assert_eq!(a.len(), 5);
-    assert!(matches!(&a[0], A::Add { name, collation: Some(c), .. } if name == "v" && c == "C"));
+    assert!(matches!(&a[0], A::Add { name, collation: Some(c), .. } if name == "v" && c.base() == "C"));
     assert!(matches!(&a[1], A::Drop { name, if_exists: true, cascade: false } if name == "z"));
     assert!(matches!(&a[2], A::Drop { name, if_exists: false, cascade: true } if name == "y"));
-    assert!(matches!(&a[3], A::AlterType { name, collation: Some(c), .. } if name == "x" && c == "POSIX"));
+    assert!(matches!(&a[3], A::AlterType { name, collation: Some(c), .. } if name == "x" && c.base() == "POSIX"));
     assert!(matches!(&a[4], A::AlterType { name, collation: None, .. } if name == "w"));
     assert!(
         matches!(one("ALTER TYPE p RENAME ATTRIBUTE a TO b CASCADE"), Statement::AlterType(at) if at.action == AlterTypeAction::RenameAttribute { from: "a".into(), to: "b".into() })

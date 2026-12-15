@@ -559,10 +559,9 @@ fn att_row(s: &Spec, relid: u32, a: &Att) -> Row {
 
 /// [`att_row`] with the attribute's own `COLLATE` (None: its type's collation).
 fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) -> Row {
-    let (len, byval, align, storage, type_collation) = type_storage(&a.ty);
+    let (len, byval, align, storage, _) = type_storage(&a.ty);
     let column = a.column;
-    let collation =
-        own_collation.and_then(|n| crate::bind::ddl::COLLATIONS.iter().find(|(c, _)| *c == n)).map_or(type_collation, |(_, o)| *o);
+    let collation = crate::bind::ddl::column_collation_oid(&a.ty, own_collation);
     let mut vals = vec![
         ("attrelid", oid(relid)),
         ("attname", name(&a.name)),
@@ -998,10 +997,7 @@ fn pg_index(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     oid(idx.key_options.get(k).map_or_else(
                         || {
                             let col = attnums.get(k).and_then(|a| a.checked_sub(1)).and_then(|c| t.columns.get(c));
-                            col.map_or(
-                                0,
-                                |col| if col.ty.is_string() { crate::bind::ddl::collation_oid(col.collation.as_deref()) } else { 0 },
-                            )
+                            col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation.as_deref()))
                         },
                         |o| o.collation,
                     ))

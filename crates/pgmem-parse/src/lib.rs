@@ -66,6 +66,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
     VIEW_OPTIONS.with(|c| c.borrow_mut().clear());
     CTAS_COLUMNS.with(|c| c.borrow_mut().clear());
     TEMPORAL_KEYS.with(|c| c.borrow_mut().clear());
+    ALTER_TYPE_COLLATIONS.with(|c| c.borrow_mut().clear());
     relopts::clear();
     CONFLICT_EXPRS.with(|c| c.borrow_mut().clear());
     INDEX_ONLY.with(|c| c.borrow_mut().clear());
@@ -82,6 +83,18 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
     // So are CREATE TABLE's LIKE elements (sqlparser keeps one, without its position).
     let like_rewritten = rewrite_like(sql);
     let sql = like_rewritten.as_deref().unwrap_or(sql);
+    // And `ALTER COLUMN ... TYPE t COLLATE c`, which sqlparser does not parse.
+    let collate_rewritten = match rewrite_alter_column_collate(sql) {
+        Ok(rewritten) => rewritten,
+        Err((message, at)) => {
+            let e = SqlError::syntax(message);
+            return Err(match Positions::new(original, sql).at(at) {
+                Some(p) => e.with_position(p),
+                None => e,
+            });
+        }
+    };
+    let sql = collate_rewritten.as_deref().unwrap_or(sql);
     let first = parse_statements(sql);
     let failed_at = if first.is_err() { FAILED_AT.with(std::cell::Cell::get) } else { None };
     let parsed = first.map(|s| (s, sql.to_owned())).or_else(|err| match rewrite_unsupported(sql) {
@@ -324,6 +337,10 @@ thread_local! {
     /// `ON DELETE SET NULL / SET DEFAULT [(cols)]` column lists in statement order (empty
     /// when there is none), stripped by the rewrite and taken by the lowering.
     static FK_SET_COLUMNS: std::cell::RefCell<std::collections::VecDeque<Vec<String>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// `ALTER COLUMN ... TYPE ... COLLATE name` collations in statement order (None for
+    /// TYPE actions without one), stripped by the rewrite and taken by the lowering.
+    static ALTER_TYPE_COLLATIONS: std::cell::RefCell<std::collections::VecDeque<Option<ObjectName>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// Expression elements of `ON CONFLICT (...)` targets, by marker column number.
     static CONFLICT_EXPRS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Whether each CREATE INDEX had `ON ONLY` (stripped by the rewrite), in statement order.
@@ -527,6 +544,175 @@ fn rewrite_ctas_columns(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bo
 /// The next recorded `SET NULL / SET DEFAULT (cols)` list.
 pub(crate) fn take_fk_set_columns() -> Vec<String> {
     FK_SET_COLUMNS.with(|c| c.borrow_mut().pop_front().unwrap_or_default())
+}
+
+/// The collation of the next `ALTER COLUMN ... TYPE` action (`None` when the rewrite did
+/// not record one).
+pub(crate) fn take_alter_type_collation() -> Option<ObjectName> {
+    ALTER_TYPE_COLLATIONS.with(|c| c.borrow_mut().pop_front().flatten())
+}
+
+/// Skips to the end of one ALTER TABLE action (the next top-level `,` or `;`), returning its
+/// token index.
+fn action_end(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], mut k: usize) -> usize {
+    use sqlparser::tokenizer::Token;
+    let mut nested = 0usize;
+    while k < sig.len() {
+        match &tokens[sig[k]] {
+            Token::LParen | Token::LBracket => nested += 1,
+            Token::RParen | Token::RBracket => {
+                if nested == 0 {
+                    break;
+                }
+                nested -= 1;
+            }
+            Token::Comma | Token::SemiColon if nested == 0 => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    k
+}
+
+/// `ALTER TABLE ... ALTER [COLUMN] c [SET DATA] TYPE t COLLATE coll [USING ...]`: records
+/// each TYPE action's collation (None when absent) and strips `COLLATE coll`, which
+/// sqlparser does not accept there. A duplicate COLLATE is a syntax error at the second
+/// clause, located in `sql` before stripping changes token alignment.
+fn rewrite_alter_column_collate(sql: &str) -> Result<Option<String>, (String, sqlparser::tokenizer::Location)> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let lower = sql.to_ascii_lowercase();
+    if !(lower.contains("alter") && lower.contains("type") && lower.contains("collate")) {
+        return Ok(None);
+    }
+    let Ok(tokenized) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() else {
+        return Ok(None);
+    };
+    let starts: Vec<sqlparser::tokenizer::Location> = tokenized.iter().map(|t| t.span.start).collect();
+    let tokens: Vec<Token> = tokenized.into_iter().map(|t| t.token).collect();
+    let sig: Vec<usize> = tokens.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
+    let word = |k: usize, w: &str| {
+        sig.get(k).is_some_and(|&j| matches!(&tokens[j], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w)))
+    };
+    let ident_at = |k: usize| -> Option<(String, usize)> {
+        let &j = sig.get(k)?;
+        match &tokens[j] {
+            Token::Word(w) => Some((if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() }, k + 1)),
+            _ => None,
+        }
+    };
+    let mut drop = vec![false; tokens.len()];
+    let mut recorded: Vec<Option<ObjectName>> = Vec::new();
+    let mut stripped = false;
+    let mut k = 0;
+    while k < sig.len() {
+        if !(word(k, "ALTER") && word(k + 1, "TABLE")) {
+            k += 1;
+            continue;
+        }
+        k += 2;
+        // Scan this statement's tokens at action depth (parentheses and brackets nested).
+        let mut depth = 0usize;
+        while k < sig.len() {
+            match &tokens[sig[k]] {
+                Token::SemiColon if depth == 0 => {
+                    k += 1;
+                    break;
+                }
+                Token::LParen | Token::LBracket => {
+                    depth += 1;
+                    k += 1;
+                    continue;
+                }
+                Token::RParen | Token::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    k += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if depth != 0 || !word(k, "ALTER") {
+                k += 1;
+                continue;
+            }
+            // `ALTER [COLUMN] name [SET DATA] TYPE ...`
+            let mut p = k + 1;
+            if word(p, "COLUMN") {
+                p += 1;
+            }
+            let Some((_, after_name)) = ident_at(p) else {
+                k += 1;
+                continue;
+            };
+            p = after_name;
+            if word(p, "TYPE") {
+                p += 1;
+            } else if word(p, "SET") && word(p + 1, "DATA") && word(p + 2, "TYPE") {
+                p += 3;
+            } else {
+                k += 1;
+                continue;
+            }
+            // Find `COLLATE` at the top level of the type, before `USING` / `,` / `;`.
+            let mut t = p;
+            let mut nested = 0usize;
+            let mut collate_at = None;
+            while t < sig.len() {
+                match &tokens[sig[t]] {
+                    Token::LParen | Token::LBracket => nested += 1,
+                    Token::RParen | Token::RBracket => {
+                        if nested == 0 {
+                            break;
+                        }
+                        nested -= 1;
+                    }
+                    Token::Comma | Token::SemiColon if nested == 0 => break,
+                    Token::Word(w) if nested == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("USING") => break,
+                    Token::Word(w) if nested == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("COLLATE") => {
+                        collate_at = Some(t);
+                        break;
+                    }
+                    _ => {}
+                }
+                t += 1;
+            }
+            if let Some(c) = collate_at {
+                // `COLLATE [schema.]name`: record the parts and strip the clause.
+                let mut n = c + 1;
+                let mut parts = Vec::new();
+                let mut after = n;
+                while let Some((part, next)) = ident_at(n) {
+                    parts.push(part);
+                    after = next;
+                    if sig.get(after).is_some_and(|&j| tokens[j] == Token::Period) {
+                        n = after + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if parts.last().is_some() && (after == n || !sig.get(after).is_some_and(|&j| tokens[j] == Token::Period)) {
+                    if word(after, "COLLATE") {
+                        let tok = tokens[sig[after]].to_string();
+                        return Err((format!("syntax error at or near \"{tok}\""), starts[sig[after]]));
+                    }
+                    for &j in &sig[c..after] {
+                        drop[j] = true;
+                    }
+                    recorded.push(Some(ObjectName(parts)));
+                    stripped = true;
+                    k = action_end(&tokens, &sig, after);
+                    continue;
+                }
+            }
+            recorded.push(None);
+            // Skip to the action's end so `USING` expressions are not scanned as actions.
+            k = action_end(&tokens, &sig, k);
+        }
+    }
+    if !stripped {
+        return Ok(None);
+    }
+    ALTER_TYPE_COLLATIONS.with(|c| c.borrow_mut().extend(recorded));
+    Ok(Some(tokens.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(t, _)| t.to_string()).collect()))
 }
 
 pub(crate) fn syntax_error_at(at: sqlparser::tokenizer::Location) -> SqlError {
@@ -1786,7 +1972,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
                     attributes
                         .iter()
                         .map(|a| {
-                            let collation = a.collation.as_ref().map(|c| object_name(c).map(|o| o.base().to_owned())).transpose()?;
+                            let collation = a.collation.as_ref().map(object_name).transpose()?;
                             Ok((ident(&a.name), quietly(QUIET_TYPES, || expr::lower_type(&a.data_type))?, collation))
                         })
                         .collect::<SqlResult<Vec<_>>>()?,

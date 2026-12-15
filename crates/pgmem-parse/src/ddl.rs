@@ -114,7 +114,7 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
                 },
             },
             sq::ColumnOption::Identity(_) => ColumnConstraintKind::Identity { always: false, options: Default::default() },
-            sq::ColumnOption::Collation(n) => ColumnConstraintKind::Collate(object_name(&n)?.base().to_owned()),
+            sq::ColumnOption::Collation(n) => ColumnConstraintKind::Collate(object_name(&n)?),
             sq::ColumnOption::Comment(_) => continue,
             other => return Err(unsupported(&format!("column option {other}"))),
         };
@@ -480,7 +480,13 @@ pub(crate) fn lower_alter_table(at: sq::AlterTable) -> SqlResult<AlterTable> {
                     }
                     sq::AlterColumnOperation::DropDefault => AlterTableAction::DropDefault { column },
                     sq::AlterColumnOperation::SetDataType { data_type, using, .. } => {
-                        AlterTableAction::AlterType { column, ty: lower_type(&data_type)?, using: using.map(lower_expr).transpose()? }
+                        let collation = crate::take_alter_type_collation();
+                        AlterTableAction::AlterType {
+                            column,
+                            ty: lower_type(&data_type)?,
+                            collation,
+                            using: using.map(lower_expr).transpose()?,
+                        }
                     }
                     sq::AlterColumnOperation::AddGenerated { generated_as, sequence_options } => AlterTableAction::AddIdentity {
                         column,
