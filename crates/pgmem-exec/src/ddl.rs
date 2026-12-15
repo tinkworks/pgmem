@@ -168,6 +168,9 @@ fn comment_target(
 }
 
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let mut canonical = stmt.clone();
+    crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
+    let stmt = &canonical;
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
         Statement::Comment { target, name, text } => {
@@ -373,14 +376,24 @@ pub(crate) fn alter_table_action(
             alter_table_action(txn, current, &drop, recurse, env, state)?;
         }
         let policies = crate::rls::column_dependents(txn.catalog(), &table, name);
-        if !policies.is_empty() && !cascade {
+        let triggers = crate::triggers::column_dependents(txn.catalog(), &table, name);
+        if (!policies.is_empty() || !triggers.is_empty()) && !cascade {
             let t = &table.name;
-            let lines: Vec<String> =
+            let mut lines: Vec<String> =
                 policies.iter().map(|p| format!("policy {} on table {t} depends on column {name} of table {t}", p.name)).collect();
+            lines.extend(triggers.iter().map(|tr| format!("trigger {} on table {t} depends on column {name} of table {t}", tr.name)));
             return Err(dependents_error("column", &format!("{name} of table {t}"), lines.join("\n")));
         }
         for p in policies {
             txn.catalog_mut().drop_policy(p.oid);
+        }
+        for tr in triggers {
+            state.notices.borrow_mut().push(crate::session::Notice {
+                severity: "NOTICE",
+                code: "00000",
+                message: format!("drop cascades to trigger {} on table {}", tr.name, table.name),
+            });
+            txn.catalog_mut().drop_trigger(tr.oid);
         }
         crate::fk_deps::drop_column(txn, &table, name, *cascade, &mut state.notices.borrow_mut())?;
     }
@@ -421,6 +434,7 @@ pub(crate) fn alter_table_action(
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
+                crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
             apply_validation(txn, &table, &def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
@@ -453,7 +467,11 @@ pub(crate) fn alter_table_action(
                     txn.catalog_mut().set_not_null_inheritance(oid, slot, pgmem_catalog::Inherited::default());
                 }
             }
+            let table_rename = rename_from.as_ref().map(|old| (old.clone(), def.name.clone()));
             txn.catalog_mut().replace_table(rename_from.as_ref().unwrap_or(current), def);
+            if let Some((old, new_name)) = table_rename {
+                crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, &new_name);
+            }
             if let ir::AlterTableAction::AlterType { column, .. } = action
                 && let Some(t) = txn.catalog().table_by_oid(oid).cloned()
             {
@@ -1381,6 +1399,7 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
             .with_detail("The prefix \"pg_\" is reserved for system schemas."));
     }
     txn.catalog_mut().rename_schema(name, rename_to)?;
+    crate::typeddl::rewrite_schema_refs(txn, name, rename_to);
     // Stored references (serial defaults) name the schema.
     let tables: Vec<TableDef> = txn.catalog().tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
     for mut t in tables {
@@ -1424,8 +1443,9 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
             return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{}\" already exists in schema \"{target}\"", def.name)));
         }
         let mut moved = (*def).clone();
-        moved.schema = target;
+        moved.schema = target.clone();
         txn.catalog_mut().replace_type(&QualName::new(&def.schema, &def.name), moved);
+        crate::typeddl::rewrite_type_refs(txn, &def.schema, &def.name, &target, &def.name);
         return Ok(tag(tag_name));
     }
     let Some(rel) = txn.catalog().lookup_relation(name)? else {
@@ -1472,6 +1492,7 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                     txn.catalog_mut().replace_table(&key, o);
                 }
             }
+            crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &target, &old.name);
         }
         Relation::View(v) => {
             let mut def = (*v).clone();

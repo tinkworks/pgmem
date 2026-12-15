@@ -96,6 +96,23 @@ pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef
     Ok(Some(expr_text(catalog, &column_expr(catalog, table, column, e))))
 }
 
+/// A trigger's `WHEN` condition with `NEW` / `OLD` bound to the table's columns, printed
+/// with qualified column references as ruleutils does.
+pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
+    let cols: Vec<ScopeCol> =
+        table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
+    let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone() };
+    let mut a = Analyzer {
+        catalog,
+        levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],
+        display_path: None,
+    };
+    let n = a.boolean(e);
+    let mut p = Printer::new(true, catalog, None);
+    p.expr(&n, false);
+    Ok(p.buf)
+}
+
 fn column_list(table: &TableDef, columns: &[usize]) -> String {
     columns.iter().map(|&i| table.columns.get(i).map_or_else(String::new, |c| quote_ident(&c.name))).collect::<Vec<_>>().join(", ")
 }
