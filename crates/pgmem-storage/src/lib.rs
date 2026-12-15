@@ -279,10 +279,9 @@ impl Database {
         self.advisory.release(pid, xact, &self.waits);
     }
 
-    /// The backends waiting for a lock (`pg_locks` rows with `granted = false`): (pid,
-    /// advisory?, mode).
-    pub fn lock_waits(&self) -> Vec<(i32, bool, String)> {
-        self.waits.waiting()
+    /// The structured row/key and advisory lock requests currently blocked.
+    pub fn lock_waits(&self) -> (Vec<locks::LockWant>, Vec<advisory::WantedLock>) {
+        (self.locks.waiting(), self.advisory.waiting())
     }
 
     /// Every granted relation lock (`pg_locks` rows of locktype `relation`).

@@ -29,6 +29,14 @@ pub struct HeldLock {
     pub shared: bool,
 }
 
+/// An advisory lock request currently blocked by another session.
+#[derive(Clone, Copy, Debug)]
+pub struct WantedLock {
+    pub key: AdvisoryKey,
+    pub pid: i32,
+    pub shared: bool,
+}
+
 #[derive(Default)]
 pub struct AdvisoryLocks {
     table: Mutex<HashMap<AdvisoryKey, Vec<Holder>>>,
@@ -142,6 +150,11 @@ impl AdvisoryLocks {
         out.sort_by_key(|l| (l.key, l.pid, l.shared));
         out.dedup_by_key(|l| (l.key, l.pid, l.shared));
         out
+    }
+
+    /// Every blocked advisory request.
+    pub fn waiting(&self) -> Vec<WantedLock> {
+        self.wanted_map().iter().map(|(pid, (key, shared))| WantedLock { key: *key, pid: *pid, shared: *shared }).collect()
     }
 }
 

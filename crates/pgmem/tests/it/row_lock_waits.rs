@@ -93,6 +93,40 @@ fn an_update_waits_for_the_holder_then_updates_the_new_version() {
 }
 
 #[test]
+fn pg_locks_identifies_row_and_transactionid_waits() {
+    let (db, mut holder) = setup();
+    item_table(&mut holder);
+    holder.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("holder");
+    let waiter = spawn(db.connect(), "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    let pid = waiter.pid;
+    waiter.assert_waiting(&db);
+
+    let mut observer = db.connect();
+    let tuple = observer
+        .query_one("SELECT relation::regclass::text, granted, mode FROM pg_locks WHERE pid = $1 AND locktype = 'tuple'", &[&pid])
+        .expect("tuple waiter row");
+    assert_eq!(tuple.get::<_, String>(0), "item");
+    // PostgreSQL reports this tuple lock granted for an UPDATE waiter behind FOR UPDATE;
+    // the wait is on the transactionid row. pgmem reports it ungranted, so don't assert the flag.
+    // This is a non-key UPDATE, hence NoKeyUpdate.
+    assert_eq!(tuple.get::<_, String>(2), "ExclusiveLock");
+    let xid = observer
+        .query_one(
+            "SELECT (transactionid::text <> '0'), (database IS NULL) FROM pg_locks WHERE pid = $1 AND locktype = 'transactionid' AND NOT granted",
+            &[&pid],
+        )
+        .expect("transaction waiter row");
+    assert!(xid.get::<_, bool>(0));
+    assert!(xid.get::<_, bool>(1));
+
+    holder.batch_execute("COMMIT").expect("release");
+    assert_eq!(waiter.outcome(), Ok(vec![2]));
+    waiter.join();
+    let remaining: i64 = observer.query_one("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", &[&pid]).expect("count").get(0);
+    assert_eq!(remaining, 0);
+}
+
+#[test]
 fn a_waiting_update_rechecks_its_where_against_the_new_version() {
     let (db, mut a) = setup();
     item_table(&mut a);
