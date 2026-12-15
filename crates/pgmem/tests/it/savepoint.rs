@@ -27,6 +27,28 @@ fn savepoint_rollback_to_recovers_from_poisoned_block() {
 }
 
 #[test]
+fn savepoint_set_constraints_failure_aborts_and_recovers() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute(
+        "CREATE TABLE parents (id int PRIMARY KEY);
+         CREATE TABLE children (id int REFERENCES parents DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .expect("deferred tables");
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SAVEPOINT before_check").expect("SAVEPOINT");
+    c.execute("INSERT INTO children (id) VALUES (1)", &[]).expect("deferred violation");
+    expect_code(c.batch_execute("SET CONSTRAINTS ALL IMMEDIATE"), "23503");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK TO SAVEPOINT before_check").expect("ROLLBACK TO");
+    c.execute("SELECT 1", &[]).expect("recovered after ROLLBACK TO");
+    // A second failure in the same block is cleared by a plain ROLLBACK.
+    expect_code(c.batch_execute("SET statement_timeout = 'bogus'"), "22023");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 1", &[]).expect("usable after ROLLBACK");
+}
+
+#[test]
 fn savepoint_release_does_not_undo_work() {
     let (_db, mut c) = savepoint_setup();
     c.batch_execute("BEGIN").expect("BEGIN");

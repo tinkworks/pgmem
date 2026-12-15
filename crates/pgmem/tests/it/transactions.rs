@@ -44,6 +44,54 @@ fn txn_aborted_state_poisons_block() {
 }
 
 #[test]
+fn txn_failed_set_aborts_block() {
+    let (_db, mut c) = txn_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    expect_code(c.batch_execute("SET statement_timeout = 'bogus'"), "22023");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 1", &[]).expect("post-rollback SELECT");
+}
+
+#[test]
+fn txn_failed_set_outside_block_leaves_session_usable() {
+    let (_db, mut c) = txn_setup();
+    expect_code(c.batch_execute("SET statement_timeout = 'bogus'"), "22023");
+    c.execute("SELECT 1", &[]).expect("SELECT after failed autocommit SET");
+    c.batch_execute("BEGIN").expect("BEGIN still works");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+#[test]
+fn txn_failed_lock_missing_table_aborts_block() {
+    let (_db, mut c) = txn_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    expect_code(c.batch_execute("LOCK TABLE missing IN ACCESS EXCLUSIVE MODE"), "42P01");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 1", &[]).expect("post-rollback SELECT");
+}
+
+#[test]
+fn txn_failed_lock_outside_block_leaves_session_usable() {
+    let (_db, mut c) = txn_setup();
+    expect_code(c.batch_execute("LOCK TABLE missing"), "25P01");
+    c.execute("SELECT 1", &[]).expect("SELECT after failed LOCK outside block");
+}
+
+#[test]
+fn txn_failed_set_in_implicit_batch_does_not_poison_session() {
+    let (db, mut c) = txn_setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let (tags, errors) = raw.simple_query("SELECT 1; SET statement_timeout = 'bogus'; SELECT 2");
+    assert_eq!(tags, vec!["SELECT 1".to_owned()]);
+    assert_eq!(errors, vec!["22023".to_owned()]);
+    let (tags, errors) = raw.simple_query("SELECT 1");
+    assert!(errors.is_empty(), "session poisoned: {errors:?}");
+    assert_eq!(tags, vec!["SELECT 1".to_owned()]);
+}
+
+#[test]
 fn txn_commit_after_error_acts_as_rollback() {
     let (db, mut c) = txn_setup();
     let mut raw = RawConn::connect(&db, &mut c);

@@ -599,6 +599,19 @@ impl Session {
         self.settings.insert("transaction_read_only".into(), ro);
     }
 
+    /// Marks an explicit transaction block failed when a statement returned an error before
+    /// `run_in_txn`; releases locks as the regular error arm does. Implicit simple-query
+    /// batches and pipelines are rolled back by their caller, so they are left alone.
+    fn abort_explicit_block(&mut self) {
+        if self.implicit_block || self.pipeline || self.txn.is_none() || self.status != TxStatus::InBlock {
+            return;
+        }
+        self.status = TxStatus::Failed;
+        if let Some(txn) = self.txn.as_mut() {
+            txn.release_locks_on_error();
+        }
+    }
+
     /// Executes one statement with bound parameter values.
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let _ctx = pgmem_types::context::enter(self.format_context());
@@ -614,44 +627,45 @@ impl Session {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
-        match stmt {
-            Statement::CreateDatabase { name, template } => {
-                if self.in_block() {
-                    return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot run inside a transaction block"));
-                }
-                return self.create_database(name, template.as_deref());
-            }
-            Statement::DropDatabase { names, if_exists, force } => {
-                if self.in_block() {
-                    return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot run inside a transaction block"));
-                }
-                return self.drop_database(names, *if_exists, *force);
-            }
-            _ => {}
-        }
-        match stmt {
-            Statement::Empty => return Ok(QueryResult { empty: true, ..Default::default() }),
-            Statement::NoOp { tag } => return Ok(QueryResult { tag: tag.clone(), ..Default::default() }),
-            Statement::Set { name, value, local } => return self.set(name, value, *local),
-            Statement::Reset { name } => return self.reset(name.as_deref()),
-            Statement::Show { name } => return self.show(name),
-            Statement::Prepare(p) => return self.prepare_sql(p),
-            Statement::Deallocate { name } => return self.deallocate(name.as_deref()),
-            Statement::Fetch { name, direction, is_move } => return self.fetch(name, *direction, *is_move),
-            Statement::CloseCursor { name } => return self.close_cursor(name.as_deref()),
-            Statement::Listen { channel } => return Ok(self.listen(Some((channel.clone(), true)))),
-            Statement::Unlisten { channel } => return Ok(self.listen(channel.clone().map(|c| (c, false)))),
-            Statement::Notify { channel, payload } => return self.notify(channel, payload.as_deref()),
-            Statement::Maintenance { tag, tables, in_block_ok } => return self.maintenance(tag, tables, *in_block_ok),
+        let early = match stmt {
+            Statement::CreateDatabase { name, template } => Some(if self.in_block() {
+                Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot run inside a transaction block"))
+            } else {
+                self.create_database(name, template.as_deref())
+            }),
+            Statement::DropDatabase { names, if_exists, force } => Some(if self.in_block() {
+                Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot run inside a transaction block"))
+            } else {
+                self.drop_database(names, *if_exists, *force)
+            }),
+            Statement::Empty => Some(Ok(QueryResult { empty: true, ..Default::default() })),
+            Statement::NoOp { tag } => Some(Ok(QueryResult { tag: tag.clone(), ..Default::default() })),
+            Statement::Set { name, value, local } => Some(self.set(name, value, *local)),
+            Statement::Reset { name } => Some(self.reset(name.as_deref())),
+            Statement::Show { name } => Some(self.show(name)),
+            Statement::Prepare(p) => Some(self.prepare_sql(p)),
+            Statement::Deallocate { name } => Some(self.deallocate(name.as_deref())),
+            Statement::Fetch { name, direction, is_move } => Some(self.fetch(name, *direction, *is_move)),
+            Statement::CloseCursor { name } => Some(self.close_cursor(name.as_deref())),
+            Statement::Listen { channel } => Some(Ok(self.listen(Some((channel.clone(), true))))),
+            Statement::Unlisten { channel } => Some(Ok(self.listen(channel.clone().map(|c| (c, false))))),
+            Statement::Notify { channel, payload } => Some(self.notify(channel, payload.as_deref())),
+            Statement::Maintenance { tag, tables, in_block_ok } => Some(self.maintenance(tag, tables, *in_block_ok)),
             _ if self.in_block()
                 && let Some(command) = refused_in_block(stmt) =>
             {
-                return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{command} cannot run inside a transaction block")));
+                Some(Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{command} cannot run inside a transaction block"))))
             }
-            Statement::Lock { tables, mode, nowait } => return self.lock_tables(tables, *mode, *nowait),
-            Statement::SetConstraints { names, deferred } => return self.set_constraints(names, *deferred),
-            Statement::Discard(k) if *k != ir::DiscardKind::Temp && *k != ir::DiscardKind::All => return self.discard(*k),
-            _ => {}
+            Statement::Lock { tables, mode, nowait } => Some(self.lock_tables(tables, *mode, *nowait)),
+            Statement::SetConstraints { names, deferred } => Some(self.set_constraints(names, *deferred)),
+            Statement::Discard(k) if *k != ir::DiscardKind::Temp && *k != ir::DiscardKind::All => Some(self.discard(*k)),
+            _ => None,
+        };
+        if let Some(result) = early {
+            if result.is_err() {
+                self.abort_explicit_block();
+            }
+            return result;
         }
         let implicit = self.ensure_txn();
         let result = self.run_in_txn(stmt, param_types, params);
