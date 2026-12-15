@@ -74,6 +74,34 @@ fn concurrent_inserts_respect_an_expression_unique_index() {
     assert_eq!(count(&mut c, "SELECT count(*) FROM u"), 1);
 }
 
+#[test]
+fn expression_unique_keys_follow_committed_row_versions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE u (name text); CREATE UNIQUE INDEX u_name ON u (lower(name)); INSERT INTO u VALUES ('Ann');")
+        .expect("setup and initial insert");
+    c.batch_execute("UPDATE u SET name = 'Bob'; INSERT INTO u VALUES ('Ann')").expect("old key is available");
+    expect_code(c.batch_execute("INSERT INTO u VALUES ('BOB')"), "23505");
+}
+
+#[test]
+fn recreated_expression_unique_index_uses_new_rule_cache() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE u (name text); CREATE UNIQUE INDEX u_expr ON u (lower(name)); INSERT INTO u VALUES ('Ann');")
+        .expect("setup and initial insert");
+    c.batch_execute("DROP INDEX u_expr; CREATE UNIQUE INDEX u_expr ON u (length(name))").expect("replace index expression");
+    expect_code(c.batch_execute("INSERT INTO u VALUES ('Bob')"), "23505");
+}
+
+#[test]
+fn expression_keys_follow_alter_column_rewrite() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE u (val int); CREATE UNIQUE INDEX u_val ON u ((val + 1)); INSERT INTO u VALUES (1), (2);")
+        .expect("setup and initial insert");
+    c.batch_execute("ALTER TABLE u ALTER COLUMN val TYPE int USING (val * 10)").expect("rewrite values");
+    expect_code(c.batch_execute("INSERT INTO u VALUES (10)"), "23505");
+    c.batch_execute("INSERT INTO u VALUES (1)").expect("old key is available");
+}
+
 /// Rows outside the predicate are not in the index: every session commits.
 #[test]
 fn concurrent_inserts_outside_the_predicate_all_commit() {
