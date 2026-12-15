@@ -469,13 +469,32 @@ fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Text(if pretty { pretty_def().unwrap_or(def) } else { def }))
 }
 
+/// A view or materialized view as its defining query, for `pg_get_viewdef`; other relations
+/// have no definition.
+fn view_of_relation(rel: &pgmem_catalog::Relation) -> Option<pgmem_catalog::ViewDef> {
+    match rel {
+        pgmem_catalog::Relation::View(v) => Some((**v).clone()),
+        pgmem_catalog::Relation::Table(t) => t.matview.as_ref().map(|mv| pgmem_catalog::ViewDef {
+            oid: t.oid,
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
+            query: mv.query.clone(),
+            search_path: mv.search_path.clone(),
+            check_option: false,
+            reloptions: t.reloptions.clone(),
+        }),
+        _ => None,
+    }
+}
+
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let catalog = ctx.txn.catalog();
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     let view = match &a[0] {
         Value::Text(s) => match crate::reg::relation_from_text(s, catalog)? {
-            Some(pgmem_catalog::Relation::View(v)) => Some(v),
-            _ => {
+            Some(rel) => view_of_relation(&rel),
+            None => {
                 let (schema, name) = s.rsplit_once('.').map_or((None, s.as_str()), |(sc, n)| (Some(sc), n));
                 if let Some(d) = crate::catalog_views::system_relation(schema, name) {
                     return Ok(crate::catalog_views::system_viewdef(d.oid, pretty).map_or(Value::Null, Value::Text));
@@ -487,7 +506,8 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             Some(o) if crate::catalog_views::system_relation_by_oid(o).is_some() => {
                 return Ok(crate::catalog_views::system_viewdef(o, pretty).map_or(Value::Null, Value::Text));
             }
-            o => o.and_then(|o| catalog.views().find(|v| v.oid == o).cloned()),
+            Some(o) => catalog.relation_by_oid(o).as_ref().and_then(view_of_relation),
+            None => None,
         },
     };
     Ok(view.map_or(Value::Null, |v| {

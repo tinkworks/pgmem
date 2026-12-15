@@ -52,13 +52,12 @@ fn comment_target(
                 return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not {what}", t.name)));
             }
             let r = relation(name)?;
-            let ok = matches!(
-                (target, &r),
-                (T::Table, Relation::Table(_))
-                    | (T::View, Relation::View(_))
-                    | (T::Sequence, Relation::Sequence(_))
-                    | (T::Index, Relation::Index { .. })
-            );
+            let ok = match (target, &r) {
+                (T::Table, Relation::Table(t)) => t.matview.is_none(),
+                (T::MaterializedView, Relation::Table(t)) => t.matview.is_some(),
+                (T::View, Relation::View(_)) | (T::Sequence, Relation::Sequence(_)) | (T::Index, Relation::Index { .. }) => true,
+                _ => false,
+            };
             if !ok {
                 return Err(not_a(&r, what));
             }
