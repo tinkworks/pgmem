@@ -88,7 +88,7 @@ fn create_from_query(
     with_data: bool,
     matview: bool,
     unlogged: bool,
-    reloptions: Vec<String>,
+    (reloptions, toast_reloptions): (Vec<String>, Vec<String>),
     txn: &mut Txn,
     binder: &Binder,
     env: &SessionEnv,
@@ -103,6 +103,7 @@ fn create_from_query(
     let oid = txn.catalog_mut().alloc_oid();
     let matview = matview
         .then(|| Box::new(MatView { query: query.clone(), search_path: binder.catalog.resolved_search_path(), populated: with_data }));
+    let has_toast_relation = columns.iter().any(crate::reloptions::column_needs_toast);
     let def = TableDef {
         oid,
         schema,
@@ -114,6 +115,8 @@ fn create_from_query(
         unlogged,
         replident: 'd',
         reloptions,
+        toast_reloptions: if has_toast_relation { toast_reloptions } else { Vec::new() },
+        has_toast_relation,
     };
     txn.catalog_mut().create_table(def)?;
     txn.created_table(oid);
@@ -141,7 +144,7 @@ pub(crate) fn create_matview(
     if let Some(msg) = already_exists(binder, &cv.name)? {
         return Err(SqlError::new(code::DUPLICATE_TABLE, msg));
     }
-    let reloptions = crate::reloptions::create(crate::reloptions::Target::Heap, &cv.reloptions)?;
+    let reloptions = crate::reloptions::heap(&cv.reloptions)?;
     let n = create_from_query(&cv.name, &cv.columns, &cv.query, cv.with_data, true, false, reloptions, txn, binder, env, state)?;
     Ok(tag(&if cv.with_data { format!("SELECT {n}") } else { "CREATE MATERIALIZED VIEW".to_owned() }))
 }

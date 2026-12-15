@@ -47,6 +47,9 @@ pub struct ScopeCol {
     /// privilege checks: set by table and view scans, kept by join aliases, not by
     /// subqueries (whose own references were already noted).
     pub perm: Option<(Oid, i16)>,
+    /// For a virtual generated table column: its unbound generation expression, evaluated
+    /// where the column is read.
+    pub generated: Option<pgmem_ir::Expr>,
 }
 
 impl ScopeCol {
@@ -62,6 +65,7 @@ impl ScopeCol {
             dropped: false,
             system: false,
             perm: None,
+            generated: None,
         }
     }
 }

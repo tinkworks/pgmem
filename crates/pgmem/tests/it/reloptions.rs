@@ -16,7 +16,8 @@ fn table_options_are_stored_in_order() {
     let (_db, mut c) = setup();
     c.batch_execute("CREATE TABLE plain (id int); CREATE TABLE t (id int) WITH (fillfactor = 70, Autovacuum_enabled = false, toast.autovacuum_enabled = off)")
         .expect("create");
-    // Relations without options keep a NULL reloptions; toast.* options are validated, not kept.
+    // Relations without options keep a NULL reloptions; toast.* options live on the TOAST
+    // relation's pg_class row, not the table's.
     assert_eq!(reloptions(&mut c, "plain"), "NULL");
     assert_eq!(reloptions(&mut c, "t"), "{fillfactor=70,autovacuum_enabled=false}");
     // Values stay as written; a bare word is lower-cased, a bare name means true.
@@ -534,4 +535,144 @@ fn combined_set_with_attribute_actions() {
         rows(&mut c, "SELECT attstattarget::text, attstorage::text FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'c'"),
         vec![vec!["100", "e"]]
     );
+}
+
+fn toast_reloptions(c: &mut postgres::Client, rel: &str) -> String {
+    let got =
+        rows(c, &format!("SELECT t.reloptions::text FROM pg_class m JOIN pg_class t ON t.oid = m.reltoastrelid WHERE m.relname = '{rel}'"));
+    got.first().map(|r| r[0].clone()).unwrap_or_else(|| "<no toast>".into())
+}
+
+#[test]
+fn toast_options_are_stored_on_the_toast_relation() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE plain (id int);
+         CREATE TABLE t (a text) WITH (toast.autovacuum_enabled = false, autovacuum_enabled = false, fillfactor = 70,
+                                       toast.autovacuum_vacuum_scale_factor = 0.25)",
+    )
+    .expect("create");
+    assert_eq!(reloptions(&mut c, "plain"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "plain"), "<no toast>");
+    assert_eq!(reloptions(&mut c, "t"), "{autovacuum_enabled=false,fillfactor=70}");
+    assert_eq!(toast_reloptions(&mut c, "t"), "{autovacuum_enabled=false,autovacuum_vacuum_scale_factor=0.25}");
+    let meta = rows(
+        &mut c,
+        "SELECT t.relname = 'pg_toast_' || m.oid, t.relkind::text, t.relnamespace::regnamespace::text, t.relnatts::text
+         FROM pg_class m JOIN pg_class t ON t.oid = m.reltoastrelid WHERE m.relname = 't'",
+    );
+    assert_eq!(meta, vec![vec!["t", "t", "pg_toast", "3"]]);
+    c.batch_execute("ALTER TABLE t SET (toast.autovacuum_enabled = true, fillfactor = 80)").expect("set");
+    assert_eq!(reloptions(&mut c, "t"), "{autovacuum_enabled=false,fillfactor=80}");
+    assert_eq!(toast_reloptions(&mut c, "t"), "{autovacuum_vacuum_scale_factor=0.25,autovacuum_enabled=true}");
+    c.batch_execute("ALTER TABLE t RESET (fillfactor, toast.autovacuum_enabled)").expect("reset");
+    assert_eq!(reloptions(&mut c, "t"), "{autovacuum_enabled=false}");
+    assert_eq!(toast_reloptions(&mut c, "t"), "{autovacuum_vacuum_scale_factor=0.25}");
+    c.batch_execute("ALTER TABLE t RESET (toast.autovacuum_vacuum_scale_factor)").expect("reset toast");
+    assert_eq!(toast_reloptions(&mut c, "t"), "NULL");
+    // Quoted names and values are stored as written, and a bare word is lower-cased.
+    c.batch_execute("CREATE TABLE q (a text) WITH (\"toast\".\"autovacuum_enabled\" = 'off')").expect("quoted");
+    assert_eq!(reloptions(&mut c, "q"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "q"), "{autovacuum_enabled=off}");
+    // CTAS and materialized views store toast.* options on their TOAST relation too.
+    c.batch_execute(
+        "CREATE TABLE ctas WITH (toast.autovacuum_enabled = false) AS SELECT 'x'::text AS a;
+         CREATE MATERIALIZED VIEW mv WITH (toast.autovacuum_enabled = false) AS SELECT 'x'::text AS a",
+    )
+    .expect("ctas/matview");
+    assert_eq!(reloptions(&mut c, "ctas"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "ctas"), "{autovacuum_enabled=false}");
+    assert_eq!(reloptions(&mut c, "mv"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "mv"), "{autovacuum_enabled=false}");
+    // Duplicate toast parameters are rejected; partitioned tables take no toast relation.
+    let e = expect_code(
+        c.batch_execute("CREATE TABLE e (a text) WITH (toast.autovacuum_enabled = false, toast.autovacuum_enabled = true)"),
+        "22023",
+    );
+    assert_eq!(message(&e), "parameter \"autovacuum_enabled\" specified more than once");
+    c.batch_execute(
+        "CREATE TABLE p (a text) PARTITION BY RANGE (a) WITH (toast.autovacuum_enabled = false);
+         ALTER TABLE p SET (toast.autovacuum_enabled = false);
+         ALTER TABLE p RESET (toast.autovacuum_enabled)",
+    )
+    .expect("partitioned");
+    assert_eq!(reloptions(&mut c, "p"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "p"), "<no toast>");
+    let e = expect_code(c.batch_execute("ALTER TABLE p SET (fillfactor = 70)"), "42809");
+    assert_eq!(message(&e), "cannot specify storage parameters for a partitioned table");
+}
+
+#[test]
+fn toast_relation_tracks_type_changes_and_partitioned_errors() {
+    let (_db, mut c) = setup();
+    let toast_id = |c: &mut postgres::Client, t: &str| {
+        rows(c, &format!("SELECT (reltoastrelid <> 0)::text FROM pg_class WHERE relname = '{t}'"))[0][0].clone()
+    };
+    c.batch_execute("CREATE TABLE tc (a int)").expect("tc");
+    assert_eq!(toast_id(&mut c, "tc"), "false");
+    c.batch_execute("ALTER TABLE tc ALTER COLUMN a TYPE text").expect("to text");
+    assert_eq!(toast_id(&mut c, "tc"), "true");
+    assert_eq!(toast_reloptions(&mut c, "tc"), "NULL");
+    c.batch_execute("ALTER TABLE tc ALTER COLUMN a TYPE int USING a::text::int").expect("to int");
+    assert_eq!(toast_id(&mut c, "tc"), "false");
+    assert_eq!(toast_reloptions(&mut c, "tc"), "<no toast>");
+    // toast.* options are discarded while there is no TOAST relation, even when one is
+    // created later by ALTER TABLE.
+    c.batch_execute(
+        "CREATE TABLE td (a int);
+         ALTER TABLE td SET (toast.autovacuum_enabled = false);
+         ALTER TABLE td ADD COLUMN b text;
+         CREATE TABLE te (a int) WITH (toast.autovacuum_enabled = false);
+         ALTER TABLE te ADD COLUMN b text",
+    )
+    .expect("discarded toast options");
+    assert_eq!(toast_reloptions(&mut c, "td"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "te"), "NULL");
+    // On partitioned tables non-toast parameters are refused before validation; toast.*
+    // options are validated on CREATE and ignored on ALTER.
+    for sql in [
+        "CREATE TABLE pb (a int) PARTITION BY RANGE (a) WITH (bogus = 1)",
+        "CREATE TABLE pb (a int) PARTITION BY RANGE (a) WITH (fillfactor = 999)",
+        "CREATE TABLE pb (a int) PARTITION BY RANGE (a) WITH (fillfactor = 70, toast.autovacuum_enabled = false)",
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42809");
+        assert_eq!(message(&e), "cannot specify storage parameters for a partitioned table", "{sql}");
+    }
+    let e = expect_code(c.batch_execute("CREATE TABLE pb (a int) PARTITION BY RANGE (a) WITH (toast.bogus = 1)"), "22023");
+    assert_eq!(message(&e), "unrecognized parameter \"bogus\"");
+    let e = expect_code(c.batch_execute("CREATE TABLE pb (a int) PARTITION BY RANGE (a) WITH (toast.autovacuum_enabled = nope)"), "22023");
+    assert_eq!(message(&e), "invalid value for boolean option \"autovacuum_enabled\": nope");
+    c.batch_execute(
+        "CREATE TABLE pok (a int) PARTITION BY RANGE (a) WITH (toast.autovacuum_enabled = false);
+         ALTER TABLE pok SET (toast.bogus = 1);
+         ALTER TABLE pok SET (toast.autovacuum_enabled = nope)",
+    )
+    .expect("partitioned toast handling");
+    assert_eq!(reloptions(&mut c, "pok"), "NULL");
+    assert_eq!(toast_reloptions(&mut c, "pok"), "<no toast>");
+    for (sql, msg) in [
+        ("ALTER TABLE pok SET (bogus = 1)", "cannot specify storage parameters for a partitioned table"),
+        ("ALTER TABLE pok SET (fillfactor = 999)", "cannot specify storage parameters for a partitioned table"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42809");
+        assert_eq!(message(&e), msg, "{sql}");
+    }
+    // Unknown namespaces are rejected even on partitioned tables; only toast is ignored.
+    for sql in [
+        "ALTER TABLE pok SET (foo.bar = 1)",
+        "ALTER TABLE pok SET (fillfactor = 70, foo.bar = 1)",
+        "CREATE TABLE pns (a int) PARTITION BY RANGE (a) WITH (foo.bar = 1)",
+        "CREATE TABLE pns (a int) PARTITION BY RANGE (a) WITH (fillfactor = 70, foo.bar = 1)",
+    ] {
+        let e = expect_code(c.batch_execute(sql), "22023");
+        assert_eq!(message(&e), "unrecognized parameter namespace \"foo\"", "{sql}");
+    }
+    // Altering a column type on a partitioned table never creates a TOAST relation.
+    c.batch_execute(
+        "CREATE TABLE ptype (a int, b int) PARTITION BY RANGE (a);
+         ALTER TABLE ptype ALTER COLUMN b TYPE text",
+    )
+    .expect("ptype");
+    assert_eq!(toast_id(&mut c, "ptype"), "false");
+    assert_eq!(toast_reloptions(&mut c, "ptype"), "<no toast>");
 }

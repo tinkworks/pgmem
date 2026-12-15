@@ -77,6 +77,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
         return Ok(vec![(Statement::Empty, SourceRefs::default())]);
     }
     relopts::precheck(sql)?;
+    precheck_column_attrs(original, sql)?;
     // SQL/JSON query functions are rewritten up front (sqlparser can't parse their clauses).
     let json_rewritten = sqljson::rewrite(sql);
     let sql = json_rewritten.as_deref().unwrap_or(sql);
@@ -1268,6 +1269,302 @@ fn cte_name_before(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usi
     }
 }
 
+/// PostgreSQL keywords that cannot be a `STORAGE` / `COMPRESSION` column option value
+/// (`ColId` excludes reserved and type_func_name keywords; `DEFAULT` is the one special
+/// reserved word the grammar accepts).
+const COLID_REJECTED: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "natural",
+    "not",
+    "notnull",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "session_user",
+    "similar",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+fn colid_rejected(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower != "default" && COLID_REJECTED.contains(&lower.as_str())
+}
+
+/// The column definition an inline `STORAGE` / `COMPRESSION` option belongs to, when it sits
+/// in a valid position (after the type, before column constraints, at most once each):
+/// `(col_start, is_storage, marker_prefix)`.
+fn inline_column_attr_site(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usize) -> Option<(usize, bool, &'static str)> {
+    use sqlparser::tokenizer::Token;
+    let Token::Word(w) = &tokens[sig[k]] else { return None };
+    if w.quote_style.is_some() {
+        return None;
+    }
+    let prefix = if w.value.eq_ignore_ascii_case("STORAGE") {
+        "__pgmem_storage:"
+    } else if w.value.eq_ignore_ascii_case("COMPRESSION") {
+        "__pgmem_compression:"
+    } else {
+        return None;
+    };
+    let is_storage = prefix == "__pgmem_storage:";
+    let word_at =
+        |n: usize, w: &str| matches!(&tokens[sig[n]], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let start = sig[..k].iter().rposition(|&j| tokens[j] == Token::SemiColon).map_or(0, |p| p + 1);
+    let is_create = matches!(&tokens[sig[start]], Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case("CREATE"))
+        && (1..=4).any(|o| word_at(start + o, "TABLE"));
+    let is_alter = word_at(start, "ALTER") && word_at(start + 1, "TABLE");
+    if !is_create && !is_alter {
+        return None;
+    }
+    let col_start = if is_create {
+        let mut depth = 0i32;
+        let mut partition_of = false;
+        for n in start..k {
+            match &tokens[sig[n]] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 && word_at(n, "PARTITION") && word_at(n + 1, "OF") => partition_of = true,
+                _ => {}
+            }
+        }
+        if partition_of || depth != 1 {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut elem = start;
+        for n in (start..k).rev() {
+            match &tokens[sig[n]] {
+                Token::RParen => depth += 1,
+                Token::LParen if depth == 0 => {
+                    elem = n + 1;
+                    break;
+                }
+                Token::LParen => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    elem = n + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let &first = sig.get(elem)?;
+        let Token::Word(name) = &tokens[first] else { return None };
+        if name.quote_style.is_none()
+            && (name.value.starts_with(LIKE_MARKER)
+                || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"]
+                    .iter()
+                    .any(|kw| name.value.eq_ignore_ascii_case(kw)))
+        {
+            return None;
+        }
+        elem
+    } else {
+        let mut depth = 0i32;
+        let mut action_start = start;
+        let mut add_at = None;
+        for n in start..k {
+            match tokens[sig[n]] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    action_start = n + 1;
+                    add_at = None;
+                }
+                _ if depth == 0 && word_at(n, "ADD") => add_at = Some(n),
+                _ => {}
+            }
+        }
+        let mut p = add_at.map(|n| n + 1)?;
+        if action_start > p {
+            return None;
+        }
+        if word_at(p, "COLUMN") {
+            p += 1;
+        }
+        if word_at(p, "IF") && word_at(p + 1, "NOT") && word_at(p + 2, "EXISTS") {
+            p += 3;
+        }
+        p
+    };
+    if k <= col_start + 1 {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut seen_storage = false;
+    let mut seen_compression = false;
+    for n in (col_start + 1)..k {
+        match &tokens[sig[n]] {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ if depth == 0 => {
+                let Token::Word(x) = &tokens[sig[n]] else { continue };
+                if x.quote_style.is_none() {
+                    if x.value.eq_ignore_ascii_case("STORAGE") {
+                        seen_storage = true;
+                    } else if x.value.eq_ignore_ascii_case("COMPRESSION") {
+                        seen_compression = true;
+                    } else if ["NOT", "NULL", "DEFAULT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES", "GENERATED", "COLLATE", "CONSTRAINT"]
+                        .iter()
+                        .any(|kw| x.value.eq_ignore_ascii_case(kw))
+                    {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if (is_storage && (seen_storage || seen_compression)) || (!is_storage && seen_compression) {
+        return None;
+    }
+    Some((col_start, is_storage, prefix))
+}
+
+/// Postgres' `syntax error at or near "X"` for inline `STORAGE`/`COMPRESSION` followed by
+/// something that cannot be their value (a reserved keyword, a literal, `)`, ...).
+fn precheck_column_attrs(original: &str, sql: &str) -> SqlResult<()> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("storage") && !lower.contains("compression") {
+        return Ok(());
+    }
+    let Ok(with_loc) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() else { return Ok(()) };
+    let tokens: Vec<Token> = with_loc.iter().map(|t| t.token.clone()).collect();
+    let sig: Vec<usize> =
+        tokens.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_) | Token::EOF)).map(|(i, _)| i).collect();
+    let positions = Positions::new(original, sql);
+    for k in 0..sig.len() {
+        if inline_column_attr_site(&tokens, &sig, k).is_none() {
+            continue;
+        }
+        let Some(&next) = sig.get(k + 1) else {
+            return Err(SqlError::syntax("syntax error at end of input"));
+        };
+        let valid = matches!(&tokens[next], Token::Word(w) if w.quote_style.is_some() || !colid_rejected(&w.value));
+        if !valid {
+            let e = SqlError::syntax(format!("syntax error at or near \"{}\"", tokens[next]));
+            let e = match positions.at(with_loc[next].span.start) {
+                Some(p) => e.with_position(p),
+                None => e,
+            };
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Inline column `STORAGE value` / `COMPRESSION value` (sqlparser has no column option for
+/// them). Valid ones are replaced by a `COMMENT '__pgmem_*:value'` marker that
+/// `lower_column_def` turns back into a column constraint.
+fn rewrite_column_attrs(
+    tokens: &[sqlparser::tokenizer::Token],
+    sig: &[usize],
+    k: usize,
+    drop: &mut [bool],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    use sqlparser::tokenizer::Token;
+    let Some((_, _, prefix)) = inline_column_attr_site(tokens, sig, k) else { return };
+    let Some(&next) = sig.get(k + 1) else { return };
+    let Token::Word(value_word) = &tokens[next] else { return };
+    let value = if value_word.quote_style.is_some() { value_word.value.clone() } else { value_word.value.to_lowercase() };
+    let literal = value.replace('\'', "''");
+    drop[sig[k]] = true;
+    drop[next] = true;
+    let Some(prev) = (0..k).rev().find(|&n| !drop[sig[n]]).map(|n| sig[n]) else { return };
+    insert_after.entry(prev).or_default().push_str(&format!(" COMMENT '{prefix}{literal}'"));
+}
+
 fn rewrite_unsupported(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let assigned = rewrite_array_assignments(sql);
@@ -1376,6 +1673,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         rewrite_without_overlaps(&tokens, &sig, k, &mut drop);
         relopts::rewrite_constraint_with(&tokens, &sig, k, &mut drop);
         relopts::rewrite_partition_with(&tokens, &sig, k, &mut drop, &mut insert_after);
+        rewrite_column_attrs(&tokens, &sig, k, &mut drop, &mut insert_after);
         // MERGE's `THEN INSERT DEFAULT VALUES` → `THEN INSERT VALUES (__pgmem_default_values())`.
         if word(&tokens[i], "THEN") && at(1, "INSERT") && at(2, "DEFAULT") && at(3, "VALUES") {
             drop[sig[k + 2]] = true;
@@ -1396,11 +1694,16 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             && sig.get(k + 3).is_some_and(|&j| tokens[j] == Token::LParen)
             && let Some(close) = matching_paren(&tokens, &sig, k + 3)
         {
-            // `GENERATED ALWAYS AS (expr) [VIRTUAL]` (Postgres 18's default): computed like
-            // STORED, which gives the same values.
+            // `GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`: sqlparser only parses STORED,
+            // so wrap VIRTUAL / the PG 18 default (VIRTUAL) expression in a marker call that
+            // lowering unwraps (`__pgmem_virtual(expr)`), and spell STORED.
             if sig.get(close + 1).is_some_and(|&j| word(&tokens[j], "VIRTUAL")) {
+                replace[sig[k + 3]] = Some("(__pgmem_virtual(");
+                replace[sig[close]] = Some("))");
                 replace[sig[close + 1]] = Some("STORED");
             } else if !sig.get(close + 1).is_some_and(|&j| word(&tokens[j], "STORED")) {
+                replace[sig[k + 3]] = Some("(__pgmem_virtual(");
+                replace[sig[close]] = Some("))");
                 insert_after.insert(sig[close], " STORED".to_owned());
             }
         } else if word(&tokens[i], "NOT") && at(1, "VALID") && at(2, "NO") && at(3, "INHERIT") {

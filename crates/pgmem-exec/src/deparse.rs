@@ -104,6 +104,8 @@ pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmo
         unlogged: false,
         replident: 'd',
         reloptions: Vec::new(),
+        toast_reloptions: Vec::new(),
+        has_toast_relation: false,
     };
     let mut col = ColumnDef::new("value", base.base());
     col.typmod = typmod;

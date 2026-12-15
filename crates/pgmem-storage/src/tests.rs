@@ -36,6 +36,8 @@ fn db_with_tables(names: &[&str], seed: &[(i32, &str)]) -> (Arc<Database>, Vec<O
                 unlogged: false,
                 replident: 'd',
                 reloptions: Vec::new(),
+                toast_reloptions: Vec::new(),
+                has_toast_relation: false,
             })
             .expect("create");
         tx.created_table(oid);

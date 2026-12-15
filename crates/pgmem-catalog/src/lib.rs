@@ -6,6 +6,7 @@
 //! executor when used, so they always see the current schema.
 
 use pgmem_ir::Expr;
+pub use pgmem_ir::GeneratedKind;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeMap;
@@ -48,8 +49,10 @@ pub struct ColumnDef {
     /// for the default `<table>_<column>_not_null`.
     pub not_null_name: Option<String>,
     pub default: Option<Expr>,
-    /// `GENERATED ALWAYS AS (expr) STORED`.
+    /// `GENERATED ALWAYS AS (expr) { VIRTUAL | STORED }`.
     pub generated: Option<Expr>,
+    /// Whether a generated column is stored or virtual (`pg_attribute.attgenerated`).
+    pub generated_kind: GeneratedKind,
     pub identity: Option<Identity>,
     /// Dropped columns keep their physical slot (Postgres' `attisdropped`), so existing rows
     /// never need rewriting.
@@ -77,6 +80,7 @@ impl ColumnDef {
             not_null_name: None,
             default: None,
             generated: None,
+            generated_kind: GeneratedKind::Stored,
             identity: None,
             dropped: false,
             missing: Value::Null,
@@ -296,6 +300,11 @@ pub struct TableDef {
     pub replident: char,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
     pub reloptions: Vec<String>,
+    /// The `reloptions` of the table's TOAST relation (the `toast.*` options); empty means
+    /// NULL.
+    pub toast_reloptions: Vec<String>,
+    /// Whether the table has a TOAST relation in Postgres.
+    pub has_toast_relation: bool,
 }
 
 impl TableDef {
@@ -1692,6 +1701,8 @@ mod tests {
             unlogged: false,
             replident: 'd',
             reloptions: Vec::new(),
+            toast_reloptions: Vec::new(),
+            has_toast_relation: false,
         }
     }
 

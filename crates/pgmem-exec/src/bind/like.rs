@@ -82,6 +82,8 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
                 unlogged: false,
                 replident: 'd',
                 reloptions: Vec::new(),
+                toast_reloptions: Vec::new(),
+                has_toast_relation: false,
             };
             Ok(def)
         }
@@ -118,6 +120,7 @@ fn copy_columns(
         }
         if like.generated && c.generated.is_some() {
             col.generated.clone_from(&c.generated);
+            col.generated_kind = c.generated_kind;
         } else if c.identity.is_some() {
             if like.identity {
                 let seq = identity_sequence(b, &src, &c.name, table, taken)?;
@@ -127,6 +130,12 @@ fn copy_columns(
             }
         } else if like.defaults && c.generated.is_none() {
             col.default.clone_from(&c.default);
+        }
+        if like.storage {
+            col.storage = c.storage;
+        }
+        if like.compression {
+            col.compression = c.compression;
         }
         col.missing = Value::Null;
         out.push(col);

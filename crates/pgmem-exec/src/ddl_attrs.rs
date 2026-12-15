@@ -41,44 +41,23 @@ pub(crate) fn apply(
                 }
                 t => t,
             };
+            if def.columns[i].generated.is_some() && def.columns[i].generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                return Err(SqlError::feature_not_supported(format!(
+                    "cannot alter statistics on virtual generated column \"{}\"",
+                    def.columns[i].name
+                )));
+            }
             def.columns[i].stattarget = if target == -1 { None } else { i16::try_from(target).ok() };
             child_action = Some(A::SetStatistics { column: column.clone(), target });
         }
         A::SetStorage { column, storage } => {
             let i = column_index(&def, column)?;
-            let (len, _, _, default, _) = type_storage(&def.columns[i].ty);
-            let chosen = match storage.to_ascii_lowercase().as_str() {
-                "plain" => Some('p'),
-                "external" => Some('e'),
-                "extended" => Some('x'),
-                "main" => Some('m'),
-                "default" => None,
-                _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid storage type \"{storage}\""))),
-            };
-            if len != -1 && chosen.is_some_and(|c| c != 'p') {
-                return Err(SqlError::feature_not_supported(format!(
-                    "column data type {} can only have storage PLAIN",
-                    crate::deparse::pg::format_type(&def.columns[i].ty, def.columns[i].typmod)
-                )));
-            }
-            def.columns[i].storage = chosen.filter(|c| *c != default);
+            def.columns[i].storage = storage_code(&def.columns[i].ty, def.columns[i].typmod, storage)?;
             child_action = Some(action.clone());
         }
         A::SetCompression { column, method } => {
             let i = column_index(&def, column)?;
-            let (_, _, _, default, _) = type_storage(&def.columns[i].ty);
-            if !matches!(default, 'x' | 'm') {
-                return Err(SqlError::feature_not_supported(format!(
-                    "column data type {} does not support compression",
-                    crate::deparse::pg::format_type(&def.columns[i].ty, def.columns[i].typmod)
-                )));
-            }
-            def.columns[i].compression = match method.to_ascii_lowercase().as_str() {
-                "default" => None,
-                "pglz" => Some('p'),
-                "lz4" => Some('l'),
-                _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid compression method \"{method}\""))),
-            };
+            def.columns[i].compression = compression_code(&def.columns[i].ty, def.columns[i].typmod, method)?;
             child_action = Some(action.clone());
         }
         A::ReplicaIdentity { kind, index } => {
@@ -218,6 +197,45 @@ pub(crate) fn apply(
         }
     }
     Ok(true)
+}
+
+/// The stored `attstorage` value for `storage` on a column of `ty` (Postgres'
+/// `SetStorage`/inline `STORAGE` validation).
+pub(crate) fn storage_code(ty: &pgmem_types::Type, typmod: i32, storage: &str) -> SqlResult<Option<char>> {
+    let (len, _, _, default, _) = type_storage(ty);
+    let chosen = match storage.to_ascii_lowercase().as_str() {
+        "plain" => Some('p'),
+        "external" => Some('e'),
+        "extended" => Some('x'),
+        "main" => Some('m'),
+        "default" => None,
+        _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid storage type \"{storage}\""))),
+    };
+    if len != -1 && chosen.is_some_and(|c| c != 'p') {
+        return Err(SqlError::feature_not_supported(format!(
+            "column data type {} can only have storage PLAIN",
+            crate::deparse::pg::format_type(ty, typmod)
+        )));
+    }
+    Ok(chosen.filter(|c| *c != default))
+}
+
+/// The stored `attcompression` value for `method` on a column of `ty` (Postgres'
+/// `SetCompression`/inline `COMPRESSION` validation).
+pub(crate) fn compression_code(ty: &pgmem_types::Type, typmod: i32, method: &str) -> SqlResult<Option<char>> {
+    let (_, _, _, default, _) = type_storage(ty);
+    if !matches!(default, 'x' | 'm') {
+        return Err(SqlError::feature_not_supported(format!(
+            "column data type {} does not support compression",
+            crate::deparse::pg::format_type(ty, typmod)
+        )));
+    }
+    match method.to_ascii_lowercase().as_str() {
+        "default" => Ok(None),
+        "pglz" => Ok(Some('p')),
+        "lz4" => Ok(Some('l')),
+        _ => Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid compression method \"{method}\""))),
+    }
 }
 
 fn column_index(def: &TableDef, name: &str) -> SqlResult<usize> {
