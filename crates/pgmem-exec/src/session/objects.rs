@@ -408,7 +408,7 @@ impl Session {
             match self.check_constraints(&mut txn, pending) {
                 Ok(()) => {
                     self.apply_on_commit(&mut txn);
-                    txn.commit()
+                    self.commit_rechecked(txn)
                 }
                 Err(e) => {
                     txn.rollback();
@@ -456,6 +456,15 @@ impl Session {
                 pgmem_ir::OnCommit::PreserveRows => {}
             }
         }
+    }
+
+    /// Commits `txn`, re-checking its inserts against expression and partial unique indexes
+    /// under the commit lock (#317). Details show what the current role may read.
+    fn commit_rechecked(&self, txn: Txn) -> SqlResult<()> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let env = self.env();
+        let state = StatementState::default();
+        txn.commit_checked(|txn, table| crate::dml::commit_unique::recheck(txn, table, &env, &state))
     }
 
     /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.

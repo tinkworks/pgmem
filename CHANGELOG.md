@@ -32,6 +32,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A partial (`WHERE`) or expression unique index stays unique when concurrent transactions insert the same key (#317): the later COMMIT fails with `23505 duplicate key value violates unique constraint` (with PostgreSQL's `Key (...)=(...) already exists.` detail), as it already did for plain unique indexes. Previously up to all of them committed. PostgreSQL raises it at the waiting INSERT instead; pgmem's inserts don't wait yet.
 - An `UPDATE` of a partitioned table that moves rows to another partition returns their `RETURNING` rows in scan order, among the rows that stayed, as PostgreSQL does (they came last). Each partition's moved rows are stored in their new partition before the next partition is scanned, and that scan does not see them (#186).
 
 - `DROP INDEX CONCURRENTLY` and `REINDEX ... CONCURRENTLY` (also `REINDEX (CONCURRENTLY)`) fail with `25001` inside a transaction block, like `CREATE INDEX CONCURRENTLY`, and so does any of them in a multi-statement simple query (an implicit block); `REINDEX SCHEMA` / `DATABASE` / `SYSTEM` are refused in a block with their own names (#280). `DROP INDEX CONCURRENTLY` names one index and takes no `CASCADE` (`0A000`, "does not support dropping multiple objects" / "does not support CASCADE"); the parser keeps the `CONCURRENTLY` flag in the IR instead of stripping it. `CREATE INDEX CONCURRENTLY` on a partitioned table is `0A000`. `REFRESH MATERIALIZED VIEW CONCURRENTLY` runs in a block, as in PostgreSQL.
