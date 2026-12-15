@@ -13,6 +13,9 @@ readme = "README.md"
 [lib]
 doctest = false
 
+[features]
+jsonb-fidelity = ["pgmem-exec/jsonb-fidelity"]
+
 [dependencies]
 pgmem-exec = { workspace = true }
 pgmem-ir = { workspace = true }

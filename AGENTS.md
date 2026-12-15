@@ -52,6 +52,9 @@ PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgm
 
 After any change: `cargo c && cargo lint && cargo t`.
 
+Building the pgmem binary requires `--features jsonb-fidelity`; plain `cargo build -p pgmem`
+succeeds but produces no binary.
+
 ## Releasing
 
 Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. `scripts/release.sh X.Y.Z`

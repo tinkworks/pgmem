@@ -465,6 +465,7 @@ name = "pgmem"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "pgmem",
  "pgmem-exec",
  "pgmem-parse",
  "pgmem-storage",

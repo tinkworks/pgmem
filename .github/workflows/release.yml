@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --locked --release -p pgmem --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity --target ${{ matrix.target }}
       - name: Package
         shell: bash
         env:

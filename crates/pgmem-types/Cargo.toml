@@ -13,6 +13,10 @@ readme = "README.md"
 [lib]
 doctest = false
 
+[features]
+# Preserve JSONB numeric precision and key order; off by default so dependents' serde_json is unaffected.
+jsonb-fidelity = ["serde_json/arbitrary_precision", "serde_json/preserve_order"]
+
 [dependencies]
 jiff = { workspace = true }
 num-bigint = { workspace = true }

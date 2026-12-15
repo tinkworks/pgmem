@@ -296,6 +296,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "jsonb-fidelity")]
     fn numbers_are_numeric() {
         assert_eq!(Jsonb::parse("[1, 2.50, 1e2, -0, 1.000]").expect("parse").to_string(), "[1, 2.50, 100, 0, 1.000]");
         assert_eq!(Jsonb::parse(r#""\u0000""#).expect_err("nul").code, "22P05");
