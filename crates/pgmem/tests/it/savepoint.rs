@@ -74,6 +74,51 @@ fn savepoint_unknown_name_rejects() {
 }
 
 #[test]
+fn savepoint_release_unknown_name_aborts_block() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    let e = expect_code(c.batch_execute("RELEASE SAVEPOINT missing"), "3B001");
+    assert_eq!(message(&e), "savepoint \"missing\" does not exist");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 1", &[]).expect("usable after ROLLBACK");
+}
+
+#[test]
+fn savepoint_rollback_to_unknown_name_aborts_block() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    let e = expect_code(c.batch_execute("ROLLBACK TO SAVEPOINT missing"), "3B001");
+    assert_eq!(message(&e), "savepoint \"missing\" does not exist");
+    expect_code(c.execute("SELECT 1", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 1", &[]).expect("usable after ROLLBACK");
+}
+
+#[test]
+fn savepoint_release_and_rollback_to_outside_tx_leave_session_usable() {
+    let (_db, mut c) = savepoint_setup();
+    let e = expect_code(c.batch_execute("RELEASE SAVEPOINT missing"), "25P01");
+    assert_eq!(message(&e), "RELEASE SAVEPOINT can only be used in transaction blocks");
+    c.execute("SELECT 1", &[]).expect("usable after failed RELEASE");
+    let e = expect_code(c.batch_execute("ROLLBACK TO SAVEPOINT missing"), "25P01");
+    assert_eq!(message(&e), "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
+    c.execute("SELECT 1", &[]).expect("usable after failed ROLLBACK TO");
+}
+
+#[test]
+fn savepoint_set_transaction_isolation_after_query_aborts_block() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.execute("SELECT 1", &[]).expect("first query");
+    let e = expect_code(c.batch_execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"), "25001");
+    assert_eq!(message(&e), "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+    expect_code(c.execute("SELECT 2", &[]), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.execute("SELECT 2", &[]).expect("usable after ROLLBACK");
+}
+
+#[test]
 fn savepoint_rollback_to_undoes_set_transaction_read_only() {
     let (_db, mut c) = savepoint_setup();
     c.batch_execute("BEGIN").expect("BEGIN");
