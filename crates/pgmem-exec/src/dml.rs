@@ -927,50 +927,57 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
 }
 
 /// Evaluates a WHERE over target rows, optionally joined with FROM/USING rows; returns the
-/// matching target rows with the combined row used for evaluation (first FROM match wins).
+/// matching target rows with the combined row used for evaluation.
+///
+/// Without FROM/USING the target table is scanned in heap order. With one, the FROM/USING rows
+/// drive the join, as in the nested loop Postgres plans for the usual shape (a small or
+/// `ORDER BY ... LIMIT` subquery joined to the target's key): target rows come out in the order
+/// of the FROM rows that first match them, and a target row matched by several FROM rows is
+/// changed once, with the first (Postgres skips the later joins as already updated by this
+/// command). RETURNING follows this order (DESIGN.md, "DML row order").
 fn matching_rows(
     table: &TableDef,
     extra: Option<&(crate::plan::Rel, usize)>,
     filter: Option<&crate::plan::Expr>,
     ctx: &EvalCtx,
 ) -> SqlResult<Vec<(RowId, Row, Row)>> {
-    let extra_rows = match extra {
-        Some((rel, _)) => Some(run(rel, ctx)?),
-        None => None,
+    let pass = |row: &Row| match filter {
+        None => Ok(true),
+        Some(f) => eval_pred(f, row, ctx),
     };
-    let mut out = Vec::new();
-    let rows = match (&extra_rows, filter.and_then(|f| indexed::probe(table, f, ctx))) {
-        (None, Some((slot, v))) => ctx.txn.lookup(table, &[slot], &[v]),
-        _ => ctx.txn.scan(table.oid),
-    };
-    for (id, mut row) in rows {
+    // The statement's row: the target row, its system columns, then any FROM / USING row.
+    let target_of = |id: RowId, mut row: Row| {
         pad(&mut row, table);
-        // The statement's row: the target row, its system columns, then any FROM / USING row.
         let mut target = row.clone();
         target.extend(system_values(table.oid, Some(id), 0));
-        match &extra_rows {
-            None => {
-                let ok = match filter {
-                    None => true,
-                    Some(f) => eval_pred(f, &target, ctx)?,
-                };
-                if ok {
-                    out.push((id, row, target));
-                }
+        (id, row, target)
+    };
+    let mut out = Vec::new();
+    let Some((rel, _)) = extra else {
+        let rows = match filter.and_then(|f| indexed::probe(table, f, ctx)) {
+            Some((slot, v)) => ctx.txn.lookup(table, &[slot], &[v]),
+            None => ctx.txn.scan(table.oid),
+        };
+        for (id, row, target) in rows.into_iter().map(|(id, row)| target_of(id, row)) {
+            if pass(&target)? {
+                out.push((id, row, target));
             }
-            Some(extra_rows) => {
-                for er in extra_rows {
-                    let mut combined = target.clone();
-                    combined.extend(er.iter().cloned());
-                    let ok = match filter {
-                        None => true,
-                        Some(f) => eval_pred(f, &combined, ctx)?,
-                    };
-                    if ok {
-                        out.push((id, row.clone(), combined));
-                        break;
-                    }
-                }
+        }
+        return Ok(out);
+    };
+    let extra_rows = run(rel, ctx)?;
+    let targets: Vec<(RowId, Row, Row)> = ctx.txn.scan(table.oid).into_iter().map(|(id, row)| target_of(id, row)).collect();
+    let mut done: HashSet<RowId> = HashSet::new();
+    for er in &extra_rows {
+        for (id, row, target) in &targets {
+            if done.contains(id) {
+                continue;
+            }
+            let mut combined = target.clone();
+            combined.extend(er.iter().cloned());
+            if pass(&combined)? {
+                done.insert(*id);
+                out.push((*id, row.clone(), combined));
             }
         }
     }

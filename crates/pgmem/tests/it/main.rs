@@ -129,6 +129,7 @@ mod regex;
 mod regexp_funcs;
 mod regrole_default_acl;
 mod reloptions;
+mod returning_order;
 mod returning_star;
 mod roles_privileges;
 mod row_lock_waits;

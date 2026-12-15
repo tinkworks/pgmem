@@ -1,0 +1,39 @@
+# RETURNING order of UPDATE ... FROM and DELETE ... USING (#322). Postgres drives the join
+# from an ORDER BY ... LIMIT subquery (nested loop over the target's primary key), so rows
+# come back in the subquery's order, not the heap's (2, 4).
+statement ok
+CREATE TABLE ro_job (id int PRIMARY KEY, priority int NOT NULL, due bool NOT NULL, state text NOT NULL DEFAULT 'queued')
+
+statement ok
+INSERT INTO ro_job (id, priority, due) VALUES (1, 9, false), (2, 5, true), (3, 1, true), (4, 7, true)
+
+query
+UPDATE ro_job SET state = 'running' FROM (SELECT id FROM ro_job WHERE due ORDER BY priority DESC LIMIT 2) next WHERE ro_job.id = next.id RETURNING ro_job.id, ro_job.state
+----
+id:int4 | state:text
+4 | running
+2 | running
+
+query
+WITH next AS (SELECT id FROM ro_job WHERE due AND state = 'running' ORDER BY priority DESC, id LIMIT 2 FOR UPDATE SKIP LOCKED) UPDATE ro_job SET state = 'done' FROM next WHERE ro_job.id = next.id RETURNING ro_job.id
+----
+id:int4
+4
+2
+
+query
+DELETE FROM ro_job USING (SELECT id FROM ro_job ORDER BY priority LIMIT 3) next WHERE ro_job.id = next.id RETURNING ro_job.id
+----
+id:int4
+3
+2
+4
+
+query
+SELECT id FROM ro_job ORDER BY id
+----
+id:int4
+1
+
+statement ok
+DROP TABLE ro_job
