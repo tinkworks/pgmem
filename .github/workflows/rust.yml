@@ -184,10 +184,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: cargo-deny
       - run: cargo deny --locked check
+      - name: lock-rules
+        if: github.event_name == 'pull_request'
+        env:
+          VERSION: 0.5.0
+          SHA256: 2e0c785d12cff11d150193c29d9baa69861f9a5922c7b51f4b003fe1ea442ee4
+        run: |
+          archive="lock-rules-x86_64-unknown-linux-musl-v$VERSION.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/kaeawc/lock-rules/releases/download/v$VERSION/$archive"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" lock-rules
+          "$RUNNER_TEMP/lock-rules" --base HEAD^1 --lock Cargo.lock --lock clients/rust/Cargo.lock --warn duplicate --warn source --github
 
   # Every test against pgmem: unit tests in each crate plus the integration suite.
   test:
