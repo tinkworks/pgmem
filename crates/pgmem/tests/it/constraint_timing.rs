@@ -106,15 +106,30 @@ fn failed_deferred_check_and_savepoint_restore_transaction_state() {
 fn successful_deferred_check_preserves_repeatable_read_snapshot() {
     let (db, mut a) = fk_setup();
     let mut b = db.connect();
-    a.batch_execute("CREATE TABLE observed (id int PRIMARY KEY, value int); INSERT INTO observed VALUES (1, 10), (2, 20)")
+    a.batch_execute("CREATE TABLE observed (id int PRIMARY KEY, value int); INSERT INTO observed VALUES (1, 10), (2, 20); INSERT INTO parent VALUES (40)")
         .expect("setup observed");
     a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("begin");
     assert_eq!(rows(&mut a, "SELECT value FROM observed WHERE id = 2"), [["20"]]);
     a.batch_execute("INSERT INTO observed VALUES (3, 30); INSERT INTO child VALUES (12, 40)").expect("own writes");
-    b.batch_execute("UPDATE observed SET value = 200 WHERE id = 2; INSERT INTO parent VALUES (40)").expect("concurrent changes");
+    b.batch_execute("UPDATE observed SET value = 200 WHERE id = 2").expect("concurrent change");
     a.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").expect("check succeeds");
     assert_eq!(rows(&mut a, "SELECT id, value FROM observed ORDER BY id"), [["1", "10"], ["2", "20"], ["3", "30"]]);
     a.batch_execute("COMMIT").expect("commit");
+}
+
+#[test]
+fn repeatable_read_deferred_check_uses_transaction_snapshot() {
+    let (db, mut a) = fk_setup();
+    let mut b = db.connect();
+    a.batch_execute("CREATE TABLE observed (id int PRIMARY KEY, value int); INSERT INTO observed VALUES (1, 10)")
+        .expect("setup observed");
+    a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("begin");
+    assert_eq!(rows(&mut a, "SELECT value FROM observed WHERE id = 1"), [["10"]]);
+    a.batch_execute("INSERT INTO child VALUES (41, 40)").expect("deferred child");
+    b.batch_execute("INSERT INTO parent VALUES (40)").expect("concurrent parent");
+    let e = expect_code(a.batch_execute("SET CONSTRAINTS ALL IMMEDIATE"), "23503");
+    assert_eq!(message(&e), "insert or update on table \"child\" violates foreign key constraint \"child_parent_id_fkey\"");
+    a.batch_execute("ROLLBACK").expect("rollback");
 }
 
 #[test]
