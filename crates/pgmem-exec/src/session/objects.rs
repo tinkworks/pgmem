@@ -304,11 +304,15 @@ impl Session {
         // included), and the transaction's own reads come back on every exit.
         let enter = |s: &mut Self| {
             if let (Some(snap), Some(txn)) = (&snapshot, s.txn.as_mut()) {
+                // The cursor snapshot guard does not nest: FETCH runs only at session level
+                // (PL/pgSQL cursors aren't parsed), so no snapshot is already entered.
+                debug_assert!(!txn.in_entered_snapshot(), "cursor snapshot guard nested (FETCH at session level only)");
                 txn.enter_snapshot(snap.clone());
             }
         };
         let leave = |s: &mut Self| {
-            if let Some(txn) = s.txn.as_mut() {
+            // Only leave when `enter` did, so a fresh cursor cannot pop an outer snapshot.
+            if let (Some(_), Some(txn)) = (&snapshot, s.txn.as_mut()) {
                 txn.leave_snapshot();
             }
         };

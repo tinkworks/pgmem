@@ -928,6 +928,12 @@ impl Txn {
             Some(Box::new(CursorRead { base: snap.base, changes: snap.changes, saved_base, saved_frozen, saved_cursor, rerun: false }));
     }
 
+    /// Whether a snapshot is currently entered with [`Txn::enter_snapshot`]: reads see that
+    /// entered snapshot until the matching [`Txn::leave_snapshot`].
+    pub fn in_entered_snapshot(&self) -> bool {
+        self.cursor_read.is_some()
+    }
+
     /// Ends [`Txn::enter_snapshot`]: reads see what they saw before it. Call on every exit.
     pub fn leave_snapshot(&mut self) {
         self.settle();
