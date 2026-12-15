@@ -1362,6 +1362,96 @@ fn long_partition_index_names() {
     );
 }
 
+/// A partition's copy of an expression index is named after the partition's table and the
+/// index's keys/expressions (Postgres' `DefineIndex` / `AttachPartitionEnsureIndexes`), whether
+/// the partition is created, attached, or exists before the parent index (#309).
+#[test]
+fn expression_index_partition_copy_names() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE INDEX ON t (lower(v));
+         CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (1) TO (10);
+         CREATE TABLE t_2 (id int NOT NULL, v text);
+         ALTER TABLE t ATTACH PARTITION t_2 FOR VALUES FROM (10) TO (20)",
+    )
+    .expect("repro");
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('t_1'::regclass, 't_2'::regclass) ORDER BY 1"),
+        [["t_1_lower_idx"], ["t_2_lower_idx"]]
+    );
+
+    // Multi-key, parenthesized non-function expressions, mixed column/expression keys, INCLUDE.
+    c.batch_execute(
+        "CREATE TABLE m (id int NOT NULL, v text, w text) PARTITION BY RANGE (id);
+         CREATE INDEX ON m (lower(v), upper(w));
+         CREATE INDEX ON m ((v || w));
+         CREATE INDEX ON m (v, lower(w));
+         CREATE INDEX ON m (lower(w)) INCLUDE (v);
+         CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM (1) TO (10)",
+    )
+    .expect("multi");
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'm_1'::regclass ORDER BY 1"),
+        [["m_1_expr_idx"], ["m_1_lower_upper_idx"], ["m_1_lower_v_idx"], ["m_1_v_lower_idx"]]
+    );
+
+    // An explicit parent index name does not name the partition copies.
+    c.batch_execute(
+        "CREATE TABLE e (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE INDEX my_explicit_name ON e (lower(v));
+         CREATE TABLE e_1 PARTITION OF e FOR VALUES FROM (1) TO (10);
+         CREATE TABLE e_2 (id int NOT NULL, v text);
+         ALTER TABLE e ATTACH PARTITION e_2 FOR VALUES FROM (10) TO (20)",
+    )
+    .expect("explicit");
+    assert_eq!(rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'e'::regclass"), [["my_explicit_name"]]);
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('e_1'::regclass, 'e_2'::regclass) ORDER BY 1"),
+        [["e_1_lower_idx"], ["e_2_lower_idx"]]
+    );
+
+    // A taken copy name gets the uniqueness suffix.
+    c.batch_execute(
+        "CREATE TABLE d (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE INDEX ON d (lower(v));
+         CREATE TABLE d_1 (id int NOT NULL, v text);
+         CREATE INDEX d_1_lower_idx ON d_1 (id);
+         ALTER TABLE d ATTACH PARTITION d_1 FOR VALUES FROM (1) TO (10)",
+    )
+    .expect("collision");
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'd_1'::regclass ORDER BY 1"),
+        [["d_1_lower_idx"], ["d_1_lower_idx1"]]
+    );
+
+    // Creating the parent index after partitions exist recurses with the same naming.
+    c.batch_execute(
+        "CREATE TABLE a (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE a_1 PARTITION OF a FOR VALUES FROM (1) TO (10);
+         CREATE TABLE a_2 PARTITION OF a FOR VALUES FROM (10) TO (20);
+         CREATE INDEX ON a (lower(v));
+         CREATE INDEX ON a ((v || 'x'))",
+    )
+    .expect("after");
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('a_1'::regclass, 'a_2'::regclass) ORDER BY 1"),
+        [["a_1_expr_idx"], ["a_1_lower_idx"], ["a_2_expr_idx"], ["a_2_lower_idx"]]
+    );
+
+    // A unique index (not a constraint) uses the `_idx` label too.
+    c.batch_execute(
+        "CREATE TABLE u (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE UNIQUE INDEX ON u (id, v);
+         CREATE TABLE u_1 PARTITION OF u FOR VALUES FROM (1) TO (10)",
+    )
+    .expect("unique");
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('u'::regclass, 'u_1'::regclass) ORDER BY 1"),
+        [["u_1_id_v_idx"], ["u_id_v_idx"]]
+    );
+}
+
 /// The copy of a foreign key referencing a partitioned table that each partition gets is
 /// `<constraint>_<n>`, the constraint name cut to make room; violations name it.
 #[test]

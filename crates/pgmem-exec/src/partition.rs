@@ -633,18 +633,25 @@ fn partitioned_parent(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<(Ar
     Ok((parent, key))
 }
 
-/// Index name for a partition's copy of a parent index (`<partition>_pkey`, `_key`, `_idx`).
-fn partition_index_name(catalog: &Catalog, table: &TableDef, idx: &IndexDef, taken: &[String]) -> String {
-    let cols: Vec<&str> =
-        if idx.columns.is_empty() { vec!["expr"] } else { idx.columns.iter().map(|c| table.columns[*c].name.as_str()).collect() };
-    let (cols, label): (&[&str], _) = if idx.primary {
-        (&[], "pkey")
-    } else if idx.unique {
-        (&cols, "key")
+/// Index name for a partition's copy of a parent index (`<partition>_pkey`, `_key`, `_idx`),
+/// derived from its keys and `INCLUDE` columns as `CREATE INDEX` names its own.
+fn partition_index_name(catalog: &Catalog, parent: &TableDef, table: &TableDef, idx: &IndexDef, taken: &[String]) -> String {
+    let keys: Vec<String> = if idx.exprs.is_empty() {
+        idx.columns.iter().map(|c| table.columns[*c].name.clone()).collect()
     } else {
-        (&cols, "idx")
+        idx.exprs.iter().map(crate::bind::like_key_name).collect()
     };
-    catalog.choose_relation_name(&table.schema, &table.name, cols, label, taken)
+    let include: Vec<String> = idx.include.iter().map(|c| table.columns[*c].name.clone()).collect();
+    let names = crate::bind::ddl::index_name_columns(keys, &include);
+    let cols: Vec<&str> = if idx.primary { Vec::new() } else { names.iter().map(String::as_str).collect() };
+    let label = if idx.primary {
+        "pkey"
+    } else if crate::partition_index::is_constraint_index(parent, idx) {
+        "key"
+    } else {
+        "idx"
+    };
+    catalog.choose_relation_name(&table.schema, &table.name, &cols, label, taken)
 }
 
 /// Copies the parent's indexes (and their key constraints) to a partition whose slots map
@@ -668,7 +675,7 @@ fn clone_indexes(
         }
         let Some(columns) = idx.columns.iter().map(|c| slot_of(*c)).collect::<Option<Vec<usize>>>() else { continue };
         let Some(include) = idx.include.iter().map(|c| slot_of(*c)).collect::<Option<Vec<usize>>>() else { continue };
-        let name = partition_index_name(catalog, part, &IndexDef { columns: columns.clone(), ..idx.clone() }, &taken);
+        let name = partition_index_name(catalog, parent, part, &IndexDef { columns: columns.clone(), ..idx.clone() }, &taken);
         taken.push(name.clone());
         links.push((name.clone(), idx.oid));
         let constraint = parent.constraints.iter().find(|c| c.name == idx.name).cloned();
