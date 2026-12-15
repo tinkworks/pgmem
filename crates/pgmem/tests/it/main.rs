@@ -131,6 +131,7 @@ mod regrole_default_acl;
 mod reloptions;
 mod returning_star;
 mod roles_privileges;
+mod row_lock_waits;
 mod row_security;
 mod row_types;
 mod savepoint;

@@ -4,9 +4,10 @@
 //! conflicts with itself; exclusive conflicts with anything another session holds, shared
 //! only with another session's exclusive.
 
+use crate::wait::{WaitGraph, WaitKind, WaitLimits, wait_until_free};
+use pgmem_types::SqlResult;
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 /// `pg_locks`' identification of an advisory lock: a bigint key is (high, low, 1), a pair of
 /// int4 keys is (first, second, 2).
@@ -67,28 +68,18 @@ impl AdvisoryLocks {
         true
     }
 
-    /// `pg_advisory_*lock*`: waits until the lock can be taken (`timeout`: `lock_timeout`).
-    /// Returns false when the wait timed out.
-    pub fn lock(&self, key: AdvisoryKey, pid: i32, shared: bool, xact: bool, timeout: Option<Duration>) -> bool {
-        let deadline = timeout.map(|d| Instant::now() + d);
-        let mut t = self.lock_table();
-        loop {
-            let holders = t.entry(key).or_default();
-            if !conflicts(holders, pid, shared) {
-                Self::grant(holders, pid, shared, xact);
-                return true;
-            }
-            t = match deadline {
-                None => self.released.wait(t).unwrap_or_else(PoisonError::into_inner),
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return false;
-                    }
-                    self.released.wait_timeout(t, d - now).unwrap_or_else(PoisonError::into_inner).0
-                }
-            };
-        }
+    /// `pg_advisory_*lock*`: waits until the lock can be taken, within `limits`
+    /// (`lock_timeout`, deadlock detection with the row locks in `graph`).
+    pub fn lock(&self, key: AdvisoryKey, pid: i32, shared: bool, xact: bool, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
+        let blockers = |t: &mut HashMap<AdvisoryKey, Vec<Holder>>| -> (Vec<i32>, String) {
+            let hs = t.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let pids: Vec<i32> = hs.iter().filter(|h| h.pid != pid && (!shared || !h.shared)).map(|h| h.pid).collect();
+            let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
+            (pids, format!("{mode} on advisory lock [0,{},{},{}]", key.0, key.1, key.2))
+        };
+        let (mut t, _) = wait_until_free(self.lock_table(), &self.released, graph, pid, WaitKind::Advisory, limits, blockers)?;
+        Self::grant(t.entry(key).or_default(), pid, shared, xact);
+        Ok(())
     }
 
     /// `pg_advisory_unlock[_shared]`: releases one session-level hold; false if none.

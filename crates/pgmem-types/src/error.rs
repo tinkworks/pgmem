@@ -381,6 +381,10 @@ pub mod code {
     pub const UNSAFE_NEW_ENUM_VALUE_USAGE: &str = "55P04";
     pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";
     pub const DEADLOCK_DETECTED: &str = "40P01";
+    /// pgmem-internal, never sent to a client: a READ COMMITTED statement met a row (or a
+    /// unique key) a concurrent transaction changed, and the session reruns it on a fresh
+    /// snapshot. Exception handlers do not catch it.
+    pub const STATEMENT_RESTART: &str = "Z9001";
     pub const SYNTAX_ERROR: &str = "42601";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
     pub const CANNOT_COERCE: &str = "42846";

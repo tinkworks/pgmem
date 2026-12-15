@@ -1,39 +1,33 @@
 //! Unique indexes under concurrent transactions (#317): full, partial (`WHERE`) and expression
 //! unique indexes keep one row per key however many sessions insert it at once.
 //!
-//! Postgres makes the second inserter of a key wait for the first, then fail with 23505 (or,
-//! with ON CONFLICT, skip or update). pgmem never blocks: every insert goes through and the
-//! later COMMITs fail with 23505 instead. On pgmem each session therefore inserts, waits for
-//! the others to have inserted too, and only then commits, so every commit races. On Postgres
-//! that wait would deadlock with the blocked inserts, so the sessions only start together.
+//! The second inserter of a key waits for the first (#318), then fails with 23505 at its
+//! INSERT, or with ON CONFLICT skips or updates, on pgmem as on Postgres. The sessions start
+//! together and each commits once its INSERT returns.
 
 use crate::support::{TestDb, expect_code, message, setup, sqlstate};
 use std::sync::Barrier;
 
 const SESSIONS: usize = 8;
 
-/// What one session saw: success, or the SQLSTATE and message of its INSERT or COMMIT.
+/// What one session saw: success, or the SQLSTATE and message of its INSERT (a failed INSERT
+/// aborts the transaction, so its COMMIT only rolls back).
 type Outcome = Result<(), (String, String)>;
 
 /// Runs `stmt` in its own transaction on `SESSIONS` connections at once.
 fn race(db: &TestDb, stmt: &str) -> Vec<Outcome> {
     let start = Barrier::new(SESSIONS);
-    let inserted = Barrier::new(SESSIONS);
-    let pgmem = !db.is_real_postgres();
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..SESSIONS)
             .map(|_| {
-                let (start, inserted) = (&start, &inserted);
+                let start = &start;
                 s.spawn(move || {
                     let mut c = db.connect();
                     c.batch_execute("BEGIN").expect("BEGIN");
                     start.wait();
-                    let insert = c.batch_execute(stmt);
-                    if pgmem {
-                        inserted.wait();
-                    }
-                    let commit = c.batch_execute("COMMIT");
-                    insert.and(commit).map_err(|e| (sqlstate(&e), message(&e)))
+                    let insert = c.batch_execute(stmt).map_err(|e| (sqlstate(&e), message(&e)));
+                    c.batch_execute("COMMIT").expect("COMMIT");
+                    insert
                 })
             })
             .collect();
@@ -90,9 +84,8 @@ fn concurrent_inserts_outside_the_predicate_all_commit() {
     assert_eq!(count(&mut c, "SELECT count(*) FROM u"), SESSIONS as i64);
 }
 
-/// ON CONFLICT on a partial unique index keeps one row. Postgres makes every caller wait and
-/// then skip or update, so all succeed; pgmem's losers fail at COMMIT with 23505 until writers
-/// wait (#318).
+/// ON CONFLICT on a partial unique index keeps one row: every caller waits for the inserter,
+/// then skips or updates, so all succeed.
 #[test]
 fn concurrent_on_conflict_on_a_partial_unique_index_keeps_one_row() {
     let (db, mut c) = setup();
@@ -103,15 +96,8 @@ fn concurrent_on_conflict_on_a_partial_unique_index_keeps_one_row() {
     c.batch_execute("DELETE FROM u").expect("DELETE");
     let update = race(&db, "INSERT INTO u (k) VALUES (1) ON CONFLICT (k) WHERE k IS NOT NULL DO UPDATE SET n = u.n + 1");
     assert_eq!(count(&mut c, "SELECT count(*) FROM u"), 1);
-    let n = count(&mut c, "SELECT n::int8 FROM u");
-    if db.is_real_postgres() {
-        assert!(nothing.iter().chain(&update).all(Result::is_ok), "{nothing:?} {update:?}");
-        assert_eq!(n, SESSIONS as i64);
-    } else {
-        assert_one_winner(&nothing, "u_k_live");
-        assert_one_winner(&update, "u_k_live");
-        assert_eq!(n, 1);
-    }
+    assert!(nothing.iter().chain(&update).all(Result::is_ok), "{nothing:?} {update:?}");
+    assert_eq!(count(&mut c, "SELECT n::int8 FROM u"), SESSIONS as i64);
 }
 
 /// Pin: in one session a partial unique index fails the INSERT itself, with Postgres' detail,

@@ -61,8 +61,28 @@ transactional. COMMIT replays the overlay onto the latest committed state under 
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
-- Conflicts are per row: committing a delete/update of a row another transaction already
-  changed fails with `40001` (where Postgres would have waited on the row lock).
+- Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
+  lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
+  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. A second inserter of a unique key
+  another transaction has not committed waits for it too (an in-flight key table, since other
+  transactions' inserts are invisible), then fails with `23505` at the INSERT or takes its ON
+  CONFLICT path. Waits block the session's thread (`block_in_place` on the wire server); on a
+  current-thread runtime a wait fails at once (`0A000`) instead of hanging.
+- One wait-for graph covers row locks, in-flight keys and advisory locks. As in Postgres, a
+  waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
+  if it is in a cycle. `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  An error releases the locks taken since the latest savepoint (all without one) at once.
+- After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
+  change to the row. READ COMMITTED reruns the statement instead: its row changes are undone
+  (a per-statement undo log; its locks are kept) and it runs again on a fresh snapshot. This
+  stands in for Postgres' EvalPlanQual, which re-checks only the row it waited for against the
+  newest version and keeps the rest of the statement's snapshot. **Known difference:** the
+  rerun also sees rows committed while it waited (pinned by
+  `row_lock_waits::a_restarted_statement_sees_rows_committed_while_it_waited`), and notices or
+  `nextval` calls of the first run happen again. A statement whose changes the log cannot undo
+  (DDL, TRUNCATE, savepoints, writes made by functions it called) fails with `40001`.
+- COMMIT still re-checks deleted rows and unique keys against the latest committed state, as a
+  backstop for writers that take no row lock.
 - Savepoints snapshot the overlay; sequences are non-transactional, as in Postgres.
 - Tables keep dropped columns' slots and give added columns a "missing" value (Postgres'
   `attisdropped` / `attmissingval`), so ADD/DROP COLUMN don't rewrite rows.

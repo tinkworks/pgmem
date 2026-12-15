@@ -5,10 +5,11 @@ use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
 use pgmem_catalog::{ConstraintKind, Oid, Relation};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
-use pgmem_storage::{Database, Isolation, Txn};
+use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 mod copy;
 mod objects;
@@ -275,6 +276,9 @@ pub struct Session {
     currval: HashMap<Oid, i64>,
     lastval: Option<i64>,
     pub backend_pid: i32,
+    /// Whether a statement may block waiting for another session's lock: false on a
+    /// current-thread runtime, where the holder could never run (the wait fails instead).
+    pub can_wait: bool,
     /// The connection's local and remote TCP addresses (`None` for in-process sessions).
     pub server_addr: Option<std::net::SocketAddr>,
     pub client_addr: Option<std::net::SocketAddr>,
@@ -357,6 +361,7 @@ impl Session {
             pending_checks: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
+            can_wait: true,
         }
     }
 
@@ -650,13 +655,54 @@ impl Session {
                     self.keep_on_error = keep && self.pipeline;
                 } else {
                     self.status = TxStatus::Failed;
+                    if let Some(txn) = self.txn.as_mut() {
+                        txn.release_locks_on_error();
+                    }
                 }
                 Err(e)
             }
         }
     }
 
+    /// How long the statement starting now may wait for locks: `lock_timeout`,
+    /// `deadlock_timeout` and `statement_timeout` (counted from now).
+    fn wait_limits(&self) -> WaitLimits {
+        let ms = |name: &str| self.settings.get(name).and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0);
+        WaitLimits {
+            can_wait: self.can_wait,
+            lock_timeout: ms("lock_timeout").map(Duration::from_millis),
+            deadlock_timeout: Duration::from_millis(ms("deadlock_timeout").unwrap_or(1000)),
+            statement_deadline: ms("statement_timeout").map(|t| Instant::now() + Duration::from_millis(t)),
+        }
+    }
+
+    /// Runs a statement in the open transaction. At READ COMMITTED, a statement that meets a
+    /// row (or unique key) a concurrent transaction changed is undone and rerun on a fresh
+    /// snapshot, keeping its locks: pgmem's stand-in for Postgres' EvalPlanQual re-check
+    /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        let limits = self.wait_limits();
+        loop {
+            if let Some(txn) = self.txn.as_mut() {
+                txn.set_wait_limits(limits);
+            }
+            let result = self.run_in_txn_once(stmt, param_types, params);
+            let Some(txn) = self.txn.as_mut() else { return result };
+            match result {
+                Err(e) if e.code == code::STATEMENT_RESTART => {
+                    if !txn.undo_statement() {
+                        return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+                    }
+                }
+                result => {
+                    txn.end_restartable();
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn run_in_txn_once(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         if self.txn_read_only
             && let Some(what) = self.read_only_violation(stmt)
         {
@@ -677,6 +723,7 @@ impl Session {
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
         txn.begin_statement();
+        txn.begin_restartable();
         // Temporary objects live in the session's pg_temp_N schema, created on first use.
         let temp_stmt;
         let stmt = match (stmt, &temp_schema) {

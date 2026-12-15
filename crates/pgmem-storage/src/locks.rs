@@ -1,14 +1,19 @@
 //! Row locks (`SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`, and the locks
 //! UPDATE and DELETE take) and relation locks (`LOCK TABLE`, and the locks statements take
-//! implicitly), shared by every session and owned by transactions. pgmem never waits for a lock: NOWAIT fails and SKIP LOCKED
-//! skips; without them a conflicting lock is granted anyway, and the write conflict surfaces
-//! at commit as a serialization failure.
+//! implicitly), shared by every session and owned by transactions, plus the unique keys
+//! transactions have inserted but not committed.
+//!
+//! A conflicting row lock waits for its holders' transactions to end (NOWAIT fails at once,
+//! SKIP LOCKED skips the row), as does a second inserter of an in-flight unique key; see
+//! [`crate::wait`]. Relation locks are recorded for `pg_locks` and NOWAIT but never wait.
 
 use pgmem_catalog::Oid;
+use pgmem_types::{GroupKey, SqlResult};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::RowId;
+use crate::wait::{WaitGraph, WaitKind, WaitLimits, wait_until_free};
 
 /// Row lock strengths, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,8 +56,34 @@ pub fn table_mode_name(mode: TableLockMode) -> &'static str {
     }
 }
 
-/// Row lock holders by (table, row): (owning transaction, mode).
-type RowHolders = HashMap<(Oid, RowId), Vec<(u64, RowLockMode)>>;
+/// One holder of a row lock.
+#[derive(Clone, Copy, Debug)]
+struct RowHolder {
+    owner: u64,
+    pid: i32,
+    mode: RowLockMode,
+}
+
+/// A unique key a transaction inserted and has not committed: (table, index name, key).
+pub type KeyId = (Oid, String, Vec<GroupKey>);
+
+/// Row locks and in-flight unique keys, under one mutex so one condition variable wakes
+/// every waiter when a transaction releases either.
+#[derive(Default)]
+struct RowState {
+    rows: HashMap<(Oid, RowId), Vec<RowHolder>>,
+    /// The owning transaction and its backend.
+    keys: HashMap<KeyId, (u64, i32)>,
+}
+
+/// The outcome of a row lock request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acquired {
+    /// Granted; `waited` when the request first waited for another transaction.
+    Granted { waited: bool },
+    /// Another transaction holds a conflicting lock (only for NOWAIT and SKIP LOCKED).
+    Busy,
+}
 
 /// One granted relation lock, as `pg_locks` lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +104,9 @@ struct TableLocks {
 
 #[derive(Default)]
 pub struct LockTable {
-    rows: Mutex<RowHolders>,
+    rows: Mutex<RowState>,
+    /// Signalled whenever row locks or keys are released.
+    released: Condvar,
     tables: Mutex<TableLocks>,
 }
 
@@ -88,13 +121,71 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl LockTable {
-    /// Whether another transaction holds a conflicting lock on the row.
-    pub fn row_conflict(&self, owner: u64, table: Oid, id: RowId, mode: RowLockMode) -> bool {
-        guard(&self.rows).get(&(table, id)).is_some_and(|hs| hs.iter().any(|(o, m)| *o != owner && m.conflicts(mode)))
+    /// Locks a row for transaction `owner` of backend `pid`. A conflicting lock is waited
+    /// for (`wait` = Block, within `limits`) or reported as [`Acquired::Busy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_row(
+        &self,
+        owner: u64,
+        pid: i32,
+        (table, id): (Oid, RowId),
+        mode: RowLockMode,
+        wait: crate::LockWait,
+        limits: &WaitLimits,
+        graph: &WaitGraph,
+    ) -> SqlResult<Acquired> {
+        let conflicting = |st: &mut RowState| -> (Vec<i32>, String) {
+            let hs = st.rows.get(&(table, id)).map(Vec::as_slice).unwrap_or_default();
+            let holders: Vec<&RowHolder> = hs.iter().filter(|h| h.owner != owner && h.mode.conflicts(mode)).collect();
+            let what = holders.first().map(|h| format!("ShareLock on transaction {}", h.owner)).unwrap_or_default();
+            (holders.iter().map(|h| h.pid).collect(), what)
+        };
+        let mut st = guard(&self.rows);
+        let waited = if wait == crate::LockWait::Block {
+            let (g, waited) = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, conflicting)?;
+            st = g;
+            waited
+        } else {
+            if !conflicting(&mut st).0.is_empty() {
+                return Ok(Acquired::Busy);
+            }
+            false
+        };
+        st.rows.entry((table, id)).or_default().push(RowHolder { owner, pid, mode });
+        Ok(Acquired::Granted { waited })
     }
 
-    pub fn grant_row(&self, owner: u64, table: Oid, id: RowId, mode: RowLockMode) {
-        guard(&self.rows).entry((table, id)).or_default().push((owner, mode));
+    /// Records that `owner` inserted unique key `key`, first waiting for another
+    /// transaction that inserted it to end. Returns whether it waited; false also when
+    /// `owner` already held it.
+    pub fn claim_key(&self, owner: u64, pid: i32, key: &KeyId, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<bool> {
+        let held_by_other = |st: &mut RowState| -> (Vec<i32>, String) {
+            match st.keys.get(key) {
+                Some((o, p)) if *o != owner => (vec![*p], format!("ShareLock on transaction {o}")),
+                _ => (Vec::new(), String::new()),
+            }
+        };
+        let st = guard(&self.rows);
+        let (mut st, waited) = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, held_by_other)?;
+        st.keys.entry(key.clone()).or_insert((owner, pid));
+        Ok(waited)
+    }
+
+    /// Whether `owner` holds key `key` (it claimed it before).
+    pub fn holds_key(&self, owner: u64, key: &KeyId) -> bool {
+        guard(&self.rows).keys.get(key).is_some_and(|(o, _)| *o == owner)
+    }
+
+    /// Releases keys `owner` claimed (ROLLBACK TO).
+    pub fn release_keys(&self, owner: u64, keys: &[KeyId]) {
+        let mut st = guard(&self.rows);
+        for k in keys {
+            if st.keys.get(k).is_some_and(|(o, _)| *o == owner) {
+                st.keys.remove(k);
+            }
+        }
+        drop(st);
+        self.released.notify_all();
     }
 
     pub fn table_conflict(&self, owner: u64, table: Oid, mode: TableLockMode) -> bool {
@@ -145,25 +236,35 @@ impl LockTable {
 
     /// Releases the row locks `owner` took (one entry per grant).
     pub fn release_rows(&self, owner: u64, held: &[(Oid, RowId, RowLockMode)]) {
-        let mut rows = guard(&self.rows);
+        let mut st = guard(&self.rows);
         for (t, id, mode) in held {
-            if let Some(hs) = rows.get_mut(&(*t, *id)) {
-                if let Some(i) = hs.iter().position(|(o, m)| *o == owner && m == mode) {
+            if let Some(hs) = st.rows.get_mut(&(*t, *id)) {
+                if let Some(i) = hs.iter().position(|h| h.owner == owner && h.mode == *mode) {
                     hs.remove(i);
                 }
                 if hs.is_empty() {
-                    rows.remove(&(*t, *id));
+                    st.rows.remove(&(*t, *id));
                 }
             }
         }
+        drop(st);
+        self.released.notify_all();
     }
 
-    /// Releases every lock `owner` holds (transaction end).
-    pub fn release_all(&self, owner: u64) {
-        guard(&self.rows).retain(|_, hs| {
-            hs.retain(|(o, _)| *o != owner);
+    /// Releases every lock and key `owner` (a transaction of backend `pid`) holds:
+    /// transaction end.
+    pub fn release_all(&self, owner: u64, pid: i32, graph: &WaitGraph) {
+        let mut st = guard(&self.rows);
+        st.rows.retain(|_, hs| {
+            hs.retain(|h| h.owner != owner);
             !hs.is_empty()
         });
+        st.keys.retain(|_, (o, _)| *o != owner);
+        // Before waking anyone: a waiter checking for a deadlock must not see this
+        // transaction as a blocker any more.
+        graph.transaction_ended(pid);
+        drop(st);
+        self.released.notify_all();
         let mut t = guard(&self.tables);
         t.by_owner.remove(&owner);
         t.by_relation.retain(|_, hs| {
@@ -212,7 +313,7 @@ mod tests {
         t.release_tables_from(1, mark);
         assert_eq!(t.relation_locks(), vec![RelationLock { relation: 100, pid: 10, mode: 5 }]);
         assert!(!t.table_conflict(2, 100, 1));
-        t.release_all(1);
+        t.release_all(1, 10, &WaitGraph::default());
         assert!(t.relation_locks().is_empty());
     }
 }

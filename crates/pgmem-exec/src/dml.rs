@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub(crate) mod commit_unique;
 mod exclusion;
 mod indexed;
+mod key_wait;
 
 use crate::functions::Exec;
 use crate::triggers::{self, Event};
@@ -879,6 +880,20 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             check_uniques(&plan.rules, &final_rows, &changed, &ctx)?;
         }
+        // ON CONFLICT DO UPDATE locks the row it updates, waiting for a concurrent holder.
+        for e in &effects {
+            if let Effect::Update(id, old, new) = e {
+                ctx.txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?;
+            }
+        }
+        let claimed: Vec<(&Row, Option<&Row>)> = effects
+            .iter()
+            .map(|e| match e {
+                Effect::Insert(row) => (row, None),
+                Effect::Update(_, old, new) => (new, Some(old)),
+            })
+            .collect();
+        key_wait::claim(&plan.rules, &claimed, &ctx)?;
     }
     // Phase 2: apply.
     let mut count = 0u64;
@@ -1060,10 +1075,12 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
     for (id, old, new) in &changes {
-        // FOR UPDATE when a unique key changes, else FOR NO KEY UPDATE (as Postgres' UPDATE).
-        let key_changed = plan.rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
-        let mode = if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate };
-        txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
+        txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?;
+    }
+    {
+        let ctx = EvalCtx::new(txn, params, env, state);
+        let claimed: Vec<(&Row, Option<&Row>)> = changes.iter().map(|(_, old, new)| (new, Some(old))).collect();
+        key_wait::claim(&plan.rules, &claimed, &ctx)?;
     }
     for (id, old, new) in changes {
         old_versions.push(old);
@@ -1079,6 +1096,13 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     }
     trig.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
+}
+
+/// The row lock an UPDATE takes: FOR UPDATE when a unique key changes, else FOR NO KEY
+/// UPDATE (as Postgres' UPDATE).
+fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
+    let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
+    if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
 }
 
 pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {

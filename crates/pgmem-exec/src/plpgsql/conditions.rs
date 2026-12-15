@@ -109,6 +109,9 @@ pub fn condition_code(name: &str) -> Option<&'static str> {
 /// catches everything but cancellation and assertion failures; a class code (`22000`)
 /// catches its class.
 pub fn condition_matches(cond: &str, sqlstate: &str) -> bool {
+    if sqlstate == pgmem_types::code::STATEMENT_RESTART {
+        return false;
+    }
     if cond == "others" {
         return sqlstate != "57014" && sqlstate != "P0004";
     }
