@@ -905,34 +905,17 @@ fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog:
             ]);
             'd'
         }
-        TypeDefKind::Domain { base, typmod, not_null, default, ndims, .. } => {
+        TypeDefKind::Domain { base, typmod, not_null, default, typdefault, ndims, .. } => {
             let (len, byval, align, storage, _) = type_storage(base);
             // A domain over a domain inherits/copies its default expression cooked to the
             // ultimate base type (Postgres' CoerceToDomain is transparent in ruleutils), so
             // `'sad'` on `b_mood AS a_mood AS app.mood` prints `'sad'::app.mood`, not
             // `'sad'::public.a_mood`.
-            let default_base = base.base();
             // I/O functions come from the ultimate (non-domain) base type.
             let b = builtin_type(base.base().oid());
             let fname = |i: usize, fallback: &str| b.as_ref().map_or_else(|| fallback.to_owned(), |b| b.field(i).to_owned());
-            let default_text = default.as_ref().and_then(|d| {
-                let empty = pgmem_catalog::TableDef {
-                    oid: 0,
-                    schema: String::new(),
-                    name: String::new(),
-                    columns: vec![],
-                    constraints: vec![],
-                    indexes: vec![],
-                    matview: None,
-                    unlogged: false,
-                    replident: 'd',
-                    reloptions: Vec::new(),
-                };
-                let mut col = pgmem_catalog::ColumnDef::new("value", default_base.clone());
-                col.typmod = *typmod;
-                col.default = Some(d.clone());
-                crate::deparse::deparse_default(catalog, &empty, &col).ok().flatten()
-            });
+            let default_text =
+                default.as_ref().and_then(|d| crate::deparse::deparse_domain_default(catalog, base, *typmod, d).ok().flatten());
             vals.extend([
                 ("typlen", Value::Int2(len)),
                 ("typbyval", boolean(byval)),
@@ -950,10 +933,11 @@ fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog:
                 ("typtypmod", Value::Int4(*typmod)),
                 ("typndims", Value::Int4(*ndims)),
                 ("typcollation", oid(collation)),
-                // `pg_get_expr(typdefaultbin, 0)` prints the default the way `typdefault` has it
-                // (pgmem's node trees are their deparsed text, as `pg_attrdef.adbin` is).
-                ("typdefaultbin", default_text.clone().map_or(Value::Null, Value::Text)),
-                ("typdefault", default_text.map_or(Value::Null, Value::Text)),
+                // `pg_get_expr(typdefaultbin, 0)` deparses under the reading search_path
+                // (pgmem's node trees are their deparsed text, as `pg_attrdef.adbin` is);
+                // `typdefault` is the text stored when the default was set.
+                ("typdefaultbin", default_text.map_or(Value::Null, Value::Text)),
+                ("typdefault", typdefault.clone().map_or(Value::Null, Value::Text)),
             ]);
             align
         }

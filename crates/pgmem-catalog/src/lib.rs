@@ -586,6 +586,10 @@ pub enum TypeDefKind {
         typmod: i32,
         not_null: bool,
         default: Option<Expr>,
+        /// `typdefault`: the default's text as written by the statement that set it (under
+        /// that statement's search_path); renames and later search_path changes do not alter
+        /// it, but `typdefaultbin` deparses `default` under the reading session's path.
+        typdefault: Option<String>,
         checks: Vec<DomainCheck>,
         /// `typcollation`: the `COLLATE` given, else the base type's (0 for a base type
         /// without collations).

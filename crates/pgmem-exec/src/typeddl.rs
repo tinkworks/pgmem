@@ -99,18 +99,23 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
             pgmem_types::ErrorRef::Type(cd.ty.schema.iter().chain([&cd.ty.name]).cloned().collect::<Vec<_>>().join("."))
         })
     })?;
-    if let Some(d) = &cd.default {
-        validate_default(binder, d, &base, typmod)?;
-    }
-    // A domain over a domain starts with a copy of the base domain's default (DefineDomain
-    // copies typdefaultbin); later changes to the base's default do not reach it.
-    let default = cd.default.clone().or_else(|| match &base {
-        Type::Domain(inner) => match binder.catalog.type_by_oid(*inner).map(|t| &t.kind) {
-            Some(TypeDefKind::Domain { default, .. }) => default.clone(),
-            _ => None,
+    let (default, typdefault) = match &cd.default {
+        Some(d) => {
+            validate_default(binder, d, &base, typmod)?;
+            let text = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, d).ok().flatten();
+            (Some(d.clone()), text)
+        }
+        // A domain over a domain starts with a copy of the base domain's default (DefineDomain
+        // copies typdefaultbin and typdefault text); later changes to the base's default do not
+        // reach it.
+        None => match &base {
+            Type::Domain(inner) => match binder.catalog.type_by_oid(*inner).map(|t| &t.kind) {
+                Some(TypeDefKind::Domain { default, typdefault, .. }) => (default.clone(), typdefault.clone()),
+                _ => (None, None),
+            },
+            _ => (None, None),
         },
-        _ => None,
-    });
+    };
     let mut checks: Vec<DomainCheck> = Vec::new();
     for (cname, expr) in &cd.checks {
         binder.bind_domain_check(expr, &base)?;
@@ -132,7 +137,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
         c.oid = cat.alloc_oid();
     }
     let ndims = i32::try_from(cd.ty.array_dims).unwrap_or(i32::MAX);
-    let kind = TypeDefKind::Domain { base, typmod, not_null: cd.not_null, default, checks, collation, ndims };
+    let kind = TypeDefKind::Domain { base, typmod, not_null: cd.not_null, default, typdefault, checks, collation, ndims };
     cat.create_type(TypeDef { oid, array_oid, schema, name, kind })?;
     Ok(tag("CREATE DOMAIN"))
 }
@@ -566,16 +571,23 @@ pub fn alter_domain(
         _ => {}
     }
     let constraints_before: Vec<Oid> = crate::catalog_views::domain_constraints(txn.catalog(), &def).iter().map(|c| c.oid).collect();
-    let TypeDefKind::Domain { base, not_null, default, checks, .. } = &mut def.kind else { return Ok(tag("ALTER DOMAIN")) };
+    let TypeDefKind::Domain { base, typmod, not_null, default, typdefault, checks, .. } = &mut def.kind else {
+        return Ok(tag("ALTER DOMAIN"));
+    };
     let base = base.clone();
+    let typmod = *typmod;
     let mut notices = Vec::new();
     let missing = |c: &str| SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{c}\" of domain \"{name}\" does not exist"));
     match &ad.action {
         ir::AlterDomainAction::SetDefault(e) => {
             validate_default(binder, e, &base, -1)?;
             *default = Some(e.clone());
+            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, e).ok().flatten();
         }
-        ir::AlterDomainAction::DropDefault => *default = None,
+        ir::AlterDomainAction::DropDefault => {
+            *default = None;
+            *typdefault = None;
+        }
         ir::AlterDomainAction::SetNotNull => {
             for (table, slot, v) in domain_values(txn, oid) {
                 if v.is_null() {
