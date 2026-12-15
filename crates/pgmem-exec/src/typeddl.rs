@@ -203,14 +203,249 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
-fn rename_type(cat: &mut Catalog, mut def: TypeDef, new: &str) -> SqlResult<()> {
+fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let schema = def.schema.clone();
-    if cat.type_by_name(&schema, new).is_some() || cat.table(&schema, new).is_some() || cat.view(&schema, new).is_some() {
-        return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{new}\" already exists")));
+    let old = def.name.clone();
+    {
+        let cat = txn.catalog();
+        if cat.type_by_name(&schema, new).is_some() || cat.table(&schema, new).is_some() || cat.view(&schema, new).is_some() {
+            return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{new}\" already exists")));
+        }
     }
-    let old = std::mem::replace(&mut def.name, new.to_owned());
-    cat.replace_type(&QualName::new(&schema, &old), def);
+    def.name = new.to_owned();
+    txn.catalog_mut().replace_type(&QualName::new(&schema, &old), def);
+    rewrite_type_refs(txn, &schema, &old, &schema, new);
     Ok(())
+}
+
+/// Postgres stores expressions resolved to type OIDs, so renames and schema moves do not
+/// invalidate them. pgmem keeps unbound IR with type names, canonicalized to schema-qualified
+/// names when stored (`usertypes::canonicalize_type_names`), so rewrite the exact schema + name
+/// (and `_name` array name) in every stored catalog expression.
+pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) {
+    let old_array = format!("_{old_name}");
+    let new_array = format!("_{new_name}");
+    rewrite_all_type_names(txn, &mut |ty| {
+        if ty.schema.as_deref() != Some(old_schema) {
+            return;
+        }
+        if ty.name == old_name {
+            ty.schema = Some(new_schema.to_owned());
+            ty.name = new_name.to_owned();
+        } else if ty.name == old_array {
+            ty.schema = Some(new_schema.to_owned());
+            ty.name = new_array.clone();
+        }
+    });
+}
+
+/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type name in the schema moves, and
+/// stored view / matview / policy search paths refer to the new schema name.
+pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
+    rewrite_all_type_names(txn, &mut |ty| {
+        if ty.schema.as_deref() == Some(old_schema) {
+            ty.schema = Some(new_schema.to_owned());
+        }
+    });
+    let replace = |path: &mut Vec<String>| -> bool {
+        let mut changed = false;
+        for s in path.iter_mut() {
+            if s == old_schema {
+                *s = new_schema.to_owned();
+                changed = true;
+            }
+        }
+        changed
+    };
+    let snapshot = txn.catalog().clone();
+    for t in snapshot.tables() {
+        let mut def = (**t).clone();
+        let mut changed = false;
+        if let Some(mv) = &mut def.matview {
+            changed |= replace(&mut mv.search_path);
+        }
+        if changed {
+            let key = def.qualified();
+            txn.catalog_mut().replace_table(&key, def);
+        }
+    }
+    for v in snapshot.views() {
+        let mut def = (**v).clone();
+        if replace(&mut def.search_path) {
+            txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
+        }
+    }
+    for p in snapshot.policies() {
+        let mut def = (**p).clone();
+        if replace(&mut def.search_path) {
+            txn.catalog_mut().put_policy(def);
+        }
+    }
+}
+
+fn visit_expr_types(e: &mut ir::Expr, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    e.walk_types_mut(f);
+}
+
+fn visit_query_types(q: &mut ir::Query, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    q.walk_types_mut(f);
+}
+
+fn rewrite_column_type_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    if let Some(e) = &mut col.default {
+        visit_expr_types(e, f);
+    }
+    if let Some(e) = &mut col.generated {
+        visit_expr_types(e, f);
+    }
+}
+
+fn rewrite_table_constraint_type_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    match &mut con.kind {
+        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_types(expr, f),
+        pgmem_catalog::ConstraintKind::Exclude { elements, predicate, .. } => {
+            for (e, _) in elements {
+                visit_expr_types(e, f);
+            }
+            if let Some(p) = predicate {
+                visit_expr_types(p, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_index_type_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    for e in &mut idx.exprs {
+        visit_expr_types(e, f);
+    }
+    if let Some(p) = &mut idx.predicate {
+        visit_expr_types(p, f);
+    }
+}
+
+fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = table.clone();
+    for col in &mut def.columns {
+        rewrite_column_type_names(col, f);
+    }
+    for con in &mut def.constraints {
+        rewrite_table_constraint_type_names(con, f);
+    }
+    for idx in &mut def.indexes {
+        rewrite_index_type_names(idx, f);
+    }
+    if let Some(mv) = &mut def.matview {
+        visit_query_types(&mut mv.query, f);
+    }
+    if def != *table {
+        let key = def.qualified();
+        txn.catalog_mut().replace_table(&key, def);
+    }
+    if let Some(pk) = snapshot.partition_key(table.oid) {
+        let mut key = pk.clone();
+        for part in &mut key.parts {
+            if let pgmem_catalog::PartitionKeyPart::Expr(e) = part {
+                visit_expr_types(e, f);
+            }
+        }
+        if key != *pk {
+            txn.catalog_mut().set_partition_key(table.oid, Some(key));
+        }
+    }
+}
+
+fn rewrite_view_type_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = view.clone();
+    visit_query_types(&mut def.query, f);
+    if def != *view {
+        txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
+    }
+}
+
+fn rewrite_type_def_type_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = original.clone();
+    if let TypeDefKind::Domain { default, checks, .. } = &mut def.kind {
+        if let Some(e) = default {
+            visit_expr_types(e, f);
+        }
+        for c in checks {
+            visit_expr_types(&mut c.expr, f);
+        }
+    }
+    if def != *original {
+        txn.catalog_mut().replace_type(&QualName::new(&def.schema, &def.name), def);
+    }
+}
+
+fn rewrite_function_type_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = func.clone();
+    for arg in &mut def.args {
+        if let Some(e) = &mut arg.default {
+            visit_expr_types(e, f);
+        }
+    }
+    if def != *func {
+        txn.catalog_mut().put_function(def);
+    }
+}
+
+fn rewrite_policy_type_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = policy.clone();
+    if let Some(e) = &mut def.using {
+        visit_expr_types(e, f);
+    }
+    if let Some(e) = &mut def.with_check {
+        visit_expr_types(e, f);
+    }
+    if def != *policy {
+        txn.catalog_mut().put_policy(def);
+    }
+}
+
+fn rewrite_statistics_type_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = stats.clone();
+    for e in &mut def.exprs {
+        visit_expr_types(e, f);
+    }
+    if def != *stats {
+        txn.catalog_mut().put_statistics(def);
+    }
+}
+
+fn rewrite_trigger_type_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let mut def = trigger.clone();
+    if let Some(w) = &mut def.when {
+        visit_expr_types(w, f);
+    }
+    if def != *trigger {
+        txn.catalog_mut().put_trigger(def);
+    }
+}
+
+fn rewrite_all_type_names(txn: &mut Txn, f: &mut dyn FnMut(&mut ir::TypeName)) {
+    let snapshot = txn.catalog().clone();
+    for t in snapshot.tables() {
+        rewrite_table_type_names(txn, t, &snapshot, f);
+    }
+    for v in snapshot.views() {
+        rewrite_view_type_names(txn, v, f);
+    }
+    for t in snapshot.types() {
+        rewrite_type_def_type_names(txn, t, f);
+    }
+    for func in snapshot.functions() {
+        rewrite_function_type_names(txn, func, f);
+    }
+    for p in snapshot.policies() {
+        rewrite_policy_type_names(txn, p, f);
+    }
+    for s in snapshot.statistics() {
+        rewrite_statistics_type_names(txn, s, f);
+    }
+    for tr in snapshot.triggers() {
+        rewrite_trigger_type_names(txn, tr, f);
+    }
 }
 
 pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
@@ -220,6 +455,10 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
         _ => {}
     }
     let mut def = user_type(binder.catalog, &at.name)?;
+    if let ir::AlterTypeAction::Rename(new) = &at.action {
+        rename_type(txn, def, new)?;
+        return Ok(tag("ALTER TYPE"));
+    }
     let name = def.name.clone();
     let mut notices = Vec::new();
     let not_enum = || SqlError::new(code::WRONG_OBJECT_TYPE, format!("{name} is not an enum"));
@@ -264,10 +503,7 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
                 .ok_or_else(|| SqlError::new(code::INVALID_PARAMETER_VALUE, format!("\"{from}\" is not an existing enum label")))?;
             l.label.clone_from(to);
         }
-        ir::AlterTypeAction::Rename(new) => {
-            rename_type(cat, def, new)?;
-            return Ok(tag("ALTER TYPE"));
-        }
+        ir::AlterTypeAction::Rename(_) => unreachable!("handled above"),
         ir::AlterTypeAction::Attributes(_) | ir::AlterTypeAction::RenameAttribute { .. } => unreachable!("handled above"),
         ir::AlterTypeAction::NoOp => return Ok(tag("ALTER TYPE")),
     }
@@ -323,7 +559,7 @@ pub fn alter_domain(
     }
     match &ad.action {
         ir::AlterDomainAction::Rename(new) => {
-            rename_type(txn.catalog_mut(), def, new)?;
+            rename_type(txn, def, new)?;
             return Ok(tag("ALTER DOMAIN"));
         }
         ir::AlterDomainAction::NoOp => return Ok(tag("ALTER DOMAIN")),

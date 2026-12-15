@@ -263,7 +263,10 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
         events.join(" OR "),
         if t.for_each_row { "ROW" } else { "STATEMENT" }
     );
-    if let Some(w) = &t.when {
+    if let Some(w) = &t.when
+        && let Some(table) = catalog.table_by_oid(t.table)
+        && let Ok(w) = crate::deparse::deparse_trigger_when(catalog, table, w)
+    {
         s.push_str(&format!(" WHEN ({w})"));
     }
     let args: Vec<String> = t.args.iter().map(|a| crate::deparse::pg::quote_literal(a)).collect();
@@ -416,7 +419,14 @@ pub(super) fn is_triggers(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("event_object_schema", name(rel.schema())),
                 ("event_object_table", name(rel.name())),
                 ("action_order", int4(i64::try_from(order).unwrap_or(1))),
-                ("action_condition", t.when.as_ref().map_or(Value::Null, |w| txt(format!("({w})")))),
+                (
+                    "action_condition",
+                    t.when.as_ref().map_or(Value::Null, |w| {
+                        m.catalog.table_by_oid(t.table).map_or(Value::Null, |table| {
+                            crate::deparse::deparse_trigger_when(m.catalog, table, w).map_or(Value::Null, |w| txt(format!("({w})")))
+                        })
+                    }),
+                ),
                 ("action_statement", txt(format!("EXECUTE FUNCTION {func}()"))),
                 ("action_orientation", txt(if t.for_each_row { "ROW" } else { "STATEMENT" })),
                 ("action_timing", txt(timing_text(t.timing))),

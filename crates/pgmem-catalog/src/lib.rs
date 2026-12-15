@@ -517,8 +517,8 @@ pub struct TriggerDef {
     /// `UPDATE [OF columns]`: Some(columns) when the trigger fires on update.
     pub update: Option<Vec<String>>,
     pub for_each_row: bool,
-    /// The WHEN condition's SQL text.
-    pub when: Option<String>,
+    /// The WHEN condition (`NEW` / `OLD` over the table's columns).
+    pub when: Option<Expr>,
     pub function: Oid,
     pub args: Vec<String>,
     /// `pg_trigger.tgenabled`: 'O' fires in origin / local role, 'D' disabled, 'R' fires in
@@ -914,6 +914,16 @@ impl Catalog {
         moved(&mut self.views, old, new, |t: &mut ViewDef| t.schema = new.to_owned());
         moved(&mut self.sequences, old, new, |t: &mut SequenceDef| t.schema = new.to_owned());
         moved(&mut self.types, old, new, |t: &mut TypeDef| t.schema = new.to_owned());
+        for f in self.functions.values_mut() {
+            if f.schema == old {
+                Arc::make_mut(f).schema = new.to_owned();
+            }
+        }
+        for s in self.statistics.values_mut() {
+            if s.schema == old {
+                Arc::make_mut(s).schema = new.to_owned();
+            }
+        }
         // Foreign keys name their referenced table by schema.
         for t in self.tables.values_mut() {
             if t.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if ref_table.schema == old)) {

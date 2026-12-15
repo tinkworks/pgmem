@@ -59,6 +59,39 @@ pub fn composite_fields(oid: u32) -> Vec<Field> {
     pgmem_types::usertype::lookup(oid).map(|t| t.fields().to_vec()).unwrap_or_default()
 }
 
+/// Schema-qualifies every user-type `TypeName` in `stmt` against `catalog` and the current
+/// search path. Postgres stores expressions with resolved type OIDs, so later renames and
+/// search_path changes do not alter what a stored expression refers to; pgmem's IR keeps type
+/// names, so canonicalize them when a statement's expressions are about to be stored.
+pub(crate) fn canonicalize_type_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    stmt.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+}
+
+pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
+    expr.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+}
+
+fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
+    let Ok((resolved, _)) = crate::bind::resolve_type_name(catalog, ty) else { return };
+    let Some(schema) = user_type_schema(catalog, &resolved) else { return };
+    ty.schema = Some(schema);
+}
+
+/// The schema owning a user type or a table's row type (through arrays).
+fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
+    match ty {
+        Type::Array(elem) => user_type_schema(catalog, elem),
+        Type::Enum(oid) | Type::Domain(oid) => catalog.type_by_oid(*oid).map(|t| t.schema.clone()),
+        Type::Composite(oid) => {
+            if let Some(def) = catalog.type_by_oid(*oid) {
+                return Some(def.schema.clone());
+            }
+            catalog.tables().find(|t| rowtype_oid_of(t.oid) == *oid).map(|t| t.schema.clone())
+        }
+        _ => None,
+    }
+}
+
 /// A domain's immediate base type and typmod (which may itself be a domain).
 pub fn domain_parent(catalog: &Catalog, oid: u32) -> Option<(Type, i32)> {
     match &catalog.type_by_oid(oid)?.kind {

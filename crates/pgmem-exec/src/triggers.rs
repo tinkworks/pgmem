@@ -7,7 +7,7 @@ use crate::functions::Exec;
 use crate::plan::Row;
 use crate::plpgsql::TriggerCall;
 use crate::session::{Notice, QueryResult};
-use pgmem_catalog::{FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
+use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -72,6 +72,7 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     if func.ret != FuncReturn::Scalar(Type::Unknown) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, format!("function {} must return type trigger", ct.function)));
     }
+    let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
     let def = TriggerDef {
         oid: 0,
         name: ct.name.clone(),
@@ -82,7 +83,7 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
         truncate: ct.truncate,
         update: ct.update.clone(),
         for_each_row: ct.for_each_row,
-        when: ct.when.clone(),
+        when,
         function: func.oid,
         args: ct.args.clone(),
         enabled: 'O',
@@ -90,6 +91,25 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     };
     install(txn, def, base, ct.or_replace, false)?;
     Ok(QueryResult { tag: "CREATE TRIGGER".into(), ..Default::default() })
+}
+
+fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
+    let mut stmts = pgmem_parse::parse(&format!("SELECT {when}"))?;
+    if stmts.len() != 1 {
+        return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}")));
+    }
+    let ir::Statement::Query(query) = stmts.remove(0) else {
+        return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}")));
+    };
+    let ir::SetExpr::Select(select) = &query.body else {
+        return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}")));
+    };
+    let mut expr = match select.projection.as_slice() {
+        [ir::SelectItem::Expr { expr, .. }] => expr.clone(),
+        _ => return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}"))),
+    };
+    crate::usertypes::canonicalize_expr_type_names(&mut expr, catalog);
+    Ok(expr)
 }
 
 /// Adds `def` to relation `rel_name` (replacing a same-name trigger with OR REPLACE) and, for a
@@ -154,6 +174,56 @@ pub(crate) fn drop_partition_clones(txn: &mut Txn, part: Oid) {
     for c in clones {
         txn.catalog_mut().drop_trigger(c);
         drop_clones_of(txn, c);
+    }
+}
+
+/// Whether a trigger's WHEN expression reads `column` of `NEW` / `OLD` (or the table).
+fn when_uses_column(when: &ir::Expr, table: &str, column: &str) -> bool {
+    let mut found = false;
+    when.walk(&mut |e| {
+        if let ir::Expr::Column(parts) = e
+            && let Some(last) = parts.last()
+            && last == column
+            && (parts.len() < 2 || matches!(parts[parts.len() - 2].as_str(), "new" | "old") || parts[parts.len() - 2] == table)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn rename_when_column(when: &mut ir::Expr, table: &str, old: &str, new: &str) {
+    when.walk_mut(&mut |e| {
+        if let ir::Expr::Column(parts) = e
+            && let Some(last) = parts.last()
+            && last == old
+            && (parts.len() < 2 || matches!(parts[parts.len() - 2].as_str(), "new" | "old") || parts[parts.len() - 2] == table)
+        {
+            let i = parts.len() - 1;
+            new.clone_into(&mut parts[i]);
+        }
+    });
+}
+
+/// Trigger WHEN expressions reading a dropped column (ALTER TABLE DROP COLUMN's dependents).
+pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<TriggerDef>> {
+    let mut out: Vec<Arc<TriggerDef>> = catalog
+        .triggers()
+        .filter(|t| t.table == table.oid && t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column)))
+        .cloned()
+        .collect();
+    out.sort_by_key(|t| t.oid);
+    out
+}
+
+/// Keeps trigger WHEN expressions pointing at a renamed column (Postgres stores attnums).
+pub(crate) fn rename_column(catalog: &mut Catalog, table: Oid, table_name: &str, old: &str, new: &str) {
+    let triggers: Vec<TriggerDef> = catalog.triggers().filter(|t| t.table == table).map(|t| (**t).clone()).collect();
+    for mut def in triggers {
+        if let Some(when) = &mut def.when {
+            rename_when_column(when, table_name, old, new);
+            catalog.put_trigger(def);
+        }
     }
 }
 
@@ -355,10 +425,11 @@ pub(crate) fn fire_row(
             old: old_live.clone(),
             args: &t.args,
         };
-        if let Some(cond) = &t.when
-            && !crate::plpgsql::eval_when(cond, &call, exec)?
-        {
-            continue;
+        if let Some(cond) = &t.when {
+            let sql = crate::deparse::deparse_trigger_when(exec.txn().catalog(), table, cond)?;
+            if !crate::plpgsql::eval_when(&sql, &call, exec)? {
+                continue;
+            }
         }
         let result = crate::functions::in_function_env(f, exec, |exec| crate::plpgsql::run_trigger(f, &call, exec))
             .map_err(SqlError::without_position)?;

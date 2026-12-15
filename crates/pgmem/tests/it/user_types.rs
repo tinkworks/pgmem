@@ -575,3 +575,329 @@ fn domain_default_over_enum_on_search_path_is_unqualified() {
     // deparses under the reading session's search_path.
     assert_eq!(rows(&mut c, "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd'"), vec!["'sad'::public.mood"]);
 }
+
+/// Explicit casts to a renamed type deparse with the new name, as Postgres stores expressions
+/// by type OID. Covers table defaults (with and without the cast), CHECK constraints, index
+/// expressions, domain defaults/checks, views and composite-valued defaults.
+#[test]
+fn renamed_type_in_stored_expressions_deparses_new_name() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('sad', 'ok'); \
+         CREATE TABLE people (id integer, mood mood DEFAULT 'ok'::mood); \
+         CREATE TABLE people2 (id integer, mood mood DEFAULT 'ok'); \
+         ALTER TABLE people ADD CONSTRAINT people_chk CHECK (mood = 'ok'::mood); \
+         ALTER TABLE people2 ADD CONSTRAINT people2_chk CHECK (mood <> 'sad'::mood); \
+         CREATE INDEX people_mood_idx ON people ((mood::mood)); \
+         CREATE DOMAIN happy AS mood DEFAULT 'ok'::mood CHECK (VALUE = 'ok'::mood); \
+         CREATE DOMAIN happy2 AS mood DEFAULT 'ok'; \
+         CREATE TABLE t (m mood DEFAULT 'ok'::mood, a mood[] DEFAULT ARRAY['ok'::mood]); \
+         CREATE TYPE comp AS (a mood, b integer); \
+         CREATE TABLE comp_t (c comp DEFAULT ROW('ok'::mood, 1)); \
+         CREATE VIEW v AS SELECT 'ok'::mood AS m; \
+         CREATE VIEW v2 AS SELECT 'ok'::mood::text AS t; \
+         CREATE FUNCTION f(m mood) RETURNS mood LANGUAGE sql AS 'SELECT m'; \
+         ALTER TYPE mood RENAME TO feeling",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+             WHERE adrelid IN ('people'::regclass, 'people2'::regclass, 't'::regclass, 'comp_t'::regclass) \
+             ORDER BY 1, 2"
+        ),
+        vec!["comp_t|ROW('ok'::feeling, 1)", "people|'ok'::feeling", "people2|'ok'::feeling", "t|'ok'::feeling", "t|ARRAY['ok'::feeling]",]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conname IN ('people_chk', 'people2_chk', 'happy_check') ORDER BY 1"
+        ),
+        vec![
+            "happy_check|CHECK ((VALUE = 'ok'::feeling))",
+            "people2_chk|CHECK ((mood <> 'sad'::feeling))",
+            "people_chk|CHECK ((mood = 'ok'::feeling))",
+        ]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_indexdef('people_mood_idx'::regclass)"),
+        vec!["CREATE INDEX people_mood_idx ON public.people USING btree (mood)"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT typname, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname IN ('happy', 'happy2') ORDER BY 1"),
+        vec!["happy|'ok'::feeling", "happy2|'ok'::feeling"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname IN ('v', 'v2') ORDER BY 1"),
+        vec!["v| SELECT 'ok'::feeling AS m;", "v2| SELECT ('ok'::feeling)::text AS t;"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_function_identity_arguments('f'::regproc), pg_get_function_result('f'::regproc)"),
+        vec!["m feeling|feeling"]
+    );
+}
+
+/// A renamed type that lives outside the search path prints schema-qualified, like Postgres'
+/// OID-based ruleutils output.
+#[test]
+fn renamed_type_in_schema_deparses_qualified_new_name() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'ok'); \
+         CREATE TABLE app.people (m app.mood DEFAULT 'ok'::app.mood); \
+         CREATE VIEW app.v AS SELECT 'ok'::app.mood AS m; \
+         CREATE TYPE public.other AS ENUM ('x'); \
+         CREATE TABLE t (o public.other DEFAULT 'x'::public.other); \
+         ALTER TYPE app.mood RENAME TO feeling; \
+         ALTER TYPE public.other RENAME TO another",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1"),
+        vec!["app.people|'ok'::app.feeling", "t|'x'::another"]
+    );
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('app.v'::regclass)"), vec![" SELECT 'ok'::app.feeling AS m;"]);
+}
+
+/// Stored expressions keep the type they resolved to at creation even when the search path at
+/// ALTER TYPE time is different or shadowed by another schema's same-named type.
+#[test]
+fn renamed_type_references_are_independent_of_later_search_path() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'ok'); \
+         CREATE TYPE public.mood AS ENUM ('x', 'y'); \
+         SET search_path = public; \
+         CREATE TABLE public.t_shadow (m public.mood DEFAULT 'y'::mood); \
+         CREATE TABLE public.t_app (m app.mood DEFAULT 'ok'::app.mood); \
+         CREATE TABLE public.t_both (a public.mood DEFAULT 'y'::public.mood, b app.mood DEFAULT 'ok'::app.mood); \
+         CREATE VIEW public.v_shadow AS SELECT 'y'::mood AS m; \
+         CREATE VIEW public.v_app AS SELECT 'ok'::app.mood AS m; \
+         SET search_path = app, public; \
+         CREATE TABLE app.t_unqual (m mood DEFAULT 'ok'::mood); \
+         CREATE VIEW app.v_unqual AS SELECT 'ok'::mood AS m; \
+         CREATE INDEX t_unqual_idx ON app.t_unqual ((m::mood)); \
+         CREATE DOMAIN app.happy AS app.mood DEFAULT 'ok'::mood CHECK (VALUE = 'ok'::mood); \
+         CREATE TYPE app.comp AS (a app.mood, b integer); \
+         CREATE TABLE app.comp_t (c app.comp DEFAULT ROW('ok'::mood, 1)); \
+         CREATE FUNCTION app.f(m mood) RETURNS mood LANGUAGE sql AS 'SELECT m'; \
+         CREATE FUNCTION app.fd(x mood DEFAULT 'ok'::mood) RETURNS mood LANGUAGE sql AS 'SELECT x'; \
+         CREATE FUNCTION public.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+         CREATE TABLE app.trig_t (m app.mood); \
+         CREATE TRIGGER tr BEFORE INSERT ON app.trig_t FOR EACH ROW WHEN (NEW.m = 'ok'::mood) EXECUTE FUNCTION public.trg(); \
+         SET search_path = pg_catalog; \
+         ALTER TYPE app.mood RENAME TO feeling; \
+         ALTER DOMAIN app.happy RENAME TO joyous",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef \
+             WHERE adrelid IN ('public.t_shadow'::regclass, 'public.t_app'::regclass, 'public.t_both'::regclass, \
+                               'app.t_unqual'::regclass, 'app.comp_t'::regclass) \
+             ORDER BY 1, 2"
+        ),
+        vec![
+            "app.comp_t|ROW('ok'::app.feeling, 1)",
+            "app.t_unqual|'ok'::app.feeling",
+            "public.t_app|'ok'::app.feeling",
+            "public.t_both|'ok'::app.feeling",
+            "public.t_both|'y'::public.mood",
+            "public.t_shadow|'y'::public.mood",
+        ]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'happy_check'"),
+        vec!["happy_check|CHECK ((VALUE = 'ok'::app.feeling))"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT typname, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'joyous'"),
+        vec!["joyous|'ok'::app.feeling"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_indexdef('app.t_unqual_idx'::regclass)"),
+        vec!["CREATE INDEX t_unqual_idx ON app.t_unqual USING btree (m)"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname IN ('v_shadow', 'v_app', 'v_unqual') ORDER BY 1"),
+        vec![
+            "v_app| SELECT 'ok'::app.feeling AS m;",
+            "v_shadow| SELECT 'y'::public.mood AS m;",
+            "v_unqual| SELECT 'ok'::app.feeling AS m;",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT proname, pg_get_function_identity_arguments(oid), pg_get_function_result(oid), pg_get_function_arguments(oid) \
+             FROM pg_proc WHERE proname IN ('f', 'fd') ORDER BY 1"
+        ),
+        vec!["f|m app.feeling|app.feeling|m app.feeling", "fd|x app.feeling|app.feeling|x app.feeling DEFAULT 'ok'::app.feeling",]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'"),
+        vec!["CREATE TRIGGER tr BEFORE INSERT ON app.trig_t FOR EACH ROW WHEN ((new.m = 'ok'::app.feeling)) EXECUTE FUNCTION public.trg()"]
+    );
+}
+
+/// ALTER TYPE / DOMAIN / TABLE SET SCHEMA, ALTER SCHEMA RENAME and table renames follow
+/// every canonicalized type reference (including table row types) in stored expressions.
+#[test]
+fn schema_moves_and_renames_update_canonical_type_names() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'ok'); \
+         CREATE DOMAIN app.happy AS app.mood DEFAULT 'ok'::app.mood CHECK (VALUE = 'ok'::app.mood); \
+         CREATE TABLE app.base (id int, m app.mood DEFAULT 'ok'::app.mood); \
+         ALTER TABLE app.base ADD CONSTRAINT chk CHECK (m = 'ok'::app.mood); \
+         CREATE INDEX base_m_idx ON app.base ((m::app.mood)); \
+         CREATE VIEW app.v AS SELECT 'ok'::app.mood AS m; \
+         CREATE FUNCTION app.f(m app.mood DEFAULT 'ok'::app.mood) RETURNS app.mood LANGUAGE sql AS 'SELECT m'; \
+         CREATE FUNCTION app.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+         CREATE TABLE app.trig_t (m app.mood); \
+         CREATE TRIGGER tr BEFORE INSERT ON app.trig_t FOR EACH ROW WHEN (NEW.m = 'ok'::app.mood) EXECUTE FUNCTION app.trg(); \
+         CREATE TABLE app.rt (a int, b text); \
+         CREATE VIEW app.v_rt AS SELECT NULL::app.rt AS r; \
+         CREATE TABLE app.rt_app (a int); \
+         CREATE VIEW app.v_rt_app AS SELECT NULL::app.rt_app AS r; \
+         ALTER TYPE app.mood SET SCHEMA public; \
+         ALTER DOMAIN app.happy SET SCHEMA public; \
+         ALTER TABLE app.rt SET SCHEMA public",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1"),
+        vec!["app.base|'ok'::mood"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('chk', 'happy_check') ORDER BY 1"),
+        vec!["chk|CHECK ((m = 'ok'::mood))", "happy_check|CHECK ((VALUE = 'ok'::mood))"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_indexdef('app.base_m_idx'::regclass)"),
+        vec!["CREATE INDEX base_m_idx ON app.base USING btree (m)"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname IN ('v', 'v_rt', 'v_rt_app') ORDER BY 1"),
+        vec!["v| SELECT 'ok'::mood AS m;", "v_rt| SELECT NULL::rt AS r;", "v_rt_app| SELECT NULL::app.rt_app AS r;"]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT proname, pg_get_function_identity_arguments(oid), pg_get_function_result(oid), pg_get_function_arguments(oid) \
+             FROM pg_proc WHERE proname = 'f'"
+        ),
+        vec!["f|m mood|mood|m mood DEFAULT 'ok'::mood"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'"),
+        vec!["CREATE TRIGGER tr BEFORE INSERT ON app.trig_t FOR EACH ROW WHEN ((new.m = 'ok'::mood)) EXECUTE FUNCTION app.trg()"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT typname, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'happy'"),
+        vec!["happy|'ok'::mood"]
+    );
+    c.batch_execute("INSERT INTO app.base (id) VALUES (1); INSERT INTO app.trig_t VALUES ('ok')").expect("execute after move");
+    assert_eq!(rows(&mut c, "SELECT id, m FROM app.base"), vec!["1|ok"]);
+
+    c.batch_execute("ALTER SCHEMA app RENAME TO app2; SET search_path = pg_catalog").expect("rename schema");
+    assert_eq!(
+        rows(&mut c, "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1"),
+        vec!["app2.base|'ok'::public.mood"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('chk', 'happy_check') ORDER BY 1"),
+        vec!["chk|CHECK ((m = 'ok'::public.mood))", "happy_check|CHECK ((VALUE = 'ok'::public.mood))"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_indexdef('app2.base_m_idx'::regclass)"),
+        vec!["CREATE INDEX base_m_idx ON app2.base USING btree (m)"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname IN ('v', 'v_rt', 'v_rt_app') ORDER BY 1"),
+        vec!["v| SELECT 'ok'::public.mood AS m;", "v_rt| SELECT NULL::public.rt AS r;", "v_rt_app| SELECT NULL::app2.rt_app AS r;"]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT proname, pg_get_function_identity_arguments(oid), pg_get_function_result(oid), pg_get_function_arguments(oid) \
+             FROM pg_proc WHERE proname = 'f'"
+        ),
+        vec!["f|m public.mood|public.mood|m public.mood DEFAULT 'ok'::public.mood"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'"),
+        vec!["CREATE TRIGGER tr BEFORE INSERT ON app2.trig_t FOR EACH ROW WHEN ((new.m = 'ok'::public.mood)) EXECUTE FUNCTION app2.trg()"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT typname, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'happy'"),
+        vec!["happy|'ok'::public.mood"]
+    );
+    c.batch_execute("INSERT INTO app2.base (id) VALUES (2); INSERT INTO app2.trig_t VALUES ('ok')").expect("execute after rename");
+    assert_eq!(rows(&mut c, "SELECT id, m FROM app2.base ORDER BY id"), vec!["1|ok", "2|ok"]);
+    c.batch_execute("ALTER TABLE public.rt RENAME TO rt2").expect("rename row type");
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('app2.v_rt'::regclass)"), vec![" SELECT NULL::public.rt2 AS r;"]);
+}
+
+/// Trigger WHEN conditions follow column renames and block DROP COLUMN without CASCADE.
+#[test]
+fn trigger_when_tracks_column_renames_and_drops() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE log (n int); \
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (1); RETURN NEW; END $$; \
+         CREATE TABLE t (a int, b int); \
+         CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a > 0) EXECUTE FUNCTION f(); \
+         ALTER TABLE t RENAME COLUMN a TO a2",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'"),
+        vec!["CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW WHEN ((new.a2 > 0)) EXECUTE FUNCTION f()"]
+    );
+    c.batch_execute("INSERT INTO t VALUES (0, 1), (5, 2)").expect("insert after rename");
+    assert_eq!(rows(&mut c, "SELECT n FROM log"), vec!["1"]);
+    let e = expect_code(c.simple_query("ALTER TABLE t DROP COLUMN a2"), "2BP01");
+    assert_eq!(message(&e), "cannot drop column a2 of table t because other objects depend on it");
+    assert_eq!(detail(&e).as_deref(), Some("trigger tr on table t depends on column a2 of table t"));
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use DROP ... CASCADE to drop the dependent objects too."));
+    c.batch_execute("ALTER TABLE t DROP COLUMN a2 CASCADE").expect("drop cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_trigger WHERE tgrelid = 't'::regclass"), vec!["0"]);
+}
+
+/// ALTER DOMAIN RENAME updates type references and signatures that depend on the domain.
+#[test]
+fn altered_domain_rename_updates_type_references() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE DOMAIN app.happy AS integer DEFAULT 1 CHECK (VALUE > 0); \
+         CREATE DOMAIN app.outer_d AS app.happy; \
+         CREATE FUNCTION app.fd(x app.happy DEFAULT 2) RETURNS app.happy LANGUAGE sql AS 'SELECT x'; \
+         SET search_path = pg_catalog; \
+         ALTER DOMAIN app.happy RENAME TO joyous",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT proname, pg_get_function_identity_arguments(oid), pg_get_function_result(oid), pg_get_function_arguments(oid) \
+             FROM pg_proc WHERE proname = 'fd'"
+        ),
+        vec!["fd|x app.joyous|app.joyous|x app.joyous DEFAULT 2"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT typname, format_type(typbasetype, typtypmod) FROM pg_type WHERE typname = 'outer_d'"),
+        vec!["outer_d|app.joyous"]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'app.joyous'::regtype ORDER BY 1"),
+        vec!["happy_check|CHECK ((VALUE > 0))"]
+    );
+}
