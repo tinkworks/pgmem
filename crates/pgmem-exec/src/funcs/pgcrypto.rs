@@ -20,10 +20,46 @@ fn random(n: usize) -> SqlResult<Vec<u8>> {
     Ok(b)
 }
 
+fn sha1_digest(data: &[u8]) -> Vec<u8> {
+    let mut padded = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in padded.as_chunks::<64>().0 {
+        let mut words = [0u32; 80];
+        for (i, bytes) in block.as_chunks::<4>().0.iter().enumerate() {
+            words[i] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for i in 16..80 {
+            words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, word) in words.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            (a, b, c, d, e) = (temp, a, b.rotate_left(30), c, d);
+        }
+        for (value, add) in state.iter_mut().zip([a, b, c, d, e]) {
+            *value = value.wrapping_add(add);
+        }
+    }
+    state.iter().flat_map(|word| word.to_be_bytes()).collect()
+}
+
 fn hash(algorithm: &str, data: &[u8]) -> SqlResult<(Vec<u8>, usize)> {
     Ok(match algorithm.to_ascii_lowercase().as_str() {
         "md5" => (md5::Md5::digest(data).to_vec(), 64),
-        "sha1" => (sha1::Sha1::digest(data).to_vec(), 64),
+        "sha1" => (sha1_digest(data), 64),
         "sha224" => (sha2::Sha224::digest(data).to_vec(), 64),
         "sha256" => (sha2::Sha256::digest(data).to_vec(), 64),
         "sha384" => (sha2::Sha384::digest(data).to_vec(), 128),
@@ -245,7 +281,7 @@ fn name_based(a: &[Value], version: u8) -> SqlResult<Value> {
     let Value::Uuid(ns) = &a[0] else { return Err(SqlError::internal("uuid namespace expected")) };
     let mut data = ns.to_vec();
     data.extend_from_slice(a[1].as_str().unwrap_or("").as_bytes());
-    let h = if version == 3 { md5::Md5::digest(&data).to_vec() } else { sha1::Sha1::digest(&data).to_vec() };
+    let h = if version == 3 { md5::Md5::digest(&data).to_vec() } else { sha1_digest(&data) };
     let mut b = [0u8; 16];
     b.copy_from_slice(&h[..16]);
     Ok(with_version(b, version))

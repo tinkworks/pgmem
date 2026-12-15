@@ -53,6 +53,17 @@ fn pgcrypto_and_uuid_ossp() {
             "104152c5bfdca07bc633eebd46199f0255c9f49d"
         ]]
     );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT encode(digest('', 'sha1'), 'hex'), encode(digest(repeat('a', 56), 'sha1'), 'hex'), encode(digest(repeat('a', 64), 'sha1'), 'hex')"
+        ),
+        [[
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "c2db330f6083854c99d4b5bfb6e8f29f201be699",
+            "0098ba824b5c16427bd7a1122a5a442a25ec644d"
+        ]]
+    );
     let e = expect_code(c.batch_execute("SELECT digest('x', 'nope')"), "22023");
     assert_eq!(message(&e), "Cannot use \"nope\": No such hash algorithm");
     assert_eq!(rows(&mut c, "SELECT crypt('pw', '$1$abcdefgh$')"), [["$1$abcdefgh$IQtUouv7y7Q9dRWkQEPCc."]]);
