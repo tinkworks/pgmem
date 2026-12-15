@@ -12,6 +12,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A failing statement that returns before running in the transaction (such as an invalid `SET`, `LOCK TABLE` on a missing table, `SET CONSTRAINTS` on a deferred violation, `FETCH`, `CLOSE`, `PREPARE`/`DEALLOCATE`, `DISCARD`, or a command refused in a block) now aborts an explicit transaction block, so following statements fail with `25P02` until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`; implicit simple-query batches and pipelines are not poisoned (#331).
 - Unique-index violation errors match PostgreSQL: an expression index key's DETAIL names the expression (for an index on `((a + 1))` the detail is `Key ((a + 1))=(2) already exists.` instead of `Key (expr)=(2) already exists.`), and the commit-time violation for a plain column unique index now carries the DETAIL, the constraint name and the table name, as at statement level (#326).
 
 ## [0.2.0] - 2026-12-15
