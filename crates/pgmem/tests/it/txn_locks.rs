@@ -187,6 +187,44 @@ fn read_only_and_chained_transactions() {
 }
 
 #[test]
+fn read_only_rejects_data_modifying_ctes() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2); CREATE TEMP TABLE scratch (a int)").expect("setup");
+    for sql in [
+        "WITH d AS (DELETE FROM t RETURNING 1) SELECT true",
+        "WITH d AS (UPDATE t SET id = id + 1 RETURNING 1) SELECT true",
+        "WITH d AS (INSERT INTO t VALUES (3) RETURNING 1) SELECT true",
+        "WITH d AS (DELETE FROM t RETURNING 1) SELECT true UNION SELECT false",
+    ] {
+        c.batch_execute("BEGIN READ ONLY").expect("BEGIN");
+        let e = expect_code(c.batch_execute(sql), "25006");
+        assert_eq!(message(&e), "cannot execute SELECT in a read-only transaction", "{sql}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+        assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1, 2], "{sql} must not change rows");
+    }
+    // A temporary target does not exempt a non-temp data-modifying CTE; the reported command is
+    // the top-level statement.
+    c.batch_execute("BEGIN READ ONLY").expect("BEGIN");
+    let e = expect_code(c.batch_execute("WITH d AS (DELETE FROM t RETURNING 1) INSERT INTO scratch SELECT * FROM d"), "25006");
+    assert_eq!(message(&e), "cannot execute INSERT in a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1, 2]);
+}
+
+#[test]
+fn read_only_allows_temp_table_data_modifying_ctes() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TEMP TABLE scratch (a int)").expect("CREATE TEMP");
+    c.batch_execute("BEGIN READ ONLY").expect("BEGIN");
+    assert_eq!(rows(&mut c, "WITH d AS (INSERT INTO scratch VALUES (1) RETURNING 1) SELECT count(*) FROM d"), [["1"]]);
+    assert_eq!(rows(&mut c, "WITH d AS (UPDATE scratch SET a = a + 1 RETURNING 1) SELECT count(*) FROM d"), [["1"]]);
+    assert_eq!(rows(&mut c, "SELECT a FROM scratch"), [["2"]]);
+    assert_eq!(rows(&mut c, "WITH d AS (DELETE FROM scratch RETURNING 1) SELECT count(*) FROM d"), [["1"]]);
+    c.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM scratch"), [["0"]]);
+}
+
+#[test]
 fn blocking_advisory_lock_waits_for_the_holder() {
     let (db, mut a) = setup();
     a.batch_execute("SELECT pg_advisory_lock(42)").expect("lock");

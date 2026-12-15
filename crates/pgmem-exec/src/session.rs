@@ -1533,13 +1533,35 @@ pub(crate) fn read_only_violation(stmt: &Statement, catalog: &pgmem_catalog::Cat
     let is_temp = |name: &ir::ObjectName| {
         temp.is_some() && matches!(catalog.find_relation(name), Ok(Some(Relation::Table(t))) if Some(t.schema.as_str()) == temp)
     };
+    let with_writes =
+        |with: Option<&ir::With>| with.is_some_and(|w| w.ctes.iter().any(|cte| query_writes_non_temp(&cte.query, catalog, temp)));
     match stmt {
-        Statement::Insert(i) if is_temp(&i.table) => None,
-        Statement::Update(u) if is_temp(&u.table) => None,
-        Statement::Delete(d) if is_temp(&d.table) => None,
-        Statement::Merge(m) if is_temp(&m.table) => None,
+        Statement::Query(q) => write_command_name(stmt)
+            .or_else(|| (with_writes(q.with.as_ref()) || set_expr_writes_non_temp(&q.body, catalog, temp)).then_some("SELECT")),
+        Statement::Insert(i) if is_temp(&i.table) => with_writes(i.with.as_ref()).then_some("INSERT"),
+        Statement::Update(u) if is_temp(&u.table) => with_writes(u.with.as_ref()).then_some("UPDATE"),
+        Statement::Delete(d) if is_temp(&d.table) => with_writes(d.with.as_ref()).then_some("DELETE"),
+        Statement::Merge(m) if is_temp(&m.table) => with_writes(m.with.as_ref()).then_some("MERGE"),
         Statement::Copy(c) if c.table.as_ref().is_some_and(is_temp) => None,
         _ => write_command_name(stmt),
+    }
+}
+
+/// Whether `q` writes a non-temporary table through a data-modifying WITH query or a nested set
+/// expression.
+fn query_writes_non_temp(q: &ir::Query, catalog: &pgmem_catalog::Catalog, temp: Option<&str>) -> bool {
+    q.with.as_ref().is_some_and(|w| w.ctes.iter().any(|cte| query_writes_non_temp(&cte.query, catalog, temp)))
+        || set_expr_writes_non_temp(&q.body, catalog, temp)
+}
+
+fn set_expr_writes_non_temp(expr: &ir::SetExpr, catalog: &pgmem_catalog::Catalog, temp: Option<&str>) -> bool {
+    match expr {
+        ir::SetExpr::Dml(stmt) => read_only_violation(stmt, catalog, temp).is_some(),
+        ir::SetExpr::SetOp { left, right, .. } => {
+            set_expr_writes_non_temp(left, catalog, temp) || set_expr_writes_non_temp(right, catalog, temp)
+        }
+        ir::SetExpr::Query(q) => query_writes_non_temp(q, catalog, temp),
+        ir::SetExpr::Select(_) | ir::SetExpr::Values(_) => false,
     }
 }
 
