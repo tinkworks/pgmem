@@ -1256,8 +1256,30 @@ pub(crate) fn check_unique_keys(table: &TableDef, key: &PartitionKey) -> SqlResu
     Ok(())
 }
 
-/// ALTER TABLE actions that apply to a partitioned table's partitions too.
-pub(crate) fn recurses(action: &ir::AlterTableAction) -> Option<ir::AlterTableAction> {
+/// Actions that reach a partitioned table's partitions even with `ONLY`: foreign keys and
+/// index-backed key constraints are validated or dropped on their copies regardless, while CHECK
+/// and NOT NULL constraints respect `ONLY`.
+pub(crate) fn recurses_only(parent: &TableDef, action: &ir::AlterTableAction) -> bool {
+    use ir::AlterTableAction as A;
+    match action {
+        A::DropConstraint { name, .. } => {
+            parent.constraints.iter().any(|c| c.name == *name && !matches!(c.kind, ConstraintKind::Check { .. }))
+        }
+        A::ValidateConstraint { name } => {
+            parent.constraints.iter().any(|c| c.name == *name && matches!(c.kind, ConstraintKind::ForeignKey { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// ALTER TABLE actions that apply to a partitioned table's partitions too: `action` on `parent`
+/// translated for its direct partition `child` (constraint names can differ per partition).
+pub(crate) fn recurses(
+    catalog: &Catalog,
+    parent: &TableDef,
+    child: &TableDef,
+    action: &ir::AlterTableAction,
+) -> Option<ir::AlterTableAction> {
     use ir::AlterTableAction as A;
     Some(match action {
         A::AddColumn { .. }
@@ -1275,6 +1297,28 @@ pub(crate) fn recurses(action: &ir::AlterTableAction) -> Option<ir::AlterTableAc
                 c.name = None;
             }
             A::AddConstraint(c)
+        }
+        A::DropConstraint { name, if_exists, cascade } => {
+            let child_name = if let Some(con) = parent.constraints.iter().find(|c| c.name == *name) {
+                catalog.partition_constraint_name(parent, con, child)?
+            } else {
+                // A NOT NULL constraint: the partition keeps the parent's name.
+                let inherited = child.live_columns().any(|(_, c)| {
+                    c.not_null
+                        && c.not_null_name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&child.name, &c.name))
+                            == *name
+                });
+                if !inherited {
+                    return None;
+                }
+                name.clone()
+            };
+            A::DropConstraint { name: child_name, if_exists: *if_exists, cascade: *cascade }
+        }
+        A::ValidateConstraint { name } => {
+            let con = parent.constraints.iter().find(|c| c.name == *name)?;
+            let child_name = catalog.partition_constraint_name(parent, con, child)?;
+            A::ValidateConstraint { name: child_name }
         }
         _ => return None,
     })

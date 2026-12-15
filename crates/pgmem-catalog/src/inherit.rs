@@ -181,6 +181,31 @@ impl Catalog {
         if inherited { Inherited::FROM_PARENT } else { Inherited::default() }
     }
 
+    /// The name of `parent_con`'s inherited copy on partition `child`, if `child` is a direct
+    /// partition of `parent` that still has one. A foreign key may have been renamed on the
+    /// partition, so it matches by definition; key constraints match through their attached
+    /// child index.
+    pub fn partition_constraint_name(&self, parent: &TableDef, parent_con: &Constraint, child: &TableDef) -> Option<String> {
+        if self.partition_of(child.oid).is_none_or(|of| of.parent != parent.oid) {
+            return None;
+        }
+        let con = match &parent_con.kind {
+            ConstraintKind::Check { .. } => {
+                child.constraints.iter().find(|c| c.name == parent_con.name && matches!(c.kind, ConstraintKind::Check { .. }))
+            }
+            ConstraintKind::ForeignKey { .. } => child
+                .constraints
+                .iter()
+                .find(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }) && same_foreign_key(parent, parent_con, child, c)),
+            ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } | ConstraintKind::Exclude { .. } => {
+                let parent_idx = parent.indexes.iter().find(|i| i.name == parent_con.name)?.oid;
+                let child_idx = child.indexes.iter().find(|i| self.index_parent(i.oid) == Some(parent_idx))?;
+                child.constraints.iter().find(|c| c.name == child_idx.name)
+            }
+        }?;
+        Some(con.name.clone())
+    }
+
     pub fn set_constraint_inheritance(&mut self, constraint: Oid, v: Inherited) {
         set(&mut self.inheritance.constraints, constraint, v);
     }

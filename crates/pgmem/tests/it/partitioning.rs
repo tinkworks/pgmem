@@ -1274,6 +1274,284 @@ fn partition_inherited_columns_and_constraints_are_protected() {
         .expect("detached");
 }
 
+/// VALIDATE and DROP of a parent's NOT VALID check reach its partitions (#337), and a check
+/// validated on one partition still validates on the rest when the parent is validated.
+#[test]
+fn not_valid_check_validate_and_drop_reach_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (x int) PARTITION BY RANGE (x);
+         CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (100);
+         ALTER TABLE t ADD CONSTRAINT pgmig_not_null_x CHECK (x IS NOT NULL) NOT VALID",
+    )
+    .expect("schema");
+    let cons = "SELECT conrelid::regclass::text, convalidated::text, conislocal::text, coninhcount::text, pg_get_constraintdef(oid)
+                  FROM pg_constraint WHERE conname = 'pgmig_not_null_x' ORDER BY 1";
+    assert_eq!(
+        rows(&mut c, cons),
+        [
+            ["t", "false", "true", "0", "CHECK ((x IS NOT NULL)) NOT VALID"],
+            ["t1", "false", "false", "1", "CHECK ((x IS NOT NULL)) NOT VALID"],
+        ]
+    );
+    c.batch_execute("ALTER TABLE t VALIDATE CONSTRAINT pgmig_not_null_x").expect("validate parent");
+    assert_eq!(
+        rows(&mut c, cons),
+        [["t", "true", "true", "0", "CHECK ((x IS NOT NULL))"], ["t1", "true", "false", "1", "CHECK ((x IS NOT NULL))"],]
+    );
+    c.batch_execute("ALTER TABLE t ALTER COLUMN x SET NOT NULL").expect("SET NOT NULL");
+    c.batch_execute("ALTER TABLE t DROP CONSTRAINT pgmig_not_null_x").expect("drop check");
+    assert_eq!(
+        rows(&mut c, "SELECT conrelid::regclass::text FROM pg_constraint WHERE conname = 'pgmig_not_null_x' ORDER BY 1"),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attnotnull::text FROM pg_attribute WHERE attrelid IN ('t'::regclass, 't1'::regclass) AND attname = 'x' ORDER BY 1"
+        ),
+        [["t", "true"], ["t1", "true"]]
+    );
+
+    // One partition validated on its own, then the parent validates the rest and drops all copies.
+    c.batch_execute(
+        "CREATE TABLE pv (x int) PARTITION BY RANGE (x);
+         CREATE TABLE pv1 PARTITION OF pv FOR VALUES FROM (0) TO (100);
+         CREATE TABLE pv2 PARTITION OF pv FOR VALUES FROM (100) TO (200);
+         ALTER TABLE pv ADD CONSTRAINT pv_ck CHECK (x > 0) NOT VALID",
+    )
+    .expect("partition-only validate schema");
+    let states = "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint WHERE conname = 'pv_ck' ORDER BY 1";
+    assert_eq!(rows(&mut c, states), [["pv", "false"], ["pv1", "false"], ["pv2", "false"]]);
+    c.batch_execute("ALTER TABLE pv1 VALIDATE CONSTRAINT pv_ck").expect("validate partition");
+    assert_eq!(rows(&mut c, states), [["pv", "false"], ["pv1", "true"], ["pv2", "false"]]);
+    c.batch_execute("ALTER TABLE pv VALIDATE CONSTRAINT pv_ck").expect("validate parent");
+    assert_eq!(rows(&mut c, states), [["pv", "true"], ["pv1", "true"], ["pv2", "true"]]);
+    c.batch_execute("ALTER TABLE ONLY pv VALIDATE CONSTRAINT pv_ck").expect("only validate a validated check");
+    c.batch_execute("ALTER TABLE pv DROP CONSTRAINT pv_ck").expect("drop already-validated check");
+    assert_eq!(rows(&mut c, states), Vec::<Vec<String>>::new());
+
+    // Multi-level partition tree.
+    c.batch_execute(
+        "CREATE TABLE mp (x int) PARTITION BY RANGE (x);
+         CREATE TABLE mp1 PARTITION OF mp FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (x);
+         CREATE TABLE mp1a PARTITION OF mp1 FOR VALUES FROM (0) TO (50);
+         CREATE TABLE mp1b PARTITION OF mp1 FOR VALUES FROM (50) TO (100);
+         ALTER TABLE mp ADD CONSTRAINT mck CHECK (x > 0) NOT VALID",
+    )
+    .expect("multi-level schema");
+    let mstates = "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint WHERE conname = 'mck' ORDER BY 1";
+    assert_eq!(rows(&mut c, mstates), [["mp", "false"], ["mp1", "false"], ["mp1a", "false"], ["mp1b", "false"]]);
+    c.batch_execute("ALTER TABLE mp VALIDATE CONSTRAINT mck").expect("validate multi-level");
+    assert_eq!(rows(&mut c, mstates), [["mp", "true"], ["mp1", "true"], ["mp1a", "true"], ["mp1b", "true"]]);
+    c.batch_execute("ALTER TABLE mp DROP CONSTRAINT mck").expect("drop multi-level");
+    assert_eq!(rows(&mut c, mstates), Vec::<Vec<String>>::new());
+
+    // ONLY: VALIDATE is refused, DROP leaves the partition's copy as its own local constraint.
+    c.batch_execute(
+        "CREATE TABLE onlyp (x int) PARTITION BY RANGE (x);
+         CREATE TABLE onlyc PARTITION OF onlyp FOR VALUES FROM (0) TO (100);
+         ALTER TABLE onlyp ADD CONSTRAINT ock CHECK (x > 0) NOT VALID",
+    )
+    .expect("ONLY schema");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY onlyp VALIDATE CONSTRAINT ock"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    assert_eq!(
+        rows(&mut c, "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint WHERE conname = 'ock' ORDER BY 1"),
+        [["onlyc", "false"], ["onlyp", "false"]]
+    );
+    c.batch_execute("ALTER TABLE ONLY onlyp DROP CONSTRAINT ock").expect("drop parent only");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, convalidated::text, conislocal::text, coninhcount::text
+               FROM pg_constraint WHERE conname = 'ock' ORDER BY 1"
+        ),
+        [["onlyc", "false", "true", "0"]]
+    );
+}
+
+/// Parent VALIDATE/DROP also reaches a renamed foreign key copy and the partition copies of
+/// index-backed key constraints (which have their own names and indexes).
+#[test]
+fn partition_parent_validates_and_drops_foreign_key_and_key_copies() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE fr (id int PRIMARY KEY);
+         CREATE TABLE fp (id int, rid int) PARTITION BY RANGE (id);
+         CREATE TABLE fp1 PARTITION OF fp FOR VALUES FROM (0) TO (100);
+         ALTER TABLE fp ADD CONSTRAINT fp_fk FOREIGN KEY (rid) REFERENCES fr(id) NOT VALID;
+         ALTER TABLE fp1 RENAME CONSTRAINT fp_fk TO child_fk",
+    )
+    .expect("fk schema");
+    let fk = "SELECT conrelid::regclass::text, conname, convalidated::text FROM pg_constraint
+                WHERE conrelid IN ('fp'::regclass, 'fp1'::regclass) AND contype = 'f' ORDER BY 1";
+    assert_eq!(rows(&mut c, fk), [["fp", "fp_fk", "false"], ["fp1", "child_fk", "false"]]);
+    c.batch_execute("ALTER TABLE fp VALIDATE CONSTRAINT fp_fk").expect("validate renamed fk");
+    assert_eq!(rows(&mut c, fk), [["fp", "fp_fk", "true"], ["fp1", "child_fk", "true"]]);
+    c.batch_execute("ALTER TABLE fp DROP CONSTRAINT fp_fk").expect("drop renamed fk");
+    assert_eq!(rows(&mut c, fk), Vec::<Vec<String>>::new());
+
+    c.batch_execute(
+        "CREATE TABLE dp (id int, x int, PRIMARY KEY (id, x)) PARTITION BY RANGE (x);
+         CREATE TABLE dp1 PARTITION OF dp FOR VALUES FROM (0) TO (100);
+         ALTER TABLE dp DROP CONSTRAINT dp_pkey",
+    )
+    .expect("drop partitioned primary key");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint
+               WHERE conrelid IN ('dp'::regclass, 'dp1'::regclass) AND contype = 'p' ORDER BY 1"
+        ),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('dp'::regclass, 'dp1'::regclass) ORDER BY 1"),
+        Vec::<Vec<String>>::new()
+    );
+}
+
+/// `ONLY` still drops or validates partition copies of foreign keys and key constraints, while
+/// CHECK and NOT NULL copies stay local when `ONLY` is given.
+#[test]
+fn only_drop_and_validate_constraints_match_partition_rules() {
+    let (_db, mut c) = setup();
+    // ONLY DROP CONSTRAINT of a foreign key removes the partition copy.
+    c.batch_execute(
+        "CREATE TABLE ofk_r (id int PRIMARY KEY);
+         CREATE TABLE ofk_p (id int, rid int) PARTITION BY RANGE (id);
+         CREATE TABLE ofk_c PARTITION OF ofk_p FOR VALUES FROM (0) TO (100);
+         ALTER TABLE ofk_p ADD CONSTRAINT ofk_fk FOREIGN KEY (rid) REFERENCES ofk_r(id) NOT VALID;
+         ALTER TABLE ONLY ofk_p DROP CONSTRAINT ofk_fk",
+    )
+    .expect("only drop partitioned fk");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint
+               WHERE conrelid IN ('ofk_p'::regclass, 'ofk_c'::regclass) AND contype = 'f' ORDER BY 1"
+        ),
+        Vec::<Vec<String>>::new()
+    );
+
+    // ONLY DROP CONSTRAINT of a primary key or unique constraint removes partition copies and
+    // their indexes.
+    c.batch_execute(
+        "CREATE TABLE ok_p (id int, x int, PRIMARY KEY (id, x), UNIQUE (x, id)) PARTITION BY RANGE (x);
+         CREATE TABLE ok_c PARTITION OF ok_p FOR VALUES FROM (0) TO (100);
+         ALTER TABLE ONLY ok_p DROP CONSTRAINT ok_p_pkey",
+    )
+    .expect("only drop partitioned pk");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint
+               WHERE conrelid IN ('ok_p'::regclass, 'ok_c'::regclass) AND contype IN ('p', 'u') ORDER BY 1"
+        ),
+        [["ok_c", "ok_c_x_id_key"], ["ok_p", "ok_p_x_id_key"]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('ok_p'::regclass, 'ok_c'::regclass) ORDER BY 1"),
+        [["ok_c_x_id_key"], ["ok_p_x_id_key"]]
+    );
+    c.batch_execute("ALTER TABLE ONLY ok_p DROP CONSTRAINT ok_p_x_id_key").expect("only drop partitioned unique");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint
+               WHERE conrelid IN ('ok_p'::regclass, 'ok_c'::regclass) AND contype IN ('p', 'u') ORDER BY 1"
+        ),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid IN ('ok_p'::regclass, 'ok_c'::regclass) ORDER BY 1"),
+        Vec::<Vec<String>>::new()
+    );
+
+    // ONLY VALIDATE CONSTRAINT of a partitioned foreign key validates the partition copy too.
+    c.batch_execute(
+        "CREATE TABLE ovf_r (id int PRIMARY KEY);
+         CREATE TABLE ovf_p (id int, rid int) PARTITION BY RANGE (id);
+         CREATE TABLE ovf_c PARTITION OF ovf_p FOR VALUES FROM (0) TO (100);
+         ALTER TABLE ovf_p ADD CONSTRAINT ovf_fk FOREIGN KEY (rid) REFERENCES ovf_r(id) NOT VALID",
+    )
+    .expect("partitioned fk schema");
+    let fk = "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint WHERE conname = 'ovf_fk' ORDER BY 1";
+    assert_eq!(rows(&mut c, fk), [["ovf_c", "false"], ["ovf_p", "false"]]);
+    c.batch_execute("ALTER TABLE ONLY ovf_p VALIDATE CONSTRAINT ovf_fk").expect("only validate partitioned fk");
+    assert_eq!(rows(&mut c, fk), [["ovf_c", "true"], ["ovf_p", "true"]]);
+
+    // DROP CONSTRAINT of a NOT NULL constraint: without ONLY it reaches partitions; with ONLY
+    // the partition keeps it as its own local constraint.
+    c.batch_execute(
+        "CREATE TABLE nn_p (x int NOT NULL, y int) PARTITION BY RANGE (y);
+         CREATE TABLE nn_c PARTITION OF nn_p FOR VALUES FROM (0) TO (100);
+         ALTER TABLE nn_p DROP CONSTRAINT nn_p_x_not_null",
+    )
+    .expect("drop partitioned not null");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint
+               WHERE conrelid IN ('nn_p'::regclass, 'nn_c'::regclass) AND contype = 'n' AND conname = 'nn_p_x_not_null' ORDER BY 1"
+        ),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attnotnull::text FROM pg_attribute
+               WHERE attrelid IN ('nn_p'::regclass, 'nn_c'::regclass) AND attname = 'x' ORDER BY 1"
+        ),
+        [["nn_c", "false"], ["nn_p", "false"]]
+    );
+    c.batch_execute(
+        "CREATE TABLE onn_p (x int NOT NULL, y int) PARTITION BY RANGE (y);
+         CREATE TABLE onn_c PARTITION OF onn_p FOR VALUES FROM (0) TO (100);
+         ALTER TABLE ONLY onn_p DROP CONSTRAINT onn_p_x_not_null",
+    )
+    .expect("only drop partitioned not null");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, conislocal::text, coninhcount::text FROM pg_constraint
+               WHERE conrelid IN ('onn_p'::regclass, 'onn_c'::regclass) AND contype = 'n' ORDER BY 1"
+        ),
+        [["onn_c", "onn_p_x_not_null", "true", "0"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attnotnull::text FROM pg_attribute
+               WHERE attrelid IN ('onn_p'::regclass, 'onn_c'::regclass) AND attname = 'x' ORDER BY 1"
+        ),
+        [["onn_c", "true"], ["onn_p", "false"]]
+    );
+}
+
+/// Parent VALIDATE/DROP of a NOT VALID check reaches regular inheritance children too.
+#[test]
+fn not_valid_check_validate_and_drop_reach_inherited_children() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE ip (x int);
+         CREATE TABLE ic () INHERITS (ip);
+         CREATE TABLE ig () INHERITS (ic);
+         ALTER TABLE ip ADD CONSTRAINT ick CHECK (x > 0) NOT VALID",
+    )
+    .expect("schema");
+    let states = "SELECT conrelid::regclass::text, convalidated::text, conislocal::text, coninhcount::text
+                    FROM pg_constraint WHERE conname = 'ick' ORDER BY 1";
+    assert_eq!(rows(&mut c, states), [["ic", "false", "false", "1"], ["ig", "false", "false", "1"], ["ip", "false", "true", "0"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY ip VALIDATE CONSTRAINT ick"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    c.batch_execute("ALTER TABLE ip VALIDATE CONSTRAINT ick").expect("validate inherited parent");
+    assert_eq!(rows(&mut c, states), [["ic", "true", "false", "1"], ["ig", "true", "false", "1"], ["ip", "true", "true", "0"]]);
+    c.batch_execute("ALTER TABLE ip DROP CONSTRAINT ick").expect("drop inherited check");
+    assert_eq!(rows(&mut c, states), Vec::<Vec<String>>::new());
+}
+
 /// p (range k: p1 [0, 10), p2 [10, 20)) holding 1 a, 2 b, 3 c, 11 d, 12 e.
 fn moving_schema(c: &mut postgres::Client) {
     c.batch_execute(

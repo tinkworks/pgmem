@@ -320,6 +320,7 @@ pub(crate) fn alter_table_action(
     txn: &mut Txn,
     current: &QualName,
     action: &ir::AlterTableAction,
+    recurse: bool,
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QualName> {
@@ -369,7 +370,7 @@ pub(crate) fn alter_table_action(
         }
         for u in users {
             let drop = ir::AlterTableAction::DropColumn { name: u, if_exists: true, cascade: true };
-            alter_table_action(txn, current, &drop, env, state)?;
+            alter_table_action(txn, current, &drop, recurse, env, state)?;
         }
         let policies = crate::rls::column_dependents(txn.catalog(), &table, name);
         if !policies.is_empty() && !cascade {
@@ -431,12 +432,10 @@ pub(crate) fn alter_table_action(
                 crate::partition::check_unique_keys(&def, &key)?;
             }
             let oid = def.oid;
-            // Indexes DROP COLUMN took with it leave the partitioned-index links too.
-            let gone: Vec<pgmem_catalog::Oid> = if matches!(action, ir::AlterTableAction::DropColumn { .. }) {
-                table.indexes.iter().filter(|i| def.indexes.iter().all(|n| n.oid != i.oid)).map(|i| i.oid).collect()
-            } else {
-                Vec::new()
-            };
+            // Indexes the action took (DROP COLUMN, DROP CONSTRAINT) leave the partitioned-index
+            // links too, after their partition copies are gone.
+            let gone: Vec<pgmem_catalog::Oid> =
+                table.indexes.iter().filter(|i| def.indexes.iter().all(|n| n.oid != i.oid)).map(|i| i.oid).collect();
             let change = match action {
                 ir::AlterTableAction::AddColumn { .. } => {
                     def.live_columns().count().checked_sub(table.live_columns().count()).filter(|n| *n > 0).map(|_| FieldChange::Append)
@@ -452,30 +451,34 @@ pub(crate) fn alter_table_action(
             {
                 crate::ddl_sequences::retype_identity(txn, &t, column)?;
             }
-            for index in gone {
-                txn.catalog_mut().forget_index(index);
-            }
             // Values of the table's row type stored elsewhere gain or lose the field.
             if let Some(change) = change {
                 crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change);
             }
-            // Most actions on a partitioned table apply to its partitions too.
-            if let Some(child_action) = crate::partition::recurses(action) {
-                let partitions: Vec<(pgmem_catalog::Oid, QualName, Vec<pgmem_catalog::Oid>)> = txn
+            // Most actions on a partitioned table apply to its partitions too; foreign keys
+            // and key constraints even with ONLY.
+            if recurse || crate::partition::recurses_only(&table, action) {
+                let partitions: Vec<(pgmem_catalog::Oid, QualName, Arc<TableDef>, Vec<pgmem_catalog::Oid>)> = txn
                     .catalog()
                     .partitions(oid)
                     .into_iter()
-                    .map(|(t, _)| (t.oid, t.qualified(), t.indexes.iter().map(|i| i.oid).collect()))
+                    .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
                     .collect();
                 let new_indexes: Vec<pgmem_catalog::Oid> = txn
                     .catalog()
                     .table_by_oid(oid)
                     .map(|t| t.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect())
                     .unwrap_or_default();
-                for (part, p, before) in partitions {
-                    alter_table_action(txn, &p, &child_action, env, state)?;
+                for (part, p, part_def, before) in partitions {
+                    let Some(child_action) = crate::partition::recurses(txn.catalog(), &table, &part_def, action) else {
+                        continue;
+                    };
+                    alter_table_action(txn, &p, &child_action, true, env, state)?;
                     crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
                 }
+            }
+            for index in gone {
+                txn.catalog_mut().forget_index(index);
             }
             Ok(new_name)
         }

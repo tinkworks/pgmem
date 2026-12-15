@@ -625,7 +625,7 @@ pub(crate) fn drop_dependents(
         match dep {
             Dependent::Column { table, column, .. } => {
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
-                alter_table_action(txn, &table, &action, env, state)?;
+                alter_table_action(txn, &table, &action, true, env, state)?;
             }
             Dependent::Domain { name, .. } => {
                 if let Some(inner) = txn.catalog().type_by_name(&name.schema, &name.name).cloned() {
