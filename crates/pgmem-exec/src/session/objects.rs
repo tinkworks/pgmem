@@ -543,10 +543,16 @@ impl Session {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let env = self.env();
         let state = StatementState::default();
+        // Deferred checks use the latest committed state without changing the transaction's
+        // ordinary snapshot (notably for REPEATABLE READ and SERIALIZABLE).
+        let snapshot = txn.latest_snapshot();
+        txn.enter_snapshot(snapshot);
         // Details are limited to what the current role may read, as in the statement that
         // queued the check (which wrote nothing at this point).
         let snapshot = Arc::new(txn.catalog().clone());
-        crate::detail_privileges::as_reader(&snapshot, &env, || self.run_checks(txn, checks, &env, &state))
+        let result = crate::detail_privileges::as_reader(&snapshot, &env, || self.run_checks(txn, checks, &env, &state));
+        txn.leave_snapshot();
+        result
     }
 
     fn run_checks(
