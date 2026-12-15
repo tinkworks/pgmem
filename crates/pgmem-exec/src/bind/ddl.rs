@@ -327,6 +327,8 @@ fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     non_immutable
 }
 
+/// Resolved user functions must be IMMUTABLE. PostgreSQL checks after inlining simple SQL functions;
+/// pgmem does not inline here, so it rejects inlinable STABLE SQL functions PostgreSQL accepts.
 fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> bool {
     let call_scalar: crate::plan::ScalarFn = crate::functions::call_scalar;
     let mut non_immutable = false;
