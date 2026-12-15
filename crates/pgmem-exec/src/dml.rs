@@ -17,6 +17,7 @@ use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod commit_unique;
 mod exclusion;
 mod indexed;
 

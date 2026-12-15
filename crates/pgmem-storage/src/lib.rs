@@ -865,17 +865,25 @@ impl Txn {
     }
 
     /// Applies this transaction's effects to the latest committed state.
-    pub fn commit(mut self) -> SqlResult<()> {
+    pub fn commit(self) -> SqlResult<()> {
+        self.commit_checked(|_, _| Ok(()))
+    }
+
+    /// [`Txn::commit`], calling `check` under the commit lock for every table this
+    /// transaction inserted into, before anything changes: the unique indexes storage cannot
+    /// evaluate itself (on expressions, or partial) are re-checked there against the latest
+    /// committed rows. An error aborts the commit.
+    pub fn commit_checked(mut self, check: impl FnMut(&Txn, &CommitTable) -> SqlResult<()>) -> SqlResult<()> {
         self.settle();
         let undo = std::mem::take(&mut self.seq_undo.entries);
-        let result = self.commit_changes();
+        let result = self.commit_changes(check);
         if result.is_err() {
             self.seq_undo.entries = undo;
         }
         result
     }
 
-    fn commit_changes(&mut self) -> SqlResult<()> {
+    fn commit_changes(&mut self, mut check: impl FnMut(&Txn, &CommitTable) -> SqlResult<()>) -> SqlResult<()> {
         if !self.has_writes() {
             return Ok(());
         }
@@ -902,6 +910,7 @@ impl Txn {
                 }
                 if !ch.inserted.is_empty() {
                     recheck_unique(def, data.map(Arc::as_ref), ch)?;
+                    check(self, &CommitTable { def, committed: data.map(Arc::as_ref), changes: ch })?;
                 }
             }
         }
@@ -1117,10 +1126,48 @@ fn empty_state() -> Arc<DbState> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(DbState { catalog: Arc::new(Catalog::new()), ..Default::default() })))
 }
 
+/// A table a transaction inserted into, as its commit would leave it ([`Txn::commit_checked`]).
+pub struct CommitTable<'a> {
+    def: &'a TableDef,
+    /// The latest committed rows (None when the transaction truncated or created the table).
+    committed: Option<&'a TableData>,
+    changes: &'a TableChanges,
+}
+
+impl CommitTable<'_> {
+    /// The table's definition, as the committing transaction sees it.
+    pub fn def(&self) -> &TableDef {
+        self.def
+    }
+
+    /// The rows this transaction inserted (an UPDATE's new versions included), in id order.
+    pub fn inserted(&self) -> impl Iterator<Item = (RowId, &Row)> {
+        self.changes.inserted.iter().map(|(id, r)| (*id, r))
+    }
+
+    /// The latest committed rows this transaction keeps (it did not delete them), in id order.
+    pub fn committed(&self) -> impl Iterator<Item = (RowId, &Row)> {
+        self.committed.into_iter().flat_map(|d| d.rows.iter()).filter(|(id, _)| !self.changes.deleted.contains(id)).map(|(id, r)| (*id, r))
+    }
+
+    /// The rows of [`CommitTable::committed`] whose columns `cols` hold `key` (compared by
+    /// [`Value::group_key`]), through the committed state's hash index.
+    pub fn committed_with_key(&self, cols: &[usize], key: &[Value]) -> Vec<(RowId, &Row)> {
+        let Some(data) = self.committed else { return Vec::new() };
+        let key: IndexKey = key.iter().map(Value::group_key).collect();
+        data.lookup(&IndexSpec::new(self.def, cols), &key)
+            .into_iter()
+            .filter(|id| !self.changes.deleted.contains(id))
+            .filter_map(|id| data.rows.get_key_value(&id).map(|(id, r)| (*id, r)))
+            .collect()
+    }
+}
+
 /// Re-validates plain-column unique indexes for rows inserted by a committing transaction
 /// against everything committed concurrently (Postgres would have blocked on the conflicting
 /// insert and then raised the same error). `committed` is the latest committed data the
-/// transaction's changes apply to (None when it truncated or created the table).
+/// transaction's changes apply to (None when it truncated or created the table). Expression
+/// and partial unique indexes are re-checked by the caller of [`Txn::commit_checked`].
 fn recheck_unique(def: &TableDef, committed: Option<&TableData>, ch: &TableChanges) -> SqlResult<()> {
     for idx in def.indexes.iter().filter(|i| i.unique && i.ready && i.exprs.is_empty() && i.predicate.is_none()) {
         let spec = IndexSpec::new(def, &idx.columns);

@@ -421,3 +421,35 @@ fn commit_rechecks_unique_keys_committed_concurrently() {
     c.commit().expect("delete and reinsert one key");
     assert_eq!(committed_ids(&db, t), [1, 2, 7]);
 }
+
+/// `commit_checked` shows the hook the latest committed rows the commit keeps and its own
+/// inserts, and an error from it changes nothing (#317).
+#[test]
+fn commit_checked_sees_concurrent_commits_and_can_refuse() {
+    let (db, t) = db_with_unique_id();
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let mut b = db.begin(Isolation::ReadCommitted);
+    b.begin_statement();
+    a.insert(t, row(7));
+    let one = b.scan(t).into_iter().find(|(_, r)| r[0] == Value::Int4(1)).expect("row 1").0;
+    b.delete(t, one);
+    b.insert(t, row(9));
+    a.commit().expect("commit A");
+    let seen = std::cell::RefCell::new(Vec::new());
+    let err = b
+        .commit_checked(|_, table| {
+            let key = |r: &Row| r[0].clone();
+            let committed: Vec<_> = table.committed().map(|(_, r)| key(r)).collect();
+            let inserted: Vec<_> = table.inserted().map(|(_, r)| key(r)).collect();
+            let sevens = table.committed_with_key(&[0], &[Value::Int4(7)]).len();
+            let ones = table.committed_with_key(&[0], &[Value::Int4(1)]).len();
+            seen.borrow_mut().push((committed, inserted, sevens, ones));
+            Err(SqlError::new(code::UNIQUE_VIOLATION, "refused"))
+        })
+        .expect_err("refused");
+    assert_eq!(err.message, "refused");
+    let int = Value::Int4;
+    assert_eq!(seen.into_inner(), [(vec![int(2), int(7)], vec![int(9)], 1, 0)]);
+    assert_eq!(committed_ids(&db, t), [1, 2, 7], "nothing of B applied");
+}
