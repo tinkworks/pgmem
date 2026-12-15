@@ -646,6 +646,11 @@ impl Txn {
         self.side.try_borrow().map_or(true, |s| s.is_some())
     }
 
+    /// Whether a row has been self-modified in the side transaction used by function writes.
+    pub fn side_self_modified(&self, table: Oid, id: RowId) -> bool {
+        self.side.try_borrow().ok().and_then(|side| side.as_ref().map(|fork| fork.self_modified(table, id))).unwrap_or(false)
+    }
+
     /// Starts a PL/pgSQL exception block that runs while a statement reads this transaction:
     /// writes functions make in it go to the [`Txn::with_side`] copy, which gets savepoint
     /// `name` if it exists. Returns whether it did; pass that to [`Txn::side_end`].
