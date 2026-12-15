@@ -1804,7 +1804,6 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 fn waiting_xid(s: &super::Spec, pid: i32, owner: u64) -> Row {
     s.row(vec![
         ("locktype", txt("transactionid")),
-        ("database", oid(5)),
         ("transactionid", oid(owner as u32)),
         ("pid", Value::Int4(pid)),
         ("mode", txt("ShareLock")),

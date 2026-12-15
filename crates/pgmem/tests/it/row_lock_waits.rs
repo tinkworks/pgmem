@@ -112,7 +112,7 @@ fn pg_locks_identifies_row_and_transactionid_waits() {
     assert_eq!(tuple.get::<_, String>(2), "ExclusiveLock");
     let xid = observer
         .query_one(
-            "SELECT (transactionid::text <> '0'), (database IS NOT NULL) FROM pg_locks WHERE pid = $1 AND locktype = 'transactionid' AND NOT granted",
+            "SELECT (transactionid::text <> '0'), (database IS NULL) FROM pg_locks WHERE pid = $1 AND locktype = 'transactionid' AND NOT granted",
             &[&pid],
         )
         .expect("transaction waiter row");
