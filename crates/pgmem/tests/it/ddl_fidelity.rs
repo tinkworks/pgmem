@@ -74,6 +74,107 @@ fn materialized_views_refresh() {
 }
 
 #[test]
+fn materialized_view_definitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int, name text);
+         CREATE MATERIALIZED VIEW mv AS SELECT id, upper(name) AS uname FROM t WHERE id > 0 AND name IS NOT NULL GROUP BY id, name ORDER BY id;
+         CREATE MATERIALIZED VIEW mv_empty AS SELECT 1 AS id WITH NO DATA",
+    )
+    .expect("setup");
+    let plain =
+        " SELECT id,\n    upper(name) AS uname\n   FROM t\n  WHERE ((id > 0) AND (name IS NOT NULL))\n  GROUP BY id, name\n  ORDER BY id;";
+    let pretty =
+        " SELECT id,\n    upper(name) AS uname\n   FROM t\n  WHERE id > 0 AND name IS NOT NULL\n  GROUP BY id, name\n  ORDER BY id;";
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_viewdef('public.mv'::regclass), pg_get_viewdef('public.mv'::regclass, true)"),
+        [[plain, pretty]]
+    );
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('public.mv')"), [[plain]]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef(oid), pg_get_viewdef(oid, true) FROM pg_class WHERE relname = 'mv'"), [[plain, pretty]]);
+    assert_eq!(rows(&mut c, "SELECT definition FROM pg_matviews WHERE matviewname = 'mv'"), [[plain]]);
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_viewdef(oid), pg_get_viewdef(oid, true) FROM pg_class WHERE relname = 'mv_empty'"),
+        [[" SELECT 1 AS id;", " SELECT 1 AS id;"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('public.t'::regclass) IS NULL, pg_get_viewdef('public.t') IS NULL"), [["t", "t"]]);
+}
+
+#[test]
+fn materialized_view_relispopulated() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int);
+         CREATE VIEW v AS SELECT 1 AS a;
+         CREATE SEQUENCE s;
+         CREATE MATERIALIZED VIEW mv AS SELECT 1 AS id;
+         CREATE MATERIALIZED VIEW mv_empty AS SELECT 1 AS id WITH NO DATA;
+         CREATE INDEX mv_i ON mv (id)",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT relname, relkind, relispopulated FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname"),
+        [["mv", "m", "t"], ["mv_empty", "m", "f"], ["mv_i", "i", "t"], ["s", "S", "t"], ["t", "r", "t"], ["v", "v", "t"]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'public' ORDER BY 1"),
+        [["mv", "t"], ["mv_empty", "f"]]
+    );
+    c.batch_execute("REFRESH MATERIALIZED VIEW mv_empty").expect("refresh");
+    assert_eq!(rows(&mut c, "SELECT relispopulated FROM pg_class WHERE relname = 'mv_empty'"), [["t"]]);
+    c.batch_execute("REFRESH MATERIALIZED VIEW mv WITH NO DATA").expect("refresh WITH NO DATA");
+    assert_eq!(rows(&mut c, "SELECT relispopulated FROM pg_class WHERE relname = 'mv'"), [["f"]]);
+    assert_eq!(
+        rows(&mut c, "SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'public' ORDER BY 1"),
+        [["mv", "f"], ["mv_empty", "t"]]
+    );
+}
+
+#[test]
+fn materialized_view_comments() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int);
+         CREATE VIEW v AS SELECT 1 AS a;
+         CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a",
+    )
+    .expect("setup");
+    c.batch_execute("COMMENT ON MATERIALIZED VIEW mv IS 'materialized rows'; COMMENT ON TABLE t IS 'base'; COMMENT ON VIEW v IS 'plain'")
+        .expect("comments");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT relname, obj_description(oid, 'pg_class') FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname"
+        ),
+        [["mv", "materialized rows"], ["t", "base"], ["v", "plain"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT objoid = 'mv'::regclass, classoid::regclass, objsubid, description FROM pg_description \
+             WHERE objoid = 'mv'::regclass AND classoid = 'pg_class'::regclass"
+        ),
+        [["t", "pg_class", "0", "materialized rows"]]
+    );
+    for (stmt, msg) in [
+        ("COMMENT ON TABLE mv IS 'x'", "\"mv\" is not a table"),
+        ("COMMENT ON VIEW mv IS 'x'", "\"mv\" is not a view"),
+        ("COMMENT ON MATERIALIZED VIEW v IS 'x'", "\"v\" is not a materialized view"),
+        ("COMMENT ON MATERIALIZED VIEW t IS 'x'", "\"t\" is not a materialized view"),
+        ("COMMENT ON VIEW t IS 'x'", "\"t\" is not a view"),
+        ("COMMENT ON TABLE v IS 'x'", "\"v\" is not a table"),
+    ] {
+        let e = expect_code(c.simple_query(stmt), "42809");
+        assert_eq!(message(&e), msg, "{stmt}");
+    }
+    let e = expect_code(c.simple_query("COMMENT ON MATERIALIZED VIEW nope IS 'x'"), "42P01");
+    assert_eq!(message(&e), "relation \"nope\" does not exist");
+    assert_eq!(rows(&mut c, "SELECT obj_description('mv'::regclass, 'pg_class')"), [["materialized rows"]]);
+    c.batch_execute("COMMENT ON MATERIALIZED VIEW mv IS NULL").expect("remove");
+    assert_eq!(rows(&mut c, "SELECT obj_description('mv'::regclass, 'pg_class')"), [["NULL"]]);
+}
+
+#[test]
 fn dependent_views_block_drop_and_alter() {
     let (_db, mut c) = setup();
     c.batch_execute(

@@ -443,6 +443,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("relpartbound", bound.map_or(Value::Null, txt)),
                 ("relhasindex", boolean(!t.indexes.is_empty())),
                 ("relhasrules", boolean(t.matview.is_some())),
+                ("relispopulated", boolean(t.matview.as_ref().is_none_or(|mv| mv.populated))),
                 ("relchecks", int2(checks)),
                 ("relhassubclass", boolean(m.catalog.had_inherit_children(t.oid))),
                 ("relhastriggers", boolean(triggers.contains(&t.oid) || !m.catalog.table_triggers(t.oid).is_empty())),
