@@ -225,6 +225,6 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   `pgmem-types`, `pgmem-ir`, `pgmem-parse`, `pgmem-catalog`, `pgmem-storage`, `pgmem-exec`,
   `pgmem-wire`.
 
-[Unreleased]: https://github.com/kaeawc/pgmem/compare/v0.1.1...HEAD
-[0.1.1]: https://github.com/kaeawc/pgmem/releases/tag/v0.1.1
+[Unreleased]: https://github.com/tinkworks/pgmem/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/tinkworks/pgmem/releases/tag/v0.1.1
 [0.1.0]: https://crates.io/crates/pgmem/0.1.0

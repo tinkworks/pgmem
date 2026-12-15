@@ -1,4 +1,4 @@
-module github.com/kaeawc/pgmem/examples
+module github.com/tinkworks/pgmem/examples
 
 go 1.26
 

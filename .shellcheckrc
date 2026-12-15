@@ -1,0 +1,3 @@
+# shellcheck (scripts/*.sh, and actionlint over workflow `run:` blocks).
+# SC2016: single-quoted `$`/backticks are deliberate here: jq programs, sed patterns, Markdown.
+disable=SC2016

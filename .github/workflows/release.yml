@@ -151,7 +151,7 @@ jobs:
       - run: cargo package --locked --workspace --exclude pgmem-conformance
 
   # crates.io trusted publishing (OIDC): each crate's trusted publisher on crates.io is
-  # repository kaeawc/pgmem, workflow release.yml, environment crates-io.
+  # repository tinkworks/pgmem, workflow release.yml, environment crates-io.
   publish:
     needs: [version, build, package]
     if: needs.version.outputs.mode == 'release'
