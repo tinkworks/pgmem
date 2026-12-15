@@ -8,7 +8,7 @@ use pgmem_catalog::{
     Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
 };
 use pgmem_ir as ir;
-use pgmem_types::{RegKind, SqlError, SqlResult, Type, code};
+use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
 
 fn fk_action(a: ir::ReferentialAction) -> FkAction {
     match a {
@@ -316,12 +316,46 @@ const NOT_IMMUTABLE: &[&str] = &[
     "inet_client_port",
 ];
 
+fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
+    let mut non_immutable = false;
+    expr.walk(&mut |e| {
+        let ir::Expr::Function(f) = e else { return };
+        if NOT_IMMUTABLE.contains(&f.name.base()) {
+            non_immutable = true;
+        }
+    });
+    non_immutable
+}
+
+/// Resolved user functions must be IMMUTABLE. PostgreSQL checks after inlining simple SQL functions;
+/// pgmem does not inline here, so it rejects inlinable STABLE SQL functions PostgreSQL accepts.
+fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> bool {
+    let call_scalar: crate::plan::ScalarFn = crate::functions::call_scalar;
+    let mut non_immutable = false;
+    expr.walk(&mut |e| {
+        let crate::plan::Expr::Call { func, args } = e else { return };
+        if func.name != "user function" || !std::ptr::fn_addr_eq(func.f, call_scalar) {
+            return;
+        }
+        let Some(crate::plan::Expr::Const(Value::Oid(oid))) = args.first() else { return };
+        if b.catalog.function_by_oid(*oid).is_some_and(|def| def.volatility != 'i') {
+            non_immutable = true;
+        }
+    });
+    non_immutable
+}
+
 /// A generation expression's rules: it binds against the row, reads no other generated
 /// column and is immutable.
 fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlResult<()> {
     let col = &table.columns[slot];
     let Some(g) = &col.generated else { return Ok(()) };
-    check_expr_binds(b, table, g, Clause::Check)?;
+    let level = Level::new(physical_scope(table, &table.name));
+    let ctx = Ctx::new(&level).with_clause(Clause::Check);
+    let (bound, _) = b.bind_expr(g, &ctx)?;
+    if super::expr::contains_agg(&bound) {
+        return Err(super::agg_misuse(Clause::Check, "aggregate functions"));
+    }
     for other in &table.columns {
         if other.generated.is_some() && !other.dropped && other.name != col.name && expr_mentions(g, &other.name) {
             return Err(SqlError::new(
@@ -331,15 +365,7 @@ fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlResult<()> {
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    let mut volatile = false;
-    g.walk(&mut |e| {
-        if let ir::Expr::Function(f) = e
-            && NOT_IMMUTABLE.contains(&f.name.base())
-        {
-            volatile = true;
-        }
-    });
-    if volatile {
+    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable_user(b, &bound) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -713,6 +739,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     let mut key_types = Vec::new();
     let mut key_options = Vec::new();
     let mut keys = Vec::new();
+    let mut bound_keys = Vec::new();
     for key in &ci.columns {
         // `key COLLATE name` is not part of the key: it sets the index's collation for it.
         let (inner, explicit) = split_collate(&key.expr);
@@ -730,6 +757,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
                 if super::expr::contains_agg(&bound) {
                     return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
                 }
+                bound_keys.push(bound);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
@@ -747,6 +775,14 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         key_options.push(IndexKeyOptions { desc: key.desc, nulls_first: key.nulls_first.unwrap_or(key.desc), collation, shown_collation });
         key_types.push(ty);
     }
+    for key in &keys {
+        if !matches!(key, ir::Expr::Column(parts) if parts.len() == 1) && expr_calls_non_immutable_builtin(key) {
+            return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
+        }
+    }
+    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable_user(b, key)) {
+        return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
+    }
     let include = ci
         .include
         .iter()
@@ -758,7 +794,15 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         columns.clear();
     }
     if let Some(p) = &ci.predicate {
-        check_expr_binds(b, &table, p, Clause::Where)?;
+        let level = Level::new(physical_scope(&table, &table.name));
+        let ctx = Ctx::new(&level).with_clause(Clause::Where);
+        let (bound, _) = b.bind_expr(p, &ctx)?;
+        if super::expr::contains_agg(&bound) {
+            return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
+        }
+        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable_user(b, &bound) {
+            return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
+        }
     }
     let lenient = ["btree_gist", "btree_gin", "pg_trgm", "hstore", "citext", "ltree", "cube", "intarray"]
         .iter()

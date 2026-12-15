@@ -157,6 +157,56 @@ fn create_index_errors_match_postgres() {
 }
 
 #[test]
+fn index_functions_must_be_immutable() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (a int, name text, created_at timestamptz);").expect("setup");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t ((now()))"), "42P17");
+    assert_eq!(message(&e), "functions in index expression must be marked IMMUTABLE");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t (a) WHERE created_at < now()"), "42P17");
+    assert_eq!(message(&e), "functions in index predicate must be marked IMMUTABLE");
+}
+
+#[test]
+fn user_function_volatility_in_index_expressions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int, name text);
+         CREATE FUNCTION stable_fn(x int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RETURN x; END; $$;
+         CREATE FUNCTION volatile_fn(x int) RETURNS int VOLATILE LANGUAGE plpgsql AS $$ BEGIN RETURN x; END; $$;
+         CREATE FUNCTION immutable_fn(x int) RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT x $$",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t ((stable_fn(a)))"), "42P17");
+    assert_eq!(message(&e), "functions in index expression must be marked IMMUTABLE");
+    c.batch_execute(
+        "CREATE INDEX ON t ((immutable_fn(a)));
+         CREATE INDEX ON t (lower(name));
+         CREATE INDEX ON t (a) WHERE a > 0",
+    )
+    .expect("immutable and built-in expressions");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t ((volatile_fn(a)))"), "42P17");
+    assert_eq!(message(&e), "functions in index expression must be marked IMMUTABLE");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t (a) WHERE volatile_fn(a) > 0"), "42P17");
+    assert_eq!(message(&e), "functions in index predicate must be marked IMMUTABLE");
+}
+
+#[test]
+fn overloaded_user_functions_use_resolved_volatility() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int, name text);
+          CREATE FUNCTION ov(x int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN RETURN x; END; $$;
+         CREATE FUNCTION ov(text) RETURNS int IMMUTABLE LANGUAGE sql AS $$ SELECT length($1) $$",
+    )
+    .expect("setup");
+    c.batch_execute("CREATE INDEX ON t ((ov(name)))").expect("immutable overload");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t ((ov(a)))"), "42P17");
+    assert_eq!(message(&e), "functions in index expression must be marked IMMUTABLE");
+    let e = expect_code(c.batch_execute("CREATE INDEX ON t (a, (now()))"), "42P17");
+    assert_eq!(message(&e), "functions in index expression must be marked IMMUTABLE");
+}
+
+#[test]
 fn like_and_partitions_carry_the_method() {
     let (_db, mut c) = setup();
     c.batch_execute(
