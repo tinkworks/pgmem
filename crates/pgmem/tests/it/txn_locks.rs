@@ -208,3 +208,38 @@ fn blocking_advisory_lock_waits_for_the_holder() {
     let e = expect_code(c.batch_execute("SELECT pg_advisory_lock(43)"), "55P03");
     assert_eq!(message(&e), "canceling statement due to lock timeout");
 }
+
+#[test]
+fn pg_locks_identifies_waiting_advisory_keys() {
+    let (db, mut holder) = setup();
+    holder.batch_execute("SELECT pg_advisory_lock(4242, 7)").expect("lock");
+    let mut waiter_conn = db.connect();
+    let pid: i32 = waiter_conn.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        waiter_conn.batch_execute("SELECT pg_advisory_lock(4242, 7)").expect("wait");
+        tx.send(()).expect("send");
+        waiter_conn.batch_execute("SELECT pg_advisory_unlock(4242, 7)").expect("unlock");
+    });
+    let mut observer = db.connect();
+    let start = std::time::Instant::now();
+    let row = loop {
+        if let Ok(Some(row)) = observer.query_opt(
+            "SELECT classid, objid, objsubid, granted FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted",
+            &[&pid],
+        ) {
+            break row;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "advisory waiter never appeared");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(row.get::<_, Option<u32>>(0), Some(4242));
+    assert_eq!(row.get::<_, Option<u32>>(1), Some(7));
+    assert_eq!(row.get::<_, Option<i16>>(2), Some(2));
+    assert!(!row.get::<_, bool>(3));
+    holder.batch_execute("SELECT pg_advisory_unlock(4242, 7)").expect("release");
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("waiter completes");
+    waiter.join().expect("join");
+    let count: i64 = observer.query_one("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", &[&pid]).expect("count").get(0);
+    assert_eq!(count, 0);
+}

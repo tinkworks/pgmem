@@ -1729,15 +1729,11 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-/// Relation locks and advisory locks of every session (row locks, which Postgres keeps in
-/// the tuples, are not listed; virtual and transaction ID locks are not tracked), and one
-/// ungranted row per waiting backend: `transactionid` for a row lock or unique key wait (in
-/// Postgres the waiter waits for the holder's transaction ID), `advisory` for an advisory
-/// lock.
+/// Relation and held advisory locks, plus waiter rows for row, unique-key, and advisory waits.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
-    let waits = ctx.txn.database().lock_waits();
+    let (waits, advisory_waits) = ctx.txn.database().lock_waits();
     Ok(rows_of(PG_LOCKS, |s| {
         let relation_rows = relations.iter().map(|l| {
             s.row(vec![
@@ -1767,20 +1763,54 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ])
             })
             .collect();
-        let waiting_rows: Vec<Row> = waits
+        let mut waiting_rows: Vec<Row> = waits
             .iter()
-            .map(|(pid, advisory, mode)| {
-                s.row(vec![
-                    ("locktype", txt(if *advisory { "advisory" } else { "transactionid" })),
-                    ("pid", Value::Int4(*pid)),
-                    ("mode", txt(mode)),
-                    ("granted", boolean(false)),
-                    ("fastpath", boolean(false)),
-                ])
+            .flat_map(|want| match want {
+                pgmem_storage::locks::LockWant::Row { pid, table, id, mode, owner } => {
+                    let tuple = s.row(vec![
+                        ("locktype", txt("tuple")),
+                        ("database", oid(5)),
+                        ("relation", oid(*table)),
+                        ("page", oid((*id >> 16) as u32)),
+                        ("tuple", int2((*id & 0xffff) as usize)),
+                        ("pid", Value::Int4(*pid)),
+                        ("mode", txt(pgmem_storage::locks::row_mode_name(*mode))),
+                        ("granted", boolean(false)),
+                        ("fastpath", boolean(false)),
+                    ]);
+                    let xid = waiting_xid(s, *pid, *owner);
+                    vec![tuple, xid]
+                }
+                pgmem_storage::locks::LockWant::Key { pid, owner } => vec![waiting_xid(s, *pid, *owner)],
             })
             .collect();
+        waiting_rows.extend(advisory_waits.iter().map(|l| {
+            s.row(vec![
+                ("locktype", txt("advisory")),
+                ("database", oid(5)),
+                ("classid", oid(l.key.0)),
+                ("objid", oid(l.key.1)),
+                ("objsubid", int2(usize::from(l.key.2))),
+                ("pid", Value::Int4(l.pid)),
+                ("mode", txt(if l.shared { "ShareLock" } else { "ExclusiveLock" })),
+                ("granted", boolean(false)),
+                ("fastpath", boolean(false)),
+            ])
+        }));
         relation_rows.chain(advisory_rows).chain(waiting_rows).collect()
     }))
+}
+
+fn waiting_xid(s: &super::Spec, pid: i32, owner: u64) -> Row {
+    s.row(vec![
+        ("locktype", txt("transactionid")),
+        ("database", oid(5)),
+        ("transactionid", oid(owner as u32)),
+        ("pid", Value::Int4(pid)),
+        ("mode", txt("ShareLock")),
+        ("granted", boolean(false)),
+        ("fastpath", boolean(false)),
+    ])
 }
 
 fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {

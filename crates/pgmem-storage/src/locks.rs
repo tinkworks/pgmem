@@ -56,6 +56,16 @@ pub fn table_mode_name(mode: TableLockMode) -> &'static str {
     }
 }
 
+/// Postgres' heavyweight lock name for a tuple lock mode, as `pg_locks.mode` shows it.
+pub fn row_mode_name(mode: RowLockMode) -> &'static str {
+    match mode {
+        RowLockMode::KeyShare => "AccessShareLock",
+        RowLockMode::Share => "RowShareLock",
+        RowLockMode::NoKeyUpdate => "ExclusiveLock",
+        RowLockMode::Update => "AccessExclusiveLock",
+    }
+}
+
 /// One holder of a row lock.
 #[derive(Clone, Copy, Debug)]
 struct RowHolder {
@@ -140,6 +150,13 @@ pub struct RelationLock {
     pub mode: TableLockMode,
 }
 
+/// A row or unique-key lock request currently blocked by another transaction.
+#[derive(Clone, Debug)]
+pub enum LockWant {
+    Row { pid: i32, table: Oid, id: RowId, mode: RowLockMode, owner: u64 },
+    Key { pid: i32, owner: u64 },
+}
+
 #[derive(Default)]
 struct TableLocks {
     /// Holders by relation: (owning transaction, backend pid, mode).
@@ -168,6 +185,18 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl LockTable {
+    /// Every blocked row or unique-key request, with the requested lock identity.
+    pub fn waiting(&self) -> Vec<LockWant> {
+        let st = guard(&self.rows);
+        st.waiting
+            .iter()
+            .map(|(pid, want)| match want {
+                Want::Row { table, id, mode, owner } => LockWant::Row { pid: *pid, table: *table, id: *id, mode: *mode, owner: *owner },
+                Want::Key { owner, .. } => LockWant::Key { pid: *pid, owner: *owner },
+            })
+            .collect()
+    }
+
     /// Locks a row for transaction `owner` of backend `pid`. A conflicting lock is waited
     /// for (`wait` = Block, within `limits`) or reported as [`Acquired::Busy`].
     #[allow(clippy::too_many_arguments)]
