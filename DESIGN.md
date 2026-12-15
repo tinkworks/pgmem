@@ -51,6 +51,29 @@ never sees its own changes), then validates them against the table's final state
 CHECK, unique indexes (including partial and expression indexes), foreign keys in both directions
 with referential actions — and applies them.
 
+### DML row order
+
+SQL leaves the order of `RETURNING` rows unspecified; Postgres returns them in the order its
+plan visits the target rows, and clients rely on that by accident. pgmem promises the order of
+its own executor, chosen to match the plan Postgres picks for the common shapes:
+
+- Without `FROM` / `USING`, target rows are visited in heap (insertion) order, or by the index
+  when the `WHERE` pins a key.
+- With `FROM` / `USING`, the `FROM` rows drive the join (a nested loop over the target): target
+  rows come out in the order of the first `FROM` row that matches each, and a target matched by
+  several `FROM` rows is changed once, by the first. This is Postgres' plan when the `FROM` side
+  is small and joined on the target's key, as in a job claim
+  (`UPDATE t ... FROM (SELECT id ... ORDER BY ... LIMIT n) s WHERE t.id = s.id RETURNING ...`,
+  with or without a CTE, and `DELETE ... USING` of the same shape): the rows follow the subquery's
+  `ORDER BY` (#322). Even for this shape it is only Postgres' usual plan, not a guarantee (below).
+
+Where Postgres' order depends on the plan, pgmem does not try to follow it, and tests must not
+pin it: a large `FROM` side or an unindexed join key, the job-claim shape itself once its tables
+have been `ANALYZE`d, and that shape with an extra target-only condition such as `AND t.due`
+(Postgres may hash-join and return heap order), `WHERE id IN (SELECT ... ORDER BY ... LIMIT n)` (a semi-join: Postgres may de-duplicate
+the subquery through a hash aggregate or drive from the target; pgmem returns heap order),
+and inheritance or partitioned targets with `FROM` (pgmem visits one child at a time).
+
 ## Storage and transactions
 
 The committed database is an immutable `DbState` (catalog + table contents) behind an `Arc`;
