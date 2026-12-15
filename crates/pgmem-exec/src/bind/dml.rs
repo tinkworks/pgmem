@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub struct UniqueCheck {
     pub name: String,
     pub columns: Vec<usize>,
+    pub labels: Vec<String>,
     /// Expression keys (bound against the physical row), used instead of `columns` when set.
     pub exprs: Vec<Expr>,
     pub predicate: Option<Expr>,
@@ -296,6 +297,12 @@ impl Binder<'_> {
             uniques.push(UniqueCheck {
                 name: idx.name.clone(),
                 columns: idx.columns.clone(),
+                labels: (0..idx.key_count())
+                    .map(|k| {
+                        let text = crate::deparse::deparse_index_column(self.catalog, table, idx, k + 1)?;
+                        Ok(if text.starts_with("((") && text.ends_with("))") { text[1..text.len() - 1].to_owned() } else { text })
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?,
                 exprs,
                 predicate,
                 nulls_not_distinct: idx.nulls_not_distinct,

@@ -461,6 +461,10 @@ fn commit_rechecks_unique_keys_committed_concurrently() {
     a.commit().expect("commit A");
     let err = b.commit().expect_err("duplicate key");
     assert_eq!(err.code, "23505");
+    assert_eq!(err.message, "duplicate key value violates unique constraint \"items_id_key\"");
+    assert_eq!(err.fields().and_then(|f| f.detail.as_deref()), Some("Key (id)=(7) already exists."));
+    assert_eq!(err.fields().and_then(|f| f.constraint.as_deref()), Some("items_id_key"));
+    assert_eq!(err.fields().and_then(|f| f.table.as_deref()), Some("items"));
     assert_eq!(committed_ids(&db, t), [1, 2, 7]);
     // A key freed by the committing transaction's own delete is not a duplicate.
     let mut c = db.begin(Isolation::ReadCommitted);
