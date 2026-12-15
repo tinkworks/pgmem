@@ -1,0 +1,38 @@
+# repo-rules.toml
+# Checked by https://github.com/kaeawc/repo-rules
+
+[[agree]]
+id = "msrv"
+why = "rust-version follows the pinned toolchain"
+at = [
+    { file = "rust-toolchain.toml", pattern = '^channel = "(\d+\.\d+)' },
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+]
+
+[[agree]]
+id = "internal-pins"
+why = "pin it to the workspace version"
+at = [
+    { file = "Cargo.toml", pattern = '^version = "(.+)"' },
+    { file = "Cargo.toml", pattern = '^\S+ = \{ .*path = "crates/.*version = "=([^"]+)"' },
+]
+
+[[forbid]]
+id = "default-features"
+why = "AGENTS.md: a new dependency sets `default-features = false` and names only the features it uses"
+files = ["Cargo.toml"]
+pattern = '^[\w-]+ = ("[\^=~]?\d|\{ (version|git) = )'
+unless = '^(resolver|version|edition|rust-version) = |default-features = false'
+
+[[forbid]]
+id = "clock"
+why = "AGENTS.md: engine time goes through the server's `Clock`"
+files = ["crates/*/src/**/*.rs"]
+pattern = '\b(SystemTime|Timestamp|Zoned)::now\('
+allow = [{ files = "crates/pgmem-exec/src/session.rs", why = "`ServerClock` is the clock" }]
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/workflows/*.yml"]
+pattern = 'uses: [^@]+@(?:[^0-9a-f]|[0-9a-f]{1,39}(?:[^0-9a-f]|$))'
