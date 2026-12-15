@@ -36,6 +36,7 @@ pub type RowId = u64;
 pub type Row = Vec<Value>;
 
 type DatabaseRegistry = Arc<RwLock<HashMap<String, (u32, Arc<Database>)>>>;
+type ExprIndexKeys = HashMap<RowId, Option<Vec<GroupKey>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatabaseExists;
@@ -185,6 +186,7 @@ pub struct Database {
     dropped: AtomicBool,
     state: RwLock<Arc<DbState>>,
     commit_lock: Mutex<()>,
+    expr_keys: Mutex<HashMap<(Oid, u64), ExprIndexKeys>>,
     next_row_id: AtomicU64,
     sequences: Mutex<HashMap<Oid, SeqState>>,
     notify: notify::NotifyHub,
@@ -239,6 +241,7 @@ impl Database {
             dropped: AtomicBool::new(false),
             state: RwLock::new(Arc::new(DbState { catalog: Arc::new(Catalog::new()), ..Default::default() })),
             commit_lock: Mutex::new(()),
+            expr_keys: Mutex::new(HashMap::new()),
             next_row_id: AtomicU64::new(1),
             sequences: Mutex::new(HashMap::new()),
             notify: notify::NotifyHub::default(),
@@ -376,6 +379,20 @@ impl Database {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Return cached keys for one bound unique-index rule.
+    pub fn expr_keys(&self, table: Oid, rule_hash: u64) -> ExprIndexKeys {
+        lock(&self.expr_keys).get(&(table, rule_hash)).cloned().unwrap_or_default()
+    }
+
+    /// Store keys computed for committed rows under one bound unique-index rule.
+    pub fn store_expr_keys(&self, table: Oid, rule_hash: u64, entries: ExprIndexKeys) {
+        lock(&self.expr_keys).entry((table, rule_hash)).or_default().extend(entries);
+    }
+
+    fn clear_expr_keys(&self, table: Oid) {
+        lock(&self.expr_keys).retain(|(cached_table, _), _| *cached_table != table);
+    }
+
     fn alloc_row_id(&self) -> RowId {
         self.next_row_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -417,6 +434,7 @@ impl Database {
             outer_savepoints: 0,
             uncommitted_enum_types: HashSet::new(),
             uncommitted_enum_values: HashSet::new(),
+            cache_resets: Vec::new(),
         }
     }
 
@@ -671,6 +689,8 @@ pub struct Txn {
     /// (`uncommitted_enum_values`). Like Postgres' list it is only cleared at the end of the
     /// transaction; a label a ROLLBACK TO removed is simply no longer found.
     uncommitted_enum_values: HashSet<Oid>,
+    /// Expression-key caches to invalidate after this transaction publishes its changes.
+    cache_resets: Vec<Oid>,
 }
 
 impl Txn {
@@ -712,6 +732,7 @@ impl Txn {
                 outer_savepoints: self.outer_savepoints + self.savepoints.len(),
                 uncommitted_enum_types: self.uncommitted_enum_types.clone(),
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
+                cache_resets: Vec::new(),
             })
         });
         f(fork)
@@ -785,6 +806,7 @@ impl Txn {
         self.seq_undo.entries.append(&mut fork.seq_undo.entries);
         self.uncommitted_enum_types = std::mem::take(&mut fork.uncommitted_enum_types);
         self.uncommitted_enum_values = std::mem::take(&mut fork.uncommitted_enum_values);
+        self.cache_resets.append(&mut fork.cache_resets);
     }
 
     /// Until [`Txn::thaw_reads`], reads see this transaction's changes as of now; writes and
@@ -1016,6 +1038,7 @@ impl Txn {
             f(&mut row);
             ch.insert(id, row);
         }
+        self.cache_resets.push(table);
     }
 
     pub fn truncate(&mut self, table: Oid) {
@@ -1025,6 +1048,7 @@ impl Txn {
         ch.truncated = true;
         ch.clear_inserted();
         ch.deleted.clear();
+        self.cache_resets.push(table);
     }
 
     /// Records `CREATE TYPE ... AS ENUM` (`EnumValuesCreate`): outside a savepoint, labels
@@ -1182,6 +1206,10 @@ impl Txn {
             }
         }
         drop(state);
+        // A rollback-to-savepoint may leave a harmless pending reset; only successful commits drain it.
+        for table in self.cache_resets.drain(..) {
+            db.clear_expr_keys(table);
+        }
         let seq = db.commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if self.isolation == Isolation::Serializable {
             let reads = self.reads.borrow().clone();

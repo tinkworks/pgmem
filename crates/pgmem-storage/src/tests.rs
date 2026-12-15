@@ -104,6 +104,22 @@ fn txn_writes_not_visible_until_commit() {
 }
 
 #[test]
+fn rewrite_invalidates_expr_keys_only_after_commit() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "alpha")]);
+    let table = oids[0];
+    let rule_hash = 42;
+    db.store_expr_keys(table, rule_hash, HashMap::from([(1, None)]));
+
+    let mut tx = db.begin(Isolation::ReadCommitted);
+    tx.begin_statement();
+    tx.rewrite(table, |row| row[0] = Value::Int4(2));
+
+    assert!(db.expr_keys(table, rule_hash).contains_key(&1));
+    tx.commit().expect("commit rewrite");
+    assert!(db.expr_keys(table, rule_hash).is_empty());
+}
+
+#[test]
 fn txn_rollback_discards() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
     let mut tx = db.begin(Isolation::ReadCommitted);

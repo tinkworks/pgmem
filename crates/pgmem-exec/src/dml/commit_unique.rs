@@ -13,7 +13,8 @@ use crate::plan::Row;
 use crate::session::SessionEnv;
 use pgmem_storage::{CommitTable, Txn};
 use pgmem_types::{GroupKey, SqlResult, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 /// Fails when a row `table`'s transaction inserted has the key of another of its rows, or of
@@ -37,24 +38,34 @@ fn recheck_indexes(txn: &Txn, table: &CommitTable, env: &SessionEnv, state: &Sta
         pad(&mut r, &def);
         r
     };
+    let mut mine_to_store = Vec::new();
     for u in rules.uniques.iter().filter(|u| !u.exprs.is_empty() || u.predicate.is_some()) {
+        let mut hasher = DefaultHasher::new();
+        format!("{u:?}").hash(&mut hasher);
+        let rule_hash = hasher.finish();
+        let cache = txn.database().expr_keys(def.oid, rule_hash);
         // The inserted rows in the index, in insertion (row id) order.
         let mut keys = HashSet::new();
-        let mut mine: Vec<(Vec<GroupKey>, Row)> = Vec::new();
-        for (_, r) in table.inserted() {
+        let mut mine: Vec<(u64, Vec<GroupKey>, Row)> = Vec::new();
+        let mut mine_entries = HashMap::new();
+        for (id, r) in table.inserted() {
             let row = padded(r);
-            let Some(k) = unique_key(u, &row, &ctx)? else { continue };
+            let Some(k) = unique_key(u, &row, &ctx)? else {
+                mine_entries.insert(id, None);
+                continue;
+            };
             if !keys.insert(k.clone()) {
                 return Err(unique_violation(&def, u, &row, &ctx));
             }
-            mine.push((k, row));
+            mine_entries.insert(id, Some(k.clone()));
+            mine.push((id, k, row));
         }
         if mine.is_empty() {
             continue;
         }
         if u.exprs.is_empty() {
             // A partial index on columns: look the key up, then apply the predicate.
-            for (k, row) in &mine {
+            for (_, k, row) in &mine {
                 let vals: Vec<Value> = u.columns.iter().map(|c| row[*c].clone()).collect();
                 for (_, other) in table.committed_with_key(&u.columns, &vals) {
                     if unique_key(u, &padded(other), &ctx)?.as_ref() == Some(k) {
@@ -64,15 +75,31 @@ fn recheck_indexes(txn: &Txn, table: &CommitTable, env: &SessionEnv, state: &Sta
             }
         } else {
             let mut committed = HashSet::new();
-            for (_, other) in table.committed() {
-                if let Some(k) = unique_key(u, &padded(other), &ctx)? {
+            let mut to_store = HashMap::new();
+            for (id, other) in table.committed() {
+                let key = match cache.get(&id) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let key = unique_key(u, &padded(other), &ctx)?;
+                        to_store.insert(id, key.clone());
+                        key
+                    }
+                };
+                if let Some(k) = key {
                     committed.insert(k);
                 }
             }
-            if let Some((_, row)) = mine.iter().find(|(k, _)| committed.contains(k)) {
+            // Existing rows have valid keys even if this commit fails.
+            txn.database().store_expr_keys(def.oid, rule_hash, to_store);
+            if let Some((_, _, row)) = mine.iter().find(|(_, k, _)| committed.contains(k)) {
                 return Err(unique_violation(&def, u, row, &ctx));
             }
+            mine_to_store.push((rule_hash, mine_entries));
         }
+    }
+    // An inserted row id is committed only if every unique rule recheck succeeded.
+    for (rule_hash, entries) in mine_to_store {
+        txn.database().store_expr_keys(def.oid, rule_hash, entries);
     }
     Ok(())
 }
