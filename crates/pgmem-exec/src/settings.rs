@@ -73,6 +73,20 @@ fn invalid_value(def: &Def, value: &str) -> SqlError {
     SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{}\": \"{value}\"", def.name))
 }
 
+/// Parameters marked `GUC_NO_RESET | GUC_NO_RESET_ALL`: `RESET`, `SET ... = DEFAULT` and
+/// `set_config(name, NULL)` fail, and `RESET ALL` skips them.
+pub fn no_reset(def: &Def) -> bool {
+    matches!(def.name, "transaction_deferrable" | "transaction_isolation" | "transaction_read_only")
+}
+
+/// Refuses resetting a `GUC_NO_RESET` parameter (`parameter "<name>" cannot be reset`).
+pub fn check_resettable(def: &Def) -> SqlResult<()> {
+    if no_reset(def) {
+        return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("parameter \"{}\" cannot be reset", def.name)));
+    }
+    Ok(())
+}
+
 /// Whether a session may change the parameter now (`set_config_option`'s context checks).
 pub fn check_settable(def: &Def) -> SqlResult<()> {
     let msg = match def.context {

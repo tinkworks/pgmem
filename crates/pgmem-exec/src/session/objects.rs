@@ -718,6 +718,10 @@ impl Session {
             let r = self.run_in_txn(&e.statement, param_types, params)?;
             Some(r.rows.len())
         } else {
+            // Even without ANALYZE, EXPLAIN starts an executor and takes the first snapshot.
+            if let Some(txn) = self.txn.as_mut() {
+                txn.begin_statement();
+            }
             match &e.statement {
                 Statement::Execute { name, .. } => {
                     self.prepared.get(name).ok_or_else(|| no_prepared(name))?;

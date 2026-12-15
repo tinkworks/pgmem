@@ -620,7 +620,11 @@ impl Session {
             return Err(SqlError::new("57P01", "terminating connection due to administrator command"));
         }
         if let Statement::Transaction(t) = stmt {
-            return self.transaction(t);
+            let result = self.transaction(t);
+            if result.is_err() {
+                self.abort_explicit_block();
+            }
+            return result;
         }
         if self.status == TxStatus::Failed {
             return Err(SqlError::new(
@@ -1052,6 +1056,7 @@ impl Session {
                     self.set_isolation(*level)?;
                 }
                 if let Some(ro) = read_only {
+                    self.check_transaction_read_only(*ro)?;
                     self.set_read_only(*ro);
                 }
                 Ok(tag("SET"))
@@ -1110,6 +1115,14 @@ impl Session {
     fn set_read_only(&mut self, read_only: bool) {
         self.txn_read_only = read_only;
         self.settings.insert("transaction_read_only".into(), if read_only { "on" } else { "off" }.into());
+    }
+
+    /// Postgres' `check_transaction_read_only` for the current transaction.
+    fn check_transaction_read_only(&self, read_only: bool) -> SqlResult<()> {
+        match self.txn.as_ref() {
+            Some(txn) => check_read_only_transition(self.txn_read_only, read_only, txn),
+            None => Ok(()),
+        }
     }
 
     fn set_isolation(&mut self, level: ir::IsolationLevel) -> SqlResult<()> {
@@ -1190,6 +1203,9 @@ impl Session {
             if name == "default_transaction_isolation" {
                 self.default_isolation = isolation_of(&value);
             }
+            if name == "transaction_read_only" && self.txn.is_some() {
+                self.txn_read_only = value == "on";
+            }
             self.store_setting(&name, value, local);
             if is_reported(&name) {
                 reported.push((setting_display_name(&name).to_owned(), self.show_value(&name)));
@@ -1260,6 +1276,17 @@ impl Session {
             }
             return Ok(QueryResult { tag: "SET".into(), ..Default::default() });
         }
+        let is_default = value.len() == 1 && value[0].eq_ignore_ascii_case("default");
+        if is_default {
+            match crate::settings::lookup(&name) {
+                Some(def) => {
+                    crate::settings::check_settable(def)?;
+                    crate::settings::check_resettable(def)?;
+                }
+                None if crate::settings::is_custom(&name) => {}
+                None => return Err(crate::settings::unrecognized(&name)),
+            }
+        }
         if name == "transaction_isolation" {
             let level = match value.join(", ").to_ascii_lowercase().as_str() {
                 "repeatable read" => ir::IsolationLevel::RepeatableRead,
@@ -1291,13 +1318,7 @@ impl Session {
                 ..Default::default()
             });
         }
-        let stored = if value.len() == 1 && value[0].eq_ignore_ascii_case("default") {
-            if crate::settings::lookup(&name).is_none() && !crate::settings::is_custom(&name) {
-                return Err(crate::settings::unrecognized(&name));
-            }
-            if let Some(def) = crate::settings::lookup(&name) {
-                crate::settings::check_settable(def)?;
-            }
+        let stored = if is_default {
             reset_value(&self.session_defaults, &name).unwrap_or_default()
         } else {
             self.validate_setting(&name, &flatten_set_value(&name, value))?
@@ -1306,6 +1327,13 @@ impl Session {
             self.default_isolation = isolation_of(&stored);
             if self.txn.is_none() {
                 self.settings.insert("transaction_isolation".into(), stored.clone());
+            }
+        }
+        if name == "transaction_read_only" {
+            let read_only = stored == "on";
+            self.check_transaction_read_only(read_only)?;
+            if self.txn.is_some() {
+                self.txn_read_only = read_only;
             }
         }
         self.store_setting(&name, stored.clone(), local);
@@ -1326,8 +1354,9 @@ impl Session {
             None => {
                 let keys: Vec<String> = self.settings.keys().cloned().collect();
                 for k in keys {
-                    let settable = crate::settings::lookup(&k).is_none_or(|d| crate::settings::check_settable(d).is_ok());
-                    if k == "session_authorization" || !settable {
+                    let resettable = crate::settings::lookup(&k)
+                        .is_none_or(|d| crate::settings::check_settable(d).is_ok() && !crate::settings::no_reset(d));
+                    if k == "session_authorization" || !resettable {
                         continue;
                     }
                     let v = defaults.get(&k).cloned();
@@ -1359,7 +1388,10 @@ impl Session {
                     return Ok(QueryResult { tag: "RESET".into(), ..Default::default() });
                 }
                 match crate::settings::lookup(&n) {
-                    Some(def) => crate::settings::check_settable(def)?,
+                    Some(def) => {
+                        crate::settings::check_settable(def)?;
+                        crate::settings::check_resettable(def)?;
+                    }
                     None if crate::settings::is_custom(&n) => {}
                     None => return Err(crate::settings::unrecognized(&n)),
                 }
@@ -1524,6 +1556,21 @@ fn refused_in_block(stmt: &Statement) -> Option<&'static str> {
         },
         _ => None,
     }
+}
+
+/// Postgres' `check_transaction_read_only`: only changing a read-only transaction to read-write
+/// is refused, inside a subtransaction or at top level after the first snapshot.
+pub(crate) fn check_read_only_transition(current: bool, new: bool, txn: &Txn) -> SqlResult<()> {
+    if !current || new {
+        return Ok(());
+    }
+    if txn.in_subtransaction() {
+        return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "cannot set transaction read-write mode inside a read-only transaction"));
+    }
+    if txn.has_snapshot() {
+        return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "transaction read-write mode must be set before any query"));
+    }
+    Ok(())
 }
 
 /// The command a READ ONLY transaction may not run: writes to the session's temporary

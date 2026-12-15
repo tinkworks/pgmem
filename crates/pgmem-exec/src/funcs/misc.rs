@@ -509,6 +509,7 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         None => {
             if let Some(def) = crate::settings::lookup(&name) {
                 crate::settings::check_settable(def)?;
+                crate::settings::check_resettable(def)?;
             } else if !crate::settings::is_custom(&name) {
                 return Err(crate::settings::unrecognized(&name));
             }
@@ -519,6 +520,11 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
                 .unwrap_or_default()
         }
     };
+    if name == "transaction_read_only" {
+        let current = current.as_deref() == Some("on");
+        let new = stored == "on";
+        crate::session::check_read_only_transition(current, new, ctx.txn)?;
+    }
     let shown = crate::settings::show(crate::settings::lookup(&name), &stored);
     ctx.state.settings.borrow_mut().push((name, stored, local));
     Ok(Value::Text(shown))
