@@ -7,16 +7,23 @@
 //! committed row: a plain INSERT fails with 23505 at the statement, ON CONFLICT skips or
 //! updates. A key committed after the statement's snapshot but before its claim is caught
 //! the same way, by looking it up among the rows committed since the snapshot.
+//!
+//! REPEATABLE READ and SERIALIZABLE do not rerun: a key another transaction committed
+//! (before or while this one waited) fails a plain INSERT with 23505 at REPEATABLE READ, as
+//! Postgres' index check does, and with 40001 under SERIALIZABLE or for ON CONFLICT, whose
+//! arbiter cannot see the row.
 
-use super::{deferrable, pad, unique_key};
+use super::{deferrable, pad, unique_key, unique_violation};
 use crate::bind::dml::RowRules;
 use crate::eval::EvalCtx;
 use crate::plan::Row;
-use pgmem_types::{SqlResult, Value};
+use pgmem_storage::Isolation;
+use pgmem_types::{SqlError, SqlResult, Value, code};
 
 /// Claims the unique keys of `rows` (each new row, with the version it replaces for an
-/// update: a key it keeps is already protected by the row lock).
-pub(crate) fn claim(rules: &RowRules, rows: &[(&Row, Option<&Row>)], ctx: &EvalCtx) -> SqlResult<()> {
+/// update: a key it keeps is already protected by the row lock). `on_conflict`: the rows
+/// come from INSERT ... ON CONFLICT.
+pub(crate) fn claim(rules: &RowRules, rows: &[(&Row, Option<&Row>)], on_conflict: bool, ctx: &EvalCtx) -> SqlResult<()> {
     let table = &rules.table;
     let mut keys = Vec::new();
     let mut probes = Vec::new();
@@ -35,7 +42,10 @@ pub(crate) fn claim(rules: &RowRules, rows: &[(&Row, Option<&Row>)], ctx: &EvalC
     if keys.is_empty() {
         return Ok(());
     }
-    ctx.txn.claim_keys(table.oid, keys)?;
+    let read_committed = ctx.txn.isolation() == Isolation::ReadCommitted;
+    if ctx.txn.claim_keys(table.oid, keys)? && read_committed {
+        return Err(ctx.txn.concurrent_key());
+    }
     for (u, k, row) in probes {
         let committed = if u.exprs.is_empty() {
             let vals: Vec<Value> = u.columns.iter().map(|c| row.get(*c).cloned().unwrap_or(Value::Null)).collect();
@@ -46,7 +56,11 @@ pub(crate) fn claim(rules: &RowRules, rows: &[(&Row, Option<&Row>)], ctx: &EvalC
         for (_, mut other) in committed {
             pad(&mut other, table);
             if unique_key(u, &other, ctx)?.as_ref() == Some(&k) {
-                return Err(ctx.txn.concurrent_key());
+                return Err(match ctx.txn.isolation() {
+                    Isolation::ReadCommitted => ctx.txn.concurrent_key(),
+                    Isolation::RepeatableRead if !on_conflict => unique_violation(table, u, row, ctx),
+                    _ => SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
+                });
             }
         }
     }

@@ -893,7 +893,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                 Effect::Update(_, old, new) => (new, Some(old)),
             })
             .collect();
-        key_wait::claim(&plan.rules, &claimed, &ctx)?;
+        key_wait::claim(&plan.rules, &claimed, plan.on_conflict.is_some(), &ctx)?;
     }
     // Phase 2: apply.
     let mut count = 0u64;
@@ -1071,16 +1071,18 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             check_uniques_full(&plan.rules, &changes, &changed_ids, &ctx)?;
         }
     }
+    let mut keep = Vec::with_capacity(changes.len());
+    for (id, old, new) in &changes {
+        keep.push(txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?);
+    }
+    let changes = skip_self_modified(changes, &keep, &mut returning_rows);
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
-    for (id, old, new) in &changes {
-        txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?;
-    }
     {
         let ctx = EvalCtx::new(txn, params, env, state);
         let claimed: Vec<(&Row, Option<&Row>)> = changes.iter().map(|(_, old, new)| (new, Some(old))).collect();
-        key_wait::claim(&plan.rules, &claimed, &ctx)?;
+        key_wait::claim(&plan.rules, &claimed, false, &ctx)?;
     }
     for (id, old, new) in changes {
         old_versions.push(old);
@@ -1096,6 +1098,20 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     }
     trig.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
+}
+
+/// Drops the target rows `lock_row` said to skip (this transaction already replaced or
+/// deleted them in the same statement, as Postgres skips a TM_SelfModified row), with their
+/// RETURNING rows (pushed in step with the targets when there is a RETURNING list).
+fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec<Value>>) -> Vec<T> {
+    if keep.iter().all(|k| *k) {
+        return targets;
+    }
+    if returning.len() == keep.len() {
+        let mut k = keep.iter();
+        returning.retain(|_| k.next().copied().unwrap_or(true));
+    }
+    targets.into_iter().zip(keep).filter(|(_, k)| **k).map(|(t, _)| t).collect()
 }
 
 /// The row lock an UPDATE takes: FOR UPDATE when a unique key changes, else FOR NO KEY
@@ -1128,10 +1144,12 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
             targets.push((id, row));
         }
     }
-    let count = targets.len() as u64;
+    let mut keep = Vec::with_capacity(targets.len());
     for (id, _) in &targets {
-        txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?;
+        keep.push(txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?);
     }
+    let targets = skip_self_modified(targets, &keep, &mut returning_rows);
+    let count = targets.len() as u64;
     let mut removed = Vec::new();
     for (id, row) in targets {
         txn.delete(table.oid, id);

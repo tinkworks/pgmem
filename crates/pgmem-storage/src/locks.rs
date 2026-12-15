@@ -74,6 +74,53 @@ struct RowState {
     rows: HashMap<(Oid, RowId), Vec<RowHolder>>,
     /// The owning transaction and its backend.
     keys: HashMap<KeyId, (u64, i32)>,
+    /// What each waiting backend asked for, so a release that leaves the holder's
+    /// transaction running (ROLLBACK TO, an error under a savepoint) can recompute the
+    /// waiters' edges in the wait-for graph at once.
+    waiting: HashMap<i32, Want>,
+}
+
+/// A row lock or unique key a backend waits for.
+#[derive(Clone, Debug)]
+enum Want {
+    Row { table: Oid, id: RowId, mode: RowLockMode, owner: u64 },
+    Key { key: KeyId, owner: u64 },
+}
+
+impl RowState {
+    /// The backends holding what `want` asks for, and the lock as a deadlock report names it.
+    fn blockers(&self, want: &Want) -> (Vec<i32>, String) {
+        match want {
+            Want::Row { table, id, mode, owner } => {
+                let hs = self.rows.get(&(*table, *id)).map(Vec::as_slice).unwrap_or_default();
+                let holders: Vec<&RowHolder> = hs.iter().filter(|h| h.owner != *owner && h.mode.conflicts(*mode)).collect();
+                let what = holders.first().map(|h| format!("ShareLock on transaction {}", h.owner)).unwrap_or_default();
+                (holders.iter().map(|h| h.pid).collect(), what)
+            }
+            Want::Key { key, owner } => match self.keys.get(key) {
+                Some((o, p)) if o != owner => (vec![*p], format!("ShareLock on transaction {o}")),
+                _ => (Vec::new(), String::new()),
+            },
+        }
+    }
+
+    /// The blockers of `pid`'s request, recording it as waiting while it is blocked.
+    fn wait_for(&mut self, pid: i32, want: &Want) -> (Vec<i32>, String) {
+        let b = self.blockers(want);
+        if b.0.is_empty() {
+            self.waiting.remove(&pid);
+        } else {
+            self.waiting.insert(pid, want.clone());
+        }
+        b
+    }
+
+    /// Recomputes every waiter's edge after a release.
+    fn refresh_waiters(&self, graph: &WaitGraph) {
+        for (pid, want) in &self.waiting {
+            graph.set_blockers(*pid, self.blockers(want).0);
+        }
+    }
 }
 
 /// The outcome of a row lock request.
@@ -134,19 +181,15 @@ impl LockTable {
         limits: &WaitLimits,
         graph: &WaitGraph,
     ) -> SqlResult<Acquired> {
-        let conflicting = |st: &mut RowState| -> (Vec<i32>, String) {
-            let hs = st.rows.get(&(table, id)).map(Vec::as_slice).unwrap_or_default();
-            let holders: Vec<&RowHolder> = hs.iter().filter(|h| h.owner != owner && h.mode.conflicts(mode)).collect();
-            let what = holders.first().map(|h| format!("ShareLock on transaction {}", h.owner)).unwrap_or_default();
-            (holders.iter().map(|h| h.pid).collect(), what)
-        };
+        let want = Want::Row { table, id, mode, owner };
         let mut st = guard(&self.rows);
         let waited = if wait == crate::LockWait::Block {
-            let (g, waited) = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, conflicting)?;
+            let waited = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, |st| st.wait_for(pid, &want));
+            let (g, waited) = self.done_waiting(pid, waited)?;
             st = g;
             waited
         } else {
-            if !conflicting(&mut st).0.is_empty() {
+            if !st.blockers(&want).0.is_empty() {
                 return Ok(Acquired::Busy);
             }
             false
@@ -159,16 +202,20 @@ impl LockTable {
     /// transaction that inserted it to end. Returns whether it waited; false also when
     /// `owner` already held it.
     pub fn claim_key(&self, owner: u64, pid: i32, key: &KeyId, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<bool> {
-        let held_by_other = |st: &mut RowState| -> (Vec<i32>, String) {
-            match st.keys.get(key) {
-                Some((o, p)) if *o != owner => (vec![*p], format!("ShareLock on transaction {o}")),
-                _ => (Vec::new(), String::new()),
-            }
-        };
+        let want = Want::Key { key: key.clone(), owner };
         let st = guard(&self.rows);
-        let (mut st, waited) = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, held_by_other)?;
+        let waited = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, |st| st.wait_for(pid, &want));
+        let (mut st, waited) = self.done_waiting(pid, waited)?;
         st.keys.entry(key.clone()).or_insert((owner, pid));
         Ok(waited)
+    }
+
+    /// Forgets `pid`'s request when its wait failed (timeout, deadlock).
+    fn done_waiting<'a>(&'a self, pid: i32, r: SqlResult<(MutexGuard<'a, RowState>, bool)>) -> SqlResult<(MutexGuard<'a, RowState>, bool)> {
+        if r.is_err() {
+            guard(&self.rows).waiting.remove(&pid);
+        }
+        r
     }
 
     /// Whether `owner` holds key `key` (it claimed it before).
@@ -177,13 +224,14 @@ impl LockTable {
     }
 
     /// Releases keys `owner` claimed (ROLLBACK TO).
-    pub fn release_keys(&self, owner: u64, keys: &[KeyId]) {
+    pub fn release_keys(&self, owner: u64, keys: &[KeyId], graph: &WaitGraph) {
         let mut st = guard(&self.rows);
         for k in keys {
             if st.keys.get(k).is_some_and(|(o, _)| *o == owner) {
                 st.keys.remove(k);
             }
         }
+        st.refresh_waiters(graph);
         drop(st);
         self.released.notify_all();
     }
@@ -235,7 +283,7 @@ impl LockTable {
     }
 
     /// Releases the row locks `owner` took (one entry per grant).
-    pub fn release_rows(&self, owner: u64, held: &[(Oid, RowId, RowLockMode)]) {
+    pub fn release_rows(&self, owner: u64, held: &[(Oid, RowId, RowLockMode)], graph: &WaitGraph) {
         let mut st = guard(&self.rows);
         for (t, id, mode) in held {
             if let Some(hs) = st.rows.get_mut(&(*t, *id)) {
@@ -247,6 +295,7 @@ impl LockTable {
                 }
             }
         }
+        st.refresh_waiters(graph);
         drop(st);
         self.released.notify_all();
     }
@@ -260,6 +309,7 @@ impl LockTable {
             !hs.is_empty()
         });
         st.keys.retain(|_, (o, _)| *o != owner);
+        st.refresh_waiters(graph);
         // Before waking anyone: a waiter checking for a deadlock must not see this
         // transaction as a blocker any more.
         graph.transaction_ended(pid);
@@ -286,6 +336,34 @@ mod tests {
         assert!(!Share.conflicts(Share));
         assert!(Share.conflicts(NoKeyUpdate));
         assert!(NoKeyUpdate.conflicts(NoKeyUpdate));
+    }
+
+    /// #318 review: releasing some locks without ending the transaction (ROLLBACK TO, an
+    /// error under a savepoint) updates the waiters' edges at once, so a deadlock check in
+    /// between cannot find a cycle through a lock that is gone.
+    #[test]
+    fn a_partial_release_refreshes_the_waiters_edges() {
+        use crate::LockWait;
+        let t = std::sync::Arc::new(LockTable::default());
+        let graph = std::sync::Arc::new(WaitGraph::default());
+        let limits = WaitLimits::default();
+        // Transactions 1 (pid 10) and 3 (pid 30) share the row; 2 (pid 20) wants it exclusively.
+        for (owner, pid) in [(1, 10), (3, 30)] {
+            t.acquire_row(owner, pid, (100, 1), RowLockMode::Share, LockWait::Block, &limits, &graph).expect("share");
+        }
+        let waiter = {
+            let (t, graph) = (std::sync::Arc::clone(&t), std::sync::Arc::clone(&graph));
+            std::thread::spawn(move || {
+                t.acquire_row(2, 20, (100, 1), RowLockMode::Update, LockWait::Block, &WaitLimits::default(), &graph).expect("update")
+            })
+        };
+        while graph.blockers_of(20).is_none_or(|b| b.len() != 2) {
+            std::thread::yield_now();
+        }
+        t.release_rows(1, &[(100, 1, RowLockMode::Share)], &graph);
+        assert_eq!(graph.blockers_of(20), Some(vec![30]), "pid 10 no longer blocks");
+        t.release_all(3, 30, &graph);
+        assert_eq!(waiter.join().expect("waiter"), Acquired::Granted { waited: true });
     }
 
     #[test]

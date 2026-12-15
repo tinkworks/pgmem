@@ -65,6 +65,30 @@ impl WaitGraph {
         self.lock().remove(&pid);
     }
 
+    /// Replaces the blockers of a waiting `pid` (its holders released some locks).
+    pub(crate) fn set_blockers(&self, pid: i32, blockers: Vec<i32>) {
+        if let Some(e) = self.lock().get_mut(&pid) {
+            e.blockers = blockers;
+        }
+    }
+
+    /// The backends waiting for a lock: (pid, advisory?, lock mode), by pid.
+    pub fn waiting(&self) -> Vec<(i32, bool, String)> {
+        let mut out: Vec<(i32, bool, String)> = self
+            .lock()
+            .iter()
+            .map(|(pid, e)| (*pid, e.kind == WaitKind::Advisory, e.what.split_once(" on ").map_or("ShareLock", |(m, _)| m).to_owned()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The blockers of a waiting `pid` (tests).
+    #[cfg(test)]
+    pub(crate) fn blockers_of(&self, pid: i32) -> Option<Vec<i32>> {
+        self.lock().get(&pid).map(|e| e.blockers.clone())
+    }
+
     /// `pid`'s transaction ended: it no longer blocks anyone waiting for a transaction.
     pub(crate) fn transaction_ended(&self, pid: i32) {
         for e in self.lock().values_mut().filter(|e| e.kind == WaitKind::Transaction) {

@@ -292,7 +292,16 @@ impl Session {
                     s.projection.push(ir::SelectItem::Expr { expr: ir::Expr::Column(vec![col.to_owned()]), alias: None });
                 }
             }
-            if let Ok(mut r) = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]) {
+            // The row-identity variant may fail where the query itself does not (it adds
+            // columns) and then falls back; a lock wait's outcome is the query's own and must
+            // not run the wait again.
+            let attempt = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]);
+            if let Err(e) = &attempt
+                && [code::DEADLOCK_DETECTED, code::LOCK_NOT_AVAILABLE, code::QUERY_CANCELED, code::SERIALIZATION_FAILURE].contains(&e.code)
+            {
+                return Err(e.clone());
+            }
+            if let Ok(mut r) = attempt {
                 let ids = r
                     .rows
                     .iter_mut()

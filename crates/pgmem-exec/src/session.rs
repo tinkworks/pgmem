@@ -323,6 +323,12 @@ struct Mark {
     notifies: usize,
 }
 
+/// How many times a READ COMMITTED statement is rerun after concurrent changes before it
+/// fails with 40001 (each rerun means another transaction committed a change it needed).
+/// The custom setting `pgmem.max_statement_restarts` overrides it (a no-op placeholder on
+/// Postgres).
+const MAX_RESTARTS: u32 = 1000;
+
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
         let mut settings = default_settings();
@@ -682,6 +688,9 @@ impl Session {
     /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let limits = self.wait_limits();
+        let max_restarts =
+            self.settings.get("pgmem.max_statement_restarts").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(MAX_RESTARTS);
+        let mut restarts = 0;
         loop {
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_wait_limits(limits);
@@ -690,8 +699,17 @@ impl Session {
             let Some(txn) = self.txn.as_mut() else { return result };
             match result {
                 Err(e) if e.code == code::STATEMENT_RESTART => {
-                    if !txn.undo_statement() {
-                        return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+                    let undone = txn.undo_statement();
+                    restarts += 1;
+                    if !undone || restarts > max_restarts {
+                        let mut err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
+                        if undone {
+                            err = err.with_detail(format!(
+                                "pgmem reran the statement {max_restarts} times after concurrent changes and gave up."
+                            ));
+                        }
+                        txn.end_restartable();
+                        return Err(err);
                     }
                 }
                 result => {

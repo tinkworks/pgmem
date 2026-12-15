@@ -269,6 +269,12 @@ impl Database {
         self.advisory.lock(key, pid, shared, xact, limits, &self.waits)
     }
 
+    /// The backends waiting for a lock (`pg_locks` rows with `granted = false`): (pid,
+    /// advisory?, mode).
+    pub fn lock_waits(&self) -> Vec<(i32, bool, String)> {
+        self.waits.waiting()
+    }
+
     /// Every granted relation lock (`pg_locks` rows of locktype `relation`).
     pub fn relation_locks(&self) -> Vec<locks::RelationLock> {
         self.locks.relation_locks()
@@ -305,6 +311,7 @@ impl Database {
             wait: WaitLimits::default(),
             stmt_undo: None,
             stmt_dirty: false,
+            stmt_keys: 0,
             snapshot_seq: 0,
             reads: std::cell::RefCell::new(BTreeSet::new()),
             writes: BTreeSet::new(),
@@ -508,6 +515,8 @@ pub struct Txn {
     stmt_undo: Option<Vec<Undo>>,
     /// The current statement made a change the undo log cannot reverse.
     stmt_dirty: bool,
+    /// `held_keys` length when the current statement started.
+    stmt_keys: usize,
     /// The commit sequence the snapshot saw (SERIALIZABLE write-skew detection).
     snapshot_seq: u64,
     /// Tables this transaction's queries read and tables it wrote.
@@ -563,6 +572,7 @@ impl Txn {
                 wait: self.wait,
                 stmt_undo: None,
                 stmt_dirty: false,
+                stmt_keys: 0,
                 snapshot_seq: self.snapshot_seq,
                 reads: std::cell::RefCell::new(BTreeSet::new()),
                 writes: self.writes.clone(),
@@ -905,9 +915,9 @@ impl Txn {
         self.savepoints.truncate(idx + 1);
         self.stmt_dirty = true;
         let released: Vec<_> = self.held_rows.borrow_mut().drain(sp.row_locks..).collect();
-        self.db.locks.release_rows(self.id, &released);
+        self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let keys: Vec<_> = self.held_keys.borrow_mut().drain(sp.keys..).collect();
-        self.db.locks.release_keys(self.id, &keys);
+        self.db.locks.release_keys(self.id, &keys, &self.db.waits);
         self.db.locks.release_tables_from(self.id, sp.table_locks);
         Ok(())
     }
@@ -1030,7 +1040,8 @@ impl Txn {
 
     /// Locks a row of `table` (named `table_name` in errors) for this transaction, waiting
     /// for a conflicting holder's transaction to end unless `wait` says otherwise. Returns
-    /// false when SKIP LOCKED skips it. When the row version this transaction sees is no
+    /// false when the row is to be skipped: SKIP LOCKED found it locked, or this transaction
+    /// already replaced or deleted the version the statement read. When the row version this transaction sees is no
     /// longer the latest (a concurrent transaction updated or deleted it and committed), READ
     /// COMMITTED restarts the statement ([`code::STATEMENT_RESTART`]) and the stricter levels
     /// fail with `40001`.
@@ -1043,10 +1054,28 @@ impl Txn {
             locks::Acquired::Granted { .. } => {}
         }
         self.held_rows.borrow_mut().push((table, id, mode));
+        // This transaction itself replaced or deleted the version the statement read (a
+        // data-modifying WITH, a function): Postgres' TM_SelfModified, not a concurrent
+        // change. The row is skipped, as Postgres skips it.
+        if self.self_modified(table, id) {
+            return Ok(false);
+        }
         if !self.row_is_current(table, id) {
             return Err(self.concurrent_change());
         }
         Ok(true)
+    }
+
+    /// Whether row version `id` is gone because this transaction removed it: a committed
+    /// one it deleted, or one it inserted itself (not in the committed snapshot) and no
+    /// longer has.
+    fn self_modified(&self, table: Oid, id: RowId) -> bool {
+        let changes = self.changes.get(&table);
+        if changes.is_some_and(|c| c.deleted.contains(&id)) {
+            return true;
+        }
+        let committed = self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id));
+        !committed && !changes.is_some_and(|c| c.inserted.contains_key(&id))
     }
 
     /// What a statement that met a concurrent change does: READ COMMITTED reruns it, the
@@ -1060,10 +1089,10 @@ impl Txn {
     }
 
     /// Claims unique keys of rows this statement inserts into `table` (index name, key),
-    /// waiting for a concurrent transaction that inserted one of them to end. Fails with the
-    /// statement restart (READ COMMITTED) or `40001` if it waited: the other transaction may
-    /// have committed the key, which this statement's snapshot does not show.
-    pub fn claim_keys(&self, table: Oid, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<()> {
+    /// waiting for a concurrent transaction that inserted one of them to end. Returns whether
+    /// it waited: the other transaction may have committed the key, which a READ COMMITTED
+    /// statement's snapshot does not show yet (the caller restarts it).
+    pub fn claim_keys(&self, table: Oid, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<bool> {
         let mut waited = false;
         for (index, key) in keys {
             let id: locks::KeyId = (table, index, key);
@@ -1073,10 +1102,7 @@ impl Txn {
             waited |= self.db.locks.claim_key(self.id, self.pid, &id, &self.wait, &self.db.waits)?;
             self.held_keys.borrow_mut().push(id);
         }
-        if waited {
-            return Err(self.concurrent_change());
-        }
-        Ok(())
+        Ok(waited)
     }
 
     /// The statement restart (or `40001`) for a unique key a transaction committed after
@@ -1125,6 +1151,7 @@ impl Txn {
     pub fn begin_restartable(&mut self) {
         self.stmt_undo = (self.isolation == Isolation::ReadCommitted).then(Vec::new);
         self.stmt_dirty = false;
+        self.stmt_keys = self.held_keys.get_mut().len();
     }
 
     /// Stops recording ([`Txn::begin_restartable`]).
@@ -1143,6 +1170,10 @@ impl Txn {
         if self.stmt_dirty {
             return false;
         }
+        // The keys the undone attempt claimed: its rows are gone, so are their keys.
+        let mark = self.stmt_keys.min(self.held_keys.get_mut().len());
+        let keys: Vec<_> = self.held_keys.get_mut().drain(mark..).collect();
+        self.db.locks.release_keys(self.id, &keys, &self.db.waits);
         for u in log.into_iter().rev() {
             match u {
                 Undo::Inserted(t, id) => {
@@ -1176,9 +1207,9 @@ impl Txn {
         };
         let (rows, keys, tables) = (sp.row_locks, sp.keys, sp.table_locks);
         let released: Vec<_> = self.held_rows.get_mut().drain(rows..).collect();
-        self.db.locks.release_rows(self.id, &released);
+        self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let released: Vec<_> = self.held_keys.get_mut().drain(keys..).collect();
-        self.db.locks.release_keys(self.id, &released);
+        self.db.locks.release_keys(self.id, &released, &self.db.waits);
         self.db.locks.release_tables_from(self.id, tables);
     }
 

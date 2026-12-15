@@ -5,7 +5,8 @@
 //! REPEATABLE READ and SERIALIZABLE fail with 40001 instead. NOWAIT fails with 55P03, SKIP
 //! LOCKED skips, and a deadlock fails one of its sessions with 40P01.
 //!
-//! "Waits" is observed as: the waiting statement has not returned 300 ms after it was sent.
+//! A wait is observed, not assumed: the waiter shows in `pg_locks` with `granted = false`
+//! while its statement has not returned, and only then does the holder end its transaction.
 
 use crate::support::{TestDb, expect_code, message, setup, sqlstate};
 use postgres::Client;
@@ -14,30 +15,63 @@ use std::sync::{Arc, Barrier};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// How long a statement must stay blocked to count as waiting.
-const BLOCKED: Duration = Duration::from_millis(300);
-/// A generous cap on how long a released waiter takes to finish.
+/// A generous cap on how long a session takes to start waiting, or to finish once released.
 const RELEASED: Duration = Duration::from_secs(10);
 
 fn ints(c: &mut Client, sql: &str) -> Vec<i32> {
     c.query(sql, &[]).expect(sql).iter().map(|r| r.get(0)).collect()
 }
 
-/// Runs `sql` on `c` in a thread; the receiver gets its outcome (rows of an int column, or
-/// the SQLSTATE) and the handle gives the client back.
-fn spawn(mut c: Client, sql: &'static str) -> (Receiver<Result<Vec<i32>, String>>, JoinHandle<Client>) {
+/// A statement running on its own connection in a thread.
+struct Waiter {
+    /// Its outcome: rows of an int column, or the SQLSTATE.
+    rx: Receiver<Result<Vec<i32>, String>>,
+    handle: JoinHandle<Client>,
+    pid: i32,
+}
+
+/// Runs `sql` on `c` in a thread.
+fn spawn(mut c: Client, sql: &'static str) -> Waiter {
+    let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
     let (tx, rx) = channel();
-    let h = std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let r = c.query(sql, &[]).map(|rows| rows.iter().map(|r| r.get(0)).collect()).map_err(|e| sqlstate(&e));
         tx.send(r).expect("send");
         c
     });
-    (rx, h)
+    Waiter { rx, handle, pid }
 }
 
-#[track_caller]
-fn assert_waiting(rx: &Receiver<Result<Vec<i32>, String>>) {
-    assert!(rx.recv_timeout(BLOCKED).is_err(), "the statement must wait for the lock holder");
+/// Polls `pg_locks` from a separate connection until backend `pid` waits for a lock.
+fn wait_until_blocked(db: &TestDb, pid: i32) {
+    let mut observer = db.connect();
+    let start = std::time::Instant::now();
+    loop {
+        let waiting: i64 =
+            observer.query_one("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", &[&pid]).expect("pg_locks").get(0);
+        if waiting > 0 {
+            return;
+        }
+        assert!(start.elapsed() < RELEASED, "backend {pid} never waited for a lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Waiter {
+    /// Asserts the statement is blocked on a lock: listed as waiting, and not returned.
+    #[track_caller]
+    fn assert_waiting(&self, db: &TestDb) {
+        wait_until_blocked(db, self.pid);
+        assert!(self.rx.try_recv().is_err(), "the statement must still be waiting");
+    }
+
+    fn outcome(&self) -> Result<Vec<i32>, String> {
+        self.rx.recv_timeout(RELEASED).expect("the waiter finishes once released")
+    }
+
+    fn join(self) -> Client {
+        self.handle.join().expect("waiter")
+    }
 }
 
 fn item_table(c: &mut Client) {
@@ -50,11 +84,11 @@ fn an_update_waits_for_the_holder_then_updates_the_new_version() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; UPDATE item SET n = n + 10 WHERE id = 1").expect("A");
-    let (rx, h) = spawn(db.connect(), "UPDATE item SET n = n * 2 WHERE id = 1 RETURNING n");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "UPDATE item SET n = n * 2 WHERE id = 1 RETURNING n");
+    w.assert_waiting(&db);
     a.batch_execute("COMMIT").expect("COMMIT");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![22]));
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![22]));
+    w.join();
     assert_eq!(ints(&mut a, "SELECT n FROM item ORDER BY id"), [22, 2]);
 }
 
@@ -63,12 +97,12 @@ fn a_waiting_update_rechecks_its_where_against_the_new_version() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; UPDATE item SET state = 'taken' WHERE id = 1").expect("A");
-    let (rx, h) = spawn(db.connect(), "UPDATE item SET n = 100 WHERE state = 'free' RETURNING id");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "UPDATE item SET n = 100 WHERE state = 'free' RETURNING id");
+    w.assert_waiting(&db);
     a.batch_execute("COMMIT").expect("COMMIT");
     // Row 1 no longer matches; row 2 was never locked.
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![2]));
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![2]));
+    w.join();
     assert_eq!(ints(&mut a, "SELECT n FROM item ORDER BY id"), [1, 100]);
 }
 
@@ -77,11 +111,11 @@ fn a_waiting_delete_proceeds_when_the_holder_rolls_back() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("A");
-    let (rx, h) = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING id");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING id");
+    w.assert_waiting(&db);
     a.batch_execute("ROLLBACK").expect("ROLLBACK");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![1]));
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    w.join();
 }
 
 /// #208: `FOR UPDATE` blocks a second `FOR UPDATE` of the row; `FOR SHARE` blocks an UPDATE
@@ -91,22 +125,22 @@ fn for_update_and_for_share_block_as_in_the_lock_matrix() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("A");
-    let (rx, h) = spawn(db.connect(), "SELECT n FROM item WHERE id = 1 FOR UPDATE");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "SELECT n FROM item WHERE id = 1 FOR UPDATE");
+    w.assert_waiting(&db);
     a.batch_execute("UPDATE item SET n = 5 WHERE id = 1; COMMIT").expect("A writes");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![5]), "the waiter reads the committed version");
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![5]), "the waiter reads the committed version");
+    w.join();
 
     a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 2 FOR SHARE").expect("A shares");
     let mut b = db.connect();
     b.batch_execute("BEGIN").expect("BEGIN");
     assert_eq!(ints(&mut b, "SELECT id FROM item WHERE id = 2 FOR SHARE"), [2], "FOR SHARE does not block FOR SHARE");
     b.batch_execute("COMMIT").expect("COMMIT");
-    let (rx, h) = spawn(b, "UPDATE item SET n = 6 WHERE id = 2 RETURNING n");
-    assert_waiting(&rx);
+    let w = spawn(b, "UPDATE item SET n = 6 WHERE id = 2 RETURNING n");
+    w.assert_waiting(&db);
     a.batch_execute("COMMIT").expect("COMMIT");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![6]));
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![6]));
+    w.join();
 }
 
 #[test]
@@ -208,11 +242,11 @@ fn repeatable_read_waits_then_fails_with_40001() {
     b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("BEGIN");
     assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1"), [1]);
     a.batch_execute("BEGIN; UPDATE item SET n = 7 WHERE id = 1").expect("A");
-    let (rx, h) = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
-    assert_waiting(&rx);
+    let w = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    w.assert_waiting(&db);
     a.batch_execute("COMMIT").expect("COMMIT");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Err("40001".to_owned()));
-    h.join().expect("waiter").batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(w.outcome(), Err("40001".to_owned()));
+    w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
 }
 
 /// A plain INSERT of a key another transaction inserted waits, then fails at the INSERT.
@@ -223,18 +257,18 @@ fn a_second_inserter_of_a_key_waits_then_fails_with_23505() {
     a.batch_execute("BEGIN; INSERT INTO u VALUES (1)").expect("A");
     let mut b = db.connect();
     b.batch_execute("BEGIN").expect("BEGIN");
-    let (rx, h) = spawn(b, "INSERT INTO u VALUES (1) RETURNING k");
-    assert_waiting(&rx);
+    let w = spawn(b, "INSERT INTO u VALUES (1) RETURNING k");
+    w.assert_waiting(&db);
     a.batch_execute("COMMIT").expect("COMMIT");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Err("23505".to_owned()));
-    h.join().expect("waiter").batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(w.outcome(), Err("23505".to_owned()));
+    w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
     // When the first inserter rolls back, the waiter inserts.
     a.batch_execute("BEGIN; INSERT INTO u VALUES (2)").expect("A");
-    let (rx, h) = spawn(db.connect(), "INSERT INTO u VALUES (2) RETURNING k");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "INSERT INTO u VALUES (2) RETURNING k");
+    w.assert_waiting(&db);
     a.batch_execute("ROLLBACK").expect("ROLLBACK");
-    assert_eq!(rx.recv_timeout(RELEASED).expect("released"), Ok(vec![2]));
-    h.join().expect("waiter");
+    assert_eq!(w.outcome(), Ok(vec![2]));
+    w.join();
 }
 
 const JOBS: i32 = 30;
@@ -298,13 +332,13 @@ fn a_restarted_statement_sees_rows_committed_while_it_waited() {
     let (db, mut a) = setup();
     item_table(&mut a);
     a.batch_execute("BEGIN; UPDATE item SET n = n + 1 WHERE id = 1").expect("A");
-    let (rx, h) = spawn(db.connect(), "UPDATE item SET state = 'seen' RETURNING id");
-    assert_waiting(&rx);
+    let w = spawn(db.connect(), "UPDATE item SET state = 'seen' RETURNING id");
+    w.assert_waiting(&db);
     db.connect().batch_execute("INSERT INTO item (id, n) VALUES (3, 3)").expect("concurrent INSERT");
     a.batch_execute("COMMIT").expect("COMMIT");
-    let mut updated = rx.recv_timeout(RELEASED).expect("released").expect("UPDATE");
+    let mut updated = w.outcome().expect("UPDATE");
     updated.sort_unstable();
-    h.join().expect("waiter");
+    w.join();
     if db.is_real_postgres() {
         assert_eq!(updated, [1, 2]);
     } else {
@@ -362,4 +396,97 @@ fn a_current_thread_runtime_fails_a_lock_wait_at_once() {
     drop((a, b));
     stop.send(true).expect("stop");
     server.join().expect("server");
+}
+
+/// Runs `sql` on `c` in a thread and returns its outcome, failing the test if it does not
+/// finish (a statement that restarts forever).
+fn finishes(c: Client, sql: &'static str) -> (Result<Vec<i32>, String>, Client) {
+    let w = spawn(c, sql);
+    let r = w.outcome();
+    (r, w.join())
+}
+
+/// #318 review, finding 1: a row this transaction already replaced or deleted in the same
+/// statement (through a data-modifying WITH) is skipped, as Postgres skips a self-modified
+/// row; it used to restart the statement forever.
+#[test]
+fn a_row_changed_earlier_in_the_same_statement_is_skipped() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (10, 0)").expect("setup");
+    c.batch_execute("BEGIN; INSERT INTO t VALUES (1, 0), (2, 0)").expect("own rows");
+    let (r, c) = finishes(c, "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) UPDATE t SET v = 1 WHERE id = 1 RETURNING id");
+    assert_eq!(r, Ok(vec![]), "the UPDATE skips the row its WITH deleted");
+    let (r, c) = finishes(c, "WITH d AS (UPDATE t SET v = 5 WHERE id = 2 RETURNING id) SELECT id FROM t WHERE id = 2 FOR UPDATE");
+    assert_eq!(r, Ok(vec![]), "FOR UPDATE skips the version its WITH replaced");
+    let (r, mut c) = finishes(c, "WITH d AS (DELETE FROM t WHERE id = 10 RETURNING id) DELETE FROM t WHERE id = 10 RETURNING id");
+    assert_eq!(r, Ok(vec![]), "a committed row deleted by the WITH");
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [2]);
+    assert_eq!(ints(&mut c, "SELECT v FROM t"), [5]);
+    c.batch_execute("COMMIT").expect("COMMIT");
+    drop(db);
+}
+
+/// #318 review, finding 1: the restart loop is capped. With the cap at 0
+/// (`pgmem.max_statement_restarts`, a no-op placeholder on Postgres) the first restart fails
+/// with 40001.
+#[test]
+fn the_restart_cap_fails_the_statement_with_40001() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut b = db.connect();
+    b.batch_execute("SET pgmem.max_statement_restarts = '0'").expect("SET");
+    a.batch_execute("BEGIN; UPDATE item SET n = 5 WHERE id = 1").expect("A");
+    let w = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    if db.is_real_postgres() {
+        assert_eq!(w.outcome(), Ok(vec![6]));
+    } else {
+        assert_eq!(w.outcome(), Err("40001".to_owned()));
+    }
+    w.join();
+}
+
+/// #318 review, finding 2: at REPEATABLE READ a plain INSERT of a key another transaction
+/// committed after the snapshot, or committed while it waited, fails with 23505; ON CONFLICT
+/// fails with 40001 (its arbiter cannot see the row).
+#[test]
+fn repeatable_read_insert_of_a_concurrent_key_fails_with_23505() {
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE u (k int PRIMARY KEY)").expect("setup");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM u").expect("snapshot");
+    a.batch_execute("INSERT INTO u VALUES (1)").expect("committed after the snapshot");
+    expect_code(b.batch_execute("INSERT INTO u VALUES (1)"), "23505");
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM u").expect("snapshot");
+    a.batch_execute("INSERT INTO u VALUES (3)").expect("committed after the snapshot");
+    expect_code(b.batch_execute("INSERT INTO u VALUES (3) ON CONFLICT DO NOTHING"), "40001");
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM u").expect("snapshot");
+    a.batch_execute("BEGIN; INSERT INTO u VALUES (2)").expect("in flight");
+    let w = spawn(b, "INSERT INTO u VALUES (2) RETURNING k");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Err("23505".to_owned()));
+    w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// #318 review, finding 4: `DECLARE CURSOR ... FOR UPDATE` reports a lock timeout once,
+/// instead of discarding it and waiting a second `lock_timeout`.
+#[test]
+fn declare_cursor_reports_a_lock_wait_error_once() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("SET lock_timeout = '1s'; BEGIN").expect("BEGIN");
+    let start = std::time::Instant::now();
+    let e = expect_code(b.batch_execute("DECLARE c CURSOR FOR SELECT id FROM item WHERE id = 1 FOR UPDATE"), "55P03");
+    assert_eq!(message(&e), "canceling statement due to lock timeout");
+    assert!(start.elapsed() < Duration::from_millis(1900), "waited {:?}: the wait ran twice", start.elapsed());
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    a.batch_execute("COMMIT").expect("COMMIT");
 }

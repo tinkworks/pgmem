@@ -383,8 +383,9 @@ pub mod code {
     pub const DEADLOCK_DETECTED: &str = "40P01";
     /// pgmem-internal, never sent to a client: a READ COMMITTED statement met a row (or a
     /// unique key) a concurrent transaction changed, and the session reruns it on a fresh
-    /// snapshot. Exception handlers do not catch it.
-    pub const STATEMENT_RESTART: &str = "Z9001";
+    /// snapshot. Exception handlers do not catch it. Lowercase, so no `RAISE SQLSTATE` can
+    /// produce it.
+    pub const STATEMENT_RESTART: &str = "pgrst";
     pub const SYNTAX_ERROR: &str = "42601";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
     pub const CANNOT_COERCE: &str = "42846";
