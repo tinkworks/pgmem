@@ -1025,6 +1025,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
         for (id, old, combined) in targets {
+            let was_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
             let mut new_row = old.clone();
             for (slot, e) in &plan.assignments {
                 new_row[*slot] = match e {
@@ -1041,6 +1042,13 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                     Some(r) => new_row = r,
                     None => continue,
                 }
+            }
+            let is_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
+            if !was_self_modified && is_self_modified {
+                return Err(SqlError::new(
+                    code::TRIGGERED_DATA_CHANGE_VIOLATION,
+                    "tuple to be updated was already modified by an operation triggered by the current command",
+                ));
             }
             apply_generated(&plan.rules, &mut new_row, &ctx)?;
             // A row whose new partition key belongs to another partition: moved there when the

@@ -644,6 +644,26 @@ fn a_self_modified_row_fires_no_trigger_and_no_unique_check() {
     assert_eq!(ints(&mut c, "SELECT count(*)::int4 FROM log"), [0], "the BEFORE UPDATE trigger did not fire");
 }
 
+#[test]
+fn update_function_modifying_its_target_raises_27000() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int PRIMARY KEY, v int);
+         INSERT INTO t VALUES (1, 0), (2, 0);
+         CREATE FUNCTION bump() RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET v = 99 WHERE id = 1; RETURN 1; END $$;
+         CREATE FUNCTION bump_other() RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET v = 99 WHERE id = 2; RETURN 1; END $$",
+    )
+    .expect("setup");
+    assert_eq!(ints(&mut c, "SELECT bump()"), [1]);
+    c.batch_execute("UPDATE t SET v = 0").expect("reset");
+    let error = c.execute("UPDATE t SET v = bump() WHERE id = 1", &[]).expect_err("target was updated by function");
+    assert_eq!(sqlstate(&error), "27000");
+    assert_eq!(message(&error), "tuple to be updated was already modified by an operation triggered by the current command");
+
+    c.execute("UPDATE t SET v = bump_other() WHERE id = 1", &[]).expect("different row update");
+    assert_eq!(ints(&mut c, "SELECT v FROM t ORDER BY id"), [1, 99]);
+}
+
 /// #318 review, finding 1: the restart loop is capped. With the cap at 0
 /// (`pgmem.max_statement_restarts`, a no-op placeholder on Postgres) the first restart fails
 /// with 40001.
