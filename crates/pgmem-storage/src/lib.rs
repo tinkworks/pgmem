@@ -869,6 +869,16 @@ impl Txn {
         self.isolation
     }
 
+    /// Whether the first snapshot has been taken (Postgres' `FirstSnapshotSet`).
+    pub fn has_snapshot(&self) -> bool {
+        self.started
+    }
+
+    /// Whether a savepoint (subtransaction) is currently open.
+    pub fn in_subtransaction(&self) -> bool {
+        self.outer_savepoints + self.savepoints.len() > 0
+    }
+
     /// Allowed only before the first statement (`SET TRANSACTION ISOLATION LEVEL`).
     pub fn set_isolation(&mut self, isolation: Isolation) -> SqlResult<()> {
         if self.started {

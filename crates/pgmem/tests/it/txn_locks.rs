@@ -1,7 +1,7 @@
 //! System columns, row and table locks across sessions, REPEATABLE READ conflicts, advisory
 //! locks, READ ONLY and AND CHAIN transactions.
 
-use crate::support::{expect_code, message, setup, texts};
+use crate::support::{expect_code, message, setup, text_value, texts};
 
 fn rows(c: &mut postgres::Client, sql: &str) -> Vec<Vec<String>> {
     texts(c, sql).into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into())).collect()).collect()
@@ -222,6 +222,137 @@ fn read_only_allows_temp_table_data_modifying_ctes() {
     assert_eq!(rows(&mut c, "WITH d AS (DELETE FROM scratch RETURNING 1) SELECT count(*) FROM d"), [["1"]]);
     c.batch_execute("COMMIT").expect("COMMIT");
     assert_eq!(rows(&mut c, "SELECT count(*) FROM scratch"), [["0"]]);
+}
+
+#[test]
+fn set_transaction_read_write_validated_against_read_only_state() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("CREATE");
+    // At top level after a query, read-only -> read-write is refused.
+    c.batch_execute("BEGIN; SET TRANSACTION READ ONLY; SELECT 1").expect("setup");
+    let e = expect_code(c.batch_execute("SET TRANSACTION READ WRITE"), "25001");
+    assert_eq!(message(&e), "transaction read-write mode must be set before any query");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Before any query it is allowed.
+    c.batch_execute("BEGIN READ ONLY; SET TRANSACTION READ WRITE").expect("RW before query");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.batch_execute("INSERT INTO t VALUES (1); COMMIT").expect("write allowed");
+    assert_eq!(ints(&mut c, "SELECT id FROM t"), [1]);
+    // Idempotent READ ONLY and read-write -> read-only are allowed at any time.
+    c.batch_execute("BEGIN READ ONLY; SET TRANSACTION READ ONLY; SELECT 1; SET TRANSACTION READ ONLY").expect("idempotent");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.batch_execute("BEGIN; SELECT 1; SET TRANSACTION READ ONLY").expect("RW -> RO");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    let e = expect_code(c.batch_execute("INSERT INTO t VALUES (2)"), "25006");
+    assert_eq!(message(&e), "cannot execute INSERT in a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1]);
+}
+
+#[test]
+fn set_transaction_read_only_guc_checks_and_applies() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("CREATE");
+    // Setting the GUC to off after a query is refused.
+    c.batch_execute("BEGIN; SET TRANSACTION READ ONLY; SELECT 1").expect("setup");
+    let e = expect_code(c.batch_execute("SET transaction_read_only = off"), "25001");
+    assert_eq!(message(&e), "transaction read-write mode must be set before any query");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Inside a savepoint it names the subtransaction rule, and ROLLBACK TO recovers.
+    c.batch_execute("BEGIN READ ONLY; SAVEPOINT s").expect("setup");
+    let e = expect_code(c.batch_execute("SET transaction_read_only = off"), "25001");
+    assert_eq!(message(&e), "cannot set transaction read-write mode inside a read-only transaction");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK TO SAVEPOINT s").expect("recover");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Before a query at top level it applies to the transaction.
+    c.batch_execute("BEGIN READ ONLY; SET transaction_read_only = off").expect("off before query");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.batch_execute("INSERT INTO t VALUES (1); COMMIT").expect("write allowed");
+    // Turning it on rejects writes; SET LOCAL turns it off again inside the transaction.
+    c.batch_execute("BEGIN; SET transaction_read_only = on").expect("on");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    let e = expect_code(c.batch_execute("INSERT INTO t VALUES (2)"), "25006");
+    assert_eq!(message(&e), "cannot execute INSERT in a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.batch_execute("BEGIN READ ONLY; SET LOCAL transaction_read_only = off; INSERT INTO t VALUES (3); COMMIT").expect("SET LOCAL");
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1, 3]);
+}
+
+#[test]
+fn set_config_transaction_read_only_validates_read_only_state() {
+    let (_db, mut c) = setup();
+    c.batch_execute("BEGIN; SET TRANSACTION READ ONLY; SELECT 1").expect("setup");
+    let e = expect_code(c.batch_execute("SELECT set_config('transaction_read_only', 'off', false)"), "25001");
+    assert_eq!(message(&e), "transaction read-write mode must be set before any query");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    c.batch_execute("BEGIN READ ONLY; SAVEPOINT s").expect("setup");
+    let e = expect_code(c.batch_execute("SELECT set_config('transaction_read_only', 'off', false)"), "25001");
+    assert_eq!(message(&e), "cannot set transaction read-write mode inside a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+#[test]
+fn transaction_settings_cannot_be_reset() {
+    let (_db, mut c) = setup();
+    let cases = [
+        ("RESET transaction_read_only", "transaction_read_only"),
+        ("SET transaction_read_only = DEFAULT", "transaction_read_only"),
+        ("RESET transaction_isolation", "transaction_isolation"),
+        ("SET transaction_isolation = DEFAULT", "transaction_isolation"),
+        ("SELECT set_config('transaction_read_only', NULL, false)", "transaction_read_only"),
+        ("SELECT set_config('transaction_isolation', NULL, false)", "transaction_isolation"),
+    ];
+    for (sql, name) in cases {
+        let e = expect_code(c.batch_execute(sql), "0A000");
+        assert_eq!(message(&e), format!("parameter \"{name}\" cannot be reset"), "{sql}");
+    }
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    assert_eq!(text_value(&mut c, "SHOW transaction_isolation").as_deref(), Some("read committed"));
+    // Inside a transaction block the same errors abort the block.
+    for (sql, name) in cases {
+        c.batch_execute("BEGIN READ ONLY; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").expect("setup");
+        let e = expect_code(c.batch_execute(sql), "0A000");
+        assert_eq!(message(&e), format!("parameter \"{name}\" cannot be reset"), "{sql}");
+        expect_code(c.batch_execute("SELECT 1"), "25P02");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+    // RESET ALL succeeds and leaves the transaction characteristics unchanged.
+    c.batch_execute("SET application_name = 'before_reset'; SET default_transaction_read_only = on").expect("SET");
+    c.batch_execute("BEGIN READ ONLY; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET application_name = 'inside'").expect("setup");
+    c.batch_execute("RESET ALL").expect("RESET ALL");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    assert_eq!(text_value(&mut c, "SHOW transaction_isolation").as_deref(), Some("repeatable read"));
+    assert_eq!(text_value(&mut c, "SHOW default_transaction_read_only").as_deref(), Some("off"));
+    assert_eq!(text_value(&mut c, "SHOW application_name").as_deref(), Some(""));
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // The rolled-back RESET ALL restored default_transaction_read_only = on.
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+}
+
+#[test]
+fn explain_takes_first_snapshot() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("CREATE");
+    // Non-ANALYZE EXPLAIN takes the first snapshot, forbidding read-write after it.
+    c.batch_execute("BEGIN READ ONLY; EXPLAIN SELECT 1").expect("EXPLAIN");
+    let e = expect_code(c.batch_execute("SET TRANSACTION READ WRITE"), "25001");
+    assert_eq!(message(&e), "transaction read-write mode must be set before any query");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // It also counts as the first query for SET TRANSACTION ISOLATION LEVEL.
+    c.batch_execute("BEGIN; EXPLAIN SELECT 1").expect("EXPLAIN");
+    let e = expect_code(c.batch_execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"), "25001");
+    assert_eq!(message(&e), "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // Plain read-write transactions can EXPLAIN and then write.
+    c.batch_execute("BEGIN; EXPLAIN SELECT 1; INSERT INTO t VALUES (1); COMMIT").expect("write after EXPLAIN");
+    assert_eq!(ints(&mut c, "SELECT id FROM t"), [1]);
 }
 
 #[test]

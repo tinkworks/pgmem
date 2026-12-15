@@ -131,6 +131,31 @@ fn savepoint_release_restores_enclosing_read_only_state() {
 }
 
 #[test]
+fn savepoint_read_only_mode_changes_validate_and_recover() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN READ ONLY; SELECT 1; SAVEPOINT s").expect("setup");
+    let e = expect_code(c.batch_execute("SET TRANSACTION READ WRITE"), "25001");
+    assert_eq!(message(&e), "cannot set transaction read-write mode inside a read-only transaction");
+    expect_code(c.batch_execute("SELECT 1"), "25P02");
+    c.batch_execute("ROLLBACK TO SAVEPOINT s").expect("recover");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("RELEASE SAVEPOINT s").expect("release");
+    // The earlier query still forbids read-write at top level.
+    let e = expect_code(c.batch_execute("SET TRANSACTION READ WRITE"), "25001");
+    assert_eq!(message(&e), "transaction read-write mode must be set before any query");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // A subtransaction created before any query still refuses read-write...
+    c.batch_execute("BEGIN READ ONLY; SAVEPOINT s").expect("setup");
+    let e = expect_code(c.batch_execute("SET TRANSACTION READ WRITE"), "25001");
+    assert_eq!(message(&e), "cannot set transaction read-write mode inside a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // ...but after it is released and before any query, read-write is allowed.
+    c.batch_execute("BEGIN READ ONLY; SAVEPOINT s; RELEASE SAVEPOINT s; SET TRANSACTION READ WRITE").expect("allowed after release");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
+#[test]
 fn savepoint_nested_release_restores_read_only_per_savepoint() {
     let (_db, mut c) = savepoint_setup();
     c.batch_execute("BEGIN").expect("BEGIN");
