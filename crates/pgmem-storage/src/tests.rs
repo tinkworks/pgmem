@@ -87,6 +87,24 @@ fn nested_snapshot_restores_outer_snapshot() {
     assert_eq!(ids(&tx, oids[0]), [1, 2]);
 }
 
+#[test]
+fn in_entered_snapshot_reports_entered_and_nested_snapshots() {
+    let (db, _oids) = db_with_tables(&["items"], &[]);
+    let mut tx = db.begin(Isolation::ReadCommitted);
+    tx.begin_statement();
+    assert!(!tx.in_entered_snapshot());
+    let outer = tx.snapshot();
+    tx.enter_snapshot(outer);
+    assert!(tx.in_entered_snapshot());
+    let inner = tx.latest_snapshot();
+    tx.enter_snapshot(inner);
+    assert!(tx.in_entered_snapshot());
+    tx.leave_snapshot();
+    assert!(tx.in_entered_snapshot());
+    tx.leave_snapshot();
+    assert!(!tx.in_entered_snapshot());
+}
+
 fn row(id: i32) -> Row {
     vec![Value::Int4(id), Value::Null]
 }
