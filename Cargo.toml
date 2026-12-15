@@ -7,7 +7,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/kaeawc/pgmem"
+repository = "https://github.com/tinkworks/pgmem"
 keywords = ["postgres", "postgresql", "testing", "database", "in-memory"]
 categories = ["database-implementations", "development-tools::testing"]
 

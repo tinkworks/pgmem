@@ -20,7 +20,7 @@ cargo binstall pgmem           # the `pgmem` server binary, prebuilt (or: cargo 
 ```
 
 Prebuilt binaries for Linux (glibc and static musl), macOS and Windows are attached to each
-[GitHub release](https://github.com/kaeawc/pgmem/releases).
+[GitHub release](https://github.com/tinkworks/pgmem/releases).
 
 ## Use it from Rust tests
 
