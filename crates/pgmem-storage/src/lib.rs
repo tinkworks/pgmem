@@ -333,8 +333,7 @@ impl Database {
             catalog_base_version: 0,
             changes: HashMap::new(),
             frozen: None,
-            next_snapshot: None,
-            snapshot_frozen: false,
+            cursor_read: None,
             savepoints: Vec::new(),
             seq_undo: SeqUndo { db: Arc::clone(self), entries: Vec::new() },
             side: std::cell::RefCell::new(None),
@@ -449,6 +448,22 @@ impl std::fmt::Debug for Snapshot {
     }
 }
 
+/// The state [`Txn::enter_snapshot`] installs and what [`Txn::leave_snapshot`] restores.
+struct CursorRead {
+    base: Arc<DbState>,
+    changes: HashMap<Oid, TableChanges>,
+    saved_base: Arc<DbState>,
+    saved_frozen: Option<HashMap<Oid, TableChanges>>,
+    /// The statement was undone to rerun: the next start takes a fresh committed base.
+    rerun: bool,
+}
+
+impl std::fmt::Debug for CursorRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorRead").field("rerun", &self.rerun).finish_non_exhaustive()
+    }
+}
+
 /// One table's pending changes inside a transaction.
 #[derive(Clone, Debug, Default)]
 struct TableChanges {
@@ -559,10 +574,9 @@ pub struct Txn {
     /// The changes reads see while a statement with data-modifying WITH queries runs: all its
     /// parts read the snapshot from the statement's start ([`Txn::freeze_reads`]).
     frozen: Option<HashMap<Oid, TableChanges>>,
-    /// The snapshot the next statement reads ([`Txn::read_from`]).
-    next_snapshot: Option<Snapshot>,
-    /// `frozen` holds a snapshot from [`Txn::read_from`], cleared when the next statement starts.
-    snapshot_frozen: bool,
+    /// A deferred cursor's query is running on the snapshot its DECLARE took
+    /// ([`Txn::enter_snapshot`]).
+    cursor_read: Option<Box<CursorRead>>,
     savepoints: Vec<Savepoint>,
     seq_undo: SeqUndo,
     /// Writes made by volatile functions a statement called while it read this transaction
@@ -613,8 +627,7 @@ impl Txn {
                 catalog_base_version: self.catalog_base_version,
                 changes: self.changes.clone(),
                 frozen: None,
-                next_snapshot: None,
-                snapshot_frozen: false,
+                cursor_read: None,
                 savepoints: Vec::new(),
                 seq_undo: SeqUndo { db: Arc::clone(&self.db), entries: Vec::new() },
                 side: std::cell::RefCell::new(None),
@@ -678,7 +691,10 @@ impl Txn {
         self.catalog = fork.catalog.take();
         self.catalog_base_version = fork.catalog_base_version;
         self.writes = std::mem::take(&mut fork.writes);
-        self.base = Arc::clone(&fork.base);
+        self.base = match &self.cursor_read {
+            Some(c) => Arc::clone(&c.base),
+            None => Arc::clone(&fork.base),
+        };
         self.started = fork.started;
         self.snapshot_seq = fork.snapshot_seq;
         self.held_rows.get_mut().append(fork.held_rows.get_mut());
@@ -693,12 +709,15 @@ impl Txn {
     /// the `*_latest` reads (constraint checks) see everything.
     pub fn freeze_reads(&mut self) {
         self.settle();
-        self.frozen = Some(self.changes.clone());
+        self.frozen = Some(match &self.cursor_read {
+            Some(c) => c.changes.clone(),
+            None => self.changes.clone(),
+        });
     }
 
     pub fn thaw_reads(&mut self) {
         self.settle();
-        self.frozen = None;
+        self.frozen = self.cursor_read.as_ref().map(|c| c.changes.clone());
     }
 
     fn read_changes(&self) -> &HashMap<Oid, TableChanges> {
@@ -759,13 +778,14 @@ impl Txn {
     /// stricter levels take theirs on the first statement only.
     pub fn begin_statement(&mut self) {
         self.settle();
-        if std::mem::take(&mut self.snapshot_frozen) {
-            self.frozen = None;
-        }
-        if let Some(snap) = self.next_snapshot.take() {
-            self.base = snap.base;
-            self.frozen = Some(snap.changes);
-            self.snapshot_frozen = true;
+        if let Some(c) = self.cursor_read.as_mut() {
+            // A rerun reads the newest committed state, still with the changes this
+            // transaction had made at DECLARE.
+            if std::mem::take(&mut c.rerun) {
+                c.base = self.db.current();
+            }
+            self.base = Arc::clone(&c.base);
+            self.frozen = Some(c.changes.clone());
         } else if !self.started || self.isolation == Isolation::ReadCommitted {
             self.base = self.db.current();
         }
@@ -785,10 +805,25 @@ impl Txn {
         Snapshot { base: Arc::clone(&self.base), changes: self.read_changes().clone() }
     }
 
-    /// The next statement reads `snap` instead of a fresh snapshot; its writes and locks
-    /// still see the latest state. A rerun of that statement takes a fresh one.
-    pub fn read_from(&mut self, snap: Option<Snapshot>) {
-        self.next_snapshot = snap;
+    /// Until [`Txn::leave_snapshot`], statements read `snap` (a deferred cursor's DECLARE
+    /// snapshot) instead of a fresh one; writes, locks and the `*_latest` reads still see the
+    /// latest state. Starting a statement, freezing or thawing reads, or undoing a statement
+    /// keeps it; a rerun ([`Txn::undo_statement`]) reads the newest committed state with the
+    /// DECLARE-time changes.
+    pub fn enter_snapshot(&mut self, snap: Snapshot) {
+        self.settle();
+        let saved_base = std::mem::replace(&mut self.base, Arc::clone(&snap.base));
+        let saved_frozen = self.frozen.replace(snap.changes.clone());
+        self.cursor_read = Some(Box::new(CursorRead { base: snap.base, changes: snap.changes, saved_base, saved_frozen, rerun: false }));
+    }
+
+    /// Ends [`Txn::enter_snapshot`]: reads see what they saw before it. Call on every exit.
+    pub fn leave_snapshot(&mut self) {
+        self.settle();
+        if let Some(c) = self.cursor_read.take() {
+            self.base = c.saved_base;
+            self.frozen = c.saved_frozen;
+        }
     }
 
     /// Records that a query read `table` (SERIALIZABLE read set; Postgres' relation-level
@@ -1240,7 +1275,15 @@ impl Txn {
                 }
             }
         }
-        self.frozen = None;
+        // A deferred cursor's query keeps its DECLARE-time changes; its rerun takes a
+        // fresh committed base ([`Txn::enter_snapshot`]).
+        self.frozen = match self.cursor_read.as_mut() {
+            Some(c) => {
+                c.rerun = true;
+                Some(c.changes.clone())
+            }
+            None => None,
+        };
         true
     }
 

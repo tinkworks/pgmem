@@ -95,8 +95,17 @@ transactional. COMMIT replays the overlay onto the latest committed state under 
   that query pulls it: a known difference). pgmem decides "read" by name: a later
   query or the main statement naming a relation of that name keeps it first.
 - `DECLARE ... FOR UPDATE / SHARE` (without HOLD) runs its query, and waits for its row
-  locks, at the first FETCH or MOVE, as in Postgres, reading the snapshot DECLARE took;
-  DECLARE only checks the query. A rerun after a wait (READ COMMITTED) takes a fresh one.
+  locks, at the first FETCH or MOVE, as in Postgres, reading the snapshot DECLARE took
+  (`Txn::enter_snapshot`/`leave_snapshot` around that run only: COMMIT and later statements
+  read the transaction's own state). DECLARE only checks the query, and rejects a
+  data-modifying WITH as Postgres does. **Known difference:** for a cursor the rerun window
+  runs from DECLARE to FETCH: one that meets any row another transaction changed since DECLARE
+  (waiting or not) reruns on the newest committed state, so it also returns rows committed
+  since DECLARE; it keeps the changes this transaction had made at DECLARE, so its own later
+  changes stay out (pinned by `row_lock_waits::a_cursor_rerun_sees_rows_committed_since_declare`
+  and `a_cursor_rerun_after_a_wait_skips_rows_changed_since_declare`). A read-only function
+  the cursor's query calls reads the DECLARE snapshot too, where Postgres gives each of its
+  statements a new one; one that writes runs on the latest state, as in Postgres.
 - REPEATABLE READ and SERIALIZABLE do not rerun. A key another transaction committed after
   the snapshot (or while the INSERT waited) fails a plain REPEATABLE READ INSERT with `23505`,
   and SERIALIZABLE or ON CONFLICT with `40001`.

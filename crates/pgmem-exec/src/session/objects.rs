@@ -253,6 +253,10 @@ impl Session {
     // ---- cursors -------------------------------------------------------------------------
 
     pub(super) fn declare_cursor(&mut self, d: &ir::DeclareCursor) -> SqlResult<QueryResult> {
+        // Parse analysis (`transformDeclareCursorStmt`), before the execution-time checks.
+        if d.query.with.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.query.body, ir::SetExpr::Dml(_)))) {
+            return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"));
+        }
         if !d.hold && !self.in_block() {
             return Err(SqlError::new(code::NO_ACTIVE_SQL_TRANSACTION, "DECLARE CURSOR can only be used in transaction blocks"));
         }
@@ -296,11 +300,16 @@ impl Session {
         q: &ir::Query,
         snapshot: Option<pgmem_storage::Snapshot>,
     ) -> SqlResult<(QueryResult, Vec<Option<crate::portal::RowIdentity>>)> {
-        // Sets (or, with None, clears) the snapshot the next statement reads; cleared after
-        // each run, so one that failed before starting leaves nothing for a later statement.
-        let read_from = |s: &mut Self, snap: Option<&pgmem_storage::Snapshot>| {
+        // A deferred cursor's query reads its DECLARE snapshot for the run (reruns
+        // included), and the transaction's own reads come back on every exit.
+        let enter = |s: &mut Self| {
+            if let (Some(snap), Some(txn)) = (&snapshot, s.txn.as_mut()) {
+                txn.enter_snapshot(snap.clone());
+            }
+        };
+        let leave = |s: &mut Self| {
             if let Some(txn) = s.txn.as_mut() {
-                txn.read_from(snap.cloned());
+                txn.leave_snapshot();
             }
         };
         let plain = |q: &ir::Query| -> bool {
@@ -320,9 +329,9 @@ impl Session {
             // The row-identity variant may fail where the query itself does not (it adds
             // columns) and then falls back; a lock wait's outcome is the query's own and must
             // not run the wait again.
-            read_from(self, snapshot.as_ref());
+            enter(self);
             let attempt = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]);
-            read_from(self, None);
+            leave(self);
             if let Err(e) = &attempt
                 && [code::DEADLOCK_DETECTED, code::LOCK_NOT_AVAILABLE, code::QUERY_CANCELED, code::SERIALIZATION_FAILURE].contains(&e.code)
             {
@@ -344,9 +353,9 @@ impl Session {
                 return Ok((r, ids));
             }
         }
-        read_from(self, snapshot.as_ref());
+        enter(self);
         let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[]);
-        read_from(self, None);
+        leave(self);
         Ok((r?, Vec::new()))
     }
 

@@ -476,6 +476,122 @@ fn a_locking_cursor_reads_the_snapshot_of_its_declare() {
     c.batch_execute("COMMIT").expect("COMMIT");
 }
 
+/// Tables `p` and `ch` (a deferred foreign key to `p`) and `t` (rows 1 and 2), for the
+/// statements that follow a FETCH from a FOR UPDATE cursor.
+fn fk_tables(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0);
+         CREATE TABLE p (id int PRIMARY KEY);
+         CREATE TABLE ch (pid int REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .expect("setup");
+}
+
+/// #318 review 327d, finding A (measured on Postgres 18): once FETCH returns, the
+/// transaction reads its own state again, so COMMIT checks a deferred foreign key against
+/// it, not against the cursor's DECLARE snapshot.
+#[test]
+fn commit_after_a_cursor_fetch_checks_deferred_keys_on_the_latest_state() {
+    let (_db, mut c) = setup();
+    fk_tables(&mut c);
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM t FOR UPDATE; INSERT INTO ch VALUES (99)").expect("orphan");
+    assert_eq!(ints(&mut c, "FETCH 1 FROM c"), [1]);
+    expect_code(c.batch_execute("COMMIT"), "23503");
+    assert_eq!(ints(&mut c, "SELECT count(*)::int4 FROM ch"), [0], "the orphan was not committed");
+
+    c.batch_execute("BEGIN; INSERT INTO ch VALUES (5); DECLARE c CURSOR FOR SELECT id FROM t FOR UPDATE; INSERT INTO p VALUES (5)")
+        .expect("parent after DECLARE");
+    assert_eq!(ints(&mut c, "FETCH 1 FROM c"), [1]);
+    c.batch_execute("COMMIT").expect("the parent inserted after DECLARE counts");
+    assert_eq!(ints(&mut c, "SELECT pid FROM ch"), [5]);
+
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM t FOR UPDATE; INSERT INTO ch VALUES (98)").expect("orphan");
+    assert_eq!(ints(&mut c, "FETCH 1 FROM c"), [1]);
+    expect_code(c.batch_execute("SET CONSTRAINTS ALL IMMEDIATE"), "23503");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// #318 review 327d: a volatile function the cursor's query calls may write; its writes
+/// stay, the cursor's rows are still those of DECLARE, and later statements see both.
+#[test]
+fn a_locking_cursor_may_call_a_function_that_writes() {
+    let (_db, mut c) = setup();
+    fk_tables(&mut c);
+    c.batch_execute(
+        "CREATE TABLE log (id int);
+         CREATE FUNCTION note(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN INSERT INTO log VALUES (i); RETURN i; END $$",
+    )
+    .expect("function");
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT note(id) FROM t ORDER BY id FOR UPDATE; INSERT INTO t VALUES (3, 0); INSERT INTO ch VALUES (97)")
+        .expect("DECLARE");
+    assert_eq!(ints(&mut c, "FETCH ALL FROM c"), [1, 2]);
+    assert_eq!(ints(&mut c, "SELECT id FROM log ORDER BY id"), [1, 2], "the function's writes stay");
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1, 2, 3]);
+    expect_code(c.batch_execute("COMMIT"), "23503");
+}
+
+/// #318 review 327d: as in Postgres, a cursor's query may not hold a data-modifying WITH,
+/// so a deferred cursor never runs one.
+#[test]
+fn a_locking_cursor_rejects_a_data_modifying_with() {
+    let (_db, mut c) = setup();
+    fk_tables(&mut c);
+    c.batch_execute("BEGIN").expect("BEGIN");
+    let e = expect_code(
+        c.batch_execute(
+            "DECLARE c CURSOR FOR WITH d AS (UPDATE t SET v = 1 WHERE id = 1 RETURNING id) SELECT id FROM t ORDER BY id FOR UPDATE",
+        ),
+        "0A000",
+    );
+    assert_eq!(message(&e), "DECLARE CURSOR must not contain data-modifying statements in WITH");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// #318 review 327d, R4 (known difference, DESIGN.md): a FOR UPDATE cursor that meets a row
+/// another transaction changed after DECLARE reruns on the newest committed state, so it
+/// also returns rows committed since DECLARE. Its own later changes stay out.
+#[test]
+fn a_cursor_rerun_sees_rows_committed_since_declare() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0)").expect("setup");
+    let mut other = db.connect();
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id * 100 + v FROM t ORDER BY id FOR UPDATE").expect("DECLARE");
+    other.batch_execute("UPDATE t SET v = 1 WHERE id = 1; INSERT INTO t VALUES (4, 0)").expect("committed after DECLARE");
+    c.batch_execute("INSERT INTO t VALUES (3, 0)").expect("own row after DECLARE");
+    let rows = ints(&mut c, "FETCH ALL FROM c");
+    if db.is_real_postgres() {
+        assert_eq!(rows, [101, 200]);
+    } else {
+        assert_eq!(rows, [101, 200, 400], "known difference: the rerun sees row 4");
+    }
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// #318 review 327d, R6 (known difference): after a wait the rerun reads the newest
+/// committed state with the changes made at DECLARE, so the row this transaction updated
+/// after DECLARE is skipped as self-modified, as in Postgres, but the row another session
+/// committed meanwhile appears.
+#[test]
+fn a_cursor_rerun_after_a_wait_skips_rows_changed_since_declare() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0)").expect("setup");
+    let mut holder = db.connect();
+    let mut other = db.connect();
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id * 100 + v FROM t ORDER BY id FOR UPDATE").expect("DECLARE");
+    holder.batch_execute("BEGIN; UPDATE t SET v = 1 WHERE id = 1").expect("holder");
+    other.batch_execute("INSERT INTO t VALUES (4, 0)").expect("committed after DECLARE");
+    c.batch_execute("UPDATE t SET v = 50 WHERE id = 2").expect("own update after DECLARE");
+    let w = spawn(c, "FETCH ALL FROM c");
+    w.assert_waiting(&db);
+    holder.batch_execute("COMMIT").expect("COMMIT");
+    if db.is_real_postgres() {
+        assert_eq!(w.outcome(), Ok(vec![101]));
+    } else {
+        assert_eq!(w.outcome(), Ok(vec![101, 400]), "known difference: the rerun sees row 4");
+    }
+    w.join().batch_execute("COMMIT").expect("COMMIT");
+}
+
 /// #318 delta review, finding A: the WITH meets a row the main statement already changed;
 /// as in Postgres, the row is skipped before its BEFORE ROW triggers fire and before its
 /// new key is checked against the unique index.
