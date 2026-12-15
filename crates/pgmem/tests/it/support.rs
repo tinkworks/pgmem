@@ -162,7 +162,7 @@ pub fn text_value(c: &mut Client, sql: &str) -> Option<String> {
 
 /// The UTC instant `y-mo-d h:mi:s`.
 pub fn utc_ts(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> jiff::Timestamp {
-    jiff::civil::date(y, mo, d).at(h, mi, s, 0).to_zoned(jiff::tz::TimeZone::UTC).expect("valid timestamp").timestamp()
+    jiff::civil::date(y, mo, d).at(h, mi, s, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).expect("valid timestamp").timestamp()
 }
 
 /// The value of `key` in a libpq key=value connection string.

@@ -51,7 +51,7 @@ fn cast_timestamptz_text() {
     assert_eq!(got, "2025-01-02 03:04:05+00");
     let Some(server) = db.server() else { return };
     let pinned = "2025-01-02T03:04:05Z".parse::<jiff::Timestamp>().expect("parse");
-    server.set_now(Some(std::time::SystemTime::from(pinned)));
+    server.set_now(Some(std::time::SystemTime::try_from(pinned).expect("timestamp in range")));
     let got: String = c.query_one("SELECT now()::text", &[]).expect("select").get(0);
     assert_eq!(got, "2025-01-02 03:04:05+00");
 }

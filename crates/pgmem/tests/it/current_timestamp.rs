@@ -8,7 +8,7 @@ use jiff::tz::TimeZone;
 fn pin(db: &TestDb) -> Option<Timestamp> {
     let pinned = utc_ts(2024, 7, 15, 12, 30, 45);
     db.server().map(|server| {
-        server.set_now(Some(pinned.into()));
+        server.set_now(Some(std::time::SystemTime::try_from(pinned).expect("timestamp in range")));
         pinned
     })
 }
@@ -37,7 +37,7 @@ fn current_date_truncated_to_midnight() {
     let got: Date = c.query_one("SELECT current_date", &[]).expect("query").get(0);
     match pinned {
         Some(_) => assert_eq!(got, date(2024, 7, 15)),
-        None => assert_eq!(got, Timestamp::now().to_zoned(TimeZone::UTC).date()),
+        None => assert_eq!(got, Timestamp::now().to_zoned_datetime(TimeZone::UTC).date()),
     }
 }
 
