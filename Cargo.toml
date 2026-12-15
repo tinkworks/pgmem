@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -14,14 +14,14 @@ categories = ["database-implementations", "development-tools::testing"]
 # Every crate inherits deps from here, so each dependency is built with one feature set no matter
 # which `-p` subset you build. New deps: `default-features = false` plus only the features used.
 [workspace.dependencies]
-pgmem-types = { path = "crates/pgmem-types", version = "=0.2.0" }
-pgmem-ir = { path = "crates/pgmem-ir", version = "=0.2.0" }
-pgmem-parse = { path = "crates/pgmem-parse", version = "=0.2.0" }
-pgmem-catalog = { path = "crates/pgmem-catalog", version = "=0.2.0" }
-pgmem-storage = { path = "crates/pgmem-storage", version = "=0.2.0" }
-pgmem-exec = { path = "crates/pgmem-exec", version = "=0.2.0" }
-pgmem-wire = { path = "crates/pgmem-wire", version = "=0.2.0" }
-pgmem = { path = "crates/pgmem", version = "=0.2.0" }
+pgmem-types = { path = "crates/pgmem-types", version = "=0.2.1" }
+pgmem-ir = { path = "crates/pgmem-ir", version = "=0.2.1" }
+pgmem-parse = { path = "crates/pgmem-parse", version = "=0.2.1" }
+pgmem-catalog = { path = "crates/pgmem-catalog", version = "=0.2.1" }
+pgmem-storage = { path = "crates/pgmem-storage", version = "=0.2.1" }
+pgmem-exec = { path = "crates/pgmem-exec", version = "=0.2.1" }
+pgmem-wire = { path = "crates/pgmem-wire", version = "=0.2.1" }
+pgmem = { path = "crates/pgmem", version = "=0.2.1" }
 
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
 md-5 = { version = "0.11", default-features = false }
