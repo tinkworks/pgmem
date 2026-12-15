@@ -92,6 +92,18 @@ fn txn_failed_set_in_implicit_batch_does_not_poison_session() {
 }
 
 #[test]
+fn txn_failed_savepoint_control_in_implicit_batch_does_not_poison_session() {
+    let (db, mut c) = txn_setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let (tags, errors) = raw.simple_query("ROLLBACK TO SAVEPOINT missing; SELECT 1");
+    assert!(tags.is_empty(), "batch continued after error: {tags:?}");
+    assert_eq!(errors, vec!["25P01".to_owned()]);
+    let (tags, errors) = raw.simple_query("SELECT 1");
+    assert!(errors.is_empty(), "session poisoned: {errors:?}");
+    assert_eq!(tags, vec!["SELECT 1".to_owned()]);
+}
+
+#[test]
 fn txn_commit_after_error_acts_as_rollback() {
     let (db, mut c) = txn_setup();
     let mut raw = RawConn::connect(&db, &mut c);
