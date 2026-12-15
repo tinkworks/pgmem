@@ -78,7 +78,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     let selected = shared.db.database_by_name(&database);
     let Some((_, db)) = selected else {
         let mut w = Writer::default();
-        w.fatal("28000", &format!("database \"{database}\" does not exist"));
+        w.fatal(code::INVALID_CATALOG_NAME, &format!("database \"{database}\" does not exist"));
         wr.write_all(&w.buf).await?;
         wr.flush().await?;
         return Ok(());

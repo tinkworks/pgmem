@@ -49,8 +49,10 @@ fn database_catalog_and_startup_selection() {
     let names: Vec<String> =
         admin.query("SELECT datname FROM pg_database", &[]).expect("database test operation").into_iter().map(|r| r.get(0)).collect();
     assert!(names.contains(&target));
-    let pgmem_oid: u32 = admin.query_one("SELECT oid FROM pg_database WHERE datname = 'pgmem'", &[]).expect("pgmem OID").get(0);
-    assert_eq!(pgmem_oid, 5);
+    if !db.is_real_postgres() {
+        let pgmem_oid: u32 = admin.query_one("SELECT oid FROM pg_database WHERE datname = 'pgmem'", &[]).expect("pgmem OID").get(0);
+        assert_eq!(pgmem_oid, 5);
+    }
     assert!(names.contains(&"postgres".to_owned()));
     expect_code(admin.batch_execute(&format!("DROP DATABASE {target}")), "55006");
     admin.batch_execute(&format!("DROP DATABASE {target} WITH (FORCE)")).expect("database test operation");
@@ -65,7 +67,8 @@ fn postgres_startup_selects_its_own_database() {
     postgres_db.batch_execute(&format!("CREATE DATABASE {target}")).expect("database test operation");
     let mut selected = Client::connect(&dbname(db.conninfo(), &target), NoTls).expect("database test operation");
     selected.batch_execute("CREATE TABLE only_in_target (i int)").expect("database test operation");
-    let mut pgmem_db = Client::connect(&dbname(db.conninfo(), "pgmem"), NoTls).expect("database test operation");
+    let default_db = if db.is_real_postgres() { "postgres" } else { "pgmem" };
+    let mut pgmem_db = Client::connect(&dbname(db.conninfo(), default_db), NoTls).expect("database test operation");
     assert_eq!(
         pgmem_db.query_one("SELECT to_regclass('only_in_target')::text", &[]).expect("database test operation").get::<_, Option<String>>(0),
         None
@@ -85,15 +88,15 @@ fn startup_defaults_to_user_and_dropped_database_stays_dropped() {
     };
     let message = missing_user.as_db_error().map_or_else(|| missing_user.to_string(), |e| e.message().to_owned());
     assert!(message.contains("does not exist"), "{message}");
-    let admin = db.connect();
-    drop(admin);
     let mut postgres = Client::connect(&dbname(db.conninfo(), "postgres"), NoTls).expect("postgres connection");
-    postgres.batch_execute("DROP DATABASE pgmem WITH (FORCE)").expect("drop pgmem");
-    let error = match Client::connect(&dbname(db.conninfo(), "pgmem"), NoTls) {
+    let fresh = name("dropped");
+    postgres.batch_execute(&format!("CREATE DATABASE {fresh}")).expect("create database");
+    postgres.batch_execute(&format!("DROP DATABASE {fresh} WITH (FORCE)")).expect("drop database");
+    let error = match Client::connect(&dbname(db.conninfo(), &fresh), NoTls) {
         Ok(_) => panic!("connection to dropped database unexpectedly succeeded"),
         Err(error) => error,
     };
-    assert_eq!(error.as_db_error().expect("database error").code().code(), "28000");
+    assert_eq!(error.as_db_error().expect("database error").code().code(), "3D000");
 }
 
 #[test]

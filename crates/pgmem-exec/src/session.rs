@@ -698,7 +698,7 @@ impl Session {
             Some(template) => registry
                 .database_by_name(template)
                 .map(|(_, db)| db.fork_registered())
-                .ok_or_else(|| SqlError::new("28000", format!("database \"{template}\" does not exist")))?,
+                .ok_or_else(|| SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{template}\" does not exist")))?,
             None => registry.new_database(),
         };
         registry
@@ -719,7 +719,7 @@ impl Session {
                     });
                     continue;
                 }
-                return Err(SqlError::new("28000", format!("database \"{name}\" does not exist")));
+                return Err(SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{name}\" does not exist")));
             };
             if Arc::ptr_eq(&db, &self.db) {
                 return Err(SqlError::new("55006", "cannot drop the currently open database"));

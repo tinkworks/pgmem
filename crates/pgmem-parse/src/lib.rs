@@ -1096,44 +1096,10 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
     let mut replace: Vec<Option<&str>> = vec![None; tokens.len()];
     for (k, &i) in sig.iter().enumerate() {
         if word(&tokens[i], "CREATE") && sig.get(k + 1).is_some_and(|&j| word(&tokens[j], "DATABASE")) {
-            let template =
-                (k + 2..sig.len()).take_while(|&n| tokens[sig[n]] != Token::SemiColon).find(|&n| word(&tokens[sig[n]], "TEMPLATE"));
-            let mut template_name = None;
-            if let Some(n) = template {
-                let after_eq = sig.get(n + 1).is_some_and(|&j| tokens[j] == Token::Eq);
-                let name_pos = n + 1 + usize::from(after_eq);
-                if let Some(&name_idx) = sig.get(name_pos)
-                    && let Token::Word(template) = &tokens[name_idx]
-                {
-                    template_name =
-                        Some(if template.quote_style.is_some() { template.value.clone() } else { template.value.to_ascii_lowercase() });
-                    for &j in &sig[n..=name_pos] {
-                        drop[j] = true;
-                    }
-                    if n > k + 2 && word(&tokens[sig[n - 1]], "WITH") {
-                        drop[sig[n - 1]] = true;
-                    }
-                }
-            }
-            CREATE_DATABASE_TEMPLATE.with(|q| q.borrow_mut().push_back(template_name));
+            rewrite_create_database_template(&tokens, &sig, k, &mut drop);
         }
         if word(&tokens[i], "DROP") && sig.get(k + 1).is_some_and(|&j| word(&tokens[j], "DATABASE")) {
-            let force = (k + 2..sig.len())
-                .take_while(|&n| tokens[sig[n]] != Token::SemiColon)
-                .find(|&n| word(&tokens[sig[n]], "WITH"))
-                .and_then(|n| {
-                    (n + 3 < sig.len()
-                        && tokens[sig[n + 1]] == Token::LParen
-                        && word(&tokens[sig[n + 2]], "FORCE")
-                        && tokens[sig[n + 3]] == Token::RParen)
-                        .then_some(n)
-                });
-            if let Some(n) = force {
-                for &j in &sig[n..=n + 3] {
-                    drop[j] = true;
-                }
-            }
-            DROP_DATABASE_FORCE.with(|q| q.borrow_mut().push_back(force.is_some()));
+            rewrite_drop_database_force(&tokens, &sig, k, &mut drop);
         }
         // `(expr).*` → `__pgmem_field_star((expr))`.
         if tokens[i] == Token::RParen
@@ -1313,6 +1279,48 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             })
             .collect(),
     )
+}
+
+fn rewrite_create_database_template(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usize, drop: &mut [bool]) {
+    use sqlparser::tokenizer::Token;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let template = (k + 2..sig.len()).take_while(|&n| tokens[sig[n]] != Token::SemiColon).find(|&n| word(&tokens[sig[n]], "TEMPLATE"));
+    let mut template_name = None;
+    if let Some(n) = template {
+        let after_eq = sig.get(n + 1).is_some_and(|&j| tokens[j] == Token::Eq);
+        let name_pos = n + 1 + usize::from(after_eq);
+        if let Some(&name_idx) = sig.get(name_pos)
+            && let Token::Word(template) = &tokens[name_idx]
+        {
+            template_name = Some(if template.quote_style.is_some() { template.value.clone() } else { template.value.to_ascii_lowercase() });
+            for &j in &sig[n..=name_pos] {
+                drop[j] = true;
+            }
+            if n > k + 2 && word(&tokens[sig[n - 1]], "WITH") {
+                drop[sig[n - 1]] = true;
+            }
+        }
+    }
+    CREATE_DATABASE_TEMPLATE.with(|q| q.borrow_mut().push_back(template_name));
+}
+
+fn rewrite_drop_database_force(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usize, drop: &mut [bool]) {
+    use sqlparser::tokenizer::Token;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let force =
+        (k + 2..sig.len()).take_while(|&n| tokens[sig[n]] != Token::SemiColon).find(|&n| word(&tokens[sig[n]], "WITH")).and_then(|n| {
+            (n + 3 < sig.len()
+                && tokens[sig[n + 1]] == Token::LParen
+                && word(&tokens[sig[n + 2]], "FORCE")
+                && tokens[sig[n + 3]] == Token::RParen)
+                .then_some(n)
+        });
+    if let Some(n) = force {
+        for &j in &sig[n..=n + 3] {
+            drop[j] = true;
+        }
+    }
+    DROP_DATABASE_FORCE.with(|q| q.borrow_mut().push_back(force.is_some()));
 }
 
 /// `UPDATE t SET col[i] = v, col[lo:hi][...] = w`: subscripted assignment targets become
