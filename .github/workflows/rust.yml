@@ -31,6 +31,13 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
+      - name: Check the written rules
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/repo-rules.tar.gz" \
+            https://github.com/kaeawc/repo-rules/releases/download/v0.3.0/repo-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+          echo "135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68  $RUNNER_TEMP/repo-rules.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/repo-rules.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/repo-rules" check
 
   # Named after the check branch protection requires (formerly golangci-lint).
   static-analysis:
