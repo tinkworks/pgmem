@@ -321,6 +321,7 @@ struct Mark {
     settings: usize,
     listens: usize,
     notifies: usize,
+    read_only: bool,
 }
 
 /// How many times a READ COMMITTED statement is rerun after concurrent changes before it
@@ -995,6 +996,7 @@ impl Session {
                     settings: self.setting_undo.len(),
                     listens: self.pending_listen.len(),
                     notifies: self.pending_notify.len(),
+                    read_only: self.txn_read_only,
                 });
                 Ok(tag("SAVEPOINT"))
             }
@@ -1010,7 +1012,9 @@ impl Session {
                 })?;
                 txn.release(name)?;
                 if let Some(i) = self.setting_marks.iter().rposition(|m| m.name == *name) {
+                    let read_only = self.setting_marks[i].read_only;
                     self.setting_marks.truncate(i);
+                    self.set_read_only(read_only);
                 }
                 Ok(tag("RELEASE"))
             }
@@ -1021,8 +1025,12 @@ impl Session {
                 txn.rollback_to(name)?;
                 self.status = TxStatus::InBlock;
                 if let Some(i) = self.setting_marks.iter().rposition(|m| m.name == *name) {
-                    let (mark, listens, notifies) =
-                        (self.setting_marks[i].settings, self.setting_marks[i].listens, self.setting_marks[i].notifies);
+                    let (mark, listens, notifies, read_only) = (
+                        self.setting_marks[i].settings,
+                        self.setting_marks[i].listens,
+                        self.setting_marks[i].notifies,
+                        self.setting_marks[i].read_only,
+                    );
                     self.rollback_objects_to(i, listens, notifies);
                     self.setting_marks.truncate(i + 1);
                     while self.setting_undo.len() > mark {
@@ -1030,6 +1038,7 @@ impl Session {
                             self.restore_setting(&u.name, u.old);
                         }
                     }
+                    self.set_read_only(read_only);
                 }
                 Ok(tag("ROLLBACK"))
             }

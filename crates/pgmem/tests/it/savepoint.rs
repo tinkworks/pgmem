@@ -1,4 +1,4 @@
-use crate::support::{TestDb, expect_code, setup};
+use crate::support::{TestDb, expect_code, message, setup, text_value};
 use postgres::Client;
 
 /// A fresh database with an `items` table and one pinned connection.
@@ -71,4 +71,77 @@ fn savepoint_unknown_name_rejects() {
     c.batch_execute("BEGIN").expect("BEGIN");
     expect_code(c.batch_execute("ROLLBACK TO SAVEPOINT does_not_exist"), "3B001");
     c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+#[test]
+fn savepoint_rollback_to_undoes_set_transaction_read_only() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SAVEPOINT s").expect("SAVEPOINT");
+    c.batch_execute("SET TRANSACTION READ ONLY").expect("SET TRANSACTION");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("ROLLBACK TO SAVEPOINT s").expect("ROLLBACK TO");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.execute("INSERT INTO items (id, label) VALUES (1, 'a')", &[]).expect("write after rollback");
+    c.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(item_count(&mut c), 1);
+}
+
+#[test]
+fn savepoint_rollback_to_keeps_read_only_set_before_savepoint() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SET TRANSACTION READ ONLY").expect("SET TRANSACTION");
+    c.batch_execute("SAVEPOINT s").expect("SAVEPOINT");
+    c.batch_execute("ROLLBACK TO SAVEPOINT s").expect("ROLLBACK TO");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    let e = expect_code(c.execute("INSERT INTO items (id, label) VALUES (1, 'a')", &[]), "25006");
+    assert_eq!(message(&e), "cannot execute INSERT in a read-only transaction");
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+#[test]
+fn savepoint_nested_rollback_restores_read_only_per_savepoint() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SAVEPOINT sp_outer").expect("SAVEPOINT sp_outer");
+    c.batch_execute("SET TRANSACTION READ ONLY").expect("SET TRANSACTION");
+    c.batch_execute("SAVEPOINT sp_inner").expect("SAVEPOINT sp_inner");
+    c.batch_execute("ROLLBACK TO SAVEPOINT sp_inner").expect("ROLLBACK TO inner");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("ROLLBACK TO SAVEPOINT sp_outer").expect("ROLLBACK TO outer");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.execute("INSERT INTO items (id, label) VALUES (1, 'a')", &[]).expect("write after outer rollback");
+    c.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(item_count(&mut c), 1);
+}
+
+#[test]
+fn savepoint_release_restores_enclosing_read_only_state() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SAVEPOINT s").expect("SAVEPOINT");
+    c.batch_execute("SET TRANSACTION READ ONLY").expect("SET TRANSACTION");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("RELEASE SAVEPOINT s").expect("RELEASE");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.execute("INSERT INTO items (id, label) VALUES (1, 'a')", &[]).expect("write after release");
+    c.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(item_count(&mut c), 1);
+}
+
+#[test]
+fn savepoint_nested_release_restores_read_only_per_savepoint() {
+    let (_db, mut c) = savepoint_setup();
+    c.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute("SAVEPOINT sp_outer").expect("SAVEPOINT sp_outer");
+    c.batch_execute("SET TRANSACTION READ ONLY").expect("SET TRANSACTION");
+    c.batch_execute("SAVEPOINT sp_inner").expect("SAVEPOINT sp_inner");
+    c.batch_execute("RELEASE SAVEPOINT sp_inner").expect("RELEASE inner");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("on"));
+    c.batch_execute("RELEASE SAVEPOINT sp_outer").expect("RELEASE outer");
+    assert_eq!(text_value(&mut c, "SHOW transaction_read_only").as_deref(), Some("off"));
+    c.execute("INSERT INTO items (id, label) VALUES (1, 'a')", &[]).expect("write after outer release");
+    c.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(item_count(&mut c), 1);
 }
