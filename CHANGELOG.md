@@ -2,7 +2,7 @@
 
 Notable changes to pgmem. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and versions follow [Semantic Versioning](https://semver.org/). Add entries under
-`## [Unreleased]`; `scripts/release.sh` moves them under the new version.
+`## [Unreleased]`; the release workflow's `release-bump` pull request moves them under the released version.
 
 ## [Unreleased]
 
