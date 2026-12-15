@@ -526,10 +526,35 @@ pub(crate) fn alter(
         }
     }
     check_inherited(txn.catalog(), &table, action)?;
-    if only && !txn.catalog().inherit_children(table.oid).is_empty() {
-        check_only(action)?;
+    let has_children = !txn.catalog().inherit_children(table.oid).is_empty() || !txn.catalog().partitions(table.oid).is_empty();
+    if only {
+        if let A::ValidateConstraint { name } = action {
+            if validate_only_needs_children(txn.catalog(), &table, name) {
+                return Err(table_def_error("constraint must be validated on child tables too"));
+            }
+        } else if has_children {
+            check_only(action)?;
+        }
     }
     alter_tree(txn, current, action, !only, env, state)
+}
+
+/// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK copies: the
+/// check is not validated yet and at least one inheritance child or partition has a copy.
+fn validate_only_needs_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
+    let Some(con) = table.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) else {
+        return false;
+    };
+    if con.validated {
+        return false;
+    }
+    let inherited = |child: &TableDef| {
+        child.constraints.iter().any(|c| {
+            c.name == name && matches!(c.kind, ConstraintKind::Check { .. }) && catalog.table_constraint_inheritance(child.oid, c).count > 0
+        })
+    };
+    catalog.partitions(table.oid).iter().any(|(child, _)| inherited(child))
+        || catalog.inherit_children(table.oid).iter().filter_map(|oid| catalog.table_by_oid(*oid)).any(|child| inherited(child))
 }
 
 /// ADD CONSTRAINT of a CHECK named like a purely inherited one (`MergeWithExistingConstraint`):
@@ -642,7 +667,7 @@ fn alter_tree_with(
     fix: &dyn Fn(&mut Txn),
 ) -> SqlResult<QualName> {
     let before = txn.catalog().table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
-    let new_name = crate::ddl::alter_table_action(txn, current, action, env, state)?;
+    let new_name = crate::ddl::alter_table_action(txn, current, action, recurse, env, state)?;
     fix(txn);
     let Some(after) = txn.catalog().table_q(&new_name).cloned() else { return Ok(new_name) };
     let added = added_check(&before, &after);
@@ -687,6 +712,7 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
             add_check(txn, s, c, env, state)
         }
         A::DropConstraint { name, cascade, .. } => drop_check(txn, s, name, *cascade, env, state),
+        A::ValidateConstraint { name } => validate_check(txn, s, name, env, state),
         A::SetNotNull { column } if s.recurse => set_not_null(txn, s, column, env, state),
         A::DropNotNull { column } => drop_not_null(txn, s, column, env, state),
         A::RenameConstraint { old, .. } => {
@@ -830,6 +856,23 @@ fn drop_check(txn: &mut Txn, s: &Step, name: &str, cascade: bool, env: &SessionE
     }
     txn.catalog_mut().set_constraint_inheritance(con.oid, inh);
     Ok(())
+}
+
+fn validate_check(txn: &mut Txn, s: &Step, name: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    if !s.recurse {
+        return Ok(());
+    }
+    let Some(parent) = s.before.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) else {
+        return Ok(());
+    };
+    let Some(con) = s.child.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) else {
+        return Ok(());
+    };
+    if txn.catalog().constraint_inheritance(con.oid).count == 0 {
+        return Ok(());
+    }
+    let action = A::ValidateConstraint { name: parent.name.clone() };
+    alter_tree(txn, &s.child.qualified(), &action, true, env, state).map(|_| ())
 }
 
 fn set_not_null(txn: &mut Txn, s: &Step, column: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {

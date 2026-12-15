@@ -322,6 +322,55 @@ fn constraints_recurse() {
     assert_eq!(message(&e), "constraint \"g_ck\" for relation \"g\" already exists");
 }
 
+/// `ONLY ... VALIDATE CONSTRAINT` is allowed when no inherited copy exists (NO INHERIT checks,
+/// foreign keys), rejected only for an unvalidated inherited check, and a no-op once validated.
+#[test]
+fn only_validate_constraint_matches_inherited_copies() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE ref (id int PRIMARY KEY);
+         CREATE TABLE p (x int, rid int);
+         ALTER TABLE p ADD CONSTRAINT p_rid_fkey FOREIGN KEY (rid) REFERENCES ref(id) NOT VALID;
+         CREATE TABLE c () INHERITS (p);
+         ALTER TABLE ONLY p VALIDATE CONSTRAINT p_rid_fkey;
+         CREATE TABLE q (x int);
+         CREATE TABLE qc () INHERITS (q);
+         ALTER TABLE q ADD CONSTRAINT q_nv CHECK (x > 0) NO INHERIT NOT VALID;
+         ALTER TABLE ONLY q VALIDATE CONSTRAINT q_nv;
+         ALTER TABLE p ADD CONSTRAINT p2_rid_fkey FOREIGN KEY (rid) REFERENCES ref(id) NOT VALID;
+         ALTER TABLE p VALIDATE CONSTRAINT p2_rid_fkey;
+         ALTER TABLE q ADD CONSTRAINT q_nv2 CHECK (x > 0) NO INHERIT NOT VALID;
+         ALTER TABLE q VALIDATE CONSTRAINT q_nv2",
+    )
+    .expect("only validate non-inherited constraints");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, convalidated::text FROM pg_constraint
+               WHERE conname IN ('p_rid_fkey', 'p2_rid_fkey', 'q_nv', 'q_nv2') ORDER BY 1, 2"
+        ),
+        [["p", "p2_rid_fkey", "true"], ["p", "p_rid_fkey", "true"], ["q", "q_nv", "true"], ["q", "q_nv2", "true"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT count(*)::text FROM pg_constraint
+               WHERE conrelid IN ('c'::regclass, 'qc'::regclass) AND conname IN ('p_rid_fkey', 'p2_rid_fkey', 'q_nv', 'q_nv2')"
+        ),
+        [["0"]]
+    );
+    c.batch_execute(
+        "CREATE TABLE ih (x int);
+         CREATE TABLE ihc () INHERITS (ih);
+         ALTER TABLE ih ADD CONSTRAINT ih_ck CHECK (x > 0) NOT VALID",
+    )
+    .expect("inherited check schema");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY ih VALIDATE CONSTRAINT ih_ck"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    c.batch_execute("ALTER TABLE ih VALIDATE CONSTRAINT ih_ck; ALTER TABLE ONLY ih VALIDATE CONSTRAINT ih_ck")
+        .expect("only validate a validated check");
+}
+
 #[test]
 fn alter_inherit_and_no_inherit() {
     let (_db, mut c) = setup();
