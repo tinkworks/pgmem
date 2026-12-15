@@ -12,6 +12,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Data-modifying `WITH` queries (`WITH d AS (DELETE FROM t RETURNING 1) SELECT true`) are refused in read-only transactions with `25006` and PostgreSQL 18's message `cannot execute SELECT in a read-only transaction`, instead of running the write; writes to temporary tables inside `WITH` remain allowed (#299).
 - Domain defaults and defaults copied by a domain over a domain deparse their cast to the ultimate base type as PostgreSQL does (`'sad'::app.mood`, not `'sad'::public.a_mood`), schema-qualified by the current `search_path` (#333).
 - `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` restore the transaction's read-only state to what it was at the savepoint, so `SET TRANSACTION READ ONLY` after a savepoint does not survive rolling back to or releasing it, and a read-only setting made before the savepoint still holds (#300).
 - A failing statement that returns before running in the transaction (such as an invalid `SET`, `LOCK TABLE` on a missing table, `SET CONSTRAINTS` on a deferred violation, `FETCH`, `CLOSE`, `PREPARE`/`DEALLOCATE`, `DISCARD`, or a command refused in a block) now aborts an explicit transaction block, so following statements fail with `25P02` until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`; implicit simple-query batches and pipelines are not poisoned (#331).
