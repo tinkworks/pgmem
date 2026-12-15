@@ -48,7 +48,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                 }
                 let (ty, typmod) = resolve_type_name(binder.catalog, t)?;
                 let collation = match collation {
-                    Some(c) => crate::bind::ddl::column_collation(&ty, c)?,
+                    Some(c) => crate::bind::ddl::resolve_column_collation(binder.catalog, &ty, c)?,
                     None => None,
                 };
                 fields.push(Field { name: n.clone(), ty, typmod, collation });
@@ -94,7 +94,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     if matches!(base, Type::Record | Type::Unknown | Type::Void) {
         return Err(SqlError::datatype_mismatch(format!("\"{}\" is not a valid base type for a domain", base.name())));
     }
-    let collation = domain_collation(binder.catalog, &base, cd.collation.as_deref()).map_err(|e| {
+    let collation = domain_collation(binder.catalog, &base, cd.collation.as_ref()).map_err(|e| {
         crate::bind::about(e, &[code::DATATYPE_MISMATCH], || {
             pgmem_types::ErrorRef::Type(cd.ty.schema.iter().chain([&cd.ty.name]).cloned().collect::<Vec<_>>().join("."))
         })
@@ -155,9 +155,9 @@ fn domain_base_type(cat: &Catalog, t: &ir::TypeName) -> SqlResult<(Type, i32)> {
 
 /// `typcollation` of a new domain: its `COLLATE` if given (checked as a column's), else the
 /// base type's (a base domain's own `typcollation`).
-fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&str>) -> SqlResult<u32> {
+fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir::ObjectName>) -> SqlResult<u32> {
     if let Some(c) = collation {
-        let c = crate::bind::ddl::column_collation(base, c)?;
+        let c = crate::bind::ddl::resolve_column_collation(cat, base, c)?;
         return Ok(crate::bind::ddl::collation_oid(c.as_deref()));
     }
     Ok(match base {

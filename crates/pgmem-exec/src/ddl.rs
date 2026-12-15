@@ -401,8 +401,12 @@ pub(crate) fn alter_table_action(
         crate::fk_deps::drop_key_constraint(txn, &table, name, *cascade, &mut state.notices.borrow_mut())?;
     }
     let table = txn.catalog().table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
-    crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
-    column_view_dependencies(txn, &table, action)?;
+    // ALTER COLUMN TYPE resolves the type and collation before checking dependents.
+    let retype = matches!(action, ir::AlterTableAction::AlterType { .. });
+    if !retype {
+        crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
+        column_view_dependencies(txn, &table, action)?;
+    }
     match action {
         ir::AlterTableAction::DropColumn { name, .. } => {
             if let Some(slot) = table.column_index(name) {
@@ -420,6 +424,10 @@ pub(crate) fn alter_table_action(
     match bind::bind_alter_table(&b, &table, action, has_rows)? {
         AlterOutcome::Nothing => Ok(current.clone()),
         AlterOutcome::Replace { def, rename_from, sequences, validate } => {
+            if retype {
+                crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
+                column_view_dependencies(txn, &table, action)?;
+            }
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
             let mut renamed_seqs = Vec::new();
