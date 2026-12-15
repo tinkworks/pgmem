@@ -445,6 +445,14 @@ pub(crate) fn alter_table_action(
                 }
                 _ => None,
             };
+            for (_, old) in table.live_columns() {
+                if old.not_null
+                    && let Some((slot, new)) = def.live_columns().find(|(_, c)| c.name == old.name)
+                    && !new.not_null
+                {
+                    txn.catalog_mut().set_not_null_inheritance(oid, slot, pgmem_catalog::Inherited::default());
+                }
+            }
             txn.catalog_mut().replace_table(rename_from.as_ref().unwrap_or(current), def);
             if let ir::AlterTableAction::AlterType { column, .. } = action
                 && let Some(t) = txn.catalog().table_by_oid(oid).cloned()
@@ -470,10 +478,20 @@ pub(crate) fn alter_table_action(
                     .map(|t| t.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect())
                     .unwrap_or_default();
                 for (part, p, part_def, before) in partitions {
-                    let Some(child_action) = crate::partition::recurses(txn.catalog(), &table, &part_def, action) else {
+                    let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), &table, &part_def, action) else {
                         continue;
                     };
                     alter_table_action(txn, &p, &child_action, true, env, state)?;
+                    if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action)
+                    {
+                        let name = txn.catalog().table_by_oid(oid).and_then(|t| {
+                            let col = t.column(column)?;
+                            Some(crate::inherit::not_null_name(t, col))
+                        });
+                        if let Some(name) = name {
+                            crate::partition::adopt_inherited_not_null_name(txn, part, column, &name)?;
+                        }
+                    }
                     crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
                 }
             }

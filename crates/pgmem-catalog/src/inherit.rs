@@ -143,6 +143,9 @@ impl Catalog {
     }
 
     pub fn not_null_inheritance(&self, table: Oid, slot: usize) -> Inherited {
+        if let Some(v) = self.inheritance.not_nulls.get(&(table, slot)) {
+            return *v;
+        }
         if let Some((child, parent)) = self.partition_and_parent(table) {
             let inherited = child
                 .columns
@@ -152,11 +155,25 @@ impl Catalog {
                 .is_some_and(|p| p.not_null);
             return if inherited { Inherited::FROM_PARENT } else { Inherited::default() };
         }
-        self.inheritance.not_nulls.get(&(table, slot)).copied().unwrap_or_default()
+        Inherited::default()
     }
 
     pub fn set_not_null_inheritance(&mut self, table: Oid, slot: usize, v: Inherited) {
         set(&mut self.inheritance.not_nulls, (table, slot), v);
+    }
+
+    /// Records an explicit NOT NULL state even when it equals the default (`local`, count 0),
+    /// distinguishing a local copy from an entryless partition column whose state is derived
+    /// from its parent.
+    pub fn set_not_null_inheritance_explicit(&mut self, table: Oid, slot: usize, v: Inherited) {
+        self.inheritance.not_nulls.insert((table, slot), v);
+    }
+
+    /// A partition column's stored NOT NULL inheritance override, when one was recorded
+    /// (a local copy merged with the parent's constraint, or a local copy after the parent's
+    /// constraint was dropped).
+    pub fn stored_not_null_inheritance(&self, table: Oid, slot: usize) -> Option<Inherited> {
+        self.inheritance.not_nulls.get(&(table, slot)).copied()
     }
 
     pub fn constraint_inheritance(&self, constraint: Oid) -> Inherited {

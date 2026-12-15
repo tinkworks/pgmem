@@ -115,7 +115,7 @@ pub(crate) fn bind_catalog_expr(b: &Binder, table: &TableDef, e: &ir::Expr, what
     Ok(ty)
 }
 
-fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
+pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
     let (bound, t) = b.bind_expr(e, &ctx).map_err(|err| {
@@ -347,7 +347,7 @@ fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> 
 
 /// A generation expression's rules: it binds against the row, reads no other generated
 /// column and is immutable.
-fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlResult<()> {
+pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlResult<()> {
     let col = &table.columns[slot];
     let Some(g) = &col.generated else { return Ok(()) };
     let level = Level::new(physical_scope(table, &table.name));

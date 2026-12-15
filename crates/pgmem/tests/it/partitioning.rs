@@ -760,6 +760,370 @@ fn partition_column_options_and_inherited_names() {
 }
 
 #[test]
+fn partition_of_column_options_without_types() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int NOT NULL, v text, w text) PARTITION BY RANGE (id);
+         CREATE TABLE t_1 PARTITION OF t (v DEFAULT 'x') FOR VALUES FROM (1) TO (10);
+         CREATE TABLE t_2 PARTITION OF t (w NOT NULL) FOR VALUES FROM (10) TO (20);
+         CREATE TABLE t_3 PARTITION OF t (v DEFAULT 'x' NOT NULL) FOR VALUES FROM (20) TO (30)",
+    )
+    .expect("partition of with column options");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT c.relname, a.attname, a.attnotnull, pg_get_expr(d.adbin, d.adrelid)
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+             WHERE c.relname IN ('t', 't_1', 't_2', 't_3') AND a.attnum > 0 ORDER BY 1, a.attnum"
+        ),
+        [
+            ["t", "id", "t", "NULL"],
+            ["t", "v", "f", "NULL"],
+            ["t", "w", "f", "NULL"],
+            ["t_1", "id", "t", "NULL"],
+            ["t_1", "v", "f", "'x'::text"],
+            ["t_1", "w", "f", "NULL"],
+            ["t_2", "id", "t", "NULL"],
+            ["t_2", "v", "f", "NULL"],
+            ["t_2", "w", "t", "NULL"],
+            ["t_3", "id", "t", "NULL"],
+            ["t_3", "v", "t", "'x'::text"],
+            ["t_3", "w", "f", "NULL"],
+        ]
+    );
+    c.batch_execute("INSERT INTO t_1 (id) VALUES (5); INSERT INTO t (id) VALUES (6)").expect("insert");
+    assert_eq!(rows(&mut c, "SELECT id::text, v, w FROM t ORDER BY id"), [["5", "x", "NULL"], ["6", "NULL", "NULL"]]);
+}
+
+#[test]
+fn partition_column_option_constraints_and_errors() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int NOT NULL, v text, w text, n int) PARTITION BY RANGE (id);
+         CREATE TABLE t_ck PARTITION OF t (v CHECK (v <> '')) FOR VALUES FROM (1) TO (10);
+         CREATE TABLE t_ck_named PARTITION OF t (v CONSTRAINT my_ck CHECK (v <> '')) FOR VALUES FROM (10) TO (20);
+         CREATE TABLE t_named PARTITION OF t (w CONSTRAINT my_nn NOT NULL) FOR VALUES FROM (20) TO (30)",
+    )
+    .expect("partition column checks and names");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text, pg_get_constraintdef(oid)
+             FROM pg_constraint
+             WHERE conrelid IN ('t_ck'::regclass, 't_ck_named'::regclass, 't_named'::regclass)
+             ORDER BY 1, 2"
+        ),
+        [
+            ["t_ck", "t_ck_v_check", "c", "true", "0", "CHECK ((v <> ''::text))"],
+            ["t_ck", "t_id_not_null", "n", "false", "1", "NOT NULL id"],
+            ["t_ck_named", "my_ck", "c", "true", "0", "CHECK ((v <> ''::text))"],
+            ["t_ck_named", "t_id_not_null", "n", "false", "1", "NOT NULL id"],
+            ["t_named", "my_nn", "n", "true", "0", "NOT NULL w"],
+            ["t_named", "t_id_not_null", "n", "false", "1", "NOT NULL id"],
+        ]
+    );
+    let e = expect_code(c.batch_execute("INSERT INTO t_ck (id, v) VALUES (1, '')"), "23514");
+    assert_eq!(message(&e), "new row for relation \"t_ck\" violates check constraint \"t_ck_v_check\"");
+
+    // Column options can also add local key and foreign key constraints.
+    c.batch_execute(
+        "CREATE TABLE kp (a int, b int) PARTITION BY RANGE (a);
+         CREATE TABLE kp1 PARTITION OF kp (b PRIMARY KEY) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE ku (a int, b int) PARTITION BY RANGE (a);
+         CREATE TABLE ku1 PARTITION OF ku (b UNIQUE) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE kf (a int, b int) PARTITION BY RANGE (a);
+         CREATE TABLE kref (id int PRIMARY KEY);
+         CREATE TABLE kf1 PARTITION OF kf (b REFERENCES kref (id)) FOR VALUES FROM (0) TO (10)",
+    )
+    .expect("partition column key constraints");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text, pg_get_constraintdef(oid)
+             FROM pg_constraint
+             WHERE conrelid IN ('kp1'::regclass, 'ku1'::regclass, 'kf1'::regclass)
+             ORDER BY 1, 2"
+        ),
+        [
+            ["kf1", "kf1_b_fkey", "f", "true", "0", "FOREIGN KEY (b) REFERENCES kref(id)"],
+            ["kp1", "kp1_b_not_null", "n", "true", "0", "NOT NULL b"],
+            ["kp1", "kp1_pkey", "p", "true", "0", "PRIMARY KEY (b)"],
+            ["ku1", "ku1_b_key", "u", "true", "0", "UNIQUE (b)"],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT c.relname, i.relname FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid
+             JOIN pg_class i ON i.oid = x.indexrelid WHERE c.relname IN ('kp1', 'ku1') ORDER BY 1, 2"
+        ),
+        [["kp1", "kp1_pkey"], ["ku1", "ku1_b_key"]]
+    );
+
+    // A generated column option is allowed only when the parent column is generated.
+    c.batch_execute(
+        "CREATE TABLE kg (a int, b int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a);
+         CREATE TABLE kg1 PARTITION OF kg (b GENERATED ALWAYS AS (a * 2) STORED) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE kg2 PARTITION OF kg (b GENERATED ALWAYS AS (a * 3) STORED) FOR VALUES FROM (10) TO (20)",
+    )
+    .expect("partition generated columns");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT c.relname, a.attgenerated::text, pg_get_expr(d.adbin, d.adrelid)
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+             WHERE c.relname IN ('kg1', 'kg2') AND a.attname = 'b' ORDER BY 1"
+        ),
+        [["kg1", "s", "(a * 2)"], ["kg2", "s", "(a * 3)"]]
+    );
+
+    let e = expect_code(
+        c.batch_execute("CREATE TABLE t_gen PARTITION OF t (w GENERATED ALWAYS AS (upper(v)) STORED) FOR VALUES FROM (30) TO (40)"),
+        "42611",
+    );
+    assert_eq!(message(&e), "child column \"w\" specifies generation expression");
+    assert_eq!(hint(&e), "A child table column cannot be generated unless its parent column is.");
+    let e = expect_code(
+        c.batch_execute("CREATE TABLE t_id PARTITION OF t (id GENERATED ALWAYS AS IDENTITY) FOR VALUES FROM (40) TO (50)"),
+        "0A000",
+    );
+    assert_eq!(message(&e), "identity columns are not supported on partitions");
+    let e =
+        expect_code(c.batch_execute("CREATE TABLE t_dup PARTITION OF t (v DEFAULT 'x', v NOT NULL) FOR VALUES FROM (50) TO (60)"), "42701");
+    assert_eq!(message(&e), "column \"v\" specified more than once");
+    let e = expect_code(c.batch_execute("CREATE TABLE t_bad PARTITION OF t (n DEFAULT 'x') FOR VALUES FROM (60) TO (70)"), "22P02");
+    assert_eq!(message(&e), "invalid input syntax for type integer: \"x\"");
+    assert_eq!(rows(&mut c, "SELECT count(*)::text FROM pg_class WHERE relname IN ('t_gen', 't_id', 't_dup', 't_bad')"), [["0"]]);
+}
+
+#[test]
+fn partition_column_options_generated_defaults_and_not_null_copies() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a);
+         CREATE TABLE n (a int, b int) PARTITION BY RANGE (a);
+         CREATE TABLE t (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE t_1 PARTITION OF t (id NOT NULL) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (10) TO (20);
+         CREATE TABLE tn (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE tn_1 PARTITION OF tn (id CONSTRAINT my_id_nn NOT NULL) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE ty (id int, v text) PARTITION BY RANGE (id);
+         CREATE TABLE ty_1 PARTITION OF ty (id NOT NULL) FOR VALUES FROM (0) TO (10)",
+    )
+    .expect("schema");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text, pg_get_constraintdef(oid)
+             FROM pg_constraint
+             WHERE conrelid IN ('t'::regclass, 't_1'::regclass, 't_2'::regclass, 'tn'::regclass, 'tn_1'::regclass,
+                                'ty'::regclass, 'ty_1'::regclass)
+             ORDER BY 1, 2"
+        ),
+        [
+            ["t", "t_id_not_null", "n", "true", "0", "NOT NULL id"],
+            ["t_1", "t_1_id_not_null", "n", "true", "1", "NOT NULL id"],
+            ["t_2", "t_id_not_null", "n", "false", "1", "NOT NULL id"],
+            ["tn", "tn_id_not_null", "n", "true", "0", "NOT NULL id"],
+            ["tn_1", "my_id_nn", "n", "true", "1", "NOT NULL id"],
+            ["ty_1", "ty_1_id_not_null", "n", "true", "0", "NOT NULL id"],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attname, attnotnull::text, attislocal::text, attinhcount::text
+             FROM pg_attribute
+             WHERE attrelid IN ('t'::regclass, 't_1'::regclass, 't_2'::regclass) AND attnum > 0 ORDER BY 1, 2"
+        ),
+        [
+            ["t", "id", "true", "true", "0"],
+            ["t", "v", "false", "true", "0"],
+            ["t_1", "id", "true", "false", "1"],
+            ["t_1", "v", "false", "false", "1"],
+            ["t_2", "id", "true", "false", "1"],
+            ["t_2", "v", "false", "false", "1"],
+        ]
+    );
+    let e = expect_code(c.batch_execute("ALTER TABLE t_1 DROP CONSTRAINT t_1_id_not_null"), "42P16");
+    assert_eq!(message(&e), "cannot drop inherited constraint \"t_1_id_not_null\" of relation \"t_1\"");
+    let e = expect_code(c.batch_execute("ALTER TABLE t_1 ALTER COLUMN id DROP NOT NULL"), "42P16");
+    assert_eq!(message(&e), "column \"id\" is marked NOT NULL in parent table");
+
+    // A generation expression and a default cannot be given on the same partition column, and
+    // a generated parent rejects a child default instead.
+    let e = expect_code(c.batch_execute("CREATE TABLE g_1 PARTITION OF g (b DEFAULT 1) FOR VALUES FROM (0) TO (10)"), "42611");
+    assert_eq!(message(&e), "column \"b\" inherits from generated column but specifies default");
+    assert_eq!(hint(&e), "");
+    let e = expect_code(
+        c.batch_execute("CREATE TABLE g_2 PARTITION OF g (b DEFAULT 1 GENERATED ALWAYS AS (a * 2) STORED) FOR VALUES FROM (10) TO (20)"),
+        "42601",
+    );
+    assert_eq!(message(&e), "both default and generation expression specified for column \"b\" of table \"g_2\"");
+    let e = expect_code(
+        c.batch_execute("CREATE TABLE n_1 PARTITION OF n (b DEFAULT 1 GENERATED ALWAYS AS (a * 2) STORED) FOR VALUES FROM (0) TO (10)"),
+        "42601",
+    );
+    assert_eq!(message(&e), "both default and generation expression specified for column \"b\" of table \"n_1\"");
+
+    // Dropping the parent's NOT NULL drops the inherited partition copy but keeps a local one.
+    c.batch_execute("ALTER TABLE t DROP CONSTRAINT t_id_not_null").expect("drop parent not null");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text
+             FROM pg_constraint
+             WHERE conrelid IN ('t'::regclass, 't_1'::regclass, 't_2'::regclass) ORDER BY 1, 2"
+        ),
+        [["t_1", "t_1_id_not_null", "n", "true", "0"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attnotnull::text FROM pg_attribute
+             WHERE attrelid IN ('t'::regclass, 't_1'::regclass, 't_2'::regclass) AND attname = 'id' ORDER BY 1"
+        ),
+        [["t", "false"], ["t_1", "true"], ["t_2", "false"]]
+    );
+    // DETACH makes a re-specified NOT NULL copy local like any other partition constraint.
+    c.batch_execute(
+        "CREATE TABLE e (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE e_1 PARTITION OF e (id NOT NULL) FOR VALUES FROM (0) TO (10);
+         ALTER TABLE e DETACH PARTITION e_1",
+    )
+    .expect("detach");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text
+             FROM pg_constraint
+             WHERE conrelid IN ('e'::regclass, 'e_1'::regclass) ORDER BY 1, 2"
+        ),
+        [["e", "e_id_not_null", "n", "true", "0"], ["e_1", "e_1_id_not_null", "n", "true", "0"]]
+    );
+}
+
+fn not_null_constraints(c: &mut postgres::Client, pattern: &str) -> Vec<Vec<String>> {
+    rows(
+        c,
+        &format!(
+            "SELECT conrelid::regclass::text, conname, contype::text, conislocal::text, coninhcount::text
+             FROM pg_constraint WHERE conrelid::regclass::text LIKE '{pattern}' ORDER BY 1, 2"
+        ),
+    )
+}
+
+fn id_not_null(c: &mut postgres::Client, pattern: &str) -> Vec<Vec<String>> {
+    rows(
+        c,
+        &format!(
+            "SELECT attrelid::regclass::text, attnotnull::text FROM pg_attribute
+             WHERE attrelid::regclass::text LIKE '{pattern}' AND attname = 'id' ORDER BY 1"
+        ),
+    )
+}
+
+#[test]
+fn partition_not_null_drop_and_set_transitions() {
+    let (_db, mut c) = setup();
+    // Parent NOT NULL, local unnamed and named copies, and an inherited-only partition.
+    c.batch_execute(
+        "CREATE TABLE s1 (id int NOT NULL, v text) PARTITION BY RANGE (id);
+         CREATE TABLE s1_1 PARTITION OF s1 (id NOT NULL) FOR VALUES FROM (0) TO (10);
+         CREATE TABLE s1_2 PARTITION OF s1 FOR VALUES FROM (10) TO (20);
+         CREATE TABLE s1_3 PARTITION OF s1 (id CONSTRAINT my_id_nn NOT NULL) FOR VALUES FROM (20) TO (30)",
+    )
+    .expect("s1 schema");
+    c.batch_execute("ALTER TABLE s1 ALTER COLUMN id DROP NOT NULL").expect("parent drop not null");
+    assert_eq!(
+        not_null_constraints(&mut c, "s1%"),
+        [["s1_1", "s1_1_id_not_null", "n", "true", "0"], ["s1_3", "my_id_nn", "n", "true", "0"],]
+    );
+    assert_eq!(id_not_null(&mut c, "s1%"), [["s1", "false"], ["s1_1", "true"], ["s1_2", "false"], ["s1_3", "true"]]);
+    c.batch_execute("ALTER TABLE s1 ALTER COLUMN id SET NOT NULL").expect("parent set not null");
+    assert_eq!(
+        not_null_constraints(&mut c, "s1%"),
+        [
+            ["s1", "s1_id_not_null", "n", "true", "0"],
+            ["s1_1", "s1_1_id_not_null", "n", "true", "1"],
+            ["s1_2", "s1_id_not_null", "n", "false", "1"],
+            ["s1_3", "my_id_nn", "n", "true", "1"],
+        ]
+    );
+    assert_eq!(id_not_null(&mut c, "s1%"), [["s1", "true"], ["s1_1", "true"], ["s1_2", "true"], ["s1_3", "true"]]);
+
+    // Parent nullable, local copies; SET NOT NULL -> DROP NOT NULL -> SET NOT NULL.
+    c.batch_execute(
+        "CREATE TABLE s2 (id int, v text) PARTITION BY RANGE (id);
+         CREATE TABLE s2_1 PARTITION OF s2 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE s2_2 PARTITION OF s2 (id NOT NULL) FOR VALUES FROM (10) TO (20);
+         CREATE TABLE s2_3 PARTITION OF s2 (id CONSTRAINT my_id_nn NOT NULL) FOR VALUES FROM (20) TO (30)",
+    )
+    .expect("s2 schema");
+    assert_eq!(
+        not_null_constraints(&mut c, "s2%"),
+        [["s2_2", "s2_2_id_not_null", "n", "true", "0"], ["s2_3", "my_id_nn", "n", "true", "0"]]
+    );
+    c.batch_execute("ALTER TABLE s2 ALTER COLUMN id SET NOT NULL").expect("s2 set not null");
+    assert_eq!(
+        not_null_constraints(&mut c, "s2%"),
+        [
+            ["s2", "s2_id_not_null", "n", "true", "0"],
+            ["s2_1", "s2_id_not_null", "n", "false", "1"],
+            ["s2_2", "s2_2_id_not_null", "n", "true", "1"],
+            ["s2_3", "my_id_nn", "n", "true", "1"],
+        ]
+    );
+    c.batch_execute("ALTER TABLE s2 ALTER COLUMN id DROP NOT NULL").expect("s2 drop not null");
+    assert_eq!(
+        not_null_constraints(&mut c, "s2%"),
+        [["s2_2", "s2_2_id_not_null", "n", "true", "0"], ["s2_3", "my_id_nn", "n", "true", "0"]]
+    );
+    c.batch_execute("ALTER TABLE s2 ALTER COLUMN id SET NOT NULL").expect("s2 set not null again");
+    assert_eq!(
+        not_null_constraints(&mut c, "s2%"),
+        [
+            ["s2", "s2_id_not_null", "n", "true", "0"],
+            ["s2_1", "s2_id_not_null", "n", "false", "1"],
+            ["s2_2", "s2_2_id_not_null", "n", "true", "1"],
+            ["s2_3", "my_id_nn", "n", "true", "1"],
+        ]
+    );
+
+    // SET NOT NULL -> DROP CONSTRAINT parent's NOT NULL -> SET NOT NULL.
+    c.batch_execute(
+        "CREATE TABLE s3 (id int, v text) PARTITION BY RANGE (id);
+         CREATE TABLE s3_1 PARTITION OF s3 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE s3_2 PARTITION OF s3 (id NOT NULL) FOR VALUES FROM (10) TO (20);
+         ALTER TABLE s3 ALTER COLUMN id SET NOT NULL",
+    )
+    .expect("s3 set not null");
+    assert_eq!(
+        not_null_constraints(&mut c, "s3%"),
+        [
+            ["s3", "s3_id_not_null", "n", "true", "0"],
+            ["s3_1", "s3_id_not_null", "n", "false", "1"],
+            ["s3_2", "s3_2_id_not_null", "n", "true", "1"],
+        ]
+    );
+    c.batch_execute("ALTER TABLE s3 DROP CONSTRAINT s3_id_not_null").expect("s3 drop parent constraint");
+    assert_eq!(not_null_constraints(&mut c, "s3%"), [["s3_2", "s3_2_id_not_null", "n", "true", "0"]]);
+    assert_eq!(id_not_null(&mut c, "s3%"), [["s3", "false"], ["s3_1", "false"], ["s3_2", "true"]]);
+    c.batch_execute("ALTER TABLE s3 ALTER COLUMN id SET NOT NULL").expect("s3 set not null again");
+    assert_eq!(
+        not_null_constraints(&mut c, "s3%"),
+        [
+            ["s3", "s3_id_not_null", "n", "true", "0"],
+            ["s3_1", "s3_id_not_null", "n", "false", "1"],
+            ["s3_2", "s3_2_id_not_null", "n", "true", "1"],
+        ]
+    );
+    assert_eq!(id_not_null(&mut c, "s3%"), [["s3", "true"], ["s3_1", "true"], ["s3_2", "true"]]);
+}
+
+#[test]
 fn referenced_partitioned_table_error_names_the_partition() {
     let (_db, mut c) = setup();
     c.batch_execute(

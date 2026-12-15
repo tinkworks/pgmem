@@ -10,8 +10,8 @@ use crate::plan::Row;
 use crate::session::{QueryResult, SessionEnv};
 use crate::triggers::{Event, routed};
 use pgmem_catalog::{
-    Catalog, ColumnDef, ConstraintKind, IndexDef, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy,
-    RangeDatum, Relation, TableDef, TriggerTiming,
+    Catalog, ColumnDef, ConstraintKind, IndexDef, Inherited, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf,
+    PartitionStrategy, RangeDatum, Relation, TableDef, TriggerTiming,
 };
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::{RowId, Txn};
@@ -763,8 +763,11 @@ pub(crate) fn create_partition(
         replident: 'd',
         reloptions: crate::reloptions::table(&ct.options.reloptions, false)?,
     };
+    let mut seen_columns = Vec::new();
+    let mut column_constraints = Vec::new();
+    let mut not_null_overrides = Vec::new();
     for c in &ct.columns {
-        apply_column_options(&catalog, &mut table, c)?;
+        apply_column_options(&b, &catalog, &mut table, c, &mut seen_columns, &mut column_constraints, &mut not_null_overrides)?;
     }
     let index_links = clone_indexes(&catalog, &parent, &mut table, &slot_of);
     let sub_key = ct.options.partition_by.as_ref().map(|p| bind_key(&b, &table, p)).transpose()?;
@@ -773,13 +776,16 @@ pub(crate) fn create_partition(
     let oid = table.oid;
     cat.create_table(table)?;
     cat.set_partition_of(oid, Some(PartitionOf { parent: parent.oid, bound }));
+    for (slot, inh) in not_null_overrides {
+        cat.set_not_null_inheritance_explicit(oid, slot, inh);
+    }
     cat.set_partition_key(oid, sub_key);
     crate::partition_index::link_by_name(cat, oid, &index_links);
     txn.created_table(oid);
     let created = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("partition vanished"))?;
     crate::triggers::clone_to_partition(txn, parent.oid, &created)?;
     let qualified = created.qualified();
-    for con in &ct.constraints {
+    for con in column_constraints.iter().chain(&ct.constraints) {
         let action = ir::AlterTableAction::AddConstraint(con.clone());
         // Through the inheritance path, which records NO INHERIT (a new partition has no children).
         crate::inherit::alter(txn, &qualified, &action, false, env, state)?;
@@ -788,20 +794,95 @@ pub(crate) fn create_partition(
     Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
 }
 
-/// Column options in `PARTITION OF parent (col WITH OPTIONS ...)`: defaults and NOT NULL.
-fn apply_column_options(catalog: &Catalog, table: &mut TableDef, c: &ir::ColumnDef) -> SqlResult<()> {
+/// Column options in `PARTITION OF parent (col WITH OPTIONS ...)`: `MergeAttributes` applies
+/// them to the partition's copy of the parent column. Table constraints they imply are
+/// returned for `ALTER TABLE ... ADD CONSTRAINT` after the partition exists.
+fn apply_column_options(
+    b: &Binder,
+    catalog: &Catalog,
+    table: &mut TableDef,
+    c: &ir::ColumnDef,
+    seen: &mut Vec<String>,
+    pending: &mut Vec<ir::TableConstraint>,
+    not_null_overrides: &mut Vec<(usize, Inherited)>,
+) -> SqlResult<()> {
+    if seen.iter().any(|name| name == &c.name) {
+        return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" specified more than once", c.name)));
+    }
+    seen.push(c.name.clone());
     let slot = table.column_index(&c.name).ok_or_else(|| SqlError::undefined_column(&format!("\"{}\"", c.name)))?;
-    let col: &mut ColumnDef = &mut table.columns[slot];
+    let parent_generated = table.columns[slot].generated.is_some();
+    let parent_not_null = table.columns[slot].not_null;
+    let has_default = c.constraints.iter().any(|con| matches!(con.kind, ir::ColumnConstraintKind::Default(_)));
+    let has_generated = c.constraints.iter().any(|con| matches!(con.kind, ir::ColumnConstraintKind::Generated(_)));
+    if has_default && has_generated {
+        return Err(SqlError::syntax(format!(
+            "both default and generation expression specified for column \"{}\" of table \"{}\"",
+            c.name, table.name
+        )));
+    }
+    let mut generated = false;
     for con in &c.constraints {
         match &con.kind {
-            ir::ColumnConstraintKind::NotNull => col.not_null = true,
-            ir::ColumnConstraintKind::Default(e) => {
-                let mut e = e.clone();
-                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &mut e);
-                col.default = Some(e);
+            ir::ColumnConstraintKind::NotNull => {
+                let name = con.name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&table.name, &c.name));
+                table.columns[slot].not_null = true;
+                table.columns[slot].not_null_name = Some(name);
+                let count = i16::from(parent_not_null);
+                not_null_overrides.push((slot, Inherited { count, local: true }));
             }
-            _ => {}
+            ir::ColumnConstraintKind::Null | ir::ColumnConstraintKind::Collate(_) => {}
+            ir::ColumnConstraintKind::Default(e) => {
+                if parent_generated {
+                    return Err(SqlError::new(
+                        code::INVALID_COLUMN_DEFINITION,
+                        format!("column \"{}\" inherits from generated column but specifies default", c.name),
+                    ));
+                }
+                let mut e = e.clone();
+                let col = &table.columns[slot];
+                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &mut e);
+                crate::bind::ddl::check_default_binds(b, col, &e)?;
+                table.columns[slot].default = Some(e);
+            }
+            ir::ColumnConstraintKind::Generated(e) => {
+                if !parent_generated {
+                    return Err(SqlError::new(
+                        code::INVALID_COLUMN_DEFINITION,
+                        format!("child column \"{}\" specifies generation expression", c.name),
+                    )
+                    .with_hint("A child table column cannot be generated unless its parent column is."));
+                }
+                table.columns[slot].generated = Some(e.clone());
+                generated = true;
+            }
+            ir::ColumnConstraintKind::Identity { .. } => {
+                return Err(SqlError::feature_not_supported("identity columns are not supported on partitions"));
+            }
+            kind => {
+                let table_kind = match kind {
+                    ir::ColumnConstraintKind::PrimaryKey => ir::TableConstraintKind::PrimaryKey(vec![c.name.clone()]),
+                    ir::ColumnConstraintKind::Unique { nulls_not_distinct } => {
+                        ir::TableConstraintKind::Unique { columns: vec![c.name.clone()], nulls_not_distinct: *nulls_not_distinct }
+                    }
+                    ir::ColumnConstraintKind::Check(e) => ir::TableConstraintKind::Check(e.clone()),
+                    ir::ColumnConstraintKind::References(r) => {
+                        ir::TableConstraintKind::ForeignKey { columns: vec![c.name.clone()], references: r.clone() }
+                    }
+                    _ => continue,
+                };
+                pending.push(ir::TableConstraint {
+                    name: con.name.clone(),
+                    kind: table_kind,
+                    timing: con.timing,
+                    reloptions: con.reloptions.clone(),
+                    include: Vec::new(),
+                });
+            }
         }
+    }
+    if generated {
+        crate::bind::ddl::check_generated(b, table, slot)?;
     }
     Ok(())
 }
@@ -916,7 +997,11 @@ pub(crate) fn detach(parent_name: &pgmem_catalog::QualName, partition: &ir::Obje
             format!("relation \"{}\" is not a partition of relation \"{}\"", part.name, parent.name),
         ));
     }
-    txn.catalog_mut().set_partition_of(part.oid, None);
+    let cat = txn.catalog_mut();
+    cat.set_partition_of(part.oid, None);
+    for slot in 0..part.columns.len() {
+        cat.set_not_null_inheritance(part.oid, slot, Inherited::default());
+    }
     crate::partition_index::detach_indexes(txn.catalog_mut(), &part);
     crate::triggers::drop_partition_clones(txn, part.oid);
     Ok(())
@@ -1275,7 +1360,7 @@ pub(crate) fn recurses_only(parent: &TableDef, action: &ir::AlterTableAction) ->
 /// ALTER TABLE actions that apply to a partitioned table's partitions too: `action` on `parent`
 /// translated for its direct partition `child` (constraint names can differ per partition).
 pub(crate) fn recurses(
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     parent: &TableDef,
     child: &TableDef,
     action: &ir::AlterTableAction,
@@ -1285,11 +1370,40 @@ pub(crate) fn recurses(
         A::AddColumn { .. }
         | A::DropColumn { .. }
         | A::RenameColumn { .. }
-        | A::SetNotNull { .. }
-        | A::DropNotNull { .. }
         | A::SetDefault { .. }
         | A::DropDefault { .. }
         | A::AlterType { .. } => action.clone(),
+        A::SetNotNull { column } => {
+            if parent.column(column).is_some_and(|c| c.not_null) {
+                return None;
+            }
+            let (slot, c) = child.live_columns().find(|(_, c)| c.name == *column)?;
+            if c.not_null {
+                // An existing local copy gains the parent's constraint: count 0 -> 1.
+                catalog.set_not_null_inheritance_explicit(child.oid, slot, Inherited { count: 1, local: true });
+                return None;
+            }
+            // The child gains an inherited constraint derived from its parent.
+            catalog.set_not_null_inheritance(child.oid, slot, Inherited::default());
+            A::SetNotNull { column: column.clone() }
+        }
+        A::DropNotNull { column } => {
+            if !parent.column(column).is_some_and(|c| c.not_null) {
+                return None;
+            }
+            let (slot, c) = child.live_columns().find(|(_, c)| c.name == *column)?;
+            if !c.not_null {
+                return None;
+            }
+            if catalog.stored_not_null_inheritance(child.oid, slot).is_some_and(|inh| inh.local) {
+                // A local copy stays NOT NULL and loses its inherited count.
+                catalog.set_not_null_inheritance_explicit(child.oid, slot, Inherited { count: 0, local: true });
+                return None;
+            }
+            // An inherited-only constraint is dropped with the parent's.
+            catalog.set_not_null_inheritance(child.oid, slot, Inherited::default());
+            A::DropNotNull { column: column.clone() }
+        }
         // Each partition names its own copy of a key constraint.
         A::AddConstraint(c) => {
             let mut c = c.clone();
@@ -1302,16 +1416,21 @@ pub(crate) fn recurses(
             let child_name = if let Some(con) = parent.constraints.iter().find(|c| c.name == *name) {
                 catalog.partition_constraint_name(parent, con, child)?
             } else {
-                // A NOT NULL constraint: the partition keeps the parent's name.
-                let inherited = child.live_columns().any(|(_, c)| {
-                    c.not_null
-                        && c.not_null_name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&child.name, &c.name))
-                            == *name
-                });
-                if !inherited {
+                // A NOT NULL constraint, by its parent name.
+                let col = parent
+                    .live_columns()
+                    .find_map(|(_, c)| (c.not_null && crate::inherit::not_null_name(parent, c) == *name).then(|| c.name.clone()))?;
+                let (slot, c) = child.live_columns().find(|(_, c)| c.name == col)?;
+                if !c.not_null {
                     return None;
                 }
-                name.clone()
+                if catalog.stored_not_null_inheritance(child.oid, slot).is_some_and(|inh| inh.local) {
+                    // A local copy (NOT NULL re-specified in PARTITION OF) stays when the
+                    // parent's constraint is dropped; its inherited count goes to zero.
+                    catalog.set_not_null_inheritance_explicit(child.oid, slot, Inherited { count: 0, local: true });
+                    return None;
+                }
+                crate::inherit::not_null_name(child, c)
             };
             A::DropConstraint { name: child_name, if_exists: *if_exists, cascade: *cascade }
         }
@@ -1322,6 +1441,29 @@ pub(crate) fn recurses(
         }
         _ => return None,
     })
+}
+
+/// Gives `partition` and its inherited-only NOT NULL copies of `column` the parent's
+/// constraint name after `ALTER TABLE parent ALTER COLUMN ... SET NOT NULL`.
+pub(crate) fn adopt_inherited_not_null_name(txn: &mut Txn, partition: pgmem_catalog::Oid, column: &str, name: &str) -> SqlResult<()> {
+    let mut tables = Vec::new();
+    if let Some(t) = txn.catalog().table_by_oid(partition).cloned() {
+        tables.push(t);
+    }
+    tables.extend(txn.catalog().partition_descendants(partition));
+    for t in tables {
+        let Some(slot) = t.column_index(column) else { continue };
+        if !t.columns[slot].not_null || txn.catalog().stored_not_null_inheritance(t.oid, slot).is_some_and(|inh| inh.local) {
+            continue;
+        }
+        let mut def = (*t).clone();
+        def.columns[slot].not_null_name = Some(name.to_owned());
+        let q = t.qualified();
+        let cat = txn.catalog_mut();
+        cat.set_not_null_inheritance(t.oid, slot, Inherited::default());
+        cat.replace_table(&q, def);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
