@@ -1,0 +1,10 @@
+# SHA-256 of each tool archive in ci/tools.txt (read by scripts/pinned-binary.sh).
+ca8f4272f9975f0fc5211da7e0541620d40ee366d385a8897f75157799539d74  lock-rules-x86_64-unknown-linux-musl-v0.5.1.tar.gz
+02bdd08b080c418cbdc776cd61eb141f16e7ea683b76dc2ee1a729a0a0bad98d  lock-rules-aarch64-unknown-linux-musl-v0.5.1.tar.gz
+6bfb6207e0c4409ed726e743e5d9d20b95bb915e1006b3b90fb1d774e39000f1  lock-rules-aarch64-apple-darwin-v0.5.1.tar.gz
+629ffb31861f2a57bab33a67fe37dee8b9f3fa29b9834fc022b8474cf89e852c  release-plan-x86_64-unknown-linux-musl-v0.4.2.tar.gz
+b4387f9b044634a20aaf879a3d4d6bf3a603f6d145f426163216588982d5f187  release-plan-aarch64-unknown-linux-musl-v0.4.2.tar.gz
+2819addb70625443f272f4ae1dd25833379702d6cedde3bc98d657ff1f69205f  release-plan-aarch64-apple-darwin-v0.4.2.tar.gz
+f93a8a5fde6be32ed47d503aafeb5038a031a5727ec5cb8b711dd9b17d9d0fd7  repo-rules-x86_64-unknown-linux-musl-v0.4.0.tar.gz
+ca625a60bb13587eda9ee9b7006db4dbb3493160f436c73d65a30a5e0cc1e477  repo-rules-aarch64-unknown-linux-musl-v0.4.0.tar.gz
+ba51132afa110ab8d93781e504226084cae80b2954ec4d4f3a7e56c64e0b780a  repo-rules-aarch64-apple-darwin-v0.4.0.tar.gz
