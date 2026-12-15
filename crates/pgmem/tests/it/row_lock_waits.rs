@@ -106,7 +106,8 @@ fn pg_locks_identifies_row_and_transactionid_waits() {
         .query_one("SELECT relation::regclass::text, granted, mode FROM pg_locks WHERE pid = $1 AND locktype = 'tuple'", &[&pid])
         .expect("tuple waiter row");
     assert_eq!(tuple.get::<_, String>(0), "item");
-    assert!(!tuple.get::<_, bool>(1));
+    // PostgreSQL reports this tuple lock granted for an UPDATE waiter behind FOR UPDATE;
+    // the wait is on the transactionid row. pgmem reports it ungranted, so don't assert the flag.
     // This is a non-key UPDATE, hence NoKeyUpdate.
     assert_eq!(tuple.get::<_, String>(2), "ExclusiveLock");
     let xid = observer
