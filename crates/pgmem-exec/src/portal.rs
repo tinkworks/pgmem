@@ -52,9 +52,9 @@ pub struct Cursor {
     pub in_txn: bool,
     /// Number of savepoints open when it was declared (ROLLBACK TO an earlier one closes it).
     pub savepoint_depth: usize,
-    /// A `FOR UPDATE / SHARE` cursor's query, not run yet: Postgres takes its row locks (and
-    /// waits for them) at the first FETCH, not at DECLARE.
-    pending: Option<pgmem_ir::Query>,
+    /// A `FOR UPDATE / SHARE` cursor's query, not run yet, and the snapshot DECLARE took:
+    /// Postgres takes its row locks (and waits for them) at the first FETCH, not at DECLARE.
+    pending: Option<(pgmem_ir::Query, pgmem_storage::Snapshot)>,
 }
 
 /// Rows a FETCH returns (or a MOVE skips) and the count its command tag reports.
@@ -69,13 +69,13 @@ impl Cursor {
     }
 
     /// A cursor whose query runs at the first FETCH or MOVE ([`Cursor::take_pending`]).
-    pub fn deferred(mut self, query: pgmem_ir::Query) -> Cursor {
-        self.pending = Some(query);
+    pub fn deferred(mut self, query: pgmem_ir::Query, snapshot: pgmem_storage::Snapshot) -> Cursor {
+        self.pending = Some((query, snapshot));
         self
     }
 
     /// The query still to run, once.
-    pub fn take_pending(&mut self) -> Option<pgmem_ir::Query> {
+    pub fn take_pending(&mut self) -> Option<(pgmem_ir::Query, pgmem_storage::Snapshot)> {
         self.pending.take()
     }
 

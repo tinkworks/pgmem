@@ -166,7 +166,10 @@ mod tests {
             let (locks, graph) = (Arc::clone(&locks), Arc::clone(&graph));
             std::thread::spawn(move || locks.lock(key, 20, false, false, &WaitLimits::default(), &graph))
         };
+        let cap = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while graph.blockers_of(20).is_none_or(|b| b.len() != 3) {
+            assert!(!waiter.is_finished(), "the waiter returned instead of blocking");
+            assert!(std::time::Instant::now() < cap, "the waiter never blocked");
             std::thread::yield_now();
         }
         assert!(locks.unlock(key, 10, true, &graph));

@@ -266,7 +266,7 @@ impl Session {
             let columns = self.describe(&Statement::Query(Box::new(d.query.clone())), &[])?.columns.unwrap_or_default();
             (QueryResult { columns, ..Default::default() }, Vec::new())
         } else {
-            self.cursor_rows(&d.query)?
+            self.cursor_rows(&d.query, None)?
         };
         let info = CursorInfo {
             name: d.name.clone(),
@@ -280,7 +280,9 @@ impl Session {
         };
         let mut cursor = Cursor::new(info, r.columns, r.rows, self.setting_marks.len()).with_row_ids(row_ids);
         if deferred {
-            cursor = cursor.deferred(d.query.clone());
+            // The query reads the snapshot DECLARE took, as in Postgres.
+            let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
+            cursor = cursor.deferred(d.query.clone(), txn.snapshot());
         }
         self.cursors.insert(d.name.clone(), cursor);
         Ok(tag("DECLARE CURSOR"))
@@ -288,7 +290,19 @@ impl Session {
 
     /// A cursor query's result and, for a plain SELECT from one table, each row's table OID
     /// and `ctid` (what `WHERE CURRENT OF` compares with).
-    fn cursor_rows(&mut self, q: &ir::Query) -> SqlResult<(QueryResult, Vec<Option<crate::portal::RowIdentity>>)> {
+    /// `snapshot`: what the query reads (a deferred cursor's, from DECLARE); None for a fresh one.
+    fn cursor_rows(
+        &mut self,
+        q: &ir::Query,
+        snapshot: Option<pgmem_storage::Snapshot>,
+    ) -> SqlResult<(QueryResult, Vec<Option<crate::portal::RowIdentity>>)> {
+        // Sets (or, with None, clears) the snapshot the next statement reads; cleared after
+        // each run, so one that failed before starting leaves nothing for a later statement.
+        let read_from = |s: &mut Self, snap: Option<&pgmem_storage::Snapshot>| {
+            if let Some(txn) = s.txn.as_mut() {
+                txn.read_from(snap.cloned());
+            }
+        };
         let plain = |q: &ir::Query| -> bool {
             let simple_scan = q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none();
             (simple_scan || !q.locking.is_empty())
@@ -306,7 +320,9 @@ impl Session {
             // The row-identity variant may fail where the query itself does not (it adds
             // columns) and then falls back; a lock wait's outcome is the query's own and must
             // not run the wait again.
+            read_from(self, snapshot.as_ref());
             let attempt = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]);
+            read_from(self, None);
             if let Err(e) = &attempt
                 && [code::DEADLOCK_DETECTED, code::LOCK_NOT_AVAILABLE, code::QUERY_CANCELED, code::SERIALIZATION_FAILURE].contains(&e.code)
             {
@@ -328,8 +344,10 @@ impl Session {
                 return Ok((r, ids));
             }
         }
-        let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[])?;
-        Ok((r, Vec::new()))
+        read_from(self, snapshot.as_ref());
+        let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[]);
+        read_from(self, None);
+        Ok((r?, Vec::new()))
     }
 
     /// The columns a FETCH from `name` returns (Describe).
@@ -339,8 +357,8 @@ impl Session {
 
     pub(super) fn fetch(&mut self, name: &str, direction: ir::FetchDirection, is_move: bool) -> SqlResult<QueryResult> {
         let pending = self.cursors.get_mut(name).ok_or_else(|| no_cursor(name))?.take_pending();
-        if let Some(q) = pending {
-            match self.cursor_rows(&q) {
+        if let Some((q, snapshot)) = pending {
+            match self.cursor_rows(&q, Some(snapshot)) {
                 Ok((r, ids)) => {
                     if let Some(c) = self.cursors.get_mut(name) {
                         c.fill(r.rows, ids);

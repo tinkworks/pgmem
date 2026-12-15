@@ -426,6 +426,56 @@ fn a_with_query_nothing_reads_runs_after_the_main_statement() {
     drop(db);
 }
 
+/// #318 delta review 327c, finding 1 (measured on Postgres 18): a WITH query that runs after
+/// the main statement keeps its own scope, the WITH names before it. A later WITH name, or
+/// its own, still means the table.
+#[test]
+fn a_deferred_with_query_sees_only_the_names_before_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE b (id int); INSERT INTO b VALUES (42); CREATE TABLE d (id int); INSERT INTO d VALUES (5); CREATE TABLE log (id int)",
+    )
+    .expect("setup");
+    c.batch_execute("WITH a AS (INSERT INTO log SELECT id FROM b), b AS (SELECT 99 AS id) SELECT 1").expect("later name");
+    assert_eq!(ints(&mut c, "SELECT id FROM log"), [42], "reads the table b, not the WITH query b");
+    c.batch_execute("WITH d AS (INSERT INTO log SELECT id FROM d) SELECT 1").expect("own name");
+    assert_eq!(ints(&mut c, "SELECT id FROM log ORDER BY id"), [5, 42], "reads the table d");
+}
+
+/// #318 delta review 327c, finding 2: an unread WITH query still checks its column list.
+#[test]
+fn a_deferred_with_query_checks_its_column_list() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("setup");
+    let e = expect_code(c.batch_execute("WITH d(x, y, z) AS (DELETE FROM t WHERE false RETURNING id) SELECT 1"), "42P10");
+    assert_eq!(message(&e), "WITH query \"d\" has 1 columns available but 3 columns specified");
+}
+
+/// #318 delta review 327c, finding 3 (measured on Postgres 18): unread WITH queries run last
+/// to first, so of two UPDATEs of one row the first written is the one that skips it.
+#[test]
+fn unread_with_queries_run_last_to_first() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0)").expect("setup");
+    c.batch_execute("WITH a AS (UPDATE t SET v = 1 WHERE id = 1), b AS (UPDATE t SET v = 2 WHERE id = 1) SELECT 1").expect("WITH");
+    assert_eq!(ints(&mut c, "SELECT v FROM t"), [2]);
+}
+
+/// #318 delta review 327c, finding 5 (measured on Postgres 18): a FOR UPDATE cursor runs at
+/// the first FETCH but reads the snapshot DECLARE took: rows inserted after DECLARE, by this
+/// transaction or committed by another, do not appear.
+#[test]
+fn a_locking_cursor_reads_the_snapshot_of_its_declare() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0)").expect("setup");
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id FOR UPDATE; INSERT INTO t VALUES (3, 0)").expect("DECLARE");
+    let mut other = db.connect();
+    other.batch_execute("INSERT INTO t VALUES (4, 0)").expect("committed after DECLARE");
+    assert_eq!(ints(&mut c, "FETCH ALL FROM c"), [1, 2]);
+    assert_eq!(ints(&mut c, "SELECT id FROM t ORDER BY id"), [1, 2, 3, 4], "later statements read a fresh snapshot");
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
 /// #318 delta review, finding A: the WITH meets a row the main statement already changed;
 /// as in Postgres, the row is skipped before its BEFORE ROW triggers fire and before its
 /// new key is checked against the unique index.

@@ -333,6 +333,8 @@ impl Database {
             catalog_base_version: 0,
             changes: HashMap::new(),
             frozen: None,
+            next_snapshot: None,
+            snapshot_frozen: false,
             savepoints: Vec::new(),
             seq_undo: SeqUndo { db: Arc::clone(self), entries: Vec::new() },
             side: std::cell::RefCell::new(None),
@@ -432,6 +434,19 @@ fn reached_limit(seq: &SequenceDef) -> SqlError {
         format!("minimum value of sequence \"{}\" ({})", seq.name, seq.min)
     };
     SqlError::new("2200H", format!("nextval: reached {bound}"))
+}
+
+/// What a statement reads: see [`Txn::snapshot`].
+#[derive(Clone)]
+pub struct Snapshot {
+    base: Arc<DbState>,
+    changes: HashMap<Oid, TableChanges>,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot").finish_non_exhaustive()
+    }
 }
 
 /// One table's pending changes inside a transaction.
@@ -544,6 +559,10 @@ pub struct Txn {
     /// The changes reads see while a statement with data-modifying WITH queries runs: all its
     /// parts read the snapshot from the statement's start ([`Txn::freeze_reads`]).
     frozen: Option<HashMap<Oid, TableChanges>>,
+    /// The snapshot the next statement reads ([`Txn::read_from`]).
+    next_snapshot: Option<Snapshot>,
+    /// `frozen` holds a snapshot from [`Txn::read_from`], cleared when the next statement starts.
+    snapshot_frozen: bool,
     savepoints: Vec<Savepoint>,
     seq_undo: SeqUndo,
     /// Writes made by volatile functions a statement called while it read this transaction
@@ -594,6 +613,8 @@ impl Txn {
                 catalog_base_version: self.catalog_base_version,
                 changes: self.changes.clone(),
                 frozen: None,
+                next_snapshot: None,
+                snapshot_frozen: false,
                 savepoints: Vec::new(),
                 seq_undo: SeqUndo { db: Arc::clone(&self.db), entries: Vec::new() },
                 side: std::cell::RefCell::new(None),
@@ -738,7 +759,14 @@ impl Txn {
     /// stricter levels take theirs on the first statement only.
     pub fn begin_statement(&mut self) {
         self.settle();
-        if !self.started || self.isolation == Isolation::ReadCommitted {
+        if std::mem::take(&mut self.snapshot_frozen) {
+            self.frozen = None;
+        }
+        if let Some(snap) = self.next_snapshot.take() {
+            self.base = snap.base;
+            self.frozen = Some(snap.changes);
+            self.snapshot_frozen = true;
+        } else if !self.started || self.isolation == Isolation::ReadCommitted {
             self.base = self.db.current();
         }
         if !self.started {
@@ -748,6 +776,19 @@ impl Txn {
             }
         }
         self.started = true;
+    }
+
+    /// The snapshot a statement starting now would read: the committed state and this
+    /// transaction's changes so far (a `DECLARE ... FOR UPDATE` cursor's, run at FETCH).
+    pub fn snapshot(&mut self) -> Snapshot {
+        self.begin_statement();
+        Snapshot { base: Arc::clone(&self.base), changes: self.read_changes().clone() }
+    }
+
+    /// The next statement reads `snap` instead of a fresh snapshot; its writes and locks
+    /// still see the latest state. A rerun of that statement takes a fresh one.
+    pub fn read_from(&mut self, snap: Option<Snapshot>) {
+        self.next_snapshot = snap;
     }
 
     /// Records that a query read `table` (SERIALIZABLE read set; Postgres' relation-level

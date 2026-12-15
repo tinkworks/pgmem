@@ -87,12 +87,16 @@ transactional. COMMIT replays the overlay onto the latest committed state under 
   deleted is skipped, as Postgres skips a self-modified row (before its BEFORE ROW triggers
   and unique checks); it is never taken for a concurrent change.
 - As in Postgres, a data-modifying WITH query that nothing else in the statement reads runs
-  after the main statement (Postgres runs such queries to completion at the end), so in
+  after the main statement (Postgres runs such queries to completion at the end), and several
+  run last to first, each in its own scope (the WITH names before it). So in
   `WITH d AS (DELETE ... WHERE id = 1) UPDATE ... WHERE id = 1` the UPDATE changes the row and
-  the DELETE skips it. One that is read runs first. pgmem decides "read" by name: a later
+  the DELETE skips it, and of two unread UPDATEs of one row the later-written one wins. One
+  that is read runs first, even when only an unread query reads it (Postgres runs it when
+  that query pulls it: a known difference). pgmem decides "read" by name: a later
   query or the main statement naming a relation of that name keeps it first.
 - `DECLARE ... FOR UPDATE / SHARE` (without HOLD) runs its query, and waits for its row
-  locks, at the first FETCH or MOVE, as in Postgres; DECLARE only checks the query.
+  locks, at the first FETCH or MOVE, as in Postgres, reading the snapshot DECLARE took;
+  DECLARE only checks the query. A rerun after a wait (READ COMMITTED) takes a fresh one.
 - REPEATABLE READ and SERIALIZABLE do not rerun. A key another transaction committed after
   the snapshot (or while the INSERT waited) fails a plain REPEATABLE READ INSERT with `23505`,
   and SERIALIZABLE or ON CONFLICT with `40001`.
