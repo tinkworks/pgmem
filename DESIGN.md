@@ -65,11 +65,12 @@ its own executor, chosen to match the plan Postgres picks for the common shapes:
   is small and joined on the target's key, as in a job claim
   (`UPDATE t ... FROM (SELECT id ... ORDER BY ... LIMIT n) s WHERE t.id = s.id RETURNING ...`,
   with or without a CTE, and `DELETE ... USING` of the same shape): the rows follow the subquery's
-  `ORDER BY` (#322).
+  `ORDER BY` (#322). Even for this shape it is only Postgres' usual plan, not a guarantee (below).
 
 Where Postgres' order depends on the plan, pgmem does not try to follow it, and tests must not
-pin it: a large `FROM` side or an unindexed join key (Postgres may hash-join and return heap
-order), `WHERE id IN (SELECT ... ORDER BY ... LIMIT n)` (a semi-join: Postgres may de-duplicate
+pin it: a large `FROM` side or an unindexed join key, the job-claim shape itself once its tables
+have been `ANALYZE`d, and that shape with an extra target-only condition such as `AND t.due`
+(Postgres may hash-join and return heap order), `WHERE id IN (SELECT ... ORDER BY ... LIMIT n)` (a semi-join: Postgres may de-duplicate
 the subquery through a hash aggregate or drive from the target; pgmem returns heap order),
 and inheritance or partitioned targets with `FROM` (pgmem visits one child at a time).
 
