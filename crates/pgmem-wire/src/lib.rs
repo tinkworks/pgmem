@@ -20,6 +20,13 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(db: Arc<Database>, clock: Arc<ServerClock>) -> Shared {
+        if db.database_by_name("pgmem").is_none() {
+            let _ = db.register_database("pgmem", Arc::clone(&db));
+        }
+        if db.database_by_name("postgres").is_none() {
+            let postgres = db.new_database();
+            let _ = db.register_database("postgres", postgres);
+        }
         Shared { db, clock }
     }
 

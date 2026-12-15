@@ -31,7 +31,9 @@ impl Default for Embedded {
 impl Embedded {
     /// A new, empty database (the state of a fresh `CREATE DATABASE`).
     pub fn new() -> Embedded {
-        Embedded::from_parts(Arc::new(Database::new()), Arc::new(ServerClock::default()))
+        let db = Arc::new(Database::new());
+        let _ = db.register_database("pgmem", Arc::clone(&db));
+        Embedded::from_parts(db, Arc::new(ServerClock::default()))
     }
 
     pub(crate) fn from_parts(db: Arc<Database>, clock: Arc<ServerClock>) -> Embedded {
@@ -47,12 +49,14 @@ impl Embedded {
     /// types, functions, roles and grants, and sequences' current values. Cheap: the committed
     /// state is immutable and shared until either side writes (copy-on-write per table).
     /// Uncommitted work of open transactions is not copied, nor is session state. A pinned
-    /// `now()` ([`Embedded::set_now`]) is copied. Afterwards writes to one database are never
-    /// visible in the other.
+    /// `now()` ([`Embedded::set_now`]) is copied. The database states and name registry are
+    /// independent from the source.
     pub fn fork(&self) -> Embedded {
         let clock = ServerClock::default();
         clock.pin(self.clock.pinned());
-        Embedded::from_parts(Arc::new(self.db.fork()), Arc::new(clock))
+        let fork = Arc::new(self.db.fork());
+        let _ = fork.register_database("pgmem", Arc::clone(&fork));
+        Embedded::from_parts(fork, Arc::new(clock))
     }
 
     /// A new session, like a new connection as user `pgmem` to database `pgmem`. It starts

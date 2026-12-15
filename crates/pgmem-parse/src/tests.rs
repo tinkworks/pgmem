@@ -79,6 +79,31 @@ fn utility_statements() {
 }
 
 #[test]
+fn database_ddl() {
+    assert_eq!(one("CREATE DATABASE t1"), Statement::CreateDatabase { name: "t1".into(), template: None });
+    assert_eq!(one("CREATE DATABASE t1 TEMPLATE t2"), Statement::CreateDatabase { name: "t1".into(), template: Some("t2".into()) });
+    assert_eq!(one("CREATE DATABASE t1 WITH TEMPLATE t2"), Statement::CreateDatabase { name: "t1".into(), template: Some("t2".into()) });
+    assert_eq!(one("DROP DATABASE t1"), Statement::DropDatabase { names: vec!["t1".into()], if_exists: false, force: false });
+    assert_eq!(one("DROP DATABASE t1 WITH (FORCE)"), Statement::DropDatabase { names: vec!["t1".into()], if_exists: false, force: true });
+    assert_eq!(
+        one("DROP DATABASE IF EXISTS t1, t2 WITH (FORCE)"),
+        Statement::DropDatabase { names: vec!["t1".into(), "t2".into()], if_exists: true, force: true }
+    );
+    for sql in [
+        "CREATE DATABASE x TEMPLATE",
+        "CREATE DATABASE x TEMPLATE =",
+        "CREATE DATABASE x TEMPLATE 123",
+        "CREATE DATABASE x TEMPLATE = 123",
+        "DROP DATABASE x WITH ()",
+        "DROP DATABASE x WITH (NOFORCE)",
+        "DROP DATABASE x WITH (FORCE, FORCE)",
+        "DROP DATABASE x WITH (FORCE) EXTRA",
+    ] {
+        assert!(parse(sql).is_err(), "malformed database clause accepted: {sql}");
+    }
+}
+
+#[test]
 fn fetch_and_move_directions() {
     use pgmem_ir::FetchDirection as D;
     let dir = |sql: &str| match one(sql) {
