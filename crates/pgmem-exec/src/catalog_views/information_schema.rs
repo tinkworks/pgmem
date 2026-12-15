@@ -217,7 +217,8 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 replident: 'd',
                 reloptions: Vec::new(),
             };
-            let mut col = pgmem_catalog::ColumnDef::new("value", base.clone());
+            // Print the default against the ultimate base type, as pg_type's typdefault does.
+            let mut col = pgmem_catalog::ColumnDef::new("value", base.base());
             col.typmod = *typmod;
             col.default = Some(d.clone());
             crate::deparse::deparse_default(m.catalog, &empty, &col).ok().flatten()
