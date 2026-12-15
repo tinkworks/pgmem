@@ -332,6 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LOCK: ${{ needs.pick.outputs.lock }}
+        shell: bash
         run: |
           at=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-in-progress" --jq '.[] | select(.ref == "refs/heads/release-in-progress") | .object.sha')
           [[ "$at" == "$LOCK" ]] || { echo "::error::this run no longer holds release-in-progress (it is on ${at:-nothing}): stopping"; exit 1; }
