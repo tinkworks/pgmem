@@ -132,6 +132,9 @@ pub fn physical_scope(table: &TableDef, qualifier: &str) -> Scope {
             sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
             sc.typmod = c.typmod;
             sc.perm = Some((table.oid, sc.attnum));
+            if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                sc.generated.clone_from(&c.generated);
+            }
             sc
         })
         .collect();
@@ -389,7 +392,7 @@ impl Binder<'_> {
                     for &i in &scope.star {
                         let c = &scope.cols[i];
                         self.note_read(c);
-                        exprs.push(Expr::Col(i));
+                        exprs.push(self.column_expr(scope, i, 0)?);
                         cols.push(OutCol {
                             name: c.name.clone(),
                             ty: c.ty.clone(),
@@ -408,7 +411,7 @@ impl Binder<'_> {
                     for i in scope.qualified_star(qual) {
                         let c = &scope.cols[i];
                         self.note_read(c);
-                        exprs.push(Expr::Col(i));
+                        exprs.push(self.column_expr(scope, i, 0)?);
                         cols.push(OutCol {
                             name: c.name.clone(),
                             ty: c.ty.clone(),

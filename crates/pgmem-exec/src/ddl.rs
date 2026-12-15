@@ -703,6 +703,28 @@ fn apply_validation(
     match validate {
         Validation::None => Ok(()),
         Validation::NotNull(slot) => {
+            if def.columns[slot].generated.is_some() && def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                let mut cat = snapshot.clone();
+                cat.replace_table(&def.qualified(), def.clone());
+                let b = Binder::new(&cat, &[]);
+                let rules_def = Arc::new(def.clone());
+                let rules = b.bind_row_rules(&rules_def)?;
+                if let Some(g) = &rules.generated[slot] {
+                    let ctx = EvalCtx::new(txn, &[], env, state);
+                    for (_, mut row) in padded_rows(txn, def) {
+                        while row.len() < def.columns.len() {
+                            row.push(Value::Null);
+                        }
+                        if eval(g, &row, &ctx)?.is_null() {
+                            return Err(SqlError::new(
+                                code::NOT_NULL_VIOLATION,
+                                format!("column \"{}\" of relation \"{}\" contains null values", def.columns[slot].name, def.name),
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if padded_rows(txn, def).iter().any(|(_, r)| r[slot].is_null()) {
                 return Err(SqlError::new(
                     code::NOT_NULL_VIOLATION,

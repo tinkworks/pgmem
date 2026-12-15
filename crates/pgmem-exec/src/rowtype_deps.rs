@@ -38,7 +38,7 @@ fn needs_rewrite(cat: &Catalog, column: &ir::ColumnDef) -> bool {
     use ir::ColumnConstraintKind as K;
     let filled = column.constraints.iter().any(|c| match &c.kind {
         K::Default(e) => !matches!(e, ir::Expr::Literal(ir::Literal::Null)),
-        K::Generated(_) | K::Identity { .. } => true,
+        K::Generated { .. } | K::Identity { .. } => true,
         _ => false,
     });
     let serial = matches!(column.ty.name.as_str(), "serial" | "serial4" | "bigserial" | "serial8" | "smallserial" | "serial2")

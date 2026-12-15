@@ -209,6 +209,7 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
     }
     if local.generated.is_some() {
         e.col.generated = local.generated;
+        e.col.generated_kind = local.generated_kind;
     }
     if local.identity.is_some() {
         e.col.identity = local.identity;
@@ -744,7 +745,9 @@ fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
                 | ir::ColumnConstraintKind::Default(_)
                 | ir::ColumnConstraintKind::Check(_)
                 | ir::ColumnConstraintKind::Collate(_)
-                | ir::ColumnConstraintKind::Generated(_)
+                | ir::ColumnConstraintKind::Generated { .. }
+                | ir::ColumnConstraintKind::Storage(_)
+                | ir::ColumnConstraintKind::Compression(_)
         )
     });
     if let Some(base) = serial {

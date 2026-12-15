@@ -1259,6 +1259,8 @@ pub struct LikeClause {
     pub identity: bool,
     pub generated: bool,
     pub comments: bool,
+    pub storage: bool,
+    pub compression: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1287,6 +1289,25 @@ pub struct ConstraintTiming {
     pub no_inherit: bool,
 }
 
+/// How a generated column is stored: `GENERATED ALWAYS AS (expr) STORED` or Postgres 18's
+/// `VIRTUAL` (also the default when neither word is written).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GeneratedKind {
+    #[default]
+    Stored,
+    Virtual,
+}
+
+impl GeneratedKind {
+    /// `pg_attribute.attgenerated`.
+    pub fn attgenerated(self) -> char {
+        match self {
+            GeneratedKind::Stored => 's',
+            GeneratedKind::Virtual => 'v',
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ColumnConstraintKind {
     NotNull,
@@ -1298,8 +1319,15 @@ pub enum ColumnConstraintKind {
     Check(Expr),
     References(ForeignKeyRef),
     Default(Expr),
-    /// `GENERATED ALWAYS AS (expr) STORED`.
-    Generated(Expr),
+    /// `GENERATED ALWAYS AS (expr) { VIRTUAL | STORED }`.
+    Generated {
+        expr: Expr,
+        kind: GeneratedKind,
+    },
+    /// Inline `STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT }`.
+    Storage(String),
+    /// Inline `COMPRESSION { pglz | lz4 | DEFAULT }`.
+    Compression(String),
     /// `COLLATE name`.
     Collate(ObjectName),
     /// `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`.
@@ -2456,7 +2484,7 @@ fn column_def_walk_types_mut(col: &mut ColumnDef, f: &mut dyn FnMut(&mut TypeNam
     f(&mut col.ty);
     for con in &mut col.constraints {
         match &mut con.kind {
-            ColumnConstraintKind::Check(expr) | ColumnConstraintKind::Default(expr) | ColumnConstraintKind::Generated(expr) => {
+            ColumnConstraintKind::Check(expr) | ColumnConstraintKind::Default(expr) | ColumnConstraintKind::Generated { expr, .. } => {
                 expr.walk_types_mut(f);
             }
             ColumnConstraintKind::Identity { options, .. } => sequence_options_walk_types_mut(options, f),

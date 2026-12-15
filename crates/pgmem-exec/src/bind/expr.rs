@@ -758,19 +758,15 @@ impl Binder<'_> {
             if let Some(i) = found {
                 let t = scope.cols[i].ty.clone();
                 self.note_read(&scope.cols[i]);
-                if depth == 0 {
-                    return Ok((Expr::Col(i), t));
-                }
-                // Every level between the reference and its target is correlated.
                 ctx.note_outer_reference(depth);
-                return Ok((Expr::Outer { depth, idx: i }, t));
+                return Ok((self.column_expr(scope, i, depth)?, t));
             }
         }
         // A bare name that is no column may name a FROM item: a whole-row reference.
         if qualifier.is_none() {
             for (depth, level) in ctx.levels.iter().rev().enumerate() {
                 if level.scope.has_qualifier(name) {
-                    return Ok(self.whole_row(name, depth, ctx));
+                    return self.whole_row(name, depth, ctx);
                 }
             }
         }
@@ -801,9 +797,48 @@ impl Binder<'_> {
         }
     }
 
+    /// The expression a reference to column `i` of `scope` evaluates: the column itself, or
+    /// for a virtual generated column its generation expression, bound to the same row
+    /// positions so it is evaluated only when the column is actually read.
+    pub(crate) fn column_expr(&self, scope: &super::Scope, i: usize, depth: usize) -> SqlResult<Expr> {
+        let col = &scope.cols[i];
+        let Some(g) = &col.generated else {
+            return Ok(if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } });
+        };
+        // Bind the generation expression over a temporary scope with the same width as the
+        // query row, where this table occurrence's columns keep their row positions and all
+        // other positions are unaddressable placeholders.
+        let mut temp_cols = Vec::with_capacity(scope.cols.len());
+        for (j, sc) in scope.cols.iter().enumerate() {
+            if sc.table_oid == col.table_oid && sc.qualifier == col.qualifier && sc.attnum > 0 {
+                let mut copy = sc.clone();
+                copy.generated = None;
+                temp_cols.push(copy);
+            } else {
+                let mut dummy = super::ScopeCol::new(Some("__pgmem_virtual_other".to_owned()), format!("__pgmem_other_{j}"), Type::Text);
+                dummy.dropped = true;
+                temp_cols.push(dummy);
+            }
+        }
+        let level = Level::new(super::Scope { cols: temp_cols, star: Vec::new() });
+        let tctx = Ctx::new(&level).with_clause(Clause::Check);
+        let (e, t) = self.bind_expr(g, &tctx)?;
+        let e = super::coerce_assignment(self, e, &t, &col.ty, col.typmod, &col.name)?;
+        if depth == 0 {
+            Ok(e)
+        } else {
+            super::sublink::rewrite_expr(e, 0, &mut |x, k| {
+                Ok(match x {
+                    Expr::Col(idx) if k == 0 => Some(Expr::Outer { depth, idx: *idx }),
+                    _ => None,
+                })
+            })
+        }
+    }
+
     /// The row of FROM item `name` as one composite value: the table's row type when the item
     /// is a table, `record` otherwise.
-    fn whole_row(&self, name: &str, depth: usize, ctx: &Ctx) -> Bound {
+    fn whole_row(&self, name: &str, depth: usize, ctx: &Ctx) -> SqlResult<Bound> {
         let n = ctx.levels.len();
         let level = ctx.levels[n - 1 - depth];
         ctx.note_outer_reference(depth);
@@ -812,11 +847,11 @@ impl Binder<'_> {
         for c in &cols {
             self.note_read(c);
         }
-        let fields = positions.iter().map(|&i| if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } }).collect();
+        let fields = positions.iter().map(|&i| self.column_expr(&level.scope, i, depth)).collect::<SqlResult<Vec<_>>>()?;
         let types = cols.iter().map(|c| c.ty.clone()).collect();
         let table = cols.first().map(|c| c.table_oid).filter(|&t| t != 0 && cols.iter().all(|c| c.table_oid == t));
         let row_type = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
-        match row_type {
+        Ok(match row_type {
             Some(t) => {
                 let oid = crate::catalog_views::rowtype_oid_of(t.oid);
                 (Expr::Row { fields, types, type_oid: oid }, Type::Composite(oid))
@@ -832,7 +867,7 @@ impl Binder<'_> {
                 let oid = pgmem_types::usertype::bless(named.collect());
                 (Expr::Row { fields, types, type_oid: oid }, Type::Record)
             }
-        }
+        })
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {

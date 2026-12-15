@@ -139,6 +139,7 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
         }
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
     }
+    let (reloptions, toast_reloptions) = crate::reloptions::table(&ct.options.reloptions, ct.options.partition_by.is_some())?;
     let mut table = TableDef {
         oid: 0,
         schema: schema.clone(),
@@ -149,7 +150,9 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
         matview: None,
         unlogged: ct.options.unlogged,
         replident: 'd',
-        reloptions: crate::reloptions::table(&ct.options.reloptions, ct.options.partition_by.is_some())?,
+        reloptions,
+        toast_reloptions,
+        has_toast_relation: false,
     };
     let mut sequences = Vec::new();
     let mut taken: Vec<String> = vec![name.clone()];
@@ -186,7 +189,18 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
                     qualify_regclass_literals(catalog, &col.ty, &mut e);
                     col.default = Some(e);
                 }
-                ir::ColumnConstraintKind::Generated(e) => col.generated = Some(e.clone()),
+                ir::ColumnConstraintKind::Generated { expr, kind } => {
+                    let mut expr = expr.clone();
+                    normalize_generated_expr(&name, &mut expr);
+                    col.generated = Some(expr);
+                    col.generated_kind = *kind;
+                }
+                ir::ColumnConstraintKind::Storage(storage) => {
+                    col.storage = crate::ddl_attrs::storage_code(&col.ty, col.typmod, storage)?;
+                }
+                ir::ColumnConstraintKind::Compression(method) => {
+                    col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
+                }
                 ir::ColumnConstraintKind::Collate(n) => col.collation = resolve_column_collation(catalog, &col.ty, n)?,
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
@@ -280,6 +294,10 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
         let idx = super::like::build_index(b, &table, li, &mut taken)?;
         table.indexes.push(idx);
     }
+    table.has_toast_relation = ct.options.partition_by.is_none() && crate::reloptions::table_needs_toast(&table);
+    if !table.has_toast_relation {
+        table.toast_reloptions.clear();
+    }
     Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, inherit }))
 }
 
@@ -369,6 +387,31 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
+}
+
+/// Whether a column definition is a virtual generated column.
+fn is_virtual_generated(c: &ColumnDef) -> bool {
+    c.generated.is_some() && c.generated_kind == pgmem_ir::GeneratedKind::Virtual
+}
+
+/// Whether an expression reads a virtual generated column of `table`.
+fn references_virtual(table: &TableDef, e: &ir::Expr) -> bool {
+    e.referenced_columns().iter().any(|name| table.columns.iter().any(|c| !c.dropped && c.name == *name && is_virtual_generated(c)))
+}
+
+/// Postgres stores generation expressions bound by attribute number and prints them with
+/// unqualified column names; strip this table's qualifier so aliases and renames cannot break
+/// resolution.
+pub(crate) fn normalize_generated_expr(table: &str, e: &mut ir::Expr) {
+    e.walk_mut(&mut |x| {
+        if let ir::Expr::Column(parts) = x
+            && parts.len() >= 2
+            && parts[parts.len() - 2] == table
+        {
+            let last = parts.last().cloned().unwrap_or_default();
+            *parts = vec![last];
+        }
+    });
 }
 
 fn expr_mentions(e: &ir::Expr, column: &str) -> bool {
@@ -511,6 +554,10 @@ pub fn add_constraint(
                 ));
             }
             let idx_cols = cols.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
+            if idx_cols.iter().any(|&i| is_virtual_generated(&table.columns[i])) {
+                let what = if primary { "primary keys" } else { "unique constraints" };
+                return Err(SqlError::feature_not_supported(format!("{what} on virtual generated columns are not supported")));
+            }
             let include_cols = include.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
             let nulls_not_distinct = matches!(kind, ir::TableConstraintKind::Unique { nulls_not_distinct: true, .. });
             // Identical unique constraints are merged, as Postgres does.
@@ -591,6 +638,9 @@ pub fn add_constraint(
         }
         ir::TableConstraintKind::ForeignKey { columns, references } => {
             let local = columns.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
+            if local.iter().any(|&i| is_virtual_generated(&table.columns[i])) {
+                return Err(SqlError::feature_not_supported("foreign key constraints on virtual generated columns are not supported"));
+            }
             // A reference to the table itself (which isn't in the catalog yet when creating).
             let self_ref = references.table.base() == tname
                 && match references.table.0.as_slice() {
@@ -788,6 +838,12 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         .iter()
         .map(|n| table.column_index(n).ok_or_else(|| SqlError::undefined_column(&format!("\"{n}\""))))
         .collect::<SqlResult<Vec<_>>>()?;
+    if keys.iter().any(|e| references_virtual(&table, e))
+        || include.iter().any(|&i| is_virtual_generated(&table.columns[i]))
+        || ci.predicate.as_ref().is_some_and(|p| references_virtual(&table, p))
+    {
+        return Err(SqlError::feature_not_supported("indexes on virtual generated columns are not supported"));
+    }
     if !exprs.is_empty() {
         // Mixed column/expression keys: treat all keys as expressions.
         exprs = keys;
@@ -954,10 +1010,14 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             // generation expression is checked against the whole table afterwards).
             let mut probe_column = column.clone();
             let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
-                ir::ColumnConstraintKind::Generated(e) => Some(e.clone()),
+                ir::ColumnConstraintKind::Generated { expr, kind } => {
+                    let mut expr = expr.clone();
+                    normalize_generated_expr(&tname, &mut expr);
+                    Some((expr, *kind))
+                }
                 _ => None,
             });
-            probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated(_)));
+            probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
             let ct = ir::CreateTable {
                 name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
                 if_not_exists: false,
@@ -975,7 +1035,10 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                     col.name
                 )));
             }
-            col.generated.clone_from(&generated);
+            if let Some((expr, kind)) = &generated {
+                col.generated = Some(expr.clone());
+                col.generated_kind = *kind;
+            }
             let mut sequences = probe.sequences;
             for s in &mut sequences {
                 s.name = s.name.replacen(&format!("{tname}__pgmem_add"), &tname, 1);
@@ -987,8 +1050,11 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                 }
             }
             // Existing rows read the new column as its default when the default is a constant
-            // (Postgres' fast default); volatile defaults force a rewrite.
-            let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || col.generated.is_some();
+            // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
+            // column is evaluated when read, unless NOT NULL must be checked on existing rows.
+            let generated_needs_rewrite =
+                generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
+            let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite;
             if !needs_rewrite && let Some(d) = &col.default {
                 let empty = Level::new(Scope::default());
                 let ctx = Ctx::new(&empty);
@@ -1008,6 +1074,9 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                     format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
                 ));
             }
+            if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
+                def.has_toast_relation = true;
+            }
             def.columns.push(col);
             let slot = def.columns.len() - 1;
             check_generated(b, &def, slot)?;
@@ -1026,7 +1095,8 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                 };
                 add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
             }
-            let validate = if needs_rewrite { Validation::ConvertColumn { slot, using: generated } } else { Validation::None };
+            let validate =
+                if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
         }
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
@@ -1047,6 +1117,7 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             col.not_null = false;
             col.default = None;
             col.generated = None;
+            col.generated_kind = pgmem_ir::GeneratedKind::Stored;
             col.identity = None;
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
@@ -1081,14 +1152,16 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                     format!("column \"{column}\" of relation \"{tname}\" is not a generated column"),
                 ));
             }
+            let mut expr = expr.clone();
+            normalize_generated_expr(&tname, &mut expr);
             def.columns[slot].generated = Some(expr.clone());
             check_generated(b, &def, slot)?;
-            Ok(AlterOutcome::Replace {
-                def: Box::new(def),
-                rename_from: None,
-                sequences: vec![],
-                validate: Validation::ConvertColumn { slot, using: Some(expr.clone()) },
-            })
+            let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual && !def.columns[slot].not_null {
+                Validation::None
+            } else {
+                Validation::ConvertColumn { slot, using: Some(expr.clone()) }
+            };
+            Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
         ir::AlterTableAction::DropExpression { column, if_exists } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
@@ -1101,7 +1174,14 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                     format!("column \"{column}\" of relation \"{tname}\" is not a generated column"),
                 ));
             }
+            if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                )
+                .with_detail(format!("Column \"{column}\" of relation \"{tname}\" is a virtual generated column.")));
+            }
             def.columns[slot].generated = None;
+            def.columns[slot].generated_kind = pgmem_ir::GeneratedKind::Stored;
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::RenameConstraint { old, new } => {
@@ -1171,6 +1251,21 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
             }
+            if def.columns[slot].generated.is_some() && using.is_some() {
+                return Err(SqlError::new(code::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column"));
+            }
+            if let Some(g) = &def.columns[slot].generated {
+                let level = Level::new(physical_scope(&def, &def.name));
+                let ctx = Ctx::new(&level).with_clause(Clause::Check);
+                let (_, gty) = b.bind_expr(g, &ctx)?;
+                if matches!(crate::cast::cast_context(&gty, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
+                    return Err(SqlError::datatype_mismatch(format!(
+                        "generation expression for column \"{}\" cannot be cast automatically to type {}",
+                        def.columns[slot].name,
+                        t.name()
+                    )));
+                }
+            }
             let collation = collation.as_ref().map(|c| resolve_column_collation(b.catalog, &t, c)).transpose()?.flatten();
             let old = &def.columns[slot].ty;
             if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
@@ -1183,13 +1278,17 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             // The column takes the new type's storage and compression defaults.
             def.columns[slot].storage = None;
             def.columns[slot].compression = None;
+            def.has_toast_relation = !b.catalog.is_partitioned(def.oid) && crate::reloptions::table_needs_toast(&def);
+            if !def.has_toast_relation {
+                def.toast_reloptions.clear();
+            }
             update_index_collations(b, &mut def, slot)?;
-            Ok(AlterOutcome::Replace {
-                def: Box::new(def),
-                rename_from: None,
-                sequences: vec![],
-                validate: Validation::ConvertColumn { slot, using: using.clone() },
-            })
+            let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                Validation::None
+            } else {
+                Validation::ConvertColumn { slot, using: using.clone() }
+            };
+            Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
         ir::AlterTableAction::AddConstraint(con) => {
             if con.timing.not_valid {
@@ -1311,6 +1410,12 @@ fn add_exclusion(
     used: &[String],
     (timing, reloptions, include): (ir::ConstraintTiming, &[ir::RelOption], &[String]),
 ) -> SqlResult<()> {
+    if elements.iter().any(|(e, _)| references_virtual(table, e))
+        || include.iter().any(|c| table.column(c).is_some_and(is_virtual_generated))
+        || predicate.as_ref().is_some_and(|p| references_virtual(table, p))
+    {
+        return Err(SqlError::feature_not_supported("unique constraints on virtual generated columns are not supported"));
+    }
     if !["btree", "hash", "gist", "spgist", "gin", "brin"].contains(&method) {
         return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("access method \"{method}\" does not exist")));
     }

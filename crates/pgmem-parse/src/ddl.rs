@@ -107,7 +107,25 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
                 continue;
             }
             sq::ColumnOption::Generated { generated_as, generation_expr, sequence_options, .. } => match generation_expr {
-                Some(e) => ColumnConstraintKind::Generated(lower_expr(e)?),
+                Some(e) => {
+                    let e = lower_expr(e)?;
+                    let (expr, kind) = match e {
+                        pgmem_ir::Expr::Function(f)
+                            if f.name.0.len() == 1
+                                && f.name.base() == "__pgmem_virtual"
+                                && f.args.len() == 1
+                                && !f.star
+                                && !f.distinct
+                                && f.filter.is_none()
+                                && f.over.is_none() =>
+                        {
+                            let mut f = *f;
+                            (f.args.remove(0), pgmem_ir::GeneratedKind::Virtual)
+                        }
+                        other => (other, pgmem_ir::GeneratedKind::Stored),
+                    };
+                    ColumnConstraintKind::Generated { expr, kind }
+                }
                 None => ColumnConstraintKind::Identity {
                     always: matches!(generated_as, sq::GeneratedAs::Always),
                     options: lower_sequence_options(sequence_options.as_deref().unwrap_or_default())?,
@@ -115,7 +133,15 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
             },
             sq::ColumnOption::Identity(_) => ColumnConstraintKind::Identity { always: false, options: Default::default() },
             sq::ColumnOption::Collation(n) => ColumnConstraintKind::Collate(object_name(&n)?),
-            sq::ColumnOption::Comment(_) => continue,
+            sq::ColumnOption::Comment(text) => {
+                if let Some(v) = text.strip_prefix("__pgmem_storage:") {
+                    ColumnConstraintKind::Storage(v.to_owned())
+                } else if let Some(v) = text.strip_prefix("__pgmem_compression:") {
+                    ColumnConstraintKind::Compression(v.to_owned())
+                } else {
+                    continue;
+                }
+            }
             other => return Err(unsupported(&format!("column option {other}"))),
         };
         constraints.push(ColumnConstraint { name, kind, timing: ConstraintTiming::default(), reloptions: Vec::new() });
@@ -302,8 +328,12 @@ fn like_clause(spec: &str, position: usize) -> SqlResult<pgmem_ir::LikeClause> {
                 like.identity = on;
                 like.generated = on;
                 like.comments = on;
+                like.storage = on;
+                like.compression = on;
             }
-            "STORAGE" | "STATISTICS" | "COMPRESSION" => {}
+            "STORAGE" => like.storage = on,
+            "COMPRESSION" => like.compression = on,
+            "STATISTICS" => {}
             other => return Err(SqlError::syntax(format!("syntax error at or near \"{other}\""))),
         }
     }

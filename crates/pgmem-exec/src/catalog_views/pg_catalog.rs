@@ -7,7 +7,7 @@ use super::model::{
 use super::{Def, Spec, boolean, ch, int2, int4, name, oid, rows_of, snapshot, txt};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
-use pgmem_catalog::{Oid, PG_CATALOG_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
+use pgmem_catalog::{Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
 use pgmem_types::{RegKind, SqlResult, Type, Value};
 
 const PG_TYPE_DATA: &str = include_str!("pg_type.tsv");
@@ -404,6 +404,14 @@ fn acl(ctx: &EvalCtx, m: &Model, rel: u32, sequence: bool) -> Value {
         .map_or(Value::Null, |items| Value::Array(items.into_iter().map(Value::Text).collect()))
 }
 
+/// The OID of a table's synthesized TOAST relation (derived from the table's OID, like the
+/// other catalog objects pgmem does not store separately).
+const TOAST_OID_BASE: Oid = 0x3000_0000;
+
+pub(crate) fn toast_oid(table: Oid) -> Oid {
+    TOAST_OID_BASE.wrapping_add(table)
+}
+
 fn class_row(s: &Spec, o: u32, relname: &str, ns: u32, kind: char, natts: usize, extra: Vec<(&'static str, Value)>) -> Row {
     let mut vals =
         vec![("oid", oid(o)), ("relname", name(relname)), ("relnamespace", oid(ns)), ("relkind", ch(kind)), ("relnatts", int2(natts))];
@@ -420,6 +428,14 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         let checks = t.constraints.iter().filter(|c| c.contype() == 'c').count();
         let partitioned = m.catalog.is_partitioned(t.oid);
         let bound = crate::partition::partition_bound_text(m.catalog, t);
+        let persistence = if t.schema.starts_with("pg_temp_") {
+            't'
+        } else if t.unlogged {
+            'u'
+        } else {
+            'p'
+        };
+        let toast = if t.has_toast_relation { toast_oid(t.oid) } else { 0 };
         rows.push(class_row(
             &s,
             t.oid,
@@ -437,6 +453,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("reltype", oid(rowtype_oid(t.oid))),
                 ("relam", oid(if partitioned { 0 } else { 2 })),
                 ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
+                ("reltoastrelid", oid(toast)),
                 ("relacl", acl(ctx, &m, t.oid, false)),
                 ("reloptions", crate::reloptions::as_value(&t.reloptions)),
                 ("relispartition", boolean(bound.is_some())),
@@ -450,18 +467,26 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("relrowsecurity", boolean(m.catalog.row_security(t.oid).0)),
                 ("relforcerowsecurity", boolean(m.catalog.row_security(t.oid).1)),
                 ("relreplident", ch(t.replident)),
-                (
-                    "relpersistence",
-                    ch(if t.schema.starts_with("pg_temp_") {
-                        't'
-                    } else if t.unlogged {
-                        'u'
-                    } else {
-                        'p'
-                    }),
-                ),
+                ("relpersistence", ch(persistence)),
             ],
         ));
+        if t.has_toast_relation {
+            rows.push(class_row(
+                &s,
+                toast,
+                &format!("pg_toast_{}", t.oid),
+                PG_TOAST_NAMESPACE_OID,
+                't',
+                3,
+                vec![
+                    ("relam", oid(2)),
+                    ("relfilenode", oid(toast)),
+                    ("relhasindex", boolean(true)),
+                    ("relpersistence", ch(persistence)),
+                    ("reloptions", crate::reloptions::as_value(&t.toast_reloptions)),
+                ],
+            ));
+        }
     }
     for v in m.views() {
         rows.push(class_row(
@@ -583,7 +608,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) 
         vals.push(("atthasdef", boolean(!c.dropped && (c.default.is_some() || c.generated.is_some()))));
         vals.push(("atthasmissing", boolean(!c.missing.is_null())));
         vals.push(("attidentity", ch(model::identity_char(Some(c)))));
-        vals.push(("attgenerated", ch(if c.generated.is_some() { 's' } else { '\0' })));
+        vals.push(("attgenerated", ch(if c.generated.is_some() { c.generated_kind.attgenerated() } else { '\0' })));
     }
     s.row(vals)
 }

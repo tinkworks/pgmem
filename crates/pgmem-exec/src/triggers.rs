@@ -545,6 +545,8 @@ fn view_table(txn: &Txn, view: &pgmem_catalog::ViewDef) -> TableDef {
         unlogged: false,
         replident: 'd',
         reloptions: Vec::new(),
+        toast_reloptions: Vec::new(),
+        has_toast_relation: false,
     }
 }
 

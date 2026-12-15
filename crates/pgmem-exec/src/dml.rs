@@ -186,6 +186,13 @@ fn check_view_options(table: &TableDef, checks: &[(String, crate::plan::Expr)], 
 fn apply_generated(rules: &RowRules, row: &mut Row, ctx: &EvalCtx) -> SqlResult<()> {
     for (i, g) in rules.generated.iter().enumerate() {
         if let Some(g) = g {
+            let col = &rules.table.columns[i];
+            // Virtual columns are computed when read; only a NOT NULL constraint needs the
+            // value checked at write time, as Postgres does.
+            if col.generated_kind == pgmem_ir::GeneratedKind::Virtual && !col.not_null {
+                row[i] = Value::Null;
+                continue;
+            }
             let v = eval(g, row, ctx)?;
             row[i] = v;
         }

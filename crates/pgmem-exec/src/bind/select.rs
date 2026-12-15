@@ -304,7 +304,7 @@ impl Binder<'_> {
                     for &i in &level.scope.star {
                         let c = &level.scope.cols[i];
                         self.note_read(c);
-                        exprs.push(Expr::Col(i));
+                        exprs.push(self.column_expr(&level.scope, i, 0)?);
                         columns.push(OutCol {
                             name: c.name.clone(),
                             ty: c.ty.clone(),
@@ -323,7 +323,7 @@ impl Binder<'_> {
                     for i in level.scope.qualified_star(qual) {
                         let c = &level.scope.cols[i];
                         self.note_read(c);
-                        exprs.push(Expr::Col(i));
+                        exprs.push(self.column_expr(&level.scope, i, 0)?);
                         columns.push(OutCol {
                             name: c.name.clone(),
                             ty: c.ty.clone(),
@@ -755,6 +755,7 @@ impl Binder<'_> {
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
                                 n.perm = c.perm;
+                                n.generated.clone_from(&c.generated);
                                 n
                             })
                             .collect();
@@ -824,7 +825,9 @@ impl Binder<'_> {
             ir::JoinConstraint::Using(_) | ir::JoinConstraint::Natural => {
                 let mut conds = Vec::new();
                 for (li, ri, lt, rt, _) in &pairs {
-                    conds.push(self.apply_binary("=", Expr::Col(*li), lt.clone(), Expr::Col(lw + ri), rt.clone())?.0);
+                    let lcol = self.column_expr(&scope, *li, 0)?;
+                    let rcol = self.column_expr(&scope, lw + *ri, 0)?;
+                    conds.push(self.apply_binary("=", lcol, lt.clone(), rcol, rt.clone())?.0);
                 }
                 if conds.is_empty() { None } else { Some(Expr::And(conds)) }
             }
@@ -844,8 +847,10 @@ impl Binder<'_> {
             let mut exprs: Vec<Expr> = (0..lw + rw).map(Expr::Col).collect();
             let mut star = Vec::new();
             for (n, (li, ri, lt, rt, common)) in pairs.iter().enumerate() {
-                let lcol = super::coerce(self, Expr::Col(*li), lt, common, CoercionContext::Implicit)?;
-                let rcol = super::coerce(self, Expr::Col(lw + ri), rt, common, CoercionContext::Implicit)?;
+                let le = self.column_expr(&scope, *li, 0)?;
+                let re = self.column_expr(&scope, lw + ri, 0)?;
+                let lcol = super::coerce(self, le, lt, common, CoercionContext::Implicit)?;
+                let rcol = super::coerce(self, re, rt, common, CoercionContext::Implicit)?;
                 exprs.push(match kind {
                     JoinKind::Full => Expr::Coalesce(vec![lcol, rcol]),
                     JoinKind::Right => rcol,
@@ -1140,6 +1145,9 @@ impl Binder<'_> {
                     sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
                     sc.typmod = c.typmod;
                     sc.perm = Some((def.oid, sc.attnum));
+                    if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
+                        sc.generated.clone_from(&c.generated);
+                    }
                     cols.push(sc);
                     slots.push(i);
                     missing.push(c.missing.clone());

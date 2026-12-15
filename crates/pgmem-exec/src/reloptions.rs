@@ -175,26 +175,33 @@ fn unrecognized(name: &str) -> SqlError {
     SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\""))
 }
 
-/// Validates a SET / WITH list against `target`; the result holds the entries to store
-/// (`name`, `value`). TOAST-namespace options are validated and dropped (there is no TOAST
-/// relation to keep them on).
-fn validate(target: Target, opts: &[RelOption]) -> SqlResult<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = Vec::new();
+/// Stored option entries (`name`, `value`).
+type Entries = Vec<(String, String)>;
+
+/// Validates a SET / WITH list against `target`; the result holds the main entries and the
+/// TOAST relation's entries to store (`name`, `value`), each in statement order.
+fn validate(target: Target, opts: &[RelOption]) -> SqlResult<(Entries, Entries)> {
+    let mut main: Vec<(String, String)> = Vec::new();
+    let mut toast: Vec<(String, String)> = Vec::new();
     for o in opts {
         let text = o.value.clone().unwrap_or_else(|| "true".into());
         match o.namespace.as_deref() {
             None => {
                 let kind = lookup(target, &o.name).ok_or_else(|| unrecognized(&o.name))?;
                 validate_value(&o.name, &kind, &text)?;
-                if out.iter().any(|(n, _)| *n == o.name) {
+                if main.iter().any(|(n, _)| *n == o.name) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("parameter \"{}\" specified more than once", o.name)));
                 }
-                out.push((o.name.clone(), text));
+                main.push((o.name.clone(), text));
             }
             Some("toast") if target == Target::Heap => {
                 // Only the autovacuum-style options exist on a TOAST table.
                 let kind = vacuum_option(&o.name).ok_or_else(|| unrecognized(&o.name))?;
                 validate_value(&o.name, &kind, &text)?;
+                if toast.iter().any(|(n, _)| *n == o.name) {
+                    return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("parameter \"{}\" specified more than once", o.name)));
+                }
+                toast.push((o.name.clone(), text));
             }
             // Views ignore options in the toast namespace.
             Some("toast") if target == Target::View => {}
@@ -203,7 +210,11 @@ fn validate(target: Target, opts: &[RelOption]) -> SqlResult<Vec<(String, String
             }
         }
     }
-    Ok(out)
+    Ok((main, toast))
+}
+
+fn format_entries(entries: Entries) -> Vec<String> {
+    entries.into_iter().map(|(n, v)| format!("{n}={v}")).collect()
 }
 
 fn key_of(entry: &str) -> &str {
@@ -211,24 +222,45 @@ fn key_of(entry: &str) -> &str {
 }
 
 /// The options after `SET (opts)` (`reset: false`) or `RESET (opts)` (`reset: true`) on a
-/// relation holding `old`: Postgres' `transformRelOptions` keeps the old entries not
-/// mentioned, then appends the new ones.
-pub fn alter(target: Target, old: &[String], opts: &[RelOption], reset: bool) -> SqlResult<Vec<String>> {
+/// relation holding `old` main options and `old_toast` TOAST options: Postgres'
+/// `transformRelOptions` keeps the old entries not mentioned, then appends the new ones.
+fn alter_split(
+    target: Target,
+    old: &[String],
+    old_toast: &[String],
+    opts: &[RelOption],
+    reset: bool,
+) -> SqlResult<(Vec<String>, Vec<String>)> {
     if reset {
         if opts.iter().any(|o| o.value.is_some()) {
             return Err(SqlError::syntax("RESET must not include values for parameters"));
         }
-        return Ok(old.iter().filter(|e| !opts.iter().any(|o| o.namespace.is_none() && o.name == key_of(e))).cloned().collect());
+        let main = old.iter().filter(|e| !opts.iter().any(|o| o.namespace.is_none() && o.name == key_of(e))).cloned().collect();
+        let toast = old_toast
+            .iter()
+            .filter(|e| !opts.iter().any(|o| o.namespace.as_deref() == Some("toast") && o.name == key_of(e)))
+            .cloned()
+            .collect();
+        return Ok((main, toast));
     }
-    let new = validate(target, opts)?;
-    let mut out: Vec<String> = old.iter().filter(|e| !new.iter().any(|(n, _)| n == key_of(e))).cloned().collect();
-    out.extend(new.into_iter().map(|(n, v)| format!("{n}={v}")));
-    Ok(out)
+    let (new_main, new_toast) = validate(target, opts)?;
+    let mut main: Vec<String> = old.iter().filter(|e| !new_main.iter().any(|(n, _)| n == key_of(e))).cloned().collect();
+    main.extend(format_entries(new_main));
+    let mut toast: Vec<String> = old_toast.iter().filter(|e| !new_toast.iter().any(|(n, _)| n == key_of(e))).cloned().collect();
+    toast.extend(format_entries(new_toast));
+    Ok((main, toast))
+}
+
+/// The options after `SET (opts)` (`reset: false`) or `RESET (opts)` (`reset: true`) on a
+/// relation with a single reloptions list (indexes and views).
+pub fn alter(target: Target, old: &[String], opts: &[RelOption], reset: bool) -> SqlResult<Vec<String>> {
+    alter_split(target, old, &[], opts, reset).map(|(main, _)| main)
 }
 
 /// The options of a new table: `oids=false` is accepted and dropped, a partitioned table takes
-/// none.
-pub fn table(opts: &[RelOption], partitioned: bool) -> SqlResult<Vec<String>> {
+/// no main storage parameters (its `toast.*` options are validated and dropped, as it has no
+/// TOAST relation).
+pub fn table(opts: &[RelOption], partitioned: bool) -> SqlResult<(Vec<String>, Vec<String>)> {
     let mut rest = Vec::with_capacity(opts.len());
     for o in opts {
         if o.namespace.is_none() && o.name == "oids" {
@@ -239,16 +271,35 @@ pub fn table(opts: &[RelOption], partitioned: bool) -> SqlResult<Vec<String>> {
             rest.push(o.clone());
         }
     }
-    if partitioned && !rest.is_empty() {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table")
-            .with_hint("Specify storage parameters for its leaf partitions instead."));
+    if partitioned {
+        if let Some(ns) = rest.iter().find_map(|o| match &o.namespace {
+            Some(n) if n != "toast" => Some(n.as_str()),
+            _ => None,
+        }) {
+            return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter namespace \"{ns}\"")));
+        }
+        if rest.iter().any(|o| o.namespace.is_none()) {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table")
+                .with_hint("Specify storage parameters for its leaf partitions instead."));
+        }
+        let _ = validate(Target::Heap, &rest)?;
+        return Ok((Vec::new(), Vec::new()));
     }
-    create(Target::Heap, &rest)
+    let (main, toast) = validate(Target::Heap, &rest)?;
+    Ok((format_entries(main), format_entries(toast)))
+}
+
+/// The options a new table-like relation (heap table, CTAS, materialized view) starts with:
+/// main `reloptions` and TOAST relation `reloptions`.
+pub fn heap(opts: &[RelOption]) -> SqlResult<(Vec<String>, Vec<String>)> {
+    let (main, toast) = validate(Target::Heap, opts)?;
+    Ok((format_entries(main), format_entries(toast)))
 }
 
 /// The options a new relation starts with.
 pub fn create(target: Target, opts: &[RelOption]) -> SqlResult<Vec<String>> {
-    alter(target, &[], opts, false)
+    let (main, _) = validate(target, opts)?;
+    Ok(format_entries(main))
 }
 
 /// The `WITH (...)` list of `pg_get_indexdef`: a value is bare only when it needs no
@@ -275,6 +326,18 @@ pub fn as_value(options: &[String]) -> pgmem_types::Value {
     }
 }
 
+/// Whether a column requires a TOAST relation in Postgres: an unbounded varlena type that is
+/// not restricted to PLAIN storage.
+pub(crate) fn column_needs_toast(c: &pgmem_catalog::ColumnDef) -> bool {
+    let (len, _, _, default_storage, _) = crate::catalog_views::type_storage(&c.ty);
+    len == -1 && c.typmod == -1 && c.storage.unwrap_or(default_storage) != 'p'
+}
+
+/// Whether a table has a TOAST relation (Postgres creates one when a column can be toasted).
+pub(crate) fn table_needs_toast(t: &pgmem_catalog::TableDef) -> bool {
+    t.columns.iter().any(column_needs_toast)
+}
+
 /// The command tag of `ALTER <object> ... SET / RESET (...)`.
 pub(crate) fn alter_tag(object: pgmem_ir::ObjectType) -> &'static str {
     use pgmem_ir::ObjectType as O;
@@ -288,12 +351,30 @@ pub(crate) fn alter_tag(object: pgmem_ir::ObjectType) -> &'static str {
 
 /// `SET (options)` / `RESET (options)` on a table or materialized view.
 pub(crate) fn alter_table(txn: &mut pgmem_storage::Txn, t: &pgmem_catalog::TableDef, reset: bool, options: &[RelOption]) -> SqlResult<()> {
-    if !reset && txn.catalog().is_partitioned(t.oid) {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table")
-            .with_hint("Specify storage parameters for its leaf partitions instead."));
+    let partitioned = txn.catalog().is_partitioned(t.oid);
+    if partitioned {
+        if reset {
+            if options.iter().any(|o| o.value.is_some()) {
+                return Err(SqlError::syntax("RESET must not include values for parameters"));
+            }
+            return Ok(());
+        }
+        if let Some(ns) = options.iter().find_map(|o| match &o.namespace {
+            Some(n) if n != "toast" => Some(n.as_str()),
+            _ => None,
+        }) {
+            return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter namespace \"{ns}\"")));
+        }
+        if options.iter().any(|o| o.namespace.is_none()) {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table")
+                .with_hint("Specify storage parameters for its leaf partitions instead."));
+        }
+        return Ok(());
     }
+    let (main, toast) = alter_split(Target::Heap, &t.reloptions, &t.toast_reloptions, options, reset)?;
     let mut def = t.clone();
-    def.reloptions = alter(Target::Heap, &t.reloptions, options, reset)?;
+    def.reloptions = main;
+    def.toast_reloptions = if t.has_toast_relation { toast } else { Vec::new() };
     txn.catalog_mut().replace_table(&t.qualified(), def);
     Ok(())
 }

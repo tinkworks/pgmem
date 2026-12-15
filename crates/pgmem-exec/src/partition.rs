@@ -732,6 +732,7 @@ pub(crate) fn create_partition(
     }
     let slot_of = |s: usize| slots.get(s).copied().flatten();
     let map = |cols: &[usize]| cols.iter().filter_map(|c| slot_of(*c)).collect::<Vec<usize>>();
+    let (reloptions, toast_reloptions) = crate::reloptions::table(&ct.options.reloptions, false)?;
     let mut table = TableDef {
         oid: 0,
         schema,
@@ -768,13 +769,19 @@ pub(crate) fn create_partition(
         matview: None,
         unlogged: ct.options.unlogged,
         replident: 'd',
-        reloptions: crate::reloptions::table(&ct.options.reloptions, false)?,
+        reloptions,
+        toast_reloptions,
+        has_toast_relation: false,
     };
     let mut seen_columns = Vec::new();
     let mut column_constraints = Vec::new();
     let mut not_null_overrides = Vec::new();
     for c in &ct.columns {
         apply_column_options(&b, &catalog, &mut table, c, &mut seen_columns, &mut column_constraints, &mut not_null_overrides)?;
+    }
+    table.has_toast_relation = ct.options.partition_by.is_none() && crate::reloptions::table_needs_toast(&table);
+    if !table.has_toast_relation {
+        table.toast_reloptions.clear();
     }
     let index_links = clone_indexes(&catalog, &parent, &mut table, &slot_of);
     let sub_key = ct.options.partition_by.as_ref().map(|p| bind_key(&b, &table, p)).transpose()?;
@@ -821,7 +828,7 @@ fn apply_column_options(
     let parent_generated = table.columns[slot].generated.is_some();
     let parent_not_null = table.columns[slot].not_null;
     let has_default = c.constraints.iter().any(|con| matches!(con.kind, ir::ColumnConstraintKind::Default(_)));
-    let has_generated = c.constraints.iter().any(|con| matches!(con.kind, ir::ColumnConstraintKind::Generated(_)));
+    let has_generated = c.constraints.iter().any(|con| matches!(con.kind, ir::ColumnConstraintKind::Generated { .. }));
     if has_default && has_generated {
         return Err(SqlError::syntax(format!(
             "both default and generation expression specified for column \"{}\" of table \"{}\"",
@@ -852,7 +859,7 @@ fn apply_column_options(
                 crate::bind::ddl::check_default_binds(b, col, &e)?;
                 table.columns[slot].default = Some(e);
             }
-            ir::ColumnConstraintKind::Generated(e) => {
+            ir::ColumnConstraintKind::Generated { expr, kind } => {
                 if !parent_generated {
                     return Err(SqlError::new(
                         code::INVALID_COLUMN_DEFINITION,
@@ -860,8 +867,14 @@ fn apply_column_options(
                     )
                     .with_hint("A child table column cannot be generated unless its parent column is."));
                 }
-                table.columns[slot].generated = Some(e.clone());
+                let mut expr = expr.clone();
+                crate::bind::ddl::normalize_generated_expr(&table.name, &mut expr);
+                table.columns[slot].generated = Some(expr);
+                table.columns[slot].generated_kind = *kind;
                 generated = true;
+            }
+            ir::ColumnConstraintKind::Storage(_) | ir::ColumnConstraintKind::Compression(_) => {
+                return Err(SqlError::syntax("syntax error"));
             }
             ir::ColumnConstraintKind::Identity { .. } => {
                 return Err(SqlError::feature_not_supported("identity columns are not supported on partitions"));
