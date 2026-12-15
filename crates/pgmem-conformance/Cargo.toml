@@ -12,7 +12,7 @@ name = "pgmem-conformance"
 path = "src/main.rs"
 
 [dependencies]
-pgmem = { workspace = true }
+pgmem = { workspace = true, features = ["jsonb-fidelity"] }
 postgres = { workspace = true }
 
 [lints]

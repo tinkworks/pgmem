@@ -42,6 +42,9 @@ the first one's committed data.
 `pgmem::Embedded` runs the database in-process, without the wire protocol. With
 `pgmem = { version = "...", default-features = false }` it builds without tokio (the `server`
 feature adds `Server` and the binary).
+The `jsonb-fidelity` feature (off by default, so it does not affect your own `serde_json`)
+preserves PostgreSQL jsonb numeric precision and key ordering in embedded/library builds. The
+shipped binary and release builds enable it.
 
 ```rust
 let base = pgmem::Embedded::new();
@@ -61,7 +64,7 @@ let trial = base.fork();                         // cheap copy of the committed 
 ## Use it from any language
 
 ```bash
-cargo run --release -p pgmem -- --port 5432     # prints the DSN, serves until interrupted
+cargo run --release -p pgmem --features jsonb-fidelity -- --port 5432  # prints the DSN, serves until interrupted
                                                 # --port 0 picks a free port; --now pins now()
 psql "postgres://pgmem@127.0.0.1:5432/pgmem?sslmode=disable"
 ```

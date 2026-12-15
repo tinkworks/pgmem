@@ -868,14 +868,14 @@ fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let doc = jsonb(&a[0])?.as_value().clone();
     Ok(wrap(match (&a[1], doc) {
         (Value::Text(k), J::Object(mut m)) => {
-            m.shift_remove(k);
+            remove_object_key(&mut m, k);
             J::Object(m)
         }
         (Value::Text(k), J::Array(items)) => J::Array(items.into_iter().filter(|i| !matches!(i, J::String(s) if s == k)).collect()),
         (Value::Array(keys), J::Object(mut m)) => {
             for k in keys {
                 if let Value::Text(k) = k {
-                    m.shift_remove(k);
+                    remove_object_key(&mut m, k);
                 }
             }
             J::Object(m)
@@ -896,6 +896,16 @@ fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         }
         _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "cannot delete from scalar")),
     }))
+}
+
+#[cfg(feature = "jsonb-fidelity")]
+fn remove_object_key(map: &mut serde_json::Map<String, J>, key: &str) {
+    map.shift_remove(key);
+}
+
+#[cfg(not(feature = "jsonb-fidelity"))]
+fn remove_object_key(map: &mut serde_json::Map<String, J>, key: &str) {
+    map.remove(key);
 }
 
 /// How `set_path` treats the last path step (`jsonb_set` vs `jsonb_insert`).
@@ -1022,7 +1032,7 @@ fn op_delete_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         match doc {
             J::Object(m) => {
                 if rest.is_empty() {
-                    m.shift_remove(first);
+                    remove_object_key(m, first);
                 } else if let Some(c) = m.get_mut(first) {
                     del(c, rest);
                 }
