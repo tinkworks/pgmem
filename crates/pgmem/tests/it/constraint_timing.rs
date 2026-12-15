@@ -121,8 +121,7 @@ fn successful_deferred_check_preserves_repeatable_read_snapshot() {
 fn repeatable_read_deferred_check_uses_transaction_snapshot() {
     let (db, mut a) = fk_setup();
     let mut b = db.connect();
-    a.batch_execute("CREATE TABLE observed (id int PRIMARY KEY, value int); INSERT INTO observed VALUES (1, 10)")
-        .expect("setup observed");
+    a.batch_execute("CREATE TABLE observed (id int PRIMARY KEY, value int); INSERT INTO observed VALUES (1, 10)").expect("setup observed");
     a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("begin");
     assert_eq!(rows(&mut a, "SELECT value FROM observed WHERE id = 1"), [["10"]]);
     a.batch_execute("INSERT INTO child VALUES (41, 40)").expect("deferred child");
