@@ -906,6 +906,11 @@ fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog:
         }
         TypeDefKind::Domain { base, typmod, not_null, default, ndims, .. } => {
             let (len, byval, align, storage, _) = type_storage(base);
+            // A domain over a domain inherits/copies its default expression cooked to the
+            // ultimate base type (Postgres' CoerceToDomain is transparent in ruleutils), so
+            // `'sad'` on `b_mood AS a_mood AS app.mood` prints `'sad'::app.mood`, not
+            // `'sad'::public.a_mood`.
+            let default_base = base.base();
             // I/O functions come from the ultimate (non-domain) base type.
             let b = builtin_type(base.base().oid());
             let fname = |i: usize, fallback: &str| b.as_ref().map_or_else(|| fallback.to_owned(), |b| b.field(i).to_owned());
@@ -922,7 +927,7 @@ fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog:
                     replident: 'd',
                     reloptions: Vec::new(),
                 };
-                let mut col = pgmem_catalog::ColumnDef::new("value", base.clone());
+                let mut col = pgmem_catalog::ColumnDef::new("value", default_base.clone());
                 col.typmod = *typmod;
                 col.default = Some(d.clone());
                 crate::deparse::deparse_default(catalog, &empty, &col).ok().flatten()

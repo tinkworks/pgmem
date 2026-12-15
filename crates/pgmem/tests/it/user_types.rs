@@ -522,3 +522,56 @@ fn domain_and_composite_attribute_collations() {
     let e = expect_code(c.simple_query("CREATE DOMAIN bad AS text COLLATE nosuch"), "42704");
     assert_eq!(message(&e), "collation \"nosuch\" for encoding \"UTF8\" does not exist");
 }
+
+#[test]
+fn domain_default_over_enum_in_another_schema_deparses_base_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'happy'); \
+         CREATE DOMAIN public.a_mood AS app.mood DEFAULT 'sad'; \
+         CREATE DOMAIN public.b_mood AS public.a_mood; \
+         SET search_path = pg_catalog",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type \
+             WHERE typname IN ('a_mood', 'b_mood') ORDER BY 1"
+        ),
+        vec!["a_mood|'sad'::app.mood|'sad'::app.mood", "b_mood|'sad'::app.mood|'sad'::app.mood"]
+    );
+}
+
+#[test]
+fn alter_domain_default_over_enum_deparses_base_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE TYPE app.mood AS ENUM ('sad', 'happy'); \
+         CREATE DOMAIN public.a_mood AS app.mood DEFAULT 'sad'; \
+         CREATE DOMAIN public.b_mood AS public.a_mood; \
+         ALTER DOMAIN public.a_mood SET DEFAULT 'happy'; \
+         SET search_path = pg_catalog",
+    )
+    .expect("setup");
+    let q = "SELECT typname, typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type \
+             WHERE typname IN ('a_mood', 'b_mood') ORDER BY 1";
+    // A domain over a domain keeps the default copied at creation when its base changes.
+    assert_eq!(rows(&mut c, q), vec!["a_mood|'happy'::app.mood|'happy'::app.mood", "b_mood|'sad'::app.mood|'sad'::app.mood"]);
+    c.batch_execute("ALTER DOMAIN public.b_mood SET DEFAULT 'happy'").expect("alter");
+    assert_eq!(rows(&mut c, q), vec!["a_mood|'happy'::app.mood|'happy'::app.mood", "b_mood|'happy'::app.mood|'happy'::app.mood"]);
+}
+
+#[test]
+fn domain_default_over_enum_on_search_path_is_unqualified() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE mood AS ENUM ('sad', 'happy'); CREATE DOMAIN d AS mood DEFAULT 'sad'").expect("setup");
+    let q = "SELECT typdefault, pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd'";
+    assert_eq!(rows(&mut c, q), vec!["'sad'::mood|'sad'::mood"]);
+    c.batch_execute("SET search_path = pg_catalog").expect("set path");
+    // typdefault is stored text written under the creation search_path; only typdefaultbin
+    // deparses under the reading session's search_path.
+    assert_eq!(rows(&mut c, "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE typname = 'd'"), vec!["'sad'::public.mood"]);
+}
