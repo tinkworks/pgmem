@@ -53,6 +53,29 @@ fn committed_ids(db: &Arc<Database>, oid: Oid) -> Vec<i32> {
     ids(&tx, oid)
 }
 
+#[test]
+fn nested_snapshot_restores_outer_snapshot() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "alpha")]);
+    let mut tx = db.begin(Isolation::ReadCommitted);
+    tx.begin_statement();
+    let outer = tx.snapshot();
+
+    let mut writer = db.begin(Isolation::ReadCommitted);
+    writer.begin_statement();
+    writer.insert(oids[0], row(2));
+    writer.commit().expect("commit concurrent row");
+
+    tx.begin_statement();
+    let inner = tx.latest_snapshot();
+    tx.enter_snapshot(outer);
+    tx.enter_snapshot(inner);
+    assert_eq!(ids(&tx, oids[0]), [1, 2]);
+    tx.leave_snapshot();
+    assert_eq!(ids(&tx, oids[0]), [1]);
+    tx.leave_snapshot();
+    assert_eq!(ids(&tx, oids[0]), [1, 2]);
+}
+
 fn row(id: i32) -> Row {
     vec![Value::Int4(id), Value::Null]
 }

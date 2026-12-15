@@ -454,6 +454,7 @@ struct CursorRead {
     changes: HashMap<Oid, TableChanges>,
     saved_base: Arc<DbState>,
     saved_frozen: Option<HashMap<Oid, TableChanges>>,
+    saved_cursor: Option<Box<CursorRead>>,
     /// The statement was undone to rerun: the next start takes a fresh committed base.
     rerun: bool,
 }
@@ -805,6 +806,11 @@ impl Txn {
         Snapshot { base: Arc::clone(&self.base), changes: self.read_changes().clone() }
     }
 
+    /// Snapshot used by deferred constraint checks: latest committed state plus our writes.
+    pub fn latest_snapshot(&self) -> Snapshot {
+        Snapshot { base: self.db.current(), changes: self.changes.clone() }
+    }
+
     /// Until [`Txn::leave_snapshot`], statements read `snap` (a deferred cursor's DECLARE
     /// snapshot) instead of a fresh one; writes, locks and the `*_latest` reads still see the
     /// latest state. Starting a statement, freezing or thawing reads, or undoing a statement
@@ -814,7 +820,9 @@ impl Txn {
         self.settle();
         let saved_base = std::mem::replace(&mut self.base, Arc::clone(&snap.base));
         let saved_frozen = self.frozen.replace(snap.changes.clone());
-        self.cursor_read = Some(Box::new(CursorRead { base: snap.base, changes: snap.changes, saved_base, saved_frozen, rerun: false }));
+        let saved_cursor = self.cursor_read.take();
+        self.cursor_read =
+            Some(Box::new(CursorRead { base: snap.base, changes: snap.changes, saved_base, saved_frozen, saved_cursor, rerun: false }));
     }
 
     /// Ends [`Txn::enter_snapshot`]: reads see what they saw before it. Call on every exit.
@@ -823,6 +831,7 @@ impl Txn {
         if let Some(c) = self.cursor_read.take() {
             self.base = c.saved_base;
             self.frozen = c.saved_frozen;
+            self.cursor_read = c.saved_cursor;
         }
     }
 

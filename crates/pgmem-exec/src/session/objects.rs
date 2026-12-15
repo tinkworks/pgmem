@@ -543,10 +543,21 @@ impl Session {
         let _ctx = pgmem_types::context::enter(self.format_context());
         let env = self.env();
         let state = StatementState::default();
+        // READ COMMITTED deferred checks read the latest committed state; REPEATABLE READ and
+        // SERIALIZABLE checks read the transaction snapshot (postgres-fidelity evidence).
+        let entered = txn.isolation() == pgmem_storage::Isolation::ReadCommitted;
+        if entered {
+            let snapshot = txn.latest_snapshot();
+            txn.enter_snapshot(snapshot);
+        }
         // Details are limited to what the current role may read, as in the statement that
         // queued the check (which wrote nothing at this point).
         let snapshot = Arc::new(txn.catalog().clone());
-        crate::detail_privileges::as_reader(&snapshot, &env, || self.run_checks(txn, checks, &env, &state))
+        let result = crate::detail_privileges::as_reader(&snapshot, &env, || self.run_checks(txn, checks, &env, &state));
+        if entered {
+            txn.leave_snapshot();
+        }
+        result
     }
 
     fn run_checks(
