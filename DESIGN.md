@@ -61,8 +61,56 @@ transactional. COMMIT replays the overlay onto the latest committed state under 
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
-- Conflicts are per row: committing a delete/update of a row another transaction already
-  changed fails with `40001` (where Postgres would have waited on the row lock).
+- Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
+  lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
+  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. A second inserter of a unique key
+  another transaction has not committed waits for it too (an in-flight key table, since other
+  transactions' inserts are invisible), then fails with `23505` at the INSERT or takes its ON
+  CONFLICT path. Waits block the session's thread (`block_in_place` on the wire server); on a
+  current-thread runtime a wait fails at once (`0A000`) instead of hanging.
+- One wait-for graph covers row locks, in-flight keys and advisory locks. As in Postgres, a
+  waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
+  if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
+  edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false`. `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  An error releases the locks taken since the latest savepoint (all without one) at once.
+- After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
+  change to the row. READ COMMITTED reruns the statement instead: its row changes are undone
+  (a per-statement undo log; its locks are kept) and it runs again on a fresh snapshot. This
+  stands in for Postgres' EvalPlanQual, which re-checks only the row it waited for against the
+  newest version and keeps the rest of the statement's snapshot. **Known difference:** the
+  rerun also sees rows committed while it waited (pinned by
+  `row_lock_waits::a_restarted_statement_sees_rows_committed_while_it_waited`), and notices or
+  `nextval` calls of the first run happen again. The rerun also gives up the unique keys the
+  undone attempt claimed. A statement whose changes the log cannot undo (DDL, TRUNCATE,
+  savepoints, writes made by functions it called) fails with `40001`, as does one rerun more
+  than 1000 times (`pgmem.max_statement_restarts`). A row the statement itself replaced or
+  deleted is skipped, as Postgres skips a self-modified row (before its BEFORE ROW triggers
+  and unique checks); it is never taken for a concurrent change.
+- As in Postgres, a data-modifying WITH query that nothing else in the statement reads runs
+  after the main statement (Postgres runs such queries to completion at the end), and several
+  run last to first, each in its own scope (the WITH names before it). So in
+  `WITH d AS (DELETE ... WHERE id = 1) UPDATE ... WHERE id = 1` the UPDATE changes the row and
+  the DELETE skips it, and of two unread UPDATEs of one row the later-written one wins. One
+  that is read runs first, even when only an unread query reads it (Postgres runs it when
+  that query pulls it: a known difference). pgmem decides "read" by name: a later
+  query or the main statement naming a relation of that name keeps it first.
+- `DECLARE ... FOR UPDATE / SHARE` (without HOLD) runs its query, and waits for its row
+  locks, at the first FETCH or MOVE, as in Postgres, reading the snapshot DECLARE took
+  (`Txn::enter_snapshot`/`leave_snapshot` around that run only: COMMIT and later statements
+  read the transaction's own state). DECLARE only checks the query, and rejects a
+  data-modifying WITH as Postgres does. **Known difference:** for a cursor the rerun window
+  runs from DECLARE to FETCH: one that meets any row another transaction changed since DECLARE
+  (waiting or not) reruns on the newest committed state, so it also returns rows committed
+  since DECLARE; it keeps the changes this transaction had made at DECLARE, so its own later
+  changes stay out (pinned by `row_lock_waits::a_cursor_rerun_sees_rows_committed_since_declare`
+  and `a_cursor_rerun_after_a_wait_skips_rows_changed_since_declare`). A read-only function
+  the cursor's query calls reads the DECLARE snapshot too, where Postgres gives each of its
+  statements a new one; one that writes runs on the latest state, as in Postgres.
+- REPEATABLE READ and SERIALIZABLE do not rerun. A key another transaction committed after
+  the snapshot (or while the INSERT waited) fails a plain REPEATABLE READ INSERT with `23505`,
+  and SERIALIZABLE or ON CONFLICT with `40001`.
+- COMMIT still re-checks deleted rows and unique keys against the latest committed state, as a
+  backstop for writers that take no row lock.
 - Savepoints snapshot the overlay; sequences are non-transactional, as in Postgres.
 - Tables keep dropped columns' slots and give added columns a "missing" value (Postgres'
   `attisdropped` / `attmissingval`), so ADD/DROP COLUMN don't rewrite rows.

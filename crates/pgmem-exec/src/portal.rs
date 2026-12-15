@@ -52,6 +52,9 @@ pub struct Cursor {
     pub in_txn: bool,
     /// Number of savepoints open when it was declared (ROLLBACK TO an earlier one closes it).
     pub savepoint_depth: usize,
+    /// A `FOR UPDATE / SHARE` cursor's query, not run yet, and the snapshot DECLARE took:
+    /// Postgres takes its row locks (and waits for them) at the first FETCH, not at DECLARE.
+    pending: Option<(pgmem_ir::Query, pgmem_storage::Snapshot)>,
 }
 
 /// Rows a FETCH returns (or a MOVE skips) and the count its command tag reports.
@@ -62,7 +65,24 @@ pub struct Fetched {
 
 impl Cursor {
     pub fn new(info: CursorInfo, columns: Vec<OutCol>, rows: Vec<Row>, savepoint_depth: usize) -> Cursor {
-        Cursor { info, columns, rows, row_ids: Vec::new(), pos: 0, in_txn: true, savepoint_depth }
+        Cursor { info, columns, rows, row_ids: Vec::new(), pos: 0, in_txn: true, savepoint_depth, pending: None }
+    }
+
+    /// A cursor whose query runs at the first FETCH or MOVE ([`Cursor::take_pending`]).
+    pub fn deferred(mut self, query: pgmem_ir::Query, snapshot: pgmem_storage::Snapshot) -> Cursor {
+        self.pending = Some((query, snapshot));
+        self
+    }
+
+    /// The query still to run, once.
+    pub fn take_pending(&mut self) -> Option<(pgmem_ir::Query, pgmem_storage::Snapshot)> {
+        self.pending.take()
+    }
+
+    /// The rows of a deferred cursor's query, and each row's table OID and `ctid`.
+    pub fn fill(&mut self, rows: Vec<Row>, row_ids: Vec<Option<RowIdentity>>) {
+        self.rows = rows;
+        self.row_ids = row_ids;
     }
 
     /// Records each row's table OID and `ctid`.

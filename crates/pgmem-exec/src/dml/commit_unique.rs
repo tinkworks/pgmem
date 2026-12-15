@@ -1,10 +1,10 @@
 //! The commit-time re-check of unique indexes on expressions or with a predicate (#317).
 //!
-//! pgmem never blocks an INSERT on a concurrent one, so two sessions can insert one key and
-//! both pass their statement's check. Storage re-checks plain-column unique indexes at
-//! COMMIT against the latest committed rows; it cannot evaluate expressions or predicates,
-//! so it calls this for every table a committing transaction inserted into. The later
-//! committer fails with the 23505 Postgres' waiting inserter would have raised.
+//! An INSERT waits for a concurrent inserter of the same key (`key_wait`, #318) and fails
+//! at the statement. This is the backstop for writers that claim no key (MERGE, referential
+//! actions): storage re-checks plain-column unique indexes at COMMIT against the latest
+//! committed rows; it cannot evaluate expressions or predicates, so it calls this for every
+//! table a committing transaction inserted into. The later committer fails with 23505.
 
 use super::{pad, unique_key, unique_violation};
 use crate::bind::Binder;

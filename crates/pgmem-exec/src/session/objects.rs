@@ -253,13 +253,25 @@ impl Session {
     // ---- cursors -------------------------------------------------------------------------
 
     pub(super) fn declare_cursor(&mut self, d: &ir::DeclareCursor) -> SqlResult<QueryResult> {
+        // Parse analysis (`transformDeclareCursorStmt`), before the execution-time checks.
+        if d.query.with.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.query.body, ir::SetExpr::Dml(_)))) {
+            return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"));
+        }
         if !d.hold && !self.in_block() {
             return Err(SqlError::new(code::NO_ACTIVE_SQL_TRANSACTION, "DECLARE CURSOR can only be used in transaction blocks"));
         }
         if self.cursors.contains_key(&d.name) {
             return Err(SqlError::new(code::DUPLICATE_CURSOR, format!("cursor \"{}\" already exists", d.name)));
         }
-        let (r, row_ids) = self.cursor_rows(&d.query)?;
+        // A locking cursor runs (and waits for its locks) at the first FETCH, as in Postgres;
+        // DECLARE only checks the query.
+        let deferred = !d.query.locking.is_empty() && !d.hold;
+        let (r, row_ids) = if deferred {
+            let columns = self.describe(&Statement::Query(Box::new(d.query.clone())), &[])?.columns.unwrap_or_default();
+            (QueryResult { columns, ..Default::default() }, Vec::new())
+        } else {
+            self.cursor_rows(&d.query, None)?
+        };
         let info = CursorInfo {
             name: d.name.clone(),
             text: d.text.clone(),
@@ -268,16 +280,38 @@ impl Session {
             scroll: d.scroll.unwrap_or_else(|| default_scrollable(&d.query)),
             creation_time: self.clock.now_micros(),
             current: None,
-            updatable: !row_ids.is_empty(),
+            updatable: deferred || !row_ids.is_empty(),
         };
-        let cursor = Cursor::new(info, r.columns, r.rows, self.setting_marks.len()).with_row_ids(row_ids);
+        let mut cursor = Cursor::new(info, r.columns, r.rows, self.setting_marks.len()).with_row_ids(row_ids);
+        if deferred {
+            // The query reads the snapshot DECLARE took, as in Postgres.
+            let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
+            cursor = cursor.deferred(d.query.clone(), txn.snapshot());
+        }
         self.cursors.insert(d.name.clone(), cursor);
         Ok(tag("DECLARE CURSOR"))
     }
 
     /// A cursor query's result and, for a plain SELECT from one table, each row's table OID
     /// and `ctid` (what `WHERE CURRENT OF` compares with).
-    fn cursor_rows(&mut self, q: &ir::Query) -> SqlResult<(QueryResult, Vec<Option<crate::portal::RowIdentity>>)> {
+    /// `snapshot`: what the query reads (a deferred cursor's, from DECLARE); None for a fresh one.
+    fn cursor_rows(
+        &mut self,
+        q: &ir::Query,
+        snapshot: Option<pgmem_storage::Snapshot>,
+    ) -> SqlResult<(QueryResult, Vec<Option<crate::portal::RowIdentity>>)> {
+        // A deferred cursor's query reads its DECLARE snapshot for the run (reruns
+        // included), and the transaction's own reads come back on every exit.
+        let enter = |s: &mut Self| {
+            if let (Some(snap), Some(txn)) = (&snapshot, s.txn.as_mut()) {
+                txn.enter_snapshot(snap.clone());
+            }
+        };
+        let leave = |s: &mut Self| {
+            if let Some(txn) = s.txn.as_mut() {
+                txn.leave_snapshot();
+            }
+        };
         let plain = |q: &ir::Query| -> bool {
             let simple_scan = q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none();
             (simple_scan || !q.locking.is_empty())
@@ -292,7 +326,18 @@ impl Session {
                     s.projection.push(ir::SelectItem::Expr { expr: ir::Expr::Column(vec![col.to_owned()]), alias: None });
                 }
             }
-            if let Ok(mut r) = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]) {
+            // The row-identity variant may fail where the query itself does not (it adds
+            // columns) and then falls back; a lock wait's outcome is the query's own and must
+            // not run the wait again.
+            enter(self);
+            let attempt = self.run_in_txn(&Statement::Query(Box::new(with_ids)), &[], &[]);
+            leave(self);
+            if let Err(e) = &attempt
+                && [code::DEADLOCK_DETECTED, code::LOCK_NOT_AVAILABLE, code::QUERY_CANCELED, code::SERIALIZATION_FAILURE].contains(&e.code)
+            {
+                return Err(e.clone());
+            }
+            if let Ok(mut r) = attempt {
                 let ids = r
                     .rows
                     .iter_mut()
@@ -308,8 +353,10 @@ impl Session {
                 return Ok((r, ids));
             }
         }
-        let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[])?;
-        Ok((r, Vec::new()))
+        enter(self);
+        let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[]);
+        leave(self);
+        Ok((r?, Vec::new()))
     }
 
     /// The columns a FETCH from `name` returns (Describe).
@@ -318,6 +365,27 @@ impl Session {
     }
 
     pub(super) fn fetch(&mut self, name: &str, direction: ir::FetchDirection, is_move: bool) -> SqlResult<QueryResult> {
+        let pending = self.cursors.get_mut(name).ok_or_else(|| no_cursor(name))?.take_pending();
+        if let Some((q, snapshot)) = pending {
+            match self.cursor_rows(&q, Some(snapshot)) {
+                Ok((r, ids)) => {
+                    if let Some(c) = self.cursors.get_mut(name) {
+                        c.fill(r.rows, ids);
+                    }
+                }
+                Err(e) => {
+                    // The query failed inside the transaction block: it is aborted, as after
+                    // any failed statement.
+                    if !self.implicit_block && !self.pipeline {
+                        self.status = TxStatus::Failed;
+                        if let Some(txn) = self.txn.as_mut() {
+                            txn.release_locks_on_error();
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let cursor = self.cursors.get_mut(name).ok_or_else(|| no_cursor(name))?;
         let fetched = cursor.fetch(direction, is_move)?;
         if is_move {
@@ -420,7 +488,7 @@ impl Session {
             Ok(())
         };
         let committed = commit && result.is_ok();
-        self.db.advisory().release(self.backend_pid, true);
+        self.db.advisory_release(self.backend_pid, true);
         self.cursors.retain(|_, c| c.info.hold && (committed || !c.in_txn));
         for c in self.cursors.values_mut() {
             c.in_txn = false;
@@ -708,8 +776,8 @@ impl Session {
     /// Forgets this session's LISTEN registrations (at disconnect).
     pub(super) fn unregister_listener(&self) {
         self.db.notifications().remove(self.backend_pid);
-        self.db.advisory().release(self.backend_pid, false);
-        self.db.advisory().release(self.backend_pid, true);
+        self.db.advisory_release(self.backend_pid, false);
+        self.db.advisory_release(self.backend_pid, true);
     }
 }
 

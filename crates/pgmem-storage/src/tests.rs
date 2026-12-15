@@ -453,3 +453,40 @@ fn commit_checked_sees_concurrent_commits_and_can_refuse() {
     assert_eq!(seen.into_inner(), [(vec![int(2), int(7)], vec![int(9)], 1, 0)]);
     assert_eq!(committed_ids(&db, t), [1, 2, 7], "nothing of B applied");
 }
+
+/// #318 review: a restarted statement gives up the unique keys its undone attempt claimed,
+/// so another transaction can insert them without waiting.
+#[test]
+fn undoing_a_statement_releases_the_keys_it_claimed() {
+    let (db, oids) = db_with_tables(&["items"], &[]);
+    let t = oids[0];
+    let key = || vec![("items_pkey".to_owned(), vec![Value::Int4(7).group_key()])];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    a.begin_restartable();
+    a.insert(t, row(7));
+    assert!(!a.claim_keys(t, key()).expect("claim"), "nobody else holds the key");
+    assert!(a.undo_statement());
+    let mut b = db.begin(Isolation::ReadCommitted);
+    b.begin_statement();
+    // A wait would fail at once: the key must be free.
+    b.set_wait_limits(WaitLimits { can_wait: false, ..WaitLimits::default() });
+    assert!(!b.claim_keys(t, key()).expect("key released by the undo"));
+}
+
+/// #318 review: a row this transaction replaced or deleted in the same statement is skipped,
+/// not taken for a concurrent change (which would restart the statement forever).
+#[test]
+fn a_self_modified_row_is_skipped_not_restarted() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let own = a.insert(t, row(2));
+    let committed = a.scan(t)[0].0;
+    a.delete(t, own);
+    a.delete(t, committed);
+    let lock = |id| a.lock_row(t, "items", id, locks::RowLockMode::Update, LockWait::Block);
+    assert!(!lock(own).expect("own insert"));
+    assert!(!lock(committed).expect("own delete"));
+}

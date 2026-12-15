@@ -79,6 +79,8 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     let mut session = Session::new(Arc::clone(&shared.db), shared.clock(), &user, &database, pid);
     session.server_addr = server_addr;
     session.client_addr = client_addr;
+    // A lock wait blocks the thread: only a multi-thread runtime can run the holder meanwhile.
+    session.can_wait = tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
     let mut out = Writer::default();
     // Protocol 3.x with x > 0, or `_pq_.` options: negotiate down to 3.0.
     let unrecognized: Vec<String> = params.iter().filter(|(k, _)| k.starts_with("_pq_.")).map(|(k, _)| k.clone()).collect();

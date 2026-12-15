@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub(crate) mod commit_unique;
 mod exclusion;
 mod indexed;
+mod key_wait;
 
 use crate::functions::Exec;
 use crate::triggers::{self, Event};
@@ -879,6 +880,20 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             check_uniques(&plan.rules, &final_rows, &changed, &ctx)?;
         }
+        // ON CONFLICT DO UPDATE locks the row it updates, waiting for a concurrent holder.
+        for e in &effects {
+            if let Effect::Update(id, old, new) = e {
+                ctx.txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?;
+            }
+        }
+        let claimed: Vec<(&Row, Option<&Row>)> = effects
+            .iter()
+            .map(|e| match e {
+                Effect::Insert(row) => (row, None),
+                Effect::Update(_, old, new) => (new, Some(old)),
+            })
+            .collect();
+        key_wait::claim(&plan.rules, &claimed, plan.on_conflict.is_some(), &ctx)?;
     }
     // Phase 2: apply.
     let mut count = 0u64;
@@ -997,6 +1012,10 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         if let Some(horizon) = state.moved_rows.borrow().as_ref().map(|m| m.horizon).filter(|_| is_partition) {
             targets.retain(|(id, _, _)| *id < horizon);
         }
+        // A row version this transaction already replaced or deleted in this statement (a
+        // data-modifying WITH run after it): Postgres finds it self-modified before firing
+        // BEFORE ROW triggers or checking unique indexes, and skips it.
+        targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
         for (id, old, combined) in targets {
             let mut new_row = old.clone();
@@ -1056,14 +1075,18 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             check_uniques_full(&plan.rules, &changes, &changed_ids, &ctx)?;
         }
     }
+    let mut keep = Vec::with_capacity(changes.len());
+    for (id, old, new) in &changes {
+        keep.push(txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?);
+    }
+    let changes = skip_self_modified(changes, &keep, &mut returning_rows);
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
-    for (id, old, new) in &changes {
-        // FOR UPDATE when a unique key changes, else FOR NO KEY UPDATE (as Postgres' UPDATE).
-        let key_changed = plan.rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
-        let mode = if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate };
-        txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
+    {
+        let ctx = EvalCtx::new(txn, params, env, state);
+        let claimed: Vec<(&Row, Option<&Row>)> = changes.iter().map(|(_, old, new)| (new, Some(old))).collect();
+        key_wait::claim(&plan.rules, &claimed, false, &ctx)?;
     }
     for (id, old, new) in changes {
         old_versions.push(old);
@@ -1081,6 +1104,27 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     Ok(DmlResult { count, rows: returning_rows })
 }
 
+/// Drops the target rows `lock_row` said to skip (this transaction already replaced or
+/// deleted them in the same statement, as Postgres skips a TM_SelfModified row), with their
+/// RETURNING rows (pushed in step with the targets when there is a RETURNING list).
+fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec<Value>>) -> Vec<T> {
+    if keep.iter().all(|k| *k) {
+        return targets;
+    }
+    if returning.len() == keep.len() {
+        let mut k = keep.iter();
+        returning.retain(|_| k.next().copied().unwrap_or(true));
+    }
+    targets.into_iter().zip(keep).filter(|(_, k)| **k).map(|(t, _)| t).collect()
+}
+
+/// The row lock an UPDATE takes: FOR UPDATE when a unique key changes, else FOR NO KEY
+/// UPDATE (as Postgres' UPDATE).
+fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
+    let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
+    if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
+}
+
 pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
     let table = Arc::clone(&plan.table);
     let trig = Triggers::load(txn, &table, Event::Delete, None, env, state);
@@ -1090,6 +1134,10 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
     {
         let ctx = EvalCtx::new(txn, params, env, state);
         for (id, row, combined) in matching_rows(&table, plan.using.as_ref(), plan.filter.as_ref(), &ctx)? {
+            // Self-modified in this statement: skipped before any trigger, as in Postgres.
+            if ctx.txn.self_modified(table.oid, id) {
+                continue;
+            }
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
                 if triggers::fire_row(&trig.before_row, &table, Event::Delete, None, Some(&row), &mut exec)?.is_none() {
@@ -1104,10 +1152,12 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
             targets.push((id, row));
         }
     }
-    let count = targets.len() as u64;
+    let mut keep = Vec::with_capacity(targets.len());
     for (id, _) in &targets {
-        txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?;
+        keep.push(txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?);
     }
+    let targets = skip_self_modified(targets, &keep, &mut returning_rows);
+    let count = targets.len() as u64;
     let mut removed = Vec::new();
     for (id, row) in targets {
         txn.delete(table.oid, id);

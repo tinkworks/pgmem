@@ -70,11 +70,32 @@ fn run_with(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let mut ctx = ctx.fresh(ctx.clause);
+    let body = without_with(stmt);
+    // Data-modifying WITH queries nothing reads run after the main statement, last to first,
+    // as Postgres runs them (`ExecPostprocessPlan` over `es_auxmodifytables`, built with
+    // `lcons`): they see the statement's snapshot, and a row an earlier-run part already
+    // changed is self-modified for them. Each keeps its own scope: the WITH names before it.
+    let mut deferred: Vec<(&Statement, Ctx)> = Vec::new();
     for (i, cte) in with.ctes.iter().enumerate() {
         if with.ctes[..i].iter().any(|c| c.name == cte.name) {
             return Err(SqlError::new(code::DUPLICATE_ALIAS, format!("WITH query name \"{}\" specified more than once", cte.name)));
         }
         let binding = match &cte.query.body {
+            ir::SetExpr::Dml(inner) if leading_with(inner).is_none() && !cte_is_read(&cte.name, &with.ctes[i + 1..], &body) => {
+                deferred.push((inner, ctx.fresh(ctx.clause)));
+                let cols = match inner.as_ref() {
+                    Statement::Insert(ins) => bind::bind_insert(binder, ins, &ctx)?.returning_cols,
+                    Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
+                    Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
+                    Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
+                    _ => Vec::new(),
+                };
+                let mut columns: Vec<_> = cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+                if !columns.is_empty() {
+                    bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
+                }
+                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns }
+            }
             ir::SetExpr::Dml(inner) => {
                 if leading_with(inner).is_some() {
                     return Err(bind::dml_not_top_level());
@@ -97,7 +118,19 @@ fn run_with(
         };
         ctx.ctes.push(binding);
     }
-    exec_statement(&without_with(stmt), binder, &ctx, txn, params, env, state)
+    let result = exec_statement(&body, binder, &ctx, txn, params, env, state)?;
+    for (inner, scope) in deferred.iter().rev() {
+        exec_statement(inner, binder, scope, txn, params, env, state)?;
+    }
+    Ok(result)
+}
+
+/// Whether WITH query `name` is read by a later WITH query or by the main statement: a
+/// one-part relation of that name anywhere in them. Conservative: a table of the same name
+/// counts as a read, which only keeps the query running first, as before.
+fn cte_is_read(name: &str, later: &[ir::Cte], body: &Statement) -> bool {
+    let needle = format!("{:?}", ir::ObjectName(vec![name.to_owned()]));
+    later.iter().any(|c| format!("{:?}", c.query).contains(&needle)) || format!("{body:?}").contains(&needle)
 }
 
 /// The result columns of a statement with a leading WITH, binding without running it.

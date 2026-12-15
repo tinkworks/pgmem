@@ -1730,10 +1730,14 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 /// Relation locks and advisory locks of every session (row locks, which Postgres keeps in
-/// the tuples, are not listed; virtual and transaction ID locks are not tracked).
+/// the tuples, are not listed; virtual and transaction ID locks are not tracked), and one
+/// ungranted row per waiting backend: `transactionid` for a row lock or unique key wait (in
+/// Postgres the waiter waits for the holder's transaction ID), `advisory` for an advisory
+/// lock.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
+    let waits = ctx.txn.database().lock_waits();
     Ok(rows_of(PG_LOCKS, |s| {
         let relation_rows = relations.iter().map(|l| {
             s.row(vec![
@@ -1763,7 +1767,19 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ])
             })
             .collect();
-        relation_rows.chain(advisory_rows).collect()
+        let waiting_rows: Vec<Row> = waits
+            .iter()
+            .map(|(pid, advisory, mode)| {
+                s.row(vec![
+                    ("locktype", txt(if *advisory { "advisory" } else { "transactionid" })),
+                    ("pid", Value::Int4(*pid)),
+                    ("mode", txt(mode)),
+                    ("granted", boolean(false)),
+                    ("fastpath", boolean(false)),
+                ])
+            })
+            .collect();
+        relation_rows.chain(advisory_rows).chain(waiting_rows).collect()
     }))
 }
 

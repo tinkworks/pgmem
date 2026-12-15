@@ -177,7 +177,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         "pg_advisory_unlock_all" if n == 0 => resolved(
             lenient("pg_advisory_unlock_all", |_, c| {
-                c.txn.database().advisory().release(c.env.backend_pid, false);
+                c.txn.database().advisory_release(c.env.backend_pid, false);
                 Ok(Value::Text(String::new()))
             }),
             vec![],
@@ -470,18 +470,18 @@ fn advisory_try(a: &[Value], ctx: &EvalCtx, shared: bool, xact: bool) -> SqlResu
     Ok(Value::Bool(ctx.txn.database().advisory().try_lock(advisory_key(a), ctx.env.backend_pid, shared, xact)))
 }
 
-/// Waits for the lock, up to `lock_timeout` (0 = forever).
+/// Waits for the lock, up to `lock_timeout` (0 = forever); a deadlock with row locks or
+/// other advisory locks fails one session with `40P01`.
 fn advisory_lock(a: &[Value], ctx: &EvalCtx, shared: bool, xact: bool) -> SqlResult<Value> {
     let ms: u64 = ctx.state.setting(ctx.env, "lock_timeout").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    let timeout = (ms > 0).then(|| std::time::Duration::from_millis(ms));
-    if !ctx.txn.database().advisory().lock(advisory_key(a), ctx.env.backend_pid, shared, xact, timeout) {
-        return Err(SqlError::new(code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"));
-    }
+    let limits =
+        pgmem_storage::WaitLimits { lock_timeout: (ms > 0).then(|| std::time::Duration::from_millis(ms)), ..*ctx.txn.wait_limits() };
+    ctx.txn.database().advisory_lock(advisory_key(a), ctx.env.backend_pid, shared, xact, &limits)?;
     Ok(Value::Text(String::new()))
 }
 
 fn advisory_unlock(a: &[Value], ctx: &EvalCtx, shared: bool) -> SqlResult<Value> {
-    Ok(Value::Bool(ctx.txn.database().advisory().unlock(advisory_key(a), ctx.env.backend_pid, shared)))
+    Ok(Value::Bool(ctx.txn.database().advisory_unlock(advisory_key(a), ctx.env.backend_pid, shared)))
 }
 
 /// `pg_notify(channel, payload)`: queued for the transaction's commit.
