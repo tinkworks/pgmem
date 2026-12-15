@@ -3,15 +3,15 @@
 An in-memory, Postgres-wire-compatible database for tests, written in Rust. **Fidelity over
 performance**: when pgmem and real PostgreSQL disagree, pgmem is wrong.
 
-This repository is a Rust rewrite of pgmem-go (the Go implementation was removed once every Go
-test had a Rust port; see PARITY.md). `examples/` is a Go module of sqlc + pgx suites that run
-against the Rust `pgmem` binary as a client-compatibility check (CI job `pgx-examples`).
+pgmem began as pgmem-go; the Go implementation was removed once every Go test had a Rust port
+(see PARITY.md). `examples/` is a Go module of sqlc + pgx suites that run against the Rust
+`pgmem` binary as a client-compatibility check (CI job `pgx-examples`).
 
 ## Working rules
 
 - New dependencies go in root `[workspace.dependencies]` with `default-features = false` and only
   the features used; crates reference them with `{ workspace = true }`.
-- One version of every crate (`deny.toml`, enforced by the CI `deny` job). Pure Rust only: no C
+- One version of every crate (`deny.toml`, enforced by the CI `policy` job). Pure Rust only: no C
   toolchain, no OpenSSL.
 - Every behaviour is checked against real PostgreSQL: integration tests run against pgmem by
   default and against real Postgres when `PGMEM_TEST_DSN` is set (CI job `postgres-fidelity`).
@@ -30,7 +30,7 @@ against the Rust `pgmem` binary as a client-compatibility check (CI job `pgx-exa
 - `parity/go_tests.tsv` maps every pgmem-go test to its Rust port; `scripts/parity.py check` must
   pass. Deviations (where pgmem-go was not Postgres-accurate) need a note.
 
-## Build & validate
+## Validate
 
 ```bash
 . /workspaces/tools/env.sh          # in Hive VMs: toolchain lives under /workspaces/tools
@@ -52,19 +52,36 @@ PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgm
 
 After any change: `cargo c && cargo lint && cargo t`.
 
+CI is `.github/workflows/ci.yml` (`ci` is the one check to require): `rust` runs fmt, clippy and the
+workspace tests; `policy` runs cargo-deny, repo-rules (`repo-rules.toml`), lock-rules, cargo-shear,
+actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-fidelity`,
+`conformance`, `parity` and `build` run the rest. `ci/tools.txt` and `ci/tools.sha256` pin
+repo-rules, lock-rules and release-plan, downloaded and checked by `scripts/pinned-binary.sh`.
+
 Building the pgmem binary requires `--features jsonb-fidelity`; plain `cargo build -p pgmem`
 succeeds but produces no binary.
 
+## Main is red
+
+The run summary lists the merges it covers. Run the failed test alone at a commit in that range
+until you find the one that broke it, then fix forward:
+
+```bash
+gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
+```
+
 ## Releasing
 
-Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. `scripts/release.sh X.Y.Z`
-opens a release PR: it bumps the workspace version (and the `=X.Y.Z` pins on the internal path
-dependencies in root `Cargo.toml`) and moves the Unreleased entries under the new version. Merging
-it runs `.github/workflows/release.yml`: binaries for Linux (gnu + musl) / macOS / Windows,
-`scripts/publish.sh` to crates.io via trusted publishing (environment `crates-io`; skips crates
-already published, so reruns are safe), then the tag and GitHub release with the changelog section
-as notes. All crates except `pgmem-conformance` are published and share one version. Run the
-workflow by hand for a dry run.
+Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. A release is dispatched by
+hand from `main` (`gh workflow run release.yml`; Actions > Release > Run workflow) — see
+[RELEASING.md](RELEASING.md). `release.yml` uses `release-plan` (pinned in `ci/tools.txt`) to pick
+the newest green `main` commit, take the `release-in-progress` lock, build the seven binary
+archives (`-p pgmem --features jsonb-fidelity`), package every publishable crate, tag the commit
+annotated `release: run <id>`, create the GitHub release, publish the eight publishable crates
+(`pgmem-conformance` excepted) through `scripts/publish.sh` with crates.io trusted publishing
+(environment `crates-io`), and open the `release-bump` pull request that raises the workspace
+version, its `=X.Y.Z` pins and `Cargo.lock` entries and moves the Unreleased changelog entries
+under the released version. Merging a pull request never releases anything.
 
 ## Map
 
