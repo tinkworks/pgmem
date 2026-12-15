@@ -419,7 +419,7 @@ pub(crate) fn alter_table_action(
                 txn.catalog_mut().create_sequence(seq)?;
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
-                rename_column_refs(&mut def, old, new);
+                rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
             }
             apply_validation(txn, &table, &def, validate, &snapshot, env, state)?;
@@ -835,8 +835,9 @@ pub(crate) fn rename_in_expr(e: &mut ir::Expr, table: &str, old: &str, new: &str
     }
 }
 
-/// Keeps stored expressions pointing at a renamed column (Postgres stores attnums).
-fn rename_column_refs(def: &mut TableDef, old: &str, new: &str) {
+/// Keeps stored expressions pointing at a renamed column (Postgres stores attnums), and moves
+/// sequences owned by the column to its new name.
+fn rename_column_refs(def: &mut TableDef, cat: &mut Catalog, old: &str, new: &str) {
     let table = def.name.clone();
     for c in &mut def.columns {
         if let Some(d) = &mut c.default {
@@ -856,6 +857,18 @@ fn rename_column_refs(def: &mut TableDef, old: &str, new: &str) {
         if let Some(p) = &mut idx.predicate {
             rename_in_expr(p, &table, old, new);
         }
+    }
+    let seqs: Vec<pgmem_catalog::SequenceDef> = cat
+        .sequences()
+        .filter(|s| s.schema == def.schema && s.owned_by.as_ref().is_some_and(|(t, c)| *t == table && c == old))
+        .map(|s| (**s).clone())
+        .collect();
+    for mut s in seqs {
+        let key = QualName::new(&s.schema, &s.name);
+        if let Some((_, c)) = &mut s.owned_by {
+            *c = new.to_owned();
+        }
+        cat.replace_sequence(&key, s);
     }
 }
 
