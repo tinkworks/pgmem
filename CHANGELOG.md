@@ -10,6 +10,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - Multiple databases per server: startup `dbname` selects `pgmem`, `postgres`, or a database created with `CREATE DATABASE`; `DROP DATABASE [WITH (FORCE)]` removes it and terminates remaining sessions. `CREATE DATABASE ... TEMPLATE` copies the template database's committed state, and `pg_database` lists the registry.
 
+### Fixed
+
+- Unique-index violation errors match PostgreSQL: an expression index key's DETAIL names the expression (for an index on `((a + 1))` the detail is `Key ((a + 1))=(2) already exists.` instead of `Key (expr)=(2) already exists.`), and the commit-time violation for a plain column unique index now carries the DETAIL, the constraint name and the table name, as at statement level (#326).
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

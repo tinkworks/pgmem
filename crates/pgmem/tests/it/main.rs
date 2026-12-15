@@ -83,6 +83,7 @@ mod generate_series;
 mod generated_columns;
 mod group_by;
 mod index_access_method;
+mod index_error_detail;
 mod index_noop;
 mod inheritance;
 mod insert_default_marker;

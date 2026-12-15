@@ -216,7 +216,16 @@ fn unique_violation(table: &TableDef, u: &UniqueCheck, row: &Row, ctx: &EvalCtx)
     let (cols, vals): (Vec<String>, Vec<String>) = if u.exprs.is_empty() {
         u.columns.iter().map(|c| (table.columns[*c].name.clone(), display(row.get(*c).unwrap_or(&Value::Null)))).unzip()
     } else {
-        u.exprs.iter().map(|e| ("expr".to_owned(), eval(e, row, ctx).map(|v| display(&v)).unwrap_or_default())).unzip()
+        u.exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                (
+                    u.labels.get(u.columns.len() + i).cloned().unwrap_or_else(|| "expr".into()),
+                    eval(e, row, ctx).map(|v| display(&v)).unwrap_or_default(),
+                )
+            })
+            .unzip()
     };
     let keys: Vec<Option<usize>> = if u.exprs.is_empty() { u.columns.iter().map(|c| Some(*c)).collect() } else { vec![None] };
     let detail = crate::detail_privileges::key_visible(table.oid, keys)

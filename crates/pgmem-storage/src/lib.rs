@@ -1617,10 +1617,27 @@ fn recheck_unique(def: &TableDef, committed: Option<&TableData>, ch: &TableChang
             let dup = committed.is_some_and(|d| d.lookup(&spec, &key).iter().any(|other| other != id && !ch.deleted.contains(other)))
                 || inserted.insert(key, *id).is_some();
             if dup {
+                let labels = idx.columns.iter().map(|&c| def.columns[c].name.as_str()).collect::<Vec<_>>().join(", ");
+                let values = idx
+                    .columns
+                    .iter()
+                    .map(|&c| {
+                        let value = row.get(c).unwrap_or(&Value::Null);
+                        if value.is_null() {
+                            "null".to_owned()
+                        } else {
+                            pgmem_types::text::encode(value, &value.natural_type()).unwrap_or_default()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(SqlError::new(
                     code::UNIQUE_VIOLATION,
                     format!("duplicate key value violates unique constraint \"{}\"", idx.name),
-                ));
+                )
+                .with_detail(format!("Key ({labels})=({values}) already exists."))
+                .with_constraint(&idx.name)
+                .with_table(&def.name));
             }
         }
     }
