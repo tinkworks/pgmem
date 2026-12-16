@@ -183,7 +183,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, inherit }) = bind::bind_create_table(binder, ct)? else {
+            let Some(CreateTablePlan { mut table, sequences, comments, inherit }) = bind::bind_create_table(binder, ct, state, true)?
+            else {
                 let name = ct.name.base();
                 return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
             };
@@ -206,9 +207,9 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             let cat = txn.catalog_mut();
             cat.create_table(table)?;
             cat.set_partition_key(oid, key);
-            let notices = crate::inherit::apply_plan(cat, oid, inherit);
+            crate::inherit::apply_plan(cat, oid, inherit);
             txn.created_table(oid);
-            Ok(QueryResult { tag: "CREATE TABLE".into(), notices, ..Default::default() })
+            Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
         Statement::CreateView(cv) if cv.materialized => crate::ddl_views::create_matview(cv, txn, binder, env, state),
         Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder),
@@ -421,7 +422,7 @@ pub(crate) fn alter_table_action(
     let has_rows = !txn.scan(table.oid).is_empty();
     let snapshot = txn.catalog().clone();
     let b = Binder::new(&snapshot, &[]);
-    match bind::bind_alter_table(&b, &table, action, has_rows)? {
+    match bind::bind_alter_table(&b, &table, action, has_rows, state)? {
         AlterOutcome::Nothing => Ok(current.clone()),
         AlterOutcome::Replace { def, rename_from, sequences, validate } => {
             if retype {

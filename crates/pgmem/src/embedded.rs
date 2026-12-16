@@ -135,9 +135,20 @@ impl EmbeddedSession {
         let mut results = Vec::with_capacity(stmts.len());
         let mut failed = false;
         for stmt in &stmts {
-            let outcome = self.session.execute(stmt, &[], &[]).and_then(|r| self.finish(r));
+            let outcome = match self.session.execute(stmt, &[], &[]) {
+                Ok(r) => self.finish(r).map_err(DbError::from),
+                Err(e) => {
+                    let notices = self
+                        .session
+                        .take_notices()
+                        .into_iter()
+                        .map(|n| Notice { severity: n.severity.to_owned(), code: n.code.to_owned(), message: n.message })
+                        .collect();
+                    Err(DbError::from(e).with_notices(notices))
+                }
+            };
             failed = outcome.is_err();
-            results.push(outcome.map_err(DbError::from));
+            results.push(outcome);
             if failed {
                 break;
             }
@@ -276,9 +287,20 @@ struct ErrorParts {
     code: String,
     message: String,
     fields: ErrorFields,
+    notices: Vec<Notice>,
 }
 
 impl DbError {
+    fn with_notices(mut self, notices: Vec<Notice>) -> DbError {
+        self.0.notices = notices;
+        self
+    }
+
+    /// Notices raised by the statement before it failed, in order.
+    pub fn notices(&self) -> &[Notice] {
+        &self.0.notices
+    }
+
     /// The SQLSTATE, e.g. `23505`.
     pub fn code(&self) -> &str {
         &self.0.code
@@ -329,6 +351,6 @@ impl std::error::Error for DbError {}
 impl From<SqlError> for DbError {
     fn from(e: SqlError) -> Self {
         let fields = e.fields().cloned().unwrap_or_default();
-        DbError(Box::new(ErrorParts { code: e.code.to_owned(), message: e.message, fields }))
+        DbError(Box::new(ErrorParts { code: e.code.to_owned(), message: e.message, fields, notices: Vec::new() }))
     }
 }

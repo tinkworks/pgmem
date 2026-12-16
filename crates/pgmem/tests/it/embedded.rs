@@ -149,6 +149,50 @@ fn outcome_describes_columns_tags_and_notices() {
 }
 
 #[test]
+fn error_outcome_carries_notices_emitted_before_it() {
+    let e = Embedded::new();
+    let mut s = e.session();
+    s.query("CREATE TABLE q (a int, CONSTRAINT k CHECK (a > 0))").expect("setup");
+    let err = s.query("CREATE TABLE m (a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (q)").expect_err("conflict");
+    assert_eq!(err.code(), "42P17");
+    assert_eq!(err.message(), "constraint \"k\" conflicts with inherited constraint on relation \"m\"");
+    assert_eq!(err.notices().len(), 1, "{err:?}");
+    assert_eq!(err.notices()[0].severity, "NOTICE");
+    assert_eq!(err.notices()[0].code, "00000");
+    assert_eq!(err.notices()[0].message, "merging column \"a\" with inherited definition");
+
+    // CREATE SCHEMA elements run before the statement returns; the notice is not lost.
+    s.query("CREATE TABLE public.qq (a int, CONSTRAINT kk CHECK (a > 0))").expect("qq");
+    let err = s
+        .query("CREATE SCHEMA s CREATE TABLE m (a int, CONSTRAINT kk CHECK (a > 0) NO INHERIT) INHERITS (public.qq)")
+        .expect_err("schema element conflict");
+    assert_eq!(err.code(), "42P17");
+    assert_eq!(err.notices().len(), 1, "{err:?}");
+    assert_eq!(err.notices()[0].message, "merging column \"a\" with inherited definition");
+
+    // Two notices before the error.
+    s.query("CREATE TABLE mp (a int, b int, CONSTRAINT k CHECK (a > 0))").expect("mp");
+    let err =
+        s.query("CREATE TABLE m2 (b int, a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (mp)").expect_err("constraint conflict");
+    assert_eq!(err.code(), "42P17");
+    assert_eq!(err.notices().len(), 2, "{err:?}");
+    assert!(err.notices()[0].message.starts_with("moving and merging column \"b\""));
+    assert!(err.notices()[1].message.starts_with("moving and merging column \"a\""));
+
+    // Savepoint/transaction: notice before error, rollback to savepoint keeps the session usable.
+    s.query("BEGIN").expect("begin");
+    s.query("SAVEPOINT sp").expect("savepoint");
+    let err = s.query("CREATE TABLE m3 (a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (q)").expect_err("conflict");
+    assert_eq!(err.code(), "42P17");
+    assert_eq!(err.notices().len(), 1, "{err:?}");
+    assert_eq!(err.notices()[0].message, "merging column \"a\" with inherited definition");
+    assert_eq!(s.transaction_status(), 'E');
+    s.query("ROLLBACK TO SAVEPOINT sp").expect("rollback to savepoint");
+    assert_eq!(s.transaction_status(), 'T');
+    s.query("COMMIT").expect("commit");
+}
+
+#[test]
 fn copy_to_stdout_returns_data_and_copy_from_stdin_fails() {
     let e = Embedded::new();
     let mut s = e.session();

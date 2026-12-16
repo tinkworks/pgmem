@@ -1749,6 +1749,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             }
         }
     }
+    rewrite_not_null_constraints(&tokens, &sig, &mut drop, &mut replace, &mut insert_after);
     if !drop.contains(&true) && replace.iter().all(Option::is_none) && insert_after.is_empty() {
         return assigned;
     }
@@ -1768,6 +1769,134 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             })
             .collect(),
     )
+}
+
+/// Rewrites Postgres 18's `NOT NULL ... NO INHERIT` forms sqlparser lacks:
+/// - column option `NOT NULL NO INHERIT` → `NOT NULL COMMENT '__pgmem_not_null_no_inherit'`
+///   (the lowering marks the preceding NOT NULL constraint NO INHERIT);
+/// - table/ALTER constraint `[CONSTRAINT name] NOT NULL col [NO INHERIT]` →
+///   `[CONSTRAINT name] CHECK (__pgmem_not_null(col)) [NO INHERIT]`, which the lowering turns
+///   back into `TableConstraintKind::NotNull`.
+fn rewrite_not_null_constraints(
+    tokens: &[sqlparser::tokenizer::Token],
+    sig: &[usize],
+    drop: &mut [bool],
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    use sqlparser::tokenizer::Token;
+    let word = |k: usize, w: &str| is_word(tokens, sig, k, w);
+    let is_word_token = |k: usize| sig.get(k).is_some_and(|&j| matches!(tokens[j], Token::Word(_)));
+    // Column option form: `NOT NULL NO INHERIT`. The table-constraint form has the column name
+    // between NULL and NO INHERIT, so consecutive tokens are unambiguous.
+    for k in 0..sig.len() {
+        if word(k, "NOT") && word(k + 1, "NULL") && word(k + 2, "NO") && word(k + 3, "INHERIT") {
+            if drop[sig[k]] || drop[sig[k + 1]] {
+                continue;
+            }
+            drop[sig[k + 2]] = true;
+            drop[sig[k + 3]] = true;
+            insert_after.entry(sig[k + 1]).or_default().push_str(" COMMENT '__pgmem_not_null_no_inherit'");
+        }
+    }
+    // Table constraint forms; work one statement at a time.
+    let starts: Vec<usize> =
+        std::iter::once(0).chain(sig.iter().enumerate().filter(|&(_, &j)| tokens[j] == Token::SemiColon).map(|(k, _)| k + 1)).collect();
+    let transform = |not_k: usize,
+                     col_k: usize,
+                     drop: &mut [bool],
+                     replace: &mut [Option<&str>],
+                     insert_after: &mut std::collections::HashMap<usize, String>| {
+        replace[sig[not_k]] = Some("CHECK (__pgmem_not_null(");
+        drop[sig[not_k + 1]] = true;
+        insert_after.entry(sig[col_k]).or_default().push_str("))");
+    };
+    for (si, &start) in starts.iter().enumerate() {
+        let end = starts.get(si + 1).map_or(sig.len(), |&n| n.saturating_sub(1));
+        if start >= end {
+            continue;
+        }
+        let create = word(start, "CREATE") && (1..=4).any(|o| word(start + o, "TABLE")) && !word(start + 1, "SCHEMA");
+        if create {
+            // The column definition or PARTITION OF options list: the first top-level `(`.
+            let mut open = None;
+            let mut depth = 0i32;
+            for k in start + 1..end {
+                match tokens[sig[k]] {
+                    Token::LParen if depth == 0 => {
+                        open = Some(k);
+                        break;
+                    }
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    _ => {
+                        if depth == 0 && word(k, "AS") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(open) = open else { continue };
+            let mut depth = 0i32;
+            let mut at_element = true;
+            for k in open + 1..end {
+                match tokens[sig[k]] {
+                    Token::LParen => {
+                        depth += 1;
+                        continue;
+                    }
+                    Token::RParen => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                        continue;
+                    }
+                    Token::Comma if depth == 0 => {
+                        at_element = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if depth != 0 || !at_element {
+                    continue;
+                }
+                at_element = false;
+                if word(k, "CONSTRAINT") && is_word_token(k + 1) && word(k + 2, "NOT") && word(k + 3, "NULL") && is_word_token(k + 4) {
+                    transform(k + 2, k + 4, drop, replace, insert_after);
+                } else if word(k, "NOT") && word(k + 1, "NULL") && is_word_token(k + 2) {
+                    transform(k, k + 2, drop, replace, insert_after);
+                }
+            }
+        } else if word(start, "ALTER") && word(start + 1, "TABLE") {
+            let mut depth = 0i32;
+            for k in start + 2..end {
+                match tokens[sig[k]] {
+                    Token::LParen => {
+                        depth += 1;
+                        continue;
+                    }
+                    Token::RParen => {
+                        depth -= 1;
+                        continue;
+                    }
+                    _ if depth == 0 && word(k, "ADD") => {
+                        let mut p = k + 1;
+                        if word(p, "COLUMN") {
+                            continue;
+                        }
+                        if word(p, "CONSTRAINT") {
+                            p += 2;
+                        }
+                        if word(p, "NOT") && word(p + 1, "NULL") && is_word_token(p + 2) {
+                            transform(p, p + 2, drop, replace, insert_after);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn rewrite_create_database_template(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usize, drop: &mut [bool]) {

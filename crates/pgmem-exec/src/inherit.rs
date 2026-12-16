@@ -26,7 +26,6 @@ pub struct InheritPlan {
     pub constraints: Vec<(String, Inherited)>,
     /// CHECK constraints declared NO INHERIT, by name.
     pub no_inherit: Vec<String>,
-    pub notices: Vec<String>,
 }
 
 fn table_def_error(msg: impl Into<String>) -> SqlError {
@@ -50,6 +49,14 @@ fn conflicts_with_non_inherited(name: &str, what: &str, table: &str) -> SqlError
     SqlError::new(
         code::INVALID_OBJECT_DEFINITION,
         format!("constraint \"{name}\" conflicts with non-inherited constraint on {what} \"{table}\""),
+    )
+}
+
+/// A valid CHECK merging with an inherited NOT VALID one.
+fn conflicts_with_not_valid(name: &str, what: &str, table: &str) -> SqlError {
+    SqlError::new(
+        code::INVALID_OBJECT_DEFINITION,
+        format!("constraint \"{name}\" conflicts with NOT VALID constraint on {what} \"{table}\""),
     )
 }
 
@@ -140,8 +147,9 @@ fn add_parent_column(
     parent: &TableDef,
     pc: &ColumnDef,
     inh: &mut Vec<InhCol>,
-    notices: &mut Vec<String>,
+    notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
+    let inheritable_nn = pc.not_null && !pc.not_null_no_inherit;
     let Some(e) = inh.iter_mut().find(|e| e.col.name == pc.name) else {
         let mut col = pc.clone();
         if col.identity.take().is_some() {
@@ -149,11 +157,21 @@ fn add_parent_column(
         }
         col.missing = Value::Null;
         col.stattarget = None;
-        col.not_null_name = pc.not_null.then(|| not_null_name(parent, pc));
-        inh.push(InhCol { col, count: 1, not_nulls: i16::from(pc.not_null), default_conflict: false, local: false, local_not_null: false });
+        col.not_null = inheritable_nn;
+        col.not_null_no_inherit = false;
+        col.not_null_validated = true;
+        col.not_null_name = inheritable_nn.then(|| not_null_name(parent, pc));
+        inh.push(InhCol {
+            col,
+            count: 1,
+            not_nulls: i16::from(inheritable_nn),
+            default_conflict: false,
+            local: false,
+            local_not_null: false,
+        });
         return Ok(());
     };
-    notices.push(format!("merging multiple inherited definitions of column \"{}\"", pc.name));
+    notices.push(notice(format!("merging multiple inherited definitions of column \"{}\"", pc.name)));
     if e.col.ty != pc.ty || e.col.typmod != pc.typmod {
         return Err(mismatch(format!("inherited column \"{}\" has a type conflict", pc.name)).with_detail(format!(
             "{} versus {}",
@@ -166,7 +184,7 @@ fn add_parent_column(
             .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(pc))));
     }
     e.count += 1;
-    if pc.not_null {
+    if inheritable_nn {
         e.not_nulls += 1;
         if !e.col.not_null {
             e.col.not_null = true;
@@ -197,11 +215,16 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
     }
     e.local = true;
     if local.not_null {
-        e.local_not_null = true;
-        if !e.col.not_null {
-            e.col.not_null = true;
-            e.col.not_null_name = local.not_null_name.clone();
+        if local.not_null_no_inherit && e.not_nulls > 0 {
+            return Err(mismatch(format!("cannot define not-null constraint with NO INHERIT on column \"{}\"", local.name))
+                .with_detail("The column has an inherited not-null constraint."));
         }
+        e.local_not_null = true;
+        e.col.not_null = true;
+        // A locally declared NOT NULL constraint names the child's constraint (its explicit
+        // name, or the child table's default name when unnamed).
+        e.col.not_null_name.clone_from(&local.not_null_name);
+        e.col.not_null_no_inherit = local.not_null_no_inherit;
     }
     if local.default.is_some() {
         e.col.default = local.default;
@@ -235,6 +258,8 @@ fn inherit_checks(catalog: &Catalog, parents: &[Arc<TableDef>], table: &mut Tabl
             }
             let mut copy = c.clone();
             copy.oid = 0;
+            // MergeAttributes copies a parent's NOT VALID check as validated.
+            copy.validated = true;
             table.constraints.push(copy);
             plan.constraints.push((c.name.clone(), Inherited::FROM_PARENT));
         }
@@ -245,14 +270,14 @@ fn inherit_checks(catalog: &Catalog, parents: &[Arc<TableDef>], table: &mut Tabl
 /// `CREATE TABLE ... INHERITS`: puts the parents' columns first (merged with same-named local
 /// columns, which Postgres reports in NOTICEs), then the remaining local columns, and copies the
 /// parents' inheritable CHECK constraints.
-pub(crate) fn merge_columns(b: &Binder, ct: &ir::CreateTable, table: &mut TableDef) -> SqlResult<InheritPlan> {
+pub(crate) fn merge_columns(b: &Binder, ct: &ir::CreateTable, table: &mut TableDef, state: &StatementState) -> SqlResult<InheritPlan> {
     let catalog = b.catalog;
     let parents = resolve_parents(catalog, ct)?;
     let mut plan = InheritPlan { parents: parents.iter().map(|p| p.oid).collect(), ..Default::default() };
     let mut inh: Vec<InhCol> = Vec::new();
     for p in &parents {
         for (_, pc) in p.live_columns() {
-            add_parent_column(catalog, p, pc, &mut inh, &mut plan.notices)?;
+            add_parent_column(catalog, p, pc, &mut inh, &mut state.notices.borrow_mut())?;
         }
     }
     let inherited = inh.len();
@@ -262,14 +287,15 @@ pub(crate) fn merge_columns(b: &Binder, ct: &ir::CreateTable, table: &mut TableD
             appended.push(local);
             continue;
         };
-        plan.notices.push(if pos == i {
+        let message = if pos == i {
             format!("merging column \"{}\" with inherited definition", local.name)
         } else {
             format!(
                 "moving and merging column \"{}\" with inherited definition\nUser-specified column moved to the position of the inherited column.",
                 local.name
             )
-        });
+        };
+        state.notices.borrow_mut().push(notice(message));
         merge_local_column(catalog, &mut inh[pos], local)?;
     }
     for (slot, e) in inh.into_iter().enumerate() {
@@ -299,6 +325,7 @@ pub(crate) fn merge_local_check(
     name: Option<&str>,
     kind: &ir::TableConstraintKind,
     no_inherit: bool,
+    state: &StatementState,
 ) -> SqlResult<bool> {
     let (Some(name), ir::TableConstraintKind::Check(expr)) = (name, kind) else { return Ok(false) };
     let Some((_, inh)) = plan.constraints.iter_mut().find(|(n, _)| n == name) else { return Ok(false) };
@@ -309,12 +336,12 @@ pub(crate) fn merge_local_check(
         return Err(conflicts_with_inherited(name, &table.name));
     }
     inh.local = true;
-    plan.notices.push(format!("merging constraint \"{name}\" with inherited definition"));
+    state.notices.borrow_mut().push(notice(format!("merging constraint \"{name}\" with inherited definition")));
     Ok(true)
 }
 
 /// Records a created table's inheritance state; returns the plan's NOTICEs.
-pub(crate) fn apply_plan(cat: &mut Catalog, oid: Oid, plan: InheritPlan) -> Vec<Notice> {
+pub(crate) fn apply_plan(cat: &mut Catalog, oid: Oid, plan: InheritPlan) {
     if !plan.parents.is_empty() {
         cat.set_inherit_parents(oid, plan.parents);
     }
@@ -324,7 +351,7 @@ pub(crate) fn apply_plan(cat: &mut Catalog, oid: Oid, plan: InheritPlan) -> Vec<
     for (slot, v) in plan.not_nulls {
         cat.set_not_null_inheritance(oid, slot, v);
     }
-    let Some(table) = cat.table_by_oid(oid).cloned() else { return Vec::new() };
+    let Some(table) = cat.table_by_oid(oid).cloned() else { return };
     let con_oid = |name: &str| table.constraints.iter().find(|c| c.name == name).map(|c| c.oid);
     for (name, v) in plan.constraints {
         if let Some(o) = con_oid(&name) {
@@ -336,7 +363,6 @@ pub(crate) fn apply_plan(cat: &mut Catalog, oid: Oid, plan: InheritPlan) -> Vec<
             cat.set_no_inherit(o, true);
         }
     }
-    plan.notices.into_iter().map(notice).collect()
 }
 
 fn notice(message: String) -> Notice {
@@ -522,7 +548,7 @@ pub(crate) fn alter(
         if c.timing.no_inherit && txn.catalog().is_partitioned(table.oid) {
             return Err(no_inherit_on_partitioned(&table.name));
         }
-        if merge_added_check(txn, &table, c.name.as_deref(), expr, c.timing.no_inherit, state)? {
+        if merge_added_check(txn, &table, c.name.as_deref(), expr, c.timing.no_inherit, c.timing.not_valid, state)? {
             return Ok(current.clone());
         }
     }
@@ -534,25 +560,47 @@ pub(crate) fn alter(
                 return Err(table_def_error("constraint must be validated on child tables too"));
             }
         } else if has_children {
+            // Postgres adds (or merges) the constraint on this table before refusing an ONLY
+            // action that would have to reach its children: duplicate names and NOT NULL
+            // conflicts are reported first.
+            if matches!(action, A::AddConstraint(_)) {
+                let snapshot = txn.catalog().clone();
+                let table = snapshot.table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
+                let b = Binder::new(&snapshot, &[]);
+                crate::bind::bind_alter_table(&b, &table, action, false, state)?;
+            }
             check_only(action)?;
         }
     }
     alter_tree(txn, current, action, !only, env, state)
 }
 
-/// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK copies: the
-/// check is not validated yet and at least one inheritance child or partition has a copy.
+/// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK or NOT NULL
+/// copies: the constraint is not validated yet and at least one child or partition has a copy.
 fn validate_only_needs_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
-    let Some(con) = table.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) else {
+    if let Some(con) = table.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) {
+        if con.validated {
+            return false;
+        }
+        let inherited = |child: &TableDef| {
+            child.constraints.iter().any(|c| {
+                c.name == name
+                    && matches!(c.kind, ConstraintKind::Check { .. })
+                    && catalog.table_constraint_inheritance(child.oid, c).count > 0
+            })
+        };
+        return catalog.partitions(table.oid).iter().any(|(child, _)| inherited(child))
+            || catalog.inherit_children(table.oid).iter().filter_map(|oid| catalog.table_by_oid(*oid)).any(|child| inherited(child));
+    }
+    let Some((_, col)) = table.live_columns().find(|(_, c)| c.not_null && not_null_name(table, c) == name) else {
         return false;
     };
-    if con.validated {
+    if col.not_null_validated || col.not_null_no_inherit {
         return false;
     }
+    let column = col.name.clone();
     let inherited = |child: &TableDef| {
-        child.constraints.iter().any(|c| {
-            c.name == name && matches!(c.kind, ConstraintKind::Check { .. }) && catalog.table_constraint_inheritance(child.oid, c).count > 0
-        })
+        child.live_columns().any(|(slot, c)| c.name == column && c.not_null && catalog.not_null_inheritance(child.oid, slot).count > 0)
     };
     catalog.partitions(table.oid).iter().any(|(child, _)| inherited(child))
         || catalog.inherit_children(table.oid).iter().filter_map(|oid| catalog.table_by_oid(*oid)).any(|child| inherited(child))
@@ -567,6 +615,7 @@ fn merge_added_check(
     name: Option<&str>,
     expr: &ir::Expr,
     no_inherit: bool,
+    not_valid: bool,
     state: &StatementState,
 ) -> SqlResult<bool> {
     let catalog = txn.catalog();
@@ -577,6 +626,9 @@ fn merge_added_check(
     }
     if no_inherit {
         return Err(conflicts_with_inherited(&existing.name, &table.name));
+    }
+    if !not_valid && !existing.validated {
+        return Err(conflicts_with_not_valid(&existing.name, "relation", &table.name));
     }
     inh.local = true;
     txn.catalog_mut().set_constraint_inheritance(existing.oid, inh);
@@ -638,7 +690,9 @@ fn check_only(action: &A) -> SqlResult<()> {
         A::RenameConstraint { old, .. } => {
             Err(table_def_error(format!("inherited constraint \"{old}\" must be renamed in child tables too")))
         }
-        A::AddConstraint(c) if matches!(c.kind, ir::TableConstraintKind::Check(_)) && !c.timing.no_inherit => {
+        A::AddConstraint(c)
+            if matches!(c.kind, ir::TableConstraintKind::Check(_) | ir::TableConstraintKind::NotNull(_)) && !c.timing.no_inherit =>
+        {
             Err(table_def_error("constraint must be added to child tables too"))
         }
         _ => Ok(()),
@@ -677,6 +731,18 @@ fn alter_tree_with(
     {
         txn.catalog_mut().set_no_inherit(con.oid, true);
     }
+    if let A::AddConstraint(c) = action
+        && let ir::TableConstraintKind::NotNull(column) = &c.kind
+        && let Some(slot) = before.column_index(column)
+        && before.columns[slot].not_null
+        && after.column(column).is_some_and(|x| x.not_null)
+    {
+        let mut inh = txn.catalog().not_null_inheritance(before.oid, slot);
+        if inh.count > 0 && !inh.local {
+            inh.local = true;
+            txn.catalog_mut().set_not_null_inheritance(before.oid, slot, inh);
+        }
+    }
     if let A::DropColumn { name, .. } = action
         && let Some(slot) = before.column_index(name)
     {
@@ -712,11 +778,42 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         A::AddConstraint(c) if matches!(c.kind, ir::TableConstraintKind::Check(_)) && !c.timing.no_inherit => {
             add_check(txn, s, c, env, state)
         }
+        A::AddConstraint(c)
+            if let ir::TableConstraintKind::NotNull(column) = &c.kind
+                && !c.timing.no_inherit =>
+        {
+            if s.before.column(column).is_some_and(|before| before.not_null) {
+                return Ok(());
+            }
+            add_not_null(txn, s, c, column, env, state)
+        }
         A::DropConstraint { name, cascade, .. } => drop_check(txn, s, name, *cascade, env, state),
         A::ValidateConstraint { name } => validate_check(txn, s, name, env, state),
-        A::SetNotNull { column } if s.recurse => set_not_null(txn, s, column, env, state),
-        A::DropNotNull { column } => drop_not_null(txn, s, column, env, state),
+        A::SetNotNull { column } if s.recurse && !s.before.column(column).is_some_and(|before| before.not_null) => {
+            set_not_null(txn, s, column, env, state)
+        }
+        A::DropNotNull { column } if s.before.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit) => {
+            drop_not_null(txn, s, column, env, state)
+        }
         A::RenameConstraint { old, .. } => {
+            if let Some((_, pcol)) = s.before.live_columns().find(|(_, c)| c.not_null && not_null_name(s.before, c) == *old) {
+                if pcol.not_null_no_inherit {
+                    return Ok(());
+                }
+                if let Some((cslot, ccol)) = s.child.live_columns().find(|(_, c)| c.name == pcol.name)
+                    && ccol.not_null
+                    && txn.catalog().not_null_inheritance(s.child.oid, cslot).count > 0
+                {
+                    if not_null_name(s.child, ccol) != *old {
+                        return Err(SqlError::new(
+                            code::UNDEFINED_OBJECT,
+                            format!("constraint \"{old}\" for table \"{}\" does not exist", s.child.name),
+                        ));
+                    }
+                    return alter_tree(txn, &q, action, true, env, state).map(|_| ());
+                }
+                return Ok(());
+            }
             let inherited = s.child.constraints.iter().any(|c| c.name == *old && txn.catalog().constraint_inheritance(c.oid).count > 0);
             if inherited { alter_tree(txn, &q, action, true, env, state).map(|_| ()) } else { Ok(()) }
         }
@@ -750,10 +847,22 @@ fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
                 | ir::ColumnConstraintKind::Compression(_)
         )
     });
+    if added.not_null && added.not_null_no_inherit {
+        // A parent's NOT NULL NO INHERIT constraint is not copied: the child column is
+        // nullable (unless the child has its own declaration).
+        c.constraints.retain(|k| !matches!(k.kind, ir::ColumnConstraintKind::NotNull));
+    }
     if let Some(base) = serial {
         c.ty.name = base.to_owned();
         let timing = ir::ConstraintTiming::default();
-        c.constraints.push(ir::ColumnConstraint { name: None, kind: ir::ColumnConstraintKind::NotNull, timing, reloptions: Vec::new() });
+        if !added.not_null_no_inherit {
+            c.constraints.push(ir::ColumnConstraint {
+                name: None,
+                kind: ir::ColumnConstraintKind::NotNull,
+                timing,
+                reloptions: Vec::new(),
+            });
+        }
         if let Some(d) = &added.default {
             c.constraints.push(ir::ColumnConstraint {
                 name: None,
@@ -761,6 +870,12 @@ fn child_column(column: &ir::ColumnDef, added: &ColumnDef) -> ir::ColumnDef {
                 timing,
                 reloptions: Vec::new(),
             });
+        }
+    }
+    // An inherited NOT NULL constraint keeps the parent's chosen name.
+    for con in &mut c.constraints {
+        if matches!(con.kind, ir::ColumnConstraintKind::NotNull) && con.name.is_none() {
+            con.name.clone_from(&added.not_null_name);
         }
     }
     c
@@ -822,6 +937,9 @@ fn add_check(txn: &mut Txn, s: &Step, c: &ir::TableConstraint, env: &SessionEnv,
         if txn.catalog().is_no_inherit(existing.oid) {
             return Err(conflicts_with_non_inherited(&added.name, "relation", &s.child.name));
         }
+        if added.validated && !existing.validated {
+            return Err(conflicts_with_not_valid(&added.name, "relation", &s.child.name));
+        }
         let mut inh = txn.catalog().constraint_inheritance(existing.oid);
         inh.count += 1;
         txn.catalog_mut().set_constraint_inheritance(existing.oid, inh);
@@ -838,7 +956,56 @@ fn add_check(txn: &mut Txn, s: &Step, c: &ir::TableConstraint, env: &SessionEnv,
     Ok(())
 }
 
+fn add_not_null(txn: &mut Txn, s: &Step, c: &ir::TableConstraint, column: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let Some(slot) = s.child.column_index(column) else { return Ok(()) };
+    let name = s.after.column(column).map(|col| not_null_name(s.after, col));
+    if s.child.columns[slot].not_null {
+        if s.child.columns[slot].not_null_no_inherit {
+            return Err(conflicts_with_non_inherited(&not_null_name(s.child, &s.child.columns[slot]), "child table", &s.child.name));
+        }
+        let mut inh = txn.catalog().not_null_inheritance(s.child.oid, slot);
+        inh.count += 1;
+        txn.catalog_mut().set_not_null_inheritance(s.child.oid, slot, inh);
+        return Ok(());
+    }
+    let mut child_con = c.clone();
+    child_con.name.clone_from(&name);
+    let q = alter_tree(txn, &s.child.qualified(), &A::AddConstraint(child_con), true, env, state)?;
+    let Some(child) = txn.catalog().table_q(&q).cloned() else { return Ok(()) };
+    if let Some(cslot) = child.column_index(column) {
+        let mut def = (*child).clone();
+        def.columns[cslot].not_null_name.clone_from(&name);
+        txn.catalog_mut().replace_table(&child.qualified(), def);
+        txn.catalog_mut().set_not_null_inheritance(child.oid, cslot, Inherited::FROM_PARENT);
+    }
+    Ok(())
+}
+
 fn drop_check(txn: &mut Txn, s: &Step, name: &str, cascade: bool, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    // A NOT NULL constraint, by name (regular inheritance children).
+    if let Some((_, pcol)) = s.before.live_columns().find(|(_, c)| c.not_null && not_null_name(s.before, c) == name) {
+        if !pcol.not_null_no_inherit
+            && let Some(cslot) = s.child.column_index(&pcol.name)
+        {
+            let child_col = &s.child.columns[cslot];
+            if child_col.not_null {
+                let mut inh = txn.catalog().not_null_inheritance(s.child.oid, cslot);
+                if inh.count > 0 {
+                    if s.recurse && inh.count == 1 && !inh.local {
+                        txn.catalog_mut().set_not_null_inheritance(s.child.oid, cslot, Inherited::default());
+                        let action = A::DropConstraint { name: name.to_owned(), if_exists: false, cascade };
+                        return alter_tree(txn, &s.child.qualified(), &action, true, env, state).map(|_| ());
+                    }
+                    inh.count -= 1;
+                    if !s.recurse {
+                        inh.local = true;
+                    }
+                    txn.catalog_mut().set_not_null_inheritance(s.child.oid, cslot, inh);
+                }
+            }
+        }
+        return Ok(());
+    }
     let Some(dropped) = s.before.constraints.iter().find(|c| c.name == name) else { return Ok(()) };
     if check_expr(dropped).is_none() || txn.catalog().is_no_inherit(dropped.oid) {
         return Ok(());
@@ -865,6 +1032,20 @@ fn validate_check(txn: &mut Txn, s: &Step, name: &str, env: &SessionEnv, state: 
     if !s.recurse {
         return Ok(());
     }
+    // A NOT NULL constraint, by name.
+    if let Some((_, pcol)) = s.before.live_columns().find(|(_, c)| c.not_null && not_null_name(s.before, c) == name) {
+        if pcol.not_null_no_inherit {
+            return Ok(());
+        }
+        if let Some((cslot, ccol)) = s.child.live_columns().find(|(_, c)| c.name == pcol.name)
+            && ccol.not_null
+            && txn.catalog().not_null_inheritance(s.child.oid, cslot).count > 0
+        {
+            let action = A::ValidateConstraint { name: not_null_name(s.child, ccol) };
+            return alter_tree(txn, &s.child.qualified(), &action, true, env, state).map(|_| ());
+        }
+        return Ok(());
+    }
     let Some(parent) = s.before.constraints.iter().find(|c| c.name == name && matches!(c.kind, ConstraintKind::Check { .. })) else {
         return Ok(());
     };
@@ -881,6 +1062,13 @@ fn validate_check(txn: &mut Txn, s: &Step, name: &str, env: &SessionEnv, state: 
 fn set_not_null(txn: &mut Txn, s: &Step, column: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let Some(slot) = s.child.column_index(column) else { return Ok(()) };
     if s.child.columns[slot].not_null {
+        if s.child.columns[slot].not_null_no_inherit {
+            return Err(SqlError::feature_not_supported(format!(
+                "cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"",
+                not_null_name(s.child, &s.child.columns[slot]),
+                s.child.name
+            )));
+        }
         let mut inh = txn.catalog().not_null_inheritance(s.child.oid, slot);
         inh.count += 1;
         txn.catalog_mut().set_not_null_inheritance(s.child.oid, slot, inh);
@@ -945,8 +1133,13 @@ fn check_compatible(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> S
                 format!("child table \"{}\" has different collation for column \"{}\"", child.name, p.name),
             ));
         }
-        if p.not_null && !c.not_null {
-            return Err(mismatch(format!("column \"{}\" in child table \"{}\" must be marked NOT NULL", p.name, child.name)));
+        if p.not_null && !p.not_null_no_inherit {
+            if !c.not_null {
+                return Err(mismatch(format!("column \"{}\" in child table \"{}\" must be marked NOT NULL", p.name, child.name)));
+            }
+            if c.not_null_no_inherit {
+                return Err(conflicts_with_non_inherited(&not_null_name(child, c), "child table", &child.name));
+            }
         }
     }
     for pc in inheritable_checks(catalog, parent) {
@@ -960,6 +1153,9 @@ fn check_compatible(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> S
             }
             Some(c) if catalog.is_no_inherit(c.oid) => {
                 return Err(conflicts_with_non_inherited(&pc.name, "child table", &child.name));
+            }
+            Some(c) if pc.validated && !c.validated => {
+                return Err(conflicts_with_not_valid(&pc.name, "child table", &child.name));
             }
             Some(_) => {}
         }
@@ -981,7 +1177,7 @@ fn adjust_counts(cat: &mut Catalog, child: &TableDef, parent: &TableDef, delta: 
         let Some(slot) = child.column_index(&p.name) else { continue };
         let inh = bump(cat.column_inheritance(child.oid, slot));
         cat.set_column_inheritance(child.oid, slot, inh);
-        if p.not_null && child.columns[slot].not_null {
+        if p.not_null && !p.not_null_no_inherit && child.columns[slot].not_null {
             let inh = bump(cat.not_null_inheritance(child.oid, slot));
             cat.set_not_null_inheritance(child.oid, slot, inh);
         }
@@ -1053,5 +1249,13 @@ pub(crate) fn constraint_flags(catalog: &Catalog, table: Oid, oid: Oid, contype:
             None => catalog.constraint_inheritance(oid),
         }
     };
-    (inh.local, inh.count, contype == 'c' && catalog.is_no_inherit(oid))
+    let no_inherit = match contype {
+        'c' => catalog.is_no_inherit(oid),
+        'n' => conkey
+            .first()
+            .and_then(|a| catalog.table_by_oid(table).and_then(|t| t.columns.get(a - 1).cloned()))
+            .is_some_and(|c| c.not_null_no_inherit),
+        _ => false,
+    };
+    (inh.local, inh.count, no_inherit)
 }

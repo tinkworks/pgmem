@@ -999,3 +999,61 @@ fn altered_domain_rename_updates_type_references() {
         vec!["happy_check|CHECK ((VALUE > 0))"]
     );
 }
+
+/// Domain constraints cannot be marked NO INHERIT (Postgres' wording, SQLSTATE and position).
+#[test]
+fn domain_no_inherit_errors() {
+    let (_db, mut c) = setup();
+    let pos = |e: &postgres::Error| match e.as_db_error().and_then(|d| d.position()) {
+        Some(postgres::error::ErrorPosition::Original(p)) => Some(*p),
+        _ => None,
+    };
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d1 AS int CHECK (VALUE > 0) NO INHERIT"), "42P17");
+    assert_eq!(message(&e), "check constraints for domains cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(25));
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d2 AS int CONSTRAINT c CHECK (VALUE > 0) NO INHERIT"), "42P17");
+    assert_eq!(message(&e), "check constraints for domains cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(25));
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d3 AS int NOT NULL NO INHERIT"), "42P17");
+    assert_eq!(message(&e), "not-null constraints for domains cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(25));
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d4 AS int CONSTRAINT nn NOT NULL NO INHERIT"), "42P17");
+    assert_eq!(message(&e), "not-null constraints for domains cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(25));
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d5 AS int NO INHERIT"), "42601");
+    assert_eq!(message(&e), "syntax error at or near \"NO\"");
+    assert_eq!(pos(&e), Some(25));
+    let e = expect_code(c.batch_execute("CREATE DOMAIN d6 AS int NULL NO INHERIT"), "42601");
+    assert_eq!(message(&e), "syntax error at or near \"NO\"");
+    assert_eq!(pos(&e), Some(30));
+
+    c.batch_execute("CREATE DOMAIN d AS int").expect("domain");
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d ADD CONSTRAINT c NOT NULL NO INHERIT"), "0A000");
+    assert_eq!(message(&e), "NOT NULL constraints cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(42));
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d ADD NOT NULL NO INHERIT"), "0A000");
+    assert_eq!(message(&e), "NOT NULL constraints cannot be marked NO INHERIT");
+    assert_eq!(pos(&e), Some(29));
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d ADD CONSTRAINT c NOT NULL NOT VALID"), "0A000");
+    assert_eq!(message(&e), "NOT NULL constraints cannot be marked NOT VALID");
+    assert_eq!(pos(&e), Some(42));
+    // CHECK constraints accept NO INHERIT and ignore it (domains have no inheritance).
+    c.batch_execute(
+        "ALTER DOMAIN d ADD CONSTRAINT c1 CHECK (VALUE > 0) NO INHERIT;
+         ALTER DOMAIN d ADD CONSTRAINT c2 CHECK (VALUE > 0) NOT VALID NO INHERIT;
+         ALTER DOMAIN d ADD CONSTRAINT c3 CHECK (VALUE > 0) NO INHERIT NOT VALID;",
+    )
+    .expect("check no inherit");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conname, connoinherit::text, convalidated::text, pg_get_constraintdef(oid) FROM pg_constraint
+                      WHERE contypid = 'd'::regtype ORDER BY 1"
+        ),
+        [
+            "c1|false|true|CHECK ((VALUE > 0))",
+            "c2|false|false|CHECK ((VALUE > 0)) NOT VALID",
+            "c3|false|false|CHECK ((VALUE > 0)) NOT VALID",
+        ]
+    );
+}
