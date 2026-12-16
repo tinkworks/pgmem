@@ -313,7 +313,7 @@ impl Session {
             },
         };
         let mut notices = Vec::new();
-        let mut rows = match self.decode_input(o, &data, &cols, &mut notices) {
+        let mut rows = match self.decode_input(o, &data, &cols, &mut notices, &t.name) {
             Ok(rows) => rows,
             Err(e) => {
                 self.pending_notices.extend(notices);
@@ -340,15 +340,25 @@ impl Session {
         Ok(result)
     }
 
-    fn decode_input(&self, o: &Options, data: &[u8], cols: &[(String, Type)], notices: &mut Vec<Notice>) -> SqlResult<Vec<Vec<Cell>>> {
+    fn decode_input(
+        &self,
+        o: &Options,
+        data: &[u8],
+        cols: &[(String, Type)],
+        notices: &mut Vec<Notice>,
+        rel: &str,
+    ) -> SqlResult<Vec<Vec<Cell>>> {
         if o.kind == Kind::Binary {
+            let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
             let mut rows = Vec::new();
-            for raw in copy::read_binary(data, cols.len())? {
+            for (i, raw) in copy::read_binary(data, &names, rel)?.into_iter().enumerate() {
+                let line = i + 1;
                 let mut row = Vec::with_capacity(raw.len());
-                for (f, (_, ty)) in raw.iter().zip(cols) {
+                for (f, (col, ty)) in raw.iter().zip(cols) {
                     row.push(Cell::Value(match f {
                         None => Value::Null,
-                        Some(b) => pgmem_types::decode(b, ty, Format::Binary)?,
+                        Some(b) => pgmem_types::decode(b, ty, Format::Binary)
+                            .map_err(|e| e.with_context(copy::copy_column_only(rel, line, col)))?,
                     }));
                 }
                 rows.push(row);
@@ -358,11 +368,15 @@ impl Session {
         let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
         let mut rows = Vec::new();
         let mut skipped = 0i64;
-        for r in copy::read_text(o, data, &names)? {
+        for r in copy::read_text(o, data, &names, rel)? {
             match decode_row(r.fields, cols) {
                 Ok(row) => rows.push(row),
-                Err(RowError::Row(e)) => return Err(e),
-                Err(RowError::Value(_, _, e)) if !o.ignore_errors => return Err(e),
+                Err(RowError::Row(e)) => {
+                    return Err(e.with_context(copy::copy_line_context(rel, r.line, &r.raw)));
+                }
+                Err(RowError::Value(i, value, e)) if !o.ignore_errors => {
+                    return Err(e.with_context(copy::copy_column_context(rel, r.line, &cols[i].0, &value)));
+                }
                 Err(RowError::Value(i, value, _)) => {
                     skipped += 1;
                     if o.reject_limit.is_some_and(|l| skipped > l) {
@@ -376,8 +390,10 @@ impl Session {
                     }
                     if o.verbosity == Verbosity::Verbose {
                         notices.push(notice(format!(
-                            "skipping row due to data type incompatibility at line {} for column \"{}\": \"{value}\"",
-                            r.line, cols[i].0
+                            "skipping row due to data type incompatibility at line {} for column \"{}\": \"{}\"",
+                            r.line,
+                            cols[i].0,
+                            copy::limit_printout_length(&value)
                         )));
                     }
                 }

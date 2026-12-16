@@ -32,6 +32,17 @@ pub struct Resolved {
     pub ret: Type,
 }
 
+/// Whether a resolved builtin is immutable (may be constant-folded). Operator implementations
+/// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
+/// functions and names absent from that data are not considered immutable.
+pub fn is_immutable(func: &Func) -> bool {
+    if func.name.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
+        crate::catalog_views::builtin_function_immutable(func.name)
+    } else {
+        true
+    }
+}
+
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {
     Func { name, f, strict: true }
 }

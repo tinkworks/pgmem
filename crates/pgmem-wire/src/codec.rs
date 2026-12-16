@@ -291,6 +291,9 @@ impl Writer {
     pub fn error(&mut self, e: &SqlError) {
         let severity = if e.code == "57P01" { "FATAL" } else { "ERROR" };
         let mut extra: Vec<(u8, &str)> = Vec::new();
+        if let Some(c) = e.context() {
+            extra.push((b'W', c));
+        }
         let position = e.position().map(|p| p.to_string());
         if let Some(p) = &position {
             extra.push((b'P', p.as_str()));

@@ -432,6 +432,7 @@ impl Database {
             side: std::cell::RefCell::new(None),
             forked: false,
             outer_savepoints: 0,
+            side_savepoints: std::cell::Cell::new(0),
             uncommitted_enum_types: HashSet::new(),
             uncommitted_enum_values: HashSet::new(),
             cache_resets: Vec::new(),
@@ -682,6 +683,9 @@ pub struct Txn {
     forked: bool,
     /// Savepoints open in the transaction a [`Txn::with_side`] copy was made from.
     outer_savepoints: usize,
+    /// PL/pgSQL exception blocks opened on this transaction before a [`Txn::with_side`]
+    /// copy existed (see [`Txn::side_savepoint`]); they count as subtransaction nesting.
+    side_savepoints: std::cell::Cell<usize>,
     /// Enum types this transaction created outside any savepoint (`uncommitted_enum_types`):
     /// labels added to them outside a savepoint are usable at once.
     uncommitted_enum_types: HashSet<Oid>,
@@ -729,7 +733,8 @@ impl Txn {
                 seq_undo: SeqUndo { db: Arc::clone(&self.db), entries: Vec::new() },
                 side: std::cell::RefCell::new(None),
                 forked: true,
-                outer_savepoints: self.outer_savepoints + self.savepoints.len(),
+                outer_savepoints: self.outer_savepoints + self.savepoints.len() + self.side_savepoints.get(),
+                side_savepoints: std::cell::Cell::new(0),
                 uncommitted_enum_types: self.uncommitted_enum_types.clone(),
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
                 cache_resets: Vec::new(),
@@ -751,7 +756,9 @@ impl Txn {
 
     /// Starts a PL/pgSQL exception block that runs while a statement reads this transaction:
     /// writes functions make in it go to the [`Txn::with_side`] copy, which gets savepoint
-    /// `name` if it exists. Returns whether it did; pass that to [`Txn::side_end`].
+    /// `name` if it exists. Returns whether it did; pass that to [`Txn::side_end`]. A block
+    /// begun before the copy exists is counted as nesting on this transaction, so the copy
+    /// it later creates knows it is in a subtransaction (Postgres' transaction nest level).
     pub fn side_savepoint(&self, name: &str) -> SqlResult<bool> {
         let mut side = self.side.try_borrow_mut().map_err(|_| SqlError::internal("nested write in a function call"))?;
         Ok(match side.as_mut() {
@@ -759,7 +766,10 @@ impl Txn {
                 fork.savepoint(name);
                 true
             }
-            None => false,
+            None => {
+                self.side_savepoints.set(self.side_savepoints.get() + 1);
+                false
+            }
         })
     }
 
@@ -767,20 +777,25 @@ impl Txn {
     /// like the subtransaction Postgres runs the block in.
     pub fn side_end(&self, name: &str, existed: bool, rollback: bool) -> SqlResult<()> {
         let mut side = self.side.try_borrow_mut().map_err(|_| SqlError::internal("nested write in a function call"))?;
-        match side.as_mut() {
-            Some(fork) if existed => {
+        if existed {
+            if let Some(fork) = side.as_mut() {
                 if rollback {
                     fork.rollback_to(name)?;
                 }
-                fork.release(name)
+                fork.release(name)?;
             }
-            // The copy was made inside the block: all of it is the block's.
-            _ if rollback => {
-                side.take();
-                Ok(())
-            }
-            _ => Ok(()),
+            return Ok(());
         }
+        self.side_savepoints.set(self.side_savepoints.get().saturating_sub(1));
+        if rollback {
+            // The copy, if any, was made inside the block: all of it is the block's.
+            side.take();
+            return Ok(());
+        }
+        if let Some(fork) = side.as_mut() {
+            fork.outer_savepoints = fork.outer_savepoints.saturating_sub(1);
+        }
+        Ok(())
     }
 
     /// Takes over the changes functions made through [`Txn::with_side`].
@@ -874,9 +889,15 @@ impl Txn {
         self.started
     }
 
+    /// How many subtransactions below the top-level transaction this is (Postgres'
+    /// `GetCurrentTransactionNestLevel() - 1`).
+    fn subtransaction_depth(&self) -> usize {
+        self.outer_savepoints + self.savepoints.len() + self.side_savepoints.get()
+    }
+
     /// Whether a savepoint (subtransaction) is currently open.
     pub fn in_subtransaction(&self) -> bool {
-        self.outer_savepoints + self.savepoints.len() > 0
+        self.subtransaction_depth() > 0
     }
 
     /// Allowed only before the first statement (`SET TRANSACTION ISOLATION LEVEL`).
@@ -1071,7 +1092,7 @@ impl Txn {
     /// later added to the type at top level are safe to use before commit.
     pub fn created_enum_type(&mut self, type_oid: Oid) {
         self.settle();
-        if self.outer_savepoints + self.savepoints.len() == 0 {
+        if self.subtransaction_depth() == 0 {
             self.uncommitted_enum_types.insert(type_oid);
         }
     }
@@ -1081,7 +1102,7 @@ impl Txn {
     /// is open.
     pub fn added_enum_value(&mut self, type_oid: Oid, label_oid: Oid) {
         self.settle();
-        if self.outer_savepoints + self.savepoints.len() == 0 && self.uncommitted_enum_types.contains(&type_oid) {
+        if self.subtransaction_depth() == 0 && self.uncommitted_enum_types.contains(&type_oid) {
             return;
         }
         self.uncommitted_enum_values.insert(label_oid);

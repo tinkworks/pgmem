@@ -1144,6 +1144,139 @@ pub enum Validation {
     },
 }
 
+/// `ALTER TABLE ... ADD COLUMN`.
+fn add_column_action(
+    b: &Binder,
+    table: &TableDef,
+    mut def: TableDef,
+    if_not_exists: bool,
+    column: &ir::ColumnDef,
+    has_rows: bool,
+    state: &crate::eval::StatementState,
+) -> SqlResult<AlterOutcome> {
+    let tname = table.name.clone();
+    if def.column_index(&column.name).is_some() {
+        if if_not_exists {
+            return Ok(AlterOutcome::Nothing);
+        }
+        return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
+    }
+    // Analyze the column through a one-column CREATE TABLE to reuse all the rules (a
+    // generation expression is checked against the whole table afterwards).
+    let mut probe_column = column.clone();
+    let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
+        ir::ColumnConstraintKind::Generated { expr, kind } => {
+            let mut expr = expr.clone();
+            normalize_generated_expr(&tname, &mut expr);
+            Some((expr, *kind))
+        }
+        _ => None,
+    });
+    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
+    let ct = ir::CreateTable {
+        name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
+        if_not_exists: false,
+        temporary: false,
+        columns: vec![probe_column],
+        constraints: vec![],
+        as_query: None,
+        options: ir::CreateTableOptions::default(),
+    };
+    let probe = bind_create_table(b, &ct, state, false)?.ok_or_else(|| SqlError::internal("ALTER TABLE ADD COLUMN analysis"))?;
+    let mut col = probe.table.columns.into_iter().next().ok_or_else(|| SqlError::internal("no column"))?;
+    if col.not_null && col.not_null_no_inherit && b.catalog.is_partitioned(def.oid) {
+        return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
+    }
+    let column_extra: Vec<String> = column.constraints.iter().filter_map(|c| c.name.clone()).collect();
+    if col.not_null {
+        if let Some(name) = &col.not_null_name {
+            let mut collisions = column_extra.iter().filter(|n| *n != name).cloned().collect::<Vec<_>>();
+            collisions.extend(def.constraints.iter().map(|c| c.name.clone()));
+            collisions.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
+            if collisions.contains(name) {
+                return Err(SqlError::new(
+                    code::DUPLICATE_OBJECT,
+                    format!("constraint \"{name}\" for relation \"{tname}\" already exists"),
+                ));
+            }
+        } else {
+            let mut occupied: Vec<String> = column_extra;
+            occupied.extend(def.constraints.iter().map(|c| c.name.clone()));
+            occupied.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
+            let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &col.name, &mut occupied);
+            col.not_null_name = Some(name);
+        }
+    }
+    if generated.is_some() && col.default.is_some() {
+        return Err(SqlError::syntax(format!(
+            "both default and generation expression specified for column \"{}\" of table \"{tname}\"",
+            col.name
+        )));
+    }
+    if let Some((expr, kind)) = &generated {
+        col.generated = Some(expr.clone());
+        col.generated_kind = *kind;
+    }
+    let mut sequences = probe.sequences;
+    for s in &mut sequences {
+        s.name = s.name.replacen(&format!("{tname}__pgmem_add"), &tname, 1);
+        s.owned_by = Some((tname.clone(), col.name.clone()));
+        if let Some(ir::Expr::Function(f)) = &mut col.default
+            && f.name.base() == "nextval"
+        {
+            **f = nextval_call(&s.schema, &s.name);
+        }
+    }
+    // Existing rows read the new column as its default when the default is a constant
+    // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
+    // column is evaluated when read, unless NOT NULL must be checked on existing rows.
+    let generated_needs_rewrite = generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
+    let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite;
+    if !needs_rewrite && let Some(d) = &col.default {
+        let empty = Level::new(Scope::default());
+        let ctx = Ctx::new(&empty);
+        let (e, t) = b.bind_expr(d, &ctx)?;
+        let e = super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?;
+        // A partitioned table holds no rows of its own: only its partitions get the fast
+        // default (the ALTER recurses into them).
+        if let crate::plan::Expr::Const(v) = e
+            && !b.catalog.is_partitioned(def.oid)
+        {
+            col.missing = v;
+        }
+    }
+    if col.not_null && col.missing.is_null() && has_rows && !needs_rewrite {
+        return Err(SqlError::new(
+            code::NOT_NULL_VIOLATION,
+            format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
+        ));
+    }
+    if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
+        def.has_toast_relation = true;
+    }
+    def.columns.push(col);
+    let slot = def.columns.len() - 1;
+    check_generated(b, &def, slot)?;
+    let mut taken = Vec::new();
+    for con in &column.constraints {
+        let kind = match &con.kind {
+            ir::ColumnConstraintKind::PrimaryKey => ir::TableConstraintKind::PrimaryKey(vec![column.name.clone()]),
+            ir::ColumnConstraintKind::Unique { nulls_not_distinct } => {
+                ir::TableConstraintKind::Unique { columns: vec![column.name.clone()], nulls_not_distinct: *nulls_not_distinct }
+            }
+            ir::ColumnConstraintKind::Check(e) => ir::TableConstraintKind::Check(e.clone()),
+            ir::ColumnConstraintKind::References(r) => {
+                ir::TableConstraintKind::ForeignKey { columns: vec![column.name.clone()], references: r.clone() }
+            }
+            _ => continue,
+        };
+        add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
+    }
+    let validate =
+        if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
+    Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
+}
+
 pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
@@ -1163,130 +1296,7 @@ pub fn bind_alter_table(
             Err(SqlError::internal("ATTACH / DETACH PARTITION, [NO] INHERIT and SET / RESET are applied by the executor"))
         }
         ir::AlterTableAction::AddColumn { if_not_exists, column } => {
-            if def.column_index(&column.name).is_some() {
-                if *if_not_exists {
-                    return Ok(AlterOutcome::Nothing);
-                }
-                return Err(SqlError::new(
-                    code::DUPLICATE_COLUMN,
-                    format!("column \"{}\" of relation \"{tname}\" already exists", column.name),
-                ));
-            }
-            // Analyze the column through a one-column CREATE TABLE to reuse all the rules (a
-            // generation expression is checked against the whole table afterwards).
-            let mut probe_column = column.clone();
-            let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
-                ir::ColumnConstraintKind::Generated { expr, kind } => {
-                    let mut expr = expr.clone();
-                    normalize_generated_expr(&tname, &mut expr);
-                    Some((expr, *kind))
-                }
-                _ => None,
-            });
-            probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
-            let ct = ir::CreateTable {
-                name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
-                if_not_exists: false,
-                temporary: false,
-                columns: vec![probe_column],
-                constraints: vec![],
-                as_query: None,
-                options: ir::CreateTableOptions::default(),
-            };
-            let probe = bind_create_table(b, &ct, state, false)?.ok_or_else(|| SqlError::internal("ALTER TABLE ADD COLUMN analysis"))?;
-            let mut col = probe.table.columns.into_iter().next().ok_or_else(|| SqlError::internal("no column"))?;
-            if col.not_null && col.not_null_no_inherit && b.catalog.is_partitioned(def.oid) {
-                return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
-            }
-            let column_extra: Vec<String> = column.constraints.iter().filter_map(|c| c.name.clone()).collect();
-            if col.not_null {
-                if let Some(name) = &col.not_null_name {
-                    let mut collisions = column_extra.iter().filter(|n| *n != name).cloned().collect::<Vec<_>>();
-                    collisions.extend(def.constraints.iter().map(|c| c.name.clone()));
-                    collisions.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
-                    if collisions.contains(name) {
-                        return Err(SqlError::new(
-                            code::DUPLICATE_OBJECT,
-                            format!("constraint \"{name}\" for relation \"{tname}\" already exists"),
-                        ));
-                    }
-                } else {
-                    let mut occupied: Vec<String> = column_extra;
-                    occupied.extend(def.constraints.iter().map(|c| c.name.clone()));
-                    occupied.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
-                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &col.name, &mut occupied);
-                    col.not_null_name = Some(name);
-                }
-            }
-            if generated.is_some() && col.default.is_some() {
-                return Err(SqlError::syntax(format!(
-                    "both default and generation expression specified for column \"{}\" of table \"{tname}\"",
-                    col.name
-                )));
-            }
-            if let Some((expr, kind)) = &generated {
-                col.generated = Some(expr.clone());
-                col.generated_kind = *kind;
-            }
-            let mut sequences = probe.sequences;
-            for s in &mut sequences {
-                s.name = s.name.replacen(&format!("{tname}__pgmem_add"), &tname, 1);
-                s.owned_by = Some((tname.clone(), col.name.clone()));
-                if let Some(ir::Expr::Function(f)) = &mut col.default
-                    && f.name.base() == "nextval"
-                {
-                    **f = nextval_call(&s.schema, &s.name);
-                }
-            }
-            // Existing rows read the new column as its default when the default is a constant
-            // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
-            // column is evaluated when read, unless NOT NULL must be checked on existing rows.
-            let generated_needs_rewrite =
-                generated.as_ref().is_some_and(|(_, kind)| *kind == pgmem_ir::GeneratedKind::Stored || col.not_null);
-            let needs_rewrite = col.default.as_ref().is_some_and(|d| !is_constant_expr(d)) || generated_needs_rewrite;
-            if !needs_rewrite && let Some(d) = &col.default {
-                let empty = Level::new(Scope::default());
-                let ctx = Ctx::new(&empty);
-                let (e, t) = b.bind_expr(d, &ctx)?;
-                let e = super::coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?;
-                // A partitioned table holds no rows of its own: only its partitions get the fast
-                // default (the ALTER recurses into them).
-                if let crate::plan::Expr::Const(v) = e
-                    && !b.catalog.is_partitioned(def.oid)
-                {
-                    col.missing = v;
-                }
-            }
-            if col.not_null && col.missing.is_null() && has_rows && !needs_rewrite {
-                return Err(SqlError::new(
-                    code::NOT_NULL_VIOLATION,
-                    format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
-                ));
-            }
-            if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
-                def.has_toast_relation = true;
-            }
-            def.columns.push(col);
-            let slot = def.columns.len() - 1;
-            check_generated(b, &def, slot)?;
-            let mut taken = Vec::new();
-            for con in &column.constraints {
-                let kind = match &con.kind {
-                    ir::ColumnConstraintKind::PrimaryKey => ir::TableConstraintKind::PrimaryKey(vec![column.name.clone()]),
-                    ir::ColumnConstraintKind::Unique { nulls_not_distinct } => {
-                        ir::TableConstraintKind::Unique { columns: vec![column.name.clone()], nulls_not_distinct: *nulls_not_distinct }
-                    }
-                    ir::ColumnConstraintKind::Check(e) => ir::TableConstraintKind::Check(e.clone()),
-                    ir::ColumnConstraintKind::References(r) => {
-                        ir::TableConstraintKind::ForeignKey { columns: vec![column.name.clone()], references: r.clone() }
-                    }
-                    _ => continue,
-                };
-                add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
-            }
-            let validate =
-                if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
-            Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
+            add_column_action(b, table, def, *if_not_exists, column, has_rows, state)
         }
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
             let Some(slot) = def.column_index(name) else {
@@ -1479,6 +1489,39 @@ pub fn bind_alter_table(
             if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
                     .with_hint(format!("You might need to specify \"USING {column}::{}\".", t.name())));
+            }
+            // Postgres transforms and coerces the USING expression during parse analysis,
+            // even when the table has no rows. Subqueries are not allowed in transform
+            // expressions.
+            if let Some(u) = using {
+                let mut subquery: Option<String> = None;
+                u.walk(&mut |node| {
+                    if subquery.is_none()
+                        && (matches!(
+                            node,
+                            ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)
+                        ) || matches!(node, ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(_), .. }))
+                    {
+                        subquery = Some(format!("{node:?}"));
+                    }
+                });
+                if let Some(key) = subquery {
+                    return Err(SqlError::feature_not_supported("cannot use subquery in transform expression")
+                        .about(pgmem_types::ErrorRef::Subquery(key)));
+                }
+                let level = Level::new(physical_scope(&def, &def.name));
+                let ctx = Ctx::new(&level);
+                let (e, ut) = b.bind_expr(u, &ctx)?;
+                if crate::cast::cast_context(&ut, &t).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
+                    && crate::usercast::find(b.catalog, &ut, &t, crate::cast::CoercionContext::Assignment).is_none()
+                {
+                    return Err(SqlError::datatype_mismatch(format!(
+                        "result of USING clause for column \"{column}\" cannot be cast automatically to type {}",
+                        t.name()
+                    ))
+                    .with_hint("You might need to add an explicit cast."));
+                }
+                super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;

@@ -10,9 +10,17 @@ fn copy_out(c: &mut postgres::Client, sql: &str) -> String {
 }
 
 fn copy_in(c: &mut postgres::Client, sql: &str, data: &str) -> Result<u64, postgres::Error> {
+    copy_in_bytes(c, sql, data.as_bytes())
+}
+
+fn copy_in_bytes(c: &mut postgres::Client, sql: &str, data: &[u8]) -> Result<u64, postgres::Error> {
     let mut w = c.copy_in(sql)?;
-    w.write_all(data.as_bytes()).expect("write copy data");
+    w.write_all(data).expect("write copy data");
     w.finish()
+}
+
+fn copy_context(e: &postgres::Error) -> Option<&str> {
+    e.as_db_error().and_then(|d| d.where_())
 }
 
 #[test]
@@ -170,6 +178,64 @@ fn errors() {
     expect_code(c.batch_execute("SELECT 1"), "25P02");
     c.batch_execute("ROLLBACK").expect("rollback");
     assert_eq!(texts(&mut c, "SELECT count(*) FROM t"), [[Some("0".into())]]);
+}
+
+#[test]
+fn copy_from_error_context() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE mood AS ENUM ('red', 'blue'); CREATE TABLE t (a int, b text, m mood)").expect("setup");
+    let cases = [
+        ("COPY t FROM STDIN", "x\tb\tred\n", "22P02", "COPY t, line 1, column a: \"x\""),
+        ("COPY t FROM STDIN", "1\tb\tred\n2\tb\tgreen\n", "22P02", "COPY t, line 2, column m: \"green\""),
+        ("COPY t FROM STDIN (FORMAT csv)", "1,b,\"bad\"\n", "22P02", "COPY t, line 1, column m: \"bad\""),
+        ("COPY t FROM STDIN", "1\tb\tgre\\nen\n", "22P02", "COPY t, line 1, column m: \"gre\nen\""),
+        ("COPY t FROM STDIN", "1\tb\tgre\"en\n", "22P02", "COPY t, line 1, column m: \"gre\"en\""),
+        ("COPY t FROM STDIN", "1\tb\tred\textra\n", "22P04", "COPY t, line 1: \"1\tb\tred\textra\""),
+        ("COPY t FROM STDIN", "1\n", "22P04", "COPY t, line 1: \"1\""),
+        ("COPY t FROM STDIN (FORMAT csv)", "1,\"open\n", "22P04", "COPY t, line 1: \"1,\"open\n\""),
+        ("COPY t (a) FROM STDIN (FORMAT csv, HEADER match)", "b\n1\n", "22P04", "COPY t, line 1: \"b\""),
+        ("COPY t FROM STDIN (FORMAT csv, HEADER)", "a,b,m\n1,\"a\nb\",red\n2,b,green\n", "22P02", "COPY t, line 4, column m: \"green\""),
+        ("COPY t FROM STDIN (DELIMITER '|', NULL 'NULL')", "1|b|green\n", "22P02", "COPY t, line 1, column m: \"green\""),
+        ("COPY t (b, a, m) FROM STDIN", "b\tx\tred\n", "22P02", "COPY t, line 1, column a: \"x\""),
+        ("COPY public.t FROM STDIN", "x\tb\tred\n", "22P02", "COPY t, line 1, column a: \"x\""),
+    ];
+    for (sql, data, code, context) in cases {
+        let e = expect_code(copy_in(&mut c, sql, data), code);
+        assert_eq!(copy_context(&e), Some(context), "{sql}");
+    }
+    let long = "x".repeat(120);
+    let e = expect_code(copy_in(&mut c, "COPY t FROM STDIN", &format!("1\tb\t{long}\n")), "22P02");
+    assert_eq!(copy_context(&e), Some(format!("COPY t, line 1, column m: \"{}...\"", "x".repeat(100)).as_str()));
+    let e = expect_code(copy_in_bytes(&mut c, "COPY t FROM STDIN", b"1\t\xff\tred\n"), "22021");
+    assert_eq!(copy_context(&e), Some("COPY t, line 1"));
+    // Binary format names the column without the field's value.
+    let row = |count: i16, fields: &[Option<&[u8]>]| -> Vec<u8> {
+        let mut out = count.to_be_bytes().to_vec();
+        for f in fields {
+            match f {
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    out.extend_from_slice(&i32::try_from(b.len()).expect("field length").to_be_bytes());
+                    out.extend_from_slice(b);
+                }
+            }
+        }
+        out
+    };
+    let mut binary = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    binary.extend(row(3, &[Some(&1i32.to_be_bytes()), Some(b"b"), Some(b"green")]));
+    binary.extend_from_slice(&(-1i16).to_be_bytes());
+    let e = expect_code(copy_in_bytes(&mut c, "COPY t FROM STDIN (FORMAT binary)", &binary), "22P02");
+    assert_eq!(copy_context(&e), Some("COPY t, line 1, column m"));
+    let mut binary = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    binary.extend(row(3, &[Some(&1i32.to_be_bytes()), Some(b"b"), Some(b"red")]));
+    binary.extend(row(1, &[Some(&2i32.to_be_bytes())]));
+    binary.extend_from_slice(&(-1i16).to_be_bytes());
+    let e = expect_code(copy_in_bytes(&mut c, "COPY t FROM STDIN (FORMAT binary)", &binary), "22P04");
+    assert_eq!(copy_context(&e), Some("COPY t, line 2"));
+    // COPY TO does not attach a context to query errors.
+    let e = expect_code(c.copy_out("COPY (SELECT 1 / 0) TO STDOUT").map(|_| ()), "22012");
+    assert_eq!(copy_context(&e), None);
 }
 
 #[test]

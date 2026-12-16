@@ -319,6 +319,11 @@ impl DbError {
         self.0.fields.hint.as_deref()
     }
 
+    /// Where the error happened (`W` in ErrorResponse), e.g. a COPY row.
+    pub fn context(&self) -> Option<&str> {
+        self.0.fields.context.as_deref()
+    }
+
     /// The schema of the object an integrity error is about.
     pub fn schema(&self) -> Option<&str> {
         self.0.fields.schema.as_deref()
@@ -352,5 +357,16 @@ impl From<SqlError> for DbError {
     fn from(e: SqlError) -> Self {
         let fields = e.fields().cloned().unwrap_or_default();
         DbError(Box::new(ErrorParts { code: e.code.to_owned(), message: e.message, fields, notices: Vec::new() }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_error_keeps_the_context_field() {
+        let err: DbError = SqlError::new("22P02", "invalid input syntax").with_context("COPY t, line 1, column a: \"x\"").into();
+        assert_eq!(err.context(), Some("COPY t, line 1, column a: \"x\""));
     }
 }

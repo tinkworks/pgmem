@@ -13,12 +13,14 @@ pub struct SqlError {
     fields: Option<Box<ErrorFields>>,
 }
 
-/// Optional ErrorResponse fields: DETAIL, HINT, and the object fields Postgres attaches to
-/// integrity errors (`s`chema, `t`able, `c`olumn, constraint `n`ame).
+/// Optional ErrorResponse fields: DETAIL, HINT, CONTEXT, and the object fields Postgres attaches
+/// to integrity errors (`s`chema, `t`able, `c`olumn, constraint `n`ame).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorFields {
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// Where the error happened (`W`): e.g. `COPY t, line 1, column a: "x"`.
+    pub context: Option<String>,
     pub schema: Option<String>,
     pub table: Option<String>,
     pub column: Option<String>,
@@ -59,6 +61,8 @@ pub enum ErrorRef {
     /// An expression, by its [`node_key`]: where it starts in the text (an expression's
     /// position is where it starts, whatever its operator or function).
     Expr(String),
+    /// A subquery expression, by its Debug text (too long for [`node_key`]): where it starts.
+    Subquery(String),
     /// The reference as seen in the clause `.0` of the statement (`WHERE`, `HAVING`, ...),
     /// including inside its subqueries.
     InClause(&'static str, Box<ErrorRef>),
@@ -99,7 +103,8 @@ impl ErrorRef {
             | ErrorRef::Type(_)
             | ErrorRef::LockTarget(_)
             | ErrorRef::ValuesItem(..)
-            | ErrorRef::Expr(_) => false,
+            | ErrorRef::Expr(_)
+            | ErrorRef::Subquery(_) => false,
             ErrorRef::InClause(_, inner) | ErrorRef::Keyed(inner, _) | ErrorRef::Nth(inner, _) => inner.needs_unique(),
             ErrorRef::Within(_, child) => child.needs_unique(),
             ErrorRef::Operand(..) => false,
@@ -203,6 +208,10 @@ impl SqlError {
         self.fields().and_then(|f| f.hint.as_deref())
     }
 
+    pub fn context(&self) -> Option<&str> {
+        self.fields().and_then(|f| f.context.as_deref())
+    }
+
     /// The 1-based character offset into the query string the error points at.
     pub fn position(&self) -> Option<u32> {
         self.fields().and_then(|f| f.position)
@@ -266,6 +275,11 @@ impl SqlError {
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.fields_mut().hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_context(mut self, context: impl Into<String>) -> Self {
+        self.fields_mut().context = Some(context.into());
         self
     }
 
