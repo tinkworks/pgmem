@@ -1843,10 +1843,18 @@ pub fn builtin_cast_by_oid(o: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// The builtin `pg_cast` row OID from type OID `source` to `target`.
+pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
+    PG_CAST_DATA.lines().find_map(|l| {
+        let mut f = l.split('\t');
+        let oid = f.next()?.parse::<u32>().ok()?;
+        let s = f.next()?.parse::<u32>().ok()?;
+        let t = f.next()?.parse::<u32>().ok()?;
+        (s == source && t == target).then_some(oid)
+    })
+}
+
 /// Whether Postgres has a builtin `pg_cast` row from type OID `source` to `target`.
 pub fn builtin_cast_exists(source: u32, target: u32) -> bool {
-    PG_CAST_DATA.lines().any(|l| {
-        let mut f = l.split('\t').skip(1);
-        f.next().and_then(|v| v.parse().ok()) == Some(source) && f.next().and_then(|v| v.parse().ok()) == Some(target)
-    })
+    builtin_cast_oid(source, target).is_some()
 }

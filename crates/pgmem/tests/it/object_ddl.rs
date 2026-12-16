@@ -411,3 +411,64 @@ fn pg_cast_builtin_rows_and_object_addresses() {
     );
     assert_eq!(rows(&mut c, "SELECT pg_describe_object('pg_cast'::regclass, 1, 0) IS NULL"), [["t"]]);
 }
+
+/// DROP FUNCTION's cast dependency names the cast types and the function signature as
+/// `format_type_be` does: qualified when off the search path, bare when visible.
+#[test]
+fn drop_function_cast_dependency_detail() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA cs;
+         CREATE TYPE cs.ty AS ENUM ('a');
+         CREATE FUNCTION cs.fn(cs.ty) RETURNS int LANGUAGE sql AS 'select 1';
+         CREATE CAST (cs.ty AS int) WITH FUNCTION cs.fn(cs.ty)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP FUNCTION cs.fn(cs.ty)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function cs.fn(cs.ty) because other objects depend on it");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("cast from cs.ty to integer depends on function cs.fn(cs.ty)"));
+    c.batch_execute("SET search_path = cs, public").expect("search_path");
+    let e = expect_code(c.batch_execute("DROP FUNCTION cs.fn(cs.ty)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function fn(ty) because other objects depend on it");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("cast from ty to integer depends on function fn(ty)"));
+    c.batch_execute("DROP FUNCTION cs.fn(cs.ty) CASCADE").expect("cascade");
+}
+
+/// Builtin casts can be commented on (their `pg_cast` row has an OID) and `format_procedure`
+/// separates multiple argument types with `,` without a space in DROP FUNCTION errors/detail.
+#[test]
+fn builtin_cast_comments_and_multi_arg_function_dependency_detail() {
+    let (_db, mut c) = setup();
+    c.batch_execute("COMMENT ON CAST (oid AS int) IS 'builtin cast'").expect("comment builtin cast");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT pg_describe_object('pg_cast'::regclass, oid, 0), obj_description(oid, 'pg_cast') FROM pg_cast \
+             WHERE castsource = 'oid'::regtype AND casttarget = 'int4'::regtype"
+        ),
+        [["cast from oid to integer", "builtin cast"]]
+    );
+    c.batch_execute(
+        "CREATE SCHEMA rs;
+         CREATE FUNCTION rs.mf(integer, text) RETURNS text LANGUAGE sql AS 'select $2';
+         CREATE TABLE dt (c text DEFAULT rs.mf(1, 'x'));
+         CREATE TYPE rs.ct AS ENUM ('a');
+         CREATE FUNCTION rs.cfn(rs.ct, integer) RETURNS int LANGUAGE sql AS 'select $2';
+         CREATE CAST (rs.ct AS int) WITH FUNCTION rs.cfn(rs.ct, integer)",
+    )
+    .expect("setup functions");
+    let e = expect_code(c.batch_execute("DROP FUNCTION rs.mf(integer, text)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function rs.mf(integer,text) because other objects depend on it");
+    assert_eq!(
+        e.as_db_error().and_then(|d| d.detail()),
+        Some("default value for column c of table dt depends on function rs.mf(integer,text)")
+    );
+    let e = expect_code(c.batch_execute("DROP FUNCTION rs.cfn(rs.ct, integer)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function rs.cfn(rs.ct,integer) because other objects depend on it");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("cast from rs.ct to integer depends on function rs.cfn(rs.ct,integer)"));
+    c.batch_execute("SET search_path = rs, public").expect("search_path");
+    let e = expect_code(c.batch_execute("DROP FUNCTION rs.cfn(rs.ct, integer)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function cfn(ct,integer) because other objects depend on it");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("cast from ct to integer depends on function cfn(ct,integer)"));
+    c.batch_execute("DROP FUNCTION rs.mf(integer, text) CASCADE; DROP FUNCTION rs.cfn(rs.ct, integer) CASCADE").expect("cleanup");
+}

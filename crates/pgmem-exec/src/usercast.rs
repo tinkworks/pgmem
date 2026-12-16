@@ -3,7 +3,7 @@
 
 use crate::bind::resolve_type_name;
 use crate::cast::CoercionContext;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{CastDef, Catalog, FuncReturn};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -57,20 +57,30 @@ fn qualified(cat: &Catalog, t: &Type) -> String {
     }
 }
 
-fn already_exists(s: &Type, t: &Type) -> SqlError {
-    SqlError::new(code::DUPLICATE_OBJECT, format!("cast from type {} to type {} already exists", s.name(), t.name()))
+fn already_exists(cat: &Catalog, s: &Type, t: &Type) -> SqlError {
+    let (s, t) = (crate::catalog_views::type_name_text(cat, s, false), crate::catalog_views::type_name_text(cat, t, false));
+    SqlError::new(code::DUPLICATE_OBJECT, format!("cast from type {s} to type {t} already exists"))
+}
+
+/// The 42704 error for a cast that does not exist, types named as `format_type_be` does.
+pub(crate) fn missing_cast(cat: &Catalog, s: &Type, t: &Type) -> SqlError {
+    let (s, t) = (crate::catalog_views::type_name_text(cat, s, false), crate::catalog_views::type_name_text(cat, t, false));
+    SqlError::new(code::UNDEFINED_OBJECT, format!("cast from type {s} to type {t} does not exist"))
 }
 
 /// CREATE CAST.
-pub(crate) fn create_cast(cc: &ir::CreateCast, txn: &mut Txn) -> SqlResult<QueryResult> {
+pub(crate) fn create_cast(cc: &ir::CreateCast, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {
     let cat = txn.catalog().clone();
+    crate::ownership::check_type_usage(&cat, env, &cc.source)?;
     let (source, _) = resolve_type_name(&cat, &cc.source)?;
+    crate::ownership::check_type_usage(&cat, env, &cc.target)?;
     let (target, _) = resolve_type_name(&cat, &cc.target)?;
     for (t, what) in [(&source, "source"), (&target, "target")] {
         if pseudo(t) {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{what} data type {} is a pseudo-type", t.name())));
         }
     }
+    crate::ownership::check_cast_owner(&cat, env, &source, &target)?;
     let bad = |m: &str| SqlError::new(code::INVALID_OBJECT_DEFINITION, m.to_owned());
     let (function, method) = if let Some((name, args)) = &cc.function {
         let f = crate::functions::find_routine(&cat, name, Some(args))?;
@@ -127,7 +137,7 @@ pub(crate) fn create_cast(cc: &ir::CreateCast, txn: &mut Txn) -> SqlResult<Query
         }
     }
     if cat.find_cast(&source, &target).is_some() || crate::catalog_views::builtin_cast_exists(source.oid(), target.oid()) {
-        return Err(already_exists(&source, &target));
+        return Err(already_exists(&cat, &source, &target));
     }
     let oid = txn.catalog_mut().alloc_oid();
     let function_args = function.as_ref().map_or(0, |f| f.input_types().len());
@@ -168,11 +178,12 @@ pub(crate) fn drop_cast(source: &ir::TypeName, target: &ir::TypeName, if_exists:
             }],
             ..Default::default()
         }),
-        None => Err(SqlError::new(code::UNDEFINED_OBJECT, format!("cast from type {} to type {} does not exist", s.name(), t.name()))),
+        None => Err(missing_cast(&cat, &s, &t)),
     }
 }
 
 /// `cast from integer to mood`, how `pg_describe_object` and dependency messages name a cast.
-pub fn describe(c: &CastDef) -> String {
-    format!("cast from {} to {}", c.source.name(), c.target.name())
+pub fn describe(cat: &Catalog, c: &CastDef) -> String {
+    let (s, t) = (crate::catalog_views::type_name_text(cat, &c.source, false), crate::catalog_views::type_name_text(cat, &c.target, false));
+    format!("cast from {s} to {t}")
 }

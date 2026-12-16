@@ -58,7 +58,7 @@ pub(crate) fn apply(
         A::SetCompression { column, method } => {
             let i = column_index(&def, column)?;
             def.columns[i].compression = compression_code(&def.columns[i].ty, def.columns[i].typmod, method)?;
-            child_action = Some(action.clone());
+            // Postgres does not propagate SET COMPRESSION to inheritance or partition children.
         }
         A::ReplicaIdentity { kind, index } => {
             let chosen = match index {
