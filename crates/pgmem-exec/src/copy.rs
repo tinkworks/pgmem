@@ -507,11 +507,49 @@ pub enum Field {
 /// A row read from text or CSV input, with its line number and raw text (for messages).
 pub struct InputRow {
     pub line: usize,
+    pub raw: Vec<u8>,
     pub fields: Vec<Field>,
 }
 
 fn bad_copy(msg: impl Into<String>) -> SqlError {
     SqlError::new(code::BAD_COPY_FILE_FORMAT, msg)
+}
+
+const MAX_COPY_DATA_DISPLAY: usize = 100;
+
+/// `CopyLimitPrintoutLength`: long input data in messages is clipped to 100 bytes (whole
+/// characters) and marked with `...`.
+pub fn limit_printout_length(s: &str) -> String {
+    if s.len() <= MAX_COPY_DATA_DISPLAY {
+        return s.to_owned();
+    }
+    let mut end = MAX_COPY_DATA_DISPLAY;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+pub fn copy_line_only(rel: &str, line: usize) -> String {
+    format!("COPY {rel}, line {line}")
+}
+
+pub fn copy_column_only(rel: &str, line: usize, column: &str) -> String {
+    format!("COPY {rel}, line {line}, column {column}")
+}
+
+pub fn copy_column_context(rel: &str, line: usize, column: &str, value: &str) -> String {
+    format!("COPY {rel}, line {line}, column {column}: \"{}\"", limit_printout_length(value))
+}
+
+pub fn copy_line_context(rel: &str, line: usize, raw: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(raw);
+    format!("COPY {rel}, line {line}: \"{}\"", limit_printout_length(&raw))
+}
+
+struct ParsedLine {
+    line: usize,
+    raw: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -541,14 +579,17 @@ fn end_marker_error() -> SqlError {
 }
 
 /// Splits input into lines (quotes and backslash escapes are honoured, so a line may
-/// contain escaped or quoted newlines). Stops at a `\.` line.
-fn split_lines(o: &Options, data: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
+/// contain escaped or quoted newlines). Stops at a `\.` line. Line numbers follow Postgres'
+/// `cur_lineno`: embedded newlines in CSV quoted fields count as line breaks once the line
+/// ending style is known.
+fn split_lines(o: &Options, data: &[u8], rel: &str) -> SqlResult<Vec<ParsedLine>> {
     let csv = o.kind == Kind::Csv;
     let mut lines = Vec::new();
     let mut eol = None;
     let mut cur = Vec::new();
     let mut in_quote = false;
     let mut i = 0;
+    let mut line_no = 1usize;
     while i < data.len() {
         let b = data[i];
         if csv && in_quote && b == o.escape && data.get(i + 1).is_some_and(|n| *n == o.quote || *n == o.escape) {
@@ -559,6 +600,12 @@ fn split_lines(o: &Options, data: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
         if csv && b == o.quote {
             in_quote = !in_quote;
         }
+        if csv && in_quote {
+            let counted = if eol == Some(Eol::Nl) { b'\n' } else { b'\r' };
+            if b == counted {
+                line_no += 1;
+            }
+        }
         if !in_quote && (b == b'\n' || b == b'\r') {
             let found = if b == b'\n' {
                 Eol::Nl
@@ -567,19 +614,21 @@ fn split_lines(o: &Options, data: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
             } else {
                 Eol::Cr
             };
-            check_eol(&mut eol, found, csv)?;
+            check_eol(&mut eol, found, csv).map_err(|e| e.with_context(copy_line_only(rel, line_no)))?;
             i += if found == Eol::CrNl { 2 } else { 1 };
             if cur == b"\\." {
                 return Ok(lines);
             }
-            lines.push(std::mem::take(&mut cur));
+            let raw = std::mem::take(&mut cur);
+            lines.push(ParsedLine { line: line_no, raw });
+            line_no += 1;
             continue;
         }
         if !csv && b == b'\\' {
             if data.get(i + 1) == Some(&b'.') {
                 let next = data.get(i + 2);
                 if !cur.is_empty() || !matches!(next, None | Some(b'\n' | b'\r')) {
-                    return Err(end_marker_error());
+                    return Err(end_marker_error().with_context(copy_line_only(rel, line_no)));
                 }
             }
             cur.push(b);
@@ -597,10 +646,10 @@ fn split_lines(o: &Options, data: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
         i += 1;
     }
     if in_quote {
-        return Err(bad_copy("unterminated CSV quoted field"));
+        return Err(bad_copy("unterminated CSV quoted field").with_context(copy_line_context(rel, line_no, &cur)));
     }
     if !cur.is_empty() && cur != b"\\." {
-        lines.push(cur);
+        lines.push(ParsedLine { line: line_no, raw: cur });
     }
     Ok(lines)
 }
@@ -771,21 +820,27 @@ fn line_fields(o: &Options, line: &[u8], columns: &[String]) -> SqlResult<Vec<Fi
 
 /// Parses text or CSV input into rows of at most `columns.len()` fields (a short row is an
 /// error once the fields it has are converted: `missing_column`).
-pub fn read_text(o: &Options, data: &[u8], columns: &[String]) -> SqlResult<Vec<InputRow>> {
-    let lines = split_lines(o, data)?;
+pub fn read_text(o: &Options, data: &[u8], columns: &[String], rel: &str) -> SqlResult<Vec<InputRow>> {
+    let lines = split_lines(o, data, rel)?;
     let mut rows = Vec::with_capacity(lines.len());
-    for (n, line) in lines.iter().enumerate() {
-        let fields = line_fields(o, line, columns)?;
+    for (n, line) in lines.into_iter().enumerate() {
+        let fields = line_fields(o, &line.raw, columns).map_err(|e| {
+            if e.code == code::CHARACTER_NOT_IN_REPERTOIRE {
+                e.with_context(copy_line_only(rel, line.line))
+            } else {
+                e.with_context(copy_line_context(rel, line.line, &line.raw))
+            }
+        })?;
         if n == 0 && o.header != Header::No {
             if o.header == Header::Match {
-                check_header(o, &fields, columns)?;
+                check_header(o, &fields, columns).map_err(|e| e.with_context(copy_line_context(rel, line.line, &line.raw)))?;
             }
             continue;
         }
         if fields.len() > columns.len() {
-            return Err(bad_copy("extra data after last expected column"));
+            return Err(bad_copy("extra data after last expected column").with_context(copy_line_context(rel, line.line, &line.raw)));
         }
-        rows.push(InputRow { line: n + 1, fields });
+        rows.push(InputRow { line: line.line, fields, raw: line.raw });
     }
     Ok(rows)
 }
@@ -805,7 +860,8 @@ fn be_i32(data: &[u8], pos: &mut usize) -> Option<i32> {
 }
 
 /// Parses binary COPY input into rows of raw fields (None is NULL).
-pub fn read_binary(data: &[u8], ncols: usize) -> SqlResult<Vec<Vec<Option<Vec<u8>>>>> {
+pub fn read_binary(data: &[u8], columns: &[String], rel: &str) -> SqlResult<Vec<Vec<Option<Vec<u8>>>>> {
+    let ncols = columns.len();
     let mut pos = 0;
     if take(data, &mut pos, SIGNATURE.len()) != Some(&SIGNATURE[..]) {
         return Err(bad_copy("COPY file signature not recognized"));
@@ -821,27 +877,33 @@ pub fn read_binary(data: &[u8], ncols: usize) -> SqlResult<Vec<Vec<Option<Vec<u8
     let ext = usize::try_from(ext).map_err(|_| bad_copy("invalid COPY file header (wrong length)"))?;
     take(data, &mut pos, ext).ok_or_else(|| bad_copy("invalid COPY file header (wrong length)"))?;
     let mut rows = Vec::new();
+    let mut line = 0usize;
     while pos < data.len() {
-        let count =
-            take(data, &mut pos, 2).map(|b| i16::from_be_bytes([b[0], b[1]])).ok_or_else(|| bad_copy("unexpected EOF in COPY data"))?;
+        line += 1;
+        let count = take(data, &mut pos, 2)
+            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+            .ok_or_else(|| bad_copy("unexpected EOF in COPY data").with_context(copy_line_only(rel, line)))?;
         if count == -1 {
             if pos < data.len() {
-                return Err(bad_copy("received copy data after EOF marker"));
+                return Err(bad_copy("received copy data after EOF marker").with_context(copy_line_only(rel, line)));
             }
             break;
         }
         if usize::try_from(count).ok() != Some(ncols) {
-            return Err(bad_copy(format!("row field count is {count}, expected {ncols}")));
+            return Err(bad_copy(format!("row field count is {count}, expected {ncols}")).with_context(copy_line_only(rel, line)));
         }
         let mut row = Vec::with_capacity(ncols);
-        for _ in 0..ncols {
-            let len = be_i32(data, &mut pos).ok_or_else(|| bad_copy("unexpected EOF in COPY data"))?;
+        for col in columns {
+            let len = be_i32(data, &mut pos)
+                .ok_or_else(|| bad_copy("unexpected EOF in COPY data").with_context(copy_column_only(rel, line, col)))?;
             if len == -1 {
                 row.push(None);
                 continue;
             }
-            let len = usize::try_from(len).map_err(|_| bad_copy("invalid field size"))?;
-            row.push(Some(take(data, &mut pos, len).ok_or_else(|| bad_copy("unexpected EOF in COPY data"))?.to_vec()));
+            let len = usize::try_from(len).map_err(|_| bad_copy("invalid field size").with_context(copy_column_only(rel, line, col)))?;
+            let bytes = take(data, &mut pos, len)
+                .ok_or_else(|| bad_copy("unexpected EOF in COPY data").with_context(copy_column_only(rel, line, col)))?;
+            row.push(Some(bytes.to_vec()));
         }
         rows.push(row);
     }
@@ -863,9 +925,9 @@ mod tests {
         let o = opts(&[], true);
         let row = text_row(&o, &[Some("a\tb\\c\nd".into()), None], &[]);
         assert_eq!(row, b"a\\tb\\\\c\\nd\t\\N\n");
-        let rows = read_text(&o, &row, &["x".into(), "y".into()]).expect("read");
+        let rows = read_text(&o, &row, &["x".into(), "y".into()], "t").expect("read");
         assert_eq!(rows[0].fields, [Field::Text("a\tb\\c\nd".into()), Field::Null]);
-        let rows = read_text(&o, b"\\101\\x42c\t\\N\n\\.\nignored\n", &["x".into(), "y".into()]).expect("read");
+        let rows = read_text(&o, b"\\101\\x42c\t\\N\n\\.\nignored\n", &["x".into(), "y".into()], "t").expect("read");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].fields[0], Field::Text("ABc".into()));
     }
@@ -875,8 +937,8 @@ mod tests {
         let o = opts(&[("format", "csv")], false);
         assert_eq!(text_row(&o, &[Some("x,\"y".into()), Some(String::new()), None], &[]), b"\"x,\"\"y\",\"\",\n");
         let o = opts(&[("format", "csv")], true);
-        let rows = read_text(&o, b"\"a\nb\",\"\"\"\",\n", &["x".into(), "y".into(), "z".into()]).expect("read");
+        let rows = read_text(&o, b"\"a\nb\",\"\"\"\",\n", &["x".into(), "y".into(), "z".into()], "t").expect("read");
         assert_eq!(rows[0].fields, [Field::Text("a\nb".into()), Field::Text("\"".into()), Field::Null]);
-        assert!(read_text(&o, b"\"open\n", &["x".into()]).is_err());
+        assert!(read_text(&o, b"\"open\n", &["x".into()], "t").is_err());
     }
 }

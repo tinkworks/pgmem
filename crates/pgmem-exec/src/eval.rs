@@ -102,6 +102,40 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
+/// Evaluates the constant subexpressions of `expr` (catching errors PostgreSQL's constant
+/// folding raises before scanning any rows, e.g. `1 / 0` in an `ALTER ... USING` on an empty
+/// table). Volatile or user function calls are left alone.
+pub fn check_constant_errors(expr: &Expr, ctx: &EvalCtx) -> SqlResult<()> {
+    fn evaluable(e: &Expr) -> bool {
+        let mut ok = true;
+        e.walk(&mut |node| match node {
+            Expr::Col(_)
+            | Expr::Outer { .. }
+            | Expr::Param(_)
+            | Expr::Subquery { .. }
+            | Expr::AggCall(_)
+            | Expr::WindowCall(_)
+            | Expr::SrfCall { .. } => ok = false,
+            Expr::Call { func, .. } if !crate::funcs::is_immutable(func) => ok = false,
+            _ => {}
+        });
+        ok
+    }
+    if evaluable(expr) {
+        eval(expr, &[], ctx)?;
+        return Ok(());
+    }
+    match expr {
+        Expr::Subquery { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => Ok(()),
+        _ => {
+            for child in expr.children() {
+                check_constant_errors(child, ctx)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// GROUPING(): its value for the grouping set the row belongs to (the set index is column
 /// `col`, or the value of the one argument for a subquery's GROUPING() of an outer query).
 fn grouping(col: usize, values: &[i32], args: &[Expr], row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {

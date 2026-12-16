@@ -132,6 +132,10 @@ pub fn defs() -> impl Iterator<Item = &'static Def> {
 /// type OIDs.
 const PG_PROC_DATA: &str = include_str!("pg_proc.tsv");
 
+/// `pg_catalog` function names recorded from Postgres 18 that have a non-immutable overload:
+/// name and its `provolatile` letters.
+const PG_PROC_NONIMMUTABLE_DATA: &str = include_str!("pg_proc_nonimmutable.tsv");
+
 /// Whether pg_catalog has a builtin function `name` taking exactly these argument types.
 pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     let want: Vec<String> = args.iter().map(|t| t.oid().to_string()).collect();
@@ -140,6 +144,14 @@ pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
         let mut it = l.split('\t');
         it.nth(1) == Some(name) && it.next().unwrap_or("") == want
     })
+}
+
+/// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
+/// Functions missing from the recorded data are not assumed immutable.
+pub fn builtin_function_immutable(name: &str) -> bool {
+    static NONIMMUTABLE: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    let nonimmutable = NONIMMUTABLE.get_or_init(|| PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split('\t').next()).collect());
+    builtin_procs().iter().any(|p| p.name == name) && !nonimmutable.contains(name)
 }
 
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,

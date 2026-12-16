@@ -787,6 +787,12 @@ impl Exec<'_, '_> {
                 // caller, or the owner of a SECURITY DEFINER function.
                 crate::roles::check_statement(stmt, &catalog, env, types)?;
                 txn.begin_statement();
+                // Statements in a function body run in the transaction's current type
+                // registry (DDL earlier in the body may have added types or enum labels).
+                let _ctx = pgmem_types::context::enter(pgmem_types::context::Context {
+                    types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
+                    ..pgmem_types::context::current()
+                });
                 let binder = Binder::new(&catalog, types);
                 binder.set_rls(crate::rls::RlsUser::from_env(env));
                 let top = Level::new(Scope::default());

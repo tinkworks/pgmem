@@ -765,6 +765,9 @@ fn apply_validation(
             };
             {
                 let ctx = EvalCtx::new(txn, &[], env, state);
+                if let Some((e, _)) = &using_expr {
+                    crate::eval::check_constant_errors(e, &ctx)?;
+                }
                 for (_, row) in &rows {
                     let v = if new_slot {
                         let mut r = row.clone();

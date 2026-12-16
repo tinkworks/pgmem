@@ -340,6 +340,77 @@ impl Expr {
         }
     }
 
+    /// Direct subexpressions of this node (not descending into subquery plans).
+    pub fn children(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
+        match self {
+            Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) => {}
+            Expr::Grouping { args, .. } => out.extend(args),
+            Expr::Call { args, .. }
+            | Expr::And(args)
+            | Expr::Or(args)
+            | Expr::Coalesce(args)
+            | Expr::Array(args)
+            | Expr::MinMax { args, .. } => out.extend(args),
+            Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => out.push(expr),
+            Expr::Row { fields, .. } => out.extend(fields),
+            Expr::FieldStore { expr, value, .. } => {
+                out.push(expr);
+                out.push(value);
+            }
+            Expr::CoerceToDomain(d) => out.push(&d.expr),
+            Expr::IsDistinct { left, right, .. } | Expr::NullIf(left, right) => {
+                out.push(left);
+                out.push(right);
+            }
+            Expr::Case { operand, whens, else_result } => {
+                if let Some(o) = operand {
+                    out.push(o);
+                }
+                for (w, t) in whens {
+                    out.push(w);
+                    out.push(t);
+                }
+                if let Some(e) = else_result {
+                    out.push(e);
+                }
+            }
+            Expr::InList { probe, list, .. } => {
+                out.push(probe);
+                out.extend(list);
+            }
+            Expr::AnyAll { left, array, .. } => {
+                out.push(left);
+                out.push(array);
+            }
+            Expr::Subquery { kind, .. } => {
+                if let SubqueryKind::Quantified { probe, .. } = kind {
+                    out.push(probe);
+                }
+            }
+            Expr::Subscript { expr, subs, .. } => {
+                out.push(expr);
+                for s in subs {
+                    if let Some(l) = &s.lower {
+                        out.push(l);
+                    }
+                    if let Some(u) = &s.upper {
+                        out.push(u);
+                    }
+                }
+            }
+            Expr::SrfCall { args, .. } => out.extend(args),
+            Expr::AggCall(a) => {
+                out.extend(&a.args);
+                if let Some(fl) = &a.filter {
+                    out.push(fl);
+                }
+            }
+            Expr::WindowCall(w) => out.extend(&w.args),
+        }
+        out
+    }
+
     /// Rewrites the expression bottom-up (children first, then `f` on the node).
     pub fn transform(self, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<Expr> {
         let boxed = |e: Box<Expr>, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>| -> SqlResult<Box<Expr>> { Ok(Box::new(e.transform(f)?)) };

@@ -273,11 +273,103 @@ fn rewritten_statements_keep_positions_into_the_text_as_sent() {
 #[test]
 fn alter_table_expressions_and_domain_checks_carry_no_position() {
     let (_db, mut c) = with_tables();
+    c.batch_execute("CREATE DOMAIN dom AS int").expect("domain");
     at(&mut c, "ALTER TABLE pt ALTER COLUMN a SET DEFAULT 'x'", "22P02", None);
-    at(&mut c, "ALTER TABLE pt ADD CONSTRAINT ck CHECK (zz = 1)", "42703", None);
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a SET DEFAULT 1 + 'x'", "22P02", None);
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a SET DEFAULT nofunc(1)", "42883", None);
+    at(&mut c, "ALTER TABLE pt ADD CONSTRAINT ck CHECK (a = 'x')", "22P02", None);
+    at(&mut c, "ALTER TABLE pt ADD CONSTRAINT ck2 CHECK (zz = 1)", "42703", None);
+    at(&mut c, "ALTER TABLE pt ADD CONSTRAINT ck3 CHECK (nofunc(a))", "42883", None);
     at(&mut c, "ALTER TABLE pt ADD COLUMN z int DEFAULT 'x'", "22P02", None);
-    // CREATE TABLE's do.
+    at(&mut c, "ALTER TABLE pt ADD COLUMN z2 int CHECK (z2 = 'x')", "22P02", None);
+    at(&mut c, "ALTER DOMAIN dom SET DEFAULT 'x'", "22P02", None);
+    at(&mut c, "ALTER DOMAIN dom ADD CONSTRAINT dck CHECK (VALUE = 'x')", "22P02", None);
+    // CREATE TABLE's DEFAULT/CHECK and CREATE DOMAIN's DEFAULT locate their expressions;
+    // CREATE DOMAIN's CHECK does not.
     at(&mut c, "CREATE TABLE x (a int DEFAULT 'x')", "22P02", Some(31));
+    at(&mut c, "CREATE TABLE y (a int CHECK (a = 'x'))", "22P02", Some(34));
+    at(&mut c, "CREATE TABLE z (a int DEFAULT nofunc(1))", "42883", Some(31));
+    at(&mut c, "CREATE DOMAIN d1 AS int DEFAULT 'x'", "22P02", Some(33));
+    at(&mut c, "CREATE DOMAIN d2 AS int CHECK (VALUE = 'x')", "22P02", None);
+}
+
+#[test]
+fn alter_column_type_using_carries_positions() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE int USING 'x'", "22P02", Some(46));
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE int USING zz", "42703", Some(46));
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE int USING nofunc(a)", "42883", Some(46));
+    // Type names in ALTER COLUMN TYPE are located too.
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE nosuchtype", "42704", Some(36));
+}
+
+#[test]
+fn alter_column_type_using_incompatible_type_and_constant_errors() {
+    let (_db, mut c) = with_tables();
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING b"), "42804");
+    assert_eq!(crate::support::message(&e), "result of USING clause for column \"a\" cannot be cast automatically to type integer");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("You might need to add an explicit cast."));
+    assert_eq!(original(&e), None);
+    // Multiple ALTER COLUMN actions name the failing column.
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN b TYPE varchar USING b, ALTER COLUMN a TYPE int USING b"), "42804");
+    assert_eq!(crate::support::message(&e), "result of USING clause for column \"a\" cannot be cast automatically to type integer");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("You might need to add an explicit cast."));
+    assert_eq!(original(&e), None);
+    // Constant-folded USING expressions fail even on an empty table; column-dependent ones
+    // only run for rows.
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING 1 / 0"), "22012");
+    assert_eq!(crate::support::message(&e), "division by zero");
+    assert_eq!(original(&e), None);
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING a + 1 / 0"), "22012");
+    assert_eq!(crate::support::message(&e), "division by zero");
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE int USING ('x' || '')::int", "22P02", None);
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING abs(-2147483648)"), "22003");
+    assert_eq!(crate::support::message(&e), "integer out of range");
+    assert_eq!(original(&e), None);
+    c.batch_execute(
+        "ALTER TABLE pt ALTER COLUMN a TYPE int USING a / 0;
+         ALTER TABLE pt ALTER COLUMN a TYPE int USING CASE WHEN false THEN 1 / 0 ELSE 1 END;
+         ALTER TABLE pt ALTER COLUMN a TYPE int USING COALESCE(1, 1 / 0)",
+    )
+    .expect("column-dependent or unreachable constants are not evaluated");
+}
+
+#[test]
+fn alter_column_type_using_rejects_subqueries() {
+    let (_db, mut c) = with_tables();
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING (SELECT 1 / 0)"), "0A000");
+    assert_eq!(crate::support::message(&e), "cannot use subquery in transform expression");
+    assert_eq!(original(&e), Some(46));
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE text USING (SELECT true)::text"), "0A000");
+    assert_eq!(crate::support::message(&e), "cannot use subquery in transform expression");
+    assert_eq!(original(&e), Some(47));
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING EXISTS (SELECT 1)"), "0A000");
+    assert_eq!(original(&e), Some(46));
+    let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE text USING ARRAY(SELECT 1)::text"), "0A000");
+    assert_eq!(original(&e), Some(47));
+}
+
+#[test]
+fn alter_column_type_using_skips_volatile_functions() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute("CREATE TABLE lockt (a int)").expect("lockt");
+    for expr in [
+        "pg_try_advisory_lock(4242)::text",
+        "pg_try_advisory_xact_lock(4242)::text",
+        "pg_try_advisory_lock_shared(4242)::text",
+        "pg_try_advisory_xact_lock_shared(4242)::text",
+        "pg_advisory_lock(4242)::text",
+        "pg_advisory_xact_lock(4242)::text",
+        "pg_advisory_lock_shared(4242)::text",
+        "pg_advisory_xact_lock_shared(4242)::text",
+        "pg_advisory_unlock(4242)::text",
+        "pg_advisory_unlock_shared(4242)::text",
+        "pg_advisory_unlock_all()::text",
+    ] {
+        c.batch_execute(&format!("ALTER TABLE lockt ALTER COLUMN a TYPE text USING {expr}")).expect(expr);
+        let locks = crate::support::texts(&mut c, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'");
+        assert_eq!(locks, [[Some("0".to_owned())]], "{expr}");
+    }
 }
 
 #[test]

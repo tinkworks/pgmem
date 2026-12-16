@@ -24,14 +24,28 @@ pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
         other => Some(other.span().start),
     };
     let out = lower_expr_node(e)?;
-    if let Some(at) = at
-        && let Some(key) = pgmem_types::node_key(&out)
-    {
-        if prefix && let Expr::Unary { op, .. } = &out {
-            note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.name().to_owned())), key.clone()), at);
+    if let Some(at) = at {
+        if matches!(out, Expr::Subquery(_) | Expr::Exists { .. } | Expr::ArraySubquery(_)) {
+            // A scalar subquery is located at its opening parenthesis and EXISTS / ARRAY
+            // subqueries at their keyword (sqlparser's span starts at SELECT).
+            let located = match &out {
+                Expr::Subquery(_) => crate::token_before(at).unwrap_or(at),
+                Expr::Exists { .. } => {
+                    let paren = crate::token_before(at).unwrap_or(at);
+                    crate::token_before(paren).unwrap_or(at)
+                }
+                Expr::ArraySubquery(_) => at,
+                _ => at,
+            };
+            note_ref(ErrorRef::Subquery(format!("{out:?}")), located);
         }
-        crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
-        note_ref(ErrorRef::Expr(key), at);
+        if let Some(key) = pgmem_types::node_key(&out) {
+            if prefix && let Expr::Unary { op, .. } = &out {
+                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::PrefixOperator(op.name().to_owned())), key.clone()), at);
+            }
+            crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
+            note_ref(ErrorRef::Expr(key), at);
+        }
     }
     Ok(out)
 }

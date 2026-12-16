@@ -180,6 +180,90 @@ fn new_values_of_a_type_created_in_the_transaction() {
     c.batch_execute("ROLLBACK").expect("rollback");
 }
 
+/// PL/pgSQL exception blocks are subtransactions: a type or label made inside them is not
+/// eligible for the CREATE TYPE + ADD VALUE exemption, while the handler runs back at the
+/// caller's level (verified against PostgreSQL 18).
+#[test]
+fn enum_subtransaction_nesting_in_plpgsql() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE log (x text);
+         CREATE FUNCTION add_inside_exception() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           BEGIN
+             ALTER TYPE mood ADD VALUE 'b';
+             RETURN 'b'::mood::text;
+           EXCEPTION WHEN others THEN
+             RETURN SQLSTATE;
+           END;
+         END $$;
+         CREATE FUNCTION create_inside_exception() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           BEGIN
+             CREATE TYPE mt AS ENUM ('x');
+             ALTER TYPE mt ADD VALUE 'y';
+             RETURN 'y'::mt::text;
+           EXCEPTION WHEN others THEN
+             RETURN SQLSTATE;
+           END;
+         END $$;
+         CREATE FUNCTION handler_create() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           BEGIN
+             RAISE EXCEPTION 'x';
+           EXCEPTION WHEN others THEN
+             CREATE TYPE ht AS ENUM ('x');
+             ALTER TYPE ht ADD VALUE 'y';
+             RETURN 'y'::ht::text;
+           END;
+         END $$;
+         CREATE FUNCTION no_handler() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           CREATE TYPE nt AS ENUM ('x');
+           ALTER TYPE nt ADD VALUE 'y';
+           RETURN 'y'::nt::text;
+         END $$;
+         CREATE FUNCTION block_then_top_level() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           BEGIN
+             INSERT INTO log VALUES ('x');
+           EXCEPTION WHEN others THEN NULL;
+           END;
+           ALTER TYPE t10 ADD VALUE 'y';
+           RETURN 'y'::t10::text;
+         END $$;
+         CREATE FUNCTION savepoint_create_add() RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN
+           CREATE TYPE st AS ENUM ('x');
+           ALTER TYPE st ADD VALUE 'y';
+           RETURN 'y'::st::text;
+         END $$",
+    )
+    .expect("functions");
+    // A type made at top level in this transaction, with ADD VALUE inside an exception block.
+    c.batch_execute("BEGIN; CREATE TYPE mood AS ENUM ('a')").expect("mood");
+    assert_eq!(one(&mut c, "SELECT add_inside_exception()"), "55P04");
+    c.batch_execute("ROLLBACK").expect("rollback");
+    // Type created inside an exception block: neither the type nor its label is exempt.
+    assert_eq!(one(&mut c, "SELECT create_inside_exception()"), "55P04");
+    // The handler runs outside the rolled-back block: creating and adding there is safe.
+    c.batch_execute("BEGIN").expect("begin");
+    assert_eq!(one(&mut c, "SELECT handler_create()"), "y");
+    c.batch_execute("ROLLBACK").expect("rollback");
+    // No exception block means top-level transaction level.
+    c.batch_execute("BEGIN").expect("begin");
+    assert_eq!(one(&mut c, "SELECT no_handler()"), "y");
+    c.batch_execute("ROLLBACK").expect("rollback");
+    // After a successful block that wrote, the function is back at top-level level.
+    c.batch_execute("BEGIN; CREATE TYPE t10 AS ENUM ('x')").expect("t10");
+    assert_eq!(one(&mut c, "SELECT block_then_top_level()"), "y");
+    c.batch_execute("ROLLBACK").expect("rollback");
+    // An explicit savepoint also raises the function body's subtransaction level.
+    c.batch_execute("BEGIN; SAVEPOINT s").expect("savepoint");
+    expect_code(c.simple_query("SELECT savepoint_create_add()"), "55P04");
+    c.batch_execute("ROLLBACK").expect("rollback");
+}
+
 #[test]
 fn drop_type_reports_dependents_and_cascades() {
     let (_db, mut c) = setup();
