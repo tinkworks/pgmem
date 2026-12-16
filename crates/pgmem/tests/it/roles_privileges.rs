@@ -1221,3 +1221,627 @@ fn constraint_detail_deferred_views_partitions() {
     c.batch_execute("DROP VIEW cvv; DROP VIEW cvo").expect("cleanup");
     drop_test_roles(&mut c, &["itcv_user"]);
 }
+
+const REC_OWNER_ROLES: &[&str] = &["itar_a", "itar_b", "itar_c"];
+
+/// Recursive ALTER TABLE actions on an inheritance/partition parent check ownership of every
+/// child reached (42501 names the child, unqualified like all relation ownership errors);
+/// non-recursive and NO INHERIT actions do not (#252).
+#[test]
+fn recursive_alter_table_checks_child_ownership() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, REC_OWNER_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itar CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itar_a; CREATE ROLE itar_b; CREATE ROLE itar_c;
+         CREATE SCHEMA itar AUTHORIZATION itar_a;
+         GRANT USAGE ON SCHEMA itar TO itar_b, itar_c;
+         SET ROLE itar_a;
+         CREATE TABLE itar.rec_p (a int, b int);
+         CREATE TABLE itar.rec_c () INHERITS (itar.rec_p);
+         CREATE TABLE itar.rec_drop (a int);
+         CREATE TABLE itar.rec_drop_c () INHERITS (itar.rec_drop);
+         CREATE TABLE itar.rec_nn (a int NOT NULL);
+         CREATE TABLE itar.rec_nn_c () INHERITS (itar.rec_nn);
+         CREATE TABLE itar.rec_chk (a int, CONSTRAINT ck CHECK (a > 0));
+         CREATE TABLE itar.rec_chk_c () INHERITS (itar.rec_chk);
+         CREATE TABLE itar.rec_def (a int);
+         CREATE TABLE itar.rec_def_c () INHERITS (itar.rec_def);
+         CREATE TABLE itar.rec_uniq (a int);
+         CREATE TABLE itar.rec_uniq_c () INHERITS (itar.rec_uniq);
+         CREATE TABLE itar.rec_ni (a int);
+         CREATE TABLE itar.rec_ni_c () INHERITS (itar.rec_ni);
+         CREATE TABLE itar.rec_part (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itar.rec_part1 PARTITION OF itar.rec_part FOR VALUES FROM (0) TO (10);
+         RESET ROLE",
+    )
+    .expect("setup");
+    c.batch_execute(
+        "ALTER TABLE itar.rec_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_drop_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_nn_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_chk_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_def_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_uniq_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_ni_c OWNER TO itar_b;
+         ALTER TABLE itar.rec_part1 OWNER TO itar_b;
+         SET ROLE itar_a",
+    )
+    .expect("owners");
+    for (sql, msg) in [
+        ("ALTER TABLE itar.rec_p ADD COLUMN z int", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p DROP COLUMN a", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN a TYPE bigint", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN a SET NOT NULL", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN b SET DEFAULT 1", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN b DROP DEFAULT", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ADD CONSTRAINT ck CHECK (a > 0)", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ADD CONSTRAINT nn NOT NULL a", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p RENAME COLUMN a TO a2", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN a SET STATISTICS 100", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_p ALTER COLUMN b SET STORAGE PLAIN", "must be owner of table rec_c"),
+        ("ALTER TABLE itar.rec_drop DROP COLUMN a", "must be owner of table rec_drop_c"),
+        ("ALTER TABLE itar.rec_nn ALTER COLUMN a DROP NOT NULL", "must be owner of table rec_nn_c"),
+        ("ALTER TABLE itar.rec_chk DROP CONSTRAINT ck", "must be owner of table rec_chk_c"),
+        ("ALTER TABLE itar.rec_chk RENAME CONSTRAINT ck TO ck2", "must be owner of table rec_chk_c"),
+        ("ALTER TABLE itar.rec_def ALTER COLUMN a SET DEFAULT 1", "must be owner of table rec_def_c"),
+        ("ALTER TABLE itar.rec_def ALTER COLUMN a DROP DEFAULT", "must be owner of table rec_def_c"),
+        ("ALTER TABLE itar.rec_part ADD COLUMN z int", "must be owner of table rec_part1"),
+        ("ALTER TABLE itar.rec_part ALTER COLUMN a SET NOT NULL", "must be owner of table rec_part1"),
+        ("ALTER TABLE itar.rec_part RENAME COLUMN a TO a2", "must be owner of table rec_part1"),
+        ("ALTER TABLE itar.rec_part ALTER COLUMN a SET STATISTICS 100", "must be owner of table rec_part1"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    // NO INHERIT constraints, UNIQUE (not inherited) and ONLY do not recurse to children.
+    c.batch_execute(
+        "ALTER TABLE itar.rec_ni ADD CONSTRAINT ck CHECK (a > 0) NO INHERIT;
+         ALTER TABLE itar.rec_ni RENAME CONSTRAINT ck TO ck2;
+         ALTER TABLE itar.rec_ni DROP CONSTRAINT ck2;
+         ALTER TABLE itar.rec_uniq ADD CONSTRAINT uq UNIQUE (a)",
+    )
+    .expect("non-recursive actions pass");
+    // Parent ownership is checked first, then descendants depth first in OID order.
+    c.batch_execute(
+        "RESET ROLE;
+         CREATE TABLE itar.ord_p (a int);
+         CREATE TABLE itar.ord_c1 () INHERITS (itar.ord_p);
+         CREATE TABLE itar.ord_c2 () INHERITS (itar.ord_p);
+         CREATE TABLE itar.ord_gc () INHERITS (itar.ord_c1);
+         ALTER TABLE itar.ord_p OWNER TO itar_a;
+         ALTER TABLE itar.ord_c1 OWNER TO itar_a;
+         ALTER TABLE itar.ord_c2 OWNER TO itar_c;
+         ALTER TABLE itar.ord_gc OWNER TO itar_b;
+         SET ROLE itar_a",
+    )
+    .expect("order setup");
+    denied_with(&mut c, "ALTER TABLE itar.ord_p ADD COLUMN z int", "must be owner of table ord_gc");
+    c.batch_execute("RESET ROLE; ALTER TABLE itar.ord_gc OWNER TO itar_a; SET ROLE itar_a").expect("fix grandchild");
+    denied_with(&mut c, "ALTER TABLE itar.ord_p ADD COLUMN z int", "must be owner of table ord_c2");
+    c.batch_execute(
+        "RESET ROLE;
+         CREATE TABLE itar.ord_p2 (a int);
+         CREATE TABLE itar.ord_c3 () INHERITS (itar.ord_p2);
+         ALTER TABLE itar.ord_p2 OWNER TO itar_b;
+         ALTER TABLE itar.ord_c3 OWNER TO itar_a;
+         SET ROLE itar_a",
+    )
+    .expect("parent setup");
+    denied_with(&mut c, "ALTER TABLE itar.ord_p2 ADD COLUMN z int", "must be owner of table ord_p2");
+    // A child in a schema off the search path is still named unqualified.
+    c.batch_execute("RESET ROLE; ALTER TABLE itar.ord_p2 OWNER TO itar_a; ALTER TABLE itar.ord_c3 OWNER TO itar_b; SET ROLE itar_a; SET search_path = public")
+        .expect("child setup");
+    denied_with(&mut c, "ALTER TABLE itar.ord_p2 ADD COLUMN z int", "must be owner of table ord_c3");
+    c.batch_execute("RESET ROLE; RESET search_path; DROP SCHEMA itar CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, REC_OWNER_ROLES);
+}
+
+const NAME_OWNER_ROLES: &[&str] = &["itet_a", "itet_b"];
+
+/// Ownership error names follow PostgreSQL's per-kind rules: types follow search_path
+/// visibility, functions/statistics keep the statement's qualification for DROP/COMMENT and
+/// print unqualified for ALTER, relations/schemas are always unqualified (#251).
+#[test]
+fn ownership_messages_schema_qualify_names() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, NAME_OWNER_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itet CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itet_a; CREATE ROLE itet_b;
+         CREATE SCHEMA itet AUTHORIZATION itet_a;
+         GRANT USAGE ON SCHEMA itet TO itet_b;
+         SET ROLE itet_a;
+         CREATE TABLE itet.t (id int, a int, b int);
+         CREATE VIEW itet.v AS SELECT 1 AS x;
+         CREATE SEQUENCE itet.s;
+         CREATE INDEX i ON itet.t (id);
+         CREATE TYPE itet.ty AS ENUM ('a');
+         CREATE DOMAIN itet.d AS int;
+         CREATE FUNCTION itet.f() RETURNS int LANGUAGE sql AS 'select 1';
+         CREATE PROCEDURE itet.p() LANGUAGE sql AS 'select 1';
+         CREATE STATISTICS itet.st (ndistinct) ON a, b FROM itet.t;
+         SET ROLE itet_b;
+         SET search_path = public",
+    )
+    .expect("setup");
+    for (sql, msg) in [
+        ("DROP TABLE itet.t", "must be owner of table t"),
+        ("DROP VIEW itet.v", "must be owner of view v"),
+        ("DROP SEQUENCE itet.s", "must be owner of sequence s"),
+        ("DROP INDEX itet.i", "must be owner of index i"),
+        ("DROP TYPE itet.ty", "must be owner of type itet.ty"),
+        ("ALTER TYPE itet.ty OWNER TO itet_b", "must be owner of type itet.ty"),
+        ("COMMENT ON TYPE itet.ty IS 'x'", "must be owner of type itet.ty"),
+        ("DROP DOMAIN itet.d", "must be owner of type itet.d"),
+        ("DROP FUNCTION itet.f()", "must be owner of function itet.f"),
+        ("COMMENT ON FUNCTION itet.f() IS 'x'", "must be owner of function itet.f"),
+        ("ALTER FUNCTION itet.f() SECURITY DEFINER", "must be owner of function itet.f"),
+        ("DROP PROCEDURE itet.p()", "must be owner of procedure itet.p"),
+        ("ALTER PROCEDURE itet.p() OWNER TO itet_b", "must be owner of function p"),
+        ("DROP STATISTICS itet.st", "must be owner of statistics object itet.st"),
+        ("DROP STATISTICS IF EXISTS itet.st", "must be owner of statistics object itet.st"),
+        ("COMMENT ON STATISTICS itet.st IS 'x'", "must be owner of statistics object itet.st"),
+        ("ALTER STATISTICS itet.st SET STATISTICS 100", "must be owner of statistics object itet.st"),
+        ("ALTER STATISTICS itet.st RENAME TO st2", "must be owner of statistics object st"),
+        ("ALTER STATISTICS itet.st OWNER TO itet_b", "must be owner of statistics object st"),
+        ("DROP SCHEMA itet", "must be owner of schema itet"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    let e = expect_code(c.batch_execute("DROP CAST (int AS itet.ty)"), "42704");
+    assert_eq!(message(&e), "cast from type integer to type itet.ty does not exist");
+    let e = expect_code(c.batch_execute("COMMENT ON CAST (int AS itet.ty) IS 'x'"), "42704");
+    assert_eq!(message(&e), "cast from type integer to type itet.ty does not exist");
+    c.batch_execute("SET search_path = itet, public").expect("search_path");
+    for (sql, msg) in [
+        ("DROP TYPE itet.ty", "must be owner of type ty"),
+        ("ALTER TYPE itet.ty OWNER TO itet_b", "must be owner of type ty"),
+        ("DROP DOMAIN itet.d", "must be owner of type d"),
+        ("DROP TABLE itet.t", "must be owner of table t"),
+        ("DROP FUNCTION itet.f()", "must be owner of function itet.f"),
+        ("DROP FUNCTION f()", "must be owner of function f"),
+        ("COMMENT ON FUNCTION f() IS 'x'", "must be owner of function f"),
+        ("ALTER FUNCTION itet.f() SECURITY DEFINER", "must be owner of function itet.f"),
+        ("DROP STATISTICS itet.st", "must be owner of statistics object itet.st"),
+        ("DROP STATISTICS st", "must be owner of statistics object st"),
+        ("COMMENT ON STATISTICS st IS 'x'", "must be owner of statistics object st"),
+        ("ALTER STATISTICS itet.st SET STATISTICS 100", "must be owner of statistics object itet.st"),
+        ("ALTER STATISTICS st SET STATISTICS 100", "must be owner of statistics object st"),
+        ("ALTER STATISTICS itet.st RENAME TO st2", "must be owner of statistics object st"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    let e = expect_code(c.batch_execute("DROP CAST (int AS itet.ty)"), "42704");
+    assert_eq!(message(&e), "cast from type integer to type ty does not exist");
+    c.batch_execute("RESET ROLE; RESET search_path; DROP SCHEMA itet CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, NAME_OWNER_ROLES);
+}
+
+const OBJ_OWNER_ROLES: &[&str] = &["itoc_a", "itoc_b", "itoc_c", "itoc_m"];
+
+/// Statistics objects require their owner; casts require ownership of the source or target
+/// type; ALTER STATISTICS SET SCHEMA checks the target schema before ownership (#250).
+#[test]
+fn statistics_and_cast_ownership_is_enforced() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, OBJ_OWNER_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itoc CASCADE; DROP SCHEMA IF EXISTS itoc2 CASCADE; DROP SCHEMA IF EXISTS itoc3 CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itoc_a; CREATE ROLE itoc_b; CREATE ROLE itoc_c; CREATE ROLE itoc_m IN ROLE itoc_a;
+         CREATE SCHEMA itoc AUTHORIZATION itoc_a;
+         CREATE SCHEMA itoc2 AUTHORIZATION itoc_a;
+         CREATE SCHEMA itoc3 AUTHORIZATION itoc_a;
+         GRANT USAGE ON SCHEMA itoc TO itoc_b, itoc_c, itoc_m;
+         GRANT USAGE, CREATE ON SCHEMA itoc2 TO itoc_b;
+         GRANT USAGE ON SCHEMA itoc3 TO itoc_b;
+         SET ROLE itoc_a;
+         CREATE TABLE itoc.t (a int, b int);
+         CREATE TYPE itoc.t1 AS ENUM ('a');
+         CREATE TYPE itoc.t2 AS ENUM ('a');
+         CREATE STATISTICS itoc.st (ndistinct) ON a, b FROM itoc.t;
+         RESET ROLE;
+         ALTER TYPE itoc.t2 OWNER TO itoc_b;
+         CREATE CAST (itoc.t1 AS itoc.t2) WITH INOUT;
+         CREATE CAST (itoc.t1 AS int) WITH INOUT;
+         CREATE CAST (int AS itoc.t1) WITH INOUT;
+         CREATE CAST (itoc.t2 AS int) WITH INOUT;
+         SET ROLE itoc_b;
+         SET search_path = public",
+    )
+    .expect("setup");
+    for (sql, msg) in [
+        ("COMMENT ON STATISTICS itoc.st IS 'x'", "must be owner of statistics object itoc.st"),
+        ("ALTER STATISTICS itoc.st SET STATISTICS 100", "must be owner of statistics object itoc.st"),
+        ("ALTER STATISTICS itoc.st RENAME TO st2", "must be owner of statistics object st"),
+        ("ALTER STATISTICS itoc.st OWNER TO itoc_b", "must be owner of statistics object st"),
+        ("ALTER STATISTICS itoc.st SET SCHEMA itoc2", "must be owner of statistics object st"),
+        ("DROP STATISTICS itoc.st", "must be owner of statistics object itoc.st"),
+        ("DROP STATISTICS IF EXISTS itoc.st", "must be owner of statistics object itoc.st"),
+        ("DROP STATISTICS itoc.st CASCADE", "must be owner of statistics object itoc.st"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    denied_with(&mut c, "ALTER STATISTICS itoc.st SET SCHEMA itoc3", "permission denied for schema itoc3");
+    c.batch_execute("RESET ROLE; SET ROLE itoc_m").expect("member");
+    c.batch_execute("ALTER STATISTICS itoc.st SET STATISTICS 50; COMMENT ON STATISTICS itoc.st IS 'm'").expect("member alters statistics");
+    c.batch_execute("RESET ROLE; SET ROLE itoc_c").expect("neither");
+    for (sql, msg) in [
+        ("DROP CAST (itoc.t1 AS itoc.t2)", "must be owner of type itoc.t1 or type itoc.t2"),
+        ("COMMENT ON CAST (itoc.t1 AS itoc.t2) IS 'x'", "must be owner of type itoc.t1 or type itoc.t2"),
+        ("DROP CAST IF EXISTS (itoc.t1 AS itoc.t2)", "must be owner of type itoc.t1 or type itoc.t2"),
+        ("CREATE CAST (itoc.t1 AS itoc.t2) WITH INOUT", "must be owner of type itoc.t1 or type itoc.t2"),
+        ("DROP CAST (itoc.t1 AS int)", "must be owner of type itoc.t1 or type integer"),
+        ("COMMENT ON CAST (int AS itoc.t1) IS 'x'", "must be owner of type integer or type itoc.t1"),
+        ("DROP CAST (oid AS int)", "must be owner of type oid or type integer"),
+        ("COMMENT ON CAST (oid AS int) IS 'x'", "must be owner of type oid or type integer"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    c.batch_execute("SET search_path = itoc, public").expect("search_path");
+    for (sql, msg) in [
+        ("DROP CAST (itoc.t1 AS itoc.t2)", "must be owner of type t1 or type t2"),
+        ("DROP CAST (itoc.t1 AS int)", "must be owner of type t1 or type integer"),
+        ("COMMENT ON CAST (int AS itoc.t1) IS 'x'", "must be owner of type integer or type t1"),
+    ] {
+        denied_with(&mut c, sql, msg);
+    }
+    // Owning the target or the source type is enough.
+    c.batch_execute("RESET ROLE; SET ROLE itoc_b; SET search_path = public").expect("target owner");
+    c.batch_execute("COMMENT ON CAST (itoc.t1 AS itoc.t2) IS 'b'; DROP CAST (itoc.t1 AS itoc.t2); DROP CAST (itoc.t2 AS int)")
+        .expect("target/source owner casts");
+    c.batch_execute("RESET ROLE; SET ROLE itoc_a").expect("source owner");
+    c.batch_execute("DROP CAST (itoc.t1 AS int); COMMENT ON CAST (int AS itoc.t1) IS 'a'").expect("source owner casts");
+    c.batch_execute("RESET ROLE; SET ROLE itoc_m").expect("member cast");
+    c.batch_execute("DROP CAST (int AS itoc.t1)").expect("member drops cast");
+    c.batch_execute("RESET ROLE; SET ROLE itoc_a").expect("owner stats");
+    c.batch_execute("ALTER STATISTICS itoc.st SET SCHEMA itoc2; DROP STATISTICS itoc2.st").expect("owner moves and drops statistics");
+    c.batch_execute("RESET ROLE; DROP SCHEMA itoc CASCADE; DROP SCHEMA itoc2 CASCADE; DROP SCHEMA itoc3 CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, OBJ_OWNER_ROLES);
+}
+
+const REC_ACTION_ROLES: &[&str] = &["itri_a", "itri_b"];
+
+/// Per-action recursive ALTER TABLE ownership: SET COMPRESSION does not recurse; SET/DROP
+/// EXPRESSION, nullable PRIMARY KEY (implicit SET NOT NULL), INHERIT and ATTACH PARTITION do;
+/// CHECK expressions validate on the parent before child ownership; CREATE CAST reports
+/// pseudo-type errors before ownership.
+#[test]
+fn recursive_alter_table_action_details_and_precedence() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, REC_ACTION_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itri CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itri_a; CREATE ROLE itri_b;
+         CREATE SCHEMA itri AUTHORIZATION itri_a;
+         GRANT USAGE ON SCHEMA itri TO itri_b;
+         SET ROLE itri_a;
+         CREATE TABLE itri.cmp (a text);
+         CREATE TABLE itri.cmc () INHERITS (itri.cmp);
+         CREATE TABLE itri.cmpp (a text) PARTITION BY RANGE (a);
+         CREATE TABLE itri.cmpp1 PARTITION OF itri.cmpp FOR VALUES FROM ('a') TO ('z');
+         CREATE TABLE itri.cmi (a int);
+         CREATE TABLE itri.cmic () INHERITS (itri.cmi);
+         CREATE TABLE itri.gep (a int, g int GENERATED ALWAYS AS (a + 1) STORED);
+         CREATE TABLE itri.gec () INHERITS (itri.gep);
+         CREATE TABLE itri.gepp (a int, g int GENERATED ALWAYS AS (a + 1) STORED) PARTITION BY RANGE (a);
+         CREATE TABLE itri.gepp1 PARTITION OF itri.gepp FOR VALUES FROM (0) TO (10);
+         CREATE TABLE itri.pkp (a int);
+         CREATE TABLE itri.pkc () INHERITS (itri.pkp);
+         CREATE TABLE itri.pkp2 (a int NOT NULL);
+         CREATE TABLE itri.pkc2 () INHERITS (itri.pkp2);
+         CREATE TABLE itri.pkpp (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itri.pkpp1 PARTITION OF itri.pkpp FOR VALUES FROM (0) TO (10);
+         CREATE TABLE itri.inhp (a int);
+         CREATE TABLE itri.inhc (a int);
+         CREATE TABLE itri.inhp2 (a int);
+         CREATE TABLE itri.inhc2 (a int);
+         CREATE TABLE itri.attp (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itri.attc (a int);
+         CREATE TABLE itri.attp2 (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itri.attc2 (a int);
+         CREATE TABLE itri.ckp (a int);
+         CREATE TABLE itri.ckc () INHERITS (itri.ckp);
+         CREATE TYPE itri.ty AS ENUM ('a');
+         RESET ROLE;
+         ALTER TABLE itri.cmc OWNER TO itri_b;
+         ALTER TABLE itri.cmpp1 OWNER TO itri_b;
+         ALTER TABLE itri.cmic OWNER TO itri_b;
+         ALTER TABLE itri.gec OWNER TO itri_b;
+         ALTER TABLE itri.gepp1 OWNER TO itri_b;
+         ALTER TABLE itri.pkc OWNER TO itri_b;
+         ALTER TABLE itri.pkc2 OWNER TO itri_b;
+         ALTER TABLE itri.pkpp1 OWNER TO itri_b;
+         ALTER TABLE itri.inhc OWNER TO itri_b;
+         ALTER TABLE itri.inhp2 OWNER TO itri_b;
+         ALTER TABLE itri.attc OWNER TO itri_b;
+         ALTER TABLE itri.attp2 OWNER TO itri_b;
+         ALTER TABLE itri.ckc OWNER TO itri_b;
+         SET ROLE itri_a",
+    )
+    .expect("setup");
+    // SET COMPRESSION changes only the parent, never checks child ownership, and reports an
+    // unsupported column type before any child check.
+    c.batch_execute(
+        "ALTER TABLE itri.cmp ALTER COLUMN a SET COMPRESSION pglz;
+         ALTER TABLE itri.cmpp ALTER COLUMN a SET COMPRESSION pglz",
+    )
+    .expect("compression does not recurse");
+    assert_eq!(
+        rows(&mut c, "SELECT attcompression::text FROM pg_attribute WHERE attrelid = 'itri.cmp'::regclass AND attname = 'a'"),
+        [["p"]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT attcompression::text FROM pg_attribute WHERE attrelid = 'itri.cmc'::regclass AND attname = 'a'"),
+        [[""]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT attcompression::text FROM pg_attribute WHERE attrelid = 'itri.cmpp1'::regclass AND attname = 'a'"),
+        [[""]]
+    );
+    let e = expect_code(c.batch_execute("ALTER TABLE itri.cmi ALTER COLUMN a SET COMPRESSION pglz"), "0A000");
+    assert_eq!(message(&e), "column data type integer does not support compression");
+    // SET/DROP EXPRESSION recurse (even for missing columns / IF EXISTS).
+    denied_with(&mut c, "ALTER TABLE itri.gep ALTER COLUMN g SET EXPRESSION AS (a + 2)", "must be owner of table gec");
+    denied_with(&mut c, "ALTER TABLE itri.gep ALTER COLUMN g DROP EXPRESSION", "must be owner of table gec");
+    denied_with(&mut c, "ALTER TABLE itri.gep ALTER COLUMN nope SET EXPRESSION AS (a + 2)", "must be owner of table gec");
+    denied_with(&mut c, "ALTER TABLE itri.gep ALTER COLUMN nope DROP EXPRESSION IF EXISTS", "must be owner of table gec");
+    denied_with(&mut c, "ALTER TABLE itri.gepp ALTER COLUMN g SET EXPRESSION AS (a + 2)", "must be owner of table gepp1");
+    // PRIMARY KEY on a nullable column implicitly recurses SET NOT NULL; already NOT NULL does not.
+    denied_with(&mut c, "ALTER TABLE itri.pkp ADD CONSTRAINT pk PRIMARY KEY (a)", "must be owner of table pkc");
+    c.batch_execute("ALTER TABLE itri.pkp2 ADD CONSTRAINT pk PRIMARY KEY (a)").expect("already not null does not recurse");
+    denied_with(&mut c, "ALTER TABLE itri.pkpp ADD CONSTRAINT pk PRIMARY KEY (a)", "must be owner of table pkpp1");
+    // INHERIT and ATTACH PARTITION require ownership of the named child, after the parent.
+    denied_with(&mut c, "ALTER TABLE itri.inhp INHERIT itri.inhc", "must be owner of table inhc");
+    denied_with(&mut c, "ALTER TABLE itri.inhp2 INHERIT itri.inhc2", "must be owner of table inhp2");
+    denied_with(&mut c, "ALTER TABLE itri.attp ATTACH PARTITION itri.attc FOR VALUES FROM (0) TO (10)", "must be owner of table attc");
+    denied_with(&mut c, "ALTER TABLE itri.attp2 ATTACH PARTITION itri.attc2 FOR VALUES FROM (0) TO (10)", "must be owner of table attp2");
+    c.batch_execute(
+        "RESET ROLE; ALTER TABLE itri.inhc OWNER TO itri_a; ALTER TABLE itri.attc OWNER TO itri_a; SET ROLE itri_a;
+         ALTER TABLE itri.inhp INHERIT itri.inhc;
+         ALTER TABLE itri.attp ATTACH PARTITION itri.attc FOR VALUES FROM (0) TO (10)",
+    )
+    .expect("owned child INHERIT and ATTACH PARTITION");
+    // CHECK expression errors on the parent come before child ownership.
+    let e = expect_code(c.batch_execute("ALTER TABLE itri.ckp ADD CONSTRAINT ck CHECK (nope > 0)"), "42703");
+    assert_eq!(message(&e), "column \"nope\" does not exist");
+    let e = expect_code(c.batch_execute("ALTER TABLE itri.ckp ADD CONSTRAINT ck CHECK (a)"), "42804");
+    assert_eq!(message(&e), "argument of CHECK must be type boolean, not type integer");
+    denied_with(&mut c, "ALTER TABLE itri.ckp ADD CONSTRAINT ck CHECK (a > 0)", "must be owner of table ckc");
+    // CREATE CAST pseudo-type validation comes before ownership.
+    c.batch_execute("RESET ROLE; SET ROLE itri_b").expect("cast role");
+    let e = expect_code(c.batch_execute("CREATE CAST (void AS int) WITHOUT FUNCTION"), "42809");
+    assert_eq!(message(&e), "source data type void is a pseudo-type");
+    let e = expect_code(c.batch_execute("CREATE CAST (int AS void) WITHOUT FUNCTION"), "42809");
+    assert_eq!(message(&e), "target data type void is a pseudo-type");
+    let e = expect_code(c.batch_execute("CREATE CAST (void AS itri.ty) WITHOUT FUNCTION"), "42809");
+    assert_eq!(message(&e), "source data type void is a pseudo-type");
+    let e = expect_code(c.batch_execute("CREATE CAST (itri.ty AS void) WITHOUT FUNCTION"), "42809");
+    assert_eq!(message(&e), "target data type void is a pseudo-type");
+    denied_with(&mut c, "CREATE CAST (itri.ty AS int) WITH INOUT", "must be owner of type itri.ty or type integer");
+    c.batch_execute("RESET ROLE; DROP SCHEMA itri CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, REC_ACTION_ROLES);
+}
+
+const USAGE_OWNER_ROLES: &[&str] = &["itus_a", "itus_b"];
+
+/// Schema USAGE is checked before object lookup/ownership for statistics, casts and types.
+#[test]
+fn ownership_checks_check_schema_usage_first() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, USAGE_OWNER_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itus CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itus_a; CREATE ROLE itus_b;
+         CREATE SCHEMA itus AUTHORIZATION itus_a;
+         SET ROLE itus_a;
+         CREATE TABLE itus.t (a int, b int);
+         CREATE STATISTICS itus.st (ndistinct) ON a, b FROM itus.t;
+         CREATE TYPE itus.ty AS ENUM ('a');
+         RESET ROLE;
+         CREATE CAST (itus.ty AS int) WITH INOUT;
+         SET ROLE itus_b",
+    )
+    .expect("setup");
+    for sql in [
+        "COMMENT ON STATISTICS itus.st IS 'x'",
+        "DROP STATISTICS itus.st",
+        "DROP STATISTICS IF EXISTS itus.missing",
+        "ALTER STATISTICS itus.st SET STATISTICS 100",
+        "ALTER STATISTICS itus.st RENAME TO st2",
+        "ALTER STATISTICS itus.st OWNER TO itus_b",
+        "ALTER STATISTICS itus.st SET SCHEMA public",
+        "COMMENT ON CAST (itus.ty AS int) IS 'x'",
+        "DROP CAST (itus.ty AS int)",
+        "DROP CAST IF EXISTS (itus.ty AS int)",
+        "CREATE CAST (itus.ty AS int) WITH INOUT",
+        "COMMENT ON TYPE itus.ty IS 'x'",
+        "DROP TYPE itus.ty",
+        "ALTER TYPE itus.ty OWNER TO itus_b",
+    ] {
+        denied_with(&mut c, sql, "permission denied for schema itus");
+    }
+    c.batch_execute("RESET ROLE; DROP SCHEMA itus CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, USAGE_OWNER_ROLES);
+}
+
+const PRECHECK_ROLES: &[&str] = &["itpr_a", "itpr_b"];
+
+/// Parent-side validation and action applicability precede child/target ownership checks:
+/// duplicate NOT NULL names, ATTACH PARTITION on a non-partitioned parent, INHERIT on a
+/// partition(ed) parent, and invalid INHERIT/ATTACH target relation kinds.
+#[test]
+fn alter_table_prechecks_parent_validation_and_target_kinds() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, PRECHECK_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itpr CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itpr_a; CREATE ROLE itpr_b;
+         CREATE SCHEMA itpr AUTHORIZATION itpr_a;
+         GRANT USAGE ON SCHEMA itpr TO itpr_b;
+         SET ROLE itpr_a;
+         CREATE TABLE itpr.dup (a int, CONSTRAINT c0 CHECK (a > 0));
+         CREATE TABLE itpr.dupc () INHERITS (itpr.dup);
+         CREATE TABLE itpr.statp (a int);
+         CREATE TABLE itpr.att_c (a int);
+         CREATE TABLE itpr.pt (a int) PARTITION BY RANGE (a);
+         CREATE VIEW itpr.tv AS SELECT 1 AS a;
+         CREATE SEQUENCE itpr.ts;
+         CREATE MATERIALIZED VIEW itpr.tmv AS SELECT 1 AS a;
+         CREATE TABLE itpr.inhp (a int);
+         CREATE TABLE itpr.inh_c (a int);
+         CREATE TABLE itpr.part_parent (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itpr.part_leaf PARTITION OF itpr.part_parent FOR VALUES FROM (0) TO (10);
+         CREATE TABLE itpr.tgt_part (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itpr.tgt_leaf_parent (a int) PARTITION BY RANGE (a);
+         CREATE TABLE itpr.tgt_leaf PARTITION OF itpr.tgt_leaf_parent FOR VALUES FROM (0) TO (10);
+         CREATE VIEW itpr.iv AS SELECT 1 AS a;
+         CREATE SEQUENCE itpr.isq;
+         CREATE MATERIALIZED VIEW itpr.imv AS SELECT 1 AS a;
+         RESET ROLE;
+         ALTER TABLE itpr.dupc OWNER TO itpr_b;
+         ALTER TABLE itpr.att_c OWNER TO itpr_b;
+         ALTER VIEW itpr.tv OWNER TO itpr_b;
+         ALTER SEQUENCE itpr.ts OWNER TO itpr_b;
+         ALTER MATERIALIZED VIEW itpr.tmv OWNER TO itpr_b;
+         ALTER TABLE itpr.inh_c OWNER TO itpr_b;
+         ALTER TABLE itpr.tgt_part OWNER TO itpr_b;
+         ALTER TABLE itpr.tgt_leaf OWNER TO itpr_b;
+         ALTER VIEW itpr.iv OWNER TO itpr_b;
+         ALTER SEQUENCE itpr.isq OWNER TO itpr_b;
+         ALTER MATERIALIZED VIEW itpr.imv OWNER TO itpr_b;
+         SET ROLE itpr_a",
+    )
+    .expect("setup");
+    // Parent NOT NULL name conflict precedes child ownership; a valid name checks the child.
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.dup ADD CONSTRAINT c0 NOT NULL a"), "42710");
+    assert_eq!(message(&e), "constraint \"c0\" for relation \"dup\" already exists");
+    denied_with(&mut c, "ALTER TABLE itpr.dup ADD CONSTRAINT nn_ok NOT NULL a", "must be owner of table dupc");
+    // ATTACH PARTITION on a non-partitioned parent fails before the target ownership check.
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.statp ATTACH PARTITION itpr.att_c FOR VALUES FROM (0) TO (10)"), "42809");
+    assert_eq!(message(&e), "ALTER action ATTACH PARTITION cannot be performed on relation \"statp\"");
+    assert_eq!(detail(&e).as_deref(), Some("This operation is not supported for tables."));
+    // Invalid target relation kinds fail before their ownership; tables still need ownership.
+    for (sql, msg, det) in [
+        (
+            "ALTER TABLE itpr.pt ATTACH PARTITION itpr.tv FOR VALUES FROM (0) TO (10)",
+            "ALTER action ATTACH PARTITION cannot be performed on relation \"tv\"",
+            "This operation is not supported for views.",
+        ),
+        (
+            "ALTER TABLE itpr.pt ATTACH PARTITION itpr.ts FOR VALUES FROM (0) TO (10)",
+            "ALTER action ATTACH PARTITION cannot be performed on relation \"ts\"",
+            "This operation is not supported for sequences.",
+        ),
+        (
+            "ALTER TABLE itpr.pt ATTACH PARTITION itpr.tmv FOR VALUES FROM (0) TO (10)",
+            "ALTER action ATTACH PARTITION cannot be performed on relation \"tmv\"",
+            "This operation is not supported for materialized views.",
+        ),
+        (
+            "ALTER TABLE itpr.inhp INHERIT itpr.iv",
+            "ALTER action INHERIT cannot be performed on relation \"iv\"",
+            "This operation is not supported for views.",
+        ),
+        (
+            "ALTER TABLE itpr.inhp INHERIT itpr.isq",
+            "ALTER action INHERIT cannot be performed on relation \"isq\"",
+            "This operation is not supported for sequences.",
+        ),
+        (
+            "ALTER TABLE itpr.inhp INHERIT itpr.imv",
+            "ALTER action INHERIT cannot be performed on relation \"imv\"",
+            "This operation is not supported for materialized views.",
+        ),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42809");
+        assert_eq!(message(&e), msg, "{sql}");
+        assert_eq!(detail(&e).as_deref(), Some(det), "{sql}");
+    }
+    denied_with(&mut c, "ALTER TABLE itpr.pt ATTACH PARTITION itpr.att_c FOR VALUES FROM (0) TO (10)", "must be owner of table att_c");
+    denied_with(&mut c, "ALTER TABLE itpr.inhp INHERIT itpr.inh_c", "must be owner of table inh_c");
+    denied_with(&mut c, "ALTER TABLE itpr.inhp INHERIT itpr.tgt_part", "must be owner of table tgt_part");
+    denied_with(&mut c, "ALTER TABLE itpr.inhp INHERIT itpr.tgt_leaf", "must be owner of table tgt_leaf");
+    // Parent applicability errors come before target ownership.
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.part_parent INHERIT itpr.inh_c"), "42809");
+    assert_eq!(message(&e), "cannot change inheritance of partitioned table");
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.part_leaf INHERIT itpr.inh_c"), "42809");
+    assert_eq!(message(&e), "cannot change inheritance of a partition");
+    // Same-owner targets still reach the action's own target-applicability errors.
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.inhp INHERIT itpr.part_parent"), "42809");
+    assert_eq!(message(&e), "cannot inherit from partitioned table \"part_parent\"");
+    let e = expect_code(c.batch_execute("ALTER TABLE itpr.inhp INHERIT itpr.part_leaf"), "42809");
+    assert_eq!(message(&e), "cannot inherit from a partition");
+    c.batch_execute("RESET ROLE; DROP SCHEMA itpr CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, PRECHECK_ROLES);
+}
+
+const DIRECT_CAST_ROLES: &[&str] = &["itcd_a", "itcd_b"];
+
+/// A direct connection as a non-superuser role enforces schema USAGE before cast resolution,
+/// pseudo-type and ownership checks.
+#[test]
+fn create_cast_schema_usage_for_direct_non_superuser() {
+    let (db, mut c) = setup();
+    drop_test_roles(&mut c, DIRECT_CAST_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itcd CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itcd_a; CREATE ROLE itcd_b LOGIN;
+         CREATE SCHEMA itcd AUTHORIZATION itcd_a;
+         SET ROLE itcd_a;
+         CREATE TYPE itcd.ty AS ENUM ('a');
+         RESET ROLE",
+    )
+    .expect("setup");
+    let mut cfg: postgres::Config = db.conninfo().parse().expect("conninfo");
+    let mut direct = cfg.user("itcd_b").connect(postgres::NoTls).expect("connect as direct non-superuser");
+    denied_with(&mut direct, "CREATE CAST (itcd.ty AS int) WITH INOUT", "permission denied for schema itcd");
+    denied_with(&mut direct, "CREATE CAST (int AS itcd.ty) WITH INOUT", "permission denied for schema itcd");
+    denied_with(&mut direct, "CREATE CAST (void AS itcd.ty) WITHOUT FUNCTION", "permission denied for schema itcd");
+    c.batch_execute("GRANT USAGE ON SCHEMA itcd TO itcd_b").expect("grant usage");
+    denied_with(&mut direct, "CREATE CAST (itcd.ty AS int) WITH INOUT", "must be owner of type itcd.ty or type integer");
+    let e = expect_code(direct.batch_execute("CREATE CAST (void AS itcd.ty) WITHOUT FUNCTION"), "42809");
+    assert_eq!(message(&e), "source data type void is a pseudo-type");
+    drop(direct);
+    c.batch_execute("RESET ROLE; DROP SCHEMA itcd CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, DIRECT_CAST_ROLES);
+}
+
+const CAST_PRECEDENCE_ROLES: &[&str] = &["itcp_r1", "itcp_r2"];
+
+/// Cast type-name resolution and schema USAGE are interleaved per type for DROP/COMMENT CAST:
+/// source resolution errors precede target schema USAGE; `DROP CAST IF EXISTS` still checks
+/// target schema USAGE before skipping a missing source type.
+#[test]
+fn cast_ownership_error_precedence() {
+    let (_db, mut c) = setup();
+    drop_test_roles(&mut c, CAST_PRECEDENCE_ROLES);
+    let _ = c.batch_execute("DROP SCHEMA IF EXISTS itcp CASCADE");
+    c.batch_execute(
+        "CREATE ROLE itcp_r1; CREATE ROLE itcp_r2;
+         CREATE SCHEMA itcp AUTHORIZATION itcp_r1;
+         SET ROLE itcp_r1;
+         CREATE TYPE itcp.ty AS ENUM ('a');
+         RESET ROLE;
+         CREATE CAST (int AS itcp.ty) WITH INOUT;
+         SET ROLE itcp_r2;
+         SET search_path = public",
+    )
+    .expect("setup");
+    for sql in ["DROP CAST (pg_catalog.nosuch AS itcp.ty)", "COMMENT ON CAST (pg_catalog.nosuch AS itcp.ty) IS 'x'"] {
+        let e = expect_code(c.batch_execute(sql), "42704");
+        assert_eq!(message(&e), "type \"pg_catalog.nosuch\" does not exist", "{sql}");
+    }
+    for sql in [
+        "DROP CAST IF EXISTS (pg_catalog.nosuch AS itcp.ty)",
+        "DROP CAST IF EXISTS (int AS itcp.ty)",
+        "DROP CAST IF EXISTS (int AS itcp.missing)",
+        "DROP CAST IF EXISTS (itcp.missing AS int)",
+        "DROP CAST (int AS itcp.ty)",
+        "COMMENT ON CAST (int AS itcp.ty) IS 'x'",
+    ] {
+        denied_with(&mut c, sql, "permission denied for schema itcp");
+    }
+    c.batch_execute("DROP CAST IF EXISTS (int AS pg_catalog.nosuch)").expect("missing target type skips");
+    c.batch_execute("RESET ROLE; RESET search_path; DROP SCHEMA itcp CASCADE").expect("cleanup");
+    drop_test_roles(&mut c, CAST_PRECEDENCE_ROLES);
+}

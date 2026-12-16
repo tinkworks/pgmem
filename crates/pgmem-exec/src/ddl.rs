@@ -157,10 +157,12 @@ fn comment_target(
         T::Cast(source, target) => {
             let (s, _) = crate::bind::resolve_type_name(catalog, source)?;
             let (t, _) = crate::bind::resolve_type_name(catalog, target)?;
-            let c = catalog.find_cast(&s, &t).ok_or_else(|| {
-                SqlError::new(code::UNDEFINED_OBJECT, format!("cast from type {} to type {} does not exist", s.name(), t.name()))
-            })?;
-            (crate::usercast::CAST_CLASS_OID, c.oid, 0)
+            let oid = match catalog.find_cast(&s, &t) {
+                Some(c) => c.oid,
+                None => crate::catalog_views::builtin_cast_oid(s.oid(), t.oid())
+                    .ok_or_else(|| crate::usercast::missing_cast(catalog, &s, &t))?,
+            };
+            (crate::usercast::CAST_CLASS_OID, oid, 0)
         }
         T::Other => return Ok(None),
     }))
@@ -253,7 +255,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateStatistics(cs) => crate::statistics::create_statistics(cs, txn, binder, env),
         Statement::AlterStatistics { name, if_exists, action } => crate::statistics::alter_statistics(name, *if_exists, action, txn, env),
         Statement::DropStatistics { names, if_exists, .. } => crate::statistics::drop_statistics(names, *if_exists, txn),
-        Statement::CreateCast(cc) => crate::usercast::create_cast(cc, txn),
+        Statement::CreateCast(cc) => crate::usercast::create_cast(cc, txn, env),
         Statement::DropCast { source, target, if_exists, .. } => crate::usercast::drop_cast(source, target, *if_exists, txn),
         Statement::CreateTrigger(ct) => crate::triggers::create_trigger(ct, txn),
         Statement::RenameTrigger { name, table, new_name } => crate::triggers::rename_trigger(name, table, new_name, txn),

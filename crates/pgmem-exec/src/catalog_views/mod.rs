@@ -18,6 +18,7 @@ use crate::eval::EvalCtx;
 use crate::plan::{Row, VirtualRowsFn};
 use pgmem_types::{Type, Value, text};
 
+pub(crate) use depend::type_name_text;
 pub use depend::{describe_object_fn, identify_object_as_address_srf, identify_object_srf};
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{
@@ -26,7 +27,8 @@ pub use model::{
 };
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
-    DomainCon, available_extension, builtin_cast_exists, domain_constraints, predefined_role, predefined_role_name, type_storage,
+    DomainCon, available_extension, builtin_cast_exists, builtin_cast_oid, domain_constraints, predefined_role, predefined_role_name,
+    type_storage,
 };
 
 pub struct VirtualTable {

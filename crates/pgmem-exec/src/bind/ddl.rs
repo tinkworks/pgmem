@@ -97,9 +97,12 @@ pub struct CreateTablePlan {
 fn check_expr_binds(b: &Binder, table: &TableDef, e: &ir::Expr, clause: Clause) -> SqlResult<()> {
     let level = Level::new(physical_scope(table, &table.name));
     let ctx = Ctx::new(&level).with_clause(clause);
-    let (bound, _) = b.bind_expr(e, &ctx)?;
+    let (bound, ty) = b.bind_expr(e, &ctx)?;
     if super::expr::contains_agg(&bound) {
         return Err(super::agg_misuse(clause, "aggregate functions"));
+    }
+    if clause == Clause::Check && ty != Type::Bool && ty != Type::Unknown {
+        return Err(SqlError::datatype_mismatch(format!("argument of CHECK must be type boolean, not type {}", ty.name())));
     }
     Ok(())
 }

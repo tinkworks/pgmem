@@ -523,16 +523,16 @@ impl Session {
             _ => self.user.clone(),
         };
         let mut no_usage = Vec::new();
-        if role != self.user {
-            let current;
-            let catalog = match &self.txn {
-                Some(t) => t.catalog(),
-                None => {
-                    current = self.db.current();
-                    &current.catalog
-                }
-            };
-            let env = SessionEnv { user: self.user.clone(), ..SessionEnv::detached() };
+        let current;
+        let catalog = match &self.txn {
+            Some(t) => t.catalog(),
+            None => {
+                current = self.db.current();
+                &current.catalog
+            }
+        };
+        let env = SessionEnv { user: self.user.clone(), ..SessionEnv::detached() };
+        if !crate::roles::is_superuser(catalog, &env, &role) {
             no_usage = crate::roles::schemas_without_usage(catalog, &env, &role);
             entries.retain(|e| {
                 let schema = if e == "$user" { role.as_str() } else { e.as_str() };

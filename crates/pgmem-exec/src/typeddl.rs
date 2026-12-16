@@ -759,7 +759,7 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
         }
     }
     for c in cat.casts().filter(|c| type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) {
-        direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(c) }, false));
+        direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, false));
     }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());

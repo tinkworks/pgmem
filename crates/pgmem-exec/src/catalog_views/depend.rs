@@ -38,9 +38,9 @@ pub fn rule_oid(relation: Oid) -> Oid {
 }
 
 /// The relation whose row type (or row type's array) has OID `type_oid`: (relation, is array).
-fn rowtype_relation(m: &Model, type_oid: Oid) -> Option<(Oid, bool)> {
+fn rowtype_relation(catalog: &Catalog, type_oid: Oid) -> Option<(Oid, bool)> {
     let (rel, array) = rowtype_relid(type_oid)?;
-    let exists = m.catalog.table_by_oid(rel).is_some() || m.catalog.views().any(|v| v.oid == rel);
+    let exists = catalog.table_by_oid(rel).is_some() || catalog.views().any(|v| v.oid == rel);
     exists.then_some((rel, array))
 }
 
@@ -812,8 +812,7 @@ struct Rel {
     columns: Vec<String>,
 }
 
-fn rel_info(m: &Model, o: Oid) -> Option<Rel> {
-    let catalog = m.catalog;
+fn rel_info(catalog: &Catalog, o: Oid) -> Option<Rel> {
     let rel = |schema: &str, name: &str, kind, columns| Rel {
         schema: schema.to_owned(),
         name: name.to_owned(),
@@ -887,8 +886,7 @@ struct TypeInfo {
     full: String,
 }
 
-fn type_info(m: &Model, o: Oid) -> Option<TypeInfo> {
-    let catalog = m.catalog;
+fn type_info(catalog: &Catalog, o: Oid) -> Option<TypeInfo> {
     for t in catalog.types() {
         if t.oid != o && t.array_oid != o {
             continue;
@@ -903,8 +901,8 @@ fn type_info(m: &Model, o: Oid) -> Option<TypeInfo> {
             TypeInfo { schema, typname: catalog.array_type_name(t.oid, &t.name), short: format!("{short}[]"), full: format!("{full}[]") }
         });
     }
-    if let Some((rel, array)) = rowtype_relation(m, o) {
-        let r = rel_info(m, rel)?;
+    if let Some((rel, array)) = rowtype_relation(catalog, o) {
+        let r = rel_info(catalog, rel)?;
         let short = if r.visible { quote_ident(&r.name) } else { r.identity() };
         let full = r.identity();
         return Some(if array {
@@ -918,19 +916,19 @@ fn type_info(m: &Model, o: Oid) -> Option<TypeInfo> {
             TypeInfo { schema: r.schema, typname: r.name, short, full }
         });
     }
-    let (typname, formatted) = builtin_type_names(m, o)?;
+    let (typname, formatted) = builtin_type_names(catalog, o)?;
     let full = builtin_qualified(&typname, &formatted);
     Some(TypeInfo { schema: "pg_catalog".to_owned(), typname, short: formatted, full })
 }
 
 /// (typname, format_type) of a builtin type.
-fn builtin_type_names(m: &Model, o: Oid) -> Option<(String, String)> {
+fn builtin_type_names(catalog: &Catalog, o: Oid) -> Option<(String, String)> {
     if let Some((_, n, f)) = super::builtin_type_name(|x, _| x == o) {
         return Some((n.to_owned(), f.to_owned()));
     }
     let b = super::pg_catalog::builtin_type(o)?;
     let typname = (*b.fields.get(1)?).to_owned();
-    let formatted = crate::funcs::catalog::format_type(o, -1, m.catalog).unwrap_or_else(|| typname.clone());
+    let formatted = crate::funcs::catalog::format_type(o, -1, catalog).unwrap_or_else(|| typname.clone());
     Some((typname, formatted))
 }
 
@@ -988,8 +986,15 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
     Some(ProcInfo { schema: "pg_catalog".to_owned(), name: p.name.to_owned(), visible: true, args: p.args.clone(), procedure: false })
 }
 
-fn type_text(m: &Model, o: Oid, qualified: bool) -> String {
-    type_info(m, o).map_or_else(|| "???".to_owned(), |t| if qualified { t.full } else { t.short })
+fn type_text(catalog: &Catalog, o: Oid, qualified: bool) -> String {
+    type_info(catalog, o).map_or_else(|| "???".to_owned(), |t| if qualified { t.full } else { t.short })
+}
+
+/// `format_type_be` (or `format_type_be_qualified`) of a resolved type: user types are
+/// schema-qualified unless visible on the search path, builtins print bare (or `pg_catalog.`).
+pub(crate) fn type_name_text(catalog: &Catalog, ty: &Type, qualified: bool) -> String {
+    let o = type_oid(catalog, ty);
+    type_text(catalog, o, qualified)
 }
 
 fn namespace_name(m: &Model, o: Oid) -> Option<String> {
@@ -1054,7 +1059,7 @@ fn cast_info(m: &Model, o: Oid) -> Option<(Oid, Oid)> {
 
 /// A relation's description, or its column's (`objsubid` > 0).
 fn rel_description(m: &Model, rel: Oid, sub: i32) -> Option<String> {
-    let r = rel_info(m, rel)?;
+    let r = rel_info(m.catalog, rel)?;
     if sub == 0 {
         return Some(r.description());
     }
@@ -1063,13 +1068,14 @@ fn rel_description(m: &Model, rel: Oid, sub: i32) -> Option<String> {
 
 /// `pg_describe_object(classid, objid, objsubid)`.
 fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
+    let catalog = m.catalog;
     match class {
         CLASS_CLASS_OID => rel_description(m, o, sub),
-        TYPE_CLASS_OID => type_info(m, o).map(|t| format!("type {}", t.short)),
+        TYPE_CLASS_OID => type_info(catalog, o).map(|t| format!("type {}", t.short)),
         PROC_CLASS_OID => {
             let p = proc_info(m, o)?;
             let fname = if p.visible { quote_ident(&p.name) } else { qualified(&p.schema, &p.name) };
-            let args: Vec<String> = p.args.iter().map(|a| type_text(m, *a, false)).collect();
+            let args: Vec<String> = p.args.iter().map(|a| type_text(catalog, *a, false)).collect();
             Some(format!("function {fname}({})", args.join(",")))
         }
         NAMESPACE_CLASS_OID => namespace_name(m, o).map(|n| format!("schema {n}")),
@@ -1093,7 +1099,7 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
         }
         CAST_CLASS_OID => {
             let (s, t) = cast_info(m, o)?;
-            Some(format!("cast from {} to {}", type_text(m, s, false), type_text(m, t, false)))
+            Some(format!("cast from {} to {}", type_text(catalog, s, false), type_text(catalog, t, false)))
         }
         _ => None,
     }
@@ -1137,9 +1143,10 @@ fn global(kind: &str, n: String) -> Identity {
 }
 
 fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
+    let catalog = m.catalog;
     match class {
         CLASS_CLASS_OID => {
-            let r = rel_info(m, o)?;
+            let r = rel_info(catalog, o)?;
             if sub == 0 {
                 return Some(ident(r.kind, Some(r.schema.clone()), Some(r.name.clone()), r.identity(), vec![r.schema, r.name], vec![]));
             }
@@ -1149,12 +1156,12 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             Some(ident(&kind, Some(r.schema.clone()), Some(r.name.clone()), identity, vec![r.schema, r.name, col], vec![]))
         }
         TYPE_CLASS_OID => {
-            let t = type_info(m, o)?;
+            let t = type_info(catalog, o)?;
             Some(ident("type", Some(t.schema), Some(quote_ident(&t.typname)), t.full.clone(), vec![t.full], vec![]))
         }
         PROC_CLASS_OID => {
             let p = proc_info(m, o)?;
-            let args: Vec<String> = p.args.iter().map(|a| type_text(m, *a, true)).collect();
+            let args: Vec<String> = p.args.iter().map(|a| type_text(catalog, *a, true)).collect();
             let identity = format!("{}({})", qualified(&p.schema, &p.name), args.join(","));
             let kind = if p.procedure { "procedure" } else { "function" };
             Some(ident(kind, Some(p.schema.clone()), None, identity, vec![p.schema, p.name], args))
@@ -1164,37 +1171,37 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
         EXTENSION_CLASS_OID => extension_name(m, o).map(|n| global("extension", n)),
         CONSTRAINT_CLASS_OID => match constraint_info(m, o)? {
             (cname, ConOwner::Table(t)) => {
-                let r = rel_info(m, t)?;
+                let r = rel_info(catalog, t)?;
                 let identity = format!("{} on {}", quote_ident(&cname), r.identity());
                 Some(ident("table constraint", Some(r.schema.clone()), None, identity, vec![r.schema, r.name, cname], vec![]))
             }
             (cname, ConOwner::Domain(d)) => {
-                let t = type_info(m, d)?;
+                let t = type_info(catalog, d)?;
                 let identity = format!("{} on {}", quote_ident(&cname), t.full);
                 Some(ident("domain constraint", Some(t.schema), None, identity, vec![t.full], vec![cname]))
             }
         },
         ATTRDEF_CLASS_OID => {
             let (t, a) = attrdef_info(m, o)?;
-            let r = rel_info(m, t)?;
+            let r = rel_info(catalog, t)?;
             let col = r.column(a)?.to_owned();
             let identity = format!("for {}.{}", r.identity(), quote_ident(&col));
             Some(ident("default value", None, None, identity, vec![r.schema, r.name, col], vec![]))
         }
         REWRITE_CLASS_OID => {
-            let r = rel_info(m, rule_info(m, o)?)?;
+            let r = rel_info(catalog, rule_info(m, o)?)?;
             let identity = format!("{} on {}", quote_ident("_RETURN"), r.identity());
             Some(ident("rule", None, None, identity, vec![r.schema, r.name, "_RETURN".to_owned()], vec![]))
         }
         TRIGGER_CLASS_OID => {
             let t = m.catalog.triggers().find(|t| t.oid == o)?;
-            let r = rel_info(m, t.table)?;
+            let r = rel_info(catalog, t.table)?;
             let identity = format!("{} on {}", quote_ident(&t.name), r.identity());
             Some(ident("trigger", None, None, identity, vec![r.schema, r.name, t.name.clone()], vec![]))
         }
         CAST_CLASS_OID => {
             let (s, t) = cast_info(m, o)?;
-            let (s, t) = (type_text(m, s, true), type_text(m, t, true));
+            let (s, t) = (type_text(catalog, s, true), type_text(catalog, t, true));
             Some(ident("cast", None, None, format!("({s} AS {t})"), vec![s], vec![t]))
         }
         _ => None,

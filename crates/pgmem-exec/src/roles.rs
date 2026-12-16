@@ -48,7 +48,11 @@ fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<St
 }
 
 pub fn is_superuser(catalog: &Catalog, env: &SessionEnv, role: &str) -> bool {
-    role == env.user || catalog.role(role).is_some_and(|r| r.superuser)
+    match catalog.role(role) {
+        Some(r) => r.superuser,
+        // The bootstrap session user is superuser even before a role row exists for it.
+        None => role == env.user,
+    }
 }
 
 /// The existing schemas `role` may not use (none for superusers).

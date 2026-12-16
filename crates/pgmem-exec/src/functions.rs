@@ -93,6 +93,24 @@ pub fn signature(name: &str, types: &[Type]) -> String {
     format!("{name}({})", types.iter().map(Type::name).collect::<Vec<_>>().join(", "))
 }
 
+/// A routine's name as `format_procedure` prints it: schema-qualified unless visible.
+pub(crate) fn visible_name(catalog: &Catalog, f: &FunctionDef) -> String {
+    let quote_ident = crate::funcs::string::quote_ident;
+    if catalog.function_visible(f, &crate::catalog_views::builtin_function_exists) {
+        quote_ident(&f.name)
+    } else {
+        format!("{}.{}", quote_ident(&f.schema), quote_ident(&f.name))
+    }
+}
+
+/// `format_procedure` as dependency errors and `DROP FUNCTION` name it: the function is
+/// schema-qualified unless visible on the search path, as are its argument types.
+fn qualified_signature(catalog: &Catalog, f: &FunctionDef) -> String {
+    let name = visible_name(catalog, f);
+    let args: Vec<String> = f.input_types().iter().map(|t| crate::catalog_views::type_name_text(catalog, t, false)).collect();
+    format!("{name}({})", args.join(","))
+}
+
 fn kind_word(procedure: bool) -> &'static str {
     if procedure { "procedure" } else { "function" }
 }
@@ -484,7 +502,7 @@ impl FunctionDependents {
     pub(crate) fn of(catalog: &Catalog, f: &FunctionDef) -> FunctionDependents {
         let defaults = crate::deps::defaults_using_function(catalog, f);
         let triggers: Vec<_> = catalog.triggers().filter(|t| t.function == f.oid).cloned().collect();
-        let sig = signature(&f.name, &f.input_types());
+        let sig = qualified_signature(catalog, f);
         let mut lines: Vec<String> = defaults
             .iter()
             .map(|(t, slot)| {
@@ -496,7 +514,8 @@ impl FunctionDependents {
             let table = catalog.relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
             lines.push(format!("trigger {} on table {table} depends on function {sig}", t.name));
         }
-        let casts: Vec<String> = catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(c)).collect();
+        let casts: Vec<String> =
+            catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
         lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
         FunctionDependents { lines, defaults, triggers, casts }
     }
@@ -587,7 +606,7 @@ pub(crate) fn drop_function(
         }
         let deps = FunctionDependents::of(&catalog, &f);
         if !deps.is_empty() && !cascade {
-            let sig = signature(&f.name, &f.input_types());
+            let sig = qualified_signature(&catalog, &f);
             return Err(deps.error(&format!("function {sig}")));
         }
         deps.drop(txn, &mut notices);

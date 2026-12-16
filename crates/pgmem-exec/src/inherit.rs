@@ -817,7 +817,14 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
             let inherited = s.child.constraints.iter().any(|c| c.name == *old && txn.catalog().constraint_inheritance(c.oid).count > 0);
             if inherited { alter_tree(txn, &q, action, true, env, state).map(|_| ()) } else { Ok(()) }
         }
-        A::RenameColumn { .. } | A::AlterType { .. } | A::SetDefault { .. } | A::DropDefault { .. } if s.recurse => {
+        A::RenameColumn { .. }
+        | A::AlterType { .. }
+        | A::SetDefault { .. }
+        | A::DropDefault { .. }
+        | A::SetStatistics { .. }
+        | A::SetStorage { .. }
+            if s.recurse =>
+        {
             alter_tree(txn, &q, action, true, env, state).map(|_| ())
         }
         _ => Ok(()),
@@ -1193,11 +1200,17 @@ fn adjust_counts(cat: &mut Catalog, child: &TableDef, parent: &TableDef, delta: 
 fn add_parent(txn: &mut Txn, child: &TableDef, name: &ir::ObjectName) -> SqlResult<()> {
     let catalog = txn.catalog();
     let parent = parent_table(catalog, name)?;
-    if catalog.partition_of(child.oid).is_some() || catalog.is_partitioned(child.oid) {
+    if catalog.partition_of(child.oid).is_some() {
         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));
     }
+    if catalog.is_partitioned(child.oid) {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of partitioned table"));
+    }
+    if catalog.partition_of(parent.oid).is_some() {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot inherit from a partition"));
+    }
     if catalog.is_partitioned(parent.oid) {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot inherit from partitioned table"));
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot inherit from partitioned table \"{}\"", parent.name)));
     }
     if catalog.inherits_from(parent.oid, child.oid) {
         return Err(SqlError::new(code::DUPLICATE_TABLE, "circular inheritance not allowed")

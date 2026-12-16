@@ -7,7 +7,7 @@
 
 use crate::roles::{current_role, has_privilege, is_superuser, owner_of};
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, GrantObject, Oid, Relation};
+use pgmem_catalog::{Catalog, ConstraintKind, GrantObject, Oid, Relation, TableDef};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::{SqlError, SqlResult, code};
 
@@ -17,6 +17,11 @@ fn not_owner(kind: &str, name: &str) -> SqlError {
 
 fn denied(kind: &str, name: &str) -> SqlError {
     SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for {kind} {name}"))
+}
+
+/// A name list as `NameListToString` prints it: each identifier quoted when needed.
+fn name_text(name: &ir::ObjectName) -> String {
+    name.0.iter().map(|p| crate::funcs::string::quote_ident(p)).collect::<Vec<_>>().join(".")
 }
 
 /// How an ownership error names a relation: its own kind, or `relation` (COMMENT ON
@@ -55,6 +60,37 @@ impl Checker<'_> {
         self.catalog.schema(schema).map(|s| s.owner.clone())
     }
 
+    /// A type as `format_type_be` prints it under the current search path.
+    fn type_display(&self, ty: &pgmem_types::Type) -> String {
+        crate::catalog_views::type_name_text(self.catalog, ty, false)
+    }
+
+    fn require_statistics(&self, st: &pgmem_catalog::StatisticsDef, name: &str) -> SqlResult<()> {
+        if self.owns(&self.owner(st.oid)) {
+            return Ok(());
+        }
+        Err(not_owner("statistics object", name))
+    }
+
+    fn cast_exists(&self, s: &pgmem_types::Type, t: &pgmem_types::Type) -> bool {
+        self.catalog.find_cast(s, t).is_some() || crate::catalog_views::builtin_cast_exists(s.oid(), t.oid())
+    }
+
+    /// COMMENT ON / DROP / CREATE CAST: the owner of the source or target type. Builtin types
+    /// (and types created by the bootstrap superuser) have no recorded owner; only a superuser
+    /// owns them (and superusers bypass these checks).
+    fn owns_cast_type(&self, ty: &pgmem_types::Type) -> bool {
+        self.catalog.owner(ty.oid()).is_some_and(|owner| self.owns(owner))
+    }
+
+    fn require_cast_owner(&self, s: &pgmem_types::Type, t: &pgmem_types::Type) -> SqlResult<()> {
+        if self.owns_cast_type(s) || self.owns_cast_type(t) {
+            return Ok(());
+        }
+        let (s, t) = (self.type_display(s), self.type_display(t));
+        Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("must be owner of type {s} or type {t}")))
+    }
+
     /// USAGE on the schema a qualified name names (`LookupExplicitNamespace`).
     fn usage(&self, name: &ir::ObjectName) -> SqlResult<()> {
         if let Some(s) = name.schema() {
@@ -68,6 +104,14 @@ impl Checker<'_> {
             && !has_privilege(self.catalog, self.env, &self.role, &GrantObject::Schema(schema.to_owned()), 'U')
         {
             return Err(denied("schema", schema));
+        }
+        Ok(())
+    }
+
+    /// USAGE on the schema of an explicitly schema-qualified type name.
+    fn type_usage(&self, t: &ir::TypeName) -> SqlResult<()> {
+        if let Some(s) = &t.schema {
+            self.schema_usage(s)?;
         }
         Ok(())
     }
@@ -136,7 +180,7 @@ impl Checker<'_> {
         self.usage(name)?;
         let Ok(Some(t)) = self.catalog.lookup_type(name) else { return Ok(None) };
         if !self.owns(&self.owner(t.oid)) {
-            return Err(not_owner("type", &t.name));
+            return Err(not_owner("type", &self.type_display(&t.as_type())));
         }
         Ok(Some(t.oid))
     }
@@ -149,10 +193,14 @@ impl Checker<'_> {
     }
 
     fn require_function(&self, f: &pgmem_catalog::FunctionDef, word: &str) -> SqlResult<()> {
+        self.require_function_named(f, word, &f.name)
+    }
+
+    fn require_function_named(&self, f: &pgmem_catalog::FunctionDef, word: &str, name: &str) -> SqlResult<()> {
         if self.owns(&self.owner(f.oid)) {
             return Ok(());
         }
-        Err(not_owner(word, &f.name))
+        Err(not_owner(word, name))
     }
 
     /// The routine `name [(types)]` names, if exactly one does.
@@ -217,7 +265,7 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
                 };
                 let word = routine_word(*kind);
                 if *kind == ir::RoutineKind::Routine || (*kind == ir::RoutineKind::Procedure) == f.procedure {
-                    ck.require_function(&f, word)?;
+                    ck.require_function_named(&f, word, &name_text(name))?;
                 }
             }
             Ok(())
@@ -251,6 +299,47 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             Ok(())
         }
         Statement::AlterTable(at) => check_alter_table(&ck, at),
+        // CREATE CAST checks ownership after resolving types and rejecting pseudo-types, in
+        // usercast::create_cast.
+        Statement::CreateCast(_) => Ok(()),
+        Statement::DropCast { source, target, if_exists, .. } => {
+            ck.type_usage(source)?;
+            let source = crate::bind::resolve_type_name(catalog, source);
+            if *if_exists {
+                // Lenient type resolution still checks the target schema's USAGE before a
+                // missing type is skipped.
+                ck.type_usage(target)?;
+                let target = crate::bind::resolve_type_name(catalog, target);
+                if let (Ok((s, _)), Ok((t, _))) = (source, target)
+                    && ck.cast_exists(&s, &t)
+                {
+                    ck.require_cast_owner(&s, &t)?;
+                }
+                return Ok(());
+            }
+            let Ok((s, _)) = source else { return Ok(()) };
+            ck.type_usage(target)?;
+            let Ok((t, _)) = crate::bind::resolve_type_name(catalog, target) else { return Ok(()) };
+            if ck.cast_exists(&s, &t) {
+                ck.require_cast_owner(&s, &t)?;
+            }
+            Ok(())
+        }
+        Statement::AlterStatistics { name, action, .. } => {
+            ck.usage(name)?;
+            check_alter_statistics(&ck, name, action)
+        }
+        Statement::DropStatistics { names, if_exists, .. } => {
+            for name in names {
+                ck.usage(name)?;
+                match crate::statistics::lookup(catalog, name) {
+                    Ok(Some(st)) => ck.require_statistics(&st, &name_text(name))?,
+                    _ if *if_exists => continue,
+                    _ => return Ok(()),
+                }
+            }
+            Ok(())
+        }
         Statement::AlterSequence { name, rename_to, .. } => {
             let rel = ck.relation_named(name, Label::Kind, |r| matches!(r, Relation::Sequence(_)))?;
             rename_create(&ck, rel.as_ref(), rename_to.is_some())
@@ -369,7 +458,10 @@ fn check_drop(ck: &Checker, d: &ir::Drop) -> SqlResult<()> {
                 }
                 true
             }
-            O::Function => ck.routine(name, None)?.map(|f| ck.require_function(&f, "function")).transpose()?.is_some(),
+            O::Function => {
+                let text = name_text(name);
+                ck.routine(name, None)?.map(|f| ck.require_function_named(&f, "function", &text)).transpose()?.is_some()
+            }
         };
         // A missing object without IF EXISTS fails the statement before later names.
         if !found && !d.if_exists {
@@ -388,16 +480,25 @@ fn check_alter_function(
 ) -> SqlResult<()> {
     use ir::AlterFunctionAction as A;
     let Some(f) = ck.routine(name, types)? else { return Ok(()) };
-    // RENAME / SET SCHEMA / OWNER TO / DEPENDS ON EXTENSION go through the generic object
-    // paths, which always say `function`; the other attributes name the statement's kind.
-    let generic = actions.iter().any(|a| matches!(a, A::RenameTo(_) | A::SetSchema(_) | A::OwnerTo(_) | A::DependsOnExtension { .. }));
-    let word = if generic { "function" } else { routine_word(kind) };
+    // RENAME / SET SCHEMA / OWNER TO go through the generic object paths, which always say
+    // `function` with the bare routine name; DEPENDS ON EXTENSION keeps the statement's
+    // qualification; the other attributes use the search-path-aware procedure name.
     for a in actions {
         if let A::OwnerTo(new) = a {
-            return ck.owner_to(&ck.owner(f.oid), new, Some(&f.schema), not_owner(word, &f.name));
+            return ck.owner_to(&ck.owner(f.oid), new, Some(&f.schema), not_owner("function", &f.name));
         }
     }
-    ck.require_function(&f, word)?;
+    for a in actions {
+        match a {
+            // RENAME / SET SCHEMA go through the generic object paths: `function` and the
+            // bare routine name.
+            A::RenameTo(_) | A::SetSchema(_) => ck.require_function_named(&f, "function", &f.name)?,
+            // DEPENDS ON EXTENSION and the attribute actions keep the statement's name list.
+            A::DependsOnExtension { .. } => ck.require_function_named(&f, "function", &name_text(name))?,
+            A::OwnerTo(_) => {}
+            _ => ck.require_function_named(&f, routine_word(kind), &name_text(name))?,
+        }
+    }
     for a in actions {
         match a {
             A::RenameTo(_) => ck.schema_create(&f.schema)?,
@@ -429,7 +530,170 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
     if at.actions.iter().any(|a| matches!(a, ir::AlterTableAction::RenameTable { .. })) {
         ck.schema_create(rel.schema())?;
     }
+    if let Some(table) = ck.catalog.table_by_oid(rel.oid()) {
+        for action in &at.actions {
+            match action {
+                ir::AlterTableAction::Inherit(name) => {
+                    if ck.catalog.partition_of(table.oid).is_some() {
+                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));
+                    }
+                    if ck.catalog.is_partitioned(table.oid) {
+                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of partitioned table"));
+                    }
+                    check_named_action_target(ck, "INHERIT", name)?;
+                }
+                ir::AlterTableAction::AttachPartition { partition: name, .. } => {
+                    if !ck.catalog.is_partitioned(table.oid) {
+                        return Err(SqlError::new(
+                            code::WRONG_OBJECT_TYPE,
+                            format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{}\"", table.name),
+                        )
+                        .with_detail("This operation is not supported for tables."));
+                    }
+                    check_named_action_target(ck, "ATTACH PARTITION", name)?;
+                }
+                _ => {}
+            }
+            if !at.only && alter_reaches_children(ck.catalog, table, action) {
+                if let ir::AlterTableAction::AddConstraint(c) = action
+                    && matches!(c.kind, ir::TableConstraintKind::Check(_) | ir::TableConstraintKind::NotNull(_))
+                {
+                    // Postgres binds and checks CHECK expressions and NOT NULL names/conflicts
+                    // on the parent before checking ownership of the children it recurses into.
+                    let b = crate::bind::Binder::new(ck.catalog, &[]);
+                    let state = crate::eval::StatementState::default();
+                    crate::bind::bind_alter_table(&b, table, action, false, &state)?;
+                }
+                check_owned_children(ck, table.oid, action)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `action` recurses from `table` to its inheritance/partition children (and so needs
+/// ownership of them), following PostgreSQL's per-action recursion decisions.
+fn alter_reaches_children(catalog: &Catalog, table: &TableDef, action: &ir::AlterTableAction) -> bool {
+    use ir::AlterTableAction as A;
+    match action {
+        A::AddColumn { if_not_exists, column } => !(*if_not_exists && table.column(&column.name).is_some()),
+        A::DropColumn { name, .. } => table.column(name).is_some(),
+        A::AlterType { column, .. } => table.column(column).is_some(),
+        A::RenameColumn { .. } => true,
+        A::SetNotNull { column } => table.column(column).is_some_and(|c| !c.not_null),
+        A::DropNotNull { column } => table.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit),
+        A::SetDefault { .. } | A::DropDefault { .. } => true,
+        A::SetStatistics { .. } | A::SetStorage { .. } => true,
+        A::SetCompression { .. } => false,
+        A::SetExpression { .. } | A::DropExpression { .. } => true,
+        A::AddConstraint(c) => match &c.kind {
+            ir::TableConstraintKind::Check(_) => !c.timing.no_inherit,
+            ir::TableConstraintKind::NotNull(column) => !c.timing.no_inherit && table.column(column).is_some_and(|col| !col.not_null),
+            ir::TableConstraintKind::PrimaryKey(columns) => columns.iter().any(|c| table.column(c).is_some_and(|col| !col.not_null)),
+            ir::TableConstraintKind::Temporal { primary, columns } => {
+                *primary && columns.iter().any(|c| table.column(c).is_some_and(|col| !col.not_null))
+            }
+            _ => false,
+        },
+        A::DropConstraint { name, .. } => {
+            if let Some(con) = table.constraints.iter().find(|c| c.name == *name) {
+                matches!(con.kind, ConstraintKind::Check { .. }) && !catalog.is_no_inherit(con.oid)
+            } else {
+                table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && crate::inherit::not_null_name(table, c) == *name)
+            }
+        }
+        A::RenameConstraint { old, .. } => {
+            if let Some(con) = table.constraints.iter().find(|c| c.name == *old) {
+                matches!(con.kind, ConstraintKind::Check { .. }) && !catalog.is_no_inherit(con.oid)
+            } else {
+                table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && crate::inherit::not_null_name(table, c) == *old)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Checks an INHERIT / ATTACH PARTITION target: non-table relation kinds report the action's
+/// applicability error before ownership, tables then need their owner.
+fn check_named_action_target(ck: &Checker, action: &str, name: &ir::ObjectName) -> SqlResult<()> {
+    let Some(rel) = ck.relation(name)? else { return Ok(()) };
+    if matches!(&rel, Relation::Table(t) if t.matview.is_none()) {
+        return ck.require_relation(&rel, Label::Kind);
+    }
+    if matches!(&rel, Relation::Index { .. }) {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", rel.name()))
+            .with_detail("This operation is not supported for indexes."));
+    }
+    let detail = match &rel {
+        Relation::Table(t) if t.matview.is_some() => "materialized views",
+        Relation::View(_) => "views",
+        Relation::Sequence(_) => "sequences",
+        _ => "tables",
+    };
+    Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {action} cannot be performed on relation \"{}\"", rel.name()))
+        .with_detail(format!("This operation is not supported for {detail}.")))
+}
+
+/// Checks ownership of every inheritance/partition descendant an ALTER TABLE action reaches,
+/// in PostgreSQL's order (children by OID, depth first).
+fn check_owned_children(ck: &Checker, parent: Oid, action: &ir::AlterTableAction) -> SqlResult<()> {
+    let mut children: Vec<Oid> =
+        ck.catalog.inherit_children(parent).into_iter().filter(|oid| ck.catalog.table_by_oid(*oid).is_some()).collect();
+    children.extend(ck.catalog.partitions(parent).into_iter().map(|(t, _)| t.oid));
+    children.sort_unstable();
+    children.dedup();
+    for oid in children {
+        let Some(child) = ck.catalog.table_by_oid(oid) else { continue };
+        if let ir::AlterTableAction::DropNotNull { column } = action {
+            let Some(slot) = child.column_index(column) else { continue };
+            if !child.columns[slot].not_null || ck.catalog.not_null_inheritance(child.oid, slot).local {
+                continue;
+            }
+        }
+        ck.require_relation(&Relation::Table(std::sync::Arc::clone(child)), Label::Kind)?;
+        check_owned_children(ck, oid, action)?;
+    }
+    Ok(())
+}
+
+/// Explicit schema USAGE check for a type name (`LookupExplicitNamespace`), usable where
+/// the session's search-path context alone would not enforce it (direct non-superuser sessions).
+pub(crate) fn check_type_usage(catalog: &Catalog, env: &SessionEnv, t: &ir::TypeName) -> SqlResult<()> {
+    let role = current_role(env);
+    if is_superuser(catalog, env, &role) {
+        return Ok(());
+    }
+    Checker { catalog, env, role }.type_usage(t)
+}
+
+/// CREATE CAST ownership check, called by the executor after type resolution and pseudo-type
+/// validation (which Postgres reports first).
+pub(crate) fn check_cast_owner(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    source: &pgmem_types::Type,
+    target: &pgmem_types::Type,
+) -> SqlResult<()> {
+    let role = current_role(env);
+    if is_superuser(catalog, env, &role) {
+        return Ok(());
+    }
+    Checker { catalog, env, role }.require_cast_owner(source, target)
+}
+
+fn check_alter_statistics(ck: &Checker, name: &ir::ObjectName, action: &ir::AlterStatisticsAction) -> SqlResult<()> {
+    use ir::AlterStatisticsAction as A;
+    let Ok(Some(st)) = crate::statistics::lookup(ck.catalog, name) else { return Ok(()) };
+    match action {
+        A::OwnerTo(new) => ck.owner_to(&ck.owner(st.oid), new, Some(&st.schema), not_owner("statistics object", &st.name)),
+        A::SetSchema(schema) => {
+            // The target schema's CREATE privilege is checked before ownership.
+            ck.schema_create(schema)?;
+            ck.require_statistics(&st, &st.name)
+        }
+        A::RenameTo(_) => ck.require_statistics(&st, &st.name),
+        A::SetStatistics(_) => ck.require_statistics(&st, &name_text(name)),
+    }
 }
 
 /// ALTER ... SET SCHEMA: ownership, then CREATE on the target schema.
@@ -459,12 +723,29 @@ fn check_comment(ck: &Checker, target: &ir::CommentTarget, name: &ir::ObjectName
         T::Schema => ck.require_schema(name.base()),
         T::Type | T::Domain => ck.require_type(name).map(drop),
         T::DomainConstraint(domain) => ck.require_type(domain).map(drop),
-        T::Function(types) => match ck.routine(name, types.as_deref())? {
-            Some(f) => ck.require_function(&f, if f.procedure { "procedure" } else { "function" }),
-            None => Ok(()),
-        },
-        // Statistics objects and casts have no owner check here yet.
-        T::Statistics | T::Cast(..) | T::Other => Ok(()),
+        T::Function(types) => {
+            let text = name_text(name);
+            match ck.routine(name, types.as_deref())? {
+                Some(f) => ck.require_function_named(&f, if f.procedure { "procedure" } else { "function" }, &text),
+                None => Ok(()),
+            }
+        }
+        T::Statistics => {
+            ck.usage(name)?;
+            let Ok(Some(st)) = crate::statistics::lookup(ck.catalog, name) else { return Ok(()) };
+            ck.require_statistics(&st, &name_text(name))
+        }
+        T::Cast(source, target) => {
+            ck.type_usage(source)?;
+            let Ok((s, _)) = crate::bind::resolve_type_name(ck.catalog, source) else { return Ok(()) };
+            ck.type_usage(target)?;
+            let Ok((t, _)) = crate::bind::resolve_type_name(ck.catalog, target) else { return Ok(()) };
+            if ck.cast_exists(&s, &t) {
+                ck.require_cast_owner(&s, &t)?;
+            }
+            Ok(())
+        }
+        T::Other => Ok(()),
     }
 }
 
@@ -486,7 +767,7 @@ fn check_alter_owner(ck: &Checker, object: ir::OwnedObject, name: &ir::ObjectNam
         O::Type | O::Domain => {
             ck.usage(name)?;
             match ck.catalog.lookup_type(name).ok().flatten() {
-                Some(t) => ck.owner_to(&ck.owner(t.oid), new, Some(&t.schema), not_owner("type", &t.name)),
+                Some(t) => ck.owner_to(&ck.owner(t.oid), new, Some(&t.schema), not_owner("type", &ck.type_display(&t.as_type()))),
                 None => Ok(()),
             }
         }
