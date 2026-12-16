@@ -9,6 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       job:
@@ -152,6 +153,8 @@ jobs:
           bin=$(scripts/pinned-binary.sh tinkworks/lock-rules)
           "$bin" --base HEAD^1 --lock Cargo.lock --lock clients/rust/Cargo.lock --warn duplicate --warn source --github
       - run: cargo shear
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
+      - run: ci-verdict workflows
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
       - run: shellcheck scripts/*.sh
@@ -369,11 +372,8 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts
-      - run: scripts/ci-result.sh
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
+      - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
@@ -384,4 +384,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # On a red main: the merges since the last green run, and the command that reruns each failed test alone.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@38f75cd6a29e5fd3393d48d3dba03b40645efd57 # v0.4.1
+        uses: tinkworks/ci-verdict/red-main@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
