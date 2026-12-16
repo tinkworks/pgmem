@@ -48,6 +48,10 @@ pub struct ColumnDef {
     /// The name given to the NOT NULL constraint (`CONSTRAINT a_required NOT NULL`); None
     /// for the default `<table>_<column>_not_null`.
     pub not_null_name: Option<String>,
+    /// `NOT NULL ... NO INHERIT` (`pg_constraint.connoinherit` of the NOT NULL constraint).
+    pub not_null_no_inherit: bool,
+    /// False for a NOT NULL constraint added `NOT VALID` and not validated since.
+    pub not_null_validated: bool,
     pub default: Option<Expr>,
     /// `GENERATED ALWAYS AS (expr) { VIRTUAL | STORED }`.
     pub generated: Option<Expr>,
@@ -78,6 +82,8 @@ impl ColumnDef {
             typmod: -1,
             not_null: false,
             not_null_name: None,
+            not_null_no_inherit: false,
+            not_null_validated: true,
             default: None,
             generated: None,
             generated_kind: GeneratedKind::Stored,

@@ -25,6 +25,8 @@ pub(crate) enum TypeDdl {
         collation: Option<sq::ObjectName>,
         not_null: bool,
         checks: Vec<(Option<sq::Ident>, sq::Expr)>,
+        /// A constraint marked NO INHERIT on a domain: (is_check, declaration start).
+        no_inherit: Option<(bool, sqlparser::tokenizer::Location)>,
         /// A grammar-level conflict Postgres reports after parsing (42601).
         conflict: Option<(&'static str, sqlparser::tokenizer::Location)>,
         /// Where the base type starts.
@@ -59,6 +61,7 @@ pub(crate) enum DomainAction {
     DropNotNull,
     AddCheck { name: Option<sq::Ident>, expr: sq::Expr, not_valid: bool },
     AddNotNull,
+    BadAddNotNull { message: &'static str, at: sqlparser::tokenizer::Location },
     DropConstraint { name: sq::Ident, if_exists: bool },
     RenameConstraint { from: sq::Ident, to: sq::Ident },
     ValidateConstraint(sq::Ident),
@@ -216,10 +219,12 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     let mut collation = None;
     let mut not_null = false;
     let mut checks = Vec::new();
+    let mut no_inherit = None;
     let mut conflict = None;
     let (mut saw_null, mut saw_not_null) = (false, false);
     loop {
-        let at = p.peek_token().span.start;
+        let decl_at = p.peek_token().span.start;
+        let at = decl_at;
         if p.parse_keyword(Keyword::COLLATE) {
             if collation.is_some() {
                 conflict = conflict.or(Some(("multiple COLLATE clauses not allowed", at)));
@@ -242,6 +247,9 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
             if saw_null {
                 conflict = conflict.or(Some(("conflicting NULL/NOT NULL constraints", at)));
             }
+            if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
+                no_inherit = no_inherit.or(Some((false, decl_at)));
+            }
         } else if p.parse_keyword(Keyword::NULL) {
             saw_null = true;
             if saw_not_null {
@@ -252,13 +260,16 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
             let expr = p.parse_expr()?;
             p.expect_token(&Token::RParen)?;
             checks.push((constraint_name, expr));
+            if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
+                no_inherit = no_inherit.or(Some((true, decl_at)));
+            }
         } else if constraint_name.is_some() {
             return p.expected("NOT NULL, NULL or CHECK", p.peek_token());
         } else {
             break;
         }
     }
-    Ok(TypeDdl::CreateDomain { name, ty, default, collation, not_null, checks, conflict, ty_at })
+    Ok(TypeDdl::CreateDomain { name, ty, default, collation, not_null, checks, no_inherit, conflict, ty_at })
 }
 
 /// `DEFAULT b_expr`: the expression stops before a following `NOT NULL`, `NULL` or `COLLATE`
@@ -285,13 +296,39 @@ fn alter_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     } else if p.parse_keyword(Keyword::ADD) {
         let cname = if p.parse_keyword(Keyword::CONSTRAINT) { Some(p.parse_identifier()?) } else { None };
         if p.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-            DomainAction::AddNotNull
+            let (mut not_valid_at, mut no_inherit_at) = (None, None);
+            loop {
+                let at = p.peek_token().span.start;
+                if p.parse_keywords(&[Keyword::NOT, Keyword::VALID]) {
+                    not_valid_at = not_valid_at.or(Some(at));
+                } else if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
+                    no_inherit_at = no_inherit_at.or(Some(at));
+                } else {
+                    break;
+                }
+            }
+            if let Some(at) = not_valid_at {
+                DomainAction::BadAddNotNull { message: "NOT NULL constraints cannot be marked NOT VALID", at }
+            } else if let Some(at) = no_inherit_at {
+                DomainAction::BadAddNotNull { message: "NOT NULL constraints cannot be marked NO INHERIT", at }
+            } else {
+                DomainAction::AddNotNull
+            }
         } else {
             p.expect_keyword(Keyword::CHECK)?;
             p.expect_token(&Token::LParen)?;
             let expr = p.parse_expr()?;
             p.expect_token(&Token::RParen)?;
-            let not_valid = p.parse_keywords(&[Keyword::NOT, Keyword::VALID]);
+            let mut not_valid = false;
+            loop {
+                if p.parse_keywords(&[Keyword::NOT, Keyword::VALID]) {
+                    not_valid = true;
+                } else if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
+                    // Domains have no inheritance; Postgres accepts and ignores it.
+                } else {
+                    break;
+                }
+            }
             DomainAction::AddCheck { name: cname, expr, not_valid }
         }
     } else if p.parse_keywords(&[Keyword::DROP, Keyword::CONSTRAINT]) {
@@ -379,7 +416,19 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                 None => e,
             });
         }
-        TypeDdl::CreateDomain { name, ty, default, collation, not_null, checks, conflict: None, ty_at } => {
+        TypeDdl::CreateDomain { no_inherit: Some((is_check, at)), .. } => {
+            let message = if is_check {
+                "check constraints for domains cannot be marked NO INHERIT"
+            } else {
+                "not-null constraints for domains cannot be marked NO INHERIT"
+            };
+            let e = pgmem_types::SqlError::new(pgmem_types::code::INVALID_OBJECT_DEFINITION, message);
+            return Err(match crate::position_in_parsed(at) {
+                Some(p) => e.with_position(p),
+                None => e,
+            });
+        }
+        TypeDdl::CreateDomain { name, ty, default, collation, not_null, checks, no_inherit: None, conflict: None, ty_at } => {
             let ty = lower_type(&ty)?;
             // The base type, for errors about the domain as a whole (`COLLATE` on a type
             // without collations).
@@ -401,6 +450,13 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                 DomainAction::SetDefault(e) => AlterDomainAction::SetDefault(crate::quietly(crate::QUIET_EXPRS, || lower_expr(e))?),
                 DomainAction::DropDefault => AlterDomainAction::DropDefault,
                 DomainAction::SetNotNull | DomainAction::AddNotNull => AlterDomainAction::SetNotNull,
+                DomainAction::BadAddNotNull { message, at } => {
+                    let e = pgmem_types::SqlError::feature_not_supported(message);
+                    return Err(match crate::position_in_parsed(at) {
+                        Some(p) => e.with_position(p),
+                        None => e,
+                    });
+                }
                 DomainAction::DropNotNull => AlterDomainAction::DropNotNull,
                 DomainAction::AddCheck { name, expr, not_valid } => AlterDomainAction::AddCheck {
                     name: name.as_ref().map(ident),

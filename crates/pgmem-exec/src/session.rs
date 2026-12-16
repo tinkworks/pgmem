@@ -313,6 +313,9 @@ pub struct Session {
     /// The data of a COPY FROM STDIN being finished (`copy_from`), or the client's CopyFail
     /// message.
     copy_data: Option<Result<Vec<u8>, String>>,
+    /// Notices raised by a statement that then failed, for the protocol to send before the
+    /// error (Postgres sends NoticeResponse as they happen).
+    pending_notices: Vec<Notice>,
 }
 
 /// A savepoint's marks into the transaction's undo and queues.
@@ -369,12 +372,19 @@ impl Session {
             pending_checks: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
+            pending_notices: Vec::new(),
             can_wait: true,
         }
     }
 
     pub fn status(&self) -> TxStatus {
         self.status
+    }
+
+    /// Notices raised by the statement that just failed, in order. The wire protocol and the
+    /// embedded API send them before the error, as Postgres does.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.pending_notices)
     }
 
     pub fn database(&self) -> &Arc<Database> {
@@ -776,10 +786,12 @@ impl Session {
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_wait_limits(limits);
             }
+            let pending_before = self.pending_notices.len();
             let result = self.run_in_txn_once(stmt, param_types, params);
             let Some(txn) = self.txn.as_mut() else { return result };
             match result {
                 Err(e) if e.code == code::STATEMENT_RESTART => {
+                    self.pending_notices.truncate(pending_before);
                     let undone = txn.undo_statement();
                     restarts += 1;
                     if !undone || restarts > max_restarts {
@@ -816,8 +828,25 @@ impl Session {
             Statement::Update(u) if objects::is_pg_settings(&u.table) => return self.update_pg_settings(u),
             _ => {}
         }
-        let env = self.env();
+        // Every path below shares this statement state; if it fails (including the early
+        // returns inside the inner function, e.g. CREATE SCHEMA elements), its notices are
+        // delivered before the error.
         let state = StatementState::default();
+        let result = self.run_in_txn_once_state(stmt, param_types, params, &state);
+        if result.is_err() {
+            self.pending_notices.extend(state.notices.take());
+        }
+        result
+    }
+
+    fn run_in_txn_once_state(
+        &mut self,
+        stmt: &Statement,
+        param_types: &[Type],
+        params: &[Value],
+        state: &StatementState,
+    ) -> SqlResult<QueryResult> {
+        let env = self.env();
         let temp_schema = self.temp_schema.clone();
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
@@ -843,7 +872,7 @@ impl Session {
                 // A new schema is owned by the current role (SET ROLE's), not the session user.
                 let owner = crate::roles::current_role(&env);
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
-                return create_schema_with_elements(cs, txn, &owner, &env, &state);
+                return create_schema_with_elements(cs, txn, &owner, &env, state);
             }
             (Statement::AlterSchema { name, rename_to }, _) => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
@@ -872,7 +901,7 @@ impl Session {
             txn.lock_relation(oid, mode);
         }
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
-            crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, &state)
+            crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });
         self.keep_on_error = result.is_err() && state.keep_on_error.get();
         let result = result?;

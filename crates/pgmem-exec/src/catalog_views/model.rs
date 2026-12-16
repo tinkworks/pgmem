@@ -104,6 +104,10 @@ impl Con<'_> {
     /// `(condeferrable, condeferred, convalidated)` of the catalog constraint (NOT NULL
     /// constraints: not deferrable, valid).
     pub fn flags(&self) -> (bool, bool, bool) {
+        if self.contype == 'n' {
+            let validated = self.conkey.first().and_then(|a| self.table.columns.get(a - 1)).is_none_or(|c| c.not_null_validated);
+            return (false, false, validated);
+        }
         self.table
             .constraints
             .iter()
@@ -339,7 +343,12 @@ fn column_list(t: &TableDef, attnums: &[usize]) -> String {
 pub fn constraint_def(model: &Model, con: &Con) -> String {
     let (deferrable, deferred, validated) = con.flags();
     let mut def = constraint_def_body(model, con);
-    if con.contype == 'c' && model.catalog.is_no_inherit(con.oid) {
+    let no_inherit = match con.contype {
+        'c' => model.catalog.is_no_inherit(con.oid),
+        'n' => con.conkey.first().and_then(|a| con.table.columns.get(a - 1)).is_some_and(|c| c.not_null_no_inherit),
+        _ => false,
+    };
+    if no_inherit {
         def.push_str(" NO INHERIT");
     }
     if deferrable {

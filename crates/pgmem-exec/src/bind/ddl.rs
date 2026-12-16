@@ -5,7 +5,8 @@
 use super::dml::physical_scope;
 use super::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
 use pgmem_catalog::{
-    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef, ViewDef,
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, Identity, IndexDef, IndexKeyOptions, QualName, SequenceDef, TableDef,
+    TypeDefKind, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
@@ -129,7 +130,109 @@ pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> 
     Ok(())
 }
 
-pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<CreateTablePlan>> {
+/// Merges one NOT NULL declaration into a column's NOT NULL constraint, with Postgres 18's
+/// conflicts: different NO INHERIT status or two different explicit names.
+fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bool) -> SqlResult<()> {
+    if col.not_null {
+        if col.not_null_no_inherit != no_inherit {
+            return Err(SqlError::syntax(format!("conflicting NO INHERIT declaration for not-null constraint on column \"{}\"", col.name)));
+        }
+        if let (Some(old), Some(new)) = (&col.not_null_name, &name)
+            && old != new
+        {
+            return Err(SqlError::syntax(format!("conflicting not-null constraint names \"{old}\" and \"{new}\"")));
+        }
+        if col.not_null_name.is_none() && name.is_some() {
+            col.not_null_name = name;
+        }
+    } else {
+        col.not_null = true;
+        col.not_null_name = name;
+        col.not_null_no_inherit = no_inherit;
+        col.not_null_validated = true;
+    }
+    Ok(())
+}
+
+/// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
+/// every name in the schema's `pg_constraint` namespace, not just the relation's own.
+fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
+    for t in catalog.tables() {
+        if t.schema != schema {
+            continue;
+        }
+        if t.constraints.iter().any(|c| c.name == name) {
+            return true;
+        }
+        if t.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(t, c) == name) {
+            return true;
+        }
+    }
+    for t in catalog.types() {
+        if t.schema != schema {
+            continue;
+        }
+        if let TypeDefKind::Domain { not_null, checks, .. } = &t.kind {
+            if checks.iter().any(|c| c.name == name) {
+                return true;
+            }
+            if *not_null && pgmem_catalog::default_constraint_name(&t.name, &[], "not_null") == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Postgres' `ChooseConstraintName(table, column, "not_null", schema, others)` for an
+/// auto-generated NOT NULL constraint name; `occupied` collects names already reserved in
+/// this statement and receives the chosen one.
+pub(crate) fn choose_not_null_name(catalog: &Catalog, schema: &str, table: &str, column: &str, occupied: &mut Vec<String>) -> String {
+    let name = pgmem_catalog::choose_object_name(table, &[column], "not_null", |n| {
+        !occupied.iter().any(|x| x == n) && !constraint_name_in_schema(catalog, schema, n)
+    });
+    occupied.push(name.clone());
+    name
+}
+
+/// Postgres 18 keeps constraint names unique per relation for explicit CHECK, key, foreign key
+/// and named NOT NULL constraints, and auto-generated NOT NULL names avoid schema-wide clashes.
+pub(crate) fn check_not_null_names(table: &TableDef) -> SqlResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for (_, col) in table.live_columns() {
+        if !col.not_null {
+            continue;
+        }
+        let name = crate::inherit::not_null_name(table, col);
+        if seen.contains(&name) || table.constraints.iter().any(|c| c.name == name) {
+            return Err(SqlError::new(
+                code::DUPLICATE_OBJECT,
+                format!("constraint \"{name}\" for relation \"{}\" already exists", table.name),
+            ));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+/// Gives unnamed NOT NULL constraints on `table` auto-generated names, avoiding names already
+/// in `occupied` and existing schema constraints.
+fn resolve_not_null_names(catalog: &Catalog, table: &mut TableDef, occupied: &mut Vec<String>) {
+    let slots: Vec<usize> =
+        table.columns.iter().enumerate().filter(|(_, c)| !c.dropped && c.not_null && c.not_null_name.is_none()).map(|(i, _)| i).collect();
+    for slot in slots {
+        let column = table.columns[slot].name.clone();
+        let name = choose_not_null_name(catalog, &table.schema, &table.name, &column, occupied);
+        table.columns[slot].not_null_name = Some(name);
+    }
+}
+
+pub fn bind_create_table(
+    b: &Binder,
+    ct: &ir::CreateTable,
+    state: &crate::eval::StatementState,
+    resolve_not_null: bool,
+) -> SqlResult<Option<CreateTablePlan>> {
     let catalog = b.catalog;
     let schema = catalog.creation_schema(&ct.name)?;
     let name = ct.name.base().to_owned();
@@ -177,13 +280,32 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
             col.typmod = typmod;
             col
         };
+        let mut saw_null = false;
+        let mut saw_not_null = false;
         for con in &c.constraints {
             match &con.kind {
                 ir::ColumnConstraintKind::NotNull => {
-                    col.not_null = true;
-                    col.not_null_name.clone_from(&con.name);
+                    if saw_null {
+                        return Err(SqlError::syntax(format!(
+                            "conflicting NULL/NOT NULL declarations for column \"{}\" of table \"{name}\"",
+                            c.name
+                        )));
+                    }
+                    if ct.options.partition_by.is_some() && con.timing.no_inherit {
+                        return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
+                    }
+                    merge_not_null_decl(&mut col, con.name.clone(), con.timing.no_inherit)?;
+                    saw_not_null = true;
                 }
-                ir::ColumnConstraintKind::Null => {}
+                ir::ColumnConstraintKind::Null => {
+                    if saw_not_null {
+                        return Err(SqlError::syntax(format!(
+                            "conflicting NULL/NOT NULL declarations for column \"{}\" of table \"{name}\"",
+                            c.name
+                        )));
+                    }
+                    saw_null = true;
+                }
                 ir::ColumnConstraintKind::Default(e) => {
                     let mut e = e.clone();
                     qualify_regclass_literals(catalog, &col.ty, &mut e);
@@ -229,9 +351,23 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
         }
         table.columns.push(col);
     }
+    // Table-level NOT NULL constraints (Postgres 18): merge them into the columns' NOT NULL
+    // constraints before inheriting, as Postgres' MergeAttributes sees them as constraints.
+    for con in &ct.constraints {
+        if let ir::TableConstraintKind::NotNull(column) = &con.kind {
+            let Some(slot) = table.column_index(column) else {
+                return Err(SqlError::undefined_column(&format!("\"{column}\" of relation \"{name}\"")));
+            };
+            if ct.options.partition_by.is_some() && con.timing.no_inherit {
+                return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
+            }
+            let col = &mut table.columns[slot];
+            merge_not_null_decl(col, con.name.clone(), con.timing.no_inherit)?;
+        }
+    }
     let mut inherit = crate::inherit::InheritPlan::default();
     if !ct.options.inherits.is_empty() {
-        inherit = crate::inherit::merge_columns(b, ct, &mut table)?;
+        inherit = crate::inherit::merge_columns(b, ct, &mut table, state)?;
     }
     let likes = super::like::expand(b, ct, &mut table, &mut sequences, &mut taken)?;
     if !ct.options.likes.is_empty() {
@@ -239,17 +375,6 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
             if table.columns[..i].iter().any(|x| x.name == c.name) {
                 return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" specified more than once", c.name)));
             }
-        }
-    }
-    // Validate expressions now that every column is known.
-    for (slot, col) in table.columns.iter().enumerate() {
-        if col.generated.is_some() {
-            check_generated(b, &table, slot)?;
-        }
-        if let Some(d) = &col.default
-            && col.identity.is_none()
-        {
-            check_default_binds(b, col, d)?;
         }
     }
     // Constraints, column-level first (in column order), then table-level.
@@ -272,13 +397,35 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
         }
     }
     for con in &ct.constraints {
+        if matches!(con.kind, ir::TableConstraintKind::NotNull(_)) {
+            continue;
+        }
         pending.push((con.name.clone(), con.kind.clone(), false, con.timing, &con.reloptions, &con.include));
     }
     for (name, kind, timing) in likes.constraints {
         pending.push((name, kind, false, timing, &[], &[]));
     }
+    if resolve_not_null {
+        let mut occupied: Vec<String> = table.constraints.iter().map(|c| c.name.clone()).collect();
+        occupied.extend(table.live_columns().filter(|(_, c)| c.not_null).filter_map(|(_, c)| c.not_null_name.clone()));
+        occupied.extend(pending.iter().filter_map(|p| p.0.clone()));
+        resolve_not_null_names(catalog, &mut table, &mut occupied);
+    } else {
+        check_not_null_names(&table)?;
+    }
+    // Validate expressions now that every column is known.
+    for (slot, col) in table.columns.iter().enumerate() {
+        if col.generated.is_some() {
+            check_generated(b, &table, slot)?;
+        }
+        if let Some(d) = &col.default
+            && col.identity.is_none()
+        {
+            check_default_binds(b, col, d)?;
+        }
+    }
     for (cname, kind, column_level, timing, reloptions, include) in pending {
-        if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit)? {
+        if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
@@ -290,6 +437,12 @@ pub fn bind_create_table(b: &Binder, ct: &ir::CreateTable) -> SqlResult<Option<C
             inherit.no_inherit.extend(table.constraints.last().map(|c| c.name.clone()));
         }
     }
+    if resolve_not_null {
+        let mut occupied: Vec<String> = table.constraints.iter().map(|c| c.name.clone()).collect();
+        occupied.extend(table.live_columns().filter(|(_, c)| c.not_null).filter_map(|(_, c)| c.not_null_name.clone()));
+        resolve_not_null_names(catalog, &mut table, &mut occupied);
+    }
+    check_not_null_names(&table)?;
     for li in &likes.indexes {
         let idx = super::like::build_index(b, &table, li, &mut taken)?;
         table.indexes.push(idx);
@@ -436,6 +589,7 @@ pub fn add_constraint(
     let mut used: Vec<String> = taken.clone();
     used.extend(table.constraints.iter().map(|c| c.name.clone()));
     used.extend(table.indexes.iter().map(|i| i.name.clone()));
+    used.extend(table.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(table, c)));
     // A key constraint's index is a relation: its name clashes with any relation first.
     if let Some(n) = &cname
         && matches!(kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. })
@@ -444,7 +598,7 @@ pub fn add_constraint(
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{n}\" already exists")));
     }
     if let Some(n) = &cname
-        && table.has_constraint(n)
+        && (table.has_constraint(n) || table.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(table, c) == *n))
     {
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
     }
@@ -487,6 +641,9 @@ pub fn add_constraint(
                 }
             }
             add_exclusion(b, table, cname, "gist", elements, None, Some(*primary), taken, &used, (timing, reloptions, include))?;
+        }
+        ir::TableConstraintKind::NotNull(_) => {
+            return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
         }
         ir::TableConstraintKind::UsingIndex { primary, index } => {
             let pos = table
@@ -984,7 +1141,13 @@ pub enum Validation {
     },
 }
 
-pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAction, has_rows: bool) -> SqlResult<AlterOutcome> {
+pub fn bind_alter_table(
+    b: &Binder,
+    table: &TableDef,
+    action: &ir::AlterTableAction,
+    has_rows: bool,
+    state: &crate::eval::StatementState,
+) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
     let mut def = table.clone();
     let not_found = |c: &str| SqlError::undefined_column(&format!("\"{c}\" of relation \"{tname}\""));
@@ -1027,8 +1190,31 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                 as_query: None,
                 options: ir::CreateTableOptions::default(),
             };
-            let probe = bind_create_table(b, &ct)?.ok_or_else(|| SqlError::internal("ALTER TABLE ADD COLUMN analysis"))?;
+            let probe = bind_create_table(b, &ct, state, false)?.ok_or_else(|| SqlError::internal("ALTER TABLE ADD COLUMN analysis"))?;
             let mut col = probe.table.columns.into_iter().next().ok_or_else(|| SqlError::internal("no column"))?;
+            if col.not_null && col.not_null_no_inherit && b.catalog.is_partitioned(def.oid) {
+                return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
+            }
+            let column_extra: Vec<String> = column.constraints.iter().filter_map(|c| c.name.clone()).collect();
+            if col.not_null {
+                if let Some(name) = &col.not_null_name {
+                    let mut collisions = column_extra.iter().filter(|n| *n != name).cloned().collect::<Vec<_>>();
+                    collisions.extend(def.constraints.iter().map(|c| c.name.clone()));
+                    collisions.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
+                    if collisions.contains(name) {
+                        return Err(SqlError::new(
+                            code::DUPLICATE_OBJECT,
+                            format!("constraint \"{name}\" for relation \"{tname}\" already exists"),
+                        ));
+                    }
+                } else {
+                    let mut occupied: Vec<String> = column_extra;
+                    occupied.extend(def.constraints.iter().map(|c| c.name.clone()));
+                    occupied.extend(def.live_columns().filter(|(_, c)| c.not_null).map(|(_, c)| crate::inherit::not_null_name(&def, c)));
+                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &col.name, &mut occupied);
+                    col.not_null_name = Some(name);
+                }
+            }
             if generated.is_some() && col.default.is_some() {
                 return Err(SqlError::syntax(format!(
                     "both default and generation expression specified for column \"{}\" of table \"{tname}\"",
@@ -1115,6 +1301,9 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             col.dropped = true;
             col.name = format!("........pg.dropped.{}........", slot + 1);
             col.not_null = false;
+            col.not_null_name = None;
+            col.not_null_no_inherit = false;
+            col.not_null_validated = true;
             col.default = None;
             col.generated = None;
             col.generated_kind = pgmem_ir::GeneratedKind::Stored;
@@ -1218,7 +1407,20 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
         }
         ir::AlterTableAction::SetNotNull { column } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
+            if def.columns[slot].not_null && def.columns[slot].not_null_no_inherit {
+                let name = crate::inherit::not_null_name(&def, &def.columns[slot]);
+                return Err(SqlError::feature_not_supported(format!(
+                    "cannot change NO INHERIT status of NOT NULL constraint \"{name}\" on relation \"{tname}\""
+                )));
+            }
+            if !def.columns[slot].not_null {
+                let mut occupied = Vec::new();
+                let column = def.columns[slot].name.clone();
+                let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &column, &mut occupied);
+                def.columns[slot].not_null_name = Some(name);
+            }
             def.columns[slot].not_null = true;
+            def.columns[slot].not_null_validated = true;
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::NotNull(slot) })
         }
         ir::AlterTableAction::DropNotNull { column } => {
@@ -1230,6 +1432,9 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                 return Err(SqlError::syntax(format!("column \"{column}\" of relation \"{tname}\" is an identity column")));
             }
             def.columns[slot].not_null = false;
+            def.columns[slot].not_null_name = None;
+            def.columns[slot].not_null_no_inherit = false;
+            def.columns[slot].not_null_validated = true;
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::SetDefault { column, expr } => {
@@ -1291,6 +1496,68 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
         ir::AlterTableAction::AddConstraint(con) => {
+            if let ir::TableConstraintKind::NotNull(column) = &con.kind {
+                let slot =
+                    def.column_index(column).ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{tname}\"")))?;
+                if con.timing.no_inherit && b.catalog.is_partitioned(def.oid) {
+                    return Err(SqlError::feature_not_supported("not-null constraints on partitioned tables cannot be NO INHERIT"));
+                }
+                if def.columns[slot].not_null {
+                    let existing_name = crate::inherit::not_null_name(&def, &def.columns[slot]);
+                    if def.columns[slot].not_null_no_inherit != con.timing.no_inherit {
+                        return Err(SqlError::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!(
+                                "cannot change NO INHERIT status of NOT NULL constraint \"{existing_name}\" on relation \"{tname}\""
+                            ),
+                        )
+                        .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
+                    }
+                    if !con.timing.not_valid && !def.columns[slot].not_null_validated {
+                        return Err(SqlError::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("incompatible NOT VALID constraint \"{existing_name}\" on relation \"{tname}\""),
+                        )
+                        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                    }
+                    if let Some(new_name) = &con.name
+                        && new_name != &existing_name
+                    {
+                        return Err(SqlError::new(
+                            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("cannot create not-null constraint \"{new_name}\" on column \"{column}\" of table \"{tname}\""),
+                        )
+                        .with_detail(format!("A not-null constraint named \"{existing_name}\" already exists for this column.")));
+                    }
+                    return Ok(AlterOutcome::Replace {
+                        def: Box::new(def),
+                        rename_from: None,
+                        sequences: vec![],
+                        validate: Validation::None,
+                    });
+                }
+                if let Some(new_name) = &con.name
+                    && (def.has_constraint(new_name)
+                        || def.live_columns().any(|(_, c)| c.not_null && crate::inherit::not_null_name(&def, c) == *new_name))
+                {
+                    return Err(SqlError::new(
+                        code::DUPLICATE_OBJECT,
+                        format!("constraint \"{new_name}\" for relation \"{tname}\" already exists"),
+                    ));
+                }
+                let auto_name = if con.name.is_some() {
+                    None
+                } else {
+                    let mut occupied = Vec::new();
+                    Some(choose_not_null_name(b.catalog, &def.schema, &def.name, column, &mut occupied))
+                };
+                def.columns[slot].not_null = true;
+                def.columns[slot].not_null_name = con.name.clone().or(auto_name);
+                def.columns[slot].not_null_no_inherit = con.timing.no_inherit;
+                def.columns[slot].not_null_validated = !con.timing.not_valid;
+                let validate = if con.timing.not_valid { Validation::None } else { Validation::NotNull(slot) };
+                return Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate });
+            }
             if con.timing.not_valid {
                 let what = match con.kind {
                     ir::TableConstraintKind::PrimaryKey(_) => Some("PRIMARY KEY"),
@@ -1312,6 +1579,21 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate })
         }
         ir::AlterTableAction::ValidateConstraint { name } => {
+            // Postgres 18 names NOT NULL constraints too.
+            let not_null =
+                def.live_columns().find_map(|(slot, c)| (c.not_null && crate::inherit::not_null_name(&def, c) == *name).then_some(slot));
+            if let Some(slot) = not_null {
+                if def.columns[slot].not_null_validated {
+                    return Ok(AlterOutcome::Nothing);
+                }
+                def.columns[slot].not_null_validated = true;
+                return Ok(AlterOutcome::Replace {
+                    def: Box::new(def),
+                    rename_from: None,
+                    sequences: vec![],
+                    validate: Validation::NotNull(slot),
+                });
+            }
             let con = def.constraints.iter_mut().find(|c| &c.name == name).ok_or_else(|| {
                 SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" of relation \"{tname}\" does not exist"))
             })?;
@@ -1361,6 +1643,8 @@ pub fn bind_alter_table(b: &Binder, table: &TableDef, action: &ir::AlterTableAct
                 }
                 def.columns[slot].not_null = false;
                 def.columns[slot].not_null_name = None;
+                def.columns[slot].not_null_no_inherit = false;
+                def.columns[slot].not_null_validated = true;
                 return Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None });
             }
             if !def.has_constraint(name) {

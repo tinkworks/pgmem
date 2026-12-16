@@ -648,3 +648,1002 @@ fn no_inherit_checks() {
         [["pt1", "z", "true", "CHECK ((a > 0)) NO INHERIT"], ["pt2", "y", "true", "CHECK ((a > 0)) NO INHERIT"]]
     );
 }
+
+/// NOT NULL constraints marked NO INHERIT: column and table forms, catalog (`connoinherit`,
+/// `pg_get_constraintdef`), no propagation to children, partition rule, conflicts, ALTER/DROP.
+#[test]
+fn not_null_no_inherit() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE n1 (a int NOT NULL NO INHERIT, b int, CONSTRAINT bn NOT NULL b NO INHERIT);
+         CREATE TABLE n2 (a int, CONSTRAINT x NOT NULL a NO INHERIT);
+         CREATE TABLE n3 (a int NOT NULL, CONSTRAINT t NOT NULL a);
+         CREATE TABLE n4 (a int CONSTRAINT c NOT NULL NO INHERIT);
+         CREATE TABLE n5 (a int, NOT NULL a NO INHERIT);",
+    )
+    .expect("create");
+    let q = "SELECT conrelid::regclass::text, conname::text, connoinherit::text, conislocal::text, coninhcount::text,
+                    convalidated::text, pg_get_constraintdef(oid)
+             FROM pg_constraint WHERE contype = 'n'
+               AND conrelid IN ('n1'::regclass, 'n2'::regclass, 'n3'::regclass, 'n4'::regclass, 'n5'::regclass) ORDER BY 1, 2";
+    assert_eq!(
+        rows(&mut c, q),
+        [
+            ["n1", "bn", "true", "true", "0", "true", "NOT NULL b NO INHERIT"],
+            ["n1", "n1_a_not_null", "true", "true", "0", "true", "NOT NULL a NO INHERIT"],
+            ["n2", "x", "true", "true", "0", "true", "NOT NULL a NO INHERIT"],
+            ["n3", "t", "false", "true", "0", "true", "NOT NULL a"],
+            ["n4", "c", "true", "true", "0", "true", "NOT NULL a NO INHERIT"],
+            ["n5", "n5_a_not_null", "true", "true", "0", "true", "NOT NULL a NO INHERIT"],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attrelid::regclass::text, attname, attnotnull::text FROM pg_attribute
+             WHERE attrelid IN ('n1'::regclass, 'n2'::regclass) AND attnum > 0 ORDER BY 1, attnum"
+        ),
+        [["n1", "a", "true"], ["n1", "b", "true"], ["n2", "a", "true"]]
+    );
+
+    // A NOT NULL NO INHERIT parent constraint is not copied to children.
+    c.batch_execute("CREATE TABLE pn (a int NOT NULL NO INHERIT); CREATE TABLE cn () INHERITS (pn)").expect("inherit");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text, connoinherit::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('pn'::regclass, 'cn'::regclass) ORDER BY 1"
+        ),
+        [["pn", "pn_a_not_null", "true"]]
+    );
+    c.batch_execute("INSERT INTO cn VALUES (NULL)").expect("child column is nullable");
+    let e = expect_code(c.batch_execute("INSERT INTO pn VALUES (NULL)"), "23502");
+    assert_eq!(message(&e), "null value in column \"a\" of relation \"pn\" violates not-null constraint");
+    let e = expect_code(c.batch_execute("ALTER TABLE pn ALTER COLUMN a SET NOT NULL"), "0A000");
+    assert_eq!(message(&e), "cannot change NO INHERIT status of NOT NULL constraint \"pn_a_not_null\" on relation \"pn\"");
+    c.batch_execute("ALTER TABLE pn ALTER COLUMN a DROP NOT NULL").expect("drop not null");
+    assert!(rows(&mut c, "SELECT 1 FROM pg_constraint WHERE conrelid = 'pn'::regclass AND contype = 'n'").is_empty());
+
+    // ALTER TABLE ADD CONSTRAINT ... NOT NULL [NO INHERIT] and named collisions.
+    c.batch_execute("ALTER TABLE pn ADD CONSTRAINT k NOT NULL a NO INHERIT").expect("add no inherit");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conname::text, connoinherit::text, pg_get_constraintdef(oid) FROM pg_constraint
+                      WHERE conrelid = 'pn'::regclass AND contype = 'n'"
+        ),
+        [["k", "true", "NOT NULL a NO INHERIT"]]
+    );
+    let e = expect_code(c.batch_execute("ALTER TABLE pn ADD CONSTRAINT k2 NOT NULL a NO INHERIT"), "55000");
+    assert_eq!(message(&e), "cannot create not-null constraint \"k2\" on column \"a\" of table \"pn\"");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("A not-null constraint named \"k\" already exists for this column."));
+    let e = expect_code(c.batch_execute("ALTER TABLE pn ADD CONSTRAINT k2 NOT NULL a"), "55000");
+    assert_eq!(message(&e), "cannot change NO INHERIT status of NOT NULL constraint \"k\" on relation \"pn\"");
+    assert!(e.as_db_error().and_then(|d| d.hint()).is_some());
+    c.batch_execute("ALTER TABLE pn RENAME CONSTRAINT k TO kk; ALTER TABLE pn DROP CONSTRAINT kk").expect("rename/drop");
+    assert!(rows(&mut c, "SELECT 1 FROM pg_constraint WHERE conrelid = 'pn'::regclass AND contype = 'n'").is_empty());
+
+    // Conflicts in CREATE TABLE NOT NULL declarations.
+    let e = expect_code(c.batch_execute("CREATE TABLE bad1 (a int NOT NULL NO INHERIT, CONSTRAINT an NOT NULL a)"), "42601");
+    assert_eq!(message(&e), "conflicting NO INHERIT declaration for not-null constraint on column \"a\"");
+    let e = expect_code(c.batch_execute("CREATE TABLE bad2 (a int CONSTRAINT c NOT NULL, CONSTRAINT x NOT NULL a)"), "42601");
+    assert_eq!(message(&e), "conflicting not-null constraint names \"c\" and \"x\"");
+    let e = expect_code(c.batch_execute("CREATE TABLE bad3 (a int NOT NULL, CONSTRAINT x NOT NULL a NO INHERIT)"), "42601");
+    assert_eq!(message(&e), "conflicting NO INHERIT declaration for not-null constraint on column \"a\"");
+    let e = expect_code(c.batch_execute("CREATE TABLE bad4 (a int NOT NULL NULL)"), "42601");
+    assert_eq!(message(&e), "conflicting NULL/NOT NULL declarations for column \"a\" of table \"bad4\"");
+    expect_code(c.batch_execute("CREATE TABLE bad5 (a int NULL NO INHERIT)"), "42601");
+    let e = expect_code(c.batch_execute("CREATE TABLE bad6 (a int, CONSTRAINT nope NOT NULL missing)"), "42703");
+    assert_eq!(message(&e), "column \"missing\" of relation \"bad6\" does not exist");
+
+    // A child may not add NO INHERIT over an inherited NOT NULL constraint.
+    c.batch_execute("CREATE TABLE qp (a int NOT NULL); CREATE TABLE qc () INHERITS (qp)").expect("qp");
+    let e = expect_code(c.batch_execute("CREATE TABLE qn (a int NOT NULL NO INHERIT) INHERITS (qp)"), "42804");
+    assert_eq!(message(&e), "cannot define not-null constraint with NO INHERIT on column \"a\"");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("The column has an inherited not-null constraint."));
+    let e = expect_code(c.batch_execute("ALTER TABLE qc ADD CONSTRAINT x NOT NULL a NO INHERIT"), "55000");
+    assert_eq!(message(&e), "cannot change NO INHERIT status of NOT NULL constraint \"qp_a_not_null\" on relation \"qc\"");
+
+    // Partitioned tables take no NO INHERIT NOT NULL; leaf partitions may add one on a nullable column.
+    let e = expect_code(c.batch_execute("CREATE TABLE pt (a int NOT NULL NO INHERIT) PARTITION BY LIST (a)"), "0A000");
+    assert_eq!(message(&e), "not-null constraints on partitioned tables cannot be NO INHERIT");
+    c.batch_execute("CREATE TABLE pt2 (a int) PARTITION BY LIST (a)").expect("pt2");
+    let e = expect_code(c.batch_execute("ALTER TABLE pt2 ADD CONSTRAINT x NOT NULL a NO INHERIT"), "0A000");
+    assert_eq!(message(&e), "not-null constraints on partitioned tables cannot be NO INHERIT");
+    c.batch_execute("CREATE TABLE pt2_1 PARTITION OF pt2 (CONSTRAINT y NOT NULL a NO INHERIT) FOR VALUES IN (1)").expect("leaf");
+    assert_eq!(
+        rows(&mut c, "SELECT conrelid::regclass::text, conname::text, connoinherit::text, connoislocal::text FROM (SELECT c.*, conislocal AS connoislocal FROM pg_constraint c) x
+                      WHERE contype = 'n' AND conrelid = 'pt2_1'::regclass"),
+        [["pt2_1", "y", "true", "true"]]
+    );
+    c.batch_execute("CREATE TABLE pt3 (a int NOT NULL) PARTITION BY LIST (a)").expect("pt3");
+    let e =
+        expect_code(c.batch_execute("CREATE TABLE pt3_1 PARTITION OF pt3 (CONSTRAINT z NOT NULL a NO INHERIT) FOR VALUES IN (1)"), "42804");
+    assert_eq!(message(&e), "cannot define not-null constraint with NO INHERIT on column \"a\"");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("The column has an inherited not-null constraint."));
+
+    // Inherited NOT NULL names: a local declaration names the child's constraint; renaming or
+    // dropping on the parent reaches the child, ONLY dropping leaves the child's copy local.
+    c.batch_execute(
+        "CREATE TABLE lp (a int NOT NULL);
+         CREATE TABLE lc (a int CONSTRAINT x NOT NULL) INHERITS (lp)",
+    )
+    .expect("local name");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('lp'::regclass, 'lc'::regclass) ORDER BY 1"
+        ),
+        [["lc", "x", "true", "1"], ["lp", "lp_a_not_null", "true", "0"]]
+    );
+    // Renaming the parent looks the inherited copy up by the parent's constraint name; the
+    // child's locally named constraint makes that fail.
+    let e = expect_code(c.batch_execute("ALTER TABLE lp RENAME CONSTRAINT lp_a_not_null TO y"), "42704");
+    assert_eq!(message(&e), "constraint \"lp_a_not_null\" for table \"lc\" does not exist");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('lp'::regclass, 'lc'::regclass) ORDER BY 1"
+        ),
+        [["lc", "x", "true", "1"], ["lp", "lp_a_not_null", "true", "0"]]
+    );
+    c.batch_execute(
+        "CREATE TABLE rp (a int NOT NULL);
+         CREATE TABLE rc () INHERITS (rp);
+         ALTER TABLE rp RENAME CONSTRAINT rp_a_not_null TO rn",
+    )
+    .expect("rename inherited");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('rp'::regclass, 'rc'::regclass) ORDER BY 1"
+        ),
+        [["rc", "rn", "false", "1"], ["rp", "rn", "true", "0"]]
+    );
+    c.batch_execute("ALTER TABLE rp DROP CONSTRAINT rn").expect("drop inherited");
+    assert!(rows(&mut c, "SELECT 1 FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('rp'::regclass, 'rc'::regclass)").is_empty());
+    c.batch_execute(
+        "CREATE TABLE nip (a int NOT NULL NO INHERIT);
+         CREATE TABLE nic () INHERITS (nip);
+         ALTER TABLE nip RENAME CONSTRAINT nip_a_not_null TO nix",
+    )
+    .expect("rename no inherit");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('nip'::regclass, 'nic'::regclass) ORDER BY 1"
+        ),
+        [["nip", "nix"]]
+    );
+    c.batch_execute(
+        "CREATE TABLE op (a int NOT NULL);
+         CREATE TABLE oc () INHERITS (op);
+         ALTER TABLE ONLY op DROP CONSTRAINT op_a_not_null",
+    )
+    .expect("only drop");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('op'::regclass, 'oc'::regclass) ORDER BY 1"
+        ),
+        [["oc", "op_a_not_null", "true", "0"]]
+    );
+}
+
+/// Notices raised before a failing statement are delivered before the error: simple protocol,
+/// extended protocol, multiple notices, CREATE SCHEMA elements, and rollback to a savepoint.
+#[test]
+fn notices_before_error() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE q (a int, CONSTRAINT k CHECK (a > 0))").expect("q");
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query("CREATE TABLE m (a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (q)");
+    assert_eq!(r.errors, ["42P17"]);
+    assert_eq!(r.notices, ["merging column \"a\" with inherited definition"]);
+
+    let r = raw.pipeline(&["CREATE TABLE mx (a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (q)"]);
+    assert_eq!(r.errors, ["42P17"]);
+    assert_eq!(r.notices, ["merging column \"a\" with inherited definition"]);
+
+    // Two column-merge notices before the constraint conflict.
+    c.batch_execute("CREATE TABLE mp (a int, b int, CONSTRAINT k CHECK (a > 0))").expect("mp");
+    let r = raw.query("CREATE TABLE m2 (b int, a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (mp)");
+    assert_eq!(r.errors, ["42P17"]);
+    assert_eq!(
+        r.notices,
+        [
+            "moving and merging column \"b\" with inherited definition\nUser-specified column moved to the position of the inherited column.",
+            "moving and merging column \"a\" with inherited definition\nUser-specified column moved to the position of the inherited column."
+        ]
+    );
+
+    // CREATE SCHEMA elements return early from statement execution; the notice is still sent.
+    c.batch_execute("CREATE TABLE public.qq (a int, CONSTRAINT kk CHECK (a > 0))").expect("qq");
+    let r = raw.query("CREATE SCHEMA s CREATE TABLE m (a int, CONSTRAINT kk CHECK (a > 0) NO INHERIT) INHERITS (public.qq)");
+    assert_eq!(r.errors, ["42P17"]);
+    assert_eq!(r.notices, ["merging column \"a\" with inherited definition"]);
+
+    // Inside a transaction and a savepoint, the notice arrives before the error and the block
+    // can roll back to the savepoint.
+    assert!(raw.query("BEGIN").errors.is_empty());
+    assert!(raw.query("SAVEPOINT sp").errors.is_empty());
+    let r = raw.query("CREATE TABLE m3 (a int, CONSTRAINT k CHECK (a > 0) NO INHERIT) INHERITS (q)");
+    assert_eq!(r.errors, ["42P17"]);
+    assert_eq!(r.notices, ["merging column \"a\" with inherited definition"]);
+    assert_eq!(r.status, b'E');
+    let r = raw.query("ROLLBACK TO SAVEPOINT sp");
+    assert!(r.errors.is_empty());
+    assert!(r.notices.is_empty());
+    assert_eq!(r.status, b'T');
+    assert!(raw.query("COMMIT").errors.is_empty());
+}
+
+/// ALTER TABLE ONLY reports duplicate constraint names before the missing-child error.
+#[test]
+fn only_add_constraint_error_precedence() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE c (a int, CONSTRAINT k CHECK (a > 0)); CREATE TABLE d () INHERITS (c)").expect("c");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY c ADD CONSTRAINT k CHECK (a > 1)"), "42710");
+    assert_eq!(message(&e), "constraint \"k\" for relation \"c\" already exists");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY c ADD CONSTRAINT k CHECK (a > 0)"), "42710");
+    assert_eq!(message(&e), "constraint \"k\" for relation \"c\" already exists");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY c ADD CONSTRAINT k2 CHECK (a > 0)"), "42P16");
+    assert_eq!(message(&e), "constraint must be added to child tables too");
+
+    // NOT NULL constraint names are in the same per-relation namespace.
+    c.batch_execute("CREATE TABLE oc2 (a int NOT NULL); CREATE TABLE od2 () INHERITS (oc2)").expect("oc2");
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY oc2 ADD CONSTRAINT oc2_a_not_null CHECK (a > 0)"), "42710");
+    assert_eq!(message(&e), "constraint \"oc2_a_not_null\" for relation \"oc2\" already exists");
+    let e = expect_code(c.batch_execute("ALTER TABLE oc2 ADD CONSTRAINT oc2_a_not_null CHECK (a > 0)"), "42710");
+    assert_eq!(message(&e), "constraint \"oc2_a_not_null\" for relation \"oc2\" already exists");
+}
+
+/// NOT NULL constraint names share the relation's constraint namespace with CHECK, UNIQUE,
+/// PRIMARY KEY, FOREIGN KEY and other NOT NULL constraints, while plain index names do not.
+#[test]
+fn not_null_constraint_namespace() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE chk (a int, CONSTRAINT x CHECK (a > 0));
+         CREATE TABLE uq (a int, b int, CONSTRAINT uq_x UNIQUE (a));
+         CREATE TABLE pk (a int, b int, CONSTRAINT pk_x PRIMARY KEY (a));
+         CREATE TABLE refp (id int PRIMARY KEY);
+         CREATE TABLE fk (a int, b int, rid int, CONSTRAINT fk_x FOREIGN KEY (rid) REFERENCES refp(id));
+         CREATE TABLE nn (a int CONSTRAINT nn_x NOT NULL, b int);
+         CREATE TABLE icp (a int, CONSTRAINT ic_x CHECK (a > 0));
+         CREATE TABLE icc () INHERITS (icp);
+         CREATE TABLE idx (a int, b int);
+         CREATE INDEX idx_x ON idx (a);",
+    )
+    .expect("schema");
+    for (sql, rel, name) in [
+        ("ALTER TABLE chk ADD CONSTRAINT x NOT NULL a", "chk", "x"),
+        ("ALTER TABLE uq ADD CONSTRAINT uq_x NOT NULL b", "uq", "uq_x"),
+        ("ALTER TABLE pk ADD CONSTRAINT pk_x NOT NULL b", "pk", "pk_x"),
+        ("ALTER TABLE fk ADD CONSTRAINT fk_x NOT NULL b", "fk", "fk_x"),
+        ("ALTER TABLE nn ADD CONSTRAINT nn_x NOT NULL b", "nn", "nn_x"),
+        ("ALTER TABLE icc ADD CONSTRAINT ic_x NOT NULL a", "icc", "ic_x"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42710");
+        assert_eq!(message(&e), format!("constraint \"{name}\" for relation \"{rel}\" already exists"));
+    }
+    // A plain index name is not a constraint name.
+    c.batch_execute("ALTER TABLE idx ADD CONSTRAINT idx_x NOT NULL b").expect("index name is not a constraint");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conname::text, connoinherit::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'idx'::regclass AND contype = 'n'"
+        ),
+        [["idx_x", "false", "NOT NULL b"]]
+    );
+    // An existing same-column NOT NULL with a different name takes precedence.
+    c.batch_execute("CREATE TABLE n3 (a int NOT NULL, b int, CONSTRAINT ck CHECK (b > 0))").expect("n3");
+    let e = expect_code(c.batch_execute("ALTER TABLE n3 ADD CONSTRAINT ck NOT NULL a"), "55000");
+    assert_eq!(message(&e), "cannot create not-null constraint \"ck\" on column \"a\" of table \"n3\"");
+    assert_eq!(
+        e.as_db_error().and_then(|d| d.detail()),
+        Some("A not-null constraint named \"n3_a_not_null\" already exists for this column.")
+    );
+
+    // Partitioned tables follow the same namespace and NO INHERIT precedence.
+    c.batch_execute("CREATE TABLE pt (a int, b int, CONSTRAINT x CHECK (b > 0)) PARTITION BY LIST (a)").expect("pt");
+    let e = expect_code(c.batch_execute("ALTER TABLE pt ADD CONSTRAINT x NOT NULL a"), "42710");
+    assert_eq!(message(&e), "constraint \"x\" for relation \"pt\" already exists");
+    let e = expect_code(c.batch_execute("ALTER TABLE pt ADD CONSTRAINT x NOT NULL a NO INHERIT"), "0A000");
+    assert_eq!(message(&e), "not-null constraints on partitioned tables cannot be NO INHERIT");
+
+    // Duplicate named NOT NULL constraints in CREATE TABLE (column- and table-level forms).
+    let e = expect_code(c.batch_execute("CREATE TABLE dup1 (a int CONSTRAINT x NOT NULL, b int CONSTRAINT x NOT NULL)"), "42710");
+    assert_eq!(message(&e), "constraint \"x\" for relation \"dup1\" already exists");
+    let e = expect_code(c.batch_execute("CREATE TABLE dup2 (a int, b int, CONSTRAINT x NOT NULL a, CONSTRAINT x NOT NULL b)"), "42710");
+    assert_eq!(message(&e), "constraint \"x\" for relation \"dup2\" already exists");
+    // A named NOT NULL constraint also blocks a later CHECK of the same name.
+    c.batch_execute("CREATE TABLE cn (a int CONSTRAINT cnn NOT NULL)").expect("cn");
+    let e = expect_code(c.batch_execute("ALTER TABLE cn ADD CONSTRAINT cnn CHECK (a > 0)"), "42710");
+    assert_eq!(message(&e), "constraint \"cnn\" for relation \"cn\" already exists");
+}
+
+/// Unnamed NOT NULL constraints get `ChooseConstraintName` suffixes when their default name
+/// collides in the relation or schema; explicit names still fail with 42710.
+#[test]
+fn not_null_auto_names_follow_choose_constraint_name() {
+    let (_db, mut c) = setup();
+    let cons = |c: &mut postgres::Client, rel: &str| {
+        rows(
+            c,
+            &format!(
+                "SELECT conname::text, contype::text FROM pg_constraint
+                 WHERE conrelid = '{rel}'::regclass ORDER BY 1"
+            ),
+        )
+    };
+    // ALTER TABLE ADD NOT NULL and CREATE TABLE (table and column constraint forms).
+    c.batch_execute("CREATE TABLE defx (a int, CONSTRAINT defx_a_not_null CHECK (a > 0))").expect("defx");
+    c.batch_execute("ALTER TABLE defx ADD NOT NULL a").expect("add not null");
+    assert_eq!(cons(&mut c, "defx"), [["defx_a_not_null", "c"], ["defx_a_not_null1", "n"]]);
+
+    c.batch_execute("CREATE TABLE defx2 (a int, CONSTRAINT defx2_a_not_null CHECK (a > 0), NOT NULL a)").expect("defx2");
+    assert_eq!(cons(&mut c, "defx2"), [["defx2_a_not_null", "c"], ["defx2_a_not_null1", "n"]]);
+
+    c.batch_execute("CREATE TABLE zz (a int NOT NULL, CONSTRAINT zz_a_not_null CHECK (a > 0))").expect("zz");
+    assert_eq!(cons(&mut c, "zz"), [["zz_a_not_null", "c"], ["zz_a_not_null1", "n"]]);
+
+    // Suffix hierarchy picks the first free numeric suffix.
+    c.batch_execute(
+        "CREATE TABLE h (a int, CONSTRAINT h_a_not_null CHECK (a > 0), CONSTRAINT h_a_not_null1 CHECK (a > 1));
+         ALTER TABLE h ADD NOT NULL a",
+    )
+    .expect("h");
+    assert_eq!(cons(&mut c, "h"), [["h_a_not_null", "c"], ["h_a_not_null1", "c"], ["h_a_not_null2", "n"]]);
+    c.batch_execute("CREATE TABLE h3 (a int, CONSTRAINT h3_a_not_null CHECK (a > 0), CONSTRAINT h3_a_not_null2 CHECK (a > 1), NOT NULL a)")
+        .expect("h3");
+    assert_eq!(cons(&mut c, "h3"), [["h3_a_not_null", "c"], ["h3_a_not_null1", "n"], ["h3_a_not_null2", "c"]]);
+
+    // Primary key, serial and identity columns' implicit NOT NULL constraints are auto-named too.
+    c.batch_execute("CREATE TABLE pk1 (a int, CONSTRAINT pk1_a_not_null CHECK (a > 0), PRIMARY KEY (a))").expect("pk1");
+    assert_eq!(cons(&mut c, "pk1"), [["pk1_a_not_null", "c"], ["pk1_a_not_null1", "n"], ["pk1_pkey", "p"]]);
+    c.batch_execute("CREATE TABLE ser1 (a serial, CONSTRAINT ser1_a_not_null CHECK (a > 0))").expect("ser1");
+    assert_eq!(cons(&mut c, "ser1"), [["ser1_a_not_null", "c"], ["ser1_a_not_null1", "n"]]);
+    c.batch_execute("CREATE TABLE id1 (a int GENERATED ALWAYS AS IDENTITY, CONSTRAINT id1_a_not_null CHECK (a > 0))").expect("id1");
+    assert_eq!(cons(&mut c, "id1"), [["id1_a_not_null", "c"], ["id1_a_not_null1", "n"]]);
+
+    // Explicit names still collide with the relation's constraint namespace.
+    c.batch_execute("CREATE TABLE ex1 (a int, CONSTRAINT ex1_a_not_null CHECK (a > 0))").expect("ex1");
+    let e = expect_code(c.batch_execute("ALTER TABLE ex1 ADD CONSTRAINT ex1_a_not_null NOT NULL a"), "42710");
+    assert_eq!(message(&e), "constraint \"ex1_a_not_null\" for relation \"ex1\" already exists");
+    c.batch_execute("CREATE TABLE ex2 (a int, CONSTRAINT ex2_a_not_null CHECK (a > 0))").expect("ex2");
+    let e = expect_code(c.batch_execute("ALTER TABLE ex2 ADD COLUMN a int NOT NULL"), "42701");
+    assert_eq!(message(&e), "column \"a\" of relation \"ex2\" already exists");
+
+    // SET NOT NULL and ADD COLUMN ... NOT NULL use the same naming; dropping/re-adding picks
+    // the first free suffix.
+    c.batch_execute("CREATE TABLE s1 (a int, CONSTRAINT s1_a_not_null CHECK (a > 0))").expect("s1");
+    c.batch_execute("ALTER TABLE s1 ALTER COLUMN a SET NOT NULL").expect("set not null");
+    assert_eq!(cons(&mut c, "s1"), [["s1_a_not_null", "c"], ["s1_a_not_null1", "n"]]);
+    c.batch_execute("ALTER TABLE s1 ALTER COLUMN a DROP NOT NULL; ALTER TABLE s1 ALTER COLUMN a SET NOT NULL").expect("re-set");
+    assert_eq!(cons(&mut c, "s1"), [["s1_a_not_null", "c"], ["s1_a_not_null1", "n"]]);
+    c.batch_execute("CREATE TABLE s2 (a int, CONSTRAINT s2_a_not_null CHECK (a > 0)); ALTER TABLE s2 ADD CONSTRAINT kk NOT NULL a")
+        .expect("explicit free name");
+    assert_eq!(cons(&mut c, "s2"), [["kk", "n"], ["s2_a_not_null", "c"]]);
+    c.batch_execute("CREATE TABLE s4 (a int, CONSTRAINT s4_c_not_null CHECK (a > 0))").expect("s4");
+    c.batch_execute("ALTER TABLE s4 ADD COLUMN c int NOT NULL").expect("add column");
+    assert_eq!(cons(&mut c, "s4"), [["s4_c_not_null", "c"], ["s4_c_not_null1", "n"]]);
+    c.batch_execute("CREATE TABLE ex3 (a int, CONSTRAINT ex3_c_not_null CHECK (a > 0))").expect("ex3");
+    let e = expect_code(c.batch_execute("ALTER TABLE ex3 ADD COLUMN c int CONSTRAINT ex3_c_not_null NOT NULL"), "42710");
+    assert_eq!(message(&e), "constraint \"ex3_c_not_null\" for relation \"ex3\" already exists");
+
+    // Auto names avoid constraint names anywhere in the schema, as ChooseConstraintName does.
+    c.batch_execute("CREATE TABLE o1 (a int, CONSTRAINT o2_a_not_null CHECK (a > 0)); CREATE TABLE o2 (a int NOT NULL)")
+        .expect("schema-wide");
+    assert_eq!(cons(&mut c, "o2"), [["o2_a_not_null1", "n"]]);
+
+    // Long default names are truncated by makeObjectName; suffixing re-truncates both parts.
+    c.batch_execute(
+        "CREATE TABLE longtbl_abcdefghijabcdefghij (
+           longcol_abcdefghijabcdefghijabcdefghijabcdefgh int,
+           CONSTRAINT longtbl_abcdefghijabcdefghi_longcol_abcdefghijabcdefgh_not_null CHECK (
+             longcol_abcdefghijabcdefghijabcdefghijabcdefgh > 0));
+         ALTER TABLE longtbl_abcdefghijabcdefghij ALTER COLUMN longcol_abcdefghijabcdefghijabcdefghijabcdefgh SET NOT NULL",
+    )
+    .expect("long names");
+    assert_eq!(
+        cons(&mut c, "longtbl_abcdefghijabcdefghij"),
+        [
+            ["longtbl_abcdefghijabcdefgh_longcol_abcdefghijabcdefgh_not_null1", "n"],
+            ["longtbl_abcdefghijabcdefghi_longcol_abcdefghijabcdefgh_not_null", "c"]
+        ]
+    );
+}
+
+/// Auto-generated NOT NULL names across inheritance, partitions, ADD COLUMN and renames.
+#[test]
+fn not_null_auto_names_inheritance_partitions_renames() {
+    let (_db, mut c) = setup();
+    let nn = |c: &mut postgres::Client, tables: &str| {
+        rows(
+            c,
+            &format!(
+                "SELECT conrelid::regclass::text, conname::text, contype::text, conislocal::text, coninhcount::text
+                 FROM pg_constraint WHERE contype <> 'f' AND conrelid IN ({tables}) ORDER BY 1, 2"
+            ),
+        )
+    };
+
+    // INHERITS: a local unnamed NOT NULL avoids inherited check names.
+    c.batch_execute(
+        "CREATE TABLE ip2 (a int, CONSTRAINT ic2_a_not_null CHECK (a > 0));
+         CREATE TABLE ic2 (a int NOT NULL) INHERITS (ip2);",
+    )
+    .expect("inherit collision");
+    assert_eq!(
+        nn(&mut c, "'ip2'::regclass, 'ic2'::regclass"),
+        [
+            ["ic2", "ic2_a_not_null", "c", "false", "1"],
+            ["ic2", "ic2_a_not_null1", "n", "true", "0"],
+            ["ip2", "ic2_a_not_null", "c", "true", "0"],
+        ]
+    );
+
+    // ALTER on a parent considers child constraint names in the schema and propagates its name.
+    c.batch_execute(
+        "CREATE TABLE pa1 (a int);
+         CREATE TABLE pc1 (a int, CONSTRAINT pa1_a_not_null CHECK (a > 0)) INHERITS (pa1);
+         ALTER TABLE pa1 ALTER COLUMN a SET NOT NULL;
+         CREATE TABLE pa2 (a int);
+         CREATE TABLE pc2 (a int, CONSTRAINT pa2_a_not_null CHECK (a > 0)) INHERITS (pa2);
+         ALTER TABLE pa2 ADD NOT NULL a;",
+    )
+    .expect("parent alter not null");
+    assert_eq!(
+        nn(&mut c, "'pa1'::regclass, 'pc1'::regclass"),
+        [
+            ["pa1", "pa1_a_not_null1", "n", "true", "0"],
+            ["pc1", "pa1_a_not_null", "c", "true", "0"],
+            ["pc1", "pa1_a_not_null1", "n", "false", "1"],
+        ]
+    );
+    assert_eq!(
+        nn(&mut c, "'pa2'::regclass, 'pc2'::regclass"),
+        [
+            ["pa2", "pa2_a_not_null1", "n", "true", "0"],
+            ["pc2", "pa2_a_not_null", "c", "true", "0"],
+            ["pc2", "pa2_a_not_null1", "n", "false", "1"],
+        ]
+    );
+
+    // ADD COLUMN ... NOT NULL inherits the parent's chosen name.
+    c.batch_execute(
+        "CREATE TABLE p_l1 (a int);
+         CREATE TABLE p_l2 (a int, CONSTRAINT p_l1_b_not_null CHECK (a > 0)) INHERITS (p_l1);
+         ALTER TABLE p_l1 ADD COLUMN b int NOT NULL;",
+    )
+    .expect("inherited add column");
+    assert_eq!(
+        nn(&mut c, "'p_l1'::regclass, 'p_l2'::regclass"),
+        [
+            ["p_l1", "p_l1_b_not_null1", "n", "true", "0"],
+            ["p_l2", "p_l1_b_not_null", "c", "true", "0"],
+            ["p_l2", "p_l1_b_not_null1", "n", "false", "1"],
+        ]
+    );
+
+    // Partitions: local PARTITION OF NOT NULL, parent ADD NOT NULL, SET NOT NULL and ADD COLUMN.
+    c.batch_execute(
+        "CREATE TABLE pt2 (a int, CONSTRAINT pt2c_a_not_null CHECK (a > 0)) PARTITION BY LIST (a);
+         CREATE TABLE pt2c PARTITION OF pt2 (NOT NULL a) FOR VALUES IN (1);
+         CREATE TABLE pz2 (a int) PARTITION BY LIST (a);
+         CREATE TABLE pz2c PARTITION OF pz2 (CONSTRAINT pz2_a_not_null CHECK (a > 0)) FOR VALUES IN (1);
+         ALTER TABLE pz2 ADD NOT NULL a;
+         CREATE TABLE pt5 (a int) PARTITION BY LIST (a);
+         CREATE TABLE pt5c PARTITION OF pt5 FOR VALUES IN (1);
+         ALTER TABLE pt5c ADD CONSTRAINT pt5c_a_not_null CHECK (a > 0);
+         ALTER TABLE pt5c ALTER COLUMN a SET NOT NULL;
+         CREATE TABLE p_col (a int) PARTITION BY LIST (a);
+         CREATE TABLE p_colc PARTITION OF p_col FOR VALUES IN (1);
+         ALTER TABLE p_col ADD COLUMN b int NOT NULL;",
+    )
+    .expect("partition schemas");
+    assert_eq!(
+        nn(&mut c, "'pt2'::regclass, 'pt2c'::regclass"),
+        [
+            ["pt2", "pt2c_a_not_null", "c", "true", "0"],
+            ["pt2c", "pt2c_a_not_null", "c", "false", "1"],
+            ["pt2c", "pt2c_a_not_null1", "n", "true", "0"],
+        ]
+    );
+    assert_eq!(
+        nn(&mut c, "'pz2'::regclass, 'pz2c'::regclass"),
+        [
+            ["pz2", "pz2_a_not_null1", "n", "true", "0"],
+            ["pz2c", "pz2_a_not_null", "c", "true", "0"],
+            ["pz2c", "pz2_a_not_null1", "n", "false", "1"],
+        ]
+    );
+    assert_eq!(
+        nn(&mut c, "'pt5c'::regclass"),
+        [["pt5c", "pt5c_a_not_null", "c", "true", "0"], ["pt5c", "pt5c_a_not_null1", "n", "true", "0"]]
+    );
+    assert_eq!(
+        nn(&mut c, "'p_col'::regclass, 'p_colc'::regclass"),
+        [["p_col", "p_col_b_not_null", "n", "true", "0"], ["p_colc", "p_col_b_not_null", "n", "false", "1"],]
+    );
+
+    // Renaming a table or column keeps the auto-generated constraint name fixed.
+    c.batch_execute(
+        "CREATE TABLE r1 (a int NOT NULL);
+         ALTER TABLE r1 RENAME TO r1new;
+         ALTER TABLE r1new RENAME COLUMN a TO b;
+         CREATE TABLE ltc (a int, CONSTRAINT ltc_a_not_null CHECK (a > 0));
+         ALTER TABLE ltc ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE ltc RENAME TO ltcnew;
+         ALTER TABLE ltcnew RENAME COLUMN a TO b;",
+    )
+    .expect("renames");
+    assert_eq!(nn(&mut c, "'r1new'::regclass"), [["r1new", "r1_a_not_null", "n", "true", "0"]]);
+    assert_eq!(
+        nn(&mut c, "'ltcnew'::regclass"),
+        [["ltcnew", "ltc_a_not_null", "c", "true", "0"], ["ltcnew", "ltc_a_not_null1", "n", "true", "0"]]
+    );
+}
+
+/// A parent's ADD NOT NULL reaches partitions that already have a local NOT NULL exactly once,
+/// preserving the local bit and name; dropping the parent constraint leaves a local copy behind.
+#[test]
+fn partition_local_not_null_add_then_drop() {
+    let (_db, mut c) = setup();
+    let states = |c: &mut postgres::Client, tables: &str| {
+        rows(
+            c,
+            &format!(
+                "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text
+                 FROM pg_constraint WHERE contype = 'n' AND conrelid IN ({tables}) ORDER BY 1, 2"
+            ),
+        )
+    };
+    c.batch_execute(
+        "CREATE TABLE mz0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE mz1 PARTITION OF mz0 FOR VALUES IN (1);
+         ALTER TABLE mz1 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("simple partition schema");
+    assert_eq!(states(&mut c, "'mz0'::regclass, 'mz1'::regclass"), [["mz1", "mz1_a_not_null", "true", "0"]]);
+    c.batch_execute("ALTER TABLE mz0 ADD NOT NULL a").expect("add to parent");
+    assert_eq!(
+        states(&mut c, "'mz0'::regclass, 'mz1'::regclass"),
+        [["mz0", "mz0_a_not_null", "true", "0"], ["mz1", "mz1_a_not_null", "true", "1"]]
+    );
+    c.batch_execute("ALTER TABLE mz0 DROP CONSTRAINT mz0_a_not_null").expect("drop on parent");
+    assert_eq!(states(&mut c, "'mz0'::regclass, 'mz1'::regclass"), [["mz1", "mz1_a_not_null", "true", "0"]]);
+
+    c.batch_execute(
+        "CREATE TABLE ml0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE ml1 PARTITION OF ml0 FOR VALUES IN (1) PARTITION BY LIST (a);
+         CREATE TABLE ml2 PARTITION OF ml1 FOR VALUES IN (1);
+         ALTER TABLE ml2 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE ml1 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("multi-level schema");
+    assert_eq!(
+        states(&mut c, "'ml0'::regclass, 'ml1'::regclass, 'ml2'::regclass"),
+        [["ml1", "ml1_a_not_null", "true", "0"], ["ml2", "ml2_a_not_null", "true", "1"]]
+    );
+    c.batch_execute("ALTER TABLE ml0 ADD NOT NULL a").expect("add to multi-level parent");
+    assert_eq!(
+        states(&mut c, "'ml0'::regclass, 'ml1'::regclass, 'ml2'::regclass"),
+        [["ml0", "ml0_a_not_null", "true", "0"], ["ml1", "ml1_a_not_null", "true", "1"], ["ml2", "ml2_a_not_null", "true", "1"],]
+    );
+    c.batch_execute("ALTER TABLE ml0 DROP CONSTRAINT ml0_a_not_null").expect("drop on multi-level parent");
+    assert_eq!(
+        states(&mut c, "'ml0'::regclass, 'ml1'::regclass, 'ml2'::regclass"),
+        [["ml1", "ml1_a_not_null", "true", "0"], ["ml2", "ml2_a_not_null", "true", "1"]]
+    );
+
+    // ADD COLUMN ... NOT NULL on a partitioned parent propagates the same name and inheritance.
+    c.batch_execute(
+        "CREATE TABLE ac0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE ac1 PARTITION OF ac0 FOR VALUES IN (1);
+         ALTER TABLE ac0 ADD COLUMN b int NOT NULL;",
+    )
+    .expect("add column not null");
+    assert_eq!(
+        states(&mut c, "'ac0'::regclass, 'ac1'::regclass"),
+        [["ac0", "ac0_b_not_null", "true", "0"], ["ac1", "ac0_b_not_null", "false", "1"]]
+    );
+
+    // Parent SET NOT NULL merges into a partition's local copy the same way; regular
+    // inheritance children follow the same local-copy rules on ADD NOT NULL and drop.
+    c.batch_execute(
+        "CREATE TABLE ls0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE ls1 PARTITION OF ls0 FOR VALUES IN (1);
+         ALTER TABLE ls1 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE ls0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("partition set not null");
+    assert_eq!(
+        states(&mut c, "'ls0'::regclass, 'ls1'::regclass"),
+        [["ls0", "ls0_a_not_null", "true", "0"], ["ls1", "ls1_a_not_null", "true", "1"]]
+    );
+    c.batch_execute("ALTER TABLE ls0 DROP CONSTRAINT ls0_a_not_null").expect("drop partition set not null");
+    assert_eq!(states(&mut c, "'ls0'::regclass, 'ls1'::regclass"), [["ls1", "ls1_a_not_null", "true", "0"]]);
+
+    c.batch_execute(
+        "CREATE TABLE lr0 (a int);
+         CREATE TABLE lr1 (a int) INHERITS (lr0);
+         ALTER TABLE lr1 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE lr0 ADD NOT NULL a;",
+    )
+    .expect("regular inheritance local copy");
+    assert_eq!(
+        states(&mut c, "'lr0'::regclass, 'lr1'::regclass"),
+        [["lr0", "lr0_a_not_null", "true", "0"], ["lr1", "lr1_a_not_null", "true", "1"]]
+    );
+    c.batch_execute("ALTER TABLE lr0 DROP CONSTRAINT lr0_a_not_null").expect("drop regular parent not null");
+    assert_eq!(states(&mut c, "'lr0'::regclass, 'lr1'::regclass"), [["lr1", "lr1_a_not_null", "true", "0"]]);
+}
+
+/// Redundant ADD CONSTRAINT / SET NOT NULL on an already NOT NULL parent is a no-op for
+/// children and partitions; inherited copies are not counted twice.
+#[test]
+fn redundant_not_null_add_constraint_does_not_double_count() {
+    let (_db, mut c) = setup();
+    let states = |c: &mut postgres::Client, tables: &str| {
+        rows(
+            c,
+            &format!(
+                "SELECT conrelid::regclass::text, conname::text, conislocal::text, coninhcount::text
+                 FROM pg_constraint WHERE contype = 'n' AND conrelid IN ({tables}) ORDER BY 1, 2"
+            ),
+        )
+    };
+
+    // Partition created after the parent was already NOT NULL.
+    c.batch_execute(
+        "CREATE TABLE ry0 (a int NOT NULL) PARTITION BY LIST (a);
+         CREATE TABLE ry1 PARTITION OF ry0 FOR VALUES IN (1);",
+    )
+    .expect("ry schema");
+    let ry = [["ry0", "ry0_a_not_null", "true", "0"], ["ry1", "ry0_a_not_null", "false", "1"]];
+    assert_eq!(states(&mut c, "'ry0'::regclass, 'ry1'::regclass"), ry);
+    c.batch_execute(
+        "ALTER TABLE ry0 ADD CONSTRAINT ry0_a_not_null NOT NULL a;
+         ALTER TABLE ry0 ADD CONSTRAINT ry0_a_not_null NOT NULL a;
+         ALTER TABLE ry0 ADD CONSTRAINT ry0_a_not_null NOT NULL a NOT VALID;
+         ALTER TABLE ry0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("redundant adds");
+    assert_eq!(states(&mut c, "'ry0'::regclass, 'ry1'::regclass"), ry);
+    let e = expect_code(c.batch_execute("ALTER TABLE ry0 ADD CONSTRAINT zz NOT NULL a"), "55000");
+    assert_eq!(message(&e), "cannot create not-null constraint \"zz\" on column \"a\" of table \"ry0\"");
+    assert_eq!(states(&mut c, "'ry0'::regclass, 'ry1'::regclass"), ry);
+
+    // Regular inheritance child created after the parent was already NOT NULL.
+    c.batch_execute("CREATE TABLE rp0 (a int NOT NULL); CREATE TABLE rc0 () INHERITS (rp0)").expect("rp0");
+    let rp = [["rc0", "rp0_a_not_null", "false", "1"], ["rp0", "rp0_a_not_null", "true", "0"]];
+    c.batch_execute(
+        "ALTER TABLE rp0 ADD CONSTRAINT rp0_a_not_null NOT NULL a;
+         ALTER TABLE rp0 ADD CONSTRAINT rp0_a_not_null NOT NULL a;
+         ALTER TABLE rp0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("redundant regular adds");
+    assert_eq!(states(&mut c, "'rp0'::regclass, 'rc0'::regclass"), rp);
+
+    // Parent gets a new constraint over a child/partition that already had a local copy;
+    // repeating the parent action must not increment it again.
+    c.batch_execute(
+        "CREATE TABLE rp1 (a int);
+         CREATE TABLE rc1 (a int) INHERITS (rp1);
+         ALTER TABLE rc1 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE rp1 ADD CONSTRAINT rp1_a_not_null NOT NULL a;
+         ALTER TABLE rp1 ADD CONSTRAINT rp1_a_not_null NOT NULL a;
+         ALTER TABLE rp1 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("regular local copy");
+    assert_eq!(
+        states(&mut c, "'rp1'::regclass, 'rc1'::regclass"),
+        [["rc1", "rc1_a_not_null", "true", "1"], ["rp1", "rp1_a_not_null", "true", "0"]]
+    );
+
+    c.batch_execute(
+        "CREATE TABLE pv0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE pv1 PARTITION OF pv0 FOR VALUES IN (1);
+         ALTER TABLE pv1 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE pv0 ADD CONSTRAINT pv0_a_not_null NOT NULL a;
+         ALTER TABLE pv0 ADD CONSTRAINT pv0_a_not_null NOT NULL a;
+         ALTER TABLE pv0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("partition local copy");
+    assert_eq!(
+        states(&mut c, "'pv0'::regclass, 'pv1'::regclass"),
+        [["pv0", "pv0_a_not_null", "true", "0"], ["pv1", "pv1_a_not_null", "true", "1"]]
+    );
+
+    // Multi-level partitions created after the parent was NOT NULL.
+    c.batch_execute(
+        "CREATE TABLE ml0 (a int NOT NULL) PARTITION BY LIST (a);
+         CREATE TABLE ml1 PARTITION OF ml0 FOR VALUES IN (1) PARTITION BY LIST (a);
+         CREATE TABLE ml2 PARTITION OF ml1 FOR VALUES IN (1);
+         ALTER TABLE ml0 ADD CONSTRAINT ml0_a_not_null NOT NULL a;
+         ALTER TABLE ml0 ADD CONSTRAINT ml0_a_not_null NOT NULL a;
+         ALTER TABLE ml0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("multi-level inherited");
+    assert_eq!(
+        states(&mut c, "'ml0'::regclass, 'ml1'::regclass, 'ml2'::regclass"),
+        [["ml0", "ml0_a_not_null", "true", "0"], ["ml1", "ml0_a_not_null", "false", "1"], ["ml2", "ml0_a_not_null", "false", "1"],]
+    );
+
+    // Multi-level partition with a local copy at the leaf; repeated adds keep leaf count 1.
+    c.batch_execute(
+        "CREATE TABLE mlz0 (a int) PARTITION BY LIST (a);
+         CREATE TABLE mlz1 PARTITION OF mlz0 FOR VALUES IN (1) PARTITION BY LIST (a);
+         CREATE TABLE mlz2 PARTITION OF mlz1 FOR VALUES IN (1);
+         ALTER TABLE mlz2 ALTER COLUMN a SET NOT NULL;
+         ALTER TABLE mlz0 ADD NOT NULL a;
+         ALTER TABLE mlz0 ADD NOT NULL a;
+         ALTER TABLE mlz0 ALTER COLUMN a SET NOT NULL;",
+    )
+    .expect("multi-level local copy");
+    assert_eq!(
+        states(&mut c, "'mlz0'::regclass, 'mlz1'::regclass, 'mlz2'::regclass"),
+        [["mlz0", "mlz0_a_not_null", "true", "0"], ["mlz1", "mlz0_a_not_null", "false", "1"], ["mlz2", "mlz2_a_not_null", "true", "1"],]
+    );
+
+    // Adding the same constraint on an intermediate child localizes its inherited copy
+    // without incrementing its own children.
+    c.batch_execute(
+        "CREATE TABLE p0 (a int NOT NULL);
+         CREATE TABLE p1 () INHERITS (p0);
+         CREATE TABLE p2 () INHERITS (p1);
+         ALTER TABLE p1 ADD CONSTRAINT p0_a_not_null NOT NULL a;
+         CREATE TABLE pp0 (a int NOT NULL) PARTITION BY LIST (a);
+         CREATE TABLE pp1 PARTITION OF pp0 FOR VALUES IN (1) PARTITION BY LIST (a);
+         CREATE TABLE pp2 PARTITION OF pp1 FOR VALUES IN (1);
+         ALTER TABLE pp1 ADD CONSTRAINT pp0_a_not_null NOT NULL a;",
+    )
+    .expect("intermediate localize");
+    assert_eq!(
+        states(&mut c, "'p0'::regclass, 'p1'::regclass, 'p2'::regclass"),
+        [["p0", "p0_a_not_null", "true", "0"], ["p1", "p0_a_not_null", "true", "1"], ["p2", "p0_a_not_null", "false", "1"],]
+    );
+    assert_eq!(
+        states(&mut c, "'pp0'::regclass, 'pp1'::regclass, 'pp2'::regclass"),
+        [["pp0", "pp0_a_not_null", "true", "0"], ["pp1", "pp0_a_not_null", "true", "1"], ["pp2", "pp0_a_not_null", "false", "1"],]
+    );
+
+    // ADD COLUMN NOT NULL on a partitioned parent that already has another NOT NULL column.
+    c.batch_execute(
+        "CREATE TABLE acp (a int NOT NULL) PARTITION BY LIST (a);
+         CREATE TABLE acp1 PARTITION OF acp FOR VALUES IN (1);
+         ALTER TABLE acp ADD COLUMN b int NOT NULL;",
+    )
+    .expect("add column not null");
+    assert_eq!(
+        states(&mut c, "'acp'::regclass, 'acp1'::regclass"),
+        [
+            ["acp", "acp_a_not_null", "true", "0"],
+            ["acp", "acp_b_not_null", "true", "0"],
+            ["acp1", "acp_a_not_null", "false", "1"],
+            ["acp1", "acp_b_not_null", "false", "1"],
+        ]
+    );
+}
+
+/// VALIDATE CONSTRAINT for NOT NULL constraints: convalidated, deparse, failing validation,
+/// ONLY/child/partition propagation and NO INHERIT.
+#[test]
+fn validate_not_null_constraints() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (a int); ALTER TABLE t ADD CONSTRAINT x NOT NULL a NOT VALID").expect("add not valid");
+    let cons = "SELECT conname::text, convalidated::text, pg_get_constraintdef(oid) FROM pg_constraint
+                WHERE conrelid = 't'::regclass AND contype = 'n'";
+    assert_eq!(rows(&mut c, cons), [["x", "false", "NOT NULL a NOT VALID"]]);
+    assert_eq!(rows(&mut c, "SELECT attnotnull::text FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'a'"), [["true"]]);
+    c.batch_execute("ALTER TABLE t VALIDATE CONSTRAINT x").expect("validate");
+    assert_eq!(rows(&mut c, cons), [["x", "true", "NOT NULL a"]]);
+    c.batch_execute("ALTER TABLE t VALIDATE CONSTRAINT x").expect("validate again");
+    let e = expect_code(c.batch_execute("ALTER TABLE t VALIDATE CONSTRAINT nope"), "42704");
+    assert_eq!(message(&e), "constraint \"nope\" of relation \"t\" does not exist");
+    c.batch_execute("ALTER TABLE t DROP CONSTRAINT x; INSERT INTO t VALUES (NULL); ALTER TABLE t ADD CONSTRAINT y NOT NULL a NOT VALID")
+        .expect("null row with not valid constraint");
+    let e = expect_code(c.batch_execute("ALTER TABLE t VALIDATE CONSTRAINT y"), "23502");
+    assert_eq!(message(&e), "column \"a\" of relation \"t\" contains null values");
+    assert_eq!(rows(&mut c, cons), [["y", "false", "NOT NULL a NOT VALID"]]);
+
+    // Regular inheritance children: ONLY needs all copies; the parent validates them all.
+    c.batch_execute(
+        "CREATE TABLE p (a int);
+         CREATE TABLE c () INHERITS (p);
+         ALTER TABLE p ADD CONSTRAINT pn NOT NULL a NOT VALID",
+    )
+    .expect("inherit schema");
+    let states = "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint
+                  WHERE contype = 'n' AND conrelid IN ('p'::regclass, 'c'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut c, states), [["c", "false"], ["p", "false"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY p VALIDATE CONSTRAINT pn"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    assert_eq!(rows(&mut c, states), [["c", "false"], ["p", "false"]]);
+    c.batch_execute("ALTER TABLE p VALIDATE CONSTRAINT pn").expect("validate parent");
+    assert_eq!(rows(&mut c, states), [["c", "true"], ["p", "true"]]);
+
+    // A NO INHERIT NOT NULL constraint has no child copy, so ONLY validation is fine.
+    c.batch_execute(
+        "CREATE TABLE np (a int);
+         CREATE TABLE nc () INHERITS (np);
+         ALTER TABLE np ADD CONSTRAINT npn NOT NULL a NO INHERIT NOT VALID",
+    )
+    .expect("no inherit not valid");
+    c.batch_execute("ALTER TABLE ONLY np VALIDATE CONSTRAINT npn").expect("only validate no inherit");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, convalidated::text, connoinherit::text FROM pg_constraint
+                      WHERE contype = 'n' AND conrelid IN ('np'::regclass, 'nc'::regclass) ORDER BY 1"
+        ),
+        [["np", "true", "true"]]
+    );
+
+    // Partition copies follow the same rules.
+    c.batch_execute(
+        "CREATE TABLE pt (a int) PARTITION BY LIST (a);
+         CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1);
+         ALTER TABLE pt ADD CONSTRAINT ptn NOT NULL a NOT VALID",
+    )
+    .expect("partition schema");
+    let pstates = "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint
+                   WHERE contype = 'n' AND conrelid IN ('pt'::regclass, 'pt1'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut c, pstates), [["pt", "false"], ["pt1", "false"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY pt VALIDATE CONSTRAINT ptn"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    assert_eq!(rows(&mut c, pstates), [["pt", "false"], ["pt1", "false"]]);
+    c.batch_execute("ALTER TABLE pt VALIDATE CONSTRAINT ptn").expect("validate partitioned parent");
+    assert_eq!(rows(&mut c, pstates), [["pt", "true"], ["pt1", "true"]]);
+
+    // Inherited NOT NULL copies are matched by column and inheritance, not by the child's
+    // local constraint name.
+    c.batch_execute(
+        "CREATE TABLE lpv (a int);
+         CREATE TABLE lcv (a int) INHERITS (lpv);
+         ALTER TABLE lcv ADD CONSTRAINT x NOT NULL a NOT VALID;
+         ALTER TABLE lpv ADD CONSTRAINT pn NOT NULL a NOT VALID",
+    )
+    .expect("locally named child copy");
+    let lnamed = "SELECT conrelid::regclass::text, conname::text, convalidated::text FROM pg_constraint
+                  WHERE contype = 'n' AND conrelid IN ('lpv'::regclass, 'lcv'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut c, lnamed), [["lcv", "x", "false"], ["lpv", "pn", "false"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY lpv VALIDATE CONSTRAINT pn"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    assert_eq!(rows(&mut c, lnamed), [["lcv", "x", "false"], ["lpv", "pn", "false"]]);
+    c.batch_execute("ALTER TABLE lpv VALIDATE CONSTRAINT pn").expect("validate locally named child copy");
+    assert_eq!(rows(&mut c, lnamed), [["lcv", "x", "true"], ["lpv", "pn", "true"]]);
+
+    // Partition child with its own NOT NULL name.
+    c.batch_execute(
+        "CREATE TABLE lpp (a int) PARTITION BY LIST (a);
+         CREATE TABLE lpp1 PARTITION OF lpp FOR VALUES IN (1);
+         ALTER TABLE lpp1 ADD CONSTRAINT x NOT NULL a NOT VALID;
+         ALTER TABLE lpp ADD CONSTRAINT pn NOT NULL a NOT VALID",
+    )
+    .expect("partition local name");
+    let pnamed = "SELECT conrelid::regclass::text, conname::text, convalidated::text FROM pg_constraint
+                  WHERE contype = 'n' AND conrelid IN ('lpp'::regclass, 'lpp1'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut c, pnamed), [["lpp", "pn", "false"], ["lpp1", "x", "false"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE ONLY lpp VALIDATE CONSTRAINT pn"), "42P16");
+    assert_eq!(message(&e), "constraint must be validated on child tables too");
+    assert_eq!(rows(&mut c, pnamed), [["lpp", "pn", "false"], ["lpp1", "x", "false"]]);
+    c.batch_execute("ALTER TABLE lpp VALIDATE CONSTRAINT pn").expect("validate locally named partition copy");
+    assert_eq!(rows(&mut c, pnamed), [["lpp", "pn", "true"], ["lpp1", "x", "true"]]);
+}
+
+/// Merging NOT VALID CHECK constraints through CREATE TABLE ... INHERITS, ALTER TABLE INHERIT
+/// and ADD CONSTRAINT recursion: Postgres' wording and validation states.
+#[test]
+fn not_valid_inherited_checks() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int);
+         ALTER TABLE p ADD CONSTRAINT k CHECK (a > 0) NOT VALID;
+         CREATE TABLE c () INHERITS (p);",
+    )
+    .expect("create inherits");
+    let cons =
+        "SELECT conrelid::regclass::text, conname::text, convalidated::text, conislocal::text, coninhcount::text, pg_get_constraintdef(oid)
+                FROM pg_constraint WHERE contype = 'c' AND conrelid IN ('p'::regclass, 'c'::regclass) ORDER BY 1, 2";
+    // CREATE TABLE ... INHERITS copies a NOT VALID parent check as validated.
+    assert_eq!(
+        rows(&mut c, cons),
+        [["c", "k", "true", "false", "1", "CHECK ((a > 0))"], ["p", "k", "false", "true", "0", "CHECK ((a > 0)) NOT VALID"]]
+    );
+
+    c.batch_execute(
+        "CREATE TABLE p2 (a int);
+         CREATE TABLE c2 () INHERITS (p2);
+         ALTER TABLE p2 ADD CONSTRAINT k CHECK (a > 0) NOT VALID;",
+    )
+    .expect("propagated not valid");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, convalidated::text FROM pg_constraint
+                      WHERE conname = 'k' AND conrelid IN ('p2'::regclass, 'c2'::regclass) ORDER BY 1"
+        ),
+        [["c2", "false"], ["p2", "false"]]
+    );
+    let e = expect_code(c.batch_execute("ALTER TABLE c2 ADD CONSTRAINT k CHECK (a > 0)"), "42P17");
+    assert_eq!(message(&e), "constraint \"k\" conflicts with NOT VALID constraint on relation \"c2\"");
+    assert_eq!(
+        notices(&db, &mut c, "CREATE TABLE c3 (a int, CONSTRAINT k CHECK (a > 0)) INHERITS (p2)"),
+        ["merging column \"a\" with inherited definition", "merging constraint \"k\" with inherited definition"]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT convalidated::text, conislocal::text, coninhcount::text FROM pg_constraint WHERE conrelid = 'c3'::regclass AND conname = 'k'"
+        ),
+        [["true", "true", "1"]]
+    );
+
+    // ALTER TABLE ... INHERIT: a NOT VALID child conflicts with a valid parent constraint.
+    c.batch_execute(
+        "CREATE TABLE ip (a int);
+         ALTER TABLE ip ADD CONSTRAINT ic CHECK (a > 0);
+         CREATE TABLE ic (a int);
+         ALTER TABLE ic ADD CONSTRAINT ic CHECK (a > 0) NOT VALID;",
+    )
+    .expect("inherit setup");
+    let e = expect_code(c.batch_execute("ALTER TABLE ic INHERIT ip"), "42P17");
+    assert_eq!(message(&e), "constraint \"ic\" conflicts with NOT VALID constraint on child table \"ic\"");
+    // A NOT VALID parent constraint merges with a NOT VALID child copy, staying NOT VALID.
+    c.batch_execute(
+        "CREATE TABLE np (a int);
+         ALTER TABLE np ADD CONSTRAINT nk CHECK (a > 0) NOT VALID;
+         CREATE TABLE nc (a int);
+         ALTER TABLE nc ADD CONSTRAINT nk CHECK (a > 0) NOT VALID;
+         ALTER TABLE nc INHERIT np;",
+    )
+    .expect("both not valid");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, convalidated::text, conislocal::text, coninhcount::text FROM pg_constraint
+                      WHERE conname = 'nk' AND conrelid IN ('np'::regclass, 'nc'::regclass) ORDER BY 1"
+        ),
+        [["nc", "false", "true", "1"], ["np", "false", "true", "0"]]
+    );
+
+    // A valid parent constraint added while a child has a NOT VALID local copy fails.
+    c.batch_execute(
+        "CREATE TABLE vp (a int);
+         CREATE TABLE vc () INHERITS (vp);
+         ALTER TABLE vc ADD CONSTRAINT vk CHECK (a > 0) NOT VALID;",
+    )
+    .expect("valid parent setup");
+    let e = expect_code(c.batch_execute("ALTER TABLE vp ADD CONSTRAINT vk CHECK (a > 0)"), "42P17");
+    assert_eq!(message(&e), "constraint \"vk\" conflicts with NOT VALID constraint on relation \"vc\"");
+
+    // A partition created after the parent's NOT VALID check gets a validated copy.
+    c.batch_execute(
+        "CREATE TABLE vpt (x int) PARTITION BY LIST (x);
+         ALTER TABLE vpt ADD CONSTRAINT vk CHECK (x > 0) NOT VALID;
+         CREATE TABLE vpt1 PARTITION OF vpt FOR VALUES IN (1);",
+    )
+    .expect("partition not valid");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT conrelid::regclass::text, convalidated::text, conislocal::text, coninhcount::text
+                      FROM pg_constraint WHERE conname = 'vk' AND conrelid IN ('vpt'::regclass, 'vpt1'::regclass) ORDER BY 1"
+        ),
+        [["vpt", "false", "true", "0"], ["vpt1", "true", "false", "1"]]
+    );
+
+    // Missing check in an ALTER INHERIT child still reports the missing constraint first.
+    c.batch_execute("CREATE TABLE mn (a int); ALTER TABLE mn ADD CONSTRAINT mk CHECK (a > 0)").expect("mn");
+    c.batch_execute("CREATE TABLE mc (a int)").expect("mc");
+    let e = expect_code(c.batch_execute("ALTER TABLE mc INHERIT mn"), "42804");
+    assert_eq!(message(&e), "child table is missing constraint \"mk\"");
+}

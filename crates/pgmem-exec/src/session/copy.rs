@@ -313,11 +313,29 @@ impl Session {
             },
         };
         let mut notices = Vec::new();
-        let mut rows = self.decode_input(o, &data, &cols, &mut notices)?;
+        let mut rows = match self.decode_input(o, &data, &cols, &mut notices) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.pending_notices.extend(notices);
+                return Err(e);
+            }
+        };
         if let Some(w) = &c.where_clause {
-            rows = self.filter_rows(rows, w, t, &cols)?;
+            match self.filter_rows(rows, w, t, &cols) {
+                Ok(r) => rows = r,
+                Err(e) => {
+                    self.pending_notices.extend(notices);
+                    return Err(e);
+                }
+            }
         }
-        let mut result = self.insert_rows(c, t, &cols, rows)?;
+        let mut result = match self.insert_rows(c, t, &cols, rows) {
+            Ok(r) => r,
+            Err(e) => {
+                self.pending_notices.extend(notices);
+                return Err(e);
+            }
+        };
         result.notices.splice(0..0, notices);
         Ok(result)
     }

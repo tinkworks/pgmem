@@ -254,6 +254,7 @@ impl Conn {
             }
         };
         if let Err(e) = result {
+            self.send_pending_notices();
             self.out.error(&e);
             if extended {
                 self.skipping = true;
@@ -262,13 +263,23 @@ impl Conn {
         Flow::Continue
     }
 
+    fn send_notice(&mut self, n: &pgmem_exec::Notice) {
+        // "drop cascades to N other objects" carries the list as DETAIL.
+        match n.message.split_once('\n') {
+            Some((head, detail)) if head.starts_with("drop cascades to ") => self.out.notice_detail(n.severity, n.code, head, detail),
+            _ => self.out.notice(n.severity, n.code, &n.message),
+        }
+    }
+
+    fn send_pending_notices(&mut self) {
+        for n in self.session.take_notices() {
+            self.send_notice(&n);
+        }
+    }
+
     fn send_result_preamble(&mut self, r: &QueryResult) {
         for n in &r.notices {
-            // "drop cascades to N other objects" carries the list as DETAIL.
-            match n.message.split_once('\n') {
-                Some((head, detail)) if head.starts_with("drop cascades to ") => self.out.notice_detail(n.severity, n.code, head, detail),
-                _ => self.out.notice(n.severity, n.code, &n.message),
-            }
+            self.send_notice(n);
         }
         for (k, v) in &r.changed_settings {
             self.out.parameter_status(k, v);
@@ -355,6 +366,7 @@ impl Conn {
                     }
                 }
                 Err(e) => {
+                    self.send_pending_notices();
                     self.out.error(&pgmem_parse::locate_error(&sql, number, e));
                     failed = true;
                     break;

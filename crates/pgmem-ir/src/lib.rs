@@ -1285,7 +1285,7 @@ pub struct ConstraintTiming {
     pub deferrable: bool,
     pub initially_deferred: bool,
     pub not_valid: bool,
-    /// `CHECK (...) NO INHERIT` (`connoinherit`).
+    /// `NO INHERIT` (`connoinherit`) of a CHECK or NOT NULL constraint.
     pub no_inherit: bool,
 }
 
@@ -1394,6 +1394,8 @@ pub enum TableConstraintKind {
         elements: Vec<(Expr, String)>,
         predicate: Option<Expr>,
     },
+    /// `[CONSTRAINT name] NOT NULL column [NO INHERIT]` (Postgres 18 table constraint).
+    NotNull(String),
     /// `{PRIMARY KEY | UNIQUE} (a, ..., b WITHOUT OVERLAPS)`: equal on the leading columns,
     /// overlapping on the last.
     Temporal {

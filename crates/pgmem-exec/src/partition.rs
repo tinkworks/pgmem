@@ -758,6 +758,10 @@ pub(crate) fn create_partition(
             .cloned()
             .map(|mut c| {
                 c.oid = 0;
+                if matches!(c.kind, ConstraintKind::Check { .. }) {
+                    // MergeAttributes copies a parent's NOT VALID check as validated.
+                    c.validated = true;
+                }
                 if let ConstraintKind::ForeignKey { columns, delete_set_columns, .. } = &mut c.kind {
                     *columns = map(columns);
                     *delete_set_columns = map(delete_set_columns);
@@ -776,9 +780,56 @@ pub(crate) fn create_partition(
     let mut seen_columns = Vec::new();
     let mut column_constraints = Vec::new();
     let mut not_null_overrides = Vec::new();
+    let mut auto_not_null: Vec<usize> = Vec::new();
+    let parent_not_null: Vec<bool> = table.columns.iter().map(|c| c.not_null && !c.not_null_no_inherit).collect();
     for c in &ct.columns {
-        apply_column_options(&b, &catalog, &mut table, c, &mut seen_columns, &mut column_constraints, &mut not_null_overrides)?;
+        apply_column_options(
+            &b,
+            &catalog,
+            &mut table,
+            c,
+            &mut seen_columns,
+            &mut column_constraints,
+            &mut not_null_overrides,
+            &mut auto_not_null,
+        )?;
     }
+    // Table-level NOT NULL constraints in the partition's option list are local to the
+    // partition (Postgres' MergeAttributes applies them to the inherited column).
+    for con in &ct.constraints {
+        if let ir::TableConstraintKind::NotNull(column) = &con.kind {
+            let slot = table.column_index(column).ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\"")))?;
+            let inherited_nn = parent_not_null.get(slot).copied().unwrap_or(false);
+            if con.timing.no_inherit && inherited_nn {
+                return Err(SqlError::datatype_mismatch(format!(
+                    "cannot define not-null constraint with NO INHERIT on column \"{column}\""
+                ))
+                .with_detail("The column has an inherited not-null constraint."));
+            }
+            table.columns[slot].not_null = true;
+            table.columns[slot].not_null_name = con.name.clone();
+            if con.name.is_none() {
+                auto_not_null.push(slot);
+            }
+            table.columns[slot].not_null_no_inherit = con.timing.no_inherit;
+            table.columns[slot].not_null_validated = true;
+            let count = i16::from(inherited_nn && !con.timing.no_inherit);
+            not_null_overrides.push((slot, Inherited { count, local: true }));
+        }
+    }
+    let mut occupied: Vec<String> = table.constraints.iter().map(|c| c.name.clone()).collect();
+    occupied.extend(table.live_columns().filter(|(_, c)| c.not_null).filter_map(|(_, c)| c.not_null_name.clone()));
+    occupied.extend(column_constraints.iter().filter_map(|c| c.name.clone()));
+    occupied
+        .extend(ct.constraints.iter().filter(|c| !matches!(c.kind, ir::TableConstraintKind::NotNull(_))).filter_map(|c| c.name.clone()));
+    for slot in auto_not_null {
+        if table.columns[slot].not_null && table.columns[slot].not_null_name.is_none() {
+            let column = table.columns[slot].name.clone();
+            let name = crate::bind::ddl::choose_not_null_name(&catalog, &table.schema, &table.name, &column, &mut occupied);
+            table.columns[slot].not_null_name = Some(name);
+        }
+    }
+    crate::bind::ddl::check_not_null_names(&table)?;
     table.has_toast_relation = ct.options.partition_by.is_none() && crate::reloptions::table_needs_toast(&table);
     if !table.has_toast_relation {
         table.toast_reloptions.clear();
@@ -800,6 +851,9 @@ pub(crate) fn create_partition(
     crate::triggers::clone_to_partition(txn, parent.oid, &created)?;
     let qualified = created.qualified();
     for con in column_constraints.iter().chain(&ct.constraints) {
+        if matches!(con.kind, ir::TableConstraintKind::NotNull(_)) {
+            continue;
+        }
         let action = ir::AlterTableAction::AddConstraint(con.clone());
         // Through the inheritance path, which records NO INHERIT (a new partition has no children).
         crate::inherit::alter(txn, &qualified, &action, false, env, state)?;
@@ -811,6 +865,7 @@ pub(crate) fn create_partition(
 /// Column options in `PARTITION OF parent (col WITH OPTIONS ...)`: `MergeAttributes` applies
 /// them to the partition's copy of the parent column. Table constraints they imply are
 /// returned for `ALTER TABLE ... ADD CONSTRAINT` after the partition exists.
+#[allow(clippy::too_many_arguments)]
 fn apply_column_options(
     b: &Binder,
     catalog: &Catalog,
@@ -819,6 +874,7 @@ fn apply_column_options(
     seen: &mut Vec<String>,
     pending: &mut Vec<ir::TableConstraint>,
     not_null_overrides: &mut Vec<(usize, Inherited)>,
+    auto_not_null: &mut Vec<usize>,
 ) -> SqlResult<()> {
     if seen.iter().any(|name| name == &c.name) {
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" specified more than once", c.name)));
@@ -839,9 +895,20 @@ fn apply_column_options(
     for con in &c.constraints {
         match &con.kind {
             ir::ColumnConstraintKind::NotNull => {
-                let name = con.name.clone().unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&table.name, &c.name));
+                if con.timing.no_inherit && parent_not_null {
+                    return Err(SqlError::datatype_mismatch(format!(
+                        "cannot define not-null constraint with NO INHERIT on column \"{}\"",
+                        c.name
+                    ))
+                    .with_detail("The column has an inherited not-null constraint."));
+                }
                 table.columns[slot].not_null = true;
-                table.columns[slot].not_null_name = Some(name);
+                table.columns[slot].not_null_name = con.name.clone();
+                if con.name.is_none() {
+                    auto_not_null.push(slot);
+                }
+                table.columns[slot].not_null_no_inherit = con.timing.no_inherit;
+                table.columns[slot].not_null_validated = true;
                 let count = i16::from(parent_not_null);
                 not_null_overrides.push((slot, Inherited { count, local: true }));
             }
@@ -1387,12 +1454,24 @@ pub(crate) fn recurses(
 ) -> Option<ir::AlterTableAction> {
     use ir::AlterTableAction as A;
     Some(match action {
-        A::AddColumn { .. }
-        | A::DropColumn { .. }
-        | A::RenameColumn { .. }
-        | A::SetDefault { .. }
-        | A::DropDefault { .. }
-        | A::AlterType { .. } => action.clone(),
+        A::AddColumn { if_not_exists, column } => {
+            let mut column = column.clone();
+            if let Some(updated) = catalog.table_by_oid(parent.oid)
+                && let Some(pcol) = updated.column(&column.name)
+                && pcol.not_null
+                && let Some(pname) = pcol.not_null_name.clone()
+            {
+                for con in &mut column.constraints {
+                    if matches!(con.kind, ir::ColumnConstraintKind::NotNull) && con.name.is_none() {
+                        con.name = Some(pname.clone());
+                    }
+                }
+            }
+            A::AddColumn { if_not_exists: *if_not_exists, column }
+        }
+        A::DropColumn { .. } | A::RenameColumn { .. } | A::SetDefault { .. } | A::DropDefault { .. } | A::AlterType { .. } => {
+            action.clone()
+        }
         A::SetNotNull { column } => {
             if parent.column(column).is_some_and(|c| c.not_null) {
                 return None;
@@ -1426,7 +1505,40 @@ pub(crate) fn recurses(
         }
         // Each partition names its own copy of a key constraint.
         A::AddConstraint(c) => {
+            if let ir::TableConstraintKind::NotNull(column) = &c.kind
+                && parent.column(column).is_some_and(|p| p.not_null)
+            {
+                // The parent already had its NOT NULL constraint: the ADD is a no-op (or a
+                // local merge on the parent) and must not count inherited copies again.
+                return None;
+            }
+            if let ir::TableConstraintKind::NotNull(column) = &c.kind
+                && let Some((slot, ccol)) = child.live_columns().find(|(_, c)| c.name == *column)
+                && ccol.not_null
+                && !ccol.not_null_no_inherit
+            {
+                // An existing copy (with its own name) gains one parent's inheritance. Its
+                // current state comes from before this action: the parent table in the catalog
+                // has already been updated to include the new constraint.
+                let mut inh = match catalog.stored_not_null_inheritance(child.oid, slot) {
+                    Some(inh) => inh,
+                    None => {
+                        let inherited = parent.column(&ccol.name).is_some_and(|p| p.not_null && !p.not_null_no_inherit);
+                        if inherited { Inherited::FROM_PARENT } else { Inherited::default() }
+                    }
+                };
+                inh.count += 1;
+                catalog.set_not_null_inheritance(child.oid, slot, inh);
+                return None;
+            }
             let mut c = c.clone();
+            if let ir::TableConstraintKind::NotNull(column) = &c.kind
+                && let Some(updated) = catalog.table_by_oid(parent.oid)
+                && let Some(pcol) = updated.column(column)
+                && pcol.not_null
+            {
+                c.name = Some(crate::inherit::not_null_name(updated, pcol));
+            }
             if matches!(c.kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. }) {
                 c.name = None;
             }
@@ -1455,8 +1567,20 @@ pub(crate) fn recurses(
             A::DropConstraint { name: child_name, if_exists: *if_exists, cascade: *cascade }
         }
         A::ValidateConstraint { name } => {
-            let con = parent.constraints.iter().find(|c| c.name == *name)?;
-            let child_name = catalog.partition_constraint_name(parent, con, child)?;
+            let child_name = if let Some(con) = parent.constraints.iter().find(|c| c.name == *name) {
+                catalog.partition_constraint_name(parent, con, child)?
+            } else {
+                // A NOT NULL constraint, by its parent name.
+                let (_, pcol) = parent.live_columns().find(|(_, c)| c.not_null && crate::inherit::not_null_name(parent, c) == *name)?;
+                if pcol.not_null_no_inherit {
+                    return None;
+                }
+                let (_, c) = child.live_columns().find(|(_, c)| c.name == pcol.name)?;
+                if !c.not_null {
+                    return None;
+                }
+                crate::inherit::not_null_name(child, c)
+            };
             A::ValidateConstraint { name: child_name }
         }
         _ => return None,

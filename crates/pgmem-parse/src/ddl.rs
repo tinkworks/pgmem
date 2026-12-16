@@ -134,6 +134,12 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
             sq::ColumnOption::Identity(_) => ColumnConstraintKind::Identity { always: false, options: Default::default() },
             sq::ColumnOption::Collation(n) => ColumnConstraintKind::Collate(object_name(&n)?),
             sq::ColumnOption::Comment(text) => {
+                if text == "__pgmem_not_null_no_inherit" {
+                    if let Some(c) = constraints.iter_mut().rev().find(|c| matches!(c.kind, ColumnConstraintKind::NotNull)) {
+                        c.timing.no_inherit = true;
+                    }
+                    continue;
+                }
                 if let Some(v) = text.strip_prefix("__pgmem_storage:") {
                     ColumnConstraintKind::Storage(v.to_owned())
                 } else if let Some(v) = text.strip_prefix("__pgmem_compression:") {
@@ -152,6 +158,19 @@ fn lower_column_def(c: sq::ColumnDef, untyped: bool) -> SqlResult<ColumnDef> {
         lower_type(&c.data_type)?
     };
     Ok(ColumnDef { name: ident(&c.name), ty, constraints })
+}
+
+/// The column of a rewritten table-level `NOT NULL column` constraint:
+/// `CHECK (__pgmem_not_null(column))`.
+fn not_null_marker(e: &sq::Expr) -> Option<String> {
+    let sq::Expr::Function(f) = e else { return None };
+    let name = f.name.0.last()?.as_ident()?;
+    if name.quote_style.is_some() || ident(name) != "__pgmem_not_null" {
+        return None;
+    }
+    let sq::FunctionArguments::List(list) = &f.args else { return None };
+    let [sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(sq::Expr::Identifier(col)))] = list.args.as_slice() else { return None };
+    Some(ident(col))
 }
 
 fn lower_table_constraint(c: sq::TableConstraint) -> SqlResult<TableConstraint> {
@@ -222,13 +241,25 @@ fn lower_table_constraint(c: sq::TableConstraint) -> SqlResult<TableConstraint> 
             reloptions: crate::relopts::take('x', &[]),
             include: x.include.iter().map(ident).collect(),
         },
-        sq::TableConstraint::Check(chk) => TableConstraint {
-            name: chk.name.as_ref().map(ident),
-            kind: TableConstraintKind::Check(crate::in_clause("check constraints", || lower_expr(*chk.expr))?),
-            timing: ConstraintTiming { no_inherit: chk.no_inherit, ..ConstraintTiming::default() },
-            reloptions: Vec::new(),
-            include: Vec::new(),
-        },
+        sq::TableConstraint::Check(chk) => {
+            if let Some(column) = not_null_marker(&chk.expr) {
+                TableConstraint {
+                    name: chk.name.as_ref().map(ident),
+                    kind: TableConstraintKind::NotNull(column),
+                    timing: ConstraintTiming { no_inherit: chk.no_inherit, ..ConstraintTiming::default() },
+                    reloptions: Vec::new(),
+                    include: Vec::new(),
+                }
+            } else {
+                TableConstraint {
+                    name: chk.name.as_ref().map(ident),
+                    kind: TableConstraintKind::Check(crate::in_clause("check constraints", || lower_expr(*chk.expr))?),
+                    timing: ConstraintTiming { no_inherit: chk.no_inherit, ..ConstraintTiming::default() },
+                    reloptions: Vec::new(),
+                    include: Vec::new(),
+                }
+            }
+        }
         sq::TableConstraint::ForeignKey(fk) => TableConstraint {
             name: fk.name.as_ref().map(ident),
             kind: TableConstraintKind::ForeignKey {
