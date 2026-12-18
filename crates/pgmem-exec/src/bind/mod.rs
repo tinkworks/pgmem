@@ -407,34 +407,37 @@ impl<'a> Binder<'a> {
         self
     }
 
-    /// Locks one relation (no-op without a locker).
-    pub fn lock(&self, oid: pgmem_catalog::Oid, mode: pgmem_storage::locks::TableLockMode) {
-        if let Some(l) = &self.locker {
-            l.lock(oid, mode);
+    /// Locks one relation (no-op without a locker), waiting for a conflicting lock.
+    pub fn lock(&self, oid: pgmem_catalog::Oid, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
+        match &self.locker {
+            Some(l) => l.lock(oid, mode),
+            None => Ok(()),
         }
     }
 
     /// Locks a table with its indexes and partitions, as the planner opens them.
-    pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) {
+    pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, &mut locks);
             for (oid, m) in locks {
-                self.lock(oid, m);
+                self.lock(oid, m)?;
             }
         }
+        Ok(())
     }
 
     /// Locks `table`'s inheritance descendants (and their indexes) in `mode`: a statement on
     /// a parent without ONLY reads or writes its children too.
-    pub fn lock_inherit_children(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) {
+    pub fn lock_inherit_children(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
             crate::lock_levels::inherit_children(self.catalog, table.oid, mode, &mut locks);
             for (oid, m) in locks {
-                self.lock(oid, m);
+                self.lock(oid, m)?;
             }
         }
+        Ok(())
     }
 
     /// The lock a query takes on a relation it reads as `qualifier`: ROW SHARE when a

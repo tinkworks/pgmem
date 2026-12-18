@@ -16,27 +16,49 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// A generous cap on how long a session takes to start waiting, or to finish once released.
-const RELEASED: Duration = Duration::from_secs(10);
+pub(crate) const RELEASED: Duration = Duration::from_secs(10);
 
-fn ints(c: &mut Client, sql: &str) -> Vec<i32> {
+pub(crate) fn ints(c: &mut Client, sql: &str) -> Vec<i32> {
     c.query(sql, &[]).expect(sql).iter().map(|r| r.get(0)).collect()
 }
 
 /// A statement running on its own connection in a thread.
-struct Waiter {
+pub(crate) struct Waiter {
     /// Its outcome: rows of an int column, or the SQLSTATE.
     rx: Receiver<Result<Vec<i32>, String>>,
     handle: JoinHandle<Client>,
-    pid: i32,
+    pub(crate) pid: i32,
 }
 
 /// Runs `sql` on `c` in a thread.
-fn spawn(mut c: Client, sql: &'static str) -> Waiter {
+pub(crate) fn spawn(c: Client, sql: &'static str) -> Waiter {
+    spawn_with(c, sql, |c, sql| c.query(sql, &[]).map(|rows| rows.iter().map(|r| r.get(0)).collect()))
+}
+
+/// Runs `sql` through the simple query protocol, which analyzes and runs it in one go (the
+/// extended protocol describes the statement first, before it waits for anything).
+pub(crate) fn spawn_simple(c: Client, sql: &'static str) -> Waiter {
+    spawn_with(c, sql, |c, sql| {
+        let rows = c.simple_query(sql)?;
+        Ok(rows
+            .iter()
+            .filter_map(|m| match m {
+                postgres::SimpleQueryMessage::Row(r) => r.get(0).and_then(|v| v.parse().ok()),
+                _ => None,
+            })
+            .collect())
+    })
+}
+
+fn spawn_with(
+    mut c: Client,
+    sql: &'static str,
+    run: impl FnOnce(&mut Client, &'static str) -> Result<Vec<i32>, postgres::Error> + Send + 'static,
+) -> Waiter {
     let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
     let (tx, rx) = channel();
     let handle = std::thread::spawn(move || {
-        let r = c.query(sql, &[]).map(|rows| rows.iter().map(|r| r.get(0)).collect()).map_err(|e| sqlstate(&e));
-        tx.send(r).expect("send");
+        tx.send(run(&mut c, sql).map_err(|e| sqlstate(&e))).expect("send");
         c
     });
     Waiter { rx, handle, pid }
@@ -60,21 +82,21 @@ fn wait_until_blocked(db: &TestDb, pid: i32) {
 impl Waiter {
     /// Asserts the statement is blocked on a lock: listed as waiting, and not returned.
     #[track_caller]
-    fn assert_waiting(&self, db: &TestDb) {
+    pub(crate) fn assert_waiting(&self, db: &TestDb) {
         wait_until_blocked(db, self.pid);
         assert!(self.rx.try_recv().is_err(), "the statement must still be waiting");
     }
 
-    fn outcome(&self) -> Result<Vec<i32>, String> {
+    pub(crate) fn outcome(&self) -> Result<Vec<i32>, String> {
         self.rx.recv_timeout(RELEASED).expect("the waiter finishes once released")
     }
 
-    fn join(self) -> Client {
+    pub(crate) fn join(self) -> Client {
         self.handle.join().expect("waiter")
     }
 }
 
-fn item_table(c: &mut Client) {
+pub(crate) fn item_table(c: &mut Client) {
     c.batch_execute("CREATE TABLE item (id int PRIMARY KEY, n int NOT NULL, state text NOT NULL DEFAULT 'free'); INSERT INTO item (id, n) VALUES (1, 1), (2, 2)")
         .expect("setup");
 }
@@ -177,6 +199,121 @@ fn for_update_and_for_share_block_as_in_the_lock_matrix() {
     w.join();
 }
 
+/// The four row lock strengths, weakest first, and for each the strengths it conflicts with
+/// (indexes into the list): the row-level conflict table of the Postgres manual.
+const ROW_MODES: [&str; 4] = ["KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE"];
+const ROW_CONFLICTS: [&[usize]; 4] = [&[3], &[2, 3], &[1, 2, 3], &[0, 1, 2, 3]];
+
+/// #208: every pair of `SELECT ... FOR <mode>` locks conflicts as the manual says; NOWAIT
+/// sees the same conflicts a wait does.
+#[test]
+fn the_four_row_lock_modes_conflict_as_in_the_postgres_matrix() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut b = db.connect();
+    for (held, held_mode) in ROW_MODES.iter().enumerate() {
+        a.batch_execute(&format!("BEGIN; SELECT id FROM item WHERE id = 1 FOR {held_mode}")).expect("holder");
+        for (wanted, wanted_mode) in ROW_MODES.iter().enumerate() {
+            b.batch_execute("BEGIN").expect("BEGIN");
+            let r = b.batch_execute(&format!("SELECT id FROM item WHERE id = 1 FOR {wanted_mode} NOWAIT"));
+            if ROW_CONFLICTS[wanted].contains(&held) {
+                let e = expect_code(r, "55P03");
+                assert_eq!(message(&e), "could not obtain lock on row in relation \"item\"", "{held_mode} held, {wanted_mode} wanted");
+            } else {
+                r.unwrap_or_else(|e| panic!("{held_mode} held, {wanted_mode} wanted: {e}"));
+            }
+            b.batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
+        a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
+
+/// The implicit row locks: an UPDATE that leaves the key alone takes FOR NO KEY UPDATE, an
+/// UPDATE of a key column and a DELETE take FOR UPDATE.
+#[test]
+fn update_and_delete_take_the_row_lock_postgres_gives_them() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut b = db.connect();
+    let conflicts_with_key_share = |a: &mut Client, b: &mut Client, sql: &str| {
+        a.batch_execute(&format!("BEGIN; {sql}")).expect("holder");
+        b.batch_execute("BEGIN").expect("BEGIN");
+        let r = b.batch_execute("SELECT id FROM item WHERE id = 1 FOR KEY SHARE NOWAIT");
+        b.batch_execute("ROLLBACK").expect("ROLLBACK");
+        a.batch_execute("ROLLBACK").expect("ROLLBACK");
+        r.is_err()
+    };
+    assert!(!conflicts_with_key_share(&mut a, &mut b, "UPDATE item SET n = 5 WHERE id = 1"), "FOR NO KEY UPDATE lets FOR KEY SHARE in");
+    assert!(conflicts_with_key_share(&mut a, &mut b, "UPDATE item SET id = 10 WHERE id = 1"), "a key update locks like FOR UPDATE");
+    assert!(conflicts_with_key_share(&mut a, &mut b, "DELETE FROM item WHERE id = 1"), "DELETE locks like FOR UPDATE");
+}
+
+/// Waiting follows the same matrix: FOR NO KEY UPDATE waits for FOR SHARE but not for FOR
+/// KEY SHARE, and FOR UPDATE waits for FOR KEY SHARE.
+#[test]
+fn for_no_key_update_and_for_key_share_wait_as_in_the_matrix() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR KEY SHARE").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    assert_eq!(ints(&mut b, "SELECT id FROM item WHERE id = 1 FOR NO KEY UPDATE"), [1], "no wait for FOR KEY SHARE");
+    b.batch_execute("COMMIT").expect("COMMIT");
+    let w = spawn(b, "SELECT id FROM item WHERE id = 1 FOR UPDATE");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    let b = w.join();
+    a.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR SHARE").expect("A shares");
+    let w = spawn(b, "SELECT id FROM item WHERE id = 1 FOR NO KEY UPDATE");
+    w.assert_waiting(&db);
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    w.join();
+}
+
+/// `FOR <mode> OF alias` locks only the rows of the named table of a join.
+#[test]
+fn of_alias_locks_only_the_named_table() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("CREATE TABLE note (id int PRIMARY KEY, item_id int NOT NULL, body text); INSERT INTO note VALUES (1, 1, 'x')")
+        .expect("setup");
+    a.batch_execute("BEGIN").expect("BEGIN");
+    assert_eq!(ints(&mut a, "SELECT n.id FROM item i JOIN note n ON n.item_id = i.id FOR SHARE OF n"), [1]);
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    assert_eq!(
+        ints(&mut b, "SELECT i.id FROM item i JOIN note n ON n.item_id = i.id FOR UPDATE OF i NOWAIT"),
+        [1],
+        "the item row is not locked"
+    );
+    expect_code(b.batch_execute("SELECT n.id FROM item i JOIN note n ON n.item_id = i.id FOR UPDATE OF n NOWAIT"), "55P03");
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    // An UPDATE of the locked note waits for FOR SHARE; an UPDATE of the item does not.
+    let mut c = db.connect();
+    c.batch_execute("UPDATE item SET n = 9 WHERE id = 1").expect("not locked");
+    let w = spawn(c, "UPDATE note SET body = 'y' WHERE id = 1 RETURNING id");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    w.join();
+}
+
+/// #208: an UPDATE of a parent row, taken as a lock, serializes the sessions that do it.
+#[test]
+fn updating_a_parent_row_serializes_writers() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; UPDATE item SET state = 'locked' WHERE id = 1").expect("A");
+    let w = spawn(db.connect(), "UPDATE item SET state = 'second' WHERE id = 1 AND state = 'free' RETURNING id");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![]), "the waiter re-checks its WHERE against the committed row and skips it");
+    w.join();
+    assert_eq!(ints(&mut a, "SELECT count(*)::int FROM item WHERE state = 'locked'"), [1]);
+}
+
 #[test]
 fn skip_locked_skips_and_nowait_fails_with_55p03() {
     let (db, mut a) = setup();
@@ -225,7 +362,7 @@ fn an_aborted_transaction_releases_its_row_locks_before_rollback() {
 }
 
 /// Two sessions each lock a row the other then asks for: one gets 40P01, the other goes on.
-fn deadlock(db: &TestDb, first: [&'static str; 2], second: [&'static str; 2]) {
+pub(crate) fn deadlock(db: &TestDb, first: [&'static str; 2], second: [&'static str; 2]) {
     let start = Arc::new(Barrier::new(2));
     let run = |steps: [&'static str; 2]| {
         let mut c = db.connect();
@@ -265,6 +402,55 @@ fn a_deadlock_across_an_advisory_lock_and_a_row_lock_is_detected() {
         ["SELECT pg_advisory_xact_lock(7)", "UPDATE item SET n = 0 WHERE id = 1"],
         ["UPDATE item SET n = 0 WHERE id = 1", "SELECT pg_advisory_xact_lock(7)"],
     );
+}
+
+/// #208: advisory locks wait as Postgres' do: shared locks share, an exclusive one waits for
+/// every holder, a transaction-level lock goes at COMMIT and a session-level one at unlock,
+/// and the `try_` variants answer false instead of waiting.
+#[test]
+fn advisory_locks_wait_and_try_variants_return_false() {
+    let (db, mut a) = setup();
+    let one = |c: &mut Client, sql: &str| -> bool { c.query_one(sql, &[]).expect(sql).get(0) };
+    // Transaction-level: exclusive blocks shared and exclusive; released at COMMIT.
+    a.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(5)").expect("A");
+    let mut b = db.connect();
+    assert!(!one(&mut b, "SELECT pg_try_advisory_xact_lock_shared(5)"));
+    assert!(!one(&mut b, "SELECT pg_try_advisory_lock(5)"));
+    let shared = spawn(b, "SELECT 1 FROM pg_advisory_xact_lock_shared(5)");
+    shared.assert_waiting(&db);
+    let exclusive = spawn(db.connect(), "SELECT 1 FROM pg_advisory_xact_lock(5)");
+    exclusive.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    // The shared requester ends its statement; its autocommit transaction ends at once and
+    // releases the lock, which lets the exclusive one in.
+    assert_eq!(shared.outcome(), Ok(vec![1]));
+    assert_eq!(exclusive.outcome(), Ok(vec![1]));
+    let mut b = shared.join();
+    exclusive.join();
+    // Shared locks share; an exclusive request waits for all of them.
+    a.batch_execute("BEGIN; SELECT pg_advisory_xact_lock_shared(6)").expect("A shares");
+    b.batch_execute("BEGIN; SELECT pg_advisory_xact_lock_shared(6)").expect("B shares");
+    let mut c = db.connect();
+    assert!(!one(&mut c, "SELECT pg_try_advisory_xact_lock(6)"));
+    assert!(one(&mut c, "SELECT pg_try_advisory_xact_lock_shared(6)"));
+    c.batch_execute("SELECT pg_advisory_unlock_all()").expect("unlock");
+    let w = spawn(c, "SELECT 1 FROM pg_advisory_xact_lock(6)");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    w.assert_waiting(&db);
+    b.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    w.join();
+    // Session-level: held across transactions until unlocked.
+    a.batch_execute("SELECT pg_advisory_lock(7)").expect("session lock");
+    a.batch_execute("BEGIN; ROLLBACK").expect("transactions end");
+    let mut b = db.connect();
+    assert!(!one(&mut b, "SELECT pg_try_advisory_lock(7)"));
+    let w = spawn(b, "SELECT 1 FROM pg_advisory_lock(7)");
+    w.assert_waiting(&db);
+    assert!(one(&mut a, "SELECT pg_advisory_unlock(7)"));
+    assert_eq!(w.outcome(), Ok(vec![1]));
+    w.join();
 }
 
 /// REPEATABLE READ waits too, then fails with 40001 because the holder committed a change.

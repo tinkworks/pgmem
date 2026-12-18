@@ -1129,9 +1129,9 @@ impl Binder<'_> {
             .with_hint("Use the REFRESH MATERIALIZED VIEW command.")),
             Some(Relation::Table(def)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock_table_and_indexes(&def, mode);
+                self.lock_table_and_indexes(&def, mode)?;
                 if !only {
-                    self.lock_inherit_children(&def, mode);
+                    self.lock_inherit_children(&def, mode)?;
                 }
                 let mut cols = Vec::new();
                 let mut slots = Vec::new();
@@ -1166,7 +1166,7 @@ impl Binder<'_> {
             }
             Some(Relation::View(view)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock(view.oid, mode);
+                self.lock(view.oid, mode)?;
                 let top = Level::new(Scope::default());
                 let vctx = Ctx::new(&top);
                 // The view's query runs with its owner's privileges (and policies), or the
@@ -1196,7 +1196,7 @@ impl Binder<'_> {
                 Ok((bound.rel, Scope::from_cols(cols)))
             }
             Some(Relation::Sequence(seq)) => {
-                self.lock(seq.oid, self.read_lock_mode(&qualifier));
+                self.lock(seq.oid, self.read_lock_mode(&qualifier))?;
                 // SELECT * FROM seq: last_value, log_cnt, is_called.
                 let cols = vec![
                     ScopeCol::new(Some(qualifier.clone()), "last_value", Type::Int8),
@@ -1226,7 +1226,7 @@ impl Binder<'_> {
     fn bind_virtual(&self, schema: &str, name: &str, qualifier: &str, alias: Option<&ir::TableAlias>) -> SqlResult<(Rel, Scope)> {
         let view = crate::catalog_views::lookup(schema, name).ok_or_else(|| SqlError::undefined_table(&format!("{schema}.{name}")))?;
         if let Some(def) = crate::catalog_views::system_relation(Some(schema), name) {
-            self.lock(def.oid, self.read_lock_mode(qualifier));
+            self.lock(def.oid, self.read_lock_mode(qualifier))?;
         }
         let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(|(n, t)| ScopeCol::new(Some(qualifier.to_owned()), n, t)).collect();
         if let Some(a) = alias {

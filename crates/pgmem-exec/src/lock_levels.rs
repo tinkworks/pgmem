@@ -1,7 +1,7 @@
 //! The relation locks each statement takes, after Postgres (`LockTableCommand`, the parser's
 //! and planner's relation locks, `AlterTableGetLockLevel` and the DDL commands' own lock
-//! levels). pgmem never waits for them; they are recorded so `pg_locks` lists them and so
-//! `LOCK ... NOWAIT` in another session sees the conflict.
+//! levels). A conflicting lock waits for its holder (see `pgmem_storage::locks`); granted
+//! ones are listed in `pg_locks`.
 
 use pgmem_catalog::{Catalog, Oid, Relation, TableDef};
 use pgmem_ir::{self as ir, AlterTableAction, Statement};

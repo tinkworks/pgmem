@@ -104,6 +104,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
         wr.flush().await?;
         return Ok(());
     }
+    session.publish_idle();
     out.auth_ok();
     for (k, v) in session.settings.clone() {
         if is_reported(&k) {
@@ -342,6 +343,7 @@ impl Conn {
                 return;
             }
         };
+        self.session.set_query_text(&sql);
         self.session.begin_implicit_block(stmts.len());
         self.run_statements(sql, stmts.into_iter().enumerate().collect());
     }
@@ -600,6 +602,7 @@ impl Conn {
         if portal.result.is_none() {
             {
                 self.session.begin_pipeline();
+                self.session.set_query_text(&portal.stmt.text);
                 let res = self.session.execute(&portal.stmt.stmt, &portal.stmt.param_types, &portal.params)?;
                 self.send_result_preamble(&res);
                 portal.result = Some(res);

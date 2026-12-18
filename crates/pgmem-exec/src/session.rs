@@ -5,6 +5,7 @@ use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
 use pgmem_catalog::{ConstraintKind, Oid, Relation};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
+use pgmem_storage::activity::{BackendActivity, BackendState};
 use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::{BTreeMap, HashMap};
@@ -279,6 +280,8 @@ pub struct Session {
     /// Whether a statement may block waiting for another session's lock: false on a
     /// current-thread runtime, where the holder could never run (the wait fails instead).
     pub can_wait: bool,
+    /// The text of the statement the client sent last, for `pg_stat_activity.query`.
+    query_text: String,
     /// The connection's local and remote TCP addresses (`None` for in-process sessions).
     pub server_addr: Option<std::net::SocketAddr>,
     pub client_addr: Option<std::net::SocketAddr>,
@@ -338,7 +341,21 @@ impl Session {
         db.session_started();
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
-        Session {
+        let now = clock.now_micros();
+        db.activity().register(BackendActivity {
+            pid: backend_pid,
+            user: user.to_owned(),
+            database: database.to_owned(),
+            application_name: String::new(),
+            client_addr: None,
+            backend_start: now,
+            xact_start: None,
+            query_start: None,
+            state_change: now,
+            state: BackendState::Idle,
+            query: String::new(),
+        });
+        let session = Session {
             db,
             clock,
             user: user.to_owned(),
@@ -374,7 +391,58 @@ impl Session {
             copy_data: None,
             pending_notices: Vec::new(),
             can_wait: true,
+            query_text: String::new(),
+        };
+        session.publish_activity(BackendState::Idle, None);
+        session
+    }
+
+    /// Records the text of the statement the client sent, which `pg_stat_activity` shows as
+    /// the session's query (Postgres keeps the first 1023 bytes).
+    pub fn set_query_text(&mut self, text: &str) {
+        let mut end = text.len().min(1023);
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
+        self.query_text = text[..end].to_owned();
+    }
+
+    /// Publishes this session's row of `pg_stat_activity`: its state, and the time a query
+    /// started when one does.
+    fn publish_activity(&self, state: BackendState, query_started: Option<i64>) {
+        let now = self.clock.now_micros();
+        let xact_start = match (&self.txn, query_started) {
+            (Some(_), _) => Some(self.txn_start),
+            (None, Some(started)) => Some(started),
+            (None, None) => None,
+        };
+        let application_name = self.settings.get("application_name").cloned().unwrap_or_default();
+        self.db.activity().update(self.backend_pid, |a| {
+            if a.state != state {
+                a.state_change = now;
+            }
+            a.state = state;
+            a.xact_start = xact_start;
+            a.application_name = application_name;
+            a.client_addr = self.client_addr;
+            if let Some(started) = query_started {
+                a.query_start = Some(started);
+                a.query.clone_from(&self.query_text);
+            }
+        });
+    }
+
+    /// Publishes that the session waits for the client: idle, in a transaction, or in a
+    /// failed one, as the status it reports in ReadyForQuery says.
+    pub fn publish_idle(&self) {
+        self.publish_activity(
+            match self.status {
+                TxStatus::Idle => BackendState::Idle,
+                TxStatus::InBlock => BackendState::IdleInTransaction,
+                TxStatus::Failed => BackendState::IdleInTransactionAborted,
+            },
+            None,
+        );
     }
 
     pub fn status(&self) -> TxStatus {
@@ -426,11 +494,15 @@ impl Session {
         // The batch's SETs are part of its implicit transaction, even when nothing else
         // started one.
         self.end_transaction_settings(!failed);
-        if let Some(txn) = self.txn.take() {
-            self.status = TxStatus::Idle;
-            self.finish_txn(txn, !failed)?;
-        }
-        Ok(())
+        let result = match self.txn.take() {
+            Some(txn) => {
+                self.status = TxStatus::Idle;
+                self.finish_txn(txn, !failed)
+            }
+            None => Ok(()),
+        };
+        self.publish_idle();
+        result
     }
 
     /// An extended-protocol Execute: without an open transaction, the statements up to the
@@ -447,12 +519,16 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
-        if let Some(txn) = self.txn.take() {
-            self.status = TxStatus::Idle;
-            self.end_transaction_settings(!failed);
-            self.finish_txn(txn, !failed || keep)?;
-        }
-        Ok(())
+        let result = match self.txn.take() {
+            Some(txn) => {
+                self.status = TxStatus::Idle;
+                self.end_transaction_settings(!failed);
+                self.finish_txn(txn, !failed || keep)
+            }
+            None => Ok(()),
+        };
+        self.publish_idle();
+        result
     }
 
     fn catalog_snapshot(&self) -> Arc<pgmem_catalog::Catalog> {
@@ -625,6 +701,16 @@ impl Session {
 
     /// Executes one statement with bound parameter values.
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
+        let result = self.execute_statement(stmt, param_types, params);
+        // A batch or pipeline stays active until its implicit transaction ends.
+        if !self.implicit_block && !self.pipeline {
+            self.publish_idle();
+        }
+        result
+    }
+
+    fn execute_statement(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let _ctx = pgmem_types::context::enter(self.format_context());
         if self.db.is_dropped() {
             return Err(SqlError::new("57P01", "terminating connection due to administrator command"));
@@ -793,7 +879,10 @@ impl Session {
                 Err(e) if e.code == code::STATEMENT_RESTART => {
                     self.pending_notices.truncate(pending_before);
                     let undone = txn.undo_statement();
-                    restarts += 1;
+                    // Waiting for a relation lock makes progress: the lock is held now.
+                    if !txn.take_lock_restart() {
+                        restarts += 1;
+                    }
                     if !undone || restarts > max_restarts {
                         let mut err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
                         if undone {
@@ -897,8 +986,10 @@ impl Session {
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
+        // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
+        let locker = txn.locker();
         for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
-            txn.lock_relation(oid, mode);
+            locker.lock(oid, mode)?;
         }
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
@@ -906,7 +997,7 @@ impl Session {
         self.keep_on_error = result.is_err() && state.keep_on_error.get();
         let result = result?;
         for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
-            txn.lock_relation(oid, mode);
+            txn.lock_relation(oid, mode)?;
         }
         // New relations: their owner (when not the session user) and default privileges.
         let created = match stmt {
@@ -1809,6 +1900,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.unregister_listener();
         self.drop_temp_objects();
+        self.db.activity().remove(self.backend_pid);
         self.db.session_ended();
     }
 }

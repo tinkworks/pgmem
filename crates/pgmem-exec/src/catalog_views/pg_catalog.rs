@@ -1732,7 +1732,7 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-/// Relation and held advisory locks, plus waiter rows for row, unique-key, and advisory waits.
+/// Relation and held advisory locks, plus waiter rows for relation, row, unique-key, and advisory waits.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
@@ -1785,6 +1785,15 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     vec![tuple, xid]
                 }
                 pgmem_storage::locks::LockWant::Key { pid, owner } => vec![waiting_xid(s, *pid, *owner)],
+                pgmem_storage::locks::LockWant::Relation { pid, table, mode } => vec![s.row(vec![
+                    ("locktype", txt("relation")),
+                    ("database", oid(5)),
+                    ("relation", oid(*table)),
+                    ("pid", Value::Int4(*pid)),
+                    ("mode", txt(pgmem_storage::locks::table_mode_name(*mode))),
+                    ("granted", boolean(false)),
+                    ("fastpath", boolean(false)),
+                ])],
             })
             .collect();
         waiting_rows.extend(advisory_waits.iter().map(|l| {
@@ -1815,22 +1824,62 @@ fn waiting_xid(s: &super::Spec, pid: i32, owner: u64) -> Row {
     ])
 }
 
+/// Every session of the database: its state and latest query, and for one waiting for a
+/// lock the wait event Postgres reports (`Lock` / `relation`, `transactionid`, `advisory`).
 fn pg_stat_activity(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let database = ctx.txn.database();
+    let (row_waits, advisory_waits) = database.lock_waits();
+    let mut waits: std::collections::HashMap<i32, &'static str> = std::collections::HashMap::new();
+    for w in &row_waits {
+        match w {
+            pgmem_storage::locks::LockWant::Row { pid, .. } | pgmem_storage::locks::LockWant::Key { pid, .. } => {
+                waits.insert(*pid, "transactionid");
+            }
+            pgmem_storage::locks::LockWant::Relation { pid, .. } => {
+                waits.insert(*pid, "relation");
+            }
+        }
+    }
+    waits.extend(advisory_waits.iter().map(|w| (w.pid, "advisory")));
+    let catalog = ctx.txn.catalog();
+    let datid = database.database_names().into_iter().find(|(_, n, _)| *n == ctx.env.database).map_or(5, |(oid, _, _)| oid);
     Ok(rows_of(PG_STAT_ACTIVITY, |s| {
-        vec![s.row(vec![
-            ("datid", oid(5)),
-            ("datname", name(&ctx.env.database)),
-            ("pid", Value::Int4(ctx.env.backend_pid)),
-            ("usesysid", oid(SUPERUSER_OID)),
-            ("usename", name(&ctx.env.user)),
-            ("application_name", txt(ctx.env.setting("application_name").unwrap_or_default())),
-            ("backend_start", Value::Timestamptz(ctx.env.txn_start)),
-            ("xact_start", Value::Timestamptz(ctx.env.txn_start)),
-            ("query_start", Value::Timestamptz(ctx.env.stmt_start)),
-            ("state_change", Value::Timestamptz(ctx.env.stmt_start)),
-            ("state", txt("active")),
-            ("backend_type", txt("client backend")),
-        ])]
+        database
+            .activity()
+            .snapshot()
+            .into_iter()
+            .map(|a| {
+                let (wait_type, wait_event) = match (waits.get(&a.pid), a.state) {
+                    (Some(event), _) => (txt("Lock"), txt(*event)),
+                    (None, pgmem_storage::activity::BackendState::Active) => (Value::Null, Value::Null),
+                    (None, _) => (txt("Client"), txt("ClientRead")),
+                };
+                let (addr, port) = match a.client_addr {
+                    Some(sa) => (Value::Inet(sa.ip(), if sa.is_ipv4() { 32 } else { 128 }), Value::Int4(i32::from(sa.port()))),
+                    None => (Value::Null, Value::Null),
+                };
+                let time = |t: Option<i64>| t.map_or(Value::Null, Value::Timestamptz);
+                s.row(vec![
+                    ("datid", oid(datid)),
+                    ("datname", name(&a.database)),
+                    ("pid", Value::Int4(a.pid)),
+                    ("usesysid", oid(crate::roles::setting_role_oid(catalog, &a.user))),
+                    ("usename", name(&a.user)),
+                    ("application_name", txt(&a.application_name)),
+                    ("client_addr", addr),
+                    ("client_port", port),
+                    ("backend_start", Value::Timestamptz(a.backend_start)),
+                    ("xact_start", time(a.xact_start)),
+                    ("query_start", time(a.query_start)),
+                    ("state_change", Value::Timestamptz(a.state_change)),
+                    ("wait_event_type", wait_type),
+                    ("wait_event", wait_event),
+                    ("state", txt(a.state.name())),
+                    ("query", txt(&a.query)),
+                    ("backend_type", txt("client backend")),
+                ])
+            })
+            .collect()
     }))
 }
 
