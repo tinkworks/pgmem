@@ -250,7 +250,7 @@ impl Accumulator {
                 match call.kind {
                     AggKind::JsonbAgg | AggKind::JsonbAggStrict => {
                         let arr = items.iter().map(crate::funcs::json::to_json_value).collect::<SqlResult<Vec<_>>>()?;
-                        Value::Jsonb(Jsonb::from_value(serde_json::Value::Array(arr)))
+                        Value::Jsonb(Jsonb::from_value(pgmem_types::jsonval::J::Array(arr)))
                     }
                     AggKind::JsonAgg | AggKind::JsonAggStrict => Value::Json(crate::funcs::json::json_agg_text(items)?),
                     AggKind::RangeAgg | AggKind::RangeIntersectAgg => return range_agg_finish(call.kind, items),
@@ -264,7 +264,7 @@ impl Accumulator {
                 if matches!(call.kind, AggKind::JsonObjectAgg | AggKind::JsonObjectAggStrict) {
                     return Ok(Value::Json(crate::funcs::json::json_object_agg_text(items)?));
                 }
-                let mut map = serde_json::Map::new();
+                let mut map = pgmem_types::jsonval::Map::new();
                 for (k, v) in items {
                     let key = match k {
                         Value::Text(s) => s.clone(),
@@ -272,7 +272,7 @@ impl Accumulator {
                     };
                     map.insert(key, crate::funcs::json::to_json_value(v)?);
                 }
-                Value::Jsonb(Jsonb::from_value(serde_json::Value::Object(map)))
+                Value::Jsonb(Jsonb::from_value(pgmem_types::jsonval::J::Object(map)))
             }
             Accumulator::Stats(floats, nums) => stats_finish(call, floats, nums)?,
             Accumulator::Regr(t) => regr_finish(call.kind, t),

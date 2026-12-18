@@ -62,7 +62,7 @@ pub async fn test_db() -> TestDb {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .expect("start pgmem (set PGMEM_BIN or run `cargo build --release -p pgmem --features jsonb-fidelity`)");
+                .expect("start pgmem (set PGMEM_BIN or run `cargo build --release -p pgmem`)");
             let mut line = String::new();
             BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut line).expect("read pgmem URL");
             TestDb { url: line.trim().to_owned(), child: Some(child) }

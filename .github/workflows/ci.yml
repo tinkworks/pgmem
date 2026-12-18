@@ -95,6 +95,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --workspace --lib --bins --profile ci -- -A clippy::all -D clippy::cognitive_complexity
+      - if: ${{ !inputs.test }}
+        run: scripts/check-serde-json-features.sh
+      - if: ${{ !inputs.test }}
+        run: cargo test --manifest-path clients/serde-json/Cargo.toml
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
@@ -175,7 +179,7 @@ jobs:
           shared-key: release
           cache-on-failure: true
           save-if: false
-      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - run: cargo build --locked --release -p pgmem
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: examples/go.mod
@@ -221,7 +225,7 @@ jobs:
             . -> target
             clients/rust -> target
           cache-on-failure: true
-      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - run: cargo build --locked --release -p pgmem
       - name: Install psql 18
         run: |
           sudo apt-get install -y postgresql-common
@@ -356,7 +360,7 @@ jobs:
           shared-key: release
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --release -p pgmem --features jsonb-fidelity
+      - run: cargo build --locked --release -p pgmem
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pgmem-linux-x86_64

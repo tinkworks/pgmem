@@ -42,9 +42,6 @@ the first one's committed data.
 `pgmem::Embedded` runs the database in-process, without the wire protocol. With
 `pgmem = { version = "...", default-features = false }` it builds without tokio (the `server`
 feature adds `Server` and the binary).
-The `jsonb-fidelity` feature (off by default, so it does not affect your own `serde_json`)
-preserves PostgreSQL jsonb numeric precision and key ordering in embedded/library builds. The
-shipped binary and release builds enable it.
 
 ```rust
 let base = pgmem::Embedded::new();
@@ -61,10 +58,25 @@ let trial = base.fork();                         // cheap copy of the committed 
 
 `pgmem::to_pg_text(&value)` renders a value in Postgres text output form.
 
+### Features pgmem enables on shared crates
+
+Cargo features are additive across a consumer's whole dependency graph, so a feature pgmem turns
+on in a crate your program also uses changes that crate for your whole program.
+
+- `serde_json`: none. pgmem does not depend on it; jsonb values, their exact numbers and their key
+  order live in pgmem's own JSON tree, so your `serde_json::Number` and `Map` behave as without
+  pgmem (`1e300` still equals `json!(1e300)`). The old `jsonb-fidelity` feature is a no-op.
+  `scripts/check-serde-json-features.sh` and the `clients/serde-json` consumer crate check this in CI.
+- `jiff`: `std`, `tzdb-bundle-always` and `tz-fat` (the bundled time zone database).
+- `tokio` (only with the default `server` feature): `rt-multi-thread`, `macros`, `net`, `io-util`,
+  `time`, `sync`. Use `default-features = false` to leave it out.
+- `regex`: `std`, `unicode-perl`, `unicode-case`. `uuid`, `getrandom`, `num-*` and `sqlparser`: `std`
+  only; `blowfish`: `bcrypt`; `md-5` and `sha2`: none.
+
 ## Use it from any language
 
 ```bash
-cargo run --release -p pgmem --features jsonb-fidelity -- --port 5432  # prints the DSN, serves until interrupted
+cargo run --release -p pgmem -- --port 5432  # prints the DSN, serves until interrupted
                                                 # --port 0 picks a free port; --now pins now()
 psql "postgres://pgmem@127.0.0.1:5432/pgmem?sslmode=disable"
 ```

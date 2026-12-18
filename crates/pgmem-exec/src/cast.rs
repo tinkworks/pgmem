@@ -331,7 +331,7 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
 
 /// `jsonb::int`, `jsonb::bool`, ...: only from a JSON scalar of the matching kind.
 fn jsonb_to_scalar(j: &pgmem_types::Jsonb, to: &Type) -> SqlResult<Value> {
-    use serde_json::Value as J;
+    use pgmem_types::jsonval::J;
     let wrong = |want: &str| SqlError::new(code::INVALID_PARAMETER_VALUE, format!("cannot cast jsonb {} to type {want}", j.type_name()));
     match (j.as_value(), to) {
         (J::Bool(b), Type::Bool) => Ok(Value::Bool(*b)),

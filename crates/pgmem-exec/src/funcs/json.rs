@@ -11,9 +11,9 @@ use crate::plan::Row;
 use pgmem_types::datetime::{format_date, format_time, format_timestamp, format_timestamptz, format_timetz};
 use pgmem_types::json::write_json_string;
 use pgmem_types::jsontext::{self, Node};
+use pgmem_types::jsonval::{J, Map, Number};
 use pgmem_types::usertype::{self, RECORD_OID};
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value, code, text};
-use serde_json::{Map, Number, Value as J};
 
 // ---------------------------------------------------------------------------------------------
 // SQL value → JSON
@@ -578,7 +578,7 @@ pub fn json_object_agg_text(items: &[(Value, Value)]) -> SqlResult<String> {
 // Set-returning functions
 // ---------------------------------------------------------------------------------------------
 
-fn obj<'a>(v: &'a Value, f: &str) -> SqlResult<&'a Map<String, J>> {
+fn obj<'a>(v: &'a Value, f: &str) -> SqlResult<&'a Map> {
     match jsonb(v)?.as_value() {
         J::Object(m) => Ok(m),
         _ => Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("cannot call {f} on a non-object"))),
@@ -868,14 +868,14 @@ fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let doc = jsonb(&a[0])?.as_value().clone();
     Ok(wrap(match (&a[1], doc) {
         (Value::Text(k), J::Object(mut m)) => {
-            remove_object_key(&mut m, k);
+            m.remove(k);
             J::Object(m)
         }
         (Value::Text(k), J::Array(items)) => J::Array(items.into_iter().filter(|i| !matches!(i, J::String(s) if s == k)).collect()),
         (Value::Array(keys), J::Object(mut m)) => {
             for k in keys {
                 if let Value::Text(k) = k {
-                    remove_object_key(&mut m, k);
+                    m.remove(k);
                 }
             }
             J::Object(m)
@@ -896,16 +896,6 @@ fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         }
         _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "cannot delete from scalar")),
     }))
-}
-
-#[cfg(feature = "jsonb-fidelity")]
-fn remove_object_key(map: &mut serde_json::Map<String, J>, key: &str) {
-    map.shift_remove(key);
-}
-
-#[cfg(not(feature = "jsonb-fidelity"))]
-fn remove_object_key(map: &mut serde_json::Map<String, J>, key: &str) {
-    map.remove(key);
 }
 
 /// How `set_path` treats the last path step (`jsonb_set` vs `jsonb_insert`).
@@ -1032,7 +1022,7 @@ fn op_delete_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         match doc {
             J::Object(m) => {
                 if rest.is_empty() {
-                    remove_object_key(m, first);
+                    m.remove(first);
                 } else if let Some(c) = m.get_mut(first) {
                     del(c, rest);
                 }

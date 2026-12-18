@@ -1,0 +1,20 @@
+[package]
+name = "pgmem-serde-json-consumer"
+description = "A program that links pgmem as a library and uses serde_json: pgmem must not change serde_json's behaviour."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Not part of the main workspace: a workspace would unify features across its members, which is the
+# very thing this crate checks. Its lockfile is not committed; the pgmem path dependency's version
+# moves with every release.
+[workspace]
+
+[lib]
+doctest = false
+
+[dependencies]
+pgmem = { path = "../../crates/pgmem" }
+# What a consumer asks for: serde_json's default features.
+serde_json = "1"

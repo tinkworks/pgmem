@@ -14,6 +14,7 @@ pub mod hstore;
 pub mod json;
 pub mod jsonpath;
 pub mod jsontext;
+pub mod jsonval;
 pub mod netbits;
 pub mod numeric;
 pub mod range;

@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Changed
+
+- pgmem no longer enables any `serde_json` feature in programs that link it (#398): jsonb values keep exact numbers and key order in pgmem's own JSON tree (`pgmem_types::jsonval`) and the library crates do not depend on `serde_json`, so a consumer's `serde_json::Number` and `Map` behave as without pgmem (`1e300` still equals `json!(1e300)`). The `jsonb-fidelity` feature is now a no-op, and the `pgmem` binary builds without it. JSON syntax errors no longer carry serde_json's wording as detail.
+
 ### Fixed
 
 - Error details and PL/pgSQL subtransaction fidelity (#278): `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING` validates and coerces its expression at bind time, reporting PostgreSQL's `result of USING clause for column "a" cannot be cast automatically to type ...` with hint and no position for incompatible result types and evaluating immutable constant subexpressions (`1/0`, invalid literal casts) even on empty tables while leaving volatile and column-dependent ones alone, and rejecting subqueries in transform expressions with PostgreSQL's `0A000` and position; COPY FROM input errors carry PostgreSQL's ErrorResponse `W` CONTEXT field (`COPY t, line N, column c: "value"`, `COPY t, line N: "line"`, and binary line/column forms) over the wire and `DbError::context` in the embedded API; PL/pgSQL exception blocks count as subtransactions for the enum `55P04` rule and refresh in-function type state, matching PostgreSQL across handlers and nested/side-transaction paths.

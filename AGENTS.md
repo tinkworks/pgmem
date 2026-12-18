@@ -58,8 +58,10 @@ actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-f
 `conformance`, `parity` and `build` run the rest. `ci/tools.txt` and `ci/tools.sha256` pin
 repo-rules, lock-rules and release-plan, downloaded and checked by `scripts/pinned-binary.sh`.
 
-Building the pgmem binary requires `--features jsonb-fidelity`; plain `cargo build -p pgmem`
-succeeds but produces no binary.
+pgmem's library crates must not enable features on crates a consumer shares (cargo unifies them across
+the consumer's whole graph): no `serde_json` dependency, jsonb numbers and key order live in
+`pgmem-types/src/jsonval.rs`. `scripts/check-serde-json-features.sh` and `clients/serde-json` (a consumer
+crate outside the workspace) enforce it in the `rust` job.
 
 ## Main is red
 
@@ -76,7 +78,7 @@ Add user-visible changes to `CHANGELOG.md` under `## [Unreleased]`. A release is
 hand from `main` (`gh workflow run release.yml`; Actions > Release > Run workflow) — see
 [RELEASING.md](RELEASING.md). `release.yml` uses `release-plan` (pinned in `ci/tools.txt`) to pick
 the newest green `main` commit, take the `release-in-progress` lock, build the seven binary
-archives (`-p pgmem --features jsonb-fidelity`), package every publishable crate, tag the commit
+archives (`-p pgmem`), package every publishable crate, tag the commit
 annotated `release: run <id>`, create the GitHub release, publish the eight publishable crates
 (`pgmem-conformance` excepted) through `scripts/publish.sh` with crates.io trusted publishing
 (environment `crates-io`), and open the `release-bump` pull request that raises the workspace

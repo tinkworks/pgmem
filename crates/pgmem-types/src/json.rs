@@ -2,8 +2,9 @@
 //! de-duplicated (last value wins) and sorted shorter-first then bytewise, and the text output
 //! uses Postgres' spacing (`{"a": 1, "b": [1, 2]}`).
 
+use crate::jsontext::{self, Node};
+use crate::jsonval::{J, Map, Number};
 use crate::{SqlError, SqlResult, code};
-use serde_json::{Map, Number, Value as J};
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -67,8 +68,19 @@ impl Jsonb {
 
 /// Parses JSON text (`json_in`'s validation).
 pub fn parse_json(text: &str) -> SqlResult<J> {
-    serde_json::from_str(text)
-        .map_err(|e| SqlError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json").with_detail(e.to_string()))
+    jsontext::parse(text).map(|n| to_value(&n))
+}
+
+fn to_value(n: &Node<'_>) -> J {
+    match n {
+        Node::Object { members, .. } => J::Object(members.iter().map(|(k, v)| (k.clone(), to_value(v))).collect()),
+        Node::Array { items, .. } => J::Array(items.iter().map(to_value).collect()),
+        Node::String { value, .. } => J::String(value.clone()),
+        // `jsontext::parse` has already checked the number grammar.
+        Node::Number { text } => text.parse().map_or(J::Null, J::Number),
+        Node::Bool { value, .. } => J::Bool(*value),
+        Node::Null { .. } => J::Null,
+    }
 }
 
 fn has_nul(v: &J) -> bool {
@@ -296,7 +308,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "jsonb-fidelity")]
     fn numbers_are_numeric() {
         assert_eq!(Jsonb::parse("[1, 2.50, 1e2, -0, 1.000]").expect("parse").to_string(), "[1, 2.50, 100, 0, 1.000]");
         assert_eq!(Jsonb::parse(r#""\u0000""#).expect_err("nul").code, "22P05");

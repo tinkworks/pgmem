@@ -18,7 +18,7 @@ doctest = false
 name = "pgmem"
 path = "src/bin/pgmem.rs"
 test = false
-required-features = ["server", "jsonb-fidelity"]
+required-features = ["server"]
 
 [[test]]
 name = "it"
@@ -30,7 +30,7 @@ default = ["server"]
 # The Postgres wire-protocol server (`Server`, the `pgmem` binary). Without it, pgmem is the
 # in-process `Embedded` API only and does not depend on tokio.
 server = ["dep:pgmem-wire", "dep:tokio"]
-# Preserves PostgreSQL jsonb numeric precision and key ordering; off by default.
+# No effect (jsonb numbers and key order are always exact); kept so existing requests still resolve.
 jsonb-fidelity = ["pgmem-exec/jsonb-fidelity"]
 
 [dependencies]
@@ -42,7 +42,6 @@ pgmem-wire = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-pgmem = { path = ".", features = ["jsonb-fidelity"] }
 pgmem-types = { workspace = true }
 postgres = { workspace = true }
 jiff = { workspace = true }
