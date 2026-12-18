@@ -130,6 +130,7 @@ mod reg_visibility;
 mod regex;
 mod regexp_funcs;
 mod regrole_default_acl;
+mod relation_lock_waits;
 mod reloptions;
 mod returning_order;
 mod returning_star;

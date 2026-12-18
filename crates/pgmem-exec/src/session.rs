@@ -793,7 +793,10 @@ impl Session {
                 Err(e) if e.code == code::STATEMENT_RESTART => {
                     self.pending_notices.truncate(pending_before);
                     let undone = txn.undo_statement();
-                    restarts += 1;
+                    // Waiting for a relation lock makes progress: the lock is held now.
+                    if !txn.take_lock_restart() {
+                        restarts += 1;
+                    }
                     if !undone || restarts > max_restarts {
                         let mut err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
                         if undone {
@@ -897,8 +900,10 @@ impl Session {
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
+        // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
+        let locker = txn.locker();
         for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
-            txn.lock_relation(oid, mode);
+            locker.lock(oid, mode)?;
         }
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
@@ -906,7 +911,7 @@ impl Session {
         self.keep_on_error = result.is_err() && state.keep_on_error.get();
         let result = result?;
         for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
-            txn.lock_relation(oid, mode);
+            txn.lock_relation(oid, mode)?;
         }
         // New relations: their owner (when not the session user) and default privileges.
         let created = match stmt {

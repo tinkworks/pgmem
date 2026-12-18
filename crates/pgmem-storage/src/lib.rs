@@ -415,6 +415,7 @@ impl Database {
             stmt_undo: None,
             stmt_dirty: false,
             stmt_keys: 0,
+            lock_restart: Arc::default(),
             snapshot_seq: 0,
             reads: std::cell::RefCell::new(BTreeSet::new()),
             writes: BTreeSet::new(),
@@ -653,6 +654,8 @@ pub struct Txn {
     stmt_dirty: bool,
     /// `held_keys` length when the current statement started.
     stmt_keys: usize,
+    /// Set when a statement restarted because it waited for a relation lock.
+    lock_restart: Arc<std::sync::atomic::AtomicBool>,
     /// The commit sequence the snapshot saw (SERIALIZABLE write-skew detection).
     snapshot_seq: u64,
     /// Tables this transaction's queries read and tables it wrote.
@@ -717,6 +720,7 @@ impl Txn {
                 stmt_undo: None,
                 stmt_dirty: false,
                 stmt_keys: 0,
+                lock_restart: Arc::clone(&self.lock_restart),
                 snapshot_seq: self.snapshot_seq,
                 reads: std::cell::RefCell::new(BTreeSet::new()),
                 writes: self.writes.clone(),
@@ -1155,7 +1159,7 @@ impl Txn {
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let keys: Vec<_> = self.held_keys.borrow_mut().drain(sp.keys..).collect();
         self.db.locks.release_keys(self.id, &keys, &self.db.waits);
-        self.db.locks.release_tables_from(self.id, sp.table_locks);
+        self.db.locks.release_tables_from(self.id, sp.table_locks, &self.db.waits);
         Ok(())
     }
 
@@ -1459,28 +1463,48 @@ impl Txn {
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let released: Vec<_> = self.held_keys.get_mut().drain(keys..).collect();
         self.db.locks.release_keys(self.id, &released, &self.db.waits);
-        self.db.locks.release_tables_from(self.id, tables);
+        self.db.locks.release_tables_from(self.id, tables, &self.db.waits);
     }
 
-    /// `LOCK TABLE ... IN mode MODE [NOWAIT]`.
+    /// `LOCK TABLE ... IN mode MODE [NOWAIT]`: waits for conflicting locks (within the
+    /// statement's wait limits) unless `nowait`, which fails with `55P03`.
     pub fn lock_table(&self, table: Oid, table_name: &str, mode: locks::TableLockMode, nowait: bool) -> SqlResult<()> {
-        if nowait && self.db.locks.table_conflict(self.id, table, mode) {
-            return Err(SqlError::new(code::LOCK_NOT_AVAILABLE, format!("could not obtain lock on relation \"{table_name}\"")));
+        let wait = if nowait { LockWait::NoWait } else { LockWait::Block };
+        match self.db.locks.acquire_table((self.id, self.pid), table, mode, wait, &self.wait, &self.db.waits)? {
+            locks::Acquired::Busy => {
+                Err(SqlError::new(code::LOCK_NOT_AVAILABLE, format!("could not obtain lock on relation \"{table_name}\"")))
+            }
+            locks::Acquired::Granted { .. } => Ok(()),
         }
-        self.lock_relation(table, mode);
-        Ok(())
     }
 
-    /// Takes the relation lock a statement implicitly takes (a query's ACCESS SHARE, DML's
-    /// ROW EXCLUSIVE, a DDL statement's lock level), held to the end of the transaction.
-    /// pgmem does not wait for a conflicting lock (see [`locks`]).
-    pub fn lock_relation(&self, table: Oid, mode: locks::TableLockMode) {
-        self.db.locks.grant_table(self.id, self.pid, table, mode);
+    /// Takes the relation lock a statement implicitly takes at run time (`nextval`'s ROW
+    /// EXCLUSIVE on a sequence), held to the end of the transaction. Waits for a conflicting
+    /// lock; returns whether it waited.
+    pub fn lock_relation(&self, table: Oid, mode: locks::TableLockMode) -> SqlResult<bool> {
+        match self.db.locks.acquire_table((self.id, self.pid), table, mode, LockWait::Block, &self.wait, &self.db.waits)? {
+            locks::Acquired::Granted { waited } => Ok(waited),
+            locks::Acquired::Busy => Ok(false),
+        }
     }
 
     /// A handle that takes this transaction's relation locks while a statement is analyzed.
     pub fn locker(&self) -> Locker {
-        Locker { db: Arc::clone(&self.db), owner: self.id, pid: self.pid }
+        Locker {
+            db: Arc::clone(&self.db),
+            owner: self.id,
+            pid: self.pid,
+            wait: self.wait,
+            restartable: self.stmt_undo.is_some() && !self.stmt_dirty,
+            restarted: Arc::clone(&self.lock_restart),
+        }
+    }
+
+    /// Whether the statement just restarted did so because it waited for a relation lock
+    /// ([`Locker::lock`]); clears the mark. Such a restart makes progress (the lock is held
+    /// now), so it does not count against the restart cap.
+    pub fn take_lock_restart(&self) -> bool {
+        self.lock_restart.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sets the backend that runs this transaction (`pg_locks.pid` of its locks).
@@ -1504,11 +1528,25 @@ pub struct Locker {
     db: Arc<Database>,
     owner: u64,
     pid: i32,
+    wait: WaitLimits,
+    /// The statement can be undone and rerun ([`Txn::undo_statement`]).
+    restartable: bool,
+    restarted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Locker {
-    pub fn lock(&self, table: Oid, mode: locks::TableLockMode) {
-        self.db.locks.grant_table(self.owner, self.pid, table, mode);
+    /// Locks a relation, waiting for a conflicting lock. A statement that waited analyzed
+    /// the catalog and took its snapshot before the holder ended, as Postgres does not: at
+    /// READ COMMITTED it is restarted ([`code::STATEMENT_RESTART`]) holding the lock, so
+    /// its rerun starts from what the holder committed.
+    pub fn lock(&self, table: Oid, mode: locks::TableLockMode) -> SqlResult<()> {
+        match self.db.locks.acquire_table((self.owner, self.pid), table, mode, LockWait::Block, &self.wait, &self.db.waits)? {
+            locks::Acquired::Granted { waited: true } if self.restartable => {
+                self.restarted.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 

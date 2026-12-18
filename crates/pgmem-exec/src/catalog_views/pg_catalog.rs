@@ -1732,7 +1732,7 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-/// Relation and held advisory locks, plus waiter rows for row, unique-key, and advisory waits.
+/// Relation and held advisory locks, plus waiter rows for relation, row, unique-key, and advisory waits.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
@@ -1785,6 +1785,15 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     vec![tuple, xid]
                 }
                 pgmem_storage::locks::LockWant::Key { pid, owner } => vec![waiting_xid(s, *pid, *owner)],
+                pgmem_storage::locks::LockWant::Relation { pid, table, mode } => vec![s.row(vec![
+                    ("locktype", txt("relation")),
+                    ("database", oid(5)),
+                    ("relation", oid(*table)),
+                    ("pid", Value::Int4(*pid)),
+                    ("mode", txt(pgmem_storage::locks::table_mode_name(*mode))),
+                    ("granted", boolean(false)),
+                    ("fastpath", boolean(false)),
+                ])],
             })
             .collect();
         waiting_rows.extend(advisory_waits.iter().map(|l| {
