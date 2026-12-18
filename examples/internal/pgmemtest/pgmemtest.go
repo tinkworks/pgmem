@@ -49,7 +49,7 @@ func (s *Server) DSN() string {
 	}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		s.t.Fatalf("pgmem: start %s: %v (set PGMEM_BIN or build with `cargo build --release -p pgmem --features jsonb-fidelity`)", cmd.Path, err)
+		s.t.Fatalf("pgmem: start %s: %v (set PGMEM_BIN or build with `cargo build --release -p pgmem`)", cmd.Path, err)
 	}
 	s.t.Cleanup(func() {
 		_ = cmd.Process.Kill()

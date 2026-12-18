@@ -3,8 +3,8 @@
 //! and strict semantics (automatic array unwrapping in lax mode, structural errors in strict
 //! mode, three-valued predicates whose errors become `unknown`).
 
+use crate::jsonval::{J, Map, Number};
 use crate::{Numeric, SqlError, SqlResult};
-use serde_json::{Map, Number, Value as J};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
@@ -1006,7 +1006,7 @@ const SINGLETON: &str = "22038";
 pub struct Evaluator<'a> {
     pub strict: bool,
     pub root: &'a J,
-    pub vars: &'a Map<String, J>,
+    pub vars: &'a Map,
 }
 
 type Seq = Vec<J>;
@@ -1366,7 +1366,7 @@ impl<'a> Evaluator<'a> {
                         let mut o = Map::new();
                         o.insert("key".into(), J::String(k));
                         o.insert("value".into(), val);
-                        o.insert("id".into(), J::Number(Number::from(0)));
+                        o.insert("id".into(), J::Number(Number::from(0i64)));
                         out.push(J::Object(o));
                     }
                 }
@@ -1549,7 +1549,7 @@ mod tests {
     use super::*;
 
     fn run(doc: &str, path: &str) -> SqlResult<Vec<String>> {
-        let doc: J = serde_json::from_str(doc).expect("json");
+        let doc: J = crate::json::parse_json(doc).expect("json");
         let p = parse(path)?;
         let vars = Map::new();
         let ev = Evaluator { strict: p.strict, root: &doc, vars: &vars };

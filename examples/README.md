@@ -68,7 +68,7 @@ Each project owns:
 ## Running
 
 ```
-cargo build --release -p pgmem --features jsonb-fidelity   # from the repository root
+cargo build --release -p pgmem   # from the repository root
 cd examples
 go test ./...
 ```

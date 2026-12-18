@@ -12,8 +12,8 @@
 use super::{Resolved, lenient, resolved};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
+use pgmem_types::jsonval::J;
 use pgmem_types::{Jsonb, SqlError, SqlResult, Type, Value};
-use serde_json::Value as J;
 
 const ON_NULL: i64 = 0;
 const ON_ERROR_RAISE: i64 = 1;
@@ -102,7 +102,9 @@ fn behave(code: i64, default: &Value, target: &Type, err: SqlError) -> SqlResult
         ON_ERROR_RAISE => Err(err),
         ON_DEFAULT => Ok(default.clone()),
         ON_EMPTY_ARRAY => crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))), target, -1),
-        ON_EMPTY_OBJECT => crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Object(serde_json::Map::new()))), target, -1),
+        ON_EMPTY_OBJECT => {
+            crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Object(pgmem_types::jsonval::Map::new()))), target, -1)
+        }
         ON_TRUE => Ok(Value::Bool(true)),
         ON_FALSE => Ok(Value::Bool(false)),
         _ => Ok(Value::Null),
@@ -249,7 +251,8 @@ pub fn json_table(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     }
     let Value::Record(desc, _) = &a[5] else { return Err(SqlError::internal("JSON_TABLE without a descriptor")) };
     let fields = pgmem_types::usertype::lookup(*desc).map(|t| t.fields().to_vec()).unwrap_or_default();
-    let spec: J = serde_json::from_str(a[3].as_str().unwrap_or("[]")).map_err(|e| SqlError::internal(format!("JSON_TABLE spec: {e}")))?;
+    let spec: J =
+        pgmem_types::json::parse_json(a[3].as_str().unwrap_or("[]")).map_err(|e| SqlError::internal(format!("JSON_TABLE spec: {e}")))?;
     let error_code = code_of(&a[4]);
     let vars = (!a[2].is_null()).then_some(&a[2]);
     let rows = match super::json::run_path(&a[0], &a[1], vars, false) {

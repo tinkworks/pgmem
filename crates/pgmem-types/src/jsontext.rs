@@ -183,7 +183,9 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                 }
                 let text = &self.s[start..self.i];
-                serde_json::from_str::<serde_json::Number>(text).map_err(|_| self.error())?;
+                if !crate::jsonval::valid_number(text) {
+                    return Err(self.error());
+                }
                 Ok(Node::Number { text })
             }
             _ => Err(self.error()),
@@ -212,7 +214,7 @@ impl<'a> Parser<'a> {
                 b'"' => {
                     self.i += 1;
                     let text = &self.s[start..self.i];
-                    let value: String = serde_json::from_str(text).map_err(|_| self.error())?;
+                    let value = unescape(&text[1..text.len() - 1]).ok_or_else(|| self.error())?;
                     return Ok(Node::String { text, value });
                 }
                 _ => self.i += 1,
@@ -220,6 +222,56 @@ impl<'a> Parser<'a> {
         }
         Err(self.error())
     }
+}
+
+/// Decodes the escapes of a JSON string body; `None` for a bad escape, a raw control
+/// character or an unpaired surrogate.
+fn unescape(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    let hex4 = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
+        let mut n = 0;
+        for _ in 0..4 {
+            n = n * 16 + chars.next()?.to_digit(16)?;
+        }
+        Some(n)
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hi = hex4(&mut chars)?;
+                    let cp = match hi {
+                        0xD800..=0xDBFF => {
+                            if chars.next()? != '\\' || chars.next()? != 'u' {
+                                return None;
+                            }
+                            let lo = hex4(&mut chars)?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                        }
+                        0xDC00..=0xDFFF => return None,
+                        other => other,
+                    };
+                    out.push(char::from_u32(cp)?);
+                }
+                _ => return None,
+            },
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -234,5 +286,9 @@ mod tests {
         let arr = parse("[true, [1]]").expect("parse");
         assert_eq!(arr.element(-1).map(Node::text), Some("[1]"));
         assert!(parse("[1,").is_err());
+        assert_eq!(parse(r#""\ud83d\ude00 \u00e9""#).expect("parse").as_text().as_deref(), Some("\u{1f600} \u{e9}"));
+        assert!(parse(r#""\ud83d""#).is_err());
+        assert!(parse("\"a\nb\"").is_err());
+        assert!(parse("01").is_err());
     }
 }

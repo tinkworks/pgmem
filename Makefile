@@ -27,10 +27,10 @@ fidelity:         ## the integration suite against real Postgres (set PGMEM_TEST
 ci: fmt lint deny test parity conformance
 
 build:
-	cargo build --release -p pgmem --features jsonb-fidelity
+	cargo build --release -p pgmem
 
 serve:            ## run a standalone server on port 5432
-	cargo run --release -p pgmem --features jsonb-fidelity -- --port 5432
+	cargo run --release -p pgmem -- --port 5432
 
 conformance:      ## SQL corpus against pgmem, compared with conformance/known_failures.txt
 	cargo run -q -p pgmem-conformance

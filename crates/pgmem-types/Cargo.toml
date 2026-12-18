@@ -14,8 +14,9 @@ readme = "README.md"
 doctest = false
 
 [features]
-# Preserve JSONB numeric precision and key order; off by default so dependents' serde_json is unaffected.
-jsonb-fidelity = ["serde_json/arbitrary_precision", "serde_json/preserve_order"]
+# No effect: jsonb numeric precision and key order are always exact. Kept so existing
+# `features = ["jsonb-fidelity"]` requests still resolve.
+jsonb-fidelity = []
 
 [dependencies]
 jiff = { workspace = true }
@@ -23,7 +24,6 @@ num-bigint = { workspace = true }
 num-integer = { workspace = true }
 num-traits = { workspace = true }
 regex = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -22,7 +22,6 @@ pgmem-ir = { workspace = true }
 pgmem-parse = { workspace = true }
 pgmem-storage = { workspace = true }
 pgmem-types = { workspace = true }
-serde_json = { workspace = true }
 regex = { workspace = true }
 getrandom = { workspace = true }
 md-5 = { workspace = true }

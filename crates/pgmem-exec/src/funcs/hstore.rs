@@ -123,9 +123,11 @@ fn from_arrays(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn to_json(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let map: serde_json::Map<String, serde_json::Value> =
-        pairs(&a[0])?.iter().map(|(k, v)| (k.clone(), v.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
-    Ok(Value::Jsonb(pgmem_types::Jsonb::from_value(serde_json::Value::Object(map))))
+    let map: pgmem_types::jsonval::Map = pairs(&a[0])?
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone().map_or(pgmem_types::jsonval::J::Null, pgmem_types::jsonval::J::String)))
+        .collect();
+    Ok(Value::Jsonb(pgmem_types::Jsonb::from_value(pgmem_types::jsonval::J::Object(map))))
 }
 
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {

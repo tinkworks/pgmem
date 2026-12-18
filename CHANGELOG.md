@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Changed
+
+- pgmem no longer enables any `serde_json` feature in programs that link it (#398): jsonb values keep exact numbers and key order in pgmem's own JSON tree (`pgmem_types::jsonval`) and the library crates do not depend on `serde_json`, so a consumer's `serde_json::Number` and `Map` behave as without pgmem (`1e300` still equals `json!(1e300)`). The `jsonb-fidelity` feature is now a no-op, and the `pgmem` binary builds without it. JSON syntax errors no longer carry serde_json's wording as detail.
+
 ### Fixed
 
 - `pg_stat_activity` lists every session of the database (it listed only the asking one) with its `state` (`active`, `idle`, `idle in transaction`, `idle in transaction (aborted)`), `query` text, `application_name`, `client_addr` / `client_port` and transaction and query start times, and shows a session waiting for a lock with `wait_event_type = 'Lock'` and `wait_event` `relation`, `transactionid` or `advisory` (`Client` / `ClientRead` while it waits for the client), so a test can wait for a blocked session before it releases the holder (part of #208).
