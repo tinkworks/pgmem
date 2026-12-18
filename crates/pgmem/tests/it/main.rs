@@ -120,6 +120,7 @@ mod on_conflict;
 mod partitioning;
 mod pg_depend;
 mod pg_sleep;
+mod pg_stat_activity;
 mod position;
 mod qualified_star;
 mod query_fidelity;

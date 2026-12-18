@@ -131,6 +131,7 @@ impl EmbeddedSession {
             Ok(s) => s,
             Err(e) => return vec![Err(e.into())],
         };
+        self.session.set_query_text(sql);
         self.session.begin_implicit_block(stmts.len());
         let mut results = Vec::with_capacity(stmts.len());
         let mut failed = false;

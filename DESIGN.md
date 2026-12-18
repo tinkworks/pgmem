@@ -104,7 +104,7 @@ transactional. COMMIT replays the overlay onto the latest committed state under 
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
   if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
-  edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false`. `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
   An error releases the locks taken since the latest savepoint (all without one) at once.
 - After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
   change to the row. READ COMMITTED reruns the statement instead: its row changes are undone

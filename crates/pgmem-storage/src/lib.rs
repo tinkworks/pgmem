@@ -15,6 +15,7 @@
 //! on a fresh snapshot ([`Txn::undo_statement`]); the stricter levels fail with `40001`.
 //! Sequences are non-transactional, as in Postgres.
 
+pub mod activity;
 pub mod advisory;
 pub mod locks;
 pub mod notify;
@@ -191,6 +192,7 @@ pub struct Database {
     sequences: Mutex<HashMap<Oid, SeqState>>,
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
+    activity: activity::Activity,
     locks: locks::LockTable,
     /// Who waits for whom, for deadlock detection.
     waits: wait::WaitGraph,
@@ -246,6 +248,7 @@ impl Database {
             sequences: Mutex::new(HashMap::new()),
             notify: notify::NotifyHub::default(),
             advisory: advisory::AdvisoryLocks::default(),
+            activity: activity::Activity::default(),
             locks: locks::LockTable::default(),
             waits: wait::WaitGraph::default(),
             next_txn_id: AtomicU64::new(1),
@@ -336,6 +339,11 @@ impl Database {
     /// A fresh backend process id for a new session (`pg_backend_pid()`, temp schema names).
     pub fn next_backend_pid(&self) -> i32 {
         self.next_backend_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The sessions of this database, as `pg_stat_activity` lists them.
+    pub fn activity(&self) -> &activity::Activity {
+        &self.activity
     }
 
     /// The advisory lock table shared by every session.
