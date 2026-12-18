@@ -3,6 +3,8 @@
 locale = "en-us"
 
 [default.extend-words]
+# tinkworks/mek, whose pipeline is mek/pull-request.js.
+mek = "mek"
 # PostgreSQL index access method, range operators and SQL keywords.
 brin = "brin"
 overright = "overright"
