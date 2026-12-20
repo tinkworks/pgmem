@@ -2,34 +2,42 @@
 //!
 //! A transaction works on a copy of the committed catalog. When another transaction commits
 //! DDL first, the committer's copy ("ours") is stale against the current catalog ("theirs").
-//! Replaying ours' changes onto theirs is a guess that the two do not interact, so it is made
-//! only when one of two things is proven, and everything else stays a conflict (`40001`, as
-//! before any merge existed). Failing too often costs a test a retry; committing a catalog or
+//! Replaying ours onto theirs is a guess that nothing ours read, wrote or referred to changed,
+//! and the catalog does not record what a transaction read. So the guess is made only when
+//! theirs cannot have changed anything ours knew: every difference between theirs and the base
+//! is a **new object that refers to nothing outside itself**, and everything else is `40001`,
+//! as before any merge existed. Failing too often costs a test a retry; committing a catalog or
 //! rows no serial order could produce is worse.
 //!
-//! The merge happens only if neither side dropped anything, no object was changed by both, and
+//! What theirs may have added, and nothing else (every other field must be equal to the base):
 //!
-//! 1. *theirs only added objects that attach to nothing that existed*: no existing object
-//!    changed (a definition, trigger, policy, foreign key, parent link, grant, comment, owner,
-//!    row security of an existing object), none of the added objects mention an existing
-//!    object by name or OID, and role members, default privileges and inheritance are as in
-//!    the base; or
-//! 2. *ours wrote no existing table and refers to nothing theirs changed*: none of the objects
-//!    ours added or changed mentions (by name or OID, old names included) an object theirs
-//!    added or changed, theirs does not mention one ours changed, and theirs left role
-//!    members, default privileges and inheritance alone.
+//! - tables, with their indexes and constraints, in an existing schema or the session's own
+//!   `pg_temp_N` schema (which may be new), and their array type names and owners;
+//! - sequences (standalone, or owned by a column of an added table);
+//! - grants on the added tables and sequences.
 //!
-//! "Mentions" is textual: a word of the other side's `Debug` text equals the name or OID of the
-//! object, so an unrelated object whose name appears as a word costs a retry, never a wrong
-//! catalog. Whatever a side changed in role members or default privileges is a conflict (they
-//! decide how objects of the other side would have been created), and so is ours changing
-//! inheritance when case 2 is the only proof. After the merge every name must still be unique
-//! in its namespace and no parent may have gained a partition from both sides.
+//! An added table qualifies only if it is closed: every column type is a built-in type (no enum,
+//! domain, composite or row type, `reg*`, extension type, or array or range of those); defaults,
+//! generated columns, CHECK constraints, exclusion constraints and index expressions consist of
+//! literals, columns of the table, operators, casts to built-in types and calls of built-in
+//! functions (no subquery, parameter, user function, `reg*` cast, or `nextval` of a sequence
+//! that was not added with it); foreign keys reference an added table; it is not a partition,
+//! an inheritance child or a materialized view and has no non-default operator class, collation
+//! or storage reference. Added sequences must not be owned by an existing table.
 //!
-//! Every field of [`Catalog`] is destructured below without a `..`, and each is handled by
-//! name: a new catalog field does not compile until someone decides how it merges.
+//! The merge itself also requires that neither side dropped anything, no object was changed by
+//! both, ours did not change role members or default privileges (they decide how theirs' new
+//! objects would have been created), and that after the merge every name is still unique in its
+//! namespace (relations with indexes, types with row and array types, functions by signature,
+//! statistics, casts, triggers and policies). Grants merge per (object, grantee, grantor).
+//!
+//! The kinds and fields are named exhaustively: [`Catalog`] is destructured below without a
+//! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
+//! expression does not compile until someone decides whether it may be merged.
 
-use super::{BTreeMap, Catalog, Grant, GrantObject, Oid};
+use super::{BTreeMap, Catalog, Grant, GrantObject, IndexDef, QualName, SequenceDef, TableDef};
+use pgmem_ir::{Expr, FunctionCall, Literal, TypeName};
+use pgmem_types::Type;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -59,203 +67,6 @@ plain_same!(
     Vec<String>,
     (bool, bool)
 );
-
-/// The names and OIDs a key refers to.
-trait KeyTokens {
-    fn tokens(&self, out: &mut Vec<String>);
-    /// The OIDs of objects the key is about (an owner entry's object, a comment's object).
-    fn oids(&self, _out: &mut Vec<Oid>) {}
-}
-
-impl KeyTokens for super::QualName {
-    fn tokens(&self, out: &mut Vec<String>) {
-        out.push(self.name.clone());
-    }
-}
-impl KeyTokens for Oid {
-    fn tokens(&self, out: &mut Vec<String>) {
-        out.push(self.to_string());
-    }
-    fn oids(&self, out: &mut Vec<Oid>) {
-        out.push(*self);
-    }
-}
-impl KeyTokens for String {
-    fn tokens(&self, out: &mut Vec<String>) {
-        out.push(self.clone());
-    }
-}
-impl KeyTokens for (String, Oid) {
-    fn tokens(&self, out: &mut Vec<String>) {
-        out.extend([self.0.clone(), self.1.to_string()]);
-    }
-}
-impl KeyTokens for (Oid, Oid, i32) {
-    fn tokens(&self, out: &mut Vec<String>) {
-        out.push(self.1.to_string());
-    }
-    fn oids(&self, out: &mut Vec<Oid>) {
-        out.push(self.1);
-    }
-}
-
-/// The names and OIDs an object is referred to by.
-trait Tokens {
-    fn tokens(&self, _out: &mut Vec<String>) {}
-}
-
-macro_rules! tokens {
-    ($($t:ty => |$x:ident, $out:ident| $body:expr),* $(,)?) => {
-        $(impl Tokens for $t { fn tokens(&self, $out: &mut Vec<String>) { let $x = self; $body } })*
-    };
-}
-
-tokens!(
-    Arc<super::TableDef> => |t, out| {
-        out.extend([t.name.clone(), t.oid.to_string()]);
-        for i in &t.indexes {
-            out.extend([i.name.clone(), i.oid.to_string()]);
-        }
-    },
-    Arc<super::ViewDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::SequenceDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::TypeDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string(), t.array_oid.to_string()]),
-    Arc<super::FunctionDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::TriggerDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::StatisticsDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::CastDef> => |t, out| out.push(t.oid.to_string()),
-    Arc<super::PolicyDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    Arc<super::RoleDef> => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    super::SchemaDef => |t, out| out.extend([t.name.clone(), t.oid.to_string()]),
-    super::PartitionKey => |_t, _out| {},
-    super::PartitionOf => |t, out| out.push(t.parent.to_string()),
-    super::ExtensionDef => |_t, _out| {},
-    super::ExtMember => |_t, _out| {},
-    String => |_t, _out| {},
-    Oid => |_t, _out| {},
-    Vec<String> => |_t, _out| {},
-    (bool, bool) => |_t, _out| {},
-);
-
-/// What exists in the base: every name and OID an added object could refer to.
-struct Existing {
-    oids: BTreeSet<Oid>,
-    tokens: WordSet,
-}
-
-impl Existing {
-    fn of(base: &Catalog) -> Existing {
-        let mut tokens = Vec::new();
-        let mut oids = BTreeSet::new();
-        for t in base.tables.values() {
-            Tokens::tokens(t, &mut tokens);
-            oids.insert(t.oid);
-            oids.extend(t.indexes.iter().map(|i| i.oid));
-        }
-        for v in base.views.values() {
-            Tokens::tokens(v, &mut tokens);
-            oids.insert(v.oid);
-        }
-        for s in base.sequences.values() {
-            Tokens::tokens(s, &mut tokens);
-            oids.insert(s.oid);
-        }
-        for t in base.types.values() {
-            Tokens::tokens(t, &mut tokens);
-            oids.extend([t.oid, t.array_oid]);
-        }
-        for f in base.functions.values() {
-            Tokens::tokens(f, &mut tokens);
-            oids.insert(f.oid);
-        }
-        for t in base.triggers.values() {
-            Tokens::tokens(t, &mut tokens);
-            oids.insert(t.oid);
-        }
-        for s in base.statistics.values() {
-            Tokens::tokens(s, &mut tokens);
-            oids.insert(s.oid);
-        }
-        for c in base.casts.values() {
-            Tokens::tokens(c, &mut tokens);
-            oids.insert(c.oid);
-        }
-        for p in base.policies.values() {
-            Tokens::tokens(p, &mut tokens);
-            oids.insert(p.oid);
-        }
-        oids.extend(base.schemas.values().map(|s| s.oid));
-        oids.extend(base.roles.values().map(|r| r.oid));
-        Existing { oids, tokens: WordSet::new(tokens) }
-    }
-}
-
-/// A set of names and OIDs to look for as whole words in text.
-struct WordSet {
-    words: HashSet<String>,
-    /// Tokens that are not a single word (a quoted name with a space): found by substring.
-    odd: Vec<String>,
-}
-
-impl WordSet {
-    fn new(tokens: Vec<String>) -> WordSet {
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let (words, odd): (Vec<_>, Vec<_>) = tokens.into_iter().filter(|t| !t.is_empty()).partition(|t| t.chars().all(is_word));
-        WordSet { words: words.into_iter().collect(), odd }
-    }
-
-    fn found_in(&self, text: &str) -> bool {
-        text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| self.words.contains(w))
-            || self.odd.iter().any(|o| text.contains(o.as_str()))
-    }
-}
-
-/// What one side of a merge changed since the base.
-#[derive(Default)]
-struct Delta {
-    /// The `Debug` text of each object added or changed.
-    texts: Vec<String>,
-    /// The names and OIDs of what was added or changed (old names of what was changed too).
-    tokens: Vec<String>,
-    /// Something that existed was changed or removed, an added object mentions something that
-    /// existed, or a change is of a kind that cannot be called independent.
-    attaches: bool,
-}
-
-impl Delta {
-    fn track<K: Ord + KeyTokens, V: Same + Tokens + std::fmt::Debug>(
-        &mut self,
-        base: &BTreeMap<K, V>,
-        side: &BTreeMap<K, V>,
-        existing: &Existing,
-    ) {
-        for (k, v) in side {
-            let text = format!("{v:?}");
-            match base.get(k) {
-                Some(b) if b.same(v) => continue,
-                Some(b) => {
-                    self.attaches = true;
-                    b.tokens(&mut self.tokens);
-                }
-                None => {
-                    self.attaches |= existing.tokens.found_in(&text);
-                    let mut keyed = Vec::new();
-                    k.oids(&mut keyed);
-                    self.attaches |= keyed.iter().any(|o| existing.oids.contains(o));
-                }
-            }
-            k.tokens(&mut self.tokens);
-            v.tokens(&mut self.tokens);
-            self.texts.push(text);
-        }
-    }
-
-    /// Whether this side's added or changed objects mention something `other` added or changed.
-    fn mentions(&self, other: &Delta) -> bool {
-        let tokens = WordSet::new(other.tokens.clone());
-        self.texts.iter().any(|t| tokens.found_in(t))
-    }
-}
 
 /// Replays `ours`' changes against `base` onto `out` (a copy of the current catalog).
 /// False if the two sides conflict: either dropped a key, both changed one, or both took a
@@ -319,55 +130,333 @@ fn grants(base: &[Grant], ours: &[Grant], cur: &[Grant], out: &mut Vec<Grant>) -
     true
 }
 
-/// Tracks the grants a side added, changed or removed. A grant on an object that existed (or
-/// on the database) attaches; one on an object the side created does not.
-fn track_grants(
-    base: &[Grant],
-    side: &[Grant],
-    existing: &Existing,
-    base_schemas: &BTreeMap<String, super::SchemaDef>,
-    base_catalog: &Catalog,
-    d: &mut Delta,
-) {
-    let note = |g: &Grant, d: &mut Delta| {
-        d.texts.push(format!("{g:?}"));
-        match &g.object {
-            GrantObject::Relation(o) | GrantObject::Column(o, _) => {
-                d.tokens.push(o.to_string());
-                if let Some(r) = base_catalog.relation_by_oid(*o) {
-                    d.tokens.push(r.name().to_owned());
-                }
-            }
-            GrantObject::Function(o) | GrantObject::Type(o) => d.tokens.push(o.to_string()),
-            GrantObject::Schema(s) => d.tokens.push(s.clone()),
-            GrantObject::Database => {}
-        }
-    };
-    let refers_to_existing = |g: &Grant| match &g.object {
-        GrantObject::Relation(o) | GrantObject::Column(o, _) | GrantObject::Function(o) | GrantObject::Type(o) => existing.oids.contains(o),
-        GrantObject::Schema(s) => base_schemas.contains_key(s),
-        GrantObject::Database => true,
-    };
-    for g in base {
-        if !side.iter().any(|s| s == g) {
-            d.attaches = true;
-            note(g, d);
-        }
+/// `Some(added keys)` if `cur` has every key of `base` unchanged and possibly more; `None` if it
+/// dropped or changed one.
+fn added_only<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> Option<Vec<K>> {
+    if base.iter().any(|(k, b)| !cur.get(k).is_some_and(|c| c.same(b))) {
+        return None;
     }
-    for g in side {
-        if !base.iter().any(|b| b == g) {
-            d.attaches |= refers_to_existing(g) || base.iter().any(|b| same_key(b, g));
-            note(g, d);
-        }
+    Some(cur.keys().filter(|k| !base.contains_key(*k)).cloned().collect())
+}
+
+fn unchanged<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> bool {
+    added_only(base, cur).is_some_and(|added| added.is_empty())
+}
+
+/// Whether a type is built in and refers to no object: not an enum, domain, composite or row
+/// type, `reg*` alias or extension type, nor an array or range of one.
+fn builtin_type(ty: &Type) -> bool {
+    match ty {
+        Type::Bool
+        | Type::Int2
+        | Type::Int4
+        | Type::Int8
+        | Type::Float4
+        | Type::Float8
+        | Type::Numeric
+        | Type::Text
+        | Type::Bytea
+        | Type::Uuid
+        | Type::Date
+        | Type::Time
+        | Type::TimeTz
+        | Type::Timestamp
+        | Type::Timestamptz
+        | Type::Interval
+        | Type::Jsonb
+        | Type::JsonPath
+        | Type::Varchar
+        | Type::Bpchar
+        | Type::Name
+        | Type::Char
+        | Type::Json
+        | Type::Oid
+        | Type::Bit
+        | Type::VarBit
+        | Type::Money
+        | Type::Inet
+        | Type::Cidr
+        | Type::MacAddr
+        | Type::MacAddr8 => true,
+        Type::Array(t) | Type::Range(t) | Type::Multirange(t) => builtin_type(t),
+        Type::Unknown
+        | Type::Tid
+        | Type::Xid
+        | Type::Cid
+        | Type::Reg(_)
+        | Type::Void
+        | Type::Int2Vector
+        | Type::OidVector
+        | Type::Enum(_)
+        | Type::Domain(_)
+        | Type::Composite(_)
+        | Type::Record
+        | Type::CiText
+        | Type::HStore => false,
     }
 }
 
+/// What an added object's expressions may refer to.
+struct Closed<'a> {
+    /// Names of user functions: a call of one is not built in.
+    functions: HashSet<&'a str>,
+    /// Names of user types, tables and views: a type name that is one is not built in.
+    types: HashSet<&'a str>,
+    /// Sequences added together with the tables.
+    sequences: HashSet<&'a str>,
+}
+
+impl Closed<'_> {
+    fn type_name(&self, t: &TypeName) -> bool {
+        let name = t.name.to_lowercase();
+        t.schema.as_deref().is_none_or(|s| s == "pg_catalog") && !name.starts_with("reg") && !self.types.contains(name.as_str())
+    }
+
+    /// `nextval('s')` and friends: the sequence must be one added with the tables.
+    fn own_sequence(&self, arg: &Expr) -> bool {
+        match arg {
+            Expr::Cast { expr, .. } => self.own_sequence(expr),
+            Expr::Literal(Literal::String(s)) => {
+                let last = s.rsplit('.').next().unwrap_or(s).trim_matches('"');
+                self.sequences.contains(last)
+            }
+            _ => false,
+        }
+    }
+
+    fn call(&self, c: &FunctionCall) -> bool {
+        let [name] = c.name.0.as_slice() else { return false };
+        let name = name.to_lowercase();
+        if self.functions.contains(name.as_str())
+            || c.filter.is_some()
+            || c.over.is_some()
+            || !c.order_by.is_empty()
+            || !c.within_group.is_empty()
+        {
+            return false;
+        }
+        if matches!(name.as_str(), "nextval" | "currval" | "setval" | "lastval") {
+            return c.args.first().is_some_and(|a| self.own_sequence(a));
+        }
+        c.args.iter().all(|a| self.expr(a))
+    }
+
+    fn expr(&self, e: &Expr) -> bool {
+        let all = |l: &[Expr]| l.iter().all(|e| self.expr(e));
+        match e {
+            Expr::Literal(_) | Expr::Column(_) => true,
+            Expr::Param(_) | Expr::Default => false,
+            Expr::TypedString { ty, .. } => self.type_name(ty),
+            Expr::Unary { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => self.expr(expr),
+            Expr::Collate { expr, .. } | Expr::FieldAccess { expr, .. } => self.expr(expr),
+            Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => self.expr(left) && self.expr(right),
+            Expr::And(l, r) | Expr::Or(l, r) => self.expr(l) && self.expr(r),
+            Expr::AtTimeZone { expr, zone } => self.expr(expr) && self.expr(zone),
+            Expr::Between { expr, low, high, .. } => self.expr(expr) && self.expr(low) && self.expr(high),
+            Expr::InList { expr, list, .. } => self.expr(expr) && all(list),
+            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::Subquery(_) | Expr::ArraySubquery(_) => false,
+            Expr::AnyAll { left, right, .. } => match right {
+                pgmem_ir::AnyAllRight::Array(a) => self.expr(left) && self.expr(a),
+                pgmem_ir::AnyAllRight::Subquery(_) => false,
+            },
+            Expr::Like { expr, pattern, escape, .. } | Expr::SimilarTo { expr, pattern, escape, .. } => {
+                self.expr(expr) && self.expr(pattern) && escape.as_deref().is_none_or(|e| self.expr(e))
+            }
+            Expr::Case { operand, whens, else_result } => {
+                operand.as_deref().is_none_or(|e| self.expr(e))
+                    && whens.iter().all(|(w, t)| self.expr(w) && self.expr(t))
+                    && else_result.as_deref().is_none_or(|e| self.expr(e))
+            }
+            Expr::Cast { expr, ty } => self.type_name(ty) && self.expr(expr),
+            Expr::Function(c) => self.call(c),
+            Expr::Array(l) | Expr::Row(l) => all(l),
+            Expr::Subscript { expr, index } => {
+                self.expr(expr)
+                    && match index {
+                        pgmem_ir::Subscript::Index(i) => self.expr(i),
+                        pgmem_ir::Subscript::Slice { lower, upper } => {
+                            lower.as_deref().is_none_or(|e| self.expr(e)) && upper.as_deref().is_none_or(|e| self.expr(e))
+                        }
+                    }
+            }
+        }
+    }
+
+    fn index(&self, i: &IndexDef) -> bool {
+        i.opclasses.iter().all(|o| o.shown.is_none())
+            && i.exprs.iter().all(|e| self.expr(e))
+            && i.predicate.as_ref().is_none_or(|e| self.expr(e))
+    }
+
+    /// An added table that refers to nothing outside itself (`tables`: the names of all added
+    /// tables, which a foreign key may reference).
+    fn table(&self, t: &TableDef, schemas: &BTreeMap<String, super::SchemaDef>, tables: &BTreeSet<&QualName>) -> bool {
+        use super::ConstraintKind::{Check, Exclude, ForeignKey, PrimaryKey, Unique};
+        schemas.contains_key(&t.schema)
+            && t.matview.is_none()
+            && t.columns.iter().all(|c| {
+                builtin_type(&c.ty)
+                    && c.collation.is_none()
+                    && c.default.as_ref().is_none_or(|e| self.expr(e))
+                    && c.generated.as_ref().is_none_or(|e| self.expr(e))
+            })
+            && t.constraints.iter().all(|c| match &c.kind {
+                PrimaryKey { .. } | Unique { .. } => true,
+                Check { expr } => self.expr(expr),
+                ForeignKey { ref_table, .. } => tables.contains(ref_table),
+                Exclude { elements, predicate, .. } => {
+                    elements.iter().all(|(e, _)| self.expr(e)) && predicate.as_ref().is_none_or(|e| self.expr(e))
+                }
+            })
+            && t.indexes.iter().all(|i| self.index(i))
+    }
+
+    fn sequence(&self, s: &SequenceDef, tables: &BTreeSet<&QualName>) -> bool {
+        // `(table in the sequence's schema, column)`
+        s.owned_by.as_ref().is_none_or(|(table, _)| tables.contains(&QualName::new(&s.schema, table)))
+    }
+}
+
+/// Whether theirs (`cur`) only added closed tables and sequences to the base.
+fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
+    // Every field is named, with no `..`: see the module comment.
+    let Catalog {
+        schemas: b_schemas,
+        tables: b_tables,
+        views: b_views,
+        sequences: b_sequences,
+        types: b_types,
+        functions: b_functions,
+        triggers: b_triggers,
+        statistics: b_statistics,
+        casts: b_casts,
+        roles: b_roles,
+        db_role_settings: b_db_role_settings,
+        owners: b_owners,
+        extensions: b_extensions,
+        ext_members: b_ext_members,
+        comments: b_comments,
+        partition_keys: b_partition_keys,
+        partition_bounds: b_partition_bounds,
+        policies: b_policies,
+        row_security: b_row_security,
+        index_parents: b_index_parents,
+        array_names: b_array_names,
+        members: b_members,
+        grants: b_grants,
+        default_privileges: b_default_privileges,
+        inheritance: b_inheritance,
+        next_oid: _,
+    } = base;
+    let Catalog {
+        schemas: c_schemas,
+        tables: c_tables,
+        views: c_views,
+        sequences: c_sequences,
+        types: c_types,
+        functions: c_functions,
+        triggers: c_triggers,
+        statistics: c_statistics,
+        casts: c_casts,
+        roles: c_roles,
+        db_role_settings: c_db_role_settings,
+        owners: c_owners,
+        extensions: c_extensions,
+        ext_members: c_ext_members,
+        comments: c_comments,
+        partition_keys: c_partition_keys,
+        partition_bounds: c_partition_bounds,
+        policies: c_policies,
+        row_security: c_row_security,
+        index_parents: c_index_parents,
+        array_names: c_array_names,
+        members: c_members,
+        grants: c_grants,
+        default_privileges: c_default_privileges,
+        inheritance: c_inheritance,
+        next_oid: _,
+    } = cur;
+
+    // Fields that must not have changed at all.
+    let untouched = unchanged(b_views, c_views)
+        && unchanged(b_types, c_types)
+        && unchanged(b_functions, c_functions)
+        && unchanged(b_triggers, c_triggers)
+        && unchanged(b_statistics, c_statistics)
+        && unchanged(b_casts, c_casts)
+        && unchanged(b_roles, c_roles)
+        && unchanged(b_db_role_settings, c_db_role_settings)
+        && unchanged(b_extensions, c_extensions)
+        && unchanged(b_ext_members, c_ext_members)
+        && unchanged(b_comments, c_comments)
+        && unchanged(b_partition_keys, c_partition_keys)
+        && unchanged(b_partition_bounds, c_partition_bounds)
+        && unchanged(b_policies, c_policies)
+        && unchanged(b_row_security, c_row_security)
+        && unchanged(b_index_parents, c_index_parents)
+        && b_members == c_members
+        && b_default_privileges == c_default_privileges
+        && b_inheritance == c_inheritance;
+    if !untouched {
+        return false;
+    }
+    // Schemas: only a session's temporary schema.
+    let Some(new_schemas) = added_only(b_schemas, c_schemas) else { return false };
+    if !new_schemas.iter().all(|s| s.starts_with("pg_temp_")) {
+        return false;
+    }
+    let (Some(new_tables), Some(new_sequences)) = (added_only(b_tables, c_tables), added_only(b_sequences, c_sequences)) else {
+        return false;
+    };
+    let closed = Closed {
+        functions: c_functions.values().map(|f| f.name.as_str()).collect(),
+        types: c_types
+            .values()
+            .map(|t| t.name.as_str())
+            .chain(c_tables.keys().map(|k| k.name.as_str()))
+            .chain(c_views.keys().map(|k| k.name.as_str()))
+            .collect(),
+        sequences: new_sequences.iter().map(|k| k.name.as_str()).collect(),
+    };
+    let table_names: BTreeSet<&QualName> = new_tables.iter().collect();
+    let mut new_oids = BTreeSet::new();
+    for k in &new_tables {
+        let t = &c_tables[k];
+        if !closed.table(t, c_schemas, &table_names) {
+            return false;
+        }
+        new_oids.insert(t.oid);
+        new_oids.extend(t.indexes.iter().map(|i| i.oid));
+    }
+    for k in &new_sequences {
+        let s = &c_sequences[k];
+        if !closed.sequence(s, &table_names) {
+            return false;
+        }
+        new_oids.insert(s.oid);
+    }
+    // Owners and array type names of the added objects.
+    let owners_ok = added_only(b_owners, c_owners).is_some_and(|added| added.iter().all(|o| new_oids.contains(o)));
+    let array_names_ok = added_only(b_array_names, c_array_names)
+        .is_some_and(|added| added.iter().all(|o| new_tables.iter().any(|k| c_tables[k].oid == *o)));
+    // Grants: none removed or changed, new ones only on added tables and sequences.
+    let grants_ok = b_grants.iter().all(|g| c_grants.contains(g))
+        && c_grants.iter().filter(|g| !b_grants.contains(g)).all(|g| match &g.object {
+            GrantObject::Relation(o) | GrantObject::Column(o, _) => new_oids.contains(o),
+            GrantObject::Schema(_) | GrantObject::Function(_) | GrantObject::Database | GrantObject::Type(_) => false,
+        });
+    owners_ok && array_names_ok && grants_ok
+}
+
 impl Catalog {
-    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided the
-    /// two are proven independent (see the module comment); `None` otherwise. `written` are the
-    /// tables the transaction wrote rows to. OIDs come from a counter the catalogs share, so
-    /// the new objects of both sides never collide.
-    pub fn rebase(&self, base: &Catalog, cur: &Catalog, written: &BTreeSet<Oid>) -> Option<Catalog> {
+    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided
+    /// `cur` only added closed tables and sequences to the base (see the module comment);
+    /// `None` otherwise. OIDs come from a counter the catalogs share, so the new objects of both
+    /// sides never collide.
+    pub fn rebase(&self, base: &Catalog, cur: &Catalog) -> Option<Catalog> {
+        if !only_closed_additions(base, cur) {
+            return None;
+        }
         // Every field is named, with no `..`: see the module comment.
         let Catalog {
             schemas: b_schemas,
@@ -447,152 +536,90 @@ impl Catalog {
             row_security: c_row_security,
             index_parents: c_index_parents,
             array_names: c_array_names,
-            members: c_members,
+            members: _,
             grants: c_grants,
-            default_privileges: c_default_privileges,
-            inheritance: c_inheritance,
+            default_privileges: _,
+            inheritance: _,
             next_oid: _,
         } = cur;
 
-        let existing = Existing::of(base);
-        let (mut mine, mut theirs) = (Delta::default(), Delta::default());
         let mut out = cur.clone();
         if !map(b_schemas, o_schemas, c_schemas, &mut out.schemas) {
             return None;
         }
-        mine.track(b_schemas, o_schemas, &existing);
-        theirs.track(b_schemas, c_schemas, &existing);
         if !map(b_tables, o_tables, c_tables, &mut out.tables) {
             return None;
         }
-        mine.track(b_tables, o_tables, &existing);
-        theirs.track(b_tables, c_tables, &existing);
         if !map(b_views, o_views, c_views, &mut out.views) {
             return None;
         }
-        mine.track(b_views, o_views, &existing);
-        theirs.track(b_views, c_views, &existing);
         if !map(b_sequences, o_sequences, c_sequences, &mut out.sequences) {
             return None;
         }
-        mine.track(b_sequences, o_sequences, &existing);
-        theirs.track(b_sequences, c_sequences, &existing);
         if !map(b_types, o_types, c_types, &mut out.types) {
             return None;
         }
-        mine.track(b_types, o_types, &existing);
-        theirs.track(b_types, c_types, &existing);
         if !map(b_functions, o_functions, c_functions, &mut out.functions) {
             return None;
         }
-        mine.track(b_functions, o_functions, &existing);
-        theirs.track(b_functions, c_functions, &existing);
         if !map(b_triggers, o_triggers, c_triggers, &mut out.triggers) {
             return None;
         }
-        mine.track(b_triggers, o_triggers, &existing);
-        theirs.track(b_triggers, c_triggers, &existing);
         if !map(b_statistics, o_statistics, c_statistics, &mut out.statistics) {
             return None;
         }
-        mine.track(b_statistics, o_statistics, &existing);
-        theirs.track(b_statistics, c_statistics, &existing);
         if !map(b_casts, o_casts, c_casts, &mut out.casts) {
             return None;
         }
-        mine.track(b_casts, o_casts, &existing);
-        theirs.track(b_casts, c_casts, &existing);
         if !map(b_roles, o_roles, c_roles, &mut out.roles) {
             return None;
         }
-        mine.track(b_roles, o_roles, &existing);
-        theirs.track(b_roles, c_roles, &existing);
         if !map(b_db_role_settings, o_db_role_settings, c_db_role_settings, &mut out.db_role_settings) {
             return None;
         }
-        mine.track(b_db_role_settings, o_db_role_settings, &existing);
-        theirs.track(b_db_role_settings, c_db_role_settings, &existing);
         if !map(b_owners, o_owners, c_owners, &mut out.owners) {
             return None;
         }
-        mine.track(b_owners, o_owners, &existing);
-        theirs.track(b_owners, c_owners, &existing);
         if !map(b_extensions, o_extensions, c_extensions, &mut out.extensions) {
             return None;
         }
-        mine.track(b_extensions, o_extensions, &existing);
-        theirs.track(b_extensions, c_extensions, &existing);
         if !map(b_ext_members, o_ext_members, c_ext_members, &mut out.ext_members) {
             return None;
         }
-        mine.track(b_ext_members, o_ext_members, &existing);
-        theirs.track(b_ext_members, c_ext_members, &existing);
         if !map(b_comments, o_comments, c_comments, &mut out.comments) {
             return None;
         }
-        mine.track(b_comments, o_comments, &existing);
-        theirs.track(b_comments, c_comments, &existing);
         if !map(b_partition_keys, o_partition_keys, c_partition_keys, &mut out.partition_keys) {
             return None;
         }
-        mine.track(b_partition_keys, o_partition_keys, &existing);
-        theirs.track(b_partition_keys, c_partition_keys, &existing);
         if !map(b_partition_bounds, o_partition_bounds, c_partition_bounds, &mut out.partition_bounds) {
             return None;
         }
-        mine.track(b_partition_bounds, o_partition_bounds, &existing);
-        theirs.track(b_partition_bounds, c_partition_bounds, &existing);
         if !map(b_policies, o_policies, c_policies, &mut out.policies) {
             return None;
         }
-        mine.track(b_policies, o_policies, &existing);
-        theirs.track(b_policies, c_policies, &existing);
         if !map(b_row_security, o_row_security, c_row_security, &mut out.row_security) {
             return None;
         }
-        mine.track(b_row_security, o_row_security, &existing);
-        theirs.track(b_row_security, c_row_security, &existing);
         if !map(b_index_parents, o_index_parents, c_index_parents, &mut out.index_parents) {
             return None;
         }
-        mine.track(b_index_parents, o_index_parents, &existing);
-        theirs.track(b_index_parents, c_index_parents, &existing);
         if !map(b_array_names, o_array_names, c_array_names, &mut out.array_names) {
             return None;
         }
-        mine.track(b_array_names, o_array_names, &existing);
-        theirs.track(b_array_names, c_array_names, &existing);
 
-        // Role members and default privileges decide how the other side's objects would have
-        // been created; changing them on either side is a conflict.
+        // Role members and default privileges decide how theirs' new objects would have been
+        // created; changing them is a conflict.
         if o_members != b_members || o_default_privileges != b_default_privileges {
             return None;
         }
-        let theirs_whole = c_members != b_members || c_default_privileges != b_default_privileges || c_inheritance != b_inheritance;
-        theirs.attaches |= theirs_whole;
         if !grants(b_grants, o_grants, c_grants, &mut out.grants) {
             return None;
         }
-        track_grants(b_grants, o_grants, &existing, b_schemas, base, &mut mine);
-        track_grants(b_grants, c_grants, &existing, b_schemas, base, &mut theirs);
         if o_inheritance != b_inheritance {
             out.inheritance = o_inheritance.clone();
         }
-        // Case 1: theirs only added objects that attach to nothing that existed.
-        let unattached = !theirs.attaches;
-        // Case 2: ours wrote no existing table and refers to nothing theirs changed.
-        let wrote_existing = written.iter().any(|o| base.table_by_oid(*o).is_some());
-        let apart =
-            !wrote_existing && !theirs_whole && o_inheritance == b_inheritance && !mine.mentions(&theirs) && !theirs.mentions(&mine);
-        ((unattached || apart) && !self.partitions_of_same_parent(base, cur) && out.names_are_unique()).then_some(out)
-    }
-
-    /// Whether `self` (the transaction's catalog) and `cur` both added a partition to one parent.
-    fn partitions_of_same_parent(&self, base: &Catalog, cur: &Catalog) -> bool {
-        let parents = |c: &Catalog| -> BTreeSet<Oid> {
-            c.partition_bounds.iter().filter(|(o, _)| !base.partition_bounds.contains_key(o)).map(|(_, p)| p.parent).collect()
-        };
-        !parents(self).is_disjoint(&parents(cur))
+        out.names_are_unique().then_some(out)
     }
 
     /// Whether every name is still unique in its namespace: relations (with indexes), types

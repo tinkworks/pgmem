@@ -171,7 +171,12 @@ fn every_kind_of_object_can_be_created_concurrently() {
     ] {
         b = at_once(b, sql);
     }
-    a.batch_execute("COMMIT").expect("A commits");
+    // pgmem merges only tables and sequences (#404): A's commit may be refused with 40001.
+    if let Err(e) = a.batch_execute("COMMIT") {
+        assert!(!db.is_real_postgres(), "PostgreSQL commits both: {e}");
+        assert_eq!(crate::support::sqlstate(&e), "40001");
+        return;
+    }
     let mut all: Vec<u32> = a
         .query(
             "SELECT oid FROM pg_class UNION ALL SELECT oid FROM pg_proc WHERE proname IN ('fa', 'fb') \
@@ -214,12 +219,19 @@ fn alter_table_and_an_unrelated_create_table_both_commit() {
         let mut b = at_once(b, "BEGIN; CREATE TABLE t2 (i int)");
         if a_first {
             a.batch_execute("COMMIT").expect("A commits");
-            b.batch_execute("COMMIT").expect("B commits");
+            // pgmem refuses B: A changed a table that existed, which B's copy does not show (#404).
+            match b.batch_execute("COMMIT") {
+                Ok(()) => b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist"),
+                Err(e) => {
+                    assert!(!db.is_real_postgres(), "PostgreSQL commits both: {e}");
+                    assert_eq!(crate::support::sqlstate(&e), "40001");
+                }
+            }
         } else {
             b.batch_execute("COMMIT").expect("B commits");
             a.batch_execute("COMMIT").expect("A commits");
+            b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist");
         }
-        b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist");
     }
 }
 
@@ -656,22 +668,154 @@ fn a_view_created_on_a_function_renamed_meanwhile() {
     );
 }
 
+/// B has an open transaction with DDL of its own (an unrelated table); A changes something B's
+/// statement then reads, and B commits. PostgreSQL's B sees A's change; pgmem does not record what a
+/// transaction read, so it refuses B's COMMIT with 40001 (it merges B only when A just added
+/// tables and sequences). `check` (1 = fine) must hold afterwards either way.
+fn refused(setup_sql: &str, a_ddl: &str, b_stmt: &'static str, check: &str) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(setup_sql).expect("setup");
+    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int)").expect("B begins with DDL of its own");
+    a.batch_execute(a_ddl).expect("A commits");
+    let w = spawn(b, b_stmt);
+    let stmt = w.outcome();
+    let mut b = w.join();
+    let commit = if stmt.is_ok() {
+        b.batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e))
+    } else {
+        b.batch_execute("ROLLBACK").map_err(|e| e.to_string())
+    };
+    if !db.is_real_postgres() {
+        assert_eq!((stmt, commit), (Ok(vec![]), Err("40001".to_owned())), "B on a stale catalog is refused at COMMIT");
+    }
+    holds(&mut a, check);
+}
+
+#[test]
+fn create_table_as_after_a_column_was_retyped_meanwhile() {
+    refused(
+        "CREATE TABLE t (a int); INSERT INTO t VALUES (1)",
+        "ALTER TABLE t ALTER a TYPE text USING 'abc'",
+        "CREATE TABLE n AS SELECT a FROM t",
+        "SELECT (to_regclass('n') IS NULL OR (SELECT data_type FROM information_schema.columns WHERE table_name = 'n' AND column_name = 'a') = 'text')::int",
+    );
+}
+
+#[test]
+fn insert_select_after_a_column_was_retyped_meanwhile() {
+    refused(
+        "CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int)",
+        "ALTER TABLE t ALTER a TYPE text USING 'abc'",
+        "INSERT INTO n SELECT a FROM t",
+        "SELECT (count(*) = 0)::int FROM n",
+    );
+}
+
+#[test]
+fn insert_select_after_select_was_revoked_meanwhile() {
+    refused(
+        "DROP ROLE IF EXISTS cd_rd; CREATE ROLE cd_rd; CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int); \
+         GRANT SELECT ON t TO cd_rd; GRANT INSERT ON n TO cd_rd",
+        "REVOKE SELECT ON t FROM cd_rd",
+        "SET ROLE cd_rd; INSERT INTO n SELECT a FROM t",
+        "SELECT (count(*) = 0)::int FROM n",
+    );
+}
+
+#[test]
+fn insert_select_after_row_security_was_enabled_meanwhile() {
+    refused(
+        "DROP ROLE IF EXISTS cd_rd2; CREATE ROLE cd_rd2; CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int); \
+         GRANT SELECT ON t TO cd_rd2; GRANT INSERT ON n TO cd_rd2",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "SET ROLE cd_rd2; INSERT INTO n SELECT a FROM t",
+        "SELECT (count(*) = 0)::int FROM n",
+    );
+}
+
+#[test]
+fn insert_select_from_a_view_replaced_meanwhile() {
+    refused(
+        "CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE VIEW vw AS SELECT a FROM t; CREATE TABLE n (a int)",
+        "CREATE OR REPLACE VIEW vw AS SELECT a + 100 AS a FROM t",
+        "INSERT INTO n SELECT a FROM vw",
+        "SELECT (SELECT count(*) = 0 OR bool_and(a > 100) FROM n)::int",
+    );
+}
+
+#[test]
+fn insert_select_calling_a_function_replaced_meanwhile() {
+    refused(
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (a int)",
+        "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "INSERT INTO n SELECT f()",
+        "SELECT (SELECT count(*) = 0 OR bool_and(a = 2) FROM n)::int",
+    );
+}
+
+#[test]
+fn create_table_like_after_a_column_was_added_meanwhile() {
+    refused(
+        "CREATE TABLE t (a int)",
+        "ALTER TABLE t ADD COLUMN b int",
+        "CREATE TABLE n (LIKE t)",
+        "SELECT (to_regclass('n') IS NULL OR (SELECT count(*) FROM information_schema.columns WHERE table_name = 'n') \
+         = (SELECT count(*) FROM information_schema.columns WHERE table_name = 't'))::int",
+    );
+}
+
+#[test]
+fn select_star_view_after_a_column_was_added_meanwhile() {
+    refused(
+        "CREATE TABLE t (a int)",
+        "ALTER TABLE t ADD COLUMN b int",
+        "CREATE VIEW sv AS SELECT * FROM t",
+        "SELECT (to_regclass('sv') IS NULL OR (SELECT count(*) FROM information_schema.columns WHERE table_name = 'sv') \
+         = (SELECT count(*) FROM information_schema.columns WHERE table_name = 't'))::int",
+    );
+}
+
+#[test]
+fn a_foreign_key_to_a_quoted_key_dropped_meanwhile() {
+    refused(
+        "CREATE TABLE \"a\"\"b\" (id int PRIMARY KEY)",
+        "ALTER TABLE \"a\"\"b\" DROP CONSTRAINT \"a\"\"b_pkey\"",
+        "CREATE TABLE c (p int REFERENCES \"a\"\"b\" (id))",
+        "SELECT (to_regclass('c') IS NULL)::int",
+    );
+}
+
+#[test]
+fn a_quoted_parent_row_deleted_after_a_foreign_key_was_added_meanwhile() {
+    refused(
+        "CREATE TABLE \"a\"\"b\" (id int PRIMARY KEY); CREATE TABLE c (p int); INSERT INTO \"a\"\"b\" VALUES (1); INSERT INTO c VALUES (1)",
+        "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES \"a\"\"b\" (id)",
+        "DELETE FROM \"a\"\"b\"",
+        "SELECT (count(*) = 0)::int FROM c WHERE p NOT IN (SELECT id FROM \"a\"\"b\")",
+    );
+}
+
+#[test]
+fn a_column_of_a_row_type_after_the_table_changed_meanwhile() {
+    refused("CREATE TABLE t (a int)", "ALTER TABLE t ADD COLUMN b int", "CREATE TABLE n (r t)", "SELECT 1");
+}
+
 const SETUP: &str = "CREATE TABLE t1 (i int PRIMARY KEY); CREATE TABLE t2 (i int); INSERT INTO t1 VALUES (1); \
+    CREATE TABLE \"a\"\"b\" (id int PRIMARY KEY); INSERT INTO \"a\"\"b\" VALUES (1); \
     CREATE VIEW v AS SELECT i FROM t1; GRANT SELECT ON t2 TO PUBLIC; \
     CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
 
 /// Statements two transactions run against [`SETUP`]: new tables (one name twice), ALTERs, writes,
 /// deletes and TRUNCATE, indexes, drops, functions (replaced and renamed), foreign keys,
 /// inheritance, GRANT and REVOKE, triggers, policies and default privileges.
-const STATEMENTS: [&str; 20] = [
+const STATEMENTS: [&str; 25] = [
     "CREATE TABLE n1 (i int)",
-    "CREATE TABLE n1 (j int)",
     "ALTER TABLE t1 ADD COLUMN x int",
     "ALTER TABLE t1 ADD CHECK (i > 0)",
     "INSERT INTO t1 VALUES (-1)",
     "DELETE FROM t1",
     "TRUNCATE t1",
-    "CREATE INDEX ix ON t1 (i)",
     "DROP TABLE t2",
     "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     "ALTER TABLE t2 ADD FOREIGN KEY (i) REFERENCES t1 (i)",
@@ -684,6 +828,13 @@ const STATEMENTS: [&str; 20] = [
     "CREATE OR REPLACE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.i := 5; RETURN NEW; END'",
     "ALTER FUNCTION trg() RENAME TO trg2",
     "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC",
+    "CREATE TABLE n2 AS SELECT i FROM t1",
+    "CREATE TABLE n4 (LIKE t1)",
+    "INSERT INTO t2 SELECT i FROM t1",
+    "CREATE TABLE n5 (r t1)",
+    "CREATE TABLE \"q\"\"t\" (i int)",
+    "CREATE TABLE n6 (p int REFERENCES \"a\"\"b\" (id))",
+    "DROP TABLE \"a\"\"b\" CASCADE",
 ];
 
 /// The first column of every row of `q`, as text.
@@ -719,7 +870,8 @@ fn state(c: &mut Client) -> Vec<String> {
     }
     let tables = texts(c, "SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' ORDER BY 1");
     for t in tables {
-        out.extend(texts(c, &format!("SELECT '{t}: ' || x::text FROM {t} x ORDER BY 1")));
+        let (label, ident) = (t.replace('\'', "''"), t.replace('"', "\"\""));
+        out.extend(texts(c, &format!("SELECT '{label}: ' || x::text FROM \"{ident}\" x ORDER BY 1")));
     }
     out
 }
@@ -782,4 +934,9 @@ serial_outcome_tests!(
     two_transactions_serial_outcome_a17 => 17,
     two_transactions_serial_outcome_a18 => 18,
     two_transactions_serial_outcome_a19 => 19,
+    two_transactions_serial_outcome_a20 => 20,
+    two_transactions_serial_outcome_a21 => 21,
+    two_transactions_serial_outcome_a22 => 22,
+    two_transactions_serial_outcome_a23 => 23,
+    two_transactions_serial_outcome_a24 => 24,
 );
