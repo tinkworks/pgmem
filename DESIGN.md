@@ -83,25 +83,26 @@ of a scan as in a Postgres heap — plus a private catalog copy once it runs DDL
 transactional. COMMIT replays the overlay onto the latest committed state under a short lock.
 Every copy of a catalog shares one OID counter, so open transactions never give different
 objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
-gets a counter of its own. If another transaction committed DDL meanwhile, COMMIT replays the
-catalog changes of this one onto the newer catalog (`Catalog::rebase`) only when the two are
-proven independent, and otherwise fails with `40001` "concurrent schema change", as it did
-before the merge existed: failing too often costs a test a retry, committing a wrong catalog is
-worse. Independent means: neither side dropped anything or changed an object the other changed;
-neither side's new or changed objects mention (by name or OID, as a word) an object the other
-changed, and the rows this transaction wrote are not in a table the other changed; every name is
-still unique after the merge (relations with indexes, types with row and array types, functions
-by signature, statistics, casts, triggers, policies) and no parent gained a partition from both;
-role members, default privileges and inheritance changed on one side only (grants merge per
-object, grantee and grantor). What still fails with `40001` although PostgreSQL commits both:
-two transactions that each change one table's definition when one of them mentions or writes to
-the other's (for example `CREATE INDEX` on one table in both), a DROP on either side, and both
-sides adding inheritance children, role members or default privileges. Creating a table, view
-or sequence claims its name as an in-flight key (not when the statement's catalog already has
-it, so `IF NOT EXISTS` and `OR REPLACE` do not wait on it), so a second creator of the same name
-waits and then fails with `23505` as Postgres does on the `pg_type` / `pg_class` unique indexes;
-other kinds (types, functions, indexes, implicit serial sequences) meet the name check of the
-merge and fail at COMMIT with `40001` instead of waiting.
+gets a counter of its own. If another transaction committed DDL meanwhile (theirs) since this
+one's catalog copy (ours), COMMIT fails with `40001` "concurrent schema change" unless one of two
+things is proven (`Catalog::rebase`, `pgmem-catalog/src/merge.rs`; its header is the rule): theirs
+only added objects that attach to nothing that existed (no existing object, trigger, policy,
+foreign key, parent link, grant, owner, comment or row security changed or added on an existing
+object, no default privilege, role member or inheritance change, and no added object mentions an
+existing object by name or OID), or ours wrote no existing table and nothing ours added or
+changed mentions (old names included) anything theirs added or changed, nor the other way round.
+Then ours is replayed onto theirs, provided neither side dropped anything, no object was changed
+by both, every name is still unique after the merge (relations with indexes, types with row and
+array types, functions by signature, statistics, casts, triggers, policies) and no parent gained
+a partition from both. Failing too often costs a test a retry; committing a catalog or rows no
+serial order could produce is worse, so a kind of change the code does not know is a conflict:
+every field of the catalog is named in the merge, and a new one does not compile until someone
+decides how it merges. What still fails with `40001` although PostgreSQL commits both is listed
+in #404. Creating a table, view or sequence claims its name as an in-flight key (not when the
+statement's catalog already has it, so `IF NOT EXISTS` and `OR REPLACE` do not wait on it), so a
+second creator of the same name waits and then fails with `23505` as Postgres does on the
+`pg_type` / `pg_class` unique indexes; other kinds (types, functions, indexes, implicit serial
+sequences) meet the name check of the merge and fail at COMMIT with `40001` instead of waiting.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.

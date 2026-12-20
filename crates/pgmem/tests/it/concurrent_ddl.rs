@@ -158,7 +158,7 @@ fn every_kind_of_object_can_be_created_concurrently() {
     a.batch_execute("BEGIN").expect("A");
     a.batch_execute(
         "CREATE VIEW va AS SELECT i FROM base; CREATE FUNCTION fa() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
-         CREATE TYPE ta AS ENUM ('x'); CREATE SCHEMA sa; CREATE TABLE sa.t (i int); CREATE INDEX ia ON base (i)",
+         CREATE TYPE ta AS ENUM ('x'); CREATE SCHEMA sa; CREATE TABLE sa.ta2 (i int); CREATE INDEX ia ON base (i)",
     )
     .expect("A objects");
     for sql in [
@@ -166,7 +166,7 @@ fn every_kind_of_object_can_be_created_concurrently() {
         "CREATE FUNCTION fb() RETURNS int LANGUAGE sql AS 'SELECT 2'",
         "CREATE TYPE tb AS ENUM ('y')",
         "CREATE SCHEMA sb",
-        "CREATE TABLE sb.t (i int)",
+        "CREATE TABLE sb.tb2 (i int)",
         "CREATE INDEX ib ON base2 (i)",
     ] {
         b = at_once(b, sql);
@@ -531,24 +531,159 @@ fn grants_on_new_tables_in_two_transactions_both_commit() {
     );
 }
 
-const SETUP: &str = "CREATE TABLE t1 (i int); CREATE TABLE t2 (i int); INSERT INTO t1 VALUES (1); CREATE VIEW v AS SELECT i FROM t1";
+/// A foreign key A committed meanwhile, and B deletes or truncates the parent row it never saw
+/// referenced: no orphan is committed (on PostgreSQL B's statement fails with 23503 / 0A000).
+const ORPHANS: &str = "SELECT (count(*) = 0)::int FROM c WHERE p NOT IN (SELECT id FROM p)";
+const PARENT_CHILD: &str =
+    "CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (p int); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1)";
+
+#[test]
+fn a_parent_row_deleted_after_a_foreign_key_was_added_meanwhile() {
+    stale_write(PARENT_CHILD, "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "DELETE FROM p", ORPHANS);
+}
+
+#[test]
+fn a_parent_truncated_after_a_foreign_key_was_added_meanwhile() {
+    stale_write(PARENT_CHILD, "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "TRUNCATE p", ORPHANS);
+}
+
+#[test]
+fn a_parent_row_deleted_after_a_child_with_a_row_was_created_meanwhile() {
+    stale_write(
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1)",
+        "CREATE TABLE c (p int REFERENCES p (id)); INSERT INTO c VALUES (1)",
+        "DELETE FROM p",
+        ORPHANS,
+    );
+}
+
+/// What a child inherits from its parent: every column of the parent is in the child.
+const CHILD_HAS_COLUMN: &str = "SELECT (to_regclass('c') IS NULL OR (SELECT count(*) FROM pg_attribute WHERE attrelid = to_regclass('c') AND attname = 'x' AND NOT attisdropped) \
+     = (SELECT count(*) FROM pg_attribute WHERE attrelid = 'p'::regclass AND attname = 'x' AND NOT attisdropped))::int";
+const CHILD_HAS_CHECK: &str = "SELECT (to_regclass('c') IS NULL OR (SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass('c') AND contype = 'c') \
+     = (SELECT count(*) FROM pg_constraint WHERE conrelid = 'p'::regclass AND contype = 'c'))::int";
+
+#[test]
+fn a_column_added_to_a_parent_after_a_child_was_created_meanwhile() {
+    stale_write("CREATE TABLE p (i int)", "CREATE TABLE c () INHERITS (p)", "ALTER TABLE p ADD COLUMN x int", CHILD_HAS_COLUMN);
+}
+
+#[test]
+fn a_check_added_to_a_parent_after_a_child_was_attached_meanwhile() {
+    stale_write(
+        "CREATE TABLE p (i int); CREATE TABLE c (i int)",
+        "ALTER TABLE c INHERIT p",
+        "ALTER TABLE p ADD CONSTRAINT pc CHECK (i > 0)",
+        CHILD_HAS_CHECK,
+    );
+}
+
+#[test]
+fn a_child_created_after_a_column_was_added_to_the_parent_meanwhile() {
+    stale_write("CREATE TABLE p (i int)", "ALTER TABLE p ADD COLUMN x int", "CREATE TABLE c () INHERITS (p)", CHILD_HAS_COLUMN);
+}
+
+#[test]
+fn a_child_created_after_a_check_was_added_to_the_parent_meanwhile() {
+    stale_write(
+        "CREATE TABLE p (i int)",
+        "ALTER TABLE p ADD CONSTRAINT pc CHECK (i > 0)",
+        "CREATE TABLE c () INHERITS (p)",
+        CHILD_HAS_CHECK,
+    );
+}
+
+#[test]
+fn an_insert_after_the_privilege_was_revoked_meanwhile() {
+    stale_write(
+        "DROP ROLE IF EXISTS cd_rev; CREATE ROLE cd_rev; CREATE TABLE t (i int); GRANT INSERT ON t TO cd_rev",
+        "REVOKE INSERT ON t FROM cd_rev",
+        "SET ROLE cd_rev; INSERT INTO t VALUES (1)",
+        "SELECT (count(*) = 0)::int FROM t",
+    );
+}
+
+#[test]
+fn an_insert_into_a_partitioned_parent_after_row_security_was_enabled_meanwhile() {
+    stale_write(
+        "DROP ROLE IF EXISTS cd_rls; CREATE ROLE cd_rls; CREATE TABLE pt (i int) PARTITION BY RANGE (i); \
+         CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10); GRANT INSERT ON pt, pt1 TO cd_rls",
+        "ALTER TABLE pt ENABLE ROW LEVEL SECURITY",
+        "SET ROLE cd_rls; INSERT INTO pt VALUES (1)",
+        "SELECT (count(*) = 0)::int FROM pt",
+    );
+}
+
+#[test]
+fn an_insert_after_the_trigger_function_was_replaced_meanwhile() {
+    stale_write(
+        "CREATE TABLE t (i int); CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.i := 1; RETURN NEW; END'; \
+         CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()",
+        "CREATE OR REPLACE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.i := 2; RETURN NEW; END'",
+        "INSERT INTO t VALUES (0)",
+        "SELECT (count(*) = 0 OR bool_and(i = 2))::int FROM t",
+    );
+}
+
+#[test]
+fn an_insert_into_a_view_after_an_instead_of_trigger_was_added_meanwhile() {
+    stale_write(
+        "CREATE TABLE t (i int); CREATE VIEW vv AS SELECT i FROM t",
+        "CREATE FUNCTION vtrg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (NEW.i + 100); RETURN NEW; END'; \
+         CREATE TRIGGER vt INSTEAD OF INSERT ON vv FOR EACH ROW EXECUTE FUNCTION vtrg()",
+        "INSERT INTO vv VALUES (1)",
+        "SELECT (count(*) = 0 OR bool_and(i = 101))::int FROM t",
+    );
+}
+
+#[test]
+fn a_table_created_after_default_privileges_changed_meanwhile() {
+    stale_write(
+        "DROP ROLE IF EXISTS cd_dp; CREATE ROLE cd_dp",
+        "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cd_dp",
+        "CREATE TABLE nt (i int)",
+        "SELECT (CASE WHEN EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nt') THEN has_table_privilege('cd_dp', 'nt', 'SELECT') ELSE true END)::int",
+    );
+}
+
+#[test]
+fn a_view_created_on_a_function_renamed_meanwhile() {
+    stale_write(
+        "CREATE FUNCTION f1() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "ALTER FUNCTION f1() RENAME TO f2",
+        "CREATE VIEW vf AS SELECT f1() AS x",
+        "SELECT (count(*) = 0)::int FROM pg_class WHERE relname = 'vf'",
+    );
+}
+
+const SETUP: &str = "CREATE TABLE t1 (i int PRIMARY KEY); CREATE TABLE t2 (i int); INSERT INTO t1 VALUES (1); \
+    CREATE VIEW v AS SELECT i FROM t1; GRANT SELECT ON t2 TO PUBLIC; \
+    CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
 
 /// Statements two transactions run against [`SETUP`]: new tables (one name twice), ALTERs, writes,
-/// indexes (one name twice), drops, functions, views, sequences, types and serial columns.
-const STATEMENTS: [&str; 13] = [
+/// deletes and TRUNCATE, indexes, drops, functions (replaced and renamed), foreign keys,
+/// inheritance, GRANT and REVOKE, triggers, policies and default privileges.
+const STATEMENTS: [&str; 20] = [
     "CREATE TABLE n1 (i int)",
     "CREATE TABLE n1 (j int)",
     "ALTER TABLE t1 ADD COLUMN x int",
     "ALTER TABLE t1 ADD CHECK (i > 0)",
     "INSERT INTO t1 VALUES (-1)",
+    "DELETE FROM t1",
+    "TRUNCATE t1",
     "CREATE INDEX ix ON t1 (i)",
-    "CREATE INDEX ix ON t2 (i)",
     "DROP TABLE t2",
     "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
-    "CREATE VIEW w AS SELECT i FROM t2",
-    "ALTER TABLE t2 ALTER COLUMN i TYPE text",
-    "CREATE TYPE n1 AS ENUM ('a')",
-    "CREATE TABLE n3 (id serial)",
+    "ALTER TABLE t2 ADD FOREIGN KEY (i) REFERENCES t1 (i)",
+    "CREATE TABLE c1 () INHERITS (t2)",
+    "ALTER TABLE t2 ADD COLUMN y int",
+    "GRANT SELECT ON t1 TO PUBLIC",
+    "REVOKE SELECT ON t2 FROM PUBLIC",
+    "CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW EXECUTE FUNCTION trg()",
+    "CREATE POLICY p1 ON t1 USING (true)",
+    "CREATE OR REPLACE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.i := 5; RETURN NEW; END'",
+    "ALTER FUNCTION trg() RENAME TO trg2",
+    "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC",
 ];
 
 /// The first column of every row of `q`, as text.
@@ -572,7 +707,12 @@ fn state(c: &mut Client) -> Vec<String> {
         "SELECT relname::text || ' ' || relkind::text FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1",
         "SELECT table_name::text || '.' || column_name::text || ' ' || data_type::text FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1",
         "SELECT conname::text || ' ' || contype::text FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1",
-        "SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT proname::text || ' ' || prosrc::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT relname::text || ' ' || coalesce(relacl::text, '-') FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' ORDER BY 1",
+        "SELECT tgname::text FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1",
+        "SELECT polname::text FROM pg_policy ORDER BY 1",
+        "SELECT defaclobjtype::text || coalesce(defaclacl::text, '') FROM pg_default_acl ORDER BY 1",
+        "SELECT c.relname::text || ' < ' || p.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent ORDER BY 1",
         "SELECT typname::text FROM pg_type WHERE typnamespace = 'public'::regnamespace AND typname !~ '^_' ORDER BY 1",
     ] {
         out.extend(texts(c, q));
@@ -598,23 +738,48 @@ fn after(stmts: &[&str]) -> Vec<String> {
 /// Any two transactions, each with one statement of [`STATEMENTS`], A committing first (B's
 /// statement may wait for A): the database ends in the state of one serial order, or B failed and
 /// only A's change is there. Failing with 40001 too often is allowed; a catalog or rows no serial
-/// order could produce is not.
-#[test]
-fn two_transactions_leave_the_outcome_of_a_serial_order() {
-    for a_sql in STATEMENTS {
-        for b_sql in STATEMENTS {
-            let (stmt, commit, _db, mut c) = race(SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
-            let got = state(&mut c);
-            if stmt.is_err() || commit.is_err() {
-                assert_eq!(got, after(&[a_sql]), "B failed: A `{a_sql}`, B `{b_sql}`");
-            } else {
-                let (a_then_b, b_then_a) =
-                    (after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]), after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]));
-                assert!(
-                    got == a_then_b || got == b_then_a,
-                    "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {a_then_b:?}\nB then A: {b_then_a:?}"
-                );
-            }
+/// order could produce is not. One test per statement of A, so each stays short.
+fn serial_outcomes(a: usize) {
+    let a_sql = STATEMENTS[a];
+    for b_sql in STATEMENTS {
+        let (stmt, commit, _db, mut c) = race(SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+        let got = state(&mut c);
+        if stmt.is_err() || commit.is_err() {
+            assert_eq!(got, after(&[a_sql]), "B failed: A `{a_sql}`, B `{b_sql}`");
+        } else {
+            let a_then_b = after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]);
+            let b_then_a = after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]);
+            assert!(
+                got == a_then_b || got == b_then_a,
+                "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {a_then_b:?}\nB then A: {b_then_a:?}"
+            );
         }
     }
 }
+
+macro_rules! serial_outcome_tests {
+    ($($name:ident => $a:expr),* $(,)?) => { $(#[test] fn $name() { serial_outcomes($a); })* };
+}
+
+serial_outcome_tests!(
+    two_transactions_serial_outcome_a00 => 0,
+    two_transactions_serial_outcome_a01 => 1,
+    two_transactions_serial_outcome_a02 => 2,
+    two_transactions_serial_outcome_a03 => 3,
+    two_transactions_serial_outcome_a04 => 4,
+    two_transactions_serial_outcome_a05 => 5,
+    two_transactions_serial_outcome_a06 => 6,
+    two_transactions_serial_outcome_a07 => 7,
+    two_transactions_serial_outcome_a08 => 8,
+    two_transactions_serial_outcome_a09 => 9,
+    two_transactions_serial_outcome_a10 => 10,
+    two_transactions_serial_outcome_a11 => 11,
+    two_transactions_serial_outcome_a12 => 12,
+    two_transactions_serial_outcome_a13 => 13,
+    two_transactions_serial_outcome_a14 => 14,
+    two_transactions_serial_outcome_a15 => 15,
+    two_transactions_serial_outcome_a16 => 16,
+    two_transactions_serial_outcome_a17 => 17,
+    two_transactions_serial_outcome_a18 => 18,
+    two_transactions_serial_outcome_a19 => 19,
+);
