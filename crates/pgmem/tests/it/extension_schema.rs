@@ -240,3 +240,51 @@ fn each_database_has_its_own_extension_schema() {
     drop(d2);
     c.batch_execute(&format!("DROP DATABASE {other} WITH (FORCE)")).expect("drop database");
 }
+
+#[test]
+fn renaming_the_schema_takes_the_extension_along() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext; CREATE EXTENSION pgcrypto WITH SCHEMA ext;
+         CREATE TABLE users (email ext.citext, token bytea DEFAULT ext.digest('x', 'sha256'))",
+    )
+    .expect("setup");
+    c.batch_execute("ALTER SCHEMA ext RENAME TO extn").expect("rename");
+    assert_eq!(one(&mut c, "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'citext'"), "extn");
+    assert_eq!(one(&mut c, "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'citext'"), "extn");
+    assert_eq!(
+        one(&mut c, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'users'::regclass AND attname = 'email'"),
+        "extn.citext"
+    );
+    assert_eq!(one(&mut c, "SELECT pg_typeof('a'::extn.citext)::text"), "extn.citext");
+    assert_eq!(one(&mut c, "SELECT encode(extn.digest('x', 'sha256'), 'hex') LIKE '2d71%'"), "t");
+    let e = expect_code(c.batch_execute("SELECT 'a'::ext.citext"), "3F000");
+    assert_eq!(message(&e), "schema \"ext\" does not exist");
+}
+
+#[test]
+fn dropping_the_schema_cascades_to_the_extension() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext; CREATE TABLE users (id int, email ext.citext)")
+        .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
+    assert_eq!(message(&e), "cannot drop schema ext because other objects depend on it");
+    c.batch_execute("DROP SCHEMA ext CASCADE").expect("cascade");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM pg_extension WHERE extname = 'citext'"), "0");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM pg_type WHERE typname = 'citext'"), "0");
+    assert_eq!(
+        one(&mut c, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'users'::regclass AND attnum > 0 AND NOT attisdropped"),
+        "1"
+    );
+}
+
+#[test]
+fn every_extension_function_resolves_by_the_extensions_schema() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE EXTENSION pgcrypto").expect("setup");
+    assert_eq!(one(&mut c, "SELECT length(public.gen_random_uuid()::text)"), "36");
+    assert_eq!(one(&mut c, "SELECT length(pg_catalog.gen_random_uuid()::text)"), "36");
+    c.batch_execute("CREATE SCHEMA s2; ALTER EXTENSION pgcrypto SET SCHEMA s2").expect("move");
+    assert_eq!(one(&mut c, "SELECT length(s2.gen_random_uuid()::text)"), "36");
+    expect_code(c.batch_execute("SELECT public.gen_random_uuid()"), "42883");
+}

@@ -929,6 +929,12 @@ impl Catalog {
                 }
             }
         }
+        // An extension installed in the schema follows it.
+        for e in self.extensions.values_mut() {
+            if e.schema == old {
+                e.schema = new.to_owned();
+            }
+        }
         moved(&mut self.tables, old, new, |t: &mut TableDef| t.schema = new.to_owned());
         moved(&mut self.views, old, new, |t: &mut ViewDef| t.schema = new.to_owned());
         moved(&mut self.sequences, old, new, |t: &mut SequenceDef| t.schema = new.to_owned());

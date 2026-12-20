@@ -162,7 +162,17 @@ fn extension_function(cat: &Catalog, name: &str, args: &[Type]) -> Option<pgmem_
 /// Whether the extension installed in `schema` provides function `name` for these arguments, so
 /// that `schema.name(...)` calls it.
 pub(crate) fn function_in_schema(cat: &Catalog, schema: &str, name: &str, args: &[Type]) -> bool {
-    extension_function(cat, name, args).is_some_and(|e| e.schema == schema)
+    if extension_function(cat, name, args).is_some_and(|e| e.schema == schema) {
+        return true;
+    }
+    // An extension that declares a copy of a core function (pgcrypto's `gen_random_uuid`)
+    // has it in its own schema too; `pg_catalog`'s stays the one unqualified calls find.
+    extension_procs().iter().any(|p| {
+        p.name == name
+            && p.args.len() == args.len()
+            && !p.args.iter().any(|a| [pgmem_types::CITEXT_OID, pgmem_types::HSTORE_OID].contains(a))
+            && cat.extension(p.extension).is_some_and(|e| e.schema == schema)
+    })
 }
 
 /// The schema to print before an extension function's name: the extension's, when it is not
