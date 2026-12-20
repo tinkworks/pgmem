@@ -328,7 +328,10 @@ impl Database {
         // Under the commit lock, so the state and the sequences come from the same moment.
         let _guard = lock(&self.commit_lock);
         let fork = Database::new_with_registry(databases, next_database_oid);
-        *fork.state.write().unwrap_or_else(PoisonError::into_inner) = self.current();
+        // The fork hands out OIDs of its own: the two catalogs diverge from here on.
+        let mut state = (*self.current()).clone();
+        state.catalog = Arc::new(state.catalog.with_own_oid_counter());
+        *fork.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
         *lock(&fork.sequences) = lock(&self.sequences).clone();
         // Row ids only need to be unique within a database: continue after the source's.
         fork.next_row_id.store(self.next_row_id.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -433,6 +436,7 @@ impl Database {
             started: false,
             catalog: None,
             catalog_base_version: 0,
+            catalog_base: None,
             changes: HashMap::new(),
             frozen: None,
             cursor_read: None,
@@ -677,6 +681,8 @@ pub struct Txn {
     /// Private catalog copy, present once this transaction has run DDL.
     catalog: Option<Catalog>,
     catalog_base_version: u64,
+    /// The committed catalog `catalog` was copied from, to replay its changes onto a newer one.
+    catalog_base: Option<Arc<Catalog>>,
     changes: HashMap<Oid, TableChanges>,
     /// The changes reads see while a statement with data-modifying WITH queries runs: all its
     /// parts read the snapshot from the statement's start ([`Txn::freeze_reads`]).
@@ -738,6 +744,7 @@ impl Txn {
                 started: self.started,
                 catalog: self.catalog.clone(),
                 catalog_base_version: self.catalog_base_version,
+                catalog_base: self.catalog_base.clone(),
                 changes: self.changes.clone(),
                 frozen: None,
                 cursor_read: None,
@@ -820,6 +827,7 @@ impl Txn {
         self.changes = std::mem::take(&mut fork.changes);
         self.catalog = fork.catalog.take();
         self.catalog_base_version = fork.catalog_base_version;
+        self.catalog_base = fork.catalog_base.take();
         self.writes = std::mem::take(&mut fork.writes);
         self.base = match &self.cursor_read {
             Some(c) => Arc::clone(&c.base),
@@ -1012,6 +1020,7 @@ impl Txn {
         self.stmt_dirty = true;
         if self.catalog.is_none() {
             self.catalog_base_version = self.base.catalog_version;
+            self.catalog_base = Some(Arc::clone(&self.base.catalog));
             self.catalog = Some((*self.base.catalog).clone());
         }
         self.catalog.get_or_insert_with(Catalog::new)
@@ -1212,7 +1221,18 @@ impl Txn {
         {
             let cur = db.current();
             if self.catalog.is_some() && cur.catalog_version != self.catalog_base_version {
-                return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                // Another transaction committed DDL since this one's catalog copy: replay this
+                // one's changes onto it unless they touch the same objects.
+                let merged = match (&self.catalog, &self.catalog_base) {
+                    (Some(ours), Some(base)) => ours.rebase(base, &cur.catalog),
+                    _ => None,
+                };
+                let Some(merged) = merged else {
+                    return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                };
+                self.catalog = Some(merged);
+                self.catalog_base_version = cur.catalog_version;
+                self.catalog_base = Some(Arc::clone(&cur.catalog));
             }
             let catalog = self.catalog.as_ref().unwrap_or(&cur.catalog);
             for (oid, ch) in &self.changes {
@@ -1356,6 +1376,11 @@ impl Txn {
             self.held_keys.borrow_mut().push(id);
         }
         Ok(waited)
+    }
+
+    /// The latest committed catalog, which this transaction's snapshot may not show yet.
+    pub fn committed_catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.db.current().catalog)
     }
 
     /// The statement restart (or `40001`) for a unique key a transaction committed after

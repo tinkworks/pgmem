@@ -81,6 +81,33 @@ readers never block writers. A transaction records a row-level overlay — inser
 row ids; an UPDATE is a delete plus an insert under a new row id, so updated rows move to the end
 of a scan as in a Postgres heap — plus a private catalog copy once it runs DDL, which makes DDL
 transactional. COMMIT replays the overlay onto the latest committed state under a short lock.
+Every copy of a catalog shares one OID counter, so open transactions never give different
+objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
+gets a counter of its own. If another transaction committed DDL meanwhile (theirs) since this
+one's catalog copy (ours), COMMIT fails with `40001` "concurrent schema change", as it did before
+any merge existed, unless theirs only **added closed tables and sequences** (`Catalog::rebase`,
+`pgmem-catalog/src/merge.rs`; its header is the rule). The catalog does not record what a
+transaction read, so nothing is inferred from what ours or theirs mention: every difference
+between theirs and the base must be an allowed kind (a table with its indexes and constraints,
+in an existing schema or the session's own `pg_temp_N`; a sequence; their array type names,
+owners and grants), and every other field must equal the base. An added table is closed if its
+column types are built in (no enum, domain, composite or row type, `reg*`, extension type), its
+defaults, generated columns, CHECKs and index expressions are literals, its own columns,
+operators, casts to built-in types and calls of built-in functions (`nextval` only of a
+sequence added with it), its foreign keys reference added tables, and it is no partition,
+inheritance child or materialized view. Then ours is replayed onto theirs, provided neither side
+dropped anything, no object was changed by both, ours did not change role members or default
+privileges, and every name is still unique after the merge (relations with indexes, types with
+row and array types, functions by signature, statistics, casts, triggers, policies). Failing too
+often costs a test a retry; committing a catalog or rows no serial order could produce is worse,
+so a new kind of change, catalog field, type or expression does not compile until someone decides
+whether it is allowed. Two unrelated `CREATE TABLE`s (#403) merge; what else fails with `40001`
+although PostgreSQL commits both is listed in #404. Creating a table, view or sequence claims
+its name as an in-flight key (not when the statement's catalog already has it, so `IF NOT
+EXISTS` and `OR REPLACE` do not wait on it), so a second creator of the same name waits and then
+fails with `23505` as Postgres does on the `pg_type` / `pg_class` unique indexes; other kinds
+(types, functions, indexes, implicit serial sequences) meet the name check of the merge and fail
+at COMMIT with `40001` instead of waiting.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.

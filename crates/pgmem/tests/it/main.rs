@@ -31,6 +31,7 @@ mod coalesce_nullif;
 mod column_default;
 mod composite_type_ddl;
 mod concat;
+mod concurrent_ddl;
 mod concurrent_index;
 mod concurrent_unique;
 mod connection_info;
