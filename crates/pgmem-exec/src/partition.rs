@@ -379,7 +379,7 @@ pub(crate) fn check_overlap(catalog: &Catalog, parent: &TableDef, bound: &Partit
 }
 
 /// Whether a non-default bound accepts key values.
-fn accepts(bound: &PartitionBound, values: &[Value]) -> bool {
+pub(crate) fn accepts(bound: &PartitionBound, values: &[Value]) -> bool {
     match bound {
         PartitionBound::Default => false,
         PartitionBound::List(items) => values.first().is_some_and(|v| items.iter().any(|i| same_value(i, v))),
@@ -1255,7 +1255,11 @@ pub(crate) fn exec_update(
         let horizon = txn.database().next_row_id();
         *state.moved_rows.borrow_mut() = Some(crate::eval::Moves { horizon, rows: Vec::new() });
     }
-    let leaves = txn.catalog().partition_leaves(root.oid);
+    // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
+    let set: Vec<&str> = set_columns.iter().map(String::as_str).collect();
+    let hint = crate::partition_prune::dml_hint(txn.catalog(), root, &alias, u.selection.as_ref(), !u.from.is_empty(), Some(&set));
+    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref());
+    binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
     for leaf in &leaves {
         let mut lu = u.clone();
@@ -1387,8 +1391,10 @@ pub(crate) fn exec_delete(
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
     let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
+    let hint = crate::partition_prune::dml_hint(txn.catalog(), root, &alias, d.selection.as_ref(), !d.using.is_empty(), None);
+    binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
-    for leaf in txn.catalog().partition_leaves(root.oid) {
+    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref()) {
         let mut ld = d.clone();
         ld.table = leaf_name(&leaf);
         ld.alias = Some(alias.clone());

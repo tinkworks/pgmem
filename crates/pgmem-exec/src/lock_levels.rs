@@ -17,12 +17,20 @@ pub const SHARE_ROW_EXCLUSIVE: TableLockMode = 6;
 pub const EXCLUSIVE: TableLockMode = 7;
 pub const ACCESS_EXCLUSIVE: TableLockMode = 8;
 
-/// A table and, as the planner opens them, its indexes; a partitioned table with every
-/// partition below it (pgmem does not prune partitions at plan time).
-pub fn table_with_indexes(catalog: &Catalog, table: &TableDef, mode: TableLockMode, out: &mut Vec<(Oid, TableLockMode)>) {
+/// A table and, as the planner opens them, its indexes; a partitioned table with the
+/// partitions below it that `reachable` names (`partition_prune`: those its WHERE clause does
+/// not rule out), every one without it.
+pub fn table_with_indexes(
+    catalog: &Catalog,
+    table: &TableDef,
+    mode: TableLockMode,
+    reachable: Option<&[std::sync::Arc<TableDef>]>,
+    out: &mut Vec<(Oid, TableLockMode)>,
+) {
     out.push((table.oid, mode));
     out.extend(table.indexes.iter().map(|i| (i.oid, mode)));
-    for part in catalog.partition_descendants(table.oid) {
+    let partitions = reachable.map_or_else(|| catalog.partition_descendants(table.oid), <[_]>::to_vec);
+    for part in partitions {
         out.push((part.oid, mode));
         out.extend(part.indexes.iter().map(|i| (i.oid, mode)));
     }
@@ -77,10 +85,41 @@ fn cannot_lock(name: &str, what: &str) -> SqlError {
         .with_detail(format!("This operation is not supported for {what}."))
 }
 
-/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`).
+/// Storage parameters that need ACCESS EXCLUSIVE to change (`reloptions.c`, PostgreSQL 18:
+/// every other parameter is set at SHARE UPDATE EXCLUSIVE).
+const ACCESS_EXCLUSIVE_OPTIONS: [&str; 9] = [
+    "autosummarize",
+    "user_catalog_table",
+    "fastupdate",
+    "security_barrier",
+    "security_invoker",
+    "pages_per_range",
+    "gin_pending_list_limit",
+    "buffering",
+    "check_option",
+];
+
+/// The lock level of `SET (...)` / `RESET (...)` (`AlterTableGetRelOptionsLockLevel`): the
+/// strongest of the parameters', ACCESS EXCLUSIVE for an empty list.
+fn relopts_level(options: &[ir::RelOption]) -> TableLockMode {
+    if options.is_empty() || options.iter().any(|o| ACCESS_EXCLUSIVE_OPTIONS.contains(&o.name.as_str())) {
+        ACCESS_EXCLUSIVE
+    } else {
+        SHARE_UPDATE_EXCLUSIVE
+    }
+}
+
+/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`
+/// of PostgreSQL 18, checked against a running server's `pg_locks`). Subcommands not listed
+/// are ACCESS EXCLUSIVE, as in PostgreSQL; the statement's level is the strongest of them,
+/// at least SHARE UPDATE EXCLUSIVE.
 fn alter_action_level(a: &AlterTableAction) -> TableLockMode {
     match a {
-        AlterTableAction::ValidateConstraint { .. } | AlterTableAction::AttachPartition { .. } => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::ValidateConstraint { .. }
+        | AlterTableAction::AttachPartition { .. }
+        | AlterTableAction::SetStatistics { .. }
+        | AlterTableAction::ClusterOn(_) => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::RelOptions { options, .. } => relopts_level(options),
         AlterTableAction::EnableTrigger { .. } => SHARE_ROW_EXCLUSIVE,
         AlterTableAction::AddConstraint(c) if is_foreign_key(c) => SHARE_ROW_EXCLUSIVE,
         _ => ACCESS_EXCLUSIVE,
@@ -122,6 +161,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         }
         Statement::RenameTrigger { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::Comment { target, name, .. } => l.comment(target, name),
+        Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
         Statement::RenameView { name, .. } | Statement::SetSchema { name, .. } => l.on(name, ACCESS_EXCLUSIVE),
         Statement::AlterOwner {
@@ -138,7 +178,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::Truncate(t) => {
             for (i, n) in t.tables.iter().enumerate() {
                 if let Some(def) = table_of(catalog, n) {
-                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, &mut l.out);
+                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
                     if !t.only.get(i).copied().unwrap_or(false) {
                         inherit_children(catalog, def.oid, ACCESS_EXCLUSIVE, &mut l.out);
                     }

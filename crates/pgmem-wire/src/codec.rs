@@ -15,8 +15,11 @@ pub const CANCEL_REQUEST: i32 = 80_877_102;
 pub enum StartupMessage {
     Ssl,
     GssEnc,
-    /// A query-cancel request. pgmem runs each statement to completion, so it is ignored.
-    Cancel,
+    /// A query-cancel request for the backend with this process id and secret key.
+    Cancel {
+        pid: i32,
+        key: i32,
+    },
     Startup {
         minor: u16,
         params: Vec<(String, String)>,
@@ -34,7 +37,13 @@ pub async fn read_startup<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Startup
     match code {
         SSL_REQUEST => Ok(StartupMessage::Ssl),
         GSSENC_REQUEST => Ok(StartupMessage::GssEnc),
-        CANCEL_REQUEST => Ok(StartupMessage::Cancel),
+        CANCEL_REQUEST => {
+            let mut cur = Reader::new(&body);
+            Ok(StartupMessage::Cancel {
+                pid: cur.i32().map_err(|_| bad("bad cancel request"))?,
+                key: cur.i32().map_err(|_| bad("bad cancel request"))?,
+            })
+        }
         v if v >> 16 == 3 => {
             let minor = u16::try_from(v & 0xffff).unwrap_or(0);
             let mut params = Vec::new();

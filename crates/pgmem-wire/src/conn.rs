@@ -49,6 +49,18 @@ fn format_for(codes: &[i16], i: usize) -> Format {
     }
 }
 
+/// Keeps a connection in the cancel registry until it ends.
+struct Registered<'a> {
+    shared: &'a Shared,
+    pid: i32,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.shared.backends().remove(&self.pid);
+    }
+}
+
 pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (server_addr, client_addr) = (stream.local_addr().ok(), stream.peer_addr().ok());
@@ -62,7 +74,10 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                 wr.write_all(b"N").await?;
                 wr.flush().await?;
             }
-            StartupMessage::Cancel => return Ok(()),
+            StartupMessage::Cancel { pid, key } => {
+                shared.cancel(pid, key);
+                return Ok(());
+            }
             StartupMessage::Startup { minor, params } => break (minor, params),
         }
     };
@@ -84,6 +99,9 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
         return Ok(());
     };
     let pid = shared.next_pid();
+    let key = pid.wrapping_mul(7919);
+    shared.backends().insert(pid, (key, Arc::clone(&db)));
+    let _registered = Registered { shared: &shared, pid };
     let mut session = Session::new(Arc::clone(&db), shared.clock(), &user, &database, pid);
     session.server_addr = server_addr;
     session.client_addr = client_addr;
@@ -111,7 +129,7 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
             out.parameter_status(setting_display_name(&k), &v);
         }
     }
-    out.backend_key_data(pid, pid.wrapping_mul(7919));
+    out.backend_key_data(pid, key);
     out.ready_for_query(b'I');
     wr.write_all(&out.buf).await?;
     wr.flush().await?;

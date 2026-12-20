@@ -819,11 +819,16 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
         return Ok(plan);
     }
     let table = lookup_table(b, &upd.table)?;
-    b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    // Rows of the partitions the WHERE clause rules out are not read or written, unless the
+    // statement can move rows between partitions (those would need a lock on the target).
+    let assigned: Vec<&str> = upd.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().map(String::as_str))).collect();
+    let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
+    let hint =
+        crate::partition_prune::dml_hint(b.catalog, &table, &qualifier, upd.selection.as_ref(), !upd.from.is_empty(), Some(&assigned));
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
-    let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
     let rules = b.bind_row_rules(&table)?;
     let target_scope = b.target_cols(target_scope(&table, &qualifier));
     let width = target_scope.width();
@@ -863,11 +868,12 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
         return Ok(plan);
     }
     let table = lookup_table(b, &del.table)?;
-    b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
+    let hint = crate::partition_prune::dml_hint(b.catalog, &table, &qualifier, del.selection.as_ref(), !del.using.is_empty(), None);
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
-    let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
     let target_scope = b.target_cols(target_scope(&table, &qualifier));
     let width = target_scope.width();
     let (using, scope) = if del.using.is_empty() {
