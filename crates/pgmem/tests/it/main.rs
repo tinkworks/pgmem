@@ -107,6 +107,7 @@ mod jsonb_keyexists;
 mod lateral;
 mod like;
 mod limit_all;
+mod lock_levels;
 mod locking;
 mod m2;
 mod math_funcs;

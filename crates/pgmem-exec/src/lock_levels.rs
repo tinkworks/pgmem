@@ -77,10 +77,41 @@ fn cannot_lock(name: &str, what: &str) -> SqlError {
         .with_detail(format!("This operation is not supported for {what}."))
 }
 
-/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`).
+/// Storage parameters that need ACCESS EXCLUSIVE to change (`reloptions.c`, PostgreSQL 18:
+/// every other parameter is set at SHARE UPDATE EXCLUSIVE).
+const ACCESS_EXCLUSIVE_OPTIONS: [&str; 9] = [
+    "autosummarize",
+    "user_catalog_table",
+    "fastupdate",
+    "security_barrier",
+    "security_invoker",
+    "pages_per_range",
+    "gin_pending_list_limit",
+    "buffering",
+    "check_option",
+];
+
+/// The lock level of `SET (...)` / `RESET (...)` (`AlterTableGetRelOptionsLockLevel`): the
+/// strongest of the parameters', ACCESS EXCLUSIVE for an empty list.
+fn relopts_level(options: &[ir::RelOption]) -> TableLockMode {
+    if options.is_empty() || options.iter().any(|o| ACCESS_EXCLUSIVE_OPTIONS.contains(&o.name.as_str())) {
+        ACCESS_EXCLUSIVE
+    } else {
+        SHARE_UPDATE_EXCLUSIVE
+    }
+}
+
+/// The lock level of one ALTER TABLE subcommand on the altered table (`AlterTableGetLockLevel`
+/// of PostgreSQL 18, checked against a running server's `pg_locks`). Subcommands not listed
+/// are ACCESS EXCLUSIVE, as in PostgreSQL; the statement's level is the strongest of them,
+/// at least SHARE UPDATE EXCLUSIVE.
 fn alter_action_level(a: &AlterTableAction) -> TableLockMode {
     match a {
-        AlterTableAction::ValidateConstraint { .. } | AlterTableAction::AttachPartition { .. } => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::ValidateConstraint { .. }
+        | AlterTableAction::AttachPartition { .. }
+        | AlterTableAction::SetStatistics { .. }
+        | AlterTableAction::ClusterOn(_) => SHARE_UPDATE_EXCLUSIVE,
+        AlterTableAction::RelOptions { options, .. } => relopts_level(options),
         AlterTableAction::EnableTrigger { .. } => SHARE_ROW_EXCLUSIVE,
         AlterTableAction::AddConstraint(c) if is_foreign_key(c) => SHARE_ROW_EXCLUSIVE,
         _ => ACCESS_EXCLUSIVE,
@@ -122,6 +153,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         }
         Statement::RenameTrigger { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::Comment { target, name, .. } => l.comment(target, name),
+        Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
         Statement::RenameView { name, .. } | Statement::SetSchema { name, .. } => l.on(name, ACCESS_EXCLUSIVE),
         Statement::AlterOwner {

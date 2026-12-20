@@ -126,8 +126,15 @@ at COMMIT with `40001` instead of waiting.
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
   then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions are
-  not pruned at plan time, so a lock on a partition a query would not touch in Postgres can
-  still block it (#208). Parse and Describe take no locks and never wait.
+  not pruned at plan time: a query locks the table and every partition below it, because the
+  locks are taken while the FROM item is bound, before the WHERE clause is, and pgmem has no
+  pruning to decide the set (parameters, stable functions and joins decide it only at run time
+  in Postgres too). So `SELECT ... WHERE k = 2` waits for `TRUNCATE` of the partition for
+  `k = 1`, where Postgres, which locks the parent and the partitions left after pruning, does
+  not. This is a known difference (#208); a wait on a partition the query can read is right
+  and pinned. Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
+  PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
+  a statement wait that does not there. Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
   if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
