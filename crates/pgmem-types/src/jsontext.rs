@@ -3,6 +3,7 @@
 //! so this scanner records where every value starts and ends instead of building a tree of
 //! normalized values the way jsonb does.
 
+use crate::jsonval::{MAX_DEPTH, depth_error};
 use crate::{SqlError, SqlResult, code};
 
 /// A parsed `json` value; `text` is the exact source slice of the value.
@@ -90,7 +91,7 @@ impl<'a> Node<'a> {
 
 /// Parses a `json` value, keeping source spans.
 pub fn parse(text: &str) -> SqlResult<Node<'_>> {
-    let mut p = Parser { s: text, b: text.as_bytes(), i: 0 };
+    let mut p = Parser { s: text, b: text.as_bytes(), i: 0, depth: 0 };
     p.ws();
     let v = p.value()?;
     p.ws();
@@ -104,6 +105,8 @@ struct Parser<'a> {
     s: &'a str,
     b: &'a [u8],
     i: usize,
+    /// Arrays and objects currently open; at most [`MAX_DEPTH`].
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -117,63 +120,88 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Enters an array or object; the caller leaves it by decrementing `depth`.
+    fn open(&mut self) -> SqlResult<()> {
+        if self.depth == MAX_DEPTH {
+            return Err(depth_error());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    // Each level of nesting costs a `value` frame and an `object`/`array` frame, so they are kept
+    // apart: one function holding both would have a frame several times the size in a debug build.
     fn value(&mut self) -> SqlResult<Node<'a>> {
         let start = self.i;
         match self.b.get(self.i) {
-            Some(b'{') => {
-                self.i += 1;
-                let mut members = Vec::new();
+            Some(b'{') => self.object(start),
+            Some(b'[') => self.array(start),
+            _ => self.scalar(start),
+        }
+    }
+
+    fn object(&mut self, start: usize) -> SqlResult<Node<'a>> {
+        self.open()?;
+        self.i += 1;
+        let mut members = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+        } else {
+            loop {
                 self.ws();
-                if self.b.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                } else {
-                    loop {
-                        self.ws();
-                        let Node::String { value: key, .. } = self.string()? else { return Err(self.error()) };
-                        self.ws();
-                        if self.b.get(self.i) != Some(&b':') {
-                            return Err(self.error());
-                        }
+                let Node::String { value: key, .. } = self.string()? else { return Err(self.error()) };
+                self.ws();
+                if self.b.get(self.i) != Some(&b':') {
+                    return Err(self.error());
+                }
+                self.i += 1;
+                self.ws();
+                let v = self.value()?;
+                members.push((key, v));
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
                         self.i += 1;
-                        self.ws();
-                        let v = self.value()?;
-                        members.push((key, v));
-                        self.ws();
-                        match self.b.get(self.i) {
-                            Some(b',') => self.i += 1,
-                            Some(b'}') => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => return Err(self.error()),
-                        }
+                        break;
                     }
+                    _ => return Err(self.error()),
                 }
-                Ok(Node::Object { text: &self.s[start..self.i], members })
             }
-            Some(b'[') => {
-                self.i += 1;
-                let mut items = Vec::new();
+        }
+        self.depth -= 1;
+        Ok(Node::Object { text: &self.s[start..self.i], members })
+    }
+
+    fn array(&mut self, start: usize) -> SqlResult<Node<'a>> {
+        self.open()?;
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+        } else {
+            loop {
                 self.ws();
-                if self.b.get(self.i) == Some(&b']') {
-                    self.i += 1;
-                } else {
-                    loop {
-                        self.ws();
-                        items.push(self.value()?);
-                        self.ws();
-                        match self.b.get(self.i) {
-                            Some(b',') => self.i += 1,
-                            Some(b']') => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => return Err(self.error()),
-                        }
+                items.push(self.value()?);
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        break;
                     }
+                    _ => return Err(self.error()),
                 }
-                Ok(Node::Array { text: &self.s[start..self.i], items })
             }
+        }
+        self.depth -= 1;
+        Ok(Node::Array { text: &self.s[start..self.i], items })
+    }
+
+    fn scalar(&mut self, start: usize) -> SqlResult<Node<'a>> {
+        match self.b.get(self.i) {
             Some(b'"') => self.string(),
             Some(b't') => self.word("true").map(|text| Node::Bool { text, value: true }),
             Some(b'f') => self.word("false").map(|text| Node::Bool { text, value: false }),

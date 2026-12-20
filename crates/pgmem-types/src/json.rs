@@ -3,13 +3,13 @@
 //! uses Postgres' spacing (`{"a": 1, "b": [1, 2]}`).
 
 use crate::jsontext::{self, Node};
-use crate::jsonval::{J, Map, Number};
+use crate::jsonval::{J, MAX_DEPTH, Number, depth_error, key_order};
 use crate::{SqlError, SqlResult, code};
 use std::cmp::Ordering;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Jsonb(pub J);
+pub struct Jsonb(J);
 
 impl Jsonb {
     pub fn parse(text: &str) -> SqlResult<Jsonb> {
@@ -18,12 +18,15 @@ impl Jsonb {
             return Err(SqlError::new(code::UNTRANSLATABLE_CHARACTER, "unsupported Unicode escape sequence")
                 .with_detail("\\u0000 cannot be converted to text."));
         }
-        Ok(Jsonb::from_value(v))
+        Jsonb::from_value(v)
     }
 
-    /// Wraps a serde value, normalizing object key order recursively.
-    pub fn from_value(v: J) -> Jsonb {
-        Jsonb(normalize(v))
+    /// Wraps a value, normalizing numbers; SQLSTATE 54001 if it nests deeper than
+    /// [`MAX_DEPTH`]. Every jsonb value is made here or by [`Jsonb::parse`], which is what keeps
+    /// the recursive functions below within the stack.
+    pub fn from_value(mut v: J) -> SqlResult<Jsonb> {
+        normalize(&mut v, 0)?;
+        Ok(Jsonb(v))
     }
 
     pub fn null() -> Jsonb {
@@ -157,26 +160,28 @@ fn json_eq(a: &J, b: &J) -> bool {
     cmp_json(a, b) == Ordering::Equal
 }
 
-fn normalize(v: J) -> J {
+/// Normalizes numbers in place; object keys are already unique and ordered (see [`Map`]).
+/// Stops at [`MAX_DEPTH`], so it can be handed a value of any depth that is not itself deep
+/// enough to overflow dropping it.
+///
+/// [`Map`]: crate::jsonval::Map
+fn normalize(v: &mut J, depth: usize) -> SqlResult<()> {
     match v {
+        J::Object(_) | J::Array(_) if depth == MAX_DEPTH => return Err(depth_error()),
         J::Object(map) => {
-            let mut entries: Vec<(String, J)> = map.into_iter().map(|(k, v)| (k, normalize(v))).collect();
-            entries.sort_by(|(a, _), (b, _)| key_order(a, b));
-            let mut out = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k, v);
+            for v in map.values_mut() {
+                normalize(v, depth + 1)?;
             }
-            J::Object(out)
         }
-        J::Array(items) => J::Array(items.into_iter().map(normalize).collect()),
-        J::Number(n) => J::Number(normalize_number(&n)),
-        other => other,
+        J::Array(items) => {
+            for v in items {
+                normalize(v, depth + 1)?;
+            }
+        }
+        J::Number(n) => *n = normalize_number(n),
+        _ => {}
     }
-}
-
-/// Postgres orders jsonb object keys by length first, then bytewise.
-fn key_order(a: &str, b: &str) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+    Ok(())
 }
 
 fn number_f64(n: &Number) -> f64 {
@@ -330,5 +335,70 @@ mod tests {
         assert!(!doc.contains(&Jsonb::parse(r#"{"a":2}"#).expect("parse")));
         let arr = Jsonb::parse(r#"["a","b"]"#).expect("parse");
         assert!(arr.contains(&Jsonb::parse(r#""a""#).expect("parse")));
+    }
+
+    /// `n` arrays inside each other: `[[...[]...]]`.
+    fn nested(n: usize) -> String {
+        format!("{}{}", "[".repeat(n), "]".repeat(n))
+    }
+
+    /// Runs `f` on a 2 MiB thread, the stack `cargo test` gives a test, in whatever profile this
+    /// is built with.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(2 << 20).spawn(f).expect("spawn").join().expect("no stack overflow or panic")
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_a_stack_depth_error() {
+        on_small_stack(|| {
+            for n in [MAX_DEPTH + 1, 20_000, 1_000_000] {
+                let err = Jsonb::parse(&nested(n)).expect_err("too deep");
+                assert_eq!((err.code, &*err.message), ("54001", "stack depth limit exceeded"));
+                assert_eq!(crate::jsontext::parse(&nested(n)).expect_err("too deep").code, "54001");
+            }
+            let objects = format!("{}1{}", r#"{"a":"#.repeat(MAX_DEPTH + 1), "}".repeat(MAX_DEPTH + 1));
+            assert_eq!(Jsonb::parse(&objects).expect_err("too deep").code, "54001");
+        });
+    }
+
+    #[test]
+    fn a_value_at_the_limit_works_in_every_function() {
+        on_small_stack(|| {
+            let text = nested(MAX_DEPTH);
+            let a = Jsonb::parse(&text).expect("at the limit");
+            let b = Jsonb::parse(&format!("{}1{}", "[".repeat(MAX_DEPTH - 1), "]".repeat(MAX_DEPTH - 1))).expect("at the limit");
+            assert_eq!(a.to_string(), text);
+            let mut pretty = String::new();
+            write_pretty(&mut pretty, a.as_value(), 0);
+            assert!(pretty.len() > MAX_DEPTH);
+            assert_eq!(a.total_cmp(&a.clone()), Ordering::Equal);
+            assert_ne!(a.total_cmp(&b), Ordering::Equal);
+            assert!(a.contains(&a));
+            assert!(b.contains(&b));
+            assert!(a == a.clone());
+            assert!(!format!("{a:?}").is_empty());
+            assert!(crate::jsonval::J::to_string(a.as_value()).len() >= 2 * MAX_DEPTH);
+            let again = Jsonb::from_value(a.as_value().clone()).expect("at the limit");
+            assert_eq!(again, a);
+            let text_node = crate::jsontext::parse(&text).expect("at the limit");
+            drop((a, b, again, text_node));
+        });
+    }
+
+    #[test]
+    fn from_value_refuses_what_is_too_deep_even_when_twice_the_limit() {
+        on_small_stack(|| {
+            let mut v = J::Null;
+            for _ in 0..2 * MAX_DEPTH {
+                v = J::Array(vec![v]);
+            }
+            assert_eq!(Jsonb::from_value(v).expect_err("too deep").code, "54001");
+            let mut v = J::Null;
+            for _ in 0..MAX_DEPTH {
+                v = J::Object(std::iter::once(("k".to_owned(), v)).collect());
+            }
+            assert!(Jsonb::from_value(v.clone()).is_ok());
+            assert_eq!(Jsonb::from_value(J::Array(vec![v])).expect_err("one too many").code, "54001");
+        });
     }
 }
