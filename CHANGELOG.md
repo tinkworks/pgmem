@@ -9,7 +9,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Changed
 
 - pgmem no longer enables any `serde_json` feature in programs that link it (#398): jsonb values keep exact numbers and key order in pgmem's own JSON tree (`pgmem_types::jsonval`) and the library crates do not depend on `serde_json`, so a consumer's `serde_json::Number` and `Map` behave as without pgmem (`1e300` still equals `json!(1e300)`). The `jsonb-fidelity` feature is now a no-op, and the `pgmem` binary builds without it. JSON syntax errors no longer carry serde_json's wording as detail.
-- Queries over `pg_catalog` and `information_schema` are much faster (tinkworks/pgmig#220): a query computes each catalog relation once, joins on an equality use a hash index instead of comparing every pair, and a `WHERE` condition that cannot fail is applied before the join. The joins and conditions of queries over tables gain too. Rows and their order stay the same.
+- Queries over `pg_catalog` and `information_schema` are much faster (tinkworks/pgmig#220): a query computes each catalog relation once, joins on an equality use a hash index instead of comparing every pair, and a `WHERE` condition that cannot fail is applied before the join. The joins and conditions of queries over tables gain too. Rows and their order stay the same, but a later condition of an `ON` or `WHERE` that could fail is no longer evaluated for a pair whose equality is NULL.
 
 ### Fixed
 

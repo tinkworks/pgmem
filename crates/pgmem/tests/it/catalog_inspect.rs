@@ -16,6 +16,10 @@ use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
+fn on_postgres() -> bool {
+    std::env::var_os("PGMEM_TEST_DSN").is_some()
+}
+
 type Rows = Vec<Vec<Option<String>>>;
 
 /// The queries with their names, in the order `inspect` sends them.
@@ -177,6 +181,10 @@ fn equality_joins_match_the_nested_loop() {
         "l.id > 2 AND r.id < 3",
     ] {
         for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+            // PostgreSQL has no plan for a FULL JOIN on a condition that is no plain equality.
+            if kind == "FULL JOIN" && on_postgres() {
+                continue;
+            }
             for filter in ["true", "l.id < 4", "r.id IS NULL", "r.id > 1 AND l.id > 1", "l.t = 'b' OR r.t = 'b'", "coalesce(r.id, 9) > 2"] {
                 let sql = |on: &str| format!("SELECT l.id, r.id FROM l {kind} r ON {on} WHERE {filter} ORDER BY 1, 2");
                 let fast = plain(&mut c, &sql(on));
@@ -203,8 +211,11 @@ fn conditions_that_can_fail_stay_in_place() {
          CREATE TABLE ok (id int4, d int4); INSERT INTO ok VALUES (1, 1), (3, 0)",
     )
     .expect("tables");
-    let got = plain(&mut c, "SELECT n.id FROM n JOIN ok ON ok.id = n.id AND n.v::int4 > 5 ORDER BY 1");
-    assert_eq!(got, [["1"], ["3"]]);
+    // PostgreSQL filters `n` before the join, so there the cast fails on 'x'.
+    if !on_postgres() {
+        let got = plain(&mut c, "SELECT n.id FROM n JOIN ok ON ok.id = n.id AND n.v::int4 > 5 ORDER BY 1");
+        assert_eq!(got, [["1"], ["3"]]);
+    }
     let got = plain(&mut c, "SELECT n.id FROM n JOIN ok ON ok.id = n.id WHERE CASE WHEN ok.d <> 0 THEN 10 / ok.d > 1 END");
     assert_eq!(got, [["1"]]);
     expect_code(c.batch_execute("SELECT 1 FROM n JOIN ok ON ok.id = n.id WHERE 10 / ok.d > 1"), "22012");
@@ -292,7 +303,7 @@ fn catalog_text_follows_a_functions_search_path() {
 /// seconds here in a dev build. The bound is far above what it takes now, for slow machines.
 #[test]
 fn inspect_of_a_big_schema_is_fast() {
-    if std::env::var_os("PGMEM_TEST_DSN").is_some() {
+    if on_postgres() {
         return;
     }
     let (_db, mut c) = setup();
