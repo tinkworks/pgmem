@@ -606,8 +606,12 @@ fn two_transactions_leave_the_outcome_of_a_serial_order() {
             if stmt.is_err() || commit.is_err() {
                 assert_eq!(got, after(&[a_sql]), "B failed: A `{a_sql}`, B `{b_sql}`");
             } else {
-                let (ab, ba) = (after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]), after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]));
-                assert!(got == ab || got == ba, "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {ab:?}\nB then A: {ba:?}");
+                let (a_then_b, b_then_a) =
+                    (after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]), after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]));
+                assert!(
+                    got == a_then_b || got == b_then_a,
+                    "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {a_then_b:?}\nB then A: {b_then_a:?}"
+                );
             }
         }
     }
