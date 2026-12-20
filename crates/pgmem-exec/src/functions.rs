@@ -879,11 +879,11 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     let _path = pgmem_types::context::enter(pgmem_types::context::Context { search_path: path, ..pgmem_types::context::current() });
     match exec {
         Exec::Read(c) => {
-            let ctx = EvalCtx { txn: c.txn, params: c.params, env: &env, state: c.state, outer: c.outer.clone() };
+            let ctx = EvalCtx { outer: c.outer.clone(), ..EvalCtx::new(c.txn, c.params, &env, c.state) };
             f(&mut Exec::Read(&ctx))
         }
         Exec::Volatile(c) => {
-            let ctx = EvalCtx { txn: c.txn, params: c.params, env: &env, state: c.state, outer: c.outer.clone() };
+            let ctx = EvalCtx { outer: c.outer.clone(), ..EvalCtx::new(c.txn, c.params, &env, c.state) };
             f(&mut Exec::Volatile(&ctx))
         }
         Exec::Write { txn, state, .. } => f(&mut Exec::Write { txn, env: &env, state }),

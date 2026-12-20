@@ -9,6 +9,8 @@ use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
 use pgmem_types::{RegKind, SqlResult, Type, Value};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const PG_TYPE_DATA: &str = include_str!("pg_type.tsv");
 const PG_ROLES_DATA: &str = include_str!("pg_roles.tsv");
@@ -112,7 +114,14 @@ const PG_STAT_ACTIVITY: &str = "datid:oid, datname:name, pid:int4, leader_pid:in
 
 macro_rules! def {
     ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
-        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows }
+        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: true }
+    };
+}
+
+/// A relation whose rows may change while a query runs ([`Def::fixed`]).
+macro_rules! live {
+    ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
+        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: false }
     };
 }
 
@@ -129,7 +138,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_description", 2609, 'r', PG_DESCRIPTION, pg_description),
     def!("pg_am", 2601, 'r', PG_AM, pg_am),
     def!("pg_collation", 3456, 'r', PG_COLLATION, pg_collation),
-    def!("pg_database", 1262, 'r', PG_DATABASE, pg_database),
+    live!("pg_database", 1262, 'r', PG_DATABASE, pg_database),
     def!("pg_authid", 1260, 'r', PG_AUTHID, pg_authid),
     def!("pg_tablespace", 1213, 'r', PG_TABLESPACE, pg_tablespace),
     def!("pg_language", 2612, 'r', PG_LANGUAGE, pg_language),
@@ -140,7 +149,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_rewrite", 2618, 'r', super::depend::PG_REWRITE, super::depend::pg_rewrite),
     def!("pg_inherits", 2611, 'r', PG_INHERITS, pg_inherits),
     def!("pg_default_acl", 826, 'r', PG_DEFAULT_ACL, pg_default_acl),
-    def!("pg_db_role_setting", 2964, 'r', PG_DB_ROLE_SETTING, pg_db_role_setting),
+    live!("pg_db_role_setting", 2964, 'r', PG_DB_ROLE_SETTING, pg_db_role_setting),
     def!("pg_policy", 3256, 'r', super::policies::PG_POLICY, super::policies::pg_policy),
     def!("pg_statistic_ext", 3381, 'r', PG_STATISTIC_EXT, pg_statistic_ext),
     def!("pg_cast", 2605, 'r', PG_CAST, pg_cast),
@@ -157,13 +166,13 @@ pub static DEFS: &[Def] = &[
     def!("pg_views", 12_004, 'v', PG_VIEWS, pg_views),
     def!("pg_matviews", 12_005, 'v', PG_MATVIEWS, pg_matviews),
     def!("pg_indexes", 12_006, 'v', PG_INDEXES, pg_indexes),
-    def!("pg_sequences", 12_007, 'v', PG_SEQUENCES, pg_sequences),
-    def!("pg_settings", 12_008, 'v', PG_SETTINGS, pg_settings),
+    live!("pg_sequences", 12_007, 'v', PG_SEQUENCES, pg_sequences),
+    live!("pg_settings", 12_008, 'v', PG_SETTINGS, pg_settings),
     def!("pg_available_extensions", 12_009, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
-    def!("pg_prepared_statements", 12_010, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
-    def!("pg_cursors", 12_011, 'v', PG_CURSORS, pg_cursors),
-    def!("pg_locks", 12_012, 'v', PG_LOCKS, pg_locks),
-    def!("pg_stat_activity", 12_013, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    live!("pg_prepared_statements", 12_010, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
+    live!("pg_cursors", 12_011, 'v', PG_CURSORS, pg_cursors),
+    live!("pg_locks", 12_012, 'v', PG_LOCKS, pg_locks),
+    live!("pg_stat_activity", 12_013, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
     def!("pg_policies", 12_014, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
 
@@ -346,12 +355,14 @@ impl BuiltinType<'_> {
     }
 }
 
-pub fn builtin_types() -> impl Iterator<Item = BuiltinType<'static>> {
-    PG_TYPE_DATA.lines().filter(|l| !l.is_empty()).map(|l| BuiltinType { fields: l.split('\t').collect() })
+pub fn builtin_types() -> &'static [BuiltinType<'static>] {
+    static TYPES: OnceLock<Vec<BuiltinType<'static>>> = OnceLock::new();
+    TYPES.get_or_init(|| PG_TYPE_DATA.lines().filter(|l| !l.is_empty()).map(|l| BuiltinType { fields: l.split('\t').collect() }).collect())
 }
 
-pub fn builtin_type(type_oid: u32) -> Option<BuiltinType<'static>> {
-    builtin_types().find(|t| t.oid() == type_oid)
+pub fn builtin_type(type_oid: u32) -> Option<&'static BuiltinType<'static>> {
+    static BY_OID: OnceLock<HashMap<u32, &'static BuiltinType<'static>>> = OnceLock::new();
+    BY_OID.get_or_init(|| builtin_types().iter().rev().map(|t| (t.oid(), t)).collect()).get(&type_oid).copied()
 }
 
 /// Storage facts of a type: (typlen, typbyval, typalign, typstorage, typcollation).
@@ -376,8 +387,7 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
 }
 
 fn regproc(name: &str) -> Value {
-    let oid = super::builtin_procs().iter().find(|p| p.name == name).map_or(0, |p| p.oid);
-    Value::Reg(RegKind::Proc, oid, name.to_owned())
+    Value::Reg(RegKind::Proc, super::builtin_proc_oid(name).unwrap_or(0), name.to_owned())
 }
 
 fn pg_namespace(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -694,6 +704,7 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_TYPE);
     let mut rows: Vec<Row> = builtin_types()
+        .iter()
         .map(|b| {
             let f = |i: usize| b.field(i).to_owned();
             let o = |i: usize| oid(b.field(i).parse().unwrap_or(0));
