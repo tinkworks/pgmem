@@ -29,7 +29,7 @@
 //! both, ours did not change role members or default privileges (they decide how theirs' new
 //! objects would have been created), and that after the merge every name is still unique in its
 //! namespace (relations with indexes, types with row and array types, functions by signature,
-//! statistics, casts, triggers and policies). Grants merge per (object, grantee, grantor).
+//! statistics, casts, triggers and policies; the types and functions of installed extensions count, under the extension's schema, and are never built in). Grants merge per (object, grantee, grantor).
 //!
 //! The kinds and fields are named exhaustively: [`Catalog`] is destructured below without a
 //! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
@@ -196,6 +196,44 @@ fn builtin_type(ty: &Type) -> bool {
     }
 }
 
+/// The functions pgmem implements for extensions, recorded from PostgreSQL 18 (one tab-separated
+/// row each; `pgmem-exec` reads the full row, the merge only the extension, name and argument
+/// types).
+pub const EXTENSION_PROCS: &str = include_str!("pg_extension_procs.tsv");
+
+/// The types extensions provide, as (extension, `pg_type.typname`); their array types are
+/// `_typname`.
+pub const EXTENSION_TYPE_NAMES: &[(&str, &str)] = &[("citext", "citext"), ("hstore", "hstore")];
+
+/// The types and functions of the extensions installed in `cat`: (schema, type name) with the
+/// array type names, and (schema, name, argument types) for the functions.
+struct ExtensionObjects {
+    types: Vec<(String, String)>,
+    functions: Vec<(String, String, Vec<Type>)>,
+}
+
+fn extension_objects(cat: &Catalog) -> ExtensionObjects {
+    let mut out = ExtensionObjects { types: Vec::new(), functions: Vec::new() };
+    for (ext, name) in EXTENSION_TYPE_NAMES {
+        if let Some(e) = cat.extension(ext) {
+            out.types.push((e.schema.clone(), (*name).to_owned()));
+            out.types.push((e.schema.clone(), format!("_{name}")));
+        }
+    }
+    for line in EXTENSION_PROCS.lines() {
+        let mut f = line.split('\t');
+        let (Some(ext), Some(name)) = (f.next(), f.next()) else { continue };
+        let Some(e) = cat.extension(ext) else { continue };
+        let args = f.nth(10).unwrap_or("").split(' ').filter_map(|o| o.parse().ok()).map(|o| Type::from_oid(o).unwrap_or(Type::Unknown));
+        out.functions.push((e.schema.clone(), name.to_owned(), args.collect()));
+    }
+    // Arguments with no `Type` (`internal`, `cstring`) collapse to one; the extension does not
+    // collide with itself.
+    out.functions.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    out.functions.dedup();
+    out
+}
+
 /// What an added object's expressions may refer to.
 struct Closed<'a> {
     /// Names of user functions: a call of one is not built in.
@@ -318,7 +356,7 @@ impl Closed<'_> {
 }
 
 /// Whether theirs (`cur`) only added closed tables and sequences to the base.
-fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
+fn only_closed_additions(base: &Catalog, cur: &Catalog, ours: &Catalog) -> bool {
     // Every field is named, with no `..`: see the module comment.
     let Catalog {
         schemas: b_schemas,
@@ -408,13 +446,20 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     let (Some(new_tables), Some(new_sequences)) = (added_only(b_tables, c_tables), added_only(b_sequences, c_sequences)) else {
         return false;
     };
+    // The types and functions of the extensions installed on any side are not built in.
+    let extension_objects: Vec<ExtensionObjects> = [base, cur, ours].into_iter().map(extension_objects).collect();
     let closed = Closed {
-        functions: c_functions.values().map(|f| f.name.as_str()).collect(),
+        functions: c_functions
+            .values()
+            .map(|f| f.name.as_str())
+            .chain(extension_objects.iter().flat_map(|o| o.functions.iter().map(|(_, n, _)| n.as_str())))
+            .collect(),
         types: c_types
             .values()
             .map(|t| t.name.as_str())
             .chain(c_tables.keys().map(|k| k.name.as_str()))
             .chain(c_views.keys().map(|k| k.name.as_str()))
+            .chain(extension_objects.iter().flat_map(|o| o.types.iter().map(|(_, n)| n.as_str())))
             .collect(),
         sequences: new_sequences.iter().map(|k| k.name.as_str()).collect(),
     };
@@ -454,7 +499,7 @@ impl Catalog {
     /// `None` otherwise. OIDs come from a counter the catalogs share, so the new objects of both
     /// sides never collide.
     pub fn rebase(&self, base: &Catalog, cur: &Catalog) -> Option<Catalog> {
-        if !only_closed_additions(base, cur) {
+        if !only_closed_additions(base, cur, self) {
             return None;
         }
         // Every field is named, with no `..`: see the module comment.
@@ -655,6 +700,14 @@ impl Catalog {
         let mut seen = BTreeSet::new();
         for f in self.functions.values() {
             ok &= seen.insert(format!("fn {}.{}{:?}", f.schema, f.name, f.input_types()));
+        }
+        // The types and functions of installed extensions live in the extension's schema.
+        let ext = extension_objects(self);
+        for (schema, name) in &ext.types {
+            ok &= add(&mut types, schema, name);
+        }
+        for (schema, name, args) in &ext.functions {
+            ok &= seen.insert(format!("fn {schema}.{name}{args:?}"));
         }
         for s in self.statistics.values() {
             ok &= seen.insert(format!("stat {}.{}", s.schema, s.name));

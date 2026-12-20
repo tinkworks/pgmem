@@ -261,7 +261,7 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
-            Node::Func { name, args, syntax, variadic, .. } => self.func(name, args, *syntax, *variadic),
+            Node::Func { name, schema, args, syntax, variadic, .. } => self.func(schema.as_deref(), name, args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
                     self.expr(arg, false);
@@ -414,7 +414,7 @@ impl<'a> Printer<'a> {
         self.push(&format!("::{}", format_type(ty, typmod)));
     }
 
-    fn func(&mut self, name: &str, args: &[Node], syntax: Syntax, variadic: bool) {
+    fn func(&mut self, schema: Option<&str>, name: &str, args: &[Node], syntax: Syntax, variadic: bool) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
                 self.push(&format!("EXTRACT({} FROM ", quote_ident(field)));
@@ -470,7 +470,10 @@ impl<'a> Printer<'a> {
                 self.push(")");
             }
             _ => {
-                self.push(&format!("{}(", quote_ident(name)));
+                match schema {
+                    Some(s) => self.push(&format!("{}.{}(", quote_ident(s), quote_ident(name))),
+                    None => self.push(&format!("{}(", quote_ident(name))),
+                }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.push(", ");

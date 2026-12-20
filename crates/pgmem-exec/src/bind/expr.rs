@@ -1110,11 +1110,22 @@ impl Binder<'_> {
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
-            // Another schema: only user functions live there.
+            // Another schema: user functions, and an extension's builtin functions in the
+            // schema the extension was installed in.
             _ => {
                 let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-                return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
+                if let Some(b) = self.bind_user_call(f, bound, ctx)? {
+                    return Ok(b);
+                }
+                if let [schema, name] = f.name.0.as_slice()
+                    && crate::extensions::function_in_schema(self.catalog, schema, name, &types)
+                {
+                    let mut unqualified = f.clone();
+                    unqualified.name = ir::ObjectName(vec![name.clone()]);
+                    return self.bind_function(&unqualified, ctx);
+                }
+                return Err(funcs::no_function(&f.name.to_string(), &types));
             }
         };
         if name == "grouping" && f.name.0.len() == 1 {

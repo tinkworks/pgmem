@@ -92,6 +92,8 @@ pub struct Registry {
     /// Enum labels the running transaction added that it may not use yet (Postgres'
     /// `uncommitted_enum_values`, see [`check_safe_enum_use`]).
     uncommitted_enum_values: HashSet<u32>,
+    /// Where the installed extensions that provide a builtin type keep it: `typname` → schema.
+    extension_types: HashMap<&'static str, String>,
 }
 
 impl Registry {
@@ -110,6 +112,13 @@ impl Registry {
     #[must_use]
     pub fn with_uncommitted_enum_values(mut self, labels: impl IntoIterator<Item = u32>) -> Registry {
         self.uncommitted_enum_values.extend(labels);
+        self
+    }
+
+    /// Records the schema of an installed extension's builtin type (`citext`, `hstore`).
+    #[must_use]
+    pub fn with_extension_types(mut self, types: impl IntoIterator<Item = (&'static str, String)>) -> Registry {
+        self.extension_types.extend(types);
         self
     }
 
@@ -175,7 +184,27 @@ pub fn type_name(oid: u32) -> String {
     if type_visible(&t) { quote_ident(&t.name) } else { format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name)) }
 }
 
-fn type_visible(t: &UserType) -> bool {
+/// `format_type`'s name for a builtin type an extension provides: schema-qualified when the
+/// extension's schema is not on the search path (or another type of that name comes first).
+/// A type whose extension is not installed prints bare.
+pub fn extension_type_name(typname: &'static str) -> String {
+    let Some(schema) = crate::context::with_types(|r| r.extension_types.get(typname).cloned()) else { return typname.to_owned() };
+    let visible = crate::context::with_types(|r| {
+        for s in search_schemas() {
+            if s == schema {
+                return true;
+            }
+            if r.types.values().any(|x| x.schema == s && x.name == typname) {
+                return false;
+            }
+        }
+        false
+    });
+    if visible { typname.to_owned() } else { format!("{}.{typname}", quote_ident(&schema)) }
+}
+
+/// The schemas an unqualified type name is looked up in, in order.
+fn search_schemas() -> Vec<String> {
     let path = crate::context::search_path();
     let mut schemas: Vec<String> = Vec::new();
     if let Some(temp) = &path.temp_schema {
@@ -191,6 +220,11 @@ fn type_visible(t: &UserType) -> bool {
             other => other.to_owned(),
         });
     }
+    schemas
+}
+
+fn type_visible(t: &UserType) -> bool {
+    let schemas = search_schemas();
     crate::context::with_types(|reg| {
         for s in &schemas {
             if s == "pg_catalog" {

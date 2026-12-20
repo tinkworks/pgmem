@@ -17,6 +17,7 @@ mod arraynames;
 mod extmembers;
 mod inherit;
 mod merge;
+pub use merge::{EXTENSION_PROCS, EXTENSION_TYPE_NAMES};
 mod partitions;
 mod policies;
 mod roles;
@@ -934,6 +935,12 @@ impl Catalog {
                     set(&mut v);
                     map.insert(QualName::new(new, &k.name), Arc::new(v));
                 }
+            }
+        }
+        // An extension installed in the schema follows it.
+        for e in self.extensions.values_mut() {
+            if e.schema == old {
+                e.schema = new.to_owned();
             }
         }
         moved(&mut self.tables, old, new, |t: &mut TableDef| t.schema = new.to_owned());

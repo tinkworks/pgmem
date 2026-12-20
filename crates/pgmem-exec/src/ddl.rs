@@ -979,7 +979,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         ObjectType::MaterializedView => "MATERIALIZED VIEW",
         ObjectType::Index => "INDEX",
         ObjectType::Sequence => "SEQUENCE",
-        ObjectType::Schema => return drop_schemas(d, txn),
+        ObjectType::Schema => return drop_schemas(d, txn, env, state),
         ObjectType::Extension => return Ok(tag("DROP EXTENSION")),
         ObjectType::Type | ObjectType::Domain => return Err(SqlError::internal("DROP TYPE is handled by typeddl")),
         ObjectType::Function => return Err(SqlError::feature_not_supported("DROP FUNCTION is not supported by pgmem")),
@@ -1336,12 +1336,15 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
         let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
         found.push((f.oid, format!("function {}({args})", qual(&f.name))));
     }
+    for e in cat.extensions().filter(|e| e.schema == schema) {
+        found.push((e.oid, format!("extension {}", e.name)));
+    }
     // PostgreSQL reports dependents in creation (OID) order.
     found.sort_by_key(|(oid, _)| *oid);
     found.into_iter().map(|(_, m)| m).collect()
 }
 
-fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
+fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
     for name in &d.names {
         let schema = name.base().to_owned();
@@ -1367,6 +1370,11 @@ fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
             if !d.cascade {
                 let detail: Vec<String> = members.iter().map(|m| format!("{m} depends on schema {schema}")).collect();
                 return Err(dependents_error("schema", &schema, detail.join("\n")));
+            }
+            // Extensions installed in the schema go first, with what depends on them.
+            let exts: Vec<String> = txn.catalog().extensions().filter(|e| e.schema == schema).map(|e| e.name.clone()).collect();
+            for n in &exts {
+                crate::extensions::drop_extension(std::slice::from_ref(n), false, true, txn, env, state)?;
             }
             drop_schema_contents(txn, &schema);
             notices.push(cascade_notice(&members));

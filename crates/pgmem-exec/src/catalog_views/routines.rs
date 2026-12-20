@@ -84,6 +84,41 @@ fn oid_array(oids: impl Iterator<Item = u32>) -> Value {
 pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(super::pg_catalog::PG_PROC);
+    let extension_rows = crate::extensions::extension_procs().iter().filter_map(|p| {
+        let schema = m.catalog.extension(p.extension)?.schema.clone();
+        let has_out = !p.all_args.is_empty();
+        let chars = |s: &str| Value::Array(s.chars().map(|c| Value::Text(c.to_string())).collect());
+        Some(s.row(vec![
+            ("oid", oid(p.oid)),
+            ("proname", name(p.name)),
+            ("pronamespace", oid(m.namespace(&schema))),
+            ("proowner", oid(super::model::SUPERUSER_OID)),
+            ("prolang", oid(p.language)),
+            ("procost", Value::Float4(p.cost)),
+            ("prorows", Value::Float4(p.rows)),
+            ("provariadic", oid(0)),
+            ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
+            ("prokind", ch(p.kind)),
+            ("prosecdef", boolean(false)),
+            ("proleakproof", boolean(p.leakproof)),
+            ("proisstrict", boolean(p.strict)),
+            ("proretset", boolean(p.returns_set)),
+            ("provolatile", ch(p.volatility)),
+            ("proparallel", ch(p.parallel)),
+            ("pronargs", int2(p.args.len())),
+            ("pronargdefaults", int2(0)),
+            ("prorettype", oid(p.ret)),
+            ("proargtypes", Value::Array(p.args.iter().map(|a| Value::Oid(*a)).collect())),
+            ("proallargtypes", if has_out { oid_array(p.all_args.iter().copied()) } else { Value::Null }),
+            ("proargmodes", if has_out { chars(p.modes) } else { Value::Null }),
+            (
+                "proargnames",
+                if p.names.is_empty() { Value::Null } else { Value::Array(p.names.iter().map(|n| Value::Text((*n).to_owned())).collect()) },
+            ),
+            ("prosrc", txt(p.src.to_owned())),
+            ("probin", if p.bin.is_empty() { Value::Null } else { txt(p.bin.to_owned()) }),
+        ]))
+    });
     Ok(m.catalog
         .functions()
         .map(|f| {
@@ -140,6 +175,7 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("prosrc", txt(f.body.clone())),
             ])
         })
+        .chain(extension_rows)
         .collect())
 }
 

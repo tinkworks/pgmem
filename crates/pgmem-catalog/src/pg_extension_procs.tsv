@@ -1,0 +1,177 @@
+citext	citext	f	i	s	true	false	false	12	1	0	90100	1042				rtrim1	
+citext	citext	f	i	s	true	false	false	12	1	0	90100	16				booltext	
+citext	citext	f	i	s	true	false	false	12	1	0	90100	869				network_show	
+citext	citext_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_cmp	$libdir/citext
+citext	citext_eq	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_eq	$libdir/citext
+citext	citext_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_ge	$libdir/citext
+citext	citext_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_gt	$libdir/citext
+citext	citext_hash	f	i	s	true	false	false	13	1	0	23	90100				citext_hash	$libdir/citext
+citext	citext_hash_extended	f	i	s	true	false	false	13	1	0	20	90100 20				citext_hash_extended	$libdir/citext
+citext	citext_larger	f	i	s	true	false	false	13	1	0	90100	90100 90100				citext_larger	$libdir/citext
+citext	citext_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_le	$libdir/citext
+citext	citext_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_lt	$libdir/citext
+citext	citext_ne	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_ne	$libdir/citext
+citext	citext_pattern_cmp	f	i	s	true	false	false	13	1	0	23	90100 90100				citext_pattern_cmp	$libdir/citext
+citext	citext_pattern_ge	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_ge	$libdir/citext
+citext	citext_pattern_gt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_gt	$libdir/citext
+citext	citext_pattern_le	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_le	$libdir/citext
+citext	citext_pattern_lt	f	i	s	true	false	false	13	1	0	16	90100 90100				citext_pattern_lt	$libdir/citext
+citext	citext_smaller	f	i	s	true	false	false	13	1	0	90100	90100 90100				citext_smaller	$libdir/citext
+citext	citextin	f	i	s	true	false	false	12	1	0	90100	2275				textin	
+citext	citextout	f	i	s	true	false	false	12	1	0	2275	90100				textout	
+citext	citextrecv	f	s	s	true	false	false	12	1	0	90100	2281				textrecv	
+citext	citextsend	f	s	s	true	false	false	12	1	0	17	90100				textsend	
+citext	max	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy	
+citext	min	a	i	s	false	false	false	12	1	0	90100	90100				aggregate_dummy	
+citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern		
+citext	regexp_match	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags		
+citext	regexp_matches	f	i	s	true	false	true	14	100	1	1009	90100 90100			string pattern		
+citext	regexp_matches	f	i	s	true	false	true	14	100	10	1009	90100 90100 25			string pattern flags		
+citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25			string pattern replacement		
+citext	regexp_replace	f	i	s	true	false	false	14	100	0	25	90100 90100 25 25			string pattern replacement flags		
+citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100			string pattern		
+citext	regexp_split_to_array	f	i	s	true	false	false	14	100	0	1009	90100 90100 25			string pattern flags		
+citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100			string pattern		
+citext	regexp_split_to_table	f	i	s	true	false	true	14	100	1000	25	90100 90100 25			string pattern flags		
+citext	replace	f	i	s	true	false	false	14	100	0	25	90100 90100 90100					
+citext	split_part	f	i	s	true	false	false	14	100	0	25	90100 90100 23					
+citext	strpos	f	i	s	true	false	false	14	100	0	23	90100 90100					
+citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticlike	
+citext	texticlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticlike	
+citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 25				texticnlike	
+citext	texticnlike	f	i	s	true	false	false	12	1	0	16	90100 90100				texticnlike	
+citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexeq	
+citext	texticregexeq	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexeq	
+citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 25				texticregexne	
+citext	texticregexne	f	i	s	true	false	false	12	1	0	16	90100 90100				texticregexne	
+citext	translate	f	i	s	true	false	false	14	100	0	25	90100 90100 25					
+hstore	akeys	f	i	s	true	false	false	13	1	0	1009	90102				hstore_akeys	$libdir/hstore
+hstore	avals	f	i	s	true	false	false	13	1	0	1009	90102				hstore_avals	$libdir/hstore
+hstore	defined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_delete_array	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 25				hstore_delete	$libdir/hstore
+hstore	delete	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_delete_hstore	$libdir/hstore
+hstore	each	f	i	s	true	false	true	13	1	1000	2249	90102	90102 25 25	ioo	hs key value	hstore_each	$libdir/hstore
+hstore	exist	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
+hstore	exists_all	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_all	$libdir/hstore
+hstore	exists_any	f	i	s	true	false	false	13	1	0	16	90102 1009				hstore_exists_any	$libdir/hstore
+hstore	fetchval	f	i	s	true	false	false	13	1	0	25	90102 25				hstore_fetchval	$libdir/hstore
+hstore	ghstore_compress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_compress	$libdir/hstore
+hstore	ghstore_consistent	f	i	s	true	false	false	13	1	0	16	2281 90102 21 26 2281				ghstore_consistent	$libdir/hstore
+hstore	ghstore_decompress	f	i	s	true	false	false	13	1	0	2281	2281				ghstore_decompress	$libdir/hstore
+hstore	ghstore_options	f	i	s	false	false	false	13	1	0	2278	2281				ghstore_options	$libdir/hstore
+hstore	ghstore_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				ghstore_penalty	$libdir/hstore
+hstore	ghstore_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				ghstore_picksplit	$libdir/hstore
+hstore	gin_consistent_hstore	f	i	s	true	false	false	13	1	0	16	2281 21 90102 23 2281 2281				gin_consistent_hstore	$libdir/hstore
+hstore	gin_extract_hstore	f	i	s	true	false	false	13	1	0	2281	90102 2281				gin_extract_hstore	$libdir/hstore
+hstore	gin_extract_hstore_query	f	i	s	true	false	false	13	1	0	2281	90102 2281 21 2281 2281				gin_extract_hstore_query	$libdir/hstore
+hstore	hs_concat	f	i	s	true	false	false	13	1	0	90102	90102 90102				hstore_concat	$libdir/hstore
+hstore	hs_contained	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contained	$libdir/hstore
+hstore	hs_contains	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_contains	$libdir/hstore
+hstore	hstore	f	i	s	true	false	false	13	1	0	90102	1009				hstore_from_array	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	1009 1009				hstore_from_arrays	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	2249				hstore_from_record	$libdir/hstore
+hstore	hstore	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
+hstore	hstore_cmp	f	i	s	true	false	false	13	1	0	23	90102 90102				hstore_cmp	$libdir/hstore
+hstore	hstore_eq	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_eq	$libdir/hstore
+hstore	hstore_ge	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ge	$libdir/hstore
+hstore	hstore_gt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_gt	$libdir/hstore
+hstore	hstore_hash	f	i	s	true	false	false	13	1	0	23	90102				hstore_hash	$libdir/hstore
+hstore	hstore_hash_extended	f	i	s	true	false	false	13	1	0	20	90102 20				hstore_hash_extended	$libdir/hstore
+hstore	hstore_in	f	i	s	true	false	false	13	1	0	90102	2275				hstore_in	$libdir/hstore
+hstore	hstore_le	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_le	$libdir/hstore
+hstore	hstore_lt	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_lt	$libdir/hstore
+hstore	hstore_ne	f	i	s	true	false	false	13	1	0	16	90102 90102				hstore_ne	$libdir/hstore
+hstore	hstore_out	f	i	s	true	false	false	13	1	0	2275	90102				hstore_out	$libdir/hstore
+hstore	hstore_recv	f	i	s	true	false	false	13	1	0	90102	2281				hstore_recv	$libdir/hstore
+hstore	hstore_send	f	i	s	true	false	false	13	1	0	17	90102				hstore_send	$libdir/hstore
+hstore	hstore_subscript_handler	f	i	s	true	false	false	13	1	0	2281	2281				hstore_subscript_handler	$libdir/hstore
+hstore	hstore_to_array	f	i	s	true	false	false	13	1	0	1009	90102				hstore_to_array	$libdir/hstore
+hstore	hstore_to_json	f	i	s	true	false	false	13	1	0	114	90102				hstore_to_json	$libdir/hstore
+hstore	hstore_to_json_loose	f	i	s	true	false	false	13	1	0	114	90102				hstore_to_json_loose	$libdir/hstore
+hstore	hstore_to_jsonb	f	i	s	true	false	false	13	1	0	3802	90102				hstore_to_jsonb	$libdir/hstore
+hstore	hstore_to_jsonb_loose	f	i	s	true	false	false	13	1	0	3802	90102				hstore_to_jsonb_loose	$libdir/hstore
+hstore	hstore_to_matrix	f	i	s	true	false	false	13	1	0	1009	90102				hstore_to_matrix	$libdir/hstore
+hstore	hstore_version_diag	f	i	s	true	false	false	13	1	0	23	90102				hstore_version_diag	$libdir/hstore
+hstore	isdefined	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_defined	$libdir/hstore
+hstore	isexists	f	i	s	true	false	false	13	1	0	16	90102 25				hstore_exists	$libdir/hstore
+hstore	populate_record	f	i	s	false	false	false	13	1	0	2283	2283 90102				hstore_populate_record	$libdir/hstore
+hstore	skeys	f	i	s	true	false	true	13	1	1000	25	90102				hstore_skeys	$libdir/hstore
+hstore	slice	f	i	s	true	false	false	13	1	0	90102	90102 1009				hstore_slice_to_hstore	$libdir/hstore
+hstore	slice_array	f	i	s	true	false	false	13	1	0	1009	90102 1009				hstore_slice_to_array	$libdir/hstore
+hstore	svals	f	i	s	true	false	true	13	1	1000	25	90102				hstore_svals	$libdir/hstore
+hstore	tconvert	f	i	s	false	false	false	13	1	0	90102	25 25				hstore_from_text	$libdir/hstore
+pg_trgm	gin_extract_query_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281 21 2281 2281 2281 2281				gin_extract_query_trgm	$libdir/pg_trgm
+pg_trgm	gin_extract_value_trgm	f	i	s	true	false	false	13	1	0	2281	25 2281				gin_extract_value_trgm	$libdir/pg_trgm
+pg_trgm	gin_trgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 21 25 23 2281 2281 2281 2281				gin_trgm_consistent	$libdir/pg_trgm
+pg_trgm	gin_trgm_triconsistent	f	i	s	true	false	false	13	1	0	18	2281 21 25 23 2281 2281 2281				gin_trgm_triconsistent	$libdir/pg_trgm
+pg_trgm	gtrgm_compress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_compress	$libdir/pg_trgm
+pg_trgm	gtrgm_consistent	f	i	s	true	false	false	13	1	0	16	2281 25 21 26 2281				gtrgm_consistent	$libdir/pg_trgm
+pg_trgm	gtrgm_decompress	f	i	s	true	false	false	13	1	0	2281	2281				gtrgm_decompress	$libdir/pg_trgm
+pg_trgm	gtrgm_distance	f	i	s	true	false	false	13	1	0	701	2281 25 21 26 2281				gtrgm_distance	$libdir/pg_trgm
+pg_trgm	gtrgm_options	f	i	s	false	false	false	13	1	0	2278	2281				gtrgm_options	$libdir/pg_trgm
+pg_trgm	gtrgm_penalty	f	i	s	true	false	false	13	1	0	2281	2281 2281 2281				gtrgm_penalty	$libdir/pg_trgm
+pg_trgm	gtrgm_picksplit	f	i	s	true	false	false	13	1	0	2281	2281 2281				gtrgm_picksplit	$libdir/pg_trgm
+pg_trgm	set_limit	f	v	u	true	false	false	13	1	0	700	700				set_limit	$libdir/pg_trgm
+pg_trgm	show_limit	f	s	s	true	false	false	13	1	0	700					show_limit	$libdir/pg_trgm
+pg_trgm	show_trgm	f	i	s	true	false	false	13	1	0	1009	25				show_trgm	$libdir/pg_trgm
+pg_trgm	similarity	f	i	s	true	false	false	13	1	0	700	25 25				similarity	$libdir/pg_trgm
+pg_trgm	similarity_dist	f	i	s	true	false	false	13	1	0	700	25 25				similarity_dist	$libdir/pg_trgm
+pg_trgm	similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				similarity_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_commutator_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_commutator_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				strict_word_similarity_dist_op	$libdir/pg_trgm
+pg_trgm	strict_word_similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				strict_word_similarity_op	$libdir/pg_trgm
+pg_trgm	word_similarity	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity	$libdir/pg_trgm
+pg_trgm	word_similarity_commutator_op	f	s	s	true	false	false	13	1	0	16	25 25				word_similarity_commutator_op	$libdir/pg_trgm
+pg_trgm	word_similarity_dist_commutator_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_commutator_op	$libdir/pg_trgm
+pg_trgm	word_similarity_dist_op	f	i	s	true	false	false	13	1	0	700	25 25				word_similarity_dist_op	$libdir/pg_trgm
+pg_trgm	word_similarity_op	f	s	s	true	false	false	13	1	0	16	25 25				word_similarity_op	$libdir/pg_trgm
+pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17				pg_armor	$libdir/pgcrypto
+pgcrypto	armor	f	i	s	true	false	false	13	1	0	25	17 1009 1009				pg_armor	$libdir/pgcrypto
+pgcrypto	crypt	f	i	s	true	false	false	13	1	0	25	25 25				pg_crypt	$libdir/pgcrypto
+pgcrypto	dearmor	f	i	s	true	false	false	13	1	0	17	25				pg_dearmor	$libdir/pgcrypto
+pgcrypto	decrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_decrypt	$libdir/pgcrypto
+pgcrypto	decrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_decrypt_iv	$libdir/pgcrypto
+pgcrypto	digest	f	i	s	true	false	false	13	1	0	17	17 25				pg_digest	$libdir/pgcrypto
+pgcrypto	digest	f	i	s	true	false	false	13	1	0	17	25 25				pg_digest	$libdir/pgcrypto
+pgcrypto	encrypt	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_encrypt	$libdir/pgcrypto
+pgcrypto	encrypt_iv	f	i	s	true	false	false	13	1	0	17	17 17 17 25				pg_encrypt_iv	$libdir/pgcrypto
+pgcrypto	fips_mode	f	v	s	true	false	false	13	1	0	16					pg_check_fipsmode	$libdir/pgcrypto
+pgcrypto	gen_random_bytes	f	v	s	true	false	false	13	1	0	17	23				pg_random_bytes	$libdir/pgcrypto
+pgcrypto	gen_random_uuid	f	v	s	false	false	false	13	1	0	2950					pg_random_uuid	$libdir/pgcrypto
+pgcrypto	gen_salt	f	v	s	true	false	false	13	1	0	25	25				pg_gen_salt	$libdir/pgcrypto
+pgcrypto	gen_salt	f	v	s	true	false	false	13	1	0	25	25 23				pg_gen_salt_rounds	$libdir/pgcrypto
+pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	17 17 25				pg_hmac	$libdir/pgcrypto
+pgcrypto	hmac	f	i	s	true	false	false	13	1	0	17	25 25 25				pg_hmac	$libdir/pgcrypto
+pgcrypto	pgp_armor_headers	f	i	s	true	false	true	13	1	1000	2249	25	25 25 25	ioo	 key value	pgp_armor_headers	$libdir/pgcrypto
+pgcrypto	pgp_key_id	f	i	s	true	false	false	13	1	0	25	17				pgp_key_id_w	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt	f	i	s	true	false	false	13	1	0	25	17 17 25 25				pgp_pub_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 17 25 25				pgp_pub_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17				pgp_pub_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt	f	v	s	true	false	false	13	1	0	17	25 17 25				pgp_pub_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17				pgp_pub_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_pub_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 17 25				pgp_pub_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25				pgp_sym_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt	f	i	s	true	false	false	13	1	0	25	17 25 25				pgp_sym_decrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_decrypt_bytea	f	i	s	true	false	false	13	1	0	17	17 25 25				pgp_sym_decrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_encrypt	f	v	s	true	false	false	13	1	0	17	25 25				pgp_sym_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_encrypt	f	v	s	true	false	false	13	1	0	17	25 25 25				pgp_sym_encrypt_text	$libdir/pgcrypto
+pgcrypto	pgp_sym_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 25				pgp_sym_encrypt_bytea	$libdir/pgcrypto
+pgcrypto	pgp_sym_encrypt_bytea	f	v	s	true	false	false	13	1	0	17	17 25 25				pgp_sym_encrypt_bytea	$libdir/pgcrypto
+uuid-ossp	uuid_generate_v1	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v1	$libdir/uuid-ossp
+uuid-ossp	uuid_generate_v1mc	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v1mc	$libdir/uuid-ossp
+uuid-ossp	uuid_generate_v3	f	i	s	true	false	false	13	1	0	2950	2950 25			namespace name	uuid_generate_v3	$libdir/uuid-ossp
+uuid-ossp	uuid_generate_v4	f	v	s	true	false	false	13	1	0	2950					uuid_generate_v4	$libdir/uuid-ossp
+uuid-ossp	uuid_generate_v5	f	i	s	true	false	false	13	1	0	2950	2950 25			namespace name	uuid_generate_v5	$libdir/uuid-ossp
+uuid-ossp	uuid_nil	f	i	s	true	false	false	13	1	0	2950					uuid_nil	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_dns	f	i	s	true	false	false	13	1	0	2950					uuid_ns_dns	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_oid	f	i	s	true	false	false	13	1	0	2950					uuid_ns_oid	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_url	f	i	s	true	false	false	13	1	0	2950					uuid_ns_url	$libdir/uuid-ossp
+uuid-ossp	uuid_ns_x500	f	i	s	true	false	false	13	1	0	2950					uuid_ns_x500	$libdir/uuid-ossp
