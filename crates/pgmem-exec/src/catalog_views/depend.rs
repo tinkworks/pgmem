@@ -15,8 +15,8 @@ use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
-    ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart,
-    Relation, TableDef, TypeDefKind, ViewDef,
+    ArgMode, Catalog, ColumnDef, ConstraintKind, ExtMemberClass, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID,
+    PartitionKeyPart, Relation, TableDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type, Value};
@@ -727,6 +727,36 @@ fn routine_deps(m: &Model, d: &mut Deps) {
     for e in catalog.extensions() {
         d.namespace(Addr(EXTENSION_CLASS_OID, e.oid, 0), m.namespace(&e.schema));
     }
+    extension_deps(m, d);
+}
+
+/// The objects that belong to an extension depend on it with deptype `e`: those `ALTER EXTENSION
+/// ... ADD` attached, and the types and functions pgmem provides for an installed extension.
+fn extension_deps(m: &Model, d: &mut Deps) {
+    let catalog = m.catalog;
+    for member in catalog.extension_members() {
+        let class = match member.class {
+            ExtMemberClass::Relation => CLASS_CLASS_OID,
+            ExtMemberClass::Function => PROC_CLASS_OID,
+            ExtMemberClass::Type => TYPE_CLASS_OID,
+            ExtMemberClass::Schema => NAMESPACE_CLASS_OID,
+        };
+        d.add(Addr(class, member.oid, 0), Addr(EXTENSION_CLASS_OID, member.ext, 0), 'e');
+    }
+    for (ext, _, o) in crate::extensions::EXTENSION_TYPES {
+        let Some(e) = catalog.extension(ext) else { continue };
+        let (ty, array, owner) = (Addr(TYPE_CLASS_OID, *o, 0), Addr(TYPE_CLASS_OID, o + 1, 0), Addr(EXTENSION_CLASS_OID, e.oid, 0));
+        d.namespace(ty, m.namespace(&e.schema));
+        d.add(ty, owner, 'e');
+        d.add(array, owner, 'e');
+        d.add(array, ty, 'i');
+    }
+    for p in crate::extensions::extension_procs() {
+        let Some(e) = catalog.extension(p.extension) else { continue };
+        let me = Addr(PROC_CLASS_OID, p.oid, 0);
+        d.namespace(me, m.namespace(&e.schema));
+        d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');
+    }
 }
 
 fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
@@ -916,6 +946,13 @@ fn type_info(catalog: &Catalog, o: Oid) -> Option<TypeInfo> {
             TypeInfo { schema: r.schema, typname: r.name, short, full }
         });
     }
+    if let Some((typname, schema, array)) = crate::extensions::type_by_oid(catalog, o) {
+        let suffix = if array { "[]" } else { "" };
+        let full = format!("{}{suffix}", qualified(&schema, typname));
+        let short = if crate::extensions::schema_visible(catalog, &schema) { format!("{typname}{suffix}") } else { full.clone() };
+        let typname = if array { format!("_{typname}") } else { typname.to_owned() };
+        return Some(TypeInfo { schema, typname, short, full });
+    }
     let (typname, formatted) = builtin_type_names(catalog, o)?;
     let full = builtin_qualified(&typname, &formatted);
     Some(TypeInfo { schema: "pg_catalog".to_owned(), typname, short: formatted, full })
@@ -981,6 +1018,11 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
             args,
             procedure: f.procedure,
         });
+    }
+    if let Some(p) = crate::extensions::extension_procs().iter().find(|p| p.oid == o) {
+        let schema = m.catalog.extension(p.extension)?.schema.clone();
+        let visible = crate::extensions::schema_visible(m.catalog, &schema);
+        return Some(ProcInfo { schema, name: p.name.to_owned(), visible, args: p.args.clone(), procedure: p.kind == 'p' });
     }
     let p = super::builtin_procs().iter().find(|p| p.oid == o)?;
     Some(ProcInfo { schema: "pg_catalog".to_owned(), name: p.name.to_owned(), visible: true, args: p.args.clone(), procedure: false })

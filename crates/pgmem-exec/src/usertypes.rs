@@ -25,7 +25,14 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
             kind: UserKind::Composite { fields, relid: t.oid },
         })
     });
-    Arc::new(Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()))
+    let extension_types = crate::extensions::EXTENSION_TYPES
+        .iter()
+        .filter_map(|(ext, typname, _)| catalog.extension(ext).map(|e| (*typname, e.schema.clone())));
+    Arc::new(
+        Registry::new(user.chain(rows))
+            .with_uncommitted_enum_values(uncommitted_enum_values.iter().copied())
+            .with_extension_types(extension_types),
+    )
 }
 
 /// A user type (or a table's row type) by possibly qualified name, through the search path.
@@ -34,6 +41,9 @@ pub fn lookup_type(catalog: &Catalog, name: &pgmem_ir::ObjectName) -> SqlResult<
 }
 
 fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
+    if let Some(t) = crate::extensions::type_in_schema(catalog, schema, name) {
+        return Some(t);
+    }
     if let Some(t) = catalog.type_by_name(schema, name) {
         return Some(t.as_type());
     }

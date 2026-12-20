@@ -403,6 +403,8 @@ impl Type {
         match self {
             Type::Array(elem) => format!("{}[]", elem.name()),
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::type_name(*o),
+            Type::CiText => usertype::extension_type_name("citext"),
+            Type::HStore => usertype::extension_type_name("hstore"),
             Type::Range(_) | Type::Multirange(_) => self.typname(),
             other => other.scalar_name().to_owned(),
         }

@@ -235,6 +235,21 @@ fn functions_named(parts: &[String], catalog: &Catalog) -> Vec<(u32, Vec<u32>)> 
         .iter()
         .map(|f| (f.oid, f.input_types().iter().map(Type::oid).collect()))
         .collect();
+    let ext_schema_and_name = match parts {
+        [n] => Some((None, n)),
+        [s, n] => Some((Some(s), n)),
+        _ => None,
+    };
+    if let Some((schema, n)) = ext_schema_and_name {
+        out.extend(
+            crate::extensions::installed_procs(catalog, n)
+                .filter(|(_, s)| match schema {
+                    Some(q) => q == s,
+                    None => crate::extensions::schema_visible(catalog, s),
+                })
+                .map(|(p, _)| (p.oid, p.args.clone())),
+        );
+    }
     let builtin = match parts {
         [n] => Some(n),
         [schema, n] if schema == "pg_catalog" => Some(n),
@@ -308,6 +323,7 @@ fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
 fn proc_name(catalog: &Catalog, oid: u32) -> Option<String> {
     let (schema, name) = match catalog.function_by_oid(oid) {
         Some(f) => (f.schema.clone(), f.name.clone()),
+        None if let Some((p, schema)) = crate::extensions::proc_by_oid(catalog, oid) => (schema, p.name.to_owned()),
         None => (PG_CATALOG.to_owned(), crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?.name.to_owned()),
     };
     let unique = matches!(path_candidates(catalog, &name).as_slice(), [(only, _)] if *only == oid);
@@ -329,6 +345,11 @@ fn path_candidates(catalog: &Catalog, name: &str) -> Vec<(u32, Vec<u32>)> {
                 .functions()
                 .filter(|f| f.schema == s && f.name == name)
                 .map(|f| (f.oid, f.input_types().iter().map(Type::oid).collect()))
+                .chain(
+                    crate::extensions::installed_procs(catalog, name)
+                        .filter(|(_, schema)| *schema == s)
+                        .map(|(p, _)| (p.oid, p.args.clone())),
+                )
                 .collect(),
         };
         for c in found {
@@ -348,6 +369,14 @@ fn procedure_name(catalog: &Catalog, oid: u32) -> Option<String> {
             let visible = catalog.function_visible(f, &crate::catalog_views::builtin_function_exists);
             let name = if visible { quote_ident(&f.name) } else { format!("{}.{}", quote_ident(&f.schema), quote_ident(&f.name)) };
             (name, f.input_types().iter().map(Type::oid).collect::<Vec<_>>())
+        }
+        None if let Some((p, schema)) = crate::extensions::proc_by_oid(catalog, oid) => {
+            let name = if crate::extensions::schema_visible(catalog, &schema) {
+                quote_ident(p.name)
+            } else {
+                format!("{}.{}", quote_ident(&schema), quote_ident(p.name))
+            };
+            (name, p.args.clone())
         }
         None => {
             let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
