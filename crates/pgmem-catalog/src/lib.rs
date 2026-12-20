@@ -11,10 +11,12 @@ use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 mod arraynames;
 mod extmembers;
 mod inherit;
+mod merge;
 mod partitions;
 mod policies;
 mod roles;
@@ -801,7 +803,10 @@ pub struct Catalog {
     index_parents: BTreeMap<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
     array_names: BTreeMap<Oid, String>,
-    next_oid: Oid,
+    /// The next OID to hand out, shared by every copy of the catalog (transactions' working
+    /// copies included) so two open transactions never give different objects the same OID.
+    /// A rollback does not give its OIDs back, as in Postgres.
+    next_oid: Arc<AtomicU32>,
 }
 
 impl Default for Catalog {
@@ -853,17 +858,19 @@ impl Catalog {
             row_security: BTreeMap::new(),
             index_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
-            next_oid: FIRST_USER_OID,
+            next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         }
     }
 
-    pub fn alloc_oid(&mut self) -> Oid {
-        if self.next_oid < FIRST_USER_OID {
-            self.next_oid = FIRST_USER_OID;
-        }
-        let oid = self.next_oid;
-        self.next_oid += 1;
-        oid
+    pub fn alloc_oid(&self) -> Oid {
+        self.next_oid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A copy whose OID counter is independent of the original's (a forked database).
+    pub fn with_own_oid_counter(&self) -> Catalog {
+        let mut copy = self.clone();
+        copy.next_oid = Arc::new(AtomicU32::new(self.next_oid.load(Ordering::Relaxed)));
+        copy
     }
 
     // -----------------------------------------------------------------------------------------

@@ -986,6 +986,7 @@ impl Session {
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
+        claim_created_name(stmt, &catalog, txn)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
         let locker = txn.locker();
         for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
@@ -1903,4 +1904,23 @@ impl Drop for Session {
         self.db.activity().remove(self.backend_pid);
         self.db.session_ended();
     }
+}
+
+/// A second creator of a relation name another open transaction is creating waits for it to
+/// end, as Postgres does on the unique index of `pg_type` / `pg_class`: if the first one
+/// committed, it fails with 23505 (the name is only visible to its snapshot after the wait);
+/// if it rolled back, the statement goes on.
+fn claim_created_name(stmt: &Statement, catalog: &pgmem_catalog::Catalog, txn: &mut Txn) -> SqlResult<()> {
+    let Some((schema, name, constraint)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
+    let key = vec![Value::Text(format!("{schema}.{name}")).group_key()];
+    if !txn.claim_keys(0, vec![(constraint.to_owned(), key)])? {
+        return Ok(());
+    }
+    if txn.committed_catalog().relation(&schema, &name).is_none() {
+        return Ok(());
+    }
+    let oid = catalog.namespace_oid(&schema).unwrap_or(0);
+    let columns = if constraint.starts_with("pg_type") { "(typname, typnamespace)" } else { "(relname, relnamespace)" };
+    Err(SqlError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{constraint}\""))
+        .with_detail(format!("Key {columns}=({name}, {oid}) already exists.")))
 }

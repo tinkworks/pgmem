@@ -227,6 +227,23 @@ impl Locks<'_> {
     }
 }
 
+/// The schema and name of the relation a `CREATE TABLE`, `CREATE VIEW` or `CREATE SEQUENCE`
+/// creates: what Postgres' `pg_class` / `pg_type` unique indexes serialize, so a second
+/// creator of the same name waits for the first to end.
+pub fn created_name(stmt: &Statement, catalog: &Catalog) -> Option<(String, String, &'static str)> {
+    let (name, constraint) = match stmt {
+        Statement::CreateTable(ct) => (&ct.name, "pg_type_typname_nsp_index"),
+        Statement::CreateView(cv) => (&cv.name, "pg_type_typname_nsp_index"),
+        Statement::CreateSequence(cs) => (&cs.name, "pg_class_relname_nsp_index"),
+        _ => return None,
+    };
+    let schema = match name.0.as_slice() {
+        [_] => catalog.creation_schema(name).ok()?,
+        _ => catalog.target_schema(name.schema()?, name.base()).ok()?,
+    };
+    Some((schema, name.base().to_owned(), constraint))
+}
+
 /// The locks on relations a statement created: ACCESS EXCLUSIVE on each, and an index
 /// build's SHARE lock on its table.
 pub fn created_locks(stmt: &Statement, before: &Catalog, after: &Catalog) -> Vec<(Oid, TableLockMode)> {

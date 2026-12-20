@@ -81,6 +81,14 @@ readers never block writers. A transaction records a row-level overlay — inser
 row ids; an UPDATE is a delete plus an insert under a new row id, so updated rows move to the end
 of a scan as in a Postgres heap — plus a private catalog copy once it runs DDL, which makes DDL
 transactional. COMMIT replays the overlay onto the latest committed state under a short lock.
+Every copy of a catalog shares one OID counter, so open transactions never give different
+objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
+gets a counter of its own. If another transaction committed DDL meanwhile, COMMIT replays the
+catalog changes of this one onto the newer catalog (`Catalog::rebase`, per object); objects both
+changed, or any DROP on either side, fail with `40001` "concurrent schema change". Creating a
+relation claims its name as an in-flight key, so a second creator of the same name waits and then
+fails with `23505` as Postgres does on the `pg_type` / `pg_class` unique index (tables, views and
+sequences only; other object kinds meet the conflict at COMMIT).
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
