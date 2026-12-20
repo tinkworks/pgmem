@@ -339,6 +339,9 @@ pub struct Binder<'a> {
     /// While the FROM clause of a one-table query binds: the partition key comparisons of its
     /// WHERE clause, for the partition locks of that table (taken by the first relation bound).
     prune: RefCell<Option<crate::partition_prune::PruneHint>>,
+    /// The values bound to the statement's parameters, for partition pruning (empty when they
+    /// are not known before the statement runs, as for a generic plan).
+    bound: Vec<pgmem_types::Value>,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
@@ -390,6 +393,7 @@ impl<'a> Binder<'a> {
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(None),
+            bound: Vec::new(),
         }
     }
 
@@ -409,6 +413,17 @@ impl<'a> Binder<'a> {
     pub fn with_locker(mut self, locker: pgmem_storage::Locker) -> Binder<'a> {
         self.locker = Some(locker);
         self
+    }
+
+    /// A binder that prunes partition locks with the values bound to the parameters.
+    pub fn with_bound_params(mut self, values: &[pgmem_types::Value]) -> Binder<'a> {
+        self.bound = values.to_vec();
+        self
+    }
+
+    /// The values bound to the statement's parameters (empty: not known).
+    pub(crate) fn bound_params(&self) -> &[pgmem_types::Value] {
+        &self.bound
     }
 
     /// Locks one relation (no-op without a locker), waiting for a conflicting lock.
@@ -433,7 +448,7 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h));
+            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound));
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;

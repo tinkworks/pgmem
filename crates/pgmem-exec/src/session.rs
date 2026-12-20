@@ -978,9 +978,13 @@ impl Session {
         };
         let catalog = Arc::new(txn.catalog().clone());
         // A plain view's query is only analyzed, not planned: lock_levels locks what it reads.
+        // A custom plan prunes partitions with the bound values before it locks them; a
+        // generic plan locks every partition it may scan (PostgreSQL 18 `AcquireExecutorLocks`).
+        let generic = env.setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
+        let bound = if generic { &[][..] } else { params };
         let binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
-            _ => Binder::new(&catalog, param_types).with_locker(txn.locker()),
+            _ => Binder::new(&catalog, param_types).with_locker(txn.locker()).with_bound_params(bound),
         };
         binder.set_rls(crate::rls::RlsUser::from_env(&env));
         let top = Level::new(Scope::default());

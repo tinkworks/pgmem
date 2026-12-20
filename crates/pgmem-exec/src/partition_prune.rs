@@ -2,13 +2,24 @@
 //! and only the partitions its planner keeps after pruning, so a statement on one partition
 //! does not wait for DDL on another. pgmem scans every partition and prunes nothing, but it
 //! can decide the partitions a WHERE clause leaves open for the locks, in the one case that is
-//! easy to get right: the partition key columns are compared with `=` or `IN` to constants.
+//! easy to get right: the partition key columns are compared with `=` or `IN` to constants or
+//! to bound parameters (`$1`, `$1::int`).
 //!
-//! The rule is a superset of what the statement reads: a partition is left out only when the
-//! partition it would route a row with those key values to (the way INSERT routes) is another
-//! one. Everything else locks every partition: ranges (`<`, `BETWEEN`), `OR`, parameters,
-//! functions, joins, subqueries, expression keys, a key column without a constant, a constant
-//! that is not exactly the key's type.
+//! Single-column list and range levels are pruned as PostgreSQL's planner prunes (`steps`), by
+//! `=`, `<`, `<=`, `>`, `>=`, `IN`, `= ANY(array)`, `BETWEEN`, `AND` and `OR` with constants and
+//! with parameters, whose values bound for this execution count as constants, as in a custom
+//! plan, before the partitions are locked. The binder has those values only when the statement
+//! runs with them and `plan_cache_mode` does not force a generic plan (which locks every
+//! partition: PostgreSQL 18 `AcquireExecutorLocks`). Hash and multi-column levels are pruned
+//! only by `=` / `IN` of every key column (`equalities`).
+//!
+//! The rule is a superset of what the statement reads: a partition is left out only when no
+//! row of it can satisfy the WHERE clause. Everything else locks every partition: functions
+//! other than integer `+`, `-`, `*`, joins, subqueries, `NOT IN`, `<>`, `IS NULL`, expression
+//! keys, and a value that is not an integer for an integer key, a string for a text key or a
+//! date for a date key.
+
+mod steps;
 
 use crate::partition::accepts;
 use pgmem_catalog::{Catalog, TableDef};
@@ -19,20 +30,23 @@ use std::sync::Arc;
 /// Most key value combinations tried (`k1 IN (...) AND k2 IN (...)`); more locks everything.
 const MAX_COMBINATIONS: usize = 64;
 
-/// The `column = constant` and `column IN (constants)` conjuncts of a WHERE clause, for the
-/// table instance the statement reads as `qualifier`.
+/// The `column = constant` and `column IN (constants)` conjuncts of a WHERE clause (a
+/// parameter counts as a constant), for the table instance the statement reads as `qualifier`.
 #[derive(Clone, Debug)]
 pub(crate) struct PruneHint {
     qualifier: String,
     equalities: Vec<(Vec<String>, Vec<Expr>)>,
+    /// The WHERE clause: single-column list and range levels are pruned with it as
+    /// PostgreSQL's planner prunes (`steps`), the others by `equalities`.
+    selection: Expr,
 }
 
 impl PruneHint {
-    /// The conjuncts of `selection` that can prune; None when there are none.
+    /// The hint of the WHERE clause `selection`.
     pub(crate) fn new(qualifier: &str, selection: &Expr) -> Option<PruneHint> {
         let mut equalities = Vec::new();
         conjuncts(selection, &mut equalities);
-        (!equalities.is_empty()).then(|| PruneHint { qualifier: qualifier.to_owned(), equalities })
+        Some(PruneHint { qualifier: qualifier.to_owned(), equalities, selection: selection.clone() })
     }
 
     /// The hint of a SELECT over one table with a WHERE clause.
@@ -51,8 +65,8 @@ impl PruneHint {
     }
 
     /// The key values a column is compared to, by column name: only the first conjunct of
-    /// each column (the others only narrow it).
-    fn values_by_column(&self, table: &TableDef) -> Vec<(String, Vec<Value>)> {
+    /// each column (the others only narrow it). `params` are the values bound to `$1`, ...
+    fn values_by_column(&self, table: &TableDef, params: &[Value]) -> Vec<(String, Vec<Value>)> {
         let mut out: Vec<(String, Vec<Value>)> = Vec::new();
         for (path, consts) in &self.equalities {
             let name = match path.as_slice() {
@@ -64,7 +78,7 @@ impl PruneHint {
             if out.iter().any(|(n, _)| n == name) {
                 continue;
             }
-            let values: Option<Vec<Value>> = consts.iter().map(|e| constant(col, e)).collect();
+            let values: Option<Vec<Value>> = consts.iter().map(|e| constant(col, e).or_else(|| bound(col, e, params))).collect();
             if let Some(values) = values {
                 out.push((name.clone(), values));
             }
@@ -80,12 +94,12 @@ fn conjuncts(e: &Expr, out: &mut Vec<(Vec<String>, Vec<Expr>)>) {
             conjuncts(b, out);
         }
         Expr::Binary { op, left, right } if op == "=" => match (&**left, &**right) {
-            (Expr::Column(path), c) | (c, Expr::Column(path)) if is_constant(c) => out.push((path.clone(), vec![c.clone()])),
+            (Expr::Column(path), c) | (c, Expr::Column(path)) if is_constant(c) || is_param(c) => out.push((path.clone(), vec![c.clone()])),
             _ => {}
         },
         Expr::InList { expr, list, negated: false } => {
             if let Expr::Column(path) = &**expr
-                && list.iter().all(is_constant)
+                && list.iter().all(|e| is_constant(e) || is_param(e))
             {
                 out.push((path.clone(), list.clone()));
             }
@@ -99,6 +113,81 @@ fn is_constant(e: &Expr) -> bool {
         Expr::Literal(Literal::Integer(_) | Literal::String(_)) => true,
         Expr::Unary { op: ir::UnaryOp::Minus, expr } => matches!(&**expr, Expr::Literal(Literal::Integer(_))),
         _ => false,
+    }
+}
+
+/// `$n`, or `$n::type` for a plain type name: the parameter's index (1-based) and the type.
+fn param(e: &Expr) -> Option<(usize, Option<&str>)> {
+    match e {
+        Expr::Param(n) => Some((*n, None)),
+        Expr::Cast { expr, ty } if ty.modifiers.is_empty() && ty.array_dims == 0 && ty.schema.is_none() => match &**expr {
+            Expr::Param(n) => Some((*n, Some(ty.name.as_str()))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_param(e: &Expr) -> bool {
+    param(e).is_some()
+}
+
+fn integer(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int2(n) => Some(i64::from(*n)),
+        Value::Int4(n) => Some(i64::from(*n)),
+        Value::Int8(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// `v` cast to the type named `name` (integers, text and dates only; None for anything else
+/// or a value the cast would reject).
+fn cast(v: &Value, name: &str) -> Option<Value> {
+    let int = || {
+        integer(v).or_else(|| match v {
+            Value::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        })
+    };
+    match name {
+        "int2" | "smallint" => int().and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
+        "int4" | "int" | "integer" => int().and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
+        "int8" | "bigint" => int().map(Value::Int8),
+        "text" | "varchar" | "character varying" => matches!(v, Value::Text(_)).then(|| v.clone()),
+        "date" => match v {
+            Value::Date(_) => Some(v.clone()),
+            Value::Text(s) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A bound parameter's value as a value of the column's type, when the comparison with the
+/// column is the key's own equality: an integer of any width for an integer key (PostgreSQL's
+/// `integer_ops` compare across widths; a value out of the key's range locks everything), a
+/// string for a text key, a date for a date key. NULL, other types and a parameter without a
+/// bound value give None.
+fn bound(col: &pgmem_catalog::ColumnDef, e: &Expr, params: &[Value]) -> Option<Value> {
+    let (n, ty) = param(e)?;
+    let v = params.get(n.checked_sub(1)?)?;
+    let v = match ty {
+        Some(name) => cast(v, name)?,
+        None => v.clone(),
+    };
+    key_value(col, v)
+}
+
+/// A value compared with the key as a value of the key's type (see [`bound`]).
+fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
+    match (&col.ty, &v) {
+        (Type::Int2, _) => integer(&v).and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
+        (Type::Int4, _) => integer(&v).and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
+        (Type::Int8, _) => integer(&v).map(Value::Int8),
+        (Type::Text | Type::Varchar, Value::Text(_)) if col.collation.is_none() => Some(v),
+        (Type::Date, Value::Date(_)) => Some(v),
+        _ => None,
     }
 }
 
@@ -127,17 +216,38 @@ fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
 
 /// The partitions below `table` that rows satisfying the hint can be in, depth first like
 /// `Catalog::partition_descendants`. A partitioned table the hint does not pin down
-/// contributes all its partitions.
-pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint) -> Vec<Arc<TableDef>> {
+/// contributes all its partitions. `params`: the values bound to the statement's parameters
+/// (empty when they are not known before it runs).
+pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, params: &[Value]) -> Vec<Arc<TableDef>> {
     let mut out = Vec::new();
-    let values = hint.values_by_column(table);
-    descend(catalog, table, &values, &mut out);
+    let values = hint.values_by_column(table, params);
+    let bound = (hint.qualifier.as_str(), &hint.selection, params);
+    descend(catalog, table, &values, bound, &mut out);
     out
 }
 
-fn descend(catalog: &Catalog, parent: &TableDef, known: &[(String, Vec<Value>)], out: &mut Vec<Arc<TableDef>>) {
+/// The qualifier the statement reads the table as, its WHERE clause and the parameters'
+/// values (empty when they are not known before it runs), for `steps`.
+type Bound<'a> = (&'a str, &'a Expr, &'a [Value]);
+
+fn descend(catalog: &Catalog, parent: &TableDef, known: &[(String, Vec<Value>)], bound: Bound, out: &mut Vec<Arc<TableDef>>) {
     let all = |out: &mut Vec<Arc<TableDef>>| out.extend(catalog.partition_descendants(parent.oid));
     let Some(key) = catalog.partition_key(parent.oid) else { return };
+    let (qualifier, selection, params) = bound;
+    if let [pgmem_catalog::PartitionKeyPart::Column(slot)] = key.parts.as_slice()
+        && let Some(col) = parent.columns.get(*slot)
+    {
+        let parts = catalog.partitions(parent.oid);
+        let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
+        if let Some(level) = steps::Level::new(qualifier, key.strategy, col, &bounds, params) {
+            for i in level.reached(selection, parts.len()) {
+                let part = &parts[i].0;
+                out.push(Arc::clone(part));
+                descend(catalog, part, known, bound, out);
+            }
+            return;
+        }
+    }
     // The candidate values of each key column.
     let mut per_part: Vec<&[Value]> = Vec::new();
     for part in &key.parts {
@@ -165,7 +275,7 @@ fn descend(catalog: &Catalog, parent: &TableDef, known: &[(String, Vec<Value>)],
     for (part, _) in &parts {
         if chosen.contains(&part.oid) {
             out.push(Arc::clone(part));
-            descend(catalog, part, known, out);
+            descend(catalog, part, known, bound, out);
         }
     }
 }
@@ -186,10 +296,10 @@ pub(crate) fn dml_hint(
 }
 
 /// The leaves of partitioned `root` an UPDATE or DELETE runs on: those the hint leaves open.
-pub(crate) fn dml_leaves(catalog: &Catalog, root: &TableDef, hint: Option<&PruneHint>) -> Vec<Arc<TableDef>> {
+pub(crate) fn dml_leaves(catalog: &Catalog, root: &TableDef, hint: Option<&PruneHint>, params: &[Value]) -> Vec<Arc<TableDef>> {
     let leaves = catalog.partition_leaves(root.oid);
     let Some(hint) = hint else { return leaves };
-    let open = reachable(catalog, root, hint);
+    let open = reachable(catalog, root, hint, params);
     leaves.into_iter().filter(|l| open.iter().any(|p| p.oid == l.oid)).collect()
 }
 

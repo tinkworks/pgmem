@@ -1258,7 +1258,7 @@ pub(crate) fn exec_update(
     // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
     let set: Vec<&str> = set_columns.iter().map(String::as_str).collect();
     let hint = crate::partition_prune::dml_hint(txn.catalog(), root, &alias, u.selection.as_ref(), !u.from.is_empty(), Some(&set));
-    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref());
+    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params());
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
     for leaf in &leaves {
@@ -1394,7 +1394,7 @@ pub(crate) fn exec_delete(
     let hint = crate::partition_prune::dml_hint(txn.catalog(), root, &alias, d.selection.as_ref(), !d.using.is_empty(), None);
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
-    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref()) {
+    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params()) {
         let mut ld = d.clone();
         ld.table = leaf_name(&leaf);
         ld.alias = Some(alias.clone());

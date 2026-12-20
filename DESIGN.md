@@ -132,13 +132,25 @@ at COMMIT with `40001` instead of waiting.
   query, `UPDATE` or `DELETE` of one partitioned table (no join, FROM or USING) whose WHERE
   clause compares every partition key column (a plain column, at each level) with `=` or `IN`
   to constants of exactly the column's type (integers for integer keys, strings for text and
-  date keys): it keeps the partition INSERT would route those key values to (the default
-  partition when no other takes them), at every level, and leaves out the rest. Leaving a
+  date keys), or to parameters (`$1`, `$1::type`) whose bound values are integers, strings or
+  dates for those keys: it keeps the partition INSERT would route those key values to (the default
+  partition when no other takes them), at every level, and leaves out the rest; single-column
+  list and range levels are pruned more widely, as below. Leaving a
   partition out is safe because no row of it can satisfy the WHERE clause. `UPDATE` and
   `DELETE` do not run on the partitions left out, and an `UPDATE` that sets a key column locks
-  every partition (it can move a row there, which writes to it). Everything else locks all
-  partitions: ranges, `OR`, parameters (Postgres prunes those with the values at plan time or
-  at run time), functions, joins, subqueries, expression keys, other key types, no WHERE. So a
+  every partition (it can move a row there, which writes to it). The WHERE clause, with
+  constants and with parameters, is pruned with the values bound for the execution (the binder gets them with the
+  locker), as Postgres plans a custom plan with them as constants before it locks partitions:
+  `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
+  single-column list or range level (`=`, `<`, `<=`, `>`, `>=`, `IN`, `= ANY(array)`,
+  `BETWEEN`, `AND` as intersection and `OR` as union of the key cells, NULL reaching nothing,
+  the default partition for uncovered spans, unmatched list values and every range on a list
+  level); under
+  `plan_cache_mode = force_generic_plan` the binder gets none and every partition is locked,
+  as a generic plan's `AcquireExecutorLocks` does. Postgres' auto mode also tries a generic
+  plan on a prepared statement's sixth execution (and keeps it when cheaper); pgmem has no plan
+  cache and keeps pruning. Everything else locks all partitions: functions, joins,
+  subqueries, `NOT IN`, `<>`, `IS NULL`, expression keys, other key types, no WHERE. So a
   statement that Postgres prunes by other means waits for DDL on a partition it cannot read
   (a known difference, #208); a wait on a partition the statement can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
