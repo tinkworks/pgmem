@@ -24,6 +24,7 @@ pub mod funcs;
 pub mod functions;
 mod hashorder;
 mod inherit;
+mod join;
 pub mod lock_levels;
 pub mod opclass;
 mod ownership;

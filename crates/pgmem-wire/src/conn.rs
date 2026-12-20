@@ -308,19 +308,22 @@ impl Conn {
         self.out.row_description(&fields);
     }
 
-    fn data_row(&mut self, cols: &[OutCol], row: &[Value], formats: &[i16]) -> SqlResult<()> {
-        // Output depends on the session's TimeZone and DateStyle.
+    fn data_rows(&mut self, cols: &[OutCol], rows: &[Vec<Value>], formats: &[i16]) -> SqlResult<()> {
+        // Output depends on the session's TimeZone and DateStyle, which no row changes. Making the
+        // context costs time in proportion to the catalog: once for all the rows, not for each.
         let _ctx = pgmem_types::context::enter(self.session.format_context());
-        let mut values = Vec::with_capacity(row.len());
-        for (i, v) in row.iter().enumerate() {
-            if v.is_null() {
-                values.push(None);
-            } else {
-                let ty = cols.get(i).map_or_else(|| v.natural_type(), |c| c.ty.clone());
-                values.push(Some(pgmem_types::encode(v, &ty, format_for(formats, i))?));
+        for row in rows {
+            let mut values = Vec::with_capacity(row.len());
+            for (i, v) in row.iter().enumerate() {
+                if v.is_null() {
+                    values.push(None);
+                } else {
+                    let ty = cols.get(i).map_or_else(|| v.natural_type(), |c| c.ty.clone());
+                    values.push(Some(pgmem_types::encode(v, &ty, format_for(formats, i))?));
+                }
             }
+            self.out.data_row(&values);
         }
-        self.out.data_row(&values);
         Ok(())
     }
 
@@ -391,9 +394,7 @@ impl Conn {
         } else if r.returns_rows {
             let formats: &[i16] = if r.binary { &[1] } else { &[] };
             self.row_description(&r.columns, formats);
-            for row in &r.rows {
-                self.data_row(&r.columns, row, formats)?;
-            }
+            self.data_rows(&r.columns, &r.rows, formats)?;
         }
         self.out.command_complete(&r.tag);
         Ok(())
@@ -629,11 +630,7 @@ impl Conn {
         if res.returns_rows {
             check_formats(&portal.result_formats, res.columns.len())?;
             let end = if max_rows == 0 { res.rows.len() } else { (portal.sent + max_rows).min(res.rows.len()) };
-            let cols = res.columns.clone();
-            let rows: Vec<Vec<Value>> = res.rows[portal.sent..end].to_vec();
-            for row in &rows {
-                self.data_row(&cols, row, &portal.result_formats)?;
-            }
+            self.data_rows(&res.columns, &res.rows[portal.sent..end], &portal.result_formats)?;
             portal.sent = end;
             if portal.sent < res.rows.len() {
                 self.out.portal_suspended();

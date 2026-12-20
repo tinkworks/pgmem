@@ -24,6 +24,7 @@ mod bool_agg;
 mod bytea;
 mod case;
 mod cast;
+mod catalog_inspect;
 mod catalog_lookups;
 mod check;
 mod coalesce_nullif;
