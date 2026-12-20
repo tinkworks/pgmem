@@ -261,12 +261,7 @@ impl Binder<'_> {
         } else {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
-        let hint = match (s.from.as_slice(), &s.selection) {
-            ([ir::TableRef::Table { name, alias, .. }], Some(w)) => {
-                crate::partition_prune::PruneHint::new(&alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), w)
-            }
-            _ => None,
-        };
+        let hint = crate::partition_prune::PruneHint::for_select(s);
         let bind_from = || self.with_prune(hint, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?

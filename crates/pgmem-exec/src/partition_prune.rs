@@ -35,6 +35,16 @@ impl PruneHint {
         (!equalities.is_empty()).then(|| PruneHint { qualifier: qualifier.to_owned(), equalities })
     }
 
+    /// The hint of a SELECT over one table with a WHERE clause.
+    pub(crate) fn for_select(s: &ir::Select) -> Option<PruneHint> {
+        match (s.from.as_slice(), &s.selection) {
+            ([ir::TableRef::Table { name, alias, .. }], Some(w)) => {
+                PruneHint::new(&alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), w)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the hint is for the relation read as `qualifier`.
     pub(crate) fn is_for(&self, qualifier: &str) -> bool {
         self.qualifier == qualifier
