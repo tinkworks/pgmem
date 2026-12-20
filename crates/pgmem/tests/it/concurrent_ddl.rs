@@ -554,7 +554,9 @@ const STATEMENTS: [&str; 13] = [
 /// The first column of every row of `q`, as text.
 fn texts(c: &mut Client, q: &str) -> Vec<String> {
     c.simple_query(q)
-        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .unwrap_or_else(|e| {
+            panic!("{q}: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| format!("{}: {}", d.code().code(), d.message())))
+        })
         .iter()
         .filter_map(|m| match m {
             postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
@@ -567,15 +569,15 @@ fn texts(c: &mut Client, q: &str) -> Vec<String> {
 fn state(c: &mut Client) -> Vec<String> {
     let mut out = Vec::new();
     for q in [
-        "SELECT relname || ' ' || relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1",
-        "SELECT table_name || '.' || column_name || ' ' || data_type FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1",
-        "SELECT conname || ' ' || contype FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT relname::text || ' ' || relkind::text FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT table_name::text || '.' || column_name::text || ' ' || data_type::text FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1",
+        "SELECT conname::text || ' ' || contype::text FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1",
         "SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1",
         "SELECT typname::text FROM pg_type WHERE typnamespace = 'public'::regnamespace AND typname !~ '^_' ORDER BY 1",
     ] {
         out.extend(texts(c, q));
     }
-    let tables = texts(c, "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' ORDER BY 1");
+    let tables = texts(c, "SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' ORDER BY 1");
     for t in tables {
         out.extend(texts(c, &format!("SELECT '{t}: ' || x::text FROM {t} x ORDER BY 1")));
     }
