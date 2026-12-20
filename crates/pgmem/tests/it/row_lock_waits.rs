@@ -91,6 +91,11 @@ impl Waiter {
         self.rx.recv_timeout(RELEASED).expect("the waiter finishes once released")
     }
 
+    /// The outcome if the statement returns within `wait`; None while it is still running.
+    pub(crate) fn outcome_within(&self, wait: Duration) -> Option<Result<Vec<i32>, String>> {
+        self.rx.recv_timeout(wait).ok()
+    }
+
     pub(crate) fn join(self) -> Client {
         self.handle.join().expect("waiter")
     }

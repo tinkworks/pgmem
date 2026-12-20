@@ -6,8 +6,9 @@
 //! regression fails the test instead of hanging it.
 
 use crate::row_lock_waits::spawn_simple as spawn;
-use crate::support::{expect_code, setup};
+use crate::support::{TestDb, expect_code, setup};
 use postgres::Client;
+use std::time::Duration;
 
 /// Runs `sql` on `c` in a thread and fails the test if it has not returned in time (it is
 /// waiting for a lock held by another session).
@@ -161,7 +162,7 @@ fn every_kind_of_object_can_be_created_concurrently() {
     )
     .expect("A objects");
     for sql in [
-        "CREATE VIEW vb AS SELECT i FROM base",
+        "CREATE VIEW vb AS SELECT i FROM base2",
         "CREATE FUNCTION fb() RETURNS int LANGUAGE sql AS 'SELECT 2'",
         "CREATE TYPE tb AS ENUM ('y')",
         "CREATE SCHEMA sb",
@@ -201,16 +202,25 @@ fn savepoints_do_not_reuse_oids_of_other_sessions() {
     assert_ne!(o[0], o[1]);
 }
 
-/// Unrelated ALTERs of two existing tables in open transactions both commit.
+/// An ALTER of an existing table in one open transaction and another session's new table both
+/// commit, whichever commits first.
 #[test]
-fn alter_table_on_different_tables_both_commit() {
-    let (db, mut a) = setup();
-    let b = db.connect();
-    a.batch_execute("CREATE TABLE t1 (i int); CREATE TABLE t2 (i int)").expect("setup");
-    a.batch_execute("BEGIN; ALTER TABLE t1 ADD COLUMN x int").expect("A");
-    let mut b = at_once(b, "ALTER TABLE t2 ADD COLUMN y int");
-    a.batch_execute("COMMIT").expect("A commits");
-    b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i, y) VALUES (3, 4)").expect("both altered");
+fn alter_table_and_an_unrelated_create_table_both_commit() {
+    for a_first in [true, false] {
+        let (db, mut a) = setup();
+        let b = db.connect();
+        a.batch_execute("CREATE TABLE t1 (i int)").expect("setup");
+        a.batch_execute("BEGIN; ALTER TABLE t1 ADD COLUMN x int").expect("A");
+        let mut b = at_once(b, "BEGIN; CREATE TABLE t2 (i int)");
+        if a_first {
+            a.batch_execute("COMMIT").expect("A commits");
+            b.batch_execute("COMMIT").expect("B commits");
+        } else {
+            b.batch_execute("COMMIT").expect("B commits");
+            a.batch_execute("COMMIT").expect("A commits");
+        }
+        b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist");
+    }
 }
 
 /// Real conflicts still conflict: the same name waits for the first creator, then fails.
@@ -285,4 +295,320 @@ fn unrelated_ddl_on_a_current_thread_runtime_does_not_need_to_wait() {
     drop((a, b));
     stop.send(true).expect("stop");
     server.join().expect("server");
+}
+
+/// Runs `b_sql` in B's open transaction while A's, with `a_sql` run, is still open. B's statement
+/// may wait for A (it does on PostgreSQL when the two collide); A commits, then B's statement
+/// and its COMMIT are given their turn. Returns whether B's statement succeeded, B's COMMIT
+/// outcome, and a fresh connection. Everything that could wait is bounded.
+fn race(setup_sql: &str, a_sql: &str, b_sql: &'static str, b_warm: &str) -> (Result<(), String>, Result<(), String>, TestDb, Client) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(setup_sql).expect("setup");
+    a.batch_execute("BEGIN").expect("A begins");
+    a.batch_execute(a_sql).expect("A");
+    b.batch_execute(&format!("BEGIN; {b_warm}")).expect("B begins");
+    let w = spawn(b, b_sql);
+    let early = w.outcome_within(Duration::from_millis(150));
+    a.batch_execute("COMMIT").expect("A commits");
+    let stmt = early.unwrap_or_else(|| w.outcome()).map(|_| ());
+    let mut b = w.join();
+    let commit = if stmt.is_ok() {
+        b.batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e))
+    } else {
+        // the aborted transaction (or the rolled-back one) ends here
+        b.batch_execute("ROLLBACK").map(|_| ()).map_err(|e| crate::support::sqlstate(&e))
+    };
+    (stmt, commit, db, a)
+}
+
+/// `SELECT (...)::int`: 1 when the catalog is consistent.
+fn holds(c: &mut Client, sql: &str) {
+    let ok: i32 = c.query_one(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).get(0);
+    assert_eq!(ok, 1, "{sql}");
+}
+
+/// Two open transactions that create a same-named object of a kind the name claim does not
+/// cover never commit both: one of them fails (on PostgreSQL B's statement waits for A and then
+/// fails; on pgmem B's COMMIT fails with 40001).
+fn duplicates_never_commit(setup_sql: &str, a_sql: &str, b_sql: &'static str, check: &str) {
+    let (stmt, commit, _db, mut c) = race(setup_sql, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+    assert!(stmt.is_err() || commit.is_err(), "B must not get through: {stmt:?} {commit:?}");
+    holds(&mut c, check);
+}
+
+#[test]
+fn same_function_in_two_transactions_does_not_commit_twice() {
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "SELECT (count(*) <= 1)::int FROM pg_proc WHERE proname = 'f'",
+    );
+}
+
+#[test]
+fn same_index_name_on_two_tables_does_not_commit_twice() {
+    duplicates_never_commit(
+        "CREATE TABLE t1 (i int); CREATE TABLE t2 (i int)",
+        "CREATE INDEX ix ON t1 (i)",
+        "CREATE INDEX ix ON t2 (i)",
+        "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'ix'",
+    );
+}
+
+#[test]
+fn table_and_sequence_of_one_name_do_not_commit_twice() {
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE TABLE x (i int)",
+        "CREATE SEQUENCE x",
+        "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'x'",
+    );
+}
+
+#[test]
+fn table_and_type_of_one_name_do_not_commit_twice() {
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE TABLE x (i int)",
+        "CREATE TYPE x AS ENUM ('a')",
+        "SELECT (count(*) <= 1)::int FROM pg_type WHERE typname = 'x'",
+    );
+}
+
+#[test]
+fn serial_sequence_name_taken_by_another_table_does_not_commit_twice() {
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE TABLE x (id serial)",
+        "CREATE TABLE x_id_seq (i int)",
+        "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'x_id_seq'",
+    );
+}
+
+#[test]
+fn two_partitions_with_one_bound_do_not_commit_twice() {
+    duplicates_never_commit(
+        "CREATE TABLE par (i int) PARTITION BY RANGE (i)",
+        "CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)",
+        "SELECT (count(*) <= 1)::int FROM pg_inherits WHERE inhparent = 'par'::regclass",
+    );
+}
+
+#[test]
+fn same_statistics_name_does_not_commit_twice() {
+    duplicates_never_commit(
+        "CREATE TABLE t1 (a int, b int); CREATE TABLE t2 (a int, b int)",
+        "CREATE STATISTICS st ON a, b FROM t1",
+        "CREATE STATISTICS st ON a, b FROM t2",
+        "SELECT (count(*) <= 1)::int FROM pg_statistic_ext WHERE stxname = 'st'",
+    );
+}
+
+#[test]
+fn same_cast_does_not_commit_twice() {
+    duplicates_never_commit(
+        "CREATE TYPE ct AS (a int); CREATE FUNCTION cf(ct) RETURNS text LANGUAGE sql AS 'SELECT 1::text'",
+        "CREATE CAST (ct AS text) WITH FUNCTION cf(ct)",
+        "CREATE CAST (ct AS text) WITH FUNCTION cf(ct)",
+        "SELECT (count(*) <= 1)::int FROM pg_cast WHERE castsource = 'ct'::regtype",
+    );
+}
+
+/// B writes to a table after A committed a change to its definition, in a transaction whose
+/// catalog copy is older. What B wrote must fit the new definition: on PostgreSQL the statement
+/// fails (or converts the value), on pgmem the COMMIT fails with 40001. Either way the table
+/// holds nothing that breaks its definition, and `check` (1 = fine) says so.
+fn stale_write(setup_sql: &str, a_ddl: &str, b_write: &'static str, check: &str) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(setup_sql).expect("setup");
+    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int)").expect("B begins with DDL of its own");
+    a.batch_execute(a_ddl).expect("A alters and commits");
+    let w = spawn(b, b_write);
+    let stmt = w.outcome();
+    let mut b = w.join();
+    let _ = if stmt.is_ok() { b.batch_execute("COMMIT") } else { b.batch_execute("ROLLBACK") };
+    holds(&mut a, check);
+}
+
+#[test]
+fn a_row_breaking_a_check_added_meanwhile_is_not_committed() {
+    stale_write(
+        "CREATE TABLE t (i int)",
+        "ALTER TABLE t ADD CHECK (i > 0)",
+        "INSERT INTO t VALUES (-1)",
+        "SELECT (count(*) = 0)::int FROM t WHERE i <= 0",
+    );
+}
+
+#[test]
+fn a_value_for_a_column_retyped_meanwhile_is_not_committed_as_the_old_type() {
+    stale_write(
+        "CREATE TABLE t (i int)",
+        "ALTER TABLE t ALTER COLUMN i TYPE text",
+        "INSERT INTO t VALUES (7)",
+        "SELECT (count(*) <= 1 AND coalesce(bool_and(i = '7'), true))::int FROM t",
+    );
+}
+
+#[test]
+fn a_row_for_a_column_dropped_meanwhile_is_not_committed() {
+    stale_write(
+        "CREATE TABLE t (i int, j int)",
+        "ALTER TABLE t DROP COLUMN i",
+        "INSERT INTO t (i, j) VALUES (1, 2)",
+        "SELECT (count(*) = 0)::int FROM t",
+    );
+}
+
+#[test]
+fn a_view_on_a_column_dropped_meanwhile_is_not_committed() {
+    stale_write(
+        "CREATE TABLE t (i int, j int)",
+        "ALTER TABLE t DROP COLUMN i",
+        "CREATE VIEW vz AS SELECT i FROM t",
+        "SELECT (count(*) = 0)::int FROM pg_class WHERE relname = 'vz'",
+    );
+}
+
+#[test]
+fn a_foreign_key_to_a_primary_key_dropped_meanwhile_is_not_committed() {
+    stale_write(
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "ALTER TABLE p DROP CONSTRAINT p_pkey",
+        "CREATE TABLE c (p int REFERENCES p (id))",
+        "SELECT (count(*) = 0)::int FROM pg_class WHERE relname = 'c'",
+    );
+}
+
+/// `CREATE TABLE IF NOT EXISTS` / `CREATE SEQUENCE IF NOT EXISTS` of an existing name in two open
+/// transactions (what migration runners do) skip at once; nothing waits.
+#[test]
+fn if_not_exists_of_an_existing_name_does_not_wait() {
+    let (db, mut a) = setup();
+    let b = db.connect();
+    a.batch_execute("CREATE TABLE m (i int); CREATE SEQUENCE sq").expect("setup");
+    a.batch_execute("BEGIN; CREATE TABLE IF NOT EXISTS m (i int); CREATE SEQUENCE IF NOT EXISTS sq").expect("A");
+    let b = at_once(b, "CREATE TABLE IF NOT EXISTS m (i int)");
+    at_once(b, "CREATE SEQUENCE IF NOT EXISTS sq");
+    a.batch_execute("COMMIT").expect("A commits");
+}
+
+/// `CREATE OR REPLACE VIEW` of an existing view in two open transactions: B waits for A's lock
+/// on the view, then replaces it.
+#[test]
+fn or_replace_view_of_an_existing_view_waits_for_the_lock_and_replaces() {
+    let (db, mut a) = setup();
+    let b = db.connect();
+    a.batch_execute("CREATE VIEW v AS SELECT 1 AS x").expect("setup");
+    a.batch_execute("BEGIN; CREATE OR REPLACE VIEW v AS SELECT 2 AS x").expect("A");
+    let w = spawn(b, "CREATE OR REPLACE VIEW v AS SELECT 3 AS x");
+    let early = w.outcome_within(Duration::from_millis(500));
+    a.batch_execute("COMMIT").expect("A commits");
+    assert_eq!(early.unwrap_or_else(|| w.outcome()), Ok(vec![]));
+    w.join();
+    assert_eq!(a.query_one("SELECT x FROM v", &[]).expect("v").get::<_, i32>(0), 3);
+}
+
+/// Grants on tables created in two open transactions merge by object (migrations GRANT on every
+/// table they create).
+#[test]
+fn grants_on_new_tables_in_two_transactions_both_commit() {
+    let (db, mut a) = setup();
+    let b = db.connect();
+    a.batch_execute("DROP ROLE IF EXISTS cd_reader; CREATE ROLE cd_reader").expect("role");
+    a.batch_execute("BEGIN; CREATE TABLE ga (i int); GRANT SELECT ON ga TO cd_reader").expect("A");
+    let mut b = at_once(b, "BEGIN; CREATE TABLE gb (i int); GRANT SELECT ON gb TO cd_reader; GRANT INSERT ON gb TO PUBLIC");
+    a.batch_execute("COMMIT").expect("A commits");
+    b.batch_execute("COMMIT").expect("B commits");
+    holds(
+        &mut a,
+        "SELECT (has_table_privilege('cd_reader', 'ga', 'SELECT') AND has_table_privilege('cd_reader', 'gb', 'SELECT') \
+         AND has_table_privilege('cd_reader', 'gb', 'INSERT') AND NOT has_table_privilege('cd_reader', 'ga', 'INSERT'))::int",
+    );
+}
+
+const SETUP: &str = "CREATE TABLE t1 (i int); CREATE TABLE t2 (i int); INSERT INTO t1 VALUES (1); CREATE VIEW v AS SELECT i FROM t1";
+
+/// Statements two transactions run against [`SETUP`]: new tables (one name twice), ALTERs, writes,
+/// indexes (one name twice), drops, functions, views, sequences, types and serial columns.
+const STATEMENTS: [&str; 13] = [
+    "CREATE TABLE n1 (i int)",
+    "CREATE TABLE n1 (j int)",
+    "ALTER TABLE t1 ADD COLUMN x int",
+    "ALTER TABLE t1 ADD CHECK (i > 0)",
+    "INSERT INTO t1 VALUES (-1)",
+    "CREATE INDEX ix ON t1 (i)",
+    "CREATE INDEX ix ON t2 (i)",
+    "DROP TABLE t2",
+    "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    "CREATE VIEW w AS SELECT i FROM t2",
+    "ALTER TABLE t2 ALTER COLUMN i TYPE text",
+    "CREATE TYPE n1 AS ENUM ('a')",
+    "CREATE TABLE n3 (id serial)",
+];
+
+/// The first column of every row of `q`, as text.
+fn texts(c: &mut Client, q: &str) -> Vec<String> {
+    c.simple_query(q)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .iter()
+        .filter_map(|m| match m {
+            postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Everything observable about the schema and rows of [`SETUP`]'s database, without OIDs.
+fn state(c: &mut Client) -> Vec<String> {
+    let mut out = Vec::new();
+    for q in [
+        "SELECT relname || ' ' || relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT table_name || '.' || column_name || ' ' || data_type FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1",
+        "SELECT conname || ' ' || contype FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1",
+        "SELECT typname::text FROM pg_type WHERE typnamespace = 'public'::regnamespace AND typname !~ '^_' ORDER BY 1",
+    ] {
+        out.extend(texts(c, q));
+    }
+    let tables = texts(c, "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' ORDER BY 1");
+    for t in tables {
+        out.extend(texts(c, &format!("SELECT '{t}: ' || x::text FROM {t} x ORDER BY 1")));
+    }
+    out
+}
+
+/// A database after `stmts` ran in order (a statement that fails is skipped, as a transaction
+/// that fails leaves nothing behind).
+fn after(stmts: &[&str]) -> Vec<String> {
+    let (_db, mut c) = setup();
+    c.batch_execute(SETUP).expect("setup");
+    for s in stmts {
+        let _ = c.batch_execute(s);
+    }
+    state(&mut c)
+}
+
+/// Any two transactions, each with one statement of [`STATEMENTS`], A committing first (B's
+/// statement may wait for A): the database ends in the state of one serial order, or B failed and
+/// only A's change is there. Failing with 40001 too often is allowed; a catalog or rows no serial
+/// order could produce is not.
+#[test]
+fn two_transactions_leave_the_outcome_of_a_serial_order() {
+    for a_sql in STATEMENTS {
+        for b_sql in STATEMENTS {
+            let (stmt, commit, _db, mut c) = race(SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+            let got = state(&mut c);
+            if stmt.is_err() || commit.is_err() {
+                assert_eq!(got, after(&[a_sql]), "B failed: A `{a_sql}`, B `{b_sql}`");
+            } else {
+                let (ab, ba) = (after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]), after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]));
+                assert!(got == ab || got == ba, "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {ab:?}\nB then A: {ba:?}");
+            }
+        }
+    }
 }

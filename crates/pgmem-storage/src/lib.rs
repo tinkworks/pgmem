@@ -1224,7 +1224,16 @@ impl Txn {
                 // Another transaction committed DDL since this one's catalog copy: replay this
                 // one's changes onto it unless they touch the same objects.
                 let merged = match (&self.catalog, &self.catalog_base) {
-                    (Some(ours), Some(base)) => ours.rebase(base, &cur.catalog),
+                    (Some(ours), Some(base)) => ours.rebase(
+                        base,
+                        &cur.catalog,
+                        &self
+                            .changes
+                            .iter()
+                            .filter(|(_, c)| c.truncated || !c.inserted.is_empty() || !c.deleted.is_empty())
+                            .map(|(o, _)| *o)
+                            .collect(),
+                    ),
                     _ => None,
                 };
                 let Some(merged) = merged else {

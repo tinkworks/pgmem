@@ -1907,20 +1907,32 @@ impl Drop for Session {
 }
 
 /// A second creator of a relation name another open transaction is creating waits for it to
-/// end, as Postgres does on the unique index of `pg_type` / `pg_class`: if the first one
+/// end, as Postgres does on the unique indexes of `pg_type` and `pg_class`: if the first one
 /// committed, it fails with 23505 (the name is only visible to its snapshot after the wait);
-/// if it rolled back, the statement goes on.
+/// if it rolled back, the statement goes on. A name the statement's catalog already has is not
+/// claimed: `IF NOT EXISTS` skips it, `OR REPLACE` and the error for an existing name wait on
+/// the relation's lock, not on a key.
 fn claim_created_name(stmt: &Statement, catalog: &pgmem_catalog::Catalog, txn: &mut Txn) -> SqlResult<()> {
-    let Some((schema, name, constraint)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
+    const TYPE: &str = "pg_type_typname_nsp_index";
+    const CLASS: &str = "pg_class_relname_nsp_index";
+    let Some((schema, name, has_type)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
+    if catalog.relation(&schema, &name).is_some() {
+        return Ok(());
+    }
     let key = vec![Value::Text(format!("{schema}.{name}")).group_key()];
-    if !txn.claim_keys(0, vec![(constraint.to_owned(), key)])? {
+    // The type is inserted first, so a table or view meets another one's name on its type.
+    let mut claims = Vec::new();
+    if has_type {
+        claims.push((TYPE.to_owned(), key.clone()));
+    }
+    claims.push((CLASS.to_owned(), key));
+    if !txn.claim_keys(0, claims)? {
         return Ok(());
     }
-    if txn.committed_catalog().relation(&schema, &name).is_none() {
-        return Ok(());
-    }
+    let Some(found) = txn.committed_catalog().relation(&schema, &name) else { return Ok(()) };
+    let constraint = if has_type && !matches!(found, pgmem_catalog::Relation::Sequence(_)) { TYPE } else { CLASS };
     let oid = catalog.namespace_oid(&schema).unwrap_or(0);
-    let columns = if constraint.starts_with("pg_type") { "(typname, typnamespace)" } else { "(relname, relnamespace)" };
+    let columns = if constraint == TYPE { "(typname, typnamespace)" } else { "(relname, relnamespace)" };
     Err(SqlError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{constraint}\""))
         .with_detail(format!("Key {columns}=({name}, {oid}) already exists.")))
 }
