@@ -389,12 +389,11 @@ pub(crate) fn alter_table_action(
         for p in policies {
             txn.catalog_mut().drop_policy(p.oid);
         }
+        if !triggers.is_empty() {
+            let members: Vec<String> = triggers.iter().map(|tr| format!("trigger {} on table {}", tr.name, table.name)).collect();
+            state.notices.borrow_mut().push(cascade_notice(&members));
+        }
         for tr in triggers {
-            state.notices.borrow_mut().push(crate::session::Notice {
-                severity: "NOTICE",
-                code: "00000",
-                message: format!("drop cascades to trigger {} on table {}", tr.name, table.name),
-            });
             txn.catalog_mut().drop_trigger(tr.oid);
         }
         crate::fk_deps::drop_column(txn, &table, name, *cascade, &mut state.notices.borrow_mut())?;
@@ -591,7 +590,11 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
         ir::AlterTableAction::AlterType { column, .. } => match crate::deps::views_using_column(txn.catalog(), table.oid, column).first() {
             Some(v) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
                 .with_detail(format!("rule _RETURN on view {} depends on column \"{column}\"", v.name))),
-            None => Ok(()),
+            None => match crate::triggers::column_dependents(txn.catalog(), table, column).first() {
+                Some(t) => Err(SqlError::feature_not_supported("cannot alter type of a column used in a trigger definition")
+                    .with_detail(format!("trigger {} on table {} depends on column \"{column}\"", t.name, table.name))),
+                None => Ok(()),
+            },
         },
         _ => Ok(()),
     }

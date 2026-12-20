@@ -2100,7 +2100,7 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         return SqlError::syntax(format!("syntax error at or near \"{word}\""));
     }
     // `CHECK (...) DEFERRABLE` as a column constraint.
-    if text.contains("found: DEFERRABLE") || text.contains("found: INITIALLY") {
+    if (text.contains("found: DEFERRABLE") || text.contains("found: INITIALLY")) && !text.contains("Expected: EXECUTE") {
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
         return SqlError::syntax(format!("misplaced {what} clause"));
     }

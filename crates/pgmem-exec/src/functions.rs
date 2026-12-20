@@ -501,7 +501,12 @@ pub(crate) struct FunctionDependents {
 impl FunctionDependents {
     pub(crate) fn of(catalog: &Catalog, f: &FunctionDef) -> FunctionDependents {
         let defaults = crate::deps::defaults_using_function(catalog, f);
-        let triggers: Vec<_> = catalog.triggers().filter(|t| t.function == f.oid).cloned().collect();
+        // Triggers that run it, and triggers whose WHEN condition calls it.
+        let triggers: Vec<_> = catalog
+            .triggers()
+            .filter(|t| t.function == f.oid || crate::catalog_views::trigger_when_users(catalog, t).0.contains(&f.oid))
+            .cloned()
+            .collect();
         let sig = qualified_signature(catalog, f);
         let mut lines: Vec<String> = defaults
             .iter()

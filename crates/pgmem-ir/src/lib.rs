@@ -1646,6 +1646,24 @@ pub struct CreateTrigger {
     pub when: Option<String>,
     pub function: ObjectName,
     pub args: Vec<String>,
+    /// `CREATE CONSTRAINT TRIGGER`.
+    pub constraint: bool,
+    /// `FROM table` of a constraint trigger.
+    pub constraint_from: Option<ObjectName>,
+    /// A constraint trigger's `DEFERRABLE` (implied by `INITIALLY DEFERRED`).
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    /// The `REFERENCING` clause's entries, in order.
+    pub transitions: Vec<TriggerTransition>,
+}
+
+/// One `{OLD | NEW} {TABLE | ROW} [AS] name` entry of a trigger's `REFERENCING` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggerTransition {
+    pub is_new: bool,
+    /// False for the unsupported `ROW` form.
+    pub is_table: bool,
+    pub name: String,
 }
 
 /// A role a policy applies to: `PUBLIC`, `CURRENT_USER` / `CURRENT_ROLE`, `SESSION_USER` or a

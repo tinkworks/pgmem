@@ -699,6 +699,8 @@ pub(crate) enum Dependent {
     Attribute { ty: QualName, oid: Oid, field: String },
     /// A user-defined cast from or to the type.
     Cast { oid: Oid, label: String },
+    /// A trigger whose WHEN condition uses the type.
+    Trigger { oid: Oid, name: String, table: String },
 }
 
 impl Dependent {
@@ -708,6 +710,7 @@ impl Dependent {
             Dependent::Domain { name, .. } => format!("type {}", name.name),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
             Dependent::Cast { label, .. } => label.clone(),
+            Dependent::Trigger { name, table, .. } => format!("trigger {name} on table {table}"),
         }
     }
 
@@ -715,7 +718,10 @@ impl Dependent {
     fn order(&self) -> (Oid, usize) {
         match self {
             Dependent::Column { table_oid, slot, .. } => (*table_oid, *slot),
-            Dependent::Domain { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } => (*oid, 0),
+            Dependent::Domain { oid, .. }
+            | Dependent::Attribute { oid, .. }
+            | Dependent::Cast { oid, .. }
+            | Dependent::Trigger { oid, .. } => (*oid, 0),
         }
     }
 }
@@ -760,6 +766,10 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
     }
     for c in cat.casts().filter(|c| type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) {
         direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, false));
+    }
+    for t in cat.triggers().filter(|t| crate::catalog_views::trigger_when_users(cat, t).1.contains(&oid)) {
+        let table = cat.relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
+        direct.push((Dependent::Trigger { oid: t.oid, name: t.name.clone(), table }, false));
     }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
@@ -882,6 +892,10 @@ pub(crate) fn drop_dependents(
             }
             Dependent::Cast { oid, .. } => {
                 txn.catalog_mut().drop_cast(oid);
+            }
+            Dependent::Trigger { oid, .. } => {
+                txn.catalog_mut().drop_comments(oid);
+                txn.catalog_mut().drop_trigger(oid);
             }
             Dependent::Attribute { ty, field, .. } => {
                 if let Some(t) = txn.catalog().type_by_name(&ty.schema, &ty.name).cloned() {

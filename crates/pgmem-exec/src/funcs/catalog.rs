@@ -438,6 +438,17 @@ fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if let Some(c) = m.constraint_by_oid(o) {
         return Ok(Value::Text(crate::deparse::with_pretty(pretty, || constraint_def(&m, &c))));
     }
+    // A constraint trigger: ruleutils prints just `TRIGGER` and its timing.
+    if let Some(t) = m.catalog.triggers().find(|t| t.constraint == o) {
+        let mut def = "TRIGGER".to_owned();
+        if t.deferrable {
+            def.push_str(" DEFERRABLE");
+        }
+        if t.initially_deferred {
+            def.push_str(" INITIALLY DEFERRED");
+        }
+        return Ok(Value::Text(def));
+    }
     // A domain CHECK, deparsed in pretty mode when asked (psql's \\dD).
     let def = crate::deparse::with_pretty(pretty, || {
         m.catalog.types().flat_map(|t| crate::catalog_views::domain_constraints(m.catalog, t)).find(|c| c.oid == o).map(|c| c.def())
