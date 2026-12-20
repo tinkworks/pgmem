@@ -113,6 +113,17 @@ pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmo
     deparse_default(catalog, &empty, &col)
 }
 
+/// A function argument default as `pg_get_function_arguments` and `pg_get_function_arg_default`
+/// print it (`deparse_expression(expr, NIL, false, false)`): the expression coerced to the
+/// argument's type, which Postgres does when it stores `proargdefaults`, with no column in scope.
+pub fn deparse_arg_default(catalog: &Catalog, ty: &pgmem_types::Type, e: &ir::Expr) -> String {
+    let mut a = Analyzer { catalog, levels: vec![Level::default()], display_path: None };
+    let n = a.expr(e);
+    let mut p = Printer::flat(catalog);
+    p.expr(&coerce(n, ty, -1, false), false);
+    p.buf
+}
+
 /// The generation expression of a `GENERATED ALWAYS AS (...) STORED` column, as
 /// `pg_get_expr(adbin, adrelid)` and `information_schema.columns.generation_expression` print it.
 pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
