@@ -1,5 +1,6 @@
 //! Expression evaluation.
 
+use crate::catalog_views::cache::CatalogCache;
 use crate::plan::{Expr, Row, SubqueryKind};
 use crate::run::run;
 use crate::session::SessionEnv;
@@ -87,18 +88,27 @@ pub struct EvalCtx<'a> {
     pub state: &'a StatementState,
     /// Rows of enclosing queries, innermost last.
     pub outer: Vec<Row>,
+    /// The catalog relations read with this `txn` and `env`, which cannot change under it.
+    pub catalog_cache: Rc<CatalogCache>,
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(txn: &'a Txn, params: &'a [Value], env: &'a SessionEnv, state: &'a StatementState) -> EvalCtx<'a> {
-        EvalCtx { txn, params, env, state, outer: Vec::new() }
+        EvalCtx { txn, params, env, state, outer: Vec::new(), catalog_cache: Rc::default() }
     }
 
     /// A context for a subquery evaluated on behalf of `row`.
     pub fn child(&self, row: &[Value]) -> EvalCtx<'a> {
         let mut outer = self.outer.clone();
         outer.push(row.to_vec());
-        EvalCtx { txn: self.txn, params: self.params, env: self.env, state: self.state, outer }
+        EvalCtx {
+            txn: self.txn,
+            params: self.params,
+            env: self.env,
+            state: self.state,
+            outer,
+            catalog_cache: Rc::clone(&self.catalog_cache),
+        }
     }
 }
 
@@ -179,7 +189,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             }
             (func.f)(&vals, ctx)?
         }
-        Expr::Cast { expr, to, typmod, explicit } => {
+        Expr::Cast { expr, to, typmod, explicit, .. } => {
             let v = eval(expr, row, ctx)?;
             match to {
                 pgmem_types::Type::Reg(kind) => crate::reg::to_reg(v, *kind, ctx.txn.catalog(), &ctx.env.user)?,

@@ -1,12 +1,13 @@
 //! Virtual `pg_catalog` / `information_schema` relations, computed from the running
-//! transaction's catalog and the session each time a statement reads them (no materialized
-//! copy to drift).
+//! transaction's catalog and the session when a query reads them. No copy outlives the query
+//! ([`cache`]), so none can drift.
 //!
 //! Each relation is a column spec (`"oid:oid, relname:name, relpages:int4=0"`, the column list
 //! of the Postgres 18 relation with the value columns default to) and a function producing its
 //! rows. Builtin data that never changes (builtin types, predefined roles) is recorded from
 //! Postgres 18 in the `*.tsv` files next to this module.
 
+pub mod cache;
 mod depend;
 mod information_schema;
 mod model;
@@ -15,7 +16,7 @@ mod policies;
 pub mod routines;
 
 use crate::eval::EvalCtx;
-use crate::plan::{Row, VirtualRowsFn};
+use crate::plan::{Row, VirtualRows, VirtualRowsFn};
 use pgmem_types::{Type, Value, text};
 
 pub(crate) use depend::type_name_text;
@@ -33,7 +34,7 @@ pub use pg_catalog::{
 
 pub struct VirtualTable {
     pub columns: Vec<(String, Type)>,
-    pub rows: VirtualRowsFn,
+    pub rows: VirtualRows,
 }
 
 /// A relation's columns with the value each takes when a row doesn't set it.
@@ -83,9 +84,13 @@ impl Spec {
     /// A row with the given columns set and every other column at its default.
     pub fn row(&self, values: Vec<(&str, Value)>) -> Row {
         let mut row: Row = self.0.iter().map(|(_, _, d)| d.clone()).collect();
+        // Values mostly come in the order of the columns: look on from the last one.
+        let mut next = 0;
         for (name, v) in values {
-            if let Some(i) = self.0.iter().position(|(n, _, _)| n == name) {
+            let at = |from: usize, to: usize| self.0[from..to].iter().position(|(n, _, _)| n == name).map(|i| from + i);
+            if let Some(i) = at(next, self.0.len()).or_else(|| at(0, next)) {
                 row[i] = v;
+                next = i + 1;
             } else {
                 debug_assert!(false, "no column {name} in spec");
             }
@@ -103,6 +108,10 @@ pub struct Def {
     pub kind: char,
     pub spec: &'static str,
     pub rows: VirtualRowsFn,
+    /// The rows are a function of the transaction's catalog and the session's environment alone,
+    /// so a query may compute them once ([`cache`]). Not so for what another session or the query
+    /// itself changes meanwhile: locks, activity, sequence values, settings, databases.
+    pub fixed: bool,
 }
 
 fn all_defs() -> impl Iterator<Item = &'static Def> {
@@ -111,7 +120,9 @@ fn all_defs() -> impl Iterator<Item = &'static Def> {
 
 /// Looks up a virtual relation by schema and name.
 pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
-    all_defs().find(|d| d.schema == schema && d.name == name).map(|d| VirtualTable { columns: Spec::parse(d.spec).columns(), rows: d.rows })
+    all_defs()
+        .find(|d| d.schema == schema && d.name == name)
+        .map(|d| VirtualTable { columns: Spec::parse(d.spec).columns(), rows: VirtualRows { rows: d.rows, fixed: d.fixed } })
 }
 
 /// A virtual relation by name in `pg_catalog` (what an unqualified catalog name resolves to)
@@ -189,6 +200,13 @@ pub fn builtin_procs() -> &'static [BuiltinProc] {
             })
             .collect()
     })
+}
+
+/// The OID of the first builtin function with this name.
+pub fn builtin_proc_oid(name: &str) -> Option<u32> {
+    static OIDS: std::sync::OnceLock<std::collections::HashMap<&'static str, u32>> = std::sync::OnceLock::new();
+    let oids = OIDS.get_or_init(|| builtin_procs().iter().rev().map(|p| (p.name, p.oid)).collect());
+    oids.get(name).copied()
 }
 
 /// `pg_get_viewdef` of the system views, recorded from Postgres 18: `schema.name`, the

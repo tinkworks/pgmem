@@ -43,6 +43,13 @@ pub fn is_immutable(func: &Func) -> bool {
     }
 }
 
+/// Whether a builtin returns a value for every argument of the types it is resolved for, and
+/// depends on nothing else: the comparisons and a few text functions. (Comparing records of
+/// different shapes does fail; Postgres' planner moves that comparison too.)
+pub fn cannot_fail(func: &Func) -> bool {
+    matches!(func.name, "=" | "<>" | "<" | "<=" | ">" | ">=" | "left" | "right" | "lower" | "upper" | "length")
+}
+
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {
     Func { name, f, strict: true }
 }

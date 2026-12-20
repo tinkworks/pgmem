@@ -242,28 +242,27 @@ impl<'a> Model<'a> {
     pub fn constraints(&self) -> Vec<Con<'a>> {
         let mut out = Vec::new();
         for t in self.tables() {
-            for c in &t.constraints {
-                out.push(self.table_constraint(t, c));
-            }
-            for (i, col) in t.live_columns() {
-                if col.not_null {
-                    out.push(Con {
-                        oid: not_null_oid(t.oid, i + 1),
-                        name: col.not_null_name.clone().unwrap_or_else(|| not_null_constraint_name(&t.name, &col.name)),
-                        contype: 'n',
-                        table: t,
-                        conkey: vec![i + 1],
-                        confrelid: 0,
-                        confkey: vec![],
-                        conindid: 0,
-                        on_update: ' ',
-                        on_delete: ' ',
-                        kind: None,
-                    });
-                }
-            }
+            out.extend(t.constraints.iter().map(|c| self.table_constraint(t, c)));
+            out.extend(t.live_columns().filter(|(_, col)| col.not_null).map(|(i, col)| Self::not_null_constraint(t, i, col)));
         }
         out
+    }
+
+    /// The NOT NULL constraint of column `i`.
+    fn not_null_constraint(t: &'a TableDef, i: usize, col: &ColumnDef) -> Con<'a> {
+        Con {
+            oid: not_null_oid(t.oid, i + 1),
+            name: col.not_null_name.clone().unwrap_or_else(|| not_null_constraint_name(&t.name, &col.name)),
+            contype: 'n',
+            table: t,
+            conkey: vec![i + 1],
+            confrelid: 0,
+            confkey: vec![],
+            conindid: 0,
+            on_update: ' ',
+            on_delete: ' ',
+            kind: None,
+        }
     }
 
     fn table_constraint(&self, t: &'a TableDef, c: &'a pgmem_catalog::Constraint) -> Con<'a> {
@@ -310,7 +309,13 @@ impl<'a> Model<'a> {
 
     /// The constraint with this OID.
     pub fn constraint_by_oid(&self, oid: Oid) -> Option<Con<'a>> {
-        self.constraints().into_iter().find(|c| c.oid == oid)
+        self.tables().into_iter().find_map(|t| {
+            if let Some(c) = t.constraints.iter().find(|c| c.oid == oid) {
+                return Some(self.table_constraint(t, c));
+            }
+            let mut not_null = t.live_columns().filter(|(_, col)| col.not_null);
+            not_null.find(|(i, _)| not_null_oid(t.oid, i + 1) == oid).map(|(i, col)| Self::not_null_constraint(t, i, col))
+        })
     }
 
     pub fn table_name_by_oid(&self, oid: Oid) -> Option<&'a str> {

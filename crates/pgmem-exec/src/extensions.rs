@@ -57,7 +57,7 @@ pub(crate) fn type_by_oid(cat: &Catalog, oid: u32) -> Option<(&'static str, Stri
 /// return type OID, argument type OIDs, all-argument type OIDs, argument modes, argument names,
 /// source, library. The functions of the gist support types (`ghstore`, `gtrgm`) are left out,
 /// as are btree_gist's. The citext and hstore types carry pgmem's fixed OIDs.
-const EXTENSION_PROCS: &str = include_str!("catalog_views/pg_extension_procs.tsv");
+const EXTENSION_PROCS: &str = pgmem_catalog::EXTENSION_PROCS;
 
 /// The first OID of the extension functions: one per row of the table, in order.
 const EXTENSION_PROC_OID_BASE: u32 = 90_200;
@@ -297,6 +297,12 @@ pub(crate) fn drop_extension(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_catalog_crate_names_the_same_extension_types() {
+        let ours: Vec<(&str, &str)> = EXTENSION_TYPES.iter().map(|(e, n, _)| (*e, *n)).collect();
+        assert_eq!(ours, pgmem_catalog::EXTENSION_TYPE_NAMES);
+    }
 
     #[test]
     fn every_recorded_function_row_parses_with_a_distinct_oid() {

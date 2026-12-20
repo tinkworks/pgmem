@@ -3,7 +3,8 @@
 
 use crate::agg::{Accumulator, run_aggregate};
 use crate::eval::{EvalCtx, eval, eval_pred};
-use crate::plan::{JoinKind, Rel, Row, SortKey};
+use crate::join::run_where;
+use crate::plan::{Rel, Row, SortKey};
 use crate::window::run_window;
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, compare_values};
 use std::cmp::Ordering;
@@ -12,7 +13,8 @@ use std::rc::Rc;
 pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     match rel {
         Rel::Values { rows } => rows.iter().map(|r| r.iter().map(|e| eval(e, &[], ctx)).collect()).collect(),
-        Rel::Virtual { rows } => (rows.0)(ctx),
+        Rel::Virtual { rows } if rows.fixed => Ok(ctx.catalog_cache.relation(*rows, ctx)?.rows.clone()),
+        Rel::Virtual { rows } => (rows.rows)(ctx),
         Rel::Scan { table, slots, missing, system, inherit } => Ok({
             ctx.txn.note_read(*table);
             // A partitioned table's rows are its leaf partitions' (each row's tableoid is its
@@ -73,6 +75,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             }
             Ok(rows)
         }
+        Rel::Filter { input, .. } if matches!(**input, Rel::Join { .. } | Rel::Virtual { .. }) => run_where(rel, Vec::new(), ctx),
         Rel::Filter { input, pred } => {
             let rows = run(input, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
@@ -87,9 +90,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let rows = run(input, ctx)?;
             rows.iter().map(|r| exprs.iter().map(|e| eval(e, r, ctx)).collect()).collect()
         }
-        Rel::Join { kind, left, right, on, lateral, left_width, right_width } => {
-            run_join(*kind, left, right, on.as_ref(), *lateral, *left_width, *right_width, ctx)
-        }
+        Rel::Join { .. } => run_where(rel, Vec::new(), ctx),
         Rel::Aggregate { input, group, aggs, sets: None } => run_aggregate(&run(input, ctx)?, group, aggs, ctx),
         Rel::Aggregate { input, group, aggs, sets: Some(sets) } => crate::agg::run_grouping_sets(&run(input, ctx)?, group, sets, aggs, ctx),
         Rel::Window { input, calls } => run_window(run(input, ctx)?, calls, ctx),
@@ -204,67 +205,6 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             run(body, ctx)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_join(
-    kind: JoinKind,
-    left: &Rel,
-    right: &Rel,
-    on: Option<&crate::plan::Expr>,
-    lateral: bool,
-    lw: usize,
-    rw: usize,
-    ctx: &EvalCtx,
-) -> SqlResult<Vec<Row>> {
-    let lrows = run(left, ctx)?;
-    let shared_right = if lateral { None } else { Some(run(right, ctx)?) };
-    let mut out = Vec::new();
-    let mut right_matched = vec![false; shared_right.as_ref().map_or(0, Vec::len)];
-    for l in &lrows {
-        let lateral_rows;
-        let rrows: &[Row] = match &shared_right {
-            Some(r) => r,
-            None => {
-                lateral_rows = run(right, &ctx.child(l))?;
-                &lateral_rows
-            }
-        };
-        let mut matched = false;
-        for (ri, r) in rrows.iter().enumerate() {
-            let mut combined = Vec::with_capacity(lw + rw);
-            combined.extend_from_slice(l);
-            combined.extend_from_slice(r);
-            let ok = match on {
-                None => true,
-                Some(pred) => eval_pred(pred, &combined, ctx)?,
-            };
-            if ok {
-                matched = true;
-                if shared_right.is_some() && ri < right_matched.len() {
-                    right_matched[ri] = true;
-                }
-                out.push(combined);
-            }
-        }
-        if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
-            let mut combined = l.clone();
-            combined.extend(std::iter::repeat_n(Value::Null, rw));
-            out.push(combined);
-        }
-    }
-    if matches!(kind, JoinKind::Right | JoinKind::Full)
-        && let Some(rrows) = &shared_right
-    {
-        for (ri, r) in rrows.iter().enumerate() {
-            if !right_matched[ri] {
-                let mut combined: Row = std::iter::repeat_n(Value::Null, lw).collect();
-                combined.extend_from_slice(r);
-                out.push(combined);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Computes a WITH query's rows.

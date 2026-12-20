@@ -28,7 +28,7 @@ impl Inherited {
     pub const FROM_PARENT: Inherited = Inherited { count: 1, local: false };
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Inheritance {
     /// Each child's parents, in `inhseqno` order.
     parents: BTreeMap<Oid, Vec<Oid>>,

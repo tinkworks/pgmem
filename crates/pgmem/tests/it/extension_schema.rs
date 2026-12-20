@@ -279,7 +279,7 @@ fn dropping_the_schema_cascades_to_the_extension() {
 }
 
 #[test]
-fn every_extension_function_resolves_by_the_extensions_schema() {
+fn implemented_extension_functions_resolve_by_the_extensions_schema() {
     let (_db, mut c) = setup();
     c.batch_execute("CREATE EXTENSION pgcrypto").expect("setup");
     assert_eq!(one(&mut c, "SELECT length(public.gen_random_uuid()::text)"), "36");

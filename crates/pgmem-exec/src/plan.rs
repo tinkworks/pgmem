@@ -35,11 +35,15 @@ pub type VirtualRowsFn = fn(&EvalCtx) -> SqlResult<Vec<Row>>;
 
 /// A virtual relation's row source (compared by function address, like [`Srf`]).
 #[derive(Clone, Copy)]
-pub struct VirtualRows(pub VirtualRowsFn);
+pub struct VirtualRows {
+    pub rows: VirtualRowsFn,
+    /// The rows cannot change while a query runs ([`crate::catalog_views::Def::fixed`]).
+    pub fixed: bool,
+}
 
 impl PartialEq for VirtualRows {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::fn_addr_eq(self.0, other.0)
+        std::ptr::fn_addr_eq(self.rows, other.rows)
     }
 }
 
@@ -144,6 +148,8 @@ pub enum Expr {
         /// An explicit cast (truncates to the typmod); otherwise an assignment coercion,
         /// which rejects a too-long string.
         explicit: bool,
+        /// No value of the type converted from can fail to convert.
+        total: bool,
     },
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -420,7 +426,7 @@ impl Expr {
         let node = match self {
             e @ (Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::AggCall(_) | Expr::WindowCall(_)) => e,
             Expr::Call { func, args } => Expr::Call { func, args: vec(args, f)? },
-            Expr::Cast { expr, to, typmod, explicit } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit },
+            Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit, total },
             Expr::And(v) => Expr::And(vec(v, f)?),
             Expr::Or(v) => Expr::Or(vec(v, f)?),
             Expr::Not(e) => Expr::Not(boxed(e, f)?),

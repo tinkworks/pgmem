@@ -80,6 +80,13 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
     })
 }
 
+/// Whether every value of `from` converts to `to` (without a type modifier): a wider integer, an
+/// OID out of a `reg*` value, text out of another string type.
+pub fn is_total(from: &Type, to: &Type) -> bool {
+    use Type::*;
+    matches!((from, to), (Int2, Int4 | Int8) | (Int4, Int8) | (Reg(_), Oid) | (Oid | Reg(_), Int8) | (Varchar | Bpchar | Name | Char, Text))
+}
+
 pub fn can_coerce(from: &Type, to: &Type, ctx: CoercionContext) -> bool {
     cast_context(from, to).is_some_and(|c| c <= ctx)
 }

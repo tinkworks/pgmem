@@ -91,12 +91,12 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             b.set_param_type(*i, to);
             return Ok(e);
         }
-        return Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod: -1, explicit: true });
+        return Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod: -1, explicit: true, total: false });
     }
     match (&e, from) {
         (Expr::Param(i), Type::Unknown) => {
             b.set_param_type(*i, to);
-            return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit } } else { e });
+            return Ok(if typmod >= 0 { Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false } } else { e });
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
             // Postgres points at the literal when its input function fails.
@@ -112,7 +112,8 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if let Expr::Const(v) = &e {
         return Ok(Expr::Const(cast_value_ctx(v.clone(), to, typmod, explicit)?));
     }
-    Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit })
+    let total = typmod < 0 && crate::cast::is_total(from, to);
+    Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
 }
 
 /// Applies a `CREATE CAST` conversion to `e`: its function, the value through text (`WITH
@@ -131,8 +132,8 @@ fn apply_user_cast(e: Expr, cast: &pgmem_catalog::CastDef, to: &Type, typmod: i3
             Expr::Call { func: funcs::lenient("user function", crate::functions::call_scalar), args }
         }
         None if cast.method == 'i' => {
-            let text = Expr::Cast { expr: Box::new(e), to: Type::Text, typmod: -1, explicit: true };
-            Expr::Cast { expr: Box::new(text), to: to.clone(), typmod: -1, explicit: true }
+            let text = Expr::Cast { expr: Box::new(e), to: Type::Text, typmod: -1, explicit: true, total: false };
+            Expr::Cast { expr: Box::new(text), to: to.clone(), typmod: -1, explicit: true, total: false }
         }
         None => e,
     }
@@ -170,7 +171,7 @@ impl Binder<'_> {
         let target = Type::Composite(oid);
         let Expr::Row { fields: items, types, .. } = e else {
             // A record computed at run time is converted when the statement runs.
-            return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true });
+            return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false });
         };
         let cannot = || SqlError::cannot_coerce("record", &target.name());
         if items.len() < fields.len() {
@@ -507,8 +508,13 @@ impl Binder<'_> {
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
                 if let Type::Reg(_) = t {
-                    let e =
-                        Expr::Cast { expr: Box::new(Expr::Const(Value::Text(value.clone()))), to: t.clone(), typmod: -1, explicit: true };
+                    let e = Expr::Cast {
+                        expr: Box::new(Expr::Const(Value::Text(value.clone()))),
+                        to: t.clone(),
+                        typmod: -1,
+                        explicit: true,
+                        total: false,
+                    };
                     return Ok((e, t));
                 }
                 let v = cast_value(text::decode(value, &t)?, &t, typmod)?;
@@ -1815,7 +1821,7 @@ impl Binder<'_> {
             cols.push(if c.ty == common {
                 Expr::Col(i)
             } else {
-                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true }
+                Expr::Cast { expr: Box::new(Expr::Col(i)), to: common.clone(), typmod: -1, explicit: true, total: false }
             });
             types.push(common);
         }
@@ -1918,7 +1924,7 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     }
     crate::plan::Rel::Project {
         input: Box::new(plan),
-        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true }],
+        exprs: vec![Expr::Cast { expr: Box::new(Expr::Col(0)), to: to.clone(), typmod: -1, explicit: true, total: false }],
     }
 }
 
