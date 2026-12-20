@@ -164,6 +164,7 @@ mod text_numeric_funcs;
 mod time_zones;
 mod timestamptz;
 mod transactions;
+mod trigger_metadata;
 mod trim_length;
 mod truncate;
 mod txn_locks;

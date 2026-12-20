@@ -458,6 +458,33 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     })
 }
 
+/// What a trigger's WHEN condition on table `t` references: `NEW` and `OLD` both stand for `t`.
+fn trigger_when_refs(catalog: &Catalog, t: &TableDef, when: &ir::Expr) -> Refs {
+    let path = [t.schema.clone(), "public".to_owned()];
+    pgmem_types::context::with_search_path(&path, || {
+        let mut a = Analyzer::new(catalog);
+        let item = |alias: &str| Item {
+            alias: alias.to_owned(),
+            rel: Some(t.oid),
+            cols: t.live_columns().map(|(i, c)| (c.name.clone(), attnum(i))).collect(),
+        };
+        a.expr(when, &[vec![item("new"), item("old")]]);
+        a.refs
+    })
+}
+
+/// The user functions and types a trigger's WHEN condition references (what `DROP FUNCTION` and
+/// `DROP TYPE` are refused for).
+pub(crate) fn trigger_when_users(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> (Vec<Oid>, Vec<Oid>) {
+    match (&t.when, catalog.table_by_oid(t.table)) {
+        (Some(when), Some(table)) => {
+            let refs = trigger_when_refs(catalog, table, when);
+            (refs.funcs, refs.types)
+        }
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 /// What an expression over no relation (a domain CHECK, an argument default) references.
 fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr]) -> Refs {
     let path = [schema.to_owned(), "public".to_owned()];
@@ -716,12 +743,26 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         let me = Addr(TRIGGER_CLASS_OID, tr.oid, 0);
         d.add(me, Addr(PROC_CLASS_OID, tr.function, 0), 'n');
         d.add(me, Addr(CLASS_CLASS_OID, tr.table, 0), 'a');
+        if tr.constr_rel != 0 {
+            d.add(me, Addr(CLASS_CLASS_OID, tr.constr_rel, 0), 'a');
+        }
+        if tr.constraint != 0
+            && let Some(t) = catalog.table_by_oid(tr.table)
+        {
+            let con = Addr(CONSTRAINT_CLASS_OID, tr.constraint, 0);
+            d.add(con, Addr(CLASS_CLASS_OID, t.oid, 0), 'a');
+            d.add(con, me, 'i');
+        }
         if let (Some(cols), Some(t)) = (&tr.update, catalog.table_by_oid(tr.table)) {
             for c in cols {
                 if let Some(i) = t.column_index(c) {
                     d.add(me, Addr(CLASS_CLASS_OID, t.oid, attnum(i)), 'n');
                 }
             }
+        }
+        // The WHEN condition's columns, functions and types: normal dependencies.
+        if let (Some(when), Some(t)) = (&tr.when, catalog.table_by_oid(tr.table)) {
+            d.add_refs(me, &trigger_when_refs(catalog, t, when), Some(t.oid), 'n', 'n');
         }
     }
     for e in catalog.extensions() {
@@ -1032,6 +1073,9 @@ enum ConOwner {
 fn constraint_info(m: &Model, o: Oid) -> Option<(String, ConOwner)> {
     if let Some(c) = m.constraint_by_oid(o) {
         return Some((c.name, ConOwner::Table(c.table.oid)));
+    }
+    if let Some(t) = m.catalog.triggers().find(|t| t.constraint == o) {
+        return Some((t.constraint_name.clone(), ConOwner::Table(t.table)));
     }
     m.catalog
         .types()

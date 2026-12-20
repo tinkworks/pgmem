@@ -43,6 +43,10 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     let catalog = txn.catalog().clone();
     let rel = catalog.lookup_relation(&ct.table)?.ok_or_else(|| SqlError::undefined_table(&ct.table.to_string()))?;
     let base = ct.table.base();
+    if !ct.transitions.is_empty() && ct.for_each_row && catalog.is_partitioned(rel.oid()) {
+        return Err(SqlError::feature_not_supported(format!("\"{base}\" is a partitioned table"))
+            .with_detail("ROW triggers with transition tables are not supported on partitioned tables."));
+    }
     match (&rel, ct.timing) {
         (Relation::Table(t), ir::TriggerTiming::InsteadOf) if t.matview.is_none() => {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is a table"))
@@ -58,6 +62,10 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
                 .with_detail(format!("This operation is not supported for {}s.", other.kind_name())));
         }
     }
+    if ct.truncate && ct.for_each_row {
+        return Err(SqlError::feature_not_supported("TRUNCATE FOR EACH ROW triggers are not supported"));
+    }
+    let (old_table, new_table) = transition_names(ct, &catalog, &rel)?;
     if ct.timing == ir::TriggerTiming::InsteadOf && !ct.for_each_row {
         return Err(SqlError::feature_not_supported("INSTEAD OF triggers must be FOR EACH ROW"));
     }
@@ -72,6 +80,11 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
     if func.ret != FuncReturn::Scalar(Type::Unknown) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, format!("function {} must return type trigger", ct.function)));
     }
+    let constr_rel = match &ct.constraint_from {
+        Some(from) => catalog.lookup_relation(from)?.ok_or_else(|| SqlError::undefined_table(&from.to_string()))?.oid(),
+        None => 0,
+    };
+    let constraint = if ct.constraint { txn.catalog_mut().alloc_oid() } else { 0 };
     let when = ct.when.as_deref().map(|w| parse_when(&catalog, w)).transpose()?;
     let def = TriggerDef {
         oid: 0,
@@ -88,9 +101,67 @@ pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult
         args: ct.args.clone(),
         enabled: 'O',
         parent: 0,
+        constraint,
+        constr_rel,
+        deferrable: ct.deferrable,
+        initially_deferred: ct.initially_deferred,
+        old_table,
+        new_table,
+        constraint_name: if ct.constraint { ct.name.clone() } else { String::new() },
     };
     install(txn, def, base, ct.or_replace, false)?;
     Ok(QueryResult { tag: "CREATE TRIGGER".into(), ..Default::default() })
+}
+
+/// The transition table names of `REFERENCING`, after `CreateTriggerFiringOn`'s checks.
+fn transition_names(ct: &ir::CreateTrigger, catalog: &Catalog, rel: &Relation) -> SqlResult<(Option<String>, Option<String>)> {
+    if ct.transitions.is_empty() {
+        return Ok((None, None));
+    }
+    let base = ct.table.base();
+    let definition = |m: &str| SqlError::new(code::INVALID_OBJECT_DEFINITION, m);
+    if ct.transitions.iter().any(|t| !t.is_table) {
+        return Err(SqlError::feature_not_supported("ROW variable naming in the REFERENCING clause is not supported")
+            .with_hint("Use OLD TABLE or NEW TABLE for naming transition tables."));
+    }
+    if matches!(rel, Relation::View(_)) {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is a view"))
+            .with_detail("Triggers on views cannot have transition tables."));
+    }
+    if ct.for_each_row && catalog.partition_of(rel.oid()).is_some() {
+        return Err(SqlError::feature_not_supported("ROW triggers with transition tables are not supported on partitions"));
+    }
+    if ct.timing != ir::TriggerTiming::After {
+        return Err(definition("transition table name can only be specified for an AFTER trigger"));
+    }
+    if ct.truncate {
+        return Err(SqlError::feature_not_supported("TRUNCATE triggers with transition tables are not supported"));
+    }
+    if usize::from(ct.insert) + usize::from(ct.delete) + usize::from(ct.update.is_some()) > 1 {
+        return Err(SqlError::feature_not_supported("transition tables cannot be specified for triggers with more than one event"));
+    }
+    if ct.update.as_ref().is_some_and(|cols| !cols.is_empty()) {
+        return Err(SqlError::feature_not_supported("transition tables cannot be specified for triggers with column lists"));
+    }
+    let (mut old, mut new): (Option<String>, Option<String>) = (None, None);
+    for t in &ct.transitions {
+        let (word, allowed, slot) = if t.is_new {
+            ("NEW", ct.insert || ct.update.is_some(), &mut new)
+        } else {
+            ("OLD", ct.delete || ct.update.is_some(), &mut old)
+        };
+        if !allowed {
+            let events = if t.is_new { "an INSERT or UPDATE" } else { "a DELETE or UPDATE" };
+            return Err(definition(&format!("{word} TABLE can only be specified for {events} trigger")));
+        }
+        if slot.replace(t.name.clone()).is_some() {
+            return Err(definition(&format!("{word} TABLE cannot be specified multiple times")));
+        }
+    }
+    if old.is_some() && old == new {
+        return Err(definition("OLD TABLE name and NEW TABLE name cannot be the same"));
+    }
+    Ok((old, new))
 }
 
 fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
@@ -126,6 +197,12 @@ fn install(txn: &mut Txn, mut def: TriggerDef, rel_name: &str, or_replace: bool,
                 format!("trigger \"{}\" for relation \"{rel_name}\" already exists", def.name),
             ));
         }
+        Some(t) if t.constraint != 0 && !in_partition => {
+            return Err(SqlError::new(
+                code::DUPLICATE_OBJECT,
+                format!("trigger \"{}\" for relation \"{rel_name}\" is a constraint trigger", def.name),
+            ));
+        }
         Some(t) if t.parent != 0 && !in_partition => {
             return Err(SqlError::new(
                 code::DUPLICATE_OBJECT,
@@ -135,6 +212,10 @@ fn install(txn: &mut Txn, mut def: TriggerDef, rel_name: &str, or_replace: bool,
         Some(t) => t.oid,
         None => txn.catalog_mut().alloc_oid(),
     };
+    // A clone is a constraint trigger of its own, with a `pg_constraint` row of its own.
+    if in_partition && def.constraint != 0 {
+        def.constraint = txn.catalog_mut().alloc_oid();
+    }
     let oid = def.oid;
     let (table, row) = (def.table, def.for_each_row);
     txn.catalog_mut().put_trigger(def.clone());
@@ -205,23 +286,36 @@ fn rename_when_column(when: &mut ir::Expr, table: &str, old: &str, new: &str) {
     });
 }
 
-/// Trigger WHEN expressions reading a dropped column (ALTER TABLE DROP COLUMN's dependents).
+/// Triggers firing on or reading a dropped column: `UPDATE OF` it, or a WHEN expression reading
+/// it (ALTER TABLE DROP COLUMN's dependents).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<TriggerDef>> {
     let mut out: Vec<Arc<TriggerDef>> = catalog
         .triggers()
-        .filter(|t| t.table == table.oid && t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column)))
+        .filter(|t| {
+            t.table == table.oid
+                && (t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column))
+                    || t.update.as_ref().is_some_and(|cols| cols.iter().any(|c| c == column)))
+        })
         .cloned()
         .collect();
     out.sort_by_key(|t| t.oid);
     out
 }
 
-/// Keeps trigger WHEN expressions pointing at a renamed column (Postgres stores attnums).
+/// Keeps trigger WHEN expressions and `UPDATE OF` lists pointing at a renamed column (Postgres stores attnums).
 pub(crate) fn rename_column(catalog: &mut Catalog, table: Oid, table_name: &str, old: &str, new: &str) {
     let triggers: Vec<TriggerDef> = catalog.triggers().filter(|t| t.table == table).map(|t| (**t).clone()).collect();
     for mut def in triggers {
+        let mut changed = false;
         if let Some(when) = &mut def.when {
             rename_when_column(when, table_name, old, new);
+            changed = true;
+        }
+        for c in def.update.iter_mut().flatten().filter(|c| *c == old) {
+            new.clone_into(c);
+            changed = true;
+        }
+        if changed {
             catalog.put_trigger(def);
         }
     }

@@ -1,0 +1,535 @@
+# Trigger catalog metadata: transition tables (REFERENCING), constraint triggers (CONSTRAINT / FROM /
+# DEFERRABLE / INITIALLY) in pg_trigger, pg_constraint, pg_get_triggerdef and pg_depend, and what a
+# WHEN condition depends on.
+
+statement ok
+CREATE TABLE t (id int, name text, qty int); CREATE TABLE ref (id int PRIMARY KEY); CREATE SCHEMA app; CREATE TABLE app.far (id int)
+
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER tr_old AFTER DELETE ON t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER tr_new AFTER INSERT ON t REFERENCING NEW TABLE new_rows FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER tr_both AFTER UPDATE ON t REFERENCING NEW TABLE AS n OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER tr_row AFTER UPDATE ON t REFERENCING OLD TABLE AS "Old Rows" FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER tr_plain AFTER UPDATE ON t FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+query
+SELECT tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true), tgoldtable, tgnewtable, tgtype FROM pg_trigger WHERE tgrelid = 't'::regclass ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | pg_get_triggerdef:text | tgoldtable:name | tgnewtable:name | tgtype:int2
+tr_both | CREATE TRIGGER tr_both AFTER UPDATE ON public.t REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg() | CREATE TRIGGER tr_both AFTER UPDATE ON t REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg() | o | n | 16
+tr_new | CREATE TRIGGER tr_new AFTER INSERT ON public.t REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION trg() | CREATE TRIGGER tr_new AFTER INSERT ON t REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION trg() | NULL | new_rows | 4
+tr_old | CREATE TRIGGER tr_old AFTER DELETE ON public.t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION trg() | CREATE TRIGGER tr_old AFTER DELETE ON t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION trg() | old_rows | NULL | 8
+tr_plain | CREATE TRIGGER tr_plain AFTER UPDATE ON public.t FOR EACH STATEMENT EXECUTE FUNCTION trg() | CREATE TRIGGER tr_plain AFTER UPDATE ON t FOR EACH STATEMENT EXECUTE FUNCTION trg() | NULL | NULL | 16
+tr_row | CREATE TRIGGER tr_row AFTER UPDATE ON public.t REFERENCING OLD TABLE AS "Old Rows" FOR EACH ROW WHEN ((new.id > 0)) EXECUTE FUNCTION trg() | CREATE TRIGGER tr_row AFTER UPDATE ON t REFERENCING OLD TABLE AS "Old Rows" FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg() | Old Rows | NULL | 17
+
+statement ok
+SET search_path = app, public
+
+query
+SELECT tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid = 'public.t'::regclass AND tgname IN ('tr_old', 'tr_row') ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | pg_get_triggerdef:text
+tr_old | CREATE TRIGGER tr_old AFTER DELETE ON public.t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION trg() | CREATE TRIGGER tr_old AFTER DELETE ON t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION trg()
+tr_row | CREATE TRIGGER tr_row AFTER UPDATE ON public.t REFERENCING OLD TABLE AS "Old Rows" FOR EACH ROW WHEN ((new.id > 0)) EXECUTE FUNCTION trg() | CREATE TRIGGER tr_row AFTER UPDATE ON t REFERENCING OLD TABLE AS "Old Rows" FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+statement ok
+RESET search_path
+
+statement error 42P17 transition table name can only be specified for an AFTER trigger
+CREATE TRIGGER x1 BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42P17 OLD TABLE can only be specified for a DELETE or UPDATE trigger
+CREATE TRIGGER x2 AFTER INSERT ON t REFERENCING OLD TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42P17 NEW TABLE can only be specified for an INSERT or UPDATE trigger
+CREATE TRIGGER x3 AFTER DELETE ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42P17 OLD TABLE name and NEW TABLE name cannot be the same
+CREATE TRIGGER x4 AFTER UPDATE ON t REFERENCING OLD TABLE AS n NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 0A000 transition tables cannot be specified for triggers with more than one event
+CREATE TRIGGER x5 AFTER INSERT OR UPDATE ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 0A000 transition tables cannot be specified for triggers with column lists
+CREATE TRIGGER x6 AFTER UPDATE OF id ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 0A000 TRUNCATE triggers with transition tables are not supported
+CREATE TRIGGER x7 AFTER TRUNCATE ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42809 "v" is a view
+CREATE VIEW v AS SELECT * FROM t; CREATE TRIGGER x8 AFTER INSERT ON v REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42P17 NEW TABLE cannot be specified multiple times
+CREATE TRIGGER x9 AFTER INSERT ON t REFERENCING NEW TABLE AS n NEW TABLE AS m FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 0A000 ROW variable naming in the REFERENCING clause is not supported
+CREATE TRIGGER x10 AFTER INSERT ON t REFERENCING NEW ROW AS n FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 0A000 TRUNCATE FOR EACH ROW triggers are not supported
+CREATE TRIGGER x11 AFTER TRUNCATE ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TABLE p (id int) PARTITION BY RANGE (id); CREATE TABLE pc PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement error 0A000 "p" is a partitioned table
+CREATE TRIGGER x12 AFTER INSERT ON p REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 0A000 ROW triggers with transition tables are not supported on partitions
+CREATE TRIGGER x13 AFTER INSERT ON pc REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER x14 AFTER INSERT ON p REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+query
+SELECT tgrelid::regclass::text, tgname, tgnewtable FROM pg_trigger WHERE tgname = 'x14' ORDER BY 1
+----
+tgrelid:text | tgname:name | tgnewtable:name
+p | x14 | n
+
+statement ok
+CREATE OR REPLACE TRIGGER tr_old AFTER DELETE ON t REFERENCING OLD TABLE AS older FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement ok
+CREATE OR REPLACE TRIGGER tr_new AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement ok
+ALTER TRIGGER tr_both ON t RENAME TO tr_renamed; ALTER TABLE t DISABLE TRIGGER tr_old; ALTER TABLE t RENAME TO t2; ALTER TABLE t2 RENAME TO t
+
+query
+SELECT tgname, pg_get_triggerdef(oid, true), tgoldtable, tgnewtable, tgenabled FROM pg_trigger WHERE tgrelid = 't'::regclass AND tgname IN ('tr_old', 'tr_new', 'tr_renamed') ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | tgoldtable:name | tgnewtable:name | tgenabled:char
+tr_new | CREATE TRIGGER tr_new AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION trg() | NULL | NULL | O
+tr_old | CREATE TRIGGER tr_old AFTER DELETE ON t REFERENCING OLD TABLE AS older FOR EACH STATEMENT EXECUTE FUNCTION trg() | older | NULL | D
+tr_renamed | CREATE TRIGGER tr_renamed AFTER UPDATE ON t REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trg() | o | n | O
+
+statement ok
+DROP TRIGGER tr_old ON t
+
+query
+SELECT count(*) FROM pg_trigger WHERE tgrelid = 't'::regclass AND tgoldtable IS NOT NULL
+----
+count:int8
+2
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_from AFTER INSERT ON t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_when AFTER INSERT OR UPDATE ON t FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_not AFTER DELETE ON t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_def AFTER DELETE ON t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_init AFTER DELETE ON t INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_imm AFTER UPDATE OF name ON t INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER c_far AFTER INSERT ON t FROM app.far DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trg()
+
+query
+SELECT tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true), tgconstraint <> 0, tgconstrrelid::regclass::text, tgconstrindid, tgdeferrable, tginitdeferred, tgtype FROM pg_trigger WHERE tgname LIKE 'c\_%' ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | pg_get_triggerdef:text | ?column?:bool | tgconstrrelid:text | tgconstrindid:oid | tgdeferrable:bool | tginitdeferred:bool | tgtype:int2
+c_def | CREATE CONSTRAINT TRIGGER c_def AFTER DELETE ON public.t DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_def AFTER DELETE ON t DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | t | - | 0 | t | f | 9
+c_far | CREATE CONSTRAINT TRIGGER c_far AFTER INSERT ON public.t FROM app.far DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_far AFTER INSERT ON t FROM app.far DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | t | app.far | 0 | t | f | 5
+c_from | CREATE CONSTRAINT TRIGGER c_from AFTER INSERT ON public.t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_from AFTER INSERT ON t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg() | t | ref | 0 | t | t | 5
+c_imm | CREATE CONSTRAINT TRIGGER c_imm AFTER UPDATE OF name ON public.t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_imm AFTER UPDATE OF name ON t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | t | - | 0 | f | f | 17
+c_init | CREATE CONSTRAINT TRIGGER c_init AFTER DELETE ON public.t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_init AFTER DELETE ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg() | t | - | 0 | t | t | 9
+c_not | CREATE CONSTRAINT TRIGGER c_not AFTER DELETE ON public.t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_not AFTER DELETE ON t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | t | - | 0 | f | f | 9
+c_when | CREATE CONSTRAINT TRIGGER c_when AFTER INSERT OR UPDATE ON public.t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN ((new.id > 0)) EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_when AFTER INSERT OR UPDATE ON t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg() | t | - | 0 | f | f | 21
+
+query
+SELECT conname, contype, conrelid::regclass::text, condeferrable, condeferred, convalidated, conindid, confrelid, conparentid, conislocal, coninhcount, connoinherit, conkey, oid = (SELECT tgconstraint FROM pg_trigger WHERE tgname = conname) FROM pg_constraint WHERE contype = 't' ORDER BY 1
+----
+conname:name | contype:char | conrelid:text | condeferrable:bool | condeferred:bool | convalidated:bool | conindid:oid | confrelid:oid | conparentid:oid | conislocal:bool | coninhcount:int2 | connoinherit:bool | conkey:_int2 | ?column?:bool
+c_def | t | t | t | f | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_far | t | t | t | f | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_from | t | t | t | t | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_imm | t | t | f | f | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_init | t | t | t | t | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_not | t | t | f | f | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+c_when | t | t | f | f | t | 0 | 0 | 0 | t | 0 | t | NULL | t
+
+query
+SELECT conname, pg_get_constraintdef(oid), pg_describe_object('pg_constraint'::regclass, oid, 0) FROM pg_constraint WHERE contype = 't' ORDER BY 1
+----
+conname:name | pg_get_constraintdef:text | pg_describe_object:text
+c_def | TRIGGER DEFERRABLE | constraint c_def on table t
+c_far | TRIGGER DEFERRABLE | constraint c_far on table t
+c_from | TRIGGER DEFERRABLE INITIALLY DEFERRED | constraint c_from on table t
+c_imm | TRIGGER | constraint c_imm on table t
+c_init | TRIGGER DEFERRABLE INITIALLY DEFERRED | constraint c_init on table t
+c_not | TRIGGER | constraint c_not on table t
+c_when | TRIGGER | constraint c_when on table t
+
+statement ok
+SET search_path = app, public
+
+query
+SELECT tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname IN ('c_from', 'c_far') ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | pg_get_triggerdef:text
+c_far | CREATE CONSTRAINT TRIGGER c_far AFTER INSERT ON public.t FROM far DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_far AFTER INSERT ON t FROM far DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg()
+c_from | CREATE CONSTRAINT TRIGGER c_from AFTER INSERT ON public.t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg() | CREATE CONSTRAINT TRIGGER c_from AFTER INSERT ON t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+RESET search_path
+
+statement error 42601 syntax error at or near "BEFORE"
+CREATE CONSTRAINT TRIGGER y1 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "STATEMENT"
+CREATE CONSTRAINT TRIGGER y2 AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "EXECUTE"
+CREATE CONSTRAINT TRIGGER y3 AFTER INSERT ON t EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "DEFERRABLE"
+CREATE TRIGGER y4 AFTER INSERT ON t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "FROM"
+CREATE TRIGGER y5 AFTER INSERT ON t FROM ref FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 constraint declared INITIALLY DEFERRED must be DEFERRABLE
+CREATE CONSTRAINT TRIGGER y6 AFTER INSERT ON t NOT DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 conflicting constraint properties
+CREATE CONSTRAINT TRIGGER y7 AFTER INSERT ON t DEFERRABLE NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 conflicting constraint properties
+CREATE CONSTRAINT TRIGGER y8 AFTER INSERT ON t INITIALLY IMMEDIATE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42P01 relation "nosuch" does not exist
+CREATE CONSTRAINT TRIGGER y9 AFTER INSERT ON t FROM nosuch FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "REFERENCING"
+CREATE CONSTRAINT TRIGGER y10 AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42601 syntax error at or near "INSTEAD"
+CREATE CONSTRAINT TRIGGER y11 INSTEAD OF INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 0A000 TRUNCATE FOR EACH ROW triggers are not supported
+CREATE CONSTRAINT TRIGGER y12 AFTER TRUNCATE ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42710 trigger "c_def" for relation "t" already exists
+CREATE CONSTRAINT TRIGGER c_def AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 0A000 CREATE OR REPLACE CONSTRAINT TRIGGER is not supported
+CREATE OR REPLACE CONSTRAINT TRIGGER c_def AFTER DELETE ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 42710 trigger "c_imm" for relation "t" is a constraint trigger
+CREATE OR REPLACE TRIGGER c_imm AFTER UPDATE OF name ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+ALTER TRIGGER c_init ON t RENAME TO c_renamed
+
+query
+SELECT tgname, tgconstraint <> 0, tgdeferrable, tginitdeferred, pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname IN ('c_def', 'c_imm', 'c_init', 'c_renamed') ORDER BY 1
+----
+tgname:name | ?column?:bool | tgdeferrable:bool | tginitdeferred:bool | pg_get_triggerdef:text
+c_def | t | t | f | CREATE CONSTRAINT TRIGGER c_def AFTER DELETE ON t DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg()
+c_imm | t | f | f | CREATE CONSTRAINT TRIGGER c_imm AFTER UPDATE OF name ON t NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trg()
+c_renamed | t | t | t | CREATE CONSTRAINT TRIGGER c_renamed AFTER DELETE ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg()
+
+query
+SELECT conname, condeferrable, condeferred FROM pg_constraint WHERE contype = 't' ORDER BY 1
+----
+conname:name | condeferrable:bool | condeferred:bool
+c_def | t | f
+c_far | t | f
+c_from | t | t
+c_imm | f | f
+c_init | t | t
+c_not | f | f
+c_when | f | f
+
+statement ok
+BEGIN; CREATE CONSTRAINT TRIGGER c_txn AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg() ; ROLLBACK
+
+statement ok
+BEGIN; CREATE CONSTRAINT TRIGGER c_txn AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg(); INSERT INTO ref VALUES (1); INSERT INTO t VALUES (1, 'a', 1); COMMIT
+
+query
+SELECT t.tgname, c.conname, c.condeferrable, c.condeferred FROM pg_trigger t JOIN pg_constraint c ON c.oid = t.tgconstraint WHERE t.tgname = 'c_txn'
+----
+tgname:name | conname:name | condeferrable:bool | condeferred:bool
+c_txn | c_txn | t | t
+
+statement ok
+BEGIN; CREATE CONSTRAINT TRIGGER c_gone AFTER INSERT ON t FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg(); ROLLBACK
+
+query
+SELECT count(*) FROM pg_trigger WHERE tgname = 'c_gone'
+----
+count:int8
+0
+
+query
+SELECT count(*) FROM pg_constraint WHERE conname = 'c_gone'
+----
+count:int8
+0
+
+statement ok
+CREATE TABLE w (id int, name text, qty int, created date)
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE DOMAIN posint AS int CHECK (VALUE > 0); CREATE FUNCTION is_ok(x int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x > 0'; ALTER TABLE w ADD COLUMN m mood
+
+statement ok
+CREATE TRIGGER d_before BEFORE UPDATE OF name ON w FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER d_both BEFORE UPDATE ON w FOR EACH ROW WHEN (old.id IS DISTINCT FROM new.qty AND new.name <> old.name) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER d_same BEFORE UPDATE OF id ON w FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER d_func AFTER INSERT ON w FOR EACH ROW WHEN (is_ok(new.qty)) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER d_type AFTER INSERT ON w FOR EACH ROW WHEN (new.qty::posint > 0 AND new.m = 'ok'::mood) EXECUTE FUNCTION trg()
+
+statement ok
+CREATE TRIGGER d_none AFTER INSERT ON w FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE CONSTRAINT TRIGGER d_con AFTER INSERT ON w FROM ref DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (new.created > DATE '2000-01-01') EXECUTE FUNCTION trg()
+
+query
+SELECT t.tgname, d.deptype, d.refclassid::regclass::text, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regproc::text WHEN 'pg_class'::regclass THEN d.refobjid::regclass::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text END, d.refobjsubid, a.attname
+FROM pg_trigger t JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
+LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
+WHERE t.tgname IN ('d_before', 'd_both', 'd_same', 'd_func', 'd_type', 'd_none', 'd_con') ORDER BY 1, 3, 4, 5, 2
+----
+tgname:name | deptype:char | refclassid:text | case:text | refobjsubid:int4 | attname:name
+d_before | a | pg_class | w | 0 | NULL
+d_before | n | pg_class | w | 1 | id
+d_before | n | pg_class | w | 2 | name
+d_before | n | pg_proc | trg | 0 | NULL
+d_both | a | pg_class | w | 0 | NULL
+d_both | n | pg_class | w | 1 | id
+d_both | n | pg_class | w | 2 | name
+d_both | n | pg_class | w | 3 | qty
+d_both | n | pg_proc | trg | 0 | NULL
+d_con | a | pg_class | ref | 0 | NULL
+d_con | a | pg_class | w | 0 | NULL
+d_con | n | pg_class | w | 4 | created
+d_con | n | pg_proc | trg | 0 | NULL
+d_func | a | pg_class | w | 0 | NULL
+d_func | n | pg_class | w | 3 | qty
+d_func | n | pg_proc | is_ok | 0 | NULL
+d_func | n | pg_proc | trg | 0 | NULL
+d_none | a | pg_class | w | 0 | NULL
+d_none | n | pg_proc | trg | 0 | NULL
+d_same | a | pg_class | w | 0 | NULL
+d_same | n | pg_class | w | 1 | id
+d_same | n | pg_class | w | 1 | id
+d_same | n | pg_proc | trg | 0 | NULL
+d_type | a | pg_class | w | 0 | NULL
+d_type | n | pg_class | w | 3 | qty
+d_type | n | pg_class | w | 5 | m
+d_type | n | pg_proc | trg | 0 | NULL
+d_type | n | pg_type | mood | 0 | NULL
+d_type | n | pg_type | posint | 0 | NULL
+
+query
+SELECT c.conname, d.deptype, d.refclassid::regclass::text, CASE d.refclassid WHEN 'pg_class'::regclass THEN d.refobjid::regclass::text WHEN 'pg_trigger'::regclass THEN (SELECT tgname FROM pg_trigger WHERE oid = d.refobjid) END, d.refobjsubid
+FROM pg_constraint c JOIN pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
+WHERE c.contype = 't' AND c.conname IN ('d_con') ORDER BY 1, 3, 4, 5, 2
+----
+conname:name | deptype:char | refclassid:text | case:text | refobjsubid:int4
+d_con | a | pg_class | w | 0
+d_con | i | pg_trigger | d_con | 0
+
+statement ok
+CREATE TABLE ex (id int, name text); CREATE TRIGGER trg_before BEFORE UPDATE OF name ON ex FOR EACH ROW WHEN (new.id > 0) EXECUTE FUNCTION trg()
+
+query
+SELECT d.refobjid::regclass::text, d.refobjsubid, a.attname
+  FROM pg_trigger t
+  JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
+  LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+ WHERE d.refclassid = 'pg_class'::regclass AND t.tgname = 'trg_before'
+ ORDER BY 2
+----
+refobjid:text | refobjsubid:int4 | attname:name
+ex | 0 | NULL
+ex | 1 | id
+ex | 2 | name
+
+statement ok
+ALTER TABLE w RENAME COLUMN id TO ident
+
+query
+SELECT tgname, pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname IN ('d_before', 'd_both', 'd_same') ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text
+d_before | CREATE TRIGGER d_before BEFORE UPDATE OF name ON w FOR EACH ROW WHEN (new.ident > 0) EXECUTE FUNCTION trg()
+d_both | CREATE TRIGGER d_both BEFORE UPDATE ON w FOR EACH ROW WHEN (old.ident IS DISTINCT FROM new.qty AND new.name <> old.name) EXECUTE FUNCTION trg()
+d_same | CREATE TRIGGER d_same BEFORE UPDATE OF ident ON w FOR EACH ROW WHEN (new.ident > 0) EXECUTE FUNCTION trg()
+
+query
+SELECT t.tgname, d.deptype, d.refclassid::regclass::text, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regproc::text WHEN 'pg_class'::regclass THEN d.refobjid::regclass::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text END, d.refobjsubid, a.attname
+FROM pg_trigger t JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
+LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
+WHERE t.tgname IN ('d_before', 'd_both') ORDER BY 1, 3, 4, 5, 2
+----
+tgname:name | deptype:char | refclassid:text | case:text | refobjsubid:int4 | attname:name
+d_before | a | pg_class | w | 0 | NULL
+d_before | n | pg_class | w | 1 | ident
+d_before | n | pg_class | w | 2 | name
+d_before | n | pg_proc | trg | 0 | NULL
+d_both | a | pg_class | w | 0 | NULL
+d_both | n | pg_class | w | 1 | ident
+d_both | n | pg_class | w | 2 | name
+d_both | n | pg_class | w | 3 | qty
+d_both | n | pg_proc | trg | 0 | NULL
+
+statement error 2BP01 cannot drop column ident of table w because other objects depend on it
+ALTER TABLE w DROP COLUMN ident
+
+statement error 2BP01 cannot drop column qty of table w because other objects depend on it
+ALTER TABLE w DROP COLUMN qty
+
+statement error 2BP01 cannot drop column name of table w because other objects depend on it
+ALTER TABLE w DROP COLUMN name
+
+statement error 0A000 cannot alter type of a column used in a trigger definition
+ALTER TABLE w ALTER COLUMN created TYPE timestamp
+
+statement error 0A000 cannot alter type of a column used in a trigger definition
+ALTER TABLE w ALTER COLUMN m TYPE text
+
+statement error 2BP01 cannot drop function is_ok(integer) because other objects depend on it
+DROP FUNCTION is_ok(int)
+
+statement error 2BP01 cannot drop type posint because other objects depend on it
+DROP DOMAIN posint
+
+statement error 2BP01 cannot drop type mood because other objects depend on it
+DROP TYPE mood
+
+statement ok
+DROP TABLE ref
+
+query
+SELECT tgname FROM pg_trigger WHERE tgname IN ('c_from', 'd_con') ORDER BY 1
+----
+tgname:name
+
+query
+SELECT conname FROM pg_constraint WHERE conname IN ('c_from', 'd_con') ORDER BY 1
+----
+conname:name
+
+statement ok
+DROP FUNCTION is_ok(int) CASCADE
+
+query
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'w'::regclass ORDER BY 1
+----
+tgname:name
+d_before
+d_both
+d_none
+d_same
+d_type
+
+statement ok
+ALTER TABLE w DROP COLUMN ident CASCADE
+
+query
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'w'::regclass ORDER BY 1
+----
+tgname:name
+d_none
+d_type
+
+statement ok
+DROP TYPE mood CASCADE
+
+query
+SELECT tgname, pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid = 'w'::regclass ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text
+d_none | CREATE TRIGGER d_none AFTER INSERT ON w FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+DROP TABLE t CASCADE
+
+query
+SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'c\_%' OR tgname LIKE 'tr\_%'
+----
+count:int8
+0
+
+query
+SELECT count(*) FROM pg_constraint WHERE contype = 't' AND conname LIKE 'c\_%'
+----
+count:int8
+0
+
+statement error 42704 trigger "d_con" for table "w" does not exist
+DROP TRIGGER d_con ON w
+
+query
+SELECT count(*) FROM pg_constraint WHERE conname = 'd_con'
+----
+count:int8
+0
+
+statement ok
+CREATE TABLE lt (id int); CREATE TABLE lg (msg text); CREATE FUNCTION lg_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (TG_NAME || ' ' || TG_LEVEL); RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER lt_stmt AFTER INSERT ON lt REFERENCING NEW TABLE AS newrows FOR EACH STATEMENT EXECUTE FUNCTION lg_fn(); CREATE CONSTRAINT TRIGGER lt_row AFTER INSERT ON lt NOT DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION lg_fn()
+
+statement ok
+INSERT INTO lt VALUES (1), (2)
+
+query rowsort
+SELECT msg FROM lg
+----
+msg:text
+lt_row ROW
+lt_row ROW
+lt_stmt STATEMENT
+
+statement ok
+DROP TABLE lt, lg CASCADE
+
+statement ok
+DROP TABLE w, ex, p CASCADE
+
+query
+SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal
+----
+count:int8
+0
+
+query
+SELECT count(*) FROM pg_constraint WHERE contype = 't'
+----
+count:int8
+0
+

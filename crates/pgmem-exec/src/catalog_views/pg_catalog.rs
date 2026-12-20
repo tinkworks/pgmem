@@ -1239,6 +1239,24 @@ fn pg_constraint(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         })
         .collect();
     rows.extend(domain_rows);
+    // A constraint trigger is a constraint of its table, named as the trigger was when created.
+    for t in m.catalog.triggers().filter(|t| t.constraint != 0) {
+        let Some(table) = m.catalog.table_by_oid(t.table) else { continue };
+        rows.push(s.row(vec![
+            ("oid", oid(t.constraint)),
+            ("conname", name(&t.constraint_name)),
+            ("connamespace", oid(m.namespace(&table.schema))),
+            ("contype", ch('t')),
+            ("conrelid", oid(table.oid)),
+            ("conindid", oid(0)),
+            ("conislocal", boolean(true)),
+            ("coninhcount", Value::Int2(0)),
+            ("connoinherit", boolean(true)),
+            ("condeferrable", boolean(t.deferrable)),
+            ("condeferred", boolean(t.initially_deferred)),
+            ("convalidated", boolean(true)),
+        ]));
+    }
     Ok(rows)
 }
 
@@ -1271,6 +1289,7 @@ fn object_exists(m: &Model, classoid: u32, objoid: u32) -> bool {
         CLASS_CLASS_OID => m.catalog.relation_by_oid(objoid).is_some() || m.catalog.composite_by_relid(objoid).is_some(),
         CONSTRAINT_CLASS_OID => {
             m.constraint_by_oid(objoid).is_some()
+                || m.catalog.triggers().any(|t| t.constraint == objoid)
                 || m.catalog.types().any(|t| domain_constraints(m.catalog, t).iter().any(|c| c.oid == objoid))
         }
         _ => true,

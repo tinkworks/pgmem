@@ -272,6 +272,19 @@ pub(crate) struct RawTrigger {
     when: Option<sq::Expr>,
     function: sq::ObjectName,
     args: Vec<String>,
+    constraint: bool,
+    constraint_from: Option<sq::ObjectName>,
+    /// The `[NOT] DEFERRABLE` / `INITIALLY ...` clauses in order of appearance.
+    attrs: Vec<TriggerTimingClause>,
+    transitions: Vec<(bool, bool, sq::Ident)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TriggerTimingClause {
+    Deferrable,
+    NotDeferrable,
+    InitiallyImmediate,
+    InitiallyDeferred,
 }
 
 fn word_at(p: &Parser, n: usize, w: &str) -> bool {
@@ -322,7 +335,7 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<FuncDdl>, ParserError> 
             for _ in 0..=at + usize::from(constraint) {
                 p.next_token();
             }
-            return create_trigger(p, or_replace).map(|t| Some(FuncDdl::CreateTrigger(Box::new(t))));
+            return create_trigger(p, or_replace, constraint).map(|t| Some(FuncDdl::CreateTrigger(Box::new(t))));
         }
         return Ok(None);
     }
@@ -671,9 +684,13 @@ fn drop_function(p: &mut Parser, kind: RoutineKind) -> Result<FuncDdl, ParserErr
     Ok(FuncDdl::DropFunction { items, if_exists, cascade, kind })
 }
 
-fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, ParserError> {
+fn create_trigger(p: &mut Parser, or_replace: bool, constraint: bool) -> Result<RawTrigger, ParserError> {
     let name = p.parse_identifier()?;
-    let timing = if eat(p, "BEFORE") {
+    // A constraint trigger is AFTER only.
+    let timing = if constraint {
+        expect(p, "AFTER")?;
+        TriggerTiming::After
+    } else if eat(p, "BEFORE") {
         TriggerTiming::Before
     } else if eat(p, "AFTER") {
         TriggerTiming::After
@@ -696,6 +713,10 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
         when: None,
         function: sq::ObjectName(Vec::new()),
         args: Vec::new(),
+        constraint,
+        constraint_from: None,
+        attrs: Vec::new(),
+        transitions: Vec::new(),
     };
     loop {
         if eat(p, "INSERT") {
@@ -724,32 +745,66 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
     }
     expect(p, "ON")?;
     t.table = p.parse_object_name(false)?;
-    loop {
+    if constraint {
+        // `[FROM table] [[NOT] DEFERRABLE | INITIALLY {DEFERRED | IMMEDIATE}]... FOR EACH ROW [WHEN (...)]`.
         if eat(p, "FROM") {
-            p.parse_object_name(false)?;
-        } else if eat(p, "NOT") {
-            expect(p, "DEFERRABLE")?;
-        } else if eat(p, "DEFERRABLE") {
-        } else if eat(p, "INITIALLY") {
-            p.next_token();
-        } else if eat(p, "REFERENCING") {
-            while eat(p, "OLD") || eat(p, "NEW") {
-                expect(p, "TABLE")?;
-                let _ = eat(p, "AS");
-                p.parse_identifier()?;
+            t.constraint_from = Some(p.parse_object_name(false)?);
+        }
+        loop {
+            if eat(p, "NOT") {
+                expect(p, "DEFERRABLE")?;
+                t.attrs.push(TriggerTimingClause::NotDeferrable);
+            } else if eat(p, "DEFERRABLE") {
+                t.attrs.push(TriggerTimingClause::Deferrable);
+            } else if eat(p, "INITIALLY") {
+                t.attrs.push(if eat(p, "DEFERRED") {
+                    TriggerTimingClause::InitiallyDeferred
+                } else {
+                    expect(p, "IMMEDIATE")?;
+                    TriggerTimingClause::InitiallyImmediate
+                });
+            } else {
+                break;
             }
-        } else if eat(p, "FOR") {
-            let _ = eat(p, "EACH");
-            t.for_each_row = eat(p, "ROW");
-            if !t.for_each_row {
-                expect(p, "STATEMENT")?;
+        }
+        expect(p, "FOR")?;
+        expect(p, "EACH")?;
+        expect(p, "ROW")?;
+        t.for_each_row = true;
+        if eat(p, "WHEN") {
+            t.when = Some(trigger_when(p)?);
+        }
+    } else {
+        loop {
+            if eat(p, "REFERENCING") {
+                loop {
+                    let new = if eat(p, "NEW") {
+                        true
+                    } else if eat(p, "OLD") {
+                        false
+                    } else {
+                        break;
+                    };
+                    let table = if eat(p, "TABLE") {
+                        true
+                    } else {
+                        expect(p, "ROW")?;
+                        false
+                    };
+                    let _ = eat(p, "AS");
+                    t.transitions.push((new, table, p.parse_identifier()?));
+                }
+            } else if eat(p, "FOR") {
+                let _ = eat(p, "EACH");
+                t.for_each_row = eat(p, "ROW");
+                if !t.for_each_row {
+                    expect(p, "STATEMENT")?;
+                }
+            } else if eat(p, "WHEN") {
+                t.when = Some(trigger_when(p)?);
+            } else {
+                break;
             }
-        } else if eat(p, "WHEN") {
-            p.expect_token(&Token::LParen)?;
-            t.when = Some(p.parse_expr()?);
-            p.expect_token(&Token::RParen)?;
-        } else {
-            break;
         }
     }
     expect(p, "EXECUTE")?;
@@ -775,6 +830,13 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
     Ok(t)
 }
 
+fn trigger_when(p: &mut Parser) -> Result<sq::Expr, ParserError> {
+    p.expect_token(&Token::LParen)?;
+    let e = p.parse_expr()?;
+    p.expect_token(&Token::RParen)?;
+    Ok(e)
+}
+
 /// The argument types naming an existing function (`DROP FUNCTION f(int)`); Postgres gives
 /// an unknown one no position.
 fn signature_types(types: Vec<sq::DataType>) -> SqlResult<Vec<pgmem_ir::TypeName>> {
@@ -789,6 +851,21 @@ fn lower_returns(r: RawReturns) -> SqlResult<FunctionReturns> {
             FunctionReturns::Table(cols.into_iter().map(|(n, t)| Ok((ident(&n), lower_type(&t)?))).collect::<SqlResult<Vec<_>>>()?)
         }
     })
+}
+
+/// `(deferrable, initially_deferred)` of a constraint trigger's clauses, with the grammar's
+/// checks (`ConstraintAttributeSpec`): INITIALLY DEFERRED implies DEFERRABLE.
+fn trigger_timing(clauses: &[TriggerTimingClause]) -> SqlResult<(bool, bool)> {
+    use TriggerTimingClause::{Deferrable, InitiallyDeferred, InitiallyImmediate, NotDeferrable};
+    let has = |c| clauses.contains(&c);
+    if has(NotDeferrable) && has(InitiallyDeferred) {
+        return Err(SqlError::syntax("constraint declared INITIALLY DEFERRED must be DEFERRABLE"));
+    }
+    if (has(Deferrable) && has(NotDeferrable)) || (has(InitiallyImmediate) && has(InitiallyDeferred)) {
+        return Err(SqlError::syntax("conflicting constraint properties"));
+    }
+    let initially_deferred = has(InitiallyDeferred);
+    Ok((has(Deferrable) || initially_deferred, initially_deferred))
 }
 
 pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
@@ -871,6 +948,15 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
         FuncDdl::Do { language, body } => Statement::Do { language, body },
         FuncDdl::CreateTrigger(t) => {
             let t = *t;
+            if t.constraint && t.or_replace {
+                return Err(SqlError::feature_not_supported("CREATE OR REPLACE CONSTRAINT TRIGGER is not supported"));
+            }
+            let (deferrable, initially_deferred) = trigger_timing(&t.attrs)?;
+            let transitions = t
+                .transitions
+                .iter()
+                .map(|(is_new, is_table, name)| pgmem_ir::TriggerTransition { is_new: *is_new, is_table: *is_table, name: ident(name) })
+                .collect();
             Statement::CreateTrigger(Box::new(CreateTrigger {
                 name: ident(&t.name),
                 or_replace: t.or_replace,
@@ -884,6 +970,11 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                 when: t.when.map(|e| e.to_string()),
                 function: object_name(&t.function)?,
                 args: t.args,
+                constraint: t.constraint,
+                constraint_from: t.constraint_from.as_ref().map(object_name).transpose()?,
+                deferrable,
+                initially_deferred,
+                transitions,
             }))
         }
         FuncDdl::Comment { target, name, text } => {

@@ -195,14 +195,16 @@ pub(super) fn pg_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("tgtype", Value::Int2(tgtype(t))),
                 ("tgenabled", ch(t.enabled)),
                 ("tgisinternal", boolean(false)),
-                ("tgconstrrelid", oid(0)),
+                ("tgconstrrelid", oid(t.constr_rel)),
                 ("tgconstrindid", oid(0)),
-                ("tgconstraint", oid(0)),
-                ("tgdeferrable", boolean(false)),
-                ("tginitdeferred", boolean(false)),
+                ("tgconstraint", oid(t.constraint)),
+                ("tgdeferrable", boolean(t.deferrable)),
+                ("tginitdeferred", boolean(t.initially_deferred)),
                 ("tgnargs", int2(t.args.len())),
                 ("tgattr", Value::Array(attrs)),
                 ("tgargs", Value::Bytea(args)),
+                ("tgoldtable", t.old_table.as_deref().map_or(Value::Null, name)),
+                ("tgnewtable", t.new_table.as_deref().map_or(Value::Null, name)),
             ])
         })
         .collect())
@@ -257,15 +259,36 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
         })
         .unwrap_or_default();
     let mut s = format!(
-        "CREATE TRIGGER {} {} {} ON {table} FOR EACH {}",
+        "CREATE {}TRIGGER {} {} {} ON {table}",
+        if t.constraint != 0 { "CONSTRAINT " } else { "" },
         crate::funcs::string::quote_ident(&t.name),
         timing_text(t.timing),
         events.join(" OR "),
-        if t.for_each_row { "ROW" } else { "STATEMENT" }
     );
+    if t.constraint != 0 {
+        // `generate_relation_name`: unqualified when the search path finds it, whatever `pretty` says.
+        if let Some(from) = catalog.relation_by_oid(t.constr_rel) {
+            s.push_str(&format!(" FROM {}", crate::deparse::relation_name(catalog, from.schema(), from.name())));
+        }
+        s.push_str(&format!(
+            "{} DEFERRABLE INITIALLY {}",
+            if t.deferrable { "" } else { " NOT" },
+            if t.initially_deferred { "DEFERRED" } else { "IMMEDIATE" }
+        ));
+    }
+    if t.old_table.is_some() || t.new_table.is_some() {
+        s.push_str(" REFERENCING");
+        if let Some(n) = &t.old_table {
+            s.push_str(&format!(" OLD TABLE AS {}", crate::funcs::string::quote_ident(n)));
+        }
+        if let Some(n) = &t.new_table {
+            s.push_str(&format!(" NEW TABLE AS {}", crate::funcs::string::quote_ident(n)));
+        }
+    }
+    s.push_str(if t.for_each_row { " FOR EACH ROW" } else { " FOR EACH STATEMENT" });
     if let Some(w) = &t.when
         && let Some(table) = catalog.table_by_oid(t.table)
-        && let Ok(w) = crate::deparse::deparse_trigger_when(catalog, table, w)
+        && let Ok(w) = crate::deparse::with_pretty(pretty, || crate::deparse::deparse_trigger_when(catalog, table, w))
     {
         s.push_str(&format!(" WHEN ({w})"));
     }
