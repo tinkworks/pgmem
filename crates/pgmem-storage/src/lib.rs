@@ -193,7 +193,7 @@ pub struct Database {
     notify: notify::NotifyHub,
     advisory: advisory::AdvisoryLocks,
     activity: activity::Activity,
-    locks: locks::LockTable,
+    locks: Arc<locks::LockTable>,
     /// Who waits for whom, for deadlock detection.
     waits: wait::WaitGraph,
     next_txn_id: AtomicU64,
@@ -236,6 +236,11 @@ impl Database {
     }
 
     fn new_with_registry(databases: DatabaseRegistry, next_database_oid: Arc<AtomicU32>) -> Database {
+        let locks = Arc::new(locks::LockTable::default());
+        let waits = wait::WaitGraph::default();
+        // A deadlock check that reorders the relation lock queue wakes its waiters.
+        let table_locks = Arc::clone(&locks);
+        waits.set_table_waker(Arc::new(move || table_locks.wake_tables()));
         Database {
             databases,
             next_database_oid,
@@ -249,8 +254,8 @@ impl Database {
             notify: notify::NotifyHub::default(),
             advisory: advisory::AdvisoryLocks::default(),
             activity: activity::Activity::default(),
-            locks: locks::LockTable::default(),
-            waits: wait::WaitGraph::default(),
+            locks,
+            waits,
             next_txn_id: AtomicU64::new(1),
             commit_seq: AtomicU64::new(0),
             ssi: Mutex::new(Ssi::default()),
@@ -339,6 +344,18 @@ impl Database {
         fork
     }
 
+    /// `pg_cancel_backend` and a cancel request: ends the lock wait of backend `pid` with
+    /// `57014`. Returns whether `pid` is a backend of this database; one that is not waiting
+    /// has nothing to cancel (pgmem runs every other statement to completion).
+    pub fn cancel_backend(&self, pid: i32) -> bool {
+        if self.waits.request_cancel(pid) {
+            self.locks.wake_all();
+            self.advisory.wake_all();
+            return true;
+        }
+        self.activity.contains(pid)
+    }
+
     /// A fresh backend process id for a new session (`pg_backend_pid()`, temp schema names).
     pub fn next_backend_pid(&self) -> i32 {
         self.next_backend_pid.fetch_add(1, Ordering::Relaxed)
@@ -372,7 +389,7 @@ impl Database {
 
     /// The structured row/key and advisory lock requests currently blocked.
     pub fn lock_waits(&self) -> (Vec<locks::LockWant>, Vec<advisory::WantedLock>) {
-        (self.locks.waiting(), self.advisory.waiting())
+        (self.locks.waiting(&self.waits), self.advisory.waiting())
     }
 
     /// Every granted relation lock (`pg_locks` rows of locktype `relation`).

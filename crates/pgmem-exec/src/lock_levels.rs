@@ -17,12 +17,20 @@ pub const SHARE_ROW_EXCLUSIVE: TableLockMode = 6;
 pub const EXCLUSIVE: TableLockMode = 7;
 pub const ACCESS_EXCLUSIVE: TableLockMode = 8;
 
-/// A table and, as the planner opens them, its indexes; a partitioned table with every
-/// partition below it (pgmem does not prune partitions at plan time).
-pub fn table_with_indexes(catalog: &Catalog, table: &TableDef, mode: TableLockMode, out: &mut Vec<(Oid, TableLockMode)>) {
+/// A table and, as the planner opens them, its indexes; a partitioned table with the
+/// partitions below it that `reachable` names (`partition_prune`: those its WHERE clause does
+/// not rule out), every one without it.
+pub fn table_with_indexes(
+    catalog: &Catalog,
+    table: &TableDef,
+    mode: TableLockMode,
+    reachable: Option<&[std::sync::Arc<TableDef>]>,
+    out: &mut Vec<(Oid, TableLockMode)>,
+) {
     out.push((table.oid, mode));
     out.extend(table.indexes.iter().map(|i| (i.oid, mode)));
-    for part in catalog.partition_descendants(table.oid) {
+    let partitions = reachable.map_or_else(|| catalog.partition_descendants(table.oid), <[_]>::to_vec);
+    for part in partitions {
         out.push((part.oid, mode));
         out.extend(part.indexes.iter().map(|i| (i.oid, mode)));
     }
@@ -170,7 +178,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::Truncate(t) => {
             for (i, n) in t.tables.iter().enumerate() {
                 if let Some(def) = table_of(catalog, n) {
-                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, &mut l.out);
+                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
                     if !t.only.get(i).copied().unwrap_or(false) {
                         inherit_children(catalog, def.oid, ACCESS_EXCLUSIVE, &mut l.out);
                     }

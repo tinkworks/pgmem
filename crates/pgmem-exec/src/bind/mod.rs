@@ -336,6 +336,9 @@ pub struct Binder<'a> {
     /// While a FROM clause under FOR UPDATE / SHARE binds: the tables it locks (empty: all),
     /// which take ROW SHARE instead of ACCESS SHARE.
     row_share: RefCell<Option<Vec<String>>>,
+    /// While the FROM clause of a one-table query binds: the partition key comparisons of its
+    /// WHERE clause, for the partition locks of that table (taken by the first relation bound).
+    prune: RefCell<Option<crate::partition_prune::PruneHint>>,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
@@ -386,6 +389,7 @@ impl<'a> Binder<'a> {
             function_use: RefCell::new(Vec::new()),
             locker: None,
             row_share: RefCell::new(None),
+            prune: RefCell::new(None),
         }
     }
 
@@ -417,9 +421,20 @@ impl<'a> Binder<'a> {
 
     /// Locks a table with its indexes and partitions, as the planner opens them.
     pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
+        self.lock_table_pruned(table, mode, None)
+    }
+
+    /// As [`Binder::lock_table_and_indexes`], leaving out the partitions the `hint` rules out.
+    pub(crate) fn lock_table_pruned(
+        &self,
+        table: &pgmem_catalog::TableDef,
+        mode: pgmem_storage::locks::TableLockMode,
+        hint: Option<&crate::partition_prune::PruneHint>,
+    ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            crate::lock_levels::table_with_indexes(self.catalog, table, mode, &mut locks);
+            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h));
+            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
             }
@@ -447,6 +462,15 @@ impl<'a> Binder<'a> {
             Some(names) if names.is_empty() || names.iter().any(|n| n == qualifier) => crate::lock_levels::ROW_SHARE,
             _ => crate::lock_levels::ACCESS_SHARE,
         }
+    }
+
+    /// Runs `f` (which binds a one-table FROM clause) with the partition key comparisons of its
+    /// WHERE clause, for the first relation it binds.
+    pub(crate) fn with_prune<T>(&self, hint: Option<crate::partition_prune::PruneHint>, f: impl FnOnce() -> T) -> T {
+        let saved = self.prune.replace(hint);
+        let out = f();
+        *self.prune.borrow_mut() = saved;
+        out
     }
 
     /// Runs `f` with the FOR UPDATE / SHARE targets of the FROM clause it binds.

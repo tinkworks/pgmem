@@ -4,10 +4,11 @@
 //! other session's transaction is still open, a statement that must wait is seen waiting in
 //! `pg_locks` before the holder ends.
 //!
-//! One known difference: PostgreSQL locks only the partitions that survive pruning at plan
-//! time, pgmem every partition of the table, so a lock on a partition the WHERE clause rules
-//! out still makes pgmem wait. Those cases check PostgreSQL's behaviour on PostgreSQL and pin
-//! the wait on pgmem.
+//! Partitions: PostgreSQL locks a partitioned table and only the partitions its planner keeps
+//! after pruning, so a statement on one partition does not wait for DDL on another. pgmem
+//! prunes the locks the same way when the WHERE clause compares the partition key with
+//! constants (`=`, `IN`); other predicates lock every partition (DESIGN.md), a known
+//! difference those cases below do not cover.
 
 use crate::row_lock_waits::{ints, spawn};
 use crate::support::{TestDb, setup};
@@ -18,6 +19,35 @@ fn partitioned(c: &mut Client) {
         "CREATE TABLE t (k int, v int) PARTITION BY LIST (k); \
          CREATE TABLE t1 PARTITION OF t FOR VALUES IN (1); CREATE TABLE t2 PARTITION OF t FOR VALUES IN (2); \
          INSERT INTO t VALUES (1, 10), (2, 20)",
+    )
+    .expect("setup");
+}
+
+/// `t` as above with a default partition `td`.
+fn with_default(c: &mut Client) {
+    partitioned(c);
+    c.batch_execute("CREATE TABLE td PARTITION OF t DEFAULT").expect("setup");
+}
+
+/// Range partitions by date.
+fn ranged(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE r (d date, v int) PARTITION BY RANGE (d); \
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('2024-01-01') TO ('2024-02-01'); \
+         CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('2024-02-01') TO ('2024-03-01'); \
+         INSERT INTO r VALUES ('2024-01-15', 1), ('2024-02-15', 2)",
+    )
+    .expect("setup");
+}
+
+/// Two levels: `m` by `a`, its partition `m1` by `b`.
+fn nested(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE m (a int, b int, v int) PARTITION BY LIST (a); \
+         CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1) PARTITION BY LIST (b); \
+         CREATE TABLE m11 PARTITION OF m1 FOR VALUES IN (1); CREATE TABLE m12 PARTITION OF m1 FOR VALUES IN (2); \
+         CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2); \
+         INSERT INTO m VALUES (1, 1, 1), (1, 2, 2), (2, 1, 3)",
     )
     .expect("setup");
 }
@@ -43,13 +73,10 @@ fn run_pair(db: &TestDb, a: &mut Client, holder: &str, waiter: &'static str, wai
     w.join();
 }
 
-/// A statement against a partition the WHERE clause rules out: no wait on PostgreSQL; pgmem
-/// still waits (it does not prune at plan time).
+/// A statement against a partition the WHERE clause rules out does not wait.
 #[track_caller]
 fn run_pair_pruned(holder: &str, waiter: &'static str) {
-    let (db, mut a) = setup();
-    partitioned(&mut a);
-    run_pair(&db, &mut a, holder, waiter, !db.is_real_postgres());
+    run_pair_free(partitioned, holder, waiter);
 }
 
 #[track_caller]
@@ -100,6 +127,75 @@ fn queries_that_can_read_a_truncated_partition_wait_for_it() {
     {
         run_pair_waits(partitioned, "TRUNCATE t1", query);
     }
+}
+
+/// Whatever shape the comparison with the key takes, a partition it rules out is not locked.
+#[test]
+fn pruning_works_for_in_lists_aliases_other_conjuncts_and_deletes() {
+    for query in [
+        "SELECT v FROM t WHERE k IN (2)",
+        "SELECT v FROM t WHERE 2 = k",
+        "SELECT v FROM t AS x WHERE x.k = 2 AND v > 0",
+        "SELECT v FROM t WHERE k = '2'",
+        "SELECT v FROM t WHERE k = 2 AND k = 1",
+        "DELETE FROM t WHERE k = 2 RETURNING v",
+        "UPDATE t SET v = 7 WHERE k = 2 AND v = 20 RETURNING v",
+        "SELECT v FROM t WHERE k = 3",
+    ] {
+        run_pair_pruned("TRUNCATE t1", query);
+    }
+}
+
+/// A comparison that can match the partition keeps its lock.
+#[test]
+fn a_partition_the_where_clause_can_reach_is_still_locked() {
+    for query in [
+        "SELECT v FROM t WHERE k = 1 OR k = 2",
+        "SELECT v FROM t WHERE k IN (1, 2)",
+        "SELECT v FROM t WHERE k = 2 OR v = 10",
+        "SELECT v FROM t WHERE v = 20",
+        "SELECT v FROM t WHERE k > 0",
+        "SELECT v FROM t WHERE k + 0 = 2",
+        "DELETE FROM t WHERE k = 1 RETURNING v",
+        "SELECT x.v FROM t x, t y WHERE x.k = 2 AND y.k = y.k",
+    ] {
+        run_pair_waits(partitioned, "TRUNCATE t1", query);
+    }
+}
+
+/// An UPDATE of the key moves rows to the partition of the new value, which it locks then.
+#[test]
+fn updating_the_key_waits_for_the_partition_the_row_moves_to() {
+    run_pair_waits(partitioned, "TRUNCATE t1", "UPDATE t SET k = 1 WHERE k = 2 RETURNING v");
+}
+
+/// The default partition holds whatever no other partition takes: a key value another
+/// partition takes does not reach it, one it does not take does.
+#[test]
+fn the_default_partition_is_locked_only_for_keys_it_can_hold() {
+    run_pair_free(with_default, "TRUNCATE td", "SELECT v FROM t WHERE k = 2");
+    run_pair_free(with_default, "SELECT v FROM t WHERE k = 2", "TRUNCATE td");
+    run_pair_waits(with_default, "TRUNCATE td", "SELECT v FROM t WHERE k = 3");
+    run_pair_waits(with_default, "SELECT v FROM t WHERE k = 3", "TRUNCATE td");
+    run_pair_waits(with_default, "TRUNCATE td", "SELECT v FROM t WHERE k IN (2, 3)");
+}
+
+#[test]
+fn range_partitions_are_pruned_by_equality_on_the_key() {
+    run_pair_free(ranged, "TRUNCATE r1", "SELECT v FROM r WHERE d = '2024-02-15'");
+    run_pair_free(ranged, "SELECT v FROM r WHERE d = '2024-02-15'", "TRUNCATE r1");
+    run_pair_waits(ranged, "TRUNCATE r1", "SELECT v FROM r WHERE d = '2024-01-15'");
+    run_pair_waits(ranged, "TRUNCATE r1", "SELECT v FROM r");
+}
+
+#[test]
+fn sub_partitions_are_pruned_level_by_level() {
+    run_pair_free(nested, "TRUNCATE m11", "SELECT v FROM m WHERE a = 1 AND b = 2");
+    run_pair_free(nested, "TRUNCATE m11", "SELECT v FROM m WHERE a = 2");
+    run_pair_free(nested, "TRUNCATE m2", "SELECT v FROM m WHERE a = 1");
+    run_pair_waits(nested, "TRUNCATE m11", "SELECT v FROM m WHERE a = 1");
+    run_pair_waits(nested, "TRUNCATE m11", "SELECT v FROM m WHERE b = 1");
+    run_pair_waits(nested, "TRUNCATE m11", "SELECT v FROM m WHERE a = 1 AND b = 1");
 }
 
 #[test]

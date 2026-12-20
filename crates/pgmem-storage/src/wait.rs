@@ -5,13 +5,21 @@
 //! waiting; the session that finds a cycle through itself fails with `40P01`, which releases
 //! its locks and lets the others go on. `lock_timeout` and `statement_timeout` bound a wait.
 //!
+//! Relation lock requests wait in a queue, first come first served. The queue lives here,
+//! with the wait-for edges, so a deadlock check can reorder it as Postgres does: a cycle that
+//! runs through the queue order (a "soft" edge: waiting behind an earlier waiter, not for a
+//! holder) is not a deadlock when moving the waiter ahead of that earlier waiter breaks it.
+//! `pg_cancel_backend` and a cancel request end a wait with `57014`.
+//!
 //! A wait blocks the calling thread (the wire server runs statements under `block_in_place`).
 //! On a current-thread runtime the holder could never run again, so a session that may not
 //! block ([`WaitLimits::can_wait`]) fails at once instead of hanging.
 
+use crate::locks::{TableLockMode, table_conflicts};
+use pgmem_catalog::Oid;
 use pgmem_types::{SqlError, SqlResult, code};
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a statement may wait for a lock, taken from the session's settings when the
@@ -45,29 +53,209 @@ pub(crate) enum WaitKind {
 #[derive(Debug)]
 struct Edge {
     kind: WaitKind,
+    /// The holders it waits for (for a relation lock: holders only; the queue order adds the
+    /// waiters ahead, see [`QueuedWait`]).
     blockers: Vec<i32>,
     /// The lock, as Postgres' deadlock report names it (`ShareLock on transaction 7`).
     what: String,
+    /// A cancel request arrived while it waited.
+    cancel: bool,
 }
 
-/// Who waits for whom, by backend pid.
+/// A relation lock request in the wait queue, oldest first.
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedWait {
+    pub pid: i32,
+    pub owner: u64,
+    pub relation: Oid,
+    pub mode: TableLockMode,
+    /// The modes `owner` already holds on `relation`.
+    pub held: Vec<TableLockMode>,
+}
+
+impl QueuedWait {
+    /// Whether this request waits behind `ahead`, an earlier request in the queue: their modes
+    /// conflict, and this transaction holds nothing that conflicts with `ahead`'s mode (then
+    /// Postgres would have put it in front, as the lock is a conversion).
+    pub(crate) fn waits_behind(&self, ahead: &QueuedWait) -> bool {
+        ahead.relation == self.relation
+            && ahead.owner != self.owner
+            && table_conflicts(ahead.mode, self.mode)
+            && !self.held.iter().any(|h| table_conflicts(*h, ahead.mode))
+    }
+}
+
 #[derive(Debug, Default)]
+struct GraphState {
+    edges: HashMap<i32, Edge>,
+    queue: Vec<QueuedWait>,
+}
+
+/// One step of a wait cycle.
+struct Step {
+    waiter: i32,
+    what: String,
+    blocker: i32,
+    /// The waiter is behind `blocker` in a queue; it does not wait for a lock `blocker` holds.
+    soft: bool,
+}
+
+/// What a deadlock check found.
+pub(crate) enum Check {
+    Clear,
+    /// A cycle through the queue order went away by moving waiters up: the relation waiters
+    /// must re-check what they wait for.
+    Reordered,
+    /// A cycle that remains: (waiter, lock, blocker) per step. The checker left the graph.
+    Deadlock(Vec<(i32, String, i32)>),
+}
+
+/// Wakes the relation lock waiters: set by the owner of the relation locks.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Who waits for whom, by backend pid.
+#[derive(Default)]
 pub struct WaitGraph {
-    edges: Mutex<HashMap<i32, Edge>>,
+    state: Mutex<GraphState>,
+    table_waker: Mutex<Option<Waker>>,
+}
+
+impl std::fmt::Debug for WaitGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitGraph").finish_non_exhaustive()
+    }
+}
+
+/// `ordered` of the queue under "`a` before `b`" constraints: the original order, except
+/// where a constraint asks for more; None when the constraints contradict each other.
+fn ordered(queue: &[QueuedWait], constraints: &[(i32, i32)]) -> Option<Vec<QueuedWait>> {
+    let mut left = queue.to_vec();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let i = left
+            .iter()
+            .position(|e| !constraints.iter().any(|(before, after)| *after == e.pid && left.iter().any(|l| l.pid == *before)))?;
+        out.push(left.remove(i));
+    }
+    Some(out)
+}
+
+impl GraphState {
+    /// `x`'s outgoing edges with the queue in `order`: the holders it waits for, then the
+    /// earlier requests it waits behind.
+    fn steps_from(&self, x: i32, order: &[QueuedWait]) -> Vec<Step> {
+        let Some(e) = self.edges.get(&x) else { return Vec::new() };
+        let mut steps: Vec<Step> = e.blockers.iter().map(|b| Step { waiter: x, what: e.what.clone(), blocker: *b, soft: false }).collect();
+        if let Some(i) = order.iter().position(|w| w.pid == x) {
+            let me = &order[i];
+            for ahead in order[..i].iter().filter(|a| me.waits_behind(a)) {
+                if !steps.iter().any(|s| s.blocker == ahead.pid) {
+                    steps.push(Step { waiter: x, what: e.what.clone(), blocker: ahead.pid, soft: true });
+                }
+            }
+        }
+        steps
+    }
+
+    /// A cycle of waits from `pid` back to it, with the queue in `order`.
+    fn find_cycle(&self, pid: i32, order: &[QueuedWait]) -> Option<Vec<Step>> {
+        fn walk(g: &GraphState, order: &[QueuedWait], from: i32, target: i32, path: &mut Vec<Step>, seen: &mut Vec<i32>) -> bool {
+            for step in g.steps_from(from, order) {
+                let b = step.blocker;
+                path.push(step);
+                if b == target {
+                    return true;
+                }
+                if !seen.contains(&b) {
+                    seen.push(b);
+                    if walk(g, order, b, target, path, seen) {
+                        return true;
+                    }
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = Vec::new();
+        walk(self, order, pid, pid, &mut path, &mut vec![pid]).then_some(path)
+    }
+
+    /// A queue order, under the constraints so far, with no cycle through `pid` or through
+    /// the waiters and blockers the constraints name: Postgres' `DeadLockCheckRecurse` and
+    /// `TestConfiguration`. A cycle with soft edges is tried again with each of its soft
+    /// waiters moved ahead of the one it waits behind; one without is a deadlock, whichever
+    /// member of it asked for the reordering. `Err` carries the first cycle found at the top
+    /// level, through `pid` (None: the constraints contradict each other).
+    fn resolve(&self, pid: i32, constraints: &mut Vec<(i32, i32)>, budget: &mut u32) -> Result<Vec<QueuedWait>, Option<Vec<Step>>> {
+        let Some(order) = ordered(&self.queue, constraints) else { return Err(None) };
+        // The start process last: a soft cycle through it is dealt with after the others.
+        let members: Vec<i32> = constraints.iter().flat_map(|(w, b)| [*w, *b]).chain([pid]).collect();
+        let Some(path) = members.iter().find_map(|m| self.find_cycle(*m, &order)) else { return Ok(order) };
+        let soft: Vec<(i32, i32)> = path.iter().filter(|s| s.soft).map(|s| (s.waiter, s.blocker)).collect();
+        for (waiter, behind) in soft {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            constraints.push((waiter, behind));
+            let r = self.resolve(pid, constraints, budget);
+            constraints.pop();
+            if let Ok(order) = r {
+                return Ok(order);
+            }
+        }
+        Err(Some(path))
+    }
 }
 
 impl WaitGraph {
-    fn lock(&self) -> MutexGuard<'_, HashMap<i32, Edge>> {
-        self.edges.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, GraphState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// `pid` stops waiting (it got the lock or gave up).
     fn clear(&self, pid: i32) {
-        self.lock().remove(&pid);
+        let mut st = self.lock();
+        st.edges.remove(&pid);
+        st.queue.retain(|w| w.pid != pid);
+    }
+
+    /// Records that `pid` waits for `blockers`; true when a cancel request arrived meanwhile.
+    fn set_edge(&self, pid: i32, kind: WaitKind, blockers: Vec<i32>, what: String) -> bool {
+        let mut st = self.lock();
+        let cancel = st.edges.get(&pid).is_some_and(|e| e.cancel);
+        st.edges.insert(pid, Edge { kind, blockers, what, cancel });
+        cancel
+    }
+
+    /// Asks `pid`'s wait to end with `57014`. False when `pid` is not waiting for a lock.
+    pub(crate) fn request_cancel(&self, pid: i32) -> bool {
+        match self.lock().edges.get_mut(&pid) {
+            Some(e) => {
+                e.cancel = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Registers the function that wakes the relation lock waiters (it takes their mutex, so
+    /// a waiter that is about to sleep sees the change).
+    pub(crate) fn set_table_waker(&self, waker: Waker) {
+        *self.table_waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    /// Wakes the relation lock waiters. Not for a caller that holds the relation lock mutex.
+    pub(crate) fn wake_tables(&self) {
+        let waker = self.table_waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(w) = waker {
+            w();
+        }
     }
 
     /// Replaces the blockers of a waiting `pid` (its holders released some locks).
     pub(crate) fn set_blockers(&self, pid: i32, blockers: Vec<i32>) {
-        if let Some(e) = self.lock().get_mut(&pid) {
+        if let Some(e) = self.lock().edges.get_mut(&pid) {
             e.blockers = blockers;
         }
     }
@@ -76,6 +264,7 @@ impl WaitGraph {
     pub fn waiting(&self) -> Vec<(i32, bool, String)> {
         let mut out: Vec<(i32, bool, String)> = self
             .lock()
+            .edges
             .iter()
             .map(|(pid, e)| (*pid, e.kind == WaitKind::Advisory, e.what.split_once(" on ").map_or("ShareLock", |(m, _)| m).to_owned()))
             .collect();
@@ -83,48 +272,86 @@ impl WaitGraph {
         out
     }
 
-    /// The blockers of a waiting `pid` (tests).
+    /// The holders a waiting `pid` waits for (tests).
     #[cfg(test)]
     pub(crate) fn blockers_of(&self, pid: i32) -> Option<Vec<i32>> {
-        self.lock().get(&pid).map(|e| e.blockers.clone())
+        self.lock().edges.get(&pid).map(|e| e.blockers.clone())
     }
 
     /// `pid`'s transaction ended: it no longer blocks anyone waiting for a transaction.
     pub(crate) fn transaction_ended(&self, pid: i32) {
-        for e in self.lock().values_mut().filter(|e| e.kind == WaitKind::Transaction) {
+        for e in self.lock().edges.values_mut().filter(|e| e.kind == WaitKind::Transaction) {
             e.blockers.retain(|b| *b != pid);
         }
     }
 
-    /// A cycle of waits from `pid` back to it: (waiter, lock, blocker) per step. When there
-    /// is one, `pid` leaves the graph in the same critical section, so a member that checks
-    /// right after does not find the cycle too: one deadlock, one victim.
-    fn leave_if_cycle(&self, pid: i32) -> Option<Vec<(i32, String, i32)>> {
-        let mut edges = self.lock();
-        let mut path: Vec<(i32, String, i32)> = Vec::new();
-        let mut seen = vec![pid];
-        fn walk(edges: &HashMap<i32, Edge>, from: i32, target: i32, path: &mut Vec<(i32, String, i32)>, seen: &mut Vec<i32>) -> bool {
-            let Some(e) = edges.get(&from) else { return false };
-            for b in &e.blockers {
-                path.push((from, e.what.clone(), *b));
-                if *b == target {
-                    return true;
-                }
-                if !seen.contains(b) {
-                    seen.push(*b);
-                    if walk(edges, *b, target, path, seen) {
-                        return true;
-                    }
-                }
-                path.pop();
+    /// The relation lock requests in the wait queue, oldest first.
+    pub(crate) fn queued(&self) -> Vec<QueuedWait> {
+        self.lock().queue.clone()
+    }
+
+    /// Puts a blocked relation request in the queue (once).
+    pub(crate) fn enqueue(&self, w: &QueuedWait) {
+        let mut st = self.lock();
+        if !st.queue.iter().any(|q| q.pid == w.pid) {
+            st.queue.push(w.clone());
+        }
+    }
+
+    /// Takes `pid`'s request out of the queue.
+    pub(crate) fn dequeue(&self, pid: i32) {
+        self.lock().queue.retain(|w| w.pid != pid);
+    }
+
+    /// The backends whose queued requests `req` waits behind: all of the queue when `req` is
+    /// not in it yet.
+    pub(crate) fn queue_blockers(&self, req: &QueuedWait) -> Vec<i32> {
+        let st = self.lock();
+        let end = st.queue.iter().position(|w| w.pid == req.pid).unwrap_or(st.queue.len());
+        st.queue[..end].iter().filter(|a| req.waits_behind(a)).map(|a| a.pid).collect()
+    }
+
+    /// Checks for a deadlock through `pid`, as Postgres does once a wait has lasted
+    /// `deadlock_timeout`. A cycle that runs through the queue order is first tried with the
+    /// queue rearranged (the queue is reordered for good when that breaks it). On a deadlock
+    /// `pid` leaves the graph in the same critical section, so a member that checks right
+    /// after does not find the cycle too: one deadlock, one victim.
+    pub(crate) fn check_deadlock(&self, pid: i32) -> Check {
+        let mut st = self.lock();
+        match st.resolve(pid, &mut Vec::new(), &mut 256) {
+            Ok(order) => {
+                let moved = order.iter().map(|w| w.pid).ne(st.queue.iter().map(|w| w.pid));
+                st.queue = order;
+                if moved { Check::Reordered } else { Check::Clear }
             }
-            false
+            Err(path) => {
+                // Contradictory constraints cannot happen at the top level: no constraint yet.
+                let path = path.unwrap_or_default();
+                st.edges.remove(&pid);
+                st.queue.retain(|w| w.pid != pid);
+                Check::Deadlock(path.into_iter().map(|s| (s.waiter, s.what, s.blocker)).collect())
+            }
         }
-        if !walk(&edges, pid, pid, &mut path, &mut seen) {
-            return None;
-        }
-        edges.remove(&pid);
-        Some(path)
+    }
+}
+
+/// What a request waits for: the holders, and the earlier waiters it queues behind.
+pub(crate) struct Blocked {
+    /// Backends holding what the caller wants.
+    pub holders: Vec<i32>,
+    /// Waiting behind an earlier request in the relation lock queue.
+    pub queued: bool,
+    /// The lock, for a deadlock report.
+    pub what: String,
+}
+
+impl Blocked {
+    pub(crate) fn holders(holders: Vec<i32>, what: String) -> Blocked {
+        Blocked { holders, queued: false, what }
+    }
+
+    fn is_free(&self) -> bool {
+        self.holders.is_empty() && !self.queued
     }
 }
 
@@ -141,9 +368,10 @@ fn deadlock(cycle: &[(i32, String, i32)]) -> SqlError {
         .with_hint("See server log for query details.")
 }
 
-/// Waits on `cv` (paired with `guard`'s mutex) until `blockers` returns no pid, then
-/// returns the guard and whether it waited. `blockers` lists the backends holding what the
-/// caller wants; `what` names the lock for a deadlock report.
+/// Waits on `cv` (paired with `guard`'s mutex) until `blockers` finds nothing in the way, then
+/// returns the guard and whether it waited. `blockers` says what holds the lock the caller
+/// wants; `wake_queues` runs (with the guard) after a deadlock check reordered the relation
+/// lock queue, to wake its waiters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_until_free<'a, T>(
     mut guard: MutexGuard<'a, T>,
@@ -152,7 +380,8 @@ pub(crate) fn wait_until_free<'a, T>(
     pid: i32,
     kind: WaitKind,
     limits: &WaitLimits,
-    mut blockers: impl FnMut(&mut T) -> (Vec<i32>, String),
+    mut blockers: impl FnMut(&mut T) -> Blocked,
+    mut wake_queues: impl FnMut(&mut T),
 ) -> SqlResult<(MutexGuard<'a, T>, bool)> {
     let start = Instant::now();
     let lock_deadline = limits.lock_timeout.map(|d| start + d);
@@ -160,8 +389,8 @@ pub(crate) fn wait_until_free<'a, T>(
     let mut checked = false;
     let mut waited = false;
     loop {
-        let (blocked_by, what) = blockers(&mut guard);
-        if blocked_by.is_empty() {
+        let blocked = blockers(&mut guard);
+        if blocked.is_free() {
             if waited {
                 graph.clear(pid);
             }
@@ -170,13 +399,16 @@ pub(crate) fn wait_until_free<'a, T>(
         if !limits.can_wait {
             return Err(cannot_wait());
         }
-        graph.lock().insert(pid, Edge { kind, blockers: blocked_by, what });
+        let cancelled = graph.set_edge(pid, kind, blocked.holders, blocked.what);
         waited = true;
         let now = Instant::now();
         let fail = |e: SqlError| {
             graph.clear(pid);
             Err(e)
         };
+        if cancelled {
+            return fail(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request"));
+        }
         if lock_deadline.is_some_and(|d| now >= d) {
             return fail(SqlError::new(code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"));
         }
@@ -185,8 +417,13 @@ pub(crate) fn wait_until_free<'a, T>(
         }
         if !checked && now >= deadlock_check {
             checked = true;
-            if let Some(cycle) = graph.leave_if_cycle(pid) {
-                return Err(deadlock(&cycle));
+            match graph.check_deadlock(pid) {
+                Check::Deadlock(cycle) => return Err(deadlock(&cycle)),
+                Check::Reordered => {
+                    wake_queues(&mut guard);
+                    continue;
+                }
+                Check::Clear => {}
             }
         }
         let wake = [lock_deadline, limits.statement_deadline, (!checked).then_some(deadlock_check)].into_iter().flatten().min();
@@ -202,22 +439,96 @@ mod tests {
     use super::*;
 
     fn edge(blockers: &[i32]) -> Edge {
-        Edge { kind: WaitKind::Transaction, blockers: blockers.to_vec(), what: "ShareLock on transaction 1".into() }
+        Edge { kind: WaitKind::Transaction, blockers: blockers.to_vec(), what: "ShareLock on transaction 1".into(), cancel: false }
+    }
+
+    fn queued(pid: i32, relation: Oid, mode: TableLockMode) -> QueuedWait {
+        QueuedWait { pid, owner: u64::try_from(pid).unwrap_or(0), relation, mode, held: Vec::new() }
+    }
+
+    fn found(c: Check) -> Option<Vec<(i32, i32)>> {
+        match c {
+            Check::Deadlock(path) => Some(path.iter().map(|(w, _, b)| (*w, *b)).collect()),
+            _ => None,
+        }
     }
 
     #[test]
     fn a_cycle_is_found_from_any_member_and_a_chain_is_not_a_cycle() {
         let g = WaitGraph::default();
-        g.lock().insert(1, edge(&[2]));
-        g.lock().insert(2, edge(&[3]));
-        assert!(g.leave_if_cycle(1).is_none());
-        g.lock().insert(3, edge(&[1]));
-        let c = g.leave_if_cycle(2).expect("cycle");
-        assert_eq!(c.iter().map(|(w, _, b)| (*w, *b)).collect::<Vec<_>>(), [(2, 3), (3, 1), (1, 2)]);
-        assert!(g.leave_if_cycle(3).is_none(), "the victim left: no second victim");
-        g.lock().insert(2, edge(&[3]));
+        g.lock().edges.insert(1, edge(&[2]));
+        g.lock().edges.insert(2, edge(&[3]));
+        assert!(found(g.check_deadlock(1)).is_none());
+        g.lock().edges.insert(3, edge(&[1]));
+        let c = found(g.check_deadlock(2)).expect("cycle");
+        assert_eq!(c, [(2, 3), (3, 1), (1, 2)]);
+        assert!(found(g.check_deadlock(3)).is_none(), "the victim left: no second victim");
+        g.lock().edges.insert(2, edge(&[3]));
         g.transaction_ended(1);
-        assert!(g.leave_if_cycle(2).is_none());
+        assert!(found(g.check_deadlock(2)).is_none());
+    }
+
+    /// A reads t1 (10); C holds t2 (20) exclusively; B wants t1 exclusively, so it waits for
+    /// A; C wants t1 for reading and queues behind B; A wants t2 and waits for C. The cycle
+    /// A, C, B runs through C's place in the queue: Postgres moves C ahead of B, C reads at
+    /// once, and nobody fails.
+    #[test]
+    fn a_cycle_through_the_queue_order_is_broken_by_reordering_the_queue() {
+        let g = WaitGraph::default();
+        let (t1, access_share, access_excl) = (10, 1, 8);
+        g.lock().edges.insert(2, edge(&[1])); // B: holder A
+        g.lock().edges.insert(3, edge(&[])); // C: only behind B
+        g.lock().edges.insert(1, edge(&[3])); // A: holder C
+        g.enqueue(&queued(2, t1, access_excl));
+        g.enqueue(&queued(3, t1, access_share));
+        assert!(matches!(g.check_deadlock(1), Check::Reordered));
+        assert_eq!(g.queued().iter().map(|w| w.pid).collect::<Vec<_>>(), [3, 2], "C moved ahead of B");
+        assert!(matches!(g.check_deadlock(1), Check::Clear));
+    }
+
+    /// The same shape, but C also waits for a lock A holds: the cycle A, C has no queue edge
+    /// in it, and no order helps.
+    #[test]
+    fn a_cycle_of_holders_stays_a_deadlock_next_to_a_queue() {
+        let g = WaitGraph::default();
+        let (t1, access_share, access_excl) = (10, 1, 8);
+        g.lock().edges.insert(2, edge(&[1]));
+        g.lock().edges.insert(3, edge(&[1]));
+        g.lock().edges.insert(1, edge(&[3]));
+        g.enqueue(&queued(2, t1, access_excl));
+        g.enqueue(&queued(3, t1, access_share));
+        let c = found(g.check_deadlock(1)).expect("deadlock");
+        assert_eq!(c, [(1, 3), (3, 1)]);
+        assert!(g.queued().iter().all(|w| w.pid != 1));
+    }
+
+    /// The cycle through the queue order of Postgres' own check: A (3) waits for B (1), B for
+    /// C (2), and C, queued behind A, for B again. Moving C ahead of A leaves C and B waiting
+    /// for each other, and a reordering that leaves a hard cycle through the waiter it moved
+    /// is a deadlock for the one that checks.
+    #[test]
+    fn a_reordering_that_leaves_a_hard_cycle_is_a_deadlock_for_the_checker() {
+        let g = WaitGraph::default();
+        let (t, access_excl) = (10, 8);
+        g.lock().edges.insert(3, edge(&[1]));
+        g.lock().edges.insert(1, edge(&[2]));
+        g.lock().edges.insert(2, edge(&[1]));
+        g.enqueue(&queued(3, t, access_excl));
+        g.enqueue(&queued(2, t, access_excl));
+        let c = found(g.check_deadlock(3)).expect("deadlock");
+        assert_eq!(c, [(3, 1), (1, 2), (2, 3)], "reported as the checker's own cycle");
+        assert!(g.queued().iter().all(|w| w.pid != 3));
+    }
+
+    #[test]
+    fn a_cancel_request_reaches_only_a_waiting_backend() {
+        let g = WaitGraph::default();
+        assert!(!g.request_cancel(1), "idle: nothing to cancel");
+        assert!(!g.set_edge(1, WaitKind::Transaction, vec![2], String::new()));
+        assert!(g.request_cancel(1));
+        assert!(g.set_edge(1, WaitKind::Transaction, vec![2], String::new()), "the flag survives a refresh");
+        g.clear(1);
+        assert!(!g.set_edge(1, WaitKind::Transaction, vec![2], String::new()), "a new wait starts clean");
     }
 
     #[test]
@@ -225,9 +536,16 @@ mod tests {
         let m = Mutex::new(());
         let cv = Condvar::new();
         let limits = WaitLimits { can_wait: false, ..WaitLimits::default() };
-        let r = wait_until_free(m.lock().expect("lock"), &cv, &WaitGraph::default(), 1, WaitKind::Transaction, &limits, |_| {
-            (vec![2], String::new())
-        });
+        let r = wait_until_free(
+            m.lock().expect("lock"),
+            &cv,
+            &WaitGraph::default(),
+            1,
+            WaitKind::Transaction,
+            &limits,
+            |_| Blocked::holders(vec![2], String::new()),
+            |_| {},
+        );
         assert_eq!(r.err().map(|e| e.code), Some(code::FEATURE_NOT_SUPPORTED));
     }
 
@@ -236,9 +554,16 @@ mod tests {
         let m = Mutex::new(());
         let cv = Condvar::new();
         let limits = WaitLimits { lock_timeout: Some(Duration::from_millis(1)), ..WaitLimits::default() };
-        let r = wait_until_free(m.lock().expect("lock"), &cv, &WaitGraph::default(), 1, WaitKind::Transaction, &limits, |_| {
-            (vec![2], String::new())
-        });
+        let r = wait_until_free(
+            m.lock().expect("lock"),
+            &cv,
+            &WaitGraph::default(),
+            1,
+            WaitKind::Transaction,
+            &limits,
+            |_| Blocked::holders(vec![2], String::new()),
+            |_| {},
+        );
         assert_eq!(r.err().map(|e| e.code), Some(code::LOCK_NOT_AVAILABLE));
     }
 }

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::RowId;
-use crate::wait::{WaitGraph, WaitKind, WaitLimits, wait_until_free};
+use crate::wait::{Blocked, QueuedWait, WaitGraph, WaitKind, WaitLimits, wait_until_free};
 
 /// Row lock strengths, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,7 +38,7 @@ impl RowLockMode {
 pub type TableLockMode = u8;
 
 /// Postgres' table-level lock conflict table.
-fn table_conflicts(a: TableLockMode, b: TableLockMode) -> bool {
+pub(crate) fn table_conflicts(a: TableLockMode, b: TableLockMode) -> bool {
     const CONFLICTS: [u8; 9] = [0, 0b1000_0000, 0b1100_0000, 0b1111_0000, 0b1111_1000, 0b1110_1100, 0b1111_1100, 0b1111_1110, 0b1111_1111];
     // Bit (mode - 1) of row `a` is set when `a` conflicts with `mode`.
     a <= 8 && (1..=8).contains(&b) && CONFLICTS[usize::from(a)] & (1 << (b - 1)) != 0
@@ -181,59 +181,49 @@ struct TableLocks {
     /// Each transaction's relation locks in the order taken (ROLLBACK TO releases the later
     /// ones); one entry per (relation, mode), as Postgres counts a re-acquired lock once.
     by_owner: HashMap<u64, Vec<(Oid, TableLockMode)>>,
-    /// Requests waiting for a conflicting lock, oldest first (Postgres' wait queue).
-    queue: Vec<TableWait>,
-}
-
-/// A relation lock request that is blocked.
-#[derive(Clone, Copy, Debug)]
-struct TableWait {
-    owner: u64,
-    pid: i32,
-    table: Oid,
-    mode: TableLockMode,
 }
 
 impl TableLocks {
-    /// The backends `req` waits for: holders of conflicting locks and, unless `req`'s
-    /// transaction holds a lock on the relation that conflicts with their request, earlier
-    /// waiters with a conflicting mode (Postgres keeps the queue first-come first-served).
-    /// Also the lock as a deadlock report names it.
-    fn blockers(&self, req: &TableWait) -> (Vec<i32>, String) {
-        let holders = self.by_relation.get(&req.table).map(Vec::as_slice).unwrap_or_default();
+    /// The request as the wait queue records it.
+    fn request(&self, owner: u64, pid: i32, table: Oid, mode: TableLockMode) -> QueuedWait {
+        let held = self.by_relation.get(&table).map(Vec::as_slice).unwrap_or_default();
+        QueuedWait { pid, owner, relation: table, mode, held: held.iter().filter(|(o, _, _)| *o == owner).map(|(_, _, m)| *m).collect() }
+    }
+
+    /// The backends holding a lock that conflicts with `req`.
+    fn holders(&self, req: &QueuedWait) -> Vec<i32> {
+        let holders = self.by_relation.get(&req.relation).map(Vec::as_slice).unwrap_or_default();
         let mut pids: Vec<i32> =
             holders.iter().filter(|(o, _, m)| *o != req.owner && table_conflicts(*m, req.mode)).map(|(_, p, _)| *p).collect();
-        let ahead = self.queue.iter().take_while(|w| w.pid != req.pid);
-        for w in ahead.filter(|w| w.table == req.table && w.owner != req.owner && table_conflicts(w.mode, req.mode)) {
-            let holds_conflicting = holders.iter().any(|(o, _, m)| *o == req.owner && table_conflicts(*m, w.mode));
-            if !holds_conflicting {
-                pids.push(w.pid);
-            }
-        }
         pids.sort_unstable();
         pids.dedup();
-        let what = format!("{} on relation {} of database 5", table_mode_name(req.mode), req.table);
-        (pids, what)
+        pids
+    }
+
+    /// What `req` waits for: holders of conflicting locks and, unless `req`'s transaction holds
+    /// a lock on the relation that conflicts with their request, earlier waiters with a
+    /// conflicting mode (Postgres keeps the queue first-come first-served). Also the lock as
+    /// a deadlock report names it.
+    fn blockers(&self, req: &QueuedWait, graph: &WaitGraph) -> Blocked {
+        let what = format!("{} on relation {} of database 5", table_mode_name(req.mode), req.relation);
+        Blocked { holders: self.holders(req), queued: !graph.queue_blockers(req).is_empty(), what }
     }
 
     /// The blockers of `req`, queued while it is blocked and dequeued once it is not.
-    fn wait_for(&mut self, req: &TableWait) -> (Vec<i32>, String) {
-        let b = self.blockers(req);
-        let queued = self.queue.iter().position(|w| w.pid == req.pid);
-        match (b.0.is_empty(), queued) {
-            (true, Some(i)) => {
-                self.queue.remove(i);
-            }
-            (false, None) => self.queue.push(*req),
-            _ => {}
+    fn wait_for(&self, req: &QueuedWait, graph: &WaitGraph) -> Blocked {
+        let b = self.blockers(req, graph);
+        if b.holders.is_empty() && !b.queued {
+            graph.dequeue(req.pid);
+        } else {
+            graph.enqueue(req);
         }
         b
     }
 
-    /// Recomputes every waiter's edge after a release.
+    /// Recomputes every waiter's holders after a release.
     fn refresh_waiters(&self, graph: &WaitGraph) {
-        for w in &self.queue {
-            graph.set_blockers(w.pid, self.blockers(w).0);
+        for w in graph.queued() {
+            graph.set_blockers(w.pid, self.holders(&w));
         }
     }
 
@@ -268,8 +258,22 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl LockTable {
+    /// Wakes every waiter (a cancel request reached one): each takes its mutex before it
+    /// sleeps, so taking it here first leaves no waiter between its check and its sleep.
+    pub fn wake_all(&self) {
+        drop(guard(&self.rows));
+        self.released.notify_all();
+        self.wake_tables();
+    }
+
+    /// Wakes the relation lock waiters.
+    pub fn wake_tables(&self) {
+        drop(guard(&self.tables));
+        self.table_released.notify_all();
+    }
+
     /// Every blocked row or unique-key request, with the requested lock identity.
-    pub fn waiting(&self) -> Vec<LockWant> {
+    pub fn waiting(&self, graph: &WaitGraph) -> Vec<LockWant> {
         let st = guard(&self.rows);
         let mut out: Vec<LockWant> = st
             .waiting
@@ -280,7 +284,7 @@ impl LockTable {
             })
             .collect();
         drop(st);
-        out.extend(guard(&self.tables).queue.iter().map(|w| LockWant::Relation { pid: w.pid, table: w.table, mode: w.mode }));
+        out.extend(graph.queued().iter().map(|w| LockWant::Relation { pid: w.pid, table: w.relation, mode: w.mode }));
         out
     }
 
@@ -300,7 +304,19 @@ impl LockTable {
         let want = Want::Row { table, id, mode, owner };
         let mut st = guard(&self.rows);
         let waited = if wait == crate::LockWait::Block {
-            let waited = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, |st| st.wait_for(pid, &want));
+            let waited = wait_until_free(
+                st,
+                &self.released,
+                graph,
+                pid,
+                WaitKind::Transaction,
+                limits,
+                |st| {
+                    let (holders, what) = st.wait_for(pid, &want);
+                    Blocked::holders(holders, what)
+                },
+                |_| graph.wake_tables(),
+            );
             let (g, waited) = self.done_waiting(pid, waited)?;
             st = g;
             waited
@@ -320,7 +336,19 @@ impl LockTable {
     pub fn claim_key(&self, owner: u64, pid: i32, key: &KeyId, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<bool> {
         let want = Want::Key { key: key.clone(), owner };
         let st = guard(&self.rows);
-        let waited = wait_until_free(st, &self.released, graph, pid, WaitKind::Transaction, limits, |st| st.wait_for(pid, &want));
+        let waited = wait_until_free(
+            st,
+            &self.released,
+            graph,
+            pid,
+            WaitKind::Transaction,
+            limits,
+            |st| {
+                let (holders, what) = st.wait_for(pid, &want);
+                Blocked::holders(holders, what)
+            },
+            |_| graph.wake_tables(),
+        );
         let (mut st, waited) = self.done_waiting(pid, waited)?;
         st.keys.entry(key.clone()).or_insert((owner, pid));
         Ok(waited)
@@ -368,9 +396,18 @@ impl LockTable {
         if t.by_owner.get(&owner).is_some_and(|held| held.contains(&(table, mode))) {
             return Ok(Acquired::Granted { waited: false });
         }
-        let req = TableWait { owner, pid, table, mode };
+        let req = t.request(owner, pid, table, mode);
         let waited = if wait == crate::LockWait::Block {
-            let r = wait_until_free(t, &self.table_released, graph, pid, WaitKind::Transaction, limits, |t| t.wait_for(&req));
+            let r = wait_until_free(
+                t,
+                &self.table_released,
+                graph,
+                pid,
+                WaitKind::Transaction,
+                limits,
+                |t| t.wait_for(&req, graph),
+                |_| self.table_released.notify_all(),
+            );
             match r {
                 Ok((g, waited)) => {
                     t = g;
@@ -378,8 +415,7 @@ impl LockTable {
                 }
                 Err(e) => {
                     // Requests queued behind this one no longer wait for it.
-                    let mut t = guard(&self.tables);
-                    t.queue.retain(|w| w.pid != pid);
+                    let t = guard(&self.tables);
                     t.refresh_waiters(graph);
                     drop(t);
                     self.table_released.notify_all();
@@ -387,7 +423,8 @@ impl LockTable {
                 }
             }
         } else {
-            if !t.blockers(&req).0.is_empty() {
+            let b = t.blockers(&req, graph);
+            if !b.holders.is_empty() || b.queued {
                 return Ok(Acquired::Busy);
             }
             false

@@ -4,7 +4,7 @@
 //! conflicts with itself; exclusive conflicts with anything another session holds, shared
 //! only with another session's exclusive.
 
-use crate::wait::{WaitGraph, WaitKind, WaitLimits, wait_until_free};
+use crate::wait::{Blocked, WaitGraph, WaitKind, WaitLimits, wait_until_free};
 use pgmem_types::SqlResult;
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -88,12 +88,13 @@ impl AdvisoryLocks {
     /// `pg_advisory_*lock*`: waits until the lock can be taken, within `limits`
     /// (`lock_timeout`, deadlock detection with the row locks in `graph`).
     pub fn lock(&self, key: AdvisoryKey, pid: i32, shared: bool, xact: bool, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
-        let blockers = |t: &mut HashMap<AdvisoryKey, Vec<Holder>>| -> (Vec<i32>, String) {
+        let blockers = |t: &mut HashMap<AdvisoryKey, Vec<Holder>>| -> Blocked {
             let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
-            (blocking(t, key, pid, shared), format!("{mode} on advisory lock [0,{},{},{}]", key.0, key.1, key.2))
+            Blocked::holders(blocking(t, key, pid, shared), format!("{mode} on advisory lock [0,{},{},{}]", key.0, key.1, key.2))
         };
         self.wanted_map().insert(pid, (key, shared));
-        let waited = wait_until_free(self.lock_table(), &self.released, graph, pid, WaitKind::Advisory, limits, blockers);
+        let waited =
+            wait_until_free(self.lock_table(), &self.released, graph, pid, WaitKind::Advisory, limits, blockers, |_| graph.wake_tables());
         self.wanted_map().remove(&pid);
         let (mut t, _) = waited?;
         Self::grant(t.entry(key).or_default(), pid, shared, xact);
@@ -150,6 +151,12 @@ impl AdvisoryLocks {
         out.sort_by_key(|l| (l.key, l.pid, l.shared));
         out.dedup_by_key(|l| (l.key, l.pid, l.shared));
         out
+    }
+
+    /// Wakes every waiter (a cancel request reached one); see `LockTable::wake_all`.
+    pub fn wake_all(&self) {
+        drop(self.lock_table());
+        self.released.notify_all();
     }
 
     /// Every blocked advisory request.

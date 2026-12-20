@@ -290,3 +290,138 @@ fn lock_table_before_the_first_query_waits_before_the_snapshot() {
     assert_eq!(ints(&mut b, "SELECT id FROM t ORDER BY id"), [1, 2, 3]);
     b.batch_execute("COMMIT").expect("COMMIT");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Cancelling a wait
+
+/// A statement waiting for a lock ends with 57014 ("canceling statement due to user request")
+/// when a cancel request arrives on its connection, and its session goes on.
+#[test]
+fn a_cancel_request_ends_a_relation_lock_wait() {
+    let (db, mut a) = setup();
+    table(&mut a);
+    a.batch_execute("BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE").expect("holder");
+    let b = db.connect();
+    let token = b.cancel_token();
+    let w = spawn(b, "SELECT id FROM t");
+    w.assert_waiting(&db);
+    token.cancel_query(postgres::NoTls).expect("cancel request");
+    assert_eq!(w.outcome(), Err("57014".to_owned()));
+    let mut b = w.join();
+    // The cancelled request left the queue: the holder's end lets the session read.
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(ints(&mut b, "SELECT id FROM t ORDER BY id"), [1, 2]);
+}
+
+/// `pg_cancel_backend` ends the wait the same way; on a backend that waits for nothing it
+/// does nothing, and the next statement is not cancelled.
+#[test]
+fn pg_cancel_backend_ends_a_relation_lock_wait() {
+    let (db, mut a) = setup();
+    table(&mut a);
+    let mut idle = db.connect();
+    let idle_pid: i32 = idle.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
+    assert!(a.query_one("SELECT pg_cancel_backend($1)", &[&idle_pid]).expect("cancel idle").get::<_, bool>(0));
+    assert_eq!(ints(&mut idle, "SELECT id FROM t ORDER BY id"), [1, 2], "nothing was running to cancel");
+    a.batch_execute("BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE").expect("holder");
+    let w = spawn(db.connect(), "SELECT id FROM t");
+    w.assert_waiting(&db);
+    let mut c = db.connect();
+    assert!(c.query_one("SELECT pg_cancel_backend($1)", &[&w.pid]).expect("cancel").get::<_, bool>(0));
+    assert_eq!(w.outcome(), Err("57014".to_owned()));
+    let mut b = w.join();
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(ints(&mut b, "SELECT id FROM t ORDER BY id"), [1, 2]);
+}
+
+/// Row-lock and advisory-lock waits end on cancel as well.
+#[test]
+fn a_cancel_ends_row_lock_and_advisory_lock_waits() {
+    let (db, mut a) = setup();
+    table(&mut a);
+    a.batch_execute("BEGIN; UPDATE t SET v = 'x' WHERE id = 1; SELECT pg_advisory_lock(42)").expect("holder");
+    for sql in ["UPDATE t SET v = 'y' WHERE id = 1", "SELECT pg_advisory_lock(42)::text::int"] {
+        let b = db.connect();
+        let token = b.cancel_token();
+        let w = spawn(b, sql);
+        w.assert_waiting(&db);
+        token.cancel_query(postgres::NoTls).expect("cancel request");
+        assert_eq!(w.outcome(), Err("57014".to_owned()), "{sql}");
+        w.join();
+    }
+    a.batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deadlocks through the wait queue
+
+fn two_tables(c: &mut Client) {
+    c.batch_execute("CREATE TABLE t (id int); CREATE TABLE u (id int)").expect("setup");
+}
+
+fn quick_deadlock_check(c: &mut Client) {
+    c.batch_execute("SET deadlock_timeout = '100ms'").expect("SET");
+}
+
+/// Session 1 reads `t`; session 2 locks `u`; an ALTER TABLE on `t` waits for session 1; session
+/// 2 reads `t` and queues behind the ALTER; session 1 reads `u` and waits for session 2. The
+/// cycle (1, 2, ALTER) runs through session 2's place in the queue. PostgreSQL moves session
+/// 2's read ahead of the ALTER, which does not conflict with what session 1 holds, so nobody
+/// fails; the statements finish as the sessions end their transactions.
+#[test]
+fn a_cycle_that_runs_through_the_wait_queue_fails_nobody() {
+    let (db, mut c) = setup();
+    two_tables(&mut c);
+    let (mut s1, mut s2, mut s3) = (db.connect(), db.connect(), db.connect());
+    for s in [&mut s1, &mut s2, &mut s3] {
+        quick_deadlock_check(s);
+    }
+    s1.batch_execute("BEGIN; SELECT * FROM t").expect("reader");
+    s2.batch_execute("BEGIN; LOCK TABLE u IN ACCESS EXCLUSIVE MODE").expect("locker");
+    let alter = spawn(s3, "ALTER TABLE t ADD COLUMN z int");
+    alter.assert_waiting(&db);
+    let read2 = spawn(s2, "SELECT * FROM t");
+    read2.assert_waiting(&db);
+    let read1 = spawn(s1, "SELECT * FROM u");
+    read1.assert_waiting(&db);
+    // The deadlock check moves the read ahead of the ALTER: it returns, session 1 still waits.
+    assert_eq!(read2.outcome(), Ok(vec![]));
+    assert!(read1.outcome_within(std::time::Duration::from_millis(300)).is_none(), "session 1 still waits for session 2");
+    read2.join().batch_execute("ROLLBACK").expect("ROLLBACK 2");
+    assert_eq!(read1.outcome(), Ok(vec![]));
+    alter.assert_waiting(&db);
+    read1.join().batch_execute("ROLLBACK").expect("ROLLBACK 1");
+    assert_eq!(alter.outcome(), Ok(vec![]));
+    alter.join();
+}
+
+/// The same setup where session 2 asks for a lock that conflicts with the one session 1
+/// holds: sessions 1 and 2 wait for each other whatever the order of the queue. Postgres
+/// also fails the ALTER, whose check finds that moving session 2 ahead of it leaves a
+/// cycle; what must hold on both is that the deadlock is reported (one of sessions 1 and 2
+/// fails with 40P01 at the latest), nothing hangs and the ALTER ends once they have.
+#[test]
+fn a_cycle_of_holders_next_to_a_queue_is_still_reported() {
+    let (db, mut c) = setup();
+    two_tables(&mut c);
+    let (mut s1, mut s2, mut s3) = (db.connect(), db.connect(), db.connect());
+    for s in [&mut s1, &mut s2, &mut s3] {
+        quick_deadlock_check(s);
+    }
+    s1.batch_execute("BEGIN; SELECT * FROM t").expect("reader");
+    s2.batch_execute("BEGIN; LOCK TABLE u IN ACCESS EXCLUSIVE MODE").expect("locker");
+    let alter = spawn(s3, "ALTER TABLE t ADD COLUMN z int");
+    alter.assert_waiting(&db);
+    let read1 = spawn(s1, "SELECT * FROM u");
+    read1.assert_waiting(&db);
+    let lock2 = spawn(s2, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+    let (o1, o2) = (read1.outcome(), lock2.outcome());
+    let deadlock = || Err("40P01".to_owned());
+    assert!(o1 == deadlock() || o2 == deadlock(), "{o1:?} {o2:?}");
+    assert!([&o1, &o2].into_iter().all(|o| o.is_ok() || *o == deadlock()), "{o1:?} {o2:?}");
+    read1.join().batch_execute("ROLLBACK").expect("ROLLBACK 1");
+    lock2.join().batch_execute("ROLLBACK").expect("ROLLBACK 2");
+    let altered = alter.outcome();
+    assert!(altered == Ok(vec![]) || altered == deadlock(), "{altered:?}");
+    alter.join();
+}

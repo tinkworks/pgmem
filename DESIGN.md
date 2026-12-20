@@ -125,20 +125,45 @@ at COMMIT with `40001` instead of waiting.
   that conflicts with that waiter's request. Statements take their relation locks while they
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
-  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions are
-  not pruned at plan time: a query locks the table and every partition below it, because the
-  locks are taken while the FROM item is bound, before the WHERE clause is, and pgmem has no
-  pruning to decide the set (parameters, stable functions and joins decide it only at run time
-  in Postgres too). So `SELECT ... WHERE k = 2` waits for `TRUNCATE` of the partition for
-  `k = 1`, where Postgres, which locks the parent and the partitions left after pruning, does
-  not. This is a known difference (#208); a wait on a partition the query can read is right
-  and pinned. Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
+  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions:
+  Postgres locks a partitioned table and the partitions its planner keeps after pruning, so
+  a statement on one partition does not wait for DDL on another. pgmem scans every partition
+  and has no pruning of its own, but `partition_prune` decides the partitions to lock for a
+  query, `UPDATE` or `DELETE` of one partitioned table (no join, FROM or USING) whose WHERE
+  clause compares every partition key column (a plain column, at each level) with `=` or `IN`
+  to constants of exactly the column's type (integers for integer keys, strings for text and
+  date keys): it keeps the partition INSERT would route those key values to (the default
+  partition when no other takes them), at every level, and leaves out the rest. Leaving a
+  partition out is safe because no row of it can satisfy the WHERE clause. `UPDATE` and
+  `DELETE` do not run on the partitions left out, and an `UPDATE` that sets a key column locks
+  every partition (it can move a row there, which writes to it). Everything else locks all
+  partitions: ranges, `OR`, parameters (Postgres prunes those with the values at plan time or
+  at run time), functions, joins, subqueries, expression keys, other key types, no WHERE. So a
+  statement that Postgres prunes by other means waits for DDL on a partition it cannot read
+  (a known difference, #208); a wait on a partition the statement can read is right and pinned.
+  Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
-  a statement wait that does not there. Parse and Describe take no locks and never wait.
+  a statement wait that does not there. `INSERT` locks the table, not the partition it routes
+  a row to, and `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
+  parent: both can miss a wait Postgres has (#414). Parse and Describe take no locks and
+  never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
-  if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
+  if it is in a cycle that stays after the queue is rearranged (below); any release (row lock, key or advisory lock) recomputes the waiters'
   edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
+  Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
+  queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts
+  with that request). A cycle with soft edges is no deadlock when moving a waiter ahead of the
+  one it queued behind breaks it, which also needs no hard cycle through any waiter or blocker
+  of the new order (this is what makes Postgres fail the checker in some shapes where
+  reordering cannot help); the queue then stays reordered and its waiters are woken.
+  A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
+  sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
+  with `57014` ("canceling statement due to user request"). A session that waits for nothing
+  is not cancelled: pgmem runs every other statement to completion. A client that goes away
+  while its statement waits keeps its session and locks until the wait ends, as Postgres does
+  with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.
 - After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
   change to the row. READ COMMITTED reruns the statement instead: its row changes are undone
