@@ -35,7 +35,8 @@ fn type_text(t: &Type) -> String {
 }
 
 /// `pg_get_function_arguments`: `a integer, b text DEFAULT 'x'::text` (the identity form
-/// leaves out the defaults).
+/// leaves out the defaults). Procedures spell out `IN` on plain input parameters, so that the
+/// text cannot be mistaken for the SQL syntax of `DROP PROCEDURE` (`print_function_arguments`).
 pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: bool) -> String {
     let parts: Vec<String> = f
         .args
@@ -46,6 +47,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
                 ArgMode::Out => s.push_str("OUT "),
                 ArgMode::InOut => s.push_str("INOUT "),
                 ArgMode::Variadic => s.push_str("VARIADIC "),
+                ArgMode::In if f.procedure => s.push_str("IN "),
                 ArgMode::In => {}
             }
             if let Some(n) = &a.name {
@@ -54,13 +56,22 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
             }
             s.push_str(&type_text(&a.ty));
             if with_defaults && let Some(d) = &a.default {
-                let text = crate::deparse::deparse_domain_check(catalog, &a.ty, -1, d).unwrap_or_default();
+                let text = crate::deparse::deparse_arg_default(catalog, &a.ty, d);
                 s.push_str(&format!(" DEFAULT {text}"));
             }
             s
         })
         .collect();
     parts.join(", ")
+}
+
+/// `pg_get_function_arg_default`: the default of the `n`th (1-based, output arguments counted)
+/// argument, `None` for an argument without one, an output argument and an `n` out of range.
+pub fn function_arg_default(catalog: &Catalog, f: &FunctionDef, n: i32) -> Option<String> {
+    let index = usize::try_from(n).ok()?.checked_sub(1)?;
+    let arg = f.args.get(index).filter(|a| a.mode.is_input())?;
+    let default = arg.default.as_ref()?;
+    Some(crate::deparse::deparse_arg_default(catalog, &arg.ty, default))
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
@@ -373,6 +384,10 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("parameter_name", a.name.as_deref().map_or(Value::Null, name)),
                 ("data_type", txt(super::information_schema::data_type_name(&a.ty))),
                 ("udt_name", name(&a.ty.typname())),
+                (
+                    "parameter_default",
+                    i32::try_from(i + 1).ok().and_then(|n| function_arg_default(m.catalog, f, n)).map_or(Value::Null, txt),
+                ),
             ]));
         }
     }

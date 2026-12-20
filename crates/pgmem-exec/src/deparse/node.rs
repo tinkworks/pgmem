@@ -481,7 +481,12 @@ impl Analyzer<'_> {
                 }
             }
             ir::Expr::Row(items) => Node::Row(items.iter().map(|i| self.expr(i)).collect()),
-            ir::Expr::Collate { expr, collation } => Node::Collate { arg: Box::new(self.expr(expr)), collation: collation.clone() },
+            // The collation applies to a string: an untyped literal is resolved as `text` first.
+            ir::Expr::Collate { expr, collation } => {
+                let arg = self.expr(expr);
+                let arg = if arg.ty() == Type::Unknown { coerce(arg, &Type::Text, -1, false) } else { arg };
+                Node::Collate { arg: Box::new(arg), collation: collation.clone() }
+            }
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
                 let z = self.expr(zone);

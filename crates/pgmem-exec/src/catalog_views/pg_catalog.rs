@@ -1892,6 +1892,15 @@ pub fn builtin_cast_by_oid(o: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// `castmethod` (`f`, `i` or `b`) of the builtin cast from type OID `source` to `target`.
+pub fn builtin_cast_method(source: u32, target: u32) -> Option<char> {
+    PG_CAST_DATA.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let id = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+        (id(1)? == source && id(2)? == target).then(|| f.get(5)?.chars().next())?
+    })
+}
+
 /// The builtin `pg_cast` row OID from type OID `source` to `target`.
 pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
     PG_CAST_DATA.lines().find_map(|l| {
