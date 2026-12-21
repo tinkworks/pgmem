@@ -99,7 +99,15 @@ fn pure(e: &Expr, ctx: &EvalCtx) -> Option<Expr> {
                 _ => return None,
             }
         }
-        Expr::Call { func, args } if crate::funcs::cannot_fail(func) => Expr::Call { func: *func, args: all(args)? },
+        Expr::Call { func, args } if crate::funcs::cannot_fail(func) => {
+            let call = Expr::Call { func: *func, args: all(args)? };
+            match &call {
+                // One value for the whole query (`c.oid = to_regclass('s.t')`), so a lookup can
+                // use it as a key (#427).
+                Expr::Call { args, .. } if args.iter().all(|a| matches!(a, Expr::Const(_))) => Expr::Const(eval(&call, &[], ctx).ok()?),
+                _ => call,
+            }
+        }
         Expr::And(v) => Expr::And(all(v)?),
         Expr::Or(v) => Expr::Or(all(v)?),
         Expr::Coalesce(v) => Expr::Coalesce(all(v)?),
@@ -197,6 +205,9 @@ pub fn run_where<'p>(rel: &'p Rel, filters: Vec<Cond<'p>>, ctx: &EvalCtx) -> Sql
             join.run(on.as_ref(), filters, ctx)
         }
         Rel::Virtual { rows } if rows.fixed => {
+            if let Some(rows) = keyed(*rows, &filters, ctx)? {
+                return Ok(rows);
+            }
             let relation = ctx.catalog_cache.relation(*rows, ctx)?;
             matching(&relation, &filters, ctx)
         }
@@ -224,7 +235,9 @@ fn matching(relation: &Relation, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<V
     for c in filters.iter().take_while(|c| c.pure) {
         let Some((a, b)) = equality(&c.expr) else { continue };
         let (col, key) = match (a, b) {
-            (Expr::Col(i), k @ Expr::Outer { .. }) | (k @ Expr::Outer { .. }, Expr::Col(i)) => (*i, k),
+            (Expr::Col(i), k @ (Expr::Outer { .. } | Expr::Const(_))) | (k @ (Expr::Outer { .. } | Expr::Const(_)), Expr::Col(i)) => {
+                (*i, k)
+            }
             _ => continue,
         };
         if let Some(index) = relation.index(col)
@@ -245,6 +258,51 @@ fn matching(relation: &Relation, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<V
         None => relation.rows.iter().try_for_each(keep)?,
     }
     Ok(out)
+}
+
+/// The rows of a catalog relation that meet every condition, made only for the OIDs a pure
+/// equality on its `oid` column pins (`WHERE c.oid = to_regclass(...)`, or a correlated
+/// subquery's `c.oid = x.relid`): those of [`matching`] over the whole relation, without making
+/// the rest of it (#427). None when the relation cannot be made by OID, no condition pins one,
+/// or the query has made the whole relation or rows by OID of it already ([`crate::catalog_views::cache::CatalogCache::by_oid`]).
+fn keyed(source: crate::plan::VirtualRows, filters: &[Cond], ctx: &EvalCtx) -> SqlResult<Option<Vec<Row>>> {
+    #[cfg(test)]
+    if crate::catalog_views::keyed::disabled() {
+        return Ok(None);
+    }
+    let mut oids = None;
+    for c in filters.iter().take_while(|c| c.pure) {
+        let Some((a, b)) = equality(&c.expr) else { continue };
+        let key = match (a, b) {
+            (Expr::Col(0), k @ (Expr::Outer { .. } | Expr::Const(_))) | (k @ (Expr::Outer { .. } | Expr::Const(_)), Expr::Col(0)) => k,
+            _ => continue,
+        };
+        // As an index lookup: `=` is never true for NULL, and an OID only equals an OID. `oid` is
+        // never NULL, so on a row the lookup leaves out the condition is false and `AND` stops
+        // there; with a NULL key it is NULL, and a later condition that could fail is evaluated.
+        oids = match eval(key, &[], ctx)? {
+            Value::Null if filters.iter().all(|c| c.pure) => Some(Vec::new()),
+            Value::Null => return Ok(None),
+            Value::Oid(o) | Value::Reg(_, o, _) => Some(vec![o]),
+            _ => continue,
+        };
+        break;
+    }
+    let Some(oids) = oids else { return Ok(None) };
+    if !ctx.catalog_cache.by_oid(source) {
+        return Ok(None);
+    }
+    if oids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(rows) = source.compute_keyed(ctx, &oids) else { return Ok(None) };
+    let mut out = Vec::new();
+    for row in rows? {
+        if holds(filters, &row, ctx)? {
+            out.push(row);
+        }
+    }
+    Ok(Some(out))
 }
 
 struct Join<'p> {

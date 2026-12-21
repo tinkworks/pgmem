@@ -10,13 +10,15 @@
 pub mod cache;
 mod depend;
 mod information_schema;
+#[cfg(test)]
+pub(crate) mod keyed;
 mod model;
 mod pg_catalog;
 mod policies;
 pub mod routines;
 
 use crate::eval::EvalCtx;
-use crate::plan::{Row, VirtualRows, VirtualRowsFn};
+use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_types::{Type, Value, text};
 
 pub(crate) use depend::type_name_text;
@@ -112,6 +114,8 @@ pub struct Def {
     /// so a query may compute them once ([`cache`]). Not so for what another session or the query
     /// itself changes meanwhile: locks, activity, sequence values, settings, databases.
     pub fixed: bool,
+    /// The rows by OID ([`KeyedRowsFn`]), for a fixed relation whose first column is `oid`.
+    pub keyed: Option<KeyedRowsFn>,
 }
 
 fn all_defs() -> impl Iterator<Item = &'static Def> {
@@ -120,9 +124,10 @@ fn all_defs() -> impl Iterator<Item = &'static Def> {
 
 /// Looks up a virtual relation by schema and name.
 pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
-    all_defs()
-        .find(|d| d.schema == schema && d.name == name)
-        .map(|d| VirtualTable { columns: Spec::parse(d.spec).columns(), rows: VirtualRows { rows: d.rows, fixed: d.fixed } })
+    all_defs().find(|d| d.schema == schema && d.name == name).map(|d| VirtualTable {
+        columns: Spec::parse(d.spec).columns(),
+        rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed },
+    })
 }
 
 /// A virtual relation by name in `pg_catalog` (what an unqualified catalog name resolves to)

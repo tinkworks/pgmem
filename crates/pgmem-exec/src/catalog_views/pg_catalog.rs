@@ -114,14 +114,17 @@ const PG_STAT_ACTIVITY: &str = "datid:oid, datname:name, pid:int4, leader_pid:in
 
 macro_rules! def {
     ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
-        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: true }
+        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: true, keyed: None }
+    };
+    ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr, keyed: $keyed:expr) => {
+        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: true, keyed: Some($keyed) }
     };
 }
 
 /// A relation whose rows may change while a query runs ([`Def::fixed`]).
 macro_rules! live {
     ($name:literal, $oid:expr, $kind:literal, $spec:expr, $rows:expr) => {
-        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: false }
+        Def { schema: "pg_catalog", name: $name, oid: $oid, kind: $kind, spec: $spec, rows: $rows, fixed: false, keyed: None }
     };
 }
 
@@ -129,7 +132,7 @@ macro_rules! live {
 /// made-up ones; theirs vary between builds).
 pub static DEFS: &[Def] = &[
     def!("pg_namespace", 2615, 'r', PG_NAMESPACE, pg_namespace),
-    def!("pg_class", 1259, 'r', PG_CLASS, pg_class),
+    def!("pg_class", 1259, 'r', PG_CLASS, pg_class, keyed: pg_class_keyed),
     def!("pg_attribute", 1249, 'r', PG_ATTRIBUTE, pg_attribute),
     def!("pg_type", 1247, 'r', PG_TYPE, pg_type),
     def!("pg_index", 2610, 'r', PG_INDEX, pg_index),
@@ -430,11 +433,27 @@ fn class_row(s: &Spec, o: u32, relname: &str, ns: u32, kind: char, natts: usize,
 }
 
 fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    Ok(class_rows(ctx, |_| true))
+}
+
+/// The `pg_class` rows of `oids` (#427): a schema tool resolves each column default's sequence
+/// with `WHERE c.oid = to_regclass(...)`, one query per column, and making every row of
+/// `pg_class` for each made those queries grow with the square of the schema.
+fn pg_class_keyed(ctx: &EvalCtx, oids: &[u32]) -> SqlResult<Vec<Row>> {
+    Ok(class_rows(ctx, |o| oids.contains(&o)))
+}
+
+/// The rows of `pg_class` whose OID `want` accepts, in the order of the whole relation.
+fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     let m = snapshot(ctx);
-    let triggers = fk_tables(&m);
+    let triggers = std::cell::OnceCell::new();
     let s = Spec::parse(PG_CLASS);
     let mut rows = Vec::new();
     for t in m.tables() {
+        let toast = if t.has_toast_relation { toast_oid(t.oid) } else { 0 };
+        if !want(t.oid) && !(t.has_toast_relation && want(toast)) {
+            continue;
+        }
         let checks = t.constraints.iter().filter(|c| c.contype() == 'c').count();
         let partitioned = m.catalog.is_partitioned(t.oid);
         let bound = crate::partition::partition_bound_text(m.catalog, t);
@@ -445,42 +464,44 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         } else {
             'p'
         };
-        let toast = if t.has_toast_relation { toast_oid(t.oid) } else { 0 };
-        rows.push(class_row(
-            &s,
-            t.oid,
-            &t.name,
-            m.namespace(&t.schema),
-            if t.matview.is_some() {
-                'm'
-            } else if partitioned {
-                'p'
-            } else {
-                'r'
-            },
-            t.columns.len(),
-            vec![
-                ("reltype", oid(rowtype_oid(t.oid))),
-                ("relam", oid(if partitioned { 0 } else { 2 })),
-                ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
-                ("reltoastrelid", oid(toast)),
-                ("relacl", acl(ctx, &m, t.oid, false)),
-                ("reloptions", crate::reloptions::as_value(&t.reloptions)),
-                ("relispartition", boolean(bound.is_some())),
-                ("relpartbound", bound.map_or(Value::Null, txt)),
-                ("relhasindex", boolean(!t.indexes.is_empty())),
-                ("relhasrules", boolean(t.matview.is_some())),
-                ("relispopulated", boolean(t.matview.as_ref().is_none_or(|mv| mv.populated))),
-                ("relchecks", int2(checks)),
-                ("relhassubclass", boolean(m.catalog.had_inherit_children(t.oid))),
-                ("relhastriggers", boolean(triggers.contains(&t.oid) || !m.catalog.table_triggers(t.oid).is_empty())),
-                ("relrowsecurity", boolean(m.catalog.row_security(t.oid).0)),
-                ("relforcerowsecurity", boolean(m.catalog.row_security(t.oid).1)),
-                ("relreplident", ch(t.replident)),
-                ("relpersistence", ch(persistence)),
-            ],
-        ));
-        if t.has_toast_relation {
+        if want(t.oid) {
+            let triggers = triggers.get_or_init(|| fk_tables(&m));
+            rows.push(class_row(
+                &s,
+                t.oid,
+                &t.name,
+                m.namespace(&t.schema),
+                if t.matview.is_some() {
+                    'm'
+                } else if partitioned {
+                    'p'
+                } else {
+                    'r'
+                },
+                t.columns.len(),
+                vec![
+                    ("reltype", oid(rowtype_oid(t.oid))),
+                    ("relam", oid(if partitioned { 0 } else { 2 })),
+                    ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
+                    ("reltoastrelid", oid(toast)),
+                    ("relacl", acl(ctx, &m, t.oid, false)),
+                    ("reloptions", crate::reloptions::as_value(&t.reloptions)),
+                    ("relispartition", boolean(bound.is_some())),
+                    ("relpartbound", bound.map_or(Value::Null, txt)),
+                    ("relhasindex", boolean(!t.indexes.is_empty())),
+                    ("relhasrules", boolean(t.matview.is_some())),
+                    ("relispopulated", boolean(t.matview.as_ref().is_none_or(|mv| mv.populated))),
+                    ("relchecks", int2(checks)),
+                    ("relhassubclass", boolean(m.catalog.had_inherit_children(t.oid))),
+                    ("relhastriggers", boolean(triggers.contains(&t.oid) || !m.catalog.table_triggers(t.oid).is_empty())),
+                    ("relrowsecurity", boolean(m.catalog.row_security(t.oid).0)),
+                    ("relforcerowsecurity", boolean(m.catalog.row_security(t.oid).1)),
+                    ("relreplident", ch(t.replident)),
+                    ("relpersistence", ch(persistence)),
+                ],
+            ));
+        }
+        if t.has_toast_relation && want(toast) {
             rows.push(class_row(
                 &s,
                 toast,
@@ -498,7 +519,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ));
         }
     }
-    for v in m.views() {
+    for v in m.views().into_iter().filter(|v| want(v.oid)) {
         rows.push(class_row(
             &s,
             v.oid,
@@ -515,7 +536,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ],
         ));
     }
-    for seq in m.sequences() {
+    for seq in m.sequences().into_iter().filter(|seq| want(seq.oid)) {
         rows.push(class_row(
             &s,
             seq.oid,
@@ -527,12 +548,14 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         ));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind {
+        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+            && want(*relid)
+        {
             let extra = vec![("reltype", oid(t.oid)), temp_persistence(&t.schema)];
             rows.push(class_row(&s, *relid, &t.name, m.namespace(&t.schema), 'c', fields.len(), extra));
         }
     }
-    for (t, idx) in m.indexes() {
+    for (t, idx) in m.indexes().into_iter().filter(|(_, idx)| want(idx.oid)) {
         let natts = idx.columns.len() + idx.exprs.len() + idx.include.len();
         let partitioned = m.catalog.is_partitioned(t.oid);
         rows.push(class_row(
@@ -551,7 +574,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ],
         ));
     }
-    for d in super::defs() {
+    for d in super::defs().filter(|d| want(d.oid)) {
         let ns = if d.schema == "pg_catalog" { PG_CATALOG_NAMESPACE_OID } else { INFORMATION_SCHEMA_NAMESPACE_OID };
         let natts = Spec::parse(d.spec).columns().len();
         let extra = if d.kind == 'r' { vec![("relam", oid(2)), ("relfilenode", oid(d.oid))] } else { vec![] };
@@ -570,7 +593,7 @@ fn pg_class(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             }
         }
     }
-    Ok(rows)
+    rows
 }
 
 /// `relpersistence` of a relation in `schema`: `t` in a session's temporary schema.
@@ -579,11 +602,11 @@ fn temp_persistence(schema: &str) -> (&'static str, Value) {
 }
 
 /// Tables with foreign keys in either direction (Postgres implements them with triggers).
-fn fk_tables(m: &Model) -> Vec<u32> {
-    let mut out = Vec::new();
+fn fk_tables(m: &Model) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
     for c in m.constraints().iter().filter(|c| c.contype == 'f') {
-        out.push(c.table.oid);
-        out.push(c.confrelid);
+        out.insert(c.table.oid);
+        out.insert(c.confrelid);
     }
     out
 }
