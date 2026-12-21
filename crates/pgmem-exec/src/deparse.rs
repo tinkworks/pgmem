@@ -27,6 +27,37 @@ use print::{Printer, expr_text, looks_like_function};
 
 pub use pg::{format_type, quote_ident};
 
+thread_local! {
+    /// Whether the deparse running on this thread stopped short for lack of stack.
+    static TOO_DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the stack is too deep to go on (`check_stack_depth` in ruleutils): notes it, so
+/// that the entry point fails with 54001 whatever the caller returns in its place.
+fn out_of_stack() -> bool {
+    let out = pgmem_types::stack::exceeded();
+    if out {
+        TOO_DEEP.with(|t| t.set(true));
+    }
+    out
+}
+
+/// Runs `f`, which deparses through entry points that may swallow their errors (catalog rows
+/// print an empty text): 54001 if any of them ran out of stack.
+pub fn checked<T>(f: impl FnOnce() -> T) -> SqlResult<T> {
+    guarded(|| Ok(f()))
+}
+
+/// Runs a deparse entry point, or code that calls entry points and may swallow their errors:
+/// 54001 if any of it ran out of stack (see [`out_of_stack`]). Nested entry points pass the
+/// condition up.
+pub(crate) fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+    let outer = TOO_DEEP.with(|t| t.replace(false));
+    let r = f();
+    let deep = TOO_DEEP.with(|t| t.replace(outer || t.get()));
+    if deep { Err(pgmem_types::stack::depth_error()) } else { r }
+}
+
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
@@ -39,18 +70,22 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
 /// An expression stored on `table` (an index expression or predicate, a CHECK expression),
 /// printed as `pg_get_expr(expr, table)` does: `(price >= (0)::numeric)`.
 pub fn deparse_expr(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
-    let mut a = table_analyzer(catalog, table);
-    let n = a.expr(e);
-    Ok(expr_text(catalog, &n))
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        let n = a.expr(e);
+        Ok(expr_text(catalog, &n))
+    })
 }
 
 /// A boolean expression stored on `table` (CHECK constraints, partial-index predicates):
 /// like [`deparse_expr`], with untyped literals resolved as boolean. This is
 /// `information_schema.check_constraints.check_clause`.
 pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
-    let mut a = table_analyzer(catalog, table);
-    let n = a.boolean(e);
-    Ok(expr_text(catalog, &n))
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        let n = a.boolean(e);
+        Ok(expr_text(catalog, &n))
+    })
 }
 
 /// The range-table name standing for a domain constraint's `VALUE`.
@@ -59,11 +94,13 @@ const DOMAIN_VALUE_REF: &str = "\0domain value";
 /// A domain CHECK expression as `pg_get_constraintdef` prints it inside `CHECK (...)`:
 /// `(VALUE > 0)`.
 pub fn deparse_domain_check(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
-    let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
-    let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols };
-    let mut a = Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }], display_path: None };
-    let n = a.boolean(e);
-    Ok(expr_text(catalog, &n))
+    guarded(|| {
+        let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
+        let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols };
+        let mut a = Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }], display_path: None };
+        let n = a.boolean(e);
+        Ok(expr_text(catalog, &n))
+    })
 }
 
 /// The expression coerced to the column's type, as `cookDefault` stores it.
@@ -78,15 +115,17 @@ fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::
 /// varying`, `CURRENT_TIMESTAMP`). `None` when Postgres stores no default: no DEFAULT clause,
 /// a NULL default (Postgres drops those), or an identity column (its sequence is not a default).
 pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
-    let Some(e) = &column.default else { return Ok(None) };
-    if column.identity.is_some() {
-        return Ok(None);
-    }
-    let n = column_expr(catalog, table, column, e);
-    if matches!(n, Node::Const { value: None, .. }) {
-        return Ok(None);
-    }
-    Ok(Some(expr_text(catalog, &n)))
+    guarded(|| {
+        let Some(e) = &column.default else { return Ok(None) };
+        if column.identity.is_some() {
+            return Ok(None);
+        }
+        let n = column_expr(catalog, table, column, e);
+        if matches!(n, Node::Const { value: None, .. }) {
+            return Ok(None);
+        }
+        Ok(Some(expr_text(catalog, &n)))
+    })
 }
 
 /// A domain default as `pg_type.typdefault` and `information_schema.domains.domain_default`
@@ -116,25 +155,31 @@ pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmo
 /// The generation expression of a `GENERATED ALWAYS AS (...) STORED` column, as
 /// `pg_get_expr(adbin, adrelid)` and `information_schema.columns.generation_expression` print it.
 pub fn deparse_generated(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
-    let Some(e) = &column.generated else { return Ok(None) };
-    Ok(Some(expr_text(catalog, &column_expr(catalog, table, column, e))))
+    guarded(|| {
+        let Some(e) = &column.generated else { return Ok(None) };
+        Ok(Some(expr_text(catalog, &column_expr(catalog, table, column, e))))
+    })
 }
 
 /// A trigger's `WHEN` condition with `NEW` / `OLD` bound to the table's columns, printed
 /// with qualified column references as ruleutils does.
 pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<String> {
-    let cols: Vec<ScopeCol> =
-        table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
-    let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone() };
-    let mut a = Analyzer {
-        catalog,
-        levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],
-        display_path: None,
-    };
-    let n = a.boolean(e);
-    let mut p = Printer::new(true, catalog, None);
-    p.expr(&n, false);
-    Ok(p.buf)
+    guarded(|| {
+        let cols: Vec<ScopeCol> = table
+            .live_columns()
+            .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
+            .collect();
+        let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone() };
+        let mut a = Analyzer {
+            catalog,
+            levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],
+            display_path: None,
+        };
+        let n = a.boolean(e);
+        let mut p = Printer::new(true, catalog, None);
+        p.expr(&n, false);
+        Ok(p.buf)
+    })
 }
 
 fn column_list(table: &TableDef, columns: &[usize]) -> String {
@@ -163,65 +208,67 @@ fn fk_action(a: FkAction) -> &'static str {
 /// `PRIMARY KEY (id)`, `UNIQUE (org_id, name)`, `FOREIGN KEY (user_id) REFERENCES users(id)
 /// ON DELETE CASCADE`.
 pub fn deparse_constraint(catalog: &Catalog, table: &TableDef, constraint: &Constraint) -> SqlResult<String> {
-    Ok(match &constraint.kind {
-        ConstraintKind::Check { expr } => format!("CHECK ({})", deparse_predicate(catalog, table, expr)?),
-        ConstraintKind::PrimaryKey { columns } => {
-            format!("PRIMARY KEY ({}){}", column_list(table, columns), include_clause(table, &constraint.name))
-        }
-        ConstraintKind::Unique { columns, nulls_not_distinct } => format!(
-            "UNIQUE {}({}){}",
-            if *nulls_not_distinct { "NULLS NOT DISTINCT " } else { "" },
-            column_list(table, columns),
-            include_clause(table, &constraint.name)
-        ),
-        ConstraintKind::Exclude { method, elements, predicate, temporal } => {
-            let key = |e: &ir::Expr| -> SqlResult<String> {
-                let mut a = table_analyzer(catalog, table);
-                let n = a.expr(e);
-                let text = expr_text(catalog, &n);
-                Ok(if looks_like_function(&n) || matches!(n, Node::Var { .. }) { text } else { format!("({text})") })
-            };
-            if let Some(primary) = temporal {
-                let cols = elements.iter().map(|(e, _)| key(e)).collect::<SqlResult<Vec<_>>>()?;
-                let n = cols.len();
-                let list: Vec<String> =
-                    cols.into_iter().enumerate().map(|(i, c)| if i + 1 == n { format!("{c} WITHOUT OVERLAPS") } else { c }).collect();
-                let include = include_clause(table, &constraint.name);
-                return Ok(format!("{} ({}){include}", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, list.join(", ")));
+    guarded(|| {
+        Ok(match &constraint.kind {
+            ConstraintKind::Check { expr } => format!("CHECK ({})", deparse_predicate(catalog, table, expr)?),
+            ConstraintKind::PrimaryKey { columns } => {
+                format!("PRIMARY KEY ({}){}", column_list(table, columns), include_clause(table, &constraint.name))
             }
-            let items = elements.iter().map(|(e, op)| Ok(format!("{} WITH {op}", key(e)?))).collect::<SqlResult<Vec<_>>>()?;
-            let mut s = format!("EXCLUDE USING {method} ({}){}", items.join(", "), include_clause(table, &constraint.name));
-            if let Some(i) = table.indexes.iter().find(|i| i.name == constraint.name)
-                && !i.reloptions.is_empty()
-            {
-                s.push_str(&format!(" WITH ({})", crate::reloptions::flatten(&i.reloptions)));
-            }
-            if let Some(p) = predicate {
-                s.push_str(&format!(" WHERE ({})", deparse_predicate(catalog, table, p)?));
-            }
-            s
-        }
-        ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns } => {
-            let ref_cols = match catalog.table_q(ref_table) {
-                Some(t) if *ref_table != table.qualified() => column_list(t, ref_columns),
-                _ => column_list(table, ref_columns),
-            };
-            let target = relation_name(catalog, &ref_table.schema, &ref_table.name);
-            let mut s = format!("FOREIGN KEY ({}) REFERENCES {target}({ref_cols})", column_list(table, columns));
-            if *match_full {
-                s.push_str(" MATCH FULL");
-            }
-            if *on_update != FkAction::NoAction {
-                s.push_str(&format!(" ON UPDATE {}", fk_action(*on_update)));
-            }
-            if *on_delete != FkAction::NoAction {
-                s.push_str(&format!(" ON DELETE {}", fk_action(*on_delete)));
-                if !delete_set_columns.is_empty() {
-                    s.push_str(&format!(" ({})", column_list(table, delete_set_columns)));
+            ConstraintKind::Unique { columns, nulls_not_distinct } => format!(
+                "UNIQUE {}({}){}",
+                if *nulls_not_distinct { "NULLS NOT DISTINCT " } else { "" },
+                column_list(table, columns),
+                include_clause(table, &constraint.name)
+            ),
+            ConstraintKind::Exclude { method, elements, predicate, temporal } => {
+                let key = |e: &ir::Expr| -> SqlResult<String> {
+                    let mut a = table_analyzer(catalog, table);
+                    let n = a.expr(e);
+                    let text = expr_text(catalog, &n);
+                    Ok(if looks_like_function(&n) || matches!(n, Node::Var { .. }) { text } else { format!("({text})") })
+                };
+                if let Some(primary) = temporal {
+                    let cols = elements.iter().map(|(e, _)| key(e)).collect::<SqlResult<Vec<_>>>()?;
+                    let n = cols.len();
+                    let list: Vec<String> =
+                        cols.into_iter().enumerate().map(|(i, c)| if i + 1 == n { format!("{c} WITHOUT OVERLAPS") } else { c }).collect();
+                    let include = include_clause(table, &constraint.name);
+                    return Ok(format!("{} ({}){include}", if *primary { "PRIMARY KEY" } else { "UNIQUE" }, list.join(", ")));
                 }
+                let items = elements.iter().map(|(e, op)| Ok(format!("{} WITH {op}", key(e)?))).collect::<SqlResult<Vec<_>>>()?;
+                let mut s = format!("EXCLUDE USING {method} ({}){}", items.join(", "), include_clause(table, &constraint.name));
+                if let Some(i) = table.indexes.iter().find(|i| i.name == constraint.name)
+                    && !i.reloptions.is_empty()
+                {
+                    s.push_str(&format!(" WITH ({})", crate::reloptions::flatten(&i.reloptions)));
+                }
+                if let Some(p) = predicate {
+                    s.push_str(&format!(" WHERE ({})", deparse_predicate(catalog, table, p)?));
+                }
+                s
             }
-            s
-        }
+            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns } => {
+                let ref_cols = match catalog.table_q(ref_table) {
+                    Some(t) if *ref_table != table.qualified() => column_list(t, ref_columns),
+                    _ => column_list(table, ref_columns),
+                };
+                let target = relation_name(catalog, &ref_table.schema, &ref_table.name);
+                let mut s = format!("FOREIGN KEY ({}) REFERENCES {target}({ref_cols})", column_list(table, columns));
+                if *match_full {
+                    s.push_str(" MATCH FULL");
+                }
+                if *on_update != FkAction::NoAction {
+                    s.push_str(&format!(" ON UPDATE {}", fk_action(*on_update)));
+                }
+                if *on_delete != FkAction::NoAction {
+                    s.push_str(&format!(" ON DELETE {}", fk_action(*on_delete)));
+                    if !delete_set_columns.is_empty() {
+                        s.push_str(&format!(" ({})", column_list(table, delete_set_columns)));
+                    }
+                }
+                s
+            }
+        })
     })
 }
 
@@ -241,63 +288,67 @@ fn index_key_text(catalog: &Catalog, table: &TableDef, index: &IndexDef, k: usiz
 /// `pg_get_indexdef(oid, column, pretty)` for `column > 0`: just that key (or `INCLUDE` column),
 /// without its collation, operator class or order; empty when the index has no such column.
 pub fn deparse_index_column(catalog: &Catalog, table: &TableDef, index: &IndexDef, column: usize) -> SqlResult<String> {
-    let k = column - 1;
-    let key = match index_key_text(catalog, table, index, k)? {
-        Some(key) => key,
-        None => index.include.get(k - index.key_count()).map(|&c| column_list(table, &[c])).unwrap_or_default(),
-    };
-    Ok(key)
+    guarded(|| {
+        let k = column - 1;
+        let key = match index_key_text(catalog, table, index, k)? {
+            Some(key) => key,
+            None => index.include.get(k - index.key_count()).map(|&c| column_list(table, &[c])).unwrap_or_default(),
+        };
+        Ok(key)
+    })
 }
 
 /// An index as `pg_get_indexdef(oid)` prints it:
 /// `CREATE UNIQUE INDEX users_email_key ON public.users USING btree (lower((email)::text)) WHERE (deleted_at IS NULL)`.
 pub fn deparse_index(catalog: &Catalog, table: &TableDef, index: &IndexDef) -> SqlResult<String> {
-    let mut keys = Vec::new();
-    for k in 0..index.key_count() {
-        let mut key = index_key_text(catalog, table, index, k)?.unwrap_or_default();
-        let options = index.key_options.get(k);
-        if let Some(name) = options.and_then(|o| o.shown_collation.as_ref()) {
-            key.push_str(&format!(" COLLATE {}", quote_ident(name)));
-        }
-        if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
-            key.push(' ');
-            key.push_str(&quote_ident(name));
-        }
-        // Only a non-default NULLS order is printed: FIRST for an ascending key, LAST for a
-        // descending one.
-        if let Some(o) = options {
-            if o.desc {
-                key.push_str(" DESC");
+    guarded(|| {
+        let mut keys = Vec::new();
+        for k in 0..index.key_count() {
+            let mut key = index_key_text(catalog, table, index, k)?.unwrap_or_default();
+            let options = index.key_options.get(k);
+            if let Some(name) = options.and_then(|o| o.shown_collation.as_ref()) {
+                key.push_str(&format!(" COLLATE {}", quote_ident(name)));
             }
-            if o.nulls_first != o.desc {
-                key.push_str(if o.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+            if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
+                key.push(' ');
+                key.push_str(&quote_ident(name));
             }
+            // Only a non-default NULLS order is printed: FIRST for an ascending key, LAST for a
+            // descending one.
+            if let Some(o) = options {
+                if o.desc {
+                    key.push_str(" DESC");
+                }
+                if o.nulls_first != o.desc {
+                    key.push_str(if o.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+                }
+            }
+            keys.push(key);
         }
-        keys.push(key);
-    }
-    let mut s = format!(
-        "CREATE {}INDEX {} ON {}{}.{} USING {} ({})",
-        if index.unique { "UNIQUE " } else { "" },
-        quote_ident(&index.name),
-        if catalog.is_partitioned(table.oid) { "ONLY " } else { "" },
-        quote_ident(&table.schema),
-        quote_ident(&table.name),
-        index.method,
-        keys.join(", ")
-    );
-    if !index.include.is_empty() {
-        s.push_str(&format!(" INCLUDE ({})", index.include.iter().map(|&i| column_list(table, &[i])).collect::<Vec<_>>().join(", ")));
-    }
-    if index.nulls_not_distinct {
-        s.push_str(" NULLS NOT DISTINCT");
-    }
-    if !index.reloptions.is_empty() {
-        s.push_str(&format!(" WITH ({})", crate::reloptions::flatten(&index.reloptions)));
-    }
-    if let Some(p) = &index.predicate {
-        s.push_str(&format!(" WHERE {}", deparse_predicate(catalog, table, p)?));
-    }
-    Ok(s)
+        let mut s = format!(
+            "CREATE {}INDEX {} ON {}{}.{} USING {} ({})",
+            if index.unique { "UNIQUE " } else { "" },
+            quote_ident(&index.name),
+            if catalog.is_partitioned(table.oid) { "ONLY " } else { "" },
+            quote_ident(&table.schema),
+            quote_ident(&table.name),
+            index.method,
+            keys.join(", ")
+        );
+        if !index.include.is_empty() {
+            s.push_str(&format!(" INCLUDE ({})", index.include.iter().map(|&i| column_list(table, &[i])).collect::<Vec<_>>().join(", ")));
+        }
+        if index.nulls_not_distinct {
+            s.push_str(" NULLS NOT DISTINCT");
+        }
+        if !index.reloptions.is_empty() {
+            s.push_str(&format!(" WITH ({})", crate::reloptions::flatten(&index.reloptions)));
+        }
+        if let Some(p) = &index.predicate {
+            s.push_str(&format!(" WHERE {}", deparse_predicate(catalog, table, p)?));
+        }
+        Ok(s)
+    })
 }
 
 /// A view's query as `pg_get_viewdef(oid)` / `pg_views.definition` /
@@ -314,11 +365,24 @@ pub fn relation_name(catalog: &Catalog, schema: &str, name: &str) -> String {
 }
 
 pub fn deparse_view(catalog: &Catalog, view: &ViewDef) -> SqlResult<String> {
-    let display_path = Some(pgmem_types::context::search_path().entries);
-    let mut a = Analyzer { catalog, levels: Vec::new(), display_path };
-    let q = pgmem_types::context::with_search_path(&view.search_path, || a.query(&view.query, false));
-    let mut p = Printer::new(q.varprefix, catalog, Some(&view.search_path));
-    p.query_def(&q, Some(&view.columns), true, 0);
-    p.buf.push(';');
-    Ok(p.buf)
+    deparse_view_query(catalog, &view.query, &view.columns, &view.search_path)
+}
+
+/// A materialized view's query as `pg_get_viewdef` prints it; `None` for other tables.
+pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<String>> {
+    let mv = table.matview.as_ref()?;
+    let columns: Vec<String> = table.live_columns().map(|(_, c)| c.name.clone()).collect();
+    Some(deparse_view_query(catalog, &mv.query, &columns, &mv.search_path))
+}
+
+fn deparse_view_query(catalog: &Catalog, query: &ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
+    guarded(|| {
+        let display_path = Some(pgmem_types::context::search_path().entries);
+        let mut a = Analyzer { catalog, levels: Vec::new(), display_path };
+        let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
+        let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
+        p.query_def(&q, Some(columns), true, 0);
+        p.buf.push(';');
+        Ok(p.buf)
+    })
 }

@@ -1594,23 +1594,14 @@ fn pg_matviews(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         .into_iter()
         .filter_map(|t| t.matview.as_ref().map(|mv| (t, mv)))
         .map(|(t, mv)| {
-            let as_view = pgmem_catalog::ViewDef {
-                oid: t.oid,
-                schema: t.schema.clone(),
-                name: t.name.clone(),
-                columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
-                query: mv.query.clone(),
-                search_path: mv.search_path.clone(),
-                check_option: false,
-                reloptions: Vec::new(),
-            };
+            let definition = crate::deparse::deparse_matview(m.catalog, t).and_then(Result::ok).unwrap_or_default();
             s.row(vec![
                 ("schemaname", name(&t.schema)),
                 ("matviewname", name(&t.name)),
                 ("matviewowner", name(&ctx.env.user)),
                 ("hasindexes", boolean(!t.indexes.is_empty())),
                 ("ispopulated", boolean(mv.populated)),
-                ("definition", txt(crate::deparse::deparse_view(m.catalog, &as_view).unwrap_or_default())),
+                ("definition", txt(definition)),
             ])
         })
         .collect())

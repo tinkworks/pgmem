@@ -438,6 +438,7 @@ version = "0.2.2"
 dependencies = [
  "jiff",
  "pgmem-exec",
+ "pgmem-ir",
  "pgmem-parse",
  "pgmem-storage",
  "pgmem-types",

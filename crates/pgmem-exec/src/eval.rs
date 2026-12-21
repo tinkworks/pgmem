@@ -161,6 +161,7 @@ fn grouping(col: usize, values: &[i32], args: &[Expr], row: &[Value], ctx: &Eval
 }
 
 pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    pgmem_types::stack::check()?;
     Ok(match expr {
         Expr::Const(v) => v.clone(),
         Expr::Col(i) => {

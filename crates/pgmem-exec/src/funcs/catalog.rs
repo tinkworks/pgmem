@@ -72,10 +72,12 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             strict("pg_get_triggerdef", |a, c| {
                 let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
                 let cat = c.txn.catalog();
-                Ok(cat.triggers().find(|t| t.oid == o).map_or(Value::Null, |t| {
-                    let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
-                    Value::Text(crate::catalog_views::routines::trigger_def(cat, t, pretty))
-                }))
+                crate::deparse::checked(|| {
+                    cat.triggers().find(|t| t.oid == o).map_or(Value::Null, |t| {
+                        let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+                        Value::Text(crate::catalog_views::routines::trigger_def(cat, t, pretty))
+                    })
+                })
             }),
             [Oid, Bool][..n].to_vec(),
             Text,
@@ -432,6 +434,10 @@ fn format_g(v: f64) -> String {
 }
 
 fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    crate::deparse::guarded(|| constraintdef(a, ctx))
+}
+
+fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let m = model(ctx);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
@@ -445,7 +451,12 @@ fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(def.map_or(Value::Null, Value::Text))
 }
 
+/// `pg_get_indexdef`: 54001 when a key expression is too deep to deparse.
 fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    crate::deparse::guarded(|| indexdef(a, ctx))
+}
+
+fn indexdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let m = model(ctx);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let Some((t, idx)) = m.indexes().into_iter().find(|(_, i)| i.oid == o) else { return Ok(Value::Null) };
@@ -469,21 +480,12 @@ fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Text(if pretty { pretty_def().unwrap_or(def) } else { def }))
 }
 
-/// A view or materialized view as its defining query, for `pg_get_viewdef`; other relations
-/// have no definition.
-fn view_of_relation(rel: &pgmem_catalog::Relation) -> Option<pgmem_catalog::ViewDef> {
+/// A view's or materialized view's definition, for `pg_get_viewdef`; other relations have none.
+/// The query is borrowed, not cloned: cloning a deep query recurses as deeply as it nests.
+fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relation) -> Option<SqlResult<String>> {
     match rel {
-        pgmem_catalog::Relation::View(v) => Some((**v).clone()),
-        pgmem_catalog::Relation::Table(t) => t.matview.as_ref().map(|mv| pgmem_catalog::ViewDef {
-            oid: t.oid,
-            schema: t.schema.clone(),
-            name: t.name.clone(),
-            columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
-            query: mv.query.clone(),
-            search_path: mv.search_path.clone(),
-            check_option: false,
-            reloptions: t.reloptions.clone(),
-        }),
+        pgmem_catalog::Relation::View(v) => Some(crate::deparse::deparse_view(catalog, v)),
+        pgmem_catalog::Relation::Table(t) => crate::deparse::deparse_matview(catalog, t),
         _ => None,
     }
 }
@@ -493,7 +495,7 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     let view = match &a[0] {
         Value::Text(s) => match crate::reg::relation_from_text(s, catalog)? {
-            Some(rel) => view_of_relation(&rel),
+            Some(rel) => crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel)),
             None => {
                 let (schema, name) = s.rsplit_once('.').map_or((None, s.as_str()), |(sc, n)| (Some(sc), n));
                 if let Some(d) = crate::catalog_views::system_relation(schema, name) {
@@ -506,13 +508,11 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             Some(o) if crate::catalog_views::system_relation_by_oid(o).is_some() => {
                 return Ok(crate::catalog_views::system_viewdef(o, pretty).map_or(Value::Null, Value::Text));
             }
-            Some(o) => catalog.relation_by_oid(o).as_ref().and_then(view_of_relation),
+            Some(o) => catalog.relation_by_oid(o).and_then(|rel| crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel))),
             None => None,
         },
     };
-    Ok(view.map_or(Value::Null, |v| {
-        Value::Text(crate::deparse::with_pretty(pretty, || crate::deparse::deparse_view(catalog, &v)).unwrap_or_default())
-    }))
+    view.map_or(Ok(Value::Null), |text| text.map(Value::Text))
 }
 
 /// `pg_get_serial_sequence('table', 'column')`: the sequence a serial or identity column
@@ -616,7 +616,7 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             strict("pg_get_partkeydef", |a, c| {
                 let catalog = c.txn.catalog();
                 let t = oid_arg(&a[0]).and_then(|o| catalog.table_by_oid(o));
-                Ok(t.and_then(|t| crate::partition::key_definition(catalog, t)).map_or(Value::Null, Value::Text))
+                crate::deparse::checked(|| t.and_then(|t| crate::partition::key_definition(catalog, t)).map_or(Value::Null, Value::Text))
             }),
             vec![Type::Oid],
             Type::Text,
@@ -633,7 +633,9 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         ),
         "pg_get_statisticsobjdef" if n == 1 => resolved(
             strict("pg_get_statisticsobjdef", |a, c| {
-                Ok(oid_arg(&a[0]).and_then(|o| crate::statistics::definition(c.txn.catalog(), o)).map_or(Value::Null, Value::Text))
+                crate::deparse::checked(|| {
+                    oid_arg(&a[0]).and_then(|o| crate::statistics::definition(c.txn.catalog(), o)).map_or(Value::Null, Value::Text)
+                })
             }),
             vec![Type::Oid],
             Type::Text,
@@ -647,9 +649,11 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         ),
         "pg_get_statisticsobjdef_expressions" if n == 1 => resolved(
             strict("pg_get_statisticsobjdef_expressions", |a, c| {
-                Ok(oid_arg(&a[0])
-                    .and_then(|o| crate::statistics::expressions(c.txn.catalog(), o))
-                    .map_or(Value::Null, |v| Value::Array(v.into_iter().map(Value::Text).collect())))
+                crate::deparse::checked(|| {
+                    oid_arg(&a[0])
+                        .and_then(|o| crate::statistics::expressions(c.txn.catalog(), o))
+                        .map_or(Value::Null, |v| Value::Array(v.into_iter().map(Value::Text).collect()))
+                })
             }),
             vec![Type::Oid],
             Type::Array(Box::new(Type::Text)),
