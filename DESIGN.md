@@ -76,6 +76,36 @@ Measured 2026-12-20 on Apple silicon, release build, other builds running (load 
 | 16,000 | before | 3.599 ms | 0.050 ms | 3.607 ms | 7.450 ms | 708.9 ms |
 | 16,000 | after | 0.039 ms | 0.050 ms | 0.043 ms | 0.058 ms | 10.5 ms |
 
+### Catalog rows by OID
+
+A query computes each catalog relation it reads once (`catalog_views/cache.rs`) and joins it
+through hash indexes (`join.rs`). A schema tool also sends many small queries, each of which
+would make a whole relation for one row: pgmig resolves every column default's sequence with
+`... FROM pg_class c JOIN pg_namespace n ON ... WHERE c.oid = to_regclass('s.t_id_seq')`, so
+its `inspect` grew with the square of the schema (#427). `pg_class` can make only the rows of
+given OIDs (`Def::keyed`), in the whole relation's order; a pure `oid = ...` condition whose
+other side is a constant or an enclosing query's column uses it, once per query and relation
+(a correlated subquery's second lookup makes the whole relation and goes through its index).
+The `to_reg*` functions count as pure (pgmem answers NULL for any name they cannot resolve) and a
+pure call on constants is evaluated once, when the conditions are read, so its value can be the
+key. `catalog_views/keyed.rs` compares the answers with the whole relation's and counts the
+catalog rows made.
+
+Measured 2026-12-21 on Apple silicon, release build, other builds running (load average 2 to
+4), the issue's schema (`n` tables, each with a bigserial key, text, timestamptz and numeric
+columns, a foreign key to the table before it and an index), with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(inspect_scaling_benchmark)' --no-capture`:
+
+| Tables | | `CREATE` | `inspect`'s 26 queries | a sequence lookup (mean) | queries and lookups |
+| --: | --- | --: | --: | --: | --: |
+| 100 | before | 19 ms | 55 ms | 1.67 ms | 222 ms |
+| 100 | after | 20 ms | 54 ms | 0.20 ms | 74 ms |
+| 1,000 | before | 1,076 ms | 598 ms | 20.38 ms | 20,983 ms |
+| 1,000 | after | 1,071 ms | 588 ms | 1.21 ms | 1,795 ms |
+
+What a lookup still costs is the statement's: building the session's type registry, which grows
+with the tables, as the `CREATE` statements do.
+
 ### DML row order
 
 SQL leaves the order of `RETURNING` rows unspecified; Postgres returns them in the order its

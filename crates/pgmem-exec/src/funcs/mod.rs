@@ -44,10 +44,30 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons and a few text functions. (Comparing records of
-/// different shapes does fail; Postgres' planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a few text functions, and the `to_reg*` lookups,
+/// which answer NULL for a name they cannot resolve and read only the catalog and the session,
+/// which a query cannot change while it runs ([`crate::catalog_views::cache`]). (Comparing
+/// records of different shapes does fail; Postgres' planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
-    matches!(func.name, "=" | "<>" | "<" | "<=" | ">" | ">=" | "left" | "right" | "lower" | "upper" | "length")
+    matches!(
+        func.name,
+        "=" | "<>"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "left"
+            | "right"
+            | "lower"
+            | "upper"
+            | "length"
+            | "to_regclass"
+            | "to_regtype"
+            | "to_regnamespace"
+            | "to_regrole"
+            | "to_regproc"
+            | "to_regprocedure"
+    )
 }
 
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {

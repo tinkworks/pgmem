@@ -95,7 +95,7 @@ const DOMAIN_CONSTRAINTS: &str = "constraint_catalog:name, constraint_schema:nam
 
 macro_rules! def {
     ($name:literal, $oid:expr, $spec:expr, $rows:expr) => {
-        Def { schema: "information_schema", name: $name, oid: $oid, kind: 'v', spec: $spec, rows: $rows, fixed: true }
+        Def { schema: "information_schema", name: $name, oid: $oid, kind: 'v', spec: $spec, rows: $rows, fixed: true, keyed: None }
     };
 }
 

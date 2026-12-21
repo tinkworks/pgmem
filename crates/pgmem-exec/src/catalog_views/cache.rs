@@ -16,11 +16,22 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// The relations a query has read so far.
+/// The relations a query has read so far, and those it has read some rows of by OID.
 #[derive(Default)]
-pub struct CatalogCache(RefCell<Vec<(VirtualRows, Rc<Relation>)>>);
+pub struct CatalogCache(RefCell<Vec<(VirtualRows, Rc<Relation>)>>, RefCell<Vec<VirtualRows>>);
 
 impl CatalogCache {
+    /// Whether the query may make rows of `source` by OID ([`VirtualRows::keyed`]) instead of
+    /// all of them: once. A lookup the query makes again (a correlated subquery's, for each row
+    /// of the enclosing query) reads the whole relation, made once, through an index.
+    pub fn by_oid(&self, source: VirtualRows) -> bool {
+        if source.keyed.is_none() || self.0.borrow().iter().any(|(s, _)| *s == source) || self.1.borrow().contains(&source) {
+            return false;
+        }
+        self.1.borrow_mut().push(source);
+        true
+    }
+
     /// The rows of `source`, which must be fixed.
     pub fn relation(&self, source: VirtualRows, ctx: &EvalCtx) -> SqlResult<Rc<Relation>> {
         if let Some((_, r)) = self.0.borrow().iter().find(|(s, _)| *s == source) {

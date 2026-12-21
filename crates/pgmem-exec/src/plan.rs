@@ -32,6 +32,9 @@ pub type SrfFn = fn(&[Value], &EvalCtx) -> SqlResult<Vec<Row>>;
 /// Produces the rows of a virtual catalog relation from the running transaction's catalog
 /// and the session.
 pub type VirtualRowsFn = fn(&EvalCtx) -> SqlResult<Vec<Row>>;
+/// The rows of a virtual relation whose first column (its `oid`) is one of the given OIDs: those
+/// rows of its [`VirtualRowsFn`], in the same order, without making the others.
+pub type KeyedRowsFn = fn(&EvalCtx, &[u32]) -> SqlResult<Vec<Row>>;
 
 /// A virtual relation's row source (compared by function address, like [`Srf`]).
 #[derive(Clone, Copy)]
@@ -39,6 +42,8 @@ pub struct VirtualRows {
     pub rows: VirtualRowsFn,
     /// The rows cannot change while a query runs ([`crate::catalog_views::Def::fixed`]).
     pub fixed: bool,
+    /// The rows by OID, for a relation that has many and is often read for one (`pg_class`).
+    pub keyed: Option<KeyedRowsFn>,
 }
 
 impl PartialEq for VirtualRows {
@@ -52,7 +57,20 @@ impl VirtualRows {
     /// fails the query with 54001 (as ruleutils' `check_stack_depth` does) rather than giving a
     /// missing row, a NULL or an empty text in its place.
     pub fn compute(&self, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-        crate::deparse::guarded(|| (self.rows)(ctx))
+        let rows = crate::deparse::guarded(|| (self.rows)(ctx));
+        #[cfg(test)]
+        crate::catalog_views::keyed::count(&rows);
+        rows
+    }
+
+    /// The rows whose OID is one of `oids` ([`KeyedRowsFn`]); None when the relation has no such
+    /// function.
+    pub fn compute_keyed(&self, ctx: &EvalCtx, oids: &[u32]) -> Option<SqlResult<Vec<Row>>> {
+        let keyed = self.keyed?;
+        let rows = crate::deparse::guarded(|| keyed(ctx, oids));
+        #[cfg(test)]
+        crate::catalog_views::keyed::count(&rows);
+        Some(rows)
     }
 }
 
