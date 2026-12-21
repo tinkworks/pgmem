@@ -497,6 +497,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             return resolve_binary(ci, &Type::Text, &Type::Text);
         }
     }
+    let (declared_l, declared_r) = (l.base(), r.base());
     let (l, r) = (&lookup_type(l), &lookup_type(r));
     if let Some(r) = range::resolve_operator(op, l, r)? {
         return Ok(r);
@@ -574,6 +575,10 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             };
             res(func, t.clone(), t.clone(), t)
         }
+        "||" if concat_is_ambiguous(&declared_l, &declared_r) => {
+            Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} || {}", declared_l.name(), declared_r.name()))
+                .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."))
+        }
         "||" => match (l, r) {
             (Bytea, Bytea) => res(strict("||", op_concat), Bytea, Bytea, Bytea),
             (Array(_), _) | (_, Array(_)) => Err(no_operator(op, Some(l), r)),
@@ -584,6 +589,15 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         },
         _ => Err(no_operator(op, Some(l), r)),
     }
+}
+
+/// `||` with a `"char"` operand and a string, `"char"` or unknown operand. `"char"` casts implicitly
+/// to `text`, so `textcat` and `textanycat` (or `anytextcat`) both fit, and `"char"` belongs to no
+/// category with a preferred type to break the tie (`func_select_candidate`). Another type with an
+/// implicit cast to `text` (`name`, `varchar`) is in the string category, where `text` is preferred.
+fn concat_is_ambiguous(l: &Type, r: &Type) -> bool {
+    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name);
+    (*l == Type::Char && fits(r)) || (*r == Type::Char && fits(l))
 }
 
 /// True if a value of type `from` may be passed where `to` is expected without a cast.

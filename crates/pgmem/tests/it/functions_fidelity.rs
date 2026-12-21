@@ -166,3 +166,50 @@ fn multidimensional_arrays() {
         vec![vec![Some("1".into()), Some("a".into())], vec![Some("2".into()), Some("b".into())], vec![Some("3".into()), None]]
     );
 }
+
+fn hint(e: &postgres::Error) -> String {
+    e.as_db_error().and_then(|d| d.hint()).unwrap_or_default().to_owned()
+}
+
+/// `text || "char"` has two equally good candidates (`textcat` and `textanycat`) in PostgreSQL 18,
+/// because `"char"` casts implicitly to `text` but belongs to no category with a preferred type.
+#[test]
+fn concat_with_char_is_ambiguous() {
+    let (_db, mut c) = setup();
+    for (sql, signature) in [
+        ("SELECT 'a'::text || 'b'::\"char\"", "text || \"char\""),
+        ("SELECT 'a'::\"char\" || 'b'::text", "\"char\" || text"),
+        ("SELECT 'a'::name || ' ' || 'b'::\"char\"", "text || \"char\""),
+        ("SELECT relname || ' ' || relkind FROM pg_class LIMIT 1", "text || \"char\""),
+        ("SELECT 'a'::\"char\" || 'b'::\"char\"", "\"char\" || \"char\""),
+        ("SELECT 'a'::\"char\" || 'b'::name", "\"char\" || name"),
+        ("SELECT 'a'::\"char\" || 'b'::varchar", "\"char\" || character varying"),
+        ("SELECT 'a'::\"char\" || 'b'", "\"char\" || unknown"),
+        ("SELECT 'a'::\"char\" || NULL", "\"char\" || unknown"),
+    ] {
+        let e = expect_code(c.simple_query(sql), "42725");
+        assert_eq!(message(&e), format!("operator is not unique: {signature}"), "{sql}");
+        assert_eq!(hint(&e), "Could not choose a best candidate operator. You might need to add explicit type casts.", "{sql}");
+    }
+}
+
+#[test]
+fn concat_that_stays_unambiguous() {
+    let (_db, mut c) = setup();
+    for (sql, want) in [
+        ("SELECT relname || ' ' || relkind::text FROM pg_class WHERE relname = 'pg_class'", "pg_class r"),
+        ("SELECT 'a'::name || ' ' || 'b'::\"char\"::text", "a b"),
+        ("SELECT 'a'::text || 'b'::text", "ab"),
+        ("SELECT 'a'::text || 'b'", "ab"),
+        ("SELECT 'a'::name || 'b'", "ab"),
+        ("SELECT 'a'::name || 'b'::name", "ab"),
+        ("SELECT 'a'::name || 'b'::text", "ab"),
+        ("SELECT 'a'::text || 1", "a1"),
+        ("SELECT 1 || 'a'::text", "1a"),
+        ("SELECT 'a'::\"char\" || 1", "a1"),
+        ("SELECT 1 || 'a'::\"char\"", "1a"),
+        ("SELECT 'a'::\"char\"::text || 'b'::\"char\"::text", "ab"),
+    ] {
+        assert_eq!(one(&mut c, sql), want, "{sql}");
+    }
+}
