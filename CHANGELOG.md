@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-21
+
 ### Changed
 
 - pgmem no longer enables any `serde_json` feature in programs that link it (#398): jsonb values keep exact numbers and key order in pgmem's own JSON tree (`pgmem_types::jsonval`) and the library crates do not depend on `serde_json`, so a consumer's `serde_json::Number` and `Map` behave as without pgmem (`1e300` still equals `json!(1e300)`). The `jsonb-fidelity` feature is now a no-op, and the `pgmem` binary builds without it. JSON syntax errors no longer carry serde_json's wording as detail. A jsonb value or `json` text nests at most 1000 levels of arrays and objects, and deeper input fails with SQLSTATE `54001` (`stack depth limit exceeded`) instead of overflowing the stack; and objects are kept sorted in jsonb's key order, so building one with many keys takes `n log n`, not `n²`, and a key lookup is a binary search.
