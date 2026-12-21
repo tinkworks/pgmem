@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-21
+
 ### Changed
 
 - pgmem is now licensed under FSL-1.1-ALv2 (`LICENSE-FSL.md`), not MIT: the source is available and each version becomes Apache-2.0 two years after its release. Versions already on crates.io (0.1.0 to 0.2.2) keep their MIT license.
