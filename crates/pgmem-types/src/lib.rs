@@ -18,6 +18,7 @@ pub mod jsonval;
 pub mod netbits;
 pub mod numeric;
 pub mod range;
+pub mod stack;
 pub mod text;
 pub mod usertype;
 mod value;

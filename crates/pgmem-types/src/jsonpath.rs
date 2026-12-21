@@ -350,6 +350,7 @@ impl Parser {
 
     /// predicate-or-expression at the `||` level.
     fn or_pred(&mut self) -> SqlResult<Expr> {
+        crate::stack::check()?;
         let mut l = self.and_pred()?;
         while self.is_punct("||") {
             let lp = as_pred(l).map_err(|_| self.unexpected())?;
@@ -485,6 +486,7 @@ impl Parser {
     }
 
     fn unary(&mut self) -> SqlResult<Expr> {
+        crate::stack::check()?;
         match self.peek() {
             Tok::Punct("-") => {
                 self.next();
@@ -690,28 +692,64 @@ pub fn parse(src: &str) -> SqlResult<JsonPath> {
             toks.remove(0);
         }
     }
+    if token_depth(&toks) > max_depth() {
+        return Err(crate::stack::depth_error());
+    }
     let mut p = Parser { toks, i: 0 };
     let expr = p.top()?;
     check_context(&expr, false, false)?;
     Ok(JsonPath { strict, expr })
 }
 
+/// Stack allowed per level of a path: what the evaluator, the printer, `Clone` and `Drop` take
+/// per level, with room to spare (the parser and the evaluator also check the stack).
+const BYTES_PER_LEVEL: usize = 2048;
+
+/// How deep a path may nest on this thread: 24576 levels on the server's threads, 512 on a
+/// thread with the default budget (see [`crate::stack`]).
+fn max_depth() -> usize {
+    crate::stack::budget() / BYTES_PER_LEVEL
+}
+
+/// An upper bound on how deep the tree parsed from `toks` nests: the most tokens a node's
+/// ancestors can start at. Every level of a path starts at a token of its own, a comma ends
+/// what a node at its bracket level can span, and a node inside brackets is under every node
+/// of the enclosing level (a chain such as `1 + 1 + ...` wraps what precedes it).
+fn token_depth(toks: &[Tok]) -> usize {
+    // (parent, tokens) of each run of tokens between commas at one bracket level.
+    let mut regions: Vec<(Option<usize>, usize)> = vec![(None, 0)];
+    let mut open = Vec::new();
+    let mut current = 0;
+    for t in toks {
+        match t {
+            Tok::Punct("(" | "[" | "{") => {
+                regions[current].1 += 1;
+                open.push(current);
+                regions.push((Some(current), 0));
+                current = regions.len() - 1;
+            }
+            Tok::Punct(")" | "]" | "}") => {
+                current = open.pop().unwrap_or(current);
+                regions[current].1 += 1;
+            }
+            Tok::Punct(",") => {
+                regions.push((regions[current].0, 1));
+                current = regions.len() - 1;
+            }
+            _ => regions[current].1 += 1,
+        }
+    }
+    let mut total = vec![0usize; regions.len()];
+    let mut deepest = 0;
+    for (i, (parent, count)) in regions.iter().enumerate() {
+        total[i] = parent.map_or(0, |p| total[p]).saturating_add(*count);
+        deepest = deepest.max(total[i]);
+    }
+    deepest
+}
+
 /// `flattenJsonPathParseItem`'s checks: `@` only inside filters, `last` only in subscripts.
 fn check_context(e: &Expr, in_filter: bool, in_subscript: bool) -> SqlResult<()> {
-    let pred = |p: &Pred, f: bool, s: bool| -> SqlResult<()> {
-        match p {
-            Pred::Cmp(_, l, r) | Pred::StartsWith(l, r) => {
-                check_context(l, f, s)?;
-                check_context(r, f, s)
-            }
-            Pred::And(l, r) | Pred::Or(l, r) => {
-                check_context(&Expr::Pred(l.clone()), f, s)?;
-                check_context(&Expr::Pred(r.clone()), f, s)
-            }
-            Pred::Not(i) | Pred::IsUnknown(i) => check_context(&Expr::Pred(i.clone()), f, s),
-            Pred::Exists(x) | Pred::LikeRegex(x, ..) => check_context(x, f, s),
-        }
-    };
     match e {
         Expr::Path(p, acc) => {
             match p.as_ref() {
@@ -722,7 +760,7 @@ fn check_context(e: &Expr, in_filter: bool, in_subscript: bool) -> SqlResult<()>
             }
             for a in acc {
                 match a {
-                    Accessor::Filter(p) => pred(p, true, in_subscript)?,
+                    Accessor::Filter(p) => check_pred_context(p, true, in_subscript)?,
                     Accessor::Indexes(list) => {
                         for (from, to) in list {
                             check_context(from, in_filter, true)?;
@@ -741,7 +779,22 @@ fn check_context(e: &Expr, in_filter: bool, in_subscript: bool) -> SqlResult<()>
             check_context(l, in_filter, in_subscript)?;
             check_context(r, in_filter, in_subscript)
         }
-        Expr::Pred(p) => pred(p, in_filter, in_subscript),
+        Expr::Pred(p) => check_pred_context(p, in_filter, in_subscript),
+    }
+}
+
+fn check_pred_context(p: &Pred, in_filter: bool, in_subscript: bool) -> SqlResult<()> {
+    match p {
+        Pred::Cmp(_, l, r) | Pred::StartsWith(l, r) => {
+            check_context(l, in_filter, in_subscript)?;
+            check_context(r, in_filter, in_subscript)
+        }
+        Pred::And(l, r) | Pred::Or(l, r) => {
+            check_pred_context(l, in_filter, in_subscript)?;
+            check_pred_context(r, in_filter, in_subscript)
+        }
+        Pred::Not(i) | Pred::IsUnknown(i) => check_pred_context(i, in_filter, in_subscript),
+        Pred::Exists(x) | Pred::LikeRegex(x, ..) => check_context(x, in_filter, in_subscript),
     }
 }
 
@@ -1051,6 +1104,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn expr(&self, e: &Expr, current: &J, last: Option<i64>) -> SqlResult<Seq> {
+        crate::stack::check()?;
         match e {
             Expr::Path(p, accessors) => {
                 let mut items = self.primary(p, current, last)?;
@@ -1554,6 +1608,36 @@ mod tests {
         let vars = Map::new();
         let ev = Evaluator { strict: p.strict, root: &doc, vars: &vars };
         Ok(ev.eval(&p)?.iter().map(J::to_string).collect())
+    }
+
+    /// Runs `f` on a 2 MiB thread, the stack `cargo test` gives a test (an overflow aborts).
+    fn small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(2 << 20).spawn(f).expect("spawn").join().expect("no stack overflow")
+    }
+
+    #[test]
+    fn regression_deep_paths_are_a_stack_depth_error_not_a_crash() {
+        let shapes: [fn(usize) -> String; 5] = [
+            |n| format!("{}$.a{}", "(".repeat(n), ")".repeat(n)),
+            |n| vec!["1"; n].join(" + "),
+            |n| format!("{}1", "-".repeat(n)),
+            |n| format!("$ ? ({})", vec!["@ == 1"; n].join(" && ")),
+            |n| format!("$ ? ({}@ == 1{})", "!(".repeat(n), ")".repeat(n)),
+        ];
+        for shape in shapes {
+            let path = shape(50);
+            let (text, items) = small_stack(move || {
+                let p = parse(&path).expect("50 levels");
+                let ev = Evaluator { strict: false, root: &J::Null, vars: &Map::new() };
+                (p.to_string(), ev.eval(&p).map(|s| s.len()))
+            });
+            assert!(!text.is_empty() && items.is_ok(), "{text}");
+            for n in [1_000, 50_000] {
+                let path = shape(n);
+                let err = small_stack(move || parse(&path).expect_err("too deep"));
+                assert_eq!((err.code, &*err.message), ("54001", "stack depth limit exceeded"));
+            }
+        }
     }
 
     #[test]

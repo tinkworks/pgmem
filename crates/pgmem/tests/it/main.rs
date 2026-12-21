@@ -155,6 +155,7 @@ mod session_statements;
 mod setnow;
 mod settings_fidelity;
 mod smoke;
+mod stack_depth;
 mod startup_settings;
 mod string_agg;
 mod string_and_oid_types;

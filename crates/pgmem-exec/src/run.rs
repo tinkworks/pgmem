@@ -14,7 +14,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     match rel {
         Rel::Values { rows } => rows.iter().map(|r| r.iter().map(|e| eval(e, &[], ctx)).collect()).collect(),
         Rel::Virtual { rows } if rows.fixed => Ok(ctx.catalog_cache.relation(*rows, ctx)?.rows.clone()),
-        Rel::Virtual { rows } => (rows.rows)(ctx),
+        Rel::Virtual { rows } => rows.compute(ctx),
         Rel::Scan { table, slots, missing, system, inherit } => Ok({
             ctx.txn.note_read(*table);
             // A partitioned table's rows are its leaf partitions' (each row's tableoid is its

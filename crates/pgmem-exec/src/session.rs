@@ -509,6 +509,22 @@ impl Session {
         result
     }
 
+    /// After a statement panicked part way, leaves the session as an error would have: an
+    /// explicit transaction block fails (`25P02` until `ROLLBACK`), and an implicit batch or a
+    /// statement's own transaction is rolled back, so the session can go on.
+    pub fn recover_from_panic(&mut self) {
+        self.abort_explicit_block();
+        if self.implicit_block {
+            let _ = self.end_implicit_block(true);
+        } else if self.status == TxStatus::Idle
+            && let Some(txn) = self.txn.take()
+        {
+            self.end_transaction_settings(false);
+            let _ = self.finish_txn(txn, false);
+        }
+        self.publish_idle();
+    }
+
     /// An extended-protocol Execute: without an open transaction, the statements up to the
     /// next Sync share one implicit transaction.
     pub fn begin_pipeline(&mut self) {
