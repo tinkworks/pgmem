@@ -585,7 +585,7 @@ fn pruned_joins_lock_every_partition_that_matters() {
 // `PGMEM_UPDATE_SNAPSHOT=1` they write it. On pgmem they compare against the snapshot: the
 // row count and SQLSTATE match, every partition pgmem leaves unlocked can be emptied without
 // changing the result (the deletion oracle), pgmem locks no partition PostgreSQL does not
-// (an extra wait; only tables keyed by a type pgmem does not prune are excused), and the
+// (an extra wait, which always fails), and the
 // statements where it locks fewer are exactly those in `partition_locks.fewer.txt` (known
 // differences, listed in DESIGN.md and CHANGELOG.md).
 
@@ -722,10 +722,6 @@ fn parse_snapshot(text: &str) -> std::collections::BTreeMap<String, Seen> {
 /// The statements where pgmem locks fewer partitions than PostgreSQL 18 (fixture, then key).
 const FEWER: &str = include_str!("partition_locks.fewer.txt");
 
-/// Partitioned tables keyed by a type pgmem does not prune (numeric, a domain): pgmem locks
-/// every partition of them, which is no difference this test reports.
-const UNPRUNED_KEYS: &[&str] = &["dm", "nm"];
-
 /// The pgmem side: rows, the deletion oracle, and the locks against PostgreSQL's `pg`.
 /// Returns the failures and the keys of statements that lock fewer partitions.
 fn compare(f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> (Vec<String>, Vec<String>) {
@@ -735,7 +731,6 @@ fn compare(f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, 
 fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> (Vec<String>, Vec<String>) {
     let mut c = db.connect();
     c.batch_execute(f.setup).expect("setup");
-    let parent = |leaf: &str| f.leaves.iter().find(|(l, _)| *l == leaf).map_or("", |(_, p)| *p);
     let (mut failures, mut fewer) = (Vec::new(), Vec::new());
     for s in stmts {
         let key = s.key();
@@ -763,7 +758,7 @@ fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::B
                 failures.push(format!("{key}: emptying {leaf} changes the result but it is not locked (locked: {:?})", seen.locks));
             }
         }
-        let extra: Vec<&String> = seen.locks.iter().filter(|l| !theirs.locks.contains(l) && !UNPRUNED_KEYS.contains(&parent(l))).collect();
+        let extra: Vec<&String> = seen.locks.iter().filter(|l| !theirs.locks.contains(l)).collect();
         if !extra.is_empty() {
             failures
                 .push(format!("{key}: locks {extra:?}, which PostgreSQL does not (pgmem {:?}, PostgreSQL {:?})", seen.locks, theirs.locks));

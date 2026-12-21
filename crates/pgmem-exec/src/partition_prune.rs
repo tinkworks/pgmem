@@ -82,12 +82,16 @@ fn integer(v: &Value) -> Option<i64> {
 
 /// A value compared with the key as a value of the key's type: an integer of any width for
 /// an integer key (PostgreSQL's `integer_ops` compare across widths; a value out of the key's
-/// range prunes nothing), a string for a text key, a date for a date key.
+/// range prunes nothing), an integer or numeric for a numeric key (the integer is cast to
+/// numeric), a string for a text key, a date for a date key. A domain key is its base type:
+/// the comparison relabels the column, and pruning looks through that (`RelabelType`).
 fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
-    match (&col.ty, &v) {
+    match (&col.ty.base(), &v) {
         (Type::Int2, _) => integer(&v).and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
         (Type::Int4, _) => integer(&v).and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
         (Type::Int8, _) => integer(&v).map(Value::Int8),
+        (Type::Numeric, Value::Numeric(_)) => Some(v),
+        (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
         (Type::Text | Type::Varchar, Value::Text(_)) if col.collation.is_none() => Some(v),
         (Type::Date, Value::Date(_)) => Some(v),
         _ => None,
@@ -95,7 +99,8 @@ fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
 }
 
 /// The constant as a value of the column's type, when it is exactly what the comparison with
-/// the column sees (an integer constant for an integer column, a string for text or a date).
+/// the column sees (an integer constant for an integer column, an integer or decimal for a
+/// numeric one, a string for text or a date).
 fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
     let int = |e: &Expr| -> Option<i64> {
         match e {
@@ -107,10 +112,13 @@ fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
             _ => None,
         }
     };
-    match (&col.ty, e) {
+    match (&col.ty.base(), e) {
         (Type::Int2, _) => int(e).and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
         (Type::Int4, _) => int(e).and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
         (Type::Int8, _) => int(e).map(Value::Int8),
+        (Type::Numeric, Expr::Literal(Literal::Integer(s) | Literal::Decimal(s) | Literal::String(s))) => {
+            pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
+        }
         (Type::Text | Type::Varchar, Expr::Literal(Literal::String(s))) if col.collation.is_none() => Some(Value::Text(s.clone())),
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
         _ => None,
@@ -124,7 +132,7 @@ fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
 pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, params: &[Value]) -> SqlResult<Vec<Arc<TableDef>>> {
     let mut out = Vec::new();
     let bound = (hint.qualifier.as_str(), &hint.selection, params);
-    descend(catalog, table, bound, &mut out)?;
+    descend(catalog, table, bound, &[], &mut out)?;
     Ok(out)
 }
 
@@ -132,7 +140,105 @@ pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, p
 /// values (empty when they are not known before it runs), for `steps`.
 type Bound<'a> = (&'a str, &'a Expr, &'a [Value]);
 
-fn descend(catalog: &Catalog, parent: &TableDef, bound: Bound, out: &mut Vec<Arc<TableDef>>) -> SqlResult<()> {
+/// The partitions of one level `parent` that rows satisfying `selection` can be in (None: it
+/// is not pruned).
+fn level_reached(
+    catalog: &Catalog,
+    parent: &TableDef,
+    qualifier: &str,
+    selection: &Expr,
+    params: &[Value],
+) -> SqlResult<Option<Vec<usize>>> {
+    let Some(key) = catalog.partition_key(parent.oid) else { return Ok(None) };
+    let parts = catalog.partitions(parent.oid);
+    let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
+    let mut cols = Vec::new();
+    for part in &key.parts {
+        match part {
+            pgmem_catalog::PartitionKeyPart::Column(slot) if let Some(col) = parent.columns.get(*slot) => cols.push(col),
+            // An expression key is not pruned.
+            _ => return Ok(None),
+        }
+    }
+    let fold = steps::Fold { catalog, params };
+    let reached = match (key.strategy, cols.as_slice()) {
+        (pgmem_catalog::PartitionStrategy::List | pgmem_catalog::PartitionStrategy::Range, [col]) => {
+            steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params).map(|l| l.reached(selection, parts.len()))
+        }
+        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds).map(|m| m.reached(selection, parts.len())),
+    };
+    reached.transpose()
+}
+
+/// `predicate_refuted_by(partition_qual, [clause])` (predtest.c) for a partition below
+/// `ancestors` (each a partitioned table and the index of the partition on the way down): no
+/// row of it satisfies `clause` (negated when `neg`). An ancestor's pruning that leaves the
+/// partition out proves it, as the btree and strictness rules of predtest do for the bounds;
+/// and `op ANY` of an empty array is an OR of no arms, which refutes anything.
+fn refutes(
+    catalog: &Catalog,
+    ancestors: &[(&TableDef, usize)],
+    qualifier: &str,
+    clause: &Expr,
+    neg: bool,
+    params: &[Value],
+) -> SqlResult<bool> {
+    if empty_or(clause, neg, params) {
+        return Ok(true);
+    }
+    let negated;
+    let clause = if neg {
+        negated = Expr::Not(Box::new(clause.clone()));
+        &negated
+    } else {
+        clause
+    };
+    for (parent, index) in ancestors {
+        if level_reached(catalog, parent, qualifier, clause, params)?.is_some_and(|r| !r.contains(index)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether predtest takes `e` (negated when `neg`) as an OR of no arms: `x op ANY` of an
+/// empty constant array (an array of up to `MAX_SAOP_ARRAY_SIZE` elements is the OR of its
+/// comparisons), or an AND with such an argument, or an OR of only such arguments.
+fn empty_or(e: &Expr, neg: bool, params: &[Value]) -> bool {
+    match e {
+        Expr::And(a, b) if !neg => empty_or(a, neg, params) || empty_or(b, neg, params),
+        Expr::Or(a, b) if neg => empty_or(a, neg, params) || empty_or(b, neg, params),
+        Expr::And(a, b) | Expr::Or(a, b) => empty_or(a, neg, params) && empty_or(b, neg, params),
+        Expr::Not(x) => empty_or(x, !neg, params),
+        Expr::AnyAll { right: ir::AnyAllRight::Array(a), all, .. } if *all == neg => empty_array(a, params),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a constant array without elements (a parameter: the value bound to it).
+fn empty_array(e: &Expr, params: &[Value]) -> bool {
+    match e {
+        Expr::Array(items) => items.is_empty(),
+        Expr::Cast { expr, .. } => empty_array(expr, params),
+        Expr::Literal(Literal::String(s)) => {
+            let s = s.trim();
+            s.starts_with('{') && s.ends_with('}') && s[1..s.len() - 1].trim().is_empty()
+        }
+        Expr::Param(n) => matches!(
+            n.checked_sub(1).and_then(|i| params.get(i)),
+            Some(Value::Array(items) | Value::BoundedArray(_, items)) if items.is_empty()
+        ),
+        _ => false,
+    }
+}
+
+fn descend(
+    catalog: &Catalog,
+    parent: &TableDef,
+    bound: Bound,
+    ancestors: &[(&TableDef, usize)],
+    out: &mut Vec<Arc<TableDef>>,
+) -> SqlResult<()> {
     let Some(key) = catalog.partition_key(parent.oid) else { return Ok(()) };
     let (qualifier, selection, params) = bound;
     let parts = catalog.partitions(parent.oid);
@@ -148,10 +254,22 @@ fn descend(catalog: &Catalog, parent: &TableDef, bound: Bound, out: &mut Vec<Arc
             }
         }
     }
+    // A partition that is partitioned: an OR argument without a step for its key is left out
+    // when it refutes the partition's constraint (`gen_partprune_steps_internal`), and with a
+    // default partition the whole clause refuting it prunes everything.
+    let refute = |e: &Expr, neg: bool| refutes(catalog, ancestors, qualifier, e, neg, params);
+    let refute: Option<steps::Refute> = if ancestors.is_empty() { None } else { Some(&refute) };
     let fold = steps::Fold { catalog, params };
     let reached = match (key.strategy, cols.as_slice()) {
+        _ if let Some(refute) = refute
+            && bounds.contains(&&pgmem_catalog::PartitionBound::Default)
+            && refute(selection, false)? =>
+        {
+            Some(Ok(Vec::new()))
+        }
         (pgmem_catalog::PartitionStrategy::List | pgmem_catalog::PartitionStrategy::Range, [col]) => {
-            steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params).map(|l| l.reached(selection, parts.len()))
+            steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params)
+                .map(|l| l.with_refute(refute).reached(selection, parts.len()))
         }
         _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds).map(|m| m.reached(selection, parts.len())),
     };
@@ -162,13 +280,15 @@ fn descend(catalog: &Catalog, parent: &TableDef, bound: Bound, out: &mut Vec<Arc
     for &i in &reached {
         let part = &parts[i].0;
         out.push(Arc::clone(part));
-        descend(catalog, part, bound, out)?;
+        let mut below = ancestors.to_vec();
+        below.push((parent, i));
+        descend(catalog, part, bound, &below, out)?;
     }
     // PostgreSQL folds the whole WHERE clause before it prunes: the keys of the levels below
     // a partition left out are folded too, for their errors.
     for (i, (part, _)) in parts.iter().enumerate() {
         if !reached.contains(&i) && catalog.partition_key(part.oid).is_some() {
-            descend(catalog, part, bound, &mut Vec::new())?;
+            descend(catalog, part, bound, &[], &mut Vec::new())?;
         }
     }
     Ok(())

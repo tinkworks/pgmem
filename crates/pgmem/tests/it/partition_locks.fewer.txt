@@ -1,21 +1,8 @@
 # Statements where pgmem locks fewer partitions than PostgreSQL 18 (a missing wait, never a wrong
 # row): fixture, then the statement (` | ` and its parameters). partition_pruning_oracle.rs checks the list is exact against
 # the partition_locks_*.pg18.txt snapshots. Known differences: DESIGN.md (partitions) and CHANGELOG.md.
-# Predicted from the review of 2026-12-20 (d4 to d7) until the first postgres:18 run prints the exact list.
-shapes	SELECT * FROM n LEFT JOIN t ON t.k = n.k WHERE n.k = 2
-shapes	SELECT * FROM n LEFT JOIN t USING (k) WHERE k = 2
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY ('{}'::int[]))
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY (ARRAY[]::int[]))
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1) | {2}
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1::int[]) | {2}
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{2}'::int[])
-shapes	SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[2])
-shapes	SELECT * FROM t FULL JOIN n ON t.k = n.k WHERE COALESCE(t.k, n.k) = 2
-shapes	SELECT * FROM t JOIN p ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2
-shapes	SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k < 5
-shapes	SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> 2
-shapes	SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> ALL ('{2}'::int[])
+# Varchar keys in a FULL JOIN: PostgreSQL 18 carries no constant of the merged column to the sides.
+shapes	SELECT * FROM v FULL JOIN s USING (k) WHERE k = 'a'
 shapes	SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'
 shapes	SELECT * FROM v FULL JOIN w USING (k) WHERE k = $1 | a
 shapes	SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a'

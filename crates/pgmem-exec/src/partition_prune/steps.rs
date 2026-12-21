@@ -100,12 +100,18 @@ pub(super) enum Operand {
     Unknown,
 }
 
+/// Whether a clause (negated when the flag is set) refutes a partition's constraint.
+pub(super) type Refute<'a> = &'a dyn Fn(&Expr, bool) -> SqlResult<bool>;
+
 pub(super) struct Level<'a> {
     fold: Fold<'a>,
     qualifier: &'a str,
     col: &'a ColumnDef,
     cells: Cells,
     default: Option<usize>,
+    /// For a partition that is partitioned: whether a clause (negated) refutes its partition
+    /// constraint (`predicate_refuted_by`).
+    refute: Option<Refute<'a>>,
 }
 
 /// Folds constant expressions as the planner does (`eval_const_expressions`), with the values
@@ -212,7 +218,14 @@ impl<'a> Level<'a> {
             PartitionStrategy::Range => range_cells(bounds)?,
             PartitionStrategy::Hash => return None,
         };
-        Some(Level { fold: Fold { catalog, params }, qualifier, col, cells, default })
+        Some(Level { fold: Fold { catalog, params }, qualifier, col, cells, default, refute: None })
+    }
+
+    /// The level of a partition that is itself partitioned, with the refutation of its
+    /// partition constraint.
+    pub(super) fn with_refute(mut self, refute: Option<Refute<'a>>) -> Self {
+        self.refute = refute;
+        self
     }
 
     /// The partitions (indexes) rows satisfying `selection` can be in.
@@ -279,13 +292,26 @@ impl<'a> Level<'a> {
                 }
                 let (x, y) = (self.clause(a, neg)?, self.clause(b, neg)?);
                 if matches!(e, Expr::And(..)) != neg {
+                    if self.null_contradiction(e, neg)? {
+                        return Ok(Some(self.nothing()));
+                    }
                     match (x, y) {
                         (Some(x), Some(y)) => Some(and(x, &y)),
                         (x, None) => x,
                         (None, y) => y,
                     }
                 } else {
-                    x.zip(y).map(|(x, y)| or(x, &y))
+                    // An argument without a step for the key is left out when it refutes the
+                    // partition constraint; with every argument left out the OR prunes nothing.
+                    let skip = |arm: &Expr, hit: &Option<Hit>| -> SqlResult<bool> {
+                        Ok(hit.is_none() && self.refute.map(|r| r(arm, neg)).transpose()?.unwrap_or(false))
+                    };
+                    match (skip(a, &x)?, skip(b, &y)?) {
+                        (true, true) => None,
+                        (true, false) => y,
+                        (false, true) => x,
+                        (false, false) => x.zip(y).map(|(x, y)| or(x, &y)),
+                    }
                 }
             }
             Expr::Not(x) => self.clause(x, !neg)?,
@@ -320,7 +346,7 @@ impl<'a> Level<'a> {
                     // An unknown-typed literal takes the array type of the key.
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
-                        flatten(&pgmem_types::text::parse_array(s, &self.col.ty)?, &mut flat);
+                        flatten(&pgmem_types::text::parse_array(s, &self.col.ty.base())?, &mut flat);
                         flat.into_iter().map(|v| self.typed(v)).collect()
                     }
                     other => match self.fold.scalar(other)? {
@@ -359,9 +385,56 @@ impl<'a> Level<'a> {
         })
     }
 
-    /// `key IS NULL`: the partition for NULL, else the default partition.
+    /// Whether an ANDed list (`e`, negated when `neg`) has `key IS NULL` and also `key IS NOT
+    /// NULL` or a strict comparison of the key with a constant (`=`, `<`, ..., on a list level
+    /// `<>`): `gen_partprune_steps_internal` takes that for a contradiction. Only clauses of
+    /// the list itself count, not those inside an OR in it (another call there).
+    fn null_contradiction(&self, e: &Expr, neg: bool) -> SqlResult<bool> {
+        let mut list = Vec::new();
+        and_list(e, neg, &mut list);
+        let (mut null, mut other) = (false, false);
+        for (c, neg) in list {
+            match c {
+                Expr::IsNull { expr, negated } if self.is_key(expr) => {
+                    if *negated == neg {
+                        null = true;
+                    } else {
+                        other = true;
+                    }
+                }
+                Expr::Binary { op, left, right } if let Some(op) = Op::parse(op) => {
+                    let with = if self.is_key(left) {
+                        right
+                    } else if self.is_key(right) {
+                        left
+                    } else {
+                        continue;
+                    };
+                    let ne = (op == Op::Ne) != neg;
+                    if (!ne || matches!(self.cells, Cells::List { .. })) && matches!(self.operand(with)?, Operand::Value(_)) {
+                        other = true;
+                    }
+                }
+                Expr::InList { expr, list, negated } if list.len() == 1 && self.is_key(expr) => {
+                    let ne = *negated != neg;
+                    if (!ne || matches!(self.cells, Cells::List { .. })) && matches!(self.operand(&list[0])?, Operand::Value(_)) {
+                        other = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(null && other)
+    }
+
+    /// `key IS NULL`: the partition for NULL, else the default partition, which from then on
+    /// counts as the default reached (`scan_default`: a later `AND` with `k <> 2`, which
+    /// reaches the default partition too, keeps it).
     fn null_hit(&self) -> Hit {
-        Hit { null: true, ..self.nothing() }
+        match &self.cells {
+            Cells::List { null: Some(_), .. } => Hit { null: true, ..self.nothing() },
+            _ => Hit { default: true, ..self.nothing() },
+        }
     }
 
     /// `key IS NOT NULL`: every partition but the one for NULL (with the default partition, as
@@ -600,5 +673,21 @@ pub(super) fn flatten(items: &[Value], out: &mut Vec<Value>) {
             Value::Array(inner) | Value::BoundedArray(_, inner) => flatten(inner, out),
             v => out.push(v.clone()),
         }
+    }
+}
+
+/// The clauses of an ANDed list (`AND`, or under `NOT` an `OR`), with whether each is negated.
+fn and_list<'e>(e: &'e Expr, neg: bool, out: &mut Vec<(&'e Expr, bool)>) {
+    match e {
+        Expr::And(a, b) if !neg => {
+            and_list(a, neg, out);
+            and_list(b, neg, out);
+        }
+        Expr::Or(a, b) if neg => {
+            and_list(a, neg, out);
+            and_list(b, neg, out);
+        }
+        Expr::Not(x) => and_list(x, !neg, out),
+        e => out.push((e, neg)),
     }
 }

@@ -144,14 +144,29 @@ at COMMIT with `40001` instead of waiting.
   column is made as `buildMergedJoinVar` makes it, so an outer join's over columns of
   different types is the preserved side coerced (`int8(t.k)`) and prunes neither table.
   Only strict conditions reduce an outer join: `<> ALL` over an array that may be empty and
-  array `||` are not.
+  array `||` are not (`k || '{0}'` with `k` an int is `anytextcat`, strict: an unknown
+  literal takes the string type). A WHERE or ON condition is first what
+  `preprocess_expression` leaves: a parameter bound to NULL is a NULL constant, `NOT` is
+  pushed in (`NOT (k <> ALL ('{}'))` is `k = ANY ('{}')`, strict), and `canonicalize_qual`
+  drops a NULL or false OR argument and makes an AND with one false (`t.k IN (NULL) OR s.k
+  = 3` is `s.k = 3`). An inner join's merged USING column is the side of the common type
+  itself, so a domain side yields to a plain one (`dm JOIN r USING (k)` is `r.k`), and an
+  outer join's `outer = inner` carries a constant only within one btree family (`int` and
+  `numeric` compare `numeric(t.k)`, which no key matches).
   `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
   single-column list or range level: the key space is cut into cells (list values, spans
   between range bounds, NULL); `=`, `<>` (list levels), `<`, `<=`, `>`, `>=`, `IN`, `NOT
   IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL` reach cells, `AND` intersects,
   `OR` unites, `NOT` is pushed in as `negate_clause` does, NULL reaches nothing, and the
   default partition is reached by uncovered spans, list values no partition holds, NULL
-  without a partition for it, and every range or `<>` on a list level.
+  without a partition for it (from then on it is the default reached: `(k = 1 OR k IS NULL)
+  AND k <> 2` keeps it), and every range or `<>` on a list level; `IS NULL` with `IS NOT
+  NULL` or a strict comparison in one ANDed list reaches nothing. A partition that is itself
+  partitioned leaves out an OR argument without a step for its key when the argument refutes
+  its partition constraint, and with a default partition prunes everything when the whole
+  clause does (`predicate_refuted_by`): an ancestor's pruning leaving the partition out
+  proves it, and `op ANY` of an empty array, an OR of no arms, refutes anything. Keys of
+  `numeric` and of domains (as their base type) prune like integer keys.
   `partition_prune::multi` ports the steps for hash levels (`=` or `IS NULL` on every key
   column) and range keys of several columns (a prefix, `get_matching_range_bounds` with its
   partial-key comparisons). Constants and the values bound for the execution count alike
@@ -163,8 +178,7 @@ at COMMIT with `40001` instead of waiting.
   ones a result depends on. It also compares the partitions each of the reviews' and a
   generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
   job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
-  extra wait; tables keyed by a type pgmem does not prune aside), and the statements that
-  lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
+  extra wait fails it), and the statements that lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
   row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
   every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
   force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
@@ -180,21 +194,16 @@ at COMMIT with `40001` instead of waiting.
   seventh: a missing lock, not a wait (a known difference).
   Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
   row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
-  which `partition_pruning_oracle` checks against PostgreSQL 18's locks): a `FULL JOIN` of two
-  `varchar` columns compared through the merged column or a written `COALESCE` (Postgres'
-  class member is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause`
-  does not match, so it prunes neither table; pgmem takes varchar as text and prunes both);
-  an outer join equality that needs a coercion function (`int` and `numeric`: Postgres
-  compares `numeric(t.k)`, which no partition key matches); `NOT (k = ANY ('{}'))` on an
-  outer join's nullable side, which `find_nonnullable_rels` does not count as strict under
-  `NOT` and pgmem does; and on a list table with a default and no NULL partition,
-  `(k = 1 OR k IS NULL) AND k <> 2` (or `k < 5`, `k <> ALL (...)`), where Postgres' intersect
-  step keeps the default partition both arms reach and pgmem drops it.
+  which `partition_pruning_oracle` checks against PostgreSQL 18's locks) have one cause left:
+  a `FULL JOIN` whose merged column or written `COALESCE` starts with a `varchar` column,
+  compared with a constant (`v FULL JOIN w USING (k) WHERE k = 'a'`, also with `s` of text
+  second): Postgres carries the constant to neither side (with both varchar its class member
+  is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
+  match), so it prunes neither table, and pgmem takes varchar as text and prunes both.
   Postgres also removes useless outer joins and self-joins on unique keys
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
   `*` and casts; pgmem locks every partition there, and for expression keys, other key types
-  (`numeric`, a domain: a domain column of a join still compares as its base type) and no
-  WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of

@@ -155,6 +155,126 @@ fn conjuncts(e: &Expr, neg: bool, out: &mut Vec<Expr>) {
     }
 }
 
+/// A WHERE or ON condition as the planner has it before it distributes it
+/// (`preprocess_expression` with `EXPRKIND_QUAL`): in a custom plan a parameter bound to NULL
+/// is a NULL constant; `eval_const_expressions` pushes `NOT` in (`negate_clause`), with
+/// `BETWEEN` the two comparisons the parser makes of it; and `canonicalize_qual`
+/// (`find_duplicate_ors`) drops a NULL or false argument of an OR and makes an AND with one
+/// false, through the AND/OR tree from the top (in a qual NULL is as good as false).
+fn qual(e: &Expr, params: &[Value]) -> Expr {
+    canonical(&negated(e, false, params))
+}
+
+/// `e` (negated when `neg`) with `NOT` pushed in as `negate_clause` does.
+fn negated(e: &Expr, neg: bool, params: &[Value]) -> Expr {
+    let both = |a: &Expr, b: &Expr, and: bool| {
+        let (a, b) = (Box::new(negated(a, neg, params)), Box::new(negated(b, neg, params)));
+        if and != neg { Expr::And(a, b) } else { Expr::Or(a, b) }
+    };
+    let cmp = |op: &str, l: &Expr, r: &Expr| Expr::Binary { op: op.into(), left: Box::new(l.clone()), right: Box::new(r.clone()) };
+    match e {
+        Expr::And(a, b) => both(a, b, true),
+        Expr::Or(a, b) => both(a, b, false),
+        Expr::Not(x) => negated(x, !neg, params),
+        Expr::Between { expr, low, high, negated: not, symmetric: false } => {
+            let (lo, hi) = (bound_nulls(low, params), bound_nulls(high, params));
+            let between = Expr::And(Box::new(cmp(">=", expr, &lo)), Box::new(cmp("<=", expr, &hi)));
+            let outside = Expr::Or(Box::new(cmp("<", expr, &lo)), Box::new(cmp(">", expr, &hi)));
+            negated(if *not { &outside } else { &between }, neg, params)
+        }
+        Expr::Literal(Literal::Bool(b)) => Expr::Literal(Literal::Bool(*b != neg)),
+        e => {
+            let e = bound_nulls(e, params);
+            if !neg {
+                return e;
+            }
+            match e {
+                Expr::Binary { op, left, right } if let Some(op) = negator(&op) => Expr::Binary { op: op.into(), left, right },
+                Expr::IsNull { expr, negated: not } => Expr::IsNull { expr, negated: !not },
+                Expr::InList { expr, list, negated: not } => Expr::InList { expr, list, negated: !not },
+                Expr::AnyAll { left, op, right: ir::AnyAllRight::Array(a), all } if let Some(op) = negator(&op) => {
+                    Expr::AnyAll { left, op: op.into(), right: ir::AnyAllRight::Array(a), all: !all }
+                }
+                e => Expr::Not(Box::new(e)),
+            }
+        }
+    }
+}
+
+/// A comparison's negator (`<` is `>=` negated).
+fn negator(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "=" => "<>",
+        "<>" | "!=" => "=",
+        "<" => ">=",
+        "<=" => ">",
+        ">" => "<=",
+        ">=" => "<",
+        _ => return None,
+    })
+}
+
+/// `e` with the parameters bound to NULL as NULL constants (a custom plan has every bound
+/// value as a constant). Not inside `||`, whose function the parameter's type decides.
+fn bound_nulls(e: &Expr, params: &[Value]) -> Expr {
+    let mut e = e.clone();
+    let mut concat = false;
+    e.walk(&mut |x| concat |= matches!(x, Expr::Binary { op, .. } if op == "||"));
+    if !concat {
+        e.walk_mut(&mut |x| {
+            if let Expr::Param(n) = x
+                && n.checked_sub(1).and_then(|i| params.get(i)).is_some_and(Value::is_null)
+            {
+                *x = Expr::Literal(Literal::Null);
+            }
+        });
+    }
+    e
+}
+
+/// `find_duplicate_ors` on constants: OR drops a NULL or false argument and is true with a
+/// true one; AND drops a true argument and is false with a NULL or false one. The planner
+/// has folded every argument before (`eval_const_expressions`), so one whose arithmetic may
+/// fail (`11 * 2147483647`) is kept, for `steps` to fold it and fail as PostgreSQL does.
+fn canonical(e: &Expr) -> Expr {
+    let truth = |e: &Expr| match e {
+        Expr::Literal(Literal::Bool(b)) => Some(*b),
+        // Arithmetic is folded for its errors (`11 * 2147483647`): such a clause stays.
+        e if folds_to_null(e) && !arithmetic(e) => Some(false),
+        _ => None,
+    };
+    match e {
+        Expr::Or(a, b) => {
+            let (a, b) = (canonical(a), canonical(b));
+            match (truth(&a), truth(&b)) {
+                (Some(true), _) if !arithmetic(&b) => Expr::Literal(Literal::Bool(true)),
+                (_, Some(true)) if !arithmetic(&a) => Expr::Literal(Literal::Bool(true)),
+                (Some(false), _) => b,
+                (_, Some(false)) => a,
+                _ => Expr::Or(Box::new(a), Box::new(b)),
+            }
+        }
+        Expr::And(a, b) => {
+            let (a, b) = (canonical(a), canonical(b));
+            match (truth(&a), truth(&b)) {
+                (Some(false), _) if !arithmetic(&b) => Expr::Literal(Literal::Bool(false)),
+                (_, Some(false)) if !arithmetic(&a) => Expr::Literal(Literal::Bool(false)),
+                (Some(true), _) => b,
+                (_, Some(true)) => a,
+                _ => Expr::And(Box::new(a), Box::new(b)),
+            }
+        }
+        e => e.clone(),
+    }
+}
+
+/// Whether `e` computes with `+`, `-` or `*`.
+fn arithmetic(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x, Expr::Binary { op, .. } if matches!(op.as_str(), "+" | "-" | "*")));
+    found
+}
+
 /// Whether `e` names no column once constants are folded: it has none, or a strict operator
 /// gets a NULL constant (`v > NULL` folds to NULL).
 fn var_free(e: &Expr) -> bool {
@@ -170,8 +290,7 @@ pub(super) fn folds_to_null(e: &Expr) -> bool {
         Expr::Binary { op, left, right } if op == "||" => {
             // `textcat` is strict, `array_cat` and `array_append` are not: only operands that
             // are no array and no column (whose type is not known here) fold.
-            let plain = |e: &Expr| !maybe_array(e, &|_| None);
-            plain(left) && plain(right) && (folds_to_null(left) || folds_to_null(right))
+            !maybe_array(e, &|_| None) && (folds_to_null(left) || folds_to_null(right))
         }
         Expr::Binary { op, left, right } if is_strict_op(op) => folds_to_null(left) || folds_to_null(right),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => folds_to_null(expr),
@@ -196,8 +315,14 @@ fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>
             Some(Some(t)) => matches!(t, Type::Array(_)),
             _ => true,
         },
-        Expr::Binary { op, left, right } if op == "||" => maybe_array(left, column_type) || maybe_array(right, column_type),
-        // `'{1}' || 2` is `array_append`.
+        // An unknown-typed literal takes the type of the other side: `k || '{0}'` with `k` an
+        // int is `anytextcat` (strict), with `k` an array `array_cat`. The operator resolution
+        // prefers the string category for an unknown operand (`func_select_candidate`), so
+        // `'{1}' || 2` is `textanycat`, and only an array on the other side makes it an array.
+        Expr::Binary { op, left, right } if op == "||" => {
+            let side = |e: &Expr| !matches!(e, Expr::Literal(Literal::String(_))) && maybe_array(e, column_type);
+            side(left) || side(right)
+        }
         Expr::Literal(Literal::String(s)) => s.trim_start().starts_with('{'),
         Expr::Literal(_) | Expr::Binary { .. } | Expr::Unary { .. } | Expr::TypedString { .. } => false,
         _ => true,
@@ -286,7 +411,7 @@ impl<'a> Planner<'a> {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(e, false, &mut on);
+                    conjuncts(&qual(e, self.params), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -354,9 +479,12 @@ impl<'a> Planner<'a> {
                     (_, Some(c)) => Member::Cast(Box::new(m), c.clone()),
                     (_, None) => Member::Cast(Box::new(m), Type::Unknown),
                 };
+                // A side needs no coercion when it is of the common type itself: a domain over
+                // it is relabeled (no `Var`), so the other side is taken.
+                let plain = |m: &Member| common.is_some() && self.declared_type(m) == common;
                 Some(match written {
-                    Kind::Inner if lt.is_some() && lt == common => l,
-                    Kind::Inner if rt.is_some() && rt == common => r,
+                    Kind::Inner if plain(&l) => l,
+                    Kind::Inner if plain(&r) => r,
                     Kind::Inner | Kind::Left => coerce(l, &lt),
                     Kind::Full => Member::Coalesce(Box::new(coerce(l, &lt)), Box::new(coerce(r, &rt))),
                 })
@@ -389,6 +517,14 @@ impl<'a> Planner<'a> {
             Member::Col(l, c) => Expr::Column(vec![self.leaves[*l].qualifier.clone(), c.clone()]),
             // A merged column is no table's own column: an opaque reference.
             Member::Coalesce(..) | Member::Cast(..) => Expr::Column(vec![String::new(), String::new(), String::new()]),
+        }
+    }
+
+    /// The member's type as declared: a domain is not its base type.
+    fn declared_type(&self, m: &Member) -> Option<Type> {
+        match m {
+            Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.clone()),
+            _ => self.member_type(m),
         }
     }
 
@@ -581,6 +717,7 @@ impl<'a> Planner<'a> {
                 let ll = node_leaves(left);
                 let eqs: Vec<(Member, Member)> =
                     on.iter().filter_map(|c| self.equality(&scope, c)).chain(using_eq.iter().cloned()).collect();
+                let eqs: Vec<(Member, Member)> = eqs.into_iter().filter(|(a, b)| self.one_family(a, b)).collect();
                 for (a, b) in eqs {
                     // As written: `reconsider_full_join_clause` matches `COALESCE(a, b)` only.
                     let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
@@ -599,6 +736,10 @@ impl<'a> Planner<'a> {
     /// An outer join's equality `a = b`: kept as `outer = inner` when one side names only the
     /// preserved tables `ll` and the other none of them. `d` is the join's domain.
     fn left_clause(&mut self, ll: &BTreeSet<usize>, a: Member, b: Member, inner: usize, d: usize) {
+        if !self.one_family(&a, &b) {
+            // `n.k = t.k` over numeric and int compares `t.k::numeric`, no key of `t`.
+            return;
+        }
         let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
         a.leaves(&mut al);
         b.leaves(&mut bl);
@@ -609,9 +750,14 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Whether one btree family has `=` for the types of `a` and `b`, so that neither is cast.
+    fn one_family(&self, a: &Member, b: &Member) -> bool {
+        self.member_type(a).zip(self.member_type(b)).is_some_and(|(x, y)| same_family(&x, &y))
+    }
+
     /// `a = b` of domain `d` makes a class when one btree family has `=` for both types.
     fn class_of_equal(&mut self, d: usize, a: Member, b: Member) {
-        if self.member_type(&a).zip(self.member_type(&b)).is_some_and(|(x, y)| same_family(&x, &y)) {
+        if self.one_family(&a, &b) {
             self.join_class(d, a, Some(b), None);
         }
     }
@@ -794,7 +940,7 @@ pub(super) fn for_from(
     let single = p.leaves.len() == 1;
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(w, false, &mut where_);
+        conjuncts(&qual(w, params), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();

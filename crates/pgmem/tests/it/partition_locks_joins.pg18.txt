@@ -1,1 +1,373 @@
-# Not recorded yet: CI's postgres-fidelity job (postgres:18) prints it.
+# PostgreSQL 18's answers for the joins statements of partition_pruning_oracle.rs, tab-separated: the
+# statement (` | ` and its parameters), the outcome, the leaf partitions it locked. Recorded by CI's postgres-fidelity job (postgres:18); regenerate with
+# PGMEM_TEST_DSN=... PGMEM_UPDATE_SNAPSHOT=1 cargo nextest run -p pgmem --test it partition_locks_match
+UPDATE s SET k = k + 1, a = 3 WHERE (k IS NOT NULL AND (s.k > 0 OR s.k IS DISTINCT FROM 1)) RETURNING tableoid::regclass::text, a, k, x	rows 20	s11,s1d,s2,sd1,sdd
+UPDATE s SET k = k + 1, a = 3 WHERE (k IS NOT NULL AND (s.k > $1 OR s.k IS DISTINCT FROM $2)) RETURNING tableoid::regclass::text, a, k, x | 0;1	rows 20	s11,s1d,s2,sd1,sdd
+SELECT * FROM dm RIGHT JOIN g USING (k) WHERE dm.k <> ALL ('{4}'::int[])	rows 4	dm1,dm2,dmd,g1,g2,gd
+UPDATE t SET k = 4 WHERE v NOT IN (2, 0) RETURNING tableoid::regclass::text, k, v	rows 7	t1,t2,td,tn
+UPDATE t SET k = 4 WHERE v NOT IN ($1, $2) RETURNING tableoid::regclass::text, k, v | 2;0	rows 7	t1,t2,td,tn
+SELECT * FROM dm JOIN r USING (k) WHERE k <> 2	rows 4	dm1,dm2,dmd,r1,r2,rd
+SELECT * FROM dm JOIN r USING (k) WHERE k <> $1 | 2	rows 4	dm1,dm2,dmd,r1,r2,rd
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND (u.k = NULL AND t.k NOT IN (2))	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND (u.k = $1 AND t.k NOT IN ($2)) | \N;2	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = 3, a = 1 WHERE s.k > 4 RETURNING tableoid::regclass::text, a, k, x	rows 0	s1d,s2,sdd
+UPDATE s SET k = 3, a = 1 WHERE s.k > $1 RETURNING tableoid::regclass::text, a, k, x | 4	rows 0	s1d,s2,sdd
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k <= NULL OR (u.k IS NOT NULL AND s.a < 2)) RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k <= $1 OR (u.k IS NOT NULL AND s.a < $2)) RETURNING t.tableoid::regclass::text, t.* | \N;2	rows 7	s11,s1d,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t RIGHT JOIN h ON h.k = t.k RIGHT JOIN m ON m.k = h.k WHERE h.k IN (2)	rows 5	h0,m1,m2,m3,md,t1
+SELECT * FROM t RIGHT JOIN h ON h.k = t.k RIGHT JOIN m ON m.k = h.k WHERE h.k IN ($1) | 2	rows 5	h0,m1,m2,m3,md,t1
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE t.k = u.k AND s.a <> 3 RETURNING t.tableoid::regclass::text, t.*	rows 6	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE t.k = u.k AND s.a <> $1 RETURNING t.tableoid::regclass::text, t.* | 3	rows 6	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM dm LEFT JOIN u USING (k) WHERE NOT (coalesce(dm.k, 5) = NULL)	rows 0	dm1,dm2,dmd,u1,u2,ud
+SELECT * FROM dm LEFT JOIN u USING (k) WHERE NOT (coalesce(dm.k, $1) = $2) | 5;\N	rows 0	dm1,dm2,dmd,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND t.k <> 3 RETURNING t.tableoid::regclass::text, t.*	rows 5	s11,s1d,s2,sd1,sdd,t1,td,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND t.k <> $1 RETURNING t.tableoid::regclass::text, t.* | 3	rows 5	s11,s1d,s2,sd1,sdd,t1,td,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND (t.k BETWEEN 4 AND 4 OR (s.a IS NULL OR u.k = 2)) RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND (t.k BETWEEN $1 AND $2 OR (s.a IS NULL OR u.k = $3)) RETURNING t.tableoid::regclass::text, t.* | 4;4;2	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = 0, a = a WHERE ((k = 1 AND s.k IN (NULL, 1)) AND (s.a = 5 AND s.k = 5)) RETURNING tableoid::regclass::text, a, k, x	rows 0	-
+UPDATE s SET k = 0, a = a WHERE ((k = $1 AND s.k IN ($2, $3)) AND (s.a = $4 AND s.k = $5)) RETURNING tableoid::regclass::text, a, k, x | 1;\N;1;5;5	rows 0	-
+UPDATE t SET v = t.v FROM u WHERE t.k <> ANY (ARRAY[1, 1, 0]::int[]) RETURNING t.tableoid::regclass::text, t.*	rows 7	t1,t2,td,u1,u2,ud
+SELECT * FROM b LEFT JOIN r USING (k) WHERE k <> ALL (ARRAY[2]::int[])	rows 4	b1,b2,bd,r1,r2,rd
+UPDATE t SET k = k + 1 WHERE t.k NOT IN (2, 1, 1) RETURNING tableoid::regclass::text, k, v	rows 4	t2,td
+UPDATE t SET k = k + 1 WHERE t.k NOT IN ($1, $2, $3) RETURNING tableoid::regclass::text, k, v | 2;1;1	rows 4	t2,td
+UPDATE s SET k = 3, a = NULL WHERE a > 4 RETURNING tableoid::regclass::text, a, k, x	rows 0	sd1,sdd
+UPDATE s SET k = 3, a = NULL WHERE a > $1 RETURNING tableoid::regclass::text, a, k, x | 4	rows 0	sd1,sdd
+UPDATE t SET k = k - 1 WHERE (t.k IS DISTINCT FROM 2 AND v NOT IN (5)) RETURNING tableoid::regclass::text, k, v	rows 7	t1,t2,td,tn
+UPDATE t SET k = k - 1 WHERE (t.k IS DISTINCT FROM $1 AND v NOT IN ($2)) RETURNING tableoid::regclass::text, k, v | 2;5	rows 7	t1,t2,td,tn
+UPDATE t SET k = 2 WHERE NOT (k IN (4, 5)) RETURNING tableoid::regclass::text, k, v	rows 5	t1,t2,td
+UPDATE t SET k = 2 WHERE NOT (k IN ($1, $2)) RETURNING tableoid::regclass::text, k, v | 4;5	rows 5	t1,t2,td
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND NOT (NOT (s.a IS NULL)) RETURNING t.tableoid::regclass::text, t.*	rows 6	s2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM m FULL JOIN t ON m.k = t.k WHERE t.v <= 2	rows 1	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m FULL JOIN t ON m.k = t.k WHERE t.v <= $1 | 2	rows 1	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM g FULL JOIN nm USING (k) WHERE (nm.k NOT IN (2) AND NOT (nm.k <= NULL))	rows 0	g1,g2,gd,nm1,nm2,nmd
+SELECT * FROM g FULL JOIN nm USING (k) WHERE (nm.k NOT IN ($1) AND NOT (nm.k <= $2)) | 2;\N	rows 0	g1,g2,gd,nm1,nm2,nmd
+SELECT * FROM pa LEFT JOIN b ON b.k = pa.k WHERE NOT (b.k <> ALL (ARRAY[4]::int[]))	rows 0	bd
+UPDATE s SET k = 3, a = NULL WHERE k <> ANY (ARRAY[2, 3]::int[]) RETURNING tableoid::regclass::text, a, k, x	rows 20	s11,s1d,s2,sd1,sdd
+UPDATE s SET k = k + 1, a = NULL WHERE s.a NOT IN (5, 3, 0) RETURNING tableoid::regclass::text, a, k, x	rows 12	s11,s1d,s2,sd1,sdd
+UPDATE s SET k = k + 1, a = NULL WHERE s.a NOT IN ($1, $2, $3) RETURNING tableoid::regclass::text, a, k, x | 5;3;0	rows 12	s11,s1d,s2,sd1,sdd
+SELECT * FROM t LEFT JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE m.k NOT IN (2)	rows 20	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t LEFT JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE m.k NOT IN ($1) | 2	rows 20	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m FULL JOIN t ON m.k = t.k AND m.a = t.v WHERE m.k IS NULL	rows 14	m1,m2,m3,md,t1,t2,td,tn
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND u.k <> 3 RETURNING t.tableoid::regclass::text, t.*	rows 5	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND u.k <> $1 RETURNING t.tableoid::regclass::text, t.* | 3	rows 5	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET k = 4 WHERE NOT (NOT (k >= 3)) RETURNING tableoid::regclass::text, k, v	rows 4	t2,td
+UPDATE t SET k = 4 WHERE NOT (NOT (k >= $1)) RETURNING tableoid::regclass::text, k, v | 3	rows 4	t2,td
+SELECT * FROM t JOIN u USING (k) LEFT JOIN h USING (k) WHERE h.k <> 4	rows 7	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t JOIN u USING (k) LEFT JOIN h USING (k) WHERE h.k <> $1 | 4	rows 7	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE ((h.k IN (5) AND m.a IN (1, NULL, 3)) OR t.v BETWEEN 4 AND 5)	rows 0	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE ((h.k IN ($1) AND m.a IN ($2, $3, $4)) OR t.v BETWEEN $5 AND $6) | 5;1;\N;3;4;5	rows 0	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM r FULL JOIN (dm RIGHT JOIN u USING (k)) USING (k) WHERE (dm.k IN (2, 1) OR r.k BETWEEN 5 AND 2)	rows 3	dm1,dm2,dmd,r1,r2,rd,u1,u2,ud
+SELECT * FROM r FULL JOIN (dm RIGHT JOIN u USING (k)) USING (k) WHERE (dm.k IN ($1, $2) OR r.k BETWEEN $3 AND $4) | 2;1;5;2	rows 3	dm1,dm2,dmd,r1,r2,rd,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.a || ARRAY[0]) IS NOT NULL RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((s.k = 5 AND s.a >= 4) AND (t.k IN (NULL, 3, 2) AND s.a > NULL)) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((s.k = $1 AND s.a >= $2) AND (t.k IN ($3, $4, $5) AND s.a > $6)) RETURNING t.tableoid::regclass::text, t.* | 5;4;\N;3;2;\N	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM b FULL JOIN (dm RIGHT JOIN nm USING (k)) USING (k) WHERE (b.k >= 3 AND k IS NOT NULL)	rows 3	b2,bd,dm1,dm2,dmd,nm1,nm2,nmd
+SELECT * FROM b FULL JOIN (dm RIGHT JOIN nm USING (k)) USING (k) WHERE (b.k >= $1 AND k IS NOT NULL) | 3	rows 3	b2,bd,dm1,dm2,dmd,nm1,nm2,nmd
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE ((h.z IN (1, 4, 2) AND h.k < 0) OR NOT (hm.k < ANY (ARRAY[]::int[])))	rows 23	h0,h1,h2,hm0,hm1
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE ((h.z IN ($1, $2, $3) AND h.k < $4) OR NOT (hm.k < ANY (ARRAY[]::int[]))) | 1;4;2;0	rows 23	h0,h1,h2,hm0,hm1
+SELECT * FROM (dm JOIN t USING (k)) RIGHT JOIN r USING (k) WHERE ((r.k IN (1) OR t.k <> 4) AND dm.k IS NOT NULL)	rows 6	dm1,dm2,dmd,r1,r2,rd,t1,t2,td,tn
+SELECT * FROM (dm JOIN t USING (k)) RIGHT JOIN r USING (k) WHERE ((r.k IN ($1) OR t.k <> $2) AND dm.k IS NOT NULL) | 1;4	rows 6	dm1,dm2,dmd,r1,r2,rd,t1,t2,td,tn
+SELECT * FROM t LEFT JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE h.k IN (1, 0)	rows 10	h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t LEFT JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE h.k IN ($1, $2) | 1;0	rows 10	h2,m1,m2,m3,md,t1,t2,td,tn
+DELETE FROM t USING u WHERE u.k <> 1 RETURNING t.tableoid::regclass::text, t.*	rows 9	t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE u.k <> $1 RETURNING t.tableoid::regclass::text, t.* | 1	rows 9	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (g FULL JOIN b USING (k)) JOIN dm USING (k) WHERE (dm.k NOT IN (3) AND k IS DISTINCT FROM 3)	rows 4	b1,b2,bd,dm1,dmd,g1,g2,gd
+SELECT * FROM (g FULL JOIN b USING (k)) JOIN dm USING (k) WHERE (dm.k NOT IN ($1) AND k IS DISTINCT FROM $2) | 3;3	rows 4	b1,b2,bd,dm1,dmd,g1,g2,gd
+DELETE FROM t USING u, s WHERE t.k = u.k AND ((t.k BETWEEN 4 AND 0 AND u.k IS NOT NULL) OR s.k = 0) RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND ((t.k BETWEEN $1 AND $2 AND u.k IS NOT NULL) OR s.k = $3) RETURNING t.tableoid::regclass::text, t.* | 4;0;0	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM dm JOIN r USING (k) WHERE NOT (k IS NOT NULL)	rows 0	dm1,dm2,dmd,rd
+SELECT * FROM t LEFT JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE t.v BETWEEN 1 AND 4	rows 0	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t LEFT JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE t.v BETWEEN $1 AND $2 | 1;4	rows 0	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM b JOIN r ON b.k = r.k WHERE b.k < 5	rows 4	b1,b2,bd,r1,r2,rd
+SELECT * FROM b JOIN r ON b.k = r.k WHERE b.k < $1 | 5	rows 4	b1,b2,bd,r1,r2,rd
+SELECT * FROM (dm LEFT JOIN g USING (k)) FULL JOIN r USING (k) WHERE g.k NOT IN (2)	rows 4	dm1,dm2,dmd,g1,g2,gd,r1,r2,rd
+SELECT * FROM (dm LEFT JOIN g USING (k)) FULL JOIN r USING (k) WHERE g.k NOT IN ($1) | 2	rows 4	dm1,dm2,dmd,g1,g2,gd,r1,r2,rd
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND t.k > 4 RETURNING t.tableoid::regclass::text, t.*	rows 1	td,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND t.k > $1 RETURNING t.tableoid::regclass::text, t.* | 4	rows 1	td,u1,u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND ((u.k >= 3 AND t.k IN (3, 3, NULL)) AND t.k IS NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND ((u.k >= $1 AND t.k IN ($2, $3, $4)) AND t.k IS NULL) RETURNING t.tableoid::regclass::text, t.* | 3;3;3;\N	rows 0	u2,ud
+SELECT * FROM g FULL JOIN b USING (k) WHERE b.k NOT IN (1)	rows 4	b1,b2,bd,g1,g2,gd
+SELECT * FROM g FULL JOIN b USING (k) WHERE b.k NOT IN ($1) | 1	rows 4	b1,b2,bd,g1,g2,gd
+SELECT * FROM (g FULL JOIN nm USING (k)) LEFT JOIN dm USING (k) WHERE NOT (dm.k <> ALL ('{3}'::int[]))	rows 1	dm2,g1,g2,gd,nm1,nm2,nmd
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (s.k < 2 AND s.k BETWEEN 5 AND NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (s.k < $1 AND s.k BETWEEN $2 AND $3) RETURNING t.tableoid::regclass::text, t.* | 2;5;\N	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (t.k IN (NULL) OR s.k = 3) RETURNING t.tableoid::regclass::text, t.*	rows 2	s1d,t2,u2
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (t.k IN ($1) OR s.k = $2) RETURNING t.tableoid::regclass::text, t.* | \N;3	rows 2	s1d,t2,u2
+DELETE FROM t USING u, s WHERE t.k = u.k AND s.a NOT IN (4, 1, 5) RETURNING t.tableoid::regclass::text, t.*	rows 7	s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND s.a NOT IN ($1, $2, $3) RETURNING t.tableoid::regclass::text, t.* | 4;1;5	rows 7	s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND (t.k::text || 4) IS NOT NULL RETURNING t.tableoid::regclass::text, t.*	rows 7	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k WHERE ((h.k IS NULL AND h.k <= 2) AND h.z BETWEEN 2 AND 1)	rows 0	h0,hm0,hm1
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k WHERE ((h.k IS NULL AND h.k <= $1) AND h.z BETWEEN $2 AND $3) | 2;2;1	rows 0	h0,hm0,hm1
+DELETE FROM t USING u, s WHERE t.k IN (3, 2, NULL) RETURNING t.tableoid::regclass::text, t.*	rows 3	s11,s1d,s2,sd1,sdd,t1,t2,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k IN ($1, $2, $3) RETURNING t.tableoid::regclass::text, t.* | 3;2;\N	rows 3	s11,s1d,s2,sd1,sdd,t1,t2,u1,u2,ud
+SELECT * FROM (t FULL JOIN u USING (k)) RIGHT JOIN h USING (k) WHERE h.k IN (1, 5)	rows 3	h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (t FULL JOIN u USING (k)) RIGHT JOIN h USING (k) WHERE h.k IN ($1, $2) | 1;5	rows 3	h2,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE (u.k = 3 OR u.k <> 0) RETURNING t.tableoid::regclass::text, t.*	rows 9	t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE (u.k = $1 OR u.k <> $2) RETURNING t.tableoid::regclass::text, t.* | 3;0	rows 9	t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = 0, a = NULL WHERE s.k = 2 RETURNING tableoid::regclass::text, a, k, x	rows 4	s11,s2,sd1
+UPDATE s SET k = 0, a = NULL WHERE s.k = $1 RETURNING tableoid::regclass::text, a, k, x | 2	rows 4	s11,s2,sd1
+SELECT * FROM pa FULL JOIN t ON t.k = pa.k WHERE t.k <= 3	rows 5	t1,t2,td
+SELECT * FROM pa FULL JOIN t ON t.k = pa.k WHERE t.k <= $1 | 3	rows 5	t1,t2,td
+SELECT * FROM r JOIN g USING (k) WHERE (k IS NULL OR k IN (NULL))	rows 0	g1,g2,gd,rd
+SELECT * FROM r JOIN g USING (k) WHERE (k IS NULL OR k IN ($1)) | \N	rows 0	g1,g2,gd,rd
+SELECT * FROM pa JOIN b ON b.k = pa.k WHERE (b.k <> 3 AND (pa.k IS DISTINCT FROM 1 OR pa.k <> ANY (ARRAY[]::int[])))	rows 1	b1,bd
+SELECT * FROM pa JOIN b ON b.k = pa.k WHERE (b.k <> $1 AND (pa.k IS DISTINCT FROM $2 OR pa.k <> ANY (ARRAY[]::int[]))) | 3;1	rows 1	b1,bd
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND u.k = 2	rows 2	h0,t1,u2
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND u.k = $1 | 2	rows 2	h0,t1,u2
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE hm.a <= 0	rows 5	h0,h1,h2,hm0,hm1
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE hm.a <= $1 | 0	rows 5	h0,h1,h2,hm0,hm1
+SELECT * FROM u LEFT JOIN r USING (k) WHERE k IS NULL	rows 2	r1,r2,rd,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE ((u.k IS NOT NULL AND s.k IN (2, 2)) OR t.k IS NULL) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE ((u.k IS NOT NULL AND s.k IN ($1, $2)) OR t.k IS NULL) RETURNING t.tableoid::regclass::text, t.* | 2;2	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = ANY (ARRAY[1, NULL, 4]::int[]) RETURNING t.tableoid::regclass::text, t.*	rows 3	s11,s1d,s2,sd1,sdd,t1,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND t.k IN (3, 0) RETURNING t.tableoid::regclass::text, t.*	rows 2	s11,s1d,s2,sd1,sdd,t2,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND t.k IN ($1, $2) RETURNING t.tableoid::regclass::text, t.* | 3;0	rows 2	s11,s1d,s2,sd1,sdd,t2,td,u1,u2,ud
+UPDATE s SET k = 3, a = a WHERE (k >= 1 OR a = ANY (ARRAY[2]::int[])) RETURNING tableoid::regclass::text, a, k, x	rows 18	s11,s1d,s2,sd1,sdd
+UPDATE s SET k = 3, a = a WHERE (k >= $1 OR a = ANY (ARRAY[2]::int[])) RETURNING tableoid::regclass::text, a, k, x | 1	rows 18	s11,s1d,s2,sd1,sdd
+SELECT * FROM pa JOIN b ON b.k = pa.k WHERE ((pa.k NOT IN (5, 3, 2) AND (b.k || ARRAY[0]) IS NOT NULL) OR (pa.k IS NULL OR pa.k <> 1))	rows 3	b1,b2,bd
+SELECT * FROM pa JOIN b ON b.k = pa.k WHERE ((pa.k NOT IN ($1, $2, $3) AND (b.k || ARRAY[0]) IS NOT NULL) OR (pa.k IS NULL OR pa.k <> $4)) | 5;3;2;1	rows 3	b1,b2,bd
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE (NOT (h.z = 1) AND (h.z >= 1 AND h.z IS NULL))	rows 0	h0,h1,h2,hm0,hm1
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE (NOT (h.z = $1) AND (h.z >= $2 AND h.z IS NULL)) | 1;1	rows 0	h0,h1,h2,hm0,hm1
+UPDATE t SET k = NULL WHERE NOT (k > 3) RETURNING tableoid::regclass::text, k, v	rows 5	t1,t2,td,tn
+UPDATE t SET k = NULL WHERE NOT (k > $1) RETURNING tableoid::regclass::text, k, v | 3	rows 5	t1,t2,td,tn
+UPDATE t SET k = k + 1 WHERE k > NULL RETURNING tableoid::regclass::text, k, v	rows 0	-
+UPDATE t SET k = k + 1 WHERE k > $1 RETURNING tableoid::regclass::text, k, v | \N	rows 0	-
+SELECT * FROM (r FULL JOIN t USING (k)) RIGHT JOIN nm USING (k) WHERE (nm.k >= 3 OR t.k IN (2, 3))	rows 5	nm1,nm2,nmd,r1,r2,rd,t1,t2,td,tn
+SELECT * FROM (r FULL JOIN t USING (k)) RIGHT JOIN nm USING (k) WHERE (nm.k >= $1 OR t.k IN ($2, $3)) | 3;2;3	rows 5	nm1,nm2,nmd,r1,r2,rd,t1,t2,td,tn
+UPDATE t SET v = t.v FROM u WHERE (t.k <= 5 AND (t.k >= 0 OR u.k <> ALL (ARRAY[]::int[]))) RETURNING t.tableoid::regclass::text, t.*	rows 7	t1,t2,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE (t.k <= $1 AND (t.k >= $2 OR u.k <> ALL (ARRAY[]::int[]))) RETURNING t.tableoid::regclass::text, t.* | 5;0	rows 7	t1,t2,td,u1,u2,ud
+UPDATE t SET k = 4 WHERE (t.k IS NULL OR v IN (4, 2)) RETURNING tableoid::regclass::text, k, v	rows 2	t1,t2,td,tn
+UPDATE t SET k = 4 WHERE (t.k IS NULL OR v IN ($1, $2)) RETURNING tableoid::regclass::text, k, v | 4;2	rows 2	t1,t2,td,tn
+SELECT * FROM dm RIGHT JOIN (t LEFT JOIN g USING (k)) USING (k) WHERE t.k >= 2	rows 5	dm1,dm2,dmd,g1,g2,gd,t1,t2,td
+SELECT * FROM dm RIGHT JOIN (t LEFT JOIN g USING (k)) USING (k) WHERE t.k >= $1 | 2	rows 5	dm1,dm2,dmd,g1,g2,gd,t1,t2,td
+UPDATE s SET k = 3, a = 3 WHERE k = 2 RETURNING tableoid::regclass::text, a, k, x	rows 4	s11,s2,sd1,sdd
+UPDATE s SET k = 3, a = 3 WHERE k = $1 RETURNING tableoid::regclass::text, a, k, x | 2	rows 4	s11,s2,sd1,sdd
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND t.k > NULL RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND t.k > $1 RETURNING t.tableoid::regclass::text, t.* | \N	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = k + 1, a = a + 1 WHERE ((NOT (k <> ALL ('{}'::int[])) AND s.a <> 2) AND k IN (0)) RETURNING tableoid::regclass::text, a, k, x	rows 0	-
+UPDATE s SET k = k + 1, a = a + 1 WHERE ((NOT (k <> ALL ('{}'::int[])) AND s.a <> $1) AND k IN ($2)) RETURNING tableoid::regclass::text, a, k, x | 2;0	rows 0	-
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND (s.a <> ANY (ARRAY[1, NULL, 0]::int[]) AND t.k IS NOT NULL) RETURNING t.tableoid::regclass::text, t.*	rows 6	s11,s1d,s2,sd1,sdd,t1,t2,td,u1,u2,ud
+UPDATE s SET k = NULL, a = NULL WHERE (k IS NOT NULL AND s.a IS NULL) RETURNING tableoid::regclass::text, a, k, x	rows 5	s2
+DELETE FROM t USING u WHERE (t.k IN (5, NULL) AND NOT (t.k BETWEEN 3 AND 0)) RETURNING t.tableoid::regclass::text, t.*	rows 1	td,u1,u2,ud
+DELETE FROM t USING u WHERE (t.k IN ($1, $2) AND NOT (t.k BETWEEN $3 AND $4)) RETURNING t.tableoid::regclass::text, t.* | 5;\N;3;0	rows 1	td,u1,u2,ud
+SELECT * FROM m RIGHT JOIN hm USING (a, k) WHERE (hm.k::text || 3) IS NOT NULL	rows 16	hm0,hm1,m1,m2,m3,md
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND ((u.k > 1 AND t.k = NULL) AND t.k IS DISTINCT FROM NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND ((u.k > $1 AND t.k = $2) AND t.k IS DISTINCT FROM $3) RETURNING t.tableoid::regclass::text, t.* | 1;\N;\N	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM g JOIN b ON b.k = g.k WHERE ((coalesce(b.k, 4) = 3 OR coalesce(g.k, b.k) IS NULL) OR coalesce(g.k, b.k) = 4)	rows 2	b1,b2,bd,g1,g2,gd
+SELECT * FROM g JOIN b ON b.k = g.k WHERE ((coalesce(b.k, $1) = $2 OR coalesce(g.k, b.k) IS NULL) OR coalesce(g.k, b.k) = $3) | 4;3;4	rows 2	b1,b2,bd,g1,g2,gd
+SELECT * FROM u JOIN g ON g.k = u.k WHERE u.k NOT IN (1, NULL, 0)	rows 0	g1,g2,gd,u1,u2,ud
+SELECT * FROM u JOIN g ON g.k = u.k WHERE u.k NOT IN ($1, $2, $3) | 1;\N;0	rows 0	g1,g2,gd,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND NOT (u.k > NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND NOT (u.k > $1) RETURNING t.tableoid::regclass::text, t.* | \N	rows 0	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = 3, a = a WHERE k <= 1 RETURNING tableoid::regclass::text, a, k, x	rows 8	s11,s1d,s2,sd1,sdd
+UPDATE s SET k = 3, a = a WHERE k <= $1 RETURNING tableoid::regclass::text, a, k, x | 1	rows 8	s11,s1d,s2,sd1,sdd
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND ((s.k = NULL OR u.k = NULL) AND s.a >= 3) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND ((s.k = $1 OR u.k = $2) AND s.a >= $3) RETURNING t.tableoid::regclass::text, t.* | \N;\N;3	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND u.k < 4 RETURNING t.tableoid::regclass::text, t.*	rows 5	t1,t2,td,tn,u1,u2
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND u.k < $1 RETURNING t.tableoid::regclass::text, t.* | 4	rows 5	t1,t2,td,tn,u1,u2
+SELECT * FROM r FULL JOIN dm USING (k) WHERE (r.k <> 2 OR ((r.k || ARRAY[0]) IS NOT NULL AND k IN (NULL, 1, NULL)))	rows 4	dm1,dm2,dmd,r1,r2,rd
+SELECT * FROM r FULL JOIN dm USING (k) WHERE (r.k <> $1 OR ((r.k || ARRAY[0]) IS NOT NULL AND k IN ($2, $3, $4))) | 2;\N;1;\N	rows 4	dm1,dm2,dmd,r1,r2,rd
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND t.k >= 2 RETURNING t.tableoid::regclass::text, t.*	rows 5	t1,t2,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u WHERE t.k = u.k AND t.k >= $1 RETURNING t.tableoid::regclass::text, t.* | 2	rows 5	t1,t2,td,u1,u2,ud
+SELECT * FROM g JOIN b USING (k) WHERE b.k IS NULL	rows 0	bd,g1,g2,gd
+SELECT * FROM m JOIN hm USING (a, k) WHERE ((a IS NOT NULL OR hm.k IS NOT NULL) AND (a = 2 AND m.k IS NULL))	rows 0	hm0,hm1,md
+SELECT * FROM m JOIN hm USING (a, k) WHERE ((a IS NOT NULL OR hm.k IS NOT NULL) AND (a = $1 AND m.k IS NULL)) | 2	rows 0	hm0,hm1,md
+SELECT * FROM (r JOIN nm USING (k)) JOIN g USING (k) WHERE ((k <> 5 OR nm.k IS NULL) OR NOT (nm.k IN (1, 5, 4)))	rows 4	g1,g2,gd,nm1,nm2,nmd,r1,r2,rd
+SELECT * FROM (r JOIN nm USING (k)) JOIN g USING (k) WHERE ((k <> $1 OR nm.k IS NULL) OR NOT (nm.k IN ($2, $3, $4))) | 5;1;5;4	rows 4	g1,g2,gd,nm1,nm2,nmd,r1,r2,rd
+SELECT * FROM (g JOIN r USING (k)) FULL JOIN u USING (k) WHERE r.k IS NULL	rows 3	g1,g2,gd,r1,r2,rd,u1,u2,ud
+UPDATE t SET k = k * 2 WHERE k = NULL RETURNING tableoid::regclass::text, k, v	rows 0	-
+UPDATE t SET k = k * 2 WHERE k = $1 RETURNING tableoid::regclass::text, k, v | \N	rows 0	-
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE s.k IN (NULL, 4, 2) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE s.k IN ($1, $2, $3) RETURNING t.tableoid::regclass::text, t.* | \N;4;2	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND NOT ((u.k || ARRAY[0]) IS NOT NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = k + 1, a = a + 1 WHERE a = ANY (ARRAY[4]::int[]) RETURNING tableoid::regclass::text, a, k, x	rows 0	sd1,sdd
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE m.k NOT IN (0, 3, 2)	rows 10	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE m.k NOT IN ($1, $2, $3) | 0;3;2	rows 10	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM (nm FULL JOIN u USING (k)) FULL JOIN b USING (k) WHERE u.k <= 4	rows 6	b1,b2,bd,nm1,nm2,nmd,u1,u2,ud
+SELECT * FROM (nm FULL JOIN u USING (k)) FULL JOIN b USING (k) WHERE u.k <= $1 | 4	rows 6	b1,b2,bd,nm1,nm2,nmd,u1,u2,ud
+SELECT * FROM pa JOIN nm ON nm.k = pa.k WHERE nm.k IN (0, 1, 4)	rows 1	nm1,nmd
+SELECT * FROM pa JOIN nm ON nm.k = pa.k WHERE nm.k IN ($1, $2, $3) | 0;1;4	rows 1	nm1,nmd
+DELETE FROM t USING u WHERE t.k = u.k AND u.k IS DISTINCT FROM 3 RETURNING t.tableoid::regclass::text, t.*	rows 5	t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND u.k IS DISTINCT FROM $1 RETURNING t.tableoid::regclass::text, t.* | 3	rows 5	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM m RIGHT JOIN t ON m.k = t.k AND m.a = t.v WHERE (NOT (t.k = ANY ('{}'::int[])) AND t.v IN (0))	rows 1	m1,md,t1,t2,td,tn
+SELECT * FROM m RIGHT JOIN t ON m.k = t.k AND m.a = t.v WHERE (NOT (t.k = ANY ('{}'::int[])) AND t.v IN ($1)) | 0	rows 1	m1,md,t1,t2,td,tn
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND NOT (NOT (s.a < 0)) RETURNING t.tableoid::regclass::text, t.*	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND NOT (NOT (s.a < $1)) RETURNING t.tableoid::regclass::text, t.* | 0	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = k + 1, a = a + 1 WHERE a BETWEEN 3 AND 5 RETURNING tableoid::regclass::text, a, k, x	rows 6	sd1,sdd
+UPDATE s SET k = k + 1, a = a + 1 WHERE a BETWEEN $1 AND $2 RETURNING tableoid::regclass::text, a, k, x | 3;5	rows 6	sd1,sdd
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND t.k >= 4 RETURNING t.tableoid::regclass::text, t.*	rows 2	s11,s1d,s2,sd1,sdd,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND t.k >= $1 RETURNING t.tableoid::regclass::text, t.* | 4	rows 2	s11,s1d,s2,sd1,sdd,td,u1,u2,ud
+SELECT * FROM t JOIN u USING (k) JOIN h USING (k) WHERE NOT ((k NOT IN (2, NULL) OR u.k < 0))	rows 2	h0,h1,h2,t1,u1,u2,ud
+SELECT * FROM t JOIN u USING (k) JOIN h USING (k) WHERE NOT ((k NOT IN ($1, $2) OR u.k < $3)) | 2;\N;0	rows 2	h0,h1,h2,t1,u1,u2,ud
+UPDATE s SET k = k + 1, a = a WHERE s.a IS NULL RETURNING tableoid::regclass::text, a, k, x	rows 6	s2
+SELECT * FROM t FULL JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE (m.a IS DISTINCT FROM 4 AND t.k IN (0, 5, 4))	rows 2	h0,h1,h2,m1,m2,m3,md,td
+SELECT * FROM t FULL JOIN h ON h.k = t.k FULL JOIN m ON m.k = h.k WHERE (m.a IS DISTINCT FROM $1 AND t.k IN ($2, $3, $4)) | 4;0;5;4	rows 2	h0,h1,h2,m1,m2,m3,md,td
+DELETE FROM t USING u WHERE t.k = u.k AND (t.k IN (4) AND t.k > 0) RETURNING t.tableoid::regclass::text, t.*	rows 1	td,ud
+DELETE FROM t USING u WHERE t.k = u.k AND (t.k IN ($1) AND t.k > $2) RETURNING t.tableoid::regclass::text, t.* | 4;0	rows 1	td,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND (s.k >= 3 OR NOT (s.k IS NOT NULL)) RETURNING t.tableoid::regclass::text, t.*	rows 3	s1d,s2,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND (s.k >= $1 OR NOT (s.k IS NOT NULL)) RETURNING t.tableoid::regclass::text, t.* | 3	rows 3	s1d,s2,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET k = NULL WHERE k BETWEEN 2 AND 5 RETURNING tableoid::regclass::text, k, v	rows 5	t1,t2,td,tn
+UPDATE t SET k = NULL WHERE k BETWEEN $1 AND $2 RETURNING tableoid::regclass::text, k, v | 2;5	rows 5	t1,t2,td,tn
+SELECT * FROM g FULL JOIN (r LEFT JOIN b USING (k)) USING (k) WHERE (r.k <> 0 AND b.k IN (1, 0))	rows 1	b1,bd,g1,g2,gd,r1,r2,rd
+SELECT * FROM g FULL JOIN (r LEFT JOIN b USING (k)) USING (k) WHERE (r.k <> $1 AND b.k IN ($2, $3)) | 0;1;0	rows 1	b1,bd,g1,g2,gd,r1,r2,rd
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND NOT (h.k IS DISTINCT FROM 2)	rows 2	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND NOT (h.k IS DISTINCT FROM $1) | 2	rows 2	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND h.k NOT IN (1, 0, NULL)	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND h.k NOT IN ($1, $2, $3) | 1;0;\N	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE (NOT ((t.k || ARRAY[0]) IS NOT NULL) OR u.k IS NULL) RETURNING t.tableoid::regclass::text, t.*	rows 9	t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE ((t.k <= 3 AND u.k IS DISTINCT FROM 4) OR s.k IN (5, 1)) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u JOIN s ON s.k = u.k WHERE ((t.k <= $1 AND u.k IS DISTINCT FROM $2) OR s.k IN ($3, $4)) RETURNING t.tableoid::regclass::text, t.* | 3;4;5;1	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND ((t.k >= 1 AND u.k IS NOT NULL) OR t.k <= NULL) RETURNING t.tableoid::regclass::text, t.*	rows 7	t1,t2,td,u1,u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND ((t.k >= $1 AND u.k IS NOT NULL) OR t.k <= $2) RETURNING t.tableoid::regclass::text, t.* | 1;\N	rows 7	t1,t2,td,u1,u2,ud
+SELECT * FROM (g RIGHT JOIN dm USING (k)) FULL JOIN nm USING (k) WHERE (nm.k <> ANY (ARRAY[5]::int[]) OR NOT (dm.k IS DISTINCT FROM 1))	rows 4	dm1,dm2,dmd,g1,g2,gd,nm1,nm2,nmd
+SELECT * FROM (g RIGHT JOIN dm USING (k)) FULL JOIN nm USING (k) WHERE (nm.k <> ANY (ARRAY[5]::int[]) OR NOT (dm.k IS DISTINCT FROM $1)) | 1	rows 4	dm1,dm2,dmd,g1,g2,gd,nm1,nm2,nmd
+UPDATE t SET k = k * 2 WHERE v IN (NULL, 1, 1) RETURNING tableoid::regclass::text, k, v	rows 0	t1,t2,td,tn
+UPDATE t SET k = k * 2 WHERE v IN ($1, $2, $3) RETURNING tableoid::regclass::text, k, v | \N;1;1	rows 0	t1,t2,td,tn
+SELECT * FROM (t RIGHT JOIN r USING (k)) JOIN b USING (k) WHERE r.k NOT IN (1, NULL)	rows 0	b1,b2,bd,t1,t2,td,tn
+SELECT * FROM (t RIGHT JOIN r USING (k)) JOIN b USING (k) WHERE r.k NOT IN ($1, $2) | 1;\N	rows 0	b1,b2,bd,t1,t2,td,tn
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE (NOT (hm.a = 2) OR NOT (hm.k > 3))	rows 18	h0,h1,h2,hm0,hm1
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE (NOT (hm.a = $1) OR NOT (hm.k > $2)) | 2;3	rows 18	h0,h1,h2,hm0,hm1
+DELETE FROM t USING u, s WHERE t.k = u.k AND s.a IS NOT NULL RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h LEFT JOIN hm ON hm.k = h.k WHERE (h.z <= 1 AND (hm.a <> 4 OR h.z IN (5)))	rows 6	h0,h1,h2,hm0,hm1
+SELECT * FROM h LEFT JOIN hm ON hm.k = h.k WHERE (h.z <= $1 AND (hm.a <> $2 OR h.z IN ($3))) | 1;4;5	rows 6	h0,h1,h2,hm0,hm1
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k WHERE ((h.k IS NOT NULL OR hm.a IS DISTINCT FROM 0) OR hm.k = 4)	rows 19	h0,h1,h2,hm0,hm1
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k WHERE ((h.k IS NOT NULL OR hm.a IS DISTINCT FROM $1) OR hm.k = $2) | 0;4	rows 19	h0,h1,h2,hm0,hm1
+UPDATE t SET k = 2 WHERE t.k NOT IN (1, 4, 3) RETURNING tableoid::regclass::text, k, v	rows 2	t1,td
+UPDATE t SET k = 2 WHERE t.k NOT IN ($1, $2, $3) RETURNING tableoid::regclass::text, k, v | 1;4;3	rows 2	t1,td
+SELECT * FROM b RIGHT JOIN (r JOIN g USING (k)) USING (k) WHERE (k IS NOT NULL OR (k = 4 AND k < 0))	rows 5	b1,b2,bd,g1,g2,gd,r1,r2,rd
+SELECT * FROM b RIGHT JOIN (r JOIN g USING (k)) USING (k) WHERE (k IS NOT NULL OR (k = $1 AND k < $2)) | 4;0	rows 5	b1,b2,bd,g1,g2,gd,r1,r2,rd
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k IS DISTINCT FROM 3 AND NOT (s.a BETWEEN NULL AND 5)) RETURNING t.tableoid::regclass::text, t.*	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k IS DISTINCT FROM $1 AND NOT (s.a BETWEEN $2 AND $3)) RETURNING t.tableoid::regclass::text, t.* | 3;\N;5	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE s.k BETWEEN 1 AND 4 RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE s.k BETWEEN $1 AND $2 RETURNING t.tableoid::regclass::text, t.* | 1;4	rows 9	s11,s1d,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE NOT (NOT (hm.a BETWEEN 4 AND 5))	rows 0	h0,h1,h2,hm0,hm1
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE NOT (NOT (hm.a BETWEEN $1 AND $2)) | 4;5	rows 0	h0,h1,h2,hm0,hm1
+DELETE FROM t USING u, s WHERE s.a <> ANY (ARRAY[5, 0, 4]::int[]) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE u.k IN (2) RETURNING t.tableoid::regclass::text, t.*	rows 9	t1,t2,td,tn,u2
+DELETE FROM t USING u WHERE u.k IN ($1) RETURNING t.tableoid::regclass::text, t.* | 2	rows 9	t1,t2,td,tn,u2
+SELECT * FROM t LEFT JOIN m ON m.a = t.k JOIN hm ON hm.a = m.a AND hm.k = m.k WHERE (m.a IN (4, 0) OR hm.a IS NULL)	rows 0	hm0,hm1,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t LEFT JOIN m ON m.a = t.k JOIN hm ON hm.a = m.a AND hm.k = m.k WHERE (m.a IN ($1, $2) OR hm.a IS NULL) | 4;0	rows 0	hm0,hm1,m1,m2,m3,md,t1,t2,td,tn
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND t.k IS DISTINCT FROM 1 RETURNING t.tableoid::regclass::text, t.*	rows 4	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND t.k IS DISTINCT FROM $1 RETURNING t.tableoid::regclass::text, t.* | 1	rows 4	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE ((t.k IN (5, NULL) OR s.k NOT IN (4, 1, 2)) AND s.a = NULL) RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE ((t.k IN ($1, $2) OR s.k NOT IN ($3, $4, $5)) AND s.a = $6) RETURNING t.tableoid::regclass::text, t.* | 5;\N;4;1;2;\N	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t FULL JOIN (h LEFT JOIN u ON u.k = h.k) ON h.k = t.k WHERE NOT (h.k = ANY (ARRAY[]::int[]))	rows 12	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t RIGHT JOIN (h LEFT JOIN u ON u.k = h.k) ON h.k = t.k WHERE NOT (u.k = NULL)	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t RIGHT JOIN (h LEFT JOIN u ON u.k = h.k) ON h.k = t.k WHERE NOT (u.k = $1) | \N	rows 0	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM pa LEFT JOIN t ON t.k = pa.k WHERE t.k = 2	rows 1	t1
+SELECT * FROM pa LEFT JOIN t ON t.k = pa.k WHERE t.k = $1 | 2	rows 1	t1
+SELECT * FROM m LEFT JOIN t ON m.k = t.k WHERE ((t.v < 5 AND t.k NOT IN (5, 3, 5)) OR m.k > 3)	rows 0	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m LEFT JOIN t ON m.k = t.k WHERE ((t.v < $1 AND t.k NOT IN ($2, $3, $4)) OR m.k > $5) | 5;5;3;5;3	rows 0	m1,m2,m3,md,t1,t2,td,tn
+UPDATE t SET k = 3 WHERE k <> NULL RETURNING tableoid::regclass::text, k, v	rows 0	-
+UPDATE t SET k = 3 WHERE k <> $1 RETURNING tableoid::regclass::text, k, v | \N	rows 0	-
+DELETE FROM t USING u WHERE t.k = u.k AND coalesce(t.k, 0) = NULL RETURNING t.tableoid::regclass::text, t.*	rows 0	t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u WHERE t.k = u.k AND coalesce(t.k, $1) = $2 RETURNING t.tableoid::regclass::text, t.* | 0;\N	rows 0	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE (h.k IN (2, 2) AND NOT (m.a <> ALL (ARRAY[0]::int[])))	rows 1	h0,m1,md,t1,t2,td,tn
+SELECT * FROM t JOIN h ON h.k = t.k JOIN m ON m.k = h.k WHERE (h.k IN ($1, $2) AND NOT (m.a <> ALL (ARRAY[0]::int[]))) | 2;2	rows 1	h0,m1,md,t1,t2,td,tn
+SELECT * FROM t RIGHT JOIN g ON g.k = t.k WHERE coalesce(g.k, t.k) < 3	rows 3	g1,g2,gd,t1,t2,td,tn
+SELECT * FROM t RIGHT JOIN g ON g.k = t.k WHERE coalesce(g.k, t.k) < $1 | 3	rows 3	g1,g2,gd,t1,t2,td,tn
+SELECT * FROM t JOIN u USING (k) LEFT JOIN h USING (k) WHERE k NOT IN (4)	rows 7	h0,h1,h2,t1,t2,td,u1,u2,ud
+SELECT * FROM t JOIN u USING (k) LEFT JOIN h USING (k) WHERE k NOT IN ($1) | 4	rows 7	h0,h1,h2,t1,t2,td,u1,u2,ud
+UPDATE t SET k = 2 WHERE t.k < 4 RETURNING tableoid::regclass::text, k, v	rows 5	t1,t2,td
+UPDATE t SET k = 2 WHERE t.k < $1 RETURNING tableoid::regclass::text, k, v | 4	rows 5	t1,t2,td
+SELECT * FROM (t FULL JOIN u USING (k)) LEFT JOIN h USING (k) WHERE NOT ((h.k IN (1) OR u.k = 2))	rows 5	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (t FULL JOIN u USING (k)) LEFT JOIN h USING (k) WHERE NOT ((h.k IN ($1) OR u.k = $2)) | 1;2	rows 5	h0,h1,h2,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET k = NULL WHERE NOT (NOT (k BETWEEN NULL AND 4)) RETURNING tableoid::regclass::text, k, v	rows 0	-
+UPDATE t SET k = NULL WHERE NOT (NOT (k BETWEEN $1 AND $2)) RETURNING tableoid::regclass::text, k, v | \N;4	rows 0	-
+SELECT * FROM t JOIN h ON h.k = t.k LEFT JOIN m ON m.k = h.k WHERE (NOT (t.k = 4) OR m.k <= 0)	rows 26	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t JOIN h ON h.k = t.k LEFT JOIN m ON m.k = h.k WHERE (NOT (t.k = $1) OR m.k <= $2) | 4;0	rows 26	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m JOIN hm USING (a, k) WHERE m.a <= NULL	rows 0	hm0,hm1,m1,m2,m3,md
+SELECT * FROM m JOIN hm USING (a, k) WHERE m.a <= $1 | \N	rows 0	hm0,hm1,m1,m2,m3,md
+DELETE FROM t USING u, s WHERE s.a = 2 RETURNING t.tableoid::regclass::text, t.*	rows 9	s2,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE s.a = $1 RETURNING t.tableoid::regclass::text, t.* | 2	rows 9	s2,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h LEFT JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE h.z NOT IN (0, 1, 3)	rows 3	h0,h1,h2,hm0,hm1
+SELECT * FROM h LEFT JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE h.z NOT IN ($1, $2, $3) | 0;1;3	rows 3	h0,h1,h2,hm0,hm1
+DELETE FROM t USING u WHERE t.k = u.k AND t.k = 4 RETURNING t.tableoid::regclass::text, t.*	rows 1	td,ud
+DELETE FROM t USING u WHERE t.k = u.k AND t.k = $1 RETURNING t.tableoid::regclass::text, t.* | 4	rows 1	td,ud
+UPDATE t SET v = t.v FROM u WHERE (u.k <> ANY (ARRAY[1, 4]::int[]) OR t.k <> ALL ('{}'::int[])) RETURNING t.tableoid::regclass::text, t.*	rows 9	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE NOT (hm.k IN (1))	rows 12	h0,h1,h2,hm0,hm1
+SELECT * FROM h FULL JOIN hm ON hm.k = h.k AND hm.a = 1 WHERE NOT (hm.k IN ($1)) | 1	rows 12	h0,h1,h2,hm0,hm1
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (s.a = 3 OR (t.k < 1 OR u.k IN (3))) RETURNING t.tableoid::regclass::text, t.*	rows 2	s11,s1d,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND (s.a = $1 OR (t.k < $2 OR u.k IN ($3))) RETURNING t.tableoid::regclass::text, t.* | 3;1;3	rows 2	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND u.k BETWEEN 0 AND 4 RETURNING t.tableoid::regclass::text, t.*	rows 6	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND u.k BETWEEN $1 AND $2 RETURNING t.tableoid::regclass::text, t.* | 0;4	rows 6	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE NOT ((u.k IS DISTINCT FROM 1 AND s.a NOT IN (0))) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE NOT ((u.k IS DISTINCT FROM $1 AND s.a NOT IN ($2))) RETURNING t.tableoid::regclass::text, t.* | 1;0	rows 9	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM m JOIN t ON m.k = t.k AND m.a = t.v WHERE t.v <> 4	rows 0	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m JOIN t ON m.k = t.k AND m.a = t.v WHERE t.v <> $1 | 4	rows 0	m1,m2,m3,md,t1,t2,td,tn
+DELETE FROM t USING u, s WHERE t.k <= NULL RETURNING t.tableoid::regclass::text, t.*	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k <= $1 RETURNING t.tableoid::regclass::text, t.* | \N	rows 0	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (nm JOIN g USING (k)) LEFT JOIN r USING (k) WHERE ((coalesce(k, 4) = NULL OR r.k > 5) OR g.k >= 0)	rows 5	g1,g2,gd,nm1,nm2,nmd,r1,r2,rd
+SELECT * FROM (nm JOIN g USING (k)) LEFT JOIN r USING (k) WHERE ((coalesce(k, $1) = $2 OR r.k > $3) OR g.k >= $4) | 4;\N;5;0	rows 5	g1,g2,gd,nm1,nm2,nmd,r1,r2,rd
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE ((u.k <= 1 OR u.k IN (4)) OR NOT (s.a = 1)) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE ((u.k <= $1 OR u.k IN ($2)) OR NOT (s.a = $3)) RETURNING t.tableoid::regclass::text, t.* | 1;4;1	rows 9	s11,s1d,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (nm FULL JOIN t USING (k)) JOIN dm USING (k) WHERE ((nm.k BETWEEN NULL AND 1 AND k IS NULL) OR NOT (t.k BETWEEN 2 AND 5))	rows 2	dm1,dm2,dmd,nm1,nm2,nmd,t1,td
+SELECT * FROM (nm FULL JOIN t USING (k)) JOIN dm USING (k) WHERE ((nm.k BETWEEN $1 AND $2 AND k IS NULL) OR NOT (t.k BETWEEN $3 AND $4)) | \N;1;2;5	rows 2	dm1,dm2,dmd,nm1,nm2,nmd,t1,td
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE u.k BETWEEN 3 AND 5 RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,t1,t2,td,tn,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE u.k BETWEEN $1 AND $2 RETURNING t.tableoid::regclass::text, t.* | 3;5	rows 9	s11,s1d,t1,t2,td,tn,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE s.a IN (0) RETURNING t.tableoid::regclass::text, t.*	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE s.a IN ($1) RETURNING t.tableoid::regclass::text, t.* | 0	rows 0	sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE s SET k = k + 1, a = 2 WHERE k IS NULL RETURNING tableoid::regclass::text, a, k, x	rows 4	s1d,s2,sdd
+SELECT * FROM dm JOIN (b RIGHT JOIN nm USING (k)) USING (k) WHERE dm.k NOT IN (3, 2, 0)	rows 3	b1,b2,bd,dm1,dmd,nm1,nm2,nmd
+SELECT * FROM dm JOIN (b RIGHT JOIN nm USING (k)) USING (k) WHERE dm.k NOT IN ($1, $2, $3) | 3;2;0	rows 3	b1,b2,bd,dm1,dmd,nm1,nm2,nmd
+UPDATE s SET k = 0, a = 3 WHERE (a >= NULL OR a IS NULL) RETURNING tableoid::regclass::text, a, k, x	rows 6	s2,sdd
+UPDATE s SET k = 0, a = 3 WHERE (a >= $1 OR a IS NULL) RETURNING tableoid::regclass::text, a, k, x | \N	rows 6	s2,sdd
+SELECT * FROM pa JOIN dm ON dm.k = pa.k WHERE pa.k NOT IN (2, 3)	rows 1	dm1,dm2,dmd
+SELECT * FROM pa JOIN dm ON dm.k = pa.k WHERE pa.k NOT IN ($1, $2) | 2;3	rows 1	dm1,dm2,dmd
+SELECT * FROM u RIGHT JOIN t USING (k) WHERE u.k = NULL	rows 0	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM u RIGHT JOIN t USING (k) WHERE u.k = $1 | \N	rows 0	t1,t2,td,tn,u1,u2,ud
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE ((NOT (hm.a = ANY ('{4}'::int[])) AND hm.a = NULL) OR hm.k = ANY (ARRAY[4]::int[]))	rows 0	h0,h1,h2,hm0,hm1
+SELECT * FROM h RIGHT JOIN hm ON hm.k = h.k AND hm.a = h.z WHERE ((NOT (hm.a = ANY ('{4}'::int[])) AND hm.a = $1) OR hm.k = ANY (ARRAY[4]::int[])) | \N	rows 0	h0,h1,h2,hm0,hm1
+SELECT * FROM t RIGHT JOIN u USING (k) JOIN h USING (k) WHERE NOT (k > 1)	rows 3	h0,h1,h2,t1,t2,td,tn,u1
+SELECT * FROM t RIGHT JOIN u USING (k) JOIN h USING (k) WHERE NOT (k > $1) | 1	rows 3	h0,h1,h2,t1,t2,td,tn,u1
+UPDATE t SET v = t.v FROM u, s WHERE ((t.k IN (0, 1) AND t.k BETWEEN 0 AND 4) AND (t.k IS NULL OR s.k > 0)) RETURNING t.tableoid::regclass::text, t.*	rows 2	s11,s1d,s2,sd1,sdd,t1,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE ((t.k IN ($1, $2) AND t.k BETWEEN $3 AND $4) AND (t.k IS NULL OR s.k > $5)) RETURNING t.tableoid::regclass::text, t.* | 0;1;0;4;0	rows 2	s11,s1d,s2,sd1,sdd,t1,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k > 0 AND u.k = 2) RETURNING t.tableoid::regclass::text, t.*	rows 1	s11,s1d,s2,sd1,sdd,t1,u2
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND (s.k > $1 AND u.k = $2) RETURNING t.tableoid::regclass::text, t.* | 0;2	rows 1	s11,s1d,s2,sd1,sdd,t1,u2
+UPDATE t SET v = t.v FROM u, s WHERE ((u.k IS DISTINCT FROM 1 AND t.k IS DISTINCT FROM 2) AND (s.k IS NULL OR t.k = 0)) RETURNING t.tableoid::regclass::text, t.*	rows 8	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE ((u.k IS DISTINCT FROM $1 AND t.k IS DISTINCT FROM $2) AND (s.k IS NULL OR t.k = $3)) RETURNING t.tableoid::regclass::text, t.* | 1;2;0	rows 8	s11,s1d,s2,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM (g RIGHT JOIN t USING (k)) RIGHT JOIN dm USING (k) WHERE (dm.k <= 1 OR t.k BETWEEN 3 AND 2)	rows 2	dm1,dm2,dmd,g1,g2,gd,t1,t2,td,tn
+SELECT * FROM (g RIGHT JOIN t USING (k)) RIGHT JOIN dm USING (k) WHERE (dm.k <= $1 OR t.k BETWEEN $2 AND $3) | 1;3;2	rows 2	dm1,dm2,dmd,g1,g2,gd,t1,t2,td,tn
+UPDATE s SET k = 0, a = a + 1 WHERE NOT ((k IS NULL OR a BETWEEN 1 AND 3)) RETURNING tableoid::regclass::text, a, k, x	rows 0	sd1,sdd
+UPDATE s SET k = 0, a = a + 1 WHERE NOT ((k IS NULL OR a BETWEEN $1 AND $2)) RETURNING tableoid::regclass::text, a, k, x | 1;3	rows 0	sd1,sdd
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE s.k IN (4, 0) RETURNING t.tableoid::regclass::text, t.*	rows 9	s11,s1d,s2,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE s.k IN ($1, $2) RETURNING t.tableoid::regclass::text, t.* | 4;0	rows 9	s11,s1d,s2,sdd,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((s.k > 0 AND t.k > 2) AND s.a IS NOT NULL) RETURNING t.tableoid::regclass::text, t.*	rows 3	s11,s1d,s2,sd1,sdd,t2,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((s.k > $1 AND t.k > $2) AND s.a IS NOT NULL) RETURNING t.tableoid::regclass::text, t.* | 0;2	rows 3	s11,s1d,s2,sd1,sdd,t2,td,u1,u2,ud
+SELECT * FROM r FULL JOIN dm ON r.k = dm.k WHERE r.k IN (2)	rows 1	dm1,r1
+SELECT * FROM r FULL JOIN dm ON r.k = dm.k WHERE r.k IN ($1) | 2	rows 1	dm1,r1
+DELETE FROM t USING u WHERE t.k = u.k AND ((u.k <> ANY (ARRAY[]::int[]) AND t.k IN (0)) AND t.k <> 2) RETURNING t.tableoid::regclass::text, t.*	rows 0	td,u1
+DELETE FROM t USING u WHERE t.k = u.k AND ((u.k <> ANY (ARRAY[]::int[]) AND t.k IN ($1)) AND t.k <> $2) RETURNING t.tableoid::regclass::text, t.* | 0;2	rows 0	td,u1
+SELECT * FROM b FULL JOIN (dm JOIN u USING (k)) USING (k) WHERE b.k < ANY (ARRAY[3]::int[])	rows 3	b1,bd,dm1,dm2,dmd,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND coalesce(s.k, 5) = 4 RETURNING t.tableoid::regclass::text, t.*	rows 1	s11,s1d,t1,t2,td,tn,u1,u2,ud
+UPDATE t SET v = t.v FROM u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND coalesce(s.k, $1) = $2 RETURNING t.tableoid::regclass::text, t.* | 5;4	rows 1	s11,s1d,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM b FULL JOIN (r LEFT JOIN t USING (k)) USING (k) WHERE ((k IS NULL OR k IS NOT NULL) AND r.k <= 5)	rows 7	b1,b2,bd,r1,r2,rd,t1,t2,td,tn
+SELECT * FROM b FULL JOIN (r LEFT JOIN t USING (k)) USING (k) WHERE ((k IS NULL OR k IS NOT NULL) AND r.k <= $1) | 5	rows 7	b1,b2,bd,r1,r2,rd,t1,t2,td,tn
+SELECT * FROM (u JOIN r USING (k)) FULL JOIN nm USING (k) WHERE nm.k <> 2	rows 4	nm1,nm2,nmd,r1,r2,rd,u1,u2,ud
+SELECT * FROM (u JOIN r USING (k)) FULL JOIN nm USING (k) WHERE nm.k <> $1 | 2	rows 4	nm1,nm2,nmd,r1,r2,rd,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND t.k >= 1 RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,u1,u2,ud
+UPDATE t SET v = t.v FROM u, s WHERE t.k = u.k AND t.k >= $1 RETURNING t.tableoid::regclass::text, t.* | 1	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,u1,u2,ud
+UPDATE t SET k = k + 1 WHERE v BETWEEN NULL AND 2 RETURNING tableoid::regclass::text, k, v	rows 0	-
+UPDATE t SET k = k + 1 WHERE v BETWEEN $1 AND $2 RETURNING tableoid::regclass::text, k, v | \N;2	rows 0	-
+DELETE FROM t USING u, s WHERE t.k = u.k AND NOT (s.a = ANY (ARRAY[2]::int[])) RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,sd1,sdd,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM m LEFT JOIN t ON m.k = t.k AND m.a = t.v WHERE ((t.v NOT IN (3) AND m.k = ANY (ARRAY[NULL, 0]::int[])) OR (t.k <> ANY (ARRAY[]::int[]) AND m.a > 5))	rows 0	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM m LEFT JOIN t ON m.k = t.k AND m.a = t.v WHERE ((t.v NOT IN ($1) AND m.k = ANY (ARRAY[NULL, 0]::int[])) OR (t.k <> ANY (ARRAY[]::int[]) AND m.a > $2)) | 3;5	rows 0	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM pa FULL JOIN b ON b.k = pa.k WHERE b.k <= 0	rows 0	bd
+SELECT * FROM pa FULL JOIN b ON b.k = pa.k WHERE b.k <= $1 | 0	rows 0	bd
+SELECT * FROM t RIGHT JOIN h ON h.k = t.k LEFT JOIN m ON m.k = h.k WHERE m.a <> 5	rows 24	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM t RIGHT JOIN h ON h.k = t.k LEFT JOIN m ON m.k = h.k WHERE m.a <> $1 | 5	rows 24	h0,h1,h2,m1,m2,m3,md,t1,t2,td,tn
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((t.k = ANY (ARRAY[3, 1]::int[]) AND s.a IN (3, 5, NULL)) AND s.k IN (NULL, NULL)) RETURNING t.tableoid::regclass::text, t.*	rows 0	sd1,sdd,t1,t2,u1,u2,ud
+UPDATE t SET v = t.v FROM u JOIN s ON s.k = u.k WHERE t.k = u.k AND ((t.k = ANY (ARRAY[3, 1]::int[]) AND s.a IN ($1, $2, $3)) AND s.k IN ($4, $5)) RETURNING t.tableoid::regclass::text, t.* | 3;5;\N;\N;\N	rows 0	sd1,sdd,t1,t2,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND (s.k <= 4 AND (t.k NOT IN (3, 0, 0) OR t.k >= 0)) RETURNING t.tableoid::regclass::text, t.*	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,u1,u2,ud
+DELETE FROM t USING u, s WHERE t.k = u.k AND (s.k <= $1 AND (t.k NOT IN ($2, $3, $4) OR t.k >= $5)) RETURNING t.tableoid::regclass::text, t.* | 4;3;0;0;0	rows 7	s11,s1d,s2,sd1,sdd,t1,t2,td,u1,u2,ud
+SELECT * FROM m JOIN t ON m.k = t.k WHERE m.a = ANY (ARRAY[5, 0, 2]::int[])	rows 10	m1,m2,m3,md,t1,t2,td,tn
+SELECT * FROM b LEFT JOIN nm ON b.k = nm.k WHERE (coalesce(b.k, nm.k) NOT IN (NULL) OR NOT (coalesce(nm.k, b.k) IN (2)))	rows 4	b1,b2,bd,nm1,nm2,nmd
+SELECT * FROM b LEFT JOIN nm ON b.k = nm.k WHERE (coalesce(b.k, nm.k) NOT IN ($1) OR NOT (coalesce(nm.k, b.k) IN ($2))) | \N;2	rows 4	b1,b2,bd,nm1,nm2,nmd
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND ((s.a <= 4 AND u.k = 5) OR s.k IS NOT NULL) RETURNING t.tableoid::regclass::text, t.*	rows 6	s11,s1d,t1,t2,td,tn,u1,u2,ud
+DELETE FROM t USING u LEFT JOIN s ON s.k = u.k AND s.a = 1 WHERE t.k = u.k AND ((s.a <= $1 AND u.k = $2) OR s.k IS NOT NULL) RETURNING t.tableoid::regclass::text, t.* | 4;5	rows 6	s11,s1d,t1,t2,td,tn,u1,u2,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND u.k >= 5	rows 1	h0,h1,h2,t1,t2,td,tn,ud
+SELECT * FROM t, h, u WHERE t.k = h.k AND h.k = u.k AND u.k >= $1 | 5	rows 1	h0,h1,h2,t1,t2,td,tn,ud
+UPDATE t SET k = NULL WHERE v IS DISTINCT FROM 1 RETURNING tableoid::regclass::text, k, v	rows 9	t1,t2,td,tn
+UPDATE t SET k = NULL WHERE v IS DISTINCT FROM $1 RETURNING tableoid::regclass::text, k, v | 1	rows 9	t1,t2,td,tn
+UPDATE s SET k = 0, a = NULL WHERE ((a > 3 OR s.k >= 3) AND k IN (1)) RETURNING tableoid::regclass::text, a, k, x	rows 0	s2,sd1
+UPDATE s SET k = 0, a = NULL WHERE ((a > $1 OR s.k >= $2) AND k IN ($3)) RETURNING tableoid::regclass::text, a, k, x | 3;3;1	rows 0	s2,sd1

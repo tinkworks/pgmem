@@ -460,7 +460,7 @@ impl<'a> Multi<'a> {
                     Expr::Array(items) => items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?,
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
-                        flatten(&pgmem_types::text::parse_array(s, &col.ty)?, &mut flat);
+                        flatten(&pgmem_types::text::parse_array(s, &col.ty.base())?, &mut flat);
                         flat.into_iter().map(|v| Fold::typed(col, v)).collect()
                     }
                     other => match self.fold.scalar(other)? {
