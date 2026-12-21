@@ -351,7 +351,7 @@ jobs:
         run: |
           name="pgmem-v$VERSION-$TARGET"
           mkdir -p "dist/$name"
-          cp LICENSE README.md CHANGELOG.md "dist/$name/"
+          cp LICENSE-FSL.md README.md CHANGELOG.md "dist/$name/"
           cd dist
           if [[ "$TARGET" == *windows* ]]; then
             cp "../target/$TARGET/release/pgmem.exe" "$name/"
