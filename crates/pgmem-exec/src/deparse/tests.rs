@@ -1019,3 +1019,68 @@ fn views_join_aliases() {
         ],
     );
 }
+
+#[test]
+fn regression_a_catalog_column_too_deep_to_deparse_is_54001_not_a_wrong_answer() {
+    // A catalog row whose expression ran out of stack while deparsing was left out (pg_attrdef),
+    // NULL (column_default) or empty (view and check definitions). The objects are made with
+    // the server's budget and read with smaller ones, down to where the deparser gives up.
+    use pgmem_types::stack;
+    std::thread::Builder::new()
+        .stack_size(stack::SERVER_THREAD_STACK)
+        .spawn(|| {
+            stack::set_budget(stack::SERVER_BUDGET);
+            let db = Arc::new(Database::new());
+            let mut session = Session::new(Arc::clone(&db), Arc::new(ServerClock::default()), "postgres", "postgres", 1);
+            let mut run = |sql: &str| -> SqlResult<Vec<Vec<pgmem_types::Value>>> {
+                let stmt = pgmem_parse::parse_one(sql).expect("parse");
+                Ok(session.execute(&stmt, &[], &[])?.rows)
+            };
+            let plus = vec!["1"; 1_500].join("+");
+            for ddl in [
+                format!("CREATE TABLE d (x int DEFAULT {plus})"),
+                format!("CREATE TABLE k (x int CHECK (x + {plus} > 0))"),
+                format!("CREATE VIEW v AS SELECT {plus} AS c"),
+                format!("CREATE MATERIALIZED VIEW m AS SELECT {plus} AS c"),
+                format!("CREATE INDEX ON d (({plus} + x))"),
+            ] {
+                run(&ddl).unwrap_or_else(|e| panic!("{}: {}", &ddl[..30], e.message));
+            }
+            use pgmem_types::Value::{Bool, Int8};
+            let queries = [
+                ("SELECT count(*) FROM pg_attrdef WHERE adrelid = 'd'::regclass", Int8(1)),
+                ("SELECT count(*) FROM information_schema.columns WHERE table_name = 'd' AND column_default IS NOT NULL", Int8(1)),
+                ("SELECT length(definition) > 0 FROM pg_views WHERE viewname = 'v'", Bool(true)),
+                ("SELECT length(view_definition) > 0 FROM information_schema.views WHERE table_name = 'v'", Bool(true)),
+                (
+                    "SELECT length(check_clause) > 0 FROM information_schema.check_constraints WHERE constraint_name = 'k_x_check'",
+                    Bool(true),
+                ),
+                ("SELECT length(definition) > 0 FROM pg_matviews WHERE matviewname = 'm'", Bool(true)),
+                ("SELECT length(indexdef) > 40 FROM pg_indexes WHERE tablename = 'd'", Bool(true)),
+                ("SELECT length(pg_get_indexdef(indexrelid)) > 40 FROM pg_index WHERE indrelid = 'd'::regclass", Bool(true)),
+                ("SELECT length(pg_get_viewdef('m')) > 0", Bool(true)),
+            ];
+            let mut refused = 0;
+            for budget in [16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20, stack::SERVER_BUDGET] {
+                for (sql, want) in &queries {
+                    let stmt = pgmem_parse::parse_one(sql).expect("parse");
+                    stack::set_budget(budget);
+                    let got = session.execute(&stmt, &[], &[]);
+                    stack::set_budget(stack::SERVER_BUDGET);
+                    match got {
+                        Ok(r) => assert_eq!(r.rows, vec![vec![want.clone()]], "{sql} with {budget} bytes"),
+                        Err(e) => {
+                            assert_eq!(e.code, "54001", "{sql} with {budget} bytes: {}", e.message);
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+            assert!(refused > 0, "no budget was small enough to refuse a deparse");
+            assert!(refused < 6 * queries.len(), "every budget refused");
+        })
+        .expect("spawn")
+        .join()
+        .expect("no stack overflow or failed assertion");
+}

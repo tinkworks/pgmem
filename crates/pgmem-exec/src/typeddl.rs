@@ -102,7 +102,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     let (default, typdefault) = match &cd.default {
         Some(d) => {
             validate_default(binder, d, &base, typmod)?;
-            let text = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, d).ok().flatten();
+            let text = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, d).or_else(too_deep_only)?;
             (Some(d.clone()), text)
         }
         // A domain over a domain starts with a copy of the base domain's default (DefineDomain
@@ -582,7 +582,7 @@ pub fn alter_domain(
         ir::AlterDomainAction::SetDefault(e) => {
             validate_default(binder, e, &base, -1)?;
             *default = Some(e.clone());
-            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, e).ok().flatten();
+            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, e).or_else(too_deep_only)?;
         }
         ir::AlterDomainAction::DropDefault => {
             *default = None;
@@ -903,4 +903,10 @@ pub(crate) fn drop_dependents(
         }
     }
     Ok(())
+}
+
+/// An error deparsing a stored text leaves the text out, except running out of stack: the
+/// statement fails with it, as in Postgres, rather than store a missing text.
+fn too_deep_only(e: SqlError) -> SqlResult<Option<String>> {
+    if e.code == code::STATEMENT_TOO_COMPLEX { Err(e) } else { Ok(None) }
 }

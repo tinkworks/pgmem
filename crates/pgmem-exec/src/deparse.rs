@@ -48,9 +48,10 @@ pub fn checked<T>(f: impl FnOnce() -> T) -> SqlResult<T> {
     guarded(|| Ok(f()))
 }
 
-/// Runs a deparse entry point: 54001 if any of it ran out of stack (see [`out_of_stack`]).
-/// Nested entry points pass the condition up.
-fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+/// Runs a deparse entry point, or code that calls entry points and may swallow their errors:
+/// 54001 if any of it ran out of stack (see [`out_of_stack`]). Nested entry points pass the
+/// condition up.
+pub(crate) fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
     let outer = TOO_DEEP.with(|t| t.replace(false));
     let r = f();
     let deep = TOO_DEEP.with(|t| t.replace(outer || t.get()));
@@ -364,12 +365,23 @@ pub fn relation_name(catalog: &Catalog, schema: &str, name: &str) -> String {
 }
 
 pub fn deparse_view(catalog: &Catalog, view: &ViewDef) -> SqlResult<String> {
+    deparse_view_query(catalog, &view.query, &view.columns, &view.search_path)
+}
+
+/// A materialized view's query as `pg_get_viewdef` prints it; `None` for other tables.
+pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<String>> {
+    let mv = table.matview.as_ref()?;
+    let columns: Vec<String> = table.live_columns().map(|(_, c)| c.name.clone()).collect();
+    Some(deparse_view_query(catalog, &mv.query, &columns, &mv.search_path))
+}
+
+fn deparse_view_query(catalog: &Catalog, query: &ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
         let display_path = Some(pgmem_types::context::search_path().entries);
         let mut a = Analyzer { catalog, levels: Vec::new(), display_path };
-        let q = pgmem_types::context::with_search_path(&view.search_path, || a.query(&view.query, false));
-        let mut p = Printer::new(q.varprefix, catalog, Some(&view.search_path));
-        p.query_def(&q, Some(&view.columns), true, 0);
+        let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
+        let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
+        p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
         Ok(p.buf)
     })

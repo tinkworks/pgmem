@@ -38,17 +38,6 @@ pub(crate) fn max_expr_depth() -> usize {
 
 thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
-    /// The deepest [`DEPTH`] since [`reset_deepest`].
-    static DEEPEST: Cell<usize> = const { Cell::new(0) };
-}
-
-pub(crate) fn reset_deepest() {
-    DEEPEST.with(|d| d.set(0));
-}
-
-/// How deep the statements lowered since [`reset_deepest`] nest.
-pub(crate) fn deepest() -> usize {
-    DEEPEST.with(Cell::get)
 }
 
 /// Counts `levels` of nesting until dropped; errors past [`max_expr_depth`] or when the stack
@@ -62,7 +51,6 @@ impl Deeper {
             d.set(n);
             n
         });
-        DEEPEST.with(|d| d.set(d.get().max(depth)));
         let guard = Deeper(levels);
         if depth > max_expr_depth() {
             return Err(stack::depth_error());

@@ -47,6 +47,15 @@ impl PartialEq for VirtualRows {
     }
 }
 
+impl VirtualRows {
+    /// The relation's rows. A catalog row that deparses an expression too deep for the stack
+    /// fails the query with 54001 (as ruleutils' `check_stack_depth` does) rather than giving a
+    /// missing row, a NULL or an empty text in its place.
+    pub fn compute(&self, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+        crate::deparse::guarded(|| (self.rows)(ctx))
+    }
+}
+
 impl fmt::Debug for VirtualRows {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VirtualRows")

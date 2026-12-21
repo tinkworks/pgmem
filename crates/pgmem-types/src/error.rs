@@ -464,6 +464,7 @@ pub mod code {
     pub const UNDEFINED_FILE: &str = "58P01";
     pub const IO_ERROR: &str = "58030";
     pub const INTERNAL_ERROR: &str = "XX000";
+    pub const INSUFFICIENT_RESOURCES: &str = "53000";
 }
 
 #[cfg(test)]

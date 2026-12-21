@@ -184,24 +184,37 @@ fn regression_deparsing_a_deep_stored_tree_on_a_small_stack_is_not_a_crash() {
         let e = server.embedded();
         on_thread(2, move || {
             let mut s = e.session();
-            for q in [
-                "select length(pg_get_viewdef('v'))",
-                "select length(pg_get_viewdef('v'::regclass::oid))",
-                "select length(pg_get_expr(adbin, adrelid)) from pg_attrdef where adrelid = 'd'::regclass",
-                "select length(pg_get_constraintdef(oid)) from pg_constraint where conrelid = 'k'::regclass and contype = 'c'",
-                "select count(*) from information_schema.columns where column_default is not null",
-                "select count(*) from information_schema.views where table_name = 'v'",
-                "select count(*) from information_schema.check_constraints",
-                "select count(*) from pg_views where viewname = 'v'",
-                "select c from v",
-                "insert into d default values",
-                "insert into k values (1)",
-                "insert into j (y) values (1)",
-                "select sf()",
-                "drop view v",
-                "drop table d, k, j",
-                "drop function sf()",
+            // A catalog column is right or the query fails with 54001: an empty definition or
+            // a missing default would read as a clean answer.
+            let t = "t".to_owned();
+            for (q, want) in [
+                ("select length(pg_get_viewdef('v')) > 0", t.clone()),
+                ("select length(pg_get_viewdef('v'::regclass::oid)) > 0", t.clone()),
+                ("select count(*) from pg_attrdef where adrelid = 'd'::regclass", "1".into()),
+                ("select length(pg_get_expr(adbin, adrelid)) > 0 from pg_attrdef where adrelid = 'd'::regclass", t.clone()),
+                (
+                    "select length(pg_get_constraintdef(oid)) > 0 from pg_constraint where conrelid = 'k'::regclass and contype = 'c'",
+                    t.clone(),
+                ),
+                ("select count(*) from information_schema.columns where table_name = 'd' and column_default is not null", "1".into()),
+                ("select length(view_definition) > 0 from information_schema.views where table_name = 'v'", t.clone()),
+                (
+                    "select length(check_clause) > 0 from information_schema.check_constraints where constraint_name = 'k_x_check'",
+                    t.clone(),
+                ),
+                ("select length(definition) > 0 from pg_views where viewname = 'v'", t.clone()),
+                ("select c from v", n.to_string()),
+                ("insert into d default values returning x", n.to_string()),
+                ("insert into k values (1) returning x", "1".into()),
+                ("insert into j (y) values (1) returning x", (n + 1).to_string()),
+                ("select sf()", n.to_string()),
             ] {
+                match s.query(q) {
+                    Ok(o) => assert_eq!(o.rows, vec![vec![Some(want)]], "{n}: {q}"),
+                    Err(err) => assert_eq!((err.code(), err.message()), ("54001", "stack depth limit exceeded"), "{n}: {q}"),
+                }
+            }
+            for q in ["drop view v", "drop table d, k, j", "drop function sf()"] {
                 if let Err(err) = s.query(q) {
                     assert_eq!((err.code(), err.message()), ("54001", "stack depth limit exceeded"), "{n}: {q}");
                 }
@@ -225,4 +238,125 @@ fn regression_an_operand_of_a_long_and_chain_keeps_its_error_position() {
             assert_eq!(position, Some(postgres::error::ErrorPosition::Original(at)), "{n} terms of{op}");
         }
     }
+}
+
+/// What a query answers on an Embedded session, or its SQLSTATE.
+fn answer(s: &mut pgmem::EmbeddedSession, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    s.query(sql).map(|o| o.rows).map_err(|e| e.code().to_owned())
+}
+
+#[test]
+fn regression_stored_and_indirect_expressions_answer_as_deep_as_on_a_server() {
+    // The statement's own text is shallow, the expression it runs is not: these ran on the
+    // caller's thread with the small budget and failed with 54001 where main answered.
+    for mib in [2, 8] {
+        on_thread(mib, move || {
+            let mut s = Embedded::new().session();
+            for n in [40, 65, 300, 600] {
+                let plus = chain("1", "+", n);
+                let ones = "+ 1 ".repeat(n);
+                s.execute_batch(&format!(
+                    "drop view if exists v; drop table if exists d, k; drop function if exists sf(), pf(); deallocate all;
+                     create view v as select {plus} as c;
+                     create table d (x int default {plus});
+                     create table k (x int check (x {ones} > 0));
+                     create function sf() returns int language sql as $$select {plus}$$;
+                     create function pf() returns int language plpgsql as $$begin return {plus}; end$$;
+                     prepare p as select {plus}"
+                ))
+                .into_iter()
+                .for_each(|r| assert_eq!(r.err().map(|e| e.to_string()), None, "{n} terms on {mib} MiB"));
+                let sum = Ok(vec![vec![Some(n.to_string())]]);
+                for q in ["select c from v", "insert into d default values returning x", "select sf()", "select pf()", "execute p"] {
+                    assert_eq!(answer(&mut s, q), sum, "{q}: {n} terms on {mib} MiB");
+                }
+                assert_eq!(answer(&mut s, "insert into k values (1) returning x"), Ok(vec![vec![Some("1".into())]]), "{n} on {mib} MiB");
+                assert_eq!(answer(&mut s, &format!("do $$begin perform {plus}; end$$")), Ok(vec![]), "do: {n} on {mib} MiB");
+            }
+        });
+    }
+}
+
+#[test]
+fn regression_altering_an_object_with_a_deep_stored_tree_is_not_a_crash() {
+    // A release build makes these objects at 6,000 terms; ALTER TABLE, ALTER VIEW, LIKE and
+    // pg_get_viewdef on the materialized view cloned the tree on a 2 MiB thread and aborted.
+    on_thread(2, || {
+        let e = Embedded::new();
+        let mut s = e.session();
+        let mut made = Vec::new();
+        for n in [1_500, 6_000] {
+            let plus = chain("1", "+", n);
+            let created = s.execute_batch(&format!(
+                "drop view if exists v, v2; drop materialized view if exists m; drop table if exists d, d3;
+                 create table d (x int default {plus}, z int check (z {} > 0));
+                 create view v as select {plus} as c;
+                 create materialized view m as select {plus} as c",
+                "+ 1 ".repeat(n)
+            ));
+            if let Some(Err(e)) = created.last() {
+                assert_eq!(e.code(), "54001", "{n}: {e}");
+                continue;
+            }
+            made.push(n);
+            for q in [
+                "alter table d add column y int",
+                "alter table d alter column y set default 1",
+                "alter table d alter column y drop default",
+                "alter table d rename column y to w",
+                "alter table d rename to d2",
+                "alter table d2 rename to d",
+                "begin; alter table d drop column w; rollback",
+                "alter view v rename to v2",
+                "create table d3 (like d including defaults including constraints)",
+                "select length(pg_get_viewdef('m')) > 0",
+                "select length(pg_get_viewdef('v2')) > 0",
+                "select length(definition) > 0 from pg_matviews where matviewname = 'm'",
+                "select count(*) > 0 from pg_rewrite where ev_class = 'm'::regclass",
+            ] {
+                if let Err(e) = s.query(q) {
+                    assert_eq!(e.code(), "54001", "{n}: {q}: {e}");
+                }
+            }
+            assert_eq!(answer(&mut s, "select 1"), Ok(vec![vec![Some("1".into())]]));
+        }
+        assert!(made.contains(&1_500), "{made:?}");
+        // The database, with its deep trees, is dropped here, on the small stack.
+        drop(s);
+        drop(e);
+    });
+}
+
+#[test]
+fn regression_nested_parentheses_and_subqueries_parse_on_a_small_stack() {
+    // sqlparser recurses for each level with large frames in a debug build: 18 nested
+    // subqueries and 22 parentheses aborted on a 2 MiB thread, 45 casts of parentheses on 8 MiB.
+    on_thread(2, || {
+        let mut s = Embedded::new().session();
+        let rep = |s: &str, n: usize| s.repeat(n);
+        for n in [18, 22, 25, 45] {
+            let one = Ok(vec![vec![Some("1".to_owned())]]);
+            // sqlparser's recursion limit refuses 25 nested subqueries or infix parentheses, on
+            // any stack.
+            let limited = [format!("select {}1{}", rep("(select ", n), rep(")", n)), format!("select {}1{}", rep("(1*", n), rep(")", n))];
+            for sql in limited.into_iter().filter(|_| n < 25).chain([
+                format!("select {}1{}", rep("abs(", n), rep(")", n)),
+                format!("select {}1{}", rep("case when true then ", n), rep(" end", n)),
+                format!("select {}1{}", rep("coalesce(null, ", n), rep(")", n)),
+                format!("select {}1{}", rep("(", n), rep(")::int", n)),
+                format!("select array_length({}1{}, 1)", rep("array[", n), rep("]", n)),
+            ]) {
+                assert_eq!(answer(&mut s, &sql), one, "{n}: {}", &sql[..40]);
+            }
+            let not = if n % 2 == 0 { "t" } else { "f" };
+            assert_eq!(answer(&mut s, &format!("select {}true", rep("not ", n))), Ok(vec![vec![Some(not.into())]]), "not {n}");
+        }
+        // Deeper than sqlparser's recursion limit: an error, not an abort.
+        for n in [60, 500] {
+            for sql in [format!("select {}1{}", rep("(select ", n), rep(")", n)), format!("select {}1{}", rep("abs(", n), rep(")", n))] {
+                let code = answer(&mut s, &sql).expect_err("too deep");
+                assert!(["54001", "42601"].contains(&code.as_str()), "{n}: {code}");
+            }
+        }
+    });
 }
