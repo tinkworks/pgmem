@@ -131,33 +131,42 @@ at COMMIT with `40001` instead of waiting.
   and has no pruning of its own, but `partition_prune` decides the partitions to lock (and
   the partitions `UPDATE` and `DELETE` run on) as the planner prunes them. Each table of a
   FROM list, and the target and `FROM` / `USING` tables of `UPDATE` / `DELETE`, is pruned by
-  what Postgres puts in its `baserestrictinfo`: the WHERE clause (on the nullable side of an
-  outer join only its conjuncts without `IS NULL`, which make the join an inner one), inner
-  join ON conditions and an outer join's ON condition for its nullable side; conditions on
-  other tables reach every partition. `partition_prune::steps` follows `gen_partprune_steps`
-  / `get_matching_partitions` for a single-column list or range level: the key space is cut
-  into cells (list values, spans between range bounds, NULL); `=`, `<>` (list levels), `<`,
-  `<=`, `>`, `>=`, `IN`, `NOT IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL` reach
-  cells, `AND` intersects, `OR` unites, `NOT` is pushed in as `negate_clause` does, NULL
-  reaches nothing, and the default partition is reached by uncovered spans, list values no
-  partition holds, NULL without a partition for it, and every range or `<>` on a list level.
-  Constants and the values bound for the execution count alike (the binder gets the values
-  with the locker), as Postgres plans a custom plan with them as constants before it locks
-  partitions, and folding fails as Postgres' does (`22003`). Hash and multi-column levels
-  keep the partitions INSERT would route `=` / `IN` values of every key column to. Leaving a
-  partition out is safe because no row of it can satisfy the conditions; the
-  `partition_pruning_oracle` test compares generated clauses' rows and locks to check it. An
-  `UPDATE` that moves a row locks the partition it routes the row to, with the partitioned
-  tables on the way (`ExecFindPartition`). Under `plan_cache_mode = force_generic_plan` the
-  binder gets no values and every partition a parameter decides is locked, as a generic
-  plan's `AcquireExecutorLocks` does. Postgres' auto mode also tries a generic plan on a
-  prepared statement's sixth execution (and keeps it when cheaper); pgmem has no plan cache
-  and keeps pruning. Everything else locks all partitions: other functions, subqueries,
-  conditions that join tables (Postgres derives `u.k = 2` from `t.k = u.k AND t.k = 2`
-  through equivalence classes; pgmem does not), inequalities on hash and multi-column keys,
-  expression keys, other key types, no WHERE. So a statement that Postgres prunes by other
-  means waits for DDL on a partition it cannot read (a known difference, #414); a wait on a
-  partition the statement can read is right and pinned.
+  what Postgres puts in its `baserestrictinfo` before `add_other_rels_to_query` expands
+  partitions (`partition_prune::joins`): outer joins a strict condition above them rejects
+  NULLs for become inner joins (`reduce_outer_joins`); WHERE and inner join conditions
+  restrict the tables of their join domain, an outer join's ON condition its nullable side
+  when it names only that side; a condition without columns after folding restricts a table
+  only when the query reads that table alone; and equivalence classes give every member
+  `member = constant`, also through an outer join's `outer = inner` to the nullable side and
+  through a `FULL JOIN ... USING` merged column to both (`reconsider_outer_join_clauses`).
+  Column references are resolved through aliases and USING merges first.
+  `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
+  single-column list or range level: the key space is cut into cells (list values, spans
+  between range bounds, NULL); `=`, `<>` (list levels), `<`, `<=`, `>`, `>=`, `IN`, `NOT
+  IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL` reach cells, `AND` intersects,
+  `OR` unites, `NOT` is pushed in as `negate_clause` does, NULL reaches nothing, and the
+  default partition is reached by uncovered spans, list values no partition holds, NULL
+  without a partition for it, and every range or `<>` on a list level.
+  `partition_prune::multi` ports the steps for hash levels (`=` or `IS NULL` on every key
+  column) and range keys of several columns (a prefix, `get_matching_range_bounds` with its
+  partial-key comparisons). Constants and the values bound for the execution count alike
+  (the binder gets the values with the locker), as Postgres plans a custom plan with them as
+  constants before it locks partitions, and folding fails as Postgres' does (`22003`), on
+  the levels below a partition left out too. Leaving a partition out is safe because no row
+  of it can satisfy the conditions; the `partition_pruning_oracle` test compares generated
+  clauses' rows and locks to check it, and for joins empties each partition to see which
+  ones a result depends on. An `UPDATE` that moves a row locks the partition it routes the
+  row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
+  every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
+  force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
+  `choose_custom_plan` plans one to compare costs; pgmem has no cost model and then goes
+  back to custom plans, as Postgres does when the generic plan costs more (tables without
+  statistics). Postgres also removes useless outer joins and self-joins on unique keys
+  before it expands partitions, and folds immutable functions other than integer `+`, `-`,
+  `*` and casts; pgmem locks every partition there, and for expression keys, other key types
+  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  partition it cannot read (a known difference, #414); a wait on a partition the statement
+  can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
   a statement wait that does not there. `INSERT` locks the table, not the partition it routes

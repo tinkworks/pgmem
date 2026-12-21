@@ -24,7 +24,7 @@ use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Op {
+pub(super) enum Op {
     Eq,
     Ne,
     Lt,
@@ -34,7 +34,7 @@ enum Op {
 }
 
 impl Op {
-    fn parse(op: &str) -> Option<Op> {
+    pub(super) fn parse(op: &str) -> Option<Op> {
         Some(match op {
             "=" => Op::Eq,
             "<>" | "!=" => Op::Ne,
@@ -47,7 +47,7 @@ impl Op {
     }
 
     /// The operator with its operands swapped (`2 < k` is `k > 2`).
-    fn commuted(self) -> Op {
+    pub(super) fn commuted(self) -> Op {
         match self {
             Op::Eq | Op::Ne => self,
             Op::Lt => Op::Gt,
@@ -58,7 +58,7 @@ impl Op {
     }
 
     /// The negator (`NOT k < 2` is `k >= 2`).
-    fn negated(self) -> Op {
+    pub(super) fn negated(self) -> Op {
         match self {
             Op::Eq => Op::Ne,
             Op::Ne => Op::Eq,
@@ -94,22 +94,41 @@ struct Hit {
 
 /// A value a comparison is made with: known (of the key's type), NULL, or not known before the
 /// statement runs.
-enum Operand {
+pub(super) enum Operand {
     Value(Value),
     Null,
     Unknown,
 }
 
 pub(super) struct Level<'a> {
-    catalog: &'a Catalog,
+    fold: Fold<'a>,
     qualifier: &'a str,
     col: &'a ColumnDef,
-    params: &'a [Value],
     cells: Cells,
     default: Option<usize>,
 }
 
-fn cmp(a: &Value, b: &Value) -> Ordering {
+/// Folds constant expressions as the planner does (`eval_const_expressions`), with the values
+/// bound for the execution.
+#[derive(Clone, Copy)]
+pub(super) struct Fold<'a> {
+    pub(super) catalog: &'a Catalog,
+    pub(super) params: &'a [Value],
+}
+
+/// Whether `e` names column `col` of the table read as `qualifier`.
+pub(super) fn names(e: &Expr, qualifier: &str, col: &ColumnDef) -> bool {
+    match e {
+        Expr::Column(path) => match path.as_slice() {
+            [name] => *name == col.name,
+            [q, name] => q == qualifier && *name == col.name,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub(super) fn cmp(a: &Value, b: &Value) -> Ordering {
     compare_values(a, b).unwrap_or(Ordering::Equal)
 }
 
@@ -193,7 +212,7 @@ impl<'a> Level<'a> {
             PartitionStrategy::Range => range_cells(bounds)?,
             PartitionStrategy::Hash => return None,
         };
-        Some(Level { catalog, qualifier, col, params, cells, default })
+        Some(Level { fold: Fold { catalog, params }, qualifier, col, cells, default })
     }
 
     /// The partitions (indexes) rows satisfying `selection` can be in.
@@ -239,19 +258,19 @@ impl<'a> Level<'a> {
     }
 
     fn is_key(&self, e: &Expr) -> bool {
-        match e {
-            Expr::Column(path) => match path.as_slice() {
-                [name] => *name == self.col.name,
-                [q, name] => q == self.qualifier && *name == self.col.name,
-                _ => false,
-            },
-            _ => false,
-        }
+        names(e, self.qualifier, self.col)
     }
 
     /// What a clause reaches (None: every partition), or with `neg` what its negation reaches.
     /// Both sides of `AND` and `OR` are folded, as the planner folds the whole clause.
     fn clause(&self, e: &Expr, neg: bool) -> SqlResult<Option<Hit>> {
+        // A constant clause: NULL or false reaches nothing (a contradiction), true everything.
+        if let Some(t) = self.fold.truth(e)? {
+            return Ok(match t {
+                Some(t) if t != neg => None,
+                _ => Some(self.nothing()),
+            });
+        }
         Ok(match e {
             Expr::And(a, b) | Expr::Or(a, b) => {
                 let (x, y) = (self.clause(a, neg)?, self.clause(b, neg)?);
@@ -300,7 +319,7 @@ impl<'a> Level<'a> {
                         flatten(&pgmem_types::text::parse_array(s, &self.col.ty)?, &mut flat);
                         flat.into_iter().map(|v| self.typed(v)).collect()
                     }
-                    other => match self.scalar(other)? {
+                    other => match self.fold.scalar(other)? {
                         None => return Ok(None),
                         Some(Value::Null) => return Ok(Some(self.nothing())),
                         Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
@@ -408,29 +427,68 @@ impl<'a> Level<'a> {
         })
     }
 
-    /// The value an expression compares the key with.
     fn operand(&self, e: &Expr) -> SqlResult<Operand> {
-        if let Some(v) = constant(self.col, e) {
+        self.fold.operand(self.col, e)
+    }
+
+    fn typed(&self, v: Value) -> Operand {
+        Fold::typed(self.col, v)
+    }
+}
+
+impl Fold<'_> {
+    /// The value of a clause that folds to a constant (`NULL`, `1 = 0`, `v > NULL`): Some(None)
+    /// for NULL, None when it is not constant.
+    pub(super) fn truth(&self, e: &Expr) -> SqlResult<Option<Option<bool>>> {
+        if super::joins::folds_to_null(e) {
+            return Ok(Some(None));
+        }
+        Ok(match e {
+            Expr::Literal(Literal::Bool(b)) => Some(Some(*b)),
+            Expr::Binary { op, left, right } => match Op::parse(op) {
+                Some(op) => match (self.scalar(left)?, self.scalar(right)?) {
+                    (Some(a), Some(b)) if a.is_null() || b.is_null() => Some(None),
+                    (Some(a), Some(b)) => compare_values(&a, &b).ok().map(|c| {
+                        Some(match op {
+                            Op::Eq => c == Ordering::Equal,
+                            Op::Ne => c != Ordering::Equal,
+                            Op::Lt => c == Ordering::Less,
+                            Op::Le => c != Ordering::Greater,
+                            Op::Gt => c == Ordering::Greater,
+                            Op::Ge => c != Ordering::Less,
+                        })
+                    }),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// The value an expression compares key column `col` with.
+    pub(super) fn operand(&self, col: &ColumnDef, e: &Expr) -> SqlResult<Operand> {
+        if let Some(v) = constant(col, e) {
             return Ok(Operand::Value(v));
         }
         Ok(match self.scalar(e)? {
-            Some(v) => self.typed(v),
+            Some(v) => Self::typed(col, v),
             None => Operand::Unknown,
         })
     }
 
-    fn typed(&self, v: Value) -> Operand {
+    pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
         if v.is_null() {
             return Operand::Null;
         }
-        key_value(self.col, v).map_or(Operand::Unknown, Operand::Value)
+        key_value(col, v).map_or(Operand::Unknown, Operand::Value)
     }
 
     /// An expression of constants and bound parameters as a value, as the planner folds it:
     /// literals, casts to integer, text and date types and their arrays, `ARRAY[...]`, unary
     /// minus, `+`, `-` and `*` on integers (typed as PostgreSQL types them, with its overflow
     /// errors). NULL propagates (the operators are strict). None for anything else.
-    fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
+    pub(super) fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
         Ok(match e {
             Expr::Param(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned(),
             Expr::Literal(Literal::Null) => Some(Value::Null),
@@ -521,7 +579,7 @@ fn or(mut x: Hit, y: &Hit) -> Hit {
     x
 }
 
-fn flatten(items: &[Value], out: &mut Vec<Value>) {
+pub(super) fn flatten(items: &[Value], out: &mut Vec<Value>) {
     for v in items {
         match v {
             Value::Array(inner) | Value::BoundedArray(_, inner) => flatten(inner, out),

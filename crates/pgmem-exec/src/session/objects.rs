@@ -132,6 +132,7 @@ impl Session {
             text: text.to_owned(),
             from_sql: false,
             prepare_time: self.clock.now_micros(),
+            plans: std::sync::Arc::default(),
         });
         self.prepared.insert(name.to_owned(), Arc::clone(&p));
         Ok(p)
@@ -185,6 +186,7 @@ impl Session {
             text: p.text.clone(),
             from_sql: true,
             prepare_time: self.clock.now_micros(),
+            plans: std::sync::Arc::default(),
         };
         self.prepared.insert(p.name.clone(), Arc::new(prepared));
         Ok(tag("PREPARE"))
@@ -203,6 +205,29 @@ impl Session {
         }
     }
 
+    /// The plan an execution of `p` with `params` gets, as `choose_custom_plan` (plancache.c)
+    /// picks it: with `plan_cache_mode = auto`, custom plans for the first five executions
+    /// with parameters, then on the sixth a generic plan is planned (which opens every
+    /// partition the parameters could reach) and compared by cost. pgmem has no cost model
+    /// and keeps custom plans after that, as PostgreSQL does for tables without statistics
+    /// (a generic plan scans every partition, a custom plan only those it keeps). The next
+    /// statement run binds as the chosen plan locks; `force_generic_plan` is handled there.
+    pub fn choose_plan(&mut self, p: &PreparedStatement, params: &[Value]) {
+        let auto = self.env().setting("plan_cache_mode").is_none_or(|m| m.eq_ignore_ascii_case("auto"));
+        if params.is_empty()
+            || !auto
+            || !matches!(p.stmt, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))
+        {
+            return;
+        }
+        let mut plans = p.plans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.0 >= 5 && !plans.1 {
+            plans.1 = true;
+            self.generic_plan = true;
+        }
+        plans.0 = plans.0.saturating_add(1);
+    }
+
     /// SQL `EXECUTE name (args)`: the arguments are coerced to the parameter types by
     /// assignment rules, then the statement runs with them.
     pub(super) fn execute_prepared(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<QueryResult> {
@@ -215,7 +240,10 @@ impl Session {
             )));
         }
         let values = self.eval_args(args, &p.param_types)?;
-        let mut r = self.run_in_txn(&p.stmt, &p.param_types, &values)?;
+        self.choose_plan(&p, &values);
+        let r = self.run_in_txn(&p.stmt, &p.param_types, &values);
+        self.generic_plan = false;
+        let mut r = r?;
         if let Statement::Query(_) = p.stmt {
             r.tag = format!("SELECT {}", r.rows.len());
         }

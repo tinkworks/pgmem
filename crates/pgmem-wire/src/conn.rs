@@ -622,6 +622,7 @@ impl Conn {
             {
                 self.session.begin_pipeline();
                 self.session.set_query_text(&portal.stmt.text);
+                self.session.choose_plan(&portal.stmt, &portal.params);
                 let res = self.session.execute(&portal.stmt.stmt, &portal.stmt.param_types, &portal.params)?;
                 self.send_result_preamble(&res);
                 portal.result = Some(res);
