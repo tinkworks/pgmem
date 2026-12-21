@@ -291,6 +291,15 @@ jobs:
           plan pick --commits "$RUNNER_TEMP/c" --highest "$top"
           [[ "$(field mode)" == release ]] || { echo "::error::under the lock: $(field why)"; exit 1; }
 
+      # C's CHANGELOG.md, before the tag: the bump pull request's `cut` needs an Unreleased section it can fold in.
+      # C is checked out; release-plan is main's pin.
+      - name: Check the changelog
+        env:
+          PLAN: ${{ steps.plan.outputs.bin }}
+        run: |
+          set -euo pipefail
+          "$PLAN" changelog check
+
       # On any failure in this job: this run's lock goes when `lock` says so (no tag of C's version, or one that
       # names another run with main past it). A tag that names this run keeps it, for the next dispatch to finish.
       - name: Unlock
