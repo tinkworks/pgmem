@@ -874,6 +874,21 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Whether two constants of class `k` differ as values of its type, as
+    /// `process_implied_equality` folds their `c1 = c2` to false. False when it cannot tell:
+    /// members of different types, or a type or value [`super::typed_constant`] does not take.
+    fn constants_differ(&self, k: &Class) -> bool {
+        let mut types = k.members.iter().map(|m| self.member_type(m));
+        let Some(Some(ty)) = types.next() else { return false };
+        if k.consts.len() < 2 || !types.all(|t| t.as_ref() == Some(&ty)) {
+            return false;
+        }
+        let Some(values) = k.consts.iter().map(|c| super::typed_constant(&ty, c, self.params)).collect::<Option<Vec<Value>>>() else {
+            return false;
+        };
+        values.windows(2).any(|w| super::steps::cmp(&w[0], &w[1]) != std::cmp::Ordering::Equal)
+    }
+
     /// Each table's conditions: those of its domain, and `column = constant` of its classes.
     fn hints(&self, single: bool) -> Vec<PruneHint> {
         let mut out = Vec::new();
@@ -885,21 +900,22 @@ impl<'a> Planner<'a> {
                 self.pushed.iter().filter(|p| p.domain == leaf.domain && (!var_free(&p.e) || p.var_free)).map(|p| p.e.clone()).collect();
             for k in self.classes.iter().filter(|k| k.domain == leaf.domain) {
                 let Some(c) = self.constant_of(k.domain, &k.members[0]) else { continue };
+                // Two constants: PostgreSQL adds `c1 = c2` with the class's operator, which
+                // restricts the table when the query reads it alone. Each constant then
+                // restricts the members as the column's type (`steps` coerces it to the key's
+                // type and compares it so: `k = '1' AND k = '01'` on an int key is `k = 1`).
+                let consts: Vec<&Expr> = if single { k.consts.iter().collect() } else { vec![&c] };
                 for m in &k.members {
-                    if let Member::Col(l, col) = m
+                    if let Member::Col(l, _) = m
                         && *l == i
                     {
-                        quals.push(Expr::Binary { op: "=".into(), left: Box::new(self.expr_of(m)), right: Box::new(c.clone()) });
-                        let _ = col;
+                        for x in &consts {
+                            quals.push(Expr::Binary { op: "=".into(), left: Box::new(self.expr_of(m)), right: Box::new((*x).clone()) });
+                        }
                     }
                 }
-                // Two constants: `c1 = c2` restricts the table when the query reads it alone.
-                if single {
-                    quals.extend(k.consts.iter().filter(|x| **x != c).map(|x| Expr::Binary {
-                        op: "=".into(),
-                        left: Box::new(x.clone()),
-                        right: Box::new(c.clone()),
-                    }));
+                if single && self.constants_differ(k) {
+                    quals.push(Expr::Literal(Literal::Bool(false)));
                 }
             }
             if let Some(selection) = quals.into_iter().reduce(|a, b| Expr::And(Box::new(a), Box::new(b))) {

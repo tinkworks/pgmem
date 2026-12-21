@@ -683,6 +683,14 @@ fn run_raw(c: &mut Client, s: &Stmt) -> RawRows {
     Ok(out)
 }
 
+/// Runs `s` with `enable_partition_pruning` off, in a transaction it rolls back.
+fn unpruned(c: &mut Client, s: &Stmt) -> RawRows {
+    c.batch_execute("BEGIN; SET LOCAL enable_partition_pruning = off").expect("BEGIN");
+    let rows = run_raw(c, s);
+    c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    rows
+}
+
 /// Runs `s` in a transaction it rolls back: its result and the leaves of `f` it locked.
 fn observe(c: &mut Client, f: &Fixture, s: &Stmt) -> (RawRows, Seen) {
     c.batch_execute("BEGIN").expect("BEGIN");
@@ -735,6 +743,12 @@ fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::B
     for s in stmts {
         let key = s.key();
         let (rows, seen) = observe(&mut c, f, s);
+        // A missing lock never changes rows: the statement gives what it gives with no
+        // partition pruned (an UPDATE or DELETE runs only on the partitions it locks).
+        let unpruned = unpruned(&mut c, s);
+        if unpruned != rows {
+            failures.push(format!("{key}: pruned {rows:?}, with enable_partition_pruning off {unpruned:?}"));
+        }
         let Some(theirs) = pg.get(&key) else {
             failures.push(format!("{key}: not in the snapshot (run the test on postgres:18)"));
             continue;
@@ -846,7 +860,9 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// The reviews' tables: list tables over int (`t`, `q`, `r`), bigint (`b`), smallint (`g`),
 /// text (`s`) and varchar (`v`, `w`) with partitions `1` and `2` (`'a'` and `'b'`) and a
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
-/// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE.
+/// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
+/// list tables over numeric (`kn`), date (`kt`) and a domain over int (`km`), and `sp` by list
+/// with a sub-partition by range.
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -892,7 +908,21 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE rg1 PARTITION OF rg FOR VALUES FROM (MINVALUE) TO (10); \
         CREATE TABLE rg2 PARTITION OF rg FOR VALUES FROM (10) TO (20); \
         CREATE TABLE rg3 PARTITION OF rg FOR VALUES FROM (20) TO (MAXVALUE); \
-        INSERT INTO rg VALUES (5, 5), (15, 15), (25, 25)",
+        INSERT INTO rg VALUES (5, 5), (15, 15), (25, 25); \
+        CREATE TABLE kn (k numeric, v int) PARTITION BY LIST (k); CREATE TABLE kn1 PARTITION OF kn FOR VALUES IN (1); \
+        CREATE TABLE kn2 PARTITION OF kn FOR VALUES IN (2); CREATE TABLE knd PARTITION OF kn DEFAULT; \
+        INSERT INTO kn VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE kt (k date, v int) PARTITION BY LIST (k); CREATE TABLE kt1 PARTITION OF kt FOR VALUES IN ('2020-01-01'); \
+        CREATE TABLE kt2 PARTITION OF kt FOR VALUES IN ('2021-01-01'); CREATE TABLE ktd PARTITION OF kt DEFAULT; \
+        INSERT INTO kt VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE km (k dint, v int) PARTITION BY LIST (k); CREATE TABLE km1 PARTITION OF km FOR VALUES IN (1); \
+        CREATE TABLE km2 PARTITION OF km FOR VALUES IN (2); CREATE TABLE kmd PARTITION OF km DEFAULT; \
+        INSERT INTO km VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE sp (a int, k int) PARTITION BY LIST (a); \
+        CREATE TABLE sp1 PARTITION OF sp FOR VALUES IN (1) PARTITION BY RANGE (k); \
+        CREATE TABLE sp11 PARTITION OF sp1 FOR VALUES FROM (MINVALUE) TO (3); CREATE TABLE sp1d PARTITION OF sp1 DEFAULT; \
+        CREATE TABLE sp2 PARTITION OF sp FOR VALUES IN (2); CREATE TABLE spd PARTITION OF sp DEFAULT; \
+        INSERT INTO sp SELECT a, k FROM (VALUES (1), (2), (3), (NULL)) x(a), (VALUES (1), (5), (NULL)) y(k)",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -927,6 +957,19 @@ const SHAPES: Fixture = Fixture {
         ("rg1", "rg"),
         ("rg2", "rg"),
         ("rg3", "rg"),
+        ("kn1", "kn"),
+        ("kn2", "kn"),
+        ("knd", "kn"),
+        ("kt1", "kt"),
+        ("kt2", "kt"),
+        ("ktd", "kt"),
+        ("km1", "km"),
+        ("km2", "km"),
+        ("kmd", "km"),
+        ("sp11", "sp"),
+        ("sp1d", "sp"),
+        ("sp2", "sp"),
+        ("spd", "sp"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),
@@ -1339,4 +1382,98 @@ fn generated_statements() -> Vec<Stmt> {
 #[test]
 fn partition_locks_match_postgres_on_generated_joins() {
     differential(&JOINS, &generated_statements());
+}
+
+/// Tables keyed by the types whose constants are equal as the type but not as text:
+/// `char(2)`, numeric, date, timestamp, float8, int, a domain over int, bool and text.
+const TYPED_KEYS: &str = "CREATE DOMAIN dint AS int; \
+    CREATE TABLE c (k char(2), v int) PARTITION BY LIST (k); CREATE TABLE c1 PARTITION OF c FOR VALUES IN ('a'); \
+    CREATE TABLE c2 PARTITION OF c FOR VALUES IN ('b'); CREATE TABLE cd PARTITION OF c DEFAULT; \
+    INSERT INTO c VALUES ('a', 1), ('b', 2), ('a ', 3); \
+    CREATE TABLE n (k numeric, v int) PARTITION BY LIST (k); CREATE TABLE n1 PARTITION OF n FOR VALUES IN (1); \
+    CREATE TABLE n2 PARTITION OF n FOR VALUES IN (2); CREATE TABLE nd PARTITION OF n DEFAULT; INSERT INTO n VALUES (1, 1), (2, 2); \
+    CREATE TABLE d (k date, v int) PARTITION BY LIST (k); CREATE TABLE d1 PARTITION OF d FOR VALUES IN ('2020-01-01'); \
+    CREATE TABLE d2 PARTITION OF d FOR VALUES IN ('2021-01-01'); CREATE TABLE dd PARTITION OF d DEFAULT; \
+    INSERT INTO d VALUES ('2020-01-01', 1), ('2021-01-01', 2); \
+    CREATE TABLE s (k timestamp, v int) PARTITION BY LIST (k); CREATE TABLE s1 PARTITION OF s FOR VALUES IN ('2020-01-01'); \
+    CREATE TABLE s2 PARTITION OF s FOR VALUES IN ('2021-01-01'); CREATE TABLE sd PARTITION OF s DEFAULT; \
+    INSERT INTO s VALUES ('2020-01-01', 1), ('2021-01-01', 2); \
+    CREATE TABLE f (k float8, v int) PARTITION BY LIST (k); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); \
+    CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2); CREATE TABLE fd PARTITION OF f DEFAULT; INSERT INTO f VALUES (1, 1), (2, 2); \
+    CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+    CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); CREATE TABLE id PARTITION OF i DEFAULT; INSERT INTO i VALUES (1, 1), (2, 2); \
+    CREATE TABLE m (k dint, v int) PARTITION BY LIST (k); CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1); \
+    CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2); CREATE TABLE md PARTITION OF m DEFAULT; INSERT INTO m VALUES (1, 1), (2, 2); \
+    CREATE TABLE b (k bool, v int) PARTITION BY LIST (k); CREATE TABLE b1 PARTITION OF b FOR VALUES IN (true); \
+    CREATE TABLE b2 PARTITION OF b FOR VALUES IN (false); INSERT INTO b VALUES (true, 1), (false, 2); \
+    CREATE TABLE x (k text, v int) PARTITION BY LIST (k); CREATE TABLE x1 PARTITION OF x FOR VALUES IN ('a'); \
+    CREATE TABLE x2 PARTITION OF x FOR VALUES IN ('b'); CREATE TABLE xd PARTITION OF x DEFAULT; INSERT INTO x VALUES ('a', 1), ('b', 2)";
+
+/// (table, WHERE clause, values bound to its parameters, rows it matches).
+const TYPED_KEY_CLAUSES: &[(&str, &str, &[&str], usize)] = &[
+    ("c", "k = 'a ' AND k = 'a'", &[], 2),
+    ("c", "NOT (k <> 'a ') AND k IN ('a')", &[], 2),
+    ("c", "k = $1 AND k = $2", &["a ", "a"], 2),
+    ("c", "k IN ($1) AND k = $2", &["a ", "a"], 2),
+    ("c", "k = 'a' AND k = 'b'", &[], 0),
+    ("n", "k = '1' AND k = '1.00'", &[], 1),
+    ("n", "k = 1 AND k = '1.0'", &[], 1),
+    ("n", "k = $1 AND k = $2", &["1", "1.00"], 1),
+    ("n", "k = '1' AND k = '2'", &[], 0),
+    ("d", "k = '2020-01-01' AND k = '2020-1-1'", &[], 1),
+    ("d", "k = '2020-01-01' AND k = 'Jan 1 2020'", &[], 1),
+    ("d", "k = $1 AND k = $2", &["2020-01-01", "2020-1-1"], 1),
+    ("s", "k = '2020-01-01' AND k = '2020-01-01 00:00'", &[], 1),
+    ("f", "k = '1' AND k = '1.0'", &[], 1),
+    ("i", "k = '1' AND k = '01'", &[], 1),
+    ("i", "k = 1 AND k = '01'", &[], 1),
+    ("i", "k = $1 AND k = $2", &["1", "01"], 1),
+    ("i", "k = '1' AND k = '2'", &[], 0),
+    ("i", "k = 1 AND k = 2", &[], 0),
+    ("m", "k = '1' AND k = '01'", &[], 1),
+    ("b", "k = 'yes' AND k = 't'", &[], 1),
+    ("b", "k = true AND k = 't'", &[], 1),
+    ("x", "k = 'a' AND k = 'a'::char(2)", &[], 1),
+    ("x", "k = 'a ' AND k = 'a'", &[], 0),
+];
+
+/// Two constants of one key are compared as the key's type (blocker 1 of the sixth review of
+/// #420): `k = '1' AND k = '01'` on an int key is `k = 1`. A SELECT, a DELETE and an UPDATE
+/// find the rows they match, as with `enable_partition_pruning` off, and lock the partitions
+/// of those rows.
+#[test]
+fn two_constants_compare_as_the_key_type() {
+    let db = TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(TYPED_KEYS).expect("setup");
+    let mut failures = Vec::new();
+    for &(table, clause, params, want) in TYPED_KEY_CLAUSES {
+        let params: Vec<Option<String>> = params.iter().map(|p| Some((*p).to_owned())).collect();
+        for sql in [
+            format!("SELECT tableoid::regclass::text, v FROM {table} WHERE {clause}"),
+            format!("DELETE FROM {table} WHERE {clause} RETURNING tableoid::regclass::text, v"),
+            format!("UPDATE {table} SET v = v + 10 WHERE {clause} RETURNING tableoid::regclass::text, v - 10"),
+        ] {
+            let s = Stmt { sql, params: params.clone() };
+            c.batch_execute("BEGIN").expect("BEGIN");
+            let rows = run_raw(&mut c, &s);
+            let held = locked(&mut c);
+            c.batch_execute("ROLLBACK").expect("ROLLBACK");
+            let unpruned = unpruned(&mut c, &s);
+            match &rows {
+                Ok(r) if r.len() == want => {}
+                r => failures.push(format!("{}: {r:?}, want {want} rows", s.key())),
+            }
+            if rows != unpruned {
+                failures.push(format!("{}: {rows:?}, with enable_partition_pruning off {unpruned:?}", s.key()));
+            }
+            for row in rows.unwrap_or_default() {
+                let part = String::from_utf8(row[0].clone().unwrap_or_default()).expect("relname");
+                if !held.contains(&part) {
+                    failures.push(format!("{}: a row of {part}, which it does not lock (locked: {held:?})", s.key()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }

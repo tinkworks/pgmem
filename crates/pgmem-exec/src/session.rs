@@ -989,7 +989,10 @@ impl Session {
         let bound = if generic { &[][..] } else { params };
         let binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
-            _ => Binder::new(&catalog, param_types).with_locker(txn.locker()).with_bound_params(bound),
+            _ => Binder::new(&catalog, param_types)
+                .with_locker(txn.locker())
+                .with_bound_params(bound)
+                .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
         binder.set_rls(crate::rls::RlsUser::from_env(&env));
         let top = Level::new(Scope::default());

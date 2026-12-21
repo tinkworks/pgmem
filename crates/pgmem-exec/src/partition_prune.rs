@@ -87,12 +87,19 @@ fn integer(v: &Value) -> Option<i64> {
 /// the comparison relabels the column, and pruning looks through that (`RelabelType`).
 fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
     match (&col.ty.base(), &v) {
+        (Type::Text | Type::Varchar, Value::Text(_)) if col.collation.is_none() => Some(v),
+        (ty, _) => value_as(ty, v),
+    }
+}
+
+/// [`key_value`] for the types whose equality and order do not depend on a collation.
+fn value_as(ty: &Type, v: Value) -> Option<Value> {
+    match (ty, &v) {
         (Type::Int2, _) => integer(&v).and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
         (Type::Int4, _) => integer(&v).and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
         (Type::Int8, _) => integer(&v).map(Value::Int8),
         (Type::Numeric, Value::Numeric(_)) => Some(v),
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
-        (Type::Text | Type::Varchar, Value::Text(_)) if col.collation.is_none() => Some(v),
         (Type::Date, Value::Date(_)) => Some(v),
         _ => None,
     }
@@ -102,6 +109,14 @@ fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
 /// the column sees (an integer constant for an integer column, an integer or decimal for a
 /// numeric one, a string for text or a date).
 fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
+    match (&col.ty.base(), e) {
+        (Type::Text | Type::Varchar, Expr::Literal(Literal::String(s))) if col.collation.is_none() => Some(Value::Text(s.clone())),
+        (ty, e) => constant_as(ty, e),
+    }
+}
+
+/// [`constant`] for the types whose equality and order do not depend on a collation.
+fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
     let int = |e: &Expr| -> Option<i64> {
         match e {
             Expr::Literal(Literal::Integer(s) | Literal::String(s)) => s.trim().parse().ok(),
@@ -112,16 +127,25 @@ fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
             _ => None,
         }
     };
-    match (&col.ty.base(), e) {
+    match (ty, e) {
         (Type::Int2, _) => int(e).and_then(|n| i16::try_from(n).ok()).map(Value::Int2),
         (Type::Int4, _) => int(e).and_then(|n| i32::try_from(n).ok()).map(Value::Int4),
         (Type::Int8, _) => int(e).map(Value::Int8),
         (Type::Numeric, Expr::Literal(Literal::Integer(s) | Literal::Decimal(s) | Literal::String(s))) => {
             pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
         }
-        (Type::Text | Type::Varchar, Expr::Literal(Literal::String(s))) if col.collation.is_none() => Some(Value::Text(s.clone())),
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
         _ => None,
+    }
+}
+
+/// A constant or bound parameter as a value of type `ty` (a base type), as the planner
+/// coerces it to compare it with a column of that type; None when it cannot tell (a type
+/// whose comparison depends on a collation, or a value it does not parse).
+pub(super) fn typed_constant(ty: &Type, e: &Expr, params: &[Value]) -> Option<Value> {
+    match e {
+        Expr::Param(n) => n.checked_sub(1).and_then(|i| params.get(i)).filter(|v| !v.is_null()).and_then(|v| value_as(ty, v.clone())),
+        e => constant_as(ty, e),
     }
 }
 
@@ -314,10 +338,19 @@ pub(crate) fn dml_hints(
     (own, hints)
 }
 
-/// The leaves of partitioned `root` an UPDATE or DELETE runs on: those the hint leaves open.
-pub(crate) fn dml_leaves(catalog: &Catalog, root: &TableDef, hint: Option<&PruneHint>, params: &[Value]) -> SqlResult<Vec<Arc<TableDef>>> {
+/// The leaves of partitioned `root` an UPDATE or DELETE runs on: those the hint leaves open
+/// (all of them with `enable_partition_pruning` off, after the same constant folding).
+pub(crate) fn dml_leaves(
+    catalog: &Catalog,
+    root: &TableDef,
+    hint: Option<&PruneHint>,
+    binder: &crate::bind::Binder,
+) -> SqlResult<Vec<Arc<TableDef>>> {
     let leaves = catalog.partition_leaves(root.oid);
     let Some(hint) = hint else { return Ok(leaves) };
-    let open = reachable(catalog, root, hint, params)?;
+    let open = reachable(catalog, root, hint, binder.bound_params())?;
+    if !binder.prunes() {
+        return Ok(leaves);
+    }
     Ok(leaves.into_iter().filter(|l| open.iter().any(|p| p.oid == l.oid)).collect())
 }

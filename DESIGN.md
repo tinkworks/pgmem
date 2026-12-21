@@ -172,10 +172,18 @@ at COMMIT with `40001` instead of waiting.
   partial-key comparisons). Constants and the values bound for the execution count alike
   (the binder gets the values with the locker), as Postgres plans a custom plan with them as
   constants before it locks partitions, and folding fails as Postgres' does (`22003`), on
-  the levels below a partition left out too. Leaving a partition out is safe because no row
+  the levels below a partition left out too. Two constants of one class (`k = '1' AND k =
+  '01'`) are compared as the class's type, as `process_implied_equality` folds the `c1 = c2`
+  that `generate_base_implied_equalities_const` adds with the class's operator: each one
+  restricts the key as `k = constant`, which `steps` coerces to the key's type, and the pair
+  is false only when both coerce (integers, numeric, dates) and differ; never as text.
+  Leaving a partition out is safe because no row
   of it can satisfy the conditions; the `partition_pruning_oracle` test compares generated
   clauses' rows and locks to check it, and for joins empties each partition to see which
-  ones a result depends on. It also compares the partitions each of the reviews' and a
+  ones a result depends on. An `UPDATE` or `DELETE` runs only on the partitions it locks, so
+  a partition wrongly left out would change its rows: the test runs each statement again
+  with `enable_partition_pruning` off (every partition locked and written, after the same
+  constant folding, as Postgres does) and requires the same rows. It also compares the partitions each of the reviews' and a
   generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
   job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
   extra wait fails it), and the statements that lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
@@ -191,7 +199,7 @@ at COMMIT with `40001` instead of waiting.
   the limit makes both plans cost about one row's fetch, the planning charge decides;
   `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
   away costs less than that charge, pgmem, which has no statistics, locks less from the
-  seventh: a missing lock, not a wait (a known difference).
+  seventh: a missing lock, not a wait (a known difference, #425).
   Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
   row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
   which `partition_pruning_oracle` checks against PostgreSQL 18's locks) have one cause left:
@@ -199,7 +207,8 @@ at COMMIT with `40001` instead of waiting.
   compared with a constant (`v FULL JOIN w USING (k) WHERE k = 'a'`, also with `s` of text
   second): Postgres carries the constant to neither side (with both varchar its class member
   is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
-  match), so it prunes neither table, and pgmem takes varchar as text and prunes both.
+  match), so it prunes neither table, and pgmem takes varchar as text and prunes both
+  (#425 makes these locks equal).
   Postgres also removes useless outer joins and self-joins on unique keys
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
   `*` and casts; pgmem locks every partition there, and for expression keys, other key types

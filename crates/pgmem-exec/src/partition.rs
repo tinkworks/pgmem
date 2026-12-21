@@ -1264,7 +1264,7 @@ pub(crate) fn exec_update(
         u.selection.as_ref(),
         binder.bound_params(),
     );
-    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params())?;
+    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
     for leaf in &leaves {
@@ -1423,7 +1423,7 @@ pub(crate) fn exec_delete(
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
-    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params())? {
+    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
         let mut ld = d.clone();
         ld.table = leaf_name(&leaf);
         ld.alias = Some(alias.clone());

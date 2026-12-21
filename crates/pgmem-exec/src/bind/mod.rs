@@ -342,6 +342,9 @@ pub struct Binder<'a> {
     /// The values bound to the statement's parameters, for partition pruning (empty when they
     /// are not known before the statement runs, as for a generic plan).
     bound: Vec<pgmem_types::Value>,
+    /// `enable_partition_pruning`: off, every partition is locked and an UPDATE or DELETE runs
+    /// on every one.
+    pruning: bool,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
@@ -394,6 +397,7 @@ impl<'a> Binder<'a> {
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
             bound: Vec::new(),
+            pruning: true,
         }
     }
 
@@ -426,6 +430,18 @@ impl<'a> Binder<'a> {
         &self.bound
     }
 
+    /// With `enable_partition_pruning` off: no partition is pruned.
+    pub fn with_pruning(mut self, on: bool) -> Binder<'a> {
+        self.pruning = on;
+        self
+    }
+
+    /// Whether partitions are pruned (`enable_partition_pruning`; off, the constants are still
+    /// folded, with their errors, as `eval_const_expressions` folds them).
+    pub(crate) fn prunes(&self) -> bool {
+        self.pruning
+    }
+
     /// Locks one relation (no-op without a locker), waiting for a conflicting lock.
     pub fn lock(&self, oid: pgmem_catalog::Oid, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
         match &self.locker {
@@ -449,6 +465,8 @@ impl<'a> Binder<'a> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
             let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
+            // Off, the constants are folded as before (with their errors) and nothing is pruned.
+            let reachable = reachable.filter(|_| self.pruning);
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;

@@ -210,3 +210,27 @@ SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (ARR
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || NULL::int[]) IS NOT NULL
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k + 0 = t.k
 SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || 'x') = 'x'
+-- Two constants of one key, equal as its type but not as text; a sub-partition's bound refutes an OR arm
+SELECT v FROM t WHERE k = '1' AND k = '01'
+DELETE FROM t WHERE k = '1' AND k = '01' RETURNING v
+UPDATE t SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v
+SELECT v FROM t WHERE k = 1 AND k = '01'
+SELECT v FROM t WHERE k = '1' AND k = '2'
+SELECT v FROM t WHERE k = $1 AND k = $2 | 1;01
+SELECT v FROM t WHERE k IN ($1) AND k = $2 | 1;01
+SELECT v FROM t WHERE v = 1 AND v = 2
+SELECT v FROM t WHERE v = '1' AND v = '01'
+SELECT v FROM kn WHERE k = '1' AND k = '1.00'
+DELETE FROM kn WHERE k = '1' AND k = '1.00' RETURNING v
+SELECT v FROM kn WHERE k = 1 AND k = '1.0'
+SELECT v FROM kn WHERE k = $1 AND k = $2 | 1;1.00
+SELECT v FROM kt WHERE k = '2020-01-01' AND k = '2020-1-1'
+DELETE FROM kt WHERE k = '2020-01-01' AND k = 'Jan 1 2020' RETURNING v
+SELECT v FROM kt WHERE k = $1 AND k = $2 | 2020-01-01;2020-1-1
+SELECT v FROM km WHERE k = '1' AND k = '01'
+UPDATE km SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v
+SELECT v FROM s WHERE k = 'a ' AND k = 'a'
+DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v
+SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)
+SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)
+DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k
