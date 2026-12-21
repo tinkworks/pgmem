@@ -7,7 +7,8 @@ mod conn;
 
 use pgmem_exec::{Clock, ServerClock};
 use pgmem_storage::Database;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -16,6 +17,8 @@ use tokio::sync::watch;
 pub struct Shared {
     pub db: Arc<Database>,
     pub clock: Arc<ServerClock>,
+    /// The open connections by backend pid: (cancel key, database), for cancel requests.
+    backends: Mutex<HashMap<i32, (i32, Arc<Database>)>>,
 }
 
 impl Shared {
@@ -27,7 +30,20 @@ impl Shared {
             let postgres = db.new_database();
             let _ = db.register_database("postgres", postgres);
         }
-        Shared { db, clock }
+        Shared { db, clock, backends: Mutex::new(HashMap::new()) }
+    }
+
+    fn backends(&self) -> std::sync::MutexGuard<'_, HashMap<i32, (i32, Arc<Database>)>> {
+        self.backends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A cancel request: ends the lock wait of the backend `pid` if `key` is its secret.
+    /// Like Postgres, it never says whether it found one.
+    fn cancel(&self, pid: i32, key: i32) {
+        let db = self.backends().get(&pid).filter(|(k, _)| *k == key).map(|(_, db)| Arc::clone(db));
+        if let Some(db) = db {
+            db.cancel_backend(pid);
+        }
     }
 
     fn next_pid(&self) -> i32 {

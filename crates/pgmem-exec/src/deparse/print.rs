@@ -235,6 +235,9 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr`.
     pub fn expr(&mut self, n: &Node, showimplicit: bool) {
+        if super::out_of_stack() {
+            return;
+        }
         match n {
             Node::Const { ty, typmod, value } => {
                 let s = self.const_text(ty, *typmod, value.as_deref(), 0);
@@ -677,6 +680,9 @@ impl<'a> Printer<'a> {
 
     /// `get_query_def`: prints `q` with its own indentation and qualification settings.
     pub fn query_def(&mut self, q: &Query, result_desc: Option<&[String]>, colnames_visible: bool, start_indent: i32) {
+        if super::out_of_stack() {
+            return;
+        }
         let saved = (self.indent, self.varprefix);
         self.indent = start_indent;
         self.varprefix = q.varprefix;
@@ -933,6 +939,9 @@ impl<'a> Printer<'a> {
 
     /// `get_setop_query`.
     fn setop(&mut self, tree: &SetTree, result_desc: Option<&[String]>, colnames_visible: bool) {
+        if super::out_of_stack() {
+            return;
+        }
         match tree {
             SetTree::Leaf(q) => {
                 let paren = q.needs_parens_as_leaf();

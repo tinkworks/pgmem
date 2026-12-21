@@ -336,6 +336,15 @@ pub struct Binder<'a> {
     /// While a FROM clause under FOR UPDATE / SHARE binds: the tables it locks (empty: all),
     /// which take ROW SHARE instead of ACCESS SHARE.
     row_share: RefCell<Option<Vec<String>>>,
+    /// While a FROM clause binds: the conditions that restrict each of its tables, for their
+    /// partition locks (each taken by the relation bound under that name).
+    prune: RefCell<Vec<crate::partition_prune::PruneHint>>,
+    /// The values bound to the statement's parameters, for partition pruning (empty when they
+    /// are not known before the statement runs, as for a generic plan).
+    bound: Vec<pgmem_types::Value>,
+    /// `enable_partition_pruning`: off, every partition is locked and an UPDATE or DELETE runs
+    /// on every one.
+    pruning: bool,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
@@ -386,6 +395,9 @@ impl<'a> Binder<'a> {
             function_use: RefCell::new(Vec::new()),
             locker: None,
             row_share: RefCell::new(None),
+            prune: RefCell::new(Vec::new()),
+            bound: Vec::new(),
+            pruning: true,
         }
     }
 
@@ -407,6 +419,29 @@ impl<'a> Binder<'a> {
         self
     }
 
+    /// A binder that prunes partition locks with the values bound to the parameters.
+    pub fn with_bound_params(mut self, values: &[pgmem_types::Value]) -> Binder<'a> {
+        self.bound = values.to_vec();
+        self
+    }
+
+    /// The values bound to the statement's parameters (empty: not known).
+    pub(crate) fn bound_params(&self) -> &[pgmem_types::Value] {
+        &self.bound
+    }
+
+    /// With `enable_partition_pruning` off: no partition is pruned.
+    pub fn with_pruning(mut self, on: bool) -> Binder<'a> {
+        self.pruning = on;
+        self
+    }
+
+    /// Whether partitions are pruned (`enable_partition_pruning`; off, the constants are still
+    /// folded, with their errors, as `eval_const_expressions` folds them).
+    pub(crate) fn prunes(&self) -> bool {
+        self.pruning
+    }
+
     /// Locks one relation (no-op without a locker), waiting for a conflicting lock.
     pub fn lock(&self, oid: pgmem_catalog::Oid, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
         match &self.locker {
@@ -417,9 +452,22 @@ impl<'a> Binder<'a> {
 
     /// Locks a table with its indexes and partitions, as the planner opens them.
     pub fn lock_table_and_indexes(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
+        self.lock_table_pruned(table, mode, None)
+    }
+
+    /// As [`Binder::lock_table_and_indexes`], leaving out the partitions the `hint` rules out.
+    pub(crate) fn lock_table_pruned(
+        &self,
+        table: &pgmem_catalog::TableDef,
+        mode: pgmem_storage::locks::TableLockMode,
+        hint: Option<&crate::partition_prune::PruneHint>,
+    ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            crate::lock_levels::table_with_indexes(self.catalog, table, mode, &mut locks);
+            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
+            // Off, the constants are folded as before (with their errors) and nothing is pruned.
+            let reachable = reachable.filter(|_| self.pruning);
+            crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
             }
@@ -447,6 +495,21 @@ impl<'a> Binder<'a> {
             Some(names) if names.is_empty() || names.iter().any(|n| n == qualifier) => crate::lock_levels::ROW_SHARE,
             _ => crate::lock_levels::ACCESS_SHARE,
         }
+    }
+
+    /// Runs `f` (which binds a FROM clause) with the conditions that restrict its tables.
+    pub(crate) fn with_prune<T>(&self, hints: Vec<crate::partition_prune::PruneHint>, f: impl FnOnce() -> T) -> T {
+        let saved = self.prune.replace(hints);
+        let out = f();
+        *self.prune.borrow_mut() = saved;
+        out
+    }
+
+    /// The hint for the relation the FROM clause binds as `qualifier`, taken once.
+    pub(crate) fn take_prune(&self, qualifier: &str) -> Option<crate::partition_prune::PruneHint> {
+        let mut hints = self.prune.borrow_mut();
+        let i = hints.iter().position(|h| h.is_for(qualifier))?;
+        Some(hints.remove(i))
     }
 
     /// Runs `f` with the FOR UPDATE / SHARE targets of the FROM clause it binds.

@@ -379,7 +379,7 @@ pub(crate) fn check_overlap(catalog: &Catalog, parent: &TableDef, bound: &Partit
 }
 
 /// Whether a non-default bound accepts key values.
-fn accepts(bound: &PartitionBound, values: &[Value]) -> bool {
+pub(crate) fn accepts(bound: &PartitionBound, values: &[Value]) -> bool {
     match bound {
         PartitionBound::Default => false,
         PartitionBound::List(items) => values.first().is_some_and(|v| items.iter().any(|i| same_value(i, v))),
@@ -1255,7 +1255,17 @@ pub(crate) fn exec_update(
         let horizon = txn.database().next_row_id();
         *state.moved_rows.borrow_mut() = Some(crate::eval::Moves { horizon, rows: Vec::new() });
     }
-    let leaves = txn.catalog().partition_leaves(root.oid);
+    // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
+    let (hint, _) = crate::partition_prune::dml_hints(
+        txn.catalog(),
+        &u.table,
+        u.alias.as_deref(),
+        &u.from,
+        u.selection.as_ref(),
+        binder.bound_params(),
+    );
+    let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
+    binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
     for leaf in &leaves {
         let mut lu = u.clone();
@@ -1334,6 +1344,22 @@ fn move_rows(
             let ectx = EvalCtx::new(txn, params, env, state);
             route(&catalog, &b, root, &root_row, &ectx)?
         };
+        // Routing opens the partition, and the partitioned tables on the way to it, with
+        // their indexes (`ExecFindPartition`): an UPDATE locks the partitions it moves rows to.
+        let locker = txn.locker();
+        let mut path = vec![Arc::clone(&target)];
+        while let Some(of) = catalog.partition_of(path[path.len() - 1].oid)
+            && of.parent != root.oid
+            && let Some(parent) = catalog.table_by_oid(of.parent)
+        {
+            path.push(Arc::clone(parent));
+        }
+        for t in path.iter().rev() {
+            locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+            for i in &t.indexes {
+                locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+            }
+        }
         // The inserted row (after the target's BEFORE triggers and generated columns) comes
         // back through the INSERT's RETURNING; the UPDATE's RETURNING is evaluated here.
         let live: Vec<usize> = target.live_columns().map(|(i, _)| i).collect();
@@ -1387,8 +1413,17 @@ pub(crate) fn exec_delete(
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
     let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
+    let (hint, _) = crate::partition_prune::dml_hints(
+        txn.catalog(),
+        &d.table,
+        d.alias.as_deref(),
+        &d.using,
+        d.selection.as_ref(),
+        binder.bound_params(),
+    );
+    binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
-    for leaf in txn.catalog().partition_leaves(root.oid) {
+    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
         let mut ld = d.clone();
         ld.table = leaf_name(&leaf);
         ld.alias = Some(alias.clone());

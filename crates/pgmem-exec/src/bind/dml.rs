@@ -819,11 +819,15 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
         return Ok(plan);
     }
     let table = lookup_table(b, &upd.table)?;
-    b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
+    // to another partition locks that one when it is routed there.
+    let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
+    let (hint, from_hints) =
+        crate::partition_prune::dml_hints(b.catalog, &upd.table, upd.alias.as_deref(), &upd.from, upd.selection.as_ref(), b.bound_params());
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
-    let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
     let rules = b.bind_row_rules(&table)?;
     let target_scope = b.target_cols(target_scope(&table, &qualifier));
     let width = target_scope.width();
@@ -832,7 +836,7 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
     } else {
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
-        let (rel, fscope) = b.bind_from(&upd.from, &fctx)?;
+        let (rel, fscope) = b.with_prune(from_hints, || b.bind_from(&upd.from, &fctx))?;
         let fw = fscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(fscope.cols.iter().cloned());
@@ -863,11 +867,19 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
         return Ok(plan);
     }
     let table = lookup_table(b, &del.table)?;
-    b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
+    let (hint, using_hints) = crate::partition_prune::dml_hints(
+        b.catalog,
+        &del.table,
+        del.alias.as_deref(),
+        &del.using,
+        del.selection.as_ref(),
+        b.bound_params(),
+    );
+    b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
-    let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
     let target_scope = b.target_cols(target_scope(&table, &qualifier));
     let width = target_scope.width();
     let (using, scope) = if del.using.is_empty() {
@@ -875,7 +887,7 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
     } else {
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
-        let (rel, uscope) = b.bind_from(&del.using, &fctx)?;
+        let (rel, uscope) = b.with_prune(using_hints, || b.bind_from(&del.using, &fctx))?;
         let uw = uscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(uscope.cols.iter().cloned());

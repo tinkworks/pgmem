@@ -261,7 +261,8 @@ impl Binder<'_> {
         } else {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
-        let bind_from = || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx));
+        let hints = crate::partition_prune::PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params());
+        let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?
         } else {
@@ -1078,6 +1079,8 @@ impl Binder<'_> {
     /// A named relation in FROM: CTE, table, view, or virtual catalog table.
     fn bind_relation(&self, name: &ir::ObjectName, alias: Option<&ir::TableAlias>, only: bool, ctx: &Ctx) -> SqlResult<(Rel, Scope)> {
         let qualifier = alias.map_or_else(|| name.base().to_owned(), |a| a.name.clone());
+        // Only this relation's partition locks use its hint; a view's query binds its own.
+        let hint = self.take_prune(&qualifier);
         if name.0.len() == 1
             && let Some(cte) = ctx.ctes.iter().rev().find(|c| c.name == name.base())
         {
@@ -1129,7 +1132,7 @@ impl Binder<'_> {
             .with_hint("Use the REFRESH MATERIALIZED VIEW command.")),
             Some(Relation::Table(def)) => {
                 let mode = self.read_lock_mode(&qualifier);
-                self.lock_table_and_indexes(&def, mode)?;
+                self.lock_table_pruned(&def, mode, hint.as_ref())?;
                 if !only {
                     self.lock_inherit_children(&def, mode)?;
                 }

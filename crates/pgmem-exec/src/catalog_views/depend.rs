@@ -16,7 +16,7 @@ use crate::plan::Row;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
     ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart,
-    Relation, TableDef, TypeDefKind, ViewDef,
+    Relation, TableDef, TypeDefKind,
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type, Value};
@@ -763,37 +763,22 @@ pub(super) fn pg_depend(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) const PG_REWRITE: &str = "oid:oid, rulename:name, ev_class:oid, ev_type:\"char\"=1, ev_enabled:\"char\"=O, \
     is_instead:bool=t, ev_qual:pg_node_tree=<>, ev_action:pg_node_tree";
 
-/// A materialized view as a view (for deparsing its query).
-fn matview_as_view(t: &TableDef) -> Option<ViewDef> {
-    let mv = t.matview.as_ref()?;
-    Some(ViewDef {
-        oid: t.oid,
-        schema: t.schema.clone(),
-        name: t.name.clone(),
-        columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
-        query: mv.query.clone(),
-        search_path: mv.search_path.clone(),
-        check_option: false,
-        reloptions: t.reloptions.clone(),
-    })
-}
-
-/// Views and materialized views: the relations with a `_RETURN` rule.
-fn rule_relations(m: &Model) -> Vec<ViewDef> {
-    let mut out: Vec<ViewDef> = m.views().into_iter().cloned().collect();
-    out.extend(m.tables().into_iter().filter_map(matview_as_view));
-    out
+/// Views and materialized views, the relations with a `_RETURN` rule, with their queries
+/// deparsed (borrowed, not cloned: cloning a deep query recurses as deeply as it nests).
+fn rule_relations(m: &Model) -> Vec<(pgmem_catalog::Oid, String)> {
+    let views = m.views().into_iter().map(|v| (v.oid, crate::deparse::deparse_view(m.catalog, v)));
+    let matviews = m.tables().into_iter().filter_map(|t| Some((t.oid, crate::deparse::deparse_matview(m.catalog, t)?)));
+    views.chain(matviews).map(|(oid, text)| (oid, text.unwrap_or_default())).collect()
 }
 
 pub(super) fn pg_rewrite(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_REWRITE);
+    // Postgres stores the query's node tree; pgmem keeps the view's SQL text there.
     Ok(rule_relations(&m)
-        .iter()
-        .map(|v| {
-            // Postgres stores the query's node tree; pgmem keeps the view's SQL text there.
-            let action = crate::deparse::deparse_view(m.catalog, v).unwrap_or_default();
-            s.row(vec![("oid", oid(rule_oid(v.oid))), ("rulename", name("_RETURN")), ("ev_class", oid(v.oid)), ("ev_action", txt(action))])
+        .into_iter()
+        .map(|(o, action)| {
+            s.row(vec![("oid", oid(rule_oid(o))), ("rulename", name("_RETURN")), ("ev_class", oid(o)), ("ev_action", txt(action))])
         })
         .collect())
 }
@@ -1046,7 +1031,8 @@ fn attrdef_info(m: &Model, o: Oid) -> Option<(Oid, i32)> {
 }
 
 fn rule_info(m: &Model, o: Oid) -> Option<Oid> {
-    rule_relations(m).iter().map(|v| v.oid).find(|v| rule_oid(*v) == o)
+    let views = m.views().into_iter().map(|v| v.oid);
+    views.chain(m.tables().into_iter().filter(|t| t.matview.is_some()).map(|t| t.oid)).find(|v| rule_oid(*v) == o)
 }
 
 /// A cast's (source, target) type OIDs, builtin or `CREATE CAST`.

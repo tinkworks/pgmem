@@ -1,0 +1,236 @@
+-- Statements of partition_locks_match_postgres_on_reviewed_shapes (partition_pruning_oracle.rs):
+-- the shapes the reviews of #420 ran, on the SHAPES tables. ` | ` then the values bound to $1, $2, ...
+-- Bound keys, one table
+SELECT v FROM t WHERE k = $1 | 2
+UPDATE t SET v = $2 WHERE k = $1 | 2;5
+DELETE FROM t WHERE k = $1 | 2
+SELECT v FROM t WHERE k = ANY ($1) | {2}
+SELECT v FROM t WHERE k = ANY ($1::int[]) | {2,7}
+SELECT v FROM t WHERE k = ANY ($1) | {1,2}
+SELECT v FROM t WHERE k = $1 LIMIT 1 | 2
+SELECT count(*) FROM t WHERE k IN ($1, $2) | 2;7
+SELECT v FROM t WHERE k = $1 OR k = $2 | 2;7
+SELECT v FROM t WHERE k = $1 OR v > 0 | 2
+SELECT v FROM t WHERE k = $1::bigint | 2
+SELECT v FROM t WHERE k = $1 + 0 | 2
+SELECT v FROM t WHERE k = $1 | 7
+SELECT v FROM t WHERE k >= $1 | 2
+SELECT v FROM t WHERE k <> $1 | 1
+SELECT v FROM t WHERE k NOT IN ($1, $2) | 2;7
+SELECT v FROM t WHERE k = $1 AND k = $2 | 2;1
+SELECT v FROM t WHERE k BETWEEN $1 AND $2 | 2;7
+UPDATE t SET k = $2 WHERE k = $1 | 2;7
+WITH c AS (SELECT v FROM t WHERE k = $1) SELECT * FROM c | 2
+SELECT v FROM rg WHERE k = $1 | 15
+SELECT v FROM rg WHERE k >= $1 AND k < $2 | 10;20
+SELECT v FROM rg WHERE k < $1 | 10
+DELETE FROM rg WHERE k = $1 | 5
+SELECT v FROM s WHERE k = $1 | b
+SELECT z FROM h WHERE k = $1 | 1
+SELECT z FROM h WHERE k IN ($1, $2) | 1;3
+-- Constants, one table
+SELECT * FROM t WHERE k = 2
+SELECT * FROM b WHERE k = 2
+SELECT * FROM g WHERE k = 2
+SELECT * FROM s WHERE k = 'a'
+SELECT * FROM v WHERE k = 'a'
+SELECT v FROM t WHERE k IS NULL
+SELECT v FROM t WHERE k NOT IN (1)
+SELECT v FROM t WHERE NOT (k = 1)
+SELECT v FROM t WHERE k = (SELECT 2)
+SELECT v FROM rg WHERE k = 5
+SELECT v FROM rg WHERE k < 0
+SELECT * FROM h WHERE k IS NULL
+SELECT * FROM h WHERE k < 1
+SELECT * FROM h WHERE k <> 1
+SELECT * FROM h WHERE k = 1 OR k = 2
+SELECT * FROM h WHERE k = ANY ('{2,4}')
+SELECT * FROM m WHERE a = 1
+SELECT * FROM m WHERE a > 3
+SELECT * FROM m WHERE k = 1
+SELECT * FROM m WHERE a = 1 AND k < 2
+SELECT * FROM m WHERE a = 0 AND k < 3
+SELECT * FROM t WHERE k <> 2
+SELECT * FROM t WHERE (k = 1 OR k IS NULL)
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> 2
+SELECT * FROM t WHERE k IS NULL AND k <> 2
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> ALL ('{2}'::int[])
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k < 5
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k = 1
+SELECT * FROM t WHERE (k = 2 OR k IS NULL) AND k IN (1, 2)
+-- Routing
+UPDATE t SET k = 7 WHERE k = 2
+UPDATE t SET k = 1 WHERE k = 7
+-- Constant folding stops at false
+SELECT * FROM t WHERE 1 = 0 AND k < 3 + 2147483647
+SELECT * FROM t WHERE k < 3 + 2147483647 AND 1 = 0
+SELECT * FROM b WHERE 1 = 0 AND k < 3 + 9223372036854775807
+SELECT * FROM t WHERE (1 = 0 OR k = 1) AND k < 3 + 2147483647
+SELECT * FROM t WHERE NOT (1 = 0 OR k < 3 + 2147483647)
+SELECT * FROM t WHERE k = 1 AND (k = 2 OR 1 = 1 OR k < 3 + 2147483647)
+SELECT * FROM t WHERE (k = 2 OR k < 3 + 2147483647) AND 1 = 0
+SELECT * FROM t WHERE 1 = 0 AND (k = 2 OR k < 3 + 2147483647)
+SELECT * FROM t WHERE NULL AND k < 3 + 2147483647
+SELECT * FROM t WHERE 1 = 0 AND k = 1 AND k < 3 + 2147483647
+SELECT * FROM t WHERE k = 1 AND 1 = 0 AND k < 3 + 2147483647
+SELECT * FROM t JOIN q ON q.k < 3 + 2147483647 WHERE 1 = 0
+SELECT * FROM t JOIN q ON 1 = 0 WHERE q.k < 3 + 2147483647
+SELECT * FROM p JOIN q ON q.k < 3 + 2147483647 WHERE 1 = 0
+SELECT * FROM t WHERE 1 = 0 AND v < 3 + 2147483647
+SELECT * FROM t WHERE k = 1 AND 'a' = 'b' AND k < 3 + 2147483647
+SELECT * FROM t WHERE $1 = 0 AND k < 3 + 2147483647 | 1
+-- Equivalence classes, inner joins
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k = 2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE q.k = 2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE q.k = $1 | 2
+SELECT * FROM t JOIN q ON q.k = t.k JOIN r ON r.k = q.k WHERE r.k = 2
+SELECT * FROM t, q, r WHERE t.k = q.k AND q.k = r.k AND t.k = $1 | 2
+SELECT t.v FROM t JOIN p ON p.k = t.k WHERE t.k = $1 | 2
+SELECT t.v FROM t JOIN p ON p.k = t.k WHERE p.k = 2
+DELETE FROM t USING p WHERE t.k = p.k AND t.k = $1 | 2
+UPDATE t SET v = 1 FROM p WHERE t.k = p.k AND t.k = $1 | 2
+DELETE FROM t USING q WHERE q.k = t.k AND q.k = $1 | 2
+UPDATE t SET v = t.v FROM q WHERE q.k = t.k AND q.k = 2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k > 1
+SELECT * FROM t JOIN q ON q.k = t.k + 0 WHERE t.k = 2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k = 1 OR t.k = 2
+-- Outer joins
+SELECT * FROM t LEFT JOIN q ON t.k = q.k AND q.k = 7
+SELECT * FROM t LEFT JOIN q ON t.k = q.k WHERE q.k = 7
+SELECT * FROM t LEFT JOIN q ON t.k = q.k WHERE q.k IS NULL
+SELECT * FROM t LEFT JOIN q ON t.k = q.k JOIN p ON q.k IS NULL
+SELECT * FROM t LEFT JOIN q ON t.k = q.k JOIN p ON q.k = 7
+SELECT * FROM q RIGHT JOIN t ON t.k = q.k AND q.k = 7
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE t.k = 7
+SELECT * FROM t LEFT JOIN q ON q.k = t.k AND q.k = 7
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE q.k = 2
+SELECT * FROM t LEFT JOIN (q JOIN r ON r.k = q.k) ON q.k = t.k WHERE t.k = 2
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE (q.k = 2 OR q.k IS NULL) AND q.k <> ALL ('{}'::int[])
+SELECT * FROM t LEFT JOIN q ON q.k = t.k::numeric WHERE t.k = 2
+SELECT * FROM t LEFT JOIN q ON q.k::numeric = t.k WHERE t.k = 2
+SELECT * FROM t LEFT JOIN q ON q.k = t.k + 0 WHERE t.k = 2
+-- USING and FULL JOIN
+SELECT * FROM t FULL JOIN q USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN q USING (k) WHERE k > 1
+SELECT * FROM t FULL JOIN q USING (k) WHERE k IN (2, 3)
+SELECT * FROM t FULL JOIN q ON q.k = t.k WHERE COALESCE(t.k, q.k) = 2
+SELECT * FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(q.k, t.k) = 2
+SELECT * FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(t.k, q.k) = 2
+SELECT * FROM t FULL JOIN b USING (k) WHERE k = 2
+SELECT * FROM t LEFT JOIN b USING (k) WHERE k = 2
+SELECT * FROM b RIGHT JOIN t USING (k) WHERE k = 2
+SELECT * FROM t JOIN b USING (k) WHERE k = 2
+SELECT * FROM b LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM t LEFT JOIN q USING (k) WHERE k = 2
+SELECT * FROM t JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN q USING (k)) FULL JOIN b USING (k) WHERE k = 2
+-- Domain over int with int, domain over text with text
+SELECT * FROM t LEFT JOIN d USING (k) WHERE k = 2
+SELECT * FROM d LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM t JOIN d USING (k) WHERE k = 2
+SELECT * FROM d JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN d USING (k) WHERE k = 2
+SELECT * FROM t LEFT JOIN d ON d.k = t.k WHERE t.k = 2
+SELECT * FROM d LEFT JOIN t ON t.k = d.k WHERE d.k = 2
+SELECT * FROM x LEFT JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM s JOIN x USING (k) WHERE k = 'a'
+SELECT * FROM x FULL JOIN s USING (k) WHERE k = 'a'
+-- varchar and text
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'b'
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = $1 | a
+SELECT * FROM v LEFT JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM v JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM s FULL JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM s LEFT JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM v LEFT JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM v RIGHT JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'
+-- int and numeric
+SELECT * FROM t JOIN n USING (k) WHERE k = 2
+SELECT * FROM t LEFT JOIN n USING (k) WHERE k = 2
+SELECT * FROM n LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN n USING (k) WHERE k = 2
+SELECT * FROM n LEFT JOIN t ON t.k = n.k WHERE n.k = 2
+SELECT * FROM t FULL JOIN n ON t.k = n.k WHERE COALESCE(t.k, n.k) = 2
+SELECT * FROM t JOIN n ON t.k = n.k WHERE n.k = 2
+-- int, smallint and bigint
+SELECT * FROM g LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM t LEFT JOIN g USING (k) WHERE k = 2
+SELECT * FROM g FULL JOIN b USING (k) WHERE k = 2
+SELECT * FROM g JOIN b USING (k) WHERE k = 2
+-- Nested and mixed
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r USING (k)) LEFT JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) LEFT JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(t.k, r.k) = 2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) LEFT JOIN q ON q.k = COALESCE(t.k, r.k) WHERE COALESCE(t.k, r.k) = 2
+SELECT * FROM (t LEFT JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN b USING (k)) FULL JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN b USING (k) WHERE k = 2
+SELECT * FROM q FULL JOIN (t FULL JOIN r USING (k)) USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r USING (k)) JOIN q USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON q.k = COALESCE(t.k, r.k) WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(r.k, t.k), q.k) = 2
+SELECT * FROM (t FULL JOIN r ON r.k = t.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2
+SELECT * FROM (t FULL JOIN r USING (k)) AS j FULL JOIN q USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN r USING (k) FULL JOIN q USING (k) FULL JOIN b USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2 AND t.k = 2
+SELECT * FROM t FULL JOIN r USING (k) WHERE k = 2 AND r.k IS NULL
+SELECT * FROM p LEFT JOIN (t FULL JOIN r USING (k)) USING (k) WHERE k = 2
+SELECT * FROM (t FULL JOIN r USING (k)) RIGHT JOIN p USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN r USING (k) WHERE k = $1 | 2
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = $1 | 2
+SELECT * FROM (t FULL JOIN r USING (k)) LEFT JOIN q USING (k) WHERE k = $1 | 2
+-- ANY, ALL and || under an outer join (it stays one unless the condition is strict)
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE t.k = 1 OR t.k IS NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2
+SELECT * FROM t JOIN p ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{}'::int[])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{2}'::int[])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[2])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[]::int[])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY ('{}'::int[]))
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY (ARRAY[]::int[]))
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k <> ALL ('{}'::int[]))
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k = ANY ('{}'::int[])) IS NOT TRUE
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (p.arr)
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[p.k])
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1::int[]) | {2}
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1::int[]) | {}
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1) | {2}
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || ARRAY[0]) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || p.arr) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (p.arr || t.k) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || '{0}') IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || 'x') IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || p.tx) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (ARRAY[t.k] || 0) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || NULL::int[]) IS NOT NULL
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k + 0 = t.k
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || 'x') = 'x'
+-- Two constants of one key, equal as its type but not as text; a sub-partition's bound refutes an OR arm
+SELECT v FROM t WHERE k = '1' AND k = '01'
+DELETE FROM t WHERE k = '1' AND k = '01' RETURNING v
+UPDATE t SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v
+SELECT v FROM t WHERE k = 1 AND k = '01'
+SELECT v FROM t WHERE k = '1' AND k = '2'
+SELECT v FROM t WHERE k = $1 AND k = $2 | 1;01
+SELECT v FROM t WHERE k IN ($1) AND k = $2 | 1;01
+SELECT v FROM t WHERE v = 1 AND v = 2
+SELECT v FROM t WHERE v = '1' AND v = '01'
+SELECT v FROM kn WHERE k = '1' AND k = '1.00'
+DELETE FROM kn WHERE k = '1' AND k = '1.00' RETURNING v
+SELECT v FROM kn WHERE k = 1 AND k = '1.0'
+SELECT v FROM kn WHERE k = $1 AND k = $2 | 1;1.00
+SELECT v FROM kt WHERE k = '2020-01-01' AND k = '2020-1-1'
+DELETE FROM kt WHERE k = '2020-01-01' AND k = 'Jan 1 2020' RETURNING v
+SELECT v FROM kt WHERE k = $1 AND k = $2 | 2020-01-01;2020-1-1
+SELECT v FROM km WHERE k = '1' AND k = '01'
+UPDATE km SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v
+SELECT v FROM s WHERE k = 'a ' AND k = 'a'
+DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v
+SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)
+SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)
+DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k

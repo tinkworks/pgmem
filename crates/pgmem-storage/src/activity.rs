@@ -69,6 +69,11 @@ impl Activity {
         self.backends().remove(&pid);
     }
 
+    /// Whether `pid` is a session of this database.
+    pub fn contains(&self, pid: i32) -> bool {
+        self.backends().contains_key(&pid)
+    }
+
     /// Every session, by pid.
     pub fn snapshot(&self) -> Vec<BackendActivity> {
         self.backends().values().cloned().collect()

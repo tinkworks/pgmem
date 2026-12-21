@@ -125,13 +125,119 @@ at COMMIT with `40001` instead of waiting.
   that conflicts with that waiter's request. Statements take their relation locks while they
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
-  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions are
-  not pruned at plan time, so a lock on a partition a query would not touch in Postgres can
-  still block it (#208). Parse and Describe take no locks and never wait.
+  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions:
+  Postgres locks a partitioned table and the partitions its planner keeps after pruning, so
+  a statement on one partition does not wait for DDL on another. pgmem scans every partition
+  and has no pruning of its own, but `partition_prune` decides the partitions to lock (and
+  the partitions `UPDATE` and `DELETE` run on) as the planner prunes them. Each table of a
+  FROM list, and the target and `FROM` / `USING` tables of `UPDATE` / `DELETE`, is pruned by
+  what Postgres puts in its `baserestrictinfo` before `add_other_rels_to_query` expands
+  partitions (`partition_prune::joins`): outer joins a strict condition above them rejects
+  NULLs for become inner joins (`reduce_outer_joins`); WHERE and inner join conditions
+  restrict the tables of their join domain, an outer join's ON condition its nullable side
+  when it names only that side; a condition without columns after folding restricts a table
+  only when the query reads that table alone; and equivalence classes give every member
+  `member = constant`, also through an outer join's `outer = inner` to the nullable side and
+  through a `FULL JOIN ... USING` merged column to both (`reconsider_outer_join_clauses`:
+  `COALESCE(l, r)` in the order of the join clause `l = r` as written, nested FULL JOINs
+  too). Column references are resolved through aliases and USING merges first; a merged
+  column is made as `buildMergedJoinVar` makes it, so an outer join's over columns of
+  different types is the preserved side coerced (`int8(t.k)`) and prunes neither table.
+  Only strict conditions reduce an outer join: `<> ALL` over an array that may be empty and
+  array `||` are not (`k || '{0}'` with `k` an int is `anytextcat`, strict: an unknown
+  literal takes the string type). A WHERE or ON condition is first what
+  `preprocess_expression` leaves: a parameter bound to NULL is a NULL constant, `NOT` is
+  pushed in (`NOT (k <> ALL ('{}'))` is `k = ANY ('{}')`, strict), and `canonicalize_qual`
+  drops a NULL or false OR argument and makes an AND with one false (`t.k IN (NULL) OR s.k
+  = 3` is `s.k = 3`). An inner join's merged USING column is the side of the common type
+  itself, so a domain side yields to a plain one (`dm JOIN r USING (k)` is `r.k`), and an
+  outer join's `outer = inner` carries a constant only within one btree family (`int` and
+  `numeric` compare `numeric(t.k)`, which no key matches).
+  `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
+  single-column list or range level: the key space is cut into cells (list values, spans
+  between range bounds, NULL); `=`, `<>` (list levels), `<`, `<=`, `>`, `>=`, `IN`, `NOT
+  IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL` reach cells, `AND` intersects,
+  `OR` unites, `NOT` is pushed in as `negate_clause` does, NULL reaches nothing, and the
+  default partition is reached by uncovered spans, list values no partition holds, NULL
+  without a partition for it (from then on it is the default reached: `(k = 1 OR k IS NULL)
+  AND k <> 2` keeps it), and every range or `<>` on a list level; `IS NULL` with `IS NOT
+  NULL` or a strict comparison in one ANDed list reaches nothing. A partition that is itself
+  partitioned leaves out an OR argument without a step for its key when the argument refutes
+  its partition constraint, and with a default partition prunes everything when the whole
+  clause does (`predicate_refuted_by`): an ancestor's pruning leaving the partition out
+  proves it, and `op ANY` of an empty array, an OR of no arms, refutes anything. Keys of
+  `numeric` and of domains (as their base type) prune like integer keys.
+  `partition_prune::multi` ports the steps for hash levels (`=` or `IS NULL` on every key
+  column) and range keys of several columns (a prefix, `get_matching_range_bounds` with its
+  partial-key comparisons). Constants and the values bound for the execution count alike
+  (the binder gets the values with the locker), as Postgres plans a custom plan with them as
+  constants before it locks partitions, and folding fails as Postgres' does (`22003`), on
+  the levels below a partition left out too. Two constants of one class (`k = '1' AND k =
+  '01'`) are compared as the class's type, as `process_implied_equality` folds the `c1 = c2`
+  that `generate_base_implied_equalities_const` adds with the class's operator: each one
+  restricts the key as `k = constant`, which `steps` coerces to the key's type, and the pair
+  is false only when both coerce (integers, numeric, dates) and differ; never as text.
+  Leaving a partition out is safe because no row
+  of it can satisfy the conditions; the `partition_pruning_oracle` test compares generated
+  clauses' rows and locks to check it, and for joins empties each partition to see which
+  ones a result depends on. An `UPDATE` or `DELETE` runs only on the partitions it locks, so
+  a partition wrongly left out would change its rows: the test runs each statement again
+  with `enable_partition_pruning` off (every partition locked and written, after the same
+  constant folding, as Postgres does) and requires the same rows. It also compares the partitions each of the reviews' and a
+  generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
+  job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
+  extra wait fails it), and the statements that lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
+  row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
+  every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
+  force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
+  `choose_custom_plan` plans one to compare costs. pgmem has no cost model and prunes again
+  from the seventh, as Postgres does only when the generic plan costs at least the custom
+  plans' average, each with its planning charge of `1000 * cpu_operator_cost * (range
+  table entries + 1)` (`cached_plan_cost`). When the generic plan is cheaper, Postgres keeps
+  it from the sixth execution on and locks every partition on every execution. pgmem does
+  so too for a query of one table with `LIMIT` and no `ORDER BY` (`WHERE k = $1 LIMIT 1`:
+  the limit makes both plans cost about one row's fetch, the planning charge decides;
+  `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
+  away costs less than that charge, pgmem, which has no statistics, locks less from the
+  seventh: a missing lock, not a wait (a known difference, #425).
+  Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
+  row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
+  which `partition_pruning_oracle` checks against PostgreSQL 18's locks) have one cause left:
+  a `FULL JOIN` whose merged column or written `COALESCE` starts with a `varchar` column,
+  compared with a constant (`v FULL JOIN w USING (k) WHERE k = 'a'`, also with `s` of text
+  second): Postgres carries the constant to neither side (with both varchar its class member
+  is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
+  match), so it prunes neither table, and pgmem takes varchar as text and prunes both
+  (#425 makes these locks equal).
+  Postgres also removes useless outer joins and self-joins on unique keys
+  before it expands partitions, and folds immutable functions other than integer `+`, `-`,
+  `*` and casts; pgmem locks every partition there, and for expression keys, other key types
+  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  partition it cannot read (a known difference, #414); a wait on a partition the statement
+  can read is right and pinned.
+  Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
+  PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
+  a statement wait that does not there. `INSERT` locks the table, not the partition it routes
+  a row to, and `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
+  parent: both can miss a wait Postgres has (#414). Parse and Describe take no locks and
+  never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
-  if it is in a cycle; any release (row lock, key or advisory lock) recomputes the waiters'
+  if it is in a cycle that stays after the queue is rearranged (below); any release (row lock, key or advisory lock) recomputes the waiters'
   edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
+  Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
+  queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts
+  with that request). A cycle with soft edges is no deadlock when moving a waiter ahead of the
+  one it queued behind breaks it, which also needs no hard cycle through any waiter or blocker
+  of the new order (this is what makes Postgres fail the checker in some shapes where
+  reordering cannot help); the queue then stays reordered and its waiters are woken.
+  A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
+  sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
+  with `57014` ("canceling statement due to user request"). A session that waits for nothing
+  is not cancelled: pgmem runs every other statement to completion. A client that goes away
+  while its statement waits keeps its session and locks until the wait ends, as Postgres does
+  with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.
 - After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
   change to the row. READ COMMITTED reruns the statement instead: its row changes are undone

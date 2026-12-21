@@ -1,0 +1,9 @@
+# Statements where pgmem locks fewer partitions than PostgreSQL 18 (a missing wait, never a wrong
+# row): fixture, then the statement (` | ` and its parameters). partition_pruning_oracle.rs checks the list is exact against
+# the partition_locks_*.pg18.txt snapshots. Known differences: DESIGN.md (partitions) and CHANGELOG.md.
+# Varchar keys in a FULL JOIN: PostgreSQL 18 carries no constant of the merged column to the sides.
+shapes	SELECT * FROM v FULL JOIN s USING (k) WHERE k = 'a'
+shapes	SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'
+shapes	SELECT * FROM v FULL JOIN w USING (k) WHERE k = $1 | a
+shapes	SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a'
+shapes	SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'b'

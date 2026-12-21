@@ -77,11 +77,7 @@ pub fn to_json_value(v: &Value) -> SqlResult<J> {
         Value::Array(items) => J::Array(items.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?),
         Value::Record(oid, fields) => {
             let names = field_names(*oid, fields.len());
-            let mut m = Map::new();
-            for (n, f) in names.into_iter().zip(fields) {
-                m.insert(n, to_json_value(f)?);
-            }
-            J::Object(m)
+            J::Object(names.into_iter().zip(fields).map(|(n, f)| Ok((n, to_json_value(f)?))).collect::<SqlResult<Map>>()?)
         }
         other => match iso_datetime(other) {
             Some(s) => J::String(s),
@@ -91,7 +87,7 @@ pub fn to_json_value(v: &Value) -> SqlResult<J> {
 }
 
 fn to_jsonb(v: &Value) -> SqlResult<Value> {
-    Ok(Value::Jsonb(Jsonb::from_value(to_json_value(v)?)))
+    Ok(Value::Jsonb(Jsonb::from_value(to_json_value(v)?)?))
 }
 
 /// `datum_to_json`: the json text of a value. Composites and arrays print compactly, with
@@ -179,8 +175,8 @@ fn json_text(v: &Value) -> SqlResult<&str> {
     }
 }
 
-fn wrap(j: J) -> Value {
-    Value::Jsonb(Jsonb::from_value(j))
+fn wrap(j: J) -> SqlResult<Value> {
+    Ok(Value::Jsonb(Jsonb::from_value(j)?))
 }
 
 fn json_of(node: &Node) -> Value {
@@ -237,12 +233,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             let as_text = name.ends_with("_text");
             let (f, ret) = match (doc == Type::Json, as_text) {
                 (false, false) => (
-                    strict("jsonb_extract_path", |a, _| Ok(path_get(jsonb(&a[0])?.as_value(), &a[1..]).map_or(Value::Null, wrap))),
+                    strict("jsonb_extract_path", |a, _| path_get(jsonb(&a[0])?.as_value(), &a[1..]).map_or(Ok(Value::Null), wrap)),
                     Type::Jsonb,
                 ),
                 (false, true) => (
                     strict("jsonb_extract_path_text", |a, _| {
-                        Ok(path_get(jsonb(&a[0])?.as_value(), &a[1..]).map_or(Value::Null, as_text_value))
+                        path_get(jsonb(&a[0])?.as_value(), &a[1..]).map_or(Ok(Value::Null), as_text_value)
                     }),
                     Type::Text,
                 ),
@@ -280,7 +276,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             } else {
                 resolved(
                     strict("jsonb_strip_nulls", |a, _| {
-                        Ok(wrap(strip_nulls(jsonb(&a[0])?.as_value(), a.get(1).and_then(Value::as_bool) == Some(true))))
+                        wrap(strip_nulls(jsonb(&a[0])?.as_value(), a.get(1).and_then(Value::as_bool) == Some(true)))
                     }),
                     t,
                     Type::Jsonb,
@@ -460,11 +456,12 @@ fn build_object(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn build_object_b(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let mut map = Map::new();
-    for (i, pair) in a.chunks(2).enumerate() {
-        map.insert(key_of(&pair[0], i * 2 + 1)?, to_json_value(&pair[1])?);
-    }
-    Ok(wrap(J::Object(map)))
+    let map = a
+        .chunks(2)
+        .enumerate()
+        .map(|(i, pair)| Ok((key_of(&pair[0], i * 2 + 1)?, to_json_value(&pair[1])?)))
+        .collect::<SqlResult<Map>>()?;
+    wrap(J::Object(map))
 }
 
 /// `json_build_array`: `[1, "a", null]`.
@@ -481,7 +478,7 @@ fn build_array(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn build_array_b(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(wrap(J::Array(a.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?)))
+    wrap(J::Array(a.iter().map(to_json_value).collect::<SqlResult<Vec<_>>>()?))
 }
 
 fn row_to_json(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -536,11 +533,7 @@ fn json_object_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn jsonb_object_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let mut map = Map::new();
-    for (k, v) in object_pairs(a)? {
-        map.insert(k, v.map_or(J::Null, J::String));
-    }
-    Ok(wrap(J::Object(map)))
+    wrap(J::Object(object_pairs(a)?.into_iter().map(|(k, v)| (k, v.map_or(J::Null, J::String))).collect()))
 }
 
 /// `json_agg` output: `[1, 2]`, with `", \n "` before arrays and composites after the first.
@@ -604,28 +597,28 @@ fn each(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() {
         return Ok(Vec::new());
     }
-    Ok(obj(&a[0], "jsonb_each")?.iter().map(|(k, v)| vec![Value::Text(k.clone()), wrap(v.clone())]).collect())
+    obj(&a[0], "jsonb_each")?.iter().map(|(k, v)| Ok(vec![Value::Text(k.clone()), wrap(v.clone())?])).collect()
 }
 
 fn each_text(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() {
         return Ok(Vec::new());
     }
-    Ok(obj(&a[0], "jsonb_each_text")?.iter().map(|(k, v)| vec![Value::Text(k.clone()), as_text_value(v.clone())]).collect())
+    obj(&a[0], "jsonb_each_text")?.iter().map(|(k, v)| Ok(vec![Value::Text(k.clone()), as_text_value(v.clone())?])).collect()
 }
 
 fn array_elements(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() {
         return Ok(Vec::new());
     }
-    Ok(arr(&a[0])?.iter().map(|v| vec![wrap(v.clone())]).collect())
+    arr(&a[0])?.iter().map(|v| Ok(vec![wrap(v.clone())?])).collect()
 }
 
 fn array_elements_text(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() {
         return Ok(Vec::new());
     }
-    Ok(arr(&a[0])?.iter().map(|v| vec![as_text_value(v.clone())]).collect())
+    arr(&a[0])?.iter().map(|v| Ok(vec![as_text_value(v.clone())?])).collect()
 }
 
 fn json_members<'a>(doc: &'a Node<'a>, f: &str) -> SqlResult<&'a [(String, Node<'a>)]> {
@@ -708,12 +701,12 @@ fn array_length(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// `->>` / `#>>` text rendering: strings unwrap, JSON null becomes SQL NULL.
-fn as_text_value(j: J) -> Value {
-    match j {
+fn as_text_value(j: J) -> SqlResult<Value> {
+    Ok(match j {
         J::Null => Value::Null,
         J::String(s) => Value::Text(s),
-        other => Value::Text(Jsonb::from_value(other).to_string()),
-    }
+        other => Value::Text(Jsonb::from_value(other)?.to_string()),
+    })
 }
 
 /// One step of `->`: object key, or array index (negative counts from the end).
@@ -777,19 +770,19 @@ fn path_values(v: &Value) -> Vec<Value> {
 }
 
 fn op_arrow(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Value::Null, wrap))
+    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), wrap)
 }
 
 fn op_arrow_text(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Value::Null, as_text_value))
+    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), as_text_value)
 }
 
 fn op_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(path_get(jsonb(&a[0])?.as_value(), &path_values(&a[1])).map_or(Value::Null, wrap))
+    path_get(jsonb(&a[0])?.as_value(), &path_values(&a[1])).map_or(Ok(Value::Null), wrap)
 }
 
 fn op_path_text(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(path_get(jsonb(&a[0])?.as_value(), &path_values(&a[1])).map_or(Value::Null, as_text_value))
+    path_get(jsonb(&a[0])?.as_value(), &path_values(&a[1])).map_or(Ok(Value::Null), as_text_value)
 }
 
 fn json_arrow(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -842,7 +835,7 @@ fn op_exists_all(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let (l, r) = (jsonb(&a[0])?.as_value().clone(), jsonb(&a[1])?.as_value().clone());
-    Ok(wrap(match (l, r) {
+    wrap(match (l, r) {
         (J::Object(mut x), J::Object(y)) => {
             x.extend(y);
             J::Object(x)
@@ -861,12 +854,12 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             J::Array(out)
         }
         (x, y) => J::Array(vec![x, y]),
-    }))
+    })
 }
 
 fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let doc = jsonb(&a[0])?.as_value().clone();
-    Ok(wrap(match (&a[1], doc) {
+    wrap(match (&a[1], doc) {
         (Value::Text(k), J::Object(mut m)) => {
             m.remove(k);
             J::Object(m)
@@ -895,7 +888,7 @@ fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "cannot delete from object using integer index"));
         }
         _ => return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "cannot delete from scalar")),
-    }))
+    })
 }
 
 /// How `set_path` treats the last path step (`jsonb_set` vs `jsonb_insert`).
@@ -977,7 +970,7 @@ fn jsonb_set(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let mut doc = jsonb(&a[0])?.as_value().clone();
     let create = a.get(3).and_then(Value::as_bool).unwrap_or(true);
     set_path(&mut doc, &text_path(&a[1]), jsonb(&a[2])?.as_value().clone(), SetMode::Set { create })?;
-    Ok(wrap(doc))
+    wrap(doc)
 }
 
 /// `jsonb_set_lax(target, path, new_value, create_if_missing, null_value_treatment)`: a NULL
@@ -1012,7 +1005,7 @@ fn jsonb_insert(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let mut doc = jsonb(&a[0])?.as_value().clone();
     let after = a.get(3).and_then(Value::as_bool).unwrap_or(false);
     set_path(&mut doc, &text_path(&a[1]), jsonb(&a[2])?.as_value().clone(), SetMode::Insert { after })?;
-    Ok(wrap(doc))
+    wrap(doc)
 }
 
 fn op_delete_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -1044,7 +1037,7 @@ fn op_delete_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         }
     }
     del(&mut doc, &text_path(&a[1]));
-    Ok(wrap(doc))
+    wrap(doc)
 }
 
 fn strip_nulls(j: &J, in_arrays: bool) -> J {
@@ -1168,7 +1161,7 @@ pub fn subscript(doc: &Value, key: &Value) -> SqlResult<Value> {
     if doc.is_null() || key.is_null() {
         return Ok(Value::Null);
     }
-    Ok(step(jsonb(doc)?.as_value(), key).map_or(Value::Null, wrap))
+    step(jsonb(doc)?.as_value(), key).map_or(Ok(Value::Null), wrap)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1222,18 +1215,18 @@ fn path_match(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn path_query_array(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.map_or(Value::Null, |items| wrap(J::Array(items))))
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.map_or(Ok(Value::Null), |items| wrap(J::Array(items)))
 }
 
 fn path_query_first(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.and_then(|items| items.into_iter().next()).map_or(Value::Null, wrap))
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.and_then(|items| items.into_iter().next()).map_or(Ok(Value::Null), wrap)
 }
 
 fn path_query(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     if a[0].is_null() || a[1].is_null() {
         return Ok(Vec::new());
     }
-    Ok(run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.unwrap_or_default().into_iter().map(|v| vec![wrap(v)]).collect())
+    run_path(&a[0], &a[1], a.get(2), silent_arg(a, 3))?.unwrap_or_default().into_iter().map(|v| Ok(vec![wrap(v)?])).collect()
 }
 
 /// `jsonb_path_*` signatures: (target, path [, vars [, silent]]).
@@ -1373,8 +1366,8 @@ fn record_rows(a: &[Value], _: &EvalCtx, set: bool, fname: &str) -> SqlResult<Ve
 fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
     Ok(match (v, ty) {
         (J::Null, _) => Value::Null,
-        (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone()).to_string()),
-        (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())),
+        (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone())?.to_string()),
+        (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
         (J::Array(items), Type::Array(elem)) => Value::Array(items.iter().map(|i| json_to_field(i, elem, -1)).collect::<SqlResult<_>>()?),
         (J::Object(m), Type::Composite(oid)) => {
             let fields = usertype::lookup(*oid).map(|t| t.fields().to_vec()).unwrap_or_default();
@@ -1393,7 +1386,7 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
             ));
         }
         (J::String(s), t) => crate::cast::cast_value(Value::Text(s.clone()), t, typmod)?,
-        (other, t) => crate::cast::cast_value(Value::Text(Jsonb::from_value(other.clone()).to_string()), t, typmod)?,
+        (other, t) => crate::cast::cast_value(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod)?,
     })
 }
 

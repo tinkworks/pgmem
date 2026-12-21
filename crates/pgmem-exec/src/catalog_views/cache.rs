@@ -26,7 +26,7 @@ impl CatalogCache {
         if let Some((_, r)) = self.0.borrow().iter().find(|(s, _)| *s == source) {
             return Ok(Rc::clone(r));
         }
-        let relation = Rc::new(Relation { rows: (source.rows)(ctx)?, indexes: RefCell::default() });
+        let relation = Rc::new(Relation { rows: source.compute(ctx)?, indexes: RefCell::default() });
         self.0.borrow_mut().push((source, Rc::clone(&relation)));
         Ok(relation)
     }

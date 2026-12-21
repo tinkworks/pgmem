@@ -434,10 +434,11 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pgmem"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff",
  "pgmem-exec",
+ "pgmem-ir",
  "pgmem-parse",
  "pgmem-storage",
  "pgmem-types",
@@ -450,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-catalog"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pgmem-ir",
  "pgmem-types",
@@ -458,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-conformance"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pgmem",
  "postgres",
@@ -466,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-exec"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blowfish",
  "getrandom",
@@ -483,11 +484,11 @@ dependencies = [
 
 [[package]]
 name = "pgmem-ir"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "pgmem-parse"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pgmem-ir",
  "pgmem-types",
@@ -496,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-storage"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pgmem-catalog",
  "pgmem-types",
@@ -504,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-types"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff",
  "num-bigint",
@@ -515,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "pgmem-wire"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pgmem-exec",
  "pgmem-ir",

@@ -50,7 +50,7 @@ pub(crate) fn spawn_simple(c: Client, sql: &'static str) -> Waiter {
     })
 }
 
-fn spawn_with(
+pub(crate) fn spawn_with(
     mut c: Client,
     sql: &'static str,
     run: impl FnOnce(&mut Client, &'static str) -> Result<Vec<i32>, postgres::Error> + Send + 'static,

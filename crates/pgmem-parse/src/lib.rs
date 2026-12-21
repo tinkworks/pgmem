@@ -11,6 +11,7 @@
 
 mod copy;
 mod ddl;
+mod depth;
 mod dml;
 mod expr;
 mod extddl;
@@ -46,6 +47,9 @@ pub fn parse(sql: &str) -> SqlResult<Vec<Statement>> {
 /// every statement that parses and runs without error.
 pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
     if e.position().is_some() || !e.fields().is_some_and(|f| f.subject.is_some()) {
+        return e;
+    }
+    if !depth::may_collect(sql) {
         return e;
     }
     match parse_impl(sql, true) {
@@ -96,6 +100,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
         }
     };
     let sql = collate_rewritten.as_deref().unwrap_or(sql);
+    depth::precheck(sql)?;
     let first = parse_statements(sql);
     let failed_at = if first.is_err() { FAILED_AT.with(std::cell::Cell::get) } else { None };
     let parsed = first.map(|s| (s, sql.to_owned())).or_else(|err| match rewrite_unsupported(sql) {

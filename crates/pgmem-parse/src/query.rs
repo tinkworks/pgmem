@@ -12,6 +12,7 @@ use sqlparser::ast as sq;
 use sqlparser::ast::Spanned;
 
 pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
+    let _depth = crate::depth::Deeper::enter(1)?;
     if !q.pipe_operators.is_empty() || q.settings.is_some() || q.format_clause.is_some() || q.for_clause.is_some() {
         return Err(unsupported("this query syntax"));
     }
@@ -116,6 +117,7 @@ fn lower_with(w: sq::With) -> SqlResult<With> {
 }
 
 fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
+    let _depth = crate::depth::Deeper::enter(1)?;
     Ok(match body {
         sq::SetExpr::Select(s) => SetExpr::Select(Box::new(lower_select(*s)?)),
         sq::SetExpr::Query(q) => SetExpr::Query(Box::new(lower_query(*q)?)),
