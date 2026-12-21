@@ -598,13 +598,14 @@ fn lower_chain(e: sq::Expr) -> SqlResult<Expr> {
         if run > 1 {
             let mut operands = Vec::with_capacity(run + 1);
             let mut and = true;
-            operands.push(acc);
+            operands.push((acc, start));
             for (op, right) in links.by_ref().take(run) {
                 and = matches!(op, sq::BinaryOperator::And);
+                let at = collecting.then(|| expr_start(&right));
                 if collecting {
                     end = right.span().end;
                 }
-                operands.push(lower_expr(right)?);
+                operands.push((lower_expr(right)?, at));
             }
             acc = balanced(operands, and);
             continue;
@@ -633,21 +634,32 @@ fn bool_run(links: &[(sq::BinaryOperator, sq::Expr)]) -> usize {
     }
 }
 
-/// `a AND b AND c ...` as a tree of logarithmic depth (`AND` and `OR` are associative).
-fn balanced(mut operands: Vec<Expr>, and: bool) -> Expr {
+/// `a AND b AND c ...` as a tree of logarithmic depth (`AND` and `OR` are associative), from
+/// the operands and (when collecting) where each starts. Each node notes where its operands
+/// start, as [`lower_link`] does, for the binder's errors about one of them.
+fn balanced(mut operands: Vec<(Expr, Option<sqlparser::tokenizer::Location>)>, and: bool) -> Expr {
     while operands.len() > 1 {
         let mut next = Vec::with_capacity(operands.len().div_ceil(2));
         let mut it = operands.into_iter();
-        while let Some(l) = it.next() {
+        while let Some((l, l_at)) = it.next() {
             next.push(match it.next() {
-                Some(r) if and => Expr::And(b(l), b(r)),
-                Some(r) => Expr::Or(b(l), b(r)),
-                None => l,
+                Some((r, r_at)) => {
+                    let e = if and { Expr::And(b(l), b(r)) } else { Expr::Or(b(l), b(r)) };
+                    if let (Some(l_at), Some(r_at)) = (l_at, r_at)
+                        && let Some(key) = pgmem_types::node_key(&e)
+                    {
+                        for (i, at) in [l_at, r_at].into_iter().enumerate() {
+                            note_ref(ErrorRef::Operand(Box::new(ErrorRef::Expr(key.clone())), i), at);
+                        }
+                    }
+                    (e, l_at)
+                }
+                None => (l, l_at),
             });
         }
         operands = next;
     }
-    operands.pop().unwrap_or(Expr::Literal(Literal::Bool(and)))
+    operands.pop().map_or(Expr::Literal(Literal::Bool(and)), |(e, _)| e)
 }
 
 /// One link of a chain: [`lower_binary`] with its left operand already lowered; `start` and

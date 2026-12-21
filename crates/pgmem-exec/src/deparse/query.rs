@@ -177,6 +177,9 @@ impl Analyzer<'_> {
     }
 
     pub fn query(&mut self, q: &ir::Query, has_parent: bool) -> Query {
+        if super::out_of_stack() {
+            return self.values_query(&[]);
+        }
         self.levels.push(Level::default());
         let names = match &q.body {
             ir::SetExpr::Select(s) => self.assign_names(&s.from),
@@ -305,6 +308,9 @@ impl Analyzer<'_> {
     }
 
     fn set_tree(&mut self, body: &ir::SetExpr) -> SetTree {
+        if super::out_of_stack() {
+            return SetTree::Leaf(Box::new(self.values_query(&[])));
+        }
         match body {
             ir::SetExpr::SetOp { op, all, left, right } => {
                 SetTree::Op { op: *op, all: *all, left: Box::new(self.set_tree(left)), right: Box::new(self.set_tree(right)) }

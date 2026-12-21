@@ -6,8 +6,8 @@
 //! - [`precheck`]: sqlparser builds a chain of infix operators (`1+1+...+1`, `a OR b OR ...`,
 //!   `UNION ALL ...`) in a loop, so the tree it returns can be far deeper than its own
 //!   recursion limit, and dropping or spanning that tree recurses once per level. Before
-//!   parsing, a bound on the depth from the tokens (no tree is deeper than the tokens its
-//!   nodes start at) refuses the few statements whose tree could not be dropped.
+//!   parsing, a bound on the depth from the tokens (no chain is longer than its operators)
+//!   refuses the few statements whose tree could not be dropped.
 //! - [`Deeper`]: lowering counts how deep the expression it builds is, chains included (they
 //!   are lowered iteratively), and stops at [`max_expr_depth`], so every later recursive pass
 //!   over the statement (binding, evaluation, deparsing, `Drop`, `Clone`) has a bounded depth.
@@ -38,6 +38,17 @@ pub(crate) fn max_expr_depth() -> usize {
 
 thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The deepest [`DEPTH`] since [`reset_deepest`].
+    static DEEPEST: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn reset_deepest() {
+    DEEPEST.with(|d| d.set(0));
+}
+
+/// How deep the statements lowered since [`reset_deepest`] nest.
+pub(crate) fn deepest() -> usize {
+    DEEPEST.with(Cell::get)
 }
 
 /// Counts `levels` of nesting until dropped; errors past [`max_expr_depth`] or when the stack
@@ -51,6 +62,7 @@ impl Deeper {
             d.set(n);
             n
         });
+        DEEPEST.with(|d| d.set(d.get().max(depth)));
         let guard = Deeper(levels);
         if depth > max_expr_depth() {
             return Err(stack::depth_error());
@@ -66,33 +78,85 @@ impl Drop for Deeper {
     }
 }
 
-/// An upper bound on how deep a tree parsed from `sql` can nest: the most tokens any node's
-/// ancestors can start at. A comma or semicolon ends what a node at its parenthesis level can
-/// span, and a node inside parentheses is under every node of the enclosing level (a chain
-/// wraps what precedes it, so tokens after the parenthesis count too).
+/// An upper bound on how deep a tree parsed from `sql` can nest. A node deeper than
+/// sqlparser's own recursion limit only comes from a chain it builds in a loop (infix
+/// operators, `::`, subscripts), and every link of a chain has an operator token. So this
+/// counts the tokens that can start a level: operators, punctuation and keywords, not
+/// literals or identifiers, which are leaves. A comma or semicolon ends what a node at its
+/// parenthesis level can span, and so does a `WHEN`, `THEN` or `ELSE` directly inside a
+/// `CASE`: its branches are its children side by side. A node inside parentheses (or a
+/// `CASE ... END`) is under every node of the enclosing level (a chain wraps what precedes
+/// it, so the tokens after the parenthesis count too).
 pub(crate) fn token_depth(sql: &str) -> usize {
     use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::{Token, Tokenizer};
+    #[derive(PartialEq)]
+    enum Open {
+        Paren,
+        Case,
+    }
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
         // The parser reports the error from the same tokenizer.
         return 0;
     };
-    // Regions of tokens between commas at one parenthesis level: (parent, count).
+    // Regions of tokens between separators at one level: (parent, count).
     let mut regions: Vec<(Option<usize>, usize)> = vec![(None, 0)];
-    let mut open: Vec<usize> = Vec::new();
+    // What is open, and the region it was opened in.
+    let mut open: Vec<(Open, usize)> = Vec::new();
     let mut current = 0;
     for t in &tokens {
+        let keyword = match t {
+            Token::Word(w) if w.quote_style.is_none() => w.keyword,
+            _ => Keyword::NoKeyword,
+        };
         match t {
-            Token::Whitespace(_) | Token::EOF => continue,
+            Token::Whitespace(_) | Token::EOF => {}
+            Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::NationalStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_) => {}
+            Token::Word(_) if keyword == Keyword::NoKeyword => {}
             Token::LParen | Token::LBracket => {
                 regions[current].1 += 1;
-                open.push(current);
+                open.push((Open::Paren, current));
+                regions.push((Some(current), 0));
+                current = regions.len() - 1;
+            }
+            Token::Word(_) if keyword == Keyword::CASE => {
+                regions[current].1 += 1;
+                open.push((Open::Case, current));
                 regions.push((Some(current), 0));
                 current = regions.len() - 1;
             }
             Token::RParen | Token::RBracket => {
-                current = open.pop().unwrap_or(current);
+                // Closes the innermost parenthesis, and any CASE left open inside it.
+                while let Some((kind, at)) = open.pop() {
+                    current = at;
+                    if kind == Open::Paren {
+                        break;
+                    }
+                }
                 regions[current].1 += 1;
+            }
+            Token::Word(_) if keyword == Keyword::END && open.last().is_some_and(|(k, _)| *k == Open::Case) => {
+                if let Some((_, at)) = open.pop() {
+                    current = at;
+                }
+                regions[current].1 += 1;
+            }
+            Token::Word(_)
+                if matches!(keyword, Keyword::WHEN | Keyword::THEN | Keyword::ELSE)
+                    && open.last().is_some_and(|(k, _)| *k == Open::Case) =>
+            {
+                let parent = regions[current].0;
+                regions.push((parent, 1));
+                current = regions.len() - 1;
             }
             Token::Comma | Token::SemiColon => {
                 let parent = regions[current].0;
@@ -135,14 +199,19 @@ mod tests {
 
     #[test]
     fn token_depth_is_reset_by_commas_and_summed_through_parentheses() {
-        assert_eq!(token_depth("select 1"), 2);
-        assert_eq!(token_depth("select 1+1+1"), 6);
-        // `select`, `(`, `)`, `+`, `1` at the top and `1+1` inside.
-        assert_eq!(token_depth("select (1+1)+1"), 5 + 3);
+        // Literals and identifiers are leaves: only `select` counts.
+        assert_eq!(token_depth("select 1"), 1);
+        assert_eq!(token_depth("select a + b + c"), 3);
+        // `select`, `(`, `)`, `+` at the top and `+` inside.
+        assert_eq!(token_depth("select (1+1)+1"), 4 + 1);
         // `values ( )` and `, 2` inside.
-        assert_eq!(token_depth("values (1, 2), (3, 4)"), 3 + 2);
+        assert_eq!(token_depth("values (1, 2), (3, 4)"), 3 + 1);
         assert!(token_depth(&format!("insert into t values {}", vec!["(1, 'a')"; 1000].join(", "))) < 10);
-        assert!(token_depth(&format!("select {}", vec!["1"; 1000].join("+"))) > 1000);
+        assert!(token_depth(&format!("select {}", vec!["1"; 1000].join("+"))) >= 1000);
+        // A CASE is a parenthesis whose branches are separated like a list's items.
+        assert_eq!(token_depth("select case when x = 1 then y + 1 else 0 end + 1"), 4 + 2);
+        assert_eq!(token_depth("select (case when x then 1) + 1 + 1"), 5 + 2, "a `)` closes what it opened");
+        assert!(token_depth(&format!("select case when x then {} end", vec!["1"; 1000].join("+"))) >= 1000);
     }
 
     /// Parses on a 2 MiB thread, the stack `cargo test` gives a test (a stack overflow aborts).
@@ -177,6 +246,17 @@ mod tests {
                 parse_small(format!("select abs({}), 1", chain("+", n).trim_start_matches("select "))).expect_err("too deep").code,
                 "54001"
             );
+        }
+    }
+
+    #[test]
+    fn regression_a_case_with_many_branches_is_not_refused() {
+        // A CASE's branches are its children, side by side: 1,500 of them were refused.
+        for n in [1_500, 3_000, 12_000] {
+            let whens: String = (0..n).map(|i| format!(" when x = {i} then {i}")).collect();
+            let sql = format!("select case{whens} else -1 end from t");
+            assert!(token_depth(&sql) < 16, "{n}: {}", token_depth(&sql));
+            parse_small(sql).unwrap_or_else(|e| panic!("{n} branches: {e:?}"));
         }
     }
 

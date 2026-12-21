@@ -10,7 +10,10 @@
 //!
 //! How much stack a statement may use is a per-thread budget: [`DEFAULT_BUDGET`] on any thread,
 //! which a 2 MiB thread (Rust's default for spawned threads) can afford, and more on the server's
-//! own threads, which are started with [`SERVER_THREAD_STACK`] and call [`set_budget`].
+//! own threads, which are started with [`SERVER_THREAD_STACK`] and call [`set_budget`]. A
+//! thread's stack size can't be read without platform calls (and this workspace has no
+//! `unsafe`), so a caller on a thread of unknown size that has a deep statement to run moves
+//! it to a thread of known size ([`on_server_stack`]).
 
 use std::cell::Cell;
 
@@ -73,6 +76,35 @@ pub fn check() -> crate::SqlResult<()> {
 /// Whether `check` would fail.
 pub fn exceeded() -> bool {
     used() > budget()
+}
+
+/// Whether this thread already has the server's budget (see [`on_server_stack`]).
+pub fn has_server_budget() -> bool {
+    budget() >= SERVER_BUDGET
+}
+
+/// Runs `f` on a new thread of [`SERVER_THREAD_STACK`] with [`SERVER_BUDGET`] and waits for
+/// it, for a statement too deep for the calling thread, whose stack size can't be read
+/// without platform calls. A panic in `f` is resumed here. When no thread can be started, `f`
+/// runs here, on this thread's budget.
+pub fn on_server_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let mut f = Some(f);
+    let slot = &mut f;
+    let ran = std::thread::scope(|s| {
+        let spawned = std::thread::Builder::new().name("pgmem-deep".into()).stack_size(SERVER_THREAD_STACK).spawn_scoped(s, move || {
+            set_budget(SERVER_BUDGET);
+            slot.take().map(|f| f())
+        });
+        match spawned.map(std::thread::ScopedJoinHandle::join) {
+            Ok(Ok(r)) => r,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        }
+    });
+    match ran {
+        Some(r) => r,
+        None => f.take().map(|f| f()).unwrap_or_else(|| unreachable!("f runs once")),
+    }
 }
 
 /// Postgres' error when `max_stack_depth` runs out.

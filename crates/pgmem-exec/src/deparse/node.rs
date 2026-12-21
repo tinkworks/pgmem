@@ -358,6 +358,9 @@ pub(super) struct Analyzer<'a> {
 
 impl Analyzer<'_> {
     pub fn expr(&mut self, e: &ir::Expr) -> Node {
+        if super::out_of_stack() {
+            return Node::null(Type::Unknown);
+        }
         match e {
             ir::Expr::Literal(l) => literal(l),
             ir::Expr::Column(parts) => self.column(parts),

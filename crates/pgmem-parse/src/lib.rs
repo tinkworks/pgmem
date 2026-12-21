@@ -40,6 +40,15 @@ pub fn parse(sql: &str) -> SqlResult<Vec<Statement>> {
     Ok(parse_impl(sql, false)?.into_iter().map(|(s, _)| s).collect())
 }
 
+/// [`parse`], and how deep the statements' expressions and queries nest (`1+1+1` is 3 deep
+/// under its query's levels), for a caller on a small stack to decide to run them on a
+/// larger one (binding and evaluating take stack for each level).
+pub fn parse_with_depth(sql: &str) -> SqlResult<(Vec<Statement>, usize)> {
+    depth::reset_deepest();
+    let stmts = parse(sql)?;
+    Ok((stmts, depth::deepest()))
+}
+
 /// Gives a binder error about something in statement number `statement` of `sql` (as
 /// [`parse`] returned them) the position Postgres reports it at, when it names what it is
 /// about (see [`SqlError::about`]). The statement is lowered again, this time noting where

@@ -7,6 +7,11 @@ use pgmem_types::{ErrorFields, SqlError, Type, Value};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// How deep a statement may nest to run on the caller's thread (see
+/// [`EmbeddedSession::execute_batch`]): a debug build takes tens of KB of stack a level to bind
+/// and evaluate, and a thread `std::thread::spawn` starts has 2 MiB.
+const INLINE_DEPTH: usize = 16;
+
 /// The user and database name of embedded sessions (as in [`Server`](crate::Server)'s DSN).
 const SESSION_USER: &str = "pgmem";
 
@@ -126,16 +131,33 @@ impl EmbeddedSession {
     /// committing the implicit block is appended as a final `Err`. `COPY ... FROM STDIN` fails,
     /// as when a client sends CopyFail; `COPY ... TO STDOUT` returns its data in
     /// [`QueryOutcome::copy_data`].
+    ///
+    /// Statements run on the calling thread. One that nests deeper than a few levels (a long
+    /// chain of operators, say) runs on a thread of the server's stack size instead, so it
+    /// answers as on a server connection whatever stack the caller has.
     pub fn execute_batch(&mut self, sql: &str) -> Vec<Result<QueryOutcome, DbError>> {
-        let stmts = match pgmem_parse::parse(sql) {
-            Ok(s) => s,
-            Err(e) => return vec![Err(e.into())],
-        };
+        use pgmem_types::stack;
+        if stack::has_server_budget() {
+            return match pgmem_parse::parse(sql) {
+                Ok(stmts) => self.run_batch(sql, &stmts),
+                Err(e) => vec![Err(e.into())],
+            };
+        }
+        match pgmem_parse::parse_with_depth(sql) {
+            Ok((stmts, depth)) if depth <= INLINE_DEPTH => self.run_batch(sql, &stmts),
+            Ok((stmts, _)) => stack::on_server_stack(move || self.run_batch(sql, &stmts)),
+            Err(e) if e.code != pgmem_types::code::STATEMENT_TOO_COMPLEX => vec![Err(e.into())],
+            // Too deep to parse here: parse there too.
+            Err(_) => stack::on_server_stack(|| self.execute_batch(sql)),
+        }
+    }
+
+    fn run_batch(&mut self, sql: &str, stmts: &[pgmem_ir::Statement]) -> Vec<Result<QueryOutcome, DbError>> {
         self.session.set_query_text(sql);
         self.session.begin_implicit_block(stmts.len());
         let mut results = Vec::with_capacity(stmts.len());
         let mut failed = false;
-        for stmt in &stmts {
+        for stmt in stmts {
             let outcome = match self.session.execute(stmt, &[], &[]) {
                 Ok(r) => self.finish(r).map_err(DbError::from),
                 Err(e) => {

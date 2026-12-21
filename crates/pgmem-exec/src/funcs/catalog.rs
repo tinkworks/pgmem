@@ -436,7 +436,7 @@ fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     if let Some(c) = m.constraint_by_oid(o) {
-        return Ok(Value::Text(crate::deparse::with_pretty(pretty, || constraint_def(&m, &c))));
+        return Ok(Value::Text(crate::deparse::with_pretty(pretty, || crate::deparse::checked(|| constraint_def(&m, &c)))?));
     }
     // A domain CHECK, deparsed in pretty mode when asked (psql's \\dD).
     let def = crate::deparse::with_pretty(pretty, || {
@@ -471,18 +471,21 @@ fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 
 /// A view or materialized view as its defining query, for `pg_get_viewdef`; other relations
 /// have no definition.
-fn view_of_relation(rel: &pgmem_catalog::Relation) -> Option<pgmem_catalog::ViewDef> {
+/// A view is shared, not cloned: cloning a deep query recurses as deeply as it nests.
+fn view_of_relation(rel: &pgmem_catalog::Relation) -> Option<std::sync::Arc<pgmem_catalog::ViewDef>> {
     match rel {
-        pgmem_catalog::Relation::View(v) => Some((**v).clone()),
-        pgmem_catalog::Relation::Table(t) => t.matview.as_ref().map(|mv| pgmem_catalog::ViewDef {
-            oid: t.oid,
-            schema: t.schema.clone(),
-            name: t.name.clone(),
-            columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
-            query: mv.query.clone(),
-            search_path: mv.search_path.clone(),
-            check_option: false,
-            reloptions: t.reloptions.clone(),
+        pgmem_catalog::Relation::View(v) => Some(std::sync::Arc::clone(v)),
+        pgmem_catalog::Relation::Table(t) => t.matview.as_ref().map(|mv| {
+            std::sync::Arc::new(pgmem_catalog::ViewDef {
+                oid: t.oid,
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+                columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
+                query: mv.query.clone(),
+                search_path: mv.search_path.clone(),
+                check_option: false,
+                reloptions: t.reloptions.clone(),
+            })
         }),
         _ => None,
     }
@@ -510,9 +513,10 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             None => None,
         },
     };
-    Ok(view.map_or(Value::Null, |v| {
-        Value::Text(crate::deparse::with_pretty(pretty, || crate::deparse::deparse_view(catalog, &v)).unwrap_or_default())
-    }))
+    match view {
+        Some(v) => Ok(Value::Text(crate::deparse::with_pretty(pretty, || crate::deparse::deparse_view(catalog, &v))?)),
+        None => Ok(Value::Null),
+    }
 }
 
 /// `pg_get_serial_sequence('table', 'column')`: the sequence a serial or identity column
