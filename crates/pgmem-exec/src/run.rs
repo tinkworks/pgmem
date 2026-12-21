@@ -15,25 +15,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         Rel::Values { rows } => rows.iter().map(|r| r.iter().map(|e| eval(e, &[], ctx)).collect()).collect(),
         Rel::Virtual { rows } if rows.fixed => Ok(ctx.catalog_cache.relation(*rows, ctx)?.rows.clone()),
         Rel::Virtual { rows } => rows.compute(ctx),
-        Rel::Scan { table, slots, missing, system, inherit } => Ok({
-            ctx.txn.note_read(*table);
-            // A partitioned table's rows are its leaf partitions' (each row's tableoid is its
-            // partition's); an inheritance parent's are its own and its children's.
-            let stored = crate::partition::scan(ctx.txn, *table)
-                .or_else(|| if *inherit { crate::inherit::scan(ctx.txn, *table) } else { None })
-                .unwrap_or_else(|| ctx.txn.scan(*table).into_iter().map(|(id, r)| (*table, id, r)).collect());
-            stored
-                .into_iter()
-                .map(|(oid, id, stored)| {
-                    let mut row: Row =
-                        slots.iter().zip(missing).map(|(s, m)| stored.get(*s).cloned().unwrap_or_else(|| m.clone())).collect();
-                    if *system {
-                        row.extend(crate::dml::system_values(oid, Some(id), 0));
-                    }
-                    row
-                })
-                .collect()
-        }),
+        Rel::Scan { .. } => Ok(crate::keyscan::Scan::of(rel).map(|s| s.all(ctx)).unwrap_or_default()),
         Rel::ProjectSet { input, srfs } => {
             let rows = run(input, ctx)?;
             let mut out = Vec::new();
@@ -77,6 +59,9 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
         Rel::Filter { input, .. } if matches!(**input, Rel::Join { .. } | Rel::Virtual { .. }) => run_where(rel, Vec::new(), ctx),
         Rel::Filter { input, pred } => {
+            if let Some(rows) = crate::keyscan::filtered(rel, ctx)? {
+                return Ok(rows);
+            }
             let rows = run(input, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {

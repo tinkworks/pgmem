@@ -51,6 +51,31 @@ never sees its own changes), then validates them against the table's final state
 CHECK, unique indexes (including partial and expression indexes), foreign keys in both directions
 with referential actions — and applies them.
 
+### Lookups by key
+
+A query reads only the rows a key can match where a condition pins the columns of one of the
+table's indexes (`keyscan.rs`, #421): `k = const`, `$1` or an enclosing query's column, `k IN
+(...)`, `k = ANY ($1)`, and the inner side of an inner or left join whose `ON` equates its key
+with the outer row's. The storage's hash indexes find the rows (a prefix of a multi-column index's
+columns finds every row with that prefix), in the scan's order, and the whole condition then runs
+on them as on a scan, so rows, order, errors and `FOR UPDATE` locks are the scan's. A lookup is
+skipped where it could be seen: a condition before the key one that could fail, or one after it
+when the key column is nullable (the scan would evaluate it on a NULL key); a type or collation
+whose `=` the hash does not follow (`numeric`, `COLLATE` columns). `keyscan/tests.rs` compares
+lookups with scans on generated queries and counts the rows read.
+
+Measured 2026-12-20 on Apple silicon, release build, other builds running (load average 6 to
+10), through `pgmem::Embedded` on `t (id serial PRIMARY KEY, k int, v text)` with an index on
+`k`, mean of 500 statements (200 for the join; `count(*)`: the total of 200), with
+`cargo nextest run -p pgmem --test it --release --run-ignored only -E 'test(select_by_key_benchmark)' --no-capture`:
+
+| Rows | | `SELECT v FROM t WHERE id = N` | `UPDATE ... WHERE id = N` | `... FOR UPDATE` | self-join on `id` | 200 `count(*) WHERE k = N` |
+| --: | --- | --: | --: | --: | --: | --: |
+| 1,000 | before | 0.266 ms | 0.050 ms | 0.267 ms | 0.555 ms | 54.8 ms |
+| 1,000 | after | 0.045 ms | 0.052 ms | 0.044 ms | 0.057 ms | 8.8 ms |
+| 16,000 | before | 3.599 ms | 0.050 ms | 3.607 ms | 7.450 ms | 708.9 ms |
+| 16,000 | after | 0.039 ms | 0.050 ms | 0.043 ms | 0.058 ms | 10.5 ms |
+
 ### DML row order
 
 SQL leaves the order of `RETURNING` rows unspecified; Postgres returns them in the order its
