@@ -17,6 +17,10 @@ pub struct PreparedStatement {
     pub text: String,
     pub from_sql: bool,
     pub prepare_time: i64,
+    /// How many custom plans its executions with parameters had (`num_custom_plans`), and
+    /// whether a generic plan was planned for it (`generic_cost` known): see
+    /// `Session::choose_plan`.
+    pub plans: std::sync::Arc<std::sync::Mutex<(u32, bool)>>,
 }
 
 /// A cursor row's table OID and `ctid` (what `WHERE CURRENT OF` compares with).

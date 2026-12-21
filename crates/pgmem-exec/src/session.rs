@@ -292,6 +292,9 @@ pub struct Session {
     pub temp_schema: Option<String>,
     /// Prepared statements by name (SQL PREPARE and protocol Parse; `""` is the unnamed one).
     prepared: BTreeMap<String, Arc<crate::portal::PreparedStatement>>,
+    /// The statement about to run plans a generic plan (`choose_plan`): it locks every
+    /// partition its parameters could reach.
+    generic_plan: bool,
     cursors: BTreeMap<String, crate::portal::Cursor>,
     /// Open extended-protocol portals (listed in `pg_cursors` like SQL cursors).
     protocol_portals: BTreeMap<String, crate::portal::CursorInfo>,
@@ -377,6 +380,7 @@ impl Session {
             default_isolation: Isolation::ReadCommitted,
             temp_schema: Some(format!("pg_temp_{backend_pid}")),
             prepared: BTreeMap::new(),
+            generic_plan: false,
             cursors: BTreeMap::new(),
             protocol_portals: BTreeMap::new(),
             listening: objects::Channels::new(),
@@ -719,6 +723,7 @@ impl Session {
     pub fn execute(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         self.publish_activity(BackendState::Active, Some(self.clock.now_micros()));
         let result = self.execute_statement(stmt, param_types, params);
+        self.generic_plan = false;
         // A batch or pipeline stays active until its implicit transaction ends.
         if !self.implicit_block && !self.pipeline {
             self.publish_idle();
@@ -994,9 +999,16 @@ impl Session {
         };
         let catalog = Arc::new(txn.catalog().clone());
         // A plain view's query is only analyzed, not planned: lock_levels locks what it reads.
+        // A custom plan prunes partitions with the bound values before it locks them; a
+        // generic plan locks every partition it may scan (PostgreSQL 18 `AcquireExecutorLocks`).
+        let generic = self.generic_plan || env.setting("plan_cache_mode").is_some_and(|m| m.eq_ignore_ascii_case("force_generic_plan"));
+        let bound = if generic { &[][..] } else { params };
         let binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
-            _ => Binder::new(&catalog, param_types).with_locker(txn.locker()),
+            _ => Binder::new(&catalog, param_types)
+                .with_locker(txn.locker())
+                .with_bound_params(bound)
+                .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
         binder.set_rls(crate::rls::RlsUser::from_env(&env));
         let top = Level::new(Scope::default());
