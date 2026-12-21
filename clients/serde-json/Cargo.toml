@@ -3,7 +3,7 @@ name = "pgmem-serde-json-consumer"
 description = "A program that links pgmem as a library and uses serde_json: pgmem must not change serde_json's behaviour."
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 publish = false
 
 # Not part of the main workspace: a workspace would unify features across its members, which is the
