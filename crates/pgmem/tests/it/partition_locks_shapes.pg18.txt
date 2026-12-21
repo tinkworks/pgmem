@@ -1,0 +1,1 @@
+# Not recorded yet: CI's postgres-fidelity job (postgres:18) prints it.

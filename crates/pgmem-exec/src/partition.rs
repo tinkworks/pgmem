@@ -1256,7 +1256,14 @@ pub(crate) fn exec_update(
         *state.moved_rows.borrow_mut() = Some(crate::eval::Moves { horizon, rows: Vec::new() });
     }
     // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
-    let (hint, _) = crate::partition_prune::dml_hints(txn.catalog(), &u.table, u.alias.as_deref(), &u.from, u.selection.as_ref());
+    let (hint, _) = crate::partition_prune::dml_hints(
+        txn.catalog(),
+        &u.table,
+        u.alias.as_deref(),
+        &u.from,
+        u.selection.as_ref(),
+        binder.bound_params(),
+    );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params())?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
@@ -1406,7 +1413,14 @@ pub(crate) fn exec_delete(
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
     let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
-    let (hint, _) = crate::partition_prune::dml_hints(txn.catalog(), &d.table, d.alias.as_deref(), &d.using, d.selection.as_ref());
+    let (hint, _) = crate::partition_prune::dml_hints(
+        txn.catalog(),
+        &d.table,
+        d.alias.as_deref(),
+        &d.using,
+        d.selection.as_ref(),
+        binder.bound_params(),
+    );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let mut results = Vec::new();
     for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder.bound_params())? {

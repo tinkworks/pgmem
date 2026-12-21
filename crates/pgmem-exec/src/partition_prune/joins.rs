@@ -21,7 +21,7 @@
 
 use super::PruneHint;
 use pgmem_ir::{self as ir, Expr, Literal};
-use pgmem_types::Type;
+use pgmem_types::{Type, Value};
 use std::collections::BTreeSet;
 
 /// The columns of a table by name, in order (None: unknown, as for a view).
@@ -113,12 +113,15 @@ struct Class {
 
 struct Planner<'a> {
     columns: Columns<'a>,
+    /// The values bound for this execution (empty: none, or a generic plan).
+    params: &'a [Value],
     leaves: Vec<Leaf>,
     domains: usize,
     pushed: Vec<Pushed>,
     classes: Vec<Class>,
-    /// `outer = inner` clauses of left joins: (outer, inner, the inner side's domain).
-    left_clauses: Vec<(Member, Member, usize)>,
+    /// `outer = inner` clauses of left joins: (outer, inner, the inner side's domain, the
+    /// join's domain).
+    left_clauses: Vec<(Member, Member, usize, usize)>,
     /// `l = r` of full joins: (l, r, l's domain, r's domain, the join's domain).
     full_clauses: Vec<(Member, Member, usize, usize, usize)>,
 }
@@ -202,20 +205,27 @@ fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>
 }
 
 /// Whether the array of `op ALL (array)` is a constant with an element (`is_strict_saop`:
-/// over an empty array ALL is true, also for NULL).
-fn nonempty_array(e: &Expr) -> bool {
+/// over an empty array ALL is true, also for NULL). A parameter is the value bound to it, as
+/// a custom plan has it as a constant before `reduce_outer_joins` (`params` is empty for a
+/// generic plan).
+fn nonempty_array(e: &Expr, params: &[Value]) -> bool {
     match e {
         Expr::Array(items) => !items.is_empty(),
-        Expr::Cast { expr, .. } => nonempty_array(expr),
+        Expr::Cast { expr, .. } => nonempty_array(expr, params),
         Expr::Literal(Literal::String(s)) => {
             let inner = s.trim().trim_start_matches('{').trim_end_matches('}').trim();
             s.trim().starts_with('{') && !inner.is_empty()
         }
+        Expr::Param(n) => matches!(
+            n.checked_sub(1).and_then(|i| params.get(i)),
+            Some(Value::Array(items) | Value::BoundedArray(_, items)) if !items.is_empty()
+        ),
         _ => false,
     }
 }
 
 /// The common type of two USING columns (`select_common_type`), for the types pgmem prunes.
+/// Domains come here as their base types (`member_type`), as `select_common_type` takes them.
 fn common_type(a: &Type, b: &Type) -> Option<Type> {
     if a == b {
         return Some(a.clone());
@@ -384,7 +394,9 @@ impl<'a> Planner<'a> {
 
     fn member_type(&self, m: &Member) -> Option<Type> {
         match m {
-            Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.clone()),
+            // A domain is its base type to operators and `select_common_type` (`getBaseType`):
+            // `d.k` over int is only relabeled to compare with an int column.
+            Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.base()),
             Member::Coalesce(a, b) => common_type(&self.member_type(a)?, &self.member_type(b)?),
             Member::Cast(_, Type::Unknown) => None,
             Member::Cast(_, t) => Some(t.clone()),
@@ -442,7 +454,7 @@ impl<'a> Planner<'a> {
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
             Expr::IsNull { expr, negated: true } if top => out.extend(self.nonnullable(scope, expr, false)),
             Expr::AnyAll { left, all: true, right, .. } => {
-                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a)) {
+                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a, self.params)) {
                     out.extend(self.nonnullable(scope, left, false));
                 }
             }
@@ -555,11 +567,11 @@ impl<'a> Planner<'a> {
                             self.push(&scope, c, inner, false);
                         }
                     } else if let Some((o, i)) = self.equality(&scope, c) {
-                        self.left_clause(&ll, o, i, inner);
+                        self.left_clause(&ll, o, i, inner, d);
                     }
                 }
                 for (o, i) in using_eq {
-                    self.left_clause(&ll, o.clone(), i.clone(), inner);
+                    self.left_clause(&ll, o.clone(), i.clone(), inner, d);
                 }
             }
             Kind::Full => {
@@ -585,15 +597,15 @@ impl<'a> Planner<'a> {
     }
 
     /// An outer join's equality `a = b`: kept as `outer = inner` when one side names only the
-    /// preserved tables `ll` and the other none of them.
-    fn left_clause(&mut self, ll: &BTreeSet<usize>, a: Member, b: Member, inner: usize) {
+    /// preserved tables `ll` and the other none of them. `d` is the join's domain.
+    fn left_clause(&mut self, ll: &BTreeSet<usize>, a: Member, b: Member, inner: usize, d: usize) {
         let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
         a.leaves(&mut al);
         b.leaves(&mut bl);
         if al.is_subset(ll) && bl.is_disjoint(ll) {
-            self.left_clauses.push((a, b, inner));
+            self.left_clauses.push((a, b, inner, d));
         } else if bl.is_subset(ll) && al.is_disjoint(ll) {
-            self.left_clauses.push((b, a, inner));
+            self.left_clauses.push((b, a, inner, d));
         }
     }
 
@@ -689,8 +701,12 @@ impl<'a> Planner<'a> {
         loop {
             let mut learned = false;
             for i in (0..self.left_clauses.len()).rev() {
-                let (o, inner, d) = self.left_clauses[i].clone();
-                if let Some(c) = self.constant_of(self.member_domain(&o), &o) {
+                let (o, inner, d, join) = self.left_clauses[i].clone();
+                // A FULL JOIN's merged column (`COALESCE(t.k, r.k)`) is above that join, in
+                // the domain of the outer join it is the outer side of, as the WHERE clause's
+                // `COALESCE(t.k, r.k) = 2` is (the same nullingrels: `equal` matches them).
+                let od = if matches!(o, Member::Coalesce(..)) { join } else { self.member_domain(&o) };
+                if let Some(c) = self.constant_of(od, &o) {
                     self.left_clauses.remove(i);
                     self.join_class(d, inner, None, Some(c));
                     learned = true;
@@ -750,9 +766,16 @@ impl<'a> Planner<'a> {
 
 /// The hints of the tables a FROM list reads (with `target`, the table an UPDATE or DELETE
 /// changes, joined to them), under WHERE clause `selection`.
-pub(super) fn for_from(from: &[ir::TableRef], selection: Option<&Expr>, target: Option<&ir::TableRef>, columns: Columns) -> Vec<PruneHint> {
+pub(super) fn for_from(
+    from: &[ir::TableRef],
+    selection: Option<&Expr>,
+    target: Option<&ir::TableRef>,
+    columns: Columns,
+    params: &[Value],
+) -> Vec<PruneHint> {
     let mut p = Planner {
         columns,
+        params,
         leaves: Vec::new(),
         domains: 1,
         pushed: Vec::new(),

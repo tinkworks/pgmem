@@ -30,6 +30,13 @@ impl TestDb {
         }
     }
 
+    /// A pgmem server, also when `PGMEM_TEST_DSN` is set (to compare the two).
+    pub fn pgmem() -> TestDb {
+        let server = pgmem::Server::start().expect("start pgmem");
+        let conninfo = server.conninfo();
+        TestDb { server: Some(server), real: None, conninfo }
+    }
+
     /// The connection string of the test database.
     pub fn conninfo(&self) -> &str {
         &self.conninfo

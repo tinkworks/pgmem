@@ -823,7 +823,7 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
     // to another partition locks that one when it is routed there.
     let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
     let (hint, from_hints) =
-        crate::partition_prune::dml_hints(b.catalog, &upd.table, upd.alias.as_deref(), &upd.from, upd.selection.as_ref());
+        crate::partition_prune::dml_hints(b.catalog, &upd.table, upd.alias.as_deref(), &upd.from, upd.selection.as_ref(), b.bound_params());
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -868,8 +868,14 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
     }
     let table = lookup_table(b, &del.table)?;
     let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
-    let (hint, using_hints) =
-        crate::partition_prune::dml_hints(b.catalog, &del.table, del.alias.as_deref(), &del.using, del.selection.as_ref());
+    let (hint, using_hints) = crate::partition_prune::dml_hints(
+        b.catalog,
+        &del.table,
+        del.alias.as_deref(),
+        &del.using,
+        del.selection.as_ref(),
+        b.bound_params(),
+    );
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;

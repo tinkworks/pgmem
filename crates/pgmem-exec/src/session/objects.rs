@@ -210,8 +210,12 @@ impl Session {
     /// with parameters, then on the sixth a generic plan is planned (which opens every
     /// partition the parameters could reach) and compared by cost. pgmem has no cost model
     /// and keeps custom plans after that, as PostgreSQL does for tables without statistics
-    /// (a generic plan scans every partition, a custom plan only those it keeps). The next
-    /// statement run binds as the chosen plan locks; `force_generic_plan` is handled there.
+    /// (a generic plan scans every partition, a custom plan only those it keeps), except for
+    /// a query of one table with `LIMIT` and no `ORDER BY`: the limit makes both plans cost
+    /// about one row's fetch and the custom plan's planning charge (`cached_plan_cost`) makes
+    /// the generic one cheaper, so PostgreSQL keeps it and locks every partition each time.
+    /// The next statement run binds as the chosen plan locks; `force_generic_plan` is handled
+    /// there.
     pub fn choose_plan(&mut self, p: &PreparedStatement, params: &[Value]) {
         let auto = self.env().setting("plan_cache_mode").is_none_or(|m| m.eq_ignore_ascii_case("auto"));
         if params.is_empty()
@@ -223,6 +227,8 @@ impl Session {
         let mut plans = p.plans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if plans.0 >= 5 && !plans.1 {
             plans.1 = true;
+            self.generic_plan = true;
+        } else if plans.1 && keeps_generic_plan(&p.stmt) {
             self.generic_plan = true;
         }
         plans.0 = plans.0.saturating_add(1);
@@ -872,3 +878,11 @@ fn explain_result(format: ir::ExplainFormat, analyzed_rows: Option<usize>) -> Qu
 
 /// The channel set type the session keeps.
 pub(super) type Channels = BTreeSet<String>;
+
+/// A query PostgreSQL keeps the generic plan of from the sixth execution on, when its tables
+/// have no statistics: one table (no join), `LIMIT`, no `ORDER BY`, no set operation.
+fn keeps_generic_plan(stmt: &Statement) -> bool {
+    let Statement::Query(q) = stmt else { return false };
+    let ir::SetExpr::Select(s) = &q.body else { return false };
+    q.limit.is_some() && q.order_by.is_empty() && s.from.len() == 1 && matches!(s.from[0], ir::TableRef::Table { .. })
+}

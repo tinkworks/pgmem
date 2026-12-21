@@ -160,7 +160,11 @@ at COMMIT with `40001` instead of waiting.
   the levels below a partition left out too. Leaving a partition out is safe because no row
   of it can satisfy the conditions; the `partition_pruning_oracle` test compares generated
   clauses' rows and locks to check it, and for joins empties each partition to see which
-  ones a result depends on. An `UPDATE` that moves a row locks the partition it routes the
+  ones a result depends on. It also compares the partitions each of the reviews' and a
+  generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
+  job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
+  extra wait; tables keyed by a type pgmem does not prune aside), and the statements that
+  lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
   row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
   every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
   force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
@@ -168,14 +172,29 @@ at COMMIT with `40001` instead of waiting.
   from the seventh, as Postgres does only when the generic plan costs at least the custom
   plans' average, each with its planning charge of `1000 * cpu_operator_cost * (range
   table entries + 1)` (`cached_plan_cost`). When the generic plan is cheaper, Postgres keeps
-  it from the sixth execution on and locks every partition on every execution, and pgmem
-  locks less from the seventh: a missing lock, not a wait. That is so for a query of one
-  table with `LIMIT` and no `ORDER BY` (`WHERE k = $1 LIMIT 1`: the limit makes both plans
-  cost about one row's fetch, the planning charge decides), and for partitions analyzed as
-  so small that scanning the ones pruned away costs less than that charge. Postgres also removes useless outer joins and self-joins on unique keys
+  it from the sixth execution on and locks every partition on every execution. pgmem does
+  so too for a query of one table with `LIMIT` and no `ORDER BY` (`WHERE k = $1 LIMIT 1`:
+  the limit makes both plans cost about one row's fetch, the planning charge decides;
+  `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
+  away costs less than that charge, pgmem, which has no statistics, locks less from the
+  seventh: a missing lock, not a wait (a known difference).
+  Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
+  row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
+  which `partition_pruning_oracle` checks against PostgreSQL 18's locks): a `FULL JOIN` of two
+  `varchar` columns compared through the merged column or a written `COALESCE` (Postgres'
+  class member is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause`
+  does not match, so it prunes neither table; pgmem takes varchar as text and prunes both);
+  an outer join equality that needs a coercion function (`int` and `numeric`: Postgres
+  compares `numeric(t.k)`, which no partition key matches); `NOT (k = ANY ('{}'))` on an
+  outer join's nullable side, which `find_nonnullable_rels` does not count as strict under
+  `NOT` and pgmem does; and on a list table with a default and no NULL partition,
+  `(k = 1 OR k IS NULL) AND k <> 2` (or `k < 5`, `k <> ALL (...)`), where Postgres' intersect
+  step keeps the default partition both arms reach and pgmem drops it.
+  Postgres also removes useless outer joins and self-joins on unique keys
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
   `*` and casts; pgmem locks every partition there, and for expression keys, other key types
-  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  (`numeric`, a domain: a domain column of a join still compares as its base type) and no
+  WHERE. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of

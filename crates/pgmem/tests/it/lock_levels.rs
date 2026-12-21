@@ -782,6 +782,35 @@ fn the_sixth_execution_of_a_prepared_statement_locks_every_partition() {
     run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
 }
 
+/// A query of one table with `LIMIT` and no `ORDER BY` costs about one row's fetch in both
+/// plans, so the custom plans' planning charge (`cached_plan_cost`) makes the generic plan
+/// cheaper: from the sixth execution on PostgreSQL keeps it and locks every partition.
+#[test]
+fn a_prepared_query_with_limit_keeps_locking_every_partition_from_the_sixth_execution() {
+    type Run = fn(&mut Client, &postgres::Statement) -> Result<Vec<i32>, postgres::Error>;
+    let run = |execute: Run| {
+        let (db, mut a) = setup();
+        partitioned(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("PREPARE p(int) AS SELECT v FROM t WHERE k = $1 LIMIT 1").expect("PREPARE");
+        let s = b.prepare("SELECT v FROM t WHERE k = $1 LIMIT 1").expect("prepare");
+        for _ in 0..5 {
+            execute(&mut b, &s).expect("one of the first five executions");
+        }
+        for nth in ["sixth", "seventh", "eighth"] {
+            a.batch_execute("BEGIN; TRUNCATE t1").expect("holder");
+            let s = s.clone();
+            let w = crate::row_lock_waits::spawn_with(b, "", move |c, _| execute(c, &s));
+            w.assert_waiting(&db);
+            a.batch_execute("ROLLBACK").expect("ROLLBACK");
+            w.outcome().unwrap_or_else(|e| panic!("{nth} execution: {e}"));
+            b = w.join();
+        }
+    };
+    run(|c, _| c.simple_query("EXECUTE p(2)").map(|_| vec![]));
+    run(|c, s| c.query(s, &[&2_i32]).map(|_| vec![]));
+}
+
 /// `h` hashed on `k` into three partitions, `hm` on `(a, b)` into two.
 fn hashed(c: &mut Client) {
     c.batch_execute(
