@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Fixed
+
+- `||` between a `"char"` and a string, `"char"` or unknown operand (`relname || ' ' || relkind`) fails with 42725 "operator is not unique" and PostgreSQL's hint, as PostgreSQL does, instead of concatenating (#410). Cast the `"char"` to `text`.
+
 ## [0.2.2] - 2026-12-21
 
 ### Changed
