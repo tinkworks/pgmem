@@ -330,6 +330,9 @@ enum Synth<'e> {
     /// A whole sub-list processed on its own (`op ALL (array)`).
     Group(Vec<Synth<'e>>),
     Contradiction,
+    /// A conjunct that folds to false: the planner folds no conjunct after it
+    /// (`simplify_and_arguments`).
+    False,
     Nothing,
     Expr(Clause<'e>),
 }
@@ -370,7 +373,7 @@ impl<'a> Multi<'a> {
     pub(super) fn reached(&self, selection: &Expr, partitions: usize) -> SqlResult<Vec<usize>> {
         let mut list = Vec::new();
         and_list(selection, false, &mut list);
-        let synth = list.into_iter().map(|c| self.synth(c)).collect::<SqlResult<Vec<_>>>()?;
+        let synth = self.synth_list(list)?;
         let Some(reach) = self.group(synth)? else { return Ok((0..partitions).collect()) };
         let mut out = Vec::new();
         let mut default = reach.default;
@@ -397,12 +400,27 @@ impl<'a> Multi<'a> {
         self.keys.iter().position(|k| names(e, self.qualifier, k))
     }
 
+    /// The conjuncts of an ANDed list, folded in order up to one that folds to false.
+    fn synth_list<'e>(&self, list: Vec<Clause<'e>>) -> SqlResult<Vec<Synth<'e>>> {
+        let mut out = Vec::new();
+        for c in list {
+            let s = self.synth(c)?;
+            let stop = matches!(s, Synth::False);
+            out.push(s);
+            if stop {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// A clause as key comparisons, folding its values.
     fn synth<'e>(&self, (e, neg): Clause<'e>) -> SqlResult<Synth<'e>> {
         if let Some(t) = self.fold.truth(e)? {
             return Ok(match t {
                 Some(t) if t != neg => Synth::Nothing,
-                _ => Synth::Contradiction,
+                Some(_) => Synth::False,
+                None => Synth::Contradiction,
             });
         }
         Ok(match e {
@@ -482,11 +500,13 @@ impl<'a> Multi<'a> {
         let n = self.keys.len();
         let mut k =
             Keyed { clauses: vec![Vec::new(); n], null: vec![false; n], not_null: vec![false; n], steps: Vec::new(), contradictory: false };
+        // Every clause is folded, also after a contradiction: the planner folds the whole
+        // clause, so a constant's error comes first.
         for s in list {
             self.add(&mut k, s)?;
-            if k.contradictory {
-                return Ok(Some(self.empty()));
-            }
+        }
+        if k.contradictory {
+            return Ok(Some(self.empty()));
         }
         let hash = matches!(self.info, Info::Hash(_));
         let nulls = k.null.iter().filter(|b| **b).count();
@@ -566,21 +586,24 @@ impl<'a> Multi<'a> {
                     k.steps.push(u);
                 }
             }
-            Synth::Contradiction => k.contradictory = true,
+            Synth::Contradiction | Synth::False => k.contradictory = true,
             Synth::Nothing => {}
             Synth::Expr((e, neg)) => {
                 // An OR (or a negated AND): its arms are lists of their own.
                 let mut arms = Vec::new();
                 or_list(e, neg, &mut arms);
-                let arms = arms
-                    .into_iter()
-                    .map(|(a, an)| {
-                        let mut list = Vec::new();
-                        and_list(a, an, &mut list);
-                        list.into_iter().map(|c| self.synth(c)).collect::<SqlResult<Vec<_>>>()
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?;
-                self.add(k, Synth::Or(arms))?;
+                let mut synth = Vec::new();
+                for (a, an) in arms {
+                    // An arm that folds to true ends the folding of the arms after it.
+                    let stop = matches!(self.fold.truth(a)?, Some(Some(t)) if t != an);
+                    let mut list = Vec::new();
+                    and_list(a, an, &mut list);
+                    synth.push(self.synth_list(list)?);
+                    if stop {
+                        break;
+                    }
+                }
+                self.add(k, Synth::Or(synth))?;
             }
         }
         Ok(())

@@ -273,6 +273,10 @@ impl<'a> Level<'a> {
         }
         Ok(match e {
             Expr::And(a, b) | Expr::Or(a, b) => {
+                if self.fold.stops(a, matches!(e, Expr::And(..)))? {
+                    // The planner folds no argument after it, so `b`'s errors do not count.
+                    return self.clause(a, neg);
+                }
                 let (x, y) = (self.clause(a, neg)?, self.clause(b, neg)?);
                 if matches!(e, Expr::And(..)) != neg {
                     match (x, y) {
@@ -437,6 +441,17 @@ impl<'a> Level<'a> {
 }
 
 impl Fold<'_> {
+    /// Whether the arguments of an AND (`and`) or OR that `e` flattens into end the folding
+    /// of the ones after it: AND stops at a false argument, OR at a true one
+    /// (`simplify_and_arguments`, `simplify_or_arguments`).
+    pub(super) fn stops(&self, e: &Expr, and: bool) -> SqlResult<bool> {
+        match e {
+            Expr::And(a, b) if and => Ok(self.stops(a, and)? || self.stops(b, and)?),
+            Expr::Or(a, b) if !and => Ok(self.stops(a, and)? || self.stops(b, and)?),
+            _ => Ok(matches!(self.truth(e)?, Some(Some(t)) if t != and)),
+        }
+    }
+
     /// The value of a clause that folds to a constant (`NULL`, `1 = 0`, `v > NULL`): Some(None)
     /// for NULL, None when it is not constant.
     pub(super) fn truth(&self, e: &Expr) -> SqlResult<Option<Option<bool>>> {

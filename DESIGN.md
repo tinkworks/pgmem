@@ -138,8 +138,13 @@ at COMMIT with `40001` instead of waiting.
   when it names only that side; a condition without columns after folding restricts a table
   only when the query reads that table alone; and equivalence classes give every member
   `member = constant`, also through an outer join's `outer = inner` to the nullable side and
-  through a `FULL JOIN ... USING` merged column to both (`reconsider_outer_join_clauses`).
-  Column references are resolved through aliases and USING merges first.
+  through a `FULL JOIN ... USING` merged column to both (`reconsider_outer_join_clauses`:
+  `COALESCE(l, r)` in the order of the join clause `l = r` as written, nested FULL JOINs
+  too). Column references are resolved through aliases and USING merges first; a merged
+  column is made as `buildMergedJoinVar` makes it, so an outer join's over columns of
+  different types is the preserved side coerced (`int8(t.k)`) and prunes neither table.
+  Only strict conditions reduce an outer join: `<> ALL` over an array that may be empty and
+  array `||` are not.
   `partition_prune::steps` follows `gen_partprune_steps` / `get_matching_partitions` for a
   single-column list or range level: the key space is cut into cells (list values, spans
   between range bounds, NULL); `=`, `<>` (list levels), `<`, `<=`, `>`, `>=`, `IN`, `NOT
@@ -159,9 +164,15 @@ at COMMIT with `40001` instead of waiting.
   row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
   every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
   force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
-  `choose_custom_plan` plans one to compare costs; pgmem has no cost model and then goes
-  back to custom plans, as Postgres does when the generic plan costs more (tables without
-  statistics). Postgres also removes useless outer joins and self-joins on unique keys
+  `choose_custom_plan` plans one to compare costs. pgmem has no cost model and prunes again
+  from the seventh, as Postgres does only when the generic plan costs at least the custom
+  plans' average, each with its planning charge of `1000 * cpu_operator_cost * (range
+  table entries + 1)` (`cached_plan_cost`). When the generic plan is cheaper, Postgres keeps
+  it from the sixth execution on and locks every partition on every execution, and pgmem
+  locks less from the seventh: a missing lock, not a wait. That is so for a query of one
+  table with `LIMIT` and no `ORDER BY` (`WHERE k = $1 LIMIT 1`: the limit makes both plans
+  cost about one row's fetch, the planning charge decides), and for partitions analyzed as
+  so small that scanning the ones pruned away costs less than that charge. Postgres also removes useless outer joins and self-joins on unique keys
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
   `*` and casts; pgmem locks every partition there, and for expression keys, other key types
   and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a

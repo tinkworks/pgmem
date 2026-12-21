@@ -12,8 +12,9 @@
 //! - Equivalence classes (equivclass.c): `a = b` and `a = constant` in one join domain make a
 //!   class, and each member gets `member = constant` (`generate_base_implied_equalities`).
 //!   `reconsider_outer_join_clauses` carries a constant through an outer join's
-//!   `outer = inner` clause to the nullable side, and through a `FULL JOIN USING` merged
-//!   column (`COALESCE(l, r) = constant`) to both sides.
+//!   `outer = inner` clause to the nullable side, and through a `FULL JOIN`'s `l = r` to
+//!   both sides when `COALESCE(l, r)` (in that order: a USING merged column of one type,
+//!   nested ones too) equals a constant.
 //!
 //! Column references are resolved to tables (a bare name through USING merges, an alias to
 //! the table it renames), so a condition reaches only the table it names.
@@ -47,12 +48,14 @@ enum Node {
     Leaf(usize),
     Join {
         kind: Kind,
-        /// A FULL JOIN as written: its merged columns stay `COALESCE` after it is reduced.
-        full: bool,
+        /// The kind as written: merged USING columns are made from it, before any reduction.
+        written: Kind,
         left: Box<Node>,
         right: Box<Node>,
         on: Vec<Expr>,
         using: Vec<String>,
+        /// The `l = r` of each USING column, on the columns each side shows.
+        using_eq: Vec<(Member, Member)>,
         alias: Option<String>,
         leaves: BTreeSet<usize>,
     },
@@ -62,6 +65,9 @@ enum Node {
 enum Member {
     Col(usize, String),
     Coalesce(Box<Member>, Box<Member>),
+    /// A column coerced to another type by a function (`int8(t.k)`): no partition key, and
+    /// in a class only with what equals it as written.
+    Cast(Box<Member>, Type),
 }
 
 impl Member {
@@ -74,6 +80,19 @@ impl Member {
                 a.leaves(out);
                 b.leaves(out);
             }
+            Member::Cast(m, _) => m.leaves(out),
+        }
+    }
+
+    /// The tables the member is NULL for when their columns are (a coercion is strict,
+    /// `COALESCE` is not).
+    fn strict_leaves(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            Member::Col(l, _) => {
+                out.insert(*l);
+            }
+            Member::Cast(m, _) => m.strict_leaves(out),
+            Member::Coalesce(..) => {}
         }
     }
 }
@@ -145,6 +164,12 @@ fn var_free(e: &Expr) -> bool {
 pub(super) fn folds_to_null(e: &Expr) -> bool {
     match e {
         Expr::Literal(Literal::Null) => true,
+        Expr::Binary { op, left, right } if op == "||" => {
+            // `textcat` is strict, `array_cat` and `array_append` are not: only operands that
+            // are no array and no column (whose type is not known here) fold.
+            let plain = |e: &Expr| !maybe_array(e, &|_| None);
+            plain(left) && plain(right) && (folds_to_null(left) || folds_to_null(right))
+        }
         Expr::Binary { op, left, right } if is_strict_op(op) => folds_to_null(left) || folds_to_null(right),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => folds_to_null(expr),
         Expr::InList { expr, list, .. } if list.len() == 1 => folds_to_null(expr) || folds_to_null(&list[0]),
@@ -152,8 +177,71 @@ pub(super) fn folds_to_null(e: &Expr) -> bool {
     }
 }
 
+/// Operators whose functions are strict whatever their operands' types (`||` depends on
+/// them: `is_concat_strict`).
 fn is_strict_op(op: &str) -> bool {
-    matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "||")
+    matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%")
+}
+
+/// Whether `e` may be an array: an array constructor or cast, a parameter, a column of an
+/// array type (`column_type`; None: unknown, taken as one), or `||` of one.
+fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>) -> bool {
+    match e {
+        Expr::Array(_) | Expr::ArraySubquery(_) | Expr::Param(_) => true,
+        Expr::Cast { ty, .. } => ty.array_dims > 0 || ty.name.starts_with('_') || ty.name.ends_with("[]"),
+        Expr::Column(path) => match column_type(path) {
+            Some(Some(t)) => matches!(t, Type::Array(_)),
+            _ => true,
+        },
+        Expr::Binary { op, left, right } if op == "||" => maybe_array(left, column_type) || maybe_array(right, column_type),
+        // `'{1}' || 2` is `array_append`.
+        Expr::Literal(Literal::String(s)) => s.trim_start().starts_with('{'),
+        Expr::Literal(_) | Expr::Binary { .. } | Expr::Unary { .. } | Expr::TypedString { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether the array of `op ALL (array)` is a constant with an element (`is_strict_saop`:
+/// over an empty array ALL is true, also for NULL).
+fn nonempty_array(e: &Expr) -> bool {
+    match e {
+        Expr::Array(items) => !items.is_empty(),
+        Expr::Cast { expr, .. } => nonempty_array(expr),
+        Expr::Literal(Literal::String(s)) => {
+            let inner = s.trim().trim_start_matches('{').trim_end_matches('}').trim();
+            s.trim().starts_with('{') && !inner.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// The common type of two USING columns (`select_common_type`), for the types pgmem prunes.
+fn common_type(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    let rank = |t: &Type| match t {
+        Type::Int2 => Some(0),
+        Type::Int4 => Some(1),
+        Type::Int8 => Some(2),
+        Type::Numeric => Some(3),
+        Type::Float4 => Some(4),
+        Type::Float8 => Some(5),
+        _ => None,
+    };
+    match (a, b) {
+        (Type::Text, Type::Varchar) | (Type::Varchar, Type::Text) => Some(Type::Text),
+        _ => {
+            let (x, y) = (rank(a)?, rank(b)?);
+            Some(if x > y { a.clone() } else { b.clone() })
+        }
+    }
+}
+
+/// Whether a column of type `from` stays itself as type `to` (no coercion, or a binary
+/// relabeling the planner looks through: `varchar` as `text`).
+fn passes_as(from: &Type, to: &Type) -> bool {
+    from == to || matches!((from, to), (Type::Varchar, Type::Text))
 }
 
 /// Types an `=` of the btree family of both can put in one equivalence class.
@@ -198,20 +286,24 @@ impl<'a> Planner<'a> {
                     }
                     _ => Vec::new(),
                 };
+                let mut using_eq = Vec::new();
                 for c in &using {
                     let (Some(a), Some(b)) = (self.bare(&l, c), self.bare(&r, c)) else { return None };
-                    on.push(Expr::Binary { op: "=".into(), left: Box::new(self.expr_of(&a)), right: Box::new(self.expr_of(&b)) });
+                    using_eq.push((a, b));
                 }
                 let (kind, l, r) = match kind {
                     ir::JoinKind::Inner | ir::JoinKind::Cross => (Kind::Inner, l, r),
                     ir::JoinKind::Left => (Kind::Left, l, r),
-                    ir::JoinKind::Right => (Kind::Left, r, l),
+                    ir::JoinKind::Right => {
+                        // The clause stays `l = r` as written; the sides swap.
+                        (Kind::Left, r, l)
+                    }
                     ir::JoinKind::Full => (Kind::Full, l, r),
                 };
                 let mut leaves = node_leaves(&l);
                 leaves.extend(node_leaves(&r));
                 let alias = alias.as_ref().map(|a| a.name.clone());
-                Node::Join { kind, full: kind == Kind::Full, left: Box::new(l), right: Box::new(r), on, using, alias, leaves }
+                Node::Join { kind, written: kind, left: Box::new(l), right: Box::new(r), on, using, using_eq, alias, leaves }
             }
         })
     }
@@ -233,20 +325,31 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// The column a bare `name` is in a subtree: through a USING merge the preserved side's
-    /// (both sides' `COALESCE` for FULL), else the one table that has it.
+    /// The column a bare `name` is in a subtree, else the one table that has it. Through a
+    /// USING merge it is as `buildMergedJoinVar` (parse_clause.c) makes it: each side coerced
+    /// to the common type; an inner join takes a side that needs no coercion, an outer join
+    /// its preserved side, a FULL JOIN `COALESCE` of both.
     fn bare(&self, n: &Node, name: &str) -> Option<Member> {
         match n {
             Node::Leaf(l) => self.leaves[*l].cols.iter().find(|c| c.0 == name).map(|c| Member::Col(*l, c.1.clone())),
-            Node::Join { full, left, right, using, .. } => {
-                if using.iter().any(|c| c == name) {
-                    return if *full {
-                        Some(Member::Coalesce(Box::new(self.bare(left, name)?), Box::new(self.bare(right, name)?)))
-                    } else {
-                        self.bare(left, name)
-                    };
+            Node::Join { written, left, right, using, .. } => {
+                if !using.iter().any(|c| c == name) {
+                    return self.bare(left, name).or_else(|| self.bare(right, name));
                 }
-                self.bare(left, name).or_else(|| self.bare(right, name))
+                let (l, r) = (self.bare(left, name)?, self.bare(right, name)?);
+                let (lt, rt) = (self.member_type(&l), self.member_type(&r));
+                let common = lt.as_ref().zip(rt.as_ref()).and_then(|(a, b)| common_type(a, b));
+                let coerce = |m: Member, t: &Option<Type>| match (t, &common) {
+                    (Some(t), Some(c)) if passes_as(t, c) => m,
+                    (_, Some(c)) => Member::Cast(Box::new(m), c.clone()),
+                    (_, None) => Member::Cast(Box::new(m), Type::Unknown),
+                };
+                Some(match written {
+                    Kind::Inner if lt.is_some() && lt == common => l,
+                    Kind::Inner if rt.is_some() && rt == common => r,
+                    Kind::Inner | Kind::Left => coerce(l, &lt),
+                    Kind::Full => Member::Coalesce(Box::new(coerce(l, &lt)), Box::new(coerce(r, &rt))),
+                })
             }
         }
     }
@@ -275,14 +378,16 @@ impl<'a> Planner<'a> {
         match m {
             Member::Col(l, c) => Expr::Column(vec![self.leaves[*l].qualifier.clone(), c.clone()]),
             // A merged column is no table's own column: an opaque reference.
-            Member::Coalesce(..) => Expr::Column(vec![String::new(), String::new(), String::new()]),
+            Member::Coalesce(..) | Member::Cast(..) => Expr::Column(vec![String::new(), String::new(), String::new()]),
         }
     }
 
     fn member_type(&self, m: &Member) -> Option<Type> {
         match m {
             Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.clone()),
-            Member::Coalesce(a, _) => self.member_type(a),
+            Member::Coalesce(a, b) => common_type(&self.member_type(a)?, &self.member_type(b)?),
+            Member::Cast(_, Type::Unknown) => None,
+            Member::Cast(_, t) => Some(t.clone()),
         }
     }
 
@@ -316,11 +421,11 @@ impl<'a> Planner<'a> {
         let mut out = BTreeSet::new();
         match e {
             Expr::Column(path) => {
-                if let Some(Member::Col(l, _)) = self.resolve(scope, path) {
-                    out.insert(l);
+                if let Some(m) = self.resolve(scope, path) {
+                    m.strict_leaves(&mut out);
                 }
             }
-            Expr::Binary { op, left, right } if is_strict_op(op) => {
+            Expr::Binary { op, left, right } if is_strict_op(op) || (op == "||" && !self.maybe_array(scope, e)) => {
                 out.extend(self.nonnullable(scope, left, false));
                 out.extend(self.nonnullable(scope, right, false));
             }
@@ -336,6 +441,11 @@ impl<'a> Planner<'a> {
             Expr::Not(x) => out.extend(self.nonnullable(scope, x, false)),
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
             Expr::IsNull { expr, negated: true } if top => out.extend(self.nonnullable(scope, expr, false)),
+            Expr::AnyAll { left, all: true, right, .. } => {
+                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a)) {
+                    out.extend(self.nonnullable(scope, left, false));
+                }
+            }
             Expr::InList { expr, .. } | Expr::AnyAll { left: expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
             Expr::Between { expr, low, high, negated: false, symmetric: false } => {
                 out.extend(self.nonnullable(scope, expr, false));
@@ -350,9 +460,14 @@ impl<'a> Planner<'a> {
         out
     }
 
+    /// `maybe_array` with the types of the columns in `scope`.
+    fn maybe_array(&self, scope: &[&Node], e: &Expr) -> bool {
+        maybe_array(e, &|path| Some(self.resolve(scope, path).and_then(|m| self.member_type(&m))))
+    }
+
     /// `reduce_outer_joins_pass2`.
     fn reduce(&self, n: &mut Node, above: &BTreeSet<usize>) {
-        let Node::Join { kind, left, right, on, .. } = n else { return };
+        let Node::Join { kind, left, right, on, using_eq, .. } = n else { return };
         let (ll, rl) = (node_leaves(left), node_leaves(right));
         let hits = |s: &BTreeSet<usize>| !above.is_disjoint(s);
         match *kind {
@@ -373,6 +488,10 @@ impl<'a> Planner<'a> {
         if *kind != Kind::Full {
             for c in on.iter() {
                 local.extend(self.nonnullable(&scope, c, true));
+            }
+            for (a, b) in using_eq.iter() {
+                a.strict_leaves(&mut local);
+                b.strict_leaves(&mut local);
             }
             if *kind == Kind::Inner {
                 local.extend(above.iter().copied());
@@ -400,7 +519,7 @@ impl<'a> Planner<'a> {
 
     /// `distribute_qual_to_rels` for the ON conditions below `n` in domain `d`.
     fn distribute(&mut self, n: &Node, d: usize, single: bool) {
-        let Node::Join { kind, left, right, on, .. } = n else {
+        let Node::Join { kind, left, right, on, using_eq, .. } = n else {
             self.set_domain(n, d);
             return;
         };
@@ -411,6 +530,9 @@ impl<'a> Planner<'a> {
                 self.distribute(right, d, single);
                 for c in on {
                     self.push(&scope, c, d, single);
+                }
+                for (a, b) in using_eq {
+                    self.class_of_equal(d, a.clone(), b.clone());
                 }
             }
             Kind::Left => {
@@ -433,15 +555,11 @@ impl<'a> Planner<'a> {
                             self.push(&scope, c, inner, false);
                         }
                     } else if let Some((o, i)) = self.equality(&scope, c) {
-                        let (mut ol, mut il) = (BTreeSet::new(), BTreeSet::new());
-                        o.leaves(&mut ol);
-                        i.leaves(&mut il);
-                        if ol.is_subset(&ll) && il.is_disjoint(&ll) {
-                            self.left_clauses.push((o, i, inner));
-                        } else if il.is_subset(&ll) && ol.is_disjoint(&ll) {
-                            self.left_clauses.push((i, o, inner));
-                        }
+                        self.left_clause(&ll, o, i, inner);
                     }
+                }
+                for (o, i) in using_eq {
+                    self.left_clause(&ll, o.clone(), i.clone(), inner);
                 }
             }
             Kind::Full => {
@@ -449,19 +567,40 @@ impl<'a> Planner<'a> {
                 self.distribute(left, dl, single);
                 self.distribute(right, dr, single);
                 let ll = node_leaves(left);
-                for c in on {
-                    if let Some((a, b)) = self.equality(&scope, c) {
-                        let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
-                        a.leaves(&mut al);
-                        b.leaves(&mut bl);
-                        if al.is_subset(&ll) && bl.is_disjoint(&ll) {
-                            self.full_clauses.push((a, b, dl, dr, d));
-                        } else if bl.is_subset(&ll) && al.is_disjoint(&ll) {
-                            self.full_clauses.push((b, a, dl, dr, d));
-                        }
+                let eqs: Vec<(Member, Member)> =
+                    on.iter().filter_map(|c| self.equality(&scope, c)).chain(using_eq.iter().cloned()).collect();
+                for (a, b) in eqs {
+                    // As written: `reconsider_full_join_clause` matches `COALESCE(a, b)` only.
+                    let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
+                    a.leaves(&mut al);
+                    b.leaves(&mut bl);
+                    if al.is_subset(&ll) && bl.is_disjoint(&ll) {
+                        self.full_clauses.push((a, b, dl, dr, d));
+                    } else if bl.is_subset(&ll) && al.is_disjoint(&ll) {
+                        self.full_clauses.push((a, b, dr, dl, d));
                     }
                 }
             }
+        }
+    }
+
+    /// An outer join's equality `a = b`: kept as `outer = inner` when one side names only the
+    /// preserved tables `ll` and the other none of them.
+    fn left_clause(&mut self, ll: &BTreeSet<usize>, a: Member, b: Member, inner: usize) {
+        let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
+        a.leaves(&mut al);
+        b.leaves(&mut bl);
+        if al.is_subset(ll) && bl.is_disjoint(ll) {
+            self.left_clauses.push((a, b, inner));
+        } else if bl.is_subset(ll) && al.is_disjoint(ll) {
+            self.left_clauses.push((b, a, inner));
+        }
+    }
+
+    /// `a = b` of domain `d` makes a class when one btree family has `=` for both types.
+    fn class_of_equal(&mut self, d: usize, a: Member, b: Member) {
+        if self.member_type(&a).zip(self.member_type(&b)).is_some_and(|(x, y)| same_family(&x, &y)) {
+            self.join_class(d, a, Some(b), None);
         }
     }
 
@@ -489,7 +628,7 @@ impl<'a> Planner<'a> {
         };
         match (self.member(scope, l), self.member(scope, r)) {
             (Some(a), Some(b)) if self.member_type(&a).zip(self.member_type(&b)).is_some_and(|(x, y)| same_family(&x, &y)) => {
-                self.join_class(d, a, Some(b), None);
+                self.class_of_equal(d, a, b);
             }
             (Some(a), None) if var_free(r) => self.join_class(d, a, None, Some(r.clone())),
             (None, Some(b)) if var_free(l) => self.join_class(d, b, None, Some(l.clone())),
@@ -541,7 +680,7 @@ impl<'a> Planner<'a> {
     fn member_domain(&self, m: &Member) -> usize {
         match m {
             Member::Col(l, _) => self.leaves[*l].domain,
-            Member::Coalesce(a, _) => self.member_domain(a),
+            Member::Coalesce(a, _) | Member::Cast(a, _) => self.member_domain(a),
         }
     }
 
@@ -559,11 +698,8 @@ impl<'a> Planner<'a> {
             }
             for i in (0..self.full_clauses.len()).rev() {
                 let (l, r, dl, dr, d) = self.full_clauses[i].clone();
-                let merged = [
-                    Member::Coalesce(Box::new(l.clone()), Box::new(r.clone())),
-                    Member::Coalesce(Box::new(r.clone()), Box::new(l.clone())),
-                ];
-                if let Some(c) = merged.iter().find_map(|m| self.constant_of(d, m)) {
+                let merged = Member::Coalesce(Box::new(l.clone()), Box::new(r.clone()));
+                if let Some(c) = self.constant_of(d, &merged) {
                     self.full_clauses.remove(i);
                     self.join_class(dl, l, None, Some(c.clone()));
                     self.join_class(dr, r, None, Some(c));

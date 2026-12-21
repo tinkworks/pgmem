@@ -927,6 +927,70 @@ fn conditions_that_hold_for_null_extended_rows_do_not_prune() {
     }
 }
 
+/// `t`, `u` and `q` as above, `b` partitioned like `t` on a `bigint` key, `r` like `t`.
+fn with_mixed(c: &mut Client) {
+    with_two(c);
+    c.batch_execute(
+        "CREATE TABLE b (k bigint, x int) PARTITION BY LIST (k); \
+         CREATE TABLE b1 PARTITION OF b FOR VALUES IN (1); CREATE TABLE b2 PARTITION OF b FOR VALUES IN (2); \
+         CREATE TABLE bd PARTITION OF b DEFAULT; INSERT INTO b VALUES (1, 1), (2, 2); \
+         CREATE TABLE r (k int, y int) PARTITION BY LIST (k); \
+         CREATE TABLE r1 PARTITION OF r FOR VALUES IN (1); CREATE TABLE r2 PARTITION OF r FOR VALUES IN (2); \
+         CREATE TABLE rd PARTITION OF r DEFAULT; INSERT INTO r VALUES (1, 1), (2, 2)",
+    )
+    .expect("setup");
+}
+
+/// A merged USING column of an outer join is the preserved side's column coerced to the
+/// common type (`buildMergedJoinVar`, parse_clause.c): `int8(t.k)` for an `int` and a
+/// `bigint` column is no partition key and in no class with `t.k`, so it prunes neither
+/// table, and `COALESCE(int8(t.k), b.k)` does not match the join clause `t.k = b.k`
+/// (`reconsider_full_join_clause`). That function also needs `COALESCE(l, r)` in the order of
+/// the FULL JOIN's `l = r` as written. An outer join is reduced only by a strict condition:
+/// `<> ALL` over an empty array is true for NULL (`is_strict_saop`), and `int || int[]` is
+/// `array_prepend`, not strict. A merged column of nested FULL JOINs carries its constant
+/// through both (`COALESCE(COALESCE(t.k, r.k), q.k) = 2`).
+#[test]
+fn merged_columns_prune_only_as_the_planner_matches_them() {
+    for (holder, query) in [
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t LEFT JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE b1", "SELECT count(*)::int FROM t LEFT JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM b RIGHT JOIN t USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t FULL JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE b1", "SELECT count(*)::int FROM t FULL JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t FULL JOIN q ON q.k = t.k WHERE COALESCE(t.k, q.k) = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(q.k, t.k) = 2"),
+        (
+            "TRUNCATE t2",
+            "SELECT count(*)::int FROM u LEFT JOIN t ON t.k = u.id WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{}'::int[])",
+        ),
+        (
+            "TRUNCATE t2",
+            "SELECT count(*)::int FROM u LEFT JOIN t ON t.k = u.id WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || ARRAY[0]) IS NOT NULL",
+        ),
+    ] {
+        run_pair_waits(with_mixed, holder, query);
+    }
+    for (holder, query) in [
+        ("TRUNCATE b1", "SELECT count(*)::int FROM t JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t JOIN b USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM b LEFT JOIN t USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t LEFT JOIN q USING (k) WHERE k = 2"),
+        ("TRUNCATE q1", "SELECT count(*)::int FROM t LEFT JOIN q USING (k) WHERE k = 2"),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(t.k, q.k) = 2"),
+        ("TRUNCATE q1", "SELECT count(*)::int FROM t FULL JOIN q ON q.k = t.k WHERE COALESCE(q.k, t.k) = 2"),
+        (
+            "TRUNCATE t2",
+            "SELECT count(*)::int FROM u LEFT JOIN t ON t.k = u.id WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{2}'::int[])",
+        ),
+        ("TRUNCATE t1", "SELECT count(*)::int FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2"),
+        ("TRUNCATE r1", "SELECT count(*)::int FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2"),
+        ("TRUNCATE q1", "SELECT count(*)::int FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2"),
+    ] {
+        run_pair_free(with_mixed, holder, query);
+    }
+}
+
 /// Equalities of a join domain (WHERE and inner join conditions) make equivalence classes,
 /// and a constant in one reaches every column in it (`generate_base_implied_equalities`); an
 /// outer join's `outer = inner` carries a constant from the preserved side to the nullable
@@ -942,6 +1006,7 @@ fn equivalence_classes_carry_constants_to_joined_tables() {
         ("TRUNCATE t1", "SELECT count(*)::int FROM t, u, q WHERE t.k = u.id AND u.id = q.k AND u.id = 2"),
         ("TRUNCATE q1", "SELECT count(*)::int FROM t LEFT JOIN q ON q.k = t.k WHERE t.k = 2"),
         ("TRUNCATE t1", "SELECT count(*)::int FROM t LEFT JOIN q ON q.k = t.k WHERE q.k = 2"),
+        ("TRUNCATE q1", "SELECT count(*)::int FROM t LEFT JOIN q ON t.k = q.k WHERE t.k = 2"),
         ("TRUNCATE t1", "SELECT count(*)::int FROM t LEFT JOIN q ON q.k = t.k AND t.k = 2 WHERE q.v > 0"),
         ("TRUNCATE t1", "SELECT count(*)::int FROM u LEFT JOIN (q JOIN t ON t.k = q.k AND q.k = 2) ON u.id = q.v"),
         ("TRUNCATE t1", "DELETE FROM t USING q WHERE t.k = q.k AND q.k = 2"),
@@ -1001,5 +1066,34 @@ fn errors_of_constant_expressions_come_before_pruning() {
     .expect("setup");
     for sql in ["SELECT k FROM s WHERE a > NULL AND k > 3 + 2147483647", "DELETE FROM s WHERE a > NULL AND k > 3 + 2147483647"] {
         crate::support::expect_code(c.query(sql, &[]), "22003");
+    }
+    // And on a hash or range level of several columns, after a conjunct that folds to NULL.
+    c.batch_execute(
+        "CREATE TABLE hk (a int, k int) PARTITION BY HASH (a, k); \
+         CREATE TABLE hk0 PARTITION OF hk FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+         CREATE TABLE hk1 PARTITION OF hk FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+         CREATE TABLE rk (a int, k int) PARTITION BY RANGE (a, k); \
+         CREATE TABLE rk1 PARTITION OF rk FOR VALUES FROM (0, 0) TO (10, 10); INSERT INTO hk VALUES (1, 1)",
+    )
+    .expect("setup");
+    for table in ["hk", "rk"] {
+        for sql in [
+            format!("SELECT k FROM {table} WHERE k = NULL * 2 AND (a = 1 OR k < 3 + 2147483647)"),
+            format!("DELETE FROM {table} WHERE k = NULL * 2 AND (a = 1 OR k < 3 + 2147483647)"),
+            format!("UPDATE {table} SET a = a WHERE k = NULL * 2 AND (a = 1 OR k < 3 + 2147483647)"),
+        ] {
+            crate::support::expect_code(c.query(sql.as_str(), &[]), "22003");
+        }
+    }
+    // A conjunct that folds to false ends the folding of the conjuncts after it.
+    for table in ["t", "hk", "rk"] {
+        assert!(c.query(&format!("SELECT k FROM {table} WHERE 1 = 0 AND k < 3 + 2147483647"), &[]).expect("after false").is_empty());
+        for sql in [
+            format!("SELECT k FROM {table} WHERE k = 1 AND (1 = 1 OR k < 3 + 2147483647)"),
+            format!("SELECT k FROM {table} WHERE k = 1 AND NOT (1 = 0 AND k < 3 + 2147483647)"),
+        ] {
+            c.query(sql.as_str(), &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        crate::support::expect_code(c.query(&format!("SELECT k FROM {table} WHERE k < 3 + 2147483647 AND 1 = 0"), &[]), "22003");
     }
 }
