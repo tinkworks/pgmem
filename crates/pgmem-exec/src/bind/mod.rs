@@ -336,9 +336,9 @@ pub struct Binder<'a> {
     /// While a FROM clause under FOR UPDATE / SHARE binds: the tables it locks (empty: all),
     /// which take ROW SHARE instead of ACCESS SHARE.
     row_share: RefCell<Option<Vec<String>>>,
-    /// While the FROM clause of a one-table query binds: the partition key comparisons of its
-    /// WHERE clause, for the partition locks of that table (taken by the first relation bound).
-    prune: RefCell<Option<crate::partition_prune::PruneHint>>,
+    /// While a FROM clause binds: the conditions that restrict each of its tables, for their
+    /// partition locks (each taken by the relation bound under that name).
+    prune: RefCell<Vec<crate::partition_prune::PruneHint>>,
     /// The values bound to the statement's parameters, for partition pruning (empty when they
     /// are not known before the statement runs, as for a generic plan).
     bound: Vec<pgmem_types::Value>,
@@ -392,7 +392,7 @@ impl<'a> Binder<'a> {
             function_use: RefCell::new(Vec::new()),
             locker: None,
             row_share: RefCell::new(None),
-            prune: RefCell::new(None),
+            prune: RefCell::new(Vec::new()),
             bound: Vec::new(),
         }
     }
@@ -448,7 +448,7 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound));
+            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
@@ -479,13 +479,19 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Runs `f` (which binds a one-table FROM clause) with the partition key comparisons of its
-    /// WHERE clause, for the first relation it binds.
-    pub(crate) fn with_prune<T>(&self, hint: Option<crate::partition_prune::PruneHint>, f: impl FnOnce() -> T) -> T {
-        let saved = self.prune.replace(hint);
+    /// Runs `f` (which binds a FROM clause) with the conditions that restrict its tables.
+    pub(crate) fn with_prune<T>(&self, hints: Vec<crate::partition_prune::PruneHint>, f: impl FnOnce() -> T) -> T {
+        let saved = self.prune.replace(hints);
         let out = f();
         *self.prune.borrow_mut() = saved;
         out
+    }
+
+    /// The hint for the relation the FROM clause binds as `qualifier`, taken once.
+    pub(crate) fn take_prune(&self, qualifier: &str) -> Option<crate::partition_prune::PruneHint> {
+        let mut hints = self.prune.borrow_mut();
+        let i = hints.iter().position(|h| h.is_for(qualifier))?;
+        Some(hints.remove(i))
     }
 
     /// Runs `f` with the FOR UPDATE / SHARE targets of the FROM clause it binds.

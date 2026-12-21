@@ -627,3 +627,149 @@ fn constant_ranges_ors_and_arrays_prune_too() {
     run_pair_waits(partitioned, "TRUNCATE t1", "SELECT v FROM t WHERE k = ANY(ARRAY[2, 1])");
     run_pair_waits(partitioned, "TRUNCATE t1", "SELECT v FROM t WHERE k <= 1 OR k = 2");
 }
+
+/// Range partitions open at an end: `mm1` from MINVALUE to 10, `mm2` from 10 to MAXVALUE.
+fn open_ranges(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE mm (k int, v int) PARTITION BY RANGE (k); \
+         CREATE TABLE mm1 PARTITION OF mm FOR VALUES FROM (MINVALUE) TO (10); \
+         CREATE TABLE mm2 PARTITION OF mm FOR VALUES FROM (10) TO (MAXVALUE); \
+         INSERT INTO mm VALUES (5, 5), (15, 15), (-100, 1); \
+         CREATE TABLE mc (a int, b int, v int) PARTITION BY RANGE (a, b); \
+         CREATE TABLE mc1 PARTITION OF mc FOR VALUES FROM (MINVALUE, MINVALUE) TO (10, MAXVALUE); \
+         CREATE TABLE mc2 PARTITION OF mc FOR VALUES FROM (10, MAXVALUE) TO (MAXVALUE, MAXVALUE); \
+         INSERT INTO mc VALUES (5, 5, 1), (20, 0, 2)",
+    )
+    .expect("setup");
+}
+
+/// A partition bounded by MINVALUE or MAXVALUE holds the keys up to or from its finite bound.
+#[test]
+fn partitions_bounded_by_minvalue_and_maxvalue_are_reached() {
+    for (holder, query) in [
+        ("TRUNCATE mm1", "SELECT v FROM mm WHERE k = 5"),
+        ("TRUNCATE mm1", "SELECT v FROM mm WHERE k < 0"),
+        ("TRUNCATE mm1", "DELETE FROM mm WHERE k = 5 RETURNING v"),
+        ("TRUNCATE mm2", "SELECT v FROM mm WHERE k = 1000"),
+        ("TRUNCATE mm2", "UPDATE mm SET v = 0 WHERE k > 10 RETURNING v"),
+        ("TRUNCATE mc1", "SELECT v FROM mc WHERE a = 5 AND b = 5"),
+        ("TRUNCATE mc2", "SELECT v FROM mc WHERE a = 20 AND b = 0"),
+    ] {
+        run_pair_waits(open_ranges, holder, query);
+    }
+    run_pair_waits(open_ranges, "SELECT v FROM mm WHERE k = 5", "TRUNCATE mm1");
+    bound_waiter(open_ranges, "", "TRUNCATE mm1", "SELECT v FROM mm WHERE k = $1", int_params(&[5]), true);
+    run_pair_free(open_ranges, "TRUNCATE mm1", "SELECT v FROM mm WHERE k >= 10");
+    run_pair_free(open_ranges, "TRUNCATE mm2", "SELECT v FROM mm WHERE k < 10");
+    run_pair_free(open_ranges, "TRUNCATE mc2", "SELECT v FROM mc WHERE a = 5 AND b = 5");
+    let (_db, mut c) = setup();
+    open_ranges(&mut c);
+    assert_eq!(ints(&mut c, "DELETE FROM mm WHERE k = 5 RETURNING v"), [5]);
+    assert_eq!(ints(&mut c, "UPDATE mm SET v = 2 WHERE k < 0 RETURNING v"), [2]);
+    assert_eq!(ints(&mut c, "DELETE FROM mm WHERE k > 10 RETURNING v"), [15]);
+}
+
+/// A list partition for NULL.
+fn with_null(c: &mut Client) {
+    partitioned(c);
+    c.batch_execute("CREATE TABLE tn PARTITION OF t FOR VALUES IN (NULL); INSERT INTO t VALUES (NULL, 0)").expect("setup");
+}
+
+/// `<>` and `NOT IN` prune list partitions (PostgreSQL 18 partprune.c uses the negator of `=`
+/// for list partitioning only), `IS NULL` reaches the partition for NULL (the default
+/// partition without one, of a range level too), and `NOT` is pushed into its argument as
+/// `eval_const_expressions` does.
+#[test]
+fn not_equal_not_in_is_null_and_not_prune() {
+    for query in [
+        "SELECT v FROM t WHERE k <> 1",
+        "SELECT v FROM t WHERE k NOT IN (1)",
+        "SELECT v FROM t WHERE k NOT IN (1, 3)",
+        "SELECT v FROM t WHERE k NOT IN (1, NULL)",
+        "SELECT v FROM t WHERE NOT (k = 1)",
+        "SELECT v FROM t WHERE NOT (k IN (1) OR v < 0)",
+        "SELECT v FROM t WHERE k IS NULL",
+        "DELETE FROM t WHERE k <> 1 RETURNING v",
+    ] {
+        run_pair_pruned("TRUNCATE t1", query);
+    }
+    bound_waiter(partitioned, "", "TRUNCATE t1", "SELECT v FROM t WHERE k <> $1", int_params(&[1]), false);
+    run_pair_free(with_null, "TRUNCATE t1", "SELECT v FROM t WHERE k IS NULL");
+    run_pair_free(with_null, "TRUNCATE tn", "SELECT v FROM t WHERE k IS NOT NULL");
+    run_pair_free(with_null, "TRUNCATE tn", "SELECT v FROM t WHERE k <> 1");
+    run_pair_free(int_ranges, "TRUNCATE n1", "SELECT v FROM n WHERE k IS NULL");
+    run_pair_waits(with_null, "TRUNCATE tn", "SELECT v FROM t WHERE k IS NULL");
+    run_pair_waits(with_default, "TRUNCATE td", "SELECT v FROM t WHERE k <> 1");
+    run_pair_waits(int_ranges, "TRUNCATE n1", "SELECT v FROM n WHERE k <> 5");
+    run_pair_waits(int_ranges, "TRUNCATE nd", "SELECT v FROM n WHERE k IS NULL");
+    run_pair_waits(partitioned, "TRUNCATE t1", "SELECT v FROM t WHERE NOT (k = 2)");
+}
+
+fn with_other(c: &mut Client) {
+    partitioned(c);
+    c.batch_execute("CREATE TABLE u (id int); INSERT INTO u VALUES (10), (20)").expect("setup");
+}
+
+/// In a join each table is pruned by the conditions on it alone (its `baserestrictinfo`): the
+/// WHERE clause, the ON condition of an inner join, and the ON condition of an outer join for
+/// its nullable side. `DELETE ... USING` and `UPDATE ... FROM` prune their target and the
+/// tables they read the same way.
+#[test]
+fn joins_prune_each_table_by_its_own_conditions() {
+    for query in [
+        "SELECT t.v FROM t JOIN u ON u.id = t.v WHERE t.k = 2",
+        "SELECT t.v FROM t, u WHERE u.id = t.v AND t.k = 2",
+        "SELECT t.v FROM u JOIN t ON u.id = t.v AND t.k = 2",
+        "SELECT t.v FROM t LEFT JOIN u ON u.id = t.v WHERE t.k = 2",
+        "SELECT u.id FROM u LEFT JOIN t ON t.v = u.id AND t.k = 2",
+        "SELECT u.id FROM u LEFT JOIN t ON t.v = u.id WHERE t.k = 2",
+        "DELETE FROM t USING u WHERE t.v = u.id AND t.k = 2 RETURNING t.v",
+        "UPDATE t SET v = 20 FROM u WHERE t.v = u.id AND t.k = 2 RETURNING t.v",
+        "DELETE FROM u USING t WHERE u.id = t.v AND t.k = 2 RETURNING u.id",
+    ] {
+        run_pair_free(with_other, "TRUNCATE t1", query);
+    }
+    bound_waiter(with_other, "", "TRUNCATE t1", "SELECT t.v FROM t JOIN u ON u.id = t.v WHERE t.k = $1", int_params(&[2]), false);
+    bound_waiter(with_other, "", "TRUNCATE t1", "DELETE FROM t USING u WHERE t.v = u.id AND t.k = $1", int_params(&[2]), false);
+    run_pair_free(with_other, "DELETE FROM t USING u WHERE t.v = u.id AND t.k = 2", "TRUNCATE t1");
+    for query in [
+        "SELECT t.v FROM t LEFT JOIN u ON u.id = t.v AND t.k = 2",
+        "SELECT u.id FROM u LEFT JOIN t ON t.v = u.id WHERE t.k IS NULL",
+        "SELECT t.v FROM t JOIN u ON u.id = t.v WHERE t.k = 2 OR u.id = 1",
+        "DELETE FROM t USING u WHERE t.v = u.id AND t.k = 1",
+    ] {
+        run_pair_waits(with_other, "TRUNCATE t1", query);
+    }
+}
+
+/// An UPDATE that sets the key is pruned by its WHERE clause like any other, and locks the
+/// partition a row moves to when it routes the row there (`ExecFindPartition`).
+#[test]
+fn an_update_of_the_key_locks_only_where_rows_go() {
+    run_pair_free(partitioned, "TRUNCATE t1", "UPDATE t SET k = 2 WHERE k = 2 RETURNING v");
+    run_pair_free(partitioned, "TRUNCATE t1", "UPDATE t SET k = k, v = 0 WHERE k = 2 RETURNING v");
+    run_pair_free(with_default, "TRUNCATE t1", "UPDATE t SET k = 7 WHERE k = 2 RETURNING v");
+    run_pair_free(partitioned, "UPDATE t SET k = 2 WHERE k = 2", "TRUNCATE t1");
+    bound_waiter(partitioned, "", "TRUNCATE t1", "UPDATE t SET k = $2 WHERE k = $1 RETURNING v", int_params(&[2, 2]), false);
+    run_pair_waits(with_default, "TRUNCATE td", "UPDATE t SET k = 7 WHERE k = 2 RETURNING v");
+    run_pair_waits(partitioned, "UPDATE t SET k = 1 WHERE k = 2", "TRUNCATE t1");
+    let (_db, mut c) = setup();
+    with_default(&mut c);
+    assert_eq!(ints(&mut c, "UPDATE t SET k = 7 WHERE k = 2 RETURNING v"), [20]);
+    assert_eq!(ints(&mut c, "SELECT v FROM td"), [20]);
+}
+
+/// PostgreSQL folds constant expressions while it plans, so their errors come first even when
+/// the WHERE clause then reaches no partition.
+#[test]
+fn errors_of_constant_expressions_come_before_pruning() {
+    let (_db, mut c) = setup();
+    partitioned(&mut c);
+    for sql in [
+        "SELECT v FROM t WHERE k < 11 * 2147483647 AND k IN (NULL)",
+        "DELETE FROM t WHERE k < 11 * 2147483647 AND k IN (NULL)",
+        "UPDATE t SET v = 0 WHERE k = 2147483647 + 1 AND k IN (NULL)",
+    ] {
+        crate::support::expect_code(c.query(sql, &[]), "22003");
+    }
+}

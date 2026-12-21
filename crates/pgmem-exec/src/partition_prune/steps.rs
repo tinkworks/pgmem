@@ -1,26 +1,32 @@
-//! Pruning one partitioning level with the values bound for an execution, the way PostgreSQL
-//! 18's custom plans do: the planner folds the parameters (and immutable arithmetic on them)
-//! into constants, and `gen_partprune_steps` / `get_matching_partitions` (partprune.c) pick
-//! the partitions from the WHERE clause's comparisons with the key.
+//! Pruning one partitioning level the way PostgreSQL 18's planner does: it folds constants,
+//! bound parameters (in a custom plan) and immutable arithmetic on them into constants, pushes
+//! `NOT` into its argument (`eval_const_expressions`, `negate_clause`), and then
+//! `gen_partprune_steps` / `get_matching_partitions` (partprune.c) pick the partitions from the
+//! WHERE clause's comparisons with the key.
 //!
 //! The key space is cut into cells: a list partition's values (one cell each), or the spans
-//! between consecutive range bounds. A comparison of the key with a value (`=`, `<`, `<=`,
-//! `>`, `>=`, `IN`, `= ANY(array)`, `BETWEEN`) reaches the cells it can match; `AND`
-//! intersects the cells, `OR` unites them, a NULL comparison reaches nothing, and anything
-//! else reaches every partition. The default partition is reached by a span no other partition
-//! has, by `=` with a value no list partition holds, and by every range on list partitions
-//! (PostgreSQL lacks proof that a list covers a range). Comparisons are dense, as PostgreSQL's:
-//! `k > 9` reaches the range partition `FROM (0) TO (10)`.
+//! between consecutive range bounds, and NULL. A comparison of the key with a value (`=`, `<`,
+//! `<=`, `>`, `>=`, `<>` on a list level, `IN`, `NOT IN`, `op ANY / ALL (array)`, `BETWEEN`,
+//! `IS [NOT] NULL`) reaches the cells it can match; `AND` intersects the cells, `OR` unites
+//! them, a NULL comparison reaches nothing, and anything else reaches every partition. NULL
+//! goes to the list partition for NULL, else to the default partition. The default partition
+//! is reached by a span no other partition has, by `=` with a value no list partition holds,
+//! and by every range or `<>` on list partitions (PostgreSQL lacks proof that a list covers a
+//! range). Comparisons are dense, as PostgreSQL's: `k > 9` reaches `FROM (0) TO (10)`.
+//!
+//! Folding fails as PostgreSQL's does (`integer out of range` for `11 * 2147483647`), before
+//! any partition is locked.
 
-use super::{cast, constant, integer, key_value};
-use pgmem_catalog::{ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
-use pgmem_ir::{Expr, Literal, UnaryOp};
-use pgmem_types::{Value, compare_values};
+use super::{constant, key_value};
+use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
+use pgmem_ir::{AnyAllRight, Expr, Literal, UnaryOp};
+use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Eq,
+    Ne,
     Lt,
     Le,
     Gt,
@@ -31,6 +37,7 @@ impl Op {
     fn parse(op: &str) -> Option<Op> {
         Some(match op {
             "=" => Op::Eq,
+            "<>" | "!=" => Op::Ne,
             "<" => Op::Lt,
             "<=" => Op::Le,
             ">" => Op::Gt,
@@ -42,11 +49,23 @@ impl Op {
     /// The operator with its operands swapped (`2 < k` is `k > 2`).
     fn commuted(self) -> Op {
         match self {
-            Op::Eq => Op::Eq,
+            Op::Eq | Op::Ne => self,
             Op::Lt => Op::Gt,
             Op::Le => Op::Ge,
             Op::Gt => Op::Lt,
             Op::Ge => Op::Le,
+        }
+    }
+
+    /// The negator (`NOT k < 2` is `k >= 2`).
+    fn negated(self) -> Op {
+        match self {
+            Op::Eq => Op::Ne,
+            Op::Ne => Op::Eq,
+            Op::Lt => Op::Ge,
+            Op::Le => Op::Gt,
+            Op::Gt => Op::Le,
+            Op::Ge => Op::Lt,
         }
     }
 }
@@ -65,7 +84,7 @@ enum Cells {
     },
 }
 
-/// What a clause reaches: None for every partition.
+/// What a clause reaches: cells, NULL, and (list levels) the values no list partition holds.
 #[derive(Clone)]
 struct Hit {
     cells: Vec<bool>,
@@ -82,6 +101,7 @@ enum Operand {
 }
 
 pub(super) struct Level<'a> {
+    catalog: &'a Catalog,
     qualifier: &'a str,
     col: &'a ColumnDef,
     params: &'a [Value],
@@ -93,10 +113,59 @@ fn cmp(a: &Value, b: &Value) -> Ordering {
     compare_values(a, b).unwrap_or(Ordering::Equal)
 }
 
+/// The cells of range partitions with one key column; None for several.
+fn range_cells(bounds: &[&PartitionBound]) -> Option<Cells> {
+    let single = |d: &[RangeDatum]| match d {
+        [d] => Some(d.clone()),
+        _ => None,
+    };
+    let mut spans = Vec::new();
+    for (i, b) in bounds.iter().enumerate() {
+        if let PartitionBound::Range { from, to } = b {
+            spans.push((single(from)?, single(to)?, i));
+        }
+    }
+    let mut finite: Vec<Value> = spans
+        .iter()
+        .flat_map(|(f, t, _)| [f, t])
+        .filter_map(|d| match d {
+            RangeDatum::Value(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    finite.sort_by(cmp);
+    finite.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+    // A cell belongs to the partition whose span holds its lower end (below every bound for
+    // the first cell): from at or below it, to above it.
+    let owners = (0..=finite.len())
+        .map(|c| {
+            let low = c.checked_sub(1).map(|i| &finite[i]);
+            spans
+                .iter()
+                .find(|(f, t, _)| {
+                    let from_ok = match (f, low) {
+                        (RangeDatum::MinValue, _) => true,
+                        (RangeDatum::Value(f), Some(l)) => cmp(f, l) != Ordering::Greater,
+                        (RangeDatum::Value(_) | RangeDatum::MaxValue, None) | (RangeDatum::MaxValue, Some(_)) => false,
+                    };
+                    let to_ok = match (t, low) {
+                        (RangeDatum::MaxValue, _) | (RangeDatum::Value(_), None) => true,
+                        (RangeDatum::Value(t), Some(l)) => cmp(t, l) == Ordering::Greater,
+                        (RangeDatum::MinValue, _) => false,
+                    };
+                    from_ok && to_ok
+                })
+                .map(|(_, _, i)| *i)
+        })
+        .collect();
+    Some(Cells::Range { bounds: finite, owners })
+}
+
 impl<'a> Level<'a> {
     /// The level of a single-column list or range key `col` over the partitions' bounds; None
     /// for anything else (hash, several columns).
     pub(super) fn new(
+        catalog: &'a Catalog,
         qualifier: &'a str,
         strategy: PartitionStrategy,
         col: &'a ColumnDef,
@@ -121,67 +190,28 @@ impl<'a> Level<'a> {
                 }
                 Cells::List { values, null }
             }
-            PartitionStrategy::Range => {
-                let single = |d: &[RangeDatum]| match d {
-                    [d] => Some(d.clone()),
-                    _ => None,
-                };
-                let mut spans = Vec::new();
-                for (i, b) in bounds.iter().enumerate() {
-                    if let PartitionBound::Range { from, to } = b {
-                        spans.push((single(from)?, single(to)?, i));
-                    }
-                }
-                let mut finite: Vec<Value> = spans
-                    .iter()
-                    .flat_map(|(f, t, _)| [f, t])
-                    .filter_map(|d| match d {
-                        RangeDatum::Value(v) => Some(v.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                finite.sort_by(cmp);
-                finite.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
-                // A cell belongs to the partition whose span holds its lower end.
-                let owners = (0..=finite.len())
-                    .map(|c| {
-                        let low = c.checked_sub(1).map(|i| &finite[i]);
-                        spans
-                            .iter()
-                            .find(|(f, t, _)| {
-                                let from_ok = match (f, low) {
-                                    (RangeDatum::MinValue, _) => true,
-                                    (RangeDatum::Value(f), Some(l)) => cmp(f, l) != Ordering::Greater,
-                                    _ => false,
-                                };
-                                let to_ok = match (t, low) {
-                                    (RangeDatum::MaxValue, _) => true,
-                                    (RangeDatum::Value(t), Some(l)) => cmp(t, l) == Ordering::Greater,
-                                    _ => false,
-                                };
-                                from_ok && to_ok
-                            })
-                            .map(|(_, _, i)| *i)
-                    })
-                    .collect();
-                Cells::Range { bounds: finite, owners }
-            }
+            PartitionStrategy::Range => range_cells(bounds)?,
             PartitionStrategy::Hash => return None,
         };
-        Some(Level { qualifier, col, params, cells, default })
+        Some(Level { catalog, qualifier, col, params, cells, default })
     }
 
     /// The partitions (indexes) rows satisfying `selection` can be in.
-    pub(super) fn reached(&self, selection: &Expr, partitions: usize) -> Vec<usize> {
-        let Some(hit) = self.clause(selection) else { return (0..partitions).collect() };
+    pub(super) fn reached(&self, selection: &Expr, partitions: usize) -> SqlResult<Vec<usize>> {
+        let Some(hit) = self.clause(selection, false)? else { return Ok((0..partitions).collect()) };
         let mut out: Vec<usize> = Vec::new();
         let mut default = hit.default;
         match &self.cells {
             Cells::List { values, null } => {
                 out.extend(values.iter().zip(&hit.cells).filter(|(_, on)| **on).map(|((_, p), _)| *p));
-                out.extend(null.filter(|_| hit.null));
+                match null {
+                    Some(p) if hit.null => out.push(*p),
+                    None if hit.null => default = true,
+                    _ => {}
+                }
             }
             Cells::Range { owners, .. } => {
+                default |= hit.null;
                 for (owner, on) in owners.iter().zip(&hit.cells) {
                     match (owner, on) {
                         (Some(p), true) => out.push(*p),
@@ -194,7 +224,7 @@ impl<'a> Level<'a> {
         out.extend(self.default.filter(|_| default));
         out.sort_unstable();
         out.dedup();
-        out
+        Ok(out)
     }
 
     fn cell_count(&self) -> usize {
@@ -219,64 +249,102 @@ impl<'a> Level<'a> {
         }
     }
 
-    /// What a clause reaches (None: every partition).
-    fn clause(&self, e: &Expr) -> Option<Hit> {
-        match e {
-            Expr::And(a, b) => match (self.clause(a), self.clause(b)) {
-                (Some(x), Some(y)) => Some(and(x, &y)),
-                (x, None) => x,
-                (None, y) => y,
-            },
-            Expr::Or(a, b) => Some(or(self.clause(a)?, &self.clause(b)?)),
-            Expr::Binary { op, left, right } => {
-                let op = Op::parse(op)?;
-                if self.is_key(left) {
-                    self.compare(op, &self.operand(right))
-                } else if self.is_key(right) {
-                    self.compare(op.commuted(), &self.operand(left))
+    /// What a clause reaches (None: every partition), or with `neg` what its negation reaches.
+    /// Both sides of `AND` and `OR` are folded, as the planner folds the whole clause.
+    fn clause(&self, e: &Expr, neg: bool) -> SqlResult<Option<Hit>> {
+        Ok(match e {
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let (x, y) = (self.clause(a, neg)?, self.clause(b, neg)?);
+                if matches!(e, Expr::And(..)) != neg {
+                    match (x, y) {
+                        (Some(x), Some(y)) => Some(and(x, &y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    }
                 } else {
-                    None
+                    x.zip(y).map(|(x, y)| or(x, &y))
                 }
             }
-            Expr::InList { expr, list, negated: false } if self.is_key(expr) => match list.as_slice() {
-                [one] => self.compare(Op::Eq, &self.operand(one)),
-                _ => {
-                    let operands: Vec<Operand> = list.iter().map(|e| self.operand(e)).collect();
-                    self.any(Op::Eq, operands, false)
+            Expr::Not(x) => self.clause(x, !neg)?,
+            Expr::Binary { op, left, right } => match Op::parse(op) {
+                Some(op) if self.is_key(left) => {
+                    let o = self.operand(right)?;
+                    self.compare(if neg { op.negated() } else { op }, &o)
                 }
+                Some(op) if self.is_key(right) => {
+                    let o = self.operand(left)?;
+                    let op = op.commuted();
+                    self.compare(if neg { op.negated() } else { op }, &o)
+                }
+                _ => None,
             },
-            Expr::AnyAll { left, op, right: pgmem_ir::AnyAllRight::Array(array), all } if self.is_key(left) => {
-                let op = Op::parse(op)?;
+            Expr::InList { expr, list, negated } if self.is_key(expr) => {
+                let not_in = *negated != neg;
+                let operands = list.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?;
+                match operands.as_slice() {
+                    // `k IN (x)` is `k = x` (`transformAExprIn`).
+                    [one] => self.compare(if not_in { Op::Ne } else { Op::Eq }, one),
+                    _ if not_in => self.any(Op::Ne, operands, true),
+                    _ => self.any(Op::Eq, operands, false),
+                }
+            }
+            Expr::AnyAll { left, op, right: AnyAllRight::Array(array), all } if self.is_key(left) => {
+                let Some(op) = Op::parse(op) else { return Ok(None) };
+                // `NOT (k op ANY (a))` is `k negator ALL (a)`.
+                let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let operands = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.operand(e)).collect(),
+                    Expr::Array(items) => items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?,
                     // An unknown-typed literal takes the array type of the key.
-                    Expr::Literal(Literal::String(s)) => match pgmem_types::text::parse_array(s, &self.col.ty) {
-                        Ok(items) => {
+                    Expr::Literal(Literal::String(s)) => {
+                        let mut flat = Vec::new();
+                        flatten(&pgmem_types::text::parse_array(s, &self.col.ty)?, &mut flat);
+                        flat.into_iter().map(|v| self.typed(v)).collect()
+                    }
+                    other => match self.scalar(other)? {
+                        None => return Ok(None),
+                        Some(Value::Null) => return Ok(Some(self.nothing())),
+                        Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
                             let mut flat = Vec::new();
                             flatten(&items, &mut flat);
                             flat.into_iter().map(|v| self.typed(v)).collect()
                         }
-                        Err(_) => return None,
-                    },
-                    other => match scalar(other, self.params)? {
-                        Value::Null => return Some(self.nothing()),
-                        Value::Array(items) | Value::BoundedArray(_, items) => {
-                            let mut flat = Vec::new();
-                            flatten(&items, &mut flat);
-                            flat.into_iter().map(|v| self.typed(v)).collect()
-                        }
-                        _ => return None,
+                        Some(_) => return Ok(None),
                     },
                 };
-                self.any(op, operands, *all)
+                self.any(op, operands, all)
             }
-            Expr::Between { expr, low, high, negated: false, symmetric } if self.is_key(expr) => {
-                let (low, high) = (self.operand(low), self.operand(high));
-                let span = |l: &Operand, h: &Operand| Some(and(self.compare(Op::Ge, l)?, &self.compare(Op::Le, h)?));
-                if *symmetric { Some(or(span(&low, &high)?, &span(&high, &low)?)) } else { span(&low, &high) }
+            Expr::Between { expr, low, high, negated, symmetric } if self.is_key(expr) => {
+                let (low, high) = (self.operand(low)?, self.operand(high)?);
+                let inside = |l: &Operand, h: &Operand| Some(and(self.compare(Op::Ge, l)?, &self.compare(Op::Le, h)?));
+                // `NOT BETWEEN l AND h` is `k < l OR k > h`.
+                let outside = |l: &Operand, h: &Operand| Some(or(self.compare(Op::Lt, l)?, &self.compare(Op::Gt, h)?));
+                match (*negated != neg, *symmetric) {
+                    (false, false) => inside(&low, &high),
+                    (false, true) => inside(&low, &high).zip(inside(&high, &low)).map(|(x, y)| or(x, &y)),
+                    (true, false) => outside(&low, &high),
+                    (true, true) => match (outside(&low, &high), outside(&high, &low)) {
+                        (Some(x), Some(y)) => Some(and(x, &y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    },
+                }
+            }
+            Expr::IsNull { expr, negated } if self.is_key(expr) => {
+                Some(if *negated == neg { self.null_hit() } else { self.not_null_hit() })
             }
             _ => None,
-        }
+        })
+    }
+
+    /// `key IS NULL`: the partition for NULL, else the default partition.
+    fn null_hit(&self) -> Hit {
+        Hit { null: true, ..self.nothing() }
+    }
+
+    /// `key IS NOT NULL`: every partition but the one for NULL (with the default partition, as
+    /// `get_matching_list_bounds` / `get_matching_range_bounds` take it for no values).
+    fn not_null_hit(&self) -> Hit {
+        Hit { cells: vec![true; self.cell_count()], null: false, default: true }
     }
 
     /// `key op ANY / ALL (operands)`: NULL elements are skipped for ANY and make ALL reach
@@ -303,6 +371,7 @@ impl<'a> Level<'a> {
         };
         let holds = |c: Ordering| match op {
             Op::Eq => c == Ordering::Equal,
+            Op::Ne => c != Ordering::Equal,
             Op::Lt => c == Ordering::Less,
             Op::Le => c != Ordering::Greater,
             Op::Gt => c == Ordering::Greater,
@@ -314,6 +383,8 @@ impl<'a> Level<'a> {
                 let default = op != Op::Eq || !cells.contains(&true);
                 Hit { cells, null: false, default }
             }
+            // `<>` prunes list partitions only.
+            Cells::Range { .. } if op == Op::Ne => return None,
             Cells::Range { bounds, .. } => {
                 let cells = (0..=bounds.len())
                     .map(|c| {
@@ -328,7 +399,7 @@ impl<'a> Level<'a> {
                             Op::Eq => above_low(false) && below_high(),
                             Op::Lt => above_low(true),
                             Op::Le => above_low(false),
-                            Op::Gt | Op::Ge => below_high(),
+                            Op::Gt | Op::Ge | Op::Ne => below_high(),
                         }
                     })
                     .collect();
@@ -338,14 +409,14 @@ impl<'a> Level<'a> {
     }
 
     /// The value an expression compares the key with.
-    fn operand(&self, e: &Expr) -> Operand {
+    fn operand(&self, e: &Expr) -> SqlResult<Operand> {
         if let Some(v) = constant(self.col, e) {
-            return Operand::Value(v);
+            return Ok(Operand::Value(v));
         }
-        match scalar(e, self.params) {
+        Ok(match self.scalar(e)? {
             Some(v) => self.typed(v),
             None => Operand::Unknown,
-        }
+        })
     }
 
     fn typed(&self, v: Value) -> Operand {
@@ -354,6 +425,86 @@ impl<'a> Level<'a> {
         }
         key_value(self.col, v).map_or(Operand::Unknown, Operand::Value)
     }
+
+    /// An expression of constants and bound parameters as a value, as the planner folds it:
+    /// literals, casts to integer, text and date types and their arrays, `ARRAY[...]`, unary
+    /// minus, `+`, `-` and `*` on integers (typed as PostgreSQL types them, with its overflow
+    /// errors). NULL propagates (the operators are strict). None for anything else.
+    fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        Ok(match e {
+            Expr::Param(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned(),
+            Expr::Literal(Literal::Null) => Some(Value::Null),
+            Expr::Literal(Literal::Integer(s)) => s.parse::<i64>().ok().map(|n| i32::try_from(n).map_or(Value::Int8(n), Value::Int4)),
+            Expr::Literal(Literal::String(s)) => Some(Value::Text(s.clone())),
+            Expr::Array(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for i in items {
+                    match self.scalar(i)? {
+                        Some(v) => values.push(v),
+                        None => return Ok(None),
+                    }
+                }
+                Some(Value::Array(values))
+            }
+            Expr::Cast { expr, ty } => {
+                let Some(v) = self.scalar(expr)? else { return Ok(None) };
+                let Ok((target, typmod)) = crate::bind::resolve_type_name(self.catalog, ty) else { return Ok(None) };
+                let base = match &target {
+                    Type::Array(t) => &**t,
+                    t => t,
+                };
+                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date) {
+                    return Ok(None);
+                }
+                if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }
+            }
+            Expr::Unary { op: UnaryOp::Minus, expr } => match self.scalar(expr)? {
+                Some(Value::Null) => Some(Value::Null),
+                Some(v) => arith('-', &int_zero(&v), &v)?,
+                None => None,
+            },
+            Expr::Binary { op, left, right } if matches!(op.as_str(), "+" | "-" | "*") => {
+                let (a, b) = (self.scalar(left)?, self.scalar(right)?);
+                match (a, b) {
+                    (Some(a), Some(b)) if a.is_null() || b.is_null() => Some(Value::Null),
+                    (Some(a), Some(b)) => arith(op.chars().next().unwrap_or('+'), &a, &b)?,
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Zero of `v`'s integer type, for unary minus (`int4um` overflows like `0 - x`).
+fn int_zero(v: &Value) -> Value {
+    match v {
+        Value::Int2(_) => Value::Int2(0),
+        Value::Int8(_) => Value::Int8(0),
+        _ => Value::Int4(0),
+    }
+}
+
+/// `a op b` for integers, in the wider of the two types (`int4pl`, `int48mi`, ...), failing
+/// with `22003` on overflow; None for other types.
+fn arith(op: char, a: &Value, b: &Value) -> SqlResult<Option<Value>> {
+    let width = |v: &Value| match v {
+        Value::Int2(n) => Some((0, i64::from(*n))),
+        Value::Int4(n) => Some((1, i64::from(*n))),
+        Value::Int8(n) => Some((2, *n)),
+        _ => None,
+    };
+    let (Some((wa, x)), Some((wb, y))) = (width(a), width(b)) else { return Ok(None) };
+    let r = match op {
+        '+' => x.checked_add(y),
+        '-' => x.checked_sub(y),
+        _ => x.checked_mul(y),
+    };
+    Ok(Some(match wa.max(wb) {
+        0 => Value::Int2(r.and_then(|r| i16::try_from(r).ok()).ok_or_else(|| SqlError::out_of_range("smallint"))?),
+        1 => Value::Int4(r.and_then(|r| i32::try_from(r).ok()).ok_or_else(|| SqlError::out_of_range("integer"))?),
+        _ => Value::Int8(r.ok_or_else(|| SqlError::out_of_range("bigint"))?),
+    }))
 }
 
 fn and(mut x: Hit, y: &Hit) -> Hit {
@@ -376,64 +527,5 @@ fn flatten(items: &[Value], out: &mut Vec<Value>) {
             Value::Array(inner) | Value::BoundedArray(_, inner) => flatten(inner, out),
             v => out.push(v.clone()),
         }
-    }
-}
-
-/// An expression of bound parameters and constants as a value, as the planner folds it: casts
-/// to integer, text, date and their arrays, unary minus, `+`, `-` and `*` on integers. NULL
-/// propagates (the operators are strict). None for anything else.
-fn scalar(e: &Expr, params: &[Value]) -> Option<Value> {
-    match e {
-        Expr::Param(n) => params.get(n.checked_sub(1)?).cloned(),
-        Expr::Literal(Literal::Null) => Some(Value::Null),
-        Expr::Literal(Literal::Integer(s)) => {
-            let n: i64 = s.parse().ok()?;
-            Some(i32::try_from(n).map_or(Value::Int8(n), Value::Int4))
-        }
-        Expr::Literal(Literal::String(s)) => Some(Value::Text(s.clone())),
-        Expr::Cast { expr, ty } if ty.modifiers.is_empty() && ty.schema.is_none() && ty.array_dims <= 1 => {
-            let v = scalar(expr, params)?;
-            match (&v, ty.array_dims) {
-                (Value::Null, _) => Some(Value::Null),
-                (Value::Text(s), 1) => {
-                    let elem = match ty.name.as_str() {
-                        "int2" | "smallint" => pgmem_types::Type::Int2,
-                        "int4" | "int" | "integer" => pgmem_types::Type::Int4,
-                        "int8" | "bigint" => pgmem_types::Type::Int8,
-                        "text" | "varchar" | "character varying" => pgmem_types::Type::Text,
-                        "date" => pgmem_types::Type::Date,
-                        _ => return None,
-                    };
-                    pgmem_types::text::parse_array(s, &elem).ok().map(Value::Array)
-                }
-                (Value::Array(items) | Value::BoundedArray(_, items), 1) => {
-                    let mut flat = Vec::new();
-                    flatten(items, &mut flat);
-                    let cast_items: Option<Vec<Value>> =
-                        flat.iter().map(|i| if i.is_null() { Some(Value::Null) } else { cast(i, &ty.name) }).collect();
-                    cast_items.map(Value::Array)
-                }
-                (_, 0) => cast(&v, &ty.name),
-                _ => None,
-            }
-        }
-        Expr::Unary { op: UnaryOp::Minus, expr } => match scalar(expr, params)? {
-            Value::Null => Some(Value::Null),
-            v => integer(&v)?.checked_neg().map(Value::Int8),
-        },
-        Expr::Binary { op, left, right } if matches!(op.as_str(), "+" | "-" | "*") => {
-            let (a, b) = (scalar(left, params)?, scalar(right, params)?);
-            if a.is_null() || b.is_null() {
-                return Some(Value::Null);
-            }
-            let (a, b) = (integer(&a)?, integer(&b)?);
-            match op.as_str() {
-                "+" => a.checked_add(b),
-                "-" => a.checked_sub(b),
-                _ => a.checked_mul(b),
-            }
-            .map(Value::Int8)
-        }
-        _ => None,
     }
 }

@@ -1,30 +1,31 @@
-//! Plan-time partition pruning for relation locks (#208). Postgres locks a partitioned table
-//! and only the partitions its planner keeps after pruning, so a statement on one partition
-//! does not wait for DDL on another. pgmem scans every partition and prunes nothing, but it
-//! can decide the partitions a WHERE clause leaves open for the locks, in the one case that is
-//! easy to get right: the partition key columns are compared with `=` or `IN` to constants or
-//! to bound parameters (`$1`, `$1::int`).
+//! Plan-time partition pruning for relation locks (#208, #414). Postgres locks a partitioned
+//! table and only the partitions its planner keeps after pruning, so a statement on one
+//! partition does not wait for DDL on another. pgmem scans every partition for a query, but it
+//! decides the partitions to lock (and the partitions an UPDATE or DELETE runs on) the way the
+//! planner prunes them.
 //!
-//! Single-column list and range levels are pruned as PostgreSQL's planner prunes (`steps`), by
-//! `=`, `<`, `<=`, `>`, `>=`, `IN`, `= ANY(array)`, `BETWEEN`, `AND` and `OR` with constants and
-//! with parameters, whose values bound for this execution count as constants, as in a custom
-//! plan, before the partitions are locked. The binder has those values only when the statement
-//! runs with them and `plan_cache_mode` does not force a generic plan (which locks every
-//! partition: PostgreSQL 18 `AcquireExecutorLocks`). Hash and multi-column levels are pruned
-//! only by `=` / `IN` of every key column (`equalities`).
+//! Each table of a FROM list (and the target and FROM / USING tables of an UPDATE / DELETE)
+//! is pruned by the conditions on it alone (`PruneHint::for_from`). Single-column list and
+//! range levels are pruned as PostgreSQL's planner prunes (`steps`): `=`, `<>` (list levels),
+//! `<`, `<=`, `>`, `>=`, `IN`, `NOT IN`, `op ANY / ALL (array)`, `BETWEEN`, `IS [NOT] NULL`,
+//! `AND`, `OR` and `NOT`, with constants and with parameters, whose values bound for this
+//! execution count as constants, as in a custom plan. The binder has those values only when
+//! the statement runs with them and `plan_cache_mode` does not force a generic plan (which
+//! locks every partition: PostgreSQL 18 `AcquireExecutorLocks`). Hash and multi-column levels
+//! are pruned only by `=` / `IN` of every key column (`equalities`).
 //!
 //! The rule is a superset of what the statement reads: a partition is left out only when no
-//! row of it can satisfy the WHERE clause. Everything else locks every partition: functions
-//! other than integer `+`, `-`, `*`, joins, subqueries, `NOT IN`, `<>`, `IS NULL`, expression
-//! keys, and a value that is not an integer for an integer key, a string for a text key or a
-//! date for a date key.
+//! row of it can satisfy the conditions (`partition_pruning_oracle` checks this on generated
+//! clauses). Everything else reaches every partition: functions other than integer `+`, `-`,
+//! `*` and casts, subqueries, expression keys, conditions that join tables, and a value that
+//! is not an integer for an integer key, a string for a text key or a date for a date key.
 
 mod steps;
 
 use crate::partition::accepts;
 use pgmem_catalog::{Catalog, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
-use pgmem_types::{Type, Value};
+use pgmem_types::{SqlResult, Type, Value};
 use std::sync::Arc;
 
 /// Most key value combinations tried (`k1 IN (...) AND k2 IN (...)`); more locks everything.
@@ -49,14 +50,37 @@ impl PruneHint {
         Some(PruneHint { qualifier: qualifier.to_owned(), equalities, selection: selection.clone() })
     }
 
-    /// The hint of a SELECT over one table with a WHERE clause.
-    pub(crate) fn for_select(s: &ir::Select) -> Option<PruneHint> {
-        match (s.from.as_slice(), &s.selection) {
-            ([ir::TableRef::Table { name, alias, .. }], Some(w)) => {
-                PruneHint::new(&alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), w)
-            }
-            _ => None,
+    /// The hints of the tables a FROM list reads, with its WHERE clause `selection`: each table
+    /// is pruned by what PostgreSQL puts in its `baserestrictinfo`. That is the WHERE clause
+    /// (for a table on the nullable side of an outer join only its conjuncts without `IS
+    /// NULL`, which are strict and make the join an inner one), the ON condition of an inner
+    /// join above it, and the ON condition of an outer join whose nullable side it is on.
+    /// Conditions on other tables reach every partition (`steps`), so each table keeps only
+    /// its own. Tables under a join alias and in subqueries get none.
+    pub(crate) fn for_from(from: &[ir::TableRef], selection: Option<&Expr>) -> Vec<PruneHint> {
+        let mut tables = Vec::new();
+        for t in from {
+            from_item(t, &[], false, &mut tables);
         }
+        let strict: Vec<&Expr> = {
+            let mut all = Vec::new();
+            if let Some(w) = selection {
+                conjunct_list(w, &mut all);
+            }
+            all.into_iter().filter(|c| !has_null_test(c)).collect()
+        };
+        tables
+            .into_iter()
+            .filter_map(|(qualifier, mut quals, nullable)| {
+                match (selection, nullable) {
+                    (Some(w), false) => quals.push(w.clone()),
+                    (Some(_), true) => quals.extend(strict.iter().map(|c| (*c).clone())),
+                    (None, _) => {}
+                }
+                let selection = quals.into_iter().reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))?;
+                PruneHint::new(&qualifier, &selection)
+            })
+            .collect()
     }
 
     /// Whether the hint is for the relation read as `qualifier`.
@@ -84,6 +108,52 @@ impl PruneHint {
             }
         }
         out
+    }
+}
+
+/// The tables under `t` as (qualifier, the ON conditions that restrict it, whether it is on the
+/// nullable side of an outer join).
+fn from_item(t: &ir::TableRef, quals: &[Expr], nullable: bool, out: &mut Vec<(String, Vec<Expr>, bool)>) {
+    match t {
+        ir::TableRef::Table { name, alias, .. } => {
+            out.push((alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), quals.to_vec(), nullable));
+        }
+        ir::TableRef::Join { left, right, kind, constraint, alias: None, .. } => {
+            let mut with_on = quals.to_vec();
+            if let ir::JoinConstraint::On(on) = constraint {
+                with_on.push(on.clone());
+            }
+            let (l, r) = match kind {
+                ir::JoinKind::Inner | ir::JoinKind::Cross => ((&with_on, nullable), (&with_on, nullable)),
+                ir::JoinKind::Left => ((&quals.to_vec(), nullable), (&with_on, true)),
+                ir::JoinKind::Right => ((&with_on, true), (&quals.to_vec(), nullable)),
+                ir::JoinKind::Full => ((&quals.to_vec(), true), (&quals.to_vec(), true)),
+            };
+            from_item(left, l.0, l.1, out);
+            from_item(right, r.0, r.1, out);
+        }
+        _ => {}
+    }
+}
+
+fn conjunct_list<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::And(a, b) => {
+            conjunct_list(a, out);
+            conjunct_list(b, out);
+        }
+        e => out.push(e),
+    }
+}
+
+/// Whether `IS [NOT] NULL` (or `IS DISTINCT FROM`) appears in `e`: such a condition can hold
+/// for a NULL-extended row, so it does not restrict the nullable side of an outer join.
+fn has_null_test(e: &Expr) -> bool {
+    match e {
+        Expr::IsNull { .. } | Expr::IsDistinctFrom { .. } | Expr::IsBool { .. } => true,
+        Expr::And(a, b) | Expr::Or(a, b) => has_null_test(a) || has_null_test(b),
+        Expr::Not(x) => has_null_test(x),
+        _ => false,
     }
 }
 
@@ -218,34 +288,43 @@ fn constant(col: &pgmem_catalog::ColumnDef, e: &Expr) -> Option<Value> {
 /// `Catalog::partition_descendants`. A partitioned table the hint does not pin down
 /// contributes all its partitions. `params`: the values bound to the statement's parameters
 /// (empty when they are not known before it runs).
-pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, params: &[Value]) -> Vec<Arc<TableDef>> {
+pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, params: &[Value]) -> SqlResult<Vec<Arc<TableDef>>> {
     let mut out = Vec::new();
     let values = hint.values_by_column(table, params);
     let bound = (hint.qualifier.as_str(), &hint.selection, params);
-    descend(catalog, table, &values, bound, &mut out);
-    out
+    descend(catalog, table, &values, bound, &mut out)?;
+    Ok(out)
 }
 
 /// The qualifier the statement reads the table as, its WHERE clause and the parameters'
 /// values (empty when they are not known before it runs), for `steps`.
 type Bound<'a> = (&'a str, &'a Expr, &'a [Value]);
 
-fn descend(catalog: &Catalog, parent: &TableDef, known: &[(String, Vec<Value>)], bound: Bound, out: &mut Vec<Arc<TableDef>>) {
-    let all = |out: &mut Vec<Arc<TableDef>>| out.extend(catalog.partition_descendants(parent.oid));
-    let Some(key) = catalog.partition_key(parent.oid) else { return };
+fn descend(
+    catalog: &Catalog,
+    parent: &TableDef,
+    known: &[(String, Vec<Value>)],
+    bound: Bound,
+    out: &mut Vec<Arc<TableDef>>,
+) -> SqlResult<()> {
+    let all = |out: &mut Vec<Arc<TableDef>>| {
+        out.extend(catalog.partition_descendants(parent.oid));
+        Ok(())
+    };
+    let Some(key) = catalog.partition_key(parent.oid) else { return Ok(()) };
     let (qualifier, selection, params) = bound;
     if let [pgmem_catalog::PartitionKeyPart::Column(slot)] = key.parts.as_slice()
         && let Some(col) = parent.columns.get(*slot)
     {
         let parts = catalog.partitions(parent.oid);
         let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
-        if let Some(level) = steps::Level::new(qualifier, key.strategy, col, &bounds, params) {
-            for i in level.reached(selection, parts.len()) {
+        if let Some(level) = steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params) {
+            for i in level.reached(selection, parts.len())? {
                 let part = &parts[i].0;
                 out.push(Arc::clone(part));
-                descend(catalog, part, known, bound, out);
+                descend(catalog, part, known, bound, out)?;
             }
-            return;
+            return Ok(());
         }
     }
     // The candidate values of each key column.
@@ -275,45 +354,23 @@ fn descend(catalog: &Catalog, parent: &TableDef, known: &[(String, Vec<Value>)],
     for (part, _) in &parts {
         if chosen.contains(&part.oid) {
             out.push(Arc::clone(part));
-            descend(catalog, part, known, bound, out);
+            descend(catalog, part, known, bound, out)?;
         }
     }
+    Ok(())
 }
 
-/// The hint for an UPDATE (`assigned`: the columns it sets) or DELETE of `table` read as
-/// `qualifier`: none with a FROM / USING list (a join decides what is read), and none for an
-/// UPDATE that can move rows to another partition (it writes there, so it locks there).
-pub(crate) fn dml_hint(
-    catalog: &Catalog,
-    table: &TableDef,
-    qualifier: &str,
-    selection: Option<&Expr>,
-    has_from: bool,
-    assigned: Option<&[&str]>,
-) -> Option<PruneHint> {
-    let hint = PruneHint::new(qualifier, selection.filter(|_| !has_from)?)?;
-    (!assigned.is_some_and(|cols| moves_rows(catalog, table, cols))).then_some(hint)
+/// The hint for the target of an UPDATE or DELETE read as `qualifier`: its WHERE clause (the
+/// FROM / USING tables are joined to it as inner joins). An UPDATE that moves a row to another
+/// partition locks that partition when it routes the row there, as `ExecFindPartition` does.
+pub(crate) fn dml_hint(qualifier: &str, selection: Option<&Expr>) -> Option<PruneHint> {
+    PruneHint::new(qualifier, selection?)
 }
 
 /// The leaves of partitioned `root` an UPDATE or DELETE runs on: those the hint leaves open.
-pub(crate) fn dml_leaves(catalog: &Catalog, root: &TableDef, hint: Option<&PruneHint>, params: &[Value]) -> Vec<Arc<TableDef>> {
+pub(crate) fn dml_leaves(catalog: &Catalog, root: &TableDef, hint: Option<&PruneHint>, params: &[Value]) -> SqlResult<Vec<Arc<TableDef>>> {
     let leaves = catalog.partition_leaves(root.oid);
-    let Some(hint) = hint else { return leaves };
-    let open = reachable(catalog, root, hint, params);
-    leaves.into_iter().filter(|l| open.iter().any(|p| p.oid == l.oid)).collect()
-}
-
-/// Whether `UPDATE` assigning `columns` could move a row to another partition of `table`:
-/// some partition key (at any level) is an expression or uses one of the columns.
-pub(crate) fn moves_rows(catalog: &Catalog, table: &TableDef, columns: &[&str]) -> bool {
-    let mut tables = vec![Arc::new(table.clone())];
-    tables.extend(catalog.partition_descendants(table.oid));
-    tables.iter().any(|t| {
-        catalog.partition_key(t.oid).is_some_and(|key| {
-            key.parts.iter().any(|p| match p {
-                pgmem_catalog::PartitionKeyPart::Column(slot) => t.columns.get(*slot).is_none_or(|c| columns.contains(&c.name.as_str())),
-                pgmem_catalog::PartitionKeyPart::Expr(_) => true,
-            })
-        })
-    })
+    let Some(hint) = hint else { return Ok(leaves) };
+    let open = reachable(catalog, root, hint, params)?;
+    Ok(leaves.into_iter().filter(|l| open.iter().any(|p| p.oid == l.oid)).collect())
 }

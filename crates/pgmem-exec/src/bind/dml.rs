@@ -819,12 +819,10 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
         return Ok(plan);
     }
     let table = lookup_table(b, &upd.table)?;
-    // Rows of the partitions the WHERE clause rules out are not read or written, unless the
-    // statement can move rows between partitions (those would need a lock on the target).
-    let assigned: Vec<&str> = upd.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().map(String::as_str))).collect();
+    // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
+    // to another partition locks that one when it is routed there.
     let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
-    let hint =
-        crate::partition_prune::dml_hint(b.catalog, &table, &qualifier, upd.selection.as_ref(), !upd.from.is_empty(), Some(&assigned));
+    let hint = crate::partition_prune::dml_hint(&qualifier, upd.selection.as_ref());
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -837,7 +835,8 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
     } else {
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
-        let (rel, fscope) = b.bind_from(&upd.from, &fctx)?;
+        let hints = crate::partition_prune::PruneHint::for_from(&upd.from, upd.selection.as_ref());
+        let (rel, fscope) = b.with_prune(hints, || b.bind_from(&upd.from, &fctx))?;
         let fw = fscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(fscope.cols.iter().cloned());
@@ -869,7 +868,7 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
     }
     let table = lookup_table(b, &del.table)?;
     let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
-    let hint = crate::partition_prune::dml_hint(b.catalog, &table, &qualifier, del.selection.as_ref(), !del.using.is_empty(), None);
+    let hint = crate::partition_prune::dml_hint(&qualifier, del.selection.as_ref());
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -881,7 +880,8 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
     } else {
         let empty = Level::new(Scope::default());
         let fctx = outer.from_item(&[&empty]);
-        let (rel, uscope) = b.bind_from(&del.using, &fctx)?;
+        let hints = crate::partition_prune::PruneHint::for_from(&del.using, del.selection.as_ref());
+        let (rel, uscope) = b.with_prune(hints, || b.bind_from(&del.using, &fctx))?;
         let uw = uscope.width();
         let mut cols = target_scope.cols.clone();
         cols.extend(uscope.cols.iter().cloned());
