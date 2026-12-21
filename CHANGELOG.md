@@ -6,12 +6,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
-### License
-
-- pgmem is now licensed under FSL-1.1-ALv2 (`LICENSE-FSL.md`), not MIT: the source is available and each version becomes Apache-2.0 two years after its release. Versions already on crates.io (0.1.0 to 0.2.2) keep their MIT license.
-
 ### Changed
 
+- pgmem is now licensed under FSL-1.1-ALv2 (`LICENSE-FSL.md`), not MIT: the source is available and each version becomes Apache-2.0 two years after its release. Versions already on crates.io (0.1.0 to 0.2.2) keep their MIT license.
 - A query whose condition pins an indexed column reads only the rows with that key instead of the whole table (#421), as `UPDATE` and `DELETE` already did: `WHERE id = 5`, `id = $1`, `id IN (...)`, `id = ANY ($1)`, a correlated subquery's `WHERE t.id = o.ref`, `FOR UPDATE` / `FOR SHARE`, the columns of a multi-column key or a prefix of them, partitioned tables (each partition looked up) and inheritance parents, and the inner side of an inner or left join on its key (`JOIN t ON t.id = o.ref`). A primary-key `SELECT` at 16,000 rows takes 0.04 ms instead of 3.6 ms, and no longer grows with the table (DESIGN.md, "Lookups by key"). Rows, their order, errors and row locks are the scan's; a lookup is not used where a condition that could fail would have run on the rows it skips, or for `=` the hash does not follow (`numeric`, columns with a `COLLATE`).
 - A query that reads `pg_class` for one OID (`WHERE c.oid = to_regclass('s.t')`, `c.oid = $1`, or a correlated subquery's `c.oid = x.relid` the first time it runs) makes only that row instead of all of `pg_class` (#427). pgmig resolves each column default's sequence with such a query, so its `inspect` grew with the square of the schema: on 1,000 tables `schema inspect` takes 4.5 s instead of 24 s, and `schema diff` 8.9 s instead of 48 s (pgmem 0.2.0 did not finish either in 200 s); a lookup takes 1.2 ms instead of 20 ms (DESIGN.md, "Catalog rows by OID"). `to_regclass`, `to_regtype`, `to_regnamespace`, `to_regrole`, `to_regproc` and `to_regprocedure` count as conditions that cannot fail, so they move across joins like comparisons, and with constant arguments they are evaluated once, not for each row. Rows and their order stay the same.
 

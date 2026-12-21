@@ -149,6 +149,12 @@ jobs:
         run: |
           bin=$(scripts/pinned-binary.sh tinkworks/repo-rules)
           "$bin" check
+      # CHANGELOG.md has an Unreleased section the release can cut: only known headings, `- ` bullets.
+      - name: release-plan changelog check
+        if: github.event_name == 'pull_request'
+        run: |
+          bin=$(scripts/pinned-binary.sh tinkworks/release-plan)
+          "$bin" changelog check
       # cargo-deny judges duplicates and sources. This shows what the change did to Cargo.lock, and fails on
       # a checksum that changed under one version. A first commit has nothing to compare with.
       - name: lock-rules
