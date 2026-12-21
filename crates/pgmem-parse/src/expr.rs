@@ -12,6 +12,10 @@ fn b(e: Expr) -> Box<Expr> {
 }
 
 pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
+    if matches!(&e, sq::Expr::BinaryOp { op, .. } if !matches!(op, sq::BinaryOperator::Overlaps)) {
+        return lower_chain(e);
+    }
+    let _depth = crate::depth::Deeper::enter(1)?;
     if !crate::collecting() {
         return lower_expr_node(e);
     }
@@ -126,7 +130,8 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             };
             Expr::Between { expr: b(lower_expr(*expr)?), low: b(low), high: b(lower_expr(*high)?), negated, symmetric }
         }
-        E::BinaryOp { left, op, right } => lower_binary(*left, &op, *right)?,
+        E::BinaryOp { left, op: sq::BinaryOperator::Overlaps, right } => lower_overlaps(*left, *right)?,
+        e @ E::BinaryOp { .. } => lower_chain(e)?,
         E::Like { negated, any, expr, pattern, escape_char } => {
             if any {
                 let op = if negated { "!~~" } else { "~~" };
@@ -543,11 +548,121 @@ fn expr_start(e: &sq::Expr) -> sqlparser::tokenizer::Location {
     }
 }
 
-fn lower_binary(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr) -> SqlResult<Expr> {
+/// Runs of `AND` or `OR` longer than this are lowered as balanced trees (see [`crate::depth`]).
+const BALANCED_RUN: usize = 64;
+
+/// A chain of binary operators, `a + b - c`, which sqlparser nests to the left (the tree of
+/// `1+1+...+1` is as deep as it is long), lowered without recursing along the chain: the
+/// result is what [`lower_expr`] and [`lower_binary`] make of each link, notes included.
+fn lower_chain(e: sq::Expr) -> SqlResult<Expr> {
+    let mut links: Vec<(sq::BinaryOperator, sq::Expr)> = Vec::new();
+    let mut leaf = e;
+    loop {
+        match leaf {
+            sq::Expr::BinaryOp { left, op, right } if !matches!(op, sq::BinaryOperator::Overlaps) => {
+                links.push((op, *right));
+                leaf = *left;
+            }
+            other => {
+                leaf = other;
+                break;
+            }
+        }
+    }
+    links.reverse();
+    // The links in runs: a balanced run of `AND` or `OR`, or one link. The result nests one
+    // level a link and a balanced run as deep as its height.
+    let mut runs = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < links.len() {
+        let run = bool_run(&links[i..]);
+        if run > BALANCED_RUN {
+            depth = depth.saturating_add((usize::BITS - (run + 1).leading_zeros()) as usize);
+            runs.push(run);
+            i += run;
+        } else {
+            depth = depth.saturating_add(1);
+            runs.push(1);
+            i += 1;
+        }
+    }
+    let _depth = crate::depth::Deeper::enter(depth)?;
+    let collecting = crate::collecting();
+    // Every link starts where the chain's first operand does.
+    let start = collecting.then(|| expr_start(&leaf));
+    let mut end = if collecting { leaf.span().end } else { sqlparser::tokenizer::Location { line: 0, column: 0 } };
+    let mut acc = lower_expr(leaf)?;
+    let mut links = links.into_iter();
+    for run in runs {
+        if run > 1 {
+            let mut operands = Vec::with_capacity(run + 1);
+            let mut and = true;
+            operands.push(acc);
+            for (op, right) in links.by_ref().take(run) {
+                and = matches!(op, sq::BinaryOperator::And);
+                if collecting {
+                    end = right.span().end;
+                }
+                operands.push(lower_expr(right)?);
+            }
+            acc = balanced(operands, and);
+            continue;
+        }
+        let Some((op, right)) = links.next() else { break };
+        let right_end = collecting.then(|| right.span().end);
+        acc = lower_link(acc, start, end, &op, right)?;
+        if let Some(e) = right_end {
+            end = e;
+        }
+        if let Some(at) = start
+            && let Some(key) = pgmem_types::node_key(&acc)
+        {
+            crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(ErrorRef::Expr(key.clone()))));
+            note_ref(ErrorRef::Expr(key), at);
+        }
+    }
+    Ok(acc)
+}
+
+/// How many links from the first one are the same `AND` or `OR` (0 for any other operator).
+fn bool_run(links: &[(sq::BinaryOperator, sq::Expr)]) -> usize {
+    match links.first() {
+        Some((op @ (sq::BinaryOperator::And | sq::BinaryOperator::Or), _)) => links.iter().take_while(|(o, _)| o == op).count(),
+        _ => 0,
+    }
+}
+
+/// `a AND b AND c ...` as a tree of logarithmic depth (`AND` and `OR` are associative).
+fn balanced(mut operands: Vec<Expr>, and: bool) -> Expr {
+    while operands.len() > 1 {
+        let mut next = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut it = operands.into_iter();
+        while let Some(l) = it.next() {
+            next.push(match it.next() {
+                Some(r) if and => Expr::And(b(l), b(r)),
+                Some(r) => Expr::Or(b(l), b(r)),
+                None => l,
+            });
+        }
+        operands = next;
+    }
+    operands.pop().unwrap_or(Expr::Literal(Literal::Bool(and)))
+}
+
+/// One link of a chain: [`lower_binary`] with its left operand already lowered; `start` and
+/// `left_end` are where that operand starts and ends (when collecting).
+fn lower_link(
+    l: Expr,
+    start: Option<sqlparser::tokenizer::Location>,
+    left_end: sqlparser::tokenizer::Location,
+    op: &sq::BinaryOperator,
+    right: sq::Expr,
+) -> SqlResult<Expr> {
     match op {
         sq::BinaryOperator::And | sq::BinaryOperator::Or => {
-            let at = crate::collecting().then(|| (expr_start(&left), expr_start(&right)));
-            let (l, r) = (b(lower_expr(left)?), b(lower_expr(right)?));
+            let at = start.map(|l| (l, expr_start(&right)));
+            let (l, r) = (b(l), b(lower_expr(right)?));
             let e = if matches!(op, sq::BinaryOperator::And) { Expr::And(l, r) } else { Expr::Or(l, r) };
             if let Some((l, r)) = at
                 && let Some(key) = pgmem_types::node_key(&e)
@@ -558,41 +673,47 @@ fn lower_binary(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr) -> Sql
             }
             Ok(e)
         }
-        // `(s1, e1) OVERLAPS (s2, e2)` is the function overlaps(s1, e1, s2, e2).
-        sq::BinaryOperator::Overlaps => {
-            let pair = |e: sq::Expr, side: &str| -> SqlResult<Vec<Expr>> {
-                match e {
-                    sq::Expr::Tuple(items) if items.len() == 2 => items.into_iter().map(lower_expr).collect(),
-                    _ => Err(SqlError::syntax(format!("wrong number of parameters on {side} side of OVERLAPS expression"))),
-                }
-            };
-            let mut args = pair(left, "left")?;
-            args.extend(pair(right, "right")?);
-            Ok(Expr::Function(Box::new(FunctionCall::new("overlaps", args))))
-        }
         _ => {
             let name = binary_op_name(op)?;
-            let at = if crate::collecting() { token_location(left.span().end, &name) } else { None };
+            let at = if start.is_some() { token_location(left_end, &name) } else { None };
             if let Some(at) = at {
                 note_ref(ErrorRef::Operator(name.clone()), at);
             }
-            let (l, r) = (lower_expr(left)?, lower_expr(right)?);
-            if let Some(at) = at
-                && let Some(key) = pgmem_types::node_key(&(name.as_str(), &l, &r))
-            {
-                note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.clone())), key), at);
-            }
-            // `~~` and friends are LIKE spelled as operators.
-            let like = |negated, ci| Expr::Like { expr: b(l.clone()), pattern: b(r.clone()), escape: None, negated, case_insensitive: ci };
-            Ok(match name.as_str() {
-                "~~" => like(false, false),
-                "!~~" => like(true, false),
-                "~~*" => like(false, true),
-                "!~~*" => like(true, true),
-                _ => Expr::Binary { op: name, left: b(l), right: b(r) },
-            })
+            let r = lower_expr(right)?;
+            Ok(binary_node(name, l, r, at))
         }
     }
+}
+
+/// `l op r`, noted at the operator when collecting.
+fn binary_node(name: String, l: Expr, r: Expr, at: Option<sqlparser::tokenizer::Location>) -> Expr {
+    if let Some(at) = at
+        && let Some(key) = pgmem_types::node_key(&(name.as_str(), &l, &r))
+    {
+        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Operator(name.clone())), key), at);
+    }
+    // `~~` and friends are LIKE spelled as operators.
+    let like = |negated, ci| Expr::Like { expr: b(l.clone()), pattern: b(r.clone()), escape: None, negated, case_insensitive: ci };
+    match name.as_str() {
+        "~~" => like(false, false),
+        "!~~" => like(true, false),
+        "~~*" => like(false, true),
+        "!~~*" => like(true, true),
+        _ => Expr::Binary { op: name, left: b(l), right: b(r) },
+    }
+}
+
+/// `(s1, e1) OVERLAPS (s2, e2)` is the function overlaps(s1, e1, s2, e2).
+fn lower_overlaps(left: sq::Expr, right: sq::Expr) -> SqlResult<Expr> {
+    let pair = |e: sq::Expr, side: &str| -> SqlResult<Vec<Expr>> {
+        match e {
+            sq::Expr::Tuple(items) if items.len() == 2 => items.into_iter().map(lower_expr).collect(),
+            _ => Err(SqlError::syntax(format!("wrong number of parameters on {side} side of OVERLAPS expression"))),
+        }
+    };
+    let mut args = pair(left, "left")?;
+    args.extend(pair(right, "right")?);
+    Ok(Expr::Function(Box::new(FunctionCall::new("overlaps", args))))
 }
 
 fn lower_any_all(left: sq::Expr, op: &sq::BinaryOperator, right: sq::Expr, all: bool) -> SqlResult<Expr> {
