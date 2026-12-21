@@ -8,10 +8,11 @@
 use super::{Checks, pad, unique_key, unique_violation};
 use crate::bind::dml::{RowRules, UniqueCheck};
 use crate::eval::EvalCtx;
+use crate::keyscan::keyed_alike;
 use crate::plan::{Expr, Row};
-use pgmem_catalog::{ColumnDef, TableDef};
+use pgmem_catalog::TableDef;
 use pgmem_storage::{RowId, Txn};
-use pgmem_types::{GroupKey, SqlResult, Type, Value};
+use pgmem_types::{GroupKey, SqlResult, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Whether the unique checks of `rules` can run through index lookups.
@@ -138,22 +139,6 @@ pub(super) fn check_uniques_per_row(rules: &RowRules, changes: &[(RowId, Row, Ro
         }
     }
     Ok(())
-}
-
-/// Whether every stored value of `col` equal (by `=`) to `v` has `v`'s group key, so an
-/// index lookup finds every row `col = v` accepts.
-fn keyed_alike(col: &ColumnDef, v: &Value) -> bool {
-    match (&col.ty, v) {
-        (Type::Int2 | Type::Int4 | Type::Int8, Value::Int2(_) | Value::Int4(_) | Value::Int8(_))
-        | (Type::Uuid, Value::Uuid(_))
-        | (Type::Bool, Value::Bool(_))
-        | (Type::Date, Value::Date(_))
-        | (Type::Timestamp, Value::Timestamp(_))
-        | (Type::Timestamptz, Value::Timestamptz(_))
-        | (Type::Bytea, Value::Bytea(_)) => true,
-        (Type::Text | Type::Varchar, Value::Text(_)) => col.collation.is_none(),
-        _ => false,
-    }
 }
 
 /// A `column = constant` conjunct of a WHERE over `table`'s rows that an index lookup can

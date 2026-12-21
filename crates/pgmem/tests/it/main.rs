@@ -146,6 +146,7 @@ mod row_security;
 mod row_types;
 mod savepoint;
 mod schemas;
+mod select_scaling;
 mod select_star;
 mod sequence_identity;
 mod serial;

@@ -6,6 +6,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Changed
+
+- A query whose condition pins an indexed column reads only the rows with that key instead of the whole table (#421), as `UPDATE` and `DELETE` already did: `WHERE id = 5`, `id = $1`, `id IN (...)`, `id = ANY ($1)`, a correlated subquery's `WHERE t.id = o.ref`, `FOR UPDATE` / `FOR SHARE`, the columns of a multi-column key or a prefix of them, partitioned tables (each partition looked up) and inheritance parents, and the inner side of an inner or left join on its key (`JOIN t ON t.id = o.ref`). A primary-key `SELECT` at 16,000 rows takes 0.04 ms instead of 3.6 ms, and no longer grows with the table (DESIGN.md, "Lookups by key"). Rows, their order, errors and row locks are the scan's; a lookup is not used where a condition that could fail would have run on the rows it skips, or for `=` the hash does not follow (`numeric`, columns with a `COLLATE`).
+
 ### Fixed
 
 - `||` between a `"char"` and a string, `"char"` or unknown operand (`relname || ' ' || relkind`) fails with 42725 "operator is not unique" and PostgreSQL's hint, as PostgreSQL does, instead of concatenating (#410). Cast the `"char"` to `text`.

@@ -12,6 +12,7 @@
 
 use crate::catalog_views::cache::{Index, Relation};
 use crate::eval::{EvalCtx, eval, eval_pred};
+use crate::keyscan::Scan;
 use crate::plan::{Expr, JoinKind, Rel, Row};
 use crate::run::run;
 use pgmem_types::{SqlResult, Type, Value};
@@ -53,6 +54,16 @@ pub struct Cond<'p> {
     expr: Cow<'p, Expr>,
     /// Evaluating it cannot fail or have effects, and only reads the row and enclosing rows.
     pure: bool,
+}
+
+impl Cond<'_> {
+    pub(crate) fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub(crate) fn is_pure(&self) -> bool {
+        self.pure
+    }
 }
 
 /// The conditions of a predicate, in order. Constant parts are evaluated once, here.
@@ -189,6 +200,15 @@ pub fn run_where<'p>(rel: &'p Rel, filters: Vec<Cond<'p>>, ctx: &EvalCtx) -> Sql
             let relation = ctx.catalog_cache.relation(*rows, ctx)?;
             matching(&relation, &filters, ctx)
         }
+        Rel::Scan { .. } => {
+            let scan = Scan::of(rel);
+            let mut rows = match scan.and_then(|s| crate::keyscan::rows(&s, &filters, ctx)) {
+                Some(rows) => rows,
+                None => run(rel, ctx)?,
+            };
+            keep_where(&mut rows, &filters, ctx)?;
+            Ok(rows)
+        }
         _ => {
             let mut rows = run(rel, ctx)?;
             keep_where(&mut rows, &filters, ctx)?;
@@ -314,6 +334,12 @@ impl<'p> Join<'p> {
             Rel::Virtual { rows } if rows.fixed && matches!(self.kind, JoinKind::Inner | JoinKind::Left) => Some(*rows),
             _ => None,
         };
+        if in_place.is_none()
+            && let Some(found) = self.keyed(&left, &right_where, on, ctx)?
+        {
+            let (right, found) = found;
+            return self.matched(&left, &right, &found, &right_where, on, after, ctx);
+        }
         let (right, right_where) = match in_place {
             Some(_) if left.is_empty() => return Ok(Vec::new()),
             Some(rows) => (RightRows::Catalog(ctx.catalog_cache.relation(rows, ctx)?), right_where),
@@ -328,6 +354,29 @@ impl<'p> Join<'p> {
                 self.nested(&left, Some(&rows), on, after, ctx)
             }
         }
+    }
+
+    /// The right rows of an inner or left join with a table, looked up by key for each left row
+    /// (#421) when pure equalities of `on` give the right side's key columns and its own
+    /// conditions do not already: the rows [`Join::lookups`] would match, without reading the
+    /// rest of the table.
+    fn keyed(&self, left: &[Row], right_where: &[Cond], on: &[Cond], ctx: &EvalCtx) -> SqlResult<Option<crate::keyscan::Matches>> {
+        let Some(scan) = Scan::of(self.right) else { return Ok(None) };
+        if !matches!(self.kind, JoinKind::Inner | JoinKind::Left) || crate::keyscan::keyed_by(&scan, right_where, ctx) {
+            return Ok(None);
+        }
+        let mut keys = Vec::new();
+        for c in on.iter().take_while(|c| c.pure) {
+            let Some((a, b)) = equality(&c.expr) else { continue };
+            match (a, b) {
+                (Expr::Col(j), l) | (l, Expr::Col(j)) if *j >= self.lw && side(l, self.lw) == Side::Left => keys.push((j - self.lw, l)),
+                _ => {}
+            }
+        }
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        crate::keyscan::joined(&scan, left, &keys, ctx)
     }
 
     /// For each left row, the right rows an equality in `on` may match; None when there is no
