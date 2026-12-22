@@ -36,6 +36,7 @@ mod concurrent_index;
 mod concurrent_unique;
 mod connection_info;
 mod constraint_timing;
+mod constraint_waits;
 mod copy;
 mod correlated;
 mod cte;

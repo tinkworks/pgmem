@@ -6,6 +6,21 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Fixed
+
+- Constraint checks wait for other transactions' uncommitted changes as PostgreSQL's do (#458). An `INSERT`, `UPDATE`, `MERGE` or `ON CONFLICT` whose unique key is held by a row another transaction has deleted or updated without committing waits for that transaction, then takes the freed key, or fails (or skips) if it rolled back; it failed or skipped at once. So a job queue that frees a `unique_key` with an `UPDATE` and enqueues with `ON CONFLICT DO NOTHING` no longer drops a job. This holds too when the transaction is still waiting at a later row of the statement that freed the key. Exclusion constraints wait for conflicting uncommitted inserts, updates and deletes; two transactions could both commit overlapping rows. Foreign key checks lock the parent row `FOR KEY SHARE`, and deleting or re-keying a parent waits for uncommitted child rows and sees the ones committed meanwhile; a child row could be left without its parent. `lock_timeout`, `statement_timeout`, deadlock detection and `ROLLBACK TO` apply to these waits. As in PostgreSQL, `statement_timeout` does not apply to the deferred checks at a commit.
+- A plain `INSERT` or `UPDATE` that waited for another transaction's insert of the same key is not run again: its subqueries keep their snapshot and sequence defaults are used once, so `INSERT ... SELECT ... WHERE NOT EXISTS` fails with 23505 as in PostgreSQL instead of inserting nothing.
+- At `REPEATABLE READ` and `SERIALIZABLE`, a unique key whose row was deleted and committed after the transaction's snapshot can be inserted.
+- `ON CONFLICT DO NOTHING` without a target skips a row that an exclusion constraint refuses; it failed with 23P01. A statement whose new row conflicts, under an exclusion constraint that is not deferrable, with a row the statement changes later fails with 23P01, as in PostgreSQL.
+- `ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` fails with 40001 when an exclusion constraint refuses the row because of one committed after the transaction's snapshot.
+- `INSERT ... ON CONFLICT` holds none of a row's arbiter keys while it waits for another transaction, so others can take them, and fewer transactions deadlock.
+- `MERGE` locks the rows it updates or deletes: it waits for other transactions' locks and changes instead of overwriting them, and foreign key checks wait for it.
+- A deadlock that forms while its sessions already wait is found: when the transactions a session waits for have ended and another one is in the way, `deadlock_timeout` starts again, as in PostgreSQL, and a session that is granted a relation lock counts as a holder for the ones queued behind it. Such sessions could wait for each other for ever.
+- `statement_timeout` and a cancel request also end a statement that keeps starting over because of other transactions' changes without waiting in between.
+- `UPDATE` locks a row only after it has checked the rows before it, so fewer transactions deadlock.
+- `ON DELETE` / `ON UPDATE SET DEFAULT` to a key without a parent row reports the child table's violation, unless the default is the key that went away.
+- An empty query in a failed transaction is answered as an empty query, not with 25P02.
+
 ## [0.2.3] - 2026-12-21
 
 ### Changed

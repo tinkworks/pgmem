@@ -21,6 +21,7 @@ pub mod locks;
 pub mod notify;
 pub mod wait;
 
+pub use locks::Claim;
 pub use notify::{Notification, NotifyHub};
 pub use wait::WaitLimits;
 
@@ -49,12 +50,14 @@ pub struct TableData {
     /// Built on first lookup and kept current by every change, so one lookup per statement
     /// costs O(1) however many rows the table holds.
     indexes: Mutex<KeyIndexes>,
+    /// Moves with every change to the rows.
+    version: u64,
 }
 
 impl Clone for TableData {
     fn clone(&self) -> TableData {
         // Indexes are derived data: rebuilt lazily on first lookup instead of deep-copied.
-        TableData { rows: self.rows.clone(), indexes: Mutex::default() }
+        TableData { rows: self.rows.clone(), indexes: Mutex::default(), version: self.version }
     }
 }
 
@@ -62,16 +65,19 @@ impl TableData {
     fn insert_row(&mut self, id: RowId, row: Row) {
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).add(id, &row);
         self.rows.insert(id, row);
+        self.version += 1;
     }
 
     fn remove_row(&mut self, id: RowId) -> Option<Row> {
         let row = self.rows.remove(&id)?;
+        self.version += 1;
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).remove(id, &row);
         Some(row)
     }
 
     fn clear(&mut self) {
         self.rows.clear();
+        self.version += 1;
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).0.clear();
     }
 
@@ -345,8 +351,9 @@ impl Database {
     }
 
     /// `pg_cancel_backend` and a cancel request: ends the lock wait of backend `pid` with
-    /// `57014`. Returns whether `pid` is a backend of this database; one that is not waiting
-    /// has nothing to cancel (pgmem runs every other statement to completion).
+    /// `57014`, or its statement when that starts over ([`Txn::start_over`]). Returns whether
+    /// `pid` is a backend of this database; any other has nothing to cancel (pgmem runs every
+    /// other statement to completion).
     pub fn cancel_backend(&self, pid: i32) -> bool {
         if self.waits.request_cancel(pid) {
             self.locks.wake_all();
@@ -438,11 +445,12 @@ impl Database {
             id: self.next_txn_id.fetch_add(1, Ordering::Relaxed),
             pid: 0,
             held_rows: std::cell::RefCell::new(Vec::new()),
-            held_keys: std::cell::RefCell::new(Vec::new()),
+            claims: std::cell::RefCell::new(Vec::new()),
             wait: WaitLimits::default(),
             stmt_undo: None,
             stmt_dirty: false,
-            stmt_keys: 0,
+            stmt_claims: 0,
+            undone: Arc::default(),
             lock_restart: Arc::default(),
             snapshot_seq: 0,
             reads: std::cell::RefCell::new(BTreeSet::new()),
@@ -628,8 +636,8 @@ struct Savepoint {
     name: String,
     /// `held_rows` length when the savepoint was set.
     row_locks: usize,
-    /// `held_keys` length when the savepoint was set.
-    keys: usize,
+    /// `claims` length when the savepoint was set.
+    claims: usize,
     /// How many relation locks the transaction held when the savepoint was set.
     table_locks: usize,
     catalog: Option<Catalog>,
@@ -663,6 +671,18 @@ impl Drop for SeqUndo {
     }
 }
 
+/// What undone attempts of a statement claimed ([`Claim`]). They stay claimed
+/// while it runs again, as Postgres does not undo what a statement did before it waited; those
+/// the last attempt does not repeat are released when it ends.
+#[derive(Debug, Default)]
+struct Undone {
+    claims: HashSet<Claim>,
+    /// Claimed again by the attempt that runs now.
+    repeated: HashSet<Claim>,
+    /// The statement started over ([`Txn::start_over`]).
+    started_over: bool,
+}
+
 /// A transaction. Dropping it without committing rolls it back.
 #[derive(Debug)]
 pub struct Txn {
@@ -672,8 +692,8 @@ pub struct Txn {
     pid: i32,
     /// Row locks taken, in order (ROLLBACK TO releases the later ones).
     held_rows: std::cell::RefCell<Vec<(Oid, RowId, locks::RowLockMode)>>,
-    /// Unique keys inserted and claimed ([`Txn::claim_keys`]), in order.
-    held_keys: std::cell::RefCell<Vec<locks::KeyId>>,
+    /// Uncommitted effects other transactions' constraint checks wait for, in order.
+    claims: std::cell::RefCell<Vec<Claim>>,
     /// How long the current statement may wait for a lock.
     wait: WaitLimits,
     /// READ COMMITTED: the current statement's row changes, to undo them when it restarts
@@ -681,8 +701,10 @@ pub struct Txn {
     stmt_undo: Option<Vec<Undo>>,
     /// The current statement made a change the undo log cannot reverse.
     stmt_dirty: bool,
-    /// `held_keys` length when the current statement started.
-    stmt_keys: usize,
+    /// `claims` length when the current statement started.
+    stmt_claims: usize,
+    /// What undone attempts of the current statement claimed.
+    undone: Arc<Mutex<Undone>>,
     /// Set when a statement restarted because it waited for a relation lock.
     lock_restart: Arc<std::sync::atomic::AtomicBool>,
     /// The commit sequence the snapshot saw (SERIALIZABLE write-skew detection).
@@ -746,11 +768,12 @@ impl Txn {
                 // parent's Drop releases them.
                 pid: self.pid,
                 held_rows: std::cell::RefCell::new(Vec::new()),
-                held_keys: std::cell::RefCell::new(Vec::new()),
+                claims: std::cell::RefCell::new(Vec::new()),
                 wait: self.wait,
                 stmt_undo: None,
                 stmt_dirty: false,
-                stmt_keys: 0,
+                stmt_claims: 0,
+                undone: Arc::clone(&self.undone),
                 lock_restart: Arc::clone(&self.lock_restart),
                 snapshot_seq: self.snapshot_seq,
                 reads: std::cell::RefCell::new(BTreeSet::new()),
@@ -825,7 +848,11 @@ impl Txn {
         self.side_savepoints.set(self.side_savepoints.get().saturating_sub(1));
         if rollback {
             // The copy, if any, was made inside the block: all of it is the block's.
-            side.take();
+            if let Some(mut fork) = side.take() {
+                fork.settle();
+                self.db.locks.release_rows(self.id, fork.held_rows.get_mut(), &self.db.waits);
+                self.db.locks.release_claims(self.id, fork.claims.get_mut(), &self.db.waits);
+            }
             return Ok(());
         }
         if let Some(fork) = side.as_mut() {
@@ -853,7 +880,7 @@ impl Txn {
         self.started = fork.started;
         self.snapshot_seq = fork.snapshot_seq;
         self.held_rows.get_mut().append(fork.held_rows.get_mut());
-        self.held_keys.get_mut().append(fork.held_keys.get_mut());
+        self.claims.get_mut().append(fork.claims.get_mut());
         self.reads.get_mut().append(fork.reads.get_mut());
         self.seq_undo.entries.append(&mut fork.seq_undo.entries);
         self.uncommitted_enum_types = std::mem::take(&mut fork.uncommitted_enum_types);
@@ -1084,6 +1111,7 @@ impl Txn {
         let undo = if ch.remove_inserted(id) {
             Undo::Deleted(table, id, mine)
         } else if ch.deleted.insert(id) {
+            self.claim_delete(table, id);
             Undo::Deleted(table, id, None)
         } else {
             return;
@@ -1096,7 +1124,9 @@ impl Txn {
     /// Replaces a row; the new version gets a fresh row id (moves to the end of the heap).
     pub fn update(&mut self, table: Oid, id: RowId, row: Row) -> RowId {
         self.delete(table, id);
-        self.insert(table, row)
+        let new = self.insert(table, row);
+        self.db.locks.carry_row_locks(self.id, table, id, new);
+        new
     }
 
     /// Rewrites every visible row of a table in place, keeping row ids (used by ALTER TABLE
@@ -1164,7 +1194,7 @@ impl Txn {
         self.savepoints.push(Savepoint {
             name: name.to_owned(),
             row_locks: self.held_rows.borrow().len(),
-            keys: self.held_keys.borrow().len(),
+            claims: self.claims.borrow().len(),
             table_locks: self.db.locks.table_lock_count(self.id),
             catalog: self.catalog.clone(),
             changes: self.changes.clone(),
@@ -1191,8 +1221,8 @@ impl Txn {
         self.stmt_dirty = true;
         let released: Vec<_> = self.held_rows.borrow_mut().drain(sp.row_locks..).collect();
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
-        let keys: Vec<_> = self.held_keys.borrow_mut().drain(sp.keys..).collect();
-        self.db.locks.release_keys(self.id, &keys, &self.db.waits);
+        let claims: Vec<_> = self.claims.borrow_mut().drain(sp.claims..).collect();
+        self.db.locks.release_claims(self.id, &claims, &self.db.waits);
         self.db.locks.release_tables_from(self.id, sp.table_locks, &self.db.waits);
         Ok(())
     }
@@ -1385,14 +1415,173 @@ impl Txn {
     pub fn claim_keys(&self, table: Oid, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<bool> {
         let mut waited = false;
         for (index, key) in keys {
-            let id: locks::KeyId = (table, index, key);
-            if self.db.locks.holds_key(self.id, &id) {
-                continue;
-            }
-            waited |= self.db.locks.claim_key(self.id, self.pid, &id, &self.wait, &self.db.waits)?;
-            self.held_keys.borrow_mut().push(id);
+            waited |= self.claim_key(&Arc::new((table, index.into(), key)))? == locks::Claimed::Busy;
         }
         Ok(waited)
+    }
+
+    /// Claims one unique key as [`Txn::claim_keys`] does; `Busy` when it had to wait.
+    pub fn claim_key(&self, id: &Arc<locks::KeyId>) -> SqlResult<locks::Claimed> {
+        let claimed = self.try_claim_key(id);
+        if claimed == locks::Claimed::Busy {
+            self.db.locks.claim_key(self.id, self.pid, id, &self.wait, &self.db.waits)?;
+            self.claims.borrow_mut().push(Claim::Key(Arc::clone(id)));
+        }
+        Ok(claimed)
+    }
+
+    /// Claims a unique key unless another transaction holds it. One that only an undone
+    /// attempt of this statement claimed counts as `New`.
+    pub fn try_claim_key(&self, id: &Arc<locks::KeyId>) -> locks::Claimed {
+        let claimed = self.db.locks.try_claim_key(self.id, self.pid, id);
+        match claimed {
+            locks::Claimed::New => self.claims.borrow_mut().push(Claim::Key(Arc::clone(id))),
+            locks::Claimed::Held if self.repeat(Claim::Key(Arc::clone(id))) => return locks::Claimed::New,
+            _ => {}
+        }
+        claimed
+    }
+
+    /// Waits until no other transaction holds a unique key, without claiming it.
+    pub fn await_key(&self, id: &Arc<locks::KeyId>) -> SqlResult<()> {
+        self.db.locks.await_key(self.id, self.pid, id, &self.wait, &self.db.waits)
+    }
+
+    /// Records that this statement is deleting or replacing row version `id`, before it is
+    /// applied: a statement that waits at a later row has already changed the ones before it.
+    pub fn claim_delete(&self, table: Oid, id: RowId) {
+        // Nobody else can see a row this transaction inserted.
+        if self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id)) {
+            return;
+        }
+        if self.db.locks.mark_delete(self.id, self.pid, (table, id)) {
+            self.claims.borrow_mut().push(Claim::Delete(table, id));
+        } else {
+            self.repeat(Claim::Delete(table, id));
+        }
+    }
+
+    /// The running attempt of the statement needs `claim`, which the transaction already has.
+    /// Whether it is an undone attempt's, claimed again for the first time.
+    fn repeat(&self, claim: Claim) -> bool {
+        let mut undone = lock(&self.undone);
+        undone.claims.contains(&claim) && undone.repeated.insert(claim)
+    }
+
+    /// Gives up a claim this statement made for a row that does not go in after all.
+    pub fn unclaim(&self, claim: &Claim) {
+        // One of an undone attempt that a function's writes repeated is released when the
+        // statement ends.
+        lock(&self.undone).repeated.remove(claim);
+        let mut claims = self.claims.borrow_mut();
+        if let Some(i) = claims.iter().rposition(|c| c == claim) {
+            claims.remove(i);
+            self.db.locks.release_claims(self.id, std::slice::from_ref(claim), &self.db.waits);
+            lock(&self.undone).claims.remove(claim);
+        }
+    }
+
+    /// Whether row version `id`, which a constraint check met, is there to conflict with:
+    /// waits for another transaction that deleted or replaced it without committing, as
+    /// Postgres' checks do, then says whether the version is still current. It may not be
+    /// although this transaction's snapshot shows it, at any isolation level.
+    pub fn row_stays(&self, table: Oid, id: RowId) -> SqlResult<bool> {
+        self.db.locks.await_delete(self.id, self.pid, (table, id), &self.wait, &self.db.waits)?;
+        Ok(self.row_is_current(table, id))
+    }
+
+    /// Records the key of a row this transaction writes under exclusion constraint `con`, for
+    /// other transactions to wait for. Returns the entry's id: entries are numbered in order.
+    /// A row that an undone attempt of this statement claimed keeps its entry.
+    pub fn claim_excluded(&self, con: &locks::ConstraintId, key: Vec<Value>) -> u64 {
+        if let Some(id) = self.kept_excluded(con, &key) {
+            self.repeat(Claim::Excluded(con.clone(), id));
+            return id;
+        }
+        let id = self.db.locks.add_excluded(self.id, self.pid, con, key);
+        self.claims.borrow_mut().push(Claim::Excluded(con.clone(), id));
+        id
+    }
+
+    /// The entry of an undone attempt of this statement for a row with this key, if it has not
+    /// been claimed again.
+    pub fn kept_excluded(&self, con: &locks::ConstraintId, key: &[Value]) -> Option<u64> {
+        if lock(&self.undone).claims.is_empty() {
+            return None;
+        }
+        let entries = self.db.locks.excluded_by(self.id, con);
+        let undone = lock(&self.undone);
+        let kept = |e: &locks::Excluded| {
+            let claim = Claim::Excluded(con.clone(), e.id);
+            undone.claims.contains(&claim) && !undone.repeated.contains(&claim)
+        };
+        let same = |e: &locks::Excluded| e.key.iter().map(Value::group_key).eq(key.iter().map(Value::group_key));
+        entries.iter().find(|e| same(e) && kept(e)).map(|e| e.id)
+    }
+
+    /// The uncommitted rows other transactions wrote under exclusion constraint `con`.
+    pub fn excluded_by_others(&self, con: &locks::ConstraintId) -> Vec<locks::Excluded> {
+        self.db.locks.excluded_by_others(self.id, con)
+    }
+
+    /// Waits for the transaction that wrote an [`Txn::excluded_by_others`] row to end (or to
+    /// undo it).
+    pub fn await_excluded(&self, con: &locks::ConstraintId, id: u64) -> SqlResult<()> {
+        self.db.locks.await_excluded(self.id, self.pid, con, id, &self.wait, &self.db.waits)
+    }
+
+    /// Locks a row a foreign key check or action found, waiting for a conflicting holder, and
+    /// says whether the version is still current ([`Txn::lock_row`] without the restart).
+    pub fn lock_found(&self, table: Oid, id: RowId, mode: locks::RowLockMode) -> SqlResult<bool> {
+        if !self.db.locks.holds_row(self.id, (table, id), mode) {
+            self.db.locks.acquire_row(self.id, self.pid, (table, id), mode, LockWait::Block, &self.wait, &self.db.waits)?;
+            self.held_rows.borrow_mut().push((table, id, mode));
+        }
+        Ok(self.row_is_current(table, id))
+    }
+
+    /// Call before a check, or the whole statement, starts over because of what another
+    /// transaction did: `statement_timeout` and a cancel request end it then also when it
+    /// never waits.
+    pub fn start_over(&self) -> SqlResult<()> {
+        lock(&self.undone).started_over = true;
+        let message = if self.db.waits.repeats(self.pid) {
+            "canceling statement due to user request"
+        } else if self.wait.statement_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            "canceling statement due to statement timeout"
+        } else {
+            return Ok(());
+        };
+        Err(SqlError::new(code::QUERY_CANCELED, message))
+    }
+
+    /// A number that moves when a commit changes the rows of `table`, but not when it only
+    /// changes other tables.
+    pub fn committed_version(&self, table: Oid) -> u64 {
+        self.db.current().tables.get(&table).map_or(0, |d| d.version)
+    }
+
+    /// The rows of `table` in the latest committed state with this transaction's changes,
+    /// whatever its isolation level.
+    pub fn scan_current(&self, table: Oid) -> Vec<(RowId, Row)> {
+        scan_with(&self.db.current(), &self.changes, table)
+    }
+
+    /// [`Txn::scan_current`], keeping the rows whose columns `cols` hold `key`.
+    pub fn lookup_current(&self, def: &TableDef, cols: &[usize], key: &[Value]) -> Vec<(RowId, Row)> {
+        lookup_with(&self.db.current(), &self.changes, def, cols, key)
+    }
+
+    /// Whether the committed state this transaction reads from has row version `id`, or it
+    /// wrote that version itself.
+    pub fn in_snapshot(&self, table: Oid, id: RowId) -> bool {
+        self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id))
+            || self.base.tables.get(&table).is_some_and(|d| d.rows.contains_key(&id))
+    }
+
+    /// The rows of `table` this transaction wrote.
+    pub fn inserted(&self, table: Oid) -> Vec<(RowId, Row)> {
+        self.changes.get(&table).map(|c| c.inserted.iter().map(|(id, r)| (*id, r.clone())).collect()).unwrap_or_default()
     }
 
     /// The latest committed catalog, which this transaction's snapshot may not show yet.
@@ -1446,12 +1635,22 @@ impl Txn {
     pub fn begin_restartable(&mut self) {
         self.stmt_undo = (self.isolation == Isolation::ReadCommitted).then(Vec::new);
         self.stmt_dirty = false;
-        self.stmt_keys = self.held_keys.get_mut().len();
+        self.stmt_claims = self.claims.get_mut().len();
+        lock(&self.undone).repeated.clear();
     }
 
     /// Stops recording ([`Txn::begin_restartable`]).
     pub fn end_restartable(&mut self) {
         self.stmt_undo = None;
+        let Undone { claims, repeated, started_over } = std::mem::take(&mut *lock(&self.undone));
+        if started_over {
+            self.db.waits.statement_ended(self.pid);
+        }
+        let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
+        if !left.is_empty() {
+            self.claims.get_mut().retain(|c| !left.contains(c));
+            self.db.locks.release_claims(self.id, &left.into_iter().collect::<Vec<_>>(), &self.db.waits);
+        }
     }
 
     /// Undoes the current statement's row changes so it can rerun after a concurrent change,
@@ -1460,15 +1659,19 @@ impl Txn {
     /// set a savepoint or let functions write ([`Txn::with_side`]).
     pub fn undo_statement(&mut self) -> bool {
         // Unsettled function writes belong to this statement: dropping them undoes them.
-        drop(self.side.get_mut().take());
+        if let Some(mut fork) = self.side.get_mut().take() {
+            fork.settle();
+            self.held_rows.get_mut().append(fork.held_rows.get_mut());
+            self.claims.get_mut().append(fork.claims.get_mut());
+        }
         let Some(log) = self.stmt_undo.take() else { return false };
         if self.stmt_dirty {
             return false;
         }
-        // The keys the undone attempt claimed: its rows are gone, so are their keys.
-        let mark = self.stmt_keys.min(self.held_keys.get_mut().len());
-        let keys: Vec<_> = self.held_keys.get_mut().drain(mark..).collect();
-        self.db.locks.release_keys(self.id, &keys, &self.db.waits);
+        // What it claimed stays claimed ([`Undone`]).
+        let claims = self.claims.get_mut();
+        let mark = self.stmt_claims.min(claims.len());
+        lock(&self.undone).claims.extend(claims[mark..].iter().cloned());
         for u in log.into_iter().rev() {
             match u {
                 Undo::Inserted(t, id) => {
@@ -1502,17 +1705,17 @@ impl Txn {
     pub fn release_locks_on_error(&mut self) {
         let Some(sp) = self.savepoints.last() else {
             self.held_rows.get_mut().clear();
-            self.held_keys.get_mut().clear();
+            self.claims.get_mut().clear();
             self.db.locks.release_all(self.id, self.pid, &self.db.waits);
             // Transaction-level advisory locks go with the aborted transaction too.
             self.db.advisory_release(self.pid, true);
             return;
         };
-        let (rows, keys, tables) = (sp.row_locks, sp.keys, sp.table_locks);
+        let (rows, claims, tables) = (sp.row_locks, sp.claims, sp.table_locks);
         let released: Vec<_> = self.held_rows.get_mut().drain(rows..).collect();
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
-        let released: Vec<_> = self.held_keys.get_mut().drain(keys..).collect();
-        self.db.locks.release_keys(self.id, &released, &self.db.waits);
+        let released: Vec<_> = self.claims.get_mut().drain(claims..).collect();
+        self.db.locks.release_claims(self.id, &released, &self.db.waits);
         self.db.locks.release_tables_from(self.id, tables, &self.db.waits);
     }
 
@@ -1623,6 +1826,10 @@ impl Drop for Txn {
         drop(self.side.get_mut().take());
         if self.forked {
             return;
+        }
+        // A check at COMMIT may have started over.
+        if lock(&self.undone).started_over {
+            self.db.waits.statement_ended(self.pid);
         }
         self.db.locks.release_all(self.id, self.pid, &self.db.waits);
         if self.isolation == Isolation::Serializable {

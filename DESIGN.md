@@ -168,11 +168,44 @@ at COMMIT with `40001` instead of waiting.
   snapshot of their first statement.
 - Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
   lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
-  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. A second inserter of a unique key
-  another transaction has not committed waits for it too (an in-flight key table, since other
-  transactions' inserts are invisible), then fails with `23505` at the INSERT or takes its ON
-  CONFLICT path. Waits block the session's thread (`block_in_place` on the wire server); on a
+  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. Waits block the session's thread (`block_in_place` on the wire server); on a
   current-thread runtime a wait fails at once (`0A000`) instead of hanging.
+- Constraint checks wait for what other transactions have written and not committed. Their
+  changes are invisible, so transactions publish them as claims (`locks::Claim`) until they end
+  or undo them (ROLLBACK TO, an error under a savepoint): each unique key inserted, each row
+  version deleted or replaced, each key written under an exclusion constraint. A unique check
+  (`dml/unique.rs`) that meets a row version another transaction is deleting or updating waits,
+  as `_bt_check_unique` does, also when the update leaves the key alone, but not for a row that
+  is only locked; then the row counts if it is still current, at every isolation level. It waits
+  for an in-flight inserter of the key, but holds no claim on the key while it waits for a
+  delete. Rows are locked, marked as deleted and their keys claimed one by one, so a statement
+  that waits at a later row holds what it did to the rows before, and has not locked the rows
+  after. INSERT, UPDATE and MERGE do not run again after such a wait (a duplicate fails with
+  `23505` even if `WHERE NOT EXISTS` would now skip it); ON CONFLICT reruns to see the new row,
+  and keeps its claims meanwhile. A row of INSERT ... ON CONFLICT claims all its arbiter keys and
+  exclusion entries together, without waiting, or none: while it waits it holds nothing, and a
+  row that is skipped leaves no claim. After claiming an exclusion entry it looks at the rows
+  committed to the table since it last read them, so commits that don't conflict don't make it
+  start over. Exclusion constraints (`dml/exclusion.rs`) wait the same way
+  and are checked row by row unless deferrable; `ON CONFLICT DO NOTHING` without a target skips
+  a row they refuse. A foreign key check locks the parent row FOR KEY SHARE and a referential
+  action locks the child rows it finds; both read the latest committed rows. A KEY SHARE lock
+  holds on the later versions of the row too, whether an update made them before or after, and
+  waits for a conflicting lock on any of them; ROLLBACK TO releases them all.
+  Differences from Postgres:
+  - A DEFERRABLE unique constraint does not wait for an in-flight insert of its key; the later
+    COMMIT fails with `23505`.
+  - A foreign key check that waited for its parent to be deleted and inserted again in one
+    transaction finds the new row, where Postgres fails with `23503`.
+  - MERGE runs again when a row it changes was changed meanwhile, as UPDATE and DELETE do;
+    Postgres checks only that row's conditions again. Sequences move on in the second run, so
+    `nextval` defaults of the rows it inserts skip values.
+  - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
+  - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
+    after the statement's snapshot: the insert fails with `23505`.
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
+    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
+    refuses (`55000`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS
@@ -277,9 +310,17 @@ at COMMIT with `40001` instead of waiting.
   parent: both can miss a wait Postgres has (#414). Parse and Describe take no locks and
   never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
-  waiter checks it once, `deadlock_timeout` after it started waiting, and fails with `40P01`
-  if it is in a cycle that stays after the queue is rearranged (below); any release (row lock, key or advisory lock) recomputes the waiters'
-  edges at once, so a check never sees a lock that is gone. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
+  if it is in a cycle that stays after the queue is rearranged (below). A session waits for the
+  holders it met; when all of them are gone and another one is in the way, that is a new wait,
+  with a check of its own. So the session whose wait closes a cycle always checks after that. Any
+  release (row lock, key or advisory lock) takes the holders that are gone out of the waiters'
+  edges at once, so a check never sees a lock that is gone, and a relation lock that is granted
+  becomes an edge of the requests queued behind it. A holder that joins the ones a session waits
+  for (a second `FOR KEY SHARE`) is not an edge until those are gone: Postgres, too, waits for
+  the transactions it found on the row before it looks again. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
+  At a commit only `lock_timeout` does: Postgres switches `statement_timeout` off before it runs the deferred checks.
+  **Known difference:** `lock_timeout` does not start again when a new holder is in the way (#478).
   The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
   Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
   queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts
@@ -290,7 +331,10 @@ at COMMIT with `40001` instead of waiting.
   A cancel request (wire `CancelRequest` with the backend's key) or `pg_cancel_backend(pid)`
   sets a flag on the waiting session's graph edge and wakes the lock waiters; the wait ends
   with `57014` ("canceling statement due to user request"). A session that waits for nothing
-  is not cancelled: pgmem runs every other statement to completion. A client that goes away
+  is not cancelled: pgmem runs every other statement to completion. The exception is a statement,
+  or a constraint check in it, that has started over because of another transaction's change: a
+  cancel request that comes after that, or `statement_timeout`, ends it when it starts over
+  again (`Txn::start_over`). A client that goes away
   while its statement waits keeps its session and locks until the wait ends, as Postgres does
   with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.

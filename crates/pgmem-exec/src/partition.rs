@@ -1745,15 +1745,16 @@ pub(crate) fn root_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// The latest rows of a table (a partitioned one's from its leaves, in its layout), as
-/// foreign key checks see them.
-pub(crate) fn latest_rows(txn: &Txn, table: &TableDef) -> Vec<Row> {
+/// foreign key checks see them, each with its table and row id. `fresh`: in the latest
+/// committed state, also when this transaction's snapshot is older.
+pub(crate) fn latest_rows(txn: &Txn, table: &TableDef, fresh: bool) -> Vec<(pgmem_catalog::Oid, RowId, Row)> {
     let catalog = txn.catalog();
     let leaves = if catalog.is_partitioned(table.oid) { catalog.partition_leaves(table.oid) } else { vec![Arc::new(table.clone())] };
     let mut out = Vec::new();
     for leaf in leaves {
-        for (_, mut row) in txn.scan_latest(leaf.oid) {
+        for (id, mut row) in if fresh { txn.scan_current(leaf.oid) } else { txn.scan_latest(leaf.oid) } {
             crate::dml::pad(&mut row, &leaf);
-            out.push(remap(&row, &leaf, table));
+            out.push((leaf.oid, id, remap(&row, &leaf, table)));
         }
     }
     out

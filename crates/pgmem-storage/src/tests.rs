@@ -528,10 +528,10 @@ fn commit_checked_sees_concurrent_commits_and_can_refuse() {
     assert_eq!(committed_ids(&db, t), [1, 2, 7], "nothing of B applied");
 }
 
-/// #318 review: a restarted statement gives up the unique keys its undone attempt claimed,
-/// so another transaction can insert them without waiting.
+/// #318 and #458 reviews: a statement that runs again keeps the unique keys its undone attempt
+/// claimed, as Postgres does, and gives up those it does not insert after all.
 #[test]
-fn undoing_a_statement_releases_the_keys_it_claimed() {
+fn a_rerun_statement_gives_up_the_keys_it_does_not_repeat() {
     let (db, oids) = db_with_tables(&["items"], &[]);
     let t = oids[0];
     let key = || vec![("items_pkey".to_owned(), vec![Value::Int4(7).group_key()])];
@@ -541,11 +541,14 @@ fn undoing_a_statement_releases_the_keys_it_claimed() {
     a.insert(t, row(7));
     assert!(!a.claim_keys(t, key()).expect("claim"), "nobody else holds the key");
     assert!(a.undo_statement());
-    let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
-    // A wait would fail at once: the key must be free.
-    b.set_wait_limits(WaitLimits { can_wait: false, ..WaitLimits::default() });
-    assert!(!b.claim_keys(t, key()).expect("key released by the undo"));
+    let b = impatient(&db);
+    assert!(b.claim_keys(t, key()).is_err(), "kept while the statement runs again");
+    a.begin_restartable();
+    a.claim_keys(t, key()).expect("still held");
+    assert!(a.undo_statement());
+    a.begin_restartable();
+    a.end_restartable();
+    assert!(!b.claim_keys(t, key()).expect("released when the statement ended"));
 }
 
 /// #318 review: a row this transaction replaced or deleted in the same statement is skipped,
@@ -563,4 +566,120 @@ fn a_self_modified_row_is_skipped_not_restarted() {
     let lock = |id| a.lock_row(t, "items", id, locks::RowLockMode::Update, LockWait::Block);
     assert!(!lock(own).expect("own insert"));
     assert!(!lock(committed).expect("own delete"));
+}
+
+/// A transaction that fails instead of waiting.
+fn impatient(db: &std::sync::Arc<Database>) -> Txn {
+    let mut txn = db.begin(Isolation::ReadCommitted);
+    txn.begin_statement();
+    txn.set_wait_limits(WaitLimits { can_wait: false, ..WaitLimits::default() });
+    txn
+}
+
+/// #458: a restarted statement's deletes hold up other transactions' checks until the rerun
+/// has ended without repeating them; Postgres never undoes them in between.
+#[test]
+fn an_undone_delete_stays_claimed_until_the_statement_ends() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let id = a.scan(t)[0].0;
+    a.begin_restartable();
+    a.delete(t, id);
+    assert!(a.undo_statement());
+    let b = impatient(&db);
+    assert_eq!(b.row_stays(t, id).expect_err("must wait").code, code::FEATURE_NOT_SUPPORTED);
+    a.begin_restartable();
+    a.end_restartable();
+    assert!(b.row_stays(t, id).expect("not deleted after all"));
+}
+
+/// #458: a delete under a savepoint ends with it; one before it does not.
+#[test]
+fn rolling_back_to_a_savepoint_releases_the_deletes_after_it() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x"), (2, "y")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let ids: Vec<RowId> = a.scan(t).iter().map(|(id, _)| *id).collect();
+    a.delete(t, ids[0]);
+    a.savepoint("s");
+    a.delete(t, ids[1]);
+    a.rollback_to("s").expect("rollback to");
+    let b = impatient(&db);
+    assert!(b.row_stays(t, ids[0]).is_err(), "still deleted");
+    assert!(b.row_stays(t, ids[1]).expect("undone"));
+    a.commit().expect("commit");
+    assert!(!b.row_stays(t, ids[0]).expect("ended"));
+}
+
+/// #458: a KEY SHARE lock on a row still protects it after another transaction updated it.
+#[test]
+fn a_key_share_lock_follows_the_row_through_an_update() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut child = db.begin(Isolation::ReadCommitted);
+    child.begin_statement();
+    let id = child.scan(t)[0].0;
+    assert!(child.lock_found(t, id, locks::RowLockMode::KeyShare).expect("lock"));
+    let mut other = db.begin(Isolation::ReadCommitted);
+    other.begin_statement();
+    let new = other.update(t, id, row(1));
+    other.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, new, locks::RowLockMode::Update).is_err(), "the child holds the new version");
+    child.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, new, locks::RowLockMode::Update).expect("free"));
+}
+
+/// #458 review: a KEY SHARE lock taken while another transaction is updating the row protects
+/// the version that transaction commits.
+#[test]
+fn a_key_share_lock_reaches_the_version_being_written() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut updater = db.begin(Isolation::ReadCommitted);
+    updater.begin_statement();
+    let id = updater.scan(t)[0].0;
+    let first = updater.update(t, id, row(1));
+    let second = updater.update(t, first, row(1));
+    let mut child = db.begin(Isolation::ReadCommitted);
+    child.begin_statement();
+    assert!(child.lock_found(t, id, locks::RowLockMode::KeyShare).expect("lock"));
+    updater.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, second, locks::RowLockMode::Update).is_err(), "the child holds the new version");
+    child.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, second, locks::RowLockMode::Update).expect("free"));
+}
+
+/// #458 review: giving up claims wakes their waiters when nothing else is released with them.
+#[test]
+fn giving_up_a_claim_wakes_its_waiter() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.set_backend_pid(1);
+    a.begin_statement();
+    let id = a.scan(t)[0].0;
+    a.begin_restartable();
+    a.claim_delete(t, id);
+    assert!(a.undo_statement());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let db = std::sync::Arc::clone(&db);
+        std::thread::spawn(move || {
+            let mut b = db.begin(Isolation::ReadCommitted);
+            b.set_backend_pid(2);
+            b.set_wait_limits(WaitLimits { deadlock_timeout: std::time::Duration::from_secs(600), ..WaitLimits::default() });
+            b.begin_statement();
+            tx.send(b.row_stays(t, id).expect("wait")).expect("send");
+        })
+    };
+    while db.lock_waits().0.is_empty() {
+        std::thread::yield_now();
+    }
+    a.begin_restartable();
+    a.end_restartable();
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("woken"), "the row stays");
+    waiter.join().expect("waiter");
 }

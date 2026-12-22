@@ -1,9 +1,23 @@
 //! Waiting for a lock another session holds: row locks, in-flight unique keys and advisory
 //! locks all wait here, so one wait-for graph covers them for deadlock detection.
 //!
-//! As in Postgres, a waiter checks for a deadlock once, `deadlock_timeout` after it started
-//! waiting; the session that finds a cycle through itself fails with `40P01`, which releases
-//! its locks and lets the others go on. `lock_timeout` and `statement_timeout` bound a wait.
+//! As in Postgres, a waiter checks for a deadlock once per wait, `deadlock_timeout` after the
+//! wait started; the session that finds a cycle through itself fails with `40P01`, which
+//! releases its locks and lets the others go on. `lock_timeout` and `statement_timeout` bound
+//! a wait.
+//!
+//! One check is enough because the session whose edge closes a cycle always has its check still
+//! to come:
+//!
+//! - Waiting for transactions or advisory locks, a session waits for the holders it met. When
+//!   they are all gone and others are in the way, that is a new wait, with a new check
+//!   ([`Wait::round`]). One that got a lock meanwhile, beside those holders, is no edge until
+//!   then. Postgres, too, waits for the transactions it found on the row and then looks again.
+//! - For relation locks the edges are exact: a request that is granted becomes the holder that
+//!   the ones queued behind it wait for ([`WaitGraph::granted`]). A session that was just granted
+//!   a lock does not wait, so this closes no cycle; its next wait may, and is checked.
+//! - Moving a waiter up in the queue adds edges only from the ones it passes, which that same
+//!   check covers.
 //!
 //! Relation lock requests wait in a queue, first come first served. The queue lives here,
 //! with the wait-for edges, so a deadlock check can reorder it as Postgres does: a cycle that
@@ -19,6 +33,7 @@ use crate::locks::{TableLockMode, table_conflicts};
 use pgmem_catalog::Oid;
 use pgmem_types::{SqlError, SqlResult, code};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,23 +58,45 @@ impl Default for WaitLimits {
 }
 
 /// What a session waits on: the end of another transaction (a row lock or an in-flight
-/// unique key) or an advisory lock, which can outlive the holder's transaction.
+/// unique key), a relation lock, or an advisory lock, which can outlive the holder's
+/// transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitKind {
     Transaction,
+    /// A relation lock, held until the end of a transaction and granted in queue order.
+    Relation,
     Advisory,
 }
 
 #[derive(Debug)]
 struct Edge {
     kind: WaitKind,
-    /// The holders it waits for (for a relation lock: holders only; the queue order adds the
-    /// waiters ahead, see [`QueuedWait`]).
+    /// The holders it waits for: those the wait began with that still hold the lock, or for a
+    /// relation lock all holders (the queue order adds the waiters ahead, see [`QueuedWait`]).
     blockers: Vec<i32>,
     /// The lock, as Postgres' deadlock report names it (`ShareLock on transaction 7`).
     what: String,
     /// A cancel request arrived while it waited.
     cancel: bool,
+}
+
+impl Edge {
+    /// `holders` hold the lock now. The edge keeps those it waited for.
+    fn update(&mut self, holders: &[i32]) {
+        let counts = |h: &&i32| self.kind == WaitKind::Relation || self.blockers.contains(*h);
+        self.blockers = holders.iter().filter(counts).copied().collect();
+    }
+
+    /// [`Edge::update`] by the waiter itself. True when none of the holders it waited for is
+    /// left and others are in the way: a new wait.
+    fn look_again(&mut self, holders: Vec<i32>) -> bool {
+        self.update(&holders);
+        let new = self.kind != WaitKind::Relation && self.blockers.is_empty() && !holders.is_empty();
+        if new {
+            self.blockers = holders;
+        }
+        new
+    }
 }
 
 /// A relation lock request in the wait queue, oldest first.
@@ -89,6 +126,9 @@ impl QueuedWait {
 struct GraphState {
     edges: HashMap<i32, Edge>,
     queue: Vec<QueuedWait>,
+    /// The backends whose statement started a check or itself over, and whether a cancel
+    /// request arrived since: it may come between two waits.
+    repeating: HashMap<i32, bool>,
 }
 
 /// One step of a wait cycle.
@@ -220,23 +260,50 @@ impl WaitGraph {
         st.queue.retain(|w| w.pid != pid);
     }
 
-    /// Records that `pid` waits for `blockers`; true when a cancel request arrived meanwhile.
-    fn set_edge(&self, pid: i32, kind: WaitKind, blockers: Vec<i32>, what: String) -> bool {
+    /// Records that `pid` waits for `holders`. Whether a cancel request arrived, and whether
+    /// this is a new wait.
+    fn set_edge(&self, pid: i32, kind: WaitKind, holders: Vec<i32>, what: String) -> (bool, bool) {
         let mut st = self.lock();
-        let cancel = st.edges.get(&pid).is_some_and(|e| e.cancel);
-        st.edges.insert(pid, Edge { kind, blockers, what, cancel });
-        cancel
+        let repeat_cancelled = st.repeating.get(&pid).is_some_and(|c| *c);
+        match st.edges.entry(pid) {
+            Entry::Occupied(mut e) => {
+                let e = e.get_mut();
+                e.what = what;
+                let new = e.look_again(holders);
+                (e.cancel || repeat_cancelled, new)
+            }
+            Entry::Vacant(v) => {
+                v.insert(Edge { kind, blockers: holders, what, cancel: false });
+                (repeat_cancelled, true)
+            }
+        }
     }
 
-    /// Asks `pid`'s wait to end with `57014`. False when `pid` is not waiting for a lock.
+    /// Asks `pid`'s wait, or its statement that starts over, to end with `57014`. False when
+    /// `pid` does neither.
     pub(crate) fn request_cancel(&self, pid: i32) -> bool {
-        match self.lock().edges.get_mut(&pid) {
-            Some(e) => {
-                e.cancel = true;
-                true
-            }
-            None => false,
+        let mut st = self.lock();
+        let mut found = false;
+        if let Some(e) = st.edges.get_mut(&pid) {
+            e.cancel = true;
+            found = true;
         }
+        if let Some(cancel) = st.repeating.get_mut(&pid) {
+            *cancel = true;
+            found = true;
+        }
+        found
+    }
+
+    /// `pid`'s statement starts a check or itself over: until [`WaitGraph::statement_ended`] a
+    /// cancel request reaches it also while it does not wait. True when one has.
+    pub(crate) fn repeats(&self, pid: i32) -> bool {
+        *self.lock().repeating.entry(pid).or_insert(false)
+    }
+
+    /// The statement [`WaitGraph::repeats`] was called for is over.
+    pub(crate) fn statement_ended(&self, pid: i32) {
+        self.lock().repeating.remove(&pid);
     }
 
     /// Registers the function that wakes the relation lock waiters (it takes their mutex, so
@@ -253,10 +320,23 @@ impl WaitGraph {
         }
     }
 
-    /// Replaces the blockers of a waiting `pid` (its holders released some locks).
-    pub(crate) fn set_blockers(&self, pid: i32, blockers: Vec<i32>) {
+    /// Some locks were released, and `holders` still hold what the waiting `pid` wants. Other
+    /// holders than the ones it waits for are left for its next round, which the caller's
+    /// wake-up brings about: they start a new wait.
+    pub(crate) fn set_blockers(&self, pid: i32, holders: &[i32]) {
         if let Some(e) = self.lock().edges.get_mut(&pid) {
-            e.blockers = blockers;
+            e.update(holders);
+        }
+    }
+
+    /// `pid` (transaction `owner`) was granted `mode` on `relation`: the queued requests it
+    /// conflicts with wait for it as a holder now.
+    pub(crate) fn granted(&self, owner: u64, pid: i32, relation: Oid, mode: TableLockMode) {
+        let st = &mut *self.lock();
+        for w in st.queue.iter().filter(|w| w.relation == relation && w.owner != owner && table_conflicts(mode, w.mode)) {
+            if let Some(e) = st.edges.get_mut(&w.pid).filter(|e| !e.blockers.contains(&pid)) {
+                e.blockers.push(pid);
+            }
         }
     }
 
@@ -280,9 +360,16 @@ impl WaitGraph {
 
     /// `pid`'s transaction ended: it no longer blocks anyone waiting for a transaction.
     pub(crate) fn transaction_ended(&self, pid: i32) {
-        for e in self.lock().edges.values_mut().filter(|e| e.kind == WaitKind::Transaction) {
+        for e in self.lock().edges.values_mut().filter(|e| e.kind != WaitKind::Advisory) {
             e.blockers.retain(|b| *b != pid);
         }
+    }
+
+    /// The waiting backends that are in a cycle no check has broken (tests).
+    #[cfg(test)]
+    pub(crate) fn deadlocked(&self) -> Vec<i32> {
+        let st = self.lock();
+        st.edges.keys().copied().filter(|pid| st.find_cycle(*pid, &st.queue).is_some()).collect()
     }
 
     /// The relation lock requests in the wait queue, oldest first.
@@ -368,6 +455,76 @@ fn deadlock(cycle: &[(i32, String, i32)]) -> SqlError {
         .with_hint("See server log for query details.")
 }
 
+/// What a round of a wait found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Round {
+    /// Nothing is in the way.
+    Free,
+    /// The deadlock check reordered the relation lock queue: wake its waiters and look again.
+    Reordered,
+    /// Look again when woken, or at this time.
+    Sleep(Option<Instant>),
+}
+
+/// A session's wait for a lock, round by round. The caller finds out what is in the way and
+/// sleeps; the time is an argument, so tests need neither threads nor sleeps.
+pub(crate) struct Wait {
+    pid: i32,
+    kind: WaitKind,
+    limits: WaitLimits,
+    lock_deadline: Option<Instant>,
+    /// When to check for a deadlock; None once this wait has been checked.
+    check: Option<Instant>,
+    waited: bool,
+}
+
+impl Wait {
+    pub(crate) fn new(pid: i32, kind: WaitKind, limits: &WaitLimits, now: Instant) -> Wait {
+        Wait { pid, kind, limits: *limits, lock_deadline: limits.lock_timeout.map(|d| now + d), check: None, waited: false }
+    }
+
+    /// One look at what is in the way. After [`Round::Free`] and an error the session is out of
+    /// the graph.
+    pub(crate) fn round(&mut self, graph: &WaitGraph, blocked: Blocked, now: Instant) -> SqlResult<Round> {
+        if blocked.is_free() {
+            if self.waited {
+                graph.clear(self.pid);
+            }
+            return Ok(Round::Free);
+        }
+        if !self.limits.can_wait {
+            return Err(cannot_wait());
+        }
+        let (cancelled, new) = graph.set_edge(self.pid, self.kind, blocked.holders, blocked.what);
+        self.waited = true;
+        if new {
+            self.check = Some(now + self.limits.deadlock_timeout);
+        }
+        let failed = if cancelled {
+            Some((code::QUERY_CANCELED, "canceling statement due to user request"))
+        } else if self.lock_deadline.is_some_and(|d| now >= d) {
+            Some((code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"))
+        } else if self.limits.statement_deadline.is_some_and(|d| now >= d) {
+            Some((code::QUERY_CANCELED, "canceling statement due to statement timeout"))
+        } else {
+            None
+        };
+        if let Some((code, message)) = failed {
+            graph.clear(self.pid);
+            return Err(SqlError::new(code, message));
+        }
+        if self.check.is_some_and(|at| now >= at) {
+            self.check = None;
+            match graph.check_deadlock(self.pid) {
+                Check::Deadlock(cycle) => return Err(deadlock(&cycle)),
+                Check::Reordered => return Ok(Round::Reordered),
+                Check::Clear => {}
+            }
+        }
+        Ok(Round::Sleep([self.lock_deadline, self.limits.statement_deadline, self.check].into_iter().flatten().min()))
+    }
+}
+
 /// Waits on `cv` (paired with `guard`'s mutex) until `blockers` finds nothing in the way, then
 /// returns the guard and whether it waited. `blockers` says what holds the lock the caller
 /// wants; `wake_queues` runs (with the guard) after a deadlock check reordered the relation
@@ -383,53 +540,18 @@ pub(crate) fn wait_until_free<'a, T>(
     mut blockers: impl FnMut(&mut T) -> Blocked,
     mut wake_queues: impl FnMut(&mut T),
 ) -> SqlResult<(MutexGuard<'a, T>, bool)> {
-    let start = Instant::now();
-    let lock_deadline = limits.lock_timeout.map(|d| start + d);
-    let deadlock_check = start + limits.deadlock_timeout;
-    let mut checked = false;
-    let mut waited = false;
+    let mut wait = Wait::new(pid, kind, limits, Instant::now());
     loop {
         let blocked = blockers(&mut guard);
-        if blocked.is_free() {
-            if waited {
-                graph.clear(pid);
-            }
-            return Ok((guard, waited));
-        }
-        if !limits.can_wait {
-            return Err(cannot_wait());
-        }
-        let cancelled = graph.set_edge(pid, kind, blocked.holders, blocked.what);
-        waited = true;
         let now = Instant::now();
-        let fail = |e: SqlError| {
-            graph.clear(pid);
-            Err(e)
-        };
-        if cancelled {
-            return fail(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request"));
-        }
-        if lock_deadline.is_some_and(|d| now >= d) {
-            return fail(SqlError::new(code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"));
-        }
-        if limits.statement_deadline.is_some_and(|d| now >= d) {
-            return fail(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));
-        }
-        if !checked && now >= deadlock_check {
-            checked = true;
-            match graph.check_deadlock(pid) {
-                Check::Deadlock(cycle) => return Err(deadlock(&cycle)),
-                Check::Reordered => {
-                    wake_queues(&mut guard);
-                    continue;
-                }
-                Check::Clear => {}
+        guard = match wait.round(graph, blocked, now)? {
+            Round::Free => return Ok((guard, wait.waited)),
+            Round::Reordered => {
+                wake_queues(&mut guard);
+                guard
             }
-        }
-        let wake = [lock_deadline, limits.statement_deadline, (!checked).then_some(deadlock_check)].into_iter().flatten().min();
-        guard = match wake {
-            None => cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
-            Some(w) => cv.wait_timeout(guard, w.saturating_duration_since(now)).unwrap_or_else(PoisonError::into_inner).0,
+            Round::Sleep(None) => cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
+            Round::Sleep(Some(at)) => cv.wait_timeout(guard, at.saturating_duration_since(now)).unwrap_or_else(PoisonError::into_inner).0,
         };
     }
 }
@@ -524,11 +646,26 @@ mod tests {
     fn a_cancel_request_reaches_only_a_waiting_backend() {
         let g = WaitGraph::default();
         assert!(!g.request_cancel(1), "idle: nothing to cancel");
-        assert!(!g.set_edge(1, WaitKind::Transaction, vec![2], String::new()));
+        let cancelled = || g.set_edge(1, WaitKind::Transaction, vec![2], String::new()).0;
+        assert!(!cancelled());
         assert!(g.request_cancel(1));
-        assert!(g.set_edge(1, WaitKind::Transaction, vec![2], String::new()), "the flag survives a refresh");
+        assert!(cancelled(), "the flag survives a refresh");
         g.clear(1);
-        assert!(!g.set_edge(1, WaitKind::Transaction, vec![2], String::new()), "a new wait starts clean");
+        assert!(!cancelled(), "a new wait starts clean");
+    }
+
+    /// A statement that starts over is reached between two waits too, until it ends.
+    #[test]
+    fn a_cancel_request_reaches_a_statement_that_starts_over() {
+        let g = WaitGraph::default();
+        assert!(!g.repeats(1));
+        assert!(g.request_cancel(1));
+        assert!(g.repeats(1), "seen when it starts over again");
+        assert!(g.set_edge(1, WaitKind::Transaction, vec![2], String::new()).0, "seen when it waits first");
+        g.clear(1);
+        g.statement_ended(1);
+        assert!(!g.request_cancel(1));
+        assert!(!g.repeats(1), "the next statement starts clean");
     }
 
     #[test]

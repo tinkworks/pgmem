@@ -495,6 +495,7 @@ impl Session {
             return Ok(());
         }
         self.implicit_block = false;
+        self.limit_commit_waits();
         // The batch's SETs are part of its implicit transaction, even when nothing else
         // started one.
         self.end_transaction_settings(!failed);
@@ -539,6 +540,7 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
+        self.limit_commit_waits();
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
@@ -743,7 +745,7 @@ impl Session {
             }
             return result;
         }
-        if self.status == TxStatus::Failed {
+        if self.status == TxStatus::Failed && !matches!(stmt, Statement::Empty) {
             return Err(SqlError::new(
                 code::IN_FAILED_SQL_TRANSACTION,
                 "current transaction is aborted, commands ignored until end of transaction block",
@@ -794,6 +796,7 @@ impl Session {
         match result {
             Ok(r) => {
                 if implicit && !self.implicit_block && !self.pipeline {
+                    self.limit_commit_waits();
                     if let Some(txn) = self.txn.take() {
                         self.status = TxStatus::Idle;
                         self.finish_txn(txn, true)?;
@@ -880,6 +883,16 @@ impl Session {
         }
     }
 
+    /// Sets how long the checks at the commit may wait: `lock_timeout` as it is in the ending
+    /// transaction (call this before its `SET LOCAL`s are undone), and no `statement_timeout`,
+    /// which Postgres switches off before it commits (`finish_xact_command`).
+    fn limit_commit_waits(&mut self) {
+        let limits = WaitLimits { statement_deadline: None, ..self.wait_limits() };
+        if let Some(txn) = self.txn.as_mut() {
+            txn.set_wait_limits(limits);
+        }
+    }
+
     /// Runs a statement in the open transaction. At READ COMMITTED, a statement that meets a
     /// row (or unique key) a concurrent transaction changed is undone and rerun on a fresh
     /// snapshot, keeping its locks: pgmem's stand-in for Postgres' EvalPlanQual re-check
@@ -913,6 +926,10 @@ impl Session {
                         }
                         txn.end_restartable();
                         return Err(err);
+                    }
+                    if let Err(e) = txn.start_over() {
+                        txn.end_restartable();
+                        return Err(e);
                     }
                 }
                 result => {
@@ -1217,6 +1234,7 @@ impl Session {
     /// the one that ended.
     fn end_block(&mut self, commit: bool, chain: bool) -> SqlResult<QueryResult> {
         let name = if commit { "COMMIT" } else { "ROLLBACK" };
+        self.limit_commit_waits();
         let Some(txn) = self.txn.take() else {
             if chain {
                 return Err(SqlError::new(
