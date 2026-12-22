@@ -7,7 +7,8 @@
 //! already gone does not count, even when this transaction's snapshot still shows it. Then the
 //! row claims its key, waiting for another transaction that inserted the key and has not
 //! committed. It holds no claim on the key while it waits for a delete: the deleting transaction
-//! may insert the key again. Rows are locked, marked as replaced and their keys claimed one by
+//! may insert the key again. A row of INSERT ... ON CONFLICT claims all its arbiters' keys
+//! together or none ([`Inserter::place`]), so one that is skipped leaves no claim. Rows are locked, marked as replaced and their keys claimed one by
 //! one, so a statement that waits holds what it did to the rows before.
 //!
 //! A key committed after the statement's snapshot fails a plain INSERT, UPDATE or MERGE with
@@ -21,11 +22,12 @@ use crate::bind::dml::{RowRules, UniqueCheck};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
-use pgmem_storage::locks::KeyId;
+use pgmem_storage::locks::{Claimed, KeyId};
 use pgmem_storage::{Claim, Isolation, RowId};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Places in [`Stored::rows`] by key.
 type ByKey = HashMap<Vec<GroupKey>, Vec<usize>>;
@@ -125,15 +127,28 @@ pub(super) struct Inserter<'a> {
     on_conflict: bool,
     /// The stored rows replaced or deleted so far.
     replaced: HashSet<RowId>,
-    /// The keys of the rows added so far, by index (its place in the rules).
-    added: HashSet<(usize, Vec<GroupKey>)>,
+    /// The index names, as [`KeyId`] has them.
+    names: Vec<Arc<str>>,
+    /// The keys of the rows added so far.
+    added: HashSet<Arc<KeyId>>,
+    /// The keys [`Inserter::place`] claimed for the next row.
+    placed: Vec<Arc<KeyId>>,
     exclusions: Exclusions<'a>,
 }
 
 impl<'a> Inserter<'a> {
     pub fn new(rules: &'a RowRules, on_conflict: bool) -> Inserter<'a> {
         let stored = Stored::new(&rules.table);
-        Inserter { rules, stored, on_conflict, replaced: HashSet::new(), added: HashSet::new(), exclusions: Exclusions::new(rules) }
+        Inserter {
+            rules,
+            stored,
+            on_conflict,
+            replaced: HashSet::new(),
+            names: rules.uniques.iter().map(|u| u.name.as_str().into()).collect(),
+            added: HashSet::new(),
+            placed: Vec::new(),
+            exclusions: Exclusions::new(rules),
+        }
     }
 
     /// The statement deletes stored row `id`.
@@ -151,6 +166,7 @@ impl<'a> Inserter<'a> {
             self.remove(id, ctx);
         }
         let table = &self.rules.table;
+        let placed = std::mem::take(&mut self.placed);
         for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, u)) {
             let Some(k) = unique_key(u, row, ctx)? else { continue };
             // A key the row keeps is protected by its row lock.
@@ -158,33 +174,92 @@ impl<'a> Inserter<'a> {
                 Some((_, old)) => unique_key(u, old, ctx)?.as_ref() == Some(&k),
                 None => false,
             };
-            if self.added.contains(&(i, k.clone())) || (!kept && self.stored.taken(u, &k, row, &self.replaced, ctx)?) {
+            let id: Arc<KeyId> = Arc::new((table.oid, Arc::clone(&self.names[i]), k));
+            if !self.added.insert(Arc::clone(&id)) {
                 return Err(unique_violation(table, u, row, ctx));
             }
-            if !kept {
-                loop {
-                    let id: KeyId = (table.oid, u.name.clone(), k.clone());
-                    let held = ctx.txn.claim_key(id.clone())?.is_none();
-                    if self.stored.newer(u, &k, row, ctx)?.is_none() {
-                        break;
-                    }
-                    if !held {
-                        ctx.txn.unclaim(&Claim::Key(id));
-                    }
-                    if self.stored.taken_since(u, &k, row, ctx)? {
-                        return Err(self.newer_conflict(u, row, ctx));
-                    }
+            if kept || placed.contains(&id) {
+                continue;
+            }
+            if self.stored.taken(u, &id.2, row, &self.replaced, ctx)? {
+                return Err(unique_violation(table, u, row, ctx));
+            }
+            loop {
+                let held = ctx.txn.claim_key(&id)? == Claimed::Held;
+                if self.stored.newer(u, &id.2, row, ctx)?.is_none() {
+                    break;
+                }
+                if !held {
+                    ctx.txn.unclaim(&Claim::Key(Arc::clone(&id)));
+                }
+                if self.stored.taken_since(u, &id.2, row, ctx)? {
+                    return Err(self.newer_conflict(u, row, ctx));
                 }
             }
-            self.added.insert((i, k));
         }
         self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
     }
 
-    /// INSERT ... ON CONFLICT DO NOTHING without a target: whether `row` may go in as far as
-    /// the exclusion constraints say, claiming its place. Call before [`Inserter::add`].
-    pub fn place(&mut self, row: &Row, ctx: &EvalCtx) -> SqlResult<bool> {
-        self.exclusions.place(row, &self.replaced, ctx)
+    /// INSERT ... ON CONFLICT: claims the keys of `row` in the arbiter index, or without one in
+    /// every index and exclusion constraint that is not deferrable. The row holds none of them
+    /// while it waits for another transaction, as in Postgres, which looks for conflicts before
+    /// it inserts. False when an exclusion constraint refuses the row; then nothing is claimed.
+    /// Call when no stored row has the keys, and before [`Inserter::add`].
+    pub fn place(&mut self, row: &Row, arbiter: Option<&UniqueCheck>, ctx: &EvalCtx) -> SqlResult<bool> {
+        let any = arbiter.is_none() && !self.exclusions.is_empty();
+        let mut keys: Vec<(&UniqueCheck, Arc<KeyId>)> = Vec::new();
+        for (i, u) in self.rules.uniques.iter().enumerate() {
+            if arbiter.is_none_or(|a| a.name == u.name)
+                && !deferrable(self.rules, u)
+                && let Some(k) = unique_key(u, row, ctx)?
+            {
+                keys.push((u, Arc::new((self.rules.table.oid, Arc::clone(&self.names[i]), k))));
+            }
+        }
+        let mut wait = any;
+        loop {
+            if wait {
+                for (u, id) in &keys {
+                    ctx.txn.await_key(id)?;
+                    if self.stored.taken_since(u, &id.2, row, ctx)? {
+                        return Err(self.newer_conflict(u, row, ctx));
+                    }
+                }
+            }
+            if any && self.exclusions.refuse(row, &self.replaced, ctx)? {
+                return Ok(false);
+            }
+            let mut claims = Vec::new();
+            if self.claim_all(&keys, any, row, &mut claims, ctx)? {
+                self.placed = keys.into_iter().map(|(_, id)| id).collect();
+                return Ok(true);
+            }
+            claims.iter().for_each(|c| ctx.txn.unclaim(c));
+            wait = true;
+        }
+    }
+
+    /// Claims `keys`, and with `any` the exclusion constraints, without waiting, adding what it
+    /// claimed to `claims`. False when another transaction was there first.
+    fn claim_all(
+        &mut self,
+        keys: &[(&UniqueCheck, Arc<KeyId>)],
+        any: bool,
+        row: &Row,
+        claims: &mut Vec<Claim>,
+        ctx: &EvalCtx,
+    ) -> SqlResult<bool> {
+        for (u, id) in keys {
+            match ctx.txn.try_claim_key(id) {
+                Claimed::Busy => return Ok(false),
+                Claimed::New => claims.push(Claim::Key(Arc::clone(id))),
+                Claimed::Held => {}
+            }
+            if self.stored.newer(u, &id.2, row, ctx)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(!any || self.exclusions.claim(row, claims, ctx)?)
     }
 
     /// The error of a key that a row committed after the statement's snapshot holds.

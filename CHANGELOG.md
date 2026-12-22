@@ -12,6 +12,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A plain `INSERT` or `UPDATE` that waited for another transaction's insert of the same key is not run again: its subqueries keep their snapshot and sequence defaults are used once, so `INSERT ... SELECT ... WHERE NOT EXISTS` fails with 23505 as in PostgreSQL instead of inserting nothing.
 - At `REPEATABLE READ` and `SERIALIZABLE`, a unique key whose row was deleted and committed after the transaction's snapshot can be inserted.
 - `ON CONFLICT DO NOTHING` without a target skips a row that an exclusion constraint refuses; it failed with 23P01. A statement whose new row conflicts, under an exclusion constraint that is not deferrable, with a row the statement changes later fails with 23P01, as in PostgreSQL.
+- `ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` fails with 40001 when an exclusion constraint refuses the row because of one committed after the transaction's snapshot.
+- `INSERT ... ON CONFLICT` holds none of a row's arbiter keys while it waits for another transaction, so others can take them, and fewer transactions deadlock.
+- `MERGE` locks the rows it updates or deletes: it waits for other transactions' locks and changes instead of overwriting them, and foreign key checks wait for it.
 - `UPDATE` locks a row only after it has checked the rows before it, so fewer transactions deadlock.
 - `ON DELETE` / `ON UPDATE SET DEFAULT` to a key without a parent row reports the child table's violation, unless the default is the key that went away.
 - An empty query in a failed transaction is answered as an empty query, not with 25P02.

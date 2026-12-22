@@ -671,7 +671,7 @@ impl Drop for SeqUndo {
     }
 }
 
-/// The unique keys and deletes that undone attempts of a statement claimed. They stay claimed
+/// What undone attempts of a statement claimed ([`Claim`]). They stay claimed
 /// while it runs again, as Postgres does not undo what a statement did before it waited; those
 /// the last attempt does not repeat are released when it ends.
 #[derive(Debug, Default)]
@@ -1413,21 +1413,36 @@ impl Txn {
     pub fn claim_keys(&self, table: Oid, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<bool> {
         let mut waited = false;
         for (index, key) in keys {
-            waited |= self.claim_key((table, index, key))?.is_some_and(|waited| waited);
+            waited |= self.claim_key(&Arc::new((table, index.into(), key)))? == locks::Claimed::Busy;
         }
         Ok(waited)
     }
 
-    /// Claims one unique key as [`Txn::claim_keys`] does and returns whether it waited; None
-    /// when this transaction already held the key.
-    pub fn claim_key(&self, id: locks::KeyId) -> SqlResult<Option<bool>> {
-        if self.db.locks.holds_key(self.id, &id) {
-            self.repeat(Claim::Key(id));
-            return Ok(None);
+    /// Claims one unique key as [`Txn::claim_keys`] does; `Busy` when it had to wait.
+    pub fn claim_key(&self, id: &Arc<locks::KeyId>) -> SqlResult<locks::Claimed> {
+        let claimed = self.try_claim_key(id);
+        if claimed == locks::Claimed::Busy {
+            self.db.locks.claim_key(self.id, self.pid, id, &self.wait, &self.db.waits)?;
+            self.claims.borrow_mut().push(Claim::Key(Arc::clone(id)));
         }
-        let waited = self.db.locks.claim_key(self.id, self.pid, &id, &self.wait, &self.db.waits)?;
-        self.claims.borrow_mut().push(Claim::Key(id));
-        Ok(Some(waited))
+        Ok(claimed)
+    }
+
+    /// Claims a unique key unless another transaction holds it. One that only an undone
+    /// attempt of this statement claimed counts as `New`.
+    pub fn try_claim_key(&self, id: &Arc<locks::KeyId>) -> locks::Claimed {
+        let claimed = self.db.locks.try_claim_key(self.id, self.pid, id);
+        match claimed {
+            locks::Claimed::New => self.claims.borrow_mut().push(Claim::Key(Arc::clone(id))),
+            locks::Claimed::Held if self.repeat(Claim::Key(Arc::clone(id))) => return locks::Claimed::New,
+            _ => {}
+        }
+        claimed
+    }
+
+    /// Waits until no other transaction holds a unique key, without claiming it.
+    pub fn await_key(&self, id: &Arc<locks::KeyId>) -> SqlResult<()> {
+        self.db.locks.await_key(self.id, self.pid, id, &self.wait, &self.db.waits)
     }
 
     /// Records that this statement is deleting or replacing row version `id`, before it is
@@ -1445,19 +1460,22 @@ impl Txn {
     }
 
     /// The running attempt of the statement needs `claim`, which the transaction already has.
-    fn repeat(&self, claim: Claim) {
+    /// Whether it is an undone attempt's, claimed again for the first time.
+    fn repeat(&self, claim: Claim) -> bool {
         let mut undone = lock(&self.undone);
-        if undone.claims.contains(&claim) {
-            undone.repeated.insert(claim);
-        }
+        undone.claims.contains(&claim) && undone.repeated.insert(claim)
     }
 
-    /// Gives up a claim this statement made.
+    /// Gives up a claim this statement made for a row that does not go in after all.
     pub fn unclaim(&self, claim: &Claim) {
+        // One of an undone attempt that a function's writes repeated is released when the
+        // statement ends.
+        lock(&self.undone).repeated.remove(claim);
         let mut claims = self.claims.borrow_mut();
         if let Some(i) = claims.iter().rposition(|c| c == claim) {
             claims.remove(i);
             self.db.locks.release_claims(self.id, std::slice::from_ref(claim), &self.db.waits);
+            lock(&self.undone).claims.remove(claim);
         }
     }
 
@@ -1472,10 +1490,31 @@ impl Txn {
 
     /// Records the key of a row this transaction writes under exclusion constraint `con`, for
     /// other transactions to wait for. Returns the entry's id: entries are numbered in order.
+    /// A row that an undone attempt of this statement claimed keeps its entry.
     pub fn claim_excluded(&self, con: &locks::ConstraintId, key: Vec<Value>) -> u64 {
+        if let Some(id) = self.kept_excluded(con, &key) {
+            self.repeat(Claim::Excluded(con.clone(), id));
+            return id;
+        }
         let id = self.db.locks.add_excluded(self.id, self.pid, con, key);
         self.claims.borrow_mut().push(Claim::Excluded(con.clone(), id));
         id
+    }
+
+    /// The entry of an undone attempt of this statement for a row with this key, if it has not
+    /// been claimed again.
+    pub fn kept_excluded(&self, con: &locks::ConstraintId, key: &[Value]) -> Option<u64> {
+        if lock(&self.undone).claims.is_empty() {
+            return None;
+        }
+        let entries = self.db.locks.excluded_by(self.id, con);
+        let undone = lock(&self.undone);
+        let kept = |e: &locks::Excluded| {
+            let claim = Claim::Excluded(con.clone(), e.id);
+            undone.claims.contains(&claim) && !undone.repeated.contains(&claim)
+        };
+        let same = |e: &locks::Excluded| e.key.iter().map(Value::group_key).eq(key.iter().map(Value::group_key));
+        entries.iter().find(|e| same(e) && kept(e)).map(|e| e.id)
     }
 
     /// The uncommitted rows other transactions wrote under exclusion constraint `con`.
@@ -1603,13 +1642,10 @@ impl Txn {
         if self.stmt_dirty {
             return false;
         }
-        // Its keys and deletes stay claimed ([`Undone`]); an excluded row is claimed anew.
-        let mark = self.stmt_claims.min(self.claims.get_mut().len());
-        let claims = self.claims.get_mut().split_off(mark);
-        let (rows, kept): (Vec<_>, Vec<_>) = claims.into_iter().partition(|c| matches!(c, Claim::Excluded(..)));
-        lock(&self.undone).claims.extend(kept.iter().cloned());
-        self.claims.get_mut().extend(kept);
-        self.db.locks.release_claims(self.id, &rows, &self.db.waits);
+        // What it claimed stays claimed ([`Undone`]).
+        let claims = self.claims.get_mut();
+        let mark = self.stmt_claims.min(claims.len());
+        lock(&self.undone).claims.extend(claims[mark..].iter().cloned());
         for u in log.into_iter().rev() {
             match u {
                 Undo::Inserted(t, id) => {

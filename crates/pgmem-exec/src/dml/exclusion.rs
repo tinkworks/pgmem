@@ -8,7 +8,7 @@ use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
 use pgmem_storage::locks::ConstraintId;
-use pgmem_storage::{Claim, RowId};
+use pgmem_storage::{Claim, Isolation, RowId};
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::collections::HashSet;
 
@@ -76,15 +76,16 @@ impl<'a> Current<'a> {
         Current { x, table, con: (table.oid, x.name.clone()), keys: None }
     }
 
-    /// The key of a current row that conflicts with `k` and stays, leaving out the rows `mine`
+    /// A current row that conflicts with `k` and stays, leaving out the rows `mine`
     /// names. Waits for transactions that wrote a conflicting row or are deleting one, as
-    /// Postgres' `check_exclusion_or_unique_constraint` does.
-    fn conflict(&mut self, k: &[Value], mine: impl Fn(RowId) -> bool, ctx: &EvalCtx) -> SqlResult<Option<Vec<Value>>> {
+    /// Postgres' `check_exclusion_or_unique_constraint` does. Rows claimed after `claimed`,
+    /// the entry of the row with `k`, do not count: they are checked against it.
+    fn conflict(&mut self, k: &[Value], claimed: Option<u64>, mine: impl Fn(RowId) -> bool, ctx: &EvalCtx) -> SqlResult<Option<Keyed>> {
         'again: loop {
             // The others' uncommitted rows first: one that is not listed any more has been
             // committed before the rows are read, or is gone.
             for other in ctx.txn.excluded_by_others(&self.con) {
-                if conflicts(self.x, k, &other.key, ctx)? {
+                if claimed.is_none_or(|id| other.id < id) && conflicts(self.x, k, &other.key, ctx)? {
                     ctx.txn.await_excluded(&self.con, other.id)?;
                     continue 'again;
                 }
@@ -103,7 +104,7 @@ impl<'a> Current<'a> {
             for (id, other) in self.keys.iter().flat_map(|(_, keyed)| keyed) {
                 if !mine(*id) && conflicts(self.x, k, other, ctx)? {
                     if ctx.txn.row_stays(self.table.oid, *id)? {
-                        return Ok(Some(other.clone()));
+                        return Ok(Some((*id, other.clone())));
                     }
                     continue 'again;
                 }
@@ -124,37 +125,21 @@ struct Checked<'a> {
 
 impl Checked<'_> {
     /// A key that conflicts with `k` among the statement's first `n` new rows or the current
-    /// ones, waiting as [`Current::conflict`] does.
-    fn conflict(&mut self, k: &[Value], n: usize, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<Option<Vec<Value>>> {
+    /// ones (then with the row's id), waiting as [`Current::conflict`] does.
+    fn conflict(
+        &mut self,
+        k: &[Value],
+        claimed: Option<u64>,
+        n: usize,
+        replaced: &HashSet<RowId>,
+        ctx: &EvalCtx,
+    ) -> SqlResult<Option<(Option<RowId>, Vec<Value>)>> {
         for (earlier, _) in &self.added[..n] {
             if conflicts(self.current.x, k, earlier, ctx)? {
-                return Ok(Some(earlier.clone()));
+                return Ok(Some((None, earlier.clone())));
             }
         }
-        self.current.conflict(k, |id| replaced.contains(&id), ctx)
-    }
-
-    /// Claims the place of `k` when nothing conflicts with it. Of two rows that conflict and
-    /// come at the same time, the one that claims later gives way and waits, so that neither
-    /// blocks the other (Postgres' speculative insertion).
-    fn place(&mut self, k: Vec<Value>, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
-        loop {
-            let n = self.added.len();
-            if self.conflict(&k, n, replaced, ctx)?.is_some() {
-                return Ok(false);
-            }
-            let con = &self.current.con;
-            let id = ctx.txn.claim_excluded(con, k.clone());
-            let mut free = self.current.keys.as_ref().is_some_and(|(at, _)| *at == ctx.txn.database().commits());
-            for other in ctx.txn.excluded_by_others(con) {
-                free &= other.id > id || !conflicts(self.current.x, &k, &other.key, ctx)?;
-            }
-            if free {
-                self.added.push((k, false));
-                return Ok(true);
-            }
-            ctx.txn.unclaim(&Claim::Excluded(con.clone(), id));
-        }
+        Ok(self.current.conflict(k, claimed, |id| replaced.contains(&id), ctx)?.map(|(id, other)| (Some(id), other)))
     }
 }
 
@@ -164,7 +149,7 @@ impl Checked<'_> {
 pub(super) struct Exclusions<'a> {
     rules: &'a RowRules,
     each: Vec<Checked<'a>>,
-    /// The next row was placed by [`Exclusions::place`].
+    /// The next row was claimed by [`Exclusions::claim`].
     placed: bool,
 }
 
@@ -187,10 +172,10 @@ impl<'a> Exclusions<'a> {
             // A key the row keeps was checked when it was written.
             let kept = old.is_some_and(|old| old.iter().map(Value::group_key).eq(k.iter().map(Value::group_key)));
             if !kept {
-                ctx.txn.claim_excluded(&c.current.con, k.clone());
+                let id = ctx.txn.claim_excluded(&c.current.con, k.clone());
                 let n = c.added.len();
                 if !c.deferrable
-                    && let Some(other) = c.conflict(&k, n, replaced, ctx)?
+                    && let Some((_, other)) = c.conflict(&k, Some(id), n, replaced, ctx)?
                 {
                     return Err(violation(self.rules, x, &k, &other));
                 }
@@ -200,15 +185,50 @@ impl<'a> Exclusions<'a> {
         Ok(())
     }
 
-    /// Claims `row` in the constraints that are not deferrable unless a row conflicts with it
-    /// in one: then false, and nothing is claimed.
-    pub fn place(&mut self, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.each.is_empty()
+    }
+
+    /// Whether one of the constraints that are not deferrable refuses `row`. Claims nothing,
+    /// also while it waits.
+    pub fn refuse(&mut self, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
         for c in self.each.iter_mut().filter(|c| !c.deferrable) {
-            if let Some(k) = keys(c.current.x, row, ctx)?
-                && !c.place(k, replaced, ctx)?
-            {
+            let Some(k) = keys(c.current.x, row, ctx)? else { continue };
+            let kept = ctx.txn.kept_excluded(&c.current.con, &k);
+            let Some((id, _)) = c.conflict(&k, kept, c.added.len(), replaced, ctx)? else { continue };
+            // A row committed after the transaction's snapshot cannot be the reason to skip.
+            if ctx.txn.isolation() != Isolation::ReadCommitted && id.is_some_and(|id| !ctx.txn.in_snapshot(self.rules.table.oid, id)) {
+                return Err(super::concurrent_update());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Claims `row`, which [`Exclusions::refuse`] let pass, without waiting, and adds what it
+    /// claimed to `claims`. False when a conflicting row may have come in between. Of two rows
+    /// that come at the same time the one that claims later gives way, so that neither blocks
+    /// the other (Postgres' speculative insertion).
+    pub fn claim(&mut self, row: &Row, claims: &mut Vec<Claim>, ctx: &EvalCtx) -> SqlResult<bool> {
+        let mut placed = Vec::new();
+        for (i, c) in self.each.iter().enumerate().filter(|(_, c)| !c.deferrable) {
+            let Some(k) = keys(c.current.x, row, ctx)? else { continue };
+            let con = &c.current.con;
+            let id = ctx.txn.claim_excluded(con, k.clone());
+            claims.push(Claim::Excluded(con.clone(), id));
+            if c.current.keys.as_ref().is_none_or(|(at, _)| *at != ctx.txn.database().commits()) {
                 return Ok(false);
             }
+            for other in ctx.txn.excluded_by_others(con) {
+                if other.id < id && conflicts(c.current.x, &k, &other.key, ctx)? {
+                    return Ok(false);
+                }
+            }
+            placed.push((i, k));
+        }
+        for (i, k) in placed {
+            self.each[i].added.push((k, false));
         }
         self.placed = true;
         Ok(true)
@@ -224,7 +244,7 @@ impl<'a> Exclusions<'a> {
             }
             for i in 0..c.added.len() {
                 let (k, kept) = c.added[i].clone();
-                if !kept && let Some(other) = c.conflict(&k, i, replaced, ctx)? {
+                if !kept && let Some((_, other)) = c.conflict(&k, None, i, replaced, ctx)? {
                     return Err(violation(self.rules, x, &k, &other));
                 }
             }
@@ -241,7 +261,7 @@ pub(super) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> Sql
     for (id, mut row) in ctx.txn.inserted(rules.table.oid) {
         pad(&mut row, &rules.table);
         if let Some(k) = keys(x, &row, ctx)?
-            && let Some(old) = current.conflict(&k, |other| other == id, ctx)?
+            && let Some((_, old)) = current.conflict(&k, None, |other| other == id, ctx)?
         {
             return Err(violation(rules, x, &k, &old));
         }

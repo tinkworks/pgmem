@@ -182,17 +182,22 @@ at COMMIT with `40001` instead of waiting.
   that waits at a later row holds what it did to the rows before, and has not locked the rows
   after. INSERT, UPDATE and MERGE do not run again after such a wait (a duplicate fails with
   `23505` even if `WHERE NOT EXISTS` would now skip it); ON CONFLICT reruns to see the new row,
-  and keeps its claims meanwhile. Exclusion constraints (`dml/exclusion.rs`) wait the same way
+  and keeps its claims meanwhile. A row of INSERT ... ON CONFLICT claims all its arbiter keys and
+  exclusion entries together, without waiting, or none: while it waits it holds nothing, and a
+  row that is skipped leaves no claim. Exclusion constraints (`dml/exclusion.rs`) wait the same way
   and are checked row by row unless deferrable; `ON CONFLICT DO NOTHING` without a target skips
   a row they refuse. A foreign key check locks the parent row FOR KEY SHARE and a referential
   action locks the child rows it finds; both read the latest committed rows. A KEY SHARE lock
-  holds on the later versions of the row too, whether an update made them before or after.
+  holds on the later versions of the row too, whether an update made them before or after, and
+  waits for a conflicting lock on any of them; ROLLBACK TO releases them all.
   Differences from Postgres:
   - A DEFERRABLE unique constraint does not wait for an in-flight insert of its key; the later
     COMMIT fails with `23505`.
   - A foreign key check that waited for its parent to be deleted and inserted again in one
     transaction finds the new row, where Postgres fails with `23503`.
-  - MERGE takes no row locks on the rows it changes; its constraint checks do wait.
+  - MERGE runs again when a row it changes was changed meanwhile, as UPDATE and DELETE do;
+    Postgres checks only that row's conditions again.
+  - `ON CONFLICT DO UPDATE ... WHERE` does not lock a row its condition leaves out.
   - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
     after the statement's snapshot: the insert fails with `23505`.
   - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and

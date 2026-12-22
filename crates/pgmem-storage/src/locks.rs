@@ -14,6 +14,7 @@
 use pgmem_catalog::Oid;
 use pgmem_types::{GroupKey, SqlResult, Value};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::RowId;
@@ -76,17 +77,30 @@ struct RowHolder {
     owner: u64,
     pid: i32,
     mode: RowLockMode,
+    /// The grant this is, or is a copy of on a later version of the row.
+    grant: u64,
 }
 
 /// A unique key a transaction inserted and has not committed: (table, index name, key).
-pub type KeyId = (Oid, String, Vec<GroupKey>);
+pub type KeyId = (Oid, Arc<str>, Vec<GroupKey>);
+
+/// The outcome of [`LockTable::try_claim_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claimed {
+    /// The key was free.
+    New,
+    /// The transaction had claimed it before.
+    Held,
+    /// Another transaction holds it.
+    Busy,
+}
 
 /// An uncommitted effect of a transaction that other transactions' constraint checks wait
 /// for. It is released when the effect is undone (ROLLBACK TO) or the transaction ends.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Claim {
     /// It inserted this unique key.
-    Key(KeyId),
+    Key(Arc<KeyId>),
     /// It deleted this row version, or replaced it by an UPDATE.
     Delete(Oid, RowId),
     /// It wrote a row under this exclusion constraint: the [`Excluded`] entry's id.
@@ -112,7 +126,7 @@ pub struct Excluded {
 struct RowState {
     rows: HashMap<(Oid, RowId), Vec<RowHolder>>,
     /// The owning transaction and its backend.
-    keys: HashMap<KeyId, (u64, i32)>,
+    keys: HashMap<Arc<KeyId>, (u64, i32)>,
     /// Row versions deleted or replaced, by the transactions (and their backends) that did.
     /// Not every deleter holds a row lock, and a row lock alone does not mean a delete.
     deletes: HashMap<(Oid, RowId), Vec<(u64, i32)>>,
@@ -120,6 +134,9 @@ struct RowState {
     /// The new version of each row a running transaction replaced (the transaction, and the
     /// version's id): a lock another one takes on the old version holds on the new one too.
     replaced: HashMap<(Oid, RowId), (u64, RowId)>,
+    next_grant: u64,
+    /// Where a grant (of the transaction) has copies on later row versions.
+    copies: HashMap<u64, (u64, Vec<(Oid, RowId)>)>,
     next_excluded: u64,
     /// What each waiting backend asked for, so a release that leaves the holder's
     /// transaction running (ROLLBACK TO, an error under a savepoint) can recompute the
@@ -132,18 +149,46 @@ struct RowState {
 #[derive(Clone, Debug)]
 enum Want {
     Row { table: Oid, id: RowId, mode: RowLockMode, owner: u64 },
-    Key { key: KeyId, owner: u64 },
+    Key { key: Arc<KeyId>, owner: u64 },
     Delete { row: (Oid, RowId), owner: u64 },
     Excluded { con: ConstraintId, id: u64, owner: u64 },
 }
 
 impl RowState {
+    /// Row version `id` and the later ones that another transaction than `owner` has made of
+    /// it without committing: a lock on the row is a lock on all of them.
+    fn versions(&self, table: Oid, id: RowId, owner: u64) -> impl Iterator<Item = RowId> + '_ {
+        std::iter::successors(Some(id), move |at| {
+            self.replaced.get(&(table, *at)).filter(|(updater, _)| *updater != owner).map(|(_, new)| *new)
+        })
+    }
+
+    /// Puts a copy of `holder` on a later version of the row it locked.
+    fn copy_to(&mut self, row: (Oid, RowId), holder: RowHolder) {
+        self.rows.entry(row).or_default().push(holder);
+        self.copies.entry(holder.grant).or_insert((holder.owner, Vec::new())).1.push(row);
+    }
+
+    /// Takes one grant off a row version.
+    fn drop_grant(&mut self, row: (Oid, RowId), grant: u64) {
+        if let Some(hs) = self.rows.get_mut(&row) {
+            hs.retain(|h| h.grant != grant);
+            if hs.is_empty() {
+                self.rows.remove(&row);
+            }
+        }
+    }
+
     /// The backends holding what `want` asks for, and the lock as a deadlock report names it.
     fn blockers(&self, want: &Want) -> (Vec<i32>, String) {
         match want {
             Want::Row { table, id, mode, owner } => {
-                let hs = self.rows.get(&(*table, *id)).map(Vec::as_slice).unwrap_or_default();
-                let holders: Vec<&RowHolder> = hs.iter().filter(|h| h.owner != *owner && h.mode.conflicts(*mode)).collect();
+                let holders: Vec<&RowHolder> = self
+                    .versions(*table, *id, *owner)
+                    .filter_map(|v| self.rows.get(&(*table, v)))
+                    .flatten()
+                    .filter(|h| h.owner != *owner && h.mode.conflicts(*mode))
+                    .collect();
                 let what = holders.first().map(|h| format!("ShareLock on transaction {}", h.owner)).unwrap_or_default();
                 (holders.iter().map(|h| h.pid).collect(), what)
             }
@@ -390,26 +435,38 @@ impl LockTable {
             }
             (st, false)
         };
-        let holder = RowHolder { owner, pid, mode };
+        st.next_grant += 1;
+        let holder = RowHolder { owner, pid, mode, grant: st.next_grant };
+        let later: Vec<RowId> = st.versions(table, id, owner).skip(1).collect();
         st.rows.entry((table, id)).or_default().push(holder);
-        let mut at = id;
-        while let Some((updater, new)) = st.replaced.get(&(table, at)).copied()
-            && updater != owner
-        {
-            st.rows.entry((table, new)).or_default().push(holder);
-            at = new;
+        for v in later {
+            st.copy_to((table, v), holder);
         }
         Ok(Acquired::Granted { waited })
     }
 
-    /// Records that `owner` inserted unique key `key`, first waiting for another
-    /// transaction that inserted it to end. Returns whether it waited; false also when
-    /// `owner` already held it.
-    pub fn claim_key(&self, owner: u64, pid: i32, key: &KeyId, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<bool> {
-        let want = Want::Key { key: key.clone(), owner };
-        let (mut st, waited) = self.wait_for(pid, &want, limits, graph)?;
-        st.keys.entry(key.clone()).or_insert((owner, pid));
-        Ok(waited)
+    /// Records that `owner` inserted unique key `key` unless another transaction holds it.
+    pub fn try_claim_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>) -> Claimed {
+        match guard(&self.rows).keys.entry(Arc::clone(key)) {
+            Entry::Vacant(v) => {
+                v.insert((owner, pid));
+                Claimed::New
+            }
+            Entry::Occupied(o) if o.get().0 == owner => Claimed::Held,
+            Entry::Occupied(_) => Claimed::Busy,
+        }
+    }
+
+    /// Waits until no transaction but `owner` holds unique key `key`.
+    pub fn await_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
+        self.wait_for(pid, &Want::Key { key: Arc::clone(key), owner }, limits, graph).map(|_| ())
+    }
+
+    /// [`LockTable::await_key`], then records that `owner` inserted the key.
+    pub fn claim_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
+        let (mut st, _) = self.wait_for(pid, &Want::Key { key: Arc::clone(key), owner }, limits, graph)?;
+        st.keys.entry(Arc::clone(key)).or_insert((owner, pid));
+        Ok(())
     }
 
     /// Waits until nothing is in the way of `want`. Returns the state, still locked, and
@@ -460,6 +517,11 @@ impl LockTable {
         id
     }
 
+    /// The uncommitted rows of `owner` under an exclusion constraint.
+    pub fn excluded_by(&self, owner: u64, con: &ConstraintId) -> Vec<Excluded> {
+        guard(&self.rows).excluded.get(con).map(|es| es.iter().filter(|e| e.owner == owner).cloned().collect()).unwrap_or_default()
+    }
+
     /// The uncommitted rows of transactions other than `owner` under an exclusion constraint.
     pub fn excluded_by_others(&self, owner: u64, con: &ConstraintId) -> Vec<Excluded> {
         guard(&self.rows).excluded.get(con).map(|es| es.iter().filter(|e| e.owner != owner).cloned().collect()).unwrap_or_default()
@@ -486,21 +548,14 @@ impl LockTable {
     /// `owner` replaced row version `old` by `new`: other transactions' locks on the row (KEY
     /// SHARE, the only ones an UPDATE does not wait for) hold on its new version too, whether
     /// taken before the UPDATE or while `owner` runs, as Postgres locks a row's later versions.
-    /// On the new version they last until those transactions end, also when one rolls back to
-    /// a savepoint set before it took the lock.
     pub fn carry_row_locks(&self, owner: u64, table: Oid, old: RowId, new: RowId) {
         let mut st = guard(&self.rows);
         let held: Vec<RowHolder> =
             st.rows.get(&(table, old)).map(|hs| hs.iter().filter(|h| h.owner != owner).copied().collect()).unwrap_or_default();
-        if !held.is_empty() {
-            st.rows.entry((table, new)).or_default().extend(held);
+        for h in held {
+            st.copy_to((table, new), h);
         }
         st.replaced.insert((table, old), (owner, new));
-    }
-
-    /// Whether `owner` holds key `key` (it claimed it before).
-    pub fn holds_key(&self, owner: u64, key: &KeyId) -> bool {
-        guard(&self.rows).keys.get(key).is_some_and(|(o, _)| *o == owner)
     }
 
     /// Releases what `owner` claimed (ROLLBACK TO, a statement undone).
@@ -613,13 +668,11 @@ impl LockTable {
     pub fn release_rows(&self, owner: u64, held: &[(Oid, RowId, RowLockMode)], graph: &WaitGraph) {
         let mut st = guard(&self.rows);
         for (t, id, mode) in held {
-            if let Some(hs) = st.rows.get_mut(&(*t, *id)) {
-                if let Some(i) = hs.iter().position(|h| h.owner == owner && h.mode == *mode) {
-                    hs.remove(i);
-                }
-                if hs.is_empty() {
-                    st.rows.remove(&(*t, *id));
-                }
+            let mine = |h: &&RowHolder| h.owner == owner && h.mode == *mode;
+            let Some(grant) = st.rows.get(&(*t, *id)).and_then(|hs| hs.iter().rfind(mine)).map(|h| h.grant) else { continue };
+            st.drop_grant((*t, *id), grant);
+            for row in st.copies.remove(&grant).map(|(_, rows)| rows).unwrap_or_default() {
+                st.drop_grant(row, grant);
             }
         }
         st.refresh_waiters(graph);
@@ -641,6 +694,7 @@ impl LockTable {
             !ds.is_empty()
         });
         st.replaced.retain(|_, (o, _)| *o != owner);
+        st.copies.retain(|_, (o, _)| *o != owner);
         st.excluded.retain(|_, es| {
             es.retain(|e| e.owner != owner);
             !es.is_empty()

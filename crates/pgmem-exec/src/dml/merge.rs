@@ -14,7 +14,7 @@
 use super::unique::Inserter;
 use super::{
     Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, identity_always_error, pad, referential_actions,
-    returning_row, system_values,
+    returning_row, system_values, update_lock_mode,
 };
 use crate::bind::merge::{MergeActionPlan, MergeClausePlan, MergePlan};
 use crate::bind::{Binder, SYSTEM_COLUMNS};
@@ -27,7 +27,8 @@ use crate::session::SessionEnv;
 use crate::triggers::{self, Event};
 use pgmem_catalog::{FunctionDef, Identity, Oid, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir::MergeMatch;
-use pgmem_storage::{RowId, Txn};
+use pgmem_storage::locks::RowLockMode;
+use pgmem_storage::{LockWait, RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -143,11 +144,11 @@ enum Effect {
 }
 
 impl Effect {
-    /// The leaf a new row version goes to.
-    fn new_leaf(&self) -> Option<Oid> {
+    /// The leaves it changes.
+    fn leaves(&self) -> Vec<Oid> {
         match self {
-            Effect::Insert(oid, _) | Effect::Update(oid, ..) | Effect::Move { to: oid, .. } => Some(*oid),
-            Effect::Delete(..) => None,
+            Effect::Insert(oid, _) | Effect::Update(oid, ..) | Effect::Delete(oid, ..) => vec![*oid],
+            Effect::Move { from, to, .. } => vec![*from, *to],
         }
     }
 }
@@ -381,29 +382,32 @@ impl<'a> Merger<'a, '_> {
         Ok(())
     }
 
-    /// Checks the unique and exclusion constraints of each leaf that receives rows
-    /// (constraints named after it), its effects in order.
+    /// Locks the rows each leaf loses and checks the unique and exclusion constraints of those
+    /// it receives (constraints named after the leaf), its effects in order.
     fn check_uniques(&self) -> SqlResult<()> {
         let txn = self.ctx.txn;
         let table = &self.plan.rules.table;
-        let leaves: BTreeSet<Oid> = self.effects.iter().filter_map(Effect::new_leaf).collect();
+        let leaves: BTreeSet<Oid> = self.effects.iter().flat_map(Effect::leaves).collect();
         for oid in leaves {
             let leaf = leaf_def(txn, table, oid);
             let rules = if oid == table.oid { self.plan.rules.clone() } else { Binder::new(txn.catalog(), &[]).bind_row_rules(&leaf)? };
             let mut inserter = Inserter::new(&rules, false);
             let mut rows: Vec<Row> = Vec::new();
             let in_leaf = |r: &Row| leaf_row(txn, table, oid, r);
+            let lock = |id: RowId, mode: RowLockMode| txn.lock_row(oid, &leaf.name, id, mode, LockWait::Block);
             for e in &self.effects {
                 match e {
                     Effect::Insert(to, new) if *to == oid => rows.push(in_leaf(new)),
                     Effect::Move { to, new, .. } if *to == oid => rows.push(in_leaf(new)),
                     Effect::Update(of, id, old, new) if *of == oid => {
                         let (old, new) = (in_leaf(old), in_leaf(new));
+                        lock(*id, update_lock_mode(&rules, &old, &new))?;
                         inserter.add(Some((*id, &old)), &new, self.ctx)?;
                         rows.push(new);
                         continue;
                     }
                     Effect::Delete(from, id, _) | Effect::Move { from, id, .. } if *from == oid => {
+                        lock(*id, RowLockMode::Update)?;
                         inserter.remove(*id, self.ctx);
                         continue;
                     }

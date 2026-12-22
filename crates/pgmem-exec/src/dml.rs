@@ -911,8 +911,9 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                 return Err(crate::partition::constraint_error(&table, &row));
             }
             // Without a target, DO NOTHING also skips a row an exclusion constraint refuses.
-            let any_conflict = plan.on_conflict.as_ref().is_some_and(|oc| oc.arbiter.is_none());
-            if any_conflict && !inserter.place(&row, &ctx)? {
+            if let Some(oc) = &plan.on_conflict
+                && !inserter.place(&row, oc.arbiter.as_ref(), &ctx)?
+            {
                 continue;
             }
             if !plan.returning.is_empty() {
