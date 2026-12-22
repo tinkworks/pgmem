@@ -100,8 +100,9 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         }
         (Expr::Const(Value::Text(s)), Type::Unknown) => {
             // Postgres points at the literal when its input function fails.
-            let v = text::decode(s, to).map_err(|e| e.about(ErrorRef::Literal(s.clone())))?;
-            return Ok(Expr::Const(cast_value_ctx(v, to, typmod, explicit)?));
+            let s = b.constant_text(s, to);
+            let v = text::decode(s, to).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
+            return convert_const(b, v, to, typmod, explicit);
         }
         (Expr::Const(Value::Null), _) => return Ok(Expr::Const(Value::Null)),
         _ => {}
@@ -109,11 +110,23 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
         return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
     }
-    if let Expr::Const(v) = &e {
-        return Ok(Expr::Const(cast_value_ctx(v.clone(), to, typmod, explicit)?));
+    if let Expr::Const(v) = e {
+        return convert_const(b, v, to, typmod, explicit);
     }
     let total = typmod < 0 && crate::cast::is_total(from, to);
     Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
+}
+
+/// The constant `v` converted now, or by the row that needs it when that fails and the binder
+/// defers conversions.
+fn convert_const(b: &Binder, v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Expr> {
+    if !b.defer_conversions.get() {
+        return Ok(Expr::Const(cast_value_ctx(v, to, typmod, explicit)?));
+    }
+    Ok(match cast_value_ctx(v.clone(), to, typmod, explicit) {
+        Ok(v) => Expr::Const(v),
+        Err(_) => Expr::Cast { expr: Box::new(Expr::Const(v)), to: to.clone(), typmod, explicit, total: false },
+    })
 }
 
 /// Applies a `CREATE CAST` conversion to `e`: its function, the value through text (`WITH
@@ -518,7 +531,7 @@ impl Binder<'_> {
                     };
                     return Ok((e, t));
                 }
-                let v = cast_value(text::decode(value, &t)?, &t, typmod)?;
+                let v = cast_value(text::decode(self.constant_text(value, &t), &t)?, &t, typmod)?;
                 Ok((Expr::Const(v), t))
             }
             ir::Expr::Unary { op, expr } => {
@@ -1094,6 +1107,14 @@ impl Binder<'_> {
             && matches!(t, Type::Array(_))
         {
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
+        }
+        // ARRAY['a', 'b']::mood[]: the elements are of the element type.
+        if let (Some(_), ir::Expr::Array(items), Type::Array(element)) = (&self.constant_types, expr, &t) {
+            for item in items {
+                if let ir::Expr::Literal(ir::Literal::String(s)) = item {
+                    self.constant_text(s, element);
+                }
+            }
         }
         let (e, et) = self.bind_expr(expr, ctx)?;
         if et != Type::Unknown

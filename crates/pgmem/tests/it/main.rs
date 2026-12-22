@@ -147,6 +147,7 @@ mod row_lock_waits;
 mod row_security;
 mod row_types;
 mod savepoint;
+mod schema_changes;
 mod schemas;
 mod select_scaling;
 mod select_star;

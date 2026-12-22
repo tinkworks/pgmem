@@ -1,8 +1,9 @@
 //! ALTER SEQUENCE and the identity column actions of ALTER TABLE (ADD / SET / DROP IDENTITY,
 //! RESTART), which change the column's sequence.
 
+use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult};
-use pgmem_catalog::{Identity, QualName, Relation, SequenceDef, TableDef};
+use pgmem_catalog::{ColumnDef, Identity, Oid, QualName, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -76,83 +77,175 @@ fn identity_sequence_of(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc
     txn.catalog().sequences().find(|s| s.schema == table.schema && s.owned_by == owner).cloned()
 }
 
-/// Runs an identity action of ALTER TABLE; false for any other action.
-pub(crate) fn alter_identity(txn: &mut Txn, table: &TableDef, action: &ir::AlterTableAction) -> SqlResult<bool> {
-    let tname = &table.name;
-    let column = match action {
-        ir::AlterTableAction::AddIdentity { column, .. }
-        | ir::AlterTableAction::SetIdentity { column, .. }
-        | ir::AlterTableAction::DropIdentity { column, .. } => column,
-        _ => return Ok(false),
-    };
-    let slot = table.column_index(column).ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{tname}\"")))?;
-    let col = &table.columns[slot];
-    let not_identity = || {
-        SqlError::new(
-            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            format!("column \"{column}\" of relation \"{tname}\" is not an identity column"),
-        )
-    };
-    let mut def = table.clone();
+/// The sequence identity column `column` of `table` draws from: a partition's is the one of the
+/// partitioned table at the top.
+fn shared_identity_sequence(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
+    let cat = txn.catalog();
+    let mut top = Arc::new(table.clone());
+    while let Some(parent) = cat.partition_of(top.oid).and_then(|of| cat.table_by_oid(of.parent)) {
+        top = Arc::clone(parent);
+    }
+    identity_sequence_of(txn, &top, column)
+}
+
+fn not_ready(message: String) -> SqlError {
+    SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, message)
+}
+
+fn missing_column(table: &TableDef, column: &str) -> SqlError {
+    SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", table.name))
+}
+
+/// Identity belongs to a whole partition tree: an action names the table at its top, and not
+/// with ONLY.
+fn check_whole_tree(txn: &Txn, table: &TableDef, recurse: bool, action: &str) -> SqlResult<()> {
+    let refused = |what: &str| SqlError::new(code::INVALID_TABLE_DEFINITION, format!("cannot {action} {what}"));
+    if !recurse && txn.catalog().is_partitioned(table.oid) {
+        return Err(refused("of only the partitioned table").with_hint("Do not specify the ONLY keyword."));
+    }
+    if txn.catalog().partition_of(table.oid).is_some() {
+        return Err(refused("of a partition"));
+    }
+    Ok(())
+}
+
+/// Applies `change` to column `column` of table `oid`, then to that of its partitions, and
+/// theirs.
+fn change_tree(txn: &mut Txn, oid: Oid, column: &str, change: &dyn Fn(&TableDef, &mut ColumnDef) -> SqlResult<()>) -> SqlResult<()> {
+    let mut todo = vec![oid];
+    while let Some(oid) = todo.pop() {
+        let Some(table) = txn.catalog().table_by_oid(oid).cloned() else { continue };
+        let slot = table.column_index(column).ok_or_else(|| missing_column(&table, column))?;
+        let mut def = (*table).clone();
+        change(&table, &mut def.columns[slot])?;
+        txn.catalog_mut().replace_table(&table.qualified(), def);
+        // Popped in the order Postgres visits them.
+        todo.extend(txn.catalog().partitions(oid).iter().rev().map(|(t, _)| t.oid));
+    }
+    Ok(())
+}
+
+fn add_identity(table: &TableDef, col: &mut ColumnDef, identity: Identity, default: &ir::Expr) -> SqlResult<()> {
+    let of = format!("column \"{}\" of relation \"{}\"", col.name, table.name);
+    if !col.not_null {
+        return Err(not_ready(format!("{of} must be declared NOT NULL before identity can be added")));
+    }
+    if !col.not_null_validated {
+        let name = crate::inherit::not_null_name(table, col);
+        return Err(not_ready(format!("incompatible NOT VALID constraint \"{name}\" on relation \"{}\"", table.name))
+            .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+    }
+    if col.identity.is_some() {
+        return Err(not_ready(format!("{of} is already an identity column")));
+    }
+    if col.generated.is_some() || col.default.as_ref().is_some_and(|d| *d != ir::Expr::Literal(ir::Literal::Null)) {
+        return Err(not_ready(format!("{of} already has a default value")));
+    }
+    col.identity = Some(identity);
+    col.default = Some(default.clone());
+    Ok(())
+}
+
+fn check_identity(table: &TableDef, col: &ColumnDef) -> SqlResult<()> {
+    if col.identity.is_some() {
+        return Ok(());
+    }
+    Err(not_ready(format!("column \"{}\" of relation \"{}\" is not an identity column", col.name, table.name)))
+}
+
+/// Takes the identity of `column` from table `oid` and its partitions; the sequence stays.
+/// A partition whose column has none is an error, as in Postgres (a partitioned table attached
+/// to one with an identity column gets the identity, its own partitions do not).
+pub(crate) fn remove_identity(txn: &mut Txn, oid: Oid, column: &str) -> SqlResult<()> {
+    change_tree(txn, oid, column, &|table, col| {
+        check_identity(table, col)?;
+        col.identity = None;
+        col.default = None;
+        Ok(())
+    })
+}
+
+/// After ALTER TABLE ... ADD COLUMN on partitioned table `oid`: its partitions' new column,
+/// which already draws from the same sequence, is an identity column like the table's.
+pub(crate) fn share_new_identity(txn: &mut Txn, oid: Oid, column: &str) {
+    let Some(identity) = txn.catalog().table_by_oid(oid).and_then(|t| t.column(column)?.identity) else { return };
+    for part in txn.catalog().partition_descendants(oid) {
+        let mut def = (*part).clone();
+        if let Some(slot) = def.column_index(column) {
+            def.columns[slot].identity = Some(identity);
+            txn.catalog_mut().replace_table(&part.qualified(), def);
+        }
+    }
+}
+
+/// Runs an identity action of ALTER TABLE, on the table and its partitions; false for any
+/// other action. `recurse`: without ONLY.
+pub(crate) fn alter_identity(
+    txn: &mut Txn,
+    table: &TableDef,
+    action: &ir::AlterTableAction,
+    recurse: bool,
+    state: &StatementState,
+) -> SqlResult<bool> {
+    let kind = |always: bool| if always { Identity::Always } else { Identity::ByDefault };
     match action {
-        ir::AlterTableAction::AddIdentity { always, options, .. } => {
-            if !col.not_null {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("column \"{column}\" of relation \"{tname}\" must be declared NOT NULL before identity can be added"),
-                ));
-            }
-            if col.identity.is_some() {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("column \"{column}\" of relation \"{tname}\" is already an identity column"),
-                ));
-            }
-            if col.default.is_some() {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("column \"{column}\" of relation \"{tname}\" already has a default value"),
-                ));
-            }
+        // The sequence is made or changed first, so its errors come first.
+        ir::AlterTableAction::AddIdentity { column, always, options } => {
+            let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
             let mut taken = Vec::new();
-            let mut seq = crate::bind::ddl::identity_sequence(txn.catalog(), &table.schema, tname, column, &col.ty, options, &mut taken)?;
+            let mut seq =
+                crate::bind::ddl::identity_sequence(txn.catalog(), &table.schema, &table.name, column, &col.ty, options, &mut taken)?;
+            check_whole_tree(txn, table, recurse, "add identity to a column")?;
+            let default = crate::bind::ddl::nextval_default(&table.schema, &seq.name);
+            change_tree(txn, table.oid, column, &|t, c| add_identity(t, c, kind(*always), &default))?;
             seq.oid = txn.catalog_mut().alloc_oid();
-            def.columns[slot].identity = Some(if *always { Identity::Always } else { Identity::ByDefault });
-            def.columns[slot].default = Some(crate::bind::ddl::nextval_default(&table.schema, &seq.name));
             txn.catalog_mut().create_sequence(seq)?;
         }
-        ir::AlterTableAction::SetIdentity { always, options, .. } => {
-            if col.identity.is_none() {
-                return Err(not_identity());
-            }
-            if let Some(a) = always {
-                def.columns[slot].identity = Some(if *a { Identity::Always } else { Identity::ByDefault });
-            }
-            if let Some(seq) = identity_sequence_of(txn, table, column) {
+        ir::AlterTableAction::SetIdentity { column, always, options } => {
+            let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
+            if col.identity.is_some()
+                && let Some(seq) = shared_identity_sequence(txn, table, column)
+            {
                 let mut new = (*seq).clone();
                 let restart = crate::sequences::apply_options(txn.catalog(), &mut new, options, false)?;
                 if restart.is_none() {
                     crate::sequences::check_restart(&new, txn.database().sequence_state(&seq).0)?;
                 }
+                check_whole_tree(txn, table, recurse, "change identity column")?;
                 if let Some(at) = restart {
                     txn.restart_sequence(&new, Some(at));
                 }
                 txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), new);
             }
-        }
-        ir::AlterTableAction::DropIdentity { if_exists, .. } => {
-            if col.identity.is_none() {
-                return if *if_exists { Ok(true) } else { Err(not_identity()) };
+            check_whole_tree(txn, table, recurse, "change identity column")?;
+            check_identity(table, col)?;
+            if let Some(a) = always {
+                change_tree(txn, table.oid, column, &|t, c| {
+                    check_identity(t, c)?;
+                    c.identity = Some(kind(*a));
+                    Ok(())
+                })?;
             }
-            def.columns[slot].identity = None;
-            def.columns[slot].default = None;
-            if let Some(seq) = identity_sequence_of(txn, table, column) {
+        }
+        ir::AlterTableAction::DropIdentity { column, if_exists } => {
+            check_whole_tree(txn, table, recurse, "drop identity from a column")?;
+            let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
+            if col.identity.is_none() && *if_exists {
+                state.notices.borrow_mut().push(Notice {
+                    severity: "NOTICE",
+                    code: "00000",
+                    message: format!("column \"{column}\" of relation \"{}\" is not an identity column, skipping", table.name),
+                });
+                return Ok(true);
+            }
+            let seq = identity_sequence_of(txn, table, column);
+            remove_identity(txn, table.oid, column)?;
+            if let Some(seq) = seq {
                 txn.catalog_mut().drop_sequence(&QualName::new(&seq.schema, &seq.name));
             }
         }
         _ => return Ok(false),
     }
-    txn.catalog_mut().replace_table(&table.qualified(), def);
     Ok(true)
 }
 

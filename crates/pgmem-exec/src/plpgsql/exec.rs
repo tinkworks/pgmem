@@ -6,6 +6,7 @@ use super::parse::{Block, Decl, Query, Raise, Stmt};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::session::Notice;
+use pgmem_parse::token_sql;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -120,7 +121,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 continue;
             }
             for t in &toks[start..i] {
-                out.push_str(&t.to_string());
+                out.push_str(&token_sql(t));
             }
             let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
             let next = |o: usize| sig.get(k + o).map(|&j| &toks[j]);
@@ -142,7 +143,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                         // `row.field`.
                         Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) => {
                             let Some(Token::Word(f)) = next(2) else {
-                                out.push_str(&toks[i].to_string());
+                                out.push_str(&token_sql(&toks[i]));
                                 continue;
                             };
                             let field = if f.quote_style.is_some() { f.value.clone() } else { f.value.to_lowercase() };
@@ -172,10 +173,10 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                             let s = param(name, v.ty.clone(), v.value.clone(), &mut types, &mut values);
                             out.push_str(&s);
                         }
-                        _ => out.push_str(&toks[i].to_string()),
+                        _ => out.push_str(&token_sql(&toks[i])),
                     }
                 }
-                t => out.push_str(&t.to_string()),
+                t => out.push_str(&token_sql(t)),
             }
         }
         Ok((out, types, values))

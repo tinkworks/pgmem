@@ -552,6 +552,13 @@ pub(crate) fn alter(
             return Ok(current.clone());
         }
     }
+    if let A::AddColumn { column, .. } = action
+        && !only
+        && column.constraints.iter().any(|c| matches!(c.kind, ir::ColumnConstraintKind::Identity { .. }))
+        && !txn.catalog().inherit_children(table.oid).is_empty()
+    {
+        return Err(table_def_error("cannot recursively add identity column to table that has child tables"));
+    }
     check_inherited(txn.catalog(), &table, action)?;
     let has_children = !txn.catalog().inherit_children(table.oid).is_empty() || !txn.catalog().partitions(table.oid).is_empty();
     if only {

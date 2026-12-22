@@ -64,7 +64,11 @@ pub fn composite_fields(oid: u32) -> Vec<Field> {
 /// search_path changes do not alter what a stored expression refers to; pgmem's IR keeps type
 /// names, so canonicalize them when a statement's expressions are about to be stored.
 pub(crate) fn canonicalize_type_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
-    stmt.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+    stmt.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Type(ty) = leaf {
+            canonicalize_type_name(ty, catalog);
+        }
+    });
 }
 
 pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
@@ -75,6 +79,20 @@ fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
     let Ok((resolved, _)) = crate::bind::resolve_type_name(catalog, ty) else { return };
     let Some(schema) = user_type_schema(catalog, &resolved) else { return };
     ty.schema = Some(schema);
+}
+
+/// A type name that resolves to `ty` whatever the search path; `None` when there is none.
+pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::TypeName> {
+    let element = match ty {
+        Type::Array(elem) => elem,
+        other => other,
+    };
+    let name = pgmem_ir::TypeName {
+        array_dims: usize::from(matches!(ty, Type::Array(_))),
+        schema: user_type_schema(catalog, element),
+        ..pgmem_ir::TypeName::simple(if *element == Type::Char { "\"char\"".to_owned() } else { element.typname() })
+    };
+    crate::bind::resolve_type_name(catalog, &name).is_ok_and(|(t, _)| t == *ty).then_some(name)
 }
 
 /// The schema owning a user type or a table's row type (through arrays).

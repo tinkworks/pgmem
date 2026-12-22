@@ -1393,6 +1393,9 @@ fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult
     if from == to {
         return Ok(rel);
     }
+    for (n, (_, t)) in from.iter().zip(to).enumerate().filter(|(_, (f, _))| **f == Type::Unknown) {
+        b.note_column_constants(&rel, n, t);
+    }
     // VALUES rows can be coerced in place (so literals are parsed into the right type).
     if let Rel::Values { rows } = rel {
         let rows = rows

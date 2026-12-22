@@ -247,7 +247,7 @@ pub(crate) struct RawFunction {
     language: Option<String>,
     body: Option<String>,
     /// `RETURN expr` (SQL-standard body).
-    return_expr: Option<sq::Expr>,
+    return_expr: Option<String>,
     /// `BEGIN ATOMIC ... END`.
     atomic: bool,
     attrs: Attrs,
@@ -269,7 +269,7 @@ pub(crate) struct RawTrigger {
     update: Option<Vec<sq::Ident>>,
     table: sq::ObjectName,
     for_each_row: bool,
-    when: Option<sq::Expr>,
+    when: Option<String>,
     function: sq::ObjectName,
     args: Vec<String>,
 }
@@ -526,6 +526,13 @@ fn create_function(p: &mut Parser, or_replace: bool, procedure: bool) -> Result<
     Ok(f)
 }
 
+/// Parses an expression and returns its text.
+fn expr_text(p: &mut Parser) -> Result<String, ParserError> {
+    let start = p.index();
+    p.parse_expr()?;
+    Ok((start..p.index()).map(|i| crate::tokens::token_sql(&p.token_at(i).token)).collect())
+}
+
 fn function_options(p: &mut Parser, f: &mut RawFunction) -> Result<(), ParserError> {
     while !at_end(p) {
         if eat(p, "LANGUAGE") {
@@ -543,7 +550,7 @@ fn function_options(p: &mut Parser, f: &mut RawFunction) -> Result<(), ParserErr
                 string(p)?;
             }
         } else if eat(p, "RETURN") {
-            f.return_expr = Some(p.parse_expr()?);
+            f.return_expr = Some(expr_text(p)?);
         } else if word_at(p, 0, "BEGIN") && word_at(p, 1, "ATOMIC") {
             // SQL-standard body: statements up to the matching END.
             p.next_token();
@@ -559,7 +566,7 @@ fn function_options(p: &mut Parser, f: &mut RawFunction) -> Result<(), ParserErr
                     Token::Word(w) if w.value.eq_ignore_ascii_case("end") => depth -= 1,
                     _ => {}
                 }
-                text.push_str(&t.token.to_string());
+                text.push_str(&crate::tokens::token_sql(&t.token));
                 text.push(' ');
             }
             f.body = Some(text);
@@ -746,7 +753,7 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
             }
         } else if eat(p, "WHEN") {
             p.expect_token(&Token::LParen)?;
-            t.when = Some(p.parse_expr()?);
+            t.when = Some(expr_text(p)?);
             p.expect_token(&Token::RParen)?;
         } else {
             break;
@@ -881,7 +888,7 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                 update: t.update.map(|cols| cols.iter().map(ident).collect()),
                 table: object_name(&t.table)?,
                 for_each_row: t.for_each_row,
-                when: t.when.map(|e| e.to_string()),
+                when: t.when,
                 function: object_name(&t.function)?,
                 args: t.args,
             }))

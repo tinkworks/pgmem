@@ -53,6 +53,7 @@ pub(crate) enum Utility {
     AlterColumn {
         table: sqlparser::ast::ObjectName,
         if_exists: bool,
+        only: bool,
         column: sqlparser::ast::Ident,
         action: ColumnAction,
     },
@@ -116,7 +117,8 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
             options: Box::new(lower_seq_options(options)?),
             rename_to: rename_to.as_ref().map(crate::ident),
         },
-        Utility::AlterColumn { table, if_exists, column, action } => {
+        Utility::AlterColumn { table, if_exists, only, column, action } => {
+            let only = only && matches!(action, ColumnAction::SetIdentity { .. } | ColumnAction::DropIdentity { .. });
             let column = crate::ident(&column);
             let action = match action {
                 ColumnAction::SetIdentity { always, options } => {
@@ -126,12 +128,7 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
                 ColumnAction::SetExpression(e) => pgmem_ir::AlterTableAction::SetExpression { column, expr: crate::expr::lower_expr(e)? },
                 ColumnAction::DropExpression { if_exists } => pgmem_ir::AlterTableAction::DropExpression { column, if_exists },
             };
-            Statement::AlterTable(Box::new(pgmem_ir::AlterTable {
-                name: object_name(&table)?,
-                if_exists,
-                only: false,
-                actions: vec![action],
-            }))
+            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { name: object_name(&table)?, if_exists, only, actions: vec![action] }))
         }
         Utility::AttachIndex { index, partition } => {
             Statement::AttachIndexPartition { index: object_name(&index)?, partition: object_name(&partition)? }
@@ -665,7 +662,7 @@ fn alter_column_ahead(p: &Parser) -> bool {
 
 fn alter_column(p: &mut Parser) -> Result<Utility, ParserError> {
     let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let _ = eat_word(p, "ONLY");
+    let only = eat_word(p, "ONLY");
     let table = p.parse_object_name(false)?;
     let _ = eat_word(p, "ALTER");
     let _ = eat_word(p, "COLUMN");
@@ -717,7 +714,7 @@ fn alter_column(p: &mut Parser) -> Result<Utility, ParserError> {
     if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
         return p.expected("end of statement", p.peek_token());
     }
-    Ok(Utility::AlterColumn { table, if_exists, column, action })
+    Ok(Utility::AlterColumn { table, if_exists, only, column, action })
 }
 
 /// The token index after `ALTER TABLE [IF EXISTS] [ONLY] name`.

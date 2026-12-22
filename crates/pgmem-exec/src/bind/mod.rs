@@ -375,6 +375,12 @@ pub struct Binder<'a> {
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
+    /// While binding a column's default or generation expression, which may never run: a
+    /// constant its conversion rejects stays unconverted, so the error comes with the row
+    /// that needs the value (see [`Binder::deferring_conversions`]).
+    defer_conversions: Cell<bool>,
+    /// Set to learn which types an expression's string constants are read as.
+    pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
 }
 
 impl<'a> Binder<'a> {
@@ -393,6 +399,8 @@ impl<'a> Binder<'a> {
             rls_lock_next: Cell::new(false),
             rel_pins: RefCell::new(Vec::new()),
             function_use: RefCell::new(Vec::new()),
+            defer_conversions: Cell::new(false),
+            constant_types: None,
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
@@ -588,6 +596,21 @@ impl<'a> Binder<'a> {
         let r = f();
         self.quiet.set(self.quiet.get() - 1);
         r
+    }
+
+    /// Runs `f` with a constant's failing conversion (`100000` to `smallint`, a string longer
+    /// than `varchar(20)`) left in the expression, to fail when it is evaluated. Postgres
+    /// converts a column's default when a row takes it, not when a statement names the table.
+    pub(crate) fn deferring_conversions<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.defer_conversions.replace(true);
+        let r = f();
+        self.defer_conversions.set(before);
+        r
+    }
+
+    /// The text of a string constant that is read as `ty`.
+    fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
+        self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
     }
 
     pub fn fresh_id(&self) -> usize {
