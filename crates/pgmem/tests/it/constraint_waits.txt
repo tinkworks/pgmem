@@ -2514,6 +2514,129 @@ y: COMMIT
 s: SELECT * FROM p ORDER BY id
 > s: (1, 0) (2, 2) 2
 
+# foreign key: COMMIT after the statement_timeout of the statement before it, and waiting for longer
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (p int REFERENCES p DEFERRABLE INITIALLY DEFERRED); INSERT INTO p VALUES (1)
+> s: 0 0 1
+d: SET statement_timeout = '500ms'; BEGIN; INSERT INTO c VALUES (1)
+> d: 0 0 1
+a: BEGIN; DELETE FROM p
+> a: 0 1
+s: SELECT pg_sleep(0.6)
+> s: () 1
+d: COMMIT
+> d waits
+s: SELECT pg_sleep(0.6)
+> s: () 1
+a: ROLLBACK
+> a: 0
+> d: 0
+s: SELECT * FROM c
+> s: (1) 1
+
+# foreign key: the commit of a single statement, and of a batch, waits for longer than statement_timeout
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (p int REFERENCES p DEFERRABLE INITIALLY DEFERRED); INSERT INTO p VALUES (1)
+> s: 0 0 1
+d: SET statement_timeout = '500ms'
+> d: 0
+a: BEGIN; DELETE FROM p
+> a: 0 1
+d: INSERT INTO c VALUES (1)
+> d waits
+e: SET statement_timeout = '500ms'
+> e: 0
+e: INSERT INTO c VALUES (1); SELECT 1
+> e waits
+s: SELECT pg_sleep(0.6)
+> s: () 1
+a: ROLLBACK
+> a: 0
+> d: 1
+> e: 1 (1) 1
+s: SELECT * FROM c
+> s: (1) (1) 2
+
+# foreign key: COMMIT waits for as long as the transaction's own lock_timeout
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (p int REFERENCES p DEFERRABLE INITIALLY DEFERRED); INSERT INTO p VALUES (1)
+> s: 0 0 1
+d: BEGIN; INSERT INTO c VALUES (1); SET LOCAL lock_timeout = '500ms'
+> d: 0 1 0
+a: BEGIN; DELETE FROM p
+> a: 0 1
+d: COMMIT
+> d waits
+d...
+> d: ERROR 55P03 canceling statement due to lock timeout
+a: ROLLBACK
+> a: 0
+s: SELECT * FROM c
+> s: 0
+
+# exclusion: SET CONSTRAINTS after the statement_timeout of the statement before it
+s: CREATE TABLE x (r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED)
+> s: 0
+a: BEGIN; INSERT INTO x VALUES ('[1,5)')
+> a: 0 1
+d: SET statement_timeout = '2s'; BEGIN; INSERT INTO x VALUES ('[3,8)')
+> d: 0 0 1
+s: SELECT pg_sleep(2.1)
+> s: () 1
+d: SET CONSTRAINTS ALL IMMEDIATE
+> d waits
+a: ROLLBACK
+> a: 0
+> d: 0
+d: COMMIT
+> d: 0
+
+# exclusion: SET CONSTRAINTS has one statement_timeout for all its checks
+s: CREATE TABLE x (r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED); CREATE TABLE y (r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED)
+> s: 0 0
+a: BEGIN; INSERT INTO x VALUES ('[1,5)')
+> a: 0 1
+b: BEGIN; INSERT INTO y VALUES ('[1,5)')
+> b: 0 1
+d: SET statement_timeout = '2s'; BEGIN; INSERT INTO x VALUES ('[3,8)'); INSERT INTO y VALUES ('[3,8)')
+> d: 0 0 1 1
+d: SET CONSTRAINTS ALL IMMEDIATE
+> d waits
+s: SELECT pg_sleep(1.2)
+> s: () 1
+a: ROLLBACK
+> a: 0
+s: SELECT pg_sleep(1.2)
+> d: ERROR 57014 canceling statement due to statement timeout
+> s: () 1
+b: ROLLBACK
+> b: 0
+
+# exclusion: a cancel request to a session that is idle after SET CONSTRAINTS cancels nothing
+s: CREATE TABLE x (r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED); CREATE TABLE u (n int); INSERT INTO u VALUES (0); CREATE TABLE pids (pid int)
+> s: 0 0 1 0
+d: INSERT INTO pids SELECT pg_backend_pid()
+> d: 1
+a: BEGIN; INSERT INTO x VALUES ('[1,5)')
+> a: 0 1
+d: BEGIN; INSERT INTO x VALUES ('[3,8)')
+> d: 0 1
+d: SET CONSTRAINTS ALL IMMEDIATE
+> d waits
+a: ROLLBACK
+> a: 0
+> d: 0
+s: SELECT pg_cancel_backend(pid) FROM pids
+> s: (t) 1
+a: BEGIN; UPDATE u SET n = 1
+> a: 0 1
+d: UPDATE u SET n = n + 10
+> d waits
+a: COMMIT
+> a: 0
+> d: 1
+d: COMMIT
+> d: 0
+s: SELECT * FROM u
+> s: (11) 1
+
 # MERGE RETURNING after a concurrent update
 s: CREATE TABLE u (k int PRIMARY KEY, n int); INSERT INTO u VALUES (1, 0), (2, 0)
 > s: 0 2

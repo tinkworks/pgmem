@@ -495,6 +495,7 @@ impl Session {
             return Ok(());
         }
         self.implicit_block = false;
+        self.limit_commit_waits();
         // The batch's SETs are part of its implicit transaction, even when nothing else
         // started one.
         self.end_transaction_settings(!failed);
@@ -539,6 +540,7 @@ impl Session {
         if !std::mem::take(&mut self.pipeline) {
             return Ok(());
         }
+        self.limit_commit_waits();
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
@@ -794,6 +796,7 @@ impl Session {
         match result {
             Ok(r) => {
                 if implicit && !self.implicit_block && !self.pipeline {
+                    self.limit_commit_waits();
                     if let Some(txn) = self.txn.take() {
                         self.status = TxStatus::Idle;
                         self.finish_txn(txn, true)?;
@@ -877,6 +880,16 @@ impl Session {
             lock_timeout: ms("lock_timeout").map(Duration::from_millis),
             deadlock_timeout: Duration::from_millis(ms("deadlock_timeout").unwrap_or(1000)),
             statement_deadline: ms("statement_timeout").map(|t| Instant::now() + Duration::from_millis(t)),
+        }
+    }
+
+    /// Sets how long the checks at the commit may wait: `lock_timeout` as it is in the ending
+    /// transaction (call this before its `SET LOCAL`s are undone), and no `statement_timeout`,
+    /// which Postgres switches off before it commits (`finish_xact_command`).
+    fn limit_commit_waits(&mut self) {
+        let limits = WaitLimits { statement_deadline: None, ..self.wait_limits() };
+        if let Some(txn) = self.txn.as_mut() {
+            txn.set_wait_limits(limits);
         }
     }
 
@@ -1221,6 +1234,7 @@ impl Session {
     /// the one that ended.
     fn end_block(&mut self, commit: bool, chain: bool) -> SqlResult<QueryResult> {
         let name = if commit { "COMMIT" } else { "ROLLBACK" };
+        self.limit_commit_waits();
         let Some(txn) = self.txn.take() else {
             if chain {
                 return Err(SqlError::new(

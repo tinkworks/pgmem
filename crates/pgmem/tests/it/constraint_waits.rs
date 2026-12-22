@@ -288,3 +288,31 @@ fn a_check_that_keeps_starting_over_can_be_cancelled_and_times_out() {
         assert_eq!(h.outcome(), timed_out, "{name}");
     }
 }
+
+/// The extended protocol commits a statement outside a block at Sync: its checks, too, may wait
+/// for longer than `statement_timeout`.
+#[test]
+fn a_commit_at_sync_waits_for_longer_than_statement_timeout() {
+    let db = TestDb::new();
+    let (mut a, mut d) = (db.connect(), db.connect());
+    a.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TABLE c (p int REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .expect("tables");
+    let pid: i32 = d.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
+    d.batch_execute("SET statement_timeout = '500ms'").expect("timeout");
+    let mut txn = a.transaction().expect("begin");
+    txn.execute("DELETE FROM p", &[]).expect("delete");
+    let d = std::thread::spawn(move || d.execute("INSERT INTO c VALUES (1)", &[]).map_err(|e| (sqlstate(&e), message(&e))));
+    let start = Instant::now();
+    let waits = "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted";
+    while txn.query_one(waits, &[&pid]).expect("pg_locks").get::<_, i64>(0) == 0 {
+        assert!(!d.is_finished(), "d did not wait: {:?}", d.join());
+        assert!(start.elapsed() < SETTLED, "d neither returned nor waited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    txn.query_one("SELECT pg_sleep(0.6)", &[]).expect("sleep");
+    txn.rollback().expect("rollback");
+    assert_eq!(d.join().expect("d"), Ok(1));
+}

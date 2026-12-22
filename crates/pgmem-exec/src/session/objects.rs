@@ -576,6 +576,7 @@ impl Session {
     }
 
     /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.
+    /// The caller has set how long all of them together may wait ([`Txn::set_wait_limits`]).
     fn check_constraints(&self, txn: &mut Txn, checks: Vec<(pgmem_catalog::Oid, String)>) -> SqlResult<()> {
         if checks.is_empty() {
             return Ok(());
@@ -597,6 +598,8 @@ impl Session {
         if entered {
             txn.leave_snapshot();
         }
+        // A check may have started over: a later cancel request is not for it.
+        txn.end_restartable();
         result
     }
 
@@ -692,6 +695,7 @@ impl Session {
                 due
             };
             if let Some(mut txn) = self.txn.take() {
+                txn.set_wait_limits(self.wait_limits());
                 let result = self.check_constraints(&mut txn, due);
                 self.txn = Some(txn);
                 result?;
