@@ -743,7 +743,7 @@ impl Session {
             }
             return result;
         }
-        if self.status == TxStatus::Failed {
+        if self.status == TxStatus::Failed && !matches!(stmt, Statement::Empty) {
             return Err(SqlError::new(
                 code::IN_FAILED_SQL_TRANSACTION,
                 "current transaction is aborted, commands ignored until end of transaction block",

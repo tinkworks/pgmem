@@ -67,6 +67,11 @@ fn run(c: &mut Client, sql: &str) -> String {
         }
         Err(e) => {
             let Some(d) = e.as_db_error() else { return format!("connection error: {e}") };
+            // PostgreSQL reports an error before it frees the transaction's locks. It has done
+            // so when it answers again.
+            if let Err(e) = c.simple_query("") {
+                return format!("connection error after {d}: {e}");
+            }
             let mut out = format!("ERROR {} {}", d.code().code(), d.message());
             // A deadlock's detail names processes and transactions.
             if let Some(detail) = d.detail().filter(|_| d.code().code() != "40P01") {
@@ -96,26 +101,31 @@ fn replay(lines: &[&str]) -> String {
             s.sql.send(sql.to_owned()).expect("send");
             s.running = true;
         }
-        let stepped = line.split_once(": ").map(|(name, _)| name);
+        // The session of this step first: what it did may let the others go on.
+        let stepped = to_return.or_else(|| line.split_once(": ").map(|(name, _)| name));
         let start = Instant::now();
-        for (name, s) in sessions.iter_mut().filter(|(_, s)| s.running) {
+        let mut running: Vec<_> = sessions.iter_mut().filter(|(_, s)| s.running).collect();
+        running.sort_by_key(|(name, _)| stepped != Some(**name));
+        let mut results = BTreeMap::new();
+        for (name, s) in running {
             loop {
                 if let Ok(result) = s.done.recv_timeout(Duration::from_millis(2)) {
                     s.running = false;
-                    let _ = writeln!(out, "> {name}: {result}");
+                    results.insert(*name, format!("> {name}: {result}\n"));
                     break;
                 }
                 let waits: i64 =
                     observer.query_one("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", &[&s.pid]).expect("pg_locks").get(0);
                 if waits > 0 && to_return != Some(*name) {
                     if stepped == Some(*name) {
-                        let _ = writeln!(out, "> {name} waits");
+                        results.insert(*name, format!("> {name} waits\n"));
                     }
                     break;
                 }
                 assert!(start.elapsed() < SETTLED, "{name} neither returned nor waited\n{out}");
             }
         }
+        out.extend(results.into_values());
     }
     let waiting: Vec<_> = sessions.iter().filter(|(_, s)| s.running).map(|(n, _)| n).collect();
     assert!(waiting.is_empty(), "{waiting:?} still waiting at the end of\n{out}");

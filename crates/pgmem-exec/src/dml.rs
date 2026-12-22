@@ -533,6 +533,7 @@ fn referential_actions_from(
                 _ => RowLockMode::NoKeyUpdate,
             };
             let read_committed = txn.isolation() == Isolation::ReadCommitted;
+            let changes = !matches!(action, FkAction::NoAction | FkAction::Restrict);
             'lock: while !found.is_empty() {
                 for (id, _) in &found {
                     if !txn.lock_found(child.oid, *id, mode)? {
@@ -542,12 +543,14 @@ fn referential_actions_from(
                         found = referencing(txn);
                         continue 'lock;
                     }
+                    if changes {
+                        txn.claim_delete(child.oid, *id);
+                    }
                 }
                 break;
             }
             let referencing = found;
             // An action may not change a row its transaction's snapshot does not show.
-            let changes = !matches!(action, FkAction::NoAction | FkAction::Restrict);
             if changes && !read_committed && referencing.iter().any(|(id, _)| !txn.in_snapshot(child.oid, *id)) {
                 return Err(concurrent_update());
             }
@@ -658,11 +661,16 @@ fn referential_actions_from(
                         new_versions.push(new_row);
                     }
                     if action == FkAction::SetDefault {
-                        // A default with no parent row fails as the parent's update / delete.
+                        // A default with no parent row is the child's error, except when the row
+                        // already had it: then the parent's update or delete fails.
                         let rows: Vec<_> = new_versions.iter().map(|r| (None, r)).collect();
                         let checked = check_foreign_keys(&child, &rows, txn, None, ck);
                         if let Err(e) = checked {
-                            if e.code != code::FOREIGN_KEY_VIOLATION {
+                            let had_it = new_versions.iter().any(|r| {
+                                let k: Vec<Value> = columns.iter().map(|c| r.get(*c).cloned().unwrap_or(Value::Null)).collect();
+                                gone.iter().any(|g| key_equal(g, &k))
+                            });
+                            if e.code != code::FOREIGN_KEY_VIOLATION || !had_it {
                                 return Err(e);
                             }
                             let names: Vec<&str> = ref_columns.iter().map(|c| table.columns[*c].name.as_str()).collect();
@@ -902,6 +910,11 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             if is_partition && !crate::partition::satisfies_constraint(ctx.txn.catalog(), &table, &row, &ctx)? {
                 return Err(crate::partition::constraint_error(&table, &row));
             }
+            // Without a target, DO NOTHING also skips a row an exclusion constraint refuses.
+            let any_conflict = plan.on_conflict.as_ref().is_some_and(|oc| oc.arbiter.is_none());
+            if any_conflict && !inserter.place(&row, &ctx)? {
+                continue;
+            }
             if !plan.returning.is_empty() {
                 let mut current = row.clone();
                 current.extend(system_values(table.oid, None, 0));
@@ -912,11 +925,10 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             pending.push(row.clone());
             effects.push(Effect::Insert(row));
         }
-        let new_rows: Vec<(Option<&Row>, &Row)> = effects
+        let new_rows: Vec<&Row> = effects
             .iter()
             .map(|e| match e {
-                Effect::Insert(row) => (None, row),
-                Effect::Update(_, old, new) => (Some(old), new),
+                Effect::Insert(new) | Effect::Update(_, _, new) => new,
             })
             .collect();
         inserter.finish(&new_rows, &ctx)?;
@@ -1092,20 +1104,25 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             changes.push((id, old, new_row));
         }
     }
-    // The rows are locked before the unique checks, which may wait for another transaction.
+    // Row by row, as Postgres updates them: a row is locked, given up in its old version and
+    // checked in its new one before the next is locked.
     let mut keep = Vec::with_capacity(changes.len());
-    for (id, old, new) in &changes {
-        keep.push(txn.lock_row(table.oid, &table.name, *id, update_lock_mode(&plan.rules, old, new), LockWait::Block)?);
-    }
-    let changes = skip_self_modified(changes, &keep, &mut returning_rows);
     {
         let ctx = EvalCtx::new(txn, params, env, state);
         let mut inserter = Inserter::new(&plan.rules, false);
+        let mut new_rows = Vec::with_capacity(changes.len());
         for (id, old, new) in &changes {
-            inserter.add(Some((*id, old)), new, &ctx)?;
+            let mode = update_lock_mode(&plan.rules, old, new);
+            let locked = ctx.txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
+            keep.push(locked);
+            if locked {
+                inserter.add(Some((*id, old)), new, &ctx)?;
+                new_rows.push(new);
+            }
         }
-        inserter.finish(&changes.iter().map(|(_, old, new)| (Some(old), new)).collect::<Vec<_>>(), &ctx)?;
+        inserter.finish(&new_rows, &ctx)?;
     }
+    let changes = skip_self_modified(changes, &keep, &mut returning_rows);
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
@@ -1175,7 +1192,11 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
     }
     let mut keep = Vec::with_capacity(targets.len());
     for (id, _) in &targets {
-        keep.push(txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?);
+        let locked = txn.lock_row(table.oid, &table.name, *id, RowLockMode::Update, LockWait::Block)?;
+        if locked {
+            txn.claim_delete(table.oid, *id);
+        }
+        keep.push(locked);
     }
     let targets = skip_self_modified(targets, &keep, &mut returning_rows);
     let count = targets.len() as u64;

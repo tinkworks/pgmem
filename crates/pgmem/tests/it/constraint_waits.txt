@@ -533,9 +533,9 @@ a: INSERT INTO u VALUES ('b')
 b: INSERT INTO u VALUES ('a')
 > b waits
 b...
+> a: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(b) already exists.
 > b: ERROR 40P01 deadlock detected
 b: ROLLBACK
-> a: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(b) already exists.
 > b: 0
 a: COMMIT
 > a: 0
@@ -1364,4 +1364,597 @@ b: COMMIT
 a: COMMIT
 > a: 0
 > b: ERROR 23505 duplicate key value violates unique constraint "u_k_key" | Key (k)=(1) already exists.
+
+# a waiting update: the first row's old key is wanted
+s: CREATE TABLE u (k int PRIMARY KEY); INSERT INTO u VALUES (1), (2)
+> s: 0 2
+a: BEGIN; INSERT INTO u VALUES (12)
+> a: 0 1
+b: UPDATE u SET k = k + 10 WHERE k < 10
+> b waits
+c: INSERT INTO u VALUES (1)
+> c waits
+a: ROLLBACK
+> a: 0
+> b: 2
+> c: 1
+s: SELECT * FROM u ORDER BY k
+> s: (1) (11) (12) 3
+
+# a waiting delete: the first row's key is wanted
+s: CREATE TABLE u (k int PRIMARY KEY); INSERT INTO u VALUES (1), (2)
+> s: 0 2
+a: BEGIN; SELECT * FROM u WHERE k = 2 FOR UPDATE
+> a: 0 (2) 1
+b: DELETE FROM u
+> b waits
+c: INSERT INTO u VALUES (1)
+> c waits
+a: COMMIT
+> a: 0
+> b: 2
+> c: 1
+s: SELECT * FROM u ORDER BY k
+> s: (1) 1
+
+# a waiting update frees a key: ON CONFLICT DO NOTHING
+s: CREATE TABLE j (id int PRIMARY KEY, uk text UNIQUE); INSERT INTO j VALUES (1, 'x'), (2, 'y')
+> s: 0 2
+a: BEGIN; SELECT id FROM j WHERE id = 2 FOR UPDATE
+> a: 0 (2) 1
+b: UPDATE j SET uk = NULL
+> b waits
+c: INSERT INTO j VALUES (3, 'x') ON CONFLICT (uk) DO NOTHING
+> c waits
+a: COMMIT
+> a: 0
+> b: 2
+> c: 1
+s: SELECT id, uk FROM j ORDER BY id
+> s: (1, null) (2, null) (3, x) 3
+
+# a waiting delete: ON CONFLICT DO NOTHING on its first row
+s: CREATE TABLE u (k text PRIMARY KEY, n int); INSERT INTO u VALUES ('a', 1), ('b', 1)
+> s: 0 2
+a: BEGIN; UPDATE u SET n = 5 WHERE k = 'b'
+> a: 0 1
+b: DELETE FROM u
+> b waits
+c: INSERT INTO u VALUES ('a', 3) ON CONFLICT (k) DO NOTHING
+> c waits
+a: COMMIT
+> a: 0
+> b: 2
+> c: 1
+s: SELECT * FROM u ORDER BY k
+> s: (a, 3) 1
+
+# a waiting batch upsert: the row it updated first
+s: CREATE TABLE u (k text PRIMARY KEY, n int); INSERT INTO u VALUES ('a', 1)
+> s: 0 1
+a: BEGIN; INSERT INTO u VALUES ('b', 1)
+> a: 0 1
+b: INSERT INTO u VALUES ('a', 2), ('b', 2) ON CONFLICT (k) DO UPDATE SET n = excluded.n
+> b waits
+c: INSERT INTO u VALUES ('a', 3)
+> c waits
+a: COMMIT
+> a: 0
+> b: 2
+> c: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(a) already exists.
+s: SELECT * FROM u ORDER BY k
+> s: (a, 2) (b, 2) 2
+
+# a waiting update: the exclusion constraint of its first row
+s: CREATE TABLE r (id int PRIMARY KEY, d int4range, EXCLUDE USING gist (d WITH &&)); INSERT INTO r VALUES (1, '[1,5)'), (2, '[11,15)')
+> s: 0 2
+a: BEGIN; SELECT id FROM r WHERE id = 2 FOR UPDATE
+> a: 0 (2) 1
+b: UPDATE r SET d = int4range(lower(d) + 100, upper(d) + 100)
+> b waits
+c: INSERT INTO r VALUES (3, '[2,3)')
+> c waits
+a: COMMIT
+> a: 0
+> b: 2
+> c: 1
+s: SELECT * FROM r ORDER BY id
+> s: (1, [101,105)) (2, [111,115)) (3, [2,3)) 3
+
+# an update that waits at its first key has not locked its second row
+s: CREATE TABLE u (k int PRIMARY KEY, n int); INSERT INTO u VALUES (1, 0), (2, 0)
+> s: 0 2
+a: SET deadlock_timeout = '1s'; BEGIN; INSERT INTO u VALUES (11, 0)
+> a: 0 0 1
+b: SET deadlock_timeout = '30s'; UPDATE u SET k = k + 10 WHERE k < 10
+> b waits
+a: UPDATE u SET n = 5 WHERE k = 2
+> a: 1
+a: ROLLBACK
+> a: 0
+> b: 0 2
+s: SELECT * FROM u ORDER BY k
+> s: (11, 0) (12, 0) 2
+
+# a waiting ON CONFLICT DO NOTHING holds its first key
+s: CREATE TABLE u (k text PRIMARY KEY, w text)
+> s: 0
+a: BEGIN; INSERT INTO u VALUES ('a', 'a')
+> a: 0 1
+b: INSERT INTO u VALUES ('x', 'b'), ('a', 'b') ON CONFLICT DO NOTHING
+> b waits
+c: INSERT INTO u VALUES ('x', 'c')
+> c waits
+a: COMMIT
+> a: 0
+> b: 1
+> c: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(x) already exists.
+s: SELECT * FROM u ORDER BY k
+> s: (a, a) (x, b) 2
+
+# ON CONFLICT DO NOTHING that runs again after a wait keeps its first key
+s: CREATE TABLE u (k text PRIMARY KEY, w text)
+> s: 0
+a: BEGIN; INSERT INTO u VALUES ('a', 'a')
+> a: 0 1
+d: BEGIN; INSERT INTO u VALUES ('y', 'd')
+> d: 0 1
+b: INSERT INTO u VALUES ('x', 'b'), ('a', 'b'), ('y', 'b') ON CONFLICT DO NOTHING
+> b waits
+c: INSERT INTO u VALUES ('x', 'c')
+> c waits
+a: COMMIT
+> a: 0
+d: COMMIT
+> b: 1
+> c: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(x) already exists.
+> d: 0
+s: SELECT * FROM u ORDER BY k
+> s: (a, a) (x, b) (y, d) 3
+
+# a waiting insert holds the parent of its first row
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p); INSERT INTO p VALUES (1), (2)
+> s: 0 0 2
+a: BEGIN; DELETE FROM p WHERE id = 2
+> a: 0 1
+b: INSERT INTO c VALUES (1, 1), (2, 2)
+> b waits
+c: DELETE FROM p WHERE id = 1
+> c waits
+a: ROLLBACK
+> a: 0
+> b: 2
+> c: ERROR 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c" | Key (id)=(1) is still referenced from table "c".
+s: SELECT * FROM c ORDER BY id; SELECT * FROM p ORDER BY id
+> s: (1, 1) (2, 2) 2 (1) (2) 2
+
+# repeatable read: a newer row is being deleted, and its deleter inserts the key again
+s: CREATE TABLE u (k text PRIMARY KEY)
+> s: 0
+b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM u
+> b: 0 (0) 1
+s: INSERT INTO u VALUES ('a')
+> s: 1
+a: SET deadlock_timeout = '1s'; BEGIN; DELETE FROM u
+> a: 0 0 1
+b: INSERT INTO u VALUES ('a')
+> b waits
+a: INSERT INTO u VALUES ('a')
+> a: 1
+a: COMMIT
+> a: 0
+> b: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(a) already exists.
+b: ROLLBACK
+> b: 0
+
+# read committed: the same in an insert of several rows
+s: CREATE TABLE u (k text PRIMARY KEY)
+> s: 0
+c: BEGIN; INSERT INTO u VALUES ('first')
+> c: 0 1
+b: INSERT INTO u VALUES ('first'), ('a')
+> b waits
+s: INSERT INTO u VALUES ('a')
+> s: 1
+a: SET deadlock_timeout = '1s'; BEGIN; DELETE FROM u
+> a: 0 0 1
+c: ROLLBACK
+> c: 0
+a: INSERT INTO u VALUES ('a')
+> a: 1
+a: COMMIT
+> a: 0
+> b: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(a) already exists.
+
+# foreign key: a parent locked while it is updated, then deleted by another
+s: CREATE TABLE p (id int PRIMARY KEY, n int); CREATE TABLE c (id int, p int REFERENCES p); INSERT INTO p VALUES (1, 0)
+> s: 0 0 1
+a: BEGIN; UPDATE p SET n = 1
+> a: 0 1
+d: BEGIN; INSERT INTO c VALUES (1, 1)
+> d: 0 1
+a: COMMIT
+> a: 0
+e: DELETE FROM p WHERE id = 1
+> e waits
+d: COMMIT
+> d: 0
+> e: ERROR 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c" | Key (id)=(1) is still referenced from table "c".
+s: SELECT count(*) FROM p; SELECT count(*) FROM c
+> s: (1) 1 (1) 1
+
+# foreign key: a parent locked while it is updated twice, then its key changed
+s: CREATE TABLE p (id int PRIMARY KEY, n int); CREATE TABLE c (id int, p int REFERENCES p); INSERT INTO p VALUES (1, 0)
+> s: 0 0 1
+a: BEGIN; UPDATE p SET n = 1
+> a: 0 1
+d: BEGIN; INSERT INTO c VALUES (1, 1)
+> d: 0 1
+a: UPDATE p SET n = 2
+> a: 1
+a: COMMIT
+> a: 0
+e: UPDATE p SET id = 2
+> e waits
+d: COMMIT
+> d: 0
+> e: ERROR 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c" | Key (id)=(1) is still referenced from table "c".
+s: SELECT * FROM p; SELECT * FROM c
+> s: (1, 2) 1 (1, 1) 1
+
+# foreign key: a parent locked while it is updated, then deleted by the updater
+s: CREATE TABLE p (id int PRIMARY KEY, n int); CREATE TABLE c (id int, p int REFERENCES p); INSERT INTO p VALUES (1, 0)
+> s: 0 0 1
+a: BEGIN; UPDATE p SET n = 1
+> a: 0 1
+d: BEGIN; INSERT INTO c VALUES (1, 1)
+> d: 0 1
+a: DELETE FROM p
+> a waits
+d: COMMIT
+> a: ERROR 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c" | Key (id)=(1) is still referenced from table "c".
+> d: 0
+a: ROLLBACK
+> a: 0
+s: SELECT * FROM p; SELECT * FROM c
+> s: (1, 0) 1 (1, 1) 1
+
+# foreign key: two transactions with children update the parent
+s: CREATE TABLE p (id int PRIMARY KEY, n int); CREATE TABLE c (id int, p int REFERENCES p); INSERT INTO p VALUES (1, 0)
+> s: 0 0 1
+a: SET deadlock_timeout = '1s'; BEGIN; INSERT INTO c VALUES (1, 1)
+> a: 0 0 1
+b: BEGIN; INSERT INTO c VALUES (2, 1)
+> b: 0 1
+a: UPDATE p SET n = n + 1
+> a: 1
+b: UPDATE p SET n = n + 1
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+b: COMMIT
+> b: 0
+s: SELECT * FROM p
+> s: (1, 2) 1
+
+# foreign key: a table that references itself
+s: CREATE TABLE t (id int PRIMARY KEY, up int REFERENCES t); INSERT INTO t VALUES (1, NULL)
+> s: 0 1
+a: BEGIN; DELETE FROM t WHERE id = 1
+> a: 0 1
+b: INSERT INTO t VALUES (2, 1)
+> b waits
+c: INSERT INTO t VALUES (3, 4), (4, 3)
+> c: 2
+a: COMMIT
+> a: 0
+> b: ERROR 23503 insert or update on table "t" violates foreign key constraint "t_up_fkey" | Key (up)=(1) is not present in table "t".
+s: SELECT * FROM t ORDER BY id
+> s: (3, 4) (4, 3) 2
+
+# foreign key: SET DEFAULT onto a parent that is being deleted
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (id int, p int DEFAULT 0 REFERENCES p ON DELETE SET DEFAULT); INSERT INTO p VALUES (0), (1); INSERT INTO c VALUES (1, 1)
+> s: 0 0 2 1
+a: BEGIN; DELETE FROM p WHERE id = 0
+> a: 0 1
+b: DELETE FROM p WHERE id = 1
+> b waits
+a: COMMIT
+> a: 0
+> b: ERROR 23503 insert or update on table "c" violates foreign key constraint "c_p_fkey" | Key (p)=(0) is not present in table "p".
+s: SELECT * FROM p; SELECT * FROM c
+> s: (1) 1 (1, 1) 1
+
+# exclusion: ON CONFLICT DO NOTHING against an insert that commits
+s: CREATE TABLE r (d int4range, EXCLUDE USING gist (d WITH &&))
+> s: 0
+a: BEGIN; INSERT INTO r VALUES ('[1,5)')
+> a: 0 1
+b: INSERT INTO r VALUES ('[2,3)') ON CONFLICT DO NOTHING
+> b waits
+a: COMMIT
+> a: 0
+> b: 0
+s: SELECT * FROM r
+> s: ([1,5)) 1
+
+# exclusion: ON CONFLICT DO NOTHING against a delete that commits
+s: CREATE TABLE r (d int4range, EXCLUDE USING gist (d WITH &&)); INSERT INTO r VALUES ('[1,5)')
+> s: 0 1
+a: BEGIN; DELETE FROM r
+> a: 0 1
+b: INSERT INTO r VALUES ('[2,3)') ON CONFLICT DO NOTHING
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT * FROM r
+> s: ([2,3)) 1
+
+# exclusion: ON CONFLICT DO NOTHING against an insert that rolls back
+s: CREATE TABLE r (d int4range, EXCLUDE USING gist (d WITH &&))
+> s: 0
+a: BEGIN; INSERT INTO r VALUES ('[1,5)')
+> a: 0 1
+b: INSERT INTO r VALUES ('[2,3)') ON CONFLICT DO NOTHING
+> b waits
+a: ROLLBACK
+> a: 0
+> b: 1
+s: SELECT * FROM r
+> s: ([2,3)) 1
+
+# exclusion: an update that conflicts with a later row of its own
+s: CREATE TABLE r (id int PRIMARY KEY, d int4range, EXCLUDE USING gist (d WITH &&)); INSERT INTO r VALUES (1, '[1,5)'), (2, '[5,9)')
+> s: 0 2
+a: UPDATE r SET d = int4range(lower(d) + 2, upper(d) + 2)
+> a: ERROR 23P01 conflicting key value violates exclusion constraint "r_d_excl" | Key (d)=([3,7)) conflicts with existing key (d)=([5,9)).
+a: UPDATE r SET d = int4range(lower(d) - 1, upper(d) - 1)
+> a: 2
+s: SELECT * FROM r ORDER BY id
+> s: (1, [0,4)) (2, [4,8)) 2
+
+# partition: through the parent against the leaf
+s: CREATE TABLE p (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+> s: 0 0
+a: BEGIN; INSERT INTO p VALUES (1)
+> a: 0 1
+b: INSERT INTO p1 VALUES (1)
+> b waits
+a: COMMIT
+> a: 0
+> b: ERROR 23505 duplicate key value violates unique constraint "p1_pkey" | Key (k)=(1) already exists.
+a: BEGIN; DELETE FROM p1
+> a: 0 1
+b: INSERT INTO p VALUES (1) ON CONFLICT DO NOTHING
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT * FROM p
+> s: (1) 1
+
+# partition: a row that moves to another leaf
+s: CREATE TABLE p (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20); INSERT INTO p VALUES (1)
+> s: 0 0 0 1
+a: BEGIN; UPDATE p SET k = 11
+> a: 0 1
+b: INSERT INTO p VALUES (1)
+> b waits
+c: INSERT INTO p VALUES (11)
+> c waits
+a: COMMIT
+> a: 0
+> b: 1
+> c: ERROR 23505 duplicate key value violates unique constraint "p2_pkey" | Key (k)=(11) already exists.
+s: SELECT * FROM p ORDER BY k
+> s: (1) (11) 2
+
+# nulls: distinct ones do not wait, others do
+s: CREATE TABLE n (k int UNIQUE NULLS NOT DISTINCT); INSERT INTO n VALUES (NULL); CREATE TABLE d (k int UNIQUE); INSERT INTO d VALUES (NULL)
+> s: 0 1 0 1
+a: BEGIN; DELETE FROM n; DELETE FROM d
+> a: 0 1 1
+b: INSERT INTO d VALUES (NULL)
+> b: 1
+b: INSERT INTO n VALUES (NULL)
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT count(*) FROM n; SELECT count(*) FROM d
+> s: (1) 1 (1) 1
+
+# nulls not distinct: an uncommitted insert
+s: CREATE TABLE n (k int UNIQUE NULLS NOT DISTINCT)
+> s: 0
+a: BEGIN; INSERT INTO n VALUES (NULL)
+> a: 0 1
+b: INSERT INTO n VALUES (NULL) ON CONFLICT DO NOTHING
+> b waits
+a: COMMIT
+> a: 0
+> b: 0
+
+# lock_timeout in a savepoint frees the keys taken in it
+s: CREATE TABLE u (k text PRIMARY KEY); INSERT INTO u VALUES ('a')
+> s: 0 1
+a: BEGIN; DELETE FROM u
+> a: 0 1
+b: BEGIN; SAVEPOINT s; SET LOCAL lock_timeout = '1s'; INSERT INTO u VALUES ('z'), ('a')
+> b waits
+b...
+> b: ERROR 55P03 canceling statement due to lock timeout
+b: ROLLBACK TO s
+> b: 0
+c: INSERT INTO u VALUES ('z')
+> c: 1
+a: COMMIT
+> a: 0
+b: INSERT INTO u VALUES ('a'); COMMIT
+> b: 1 0
+s: SELECT * FROM u ORDER BY k
+> s: (a) (z) 2
+
+# deadlock of an advisory lock and a unique key
+s: CREATE TABLE u (k text PRIMARY KEY); INSERT INTO u VALUES ('a')
+> s: 0 1
+a: SET deadlock_timeout = '1s'; BEGIN; DELETE FROM u
+> a: 0 0 1
+b: BEGIN; SELECT 1 FROM pg_advisory_xact_lock(7)
+> b: 0 (1) 1
+b: INSERT INTO u VALUES ('a')
+> b waits
+a: SELECT 1 FROM pg_advisory_xact_lock(7)
+> a waits
+a...
+> a: ERROR 40P01 deadlock detected
+> b: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(a) already exists.
+a: ROLLBACK
+> a: 0
+b: ROLLBACK
+> b: 0
+
+# deadlock through a foreign key, a row lock and an exclusion constraint
+s: CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1); CREATE TABLE r (d int4range, EXCLUDE USING gist (d WITH &&)); CREATE TABLE q (k int PRIMARY KEY, v int); INSERT INTO q VALUES (1)
+> s: 0 0 1 1 0 0 1
+a: BEGIN; INSERT INTO c VALUES (2, 1)
+> a: 0 1
+b: BEGIN; INSERT INTO r VALUES ('[1,5)')
+> b: 0 1
+c: SET deadlock_timeout = '1s'; BEGIN; UPDATE q SET v = 1
+> c: 0 0 1
+b: DELETE FROM p
+> b waits
+a: UPDATE q SET v = 2
+> a waits
+c: INSERT INTO r VALUES ('[2,3)')
+> c waits
+c...
+> a: 1
+> c: ERROR 40P01 deadlock detected
+c: ROLLBACK
+> c: 0
+a: COMMIT
+> a: 0
+> b: ERROR 23503 update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c" | Key (id)=(1) is still referenced from table "c".
+b: ROLLBACK
+> b: 0
+
+# WITH that deletes the key the statement inserts
+s: CREATE TABLE u (k text PRIMARY KEY, n int); INSERT INTO u VALUES ('a', 1)
+> s: 0 1
+a: WITH d AS (DELETE FROM u RETURNING k) INSERT INTO u SELECT k, 2 FROM d
+> a: 1
+s: SELECT * FROM u
+> s: (a, 2) 1
+
+# an expression index and a trigger that writes the same table
+s: CREATE TABLE u (k text, n int); CREATE UNIQUE INDEX ui ON u (lower(k)); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n = 1 THEN INSERT INTO u VALUES (upper(NEW.k) || 'x', 2); END IF; RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION f()
+> s: 0 0 0 0
+a: INSERT INTO u VALUES ('q', 1), ('b', 1), ('BX', 3)
+> a: ERROR 23505 duplicate key value violates unique constraint "ui" | Key (lower(k))=(bx) already exists.
+s: SELECT * FROM u ORDER BY k
+> s: 0
+
+# a savepoint rolled back while two wait for changes made in it
+s: CREATE TABLE u (k text PRIMARY KEY); INSERT INTO u VALUES ('a')
+> s: 0 1
+a: BEGIN; SAVEPOINT s; DELETE FROM u; INSERT INTO u VALUES ('b')
+> a: 0 0 1 1
+b: INSERT INTO u VALUES ('a')
+> b waits
+c: INSERT INTO u VALUES ('b')
+> c waits
+a: ROLLBACK TO s
+> a: 0
+> b: ERROR 23505 duplicate key value violates unique constraint "u_pkey" | Key (k)=(a) already exists.
+> c: 1
+a: COMMIT
+> a: 0
+
+# an insert waits for TRUNCATE
+s: CREATE TABLE u (k text PRIMARY KEY); INSERT INTO u VALUES ('a')
+> s: 0 1
+a: BEGIN; TRUNCATE u
+> a: 0 0
+b: INSERT INTO u VALUES ('a')
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT * FROM u
+> s: (a) 1
+
+# an upsert that updates to a key being inserted
+s: CREATE TABLE u (k text PRIMARY KEY, e text UNIQUE); INSERT INTO u VALUES ('a', 'e1')
+> s: 0 1
+a: BEGIN; INSERT INTO u VALUES ('b', 'e2')
+> a: 0 1
+b: INSERT INTO u VALUES ('a', 'x') ON CONFLICT (k) DO UPDATE SET e = 'e2'
+> b waits
+a: COMMIT
+> a: 0
+> b: ERROR 23505 duplicate key value violates unique constraint "u_e_key" | Key (e)=(e2) already exists.
+s: SELECT * FROM u ORDER BY k
+> s: (a, e1) (b, e2) 2
+
+# an update-or-insert loop against an insert
+s: CREATE TABLE u (k text PRIMARY KEY, n int); CREATE FUNCTION up(t text) RETURNS int LANGUAGE plpgsql AS $$ DECLARE i int := 0; BEGIN LOOP i := i + 1; IF i > 5 THEN RETURN -1; END IF; UPDATE u SET n = n + 1 WHERE k = t; IF found THEN RETURN i; END IF; BEGIN INSERT INTO u VALUES (t, 1); RETURN i; EXCEPTION WHEN unique_violation THEN NULL; END; END LOOP; END $$
+> s: 0 0
+a: BEGIN; INSERT INTO u VALUES ('a', 1)
+> a: 0 1
+b: SELECT up('a')
+> b waits
+a: COMMIT
+> a: 0
+> b: (2) 1
+s: SELECT * FROM u
+> s: (a, 2) 1
+
+# an update-or-insert loop against a delete
+s: CREATE TABLE u (k text PRIMARY KEY, n int); INSERT INTO u VALUES ('a', 7); CREATE FUNCTION up(t text) RETURNS int LANGUAGE plpgsql AS $$ DECLARE i int := 0; BEGIN LOOP i := i + 1; IF i > 5 THEN RETURN -1; END IF; UPDATE u SET n = n + 1 WHERE k = t; IF found THEN RETURN i; END IF; BEGIN INSERT INTO u VALUES (t, 1); RETURN i; EXCEPTION WHEN unique_violation THEN NULL; END; END LOOP; END $$
+> s: 0 1 0
+a: BEGIN; DELETE FROM u
+> a: 0 1
+b: SELECT up('a')
+> b waits
+a: COMMIT
+> a: 0
+> b: (1) 1
+s: SELECT * FROM u
+> s: (a, 1) 1
+
+# an insert that fails in a function frees the keys of its block
+s: CREATE TABLE u (k text PRIMARY KEY); CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS $$ BEGIN BEGIN INSERT INTO u VALUES ('z'); INSERT INTO u VALUES ('a'); EXCEPTION WHEN unique_violation THEN RETURN 0; END; RETURN 1; END $$
+> s: 0 0
+a: BEGIN; INSERT INTO u VALUES ('a')
+> a: 0 1
+b: BEGIN; SELECT g()
+> b waits
+a: COMMIT
+> a: 0
+> b: 0 (0) 1
+c: INSERT INTO u VALUES ('z')
+> c: 1
+b: COMMIT
+> b: 0
+
+# a partial index: a row that leaves the predicate
+s: CREATE TABLE j (id int PRIMARY KEY, uk text, live bool); CREATE UNIQUE INDEX ON j (uk) WHERE live; INSERT INTO j VALUES (1, 'x', true), (2, 'x', false)
+> s: 0 0 2
+a: BEGIN; UPDATE j SET live = true WHERE id = 1; DELETE FROM j WHERE id = 2
+> a: 0 1 1
+b: INSERT INTO j VALUES (3, 'x', false)
+> b: 1
+c: INSERT INTO j VALUES (4, 'x', true)
+> c waits
+a: UPDATE j SET live = false WHERE id = 1
+> a: 1
+a: COMMIT
+> a: 0
+> c: 1
+s: SELECT * FROM j ORDER BY id
+> s: (1, x, f) (3, x, f) (4, x, t) 3
 

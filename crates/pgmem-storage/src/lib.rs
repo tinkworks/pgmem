@@ -450,7 +450,7 @@ impl Database {
             stmt_undo: None,
             stmt_dirty: false,
             stmt_claims: 0,
-            undone_deletes: Vec::new(),
+            undone: Arc::default(),
             lock_restart: Arc::default(),
             snapshot_seq: 0,
             reads: std::cell::RefCell::new(BTreeSet::new()),
@@ -671,6 +671,16 @@ impl Drop for SeqUndo {
     }
 }
 
+/// The unique keys and deletes that undone attempts of a statement claimed. They stay claimed
+/// while it runs again, as Postgres does not undo what a statement did before it waited; those
+/// the last attempt does not repeat are released when it ends.
+#[derive(Debug, Default)]
+struct Undone {
+    claims: HashSet<Claim>,
+    /// Claimed again by the attempt that runs now.
+    repeated: HashSet<Claim>,
+}
+
 /// A transaction. Dropping it without committing rolls it back.
 #[derive(Debug)]
 pub struct Txn {
@@ -691,9 +701,8 @@ pub struct Txn {
     stmt_dirty: bool,
     /// `claims` length when the current statement started.
     stmt_claims: usize,
-    /// Deletes of undone attempts of the current statement: still claimed, as Postgres does
-    /// not undo them, until the statement ends without repeating them.
-    undone_deletes: Vec<(Oid, RowId)>,
+    /// What undone attempts of the current statement claimed.
+    undone: Arc<Mutex<Undone>>,
     /// Set when a statement restarted because it waited for a relation lock.
     lock_restart: Arc<std::sync::atomic::AtomicBool>,
     /// The commit sequence the snapshot saw (SERIALIZABLE write-skew detection).
@@ -762,7 +771,7 @@ impl Txn {
                 stmt_undo: None,
                 stmt_dirty: false,
                 stmt_claims: 0,
-                undone_deletes: Vec::new(),
+                undone: Arc::clone(&self.undone),
                 lock_restart: Arc::clone(&self.lock_restart),
                 snapshot_seq: self.snapshot_seq,
                 reads: std::cell::RefCell::new(BTreeSet::new()),
@@ -1100,9 +1109,7 @@ impl Txn {
         let undo = if ch.remove_inserted(id) {
             Undo::Deleted(table, id, mine)
         } else if ch.deleted.insert(id) {
-            if self.db.locks.mark_delete(self.id, self.pid, (table, id)) {
-                self.claims.get_mut().push(Claim::Delete(table, id));
-            }
+            self.claim_delete(table, id);
             Undo::Deleted(table, id, None)
         } else {
             return;
@@ -1406,14 +1413,52 @@ impl Txn {
     pub fn claim_keys(&self, table: Oid, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<bool> {
         let mut waited = false;
         for (index, key) in keys {
-            let id: locks::KeyId = (table, index, key);
-            if self.db.locks.holds_key(self.id, &id) {
-                continue;
-            }
-            waited |= self.db.locks.claim_key(self.id, self.pid, &id, &self.wait, &self.db.waits)?;
-            self.claims.borrow_mut().push(Claim::Key(id));
+            waited |= self.claim_key((table, index, key))?.is_some_and(|waited| waited);
         }
         Ok(waited)
+    }
+
+    /// Claims one unique key as [`Txn::claim_keys`] does and returns whether it waited; None
+    /// when this transaction already held the key.
+    pub fn claim_key(&self, id: locks::KeyId) -> SqlResult<Option<bool>> {
+        if self.db.locks.holds_key(self.id, &id) {
+            self.repeat(Claim::Key(id));
+            return Ok(None);
+        }
+        let waited = self.db.locks.claim_key(self.id, self.pid, &id, &self.wait, &self.db.waits)?;
+        self.claims.borrow_mut().push(Claim::Key(id));
+        Ok(Some(waited))
+    }
+
+    /// Records that this statement is deleting or replacing row version `id`, before it is
+    /// applied: a statement that waits at a later row has already changed the ones before it.
+    pub fn claim_delete(&self, table: Oid, id: RowId) {
+        // Nobody else can see a row this transaction inserted.
+        if self.changes.get(&table).is_some_and(|c| c.inserted.contains_key(&id)) {
+            return;
+        }
+        if self.db.locks.mark_delete(self.id, self.pid, (table, id)) {
+            self.claims.borrow_mut().push(Claim::Delete(table, id));
+        } else {
+            self.repeat(Claim::Delete(table, id));
+        }
+    }
+
+    /// The running attempt of the statement needs `claim`, which the transaction already has.
+    fn repeat(&self, claim: Claim) {
+        let mut undone = lock(&self.undone);
+        if undone.claims.contains(&claim) {
+            undone.repeated.insert(claim);
+        }
+    }
+
+    /// Gives up a claim this statement made.
+    pub fn unclaim(&self, claim: &Claim) {
+        let mut claims = self.claims.borrow_mut();
+        if let Some(i) = claims.iter().rposition(|c| c == claim) {
+            claims.remove(i);
+            self.db.locks.release_claims(self.id, std::slice::from_ref(claim), &self.db.waits);
+        }
     }
 
     /// Whether row version `id`, which a constraint check met, is there to conflict with:
@@ -1426,10 +1471,11 @@ impl Txn {
     }
 
     /// Records the key of a row this transaction writes under exclusion constraint `con`, for
-    /// other transactions to wait for.
-    pub fn claim_excluded(&self, con: &locks::ConstraintId, key: Vec<Value>) {
+    /// other transactions to wait for. Returns the entry's id: entries are numbered in order.
+    pub fn claim_excluded(&self, con: &locks::ConstraintId, key: Vec<Value>) -> u64 {
         let id = self.db.locks.add_excluded(self.id, self.pid, con, key);
         self.claims.borrow_mut().push(Claim::Excluded(con.clone(), id));
+        id
     }
 
     /// The uncommitted rows other transactions wrote under exclusion constraint `con`.
@@ -1528,18 +1574,17 @@ impl Txn {
         self.stmt_undo = (self.isolation == Isolation::ReadCommitted).then(Vec::new);
         self.stmt_dirty = false;
         self.stmt_claims = self.claims.get_mut().len();
+        lock(&self.undone).repeated.clear();
     }
 
     /// Stops recording ([`Txn::begin_restartable`]).
     pub fn end_restartable(&mut self) {
         self.stmt_undo = None;
-        let undone = std::mem::take(&mut self.undone_deletes);
-        let changes = &self.changes;
-        let kept = |t: &Oid, id: &RowId| changes.get(t).is_some_and(|c| c.deleted.contains(id));
-        let claims: Vec<Claim> = undone.iter().filter(|(t, id)| !kept(t, id)).map(|(t, id)| Claim::Delete(*t, *id)).collect();
-        if !claims.is_empty() {
-            self.claims.get_mut().retain(|c| !claims.contains(c));
-            self.db.locks.release_claims(self.id, &claims, &self.db.waits);
+        let Undone { claims, repeated } = std::mem::take(&mut *lock(&self.undone));
+        let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
+        if !left.is_empty() {
+            self.claims.get_mut().retain(|c| !left.contains(c));
+            self.db.locks.release_claims(self.id, &left.into_iter().collect::<Vec<_>>(), &self.db.waits);
         }
     }
 
@@ -1558,17 +1603,13 @@ impl Txn {
         if self.stmt_dirty {
             return false;
         }
-        // What the undone attempt inserted is gone, so are its keys. Its deletes stay claimed:
-        // most of them come back with the next attempt.
+        // Its keys and deletes stay claimed ([`Undone`]); an excluded row is claimed anew.
         let mark = self.stmt_claims.min(self.claims.get_mut().len());
-        let undone: Vec<_> = self.claims.get_mut().drain(mark..).collect();
-        let (deletes, inserts): (Vec<_>, Vec<_>) = undone.into_iter().partition(|c| matches!(c, Claim::Delete(..)));
-        self.undone_deletes.extend(deletes.iter().filter_map(|c| match c {
-            Claim::Delete(t, id) => Some((*t, *id)),
-            _ => None,
-        }));
-        self.claims.get_mut().extend(deletes);
-        self.db.locks.release_claims(self.id, &inserts, &self.db.waits);
+        let claims = self.claims.get_mut().split_off(mark);
+        let (rows, kept): (Vec<_>, Vec<_>) = claims.into_iter().partition(|c| matches!(c, Claim::Excluded(..)));
+        lock(&self.undone).claims.extend(kept.iter().cloned());
+        self.claims.get_mut().extend(kept);
+        self.db.locks.release_claims(self.id, &rows, &self.db.waits);
         for u in log.into_iter().rev() {
             match u {
                 Undo::Inserted(t, id) => {

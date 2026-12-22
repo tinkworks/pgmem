@@ -6,9 +6,10 @@
 //!
 //! A conflicting row lock waits for its holders' transactions to end (NOWAIT fails at once,
 //! SKIP LOCKED skips the row), as do a second inserter of an in-flight unique key and a
-//! constraint check that meets a row being deleted; see [`crate::wait`]. A conflicting relation lock waits too, in Postgres' queue order: a
-//! request also waits behind an earlier waiter whose mode it conflicts with, unless it
-//! already holds a lock that conflicts with that waiter's.
+//! constraint check that meets a row being deleted; see [`crate::wait`]. A conflicting
+//! relation lock waits too, in Postgres' queue order: a request also waits behind an earlier
+//! waiter whose mode it conflicts with, unless it already holds a lock that conflicts with
+//! that waiter's.
 
 use pgmem_catalog::Oid;
 use pgmem_types::{GroupKey, SqlResult, Value};
@@ -82,7 +83,7 @@ pub type KeyId = (Oid, String, Vec<GroupKey>);
 
 /// An uncommitted effect of a transaction that other transactions' constraint checks wait
 /// for. It is released when the effect is undone (ROLLBACK TO) or the transaction ends.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Claim {
     /// It inserted this unique key.
     Key(KeyId),
@@ -116,6 +117,9 @@ struct RowState {
     /// Not every deleter holds a row lock, and a row lock alone does not mean a delete.
     deletes: HashMap<(Oid, RowId), Vec<(u64, i32)>>,
     excluded: HashMap<ConstraintId, Vec<Excluded>>,
+    /// The new version of each row a running transaction replaced (the transaction, and the
+    /// version's id): a lock another one takes on the old version holds on the new one too.
+    replaced: HashMap<(Oid, RowId), (u64, RowId)>,
     next_excluded: u64,
     /// What each waiting backend asked for, so a release that leaves the holder's
     /// transaction running (ROLLBACK TO, an error under a savepoint) can recompute the
@@ -386,7 +390,15 @@ impl LockTable {
             }
             (st, false)
         };
-        st.rows.entry((table, id)).or_default().push(RowHolder { owner, pid, mode });
+        let holder = RowHolder { owner, pid, mode };
+        st.rows.entry((table, id)).or_default().push(holder);
+        let mut at = id;
+        while let Some((updater, new)) = st.replaced.get(&(table, at)).copied()
+            && updater != owner
+        {
+            st.rows.entry((table, new)).or_default().push(holder);
+            at = new;
+        }
         Ok(Acquired::Granted { waited })
     }
 
@@ -472,9 +484,10 @@ impl LockTable {
     }
 
     /// `owner` replaced row version `old` by `new`: other transactions' locks on the row (KEY
-    /// SHARE, the only ones an UPDATE does not wait for) hold on its new version too, as in
-    /// Postgres, whose new tuple carries them. They last until those transactions end, also
-    /// when one rolls back to a savepoint set before it took the lock.
+    /// SHARE, the only ones an UPDATE does not wait for) hold on its new version too, whether
+    /// taken before the UPDATE or while `owner` runs, as Postgres locks a row's later versions.
+    /// On the new version they last until those transactions end, also when one rolls back to
+    /// a savepoint set before it took the lock.
     pub fn carry_row_locks(&self, owner: u64, table: Oid, old: RowId, new: RowId) {
         let mut st = guard(&self.rows);
         let held: Vec<RowHolder> =
@@ -482,6 +495,7 @@ impl LockTable {
         if !held.is_empty() {
             st.rows.entry((table, new)).or_default().extend(held);
         }
+        st.replaced.insert((table, old), (owner, new));
     }
 
     /// Whether `owner` holds key `key` (it claimed it before).
@@ -626,6 +640,7 @@ impl LockTable {
             ds.retain(|(o, _)| *o != owner);
             !ds.is_empty()
         });
+        st.replaced.retain(|_, (o, _)| *o != owner);
         st.excluded.retain(|_, es| {
             es.retain(|e| e.owner != owner);
             !es.is_empty()

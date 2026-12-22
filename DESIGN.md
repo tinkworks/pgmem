@@ -177,16 +177,27 @@ at COMMIT with `40001` instead of waiting.
   (`dml/unique.rs`) that meets a row version another transaction is deleting or updating waits,
   as `_bt_check_unique` does, also when the update leaves the key alone, but not for a row that
   is only locked; then the row counts if it is still current, at every isolation level. It waits
-  for an in-flight inserter of the key, and takes rows and keys in statement order, so a
-  statement that waits holds what it wrote before. INSERT, UPDATE and MERGE do not run again
-  after such a wait (a duplicate fails with `23505` even if `WHERE NOT EXISTS` would now skip
-  it); ON CONFLICT reruns to see the new row. Exclusion constraints (`dml/exclusion.rs`) wait
-  the same way. A foreign key check locks the parent row FOR KEY SHARE and a referential action
-  locks the child rows it finds; both read the latest committed rows. An update carries other
-  transactions' KEY SHARE locks to the new row version. Not covered: a DEFERRABLE unique
-  constraint does not wait for an in-flight insert of its key; the later COMMIT fails with
-  `23505`. A foreign key check that waited for its parent to be deleted and inserted again in
-  one transaction finds the new row, where Postgres fails with `23503`.
+  for an in-flight inserter of the key, but holds no claim on the key while it waits for a
+  delete. Rows are locked, marked as deleted and their keys claimed one by one, so a statement
+  that waits at a later row holds what it did to the rows before, and has not locked the rows
+  after. INSERT, UPDATE and MERGE do not run again after such a wait (a duplicate fails with
+  `23505` even if `WHERE NOT EXISTS` would now skip it); ON CONFLICT reruns to see the new row,
+  and keeps its claims meanwhile. Exclusion constraints (`dml/exclusion.rs`) wait the same way
+  and are checked row by row unless deferrable; `ON CONFLICT DO NOTHING` without a target skips
+  a row they refuse. A foreign key check locks the parent row FOR KEY SHARE and a referential
+  action locks the child rows it finds; both read the latest committed rows. A KEY SHARE lock
+  holds on the later versions of the row too, whether an update made them before or after.
+  Differences from Postgres:
+  - A DEFERRABLE unique constraint does not wait for an in-flight insert of its key; the later
+    COMMIT fails with `23505`.
+  - A foreign key check that waited for its parent to be deleted and inserted again in one
+    transaction finds the new row, where Postgres fails with `23503`.
+  - MERGE takes no row locks on the rows it changes; its constraint checks do wait.
+  - A BEFORE INSERT trigger that deletes the row with the new key does not see one committed
+    after the statement's snapshot: the insert fails with `23505`.
+  - `ON CONFLICT ON CONSTRAINT` does not accept an exclusion constraint (`42704`), and
+    `ON CONFLICT DO NOTHING` without a target accepts deferrable constraints, which Postgres
+    refuses (`55000`).
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS

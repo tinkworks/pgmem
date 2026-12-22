@@ -391,29 +391,29 @@ impl<'a> Merger<'a, '_> {
             let leaf = leaf_def(txn, table, oid);
             let rules = if oid == table.oid { self.plan.rules.clone() } else { Binder::new(txn.catalog(), &[]).bind_row_rules(&leaf)? };
             let mut inserter = Inserter::new(&rules, false);
-            let mut rows: Vec<(Option<Row>, Row)> = Vec::new();
+            let mut rows: Vec<Row> = Vec::new();
             let in_leaf = |r: &Row| leaf_row(txn, table, oid, r);
             for e in &self.effects {
                 match e {
-                    Effect::Insert(to, new) if *to == oid => rows.push((None, in_leaf(new))),
-                    Effect::Move { to, new, .. } if *to == oid => rows.push((None, in_leaf(new))),
+                    Effect::Insert(to, new) if *to == oid => rows.push(in_leaf(new)),
+                    Effect::Move { to, new, .. } if *to == oid => rows.push(in_leaf(new)),
                     Effect::Update(of, id, old, new) if *of == oid => {
                         let (old, new) = (in_leaf(old), in_leaf(new));
                         inserter.add(Some((*id, &old)), &new, self.ctx)?;
-                        rows.push((Some(old), new));
+                        rows.push(new);
                         continue;
                     }
                     Effect::Delete(from, id, _) | Effect::Move { from, id, .. } if *from == oid => {
-                        inserter.remove(*id);
+                        inserter.remove(*id, self.ctx);
                         continue;
                     }
                     _ => continue,
                 }
-                if let Some((_, new)) = rows.last() {
+                if let Some(new) = rows.last() {
                     inserter.add(None, new, self.ctx)?;
                 }
             }
-            inserter.finish(&rows.iter().map(|(old, new)| (old.as_ref(), new)).collect::<Vec<_>>(), self.ctx)?;
+            inserter.finish(&rows.iter().collect::<Vec<_>>(), self.ctx)?;
         }
         Ok(())
     }

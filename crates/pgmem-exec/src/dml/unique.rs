@@ -6,20 +6,23 @@
 //! is free (or held by the row's new version), if it rolls back, the key is taken. One that is
 //! already gone does not count, even when this transaction's snapshot still shows it. Then the
 //! row claims its key, waiting for another transaction that inserted the key and has not
-//! committed. Keys are claimed in the order of the rows, so a statement that waits already
-//! holds the keys of the rows before.
+//! committed. It holds no claim on the key while it waits for a delete: the deleting transaction
+//! may insert the key again. Rows are locked, marked as replaced and their keys claimed one by
+//! one, so a statement that waits holds what it did to the rows before.
 //!
 //! A key committed after the statement's snapshot fails a plain INSERT, UPDATE or MERGE with
 //! 23505 at once: Postgres does not run the statement again. (SERIALIZABLE fails with 40001.)
 //! ON CONFLICT has to see the row: at READ COMMITTED the statement reruns on a fresh snapshot
 //! and skips or updates it, at the stricter levels it fails with 40001.
 
+use super::exclusion::Exclusions;
 use super::{Checks, deferrable, pad, unique_key, unique_violation};
 use crate::bind::dml::{RowRules, UniqueCheck};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
-use pgmem_storage::{Isolation, RowId};
+use pgmem_storage::locks::KeyId;
+use pgmem_storage::{Claim, Isolation, RowId};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -76,20 +79,25 @@ impl<'a> Stored<'a> {
         Ok(false)
     }
 
+    /// A row committed after the statement's snapshot that holds the key.
+    fn newer(&self, u: &UniqueCheck, k: &[GroupKey], row: &Row, ctx: &EvalCtx) -> SqlResult<Option<RowId>> {
+        let newer = if u.exprs.is_empty() {
+            ctx.txn.committed_since_snapshot(self.table, &u.columns, Some(&key_values(u, row)))
+        } else {
+            ctx.txn.committed_since_snapshot(self.table, &[], None)
+        };
+        Ok(holding(u, k, newer, self.table, ctx)?.first().map(|(id, _)| *id))
+    }
+
     /// Whether a row committed after the statement's snapshot holds the key and stays.
     fn taken_since(&self, u: &UniqueCheck, k: &[GroupKey], row: &Row, ctx: &EvalCtx) -> SqlResult<bool> {
-        loop {
-            let newer = if u.exprs.is_empty() {
-                ctx.txn.committed_since_snapshot(self.table, &u.columns, Some(&key_values(u, row)))
-            } else {
-                ctx.txn.committed_since_snapshot(self.table, &[], None)
-            };
-            let Some((id, _)) = holding(u, k, newer, self.table, ctx)?.into_iter().next() else { return Ok(false) };
+        while let Some(id) = self.newer(u, k, row, ctx)? {
             if ctx.txn.row_stays(self.table.oid, id)? {
                 return Ok(true);
             }
             // It is gone; an update may have left a new version with the key.
         }
+        Ok(false)
     }
 }
 
@@ -119,25 +127,28 @@ pub(super) struct Inserter<'a> {
     replaced: HashSet<RowId>,
     /// The keys of the rows added so far, by index (its place in the rules).
     added: HashSet<(usize, Vec<GroupKey>)>,
+    exclusions: Exclusions<'a>,
 }
 
 impl<'a> Inserter<'a> {
     pub fn new(rules: &'a RowRules, on_conflict: bool) -> Inserter<'a> {
         let stored = Stored::new(&rules.table);
-        Inserter { rules, stored, on_conflict, replaced: HashSet::new(), added: HashSet::new() }
+        Inserter { rules, stored, on_conflict, replaced: HashSet::new(), added: HashSet::new(), exclusions: Exclusions::new(rules) }
     }
 
     /// The statement deletes stored row `id`.
-    pub fn remove(&mut self, id: RowId) {
+    pub fn remove(&mut self, id: RowId, ctx: &EvalCtx) {
+        ctx.txn.claim_delete(self.rules.table.oid, id);
         self.replaced.insert(id);
     }
 
     /// Checks and claims the keys of `row`, which replaces the stored row `old` for an update,
-    /// in the indexes checked at once. Rows not added yet still hold their old keys, so
-    /// `SET pos = pos + 1` fails on the transient duplicate as in Postgres.
+    /// in the indexes checked at once, and in the exclusion constraints. Rows not added yet
+    /// still hold their old keys, so `SET pos = pos + 1` fails on the transient duplicate as in
+    /// Postgres.
     pub fn add(&mut self, old: Option<(RowId, &Row)>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
         if let Some((id, _)) = old {
-            self.replaced.insert(id);
+            self.remove(id, ctx);
         }
         let table = &self.rules.table;
         for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, u)) {
@@ -151,40 +162,59 @@ impl<'a> Inserter<'a> {
                 return Err(unique_violation(table, u, row, ctx));
             }
             if !kept {
-                ctx.txn.claim_keys(table.oid, vec![(u.name.clone(), k.clone())])?;
-                if self.stored.taken_since(u, &k, row, ctx)? {
-                    return Err(match (ctx.txn.isolation(), self.on_conflict) {
-                        (Isolation::Serializable, _) | (Isolation::RepeatableRead, true) => {
-                            SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
-                        }
-                        (Isolation::ReadCommitted, true) => ctx.txn.concurrent_key(),
-                        _ => unique_violation(table, u, row, ctx),
-                    });
+                loop {
+                    let id: KeyId = (table.oid, u.name.clone(), k.clone());
+                    let held = ctx.txn.claim_key(id.clone())?.is_none();
+                    if self.stored.newer(u, &k, row, ctx)?.is_none() {
+                        break;
+                    }
+                    if !held {
+                        ctx.txn.unclaim(&Claim::Key(id));
+                    }
+                    if self.stored.taken_since(u, &k, row, ctx)? {
+                        return Err(self.newer_conflict(u, row, ctx));
+                    }
                 }
             }
             self.added.insert((i, k));
         }
-        Ok(())
+        self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
     }
 
-    /// Checks the constraints that wait for the end of the statement over `rows`, all the new
-    /// row versions with the ones they replace: deferrable unique constraints (queued for
-    /// commit when deferred) and exclusion constraints.
-    pub fn finish(&self, rows: &[(Option<&Row>, &Row)], ctx: &EvalCtx) -> SqlResult<()> {
+    /// INSERT ... ON CONFLICT DO NOTHING without a target: whether `row` may go in as far as
+    /// the exclusion constraints say, claiming its place. Call before [`Inserter::add`].
+    pub fn place(&mut self, row: &Row, ctx: &EvalCtx) -> SqlResult<bool> {
+        self.exclusions.place(row, &self.replaced, ctx)
+    }
+
+    /// The error of a key that a row committed after the statement's snapshot holds.
+    fn newer_conflict(&self, u: &UniqueCheck, row: &Row, ctx: &EvalCtx) -> SqlError {
+        match (ctx.txn.isolation(), self.on_conflict) {
+            (Isolation::Serializable, _) | (Isolation::RepeatableRead, true) => {
+                SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
+            }
+            (Isolation::ReadCommitted, true) => ctx.txn.concurrent_key(),
+            _ => unique_violation(&self.rules.table, u, row, ctx),
+        }
+    }
+
+    /// Checks the deferrable constraints (queued for commit when deferred) over `rows`, all the
+    /// new row versions.
+    pub fn finish(&mut self, rows: &[&Row], ctx: &EvalCtx) -> SqlResult<()> {
         let ck = Checks { env: ctx.env, state: ctx.state };
         for u in self.rules.uniques.iter().filter(|u| deferrable(self.rules, u)) {
             if self.rules.table.constraints.iter().any(|c| c.name == u.name && ck.defer(&self.rules.table, c)) {
                 continue;
             }
             let mut added = HashSet::new();
-            for (_, row) in rows {
+            for row in rows {
                 let Some(k) = unique_key(u, row, ctx)? else { continue };
                 if self.stored.taken(u, &k, row, &self.replaced, ctx)? || self.stored.taken_since(u, &k, row, ctx)? || !added.insert(k) {
                     return Err(unique_violation(&self.rules.table, u, row, ctx));
                 }
             }
         }
-        super::exclusion::check_exclusions(self.rules, rows, &self.replaced, ctx)
+        self.exclusions.finish(&self.replaced, ctx)
     }
 }
 

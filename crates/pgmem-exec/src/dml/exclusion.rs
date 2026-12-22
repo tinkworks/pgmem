@@ -7,8 +7,8 @@ use crate::bind::dml::{ExclusionCheck, RowRules};
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::Row;
 use pgmem_catalog::TableDef;
-use pgmem_storage::RowId;
 use pgmem_storage::locks::ConstraintId;
+use pgmem_storage::{Claim, RowId};
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::collections::HashSet;
 
@@ -113,39 +113,124 @@ impl<'a> Current<'a> {
     }
 }
 
-/// Checks the exclusion constraints over a statement's new row versions, `rows` (each with the
-/// version it replaces), where `replaced` are the rows the statement replaces or deletes.
-/// A row is claimed before it is checked, as Postgres checks a row that is already in the
-/// index: other transactions wait for a statement that waits. Deferred ones are queued.
-pub(super) fn check_exclusions(rules: &RowRules, rows: &[(Option<&Row>, &Row)], replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
-    let ck = Checks { env: ctx.env, state: ctx.state };
-    for x in &rules.exclusions {
-        let mut current = Current::new(x, &rules.table);
-        let deferred = rules.table.constraints.iter().any(|c| c.name == x.name && ck.defer(&rules.table, c));
-        let mut earlier: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        for (old, row) in rows {
+/// One constraint, with the keys of the statement's new rows so far.
+struct Checked<'a> {
+    current: Current<'a>,
+    /// Checked at the end of the statement or at commit, not row by row.
+    deferrable: bool,
+    /// Each key, and whether the row kept it from the version it replaced.
+    added: Vec<(Vec<Value>, bool)>,
+}
+
+impl Checked<'_> {
+    /// A key that conflicts with `k` among the statement's first `n` new rows or the current
+    /// ones, waiting as [`Current::conflict`] does.
+    fn conflict(&mut self, k: &[Value], n: usize, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<Option<Vec<Value>>> {
+        for (earlier, _) in &self.added[..n] {
+            if conflicts(self.current.x, k, earlier, ctx)? {
+                return Ok(Some(earlier.clone()));
+            }
+        }
+        self.current.conflict(k, |id| replaced.contains(&id), ctx)
+    }
+
+    /// Claims the place of `k` when nothing conflicts with it. Of two rows that conflict and
+    /// come at the same time, the one that claims later gives way and waits, so that neither
+    /// blocks the other (Postgres' speculative insertion).
+    fn place(&mut self, k: Vec<Value>, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+        loop {
+            let n = self.added.len();
+            if self.conflict(&k, n, replaced, ctx)?.is_some() {
+                return Ok(false);
+            }
+            let con = &self.current.con;
+            let id = ctx.txn.claim_excluded(con, k.clone());
+            let mut free = self.current.keys.as_ref().is_some_and(|(at, _)| *at == ctx.txn.database().commits());
+            for other in ctx.txn.excluded_by_others(con) {
+                free &= other.id > id || !conflicts(self.current.x, &k, &other.key, ctx)?;
+            }
+            if free {
+                self.added.push((k, false));
+                return Ok(true);
+            }
+            ctx.txn.unclaim(&Claim::Excluded(con.clone(), id));
+        }
+    }
+}
+
+/// A statement's new row versions under the exclusion constraints of its table, in order. A row
+/// is claimed before it is checked, as Postgres checks a row that is already in the index:
+/// other transactions wait for a statement that waits.
+pub(super) struct Exclusions<'a> {
+    rules: &'a RowRules,
+    each: Vec<Checked<'a>>,
+    /// The next row was placed by [`Exclusions::place`].
+    placed: bool,
+}
+
+impl<'a> Exclusions<'a> {
+    pub fn new(rules: &'a RowRules) -> Exclusions<'a> {
+        let deferrable = |x: &ExclusionCheck| rules.table.constraints.iter().any(|c| c.name == x.name && c.deferrable);
+        let checked =
+            |x: &'a ExclusionCheck| Checked { current: Current::new(x, &rules.table), deferrable: deferrable(x), added: Vec::new() };
+        Exclusions { rules, each: rules.exclusions.iter().map(checked).collect(), placed: false }
+    }
+
+    /// Claims `row`, which replaces `old` for an update, and checks it in the constraints that
+    /// are not deferrable; `replaced` are the rows the statement has replaced or deleted.
+    pub fn add(&mut self, old: Option<&Row>, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
+        let placed = std::mem::take(&mut self.placed);
+        for c in self.each.iter_mut().filter(|c| c.deferrable || !placed) {
+            let x = c.current.x;
             let Some(k) = keys(x, row, ctx)? else { continue };
             let old = old.map(|old| keys(x, old, ctx)).transpose()?.flatten();
             // A key the row keeps was checked when it was written.
             let kept = old.is_some_and(|old| old.iter().map(Value::group_key).eq(k.iter().map(Value::group_key)));
             if !kept {
-                ctx.txn.claim_excluded(&current.con, k.clone());
-            }
-            if deferred {
-                continue;
-            }
-            if !kept && let Some(old) = current.conflict(&k, |id| replaced.contains(&id), ctx)? {
-                return Err(violation(rules, x, &k, &old));
-            }
-            for other in &earlier {
-                if conflicts(x, &k, other, ctx)? {
-                    return Err(violation(rules, x, &k, other));
+                ctx.txn.claim_excluded(&c.current.con, k.clone());
+                let n = c.added.len();
+                if !c.deferrable
+                    && let Some(other) = c.conflict(&k, n, replaced, ctx)?
+                {
+                    return Err(violation(self.rules, x, &k, &other));
                 }
             }
-            earlier.push(k);
+            c.added.push((k, kept));
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Claims `row` in the constraints that are not deferrable unless a row conflicts with it
+    /// in one: then false, and nothing is claimed.
+    pub fn place(&mut self, row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+        for c in self.each.iter_mut().filter(|c| !c.deferrable) {
+            if let Some(k) = keys(c.current.x, row, ctx)?
+                && !c.place(k, replaced, ctx)?
+            {
+                return Ok(false);
+            }
+        }
+        self.placed = true;
+        Ok(true)
+    }
+
+    /// Checks the deferrable constraints over all the rows; deferred ones are queued.
+    pub fn finish(&mut self, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<()> {
+        let ck = Checks { env: ctx.env, state: ctx.state };
+        for c in self.each.iter_mut().filter(|c| c.deferrable) {
+            let x = c.current.x;
+            if self.rules.table.constraints.iter().any(|con| con.name == x.name && ck.defer(&self.rules.table, con)) {
+                continue;
+            }
+            for i in 0..c.added.len() {
+                let (k, kept) = c.added[i].clone();
+                if !kept && let Some(other) = c.conflict(&k, i, replaced, ctx)? {
+                    return Err(violation(self.rules, x, &k, &other));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Checks the rows this transaction wrote against deferred exclusion constraint `name`
