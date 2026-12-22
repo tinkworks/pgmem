@@ -2492,13 +2492,13 @@ s: SELECT count(*) FROM u
 # deadlock: a cycle that forms when a holder ends, after both waits have been checked
 s: CREATE TABLE p (id int PRIMARY KEY, n int); INSERT INTO p VALUES (1, 0), (2, 0); CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p)
 > s: 0 2 0
-w: SET deadlock_timeout = '10ms'; BEGIN; UPDATE p SET n = 1 WHERE id = 2
+w: SET deadlock_timeout = '1s'; BEGIN; UPDATE p SET n = 1 WHERE id = 2
 > w: 0 0 1
 x: BEGIN; UPDATE p SET n = 1 WHERE id = 1
 > x: 0 1
 w: DELETE FROM p WHERE id = 1
 > w waits
-s: SELECT pg_sleep(0.1)
+s: SELECT pg_sleep(1.2)
 > s: () 1
 y: BEGIN; INSERT INTO c VALUES (1, 1)
 > y: 0 1
