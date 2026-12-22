@@ -22,7 +22,7 @@ fn fk_action(a: ir::ReferentialAction) -> FkAction {
 }
 
 /// Serial pseudo-types: (column type, sequence max).
-fn serial_type(name: &str) -> Option<(Type, i64)> {
+pub(crate) fn serial_type(name: &str) -> Option<(Type, i64)> {
     match name {
         "serial" | "serial4" => Some((Type::Int4, i64::from(i32::MAX))),
         "bigserial" | "serial8" => Some((Type::Int8, i64::MAX)),
@@ -120,6 +120,10 @@ pub(crate) fn bind_catalog_expr(b: &Binder, table: &TableDef, e: &ir::Expr, what
 }
 
 pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
+    b.deferring_conversions(|| check_default_binds_inner(b, col, e))
+}
+
+fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
     let (bound, t) = b.bind_expr(e, &ctx).map_err(|err| {
@@ -1523,6 +1527,7 @@ pub fn bind_alter_table(
                 }
                 super::coerce_assignment(b, e, &ut, &t, typmod, column)?;
             }
+            convert_column_default(b, &mut def.columns[slot], &t)?;
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
             def.columns[slot].collation = collation;
@@ -1829,6 +1834,48 @@ fn add_exclusion(
         initially_deferred: timing.initially_deferred,
         validated: true,
     });
+    Ok(())
+}
+
+/// Before `ALTER COLUMN ... TYPE new`: Postgres keeps the column's default (or generation
+/// expression) as an expression of the old type, without the coercion to it, and has it
+/// converted to the new one as an assignment converts it. Only a bare string constant took its
+/// type from the column, so it gets the old type written on it.
+fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlResult<()> {
+    let old = col.ty.base();
+    if col.identity.is_some() || old == new.base() {
+        return Ok(());
+    }
+    if let Some(d) = &col.default {
+        let from = match d {
+            ir::Expr::Literal(ir::Literal::Null) => return Ok(()),
+            ir::Expr::Literal(ir::Literal::String(_)) => old.clone(),
+            _ => {
+                let empty = Level::new(Scope::default());
+                b.deferring_conversions(|| b.bind_expr(d, &Ctx::new(&empty).with_clause(Clause::Default)))?.1
+            }
+        };
+        if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
+            && crate::usercast::find(b.catalog, &from, new, crate::cast::CoercionContext::Assignment).is_none()
+        {
+            return Err(SqlError::datatype_mismatch(format!(
+                "default for column \"{}\" cannot be cast automatically to type {}",
+                col.name,
+                new.name()
+            )));
+        }
+    }
+    for e in [&mut col.default, &mut col.generated].into_iter().flatten() {
+        if let ir::Expr::Literal(ir::Literal::String(_)) = e
+            && let Some(mut ty) = crate::usertypes::type_name_of(b.catalog, &old)
+        {
+            // The input function of interval alone also applies the modifier.
+            if old == Type::Interval && col.typmod >= 0 {
+                ty.modifiers = vec![i64::from(col.typmod)];
+            }
+            *e = ir::Expr::Cast { expr: Box::new(std::mem::replace(e, ir::Expr::Default)), ty };
+        }
+    }
     Ok(())
 }
 

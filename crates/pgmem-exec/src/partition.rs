@@ -1028,6 +1028,14 @@ pub(crate) fn attach(
     let mut def = (*part).clone();
     let slot_of = |s: usize| def_slot(&parent, &part, s);
     let index_links = clone_indexes(&catalog, &parent, &mut def, &slot_of);
+    // The partition takes the parent's identity columns, drawing from the same sequence; its
+    // own partitions, if it has any, do not (Postgres' MergeAttributesIntoExisting).
+    for (slot, p) in parent.live_columns().filter(|(_, p)| p.identity.is_some()) {
+        if let Some(c) = slot_of(slot).and_then(|s| def.columns.get_mut(s)) {
+            c.identity = p.identity;
+            c.default.clone_from(&p.default);
+        }
+    }
     let cat = txn.catalog_mut();
     crate::ddl::assign_oids(cat, &mut def);
     let q = def.qualified();
@@ -1048,6 +1056,13 @@ fn def_slot(parent: &TableDef, part: &TableDef, slot: usize) -> Option<usize> {
 fn check_attach_columns(parent: &TableDef, part: &TableDef) -> SqlResult<()> {
     let mismatch = |msg: String| SqlError::new(code::DATATYPE_MISMATCH, msg);
     for (_, c) in part.live_columns() {
+        if c.identity.is_some() {
+            return Err(SqlError::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("table \"{}\" being attached contains an identity column \"{}\"", part.name, c.name),
+            )
+            .with_detail("The new partition may not contain an identity column."));
+        }
         if parent.live_columns().all(|(_, p)| p.name != c.name) {
             return Err(mismatch(format!(
                 "table \"{}\" contains column \"{}\" not found in parent \"{}\"",
@@ -1088,6 +1103,9 @@ pub(crate) fn detach(parent_name: &pgmem_catalog::QualName, partition: &ir::Obje
     cat.set_partition_of(part.oid, None);
     for slot in 0..part.columns.len() {
         cat.set_not_null_inheritance(part.oid, slot, Inherited::default());
+    }
+    for (_, c) in part.live_columns().filter(|(_, c)| c.identity.is_some()) {
+        crate::ddl_sequences::remove_identity(txn, part.oid, &c.name)?;
     }
     crate::partition_index::detach_indexes(txn.catalog_mut(), &part);
     crate::triggers::drop_partition_clones(txn, part.oid);
@@ -1479,6 +1497,27 @@ pub(crate) fn recurses_only(parent: &TableDef, action: &ir::AlterTableAction) ->
     }
 }
 
+/// The definition of serial or identity column `added` for a partition: the plain type, NOT
+/// NULL, and a default drawing from the parent's sequence. Other columns stay as they are.
+fn share_sequence(column: &mut ir::ColumnDef, added: &ColumnDef) {
+    let serial = crate::bind::ddl::serial_type(&column.ty.name).is_some();
+    if !serial && added.identity.is_none() {
+        return;
+    }
+    if serial {
+        column.ty = ir::TypeName::simple(added.ty.typname());
+    }
+    column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Identity { .. }));
+    let mut push = |kind| {
+        let timing = ir::ConstraintTiming::default();
+        column.constraints.push(ir::ColumnConstraint { name: None, kind, timing, reloptions: Vec::new() });
+    };
+    push(ir::ColumnConstraintKind::NotNull);
+    if let Some(d) = &added.default {
+        push(ir::ColumnConstraintKind::Default(d.clone()));
+    }
+}
+
 /// ALTER TABLE actions that apply to a partitioned table's partitions too: `action` on `parent`
 /// translated for its direct partition `child` (constraint names can differ per partition).
 pub(crate) fn recurses(
@@ -1491,6 +1530,10 @@ pub(crate) fn recurses(
     Some(match action {
         A::AddColumn { if_not_exists, column } => {
             let mut column = column.clone();
+            // A serial or identity column's sequence is the parent's.
+            if let Some(added) = catalog.table_by_oid(parent.oid).and_then(|t| t.column(&column.name)) {
+                share_sequence(&mut column, added);
+            }
             if let Some(updated) = catalog.table_by_oid(parent.oid)
                 && let Some(pcol) = updated.column(&column.name)
                 && pcol.not_null

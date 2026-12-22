@@ -468,6 +468,7 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
     let mut notices = Vec::new();
     let not_enum = || SqlError::new(code::WRONG_OBJECT_TYPE, format!("{name} is not an enum"));
     let mut added = None;
+    let mut renamed = None;
     let cat = txn.catalog_mut();
     match &at.action {
         ir::AlterTypeAction::AddValue { value, if_not_exists, neighbor } => {
@@ -507,6 +508,7 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
                 .find(|l| &l.label == from)
                 .ok_or_else(|| SqlError::new(code::INVALID_PARAMETER_VALUE, format!("\"{from}\" is not an existing enum label")))?;
             l.label.clone_from(to);
+            renamed = Some((from, to));
         }
         ir::AlterTypeAction::Rename(_) => unreachable!("handled above"),
         ir::AlterTypeAction::Attributes(_) | ir::AlterTypeAction::RenameAttribute { .. } => unreachable!("handled above"),
@@ -514,7 +516,13 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
     }
     let key = QualName::new(&def.schema, &name);
     let type_oid = def.oid;
-    cat.replace_type(&key, def);
+    if let Some((from, to)) = renamed.filter(|(from, to)| from != to) {
+        let mut after = cat.clone();
+        after.replace_type(&key, def.clone());
+        let types = crate::usertypes::registry(&after, &std::collections::HashSet::new());
+        crate::enum_labels::rename_in_expressions(txn, type_oid, from, to, types);
+    }
+    txn.catalog_mut().replace_type(&key, def);
     if let Some(label_oid) = added {
         txn.added_enum_value(type_oid, label_oid);
     }
@@ -693,6 +701,9 @@ fn validate_check(txn: &Txn, oid: Oid, check: &crate::plan::Expr, env: &SessionE
 pub(crate) enum Dependent {
     /// A table column.
     Column { table: QualName, table_oid: Oid, slot: usize, column: String },
+    /// The default of a column of another type, which names the type (`'a'::mood` in a column
+    /// that has since become text).
+    Default { table: QualName, table_oid: Oid, slot: usize, column: String },
     /// A domain over the type.
     Domain { name: QualName, oid: Oid },
     /// An attribute of a composite type.
@@ -705,6 +716,7 @@ impl Dependent {
     fn describe(&self) -> String {
         match self {
             Dependent::Column { table, column, .. } => format!("column {column} of table {}", table.name),
+            Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
             Dependent::Domain { name, .. } => format!("type {}", name.name),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
             Dependent::Cast { label, .. } => label.clone(),
@@ -714,7 +726,7 @@ impl Dependent {
     /// Creation order (OIDs are allocated in order), the order `pg_depend` lists them in.
     fn order(&self) -> (Oid, usize) {
         match self {
-            Dependent::Column { table_oid, slot, .. } => (*table_oid, *slot),
+            Dependent::Column { table_oid, slot, .. } | Dependent::Default { table_oid, slot, .. } => (*table_oid, *slot),
             Dependent::Domain { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } => (*oid, 0),
         }
     }
@@ -738,6 +750,19 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
             if let Some(arr) = mentions(&c.ty) {
                 let d = Dependent::Column { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
                 if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+            } else if let Some(mut e) = c.default.clone() {
+                let mut found = None;
+                e.walk_types_mut(&mut |ty| {
+                    if ty.schema.is_some()
+                        && let Ok((named, _)) = crate::bind::resolve_type_name(cat, ty)
+                    {
+                        found = found.or_else(|| mentions(&named));
+                    }
+                });
+                if let Some(arr) = found {
+                    let d = Dependent::Default { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
+                    if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+                }
             }
         }
     }
@@ -874,6 +899,9 @@ pub(crate) fn drop_dependents(
             Dependent::Column { table, column, .. } => {
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 alter_table_action(txn, &table, &action, true, env, state)?;
+            }
+            Dependent::Default { table, column, .. } => {
+                alter_table_action(txn, &table, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
             }
             Dependent::Domain { name, .. } => {
                 if let Some(inner) = txn.catalog().type_by_name(&name.schema, &name.name).cloned() {

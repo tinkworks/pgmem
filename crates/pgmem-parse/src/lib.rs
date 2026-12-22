@@ -24,6 +24,7 @@ mod relopts;
 mod roles;
 mod search_cycle;
 mod sqljson;
+mod tokens;
 mod typeddl;
 mod utility;
 
@@ -33,6 +34,8 @@ use positions::Positions;
 use sqlparser::ast as sq;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::{Parser, ParserError};
+use tokens::split_statements;
+pub use tokens::{token_sql, tokens_sql};
 
 /// Parses a query string that may contain several `;`-separated statements (the simple-query
 /// protocol). An empty string yields `[Statement::Empty]`.
@@ -136,8 +139,8 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
         Err(err) => {
             // Fall back to per-statement prefix recognition for the utility statements
             // sqlparser doesn't model; only when every piece is recognized do we accept it.
-            let pieces: Vec<&str> = split_statements(sql);
-            let fallback: Option<Vec<Statement>> = pieces.iter().map(|p| fallback_statement(p)).collect();
+            let fallback: Option<Vec<Statement>> =
+                split_statements(sql).and_then(|pieces| pieces.into_iter().map(fallback_statement).collect());
             match fallback {
                 Some(stmts) => Ok(stmts.into_iter().map(|s| (s, SourceRefs::default())).collect()),
                 None => Err(map_parser_error(&err, sql, &Positions::new(original, sql), failed_at)),
@@ -464,7 +467,7 @@ fn rewrite_like(sql: &str) -> Option<String> {
     if replace.is_empty() {
         return None;
     }
-    Some(tokens.iter().enumerate().filter(|(i, _)| !drop[*i]).map(|(i, t)| replace.remove(&i).unwrap_or_else(|| t.to_string())).collect())
+    Some(tokens.iter().enumerate().filter(|(i, _)| !drop[*i]).map(|(i, t)| replace.remove(&i).unwrap_or_else(|| token_sql(t))).collect())
 }
 
 /// Whether the key over `columns` was written `WITHOUT OVERLAPS` (the record is consumed).
@@ -718,7 +721,7 @@ fn rewrite_alter_column_collate(sql: &str) -> Result<Option<String>, (String, sq
         return Ok(None);
     }
     ALTER_TYPE_COLLATIONS.with(|c| c.borrow_mut().extend(recorded));
-    Ok(Some(tokens.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(t, _)| t.to_string()).collect()))
+    Ok(Some(tokens.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(t, _)| token_sql(&t)).collect()))
 }
 
 pub(crate) fn syntax_error_at(at: sqlparser::tokenizer::Location) -> SqlError {
@@ -1122,7 +1125,7 @@ fn rewrite_conflict_exprs(
         if el.len() <= 1 {
             continue;
         }
-        let text: String = (sig[el[0]]..=sig[el[el.len() - 1]]).map(|j| tokens[j].to_string()).collect();
+        let text = tokens_sql(&tokens[sig[el[0]]..=sig[el[el.len() - 1]]]);
         let n = CONFLICT_EXPRS.with(|c| {
             let mut c = c.borrow_mut();
             c.push(text);
@@ -1766,7 +1769,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             .enumerate()
             .filter(|(_, ((_, d), _))| !d)
             .map(|(i, ((t, _), r))| {
-                let mut text = r.map_or_else(|| t.to_string(), str::to_owned);
+                let mut text = r.map_or_else(|| token_sql(t), str::to_owned);
                 if let Some(extra) = insert_after.get(&i) {
                     text.push_str(extra);
                 }
@@ -1968,12 +1971,12 @@ fn rewrite_array_assignments(sql: &str) -> Option<String> {
         let starts_target =
             in_set && matches!(t, Token::Word(_)) && !word(t, "SET") && next_sig(i + 1).is_some_and(|j| tokens[j] == Token::LBracket);
         if !starts_target {
-            out.push_str(&t.to_string());
+            out.push_str(&token_sql(t));
             i += 1;
             continue;
         }
         // Subscripts: [a] or [a:b] (either side optional), possibly several.
-        let col = t.to_string();
+        let col = token_sql(t);
         let mut j = next_sig(i + 1)?;
         let mut flags = String::new();
         let mut bounds: Vec<String> = Vec::new();
@@ -1992,7 +1995,7 @@ fn rewrite_array_assignments(sql: &str) -> Option<String> {
                 k += 1;
             }
             let text = |a: usize, b: usize| -> String {
-                let s: String = tokens[a..b].iter().map(Token::to_string).collect();
+                let s = tokens_sql(&tokens[a..b]);
                 if s.trim().is_empty() { "NULL".to_owned() } else { format!("({})", s.trim()) }
             };
             match colon {
@@ -2009,7 +2012,7 @@ fn rewrite_array_assignments(sql: &str) -> Option<String> {
             j = next_sig(k + 1)?;
         }
         if tokens.get(j) != Some(&Token::Eq) {
-            out.push_str(&t.to_string());
+            out.push_str(&token_sql(t));
             i += 1;
             continue;
         }
@@ -2028,7 +2031,7 @@ fn rewrite_array_assignments(sql: &str) -> Option<String> {
             }
             k += 1;
         }
-        let value: String = tokens[start..k].iter().map(Token::to_string).collect();
+        let value = tokens_sql(&tokens[start..k]);
         let func = if flags.contains('r') { "__pgmem_array_set_slice" } else { "__pgmem_array_set" };
         out.push_str(&format!("{col} = {func}({col}, ({}), '{flags}', {})", value.trim(), bounds.join(", ")));
         out.push(' ');
@@ -2036,32 +2039,6 @@ fn rewrite_array_assignments(sql: &str) -> Option<String> {
         i = k;
     }
     changed.then_some(out)
-}
-
-/// Splits on top-level semicolons, respecting quotes and dollar quotes. Only used by the
-/// fallback path, so it doesn't need to be exhaustive.
-fn split_statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == b'\'' || c == b'"' => quote = Some(c),
-            None if c == b';' => {
-                out.push(&sql[start..i]);
-                start = i + 1;
-            }
-            None => {}
-        }
-        i += 1;
-    }
-    out.push(&sql[start..]);
-    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
 }
 
 /// Prefix recognition for utility statements sqlparser can't parse.

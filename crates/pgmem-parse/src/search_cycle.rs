@@ -75,8 +75,8 @@ pub(crate) fn strip(tokens: &[Token], sig: &[usize], k: usize, name: &str) -> Op
         o += 2;
         let (mut to, mut default) = (None, None);
         if word(o, "TO") && word(o + 2, "DEFAULT") {
-            to = Some(tok(o + 1)?.to_string());
-            default = Some(tok(o + 3)?.to_string());
+            to = Some(crate::tokens::token_sql(tok(o + 1)?));
+            default = Some(crate::tokens::token_sql(tok(o + 3)?));
             o += 4;
         }
         if !word(o, "USING") {

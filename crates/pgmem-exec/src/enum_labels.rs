@@ -1,0 +1,312 @@
+//! `ALTER TYPE ... RENAME VALUE` in stored expressions. Postgres stores an enum constant as
+//! its label's OID, so a renamed label shows up everywhere at once. Row values and partition
+//! bounds do so here too, but a stored expression (a default, a CHECK, a view) keeps the
+//! constant's text, which this module rewrites.
+//!
+//! The text alone does not say whether `'teal'` is the enum's label or just a string, so each
+//! expression that contains the label is bound once more with its string constants numbered
+//! ([`ConstantTypes`]), and only the ones the binder reads as a type holding the label change.
+
+use crate::bind::dml::physical_scope;
+use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use crate::plan::{self, Rel};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
+use pgmem_ir::{Expr, Leaf, Query};
+use pgmem_storage::Txn;
+use pgmem_types::context::{self, with_search_path};
+use pgmem_types::{SqlResult, Type, Value, text};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// While an expression with numbered string constants binds: each stand-in text with the
+/// constant it stands for, and the types those constants were read as.
+#[derive(Default)]
+pub(crate) struct ConstantTypes {
+    originals: HashMap<String, (usize, String)>,
+    read_as: RefCell<Vec<(usize, Type)>>,
+}
+
+impl ConstantTypes {
+    /// The constant `text` stands for, noting that it is read as `ty`; `text` itself when it
+    /// is no stand-in.
+    pub(crate) fn read<'a>(&'a self, text: &'a str, ty: &Type) -> &'a str {
+        let Some((n, original)) = self.originals.get(text) else { return text };
+        self.read_as.borrow_mut().push((*n, ty.clone()));
+        original
+    }
+}
+
+impl Binder<'_> {
+    /// Notes the string constants that make up column `n` of `rel`, the operand of a UNION,
+    /// as read as `ty`.
+    pub(crate) fn note_column_constants(&self, rel: &Rel, n: usize, ty: &Type) {
+        let Some(types) = &self.constant_types else { return };
+        let note = |row: &[plan::Expr]| {
+            if let Some(plan::Expr::Const(Value::Text(s))) = row.get(n) {
+                types.read(s, ty);
+            }
+        };
+        match rel {
+            Rel::Project { exprs, .. } => note(exprs),
+            Rel::Values { rows } => rows.iter().for_each(|r| note(r)),
+            Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => self.note_column_constants(input, n, ty),
+            Rel::SetOp { left, right, .. } => {
+                self.note_column_constants(left, n, ty);
+                self.note_column_constants(right, n, ty);
+            }
+            _ => {}
+        }
+    }
+}
+
+type Visit<'v> = &'v mut dyn FnMut(&mut String);
+
+/// A stored expression or query.
+trait Stored: Clone {
+    fn strings(&mut self, f: Visit);
+}
+
+impl Stored for Expr {
+    fn strings(&mut self, f: Visit) {
+        self.walk_leaves_mut(&mut |leaf| {
+            if let Leaf::String(s) = leaf {
+                f(s);
+            }
+        });
+    }
+}
+
+impl Stored for Query {
+    fn strings(&mut self, f: Visit) {
+        self.walk_leaves_mut(&mut |leaf| {
+            if let Leaf::String(s) = leaf {
+                f(s);
+            }
+        });
+    }
+}
+
+struct Rename<'a> {
+    /// The catalog before the rename.
+    catalog: &'a Catalog,
+    enum_type: Type,
+    from: &'a str,
+    to: &'a str,
+    /// The session's context with the type as it is after the rename.
+    renamed: context::Context,
+}
+
+impl Rename<'_> {
+    /// Rewrites the constants of `stored` that hold the label; `bind` binds it where it is
+    /// used.
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let mut holds = false;
+        stored.strings(&mut |s| holds |= s.contains(self.from));
+        if !holds {
+            return;
+        }
+        // Constants are told apart by their place. An expression that has to equal another
+        // one (GROUP BY and the select list) binds only when equal constants stay equal: then
+        // they are told apart by their text.
+        for by_place in [true, false] {
+            let mut types = ConstantTypes::default();
+            let mut numbered = stored.clone();
+            let mut n = 0;
+            let mut texts: Vec<String> = Vec::new();
+            numbered.strings(&mut |s| {
+                if s.contains(self.from) {
+                    let id = if by_place { None } else { texts.iter().position(|t| t == s) }.unwrap_or(texts.len());
+                    if id == texts.len() {
+                        texts.push(s.clone());
+                    }
+                    let stand_in = format!("\u{1}{id}\u{1}");
+                    types.originals.insert(stand_in.clone(), (id, std::mem::replace(s, stand_in)));
+                }
+            });
+            let mut b = Binder::new(self.catalog, &[]);
+            b.constant_types = Some(types);
+            if b.quietly(|| b.deferring_conversions(|| bind(&b, &numbered))).is_err() {
+                continue;
+            }
+            let read_as = b.constant_types.take().map(|t| t.read_as.into_inner()).unwrap_or_default();
+            stored.strings(&mut |s| {
+                if s.contains(self.from) {
+                    let id = if by_place { n } else { texts.iter().position(|t| t == s).unwrap_or(usize::MAX) };
+                    n += 1;
+                    if let Some(new) = read_as.iter().filter(|(i, _)| *i == id).find_map(|(_, ty)| self.renamed_text(s, ty)) {
+                        *s = new;
+                    }
+                }
+            });
+            return;
+        }
+    }
+
+    /// The text of constant `s` of type `ty` after the rename, when that changes it.
+    fn renamed_text(&self, s: &str, ty: &Type) -> Option<String> {
+        if *ty == self.enum_type {
+            return (s == self.from).then(|| self.to.to_owned());
+        }
+        // An array, composite or range of the enum: what its value prints as before and after.
+        if !matches!(ty, Type::Array(_) | Type::Composite(_) | Type::Range(_) | Type::Multirange(_)) {
+            return None;
+        }
+        let value = text::decode(s, ty).ok()?;
+        let before = text::encode(&value, ty).ok()?;
+        let after = {
+            let _guard = context::enter(self.renamed.clone());
+            text::encode(&value, ty).ok()?
+        };
+        (before != after).then_some(after)
+    }
+
+    /// An expression over the columns of `table`, converted to `target` when that is given.
+    fn over_table(&self, e: &mut Expr, table: &TableDef, target: Option<(&Type, i32)>) {
+        self.over_scope(e, physical_scope(table, &table.name), target);
+    }
+
+    fn over_scope(&self, e: &mut Expr, scope: Scope, target: Option<(&Type, i32)>) {
+        let level = Level::new(scope);
+        self.apply(e, |b, e| {
+            let (bound, t) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Check))?;
+            if let Some((ty, typmod)) = target {
+                bind::coerce_assignment(b, bound, &t, ty, typmod, "")?;
+            }
+            Ok(())
+        });
+    }
+
+    fn query(&self, q: &mut Query, search_path: &[String]) {
+        let top = Level::new(Scope::default());
+        self.apply(q, |b, q| with_search_path(search_path, || b.bind_query(q, &Ctx::new(&top)).map(|_| ())));
+    }
+
+    fn table(&self, table: &TableDef) -> TableDef {
+        let mut def = table.clone();
+        for c in def.columns.iter_mut().filter(|c| !c.dropped) {
+            let target = Some((&c.ty, c.typmod));
+            if let Some(e) = &mut c.default {
+                self.over_scope(e, Scope::default(), target);
+            }
+            if let Some(e) = &mut c.generated {
+                self.over_table(e, table, target);
+            }
+        }
+        for con in &mut def.constraints {
+            match &mut con.kind {
+                ConstraintKind::Check { expr } => self.over_table(expr, table, None),
+                ConstraintKind::Exclude { elements, predicate, .. } => {
+                    elements.iter_mut().map(|(e, _)| e).chain(predicate).for_each(|e| self.over_table(e, table, None));
+                }
+                _ => {}
+            }
+        }
+        for i in &mut def.indexes {
+            i.exprs.iter_mut().chain(&mut i.predicate).for_each(|e| self.over_table(e, table, None));
+        }
+        if let Some(mv) = &mut def.matview {
+            let path = mv.search_path.clone();
+            self.query(&mut mv.query, &path);
+        }
+        def
+    }
+}
+
+/// Renames label `from` of the enum `oid` to `to` in the constants of every stored expression.
+/// `renamed` is the registry of types after the rename, which the catalog does not have yet.
+pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &str, renamed: Arc<pgmem_types::usertype::Registry>) {
+    let catalog = txn.catalog().clone();
+    let r = Rename {
+        catalog: &catalog,
+        enum_type: Type::Enum(oid),
+        from,
+        to,
+        renamed: context::Context { types: renamed, ..context::current() },
+    };
+    for t in catalog.tables() {
+        let def = r.table(t);
+        if def != **t {
+            txn.catalog_mut().replace_table(&t.qualified(), def);
+        }
+        if let Some(old) = catalog.partition_key(t.oid) {
+            let mut key = old.clone();
+            for part in &mut key.parts {
+                if let PartitionKeyPart::Expr(e) = part {
+                    r.over_table(e, t, None);
+                }
+            }
+            if key != *old {
+                txn.catalog_mut().set_partition_key(t.oid, Some(key));
+            }
+        }
+    }
+    for v in catalog.views() {
+        let mut def = (**v).clone();
+        r.query(&mut def.query, &v.search_path);
+        if def != **v {
+            txn.catalog_mut().replace_view(&QualName::new(&v.schema, &v.name), def);
+        }
+    }
+    for t in catalog.types() {
+        let mut def = (**t).clone();
+        if let TypeDefKind::Domain { base, typmod, default, checks, .. } = &mut def.kind {
+            if let Some(e) = default {
+                r.over_scope(e, Scope::default(), Some((base, *typmod)));
+            }
+            for c in checks {
+                r.apply(&mut c.expr, |b, e| b.bind_domain_check(e, base).map(|_| ()));
+            }
+        }
+        if def != **t {
+            txn.catalog_mut().replace_type(&QualName::new(&t.schema, &t.name), def);
+        }
+    }
+    for f in catalog.functions() {
+        let mut def = (**f).clone();
+        for a in &mut def.args {
+            if let Some(e) = &mut a.default {
+                r.over_scope(e, Scope::default(), Some((&a.ty, -1)));
+            }
+        }
+        if def != **f {
+            txn.catalog_mut().put_function(def);
+        }
+    }
+    for p in catalog.policies() {
+        let Some(table) = catalog.table_by_oid(p.table) else { continue };
+        let mut def = (**p).clone();
+        let level = Level::new(physical_scope(table, &table.name));
+        for e in def.using.iter_mut().chain(&mut def.with_check) {
+            r.apply(e, |b, e| {
+                with_search_path(&p.search_path, || {
+                    let ctx = Ctx::new(&level).with_clause(Clause::Policy);
+                    b.with_pins(p.relations.clone(), || b.bind_predicate(e, "POLICY", &ctx)).map(|_| ())
+                })
+            });
+        }
+        if def != **p {
+            txn.catalog_mut().put_policy(def);
+        }
+    }
+    for s in catalog.statistics() {
+        let Some(table) = catalog.table_by_oid(s.table) else { continue };
+        let mut def = (**s).clone();
+        def.exprs.iter_mut().for_each(|e| r.over_table(e, table, None));
+        if def != **s {
+            txn.catalog_mut().put_statistics(def);
+        }
+    }
+    for t in catalog.triggers() {
+        let Some(table) = catalog.table_by_oid(t.table) else { continue };
+        let mut def = (**t).clone();
+        if let Some(e) = &mut def.when {
+            let mut scope = physical_scope(table, "new");
+            scope.cols.extend(physical_scope(table, "old").cols);
+            r.over_scope(e, scope, None);
+        }
+        if def != **t {
+            txn.catalog_mut().put_trigger(def);
+        }
+    }
+}

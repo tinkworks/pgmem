@@ -27,7 +27,7 @@ fn spread_ranges(src: &str) -> String {
                 out.push_str(". ");
                 out.push_str(&n[1..]);
             }
-            other => out.push_str(&other.to_string()),
+            other => out.push_str(&pgmem_parse::token_sql(other)),
         }
     }
     out
@@ -65,7 +65,7 @@ pub fn substitute(body: &str, names: &[String]) -> String {
             }
             _ => None,
         };
-        out.push_str(&replaced.unwrap_or_else(|| t.to_string()));
+        out.push_str(&replaced.unwrap_or_else(|| pgmem_parse::token_sql(t)));
     }
     out
 }

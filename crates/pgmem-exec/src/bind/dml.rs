@@ -267,25 +267,28 @@ impl Binder<'_> {
         let row_ctx = Ctx::new(&row_level).with_clause(Clause::Check);
         let mut defaults = Vec::with_capacity(table.columns.len());
         let mut generated = Vec::with_capacity(table.columns.len());
-        for c in &table.columns {
-            defaults.push(match &c.default {
-                Some(d) if !c.dropped => {
-                    let (e, t) = self.bind_expr(d, &empty_ctx)?;
-                    Some(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?)
-                }
-                None if !c.dropped && c.identity.is_none() && c.generated.is_none() && c.ty.is_domain() => {
-                    self.domain_default(&c.ty, c.typmod, &c.name, &empty_ctx)?
-                }
-                _ => None,
-            });
-            generated.push(match &c.generated {
-                Some(g) if !c.dropped => {
-                    let (e, t) = self.bind_expr(g, &row_ctx)?;
-                    Some(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?)
-                }
-                _ => None,
-            });
-        }
+        self.deferring_conversions(|| {
+            for c in &table.columns {
+                defaults.push(match &c.default {
+                    Some(d) if !c.dropped => {
+                        let (e, t) = self.bind_expr(d, &empty_ctx)?;
+                        Some(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?)
+                    }
+                    None if !c.dropped && c.identity.is_none() && c.generated.is_none() && c.ty.is_domain() => {
+                        self.domain_default(&c.ty, c.typmod, &c.name, &empty_ctx)?
+                    }
+                    _ => None,
+                });
+                generated.push(match &c.generated {
+                    Some(g) if !c.dropped => {
+                        let (e, t) = self.bind_expr(g, &row_ctx)?;
+                        Some(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?)
+                    }
+                    _ => None,
+                });
+            }
+            Ok::<_, SqlError>(())
+        })?;
         let mut checks = Vec::new();
         for con in &table.constraints {
             if let ConstraintKind::Check { expr } = &con.kind {

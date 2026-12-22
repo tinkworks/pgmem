@@ -341,7 +341,7 @@ pub(crate) fn alter_table_action(
         }
         _ => {}
     }
-    if crate::ddl_sequences::alter_identity(txn, &table, action)? {
+    if crate::ddl_sequences::alter_identity(txn, &table, action, recurse, state)? {
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::RelOptions { reset, options } = action {
@@ -521,6 +521,9 @@ pub(crate) fn alter_table_action(
                         }
                     }
                     crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
+                }
+                if let ir::AlterTableAction::AddColumn { column, .. } = action {
+                    crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
                 }
             }
             for index in gone {

@@ -34,7 +34,7 @@ fn is_word(t: &Token, w: &str) -> bool {
 }
 
 fn text(tokens: &[Token]) -> String {
-    tokens.iter().map(Token::to_string).collect()
+    crate::tokens::tokens_sql(tokens)
 }
 
 /// Index of the `)` matching the `(` at `open`.
@@ -83,7 +83,7 @@ fn rewrite_tokens(tokens: &[Token]) -> Option<String> {
                 }
                 let alias = match tokens.get(j) {
                     Some(Token::Word(w)) if w.keyword == sqlparser::keywords::Keyword::NoKeyword || w.quote_style.is_some() => {
-                        let a = tokens[j].to_string();
+                        let a = crate::tokens::token_sql(&tokens[j]);
                         j += 1;
                         a
                     }
@@ -100,7 +100,7 @@ fn rewrite_tokens(tokens: &[Token]) -> Option<String> {
             }
             continue;
         }
-        out.push_str(&tokens[i].to_string());
+        out.push_str(&crate::tokens::token_sql(&tokens[i]));
         i += 1;
     }
     Some(out)
