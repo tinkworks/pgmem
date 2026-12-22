@@ -6,6 +6,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Fixed
+
+- Constraint checks wait for other transactions' uncommitted changes as PostgreSQL's do (#458). An `INSERT`, `UPDATE`, `MERGE` or `ON CONFLICT` whose unique key is held by a row another transaction has deleted or updated without committing waits for that transaction, then takes the freed key, or fails (or skips) if it rolled back; it failed or skipped at once. So a job queue that frees a `unique_key` with an `UPDATE` and enqueues with `ON CONFLICT DO NOTHING` no longer drops a job. Exclusion constraints wait for conflicting uncommitted inserts, updates and deletes; two transactions could both commit overlapping rows. Foreign key checks lock the parent row `FOR KEY SHARE`, and deleting or re-keying a parent waits for uncommitted child rows and sees the ones committed meanwhile; a child row could be left without its parent. `lock_timeout`, `statement_timeout`, deadlock detection and `ROLLBACK TO` apply to these waits.
+- A plain `INSERT` or `UPDATE` that waited for another transaction's insert of the same key is not run again: its subqueries keep their snapshot and sequence defaults are used once, so `INSERT ... SELECT ... WHERE NOT EXISTS` fails with 23505 as in PostgreSQL instead of inserting nothing.
+- At `REPEATABLE READ` and `SERIALIZABLE`, a unique key whose row was deleted and committed after the transaction's snapshot can be inserted.
+
 ## [0.2.3] - 2026-12-21
 
 ### Changed

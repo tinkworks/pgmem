@@ -11,9 +11,10 @@
 //! row triggers of the leaf each row is stored in (a move is a DELETE from one leaf and an
 //! INSERT into the other). BEFORE row triggers may change the new row or skip it.
 
+use super::unique::Inserter;
 use super::{
-    Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, check_uniques, identity_always_error, pad,
-    referential_actions, returning_row, system_values,
+    Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, identity_always_error, pad, referential_actions,
+    returning_row, system_values,
 };
 use crate::bind::merge::{MergeActionPlan, MergeClausePlan, MergePlan};
 use crate::bind::{Binder, SYSTEM_COLUMNS};
@@ -142,12 +143,10 @@ enum Effect {
 }
 
 impl Effect {
-    /// The leaf a new row version goes to, with its row id (`None` for an insert).
-    fn new_version(&self) -> Option<(Oid, Option<RowId>, &Row)> {
+    /// The leaf a new row version goes to.
+    fn new_leaf(&self) -> Option<Oid> {
         match self {
-            Effect::Insert(oid, r) => Some((*oid, None, r)),
-            Effect::Update(oid, id, _, new) => Some((*oid, Some(*id), new)),
-            Effect::Move { to, new, .. } => Some((*to, None, new)),
+            Effect::Insert(oid, _) | Effect::Update(oid, ..) | Effect::Move { to: oid, .. } => Some(*oid),
             Effect::Delete(..) => None,
         }
     }
@@ -382,30 +381,39 @@ impl<'a> Merger<'a, '_> {
         Ok(())
     }
 
-    /// Unique validation over each receiving leaf's final state (constraints named after it).
+    /// Checks the unique and exclusion constraints of each leaf that receives rows
+    /// (constraints named after it), its effects in order.
     fn check_uniques(&self) -> SqlResult<()> {
         let txn = self.ctx.txn;
         let table = &self.plan.rules.table;
-        let leaves: BTreeSet<Oid> = self.effects.iter().filter_map(|e| e.new_version().map(|v| v.0)).collect();
+        let leaves: BTreeSet<Oid> = self.effects.iter().filter_map(Effect::new_leaf).collect();
         for oid in leaves {
             let leaf = leaf_def(txn, table, oid);
             let rules = if oid == table.oid { self.plan.rules.clone() } else { Binder::new(txn.catalog(), &[]).bind_row_rules(&leaf)? };
-            let mut final_rows: Vec<(RowId, Row)> = txn
-                .scan_latest(oid)
-                .into_iter()
-                .filter(|(id, _)| !self.touched.contains(&(oid, *id)))
-                .map(|(id, mut r)| {
-                    pad(&mut r, &leaf);
-                    (id, r)
-                })
-                .collect();
-            let mut changed: HashSet<RowId> = HashSet::new();
-            for (n, (_, id, row)) in self.effects.iter().filter_map(Effect::new_version).enumerate().filter(|(_, v)| v.0 == oid) {
-                let id = id.unwrap_or(u64::MAX - n as u64);
-                changed.insert(id);
-                final_rows.push((id, leaf_row(txn, table, oid, row)));
+            let mut inserter = Inserter::new(&rules, false);
+            let mut rows: Vec<(Option<Row>, Row)> = Vec::new();
+            let in_leaf = |r: &Row| leaf_row(txn, table, oid, r);
+            for e in &self.effects {
+                match e {
+                    Effect::Insert(to, new) if *to == oid => rows.push((None, in_leaf(new))),
+                    Effect::Move { to, new, .. } if *to == oid => rows.push((None, in_leaf(new))),
+                    Effect::Update(of, id, old, new) if *of == oid => {
+                        let (old, new) = (in_leaf(old), in_leaf(new));
+                        inserter.add(Some((*id, &old)), &new, self.ctx)?;
+                        rows.push((Some(old), new));
+                        continue;
+                    }
+                    Effect::Delete(from, id, _) | Effect::Move { from, id, .. } if *from == oid => {
+                        inserter.remove(*id);
+                        continue;
+                    }
+                    _ => continue,
+                }
+                if let Some((_, new)) = rows.last() {
+                    inserter.add(None, new, self.ctx)?;
+                }
             }
-            check_uniques(&rules, &final_rows, &changed, self.ctx)?;
+            inserter.finish(&rows.iter().map(|(old, new)| (old.as_ref(), new)).collect::<Vec<_>>(), self.ctx)?;
         }
         Ok(())
     }
@@ -468,7 +476,7 @@ fn plan_effects(m: &mut Merger) -> SqlResult<()> {
 /// One leaf's applied changes (rows in its layout), for the foreign key checks and actions.
 #[derive(Default)]
 struct LeafChanges {
-    new_versions: Vec<Row>,
+    inserted: Vec<Row>,
     updated_old: Vec<Row>,
     updated_new: Vec<Row>,
     deleted: Vec<Row>,
@@ -501,14 +509,13 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
         match e {
             Effect::Insert(oid, row) => {
                 let row = leaf_row(txn, &table, oid, &row);
-                leaves.entry(oid).or_default().new_versions.push(row.clone());
+                leaves.entry(oid).or_default().inserted.push(row.clone());
                 after.push((oid, Event::Insert, Some(row.clone()), None));
                 txn.insert(oid, row);
             }
             Effect::Update(oid, id, old, new) => {
                 let (old, new) = (leaf_row(txn, &table, oid, &old), leaf_row(txn, &table, oid, &new));
                 let lc = leaves.entry(oid).or_default();
-                lc.new_versions.push(new.clone());
                 lc.updated_new.push(new.clone());
                 lc.updated_old.push(old.clone());
                 after.push((oid, Event::Update, Some(new.clone()), Some(old)));
@@ -522,7 +529,7 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
             }
             Effect::Move { from, id, to, old, new } => {
                 let row = leaf_row(txn, &table, to, &new);
-                leaves.entry(to).or_default().new_versions.push(row.clone());
+                leaves.entry(to).or_default().inserted.push(row.clone());
                 after.push((from, Event::Delete, None, Some(leaf_row(txn, &table, from, &old))));
                 after.push((to, Event::Insert, Some(row.clone()), None));
                 txn.delete(from, id);
@@ -535,15 +542,9 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
     let ck = Checks { env, state };
     for (oid, lc) in &leaves {
         let leaf = leaf_def(txn, &table, *oid);
-        let final_rows: Vec<(RowId, Row)> = txn
-            .scan_latest(*oid)
-            .into_iter()
-            .map(|(id, mut r)| {
-                pad(&mut r, &leaf);
-                (id, r)
-            })
-            .collect();
-        check_foreign_keys(&leaf, &lc.new_versions.iter().collect::<Vec<_>>(), txn, Some(&final_rows), ck)?;
+        let written: Vec<(Option<&Row>, &Row)> =
+            lc.inserted.iter().map(|r| (None, r)).chain(lc.updated_old.iter().map(Some).zip(&lc.updated_new)).collect();
+        check_foreign_keys(&leaf, &written, txn, None, ck)?;
         referential_actions(txn, &leaf, &lc.updated_old, &lc.updated_new, false, 0, ck)?;
         referential_actions(txn, &leaf, &lc.deleted, &[], true, 0, ck)?;
     }

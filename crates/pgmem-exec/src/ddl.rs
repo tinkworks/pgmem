@@ -1568,7 +1568,7 @@ fn retarget_nextval(def: &mut TableDef, seq: &QualName, schema: &str) {
 fn unused(_: Scope) {}
 
 /// Checks every row of `def` against its constraint `name` (ALTER TABLE ADD / VALIDATE
-/// CONSTRAINT, and deferred constraints at commit).
+/// CONSTRAINT).
 pub(crate) fn validate_constraint(
     txn: &mut Txn,
     def: &TableDef,
@@ -1629,41 +1629,58 @@ pub(crate) fn validate_constraint(
             let ctx = EvalCtx::new(txn, &[], env, state);
             crate::dml::validate_exclusion(&rules, name, &rows, &ctx)
         }
-        ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } => {
-            let parent = if *ref_table == def.qualified() {
-                Arc::new(def.clone())
+        ConstraintKind::ForeignKey { .. } => match fk_orphan(txn, def, &con)? {
+            Some((_, violation)) => Err(violation),
+            None => Ok(()),
+        },
+    }
+}
+
+/// The first row of `def` that references no parent row by foreign key `con`, with its error.
+/// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited
+/// for another transaction), the stricter levels their snapshot.
+pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<(u64, SqlError)>> {
+    let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
+    let rows = |t: &TableDef| {
+        if txn.isolation() != pgmem_storage::Isolation::ReadCommitted {
+            return padded_rows(txn, t);
+        }
+        let mut rows = txn.scan_current(t.oid);
+        rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, t));
+        rows
+    };
+    let parent = if *ref_table == def.qualified() {
+        Arc::new(def.clone())
+    } else {
+        txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
+    };
+    let ref_table = &ref_table.name;
+    let parents = rows(&parent);
+    for (id, row) in rows(def) {
+        let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
+        if key.iter().any(Value::is_null) {
+            continue;
+        }
+        let found = parents
+            .iter()
+            .any(|(_, p)| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
+        if !found {
+            let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
+            let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {
+                format!(
+                    "Key ({})=({}) is not present in table \"{ref_table}\".",
+                    names.join(", "),
+                    key.iter().map(display).collect::<Vec<_>>().join(", ")
+                )
             } else {
-                txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
+                format!("Key is not present in table \"{ref_table}\".")
             };
-            let ref_table = &ref_table.name;
-            let parents = padded_rows(txn, &parent);
-            for (_, row) in padded_rows(txn, def) {
-                let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
-                if key.iter().any(Value::is_null) {
-                    continue;
-                }
-                let found = parents.iter().any(|(_, p)| {
-                    ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq()))
-                });
-                if !found {
-                    let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
-                    let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {
-                        format!(
-                            "Key ({})=({}) is not present in table \"{ref_table}\".",
-                            names.join(", "),
-                            key.iter().map(display).collect::<Vec<_>>().join(", ")
-                        )
-                    } else {
-                        format!("Key is not present in table \"{ref_table}\".")
-                    };
-                    return Err(SqlError::new(
-                        code::FOREIGN_KEY_VIOLATION,
-                        format!("insert or update on table \"{}\" violates foreign key constraint \"{name}\"", def.name),
-                    )
-                    .with_detail(detail));
-                }
-            }
-            Ok(())
+            let e = SqlError::new(
+                code::FOREIGN_KEY_VIOLATION,
+                format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", def.name, con.name),
+            );
+            return Ok(Some((id, e.with_detail(detail))));
         }
     }
+    Ok(None)
 }

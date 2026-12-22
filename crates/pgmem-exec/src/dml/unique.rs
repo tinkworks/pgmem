@@ -1,0 +1,212 @@
+//! Unique indexes under INSERT, UPDATE and MERGE, checked as Postgres' index insertion does:
+//! row by row, index by index, waiting for other transactions' uncommitted changes (#318, #458).
+//!
+//! A row meets the row versions that hold its key. One another transaction deleted or replaced
+//! without committing is waited for, whatever that transaction will do: if it commits, the key
+//! is free (or held by the row's new version), if it rolls back, the key is taken. One that is
+//! already gone does not count, even when this transaction's snapshot still shows it. Then the
+//! row claims its key, waiting for another transaction that inserted the key and has not
+//! committed. Keys are claimed in the order of the rows, so a statement that waits already
+//! holds the keys of the rows before.
+//!
+//! A key committed after the statement's snapshot fails a plain INSERT, UPDATE or MERGE with
+//! 23505 at once: Postgres does not run the statement again. (SERIALIZABLE fails with 40001.)
+//! ON CONFLICT has to see the row: at READ COMMITTED the statement reruns on a fresh snapshot
+//! and skips or updates it, at the stricter levels it fails with 40001.
+
+use super::{Checks, deferrable, pad, unique_key, unique_violation};
+use crate::bind::dml::{RowRules, UniqueCheck};
+use crate::eval::EvalCtx;
+use crate::plan::Row;
+use pgmem_catalog::TableDef;
+use pgmem_storage::{Isolation, RowId};
+use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+/// Places in [`Stored::rows`] by key.
+type ByKey = HashMap<Vec<GroupKey>, Vec<usize>>;
+
+/// The rows a table held when the statement started, found by unique key: through the storage
+/// hash indexes, so one row costs O(1) in the size of the table (#218), or for an expression
+/// index through a map built on first use.
+pub(super) struct Stored<'a> {
+    pub table: &'a TableDef,
+    /// Every row (padded), read when an expression index needs them.
+    rows: OnceCell<Vec<(RowId, Row)>>,
+    by_expr: RefCell<HashMap<String, ByKey>>,
+}
+
+impl<'a> Stored<'a> {
+    fn new(table: &'a TableDef) -> Stored<'a> {
+        Stored { table, rows: OnceCell::new(), by_expr: RefCell::default() }
+    }
+
+    /// The rows whose key in `u` is `k`, in heap order; `row` is a row with that key.
+    pub fn with_key(&self, u: &UniqueCheck, k: &[GroupKey], row: &Row, ctx: &EvalCtx) -> SqlResult<Vec<(RowId, Row)>> {
+        if u.exprs.is_empty() {
+            return holding(u, k, ctx.txn.lookup_latest(self.table, &u.columns, &key_values(u, row)), self.table, ctx);
+        }
+        let rows = self.rows.get_or_init(|| {
+            let mut rows = ctx.txn.scan_latest(self.table.oid);
+            rows.iter_mut().for_each(|(_, r)| pad(r, self.table));
+            rows
+        });
+        if !self.by_expr.borrow().contains_key(&u.name) {
+            let mut map = ByKey::new();
+            for (i, (_, r)) in rows.iter().enumerate() {
+                if let Some(k) = unique_key(u, r, ctx)? {
+                    map.entry(k).or_default().push(i);
+                }
+            }
+            self.by_expr.borrow_mut().insert(u.name.clone(), map);
+        }
+        let maps = self.by_expr.borrow();
+        let found = maps.get(&u.name).and_then(|m| m.get(k));
+        Ok(found.into_iter().flatten().filter_map(|i| rows.get(*i).cloned()).collect())
+    }
+
+    /// Whether a stored row not among `replaced` holds the key and stays.
+    fn taken(&self, u: &UniqueCheck, k: &[GroupKey], row: &Row, replaced: &HashSet<RowId>, ctx: &EvalCtx) -> SqlResult<bool> {
+        for (id, _) in self.with_key(u, k, row, ctx)? {
+            if !replaced.contains(&id) && ctx.txn.row_stays(self.table.oid, id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a row committed after the statement's snapshot holds the key and stays.
+    fn taken_since(&self, u: &UniqueCheck, k: &[GroupKey], row: &Row, ctx: &EvalCtx) -> SqlResult<bool> {
+        loop {
+            let newer = if u.exprs.is_empty() {
+                ctx.txn.committed_since_snapshot(self.table, &u.columns, Some(&key_values(u, row)))
+            } else {
+                ctx.txn.committed_since_snapshot(self.table, &[], None)
+            };
+            let Some((id, _)) = holding(u, k, newer, self.table, ctx)?.into_iter().next() else { return Ok(false) };
+            if ctx.txn.row_stays(self.table.oid, id)? {
+                return Ok(true);
+            }
+            // It is gone; an update may have left a new version with the key.
+        }
+    }
+}
+
+fn key_values(u: &UniqueCheck, row: &Row) -> Vec<Value> {
+    u.columns.iter().map(|c| row.get(*c).cloned().unwrap_or(Value::Null)).collect()
+}
+
+/// `rows`, padded, whose key in `u` is `k`.
+fn holding(u: &UniqueCheck, k: &[GroupKey], rows: Vec<(RowId, Row)>, table: &TableDef, ctx: &EvalCtx) -> SqlResult<Vec<(RowId, Row)>> {
+    let mut out = Vec::new();
+    for (id, mut r) in rows {
+        pad(&mut r, table);
+        if unique_key(u, &r, ctx)?.as_deref() == Some(k) {
+            out.push((id, r));
+        }
+    }
+    Ok(out)
+}
+
+/// A statement's new row versions going into the unique indexes of its table, in order.
+pub(super) struct Inserter<'a> {
+    rules: &'a RowRules,
+    pub stored: Stored<'a>,
+    /// The rows come from INSERT ... ON CONFLICT.
+    on_conflict: bool,
+    /// The stored rows replaced or deleted so far.
+    replaced: HashSet<RowId>,
+    /// The keys of the rows added so far, by index (its place in the rules).
+    added: HashSet<(usize, Vec<GroupKey>)>,
+}
+
+impl<'a> Inserter<'a> {
+    pub fn new(rules: &'a RowRules, on_conflict: bool) -> Inserter<'a> {
+        let stored = Stored::new(&rules.table);
+        Inserter { rules, stored, on_conflict, replaced: HashSet::new(), added: HashSet::new() }
+    }
+
+    /// The statement deletes stored row `id`.
+    pub fn remove(&mut self, id: RowId) {
+        self.replaced.insert(id);
+    }
+
+    /// Checks and claims the keys of `row`, which replaces the stored row `old` for an update,
+    /// in the indexes checked at once. Rows not added yet still hold their old keys, so
+    /// `SET pos = pos + 1` fails on the transient duplicate as in Postgres.
+    pub fn add(&mut self, old: Option<(RowId, &Row)>, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+        if let Some((id, _)) = old {
+            self.replaced.insert(id);
+        }
+        let table = &self.rules.table;
+        for (i, u) in self.rules.uniques.iter().enumerate().filter(|(_, u)| !deferrable(self.rules, u)) {
+            let Some(k) = unique_key(u, row, ctx)? else { continue };
+            // A key the row keeps is protected by its row lock.
+            let kept = match old {
+                Some((_, old)) => unique_key(u, old, ctx)?.as_ref() == Some(&k),
+                None => false,
+            };
+            if self.added.contains(&(i, k.clone())) || (!kept && self.stored.taken(u, &k, row, &self.replaced, ctx)?) {
+                return Err(unique_violation(table, u, row, ctx));
+            }
+            if !kept {
+                ctx.txn.claim_keys(table.oid, vec![(u.name.clone(), k.clone())])?;
+                if self.stored.taken_since(u, &k, row, ctx)? {
+                    return Err(match (ctx.txn.isolation(), self.on_conflict) {
+                        (Isolation::Serializable, _) | (Isolation::RepeatableRead, true) => {
+                            SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
+                        }
+                        (Isolation::ReadCommitted, true) => ctx.txn.concurrent_key(),
+                        _ => unique_violation(table, u, row, ctx),
+                    });
+                }
+            }
+            self.added.insert((i, k));
+        }
+        Ok(())
+    }
+
+    /// Checks the constraints that wait for the end of the statement over `rows`, all the new
+    /// row versions with the ones they replace: deferrable unique constraints (queued for
+    /// commit when deferred) and exclusion constraints.
+    pub fn finish(&self, rows: &[(Option<&Row>, &Row)], ctx: &EvalCtx) -> SqlResult<()> {
+        let ck = Checks { env: ctx.env, state: ctx.state };
+        for u in self.rules.uniques.iter().filter(|u| deferrable(self.rules, u)) {
+            if self.rules.table.constraints.iter().any(|c| c.name == u.name && ck.defer(&self.rules.table, c)) {
+                continue;
+            }
+            let mut added = HashSet::new();
+            for (_, row) in rows {
+                let Some(k) = unique_key(u, row, ctx)? else { continue };
+                if self.stored.taken(u, &k, row, &self.replaced, ctx)? || self.stored.taken_since(u, &k, row, ctx)? || !added.insert(k) {
+                    return Err(unique_violation(&self.rules.table, u, row, ctx));
+                }
+            }
+        }
+        super::exclusion::check_exclusions(self.rules, rows, &self.replaced, ctx)
+    }
+}
+
+/// Checks the rows this transaction wrote against deferred unique constraint `name` (COMMIT,
+/// SET CONSTRAINTS IMMEDIATE), in the latest committed state.
+pub(super) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> SqlResult<()> {
+    let table = &rules.table;
+    let Some(u) = rules.uniques.iter().find(|u| u.name == name) else { return Ok(()) };
+    for (id, mut row) in ctx.txn.inserted(table.oid) {
+        pad(&mut row, table);
+        if unique_key(u, &row, ctx)?.is_none() {
+            continue;
+        }
+        // A constraint's index has neither expressions nor a predicate. A row that is gone after
+        // a wait may have a new version with the key: look again.
+        while let Some((other, _)) =
+            ctx.txn.lookup_current(table, &u.columns, &key_values(u, &row)).into_iter().find(|(other, _)| *other != id)
+        {
+            if ctx.txn.row_stays(table.oid, other)? {
+                return Err(unique_violation(table, u, &row, ctx));
+            }
+        }
+    }
+    Ok(())
+}

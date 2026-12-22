@@ -564,3 +564,67 @@ fn a_self_modified_row_is_skipped_not_restarted() {
     assert!(!lock(own).expect("own insert"));
     assert!(!lock(committed).expect("own delete"));
 }
+
+/// A transaction that fails instead of waiting.
+fn impatient(db: &std::sync::Arc<Database>) -> Txn {
+    let mut txn = db.begin(Isolation::ReadCommitted);
+    txn.begin_statement();
+    txn.set_wait_limits(WaitLimits { can_wait: false, ..WaitLimits::default() });
+    txn
+}
+
+/// #458: a restarted statement's deletes hold up other transactions' checks until the rerun
+/// has ended without repeating them; Postgres never undoes them in between.
+#[test]
+fn an_undone_delete_stays_claimed_until_the_statement_ends() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let id = a.scan(t)[0].0;
+    a.begin_restartable();
+    a.delete(t, id);
+    assert!(a.undo_statement());
+    let b = impatient(&db);
+    assert_eq!(b.row_stays(t, id).expect_err("must wait").code, code::FEATURE_NOT_SUPPORTED);
+    a.begin_restartable();
+    a.end_restartable();
+    assert!(b.row_stays(t, id).expect("not deleted after all"));
+}
+
+/// #458: a delete under a savepoint ends with it; one before it does not.
+#[test]
+fn rolling_back_to_a_savepoint_releases_the_deletes_after_it() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x"), (2, "y")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let ids: Vec<RowId> = a.scan(t).iter().map(|(id, _)| *id).collect();
+    a.delete(t, ids[0]);
+    a.savepoint("s");
+    a.delete(t, ids[1]);
+    a.rollback_to("s").expect("rollback to");
+    let b = impatient(&db);
+    assert!(b.row_stays(t, ids[0]).is_err(), "still deleted");
+    assert!(b.row_stays(t, ids[1]).expect("undone"));
+    a.commit().expect("commit");
+    assert!(!b.row_stays(t, ids[0]).expect("ended"));
+}
+
+/// #458: a KEY SHARE lock on a row still protects it after another transaction updated it.
+#[test]
+fn a_key_share_lock_follows_the_row_through_an_update() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut child = db.begin(Isolation::ReadCommitted);
+    child.begin_statement();
+    let id = child.scan(t)[0].0;
+    assert!(child.lock_found(t, id, locks::RowLockMode::KeyShare).expect("lock"));
+    let mut other = db.begin(Isolation::ReadCommitted);
+    other.begin_statement();
+    let new = other.update(t, id, row(1));
+    other.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, new, locks::RowLockMode::Update).is_err(), "the child holds the new version");
+    child.commit().expect("commit");
+    assert!(impatient(&db).lock_found(t, new, locks::RowLockMode::Update).expect("free"));
+}

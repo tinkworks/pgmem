@@ -168,11 +168,25 @@ at COMMIT with `40001` instead of waiting.
   snapshot of their first statement.
 - Row locks block. UPDATE, DELETE, `ON CONFLICT DO UPDATE` and `SELECT ... FOR UPDATE / SHARE`
   lock their rows (Postgres' conflict matrix) and wait for a conflicting holder's transaction
-  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. A second inserter of a unique key
-  another transaction has not committed waits for it too (an in-flight key table, since other
-  transactions' inserts are invisible), then fails with `23505` at the INSERT or takes its ON
-  CONFLICT path. Waits block the session's thread (`block_in_place` on the wire server); on a
+  to end; NOWAIT fails with `55P03`, SKIP LOCKED skips. Waits block the session's thread (`block_in_place` on the wire server); on a
   current-thread runtime a wait fails at once (`0A000`) instead of hanging.
+- Constraint checks wait for what other transactions have written and not committed. Their
+  changes are invisible, so transactions publish them as claims (`locks::Claim`) until they end
+  or undo them (ROLLBACK TO, an error under a savepoint): each unique key inserted, each row
+  version deleted or replaced, each key written under an exclusion constraint. A unique check
+  (`dml/unique.rs`) that meets a row version another transaction is deleting or updating waits,
+  as `_bt_check_unique` does, also when the update leaves the key alone, but not for a row that
+  is only locked; then the row counts if it is still current, at every isolation level. It waits
+  for an in-flight inserter of the key, and takes rows and keys in statement order, so a
+  statement that waits holds what it wrote before. INSERT, UPDATE and MERGE do not run again
+  after such a wait (a duplicate fails with `23505` even if `WHERE NOT EXISTS` would now skip
+  it); ON CONFLICT reruns to see the new row. Exclusion constraints (`dml/exclusion.rs`) wait
+  the same way. A foreign key check locks the parent row FOR KEY SHARE and a referential action
+  locks the child rows it finds; both read the latest committed rows. An update carries other
+  transactions' KEY SHARE locks to the new row version. Not covered: a DEFERRABLE unique
+  constraint does not wait for an in-flight insert of its key; the later COMMIT fails with
+  `23505`. A foreign key check that waited for its parent to be deleted and inserted again in
+  one transaction finds the new row, where Postgres fails with `23503`.
 - Relation locks block too: `LOCK TABLE` and the locks queries, DML and DDL take implicitly
   (`lock_levels`) wait for a conflicting lock in Postgres' conflict table, and in its queue
   order: a request also waits behind an earlier waiter it conflicts with (a waiting ACCESS

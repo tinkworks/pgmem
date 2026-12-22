@@ -7,8 +7,10 @@ use crate::cast::{CoercionContext, cast_context};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
+use pgmem_catalog::ConstraintKind;
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
+use pgmem_storage::locks::RowLockMode;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -608,21 +610,24 @@ impl Session {
         for (oid, name) in checks {
             let catalog = txn.catalog().clone();
             let Some(def) = catalog.table_by_oid(oid).cloned() else { continue };
-            if def.constraints.iter().any(|c| c.name == name) {
-                // A unique violation reads as an insertion's, not as index creation's.
-                crate::ddl::validate_constraint(txn, &def, &name, &catalog, env, state).map_err(|e| {
-                    if e.code == code::UNIQUE_VIOLATION && e.message.starts_with("could not create unique index") {
-                        let detail = e.detail().map(|d| d.replace(" is duplicated.", " already exists."));
-                        let e = SqlError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{name}\""));
-                        crate::dml::with_detail(e, detail)
-                    } else if e.code == code::EXCLUSION_VIOLATION && e.message.starts_with("could not create exclusion constraint") {
-                        let detail = e.detail().unwrap_or_default().replace(" conflicts with key", " conflicts with existing key");
-                        SqlError::new(code::EXCLUSION_VIOLATION, format!("conflicting key value violates exclusion constraint \"{name}\""))
-                            .with_detail(detail)
-                    } else {
-                        e
-                    }
-                })?;
+            let Some(con) = def.constraints.iter().find(|c| c.name == name) else { continue };
+            if !matches!(con.kind, ConstraintKind::ForeignKey { .. }) {
+                let rules = Binder::new(&catalog, &[]).bind_row_rules(&def)?;
+                crate::dml::check_deferred(&rules, &name, &EvalCtx::new(txn, &[], env, state))?;
+                continue;
+            }
+            // The rows this transaction wrote lock their parents, waiting for a transaction
+            // that deletes one.
+            let mut rows: Vec<_> = txn.inserted(oid).into_iter().map(|(_, r)| r).collect();
+            rows.iter_mut().for_each(|r| crate::dml::pad(r, &def));
+            let ck = crate::dml::Checks { env, state };
+            crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
+            // Rows whose parent this transaction deleted: another one may be deleting them.
+            let mut met = std::collections::HashSet::new();
+            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con)? {
+                if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
+                    return Err(violation);
+                }
             }
         }
         Ok(())

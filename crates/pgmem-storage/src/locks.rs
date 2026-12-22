@@ -1,18 +1,19 @@
 //! Row locks (`SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`, and the locks
 //! UPDATE and DELETE take) and relation locks (`LOCK TABLE`, and the locks statements take
-//! implicitly), shared by every session and owned by transactions, plus the unique keys
-//! transactions have inserted but not committed.
+//! implicitly), shared by every session and owned by transactions, plus what transactions
+//! have written but not committed ([`Claim`]), which other transactions' snapshots do not
+//! show and their constraint checks must wait for.
 //!
 //! A conflicting row lock waits for its holders' transactions to end (NOWAIT fails at once,
-//! SKIP LOCKED skips the row), as does a second inserter of an in-flight unique key; see
-//! [`crate::wait`]. A conflicting relation lock waits too, in Postgres' queue order: a
+//! SKIP LOCKED skips the row), as do a second inserter of an in-flight unique key and a
+//! constraint check that meets a row being deleted; see [`crate::wait`]. A conflicting relation lock waits too, in Postgres' queue order: a
 //! request also waits behind an earlier waiter whose mode it conflicts with, unless it
 //! already holds a lock that conflicts with that waiter's.
 
 use pgmem_catalog::Oid;
-use pgmem_types::{GroupKey, SqlResult};
+use pgmem_types::{GroupKey, SqlResult, Value};
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::RowId;
 use crate::wait::{Blocked, QueuedWait, WaitGraph, WaitKind, WaitLimits, wait_until_free};
@@ -79,6 +80,31 @@ struct RowHolder {
 /// A unique key a transaction inserted and has not committed: (table, index name, key).
 pub type KeyId = (Oid, String, Vec<GroupKey>);
 
+/// An uncommitted effect of a transaction that other transactions' constraint checks wait
+/// for. It is released when the effect is undone (ROLLBACK TO) or the transaction ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// It inserted this unique key.
+    Key(KeyId),
+    /// It deleted this row version, or replaced it by an UPDATE.
+    Delete(Oid, RowId),
+    /// It wrote a row under this exclusion constraint: the [`Excluded`] entry's id.
+    Excluded(ConstraintId, u64),
+}
+
+/// An exclusion constraint: (table, constraint name).
+pub type ConstraintId = (Oid, String);
+
+/// The key of an uncommitted row under an exclusion constraint. Which keys conflict is for
+/// the constraint's operators to say, so other transactions evaluate them.
+#[derive(Clone, Debug)]
+pub struct Excluded {
+    pub id: u64,
+    owner: u64,
+    pid: i32,
+    pub key: Arc<Vec<Value>>,
+}
+
 /// Row locks and in-flight unique keys, under one mutex so one condition variable wakes
 /// every waiter when a transaction releases either.
 #[derive(Default)]
@@ -86,17 +112,25 @@ struct RowState {
     rows: HashMap<(Oid, RowId), Vec<RowHolder>>,
     /// The owning transaction and its backend.
     keys: HashMap<KeyId, (u64, i32)>,
+    /// Row versions deleted or replaced, by the transactions (and their backends) that did.
+    /// Not every deleter holds a row lock, and a row lock alone does not mean a delete.
+    deletes: HashMap<(Oid, RowId), Vec<(u64, i32)>>,
+    excluded: HashMap<ConstraintId, Vec<Excluded>>,
+    next_excluded: u64,
     /// What each waiting backend asked for, so a release that leaves the holder's
     /// transaction running (ROLLBACK TO, an error under a savepoint) can recompute the
     /// waiters' edges in the wait-for graph at once.
     waiting: HashMap<i32, Want>,
 }
 
-/// A row lock or unique key a backend waits for.
+/// What a backend waits for: a row lock, a unique key, or the end of another transaction's
+/// uncommitted delete or excluded row.
 #[derive(Clone, Debug)]
 enum Want {
     Row { table: Oid, id: RowId, mode: RowLockMode, owner: u64 },
     Key { key: KeyId, owner: u64 },
+    Delete { row: (Oid, RowId), owner: u64 },
+    Excluded { con: ConstraintId, id: u64, owner: u64 },
 }
 
 impl RowState {
@@ -113,6 +147,42 @@ impl RowState {
                 Some((o, p)) if o != owner => (vec![*p], format!("ShareLock on transaction {o}")),
                 _ => (Vec::new(), String::new()),
             },
+            Want::Delete { row, owner } => {
+                let deleters = self.deletes.get(row).map(Vec::as_slice).unwrap_or_default();
+                let others: Vec<&(u64, i32)> = deleters.iter().filter(|(o, _)| o != owner).collect();
+                let what = others.first().map(|(o, _)| format!("ShareLock on transaction {o}")).unwrap_or_default();
+                (others.iter().map(|(_, p)| *p).collect(), what)
+            }
+            Want::Excluded { con, id, .. } => match self.excluded.get(con).and_then(|es| es.iter().find(|e| e.id == *id)) {
+                Some(e) => (vec![e.pid], format!("ShareLock on transaction {}", e.owner)),
+                None => (Vec::new(), String::new()),
+            },
+        }
+    }
+
+    fn release(&mut self, owner: u64, claim: &Claim) {
+        match claim {
+            Claim::Key(k) => {
+                if self.keys.get(k).is_some_and(|(o, _)| *o == owner) {
+                    self.keys.remove(k);
+                }
+            }
+            Claim::Delete(table, id) => {
+                if let Some(ds) = self.deletes.get_mut(&(*table, *id)) {
+                    ds.retain(|(o, _)| *o != owner);
+                    if ds.is_empty() {
+                        self.deletes.remove(&(*table, *id));
+                    }
+                }
+            }
+            Claim::Excluded(con, id) => {
+                if let Some(es) = self.excluded.get_mut(con) {
+                    es.retain(|e| e.id != *id);
+                    if es.is_empty() {
+                        self.excluded.remove(con);
+                    }
+                }
+            }
         }
     }
 
@@ -272,15 +342,20 @@ impl LockTable {
         self.table_released.notify_all();
     }
 
-    /// Every blocked row or unique-key request, with the requested lock identity.
+    /// Every blocked request, with the requested lock identity. A waiter whose blockers are
+    /// gone but that has not woken yet is not blocked, as in Postgres, where the release
+    /// itself grants the lock.
     pub fn waiting(&self, graph: &WaitGraph) -> Vec<LockWant> {
         let st = guard(&self.rows);
         let mut out: Vec<LockWant> = st
             .waiting
             .iter()
+            .filter(|(_, want)| !st.blockers(want).0.is_empty())
             .map(|(pid, want)| match want {
                 Want::Row { table, id, mode, owner } => LockWant::Row { pid: *pid, table: *table, id: *id, mode: *mode, owner: *owner },
-                Want::Key { owner, .. } => LockWant::Key { pid: *pid, owner: *owner },
+                Want::Key { owner, .. } | Want::Delete { owner, .. } | Want::Excluded { owner, .. } => {
+                    LockWant::Key { pid: *pid, owner: *owner }
+                }
             })
             .collect();
         drop(st);
@@ -302,29 +377,14 @@ impl LockTable {
         graph: &WaitGraph,
     ) -> SqlResult<Acquired> {
         let want = Want::Row { table, id, mode, owner };
-        let mut st = guard(&self.rows);
-        let waited = if wait == crate::LockWait::Block {
-            let waited = wait_until_free(
-                st,
-                &self.released,
-                graph,
-                pid,
-                WaitKind::Transaction,
-                limits,
-                |st| {
-                    let (holders, what) = st.wait_for(pid, &want);
-                    Blocked::holders(holders, what)
-                },
-                |_| graph.wake_tables(),
-            );
-            let (g, waited) = self.done_waiting(pid, waited)?;
-            st = g;
-            waited
+        let (mut st, waited) = if wait == crate::LockWait::Block {
+            self.wait_for(pid, &want, limits, graph)?
         } else {
+            let st = guard(&self.rows);
             if !st.blockers(&want).0.is_empty() {
                 return Ok(Acquired::Busy);
             }
-            false
+            (st, false)
         };
         st.rows.entry((table, id)).or_default().push(RowHolder { owner, pid, mode });
         Ok(Acquired::Granted { waited })
@@ -335,31 +395,93 @@ impl LockTable {
     /// `owner` already held it.
     pub fn claim_key(&self, owner: u64, pid: i32, key: &KeyId, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<bool> {
         let want = Want::Key { key: key.clone(), owner };
-        let st = guard(&self.rows);
-        let waited = wait_until_free(
-            st,
+        let (mut st, waited) = self.wait_for(pid, &want, limits, graph)?;
+        st.keys.entry(key.clone()).or_insert((owner, pid));
+        Ok(waited)
+    }
+
+    /// Waits until nothing is in the way of `want`. Returns the state, still locked, and
+    /// whether it waited; a failed wait (timeout, deadlock) leaves no request behind.
+    fn wait_for(&self, pid: i32, want: &Want, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<(MutexGuard<'_, RowState>, bool)> {
+        let r = wait_until_free(
+            guard(&self.rows),
             &self.released,
             graph,
             pid,
             WaitKind::Transaction,
             limits,
             |st| {
-                let (holders, what) = st.wait_for(pid, &want);
+                let (holders, what) = st.wait_for(pid, want);
                 Blocked::holders(holders, what)
             },
             |_| graph.wake_tables(),
         );
-        let (mut st, waited) = self.done_waiting(pid, waited)?;
-        st.keys.entry(key.clone()).or_insert((owner, pid));
-        Ok(waited)
-    }
-
-    /// Forgets `pid`'s request when its wait failed (timeout, deadlock).
-    fn done_waiting<'a>(&'a self, pid: i32, r: SqlResult<(MutexGuard<'a, RowState>, bool)>) -> SqlResult<(MutexGuard<'a, RowState>, bool)> {
         if r.is_err() {
             guard(&self.rows).waiting.remove(&pid);
         }
         r
+    }
+
+    /// Records that `owner` deleted or replaced a row version; false when it already had.
+    pub fn mark_delete(&self, owner: u64, pid: i32, row: (Oid, RowId)) -> bool {
+        let mut st = guard(&self.rows);
+        let deleters = st.deletes.entry(row).or_default();
+        let new = !deleters.iter().any(|(o, _)| *o == owner);
+        if new {
+            deleters.push((owner, pid));
+        }
+        new
+    }
+
+    /// Waits until no transaction but `owner` has an uncommitted delete of a row version.
+    pub fn await_delete(&self, owner: u64, pid: i32, row: (Oid, RowId), limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
+        self.wait_for(pid, &Want::Delete { row, owner }, limits, graph).map(|_| ())
+    }
+
+    /// Records the key of a row `owner` writes under an exclusion constraint; returns the
+    /// entry's id.
+    pub fn add_excluded(&self, owner: u64, pid: i32, con: &ConstraintId, key: Vec<Value>) -> u64 {
+        let mut st = guard(&self.rows);
+        st.next_excluded += 1;
+        let id = st.next_excluded;
+        st.excluded.entry(con.clone()).or_default().push(Excluded { id, owner, pid, key: Arc::new(key) });
+        id
+    }
+
+    /// The uncommitted rows of transactions other than `owner` under an exclusion constraint.
+    pub fn excluded_by_others(&self, owner: u64, con: &ConstraintId) -> Vec<Excluded> {
+        guard(&self.rows).excluded.get(con).map(|es| es.iter().filter(|e| e.owner != owner).cloned().collect()).unwrap_or_default()
+    }
+
+    /// Waits until the entry `id` of an exclusion constraint is released.
+    pub fn await_excluded(
+        &self,
+        owner: u64,
+        pid: i32,
+        con: &ConstraintId,
+        id: u64,
+        limits: &WaitLimits,
+        graph: &WaitGraph,
+    ) -> SqlResult<()> {
+        self.wait_for(pid, &Want::Excluded { con: con.clone(), id, owner }, limits, graph).map(|_| ())
+    }
+
+    /// Whether `owner` holds a lock on the row at least as strong as `mode`.
+    pub fn holds_row(&self, owner: u64, row: (Oid, RowId), mode: RowLockMode) -> bool {
+        guard(&self.rows).rows.get(&row).is_some_and(|hs| hs.iter().any(|h| h.owner == owner && h.mode >= mode))
+    }
+
+    /// `owner` replaced row version `old` by `new`: other transactions' locks on the row (KEY
+    /// SHARE, the only ones an UPDATE does not wait for) hold on its new version too, as in
+    /// Postgres, whose new tuple carries them. They last until those transactions end, also
+    /// when one rolls back to a savepoint set before it took the lock.
+    pub fn carry_row_locks(&self, owner: u64, table: Oid, old: RowId, new: RowId) {
+        let mut st = guard(&self.rows);
+        let held: Vec<RowHolder> =
+            st.rows.get(&(table, old)).map(|hs| hs.iter().filter(|h| h.owner != owner).copied().collect()).unwrap_or_default();
+        if !held.is_empty() {
+            st.rows.entry((table, new)).or_default().extend(held);
+        }
     }
 
     /// Whether `owner` holds key `key` (it claimed it before).
@@ -367,13 +489,14 @@ impl LockTable {
         guard(&self.rows).keys.get(key).is_some_and(|(o, _)| *o == owner)
     }
 
-    /// Releases keys `owner` claimed (ROLLBACK TO).
-    pub fn release_keys(&self, owner: u64, keys: &[KeyId], graph: &WaitGraph) {
+    /// Releases what `owner` claimed (ROLLBACK TO, a statement undone).
+    pub fn release_claims(&self, owner: u64, claims: &[Claim], graph: &WaitGraph) {
+        if claims.is_empty() {
+            return;
+        }
         let mut st = guard(&self.rows);
-        for k in keys {
-            if st.keys.get(k).is_some_and(|(o, _)| *o == owner) {
-                st.keys.remove(k);
-            }
+        for c in claims {
+            st.release(owner, c);
         }
         st.refresh_waiters(graph);
         drop(st);
@@ -499,6 +622,14 @@ impl LockTable {
             !hs.is_empty()
         });
         st.keys.retain(|_, (o, _)| *o != owner);
+        st.deletes.retain(|_, ds| {
+            ds.retain(|(o, _)| *o != owner);
+            !ds.is_empty()
+        });
+        st.excluded.retain(|_, es| {
+            es.retain(|e| e.owner != owner);
+            !es.is_empty()
+        });
         st.refresh_waiters(graph);
         // Before waking anyone: a waiter checking for a deadlock must not see this
         // transaction as a blocker any more.
