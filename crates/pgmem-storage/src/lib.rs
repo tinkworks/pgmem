@@ -50,12 +50,14 @@ pub struct TableData {
     /// Built on first lookup and kept current by every change, so one lookup per statement
     /// costs O(1) however many rows the table holds.
     indexes: Mutex<KeyIndexes>,
+    /// Moves with every change to the rows.
+    version: u64,
 }
 
 impl Clone for TableData {
     fn clone(&self) -> TableData {
         // Indexes are derived data: rebuilt lazily on first lookup instead of deep-copied.
-        TableData { rows: self.rows.clone(), indexes: Mutex::default() }
+        TableData { rows: self.rows.clone(), indexes: Mutex::default(), version: self.version }
     }
 }
 
@@ -63,16 +65,19 @@ impl TableData {
     fn insert_row(&mut self, id: RowId, row: Row) {
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).add(id, &row);
         self.rows.insert(id, row);
+        self.version += 1;
     }
 
     fn remove_row(&mut self, id: RowId) -> Option<Row> {
         let row = self.rows.remove(&id)?;
+        self.version += 1;
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).remove(id, &row);
         Some(row)
     }
 
     fn clear(&mut self) {
         self.rows.clear();
+        self.version += 1;
         self.indexes.get_mut().unwrap_or_else(PoisonError::into_inner).0.clear();
     }
 
@@ -346,8 +351,9 @@ impl Database {
     }
 
     /// `pg_cancel_backend` and a cancel request: ends the lock wait of backend `pid` with
-    /// `57014`. Returns whether `pid` is a backend of this database; one that is not waiting
-    /// has nothing to cancel (pgmem runs every other statement to completion).
+    /// `57014`, or its statement when that starts over ([`Txn::start_over`]). Returns whether
+    /// `pid` is a backend of this database; any other has nothing to cancel (pgmem runs every
+    /// other statement to completion).
     pub fn cancel_backend(&self, pid: i32) -> bool {
         if self.waits.request_cancel(pid) {
             self.locks.wake_all();
@@ -406,12 +412,6 @@ impl Database {
     /// The latest committed state.
     pub fn current(&self) -> Arc<DbState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// How many commits have written something. A commit counts after its rows are in
-    /// [`Database::current`] and before anyone waiting for its transaction goes on.
-    pub fn commits(&self) -> u64 {
-        self.commit_seq.load(Ordering::SeqCst)
     }
 
     /// Return cached keys for one bound unique-index rule.
@@ -679,6 +679,8 @@ struct Undone {
     claims: HashSet<Claim>,
     /// Claimed again by the attempt that runs now.
     repeated: HashSet<Claim>,
+    /// The statement started over ([`Txn::start_over`]).
+    started_over: bool,
 }
 
 /// A transaction. Dropping it without committing rolls it back.
@@ -1538,6 +1540,27 @@ impl Txn {
         Ok(self.row_is_current(table, id))
     }
 
+    /// Call before a check, or the whole statement, starts over because of what another
+    /// transaction did: `statement_timeout` and a cancel request end it then also when it
+    /// never waits.
+    pub fn start_over(&self) -> SqlResult<()> {
+        lock(&self.undone).started_over = true;
+        let message = if self.db.waits.repeats(self.pid) {
+            "canceling statement due to user request"
+        } else if self.wait.statement_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            "canceling statement due to statement timeout"
+        } else {
+            return Ok(());
+        };
+        Err(SqlError::new(code::QUERY_CANCELED, message))
+    }
+
+    /// A number that moves when a commit changes the rows of `table`, but not when it only
+    /// changes other tables.
+    pub fn committed_version(&self, table: Oid) -> u64 {
+        self.db.current().tables.get(&table).map_or(0, |d| d.version)
+    }
+
     /// The rows of `table` in the latest committed state with this transaction's changes,
     /// whatever its isolation level.
     pub fn scan_current(&self, table: Oid) -> Vec<(RowId, Row)> {
@@ -1619,7 +1642,10 @@ impl Txn {
     /// Stops recording ([`Txn::begin_restartable`]).
     pub fn end_restartable(&mut self) {
         self.stmt_undo = None;
-        let Undone { claims, repeated } = std::mem::take(&mut *lock(&self.undone));
+        let Undone { claims, repeated, started_over } = std::mem::take(&mut *lock(&self.undone));
+        if started_over {
+            self.db.waits.statement_ended(self.pid);
+        }
         let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
         if !left.is_empty() {
             self.claims.get_mut().retain(|c| !left.contains(c));
@@ -1800,6 +1826,10 @@ impl Drop for Txn {
         drop(self.side.get_mut().take());
         if self.forked {
             return;
+        }
+        // A check at COMMIT may have started over.
+        if lock(&self.undone).started_over {
+            self.db.waits.statement_ended(self.pid);
         }
         self.db.locks.release_all(self.id, self.pid, &self.db.waits);
         if self.isolation == Isolation::Serializable {

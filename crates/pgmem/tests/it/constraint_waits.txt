@@ -2489,3 +2489,86 @@ b: COMMIT
 s: SELECT count(*) FROM u
 > s: (1) 1
 
+# deadlock: a cycle that forms when a holder ends, after both waits have been checked
+s: CREATE TABLE p (id int PRIMARY KEY, n int); INSERT INTO p VALUES (1, 0), (2, 0); CREATE TABLE c (id int PRIMARY KEY, p int REFERENCES p)
+> s: 0 2 0
+w: SET deadlock_timeout = '10ms'; BEGIN; UPDATE p SET n = 1 WHERE id = 2
+> w: 0 0 1
+x: BEGIN; UPDATE p SET n = 1 WHERE id = 1
+> x: 0 1
+w: DELETE FROM p WHERE id = 1
+> w waits
+s: SELECT pg_sleep(0.1)
+> s: () 1
+y: BEGIN; INSERT INTO c VALUES (1, 1)
+> y: 0 1
+y: UPDATE p SET n = 2 WHERE id = 2
+> y waits
+x: ROLLBACK
+> x: 0
+w...
+> w: ERROR 40P01 deadlock detected
+> y: 1
+y: COMMIT
+> y: 0
+s: SELECT * FROM p ORDER BY id
+> s: (1, 0) (2, 2) 2
+
+# MERGE RETURNING after a concurrent update
+s: CREATE TABLE u (k int PRIMARY KEY, n int); INSERT INTO u VALUES (1, 0), (2, 0)
+> s: 0 2
+a: BEGIN; UPDATE u SET n = 5 WHERE k = 2
+> a: 0 1
+b: MERGE INTO u USING (VALUES (1), (2), (3)) v(x) ON k = x WHEN MATCHED THEN UPDATE SET n = n + 1 WHEN NOT MATCHED THEN INSERT VALUES (x, 0) RETURNING merge_action(), k, n
+> b waits
+a: COMMIT
+> a: 0
+> b: (UPDATE, 1, 1) (UPDATE, 2, 6) (INSERT, 3, 0) 3
+
+# MERGE with a BEFORE trigger that writes, after a concurrent update
+s: CREATE TABLE u (k int PRIMARY KEY, n int); INSERT INTO u VALUES (1, 0); CREATE TABLE l (n int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO l VALUES (NEW.n); RETURN NEW; END $$; CREATE TRIGGER t BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION f()
+> s: 0 1 0 0 0
+a: BEGIN; UPDATE u SET n = n + 1
+> a: 0 1
+b: MERGE INTO u USING (VALUES (1)) v(x) ON k = x WHEN MATCHED THEN UPDATE SET n = n + 10
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT * FROM u; SELECT * FROM l
+> s: (1, 11) 1 (1) (11) 2
+
+# MERGE with an AFTER trigger that writes, after a concurrent update
+s: CREATE TABLE u (k int PRIMARY KEY, n int); INSERT INTO u VALUES (1, 0); CREATE TABLE l (n int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO l VALUES (NEW.n); RETURN NEW; END $$; CREATE TRIGGER t AFTER UPDATE ON u FOR EACH ROW EXECUTE FUNCTION f()
+> s: 0 1 0 0 0
+a: BEGIN; UPDATE u SET n = n + 1
+> a: 0 1
+b: MERGE INTO u USING (VALUES (1)) v(x) ON k = x WHEN MATCHED THEN UPDATE SET n = n + 10
+> b waits
+a: COMMIT
+> a: 0
+> b: 1
+s: SELECT * FROM u; SELECT * FROM l
+> s: (1, 11) 1 (1) (11) 2
+
+# MERGE moves a locked row to another partition
+s: CREATE TABLE p (k int PRIMARY KEY, n int) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20); INSERT INTO p VALUES (1, 0)
+> s: 0 0 0 1
+a: BEGIN; SELECT * FROM p FOR UPDATE
+> a: 0 (1, 0) 1
+b: BEGIN; MERGE INTO p USING (VALUES (1)) v(x) ON k = x WHEN MATCHED THEN UPDATE SET k = 11
+> b waits
+a: COMMIT
+> a: 0
+> b: 0 1
+c: INSERT INTO p VALUES (1, 5)
+> c waits
+d: INSERT INTO p VALUES (11, 5) ON CONFLICT DO NOTHING
+> d waits
+b: COMMIT
+> b: 0
+> c: 1
+> d: 0
+s: SELECT * FROM p ORDER BY k
+> s: (1, 5) (11, 0) 2
+

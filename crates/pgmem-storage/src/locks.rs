@@ -15,6 +15,7 @@ use pgmem_catalog::Oid;
 use pgmem_types::{GroupKey, SqlResult, Value};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::RowId;
@@ -120,20 +121,46 @@ pub struct Excluded {
     pub key: Arc<Vec<Value>>,
 }
 
+/// Hashes row versions. pgmem hands out their numbers itself, so it does not need the standard
+/// hasher's guard against keys chosen to collide, which costs a large DELETE a sixth of its time.
+#[derive(Default)]
+struct RowHasher(u64);
+
+impl Hasher for RowHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_u64(u64::from(*b)));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A map by (table, row version).
+type ByRow<T> = HashMap<(Oid, RowId), T, BuildHasherDefault<RowHasher>>;
+
 /// Row locks and in-flight unique keys, under one mutex so one condition variable wakes
 /// every waiter when a transaction releases either.
 #[derive(Default)]
 struct RowState {
-    rows: HashMap<(Oid, RowId), Vec<RowHolder>>,
+    rows: ByRow<Vec<RowHolder>>,
     /// The owning transaction and its backend.
     keys: HashMap<Arc<KeyId>, (u64, i32)>,
     /// Row versions deleted or replaced, by the transactions (and their backends) that did.
     /// Not every deleter holds a row lock, and a row lock alone does not mean a delete.
-    deletes: HashMap<(Oid, RowId), Vec<(u64, i32)>>,
+    deletes: ByRow<Vec<(u64, i32)>>,
     excluded: HashMap<ConstraintId, Vec<Excluded>>,
     /// The new version of each row a running transaction replaced (the transaction, and the
     /// version's id): a lock another one takes on the old version holds on the new one too.
-    replaced: HashMap<(Oid, RowId), (u64, RowId)>,
+    replaced: ByRow<(u64, RowId)>,
     next_grant: u64,
     /// Where a grant (of the transaction) has copies on later row versions.
     copies: HashMap<u64, (u64, Vec<(Oid, RowId)>)>,
@@ -249,7 +276,7 @@ impl RowState {
     /// Recomputes every waiter's edge after a release.
     fn refresh_waiters(&self, graph: &WaitGraph) {
         for (pid, want) in &self.waiting {
-            graph.set_blockers(*pid, self.blockers(want).0);
+            graph.set_blockers(*pid, &self.blockers(want).0);
         }
     }
 }
@@ -342,17 +369,19 @@ impl TableLocks {
     /// Recomputes every waiter's holders after a release.
     fn refresh_waiters(&self, graph: &WaitGraph) {
         for w in graph.queued() {
-            graph.set_blockers(w.pid, self.holders(&w));
+            graph.set_blockers(w.pid, &self.holders(&w));
         }
     }
 
-    fn grant(&mut self, owner: u64, pid: i32, table: Oid, mode: TableLockMode) {
+    /// Grants a lock, which the requests queued behind this one wait for from now on.
+    fn grant(&mut self, (owner, pid): (u64, i32), table: Oid, mode: TableLockMode, graph: &WaitGraph) {
         let held = self.by_owner.entry(owner).or_default();
         if held.contains(&(table, mode)) {
             return;
         }
         held.push((table, mode));
         self.by_relation.entry(table).or_default().push((owner, pid, mode));
+        graph.granted(owner, pid, table, mode);
     }
 }
 
@@ -595,7 +624,7 @@ impl LockTable {
                 &self.table_released,
                 graph,
                 pid,
-                WaitKind::Transaction,
+                WaitKind::Relation,
                 limits,
                 |t| t.wait_for(&req, graph),
                 |_| self.table_released.notify_all(),
@@ -621,13 +650,13 @@ impl LockTable {
             }
             false
         };
-        t.grant(owner, pid, table, mode);
+        t.grant((owner, pid), table, mode, graph);
         Ok(Acquired::Granted { waited })
     }
 
     /// Grants a relation lock at once, as for a relation the transaction created.
-    pub fn grant_table(&self, owner: u64, pid: i32, table: Oid, mode: TableLockMode) {
-        guard(&self.tables).grant(owner, pid, table, mode);
+    pub fn grant_table(&self, (owner, pid): (u64, i32), table: Oid, mode: TableLockMode, graph: &WaitGraph) {
+        guard(&self.tables).grant((owner, pid), table, mode, graph);
     }
 
     /// How many relation locks `owner` holds (a savepoint's mark).
@@ -718,6 +747,9 @@ impl LockTable {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -774,13 +806,13 @@ mod tests {
     #[test]
     fn relation_locks_are_counted_once_and_released_from_a_mark() {
         let t = LockTable::default();
-        t.grant_table(1, 10, 100, 5);
-        t.grant_table(1, 10, 100, 5);
+        let graph = WaitGraph::default();
+        t.grant_table((1, 10), 100, 5, &graph);
+        t.grant_table((1, 10), 100, 5, &graph);
         let mark = t.table_lock_count(1);
         assert_eq!(mark, 1);
-        t.grant_table(1, 10, 100, 8);
-        t.grant_table(1, 10, 101, 1);
-        let graph = WaitGraph::default();
+        t.grant_table((1, 10), 100, 8, &graph);
+        t.grant_table((1, 10), 101, 1, &graph);
         let nowait = |mode| t.acquire_table((2, 20), 100, mode, crate::LockWait::NoWait, &WaitLimits::default(), &graph).expect("nowait");
         assert_eq!(nowait(1), Acquired::Busy);
         t.release_tables_from(1, mark, &graph);

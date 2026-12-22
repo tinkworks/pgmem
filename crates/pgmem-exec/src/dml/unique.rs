@@ -98,6 +98,7 @@ impl<'a> Stored<'a> {
                 return Ok(true);
             }
             // It is gone; an update may have left a new version with the key.
+            ctx.txn.start_over()?;
         }
         Ok(false)
     }
@@ -195,6 +196,7 @@ impl<'a> Inserter<'a> {
                 if self.stored.taken_since(u, &id.2, row, ctx)? {
                     return Err(self.newer_conflict(u, row, ctx));
                 }
+                ctx.txn.start_over()?;
             }
         }
         self.exclusions.add(old.map(|(_, old)| old), row, &self.replaced, ctx)
@@ -235,6 +237,7 @@ impl<'a> Inserter<'a> {
                 return Ok(true);
             }
             claims.iter().for_each(|c| ctx.txn.unclaim(c));
+            ctx.txn.start_over()?;
             wait = true;
         }
     }
@@ -259,7 +262,7 @@ impl<'a> Inserter<'a> {
                 return Ok(false);
             }
         }
-        Ok(!any || self.exclusions.claim(row, claims, ctx)?)
+        Ok(!any || self.exclusions.claim(row, &self.replaced, claims, ctx)?)
     }
 
     /// The error of a key that a row committed after the statement's snapshot holds.
@@ -311,6 +314,7 @@ pub(super) fn check_deferred(rules: &RowRules, name: &str, ctx: &EvalCtx) -> Sql
             if ctx.txn.row_stays(table.oid, other)? {
                 return Err(unique_violation(table, u, &row, ctx));
             }
+            ctx.txn.start_over()?;
         }
     }
     Ok(())

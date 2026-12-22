@@ -628,6 +628,7 @@ impl Session {
                 if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
                     return Err(violation);
                 }
+                txn.start_over()?;
             }
         }
         Ok(())

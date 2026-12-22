@@ -15,6 +15,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` fails with 40001 when an exclusion constraint refuses the row because of one committed after the transaction's snapshot.
 - `INSERT ... ON CONFLICT` holds none of a row's arbiter keys while it waits for another transaction, so others can take them, and fewer transactions deadlock.
 - `MERGE` locks the rows it updates or deletes: it waits for other transactions' locks and changes instead of overwriting them, and foreign key checks wait for it.
+- A deadlock that forms while its sessions already wait is found: when the transactions a session waits for have ended and another one is in the way, `deadlock_timeout` starts again, as in PostgreSQL, and a session that is granted a relation lock counts as a holder for the ones queued behind it. Such sessions could wait for each other for ever.
+- `statement_timeout` and a cancel request also end a statement that keeps starting over because of other transactions' changes without waiting in between.
 - `UPDATE` locks a row only after it has checked the rows before it, so fewer transactions deadlock.
 - `ON DELETE` / `ON UPDATE SET DEFAULT` to a key without a parent row reports the child table's violation, unless the default is the key that went away.
 - An empty query in a failed transaction is answered as an empty query, not with 25P02.

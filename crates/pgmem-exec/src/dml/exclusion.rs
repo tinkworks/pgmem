@@ -67,7 +67,7 @@ struct Current<'a> {
     x: &'a ExclusionCheck,
     table: &'a TableDef,
     con: ConstraintId,
-    /// The keys, with the count of commits they were read after.
+    /// The keys, with the table's version they were read at.
     keys: Option<(u64, Vec<Keyed>)>,
 }
 
@@ -76,12 +76,43 @@ impl<'a> Current<'a> {
         Current { x, table, con: (table.oid, x.name.clone()), keys: None }
     }
 
+    /// Reads the keys unless they were read since the table last changed. Whether it did.
+    fn read(&mut self, ctx: &EvalCtx) -> SqlResult<bool> {
+        let version = ctx.txn.committed_version(self.table.oid);
+        if self.keys.as_ref().is_some_and(|(at, _)| *at == version) {
+            return Ok(false);
+        }
+        let mut keyed = Vec::new();
+        for (id, mut row) in ctx.txn.scan_current(self.table.oid) {
+            pad(&mut row, self.table);
+            if let Some(k) = keys(self.x, &row, ctx)? {
+                keyed.push((id, k));
+            }
+        }
+        self.keys = Some((version, keyed));
+        Ok(true)
+    }
+
+    /// A row last read that conflicts with `k`, leaving out the rows `mine` names.
+    fn first(&self, k: &[Value], mine: impl Fn(RowId) -> bool, ctx: &EvalCtx) -> SqlResult<Option<&Keyed>> {
+        for row in self.keys.iter().flat_map(|(_, keyed)| keyed) {
+            if !mine(row.0) && conflicts(self.x, k, &row.1, ctx)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
     /// A current row that conflicts with `k` and stays, leaving out the rows `mine`
     /// names. Waits for transactions that wrote a conflicting row or are deleting one, as
     /// Postgres' `check_exclusion_or_unique_constraint` does. Rows claimed after `claimed`,
     /// the entry of the row with `k`, do not count: they are checked against it.
     fn conflict(&mut self, k: &[Value], claimed: Option<u64>, mine: impl Fn(RowId) -> bool, ctx: &EvalCtx) -> SqlResult<Option<Keyed>> {
+        let mut again = false;
         'again: loop {
+            if std::mem::replace(&mut again, true) {
+                ctx.txn.start_over()?;
+            }
             // The others' uncommitted rows first: one that is not listed any more has been
             // committed before the rows are read, or is gone.
             for other in ctx.txn.excluded_by_others(&self.con) {
@@ -90,26 +121,11 @@ impl<'a> Current<'a> {
                     continue 'again;
                 }
             }
-            let commits = ctx.txn.database().commits();
-            if self.keys.as_ref().is_none_or(|(at, _)| *at != commits) {
-                let mut keyed = Vec::new();
-                for (id, mut row) in ctx.txn.scan_current(self.table.oid) {
-                    pad(&mut row, self.table);
-                    if let Some(k) = keys(self.x, &row, ctx)? {
-                        keyed.push((id, k));
-                    }
-                }
-                self.keys = Some((commits, keyed));
+            self.read(ctx)?;
+            let Some((id, other)) = self.first(k, &mine, ctx)? else { return Ok(None) };
+            if ctx.txn.row_stays(self.table.oid, *id)? {
+                return Ok(Some((*id, other.clone())));
             }
-            for (id, other) in self.keys.iter().flat_map(|(_, keyed)| keyed) {
-                if !mine(*id) && conflicts(self.x, k, other, ctx)? {
-                    if ctx.txn.row_stays(self.table.oid, *id)? {
-                        return Ok(Some((*id, other.clone())));
-                    }
-                    continue 'again;
-                }
-            }
-            return Ok(None);
         }
     }
 }
@@ -207,23 +223,25 @@ impl<'a> Exclusions<'a> {
     }
 
     /// Claims `row`, which [`Exclusions::refuse`] let pass, without waiting, and adds what it
-    /// claimed to `claims`. False when a conflicting row may have come in between. Of two rows
+    /// claimed to `claims`. False when a conflicting row has come in between: rows committed
+    /// since are read again while the claim is held, so other commits don't matter. Of two rows
     /// that come at the same time the one that claims later gives way, so that neither blocks
     /// the other (Postgres' speculative insertion).
-    pub fn claim(&mut self, row: &Row, claims: &mut Vec<Claim>, ctx: &EvalCtx) -> SqlResult<bool> {
+    pub fn claim(&mut self, row: &Row, replaced: &HashSet<RowId>, claims: &mut Vec<Claim>, ctx: &EvalCtx) -> SqlResult<bool> {
         let mut placed = Vec::new();
-        for (i, c) in self.each.iter().enumerate().filter(|(_, c)| !c.deferrable) {
+        for (i, c) in self.each.iter_mut().enumerate().filter(|(_, c)| !c.deferrable) {
             let Some(k) = keys(c.current.x, row, ctx)? else { continue };
             let con = &c.current.con;
             let id = ctx.txn.claim_excluded(con, k.clone());
             claims.push(Claim::Excluded(con.clone(), id));
-            if c.current.keys.as_ref().is_none_or(|(at, _)| *at != ctx.txn.database().commits()) {
-                return Ok(false);
-            }
             for other in ctx.txn.excluded_by_others(con) {
                 if other.id < id && conflicts(c.current.x, &k, &other.key, ctx)? {
                     return Ok(false);
                 }
+            }
+            // As in `Current::conflict`: a row not listed any more is among the ones read now.
+            if c.current.read(ctx)? && c.current.first(&k, |id| replaced.contains(&id), ctx)?.is_some() {
+                return Ok(false);
             }
             placed.push((i, k));
         }

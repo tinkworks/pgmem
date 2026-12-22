@@ -9,7 +9,7 @@
 //!
 //! No step sleeps for a fixed time: a session has returned, or `pg_locks` shows it waiting.
 
-use crate::support::TestDb;
+use crate::support::{TestDb, message, sqlstate};
 use postgres::{Client, SimpleQueryMessage};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -173,4 +173,118 @@ fn constraint_checks_wait_as_in_postgres() {
         .map(|(want, got)| format!("--- expected\n{want}--- got\n{got}"))
         .collect();
     assert!(wrong.is_empty(), "{} of {} schedules differ\n{}", wrong.len(), schedules.len(), wrong.join("\n"));
+}
+
+/// What pgmem does between two waits; PostgreSQL has no such step to stop at. `hook(x)`, in an
+/// index or a WHERE, stops session `b` each time it reads a stored row, without a lock wait,
+/// until `go` has reached the count of `reads`.
+struct Hooked {
+    a: Client,
+    pid: i32,
+    b: std::thread::JoinHandle<Result<u64, (String, String)>>,
+    /// Stopped last.
+    _db: TestDb,
+}
+
+impl Hooked {
+    /// Runs `sql` on `b`, after `setup` on both.
+    fn start(tables: &str, setup: &str, sql: &'static str) -> Hooked {
+        let db = TestDb::pgmem();
+        let mut a = db.connect();
+        a.batch_execute(
+            "CREATE SEQUENCE reads MINVALUE 0; SELECT setval('reads', 0); CREATE SEQUENCE go MINVALUE 0; SELECT setval('go', 0);
+             CREATE FUNCTION hook(x int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN
+               IF x = 0 AND current_setting('test.hook', true) = 'on' THEN
+                 PERFORM nextval('reads');
+                 WHILE (SELECT last_value FROM go) < (SELECT last_value FROM reads) LOOP PERFORM pg_sleep(0.001); END LOOP;
+               END IF;
+               RETURN true;
+             END $$",
+        )
+        .expect("hook");
+        a.batch_execute(tables).expect("tables");
+        let mut c = db.connect();
+        c.batch_execute("SET test.hook = 'on'").expect("on");
+        c.batch_execute(setup).expect("setup");
+        let pid = c.query_one("SELECT pg_backend_pid()", &[]).expect("pid").get(0);
+        let b = std::thread::spawn(move || c.execute(sql, &[]).map_err(|e| (sqlstate(&e), message(&e))));
+        Hooked { a, pid, b, _db: db }
+    }
+
+    /// Runs `change` on `a` each time `b` has read the row, up to its `last` read or until `b`
+    /// returns. Returns the last read it answered.
+    fn change(&mut self, last: i64, change: &str) -> i64 {
+        let start = Instant::now();
+        let answered: i64 = self.a.query_one("SELECT last_value FROM go", &[]).expect("go").get(0);
+        for round in answered + 1..=last {
+            loop {
+                if self.b.is_finished() {
+                    return round - 1;
+                }
+                assert!(start.elapsed() < SETTLED, "b still runs after {round} rounds");
+                let reads: i64 = self.a.query_one("SELECT last_value FROM reads", &[]).expect("reads").get(0);
+                if reads >= round {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.a.batch_execute(&format!("{change}; SELECT setval('go', {round})")).expect("change");
+        }
+        last
+    }
+
+    /// What `b` returned; it is not stopped any more.
+    fn outcome(mut self) -> Result<u64, (String, String)> {
+        self.a.batch_execute("SELECT setval('go', 1000000000)").expect("go");
+        self.b.join().expect("b")
+    }
+
+    fn reads(&mut self) -> i64 {
+        self.a.query_one("SELECT last_value FROM reads", &[]).expect("reads").get(0)
+    }
+}
+
+const EXCLUDED: &str = "CREATE TABLE t (x int, r int4range, n int DEFAULT 0, EXCLUDE USING gist (r WITH &&) WHERE (hook(x)));
+     INSERT INTO t VALUES (0, '[1,3)'); CREATE TABLE other (n int)";
+
+/// #472 review: `ON CONFLICT DO NOTHING` under an exclusion constraint read the table again for
+/// every commit, whichever table it was for, and so could go on for ever.
+#[test]
+fn commits_into_another_table_do_not_repeat_an_exclusion_check() {
+    let insert = "INSERT INTO t VALUES (1, '[5,7)') ON CONFLICT DO NOTHING";
+    let mut h = Hooked::start(EXCLUDED, "", insert);
+    h.change(i64::MAX, "INSERT INTO other VALUES (1)");
+    assert_eq!((h.reads(), h.outcome()), (1, Ok(1)), "one look at the table");
+    // A row committed into the table itself while it is read is seen: it conflicts, or it doesn't.
+    for (range, inserted) in [("[6,8)", 0), ("[8,9)", 1)] {
+        let mut h = Hooked::start(EXCLUDED, "", insert);
+        assert_eq!(h.change(1, &format!("INSERT INTO t VALUES (2, '{range}')")), 1);
+        assert_eq!(h.outcome(), Ok(inserted), "{range}");
+    }
+}
+
+/// The row a check or a statement meets is replaced each time before it gets to it, so it starts
+/// over each time and never waits: a cancel request and `statement_timeout` end it.
+#[test]
+fn a_check_that_keeps_starting_over_can_be_cancelled_and_times_out() {
+    let unique = "CREATE TABLE t (x int, n int DEFAULT 0, k int); CREATE UNIQUE INDEX ON t (k, hook(x)); INSERT INTO t VALUES (0, 0, 7)";
+    let cases = [
+        ("exclusion", EXCLUDED, "INSERT INTO t VALUES (1, '[2,4)') ON CONFLICT DO NOTHING"),
+        ("unique", unique, "INSERT INTO t VALUES (1, 0, 7)"),
+        ("on conflict", unique, "INSERT INTO t VALUES (1, 0, 7) ON CONFLICT DO NOTHING"),
+        ("rerun", unique, "UPDATE t SET k = 8 WHERE hook(x)"),
+    ];
+    for (name, tables, sql) in cases {
+        let mut h = Hooked::start(tables, "", sql);
+        assert_eq!(h.change(5, "UPDATE t SET n = n + 1"), 5, "{name}");
+        let cancel = format!("UPDATE t SET n = n + 1; SELECT pg_cancel_backend({})", h.pid);
+        let rounds = h.change(20, &cancel);
+        let cancelled = Err(("57014".to_owned(), "canceling statement due to user request".to_owned()));
+        assert_eq!(h.outcome(), cancelled, "{name}, after {rounds} rounds");
+
+        let mut h = Hooked::start(tables, "SET statement_timeout = '200ms'", sql);
+        h.change(i64::MAX, "UPDATE t SET n = n + 1");
+        let timed_out = Err(("57014".to_owned(), "canceling statement due to statement timeout".to_owned()));
+        assert_eq!(h.outcome(), timed_out, "{name}");
+    }
 }

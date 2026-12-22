@@ -914,6 +914,10 @@ impl Session {
                         txn.end_restartable();
                         return Err(err);
                     }
+                    if let Err(e) = txn.start_over() {
+                        txn.end_restartable();
+                        return Err(e);
+                    }
                 }
                 result => {
                     txn.end_restartable();

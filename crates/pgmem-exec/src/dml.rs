@@ -331,6 +331,7 @@ impl Parents<'_> {
             if txn.lock_found(oid, id, RowLockMode::KeyShare)? {
                 return Ok(true);
             }
+            txn.start_over()?;
             if !self.fresh {
                 // The version this transaction's snapshot shows is gone. A new version with the
                 // same key does; without one Postgres fails.
@@ -540,6 +541,7 @@ fn referential_actions_from(
                         if !read_committed {
                             return Err(concurrent_update());
                         }
+                        txn.start_over()?;
                         found = referencing(txn);
                         continue 'lock;
                     }

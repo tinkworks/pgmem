@@ -62,6 +62,12 @@ fn blocking(t: &HashMap<AdvisoryKey, Vec<Holder>>, key: AdvisoryKey, pid: i32, s
     hs.iter().filter(|h| h.pid != pid && (!shared || !h.shared)).map(|h| h.pid).collect()
 }
 
+/// What blocks `pid`'s request, with the lock as a deadlock report names it.
+fn blocked(t: &HashMap<AdvisoryKey, Vec<Holder>>, key: AdvisoryKey, pid: i32, shared: bool) -> Blocked {
+    let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
+    Blocked::holders(blocking(t, key, pid, shared), format!("{mode} on advisory lock [0,{},{},{}]", key.0, key.1, key.2))
+}
+
 impl AdvisoryLocks {
     fn lock_table(&self) -> MutexGuard<'_, HashMap<AdvisoryKey, Vec<Holder>>> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
@@ -88,10 +94,7 @@ impl AdvisoryLocks {
     /// `pg_advisory_*lock*`: waits until the lock can be taken, within `limits`
     /// (`lock_timeout`, deadlock detection with the row locks in `graph`).
     pub fn lock(&self, key: AdvisoryKey, pid: i32, shared: bool, xact: bool, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
-        let blockers = |t: &mut HashMap<AdvisoryKey, Vec<Holder>>| -> Blocked {
-            let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
-            Blocked::holders(blocking(t, key, pid, shared), format!("{mode} on advisory lock [0,{},{},{}]", key.0, key.1, key.2))
-        };
+        let blockers = |t: &mut HashMap<AdvisoryKey, Vec<Holder>>| blocked(t, key, pid, shared);
         self.wanted_map().insert(pid, (key, shared));
         let waited =
             wait_until_free(self.lock_table(), &self.released, graph, pid, WaitKind::Advisory, limits, blockers, |_| graph.wake_tables());
@@ -109,8 +112,26 @@ impl AdvisoryLocks {
     /// runs, so a deadlock check never follows an edge to a lock already given up.
     fn refresh_waiters(&self, t: &HashMap<AdvisoryKey, Vec<Holder>>, graph: &WaitGraph) {
         for (pid, (key, shared)) in self.wanted_map().iter() {
-            graph.set_blockers(*pid, blocking(t, *key, *pid, *shared));
+            graph.set_blockers(*pid, &blocking(t, *key, *pid, *shared));
         }
+    }
+
+    /// What blocks a request, which counts as waiting while something does (the lock model).
+    #[cfg(test)]
+    pub(crate) fn ask(&self, key: AdvisoryKey, pid: i32, shared: bool) -> Blocked {
+        let b = blocked(&self.lock_table(), key, pid, shared);
+        if b.holders.is_empty() {
+            self.wanted_map().remove(&pid);
+        } else {
+            self.wanted_map().insert(pid, (key, shared));
+        }
+        b
+    }
+
+    /// `pid`'s request failed (the lock model).
+    #[cfg(test)]
+    pub(crate) fn forget(&self, pid: i32) {
+        self.wanted_map().remove(&pid);
     }
 
     /// `pg_advisory_unlock[_shared]`: releases one session-level hold; false if none.
