@@ -3,8 +3,10 @@
 //!
 //! As in Postgres, a waiter checks for a deadlock once per wait, `deadlock_timeout` after the
 //! wait started; the session that finds a cycle through itself fails with `40P01`, which
-//! releases its locks and lets the others go on. `lock_timeout` bounds each wait and starts
-//! again with a new one; `statement_timeout` bounds the statement.
+//! releases its locks and lets the others go on. `lock_timeout` bounds one lock acquisition:
+//! waiting for another transaction is one for each transaction, so the limit starts again with a
+//! new wait, while a relation or advisory lock is one until it is granted, whoever holds it
+//! meanwhile. `statement_timeout` bounds the statement.
 //!
 //! One check is enough because the session whose edge closes a cycle always has its check still
 //! to come:
@@ -499,8 +501,11 @@ impl Wait {
         self.waited = true;
         if new {
             self.check = Some(now + self.limits.deadlock_timeout);
-            // `lock_timeout` applies to each lock waited for, as in Postgres.
-            self.lock_deadline = self.limits.lock_timeout.map(|d| now + d);
+            // Postgres waits for the end of one transaction, then of the next, each with its own
+            // `lock_timeout`; an advisory lock is one acquisition, whoever holds it meanwhile.
+            if self.kind == WaitKind::Transaction {
+                self.lock_deadline = self.limits.lock_timeout.map(|d| now + d);
+            }
         }
         let failed = if cancelled {
             Some((code::QUERY_CANCELED, "canceling statement due to user request"))
@@ -686,6 +691,27 @@ mod tests {
             |_| {},
         );
         assert_eq!(r.err().map(|e| e.code), Some(code::FEATURE_NOT_SUPPORTED));
+    }
+
+    /// Session 1 waits with a `lock_timeout` of 1 s, for session 2 and from 600 ms on for session 3
+    /// (#478). When does it fail?
+    #[test]
+    fn lock_timeout_starts_again_only_for_another_transaction() {
+        let start = Instant::now();
+        let limits =
+            WaitLimits { lock_timeout: Some(Duration::from_secs(1)), deadlock_timeout: Duration::from_secs(60), ..WaitLimits::default() };
+        for (kind, limit) in [(WaitKind::Transaction, 1600), (WaitKind::Relation, 1000), (WaitKind::Advisory, 1000)] {
+            let g = WaitGraph::default();
+            let mut wait = Wait::new(1, kind, &limits, start);
+            let mut look = |holder: i32, ms: u64| {
+                wait.round(&g, Blocked::holders(vec![holder], String::new()), start + Duration::from_millis(ms)).map_err(|e| e.code)
+            };
+            let until = |ms: u64| Ok(Round::Sleep(Some(start + Duration::from_millis(ms))));
+            assert_eq!(look(2, 0), until(1000), "{kind:?}");
+            assert_eq!(look(3, 600), until(limit), "{kind:?}");
+            assert_eq!(look(3, limit - 1), until(limit), "{kind:?}: the same holder is the same wait");
+            assert_eq!(look(3, limit), Err(code::LOCK_NOT_AVAILABLE), "{kind:?}");
+        }
     }
 
     #[test]

@@ -614,24 +614,6 @@ a: COMMIT
 b: INSERT INTO u VALUES ('a')
 > b: 1
 
-# lock_timeout: applies to each lock a statement waits for, not to all of them together
-s: CREATE TABLE u (n int); INSERT INTO u VALUES (0)
-> s: 0 1
-a: BEGIN; SELECT * FROM u FOR UPDATE
-> a: 0 (0) 1
-b: BEGIN; SELECT * FROM u FOR UPDATE
-> b waits
-d: SET lock_timeout = '1s'; UPDATE u SET n = 1
-> d waits
-sleep 600
-a: COMMIT
-> a: 0
-> b: 0 (0) 1
-sleep 600
-b: COMMIT
-> b: 0
-> d: 0 1
-
 # statement_timeout
 s: CREATE TABLE u (k text PRIMARY KEY); INSERT INTO u VALUES ('a')
 > s: 0 1
