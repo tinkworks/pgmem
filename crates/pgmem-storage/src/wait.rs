@@ -3,8 +3,8 @@
 //!
 //! As in Postgres, a waiter checks for a deadlock once per wait, `deadlock_timeout` after the
 //! wait started; the session that finds a cycle through itself fails with `40P01`, which
-//! releases its locks and lets the others go on. `lock_timeout` and `statement_timeout` bound
-//! a wait.
+//! releases its locks and lets the others go on. `lock_timeout` bounds each wait and starts
+//! again with a new one; `statement_timeout` bounds the statement.
 //!
 //! One check is enough because the session whose edge closes a cycle always has its check still
 //! to come:
@@ -499,6 +499,8 @@ impl Wait {
         self.waited = true;
         if new {
             self.check = Some(now + self.limits.deadlock_timeout);
+            // `lock_timeout` applies to each lock waited for, as in Postgres.
+            self.lock_deadline = self.limits.lock_timeout.map(|d| now + d);
         }
         let failed = if cancelled {
             Some((code::QUERY_CANCELED, "canceling statement due to user request"))

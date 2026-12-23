@@ -320,7 +320,7 @@ at COMMIT with `40001` instead of waiting.
   for (a second `FOR KEY SHARE`) is not an edge until those are gone: Postgres, too, waits for
   the transactions it found on the row before it looks again. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
   At a commit only `lock_timeout` does: Postgres switches `statement_timeout` off before it runs the deferred checks.
-  **Known difference:** `lock_timeout` does not start again when a new holder is in the way (#478).
+  `lock_timeout` starts again with each new wait, as `deadlock_timeout` does.
   The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
   Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
   queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts

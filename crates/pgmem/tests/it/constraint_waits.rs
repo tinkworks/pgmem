@@ -7,7 +7,7 @@
 //! return by itself (a timeout, a deadlock). The results are recorded from PostgreSQL, never
 //! written by hand: `PGMEM_RECORD=1` with `PGMEM_TEST_DSN` set rewrites them.
 //!
-//! No step sleeps for a fixed time: a session has returned, or `pg_locks` shows it waiting.
+//! A line `sleep MS` lets time pass, for limits that apply to each wait. No other step sleeps for a fixed time: a session has returned, or `pg_locks` shows it waiting.
 
 use crate::support::{TestDb, message, sqlstate};
 use postgres::{Client, SimpleQueryMessage};
@@ -91,6 +91,11 @@ fn replay(lines: &[&str]) -> String {
     for line in lines {
         let _ = writeln!(out, "{line}");
         if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        // `sleep MS`: time passes, for a limit that applies to each wait.
+        if let Some(ms) = line.strip_prefix("sleep ") {
+            std::thread::sleep(Duration::from_millis(ms.parse().expect("milliseconds")));
             continue;
         }
         let to_return = line.strip_suffix("...");
