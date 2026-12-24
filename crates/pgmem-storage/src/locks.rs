@@ -6,7 +6,9 @@
 //!
 //! A conflicting row lock waits for its holders' transactions to end (NOWAIT fails at once,
 //! SKIP LOCKED skips the row), as do a second inserter of an in-flight unique key and a
-//! constraint check that meets a row being deleted; see [`crate::wait`]. A conflicting
+//! constraint check that meets a row being deleted; see [`crate::wait`]. The sessions that wait
+//! for one row stand in line, as Postgres' tuple lock makes them: only the first waits for the
+//! holders, and it gets the row before the ones behind it. A conflicting
 //! relation lock waits too, in Postgres' queue order: a request also waits behind an earlier
 //! waiter whose mode it conflicts with, unless it already holds a lock that conflicts with
 //! that waiter's.
@@ -168,7 +170,16 @@ struct RowState {
     /// What each waiting backend asked for, so a release that leaves the holder's
     /// transaction running (ROLLBACK TO, an error under a savepoint) can recompute the
     /// waiters' edges in the wait-for graph at once.
-    waiting: HashMap<i32, Want>,
+    waiting: HashMap<i32, Waiter>,
+    next_place: u64,
+}
+
+/// A backend that waits.
+#[derive(Debug)]
+struct Waiter {
+    want: Want,
+    /// Its place in the line for the row (lower first): Postgres' tuple lock, asked for or held.
+    place: Option<u64>,
 }
 
 /// What a backend waits for: a row lock, a unique key, or the end of another transaction's
@@ -206,8 +217,41 @@ impl RowState {
         }
     }
 
+    /// What is in the way of `pid`'s request: the backends ahead of it in the line for a row, or
+    /// else the ones holding what it asks for.
+    fn blockers(&self, pid: i32, want: &Want) -> Blocked {
+        let ahead = self.ahead(pid, want);
+        if let (Want::Row { table, id, mode, .. }, false) = (want, ahead.is_empty()) {
+            let what =
+                format!("{} on tuple ({},{}) of relation {table} of database 5", row_mode_name(*mode), (id >> 16) as u32, id & 0xffff);
+            return Blocked { in_line: true, ..Blocked::holders(ahead, what) };
+        }
+        let (holders, what) = self.holders(want);
+        Blocked::holders(holders, what)
+    }
+
+    /// The backends ahead of `pid` in the line for the row it wants, in a mode that conflicts:
+    /// Postgres' tuple lock modes conflict as the row lock modes they stand for do.
+    fn ahead(&self, pid: i32, want: &Want) -> Vec<i32> {
+        let Want::Row { table, id, mode, .. } = want else { return Vec::new() };
+        let Some(place) = self.waiting.get(&pid).and_then(|w| w.place) else { return Vec::new() };
+        let is_ahead = |w: &Waiter| {
+            let Want::Row { table: t, id: i, mode: m, .. } = &w.want else { return false };
+            (t, i) == (table, id) && m.conflicts(*mode) && w.place.is_some_and(|p| p < place)
+        };
+        self.waiting.iter().filter(|(_, w)| is_ahead(w)).map(|(p, _)| *p).collect()
+    }
+
+    /// Whether a request that must wait gets in line: for a row version others hold. Not when its
+    /// transaction already has a weaker lock on it: the first in line may wait for that one.
+    fn lines_up(&self, want: &Want) -> bool {
+        let Want::Row { table, id, mode, owner } = want else { return false };
+        let holders = self.rows.get(&(*table, *id)).map(Vec::as_slice).unwrap_or_default();
+        holders.iter().any(|h| h.mode.conflicts(*mode)) && holders.iter().all(|h| h.owner != *owner)
+    }
+
     /// The backends holding what `want` asks for, and the lock as a deadlock report names it.
-    fn blockers(&self, want: &Want) -> (Vec<i32>, String) {
+    fn holders(&self, want: &Want) -> (Vec<i32>, String) {
         match want {
             Want::Row { table, id, mode, owner } => {
                 let holders: Vec<&RowHolder> = self
@@ -263,20 +307,27 @@ impl RowState {
     }
 
     /// The blockers of `pid`'s request, recording it as waiting while it is blocked.
-    fn wait_for(&mut self, pid: i32, want: &Want) -> (Vec<i32>, String) {
-        let b = self.blockers(want);
-        if b.0.is_empty() {
+    fn wait_for(&mut self, pid: i32, want: &Want) -> Blocked {
+        if self.waiting.get(&pid).is_none_or(|w| w.place.is_none()) {
+            if self.holders(want).0.is_empty() {
+                self.waiting.remove(&pid);
+                return Blocked::holders(Vec::new(), String::new());
+            }
+            let place = self.lines_up(want).then_some(self.next_place);
+            self.next_place += u64::from(place.is_some());
+            self.waiting.insert(pid, Waiter { want: want.clone(), place });
+        }
+        let b = self.blockers(pid, want);
+        if b.holders.is_empty() {
             self.waiting.remove(&pid);
-        } else {
-            self.waiting.insert(pid, want.clone());
         }
         b
     }
 
     /// Recomputes every waiter's edge after a release.
     fn refresh_waiters(&self, graph: &WaitGraph) {
-        for (pid, want) in &self.waiting {
-            graph.set_blockers(*pid, &self.blockers(want).0);
+        for (pid, w) in &self.waiting {
+            graph.set_blockers(*pid, &self.blockers(*pid, &w.want).holders);
         }
     }
 }
@@ -352,7 +403,7 @@ impl TableLocks {
     /// a deadlock report names it.
     fn blockers(&self, req: &QueuedWait, graph: &WaitGraph) -> Blocked {
         let what = format!("{} on relation {} of database 5", table_mode_name(req.mode), req.relation);
-        Blocked { holders: self.holders(req), queued: !graph.queue_blockers(req).is_empty(), what }
+        Blocked { queued: !graph.queue_blockers(req).is_empty(), ..Blocked::holders(self.holders(req), what) }
     }
 
     /// The blockers of `req`, queued while it is blocked and dequeued once it is not.
@@ -428,8 +479,8 @@ impl LockTable {
         let mut out: Vec<LockWant> = st
             .waiting
             .iter()
-            .filter(|(_, want)| !st.blockers(want).0.is_empty())
-            .map(|(pid, want)| match want {
+            .filter(|(pid, w)| !st.blockers(**pid, &w.want).holders.is_empty())
+            .map(|(pid, w)| match &w.want {
                 Want::Row { table, id, mode, owner } => LockWant::Row { pid: *pid, table: *table, id: *id, mode: *mode, owner: *owner },
                 Want::Key { owner, .. } | Want::Delete { owner, .. } | Want::Excluded { owner, .. } => {
                     LockWant::Key { pid: *pid, owner: *owner }
@@ -459,7 +510,7 @@ impl LockTable {
             self.wait_for(pid, &want, limits, graph)?
         } else {
             let st = guard(&self.rows);
-            if !st.blockers(&want).0.is_empty() {
+            if !st.holders(&want).0.is_empty() {
                 return Ok(Acquired::Busy);
             }
             (st, false)
@@ -470,6 +521,12 @@ impl LockTable {
         st.rows.entry((table, id)).or_default().push(holder);
         for v in later {
             st.copy_to((table, v), holder);
+        }
+        if waited {
+            // The next in line waits for this transaction now.
+            st.refresh_waiters(graph);
+            drop(st);
+            self.released.notify_all();
         }
         Ok(Acquired::Granted { waited })
     }
@@ -508,14 +565,16 @@ impl LockTable {
             pid,
             WaitKind::Transaction,
             limits,
-            |st| {
-                let (holders, what) = st.wait_for(pid, want);
-                Blocked::holders(holders, what)
-            },
+            |st| st.wait_for(pid, want),
             |_| graph.wake_tables(),
         );
         if r.is_err() {
-            guard(&self.rows).waiting.remove(&pid);
+            let mut st = guard(&self.rows);
+            if st.waiting.remove(&pid).is_some_and(|w| w.place.is_some()) {
+                st.refresh_waiters(graph);
+                drop(st);
+                self.released.notify_all();
+            }
         }
         r
     }

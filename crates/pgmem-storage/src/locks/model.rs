@@ -125,10 +125,7 @@ impl Model {
                 t.wait_for(&t.request(s.owner, s.pid, *table, *mode), &self.graph)
             }
             Ask::Advisory(key, shared) => self.advisory.ask(*key, s.pid, *shared),
-            _ => {
-                let (holders, what) = guard(&self.locks.rows).wait_for(s.pid, &want(s, ask));
-                Blocked::holders(holders, what)
-            }
+            _ => guard(&self.locks.rows).wait_for(s.pid, &want(s, ask)),
         }
     }
 
@@ -145,7 +142,7 @@ impl Model {
             Ask::Advisory(key, shared) => {
                 self.advisory.held().iter().filter(|h| h.key == *key && h.pid != s.pid && !(*shared && h.shared)).map(|h| h.pid).collect()
             }
-            _ => guard(&self.locks.rows).blockers(&want(s, ask)).0,
+            _ => guard(&self.locks.rows).blockers(s.pid, &want(s, ask)).holders,
         };
         self.sessions.iter().filter_map(|s| s.waiting.as_ref().map(|w| (s.pid, blockers(s, &w.ask)))).collect()
     }
@@ -183,7 +180,7 @@ impl Model {
                         assert!(reaches(&truth, pid, pid), "no cycle through {pid}: {truth:?}\n{}", self.log.join("\n"));
                     }
                     // As the real waits clean up.
-                    guard(&self.locks.rows).waiting.remove(&pid);
+                    self.leave_line(pid);
                     self.advisory.forget(pid);
                     guard(&self.locks.tables).refresh_waiters(&self.graph);
                     self.wake(Wakes::Tables);
@@ -193,12 +190,24 @@ impl Model {
         }
     }
 
+    /// Session `pid` got the row or gave up: the ones behind it look again.
+    fn leave_line(&mut self, pid: i32) {
+        let mut st = guard(&self.locks.rows);
+        st.waiting.remove(&pid);
+        st.refresh_waiters(&self.graph);
+        drop(st);
+        self.wake(Wakes::Rows);
+    }
+
     fn grant(&mut self, i: usize, ask: &Ask) {
         let s = &mut self.sessions[i];
         let got = match ask {
             Ask::Row(id, mode) => {
                 s.rows.push((ROWS, *id, *mode));
-                self.locks.acquire_row(s.owner, s.pid, (ROWS, *id), *mode, LockWait::NoWait, &s.limits, &self.graph)
+                let got = self.locks.acquire_row(s.owner, s.pid, (ROWS, *id), *mode, LockWait::NoWait, &s.limits, &self.graph);
+                let pid = s.pid;
+                self.leave_line(pid);
+                got
             }
             Ask::Key(key) => {
                 assert_ne!(self.locks.try_claim_key(s.owner, s.pid, key), Claimed::Busy);
@@ -434,4 +443,71 @@ fn a_granted_request_is_a_holder_for_the_ones_behind_it() {
     assert_eq!(m.ask(a, Ask::Key(key(1))), None);
     m.now += ms(100);
     assert_eq!(code_of(m.round(a)), Some(code::DEADLOCK_DETECTED));
+}
+
+/// Session 0 holds the row the others will want, and session 3 has a `lock_timeout` of 500 ms.
+fn row_line() -> Model {
+    let mut m = Model::new(&[60_000; 4]);
+    m.sessions[3].limits.lock_timeout = Some(ms(500));
+    assert_eq!(m.ask(0, Ask::Row(1, RowLockMode::Update)), Some(Ok(())));
+    m
+}
+
+/// #478: behind others, `lock_timeout` is one limit however often the row changes hands.
+#[test]
+fn lock_timeout_does_not_start_again_for_a_later_waiter() {
+    let mut m = row_line();
+    for i in 1..4 {
+        assert_eq!(m.ask(i, Ask::Row(1, RowLockMode::Update)), None);
+    }
+    m.now += ms(350);
+    m.end(0);
+    assert_eq!(m.round(1), Some(Ok(())));
+    assert_eq!((m.round(3), m.round(2)), (None, None));
+    m.now += ms(149);
+    assert_eq!(m.round(3), None);
+    m.now += ms(1);
+    assert_eq!(code_of(m.round(3)), Some(code::LOCK_NOT_AVAILABLE));
+    m.end(1);
+    assert_eq!(m.round(2), Some(Ok(())));
+}
+
+/// #478: the first in line has a new limit for each transaction it waits for.
+#[test]
+fn lock_timeout_starts_again_for_the_first_in_line() {
+    let mut m = row_line();
+    for i in [1, 3] {
+        assert_eq!(m.ask(i, Ask::Row(1, RowLockMode::Update)), None);
+    }
+    m.now += ms(350);
+    m.end(0);
+    assert_eq!(m.round(3), None, "woken first, but not first in line");
+    assert_eq!(m.round(1), Some(Ok(())));
+    assert_eq!(m.round(3), None, "first in line from here on");
+    m.now += ms(499);
+    assert_eq!(m.round(3), None);
+    m.now += ms(1);
+    assert_eq!(code_of(m.round(3)), Some(code::LOCK_NOT_AVAILABLE));
+}
+
+/// A waiter that gives up lets the one behind it move up, and a session that already shares the
+/// row doesn't get in line: the first in line waits for it.
+#[test]
+fn the_line_for_a_row_moves_up_and_lets_a_sharer_pass() {
+    use RowLockMode::{Share, Update};
+    let mut m = Model::new(&[60_000; 4]);
+    assert_eq!(m.ask(0, Ask::Row(1, Share)), Some(Ok(())));
+    assert_eq!(m.ask(1, Ask::Row(1, Share)), Some(Ok(())));
+    assert_eq!(m.ask(2, Ask::Row(1, Update)), None);
+    assert_eq!(m.ask(3, Ask::Row(1, Update)), None);
+    assert_eq!(m.ask(0, Ask::Row(1, Update)), None);
+    m.end(1);
+    assert_eq!(m.round(0), Some(Ok(())), "not behind the ones that wait for it");
+    m.graph.request_cancel(m.sessions[2].pid);
+    assert_eq!(code_of(m.round(2)), Some(code::QUERY_CANCELED));
+    assert_eq!(m.round(3), None);
+    let blockers = m.graph.blockers_of(m.sessions[3].pid).expect("waits");
+    assert!(blockers.iter().all(|b| *b == m.sessions[0].pid), "{blockers:?}");
+    m.end(0);
+    assert_eq!(m.round(3), Some(Ok(())));
 }

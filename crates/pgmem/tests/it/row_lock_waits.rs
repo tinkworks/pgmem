@@ -179,6 +179,30 @@ fn a_waiting_delete_proceeds_when_the_holder_rolls_back() {
     w.join();
 }
 
+/// #478: sessions that wait for one row get it in the order they came.
+#[test]
+fn a_freed_row_goes_to_its_waiters_in_order() {
+    let (db, mut holder) = setup();
+    item_table(&mut holder);
+    holder.batch_execute("BEGIN; SELECT id FROM item WHERE id = 1 FOR UPDATE").expect("holder");
+    let mut line: std::collections::VecDeque<Waiter> = (0..5)
+        .map(|_| {
+            let mut c = db.connect();
+            c.batch_execute("BEGIN").expect("BEGIN");
+            let w = spawn(c, "SELECT id FROM item WHERE id = 1 FOR UPDATE");
+            w.assert_waiting(&db);
+            w
+        })
+        .collect();
+    while let Some(next) = line.pop_front() {
+        holder.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(next.outcome(), Ok(vec![1]));
+        line.iter().for_each(|w| w.assert_waiting(&db));
+        holder = next.join();
+    }
+    holder.batch_execute("COMMIT").expect("COMMIT");
+}
+
 /// #208: `FOR UPDATE` blocks a second `FOR UPDATE` of the row; `FOR SHARE` blocks an UPDATE
 /// but not another `FOR SHARE`.
 #[test]

@@ -321,7 +321,13 @@ at COMMIT with `40001` instead of waiting.
   the transactions it found on the row before it looks again. Waiters show in `pg_locks` with `granted = false` and in `pg_stat_activity` with `wait_event_type = 'Lock'` (the view is read from a per-database session registry the sessions publish their state to, and from the lock tables for the wait event). `lock_timeout` (`55P03`) and `statement_timeout` (`57014`) bound a wait.
   At a commit only `lock_timeout` does: Postgres switches `statement_timeout` off before it runs the deferred checks.
   For rows and keys `lock_timeout` starts again when the wait moves on to another transaction; a relation or advisory lock has one limit until it is granted.
-  **Known difference:** when several transactions hold the row from the start (`FOR SHARE`), Postgres waits for one after the other, each with its own `lock_timeout`; pgmem counts them as one wait.
+  Sessions that wait for one row version stand in line, as Postgres' tuple lock makes them (`RowState::ahead`): only the first waits for the transactions that hold the row, and
+  it gets the row before the ones behind it. For those the time in line is one wait with one `lock_timeout`, however often the row changes hands; a new limit starts when they are first.
+  Two sessions whose lock modes don't conflict can both be first. As in Postgres, a transaction that already has a lock on the row doesn't get in line, and a session
+  that finds the row free takes it, even if the first in line was about to.
+  **Known differences:** when several transactions hold the row from the start (`FOR SHARE`), Postgres waits for one after the other, each with its own `lock_timeout`; pgmem counts them as one wait.
+  `pg_locks` lists a row waiter's `tuple` and `transactionid` locks both as not granted; in Postgres the first in line has the `tuple` lock, and the others wait for that one alone (`wait_event` = `tuple`, where pgmem says `transactionid`).
+  When the holder replaced the row, its waiters in Postgres move to the new version's line at once; in pgmem the second one does so when the first one's transaction ends.
   The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
   Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it
   queued behind an earlier waiter whose request conflicts, and holds nothing that conflicts
