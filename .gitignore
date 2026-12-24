@@ -18,8 +18,8 @@ go.work
 go.work.sum
 
 # Editor / agent scratch
-.claude/*
-!.claude/briefs/
+**/.claude/*
+!/.claude/briefs/
 .idea/
 .vscode/
 /target
