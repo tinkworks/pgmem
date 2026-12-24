@@ -18,6 +18,9 @@ name: Release
 #
 # A pull request that touches this file builds everything and publishes nothing: no lock, no tag.
 #
+# The App's key (GH_APP_ID, GH_APP_PRIVATE_KEY) belongs to the environment app-broker, which only main can use.
+# Only `app`, `release` and `bump` read it, so only they name that environment, and no pull request runs them.
+#
 # crates.io uses trusted publishing: no stored token. Trusted publishing can't create a crate, so the first
 # version is published by hand; until then the crates-io job only warns.
 on:
@@ -102,8 +105,44 @@ env:
     }
 
 jobs:
-  # Picks C, takes the lock, and checks C's version again under it.
+  # Before the lock: the run is from main, and the App's key works. GitHub refuses this job on any other ref, since
+  # the environment allows only main. deployment: false leaves out the deployment record; the branch rule holds.
+  app:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: app-broker
+      deployment: false
+    permissions: {}
+    steps:
+      - name: From main, with the App
+        env:
+          APP_ID: ${{ secrets.GH_APP_ID }}
+          APP_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::dispatch Release from main, not $GITHUB_REF"
+            exit 1
+          fi
+          if [[ -z "$APP_ID" || -z "$APP_KEY" ]]; then
+            echo "::error::secrets GH_APP_ID and GH_APP_PRIVATE_KEY are not set in the environment app-broker: the release tags and opens its bump pull request with the App's token (RELEASING.md, Setting up). Nothing was locked."
+            exit 1
+          fi
+      # Proves now, before the lock, that the App is installed here with what the tag and the bump need.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+  # Picks C, takes the lock, and checks C's version again under it. A pull request's run skips `app`; a dispatch
+  # goes on only when it passed.
   pick:
+    needs: app
+    if: ${{ !cancelled() && (needs.app.result == 'success' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -120,29 +159,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       LOCK_REF: heads/release-in-progress
     steps:
-      - name: From main, with the App
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          APP_ID: ${{ secrets.GH_APP_ID }}
-          APP_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-        run: |
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "::error::dispatch Release from main, not $GITHUB_REF"
-            exit 1
-          fi
-          if [[ -z "$APP_ID" || -z "$APP_KEY" ]]; then
-            echo "::error::secrets GH_APP_ID and GH_APP_PRIVATE_KEY are not set: the release tags and opens its bump pull request with the App's token (RELEASING.md, Setting up). Nothing was locked."
-            exit 1
-          fi
-      # Proves now, before the lock, that the App is installed here with what the tag and the bump need.
-      - if: github.event_name == 'workflow_dispatch'
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -317,8 +333,11 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=main" -H 'Accept: application/vnd.github.raw' >"$RUNNER_TEMP/main/Cargo.toml"
           cleanup failure "$version" "$RUNNER_TEMP/main"
 
+  # `build` and `package` say when they run: without an `if`, GitHub skips them in a pull request's run, because
+  # `app`, further up the chain, was skipped.
   build:
     needs: pick
+    if: ${{ !cancelled() && needs.pick.result == 'success' }}
     strategy:
       fail-fast: true
       matrix:
@@ -382,6 +401,7 @@ jobs:
   # The crate as crates.io users get it, built from its .crate.
   package:
     needs: pick
+    if: ${{ !cancelled() && needs.pick.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -407,6 +427,9 @@ jobs:
     if: needs.pick.outputs.dry == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: app-broker # the App's key
+      deployment: false
     permissions:
       contents: write
     env:
@@ -519,6 +542,9 @@ jobs:
     needs: [pick, crates-io]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: app-broker # the App's key
+      deployment: false
     env:
       VERSION: ${{ needs.pick.outputs.version }}
       C: ${{ needs.pick.outputs.c }}
