@@ -267,6 +267,41 @@ fn a_deleted_row_ends_the_wait_of_a_later_waiter_at_once() {
     }
 }
 
+/// #484 review: the same when the row is replaced first and deleted then. Three sessions delete a
+/// row whose update they waited for: one gets it, and the others end when that one commits.
+#[test]
+fn a_deleted_row_ends_the_waits_that_followed_it() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; UPDATE item SET n = 7 WHERE id = 1").expect("A");
+    let mut waiters: Vec<Waiter> = (0..3)
+        .map(|_| {
+            let mut c = db.connect();
+            c.batch_execute("BEGIN").expect("BEGIN");
+            let w = spawn(c, "DELETE FROM item WHERE id = 1 RETURNING n");
+            w.assert_waiting(&db);
+            w
+        })
+        .collect();
+    a.batch_execute("COMMIT").expect("COMMIT");
+    let start = std::time::Instant::now();
+    let (first, outcome) = loop {
+        if let Some(found) = waiters.iter().enumerate().find_map(|(i, w)| Some((i, w.outcome_within(Duration::from_millis(5))?))) {
+            break found;
+        }
+        assert!(start.elapsed() < RELEASED, "nobody got the row");
+    };
+    assert_eq!(outcome, Ok(vec![7]));
+    let mut first = waiters.remove(first).join();
+    waiters.iter().for_each(|w| w.assert_waiting(&db));
+    first.batch_execute("COMMIT").expect("COMMIT");
+    // Both, while neither transaction ends.
+    waiters.iter().for_each(|w| assert_eq!(w.outcome(), Ok(vec![])));
+    for w in waiters {
+        w.join().batch_execute("COMMIT").expect("COMMIT");
+    }
+}
+
 /// NOWAIT and SKIP LOCKED at REPEATABLE READ fail with 40001 on a version that was replaced, even
 /// when a session that had waited for it goes on in its transaction.
 #[test]

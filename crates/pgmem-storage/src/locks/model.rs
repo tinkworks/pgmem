@@ -649,6 +649,29 @@ fn lock_timeout_starts_again_for_every_waiter_when_the_row_is_replaced() {
     assert_eq!(m.round(3), Some(Ok(())));
 }
 
+/// #484 review: the same with six waiters, all with that limit: the last gets the row after 2,100 ms.
+#[test]
+fn lock_timeout_starts_again_for_every_replacement() {
+    let mut m = Model::new(&[60_000; 7]);
+    assert_eq!(m.ask(0, Ask::Row(1, RowLockMode::NoKeyUpdate)), Some(Ok(())));
+    m.replace(0, 1);
+    for i in 1..7 {
+        m.sessions[i].limits.lock_timeout = Some(ms(500));
+        assert_eq!(m.ask(i, Ask::Row(1, RowLockMode::NoKeyUpdate)), None);
+    }
+    for i in 1..7 {
+        m.now += ms(350);
+        m.end(i - 1);
+        assert_eq!(m.round(i), Some(Ok(())), "{i}");
+        let locked = m.sessions[i].rows[0].1;
+        assert!(!m.outdated.contains(&locked));
+        m.replace(i, locked);
+        for later in i + 1..7 {
+            assert_eq!(m.round(later), None, "{later} behind {i}");
+        }
+    }
+}
+
 /// Who waits for a transaction that replaces the new version isn't in line: when that one rolls
 /// back, each of them starts a new wait, not only the first.
 #[test]

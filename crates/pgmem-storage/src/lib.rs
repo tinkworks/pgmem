@@ -1366,24 +1366,30 @@ impl Txn {
     /// COMMITTED restarts the statement ([`code::STATEMENT_RESTART`]), after it locked the
     /// version it waited on to, and the stricter levels fail with `40001`.
     pub fn lock_row(&self, table: Oid, table_name: &str, id: RowId, mode: locks::RowLockMode, wait: LockWait) -> SqlResult<bool> {
+        // This transaction itself replaced or deleted the version the statement read (a
+        // data-modifying WITH, a function): Postgres' TM_SelfModified, not a concurrent
+        // change. The row is skipped, as Postgres skips it, without locking it.
+        if self.self_modified(table, id) {
+            return Ok(false);
+        }
         match self.lock_version(table, id, mode, wait, true)? {
             Locked::Busy if wait == LockWait::SkipLocked => Ok(false),
             Locked::Busy => {
                 Err(SqlError::new(code::LOCK_NOT_AVAILABLE, format!("could not obtain lock on row in relation \"{table_name}\"")))
             }
             Locked::Outdated => Err(self.concurrent_change()),
-            // This transaction itself replaced or deleted the version the statement read (a
-            // data-modifying WITH, a function): Postgres' TM_SelfModified, not a concurrent
-            // change. The row is skipped, as Postgres skips it.
-            Locked::Yes => Ok(!self.self_modified(table, id)),
+            Locked::Yes => Ok(true),
         }
     }
 
     /// [`Txn::lock_row`] for the row an `ON CONFLICT DO UPDATE` conflicts with. When it was
     /// replaced, Postgres looks for a conflicting row again instead of following it.
     pub fn lock_conflicting_row(&self, table: Oid, id: RowId, mode: locks::RowLockMode) -> SqlResult<bool> {
+        if self.self_modified(table, id) {
+            return Ok(false);
+        }
         match self.lock_version(table, id, mode, LockWait::Block, false)? {
-            Locked::Yes => Ok(!self.self_modified(table, id)),
+            Locked::Yes => Ok(true),
             Locked::Outdated | Locked::Busy => Err(self.concurrent_change()),
         }
     }
@@ -1395,7 +1401,8 @@ impl Txn {
         let mut at = id;
         loop {
             let req = locks::RowRequest { owner: self.id, pid: self.pid, row: (table, at), mode, follows: at != id };
-            let is_current = || self.self_modified(table, at) || self.row_is_current(table, at);
+            // Not self_modified(): it takes a version newer than the snapshot for this transaction's own.
+            let is_current = || self.row_is_current(table, at);
             match self.db.locks.acquire_row(&req, wait, &self.wait, &self.db.waits, is_current)? {
                 locks::RowAcquired::Busy => return Ok(Locked::Busy),
                 locks::RowAcquired::Granted { .. } => {
@@ -1413,7 +1420,8 @@ impl Txn {
 
     /// Whether row version `id` is gone because this transaction removed it: a committed
     /// one it deleted, or one it inserted itself (not in the committed snapshot) and no
-    /// longer has.
+    /// longer has. Only for a version this statement read: a newer one another transaction
+    /// committed looks like the latter.
     pub fn self_modified(&self, table: Oid, id: RowId) -> bool {
         let changes = self.changes.get(&table);
         if changes.is_some_and(|c| c.deleted.contains(&id)) {

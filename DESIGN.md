@@ -326,13 +326,13 @@ at COMMIT with `40001` instead of waiting.
   Two sessions whose lock modes don't conflict can both be first. As in Postgres, a transaction that already has a lock on the row doesn't get in line, and a session
   that finds the row free takes it, even if the first in line was about to.
   When a transaction that replaced or deleted the version commits, the line dissolves: the waiters leave it one after the other, and none waits for another's transaction there. At READ COMMITTED
-  each goes on to the new version (`Txn::lock_version`, as Postgres' `heapam_tuple_lock` does), which is a new wait with a new `lock_timeout`. If a running transaction is replacing or deleting that one too,
+  each goes on to the new version, and from there to the next for as long as they are replaced (`Txn::lock_version`, as Postgres' `heapam_tuple_lock` does). Each is a new wait with a new `lock_timeout`. If a running transaction is replacing or deleting that one too,
   it waits for that transaction outside any line; if the version is only locked, it gets in line there. So several can reach the new version in another order than they stood in, in Postgres too.
   Once it has locked a version, the statement runs again (below). `ON CONFLICT DO UPDATE` looks for the conflicting row again instead of following it. The stricter levels fail with `40001` when they leave.
   NOWAIT and SKIP LOCKED don't look at the line, and at a replaced version they do as the others do. When the holder rolls back, the version and its line stay.
   **Known differences:** when several transactions hold the row from the start (`FOR SHARE`), Postgres waits for one after the other, each with its own `lock_timeout`; pgmem counts them as one wait.
   `pg_locks` lists a row waiter's `tuple` and `transactionid` locks both as not granted; in Postgres the first in line has the `tuple` lock, and the others wait for that one alone (`wait_event` = `tuple`, where pgmem says `transactionid`).
-  A READ COMMITTED statement that comes to a version already replaced, without having waited for it, runs again before it locks the new one, and then waits as if it had read that one from the start.
+  A READ COMMITTED statement that comes to a version already replaced, without having waited for that version, runs again before it locks the new one, and then waits as if it had read that one from the start.
   The deadlock check doesn't reorder the line for a row: Postgres can let a waiter pass one it only queues behind, so a rare mix of lock modes fails with `40P01` only in pgmem (pinned by `locks::model::a_cycle_through_the_line_for_a_row_is_a_deadlock`).
   The relation lock queue lives in the graph (`wait.rs`), so the check can reorder it as
   Postgres' `DeadLockCheck` does: an edge is hard (the waiter waits for a holder) or soft (it

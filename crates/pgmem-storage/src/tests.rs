@@ -614,6 +614,88 @@ fn rolling_back_to_a_savepoint_releases_the_deletes_after_it() {
     assert!(!b.row_stays(t, ids[0]).expect("ended"));
 }
 
+/// Runs `f` on a transaction of backend `pid` in a thread, and returns once it waits for a lock.
+fn waiting<T: Send + 'static>(
+    db: &Arc<Database>,
+    mut txn: Txn,
+    pid: i32,
+    f: impl FnOnce(Txn) -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    txn.set_backend_pid(pid);
+    let thread = std::thread::spawn(move || f(txn));
+    while db.waits.blockers_of(pid).is_none() {
+        assert!(!thread.is_finished(), "backend {pid} doesn't wait");
+        std::thread::yield_now();
+    }
+    thread
+}
+
+/// #484 review: six sessions wait to update one row, and each of them replaces it. Each follows it
+/// through all the versions: the one it locks is the latest, never one that was replaced.
+#[test]
+fn a_waiter_follows_a_row_through_every_replacement() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mode = locks::RowLockMode::NoKeyUpdate;
+    let mut holder = db.begin(Isolation::ReadCommitted);
+    holder.begin_statement();
+    let id = holder.scan(t)[0].0;
+    assert!(holder.lock_row(t, "items", id, mode, LockWait::Block).expect("lock"));
+    holder.update(t, id, row(1));
+    let waiters: Vec<_> = (1..=6)
+        .map(|pid| {
+            let mut txn = db.begin(Isolation::ReadCommitted);
+            txn.begin_statement();
+            waiting(&db, txn, pid, move |mut txn| {
+                let mut at = id;
+                // As a session runs its statement again.
+                while let Err(e) = txn.lock_row(t, "items", at, mode, LockWait::Block) {
+                    assert_eq!(e.code, code::STATEMENT_RESTART);
+                    txn.begin_statement();
+                    at = txn.scan(t)[0].0;
+                }
+                let locked: Vec<RowId> = txn.held_rows.borrow().iter().map(|(_, id, _)| *id).collect();
+                txn.update(t, at, row(1));
+                txn.commit().expect("commit");
+                (locked, at)
+            })
+        })
+        .collect();
+    holder.commit().expect("commit");
+    for w in waiters {
+        let (locked, latest) = w.join().expect("waiter");
+        assert!(!locked.is_empty() && locked.iter().all(|id| *id == latest), "{locked:?}, not {latest}");
+    }
+}
+
+/// #484 review: a foreign key check reads versions newer than the transaction's snapshot. When one
+/// is replaced while it waits, it follows the row too, instead of locking the old version.
+#[test]
+fn a_foreign_key_check_follows_a_version_newer_than_its_snapshot() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut check = db.begin(Isolation::ReadCommitted);
+    check.begin_statement();
+    let id = check.scan(t)[0].0;
+    let update = |id| {
+        let mut txn = db.begin(Isolation::ReadCommitted);
+        txn.begin_statement();
+        assert!(txn.lock_row(t, "items", id, locks::RowLockMode::Update, LockWait::Block).expect("lock"));
+        let new = txn.update(t, id, row(1));
+        (txn, new)
+    };
+    let (first, second_version) = update(id);
+    first.commit().expect("commit");
+    let (second, third_version) = update(second_version);
+    let check = waiting(&db, check, 1, move |txn| {
+        let current = txn.lock_found(t, second_version, locks::RowLockMode::KeyShare).expect("lock");
+        let locked: Vec<RowId> = txn.held_rows.borrow().iter().map(|(_, id, _)| *id).collect();
+        (current, locked)
+    });
+    second.commit().expect("commit");
+    assert_eq!(check.join().expect("check"), (false, vec![third_version]));
+}
+
 /// #458: a KEY SHARE lock on a row still protects it after another transaction updated it.
 #[test]
 fn a_key_share_lock_follows_the_row_through_an_update() {
