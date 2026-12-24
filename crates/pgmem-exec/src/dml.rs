@@ -889,7 +889,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                             check_checks(&plan.rules, &new_row, &ctx)?;
                             // Locks the row it updates, waiting for a concurrent holder.
                             let mode = update_lock_mode(&plan.rules, &existing_row, &new_row);
-                            ctx.txn.lock_row(table.oid, &table.name, id, mode, LockWait::Block)?;
+                            ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
                             inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
                             updated.insert(id, new_row.clone());
                             if !plan.returning.is_empty() {

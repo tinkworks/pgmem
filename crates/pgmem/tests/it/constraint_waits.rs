@@ -228,7 +228,9 @@ impl Hooked {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.a.batch_execute(&format!("{change}; SELECT setval('go', {round})")).expect("change");
+            // Committed before `b` goes on, which else could wait for it.
+            self.a.batch_execute(change).expect("change");
+            self.a.batch_execute(&format!("SELECT setval('go', {round})")).expect("go");
         }
         last
     }

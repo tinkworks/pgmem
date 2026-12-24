@@ -5,8 +5,9 @@
 //! wait started; the session that finds a cycle through itself fails with `40P01`, which
 //! releases its locks and lets the others go on. `lock_timeout` bounds one lock acquisition:
 //! waiting for another transaction is one for each transaction, so the limit starts again with a
-//! new wait, while a relation or advisory lock is one until it is granted, whoever holds it
-//! meanwhile. `statement_timeout` bounds the statement.
+//! new wait, while a relation or advisory lock, or a place in the line for a row
+//! ([`WaitKind::Tuple`]), is one until it is granted, whoever holds it meanwhile.
+//! `statement_timeout` bounds the statement.
 //!
 //! One check is enough because the session whose edge closes a cycle always has its check still
 //! to come:
@@ -15,6 +16,9 @@
 //!   they are all gone and others are in the way, that is a new wait, with a new check
 //!   ([`Wait::round`]). One that got a lock meanwhile, beside those holders, is no edge until
 //!   then. Postgres, too, waits for the transactions it found on the row and then looks again.
+//! - In the line for a row, a session waits for the ones ahead of it. They only ever leave, and
+//!   waiting for the row's holders after that is a new wait. So is waiting for the next version of
+//!   the row, which takes a new [`Wait`].
 //! - For relation locks the edges are exact: a request that is granted becomes the holder that
 //!   the ones queued behind it wait for ([`WaitGraph::granted`]). A session that was just granted
 //!   a lock does not wait, so this closes no cycle; its next wait may, and is checked.
@@ -60,11 +64,14 @@ impl Default for WaitLimits {
 }
 
 /// What a session waits on: the end of another transaction (a row lock or an in-flight
-/// unique key), a relation lock, or an advisory lock, which can outlive the holder's
-/// transaction.
+/// unique key), its turn for a row, a relation lock, or an advisory lock, which can outlive the
+/// holder's transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitKind {
     Transaction,
+    /// Postgres' tuple lock: the sessions ahead in the line for a row, before the wait for the
+    /// transactions that hold it.
+    Tuple,
     /// A relation lock, held until the end of a transaction and granted in queue order.
     Relation,
     Advisory,
@@ -90,10 +97,11 @@ impl Edge {
     }
 
     /// [`Edge::update`] by the waiter itself. True when none of the holders it waited for is
-    /// left and others are in the way: a new wait.
-    fn look_again(&mut self, holders: Vec<i32>) -> bool {
+    /// left and others are in the way, or when it waits for something else now: a new wait.
+    fn look_again(&mut self, kind: WaitKind, holders: Vec<i32>) -> bool {
         self.update(&holders);
-        let new = self.kind != WaitKind::Relation && self.blockers.is_empty() && !holders.is_empty();
+        let new = kind != self.kind || (self.kind != WaitKind::Relation && self.blockers.is_empty() && !holders.is_empty());
+        self.kind = kind;
         if new {
             self.blockers = holders;
         }
@@ -271,7 +279,7 @@ impl WaitGraph {
             Entry::Occupied(mut e) => {
                 let e = e.get_mut();
                 e.what = what;
-                let new = e.look_again(holders);
+                let new = e.look_again(kind, holders);
                 (e.cancel || repeat_cancelled, new)
             }
             Entry::Vacant(v) => {
@@ -430,13 +438,20 @@ pub(crate) struct Blocked {
     pub holders: Vec<i32>,
     /// Waiting behind an earlier request in the relation lock queue.
     pub queued: bool,
+    /// The holders are the sessions ahead in the line for a row ([`WaitKind::Tuple`]).
+    pub in_line: bool,
     /// The lock, for a deadlock report.
     pub what: String,
 }
 
 impl Blocked {
+    /// Nothing is in the way.
+    pub(crate) fn nothing() -> Blocked {
+        Blocked::holders(Vec::new(), String::new())
+    }
+
     pub(crate) fn holders(holders: Vec<i32>, what: String) -> Blocked {
-        Blocked { holders, queued: false, what }
+        Blocked { holders, queued: false, in_line: false, what }
     }
 
     fn is_free(&self) -> bool {
@@ -497,13 +512,15 @@ impl Wait {
         if !self.limits.can_wait {
             return Err(cannot_wait());
         }
-        let (cancelled, new) = graph.set_edge(self.pid, self.kind, blocked.holders, blocked.what);
+        let kind = if blocked.in_line { WaitKind::Tuple } else { self.kind };
+        let (cancelled, new) = graph.set_edge(self.pid, kind, blocked.holders, blocked.what);
         self.waited = true;
         if new {
             self.check = Some(now + self.limits.deadlock_timeout);
             // Postgres waits for the end of one transaction, then of the next, each with its own
             // `lock_timeout`; an advisory lock is one acquisition, whoever holds it meanwhile.
-            if self.kind == WaitKind::Transaction {
+            // So is a tuple lock: being in line is one wait, however many go ahead.
+            if matches!(kind, WaitKind::Transaction | WaitKind::Tuple) {
                 self.lock_deadline = self.limits.lock_timeout.map(|d| now + d);
             }
         }
