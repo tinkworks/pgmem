@@ -17,7 +17,8 @@
 //!   ([`Wait::round`]). One that got a lock meanwhile, beside those holders, is no edge until
 //!   then. Postgres, too, waits for the transactions it found on the row and then looks again.
 //! - In the line for a row, a session waits for the ones ahead of it. They only ever leave, and
-//!   waiting for the row's holders after that is a new wait.
+//!   waiting for the row's holders after that is a new wait. So is waiting for the next version of
+//!   the row, which takes a new [`Wait`].
 //! - For relation locks the edges are exact: a request that is granted becomes the holder that
 //!   the ones queued behind it wait for ([`WaitGraph::granted`]). A session that was just granted
 //!   a lock does not wait, so this closes no cycle; its next wait may, and is checked.
@@ -444,6 +445,11 @@ pub(crate) struct Blocked {
 }
 
 impl Blocked {
+    /// Nothing is in the way.
+    pub(crate) fn nothing() -> Blocked {
+        Blocked::holders(Vec::new(), String::new())
+    }
+
     pub(crate) fn holders(holders: Vec<i32>, what: String) -> Blocked {
         Blocked { holders, queued: false, in_line: false, what }
     }

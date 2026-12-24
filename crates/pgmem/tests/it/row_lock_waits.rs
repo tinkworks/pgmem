@@ -203,6 +203,116 @@ fn a_freed_row_goes_to_its_waiters_in_order() {
     holder.batch_execute("COMMIT").expect("COMMIT");
 }
 
+/// Row 1 of `item`, which `change` changes in an open transaction while `b` and then `c` wait to
+/// update it, each in a transaction (`c` at `isolation`) that stays open. Then the change is committed.
+fn two_waiters_after(change: &str, isolation: &str) -> (TestDb, Waiter, Waiter) {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let (mut b, mut c) = (db.connect(), db.connect());
+    b.batch_execute("BEGIN").expect("BEGIN");
+    c.batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}")).expect("BEGIN");
+    assert_eq!(ints(&mut c, "SELECT id FROM item WHERE id = 1"), [1]);
+    a.batch_execute("BEGIN").expect("BEGIN");
+    a.batch_execute(change).expect(change);
+    let b = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    b.assert_waiting(&db);
+    let c = spawn(c, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    c.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    (db, b, c)
+}
+
+/// #484 review: a waiter behind another one doesn't wait for that one when the holder replaced the
+/// row: at REPEATABLE READ it fails at once.
+#[test]
+fn a_replaced_row_fails_a_later_repeatable_read_waiter_at_once() {
+    let (_db, b, c) = two_waiters_after("UPDATE item SET n = 7 WHERE id = 1", "REPEATABLE READ");
+    assert_eq!(b.outcome(), Ok(vec![8]));
+    assert_eq!(c.outcome(), Err("40001".to_owned()));
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+    c.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+}
+
+/// ... at READ COMMITTED both go on to the new version. The first one is ahead, but nothing keeps
+/// the other from being faster, in Postgres either. Who comes second waits for the first there.
+#[test]
+fn a_replaced_row_moves_every_read_committed_waiter_to_the_new_version() {
+    let (db, b, c) = two_waiters_after("UPDATE item SET n = 7 WHERE id = 1", "READ COMMITTED");
+    let start = std::time::Instant::now();
+    let (outcome, first, second) = loop {
+        if let Some(r) = b.outcome_within(Duration::from_millis(5)) {
+            break (r, b, c);
+        }
+        if let Some(r) = c.outcome_within(Duration::from_millis(5)) {
+            break (r, c, b);
+        }
+        assert!(start.elapsed() < RELEASED, "neither got the row");
+    };
+    assert_eq!(outcome, Ok(vec![8]));
+    second.assert_waiting(&db);
+    first.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(second.outcome(), Ok(vec![8]), "from the version the first left as it was");
+    second.join().batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// ... and nobody waits for a deleted row.
+#[test]
+fn a_deleted_row_ends_the_wait_of_a_later_waiter_at_once() {
+    for (isolation, outcome) in [("READ COMMITTED", Ok(vec![])), ("REPEATABLE READ", Err("40001".to_owned()))] {
+        let (_db, b, c) = two_waiters_after("DELETE FROM item WHERE id = 1", isolation);
+        assert_eq!(b.outcome(), Ok(vec![]), "{isolation}");
+        assert_eq!(c.outcome(), outcome, "{isolation}");
+        b.join().batch_execute("COMMIT").expect("COMMIT");
+        c.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
+
+/// NOWAIT and SKIP LOCKED at REPEATABLE READ fail with 40001 on a version that was replaced, even
+/// when a session that had waited for it goes on in its transaction.
+#[test]
+fn nowait_and_skip_locked_fail_with_40001_on_a_replaced_version() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut readers = ["NOWAIT", "SKIP LOCKED"].map(|option| {
+        let mut c = db.connect();
+        c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("BEGIN");
+        assert_eq!(ints(&mut c, "SELECT n FROM item WHERE id = 1"), [1]);
+        (c, option)
+    });
+    a.batch_execute("BEGIN; UPDATE item SET n = 7 WHERE id = 1").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    let b = spawn(b, "UPDATE item SET n = n + 1 WHERE id = 1 RETURNING n");
+    b.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(b.outcome(), Ok(vec![8]));
+    for (c, option) in &mut readers {
+        expect_code(c.batch_execute(&format!("SELECT id FROM item WHERE id = 1 FOR UPDATE {option}")), "40001");
+    }
+    // The new version is b's.
+    expect_code(a.batch_execute("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), "55P03");
+    assert_eq!(ints(&mut a, "SELECT id FROM item FOR UPDATE SKIP LOCKED"), [2]);
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// An UPDATE that waited locks the new version before it checks its WHERE again, and keeps the
+/// lock when the row no longer matches.
+#[test]
+fn a_waiter_locks_the_new_version_even_if_its_where_no_longer_matches() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute("BEGIN; UPDATE item SET state = 'taken' WHERE id = 1").expect("A");
+    let mut b = db.connect();
+    b.batch_execute("BEGIN").expect("BEGIN");
+    let b = spawn(b, "UPDATE item SET n = 0 WHERE id = 1 AND state = 'free' RETURNING n");
+    b.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(b.outcome(), Ok(vec![]));
+    expect_code(a.batch_execute("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), "55P03");
+    b.join().batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(ints(&mut a, "SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT"), [1]);
+}
+
 /// #208: `FOR UPDATE` blocks a second `FOR UPDATE` of the row; `FOR SHARE` blocks an UPDATE
 /// but not another `FOR SHARE`.
 #[test]
