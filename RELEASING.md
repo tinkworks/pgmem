@@ -93,6 +93,9 @@ names the run keeps the lock. A dispatch that finds another run's lock asks `loc
 
 - **"another release took the lock first" or "holds the lock and is in_progress":** a release is running. Wait for
   it, then dispatch again.
+- **A failure in `app`:** this run locked nothing. It wasn't from `main` (GitHub refuses the job), or the App's key
+  is missing or doesn't work (step 2 of "Setting up a new tool"). Fix that and dispatch again, from `main`. A re-run
+  of all jobs whose first attempt left a lock still has that lock: the next dispatch deals with it (the table above).
 - **A failure before the tag** (in `pick`, `build`, `package`, or `release` before its tag step): nothing is
   out and the lock is gone. Fix the cause and dispatch again; re-running that run's jobs stops at once, since it
   no longer holds the lock. Without a tag, the version is free.
@@ -127,10 +130,13 @@ Once, by the owner:
 
 1. On GitHub, protect `main` the same way as the other tools, and turn on "Automatically delete head branches"
    (Settings, General), so `release-bump` goes when its pull request merges.
-2. Install the organization's GitHub App on the repository, with contents and pull requests read and write, and add
-   its id and private key as the secrets `GH_APP_ID` and `GH_APP_PRIVATE_KEY`. The release tags and opens the bump
-   pull request with its token, because checks don't run on a pull request opened with the workflow's own token.
-   Without them, a release fails in its first job, before it takes the lock.
+2. Install the organization's GitHub App on the repository, with contents and pull requests read and write. Then,
+   before these files are merged and before the first dispatch, add an environment called `app-broker` that only the
+   branch `main` can use, with no reviewers and no custom protection rule: GitHub silently creates a missing one on
+   the first run that names it, without any policy. Put the App's id and private key there as the secrets
+   `GH_APP_ID` and `GH_APP_PRIVATE_KEY`. The release tags and opens the bump pull request with its token, because
+   checks don't run on a pull request opened with the workflow's own token. Without them, a release fails in its
+   first job, `app`, before it takes the lock.
 3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
    makes annotated tags; don't tag a version by hand.
 4. Add an environment called `crates-io` that only `main` can use.
