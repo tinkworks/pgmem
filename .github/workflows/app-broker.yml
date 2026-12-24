@@ -1,0 +1,110 @@
+# waaagh App broker (tinkworks/waaagh#268): acts as the repository's GitHub App for a cloud session that
+# must never see the App's key. A session starts it (waaagh's app-broker.sh) with op=status to post
+# the `orchestrate/review` commit status on a PR's head, op=merge to merge that PR at that head
+# once the App's own `orchestrate/review` there is success, op=rerun to re-run a failed workflow
+# run once (#648), or op=dispatch to start a named workflow_dispatch workflow on a work/* branch or
+# main (#659, #673). The work is the tinkworks/waaagh
+# actions/app-broker composite action, pinned to a commit: it mints the App token from this
+# repository's GH_APP_ID / GH_APP_PRIVATE_KEY secrets, scoped to this repository and to the one
+# permission the write needs.
+# Triggers: a `repository_dispatch` event of type app-broker, with the request in client_payload
+# (op, pr, sha, state, description, method; run and full for op=rerun; workflow and ref for
+# op=dispatch). Sending one needs only Contents write, which a Claude
+# Code cloud session has; workflow_dispatch needs Actions write, which it does not. workflow_dispatch
+# stays for a manual run from the Actions tab. Both are checked the same way.
+# Callers: the actors listed in the APP_BROKER_ACTORS repository variable (comma-separated logins),
+# else the repository owner on a personal repository. On an organization's repository it must be set:
+# unset, the broker refuses every caller (#810). `app-broker.sh doctor --repo R` shows it.
+# Install: `app-broker.sh workflow` prints this file with the action pinned to the commit of the
+# newest tinkworks/waaagh release tag (`@<sha> # vX.Y.Z`); commit it as .github/workflows/app-broker.yml
+# in the target repository. Update: the repository's Dependabot (github-actions) bumps the pin.
+name: app-broker
+
+on:
+  repository_dispatch:
+    types: [app-broker]
+  workflow_dispatch:
+    inputs:
+      op:
+        description: "status (post orchestrate/review), merge (merge at sha once it is success), rerun (re-run a failed run once) or dispatch (start a workflow on a branch)"
+        required: true
+        type: choice
+        options: [status, merge, rerun, dispatch]
+      pr:
+        description: "op=status or merge: the pull request number"
+        required: false
+        type: string
+        default: ""
+      sha:
+        description: "op=status or merge: the PR head commit (40 hex characters) the status or merge is for"
+        required: false
+        type: string
+        default: ""
+      run:
+        description: "op=rerun: the workflow run ID"
+        required: false
+        type: string
+        default: ""
+      full:
+        description: "op=rerun: re-run every job, not only the failed ones"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
+      workflow:
+        description: "op=dispatch: the workflow file name in .github/workflows (it must declare workflow_dispatch)"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "op=dispatch: the branch to run it on, main or work/*"
+        required: false
+        type: string
+        default: ""
+      state:
+        description: "op=status: the status state"
+        required: false
+        type: choice
+        options: [success, failure, pending, error]
+        default: success
+      description:
+        description: "op=status: the status description (at most 140 characters)"
+        required: false
+        type: string
+        default: ""
+      method:
+        description: "op=merge: the merge method"
+        required: false
+        type: choice
+        options: [squash, merge, rebase]
+        default: squash
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+  statuses: read
+
+concurrency:
+  group: app-broker-${{ github.event.inputs.pr || github.event.client_payload.pr || ((github.event.inputs.run || github.event.client_payload.run) && format('run-{0}', github.event.inputs.run || github.event.client_payload.run)) || format('dispatch-{0}-{1}', github.event.inputs.workflow || github.event.client_payload.workflow, github.event.inputs.ref || github.event.client_payload.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  broker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Act as the App
+        uses: tinkworks/waaagh/actions/app-broker@9d3aded552993d725c308947fb3a9d3cac1f527e # v0.1.6
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          allowed-actors: ${{ vars.APP_BROKER_ACTORS }}
+          # op=dispatch starts only the workflow files listed here, comma-separated exact file names
+          # in .github/workflows, e.g. "lint.yml, coverage.yml". Empty starts nothing. This file runs
+          # from the default branch, which is where the list is read from. Never list a publishing,
+          # release or prerelease workflow, and none that uses a secret or can write: an unchanged
+          # workflow still runs the branch's own scripts with its token and secrets. The broker
+          # refuses one that reads secrets or can write, and one that the branch changed (or a
+          # reusable workflow or local action it calls).
+          dispatch-workflows: ""
