@@ -93,6 +93,17 @@ jobs:
   broker:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The App's key belongs in this environment, whose deployment branch policy allows only the default
+    # branch (#673): GitHub compares it with the run's ref, which is the default branch for a
+    # repository_dispatch and the chosen one for a workflow_dispatch, so a manual run anywhere else is
+    # refused before it starts. An environment secret wins over a repository or organization secret of
+    # the same name; until the environment holds the two names, the others are read as before. GitHub
+    # creates a missing environment on the first run, with no policy and no secret: create it first
+    # (app-broker.sh doctor reports it). deployment: false leaves out the deployment record a run would
+    # make; the branch policy still holds.
+    environment:
+      name: app-broker
+      deployment: false
     steps:
       - name: Act as the App
         uses: tinkworks/waaagh/actions/app-broker@9d3aded552993d725c308947fb3a9d3cac1f527e # v0.1.6
