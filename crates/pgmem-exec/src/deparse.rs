@@ -64,6 +64,12 @@ fn table_row_type(table: &TableDef) -> Type {
     Type::Composite(crate::catalog_views::rowtype_oid_of(table.oid))
 }
 
+/// [`Analyzer::function_path`] for an expression of an object in `schema`; none for an
+/// expression that belongs to no schema.
+fn function_path(schema: &str) -> Option<Vec<String>> {
+    (!schema.is_empty()).then(|| vec![schema.to_owned(), "public".to_owned()])
+}
+
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
@@ -74,6 +80,7 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
         catalog,
         levels: vec![Level { rtes: vec![rte], names: vec![table.name.clone()], ..Level::default() }],
         display_path: None,
+        function_path: function_path(&table.schema),
         root: None,
         function_items: OnceCell::new(),
     }
@@ -106,6 +113,8 @@ pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalo
     guarded(|| {
         let mut a = table_analyzer(catalog, table);
         a.display_path = Some(pgmem_types::context::search_path().entries);
+        // The expression's own path and pins find its functions.
+        a.function_path = None;
         let n = e.in_context(|| a.boolean(&e.expr));
         Ok(expr_text(catalog, &n))
     })
@@ -119,7 +128,7 @@ const WHOLE_ROW: &str = "\0*";
 
 /// A domain CHECK expression as `pg_get_constraintdef` prints it inside `CHECK (...)`:
 /// `(VALUE > 0)`.
-pub fn deparse_domain_check(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
+pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
         let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
         let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, row_type: Type::Record, is_value: false };
@@ -127,6 +136,7 @@ pub fn deparse_domain_check(catalog: &Catalog, base: &pgmem_types::Type, typmod:
             catalog,
             levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }],
             display_path: None,
+            function_path: function_path(schema),
             root: None,
             function_items: OnceCell::new(),
         };
@@ -163,8 +173,14 @@ pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) 
 /// A domain default as `pg_type.typdefault` and `information_schema.domains.domain_default`
 /// print it: the expression coerced to the domain's ultimate base type, deparsed under the
 /// current search path.
-pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, default: &ir::Expr) -> SqlResult<Option<String>> {
-    let empty = TableDef::empty("", "");
+pub fn deparse_domain_default(
+    catalog: &Catalog,
+    schema: &str,
+    base: &pgmem_types::Type,
+    typmod: i32,
+    default: &ir::Expr,
+) -> SqlResult<Option<String>> {
+    let empty = TableDef::empty(schema, "");
     let mut col = ColumnDef::new("value", base.base());
     col.typmod = typmod;
     col.default = Some(default.clone());
@@ -199,6 +215,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             catalog,
             levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],
             display_path: None,
+            function_path: function_path(&table.schema),
             root: None,
             function_items: OnceCell::new(),
         };
@@ -405,7 +422,8 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
         let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a = Analyzer { catalog, levels: Vec::new(), display_path, root: Some(query), function_items: OnceCell::new() };
+        let mut a =
+            Analyzer { catalog, levels: Vec::new(), display_path, function_path: None, root: Some(query), function_items: OnceCell::new() };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);

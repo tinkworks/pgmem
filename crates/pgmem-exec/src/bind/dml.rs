@@ -359,7 +359,7 @@ impl Binder<'_> {
                 let (e, t) = self.bind_expr(d, ctx)?;
                 return Ok(Some(coerce_assignment(self, e, &t, ty, typmod, column)?));
             }
-            constrained |= *not_null || !checks.is_empty();
+            constrained |= not_null.is_some() || !checks.is_empty();
             cur = base.clone();
         }
         if !constrained {

@@ -540,7 +540,14 @@ fn sequence(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_catalog:
     let catalog = ctx.txn.catalog();
     let rel = match v {
         Value::Reg(_, oid, _) | Value::Oid(oid) => catalog.relation_by_oid(*oid),
-        _ => crate::reg::relation_from_text(v.as_str().unwrap_or(""), catalog)?,
+        // All digits are an OID, as `regclassin` reads them.
+        _ => match v.as_str().and_then(|s| s.trim().parse::<u32>().ok()) {
+            Some(oid) => {
+                let rel = catalog.relation_by_oid(oid);
+                Some(rel.ok_or_else(|| SqlError::internal(format!("could not open relation with OID {oid}")))?)
+            }
+            None => crate::reg::relation_from_text(v.as_str().unwrap_or(""), catalog)?,
+        },
     };
     match rel {
         Some(pgmem_catalog::Relation::Sequence(s)) => Ok(s),

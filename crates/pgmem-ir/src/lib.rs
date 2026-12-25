@@ -1955,9 +1955,17 @@ pub struct CreateDomain {
     pub default: Option<Expr>,
     /// `COLLATE name`.
     pub collation: Option<ObjectName>,
-    pub not_null: bool,
+    pub not_null: Option<DomainNotNull>,
     /// CHECK constraints (optional name, expression over `VALUE`), in declaration order.
     pub checks: Vec<(Option<String>, Expr)>,
+}
+
+/// The NOT NULL constraint of a `CREATE DOMAIN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainNotNull {
+    pub name: Option<String>,
+    /// How many of the CHECK constraints are written before it.
+    pub after_checks: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2013,11 +2021,24 @@ pub struct AlterDomain {
 pub enum AlterDomainAction {
     SetDefault(Expr),
     DropDefault,
-    SetNotNull,
+    /// `SET NOT NULL` or `ADD [CONSTRAINT name] NOT NULL`.
+    SetNotNull {
+        name: Option<String>,
+    },
     DropNotNull,
-    AddCheck { name: Option<String>, expr: Expr, not_valid: bool },
-    DropConstraint { name: String, if_exists: bool },
-    RenameConstraint { from: String, to: String },
+    AddCheck {
+        name: Option<String>,
+        expr: Expr,
+        not_valid: bool,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    RenameConstraint {
+        from: String,
+        to: String,
+    },
     ValidateConstraint(String),
     Rename(String),
     NoOp,

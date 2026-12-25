@@ -587,26 +587,16 @@ fn userbyid_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn to_reg_fn(kind: RegKind) -> crate::plan::ScalarFn {
-    match kind {
-        RegKind::Class => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Class, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Type => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Type, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Namespace => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Namespace, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Role => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Role, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Proc => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Proc, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Procedure => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Procedure, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
+    macro_rules! by_name {
+        ($($kind:ident),*) => {
+            match kind {
+                $(RegKind::$kind => |a, ctx| {
+                    Ok(crate::reg::to_reg(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
+                },)*
+            }
+        };
     }
+    by_name!(Class, Type, Namespace, Role, Proc, Procedure, Oper, Operator, Collation, Config, Dictionary)
 }
 
 /// Relation sizes: pgmem keeps no pages, so tables report one 8 kB page once they have rows.
@@ -749,6 +739,9 @@ fn reg_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         "to_regrole" => ("to_regrole", RegKind::Role),
         "to_regproc" => ("to_regproc", RegKind::Proc),
         "to_regprocedure" => ("to_regprocedure", RegKind::Procedure),
+        "to_regoper" => ("to_regoper", RegKind::Oper),
+        "to_regoperator" => ("to_regoperator", RegKind::Operator),
+        "to_regcollation" => ("to_regcollation", RegKind::Collation),
         _ => return Ok(None),
     };
     if n != 1 {

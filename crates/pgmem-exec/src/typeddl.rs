@@ -112,7 +112,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     let (default, typdefault) = match &cd.default {
         Some(d) => {
             validate_default(binder, d, &base, typmod)?;
-            let text = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, d).or_else(too_deep_only)?;
+            let text = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, d).or_else(too_deep_only)?;
             (Some(d.clone()), text)
         }
         // A domain over a domain starts with a copy of the base domain's default (DefineDomain
@@ -127,17 +127,15 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
         },
     };
     let mut checks: Vec<DomainCheck> = Vec::new();
-    for (cname, expr) in &cd.checks {
+    let mut not_null = None;
+    // The constraints get their names in the order they are written.
+    for i in 0..=cd.checks.len() {
+        if let Some(nn) = cd.not_null.as_ref().filter(|nn| nn.after_checks == i) {
+            not_null = Some(constraint_name(binder.catalog, &schema, &name, nn.name.as_deref(), "not_null", None, &checks)?);
+        }
+        let Some((cname, expr)) = cd.checks.get(i) else { break };
         binder.bind_domain_check(expr, &base)?;
-        let cname = match cname {
-            Some(n) => {
-                if checks.iter().any(|c| &c.name == n) {
-                    return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for domain \"{name}\" already exists")));
-                }
-                n.clone()
-            }
-            None => choose_check_name(&name, &checks),
-        };
+        let cname = constraint_name(binder.catalog, &schema, &name, cname.as_deref(), "check", not_null.as_deref(), &checks)?;
         checks.push(DomainCheck { oid: 0, name: cname, expr: expr.clone(), validated: true });
     }
     let cat = txn.catalog_mut();
@@ -147,7 +145,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
         c.oid = cat.alloc_oid();
     }
     let ndims = i32::try_from(cd.ty.array_dims).unwrap_or(i32::MAX);
-    let kind = TypeDefKind::Domain { base, typmod, not_null: cd.not_null, default, typdefault, checks, collation, ndims };
+    let kind = TypeDefKind::Domain { base, typmod, not_null, default, typdefault, checks, collation, ndims };
     cat.create_type(TypeDef { oid, array_oid, schema, name, kind })?;
     Ok(tag("CREATE DOMAIN"))
 }
@@ -179,9 +177,28 @@ pub(crate) fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir
     })
 }
 
-/// `ChooseConstraintName(domain, NULL, "check", ...)`: `d_check`, `d_check1`, ...
-fn choose_check_name(domain: &str, taken: &[DomainCheck]) -> String {
-    pgmem_catalog::choose_object_name(domain, &[], "check", |n| !taken.iter().any(|c| c.name == n))
+/// The name of a new constraint of `domain`: the one given, which none of its constraints
+/// (`not_null` and `checks`) may have, else `ChooseConstraintName`'s (`d_check`, `d_check1`, ...),
+/// which no constraint in the schema has.
+fn constraint_name(
+    cat: &Catalog,
+    schema: &str,
+    domain: &str,
+    given: Option<&str>,
+    label: &str,
+    not_null: Option<&str>,
+    checks: &[DomainCheck],
+) -> SqlResult<String> {
+    let taken = |n: &str| not_null == Some(n) || checks.iter().any(|c| c.name == n);
+    match given {
+        Some(n) if taken(n) => {
+            Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for domain \"{domain}\" already exists")))
+        }
+        Some(n) => Ok(n.to_owned()),
+        None => Ok(pgmem_catalog::choose_object_name(domain, &[], label, |n| {
+            !taken(n) && !crate::bind::ddl::constraint_name_in_schema(cat, schema, n)
+        })),
+    }
 }
 
 /// A domain DEFAULT must convert to the base type (it is checked against the domain's
@@ -598,13 +615,15 @@ pub fn alter_domain(
         ir::AlterDomainAction::SetDefault(e) => {
             validate_default(binder, e, &base, -1)?;
             *default = Some(e.clone());
-            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, e).or_else(too_deep_only)?;
+            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, e).or_else(too_deep_only)?;
         }
         ir::AlterDomainAction::DropDefault => {
             *default = None;
             *typdefault = None;
         }
-        ir::AlterDomainAction::SetNotNull => {
+        ir::AlterDomainAction::SetNotNull { .. } if not_null.is_some() => {}
+        ir::AlterDomainAction::SetNotNull { name: cname } => {
+            let cname = constraint_name(binder.catalog, &def.schema, &name, cname.as_deref(), "not_null", None, checks)?;
             for (table, slot, v) in domain_values(txn, oid) {
                 if v.is_null() {
                     return Err(column_error(
@@ -615,18 +634,12 @@ pub fn alter_domain(
                     ));
                 }
             }
-            *not_null = true;
+            *not_null = Some(cname);
         }
-        ir::AlterDomainAction::DropNotNull => *not_null = false,
+        ir::AlterDomainAction::DropNotNull => *not_null = None,
         ir::AlterDomainAction::AddCheck { name: cname, expr, not_valid } => {
             let bound = binder.bind_domain_check(expr, &base)?;
-            let cname = match cname {
-                Some(n) if checks.iter().any(|c| &c.name == n) => {
-                    return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for domain \"{name}\" already exists")));
-                }
-                Some(n) => n.clone(),
-                None => choose_check_name(&name, checks),
-            };
+            let cname = constraint_name(binder.catalog, &def.schema, &name, cname.as_deref(), "check", not_null.as_deref(), checks)?;
             if !not_valid {
                 validate_check(txn, oid, &bound, env, state)?;
             }
@@ -634,14 +647,20 @@ pub fn alter_domain(
             checks.push(DomainCheck { oid: coid, name: cname, expr: expr.clone(), validated: !not_valid });
         }
         ir::AlterDomainAction::ValidateConstraint(c) => {
+            if not_null.as_ref() == Some(c) {
+                return Err(SqlError::new(
+                    code::WRONG_OBJECT_TYPE,
+                    format!("constraint \"{c}\" of domain \"{name}\" is not a check constraint"),
+                ));
+            }
             let check = checks.iter_mut().find(|x| &x.name == c).ok_or_else(|| missing(c))?;
             let bound = binder.bind_domain_check(&check.expr, &base)?;
             validate_check(txn, oid, &bound, env, state)?;
             check.validated = true;
         }
         ir::AlterDomainAction::DropConstraint { name: c, if_exists } => {
-            if *not_null && *c == pgmem_catalog::default_constraint_name(&name, &[], "not_null") {
-                *not_null = false;
+            if not_null.as_ref() == Some(c) {
+                *not_null = None;
             } else if let Some(i) = checks.iter().position(|x| &x.name == c) {
                 checks.remove(i);
             } else if *if_exists {
@@ -651,11 +670,16 @@ pub fn alter_domain(
             }
         }
         ir::AlterDomainAction::RenameConstraint { from, to } => {
-            if checks.iter().any(|x| &x.name == to) {
-                return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{to}\" for domain \"{name}\" already exists")));
+            let domain = Type::Domain(oid).name();
+            let taken = not_null.as_ref() == Some(to) || checks.iter().any(|x| &x.name == to);
+            let mut names = not_null.iter_mut().chain(checks.iter_mut().map(|x| &mut x.name));
+            let renamed = names.find(|n| *n == from).ok_or_else(|| {
+                SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{from}\" for domain {domain} does not exist"))
+            })?;
+            if taken {
+                return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{to}\" for domain {domain} already exists")));
             }
-            let check = checks.iter_mut().find(|x| &x.name == from).ok_or_else(|| missing(from))?;
-            check.name.clone_from(to);
+            renamed.clone_from(to);
         }
         ir::AlterDomainAction::Rename(_) | ir::AlterDomainAction::NoOp => {}
     }

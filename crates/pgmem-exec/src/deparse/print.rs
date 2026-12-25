@@ -159,9 +159,9 @@ impl<'a> Printer<'a> {
     /// `get_const_expr` for the constant `value` of type `ty`: a `reg*` constant prints the
     /// name its OID has under the session's search path (`regclassout`).
     fn const_text(&self, ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
-        if let (Type::Reg(kind), Some(v)) = (ty, value) {
+        if let (true, Some(v)) = (super::pg::is_reg(ty), value) {
             let user = pgmem_types::context::search_path().user;
-            if let Some(name) = crate::reg::const_display(*kind, v, self.catalog, &user, self.def_path) {
+            if let Some(name) = crate::reg::const_display(ty, v, self.catalog, &user, self.def_path) {
                 return const_text(ty, typmod, Some(&name), showtype);
             }
         }
@@ -286,12 +286,7 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
-            Node::Func { schema, name, args, syntax, variadic, .. } => {
-                if let Some(schema) = schema {
-                    self.push(&format!("{}.", quote_ident(schema)));
-                }
-                self.func(name, args, *syntax, *variadic);
-            }
+            Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
                     self.expr(arg, false);
@@ -446,7 +441,7 @@ impl<'a> Printer<'a> {
         self.push(&format!("::{}", format_type(ty, typmod)));
     }
 
-    fn func(&mut self, name: &str, args: &[Node], syntax: Syntax, variadic: bool) {
+    fn func(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node], syntax: Syntax, variadic: bool) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
                 self.push(&format!("EXTRACT({} FROM ", quote_ident(field)));
@@ -505,7 +500,9 @@ impl<'a> Printer<'a> {
                 if name == crate::funcs::array::EXPAND_ARRAY {
                     self.push("information_schema.");
                 }
-                self.push(&format!("{}(", quote_ident(name)));
+                let types: Vec<Type> = args.iter().map(Node::ty).collect();
+                self.push(&crate::reg::call_name(self.catalog, user, name, &types));
+                self.push("(");
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.push(", ");

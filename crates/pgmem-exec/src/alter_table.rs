@@ -6,7 +6,7 @@ use crate::catalog_views::index_column_names;
 use crate::eval::StatementState;
 use crate::row_checks::RowChecks;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, IndexDef, QualName, Relation};
+use pgmem_catalog::{Catalog, IndexDef, QualName, Relation, TableDef};
 use pgmem_ir::{self as ir, AlterTableAction as A, ObjectType, StatisticsColumn, TableConstraintKind as K};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -217,6 +217,9 @@ fn alter_columns(
             passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
+            for column in new_key_columns(txn, &current, &action, at.only) {
+                current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
+            }
             let table = current.clone();
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
             if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
@@ -233,6 +236,30 @@ fn alter_columns(
 
 fn build_indexes(txn: &Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     state.row_checks.borrow_mut().as_mut().map_or(Ok(()), |checks| checks.build_indexes(txn, env, state))
+}
+
+/// The columns to set NOT NULL, on the children too, before `action` adds its primary key
+/// (`ATPrepAddPrimaryKey`). With `ONLY` they are left to `add_constraint`.
+fn new_key_columns(txn: &Txn, table: &QualName, action: &A, only: bool) -> Vec<String> {
+    match (action, txn.catalog().table_q(table)) {
+        (A::AddConstraint(c), Some(table)) if !only && table.primary_key().is_none() => nullable_key_columns(table, &c.kind),
+        _ => Vec::new(),
+    }
+}
+
+/// The nullable columns of the primary key that constraint `kind` gives `table`. The key makes
+/// them NOT NULL in the children as well, so `ownership` checks those when there are any.
+pub(crate) fn nullable_key_columns(table: &TableDef, kind: &K) -> Vec<String> {
+    let key: Vec<&String> = match kind {
+        K::PrimaryKey(columns) | K::Temporal { primary: true, columns } => columns.iter().collect(),
+        K::UsingIndex { primary: true, index } => {
+            // An index that can't back the key reaches no children: `add_constraint` reports it.
+            let Ok(pos) = crate::bind::ddl::constraint_index(table, index) else { return Vec::new() };
+            table.indexes[pos].columns.iter().map(|&c| &table.columns[c].name).collect()
+        }
+        _ => return Vec::new(),
+    };
+    key.into_iter().filter(|name| table.column(name).is_some_and(|c| !c.not_null)).cloned().collect()
 }
 
 /// A new column without its `REFERENCES`, and those as `ADD FOREIGN KEY` actions.
