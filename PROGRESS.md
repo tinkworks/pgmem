@@ -275,7 +275,7 @@ and what comes next. Updated with every PR.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
-  inside procedures, no event triggers, no cursors in PL/pgSQL (nor the type `refcursor`);
+  inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
@@ -293,12 +293,15 @@ and what comes next. Updated with every PR.
   array known when the statement is bound.
 - Collations: text compares bytewise, which is what the corpus' `C.UTF-8` database collation does,
   unless the expression has a linguistic collation (`unicode`, `"de-x-icu"`, `"en_US"`;
-  `pgmem-exec/src/collation.rs`). libc names use ICU's data with glibc's treatment of punctuation:
-  strings with several punctuation characters may sort differently. Composite and range values
-  compare their text bytewise, `upper` / `lower` ignore the collation, conflicting
-  collations are no error (the comparison is bytewise), and CREATE TABLE AS does not carry
-  collations over. `pg_collation` lists the collations built into PostgreSQL, not those of the
-  machine's libc and ICU locales, so a column cannot be declared with one of these.
+  `pgmem-exec/src/collation/linguistic.rs`). libc names use ICU's data with glibc's treatment of
+  punctuation: strings with several punctuation characters may sort differently. Composite and
+  range values compare their text bytewise, `upper` / `lower` ignore the collation, conflicting
+  collations are no error (the comparison is bytewise), and CREATE TABLE AS and views do not carry
+  collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
+  are recorded and reported but do not change comparison; it does not check that the machine has a
+  libc locale nor that ICU rules parse. The libc and ICU locales PostgreSQL imports at initdb
+  (`"en_US"`, `"de-x-icu"`) are accepted in expressions but not listed, so a column cannot be
+  declared with one of these.
 - Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
   modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every

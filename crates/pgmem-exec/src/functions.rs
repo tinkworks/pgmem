@@ -77,6 +77,11 @@ fn resolve_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
     Ok(crate::bind::resolve_type_name(catalog, t)?.0)
 }
 
+/// Whether `t` names the pseudo-type `event_trigger`, which only functions return.
+fn is_event_trigger(t: &ir::TypeName) -> bool {
+    t.name == "event_trigger" && t.array_dims == 0 && t.schema.as_deref().is_none_or(|s| s == "pg_catalog")
+}
+
 /// [`resolve_type`] for a parameter (or `RETURNS TABLE` column), whose unknown type Postgres
 /// reports without quotes.
 fn resolve_param_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
@@ -127,6 +132,13 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     let body = cf.body.clone().ok_or_else(|| SqlError::new(code::INVALID_FUNCTION_DEFINITION, "no function body specified"))?;
     let mut args = Vec::with_capacity(cf.args.len());
     for a in &cf.args {
+        if is_event_trigger(&a.ty) {
+            return Err(if language == "sql" {
+                SqlError::new(code::INVALID_FUNCTION_DEFINITION, "SQL functions cannot have arguments of type event_trigger")
+            } else {
+                SqlError::feature_not_supported("PL/pgSQL functions cannot accept type event_trigger")
+            });
+        }
         args.push(FuncArg {
             name: a.name.clone(),
             ty: resolve_param_type(&catalog, &a.ty)?,
@@ -142,6 +154,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         .collect();
     let ret = match (&cf.returns, cf.procedure) {
         (_, true) => FuncReturn::None,
+        (Some(ir::FunctionReturns::Type(t)), false) if is_event_trigger(t) => FuncReturn::EventTrigger,
         (Some(ir::FunctionReturns::Type(t)), false) => FuncReturn::Scalar(resolve_type(&catalog, t)?),
         (Some(ir::FunctionReturns::SetOf(t)), false) if t.name == "record" && !outs.is_empty() => FuncReturn::Table(outs.clone()),
         (Some(ir::FunctionReturns::SetOf(t)), false) => FuncReturn::SetOf(resolve_type(&catalog, t)?),
@@ -155,6 +168,16 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
             _ => FuncReturn::Scalar(Type::Record),
         },
     };
+    if ret == FuncReturn::EventTrigger {
+        let problem = match language.as_str() {
+            "sql" => Some("SQL functions cannot return type event_trigger"),
+            _ if !args.is_empty() => Some("event trigger functions cannot have declared arguments"),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            return Err(SqlError::new(code::INVALID_FUNCTION_DEFINITION, problem));
+        }
+    }
     let mut def = FunctionDef {
         oid: 0,
         schema: schema.clone(),
@@ -489,6 +512,8 @@ pub(crate) struct FunctionDependents {
     triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
     /// Casts using the function (`cast from a to b`); `drop_function` removes them.
     casts: Vec<String>,
+    /// Event triggers running it; `drop_function` removes them.
+    event_triggers: Vec<String>,
     /// Row-level security policies whose expressions call it.
     policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
     /// Range types whose `subtype_diff` it is.
@@ -514,6 +539,8 @@ impl FunctionDependents {
         let casts: Vec<String> =
             catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
         lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
+        let event_triggers: Vec<String> = crate::event_triggers::running(catalog, f.oid).collect();
+        lines.extend(event_triggers.iter().map(|t| format!("{t} depends on function {sig}")));
         let policies = catalog.policies_calling(f.oid);
         lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
         let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
@@ -523,7 +550,7 @@ impl FunctionDependents {
             lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
             crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
         }
-        FunctionDependents { lines, defaults, triggers, casts, policies, types }
+        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, types }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -536,6 +563,7 @@ impl FunctionDependents {
         self.defaults.extend(other.defaults);
         self.triggers.extend(other.triggers);
         self.casts.extend(other.casts);
+        self.event_triggers.extend(other.event_triggers);
         self.policies.extend(other.policies);
         self.types.extend(other.types);
     }
@@ -568,6 +596,7 @@ impl FunctionDependents {
             cat.drop_trigger(t.oid);
         }
         dropped.extend(self.casts);
+        dropped.extend(self.event_triggers);
         for p in self.policies {
             // A policy that calls several of the functions is listed once.
             if txn.catalog().policy_by_oid(p.oid).is_some() {
@@ -801,7 +830,7 @@ pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {
         FuncReturn::Table(cols) => cols.clone(),
         FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(def.name.clone(), t.clone())],
-        FuncReturn::None => Vec::new(),
+        FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
     }
 }
 
@@ -1066,7 +1095,7 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
             rows.into_iter().map(|r| coerce_row(r, &types)).collect::<SqlResult<_>>()?
         }
         // A procedure's output arguments, as its CALL returns them.
-        FuncReturn::None => rows,
+        FuncReturn::EventTrigger | FuncReturn::None => rows,
     })
 }
 

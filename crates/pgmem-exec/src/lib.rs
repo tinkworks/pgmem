@@ -22,6 +22,7 @@ mod detail_privileges;
 pub mod dml;
 mod enum_labels;
 pub mod eval;
+mod event_triggers;
 mod explain;
 mod ext_alter;
 mod extensions;

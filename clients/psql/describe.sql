@@ -36,3 +36,14 @@ ALTER STATISTICS customers_expr_stat SET STATISTICS 50;
 \dT
 \dD
 \d+ customers
+
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+COMMENT ON COLLATION ci IS 'case-insensitive';
+\dO
+\dO+ ci
+\dOS "C"
+CREATE FUNCTION on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END';
+CREATE EVENT TRIGGER watch_tables ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE') EXECUTE FUNCTION on_ddl();
+\df on_ddl
+\dy
+\dy+
