@@ -161,3 +161,39 @@ f
 f
 f
 f
+
+# Copies of a subquery that runs a volatile function are computed separately in two
+# set-returning or window calls, but a sort key equal to an output column is that column.
+
+statement ok
+CREATE SEQUENCE copies
+
+query
+SELECT unnest(ARRAY(SELECT nextval('copies'))) AS a, unnest(ARRAY(SELECT nextval('copies'))) AS b
+----
+a:int8 | b:int8
+1 | 2
+
+query
+SELECT sum((SELECT nextval('copies'))) OVER () AS a, sum((SELECT nextval('copies'))) OVER () AS b
+----
+a:numeric | b:numeric
+3 | 4
+
+query
+SELECT unnest(ARRAY(SELECT nextval('copies'))) + 0 AS a, unnest(ARRAY(SELECT nextval('copies'))) + 0 AS b
+----
+a:int8 | b:int8
+5 | 6
+
+query
+SELECT DISTINCT sum((SELECT nextval('copies'))) OVER () AS a ORDER BY sum((SELECT nextval('copies'))) OVER ()
+----
+a:numeric
+7
+
+query
+SELECT nextval('copies')
+----
+nextval:int8
+8

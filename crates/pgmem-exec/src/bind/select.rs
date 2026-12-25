@@ -587,6 +587,7 @@ impl Binder<'_> {
         if !lock_junk.is_empty() && exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).any(|e| matches!(e, Expr::WindowCall(_))) {
             return Err(SqlError::feature_not_supported("FOR UPDATE is not allowed with window functions"));
         }
+        share_repeats(&exprs, &mut order_keys, distinct_on.as_deref_mut());
         // Window functions over the (possibly aggregated) input.
         let mut wins: Vec<WinCall> = Vec::new();
         exprs.iter().for_each(|e| collect_windows(e, &mut wins));
@@ -595,7 +596,9 @@ impl Binder<'_> {
             let replace = |e: Expr| -> SqlResult<Expr> {
                 e.transform(&mut |x| {
                     Ok(match x {
-                        Expr::WindowCall(w) => Expr::Col(input_width + wins.iter().position(|c| *c == *w).unwrap_or(0)),
+                        Expr::WindowCall(w) => {
+                            Expr::Col(input_width + wins.iter().position(|c| super::sublink::same_window(c, &w)).unwrap_or(0))
+                        }
                         other => other,
                     })
                 })
@@ -620,7 +623,7 @@ impl Binder<'_> {
             let replace = |e: Expr| -> SqlResult<Expr> {
                 e.transform(&mut |x| {
                     Ok(match x {
-                        call @ Expr::SrfCall { .. } => match calls.iter().position(|c| *c == call) {
+                        call @ Expr::SrfCall { .. } => match calls.iter().position(|c| super::sublink::same_srf(c, &call)) {
                             Some(i) => Expr::Col(base + i),
                             None => call,
                         },
@@ -1427,6 +1430,18 @@ impl OrderKey<'_> {
     }
 }
 
+/// Makes an `ORDER BY` or `DISTINCT ON` expression that repeats a select-list one, or each
+/// other, that very expression: Postgres computes them once, volatile subqueries included.
+fn share_repeats(exprs: &[Expr], order_keys: &mut [OrderKey], distinct_on: Option<&mut [Expr]>) {
+    let mut known: Vec<Expr> = exprs.to_vec();
+    for e in order_keys.iter_mut().map(|k| &mut k.expr).chain(distinct_on.into_iter().flatten()) {
+        match known.iter().find(|x| *x == e) {
+            Some(x) => *e = x.clone(),
+            None => known.push(e.clone()),
+        }
+    }
+}
+
 /// The composite result (column 0) of a function item as the item's whole row: a row of NULLs
 /// where the function gave NULL, as in Postgres, which forms it from the item's columns.
 fn row_or_nulls(t: &Type, width: usize) -> Expr {
@@ -1488,7 +1503,7 @@ fn collect_innermost_srfs(e: &Expr, out: &mut Vec<Expr>) {
             for a in args {
                 a.walk(&mut |y| nested |= matches!(y, Expr::SrfCall { .. }));
             }
-            if !nested && !out.contains(x) {
+            if !nested && !out.iter().any(|c| super::sublink::same_srf(c, x)) {
                 out.push(x.clone());
             }
         }
@@ -1638,7 +1653,7 @@ fn collect_aggs(e: &Expr, out: &mut Vec<AggCall>) {
 fn collect_windows(e: &Expr, out: &mut Vec<WinCall>) {
     e.walk(&mut |x| {
         if let Expr::WindowCall(w) = x
-            && !out.contains(w)
+            && !out.iter().any(|c| super::sublink::same_window(c, w))
         {
             out.push((**w).clone());
         }

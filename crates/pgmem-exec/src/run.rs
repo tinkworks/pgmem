@@ -205,7 +205,7 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
                 let flow = sink(row[..*visible].to_vec())?;
                 if let Some(left) = &mut left {
                     *left -= 1;
-                    full = *left == 0;
+                    full = *left == 0 && flow == Flow::More;
                 }
                 Ok(if full { Flow::Done } else { flow })
             })?;
@@ -262,7 +262,7 @@ fn stream_limit(
     }
     let mut taken = 0usize;
     let mut last: Option<Vec<GroupKey>> = None;
-    // Whether the end came from the limit (the consumer may want rows of what follows).
+    // Whether the end came from the limit alone: the consumer still wants rows of what follows.
     let mut full = false;
     let end = stream(input, ctx, &mut |r| {
         if skip > 0 {
@@ -285,6 +285,7 @@ fn stream_limit(
             }
         }
         let flow = sink(r)?;
+        full &= flow == Flow::More;
         Ok(if full { Flow::Done } else { flow })
     })?;
     Ok(if full { Flow::More } else { end })

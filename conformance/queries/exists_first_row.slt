@@ -318,3 +318,52 @@ SELECT id FROM t LIMIT -1
 
 statement error 2201X OFFSET must not be negative
 SELECT id FROM t OFFSET -1
+
+# A limit that its last row fills passes on that the query around it wants no more.
+
+statement ok
+CREATE SEQUENCE nested_limit
+
+query
+(SELECT 1 LIMIT 1) UNION ALL (SELECT 2) LIMIT 1
+----
+?column?:int4
+1
+
+query
+(SELECT 1 LIMIT 1) UNION ALL (SELECT 2) UNION ALL (SELECT 3) LIMIT 2
+----
+?column?:int4
+1
+2
+
+query
+(SELECT id FROM t ORDER BY id LIMIT 2) UNION ALL (SELECT nextval('nested_limit')) LIMIT 2
+----
+id:int8
+1
+2
+
+query
+SELECT EXISTS ((SELECT 1 LIMIT 1) UNION ALL (SELECT nextval('nested_limit')))
+----
+exists:bool
+t
+
+query
+SELECT EXISTS ((SELECT id FROM t LIMIT 1) UNION ALL (SELECT 1 / (id - id) FROM t))
+----
+exists:bool
+t
+
+query
+SELECT * FROM (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE) x UNION ALL (SELECT nextval('nested_limit')) LIMIT 1
+----
+id:int8
+1
+
+query
+SELECT nextval('nested_limit')
+----
+nextval:int8
+1

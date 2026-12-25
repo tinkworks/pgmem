@@ -160,29 +160,45 @@ fn nearest_level(visit: impl FnOnce(&mut Visit)) -> usize {
     level.unwrap_or(0)
 }
 
-/// Whether `a` and `b` are one aggregate, computed once: they are equal and, if a volatile
-/// function runs in a subquery of theirs, the same call rather than two copies of it.
+/// Whether `a` and `b` are one aggregate, computed once (see [`same_subqueries`]).
 pub(crate) fn same_agg(a: &AggCall, b: &AggCall) -> bool {
-    fn subqueries(a: &AggCall) -> (Vec<usize>, bool) {
-        let (mut ids, mut volatile) = (Vec::new(), false);
-        // The visitor never fails.
-        let _ = rewrite_agg(a.clone(), 0, &mut |e, k| {
-            match e {
-                Expr::Subquery { id, .. } => ids.push(id.0),
-                Expr::Call { func, .. } if k > 0 => {
-                    volatile |= func.name == super::expr::USER_FUNCTION || crate::catalog_views::builtin_function_volatile(func.name);
-                }
-                _ => {}
+    let subqueries = |a: &AggCall| subqueries(|f| rewrite_agg(a.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Likewise two window calls.
+pub(crate) fn same_window(a: &WinCall, b: &WinCall) -> bool {
+    let subqueries = |w: &WinCall| subqueries(|f| rewrite_win(w.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Likewise two set-returning calls.
+pub(crate) fn same_srf(a: &Expr, b: &Expr) -> bool {
+    let subqueries = |e: &Expr| subqueries(|f| rewrite_expr(e.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Whether equal calls with these [`subqueries`] are one call: if a volatile function runs in
+/// a subquery of theirs, only the same call is, not two copies of it.
+fn same_subqueries(a: &(Vec<usize>, bool), b: &(Vec<usize>, bool)) -> bool {
+    !a.1 || a.0 == b.0
+}
+
+/// The ids of the subqueries `visit` reaches, and whether a volatile function runs in one.
+fn subqueries(visit: impl FnOnce(&mut Visit) -> SqlResult<()>) -> (Vec<usize>, bool) {
+    let (mut ids, mut volatile) = (Vec::new(), false);
+    // The visitor never fails.
+    let _ = visit(&mut |e, k| {
+        match e {
+            Expr::Subquery { id, .. } => ids.push(id.0),
+            Expr::Call { func, .. } if k > 0 => {
+                volatile |= func.name == super::expr::USER_FUNCTION || crate::catalog_views::builtin_function_volatile(func.name);
             }
-            Ok(None)
-        });
-        (ids, volatile)
-    }
-    if a != b {
-        return false;
-    }
-    let ((a, volatile), (b, _)) = (subqueries(a), subqueries(b));
-    !volatile || a == b
+            _ => {}
+        }
+        Ok(None)
+    });
+    (ids, volatile)
 }
 
 /// Rebases an aggregate's arguments onto the level `up` levels out, which it belongs to.
