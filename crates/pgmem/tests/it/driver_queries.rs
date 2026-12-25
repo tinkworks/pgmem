@@ -355,6 +355,26 @@ fn a_null_composite_from_a_function_is_a_row() {
     assert_eq!(rows(&mut c, &format!("{whole} FROM {array} WHERE p IS NULL")), [r#"(,)|{"p":null,"q":null}|t"#]);
     assert_eq!(rows(&mut c, &format!("{whole} FROM nothing() u")), [r#"(,)|{"p":null,"q":null}|t"#]);
     assert_eq!(rows(&mut c, &format!("{whole} FROM (VALUES (1)) t LEFT JOIN {array} ON false")), ["NULL|NULL|f"]);
+    // IS NULL looks at the fields, so that row is NULL and is not NOT NULL.
+    for (test, count) in [("IS NULL", "1"), ("IS NOT NULL", "0")] {
+        assert_eq!(rows(&mut c, &format!("SELECT count(*) FROM nothing() u WHERE u {test}")), [count], "{test}");
+        assert_eq!(rows(&mut c, &format!("SELECT count(*) FROM {array} WHERE u {test}")), ["1"], "{test}");
+    }
+}
+
+#[test]
+fn is_null_on_a_row_looks_at_its_fields() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE item (id int, name text); INSERT INTO item VALUES (1, 'a'), (2, NULL), (NULL, NULL)").expect("setup");
+    assert_eq!(rows(&mut c, "SELECT id, t IS NULL, t IS NOT NULL FROM item t ORDER BY id"), ["1|f|t", "2|f|f", "NULL|t|f"]);
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT ROW(NULL, NULL) IS NULL, NOT ROW(1, NULL) IS NULL, ROW(1, NULL) IS NOT NULL, ROW(ROW(NULL, NULL), NULL) IS NULL"
+        ),
+        ["t|t|f|f"]
+    );
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM (SELECT 1) s LEFT JOIN item t ON false WHERE t IS NULL"), ["1"]);
 }
 
 #[test]
