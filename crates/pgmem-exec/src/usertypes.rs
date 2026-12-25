@@ -28,7 +28,7 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
 pub(crate) fn row_type(t: &TableDef) -> UserType {
     let fields = t
         .live_columns()
-        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone(), ndims: c.ndims })
+        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation, ndims: c.ndims })
         .collect();
     UserType {
         oid: rowtype_oid_of(t.oid),
@@ -95,20 +95,26 @@ pub fn composite_fields(oid: u32) -> Vec<Field> {
     pgmem_types::usertype::lookup(oid).map(|t| t.fields().to_vec()).unwrap_or_default()
 }
 
-/// Schema-qualifies every user-type `TypeName` in `stmt` against `catalog` and the current
+/// Schema-qualifies every user-type `TypeName` and user collation in `stmt` against `catalog` and the current
 /// search path. Postgres stores expressions with resolved type OIDs, so later renames and
 /// search_path changes do not alter what a stored expression refers to; pgmem's IR keeps type
 /// names, so canonicalize them when a statement's expressions are about to be stored.
 pub(crate) fn canonicalize_type_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
     stmt.walk_leaves_mut(&mut |leaf| {
-        if let pgmem_ir::Leaf::Type(ty) = leaf {
-            canonicalize_type_name(ty, catalog);
-        }
+        canonicalize_leaf(leaf, catalog);
     });
 }
 
+fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
+    match leaf {
+        pgmem_ir::Leaf::Type(ty) => canonicalize_type_name(ty, catalog),
+        pgmem_ir::Leaf::Collation(name) => crate::collation::canonicalize_name(name, catalog),
+        _ => {}
+    }
+}
+
 pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
-    expr.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+    expr.walk_leaves_mut(&mut |leaf| canonicalize_leaf(leaf, catalog));
 }
 
 fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {

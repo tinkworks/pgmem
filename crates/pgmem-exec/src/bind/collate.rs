@@ -2,7 +2,7 @@
 //! it is bound, for `COLLATION FOR`. Comparison does not use it: text compares bytewise, as in a
 //! database with the `C.UTF-8` locale.
 
-use super::ddl::{COLLATIONS, DEFAULT_COLLATION, collatable, column_collation_oid, own_collation};
+use super::ddl::{DEFAULT_COLLATION, collatable, column_collation_oid};
 use super::{Binder, ScopeCol, feature};
 use crate::plan::{Expr, Func, OutCol};
 use pgmem_catalog::Oid;
@@ -84,8 +84,7 @@ impl Binder<'_> {
     fn node_collation(&self, e: &ir::Expr, ty: &Type, inner: Collation) -> Collation {
         match e {
             ir::Expr::Collate { collation, .. } => {
-                let name = collation.strip_prefix("pg_catalog.").unwrap_or(collation);
-                Collation::Explicit(COLLATIONS.iter().find(|(n, _)| *n == name).map_or(UNLISTED, |(_, oid)| *oid))
+                Collation::Explicit(crate::collation::find(self.catalog, collation).ok().flatten().unwrap_or(UNLISTED))
             }
             // A Var, a SubLink or a FieldSelect: the children do not count.
             ir::Expr::Column(_) | ir::Expr::Subquery(_) | ir::Expr::ArraySubquery(_) | ir::Expr::FieldAccess { .. } => {
@@ -115,7 +114,7 @@ impl Binder<'_> {
     pub(super) fn note_field_collation(&self, ty: &Type, field: &str) {
         let Type::Composite(oid) = ty.base() else { return self.collation.set(Collation::None) };
         let found = crate::usertypes::composite_fields(oid).into_iter().find(|f| f.name == field);
-        let own = |f: pgmem_types::usertype::Field| Collation::of_column(own_collation(f.collation.as_deref()), &f.ty);
+        let own = |f: pgmem_types::usertype::Field| Collation::of_column(f.collation, &f.ty);
         self.collation.set(found.map_or(Collation::None, own));
     }
 
@@ -142,7 +141,9 @@ impl Binder<'_> {
             Collation::Explicit(UNLISTED) | Collation::Implicit(UNLISTED) => {
                 return Err(feature("COLLATION FOR a collation that is not in pg_collation"));
             }
-            Collation::Implicit(oid) | Collation::Explicit(oid) => Value::Text(crate::reg::collation_display(oid)),
+            Collation::Implicit(oid) | Collation::Explicit(oid) => {
+                crate::collation::display(self.catalog, oid).map_or(Value::Null, Value::Text)
+            }
             Collation::None | Collation::Conflict => Value::Null,
         };
         let f = if supported { |a: &[Value], _: &crate::eval::EvalCtx| Ok(a[1].clone()) } else { not_collatable };

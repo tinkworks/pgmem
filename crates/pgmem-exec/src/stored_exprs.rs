@@ -33,6 +33,9 @@ impl Stored for Query {
 pub(crate) trait Rewriter {
     /// Rewrites `stored`; `bind` binds it where it is used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>);
+
+    /// Rewrites `stored`, whose value is converted to `ty` without a cast (a default).
+    fn value(&self, _stored: &mut Expr, _ty: &Type) {}
 }
 
 /// An object some of whose expressions a [`Rewriter`] changed: as it was and as it is now.
@@ -63,6 +66,9 @@ impl<R: Rewriter> Visitor<'_, R> {
     }
 
     fn over_scope(&self, e: &mut Expr, scope: Scope, target: Option<(&Type, i32)>) {
+        if let Some((ty, _)) = target {
+            self.rewriter.value(e, ty);
+        }
         let level = Level::new(scope);
         self.apply(e, |b, e| {
             let (bound, t) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Check))?;

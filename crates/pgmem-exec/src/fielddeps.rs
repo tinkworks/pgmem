@@ -8,7 +8,7 @@ use crate::eval::StatementState;
 use crate::rowtype_deps::FieldChange;
 use crate::session::SessionEnv;
 use crate::stored_exprs::{self, Change, Rewriter, Stored};
-use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDefKind};
+use pgmem_catalog::{Catalog, Oid, QualName, Relation, TableDef, TypeDefKind};
 use pgmem_ir::{self as ir, Leaf, SelectItem};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlResult, Type};
@@ -55,9 +55,29 @@ impl FieldUser {
         }
         let mut lines = vec![format!("{} depends on {on}", self.describe(cat))];
         if let FieldUser::Partitioned { oid, .. } = self {
-            lines.extend(crate::readers::user_lines(cat, *oid, &[]));
+            let mut readers: Vec<Oid> = seen.iter().map(|n| n.order().0).collect();
+            let known = readers.len();
+            lines.extend(crate::readers::more_user_lines(cat, *oid, &[], &mut readers));
+            seen.extend(readers[known..].iter().filter_map(|r| reader_node(cat, *r)));
         }
         lines
+    }
+
+    /// Its OID and column number, a column default's those of its `pg_attrdef` row.
+    pub(crate) fn object(&self, cat: &Catalog) -> (Oid, i32) {
+        let column = |table: Oid, slot: usize| (table, i32::try_from(slot + 1).unwrap_or(0));
+        match self {
+            FieldUser::Check { oid, .. }
+            | FieldUser::Index { oid, .. }
+            | FieldUser::Statistics { oid, .. }
+            | FieldUser::Partitioned { oid, .. }
+            | FieldUser::DomainCheck { oid, .. } => (*oid, 0),
+            FieldUser::Generated { table_oid, column: name, .. } => {
+                column(*table_oid, cat.table_by_oid(*table_oid).and_then(|t| t.column_index(name)).unwrap_or_default())
+            }
+            FieldUser::Object(Node::Default((table, slot))) => (crate::catalog_views::attrdef_oid(*table, slot + 1), 0),
+            FieldUser::Object(node) => (node.order().0, 0),
+        }
     }
 
     /// The table the object is part of.
@@ -84,6 +104,18 @@ impl FieldUser {
             FieldUser::Object(node) => node.order().0,
             FieldUser::Generated { table_oid, .. } => *table_oid,
         }
+    }
+}
+
+/// The view, materialized view or policy `oid` is.
+fn reader_node(cat: &Catalog, oid: Oid) -> Option<Node> {
+    if cat.policies().any(|p| p.oid == oid) {
+        return Some(Node::Policy(oid));
+    }
+    match cat.relation_by_oid(oid)? {
+        Relation::View(_) => Some(Node::View(oid)),
+        Relation::Table(t) if t.matview.is_some() => Some(Node::MatView(oid)),
+        _ => None,
     }
 }
 
@@ -259,6 +291,19 @@ pub(crate) fn lines(cat: &Catalog, users: &[FieldUser], on: &str) -> Vec<String>
     groups.into_iter().rev().flatten().collect()
 }
 
+/// Adds the objects [`lines`] lists to `out`, as OID and column number.
+pub(crate) fn listed_objects(cat: &Catalog, users: &[FieldUser], out: &mut Vec<(Oid, i32)>) {
+    for u in users {
+        match u {
+            FieldUser::Object(node) => crate::column_drop::listed_with(cat, *node, &[], out),
+            _ => out.push(u.object(cat)),
+        }
+        if let FieldUser::Partitioned { oid, .. } = u {
+            crate::readers::listed_objects(cat, *oid, &[], out);
+        }
+    }
+}
+
 /// Drops `users`; returns the descriptions of what went, in the order of [`lines`].
 pub(crate) fn drop_all(txn: &mut Txn, users: Vec<FieldUser>, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
     let groups = users.into_iter().rev().map(|u| drop_user(txn, u, env, state)).collect::<SqlResult<Vec<_>>>()?;
@@ -320,20 +365,47 @@ struct FitRows<'a> {
     change: FieldChange,
 }
 
+impl FitRows<'_> {
+    /// Fits `e`, a value converted to `ty`, when it is a row constructor of the type, and the
+    /// ones among the fields of a row constructor of another type.
+    fn fit(&self, e: &mut ir::Expr, ty: &Type) {
+        if let ir::Expr::Row(items) = e {
+            self.fit_items(items, ty);
+        }
+    }
+
+    fn fit_items(&self, items: &mut Vec<ir::Expr>, ty: &Type) {
+        // The type of a value of a domain, whatever number of domains there are.
+        let Type::Composite(oid) = ty.base() else { return };
+        if oid != self.ty {
+            if let Some(TypeDefKind::Composite { fields, .. }) = self.catalog.type_by_oid(oid).map(|t| &t.kind) {
+                items.iter_mut().zip(fields).for_each(|(e, f)| self.fit(e, &f.ty));
+            }
+            return;
+        }
+        match self.change {
+            FieldChange::Append => items.push(added_field()),
+            FieldChange::Remove(i) if i < items.len() => {
+                items.remove(i);
+            }
+            FieldChange::Remove(_) => {}
+        }
+    }
+}
+
 impl Rewriter for FitRows<'_> {
+    fn value(&self, stored: &mut ir::Expr, ty: &Type) {
+        self.fit(stored, ty);
+    }
+
     fn apply<S: Stored>(&self, stored: &mut S, _bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         stored.leaves(&mut |leaf| {
             let Leaf::Row(ty, items) = leaf else { return };
             // Stored type names have their schema.
-            if ty.schema.is_none() || !resolve_type_name(self.catalog, ty).is_ok_and(|(t, _)| t.base() == Type::Composite(self.ty)) {
-                return;
-            }
-            match self.change {
-                FieldChange::Append => items.push(added_field()),
-                FieldChange::Remove(i) if i < items.len() => {
-                    items.remove(i);
-                }
-                FieldChange::Remove(_) => {}
+            if ty.schema.is_some()
+                && let Ok((ty, _)) = resolve_type_name(self.catalog, ty)
+            {
+                self.fit_items(items, &ty);
             }
         });
     }

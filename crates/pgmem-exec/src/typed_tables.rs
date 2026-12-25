@@ -12,7 +12,7 @@ use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::sync::Arc;
 
 /// The type `ty` names and its attributes (`check_of_type`).
-fn of_type(catalog: &Catalog, ty: &ir::TypeName) -> SqlResult<(Oid, Vec<Field>)> {
+pub(crate) fn of_type(catalog: &Catalog, ty: &ir::TypeName) -> SqlResult<(Oid, Vec<Field>)> {
     let (t, _) = resolve_type_name(catalog, ty)?;
     let wrong = |message| SqlError::new(code::WRONG_OBJECT_TYPE, message);
     let Type::Composite(oid) = t else { return Err(wrong(format!("type {} is not a composite type", t.name()))) };

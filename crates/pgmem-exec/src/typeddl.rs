@@ -59,7 +59,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                 }
                 let (ty, typmod) = resolve_type_name(binder.catalog, t)?;
                 let collation = match collation {
-                    Some(c) => crate::bind::ddl::resolve_column_collation(binder.catalog, &ty, c)?,
+                    Some(c) => crate::collation::resolve_for_column(binder.catalog, &ty, c)?,
                     None => None,
                 };
                 fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
@@ -155,8 +155,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
 /// base type's (a base domain's own `typcollation`).
 pub(crate) fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir::ObjectName>) -> SqlResult<u32> {
     if let Some(c) = collation {
-        let c = crate::bind::ddl::resolve_column_collation(cat, base, c)?;
-        return Ok(crate::bind::ddl::collation_oid(c.as_deref()));
+        return Ok(crate::collation::resolve_for_column(cat, base, c)?.unwrap_or(crate::collation::DEFAULT_COLLATION));
     }
     Ok(match base {
         Type::Domain(inner) => match cat.type_by_oid(*inner).map(|t| &t.kind) {
@@ -252,7 +251,8 @@ fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
 pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) {
     let old_array = format!("_{old_name}");
     let new_array = format!("_{new_name}");
-    rewrite_all_type_names(txn, &mut |ty| {
+    rewrite_all_names(txn, &mut |leaf| {
+        let ir::Leaf::Type(ty) = leaf else { return };
         if ty.schema.as_deref() != Some(old_schema) {
             return;
         }
@@ -266,13 +266,26 @@ pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str,
     });
 }
 
-/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type name in the schema moves, and
+/// `ALTER COLLATION ... RENAME` / `SET SCHEMA`: stored expressions name the collation by schema
+/// and name (`old` and `new` are both).
+pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&str, &str)) {
+    rewrite_all_names(txn, &mut |leaf| {
+        if let ir::Leaf::Collation(name) = leaf
+            && name.schema() == Some(old.0)
+            && name.base() == old.1
+        {
+            *name = ir::ObjectName(vec![new.0.to_owned(), new.1.to_owned()]);
+        }
+    });
+}
+
+/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type or collation name in the schema moves, and
 /// stored view / matview / policy search paths refer to the new schema name.
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
-    rewrite_all_type_names(txn, &mut |ty| {
-        if ty.schema.as_deref() == Some(old_schema) {
-            ty.schema = Some(new_schema.to_owned());
-        }
+    rewrite_all_names(txn, &mut |leaf| match leaf {
+        ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
+        ir::Leaf::Collation(name) if name.schema() == Some(old_schema) => new_schema.clone_into(&mut name.0[0]),
+        _ => {}
     });
     let replace = |path: &mut Vec<String>| -> bool {
         let mut changed = false;
@@ -310,60 +323,60 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
     }
 }
 
-fn visit_expr_types(e: &mut ir::Expr, f: &mut dyn FnMut(&mut ir::TypeName)) {
-    e.walk_types_mut(f);
+fn visit_expr_names(e: &mut ir::Expr, f: &mut dyn FnMut(ir::Leaf)) {
+    e.walk_leaves_mut(f);
 }
 
-fn visit_query_types(q: &mut ir::Query, f: &mut dyn FnMut(&mut ir::TypeName)) {
-    q.walk_types_mut(f);
+fn visit_query_names(q: &mut ir::Query, f: &mut dyn FnMut(ir::Leaf)) {
+    q.walk_leaves_mut(f);
 }
 
-fn rewrite_column_type_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_column_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(ir::Leaf)) {
     if let Some(e) = &mut col.default {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if let Some(e) = &mut col.generated {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
 }
 
-fn rewrite_table_constraint_type_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_table_constraint_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(ir::Leaf)) {
     match &mut con.kind {
-        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_types(expr, f),
+        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_names(expr, f),
         pgmem_catalog::ConstraintKind::Exclude { elements, predicate, .. } => {
             for (e, _) in elements {
-                visit_expr_types(e, f);
+                visit_expr_names(e, f);
             }
             if let Some(p) = predicate {
-                visit_expr_types(p, f);
+                visit_expr_names(p, f);
             }
         }
         _ => {}
     }
 }
 
-fn rewrite_index_type_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_index_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(ir::Leaf)) {
     for e in &mut idx.exprs {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if let Some(p) = &mut idx.predicate {
-        visit_expr_types(p, f);
+        visit_expr_names(p, f);
     }
 }
 
-fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_table_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = table.clone();
     for col in &mut def.columns {
-        rewrite_column_type_names(col, f);
+        rewrite_column_names(col, f);
     }
     for con in &mut def.constraints {
-        rewrite_table_constraint_type_names(con, f);
+        rewrite_table_constraint_names(con, f);
     }
     for idx in &mut def.indexes {
-        rewrite_index_type_names(idx, f);
+        rewrite_index_names(idx, f);
     }
     if let Some(mv) = &mut def.matview {
-        visit_query_types(&mut mv.query, f);
+        visit_query_names(&mut mv.query, f);
     }
     if def != *table {
         let key = def.qualified();
@@ -373,7 +386,7 @@ fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snap
         let mut key = pk.clone();
         for part in &mut key.parts {
             if let pgmem_catalog::PartitionKeyPart::Expr(e) = part {
-                visit_expr_types(e, f);
+                visit_expr_names(e, f);
             }
         }
         if key != *pk {
@@ -382,22 +395,22 @@ fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snap
     }
 }
 
-fn rewrite_view_type_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_view_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = view.clone();
-    visit_query_types(&mut def.query, f);
+    visit_query_names(&mut def.query, f);
     if def != *view {
         txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
     }
 }
 
-fn rewrite_type_def_type_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_type_def_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = original.clone();
     if let TypeDefKind::Domain { default, checks, .. } = &mut def.kind {
         if let Some(e) = default {
-            visit_expr_types(e, f);
+            visit_expr_names(e, f);
         }
         for c in checks {
-            visit_expr_types(&mut c.expr, f);
+            visit_expr_names(&mut c.expr, f);
         }
     }
     if def != *original {
@@ -405,11 +418,11 @@ fn rewrite_type_def_type_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn Fn
     }
 }
 
-fn rewrite_function_type_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_function_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = func.clone();
     for arg in &mut def.args {
         if let Some(e) = &mut arg.default {
-            visit_expr_types(e, f);
+            visit_expr_names(e, f);
         }
     }
     if def != *func {
@@ -417,58 +430,58 @@ fn rewrite_function_type_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef,
     }
 }
 
-fn rewrite_policy_type_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_policy_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = policy.clone();
     for e in def.exprs_mut() {
-        visit_expr_types(&mut e.expr, f);
+        visit_expr_names(&mut e.expr, f);
     }
     if def != *policy {
         txn.catalog_mut().put_policy(def);
     }
 }
 
-fn rewrite_statistics_type_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_statistics_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = stats.clone();
     for e in &mut def.exprs {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if def != *stats {
         txn.catalog_mut().put_statistics(def);
     }
 }
 
-fn rewrite_trigger_type_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_trigger_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = trigger.clone();
     if let Some(w) = &mut def.when {
-        visit_expr_types(w, f);
+        visit_expr_names(w, f);
     }
     if def != *trigger {
         txn.catalog_mut().put_trigger(def);
     }
 }
 
-fn rewrite_all_type_names(txn: &mut Txn, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_all_names(txn: &mut Txn, f: &mut dyn FnMut(ir::Leaf)) {
     let snapshot = txn.catalog().clone();
     for t in snapshot.tables() {
-        rewrite_table_type_names(txn, t, &snapshot, f);
+        rewrite_table_names(txn, t, &snapshot, f);
     }
     for v in snapshot.views() {
-        rewrite_view_type_names(txn, v, f);
+        rewrite_view_names(txn, v, f);
     }
     for t in snapshot.types() {
-        rewrite_type_def_type_names(txn, t, f);
+        rewrite_type_def_names(txn, t, f);
     }
     for func in snapshot.functions() {
-        rewrite_function_type_names(txn, func, f);
+        rewrite_function_names(txn, func, f);
     }
     for p in snapshot.policies() {
-        rewrite_policy_type_names(txn, p, f);
+        rewrite_policy_names(txn, p, f);
     }
     for s in snapshot.statistics() {
-        rewrite_statistics_type_names(txn, s, f);
+        rewrite_statistics_names(txn, s, f);
     }
     for tr in snapshot.triggers() {
-        rewrite_trigger_type_names(txn, tr, f);
+        rewrite_trigger_names(txn, tr, f);
     }
 }
 
@@ -1140,6 +1153,45 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
     }
 }
 
+/// Adds the objects [`dependent_lines`] lists for type `oid` to `out`, as OID and column number.
+/// What `out` has already is not followed again: a view can read a column of its own row type.
+pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let all = dependents(cat, oid);
+    let columns = columns_of(&all);
+    for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {
+        match dep {
+            Dependent::Column { table_oid, slot, column, .. } => {
+                let object = (table_oid, i32::try_from(slot + 1).unwrap_or(0));
+                if out.contains(&object) {
+                    continue;
+                }
+                out.push(object);
+                crate::column_drop::listed_objects(cat, table_oid, &column, &columns, dropping, out);
+            }
+            Dependent::Default { table_oid, slot, .. } => out.push((crate::catalog_views::attrdef_oid(table_oid, slot + 1), 0)),
+            Dependent::Type { oid, .. } if out.contains(&(oid, 0)) => {}
+            Dependent::Type { oid, .. } => {
+                out.push((oid, 0));
+                listed_objects(cat, oid, dropping, out);
+            }
+            Dependent::Attribute { oid, field, .. } => {
+                if let Some(kind @ TypeDefKind::Composite { relid, .. }) = cat.type_by_oid(oid).map(|t| &t.kind)
+                    && let Some(attnum) = kind.attnum(&field)
+                {
+                    out.push((*relid, attnum));
+                }
+                crate::fielddeps::listed_objects(cat, &crate::fielddeps::users(cat, oid, &field), out);
+            }
+            Dependent::View { node, .. } => crate::column_drop::listed_with(cat, node, dropping, out),
+            Dependent::Table { oid, .. } => {
+                out.push((oid, 0));
+                crate::readers::listed_objects(cat, oid, dropping, out);
+            }
+            Dependent::Cast { oid, .. } => out.push((oid, 0)),
+        }
+    }
+}
+
 /// `DROP ... CASCADE` of the objects depending on type `oid`: columns and attributes using it
 /// are dropped (those of relations and types in `dropping` aside), types over it go with their own
 /// dependents. `dropped` collects their descriptions for the cascade notice.
@@ -1191,21 +1243,24 @@ pub(crate) fn drop_dependents(
             Dependent::Attribute { ty, oid, field } => {
                 let users = crate::fielddeps::users(txn.catalog(), oid, &field);
                 dropped.extend(crate::fielddeps::drop_all(txn, users, env, state)?);
-                if let Some(t) = txn.catalog().type_by_name(&ty.schema, &ty.name).cloned() {
-                    let mut t = (*t).clone();
-                    let position = t.kind.drop_field(&field);
-                    let (oid, relid) = (t.oid, if let TypeDefKind::Composite { relid, .. } = &t.kind { *relid } else { 0 });
-                    txn.catalog_mut().replace_type(&ty, t);
-                    // Stored values of the type lose the field, and its comment goes.
-                    if let Some((i, attnum)) = position {
-                        txn.catalog_mut().drop_attribute_comment(relid, attnum);
-                        crate::fielddeps::fit_values(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
-                    }
-                }
+                drop_attribute(txn, &ty, &field);
             }
         }
     }
     Ok(())
+}
+
+/// Removes attribute `field` of composite type `ty`, from stored values too. What reads it is
+/// gone already.
+pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) {
+    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return };
+    let Some((i, attnum)) = t.kind.drop_field(field) else { return };
+    let TypeDefKind::Composite { relid, .. } = t.kind else { return };
+    let oid = t.oid;
+    txn.catalog_mut().replace_type(ty, t);
+    // Stored values of the type lose the field, and its comment goes.
+    txn.catalog_mut().drop_attribute_comment(relid, attnum);
+    crate::fielddeps::fit_values(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
 }
 
 /// An error deparsing a stored text leaves the text out, except running out of stack: the

@@ -275,7 +275,7 @@ and what comes next. Updated with every PR.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
-  inside procedures, no event triggers, no cursors in PL/pgSQL (nor the type `refcursor`);
+  inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
@@ -291,10 +291,12 @@ and what comes next. Updated with every PR.
   slices, element assignment) return lower bound 1. Unicode
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an
   array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
-  database collation does; column collations are recorded and reported but do not change
-  comparison (so `COLLATE unicode` or `"en_US"` does not sort `a, A, b, B`, and conflicting
-  collations are no error), and CREATE TABLE AS does not carry them over. `pg_collation` lists
-  the collations built into PostgreSQL, not those of the machine's libc and ICU locales.
+  database collation does; column collations and those of `CREATE COLLATION` (nondeterministic ones
+  too) are recorded and reported but do not change comparison (so `COLLATE unicode` or `"en_US"`
+  does not sort `a, A, b, B`, and conflicting collations are no error), and CREATE TABLE AS and
+  views do not carry them over to their columns. `CREATE COLLATION` does not check that the machine
+  has a libc locale nor that ICU rules parse; the libc and ICU locales PostgreSQL imports at initdb
+  (`"en_US"`, `"de-x-icu"`) are accepted in expressions but not listed.
 - Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
   modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every

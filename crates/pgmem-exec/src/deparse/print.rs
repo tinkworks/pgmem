@@ -426,9 +426,10 @@ impl<'a> Printer<'a> {
                 self.push(&format!(".{}", quote_ident(field)));
             }
             Node::Collate { arg, collation } => {
-                self.push("(");
-                self.expr(arg, true);
-                self.push(&format!(" COLLATE {})", quote_ident(collation)));
+                self.open();
+                self.paren(arg, true, n, true);
+                self.push(&format!(" COLLATE {}", crate::collation::display_name(self.catalog, collation)));
+                self.close();
             }
             Node::Raw { text, .. } => self.push(text),
             _ => {}

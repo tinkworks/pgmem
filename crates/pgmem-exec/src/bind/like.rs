@@ -103,7 +103,7 @@ fn composite_source(t: &pgmem_catalog::TypeDef) -> TableDef {
         def.oid = *relid;
         let column = |f: &pgmem_types::usertype::Field| ColumnDef {
             typmod: f.typmod,
-            collation: f.collation.clone(),
+            collation: f.collation,
             ndims: f.ndims,
             ..ColumnDef::new(f.name.clone(), f.ty.clone())
         };
@@ -133,6 +133,7 @@ fn copy_columns(
     for (_, c) in src.live_columns() {
         let mut col = ColumnDef::new(c.name.clone(), c.ty.clone());
         col.typmod = c.typmod;
+        col.collation = c.collation;
         if c.not_null {
             col.not_null = true;
             col.not_null_name = Some(c.not_null_name.clone().unwrap_or_else(|| not_null_constraint_name(&src.name, &c.name)));

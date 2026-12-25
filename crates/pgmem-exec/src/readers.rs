@@ -220,6 +220,21 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
     out
 }
 
+/// Adds the objects [`user_lines`] lists for relation `oid` to `out`, as OID and column number.
+pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let Some(rel) = cat.relation_by_oid(oid) else { return };
+    let mut rowtypes = vec![rowtype_oid_of(oid)];
+    for (r, _) in of_relation(cat, &rel, "", dropping) {
+        if !out.contains(&(r.oid(), 0)) {
+            out.push((r.oid(), 0));
+            rowtypes.extend(r.relation().map(|_| rowtype_oid_of(r.oid())));
+        }
+    }
+    for ty in rowtypes {
+        crate::typeddl::listed_objects(cat, ty, dropping, out);
+    }
+}
+
 /// Drops what [`user_lines`] lists for `oid` (`CASCADE`), not the object itself.
 pub(crate) fn drop_users(
     txn: &mut Txn,

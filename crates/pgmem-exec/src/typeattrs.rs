@@ -50,7 +50,7 @@ fn put_fields(txn: &mut Txn, def: &mut TypeDef, fields: Vec<Field>) {
 struct Resolved {
     ty: Type,
     typmod: i32,
-    collation: Option<String>,
+    collation: Option<pgmem_catalog::Oid>,
     ndims: i16,
 }
 
@@ -58,7 +58,7 @@ struct Resolved {
 /// cannot hold itself.
 fn attribute_type(cat: &Catalog, def: &TypeDef, ty: &ir::TypeName, collation: Option<&ir::ObjectName>) -> SqlResult<Resolved> {
     let (t, typmod) = resolve_type_name(cat, ty)?;
-    let collation = collation.map(|c| crate::bind::ddl::resolve_column_collation(cat, &t, c)).transpose()?.flatten();
+    let collation = collation.map(|c| crate::collation::resolve_for_column(cat, &t, c)).transpose()?.flatten();
     if crate::rowtype_deps::contains_rowtype(cat, &t, def.oid) {
         return Err(crate::rowtype_deps::self_member(&def.name));
     }
@@ -127,7 +127,7 @@ pub(crate) fn alter_attributes(
             return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type of column \"{attr}\" twice")));
         }
         retyped.push(attr);
-        *f = Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone(), ndims: r.ndims };
+        *f = Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims };
         put_fields(txn, &mut def, fields);
     }
     for (a, r) in actions.iter().zip(&resolved) {
@@ -137,7 +137,7 @@ pub(crate) fn alter_attributes(
         if fields.iter().any(|f| f.name == *attr) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{attr}\" of relation \"{ty_name}\" already exists")));
         }
-        fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone(), ndims: r.ndims });
+        fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
         fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Append);

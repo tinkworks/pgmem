@@ -72,6 +72,19 @@ impl Checker<'_> {
         Err(not_owner("statistics object", name))
     }
 
+    /// Ownership of a collation, shown as `shown`; false when there is none of the name.
+    fn require_collation(&self, name: &ir::ObjectName, shown: &str) -> SqlResult<bool> {
+        self.usage(name)?;
+        let Ok(Some(oid)) = crate::collation::find(self.catalog, name) else { return Ok(false) };
+        if self.owns(&self.owner(oid)) { Ok(true) } else { Err(not_owner("collation", shown)) }
+    }
+
+    /// Ownership of an event trigger; false when there is none of the name.
+    fn require_event_trigger(&self, name: &str) -> SqlResult<bool> {
+        let Some(t) = self.catalog.find_event_trigger(name) else { return Ok(false) };
+        if self.owns(&self.owner(t.oid)) { Ok(true) } else { Err(not_owner("event trigger", name)) }
+    }
+
     fn cast_exists(&self, s: &pgmem_types::Type, t: &pgmem_types::Type) -> bool {
         self.catalog.find_cast(s, t).is_some() || crate::catalog_views::builtin_cast_exists(s.oid(), t.oid())
     }
@@ -119,6 +132,11 @@ impl Checker<'_> {
     /// type passes: the statement reports it.
     fn type_privilege(&self, t: &ir::TypeName) -> SqlResult<()> {
         crate::bind::resolve_type_name(self.catalog, t).map_or(Ok(()), |(ty, _)| self.resolved_type_privilege(&ty))
+    }
+
+    /// The same for the type of a typed table. One that cannot be is refused as such first.
+    fn of_type_privilege(&self, t: &ir::TypeName) -> SqlResult<()> {
+        crate::typed_tables::of_type(self.catalog, t).map_or(Ok(()), |_| self.type_privilege(t))
     }
 
     fn resolved_type_privilege(&self, ty: &pgmem_types::Type) -> SqlResult<()> {
@@ -352,7 +370,8 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             if let Some((parent, _)) = &ct.options.partition_of {
                 ck.relation_named(parent, Label::Kind, |_| true)?;
             }
-            ct.options.of_type.iter().chain(ct.columns.iter().map(|c| &c.ty)).try_for_each(|ty| ck.type_privilege(ty))
+            ct.options.of_type.iter().try_for_each(|ty| ck.of_type_privilege(ty))?;
+            ct.columns.iter().try_for_each(|c| ck.type_privilege(&c.ty))
         }
         Statement::AlterTable(at) => check_alter_table(&ck, at),
         // CREATE CAST checks ownership after resolving types and rejecting pseudo-types, in
@@ -392,6 +411,26 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
                     Ok(Some(st)) => ck.require_statistics(&st, &name_text(name))?,
                     _ if *if_exists => continue,
                     _ => return Ok(()),
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateCollation(cc) => ck.create_in(&cc.name),
+        Statement::AlterCollation { name, action } => check_alter_collation(&ck, name, action),
+        Statement::DropCollation { names, if_exists, .. } => {
+            for name in names {
+                if !ck.require_collation(name, &name_text(name))? && !*if_exists {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateEventTrigger(ct) => Err(crate::event_triggers::create_denied(&ct.name)),
+        Statement::AlterEventTrigger { name, .. } => ck.require_event_trigger(name).map(drop),
+        Statement::DropEventTrigger { names, if_exists } => {
+            for name in names {
+                if !ck.require_event_trigger(name)? && !*if_exists {
+                    return Ok(());
                 }
             }
             Ok(())
@@ -611,6 +650,7 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
             match action {
                 ir::AlterTableAction::AddColumn { column, .. } => ck.type_privilege(&column.ty)?,
                 ir::AlterTableAction::AlterType { ty, .. } => ck.type_privilege(ty)?,
+                ir::AlterTableAction::OfType(Some(ty)) => ck.of_type_privilege(ty)?,
                 ir::AlterTableAction::Inherit(name) => {
                     if ck.catalog.partition_of(table.oid).is_some() {
                         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));
@@ -792,6 +832,27 @@ fn check_alter_statistics(ck: &Checker, name: &ir::ObjectName, action: &ir::Alte
     }
 }
 
+fn check_alter_collation(ck: &Checker, name: &ir::ObjectName, action: &ir::AlterCollationAction) -> SqlResult<()> {
+    use ir::AlterCollationAction as A;
+    ck.usage(name)?;
+    let found = crate::collation::find(ck.catalog, name).ok().flatten();
+    let Some((oid, (schema, base))) = found.and_then(|oid| Some((oid, crate::collation::names(ck.catalog, oid)?))) else {
+        return Ok(());
+    };
+    match action {
+        A::OwnerTo(new) => ck.owner_to(&ck.owner(oid), new, Some(&schema), not_owner("collation", &base)),
+        A::RefreshVersion => ck.require_collation(name, &name_text(name)).map(drop),
+        A::RenameTo(_) => {
+            ck.require_collation(name, &base)?;
+            ck.schema_create(&schema)
+        }
+        A::SetSchema(target) => {
+            ck.schema_create(target)?;
+            ck.require_collation(name, &base).map(drop)
+        }
+    }
+}
+
 /// ALTER ... SET SCHEMA: ownership, then CREATE on the target schema.
 fn check_set_schema(ck: &Checker, object_type: ir::ObjectType, name: &ir::ObjectName, target: &str) -> SqlResult<()> {
     use ir::ObjectType as O;
@@ -831,6 +892,8 @@ fn check_comment(ck: &Checker, target: &ir::CommentTarget, name: &ir::ObjectName
             let Ok(Some(st)) = crate::statistics::lookup(ck.catalog, name) else { return Ok(()) };
             ck.require_statistics(&st, &name_text(name))
         }
+        T::Collation => ck.require_collation(name, &name_text(name)).map(drop),
+        T::EventTrigger => ck.require_event_trigger(name.base()).map(drop),
         T::Cast(source, target) => {
             ck.type_usage(source)?;
             let Ok((s, _)) = crate::bind::resolve_type_name(ck.catalog, source) else { return Ok(()) };

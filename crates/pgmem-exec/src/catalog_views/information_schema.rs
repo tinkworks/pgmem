@@ -205,9 +205,7 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             vals.retain(|(k, _)| *k != "data_type");
             vals.push(("data_type", txt(data_type)));
         }
-        if let Some(coll) = crate::bind::ddl::collation_name(*collation) {
-            vals.extend([("collation_catalog", cat.clone()), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-        }
+        vals.extend(collation_columns(m.catalog, &cat, *collation));
         // The view selects `t.typdefault`, the text stored when the default was set (not
         // deparsed under the reading session's search_path).
         vals.extend([
@@ -338,6 +336,16 @@ fn user_defined(t: &Type) -> bool {
     }
 }
 
+/// The `collation_*` columns of an object with collation `oid`: none for the database default.
+fn collation_columns(catalog: &pgmem_catalog::Catalog, database: &Value, oid: u32) -> Vec<(&'static str, Value)> {
+    match crate::collation::names(catalog, oid) {
+        Some((schema, coll)) if oid != crate::collation::DEFAULT_COLLATION => {
+            vec![("collation_catalog", database.clone()), ("collation_schema", name(&schema)), ("collation_name", name(&coll))]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// numeric precision/radix/scale and datetime precision.
 fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, Value)> {
     // A domain column is described by its base type (with the domain's typmod) and names the
@@ -416,10 +424,8 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     ];
     vals.extend(type_columns(&a.ty, a.typmod, &catalog_name(ctx)));
     // attcollation: the column's COLLATE, else its type's (a domain's own collation).
-    let own = a.column.and_then(|c| c.collation.as_deref());
-    if let Some(coll) = crate::bind::ddl::collation_name(crate::bind::ddl::column_collation_oid(&a.ty, own)) {
-        vals.extend([("collation_catalog", catalog_name(ctx)), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-    }
+    let own = a.column.and_then(|c| c.collation);
+    vals.extend(collation_columns(m.catalog, &catalog_name(ctx), crate::bind::ddl::column_collation_oid(&a.ty, own)));
     if let (Some(t), Some(c)) = (table, a.column) {
         if c.generated.is_none()
             && let Ok(Some(d)) = crate::deparse::deparse_default(m.catalog, t, c)

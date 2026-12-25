@@ -197,7 +197,7 @@ pub(super) enum Node {
     },
     Collate {
         arg: Box<Node>,
-        collation: String,
+        collation: ir::ObjectName,
     },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
@@ -520,7 +520,13 @@ impl Analyzer<'_> {
                     }
                 }
             }
-            ir::Expr::Row(items) => Node::Row(items.iter().map(|i| self.expr(i)).collect()),
+            ir::Expr::Row(items) => {
+                let field = |i: &ir::Expr| match crate::fielddeps::is_added_field(i) {
+                    true => Node::Raw { text: "NULL".into(), ty: Type::Unknown },
+                    false => self.expr(i),
+                };
+                Node::Row(items.iter().map(field).collect())
+            }
             ir::Expr::FieldAccess { expr, field } => self.field(expr, field),
             ir::Expr::Collate { expr, collation } => Node::Collate { arg: Box::new(self.expr(expr)), collation: collation.clone() },
             ir::Expr::AtTimeZone { expr, zone } => {

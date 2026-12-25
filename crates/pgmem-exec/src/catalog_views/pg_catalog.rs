@@ -92,6 +92,7 @@ const PG_STATISTIC_EXT: &str = "oid:oid, stxrelid:oid, stxname:name, stxnamespac
     stxstattarget:int2, stxkind:\"char\"[], stxexprs:pg_node_tree";
 const PG_CAST: &str = "oid:oid, castsource:oid, casttarget:oid, castfunc:oid, castcontext:\"char\", castmethod:\"char\"";
 const PG_CAST_DATA: &str = include_str!("pg_cast.tsv");
+const PG_EVENT_TRIGGER: &str = "oid:oid, evtname:name, evtevent:name, evtowner:oid, evtfoid:oid, evtenabled:\"char\", evttags:text[]";
 const PG_PUBLICATION: &str = "oid:oid, pubname:name, pubowner:oid, puballtables:bool, pubinsert:bool, pubupdate:bool, pubdelete:bool, \
     pubtruncate:bool, pubviaroot:bool, pubgencols:\"char\"";
 const PG_PUBLICATION_NAMESPACE: &str = "oid:oid, pnpubid:oid, pnnspid:oid";
@@ -158,6 +159,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_policy", 3256, 'r', super::policies::PG_POLICY, super::policies::pg_policy),
     def!("pg_statistic_ext", 3381, 'r', PG_STATISTIC_EXT, pg_statistic_ext),
     def!("pg_cast", 2605, 'r', PG_CAST, pg_cast),
+    def!("pg_event_trigger", 3466, 'r', PG_EVENT_TRIGGER, pg_event_trigger),
     def!("pg_publication", 6104, 'r', PG_PUBLICATION, empty),
     def!("pg_publication_namespace", 6237, 'r', PG_PUBLICATION_NAMESPACE, empty),
     def!("pg_publication_rel", 6106, 'r', PG_PUBLICATION_REL, empty),
@@ -217,7 +219,7 @@ pub(crate) fn index_opclasses(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::
 pub(crate) fn index_collations(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
     let column = |attnum: &usize| {
         let col = attnum.checked_sub(1).and_then(|c| t.columns.get(c));
-        col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation.as_deref()))
+        col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation))
     };
     idx.key_attnums(t).iter().enumerate().map(|(k, a)| idx.key_options.get(k).map_or_else(|| column(a), |o| o.collation)).collect()
 }
@@ -257,11 +259,8 @@ fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 .iter()
                 .map(|ty| Value::Oid(default_opclass(method, ty)))
                 .collect();
-            let collations: Vec<Value> = crate::partition::key_types(&binder, t, key)
-                .unwrap_or_default()
-                .iter()
-                .map(|ty| Value::Oid(if ty.base().is_string() { model::DEFAULT_COLLATION_OID } else { 0 }))
-                .collect();
+            let collations: Vec<Value> =
+                key.parts.iter().map(|p| oid(crate::partition::part_collation(&binder, t, p).unwrap_or_default())).collect();
             rows.push(s.row(vec![
                 ("partrelid", oid(t.oid)),
                 ("partstrat", ch(key.strategy.code())),
@@ -679,11 +678,11 @@ fn fk_tables(m: &Model) -> std::collections::HashSet<u32> {
 }
 
 fn att_row(s: &Spec, relid: u32, a: &Att) -> Row {
-    att_row_collated(s, relid, a, a.column.and_then(|c| c.collation.as_deref()))
+    att_row_collated(s, relid, a, a.column.and_then(|c| c.collation))
 }
 
 /// [`att_row`] with the attribute's own `COLLATE` (None: its type's collation).
-fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) -> Row {
+fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<u32>) -> Row {
     let (len, byval, align, storage, _) = type_storage(&a.ty);
     let column = a.column;
     let collation = crate::bind::ddl::column_collation_oid(&a.ty, own_collation);
@@ -796,7 +795,7 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     dropped,
                     column: None,
                 };
-                rows.push(att_row_collated(&s, *relid, &a, f.collation.as_deref()));
+                rows.push(att_row_collated(&s, *relid, &a, f.collation));
             }
         }
     }
@@ -1455,37 +1454,66 @@ fn pg_am(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let rows = [
-        (DEFAULT_COLLATION_OID, "default", 'd', -1, None, None, None),
-        (811, "pg_c_utf8", 'b', 6, None, None, Some("C.UTF-8")),
-        (C_COLLATION_OID, "C", 'c', -1, Some("C"), Some("C"), None),
-        (951, "POSIX", 'c', -1, Some("POSIX"), Some("POSIX"), None),
-        (962, "ucs_basic", 'b', 6, None, None, Some("C")),
-        (963, "unicode", 'i', -1, None, None, Some("und")),
-        (6411, "pg_unicode_fast", 'b', 6, None, None, Some("PG_UNICODE_FAST")),
+fn pg_collation(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    let builtin = [
+        (DEFAULT_COLLATION_OID, "default", 'd', -1, None, None),
+        (811, "pg_c_utf8", 'b', 6, None, Some("C.UTF-8")),
+        (C_COLLATION_OID, "C", 'c', -1, Some("C"), None),
+        (951, "POSIX", 'c', -1, Some("POSIX"), None),
+        (962, "ucs_basic", 'b', 6, None, Some("C")),
+        (963, "unicode", 'i', -1, None, Some("und")),
+        (6411, "pg_unicode_fast", 'b', 6, None, Some("PG_UNICODE_FAST")),
     ];
-    Ok(rows_of(PG_COLLATION, |s| {
-        rows.into_iter()
-            .map(|(o, n, p, enc, collate, ctype, locale)| {
-                let opt = |v: Option<&str>| v.map_or(Value::Null, txt);
+    let opt = |v: Option<&str>| v.map_or(Value::Null, txt);
+    let mut rows = Vec::new();
+    let s = Spec::parse(PG_COLLATION);
+    for (o, n, provider, encoding, libc, locale) in builtin {
+        rows.push(s.row(vec![
+            ("oid", oid(o)),
+            ("collname", name(n)),
+            ("collprovider", ch(provider)),
+            ("collencoding", Value::Int4(encoding)),
+            ("collcollate", opt(libc)),
+            ("collctype", opt(libc)),
+            ("colllocale", opt(locale)),
+            ("collversion", opt(crate::collation::actual_version_by_oid(m.catalog, o)?.as_deref())),
+        ]));
+    }
+    rows.extend(m.catalog.collations().map(|c| {
+        s.row(vec![
+            ("oid", oid(c.oid)),
+            ("collname", name(&c.name)),
+            ("collnamespace", oid(m.namespace(&c.schema))),
+            ("collowner", oid(super::routines::owner_oid(ctx, m.catalog, c.oid))),
+            ("collprovider", ch(c.provider)),
+            ("collisdeterministic", boolean(c.deterministic)),
+            ("collencoding", Value::Int4(c.encoding)),
+            ("collcollate", opt(c.collate.as_deref())),
+            ("collctype", opt(c.ctype.as_deref())),
+            ("colllocale", opt(c.locale.as_deref())),
+            ("collicurules", opt(c.rules.as_deref())),
+            ("collversion", opt(c.version.as_deref())),
+        ])
+    }));
+    Ok(rows)
+}
+
+fn pg_event_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    Ok(rows_of(PG_EVENT_TRIGGER, |s| {
+        m.catalog
+            .event_triggers()
+            .map(|t| {
+                let tags = if t.tags.is_empty() { Value::Null } else { Value::Array(t.tags.iter().cloned().map(Value::Text).collect()) };
                 s.row(vec![
-                    ("oid", oid(o)),
-                    ("collname", name(n)),
-                    ("collprovider", ch(p)),
-                    ("collencoding", Value::Int4(enc)),
-                    ("collcollate", opt(collate)),
-                    ("collctype", opt(ctype)),
-                    ("colllocale", opt(locale)),
-                    // The ICU version differs between PostgreSQL's builds.
-                    (
-                        "collversion",
-                        opt(match p {
-                            'b' => Some("1"),
-                            'i' => Some("153.121"),
-                            _ => None,
-                        }),
-                    ),
+                    ("oid", oid(t.oid)),
+                    ("evtname", name(&t.name)),
+                    ("evtevent", name(&t.event)),
+                    ("evtowner", oid(super::routines::owner_oid(ctx, m.catalog, t.oid))),
+                    ("evtfoid", oid(t.function)),
+                    ("evtenabled", ch(t.enabled)),
+                    ("evttags", tags),
                 ])
             })
             .collect()

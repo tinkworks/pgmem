@@ -478,3 +478,49 @@ fn a_table_partitioned_by_an_attribute_is_listed_without_its_parts() {
     c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'part', 'ti')"), ["0"]);
 }
+
+#[test]
+fn a_reader_of_an_attribute_and_of_a_table_partitioned_by_it_is_listed_once() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); CREATE TABLE pt (c p, k int) PARTITION BY RANGE (((c).x)); \
+         CREATE VIEW pv AS SELECT (c).x FROM pt; CREATE VIEW pk AS SELECT k FROM pt; CREATE VIEW pvv AS SELECT x FROM pv; \
+         CREATE MATERIALIZED VIEW pm AS SELECT (c).x FROM pt; CREATE TABLE o (a int); ALTER TABLE o ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY pol ON o USING (a IN (SELECT (c).x FROM pt))",
+    )
+    .expect("setup");
+    let on = "column x of composite type p";
+    assert_eq!(
+        dependents_of_drop(&mut c, "p", "x").1,
+        format!(
+            "table pt depends on {on}\nview pk depends on table pt\nview pv depends on {on}\nview pvv depends on view pv\n\
+             materialized view pm depends on {on}\npolicy pol on table o depends on {on}"
+        )
+    );
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('pt', 'pv', 'pk', 'pvv', 'pm', 'o')"), ["o"]);
+}
+
+#[test]
+fn dropping_a_collation_lists_what_reads_an_attribute_with_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE COLLATION c1 (locale = 'C', provider = 'libc'); CREATE TYPE p AS (x text COLLATE c1, y text); \
+         CREATE TABLE t (c p, CONSTRAINT k CHECK ((c).x <> 'a'), CONSTRAINT keep CHECK ((c).y <> 'a')); \
+         CREATE INDEX i ON t (((c).x)); CREATE VIEW v AS SELECT (c).x FROM t; CREATE VIEW w AS SELECT x FROM v; \
+         CREATE TABLE g (c p, n int GENERATED ALWAYS AS (length((c).x)) STORED); CREATE TABLE typed OF p; \
+         CREATE DOMAIN d AS p CONSTRAINT dk CHECK ((VALUE).x <> 'a')",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("DROP COLLATION c1"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "column x of composite type p depends on collation c1\nconstraint k on table t depends on collation c1\n\
+         index i depends on collation c1\nview v depends on collation c1\nview w depends on view v\n\
+         column n of table g depends on collation c1\ncolumn x of table typed depends on collation c1\n\
+         constraint dk depends on collation c1"
+    );
+    c.batch_execute("DROP COLLATION c1 CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT conname FROM pg_constraint WHERE conname IN ('k', 'keep', 'dk')"), ["keep"]);
+    assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('i', 'v', 'w', 'g', 't') ORDER BY 1"), ["g", "t"]);
+}

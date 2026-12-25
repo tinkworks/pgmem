@@ -69,8 +69,9 @@ fn type_text(catalog: &Catalog, c: &ColumnDef) -> String {
     crate::funcs::catalog::format_type(c.ty.oid(), c.typmod, catalog).unwrap_or_else(|| c.ty.to_string())
 }
 
-fn collation_text(c: &ColumnDef) -> String {
-    format!("\"{}\"", c.collation.as_deref().unwrap_or("default"))
+fn collation_text(catalog: &Catalog, c: &ColumnDef) -> String {
+    let name = c.collation.and_then(|oid| crate::collation::names(catalog, oid)).map_or_else(|| "default".to_owned(), |(_, n)| n);
+    format!("\"{name}\"")
 }
 
 fn is_temp(t: &TableDef) -> bool {
@@ -184,7 +185,7 @@ fn add_parent_column(
     }
     if e.col.collation != pc.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("inherited column \"{}\" has a collation conflict", pc.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(pc))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, pc))));
     }
     let kind = |c: &ColumnDef| c.generated.is_some().then_some(c.generated_kind);
     if kind(&e.col) != kind(pc) {
@@ -241,7 +242,7 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
     }
     if local.collation.is_some() && e.col.collation != local.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("column \"{}\" has a collation conflict", local.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(&local))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, &local))));
     }
     e.local = true;
     if local.not_null {
@@ -1065,7 +1066,7 @@ fn add_column(txn: &mut Txn, s: &Step, column: &ir::ColumnDef, env: &SessionEnv,
                 code::COLLATION_MISMATCH,
                 format!("child table \"{}\" has different collation for column \"{}\"", s.child.name, column.name),
             )
-            .with_detail(format!("{} versus {}", collation_text(added), collation_text(existing))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, added), collation_text(catalog, existing))));
         }
         let mut inh = catalog.column_inheritance(s.child.oid, slot);
         inh.count += 1;

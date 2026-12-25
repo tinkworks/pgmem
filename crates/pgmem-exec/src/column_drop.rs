@@ -115,6 +115,36 @@ pub(crate) fn drop_object(
     drop_found(txn, &found, &[], dropping, env, state)
 }
 
+/// Adds the objects [`lines`] lists to `out`, as OID and column number, a view with the users of
+/// its row type unless `out` has it.
+pub(crate) fn listed_objects(cat: &Catalog, table: Oid, name: &str, going: &[Column], dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let (found, columns) = of_column(cat, table, name, going, dropping);
+    list_objects(cat, &found, &columns, dropping, out);
+}
+
+/// Adds the objects [`object_lines`] lists for `node` to `out`, as [`listed_objects`] does.
+pub(crate) fn listed_with(cat: &Catalog, node: Node, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    list_objects(cat, &of_object(cat, node, "", dropping, &mut Vec::new()), &[], dropping, out);
+}
+
+fn list_objects(cat: &Catalog, found: &[Target], columns: &[Column], dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    for t in found.iter().filter(|t| t.reported(cat, columns, found)) {
+        let object = match t.node {
+            Node::Column((table, slot)) => (table, i32::try_from(slot + 1).unwrap_or(0)),
+            Node::Default((table, slot)) => (crate::catalog_views::attrdef_oid(table, slot + 1), 0),
+            Node::Sequence(oid) | Node::Index(oid) | Node::Policy(oid) | Node::Trigger(oid) | Node::ForeignKey { oid, .. } => (oid, 0),
+            Node::View(oid) | Node::MatView(oid) => (oid, 0),
+        };
+        if out.contains(&object) {
+            continue;
+        }
+        out.push(object);
+        if let Node::View(oid) | Node::MatView(oid) = t.node {
+            crate::typeddl::listed_objects(cat, rowtype_oid_of(oid), dropping, out);
+        }
+    }
+}
+
 /// What depends on column `name` of `table` and its children's copies, and the columns that go.
 fn of_column(cat: &Catalog, table: Oid, name: &str, going: &[Column], dropping: &[QualName]) -> (Vec<Target>, Vec<Column>) {
     let mut dropped = Dropped { cat, checked: false, recurse: true, parents: HashMap::new(), columns: Vec::new() };
