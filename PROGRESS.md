@@ -91,7 +91,8 @@ and what comes next. Updated with every PR.
   (canonical text form), oid, regclass/regtype/regnamespace/regproc/regprocedure (name ↔ OID
   through the catalog; builtin functions from Postgres 18's recorded `pg_proc`, overloads
   reported as 42725, `to_regproc` / `to_regprocedure`), void,
-  enums, domains (NOT NULL / CHECK), composite types and table row types, the builtin range and
+  enums, domains (NOT NULL / CHECK), composite types and table row types, the builtin and user-defined
+  (`CREATE TYPE ... AS RANGE`) range and
   multirange types (int4/int8/num/date/ts/tstz; discrete ranges canonical, text and binary I/O,
   ordering, `@>` `<@` `&&` `<<` `>>` `&<` `&>` `-|-` `+` `*` `-`, lower/upper/isempty/..._inc/
   ..._inf, range_merge, range_agg, range_intersect_agg), bit / bit varying (B'' and X''
@@ -279,8 +280,9 @@ and what comes next. Updated with every PR.
 - COPY: errors carry no CONTEXT line; PROGRAM is not supported; FREEZE always fails (55000);
   rows COPY ... WHERE rejects and rows of a failed COPY do not consume sequence values; ON_ERROR
   IGNORE skips input-conversion errors but not typmod ones (`varchar(n)` too long).
-- Multiranges have I/O, constructors, `@>`, `&&`, lower/upper and range_agg, not the full
-  operator set. No user-defined range types.
+- `CREATE TYPE ... AS RANGE` takes no `canonical` function: that needs a shell type
+  (`CREATE TYPE name`), which pgmem does not have. A CHECK of a range's domain subtype is applied
+  by the constructors, not to a range literal.
 - Functions that build arrays from bounded ones (`||`,
   slices, element assignment) return lower bound 1. Unicode
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an

@@ -1,0 +1,563 @@
+# User-defined range types: CREATE TYPE ... AS RANGE.
+
+statement ok
+CREATE TYPE floatrange AS RANGE (subtype = float8, subtype_diff = float8mi)
+
+statement ok
+CREATE TYPE textrange AS RANGE (SUBTYPE = text, collation = "C")
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TYPE app.period AS RANGE (subtype = int4, subtype_opclass = pg_catalog.int4_ops, multirange_type_name = app.periods)
+
+# The constructors; a user-defined range over a discrete subtype is not canonicalized
+query
+SELECT floatrange(1.5, 2.5), floatrange(1, 3, '[]'), floatrange(NULL, 2), app.period(1, 3, '[]'), app.period(1, 3, '()'), textrange('a', 'c'), textrange('a', 'a')
+----
+floatrange:floatrange | floatrange:floatrange | floatrange:floatrange | period:period | period:period | textrange:textrange | textrange:textrange
+[1.5,2.5) | [1,3] | (,2) | [1,3] | (1,3) | [a,c) | empty
+
+query
+SELECT floatmultirange(), floatmultirange(floatrange(1, 2)), floatmultirange(floatrange(5, 6), floatrange(1, 2), '[2,3)'), app.periods(app.period(1, 2))
+----
+floatmultirange:floatmultirange | floatmultirange:floatmultirange | floatmultirange:floatmultirange | periods:periods
+{} | {[1,2)} | {[1,3),[5,6)} | {[1,2)}
+
+query
+SELECT floatmultirange(VARIADIC ARRAY[floatrange(1, 2), floatrange(3, 4)]), floatmultirange(NULL::floatrange), floatmultirange(VARIADIC NULL::floatrange[])
+----
+floatmultirange:floatmultirange | floatmultirange:floatmultirange | floatmultirange:floatmultirange
+{[1,2),[3,4)} | NULL | NULL
+
+query
+SELECT '[1,2]'::floatrange, 'empty'::floatrange, '(,3)'::floatrange, '["a b",c)'::textrange, '{[1,2],[2,4),[6,7]}'::floatmultirange, '{"[1,2)","(3,)"}'::floatrange[]
+----
+floatrange:floatrange | floatrange:floatrange | floatrange:floatrange | textrange:textrange | floatmultirange:floatmultirange | floatrange:_floatrange
+[1,2] | empty | (,3) | ["a b",c) | {[1,4),[6,7]} | {"[1,2)","(3,)"}
+
+query
+SELECT pg_typeof(floatrange(1, 2)), pg_typeof(multirange(floatrange(1, 2))), pg_typeof(app.period(1, 2)), pg_typeof(lower(floatrange(1, 2)))
+----
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+floatrange | floatmultirange | app.period | double precision
+
+statement error 22000 range lower bound must be less than or equal to range upper bound
+SELECT floatrange(3, 2)
+
+statement error 42601 invalid range bound flags
+SELECT floatrange(1, 2, 'x')
+
+statement error 22000 range constructor flags argument must not be null
+SELECT floatrange(1, 2, NULL)
+
+statement error 42883 function floatrange(integer) does not exist
+SELECT floatrange(1)
+
+statement error 42883 function floatmultirange(floatrange[]) does not exist
+SELECT floatmultirange(ARRAY[floatrange(1, 2)])
+
+statement error 22004 multirange values cannot contain null members
+SELECT floatmultirange(floatrange(1, 2), NULL)
+
+statement error 22000 range lower bound must be less than or equal to range upper bound
+SELECT '[3,2]'::floatrange
+
+statement error 22P02 invalid input syntax for type double precision: "a"
+SELECT '[a,2]'::floatrange
+
+statement error 22P02 malformed range literal: "[1,2"
+SELECT '[1,2'::floatrange
+
+statement error 42883 function period(integer, integer) does not exist
+SELECT period(1, 2)
+
+# Functions and operators
+query
+SELECT lower(r), upper(r), lower_inc(r), upper_inc(r), lower_inf(r), upper_inf(r), isempty(r) FROM (VALUES (floatrange(1, 2, '[]')), ('(,5)'), ('empty')) v(r)
+----
+lower:float8 | upper:float8 | lower_inc:bool | upper_inc:bool | lower_inf:bool | upper_inf:bool | isempty:bool
+1 | 2 | t | t | f | f | f
+NULL | 5 | f | f | t | f | f
+NULL | NULL | f | f | f | f | t
+
+query
+SELECT a @> 2::float8, 2::float8 <@ a, a && b, a << b, a &< b, a -|- floatrange(3, 4), a @> b, a + b, a * b, a - b, a = b, a < b FROM (SELECT floatrange(1, 3) a, floatrange(2, 4) b) x
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:floatrange | ?column?:floatrange | ?column?:floatrange | ?column?:bool | ?column?:bool
+t | t | t | f | t | t | f | [1,4) | [2,3) | [1,2) | f | t
+
+query
+SELECT floatmultirange(floatrange(1, 2)) @> 1.5::float8, floatmultirange(floatrange(1, 2)) && floatrange(1.5, 3), floatmultirange(floatrange(1, 5)) - floatmultirange(floatrange(2, 3)), range_merge(floatrange(1, 2), floatrange(4, 5)), range_merge('{[1,2),[7,8]}'::floatmultirange)
+----
+?column?:bool | ?column?:bool | ?column?:floatmultirange | range_merge:floatrange | range_merge:floatrange
+t | t | {[1,2),[3,5)} | [1,5) | [1,8]
+
+query
+SELECT app.period(1, 2, '[]') -|- app.period(3, 4), app.period(1, 2, '[]') = app.period(1, 3)
+----
+?column?:bool | ?column?:bool
+f | f
+
+query
+SELECT range_agg(r), range_intersect_agg(r), pg_typeof(range_agg(r)) FROM (VALUES (floatrange(1, 3)), (floatrange(2, 5))) v(r)
+----
+range_agg:floatmultirange | range_intersect_agg:floatrange | pg_typeof:regtype
+{[1,5)} | [2,3) | floatmultirange
+
+query
+SELECT * FROM unnest(floatmultirange(floatrange(1, 2), floatrange(4, 5)))
+----
+unnest:floatrange
+[1,2)
+[4,5)
+
+query
+SELECT floatrange(1, 2)::floatmultirange, floatrange(1, 2)::text, '[1,2]'::text::floatrange
+----
+floatrange:floatmultirange | floatrange:text | floatrange:floatrange
+{[1,2)} | [1,2) | [1,2]
+
+statement error 42883 operator does not exist: floatrange @> integer
+SELECT floatrange(1, 3) @> 2
+
+statement error 42883 operator does not exist: floatrange = numrange
+SELECT floatrange(1, 2) = numrange(1, 2)
+
+statement error 42883 operator does not exist: floatrange && app.period
+SELECT floatrange(1, 2) && app.period(1, 2)
+
+statement error 42846 cannot cast type app.period to int4range
+SELECT app.period(1, 3)::int4range
+
+statement error 42883 function min(floatrange) does not exist
+SELECT min(r) FROM (VALUES (floatrange(1, 2))) v(r)
+
+# Subtypes: arrays, ranges, enums, domains
+statement ok
+CREATE TYPE arrayrange AS RANGE (subtype = int4[])
+
+statement ok
+CREATE TYPE rangerange AS RANGE (subtype = int4range)
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE moodrange AS RANGE (subtype = mood)
+
+statement ok
+CREATE DOMAIN positive AS int4 CHECK (value > 0)
+
+statement ok
+CREATE TYPE positiverange AS RANGE (subtype = positive)
+
+query
+SELECT arrayrange('{1,2}', '{3,4}'), rangerange(int4range(1, 2), int4range(3, 4)), moodrange('sad', 'happy') @> 'ok'::mood, positiverange(1, 3)
+----
+arrayrange:arrayrange | rangerange:rangerange | ?column?:bool | positiverange:positiverange
+["{1,2}","{3,4}") | ["[1,2)","[3,4)") | t | [1,3)
+
+statement error 22000 range lower bound must be less than or equal to range upper bound
+SELECT moodrange('happy', 'sad')
+
+statement error 23514 value for domain positive violates check constraint "positive_check"
+SELECT positiverange(-1, 3)
+
+# Columns, indexes, constraints
+statement ok
+CREATE TABLE booking (id int PRIMARY KEY, during floatrange DEFAULT floatrange(1, 2), many floatmultirange DEFAULT floatmultirange(floatrange(1, 2), '[3,4]'), CHECK (NOT isempty(during)), EXCLUDE USING gist (during WITH &&))
+
+statement ok
+INSERT INTO booking (id) VALUES (1)
+
+statement ok
+INSERT INTO booking VALUES (2, '[2,3]', '{}'), (3, NULL, NULL)
+
+statement error 23P01 conflicting key value violates exclusion constraint "booking_during_excl"
+INSERT INTO booking VALUES (4, '[1.5,1.6]')
+
+statement error 23514 new row for relation "booking" violates check constraint "booking_during_check"
+INSERT INTO booking VALUES (4, 'empty')
+
+statement ok
+CREATE INDEX booking_lower ON booking (lower(during), (during * floatrange(1, 2)))
+
+query
+SELECT * FROM booking ORDER BY during DESC
+----
+id:int4 | during:floatrange | many:floatmultirange
+3 | NULL | NULL
+2 | [2,3] | {}
+1 | [1,2) | {[1,2),[3,4]}
+
+query
+SELECT during, count(*) FROM (SELECT during FROM booking UNION ALL SELECT during FROM booking) b GROUP BY during ORDER BY 1
+----
+during:floatrange | count:int8
+[1,2) | 2
+[2,3] | 2
+NULL | 2
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'booking'::regclass ORDER BY adnum
+----
+pg_get_expr:text
+floatrange((1)::double precision, (2)::double precision)
+floatmultirange(VARIADIC ARRAY[floatrange((1)::double precision, (2)::double precision), '[3,4]'::floatrange])
+
+query
+SELECT pg_get_indexdef('booking_lower'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX booking_lower ON public.booking USING btree (lower(during), ((during * floatrange((1)::double precision, (2)::double precision))))
+
+query
+SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'booking' ORDER BY ordinal_position
+----
+column_name:name | data_type:varchar | udt_schema:name | udt_name:name
+id | integer | pg_catalog | int4
+during | USER-DEFINED | public | floatrange
+many | USER-DEFINED | public | floatmultirange
+
+# Catalogs
+query
+SELECT t.oid::regtype, typtype, typcategory, typlen, typbyval, typalign, typstorage, typinput, typoutput, typreceive, typsend, typanalyze, typsubscript, typarray::regtype, typelem::regtype, typcollation, typnamespace::regnamespace FROM pg_type t WHERE typname ~ '^_?(float|text|period).*' AND typnamespace IN ('public'::regnamespace, 'app'::regnamespace) ORDER BY typname
+----
+oid:regtype | typtype:char | typcategory:char | typlen:int2 | typbyval:bool | typalign:char | typstorage:char | typinput:regproc | typoutput:regproc | typreceive:regproc | typsend:regproc | typanalyze:regproc | typsubscript:regproc | typarray:regtype | typelem:regtype | typcollation:oid | typnamespace:regnamespace
+floatmultirange[] | b | A | -1 | f | d | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | floatmultirange | 0 | public
+floatrange[] | b | A | -1 | f | d | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | floatrange | 0 | public
+app.period[] | b | A | -1 | f | i | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | app.period | 0 | app
+app.periods[] | b | A | -1 | f | i | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | app.periods | 0 | app
+textmultirange[] | b | A | -1 | f | i | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | textmultirange | 0 | public
+textrange[] | b | A | -1 | f | i | x | array_in | array_out | array_recv | array_send | array_typanalyze | array_subscript_handler | - | textrange | 0 | public
+floatmultirange | m | R | -1 | f | d | x | multirange_in | multirange_out | multirange_recv | multirange_send | multirange_typanalyze | - | floatmultirange[] | - | 0 | public
+floatrange | r | R | -1 | f | d | x | range_in | range_out | range_recv | range_send | range_typanalyze | - | floatrange[] | - | 0 | public
+app.period | r | R | -1 | f | i | x | range_in | range_out | range_recv | range_send | range_typanalyze | - | app.period[] | - | 0 | app
+app.periods | m | R | -1 | f | i | x | multirange_in | multirange_out | multirange_recv | multirange_send | multirange_typanalyze | - | app.periods[] | - | 0 | app
+textmultirange | m | R | -1 | f | i | x | multirange_in | multirange_out | multirange_recv | multirange_send | multirange_typanalyze | - | textmultirange[] | - | 0 | public
+textrange | r | R | -1 | f | i | x | range_in | range_out | range_recv | range_send | range_typanalyze | - | textrange[] | - | 0 | public
+
+query
+SELECT rngtypid::regtype, rngsubtype::regtype, rngmultitypid::regtype, rngcollation, rngsubopc, rngcanonical, rngsubdiff FROM pg_range WHERE rngtypid IN (SELECT oid FROM pg_type WHERE typnamespace IN ('public'::regnamespace, 'app'::regnamespace)) ORDER BY rngtypid::regtype::text
+----
+rngtypid:regtype | rngsubtype:regtype | rngmultitypid:regtype | rngcollation:oid | rngsubopc:oid | rngcanonical:regproc | rngsubdiff:regproc
+app.period | integer | app.periods | 0 | 1978 | - | -
+arrayrange | integer[] | arraymultirange | 0 | 10000 | - | -
+floatrange | double precision | floatmultirange | 0 | 3123 | - | float8mi
+moodrange | mood | moodmultirange | 0 | 10069 | - | -
+positiverange | positive | positivemultirange | 0 | 1978 | - | -
+rangerange | int4range | multirangerange | 0 | 10076 | - | -
+textrange | text | textmultirange | 950 | 3126 | - | -
+
+query
+SELECT p.oid::regprocedure, prosrc, lanname, provolatile, proisstrict, proparallel, procost, provariadic::regtype, proargmodes FROM pg_proc p JOIN pg_language l ON l.oid = prolang WHERE proname IN ('floatrange', 'floatmultirange') ORDER BY 1::text, prosrc
+----
+oid:regprocedure | prosrc:text | lanname:name | provolatile:char | proisstrict:bool | proparallel:char | procost:float4 | provariadic:regtype | proargmodes:_char
+floatmultirange() | multirange_constructor0 | internal | i | t | s | 1 | - | NULL
+floatmultirange(floatrange) | multirange_constructor1 | internal | i | t | s | 1 | - | NULL
+floatmultirange(floatrange[]) | multirange_constructor2 | internal | i | t | s | 1 | floatrange | {v}
+floatrange(double precision,double precision) | range_constructor2 | internal | i | f | s | 1 | - | NULL
+floatrange(double precision,double precision,text) | range_constructor3 | internal | i | f | s | 1 | - | NULL
+
+query
+SELECT pg_get_functiondef('floatmultirange(floatrange[])'::regprocedure)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.floatmultirange(VARIADIC floatrange[])\n RETURNS floatmultirange\n LANGUAGE internal\n IMMUTABLE PARALLEL SAFE STRICT\nAS $function$multirange_constructor2$function$\n
+
+query
+SELECT castsource::regtype, casttarget::regtype, castfunc::regprocedure, castcontext, castmethod FROM pg_cast WHERE castsource = 'floatrange'::regtype
+----
+castsource:regtype | casttarget:regtype | castfunc:regprocedure | castcontext:char | castmethod:char
+floatrange | floatmultirange | floatmultirange(floatrange) | e | f
+
+query
+SELECT DISTINCT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype FROM pg_depend WHERE refclassid = 'pg_type'::regclass AND refobjid IN ('app.period'::regtype, 'app.periods'::regtype) OR classid = 'pg_type'::regclass AND objid IN ('moodrange'::regtype, 'app.periods'::regtype) ORDER BY 1, 2, 3
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+cast from app.period to app.periods | type app.period | i
+cast from app.period to app.periods | type app.periods | i
+function app.period(integer,integer) | type app.period | i
+function app.period(integer,integer) | type app.period | n
+function app.period(integer,integer,text) | type app.period | i
+function app.period(integer,integer,text) | type app.period | n
+function app.periods() | type app.periods | i
+function app.periods() | type app.periods | n
+function app.periods(app.period) | type app.period | n
+function app.periods(app.period) | type app.periods | i
+function app.periods(app.period) | type app.periods | n
+function app.periods(app.period[]) | type app.periods | i
+function app.periods(app.period[]) | type app.periods | n
+type app.period[] | type app.period | i
+type app.periods | schema app | n
+type app.periods | type app.period | i
+type app.periods[] | type app.periods | i
+type moodrange | schema public | n
+type moodrange | type mood | n
+
+# Errors of CREATE TYPE
+statement error 42601 syntax error at or near ")"
+CREATE TYPE bad AS RANGE ()
+
+statement error 42601 type attribute "subtype" is required
+CREATE TYPE bad AS RANGE (subtype_diff = float8mi)
+
+statement error 42601 subtype requires a parameter
+CREATE TYPE bad AS RANGE (subtype)
+
+statement error 42601 conflicting or redundant options
+CREATE TYPE bad AS RANGE (subtype = float8, subtype = int4)
+
+statement error 42601 type attribute "foo" not recognized
+CREATE TYPE bad AS RANGE (subtype = float8, foo = int4)
+
+statement error 42704 type "nosuch" does not exist
+CREATE TYPE bad AS RANGE (subtype = nosuch)
+
+statement error 42804 range subtype cannot be anyelement
+CREATE TYPE bad AS RANGE (subtype = anyelement)
+
+statement error 42804 range subtype cannot be record
+CREATE TYPE bad AS RANGE (subtype = record)
+
+statement error 42704 data type json has no default operator class for access method "btree"
+CREATE TYPE bad AS RANGE (subtype = json)
+
+statement error 42704 operator class "nosuch" does not exist for access method "btree"
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_opclass = nosuch)
+
+statement error 42804 operator class "int4_ops" does not accept data type double precision
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_opclass = int4_ops)
+
+statement error 42809 range collation specified but subtype does not support collation
+CREATE TYPE bad AS RANGE (subtype = float8, collation = "C")
+
+statement error 42704 collation "nosuch" for encoding "UTF8" does not exist
+CREATE TYPE bad AS RANGE (subtype = text, collation = nosuch)
+
+statement error 42P17 cannot specify a canonical function without a pre-created shell type
+CREATE TYPE bad AS RANGE (subtype = float8, canonical = foo)
+
+statement error 42883 function nosuch(double precision, double precision) does not exist
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_diff = nosuch)
+
+statement error 42601 argument of subtype_diff must be a name
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_diff = 5)
+
+statement error 42P17 range subtype diff function float8eq(double precision, double precision) must return type double precision
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_diff = float8eq)
+
+statement error 42P17 range subtype diff function random_normal(double precision, double precision) must be immutable
+CREATE TYPE bad AS RANGE (subtype = float8, subtype_diff = random_normal)
+
+statement error 3F000 schema "nosuch" does not exist
+CREATE TYPE bad AS RANGE (subtype = float8, multirange_type_name = nosuch.x)
+
+statement error 42710 type "mood" already exists
+CREATE TYPE bad AS RANGE (subtype = float8, multirange_type_name = mood)
+
+statement error 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE TYPE bad AS RANGE (subtype = float8, multirange_type_name = bad)
+
+statement error 42710 type "floatrange" already exists
+CREATE TYPE floatrange AS RANGE (subtype = float8)
+
+statement error 42710 type "booking" already exists
+CREATE TYPE booking AS RANGE (subtype = float8)
+
+statement ok
+CREATE TYPE span_multirange AS ENUM ('x')
+
+statement error 42710 type "span_multirange" already exists
+CREATE TYPE span AS RANGE (subtype = float8)
+
+# A user function as subtype_diff
+statement ok
+CREATE FUNCTION int4_distance(int4, int4) RETURNS float8 LANGUAGE sql IMMUTABLE AS 'SELECT ($1 - $2)::float8'
+
+statement ok
+CREATE FUNCTION int4_difference(int4, int4) RETURNS int4 LANGUAGE sql IMMUTABLE AS 'SELECT $1 - $2'
+
+statement ok
+CREATE FUNCTION int4_volatile(int4, int4) RETURNS float8 LANGUAGE sql AS 'SELECT ($1 - $2)::float8'
+
+statement error 42P17 range subtype diff function int4_difference(integer, integer) must return type double precision
+CREATE TYPE bad AS RANGE (subtype = int4, subtype_diff = int4_difference)
+
+statement error 42P17 range subtype diff function int4_volatile(integer, integer) must be immutable
+CREATE TYPE bad AS RANGE (subtype = int4, subtype_diff = int4_volatile)
+
+statement ok
+CREATE TYPE distrange AS RANGE (subtype = int4, subtype_diff = int4_distance)
+
+query
+SELECT rngsubdiff FROM pg_range WHERE rngtypid = 'distrange'::regtype
+----
+rngsubdiff:regproc
+int4_distance
+
+statement error 2BP01 cannot drop function int4_distance(integer,integer) because other objects depend on it
+DROP FUNCTION int4_distance(int4, int4)
+
+statement ok
+DROP FUNCTION int4_distance(int4, int4) CASCADE
+
+statement error 42704 type "distrange" does not exist
+SELECT 'empty'::distrange
+
+# ALTER: the multirange type and the constructors keep their names
+statement ok
+ALTER TYPE floatrange RENAME TO fr
+
+query
+SELECT floatrange(1, 2), pg_typeof(floatrange(1, 2)), during::floatmultirange FROM booking WHERE id = 1
+----
+floatrange:floatrange | pg_typeof:regtype | during:floatmultirange
+[1,2) | fr | {[1,2)}
+
+statement error 42883 function fr(integer, integer) does not exist
+SELECT fr(1, 2)
+
+statement ok
+ALTER TYPE fr SET SCHEMA app
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'booking'::regclass ORDER BY adnum
+----
+pg_get_expr:text
+floatrange((1)::double precision, (2)::double precision)
+floatmultirange(VARIADIC ARRAY[floatrange((1)::double precision, (2)::double precision), '[3,4]'::app.fr])
+
+statement ok
+INSERT INTO booking VALUES (5, '[8,9]')
+
+statement error 42809 cannot alter multirange type floatmultirange
+ALTER TYPE floatmultirange OWNER TO postgres
+
+statement ok
+ALTER TYPE floatmultirange RENAME TO fmr
+
+query
+SELECT during, many, pg_typeof(many) FROM booking WHERE id = 5
+----
+during:floatrange | many:floatmultirange | pg_typeof:regtype
+[8,9] | {[1,2),[3,4]} | fmr
+
+statement error 42809 app.fr is not an enum
+ALTER TYPE app.fr ADD VALUE 'x'
+
+statement ok
+ALTER FUNCTION floatrange(float8, float8) RENAME TO make_fr
+
+query
+SELECT make_fr(1, 2)
+----
+make_fr:floatrange
+[1,2)
+
+statement ok
+COMMENT ON TYPE app.fr IS 'floats'
+
+query
+SELECT obj_description('app.fr'::regtype)
+----
+obj_description:text
+floats
+
+# DROP
+statement error 2BP01 cannot drop function make_fr(double precision,double precision) because type app.fr requires it
+DROP FUNCTION make_fr(float8, float8)
+
+statement error 2BP01 cannot drop cast from app.fr to fmr because function floatmultirange(app.fr) requires it
+DROP CAST (app.fr AS fmr)
+
+statement error 2BP01 cannot drop type fmr because type app.fr requires it
+DROP TYPE fmr
+
+statement error 2BP01 cannot drop type app.fr[] because type app.fr requires it
+DROP TYPE app._fr
+
+statement error 2BP01 cannot drop type app.fr because other objects depend on it
+DROP TYPE app.fr
+
+statement error 42809 "app.fr" is not a domain
+DROP DOMAIN app.fr
+
+statement ok
+DROP TYPE app.fr CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'booking'::regclass AND attnum > 0 AND NOT attisdropped
+----
+attname:name
+id
+
+query
+SELECT count(*) FROM pg_proc WHERE proname IN ('make_fr', 'floatrange', 'floatmultirange')
+----
+count:int8
+0
+
+statement error 42704 type "fmr" does not exist
+SELECT '{}'::fmr
+
+statement error 2BP01 cannot drop type mood because other objects depend on it
+DROP TYPE mood
+
+statement ok
+DROP TYPE mood CASCADE
+
+statement error 42883 function moodrange(unknown, unknown) does not exist
+SELECT moodrange('a', 'b')
+
+statement error 2BP01 cannot drop schema app because other objects depend on it
+DROP SCHEMA app
+
+statement ok
+DROP SCHEMA app CASCADE
+
+# Rolled back with its transaction
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE temprange AS RANGE (subtype = int8)
+
+query
+SELECT temprange(1, 2)
+----
+temprange:temprange
+[1,2)
+
+statement ok
+ROLLBACK
+
+statement error 42883 function temprange(integer, integer) does not exist
+SELECT temprange(1, 2)
+
+# Other VARIADIC functions
+statement ok
+CREATE FUNCTION first_of(label text, VARIADIC v float8[]) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1 || $2[1]::text'
+
+query
+SELECT first_of('a', 1, 2), first_of('b', VARIADIC ARRAY[3, 4]::float8[]), first_of('c', VARIADIC '{5,6}')
+----
+first_of:text | first_of:text | first_of:text
+a1 | b3 | c5
+
+statement error 42883 function first_of(unknown) does not exist
+SELECT first_of('a')
+
+statement error 42883 function first_of(unknown, double precision[]) does not exist
+SELECT first_of('a', '{1,2}'::float8[])
+
+statement ok
+CREATE VIEW firsts AS SELECT first_of('a', 1, 2) AS f
+
+query
+SELECT pg_get_viewdef('firsts'::regclass)
+----
+pg_get_viewdef:text
+ SELECT first_of('a'::text, VARIADIC ARRAY[(1)::double precision, (2)::double precision]) AS f;

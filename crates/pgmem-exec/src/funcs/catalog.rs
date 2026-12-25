@@ -386,7 +386,8 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
             if f.leakproof {
                 attrs.push_str(" LEAKPROOF");
             }
-            if f.cost != 100.0 {
+            let default_cost = if f.language == pgmem_catalog::INTERNAL_LANGUAGE { 1.0 } else { 100.0 };
+            if f.cost != default_cost {
                 attrs.push_str(&format!(" COST {}", format_g(f.cost)));
             }
             if f.rows > 0.0 && f.rows != 1000.0 {

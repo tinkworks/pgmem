@@ -6,8 +6,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- User-defined range types (#116): `CREATE TYPE floatrange AS RANGE (subtype = float8, subtype_diff = float8mi)` with `subtype_opclass`, `collation` and `multirange_type_name`. It creates the multirange type, the constructor functions (`floatrange(a, b [, '[]'])`, `floatmultirange(VARIADIC floatrange[])`) and the cast between the two, with their `pg_type`, `pg_range`, `pg_proc`, `pg_cast` and `pg_depend` rows, so drivers find the subtype. All range operators, functions, aggregates, `EXCLUDE` constraints, and text and binary I/O work on them. `ALTER TYPE` renames, moves and changes the owner as in PostgreSQL (the constructors keep their names), and `DROP TYPE` takes the multirange type and constructors along. A `canonical` function is refused with PostgreSQL's error for a missing shell type, as pgmem has no shell types.
+- Calls of `VARIADIC` SQL and PL/pgSQL functions: `f(1, 2)` collects its last arguments into the array, and `f(VARIADIC array)` passes any array expression. They failed with `42883`. `pg_proc.provariadic` holds the element type.
+
 ### Fixed
 
+- `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
+- `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.
 - `lock_timeout` starts again when a wait for a row or a unique key moves on to another transaction, as in PostgreSQL (#478). An `UPDATE` that waited for two transactions one after the other, each for less than the limit, failed with `55P03`. A session behind others that wait for the same version of a row has one limit until it is first in line, or until that version is replaced: then it waits for the new version, with a new limit.
 - Sessions that wait for the same version of a row get it in the order they came, as in PostgreSQL (#478); any of them could take it when it was freed.
 - When a transaction commits an `UPDATE` or `DELETE` of a row, every session that waits for the old version goes on at once, as in PostgreSQL (#478): to the new version at `READ COMMITTED`, and to `40001` at the stricter levels. The second one waited until the first one's transaction ended. An `UPDATE`, `DELETE` or `SELECT ... FOR UPDATE` that waited also keeps its lock on the new version when the row no longer matches its `WHERE`, and `NOWAIT` and `SKIP LOCKED` at `REPEATABLE READ` fail with `40001` on a replaced row that others had waited for.
