@@ -64,6 +64,17 @@ fn model<'a>(ctx: &'a EvalCtx) -> Model<'a> {
     Model::new(ctx.txn.catalog(), ctx.env)
 }
 
+/// The OUT parameters of a builtin that returns one record. The binder gives its calls a record
+/// type with these fields, whose OID the implementation gets after the declared arguments.
+pub fn record_fields(name: &str) -> Option<Vec<(&'static str, Type)>> {
+    let names = || Type::array_of(Type::Text);
+    match name {
+        "pg_identify_object" => Some(["type", "schema", "name", "identity"].map(|n| (n, Type::Text)).to_vec()),
+        "pg_identify_object_as_address" => Some(vec![("type", Type::Text), ("object_names", names()), ("object_args", names())]),
+        _ => None,
+    }
+}
+
 /// `pg_get_function_*` / `pg_get_functiondef` / `pg_get_triggerdef`.
 fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Oid, Text};
@@ -281,7 +292,7 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
                 },
                 other => {
                     let o = oid_arg(other).unwrap_or(0);
-                    if cat.function_by_oid(o).is_none() && !crate::catalog_views::builtin_procs().iter().any(|p| p.oid == o) {
+                    if cat.function_by_oid(o).is_none() && crate::catalog_views::builtin_proc(o).is_none() {
                         return Ok(Value::Null);
                     }
                     o
@@ -365,11 +376,20 @@ enum FnText {
     Definition,
 }
 
-/// `pg_get_function_arguments` and friends for a user function (NULL for unknown OIDs).
+/// `pg_get_function_arguments` and friends (NULL for unknown OIDs, and for the definition of a
+/// builtin function).
 fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
-    use crate::catalog_views::routines::{function_arguments, function_result};
+    use crate::catalog_views::routines::{builtin_arguments, builtin_result, function_arguments, function_result};
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let cat = ctx.txn.catalog();
+    if let Some(p) = crate::catalog_views::builtin_proc(o) {
+        return Ok(match what {
+            FnText::Arguments => Value::Text(builtin_arguments(cat, p, true)),
+            FnText::Identity => Value::Text(builtin_arguments(cat, p, false)),
+            FnText::Result => Value::Text(builtin_result(cat, p)),
+            FnText::Definition => Value::Null,
+        });
+    }
     let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
     Ok(match what {
         FnText::Arguments => Value::Text(function_arguments(cat, f, true)),
@@ -708,8 +728,8 @@ fn type_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
     if let Some((_, schema, name)) = tables.chain(cat.views().map(|v| (v.oid, &v.schema, &v.name))).find(|(r, ..)| row_type(*r)) {
         return Ok(Value::Bool(crate::reg::relation_visible(cat, schema, name)));
     }
-    let builtin = crate::catalog_views::builtin_type_name(|t, _| t == o).is_some() || Type::from_oid(o).is_some();
-    Ok(if builtin { Value::Bool(true) } else { Value::Null })
+    // The types of information_schema print qualified.
+    Ok(format_type(o, -1, cat).map_or(Value::Null, |t| Value::Bool(!t.starts_with("information_schema."))))
 }
 
 /// `pg_function_is_visible`: whether the search path finds the function by its bare name and
@@ -765,6 +785,14 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_describe_object" if n == 3 => {
             resolved(strict("pg_describe_object", crate::catalog_views::describe_object_fn), vec![Oid, Oid, Int4], Text)
         }
+        "pg_identify_object" if n == 3 => {
+            resolved(strict("pg_identify_object", crate::catalog_views::identify_object_fn), vec![Oid, Oid, Int4], Type::Record)
+        }
+        "pg_identify_object_as_address" if n == 3 => resolved(
+            strict("pg_identify_object_as_address", crate::catalog_views::identify_object_as_address_fn),
+            vec![Oid, Oid, Int4],
+            Type::Record,
+        ),
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"

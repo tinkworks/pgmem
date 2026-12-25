@@ -7,6 +7,7 @@
 //! rows. Builtin data that never changes (builtin types, predefined roles) is recorded from
 //! Postgres 18 in the `*.tsv` files next to this module.
 
+mod builtin;
 pub mod cache;
 mod depend;
 mod information_schema;
@@ -22,9 +23,12 @@ use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
 use pgmem_types::{SqlResult, Type, Value, code, text};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
+pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
 pub(crate) use depend::{columns_seen, matview_reads_column, policy_reads_column, type_name_text, view_reads_column};
-pub use depend::{describe_object_fn, identify_object_as_address_srf, identify_object_srf};
+pub use depend::{describe_object_fn, identify_object_as_address_fn, identify_object_fn};
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
@@ -92,6 +96,11 @@ impl Spec {
         self.0.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect()
     }
 
+    /// Where column `name` is.
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.0.iter().position(|(n, _, _)| n == name)
+    }
+
     /// A row with the given columns set and every other column at its default.
     pub fn row(&self, values: Vec<(&str, Value)>) -> Row {
         let mut row: Row = self.0.iter().map(|(_, _, d)| d.clone()).collect();
@@ -123,7 +132,8 @@ pub struct Def {
     /// so a query may compute them once ([`cache`]). Not so for what another session or the query
     /// itself changes meanwhile: locks, activity, sequence values, settings, databases.
     pub fixed: bool,
-    /// The rows by OID ([`KeyedRowsFn`]), for a fixed relation whose first column is `oid`.
+    /// The rows by OID ([`KeyedRowsFn`]), for a fixed relation whose first column is an OID that is
+    /// never NULL.
     pub keyed: Option<KeyedRowsFn>,
 }
 
@@ -182,35 +192,28 @@ pub fn defs() -> impl Iterator<Item = &'static Def> {
     all_defs()
 }
 
-/// Builtin functions recorded from Postgres 18's `pg_proc` (pg_catalog): oid, name, argument
-/// type OIDs.
-const PG_PROC_DATA: &str = include_str!("pg_proc.tsv");
-
-/// `pg_catalog` function names recorded from Postgres 18 that have a non-immutable overload:
-/// name and its `provolatile` letters.
-const PG_PROC_NONIMMUTABLE_DATA: &str = include_str!("pg_proc_nonimmutable.tsv");
-
 /// Whether pg_catalog has a builtin function `name` taking exactly these argument types.
 pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
-    let want: Vec<String> = args.iter().map(|t| t.oid().to_string()).collect();
-    let want = want.join(" ");
-    PG_PROC_DATA.lines().any(|l| {
-        let mut it = l.split('\t');
-        it.nth(1) == Some(name) && it.next().unwrap_or("") == want
-    })
+    builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
 }
 
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
 /// Functions missing from the recorded data are not assumed immutable.
 pub fn builtin_function_immutable(name: &str) -> bool {
-    static NONIMMUTABLE: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
-    let nonimmutable = NONIMMUTABLE.get_or_init(|| PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split('\t').next()).collect());
-    builtin_procs().iter().any(|p| p.name == name) && !nonimmutable.contains(name)
+    static IMMUTABLE: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
+    let immutable = IMMUTABLE.get_or_init(|| {
+        let mut names = HashMap::new();
+        for p in builtin_procs() {
+            *names.entry(p.name).or_insert(true) &= p.volatility() == 'i';
+        }
+        names
+    });
+    immutable.get(name).copied().unwrap_or(false)
 }
 
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
 pub fn builtin_function_volatile(name: &str) -> bool {
-    PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split_once('\t')).any(|(n, volatility)| n == name && volatility.contains('v'))
+    builtin_procs().iter().any(|p| p.name == name && p.volatility() == 'v')
 }
 
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,
@@ -228,31 +231,9 @@ pub fn builtin_type_name(f: impl Fn(u32, &str) -> bool) -> Option<(u32, &'static
     })
 }
 
-pub struct BuiltinProc {
-    pub oid: u32,
-    pub name: &'static str,
-    pub args: Vec<u32>,
-}
-
-pub fn builtin_procs() -> &'static [BuiltinProc] {
-    static PROCS: std::sync::OnceLock<Vec<BuiltinProc>> = std::sync::OnceLock::new();
-    PROCS.get_or_init(|| {
-        PG_PROC_DATA
-            .lines()
-            .filter_map(|l| {
-                let mut f = l.split('\t');
-                let oid = f.next()?.parse().ok()?;
-                let name = f.next()?;
-                let args = f.next().unwrap_or("").split(' ').filter_map(|a| a.parse().ok()).collect();
-                Some(BuiltinProc { oid, name, args })
-            })
-            .collect()
-    })
-}
-
 /// The OID of the first builtin function with this name.
 pub fn builtin_proc_oid(name: &str) -> Option<u32> {
-    static OIDS: std::sync::OnceLock<std::collections::HashMap<&'static str, u32>> = std::sync::OnceLock::new();
+    static OIDS: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
     let oids = OIDS.get_or_init(|| builtin_procs().iter().rev().map(|p| (p.name, p.oid)).collect());
     oids.get(name).copied()
 }

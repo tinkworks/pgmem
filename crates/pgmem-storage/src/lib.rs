@@ -182,6 +182,30 @@ struct SeqState {
     value: i64,
     /// `is_called`.
     called: bool,
+    /// `log_cnt`: how many more values the last WAL record of the sequence covers.
+    log: i64,
+}
+
+/// How many values `nextval` logs ahead (`SEQ_LOG_VALS`).
+const SEQ_LOG_VALS: i64 = 32;
+
+impl SeqState {
+    /// A sequence whose next value is `value`.
+    fn starting_at(value: i64) -> SeqState {
+        SeqState { value, called: false, log: 0 }
+    }
+}
+
+/// `log_cnt` once `nextval` has moved `seq` from `before` to `value`. pgmem writes no WAL and has
+/// no checkpoints, after which Postgres logs early.
+fn log_count(seq: &SequenceDef, before: SeqState, value: i64) -> i64 {
+    if before.called && before.log > 0 {
+        return before.log - 1;
+    }
+    // The values left, up to the limit (a cycle is logged when it starts over).
+    let limit = if seq.increment > 0 { seq.max } else { seq.min };
+    let left = (i128::from(limit) - i128::from(value)) / i128::from(seq.increment);
+    i64::try_from(left).unwrap_or(SEQ_LOG_VALS).min(SEQ_LOG_VALS)
 }
 
 /// The first backend pid handed out (Postgres pids are never small).
@@ -486,7 +510,7 @@ impl Database {
     /// `nextval`: non-transactional, so a rolled-back transaction leaves a gap.
     pub fn nextval(&self, seq: &SequenceDef) -> SqlResult<i64> {
         let mut seqs = lock(&self.sequences);
-        let st = seqs.entry(seq.oid).or_insert(SeqState { value: seq.start, called: false });
+        let st = seqs.entry(seq.oid).or_insert(SeqState::starting_at(seq.start));
         let next = if st.called { st.value.checked_add(seq.increment) } else { Some(st.value) };
         let next = match next {
             Some(n) if (seq.min..=seq.max).contains(&n) => n,
@@ -500,7 +524,7 @@ impl Database {
             }
             _ => return Err(reached_limit(seq)),
         };
-        *st = SeqState { value: next, called: true };
+        *st = SeqState { value: next, called: true, log: log_count(seq, *st, next) };
         Ok(next)
     }
 
@@ -512,7 +536,7 @@ impl Database {
                 format!("setval: value {value} is out of bounds for sequence \"{}\" ({}..{})", seq.name, seq.min, seq.max),
             ));
         }
-        lock(&self.sequences).insert(seq.oid, SeqState { value, called: is_called });
+        lock(&self.sequences).insert(seq.oid, SeqState { value, called: is_called, log: 0 });
         Ok(value)
     }
 
@@ -526,12 +550,27 @@ impl Database {
         lock(&self.sequences).get(&seq.oid).map_or((seq.start, false), |s| (s.value, s.called))
     }
 
+    /// `SELECT log_cnt FROM seq`.
+    pub fn sequence_log_count(&self, seq: &SequenceDef) -> i64 {
+        lock(&self.sequences).get(&seq.oid).map_or(0, |s| s.log)
+    }
+
+    /// Keeps the state of a sequence whose definition is about to change from `seq`, with
+    /// `log_cnt` 0 when `relog`. Returns its previous state.
+    fn keep_sequence(&self, seq: &SequenceDef, relog: bool) -> Option<SeqState> {
+        let mut seqs = lock(&self.sequences);
+        let prev = seqs.get(&seq.oid).copied();
+        let state = prev.unwrap_or(SeqState::starting_at(seq.start));
+        seqs.insert(seq.oid, SeqState { log: if relog { 0 } else { state.log }, ..state });
+        prev
+    }
+
     /// Restarts a sequence at `at` (its start when None): the next nextval returns it.
     /// Returns its previous state.
     fn restart_sequence(&self, seq: &SequenceDef, at: Option<i64>) -> Option<SeqState> {
         let mut seqs = lock(&self.sequences);
         match at {
-            Some(value) => seqs.insert(seq.oid, SeqState { value, called: false }),
+            Some(value) => seqs.insert(seq.oid, SeqState::starting_at(value)),
             None => seqs.remove(&seq.oid),
         }
     }
@@ -960,6 +999,15 @@ impl Txn {
     pub fn restart_sequence(&mut self, seq: &SequenceDef, at: Option<i64>) {
         self.settle();
         let prev = self.db.restart_sequence(seq, at);
+        self.seq_undo.entries.push((seq.oid, prev));
+    }
+
+    /// `ALTER SEQUENCE` without `RESTART`, before the definition changes from `seq`: the
+    /// sequence goes on from where it is, even a never-used one given another start. A rollback
+    /// takes back the values drawn since. `relog`: an option that sets `log_cnt` to 0 was given.
+    pub fn alter_sequence(&mut self, seq: &SequenceDef, relog: bool) {
+        self.settle();
+        let prev = self.db.keep_sequence(seq, relog);
         self.seq_undo.entries.push((seq.oid, prev));
     }
 

@@ -278,8 +278,9 @@ and what comes next. Updated with every PR.
   inside procedures, no event triggers, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
-- `pg_proc` has no rows for builtin functions (regproc / regprocedure resolve them from recorded
-  data).
+- `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
+  and `log_cnt` do not run ahead.
+- `pg_get_functiondef` of a builtin function is NULL.
 - COPY: errors carry no CONTEXT line; PROGRAM is not supported; FREEZE always fails (55000);
   rows COPY ... WHERE rejects and rows of a failed COPY do not consume sequence values; ON_ERROR
   IGNORE skips input-conversion errors but not typmod ones (`varchar(n)` too long).
