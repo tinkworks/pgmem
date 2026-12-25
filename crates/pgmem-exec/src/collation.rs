@@ -121,10 +121,25 @@ impl Linguistic {
         rules.map_or_else(|| s.as_bytes().to_vec(), |(_, r)| r.key(s))
     }
 
-    /// The bound `e` as an expression that compares in the collation's order.
+    /// The bound `e` as an expression that compares in the collation's order. Whatever also
+    /// needs the value of `e` takes [`Self::args`] instead: `e` may be volatile.
     pub(crate) fn wrap(self, e: Expr) -> Expr {
         let func = Func { name: "__pgmem_collation_key", f: collation_key, strict: true };
-        Expr::Call { func, args: vec![e, Expr::Const(Value::Oid(self.oid)), Expr::Const(Value::Bool(self.padded))] }
+        let [oid, padded] = self.args();
+        Expr::Call { func, args: vec![e, oid, padded] }
+    }
+
+    /// The collation as arguments of a function that computes the keys itself.
+    pub(crate) fn args(self) -> [Expr; 2] {
+        [Expr::Const(Value::Oid(self.oid)), Expr::Const(Value::Bool(self.padded))]
+    }
+
+    /// The collation [`Self::args`] passed.
+    pub(crate) fn from_args(args: &[Value]) -> Option<Linguistic> {
+        match args {
+            [Value::Oid(oid), Value::Bool(padded)] => Some(Linguistic { oid: *oid, padded: *padded }),
+            _ => None,
+        }
     }
 }
 
@@ -137,10 +152,8 @@ pub(crate) fn keyed(e: Expr, collation: Option<Linguistic>) -> Expr {
 }
 
 fn collation_key(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(match args {
-        [v, Value::Oid(oid), Value::Bool(padded)] => Linguistic { oid: *oid, padded: *padded }.key(v),
-        _ => Value::Null,
-    })
+    let [v, collation @ ..] = args else { return Ok(Value::Null) };
+    Ok(Linguistic::from_args(collation).map_or(Value::Null, |c| c.key(v)))
 }
 
 impl Rules {

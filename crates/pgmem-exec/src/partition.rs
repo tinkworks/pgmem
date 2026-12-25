@@ -136,12 +136,20 @@ impl KeyOrder {
         if self.0.iter().all(Option::is_none) { cmp_bounds(a, b) } else { cmp_bounds(&self.side(a), &self.side(b)) }
     }
 
+    /// The bound with its values as they compare.
+    pub(crate) fn bound(&self, bound: &PartitionBound) -> PartitionBound {
+        match bound {
+            PartitionBound::Range { from, to } => PartitionBound::Range { from: self.side(from), to: self.side(to) },
+            PartitionBound::List(values) => PartitionBound::List(values.iter().map(|v| self.value(0, v)).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Whether a non-default bound accepts key values.
     fn accepts(&self, bound: &PartitionBound, values: &[Value]) -> bool {
         match bound {
-            PartitionBound::Range { from, to } if self.0.iter().any(Option::is_some) => {
-                let bound = PartitionBound::Range { from: self.side(from), to: self.side(to) };
-                accepts(&bound, &values.iter().enumerate().map(|(i, v)| self.value(i, v)).collect::<Vec<_>>())
+            PartitionBound::Range { .. } if self.0.iter().any(Option::is_some) => {
+                accepts(&self.bound(bound), &values.iter().enumerate().map(|(i, v)| self.value(i, v)).collect::<Vec<_>>())
             }
             bound => accepts(bound, values),
         }

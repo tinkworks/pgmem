@@ -1,6 +1,7 @@
 //! Array functions and operators, and the set-returning `unnest` / `generate_series`.
 
 use super::{Resolved, no_function, no_operator, resolved, strict};
+use crate::collation::Linguistic;
 use crate::eval::EvalCtx;
 use crate::plan::{Row, SrfFn};
 use pgmem_types::datetime::add_interval;
@@ -622,9 +623,11 @@ fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     sort_items(items(&a[0]).iter().map(|v| (v.clone(), v.clone())).collect(), &a[1..])
 }
 
-/// `array_sort` whose second argument holds what each element is compared by.
-pub(crate) fn array_sort_by_key(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    sort_items(items(&a[0]).iter().cloned().zip(items(&a[1]).iter().cloned()).collect(), &a[2..])
+/// `array_sort` in the order of the collation in the first two arguments.
+pub(crate) fn array_sort_collated(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    let Some(([oid, padded, array], flags)) = a.split_first_chunk() else { return Ok(Value::Null) };
+    let Some(order) = Linguistic::from_args(&[oid.clone(), padded.clone()]) else { return Ok(Value::Null) };
+    sort_items(items(array).iter().map(|v| (v.clone(), order.key(v))).collect(), flags)
 }
 
 /// Sorts elements paired with their keys; `flags` are `descending` and `nulls_first`.

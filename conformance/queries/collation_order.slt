@@ -695,3 +695,248 @@ b
 
 statement error 23514 no partition of relation "co_part" found for row
 INSERT INTO co_part VALUES ('Zb')
+
+# UPDATE and DELETE find the rows of a partitioned table where its key's collation put them
+
+statement ok
+CREATE DOMAIN co_text AS text COLLATE unicode
+
+statement ok
+CREATE TABLE co_range (k co_text) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE co_range_1 PARTITION OF co_range FOR VALUES FROM ('A') TO ('c')
+
+statement ok
+CREATE TABLE co_range_2 PARTITION OF co_range FOR VALUES FROM ('c') TO ('z')
+
+statement ok
+INSERT INTO co_range VALUES ('Y'), ('X'), ('b'), ('B')
+
+query
+UPDATE co_range SET k = 'W' WHERE k = 'X' RETURNING k
+----
+k:text
+W
+
+query
+DELETE FROM co_range WHERE k = 'Y' RETURNING k
+----
+k:text
+Y
+
+query
+DELETE FROM co_range WHERE k < 'B' RETURNING k
+----
+k:text
+b
+
+query
+SELECT tableoid::regclass AS t, k FROM co_range ORDER BY k
+----
+t:regclass | k:text
+co_range_1 | B
+co_range_2 | W
+
+statement ok
+CREATE TABLE co_list (k co_text) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE co_list_1 PARTITION OF co_list FOR VALUES IN ('a', 'A')
+
+statement ok
+CREATE TABLE co_list_2 PARTITION OF co_list FOR VALUES IN ('b')
+
+statement ok
+CREATE TABLE co_list_3 PARTITION OF co_list FOR VALUES IN ('B')
+
+statement ok
+INSERT INTO co_list VALUES ('a'), ('A'), ('b'), ('B')
+
+query
+UPDATE co_list SET k = k WHERE k > 'b' RETURNING k
+----
+k:text
+B
+
+query
+DELETE FROM co_list WHERE k < 'B' AND k > 'A' RETURNING k
+----
+k:text
+b
+
+query
+DELETE FROM co_list WHERE k > 'A' RETURNING k
+----
+k:text
+B
+
+query
+SELECT k FROM co_list ORDER BY k
+----
+k:text
+a
+A
+
+statement ok
+CREATE TABLE co_multi (n int, u text COLLATE unicode) PARTITION BY RANGE (n, u)
+
+statement ok
+CREATE TABLE co_multi_1 PARTITION OF co_multi FOR VALUES FROM (1, 'a') TO (2, 'a')
+
+statement ok
+CREATE TABLE co_multi_2 PARTITION OF co_multi FOR VALUES FROM (2, 'a') TO (2, 'B')
+
+statement ok
+INSERT INTO co_multi VALUES (1, 'b'), (1, 'C'), (2, 'A'), (2, 'b')
+
+query
+UPDATE co_multi SET u = 'c' WHERE n = 1 AND u = 'C' RETURNING n, u
+----
+n:int4 | u:text
+1 | c
+
+query
+DELETE FROM co_multi WHERE n = 1 RETURNING n, u
+----
+n:int4 | u:text
+1 | b
+1 | c
+
+query
+DELETE FROM co_multi WHERE n = 2 AND u > 'a' AND u < 'b' RETURNING n, u
+----
+n:int4 | u:text
+2 | A
+
+query
+SELECT tableoid::regclass AS t, n, u FROM co_multi
+----
+t:regclass | n:int4 | u:text
+co_multi_2 | 2 | b
+
+statement ok
+CREATE TABLE co_multi_dom (n int, u co_text) PARTITION BY RANGE (n, u)
+
+statement ok
+CREATE TABLE co_multi_dom_1 PARTITION OF co_multi_dom FOR VALUES FROM (1, 'A') TO (1, 'c')
+
+statement ok
+CREATE TABLE co_multi_dom_2 PARTITION OF co_multi_dom FOR VALUES FROM (1, 'c') TO (1, 'z')
+
+statement ok
+INSERT INTO co_multi_dom VALUES (1, 'Y'), (1, 'X'), (1, 'b')
+
+query
+UPDATE co_multi_dom SET u = 'W' WHERE n = 1 AND u = 'X' RETURNING n, u
+----
+n:int4 | u:text
+1 | W
+
+query
+DELETE FROM co_multi_dom WHERE n = 1 AND u >= 'Y' RETURNING n, u
+----
+n:int4 | u:text
+1 | Y
+
+query
+SELECT tableoid::regclass AS t, n, u FROM co_multi_dom ORDER BY u
+----
+t:regclass | n:int4 | u:text
+co_multi_dom_1 | 1 | b
+co_multi_dom_2 | 1 | W
+
+# DISTINCT ON compares its expressions with those of ORDER BY, collation included
+
+query
+SELECT DISTINCT ON (s COLLATE "C") s, id FROM co WHERE id < 5 ORDER BY s COLLATE "C", id
+----
+s:text | id:int4
+A | 4
+B | 2
+a | 3
+b | 1
+
+query
+SELECT DISTINCT ON (s COLLATE unicode) s, id FROM co WHERE id < 5 ORDER BY s COLLATE unicode, id
+----
+s:text | id:int4
+a | 3
+A | 4
+b | 1
+B | 2
+
+query
+SELECT DISTINCT ON (s COLLATE unicode) s COLLATE unicode AS s, id FROM co WHERE id < 5 ORDER BY s COLLATE unicode, id
+----
+s:text | id:int4
+a | 3
+A | 4
+b | 1
+B | 2
+
+query
+SELECT DISTINCT ON (n, s COLLATE unicode) n, s FROM co WHERE id < 5 ORDER BY n, s COLLATE unicode DESC
+----
+n:int4 | s:text
+0 | B
+0 | A
+1 | b
+1 | a
+
+query
+SELECT DISTINCT ON (max(s) COLLATE unicode) n, max(s) FROM co WHERE id < 5 GROUP BY n ORDER BY max(s) COLLATE unicode
+----
+n:int4 | max:text
+1 | b
+0 | B
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (s) s, id FROM co ORDER BY s COLLATE "C", id
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (s COLLATE "C") s, id FROM co ORDER BY s, id
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (s COLLATE "C") s, id FROM co ORDER BY s COLLATE unicode, id
+
+# What is compared is evaluated once
+
+statement ok
+CREATE SEQUENCE co_seq
+
+query
+SELECT greatest(nextval('co_seq')::text, '0' COLLATE unicode) AS g, least(nextval('co_seq')::text, 'a' COLLATE unicode) AS l
+----
+g:text | l:text
+1 | 2
+
+query
+SELECT max(nextval('co_seq')::text COLLATE unicode) FROM generate_series(1, 2)
+----
+max:text
+4
+
+query
+SELECT min(nextval('co_seq')::text COLLATE unicode) FROM generate_series(1, 2)
+----
+min:text
+5
+
+query
+SELECT array_sort(ARRAY[nextval('co_seq')::text, 'B', 'a'] COLLATE unicode) AS a
+----
+a:_text
+{7,a,B}
+
+query
+SELECT array_sort(ARRAY['b', NULL, 'B', 'a'] COLLATE unicode, true, false) AS a
+----
+a:_text
+{B,b,a,NULL}
+
+query
+SELECT nextval('co_seq')
+----
+nextval:int8
+8

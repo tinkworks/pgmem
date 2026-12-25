@@ -1384,12 +1384,11 @@ impl Binder<'_> {
                 let e = match name {
                     "coalesce" => Expr::Coalesce(args),
                     _ if let Some(order) = Linguistic::of(self.collation.get(), &t) => {
-                        // Each argument is followed by the key it is compared by.
-                        let args = args.into_iter().flat_map(|a| [a.clone(), order.wrap(a)]).collect();
+                        let args = order.args().into_iter().chain(args).collect();
                         let func = if name == "greatest" {
-                            funcs::lenient("greatest", funcs::misc::greatest_by_key)
+                            funcs::lenient("greatest", funcs::misc::greatest_collated)
                         } else {
-                            funcs::lenient("least", funcs::misc::least_by_key)
+                            funcs::lenient("least", funcs::misc::least_collated)
                         };
                         Expr::Call { func, args }
                     }
@@ -1462,9 +1461,8 @@ impl Binder<'_> {
         if name == "array_sort"
             && let Some(order) = Linguistic::of(self.collation.get(), &res.ret)
         {
-            let key = order.wrap(args[0].clone());
-            args.insert(1, key);
-            return Ok((Expr::Call { func: funcs::strict("array_sort", funcs::array::array_sort_by_key), args }, res.ret));
+            args.splice(0..0, order.args());
+            return Ok((Expr::Call { func: funcs::strict("array_sort", funcs::array::array_sort_collated), args }, res.ret));
         }
         if let Some(fields) = funcs::catalog::record_fields(res.func.name) {
             let oid = pgmem_types::usertype::bless(fields.into_iter().map(|(n, ty)| record_field(n, ty)).collect());
@@ -1623,7 +1621,7 @@ impl Binder<'_> {
         if matches!(kind, AggKind::Min | AggKind::Max)
             && let Some(order) = Linguistic::of(collation, &targets[0])
         {
-            args.push(order.wrap(args[0].clone()));
+            args.extend(order.args());
         }
         let inner = ctx.with_clause(Clause::Other);
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;

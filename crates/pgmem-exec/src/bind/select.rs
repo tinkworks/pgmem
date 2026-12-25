@@ -473,17 +473,26 @@ impl Binder<'_> {
             order_types.push((t, collation));
             order_exprs.push((e, o.desc, o.nulls_first.unwrap_or(o.desc)));
         }
-        // DISTINCT ON expressions.
+        // DISTINCT ON expressions, and the collation of each.
+        let mut on_collations: Vec<Collation> = Vec::new();
         let distinct_on: Option<Vec<Expr>> = match &s.distinct {
             ir::Distinct::On(items) => Some(
                 items
                     .iter()
-                    .map(|i| match ordinal(i) {
-                        Some(n) if n >= 1 && n <= exprs.len() => Ok(exprs[n - 1].clone()),
-                        _ => match bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(p) => Ok(exprs[p].clone()),
-                            None => Ok(self.bind_expr(i, &octx)?.0),
-                        },
+                    .map(|i| {
+                        let output = match ordinal(i) {
+                            Some(n) if n >= 1 && n <= exprs.len() => Some(n - 1),
+                            _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
+                        };
+                        let (e, collation) = match output {
+                            Some(p) => (exprs[p].clone(), collate::of_out_col(&columns[p])),
+                            None => {
+                                let ((e, _), collation) = self.bind_with_collation(i, &octx)?;
+                                (e, collation)
+                            }
+                        };
+                        on_collations.push(collation);
+                        Ok(e)
                     })
                     .collect::<SqlResult<Vec<_>>>()?,
             ),
@@ -556,6 +565,7 @@ impl Binder<'_> {
                     order_exprs,
                     &order_types,
                     distinct_rw,
+                    &on_collations,
                     &s.distinct,
                     set_col + usize::from(grouping.sets.is_some()),
                     Vec::new(),
@@ -565,7 +575,10 @@ impl Binder<'_> {
         }
         let width = level.scope.width();
         let targets = lock_junk.len() / 2;
-        Ok((self.finish_select(rel, exprs, columns, order_exprs, &order_types, distinct_on, &s.distinct, width, lock_junk)?, targets))
+        Ok((
+            self.finish_select(rel, exprs, columns, order_exprs, &order_types, distinct_on, &on_collations, &s.distinct, width, lock_junk)?,
+            targets,
+        ))
     }
 
     /// Window functions, projection, ORDER BY, DISTINCT and junk-column removal.
@@ -578,6 +591,7 @@ impl Binder<'_> {
         mut order_exprs: Vec<(Expr, bool, bool)>,
         order_types: &[(Type, Collation)],
         mut distinct_on: Option<Vec<Expr>>,
+        on_collations: &[Collation],
         distinct: &ir::Distinct,
         input_width: usize,
         lock_junk: Vec<Expr>,
@@ -641,15 +655,21 @@ impl Binder<'_> {
         }
         let visible = exprs.len();
         let is_distinct = !matches!(distinct, ir::Distinct::All);
+        // `a` and `a COLLATE "x"` are bound alike, but they are not the same expression.
+        // `junk`: the collations of the expressions after the visible ones.
+        let find = |exprs: &[Expr], junk: &[Collation], e: &Expr, collation: Collation| {
+            let same_collation = |i: usize| match (collation, columns.get(i)) {
+                (Collation::Explicit(oid), Some(c)) => collate::of_out_col(c).of_output() == Some(oid),
+                (_, Some(_)) => true,
+                (_, None) => i.checked_sub(visible).and_then(|i| junk.get(i)) == Some(&collation),
+            };
+            exprs.iter().enumerate().position(|(i, x)| x == e && same_collation(i))
+        };
+        let mut junk: Vec<Collation> = Vec::new();
         // Sort keys refer to projected columns; expressions not in the list become junk.
         let mut keys = Vec::new();
         for ((e, desc, nulls_first), (_, collation)) in order_exprs.into_iter().zip(order_types) {
-            // `a` and `a COLLATE "x"` are bound alike, but they are not the same expression.
-            let same_collation = |i: usize| match (collation, columns.get(i)) {
-                (Collation::Explicit(oid), Some(c)) => collate::of_out_col(c).of_output() == Some(*oid),
-                _ => true,
-            };
-            let pos = match exprs.iter().enumerate().position(|(i, x)| *x == e && same_collation(i)) {
+            let pos = match find(&exprs, &junk, &e, *collation) {
                 Some(p) => p,
                 None => {
                     if is_distinct && distinct_on.is_none() {
@@ -659,6 +679,7 @@ impl Binder<'_> {
                         ));
                     }
                     exprs.push(e);
+                    junk.push(*collation);
                     exprs.len() - 1
                 }
             };
@@ -667,11 +688,13 @@ impl Binder<'_> {
         let distinct_cols = distinct_on.map(|items| {
             items
                 .into_iter()
-                .map(|e| {
-                    let pos = match exprs.iter().position(|x| *x == e) {
+                .zip(on_collations)
+                .map(|(e, collation)| {
+                    let pos = match find(&exprs, &junk, &e, *collation) {
                         Some(p) => p,
                         None => {
                             exprs.push(e);
+                            junk.push(*collation);
                             exprs.len() - 1
                         }
                     };

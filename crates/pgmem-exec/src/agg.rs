@@ -1,5 +1,6 @@
 //! Aggregate functions and the GROUP BY operator.
 
+use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::{AggCall, AggKind, Expr, Row};
 use crate::run::sort_rows;
@@ -25,7 +26,8 @@ pub enum Accumulator {
         sum: Interval,
         n: i64,
     },
-    /// The best value and what it is compared by (the second argument when there is one).
+    /// The best value and what it is compared by: its key in the linguistic collation that the
+    /// arguments after the value name, else the value.
     MinMax(Option<(Value, Value)>),
     Bool(Option<bool>),
     StringAgg(Option<String>),
@@ -117,7 +119,7 @@ impl Accumulator {
             }
             Accumulator::MinMax(best) => {
                 if !first.is_null() {
-                    let key = args.get(1).cloned().unwrap_or_else(|| first.clone());
+                    let key = args.get(1..).and_then(Linguistic::from_args).map_or_else(|| first.clone(), |c| c.key(&first));
                     let replace = match best {
                         None => true,
                         Some((_, b)) => {
