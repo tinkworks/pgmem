@@ -66,7 +66,7 @@ pub(crate) fn inherit(
     txn.catalog_mut().replace_table(&table.qualified(), def.clone());
     txn.catalog_mut().set_foreign_key_parent(copy.oid, Some(con.oid));
     if check {
-        crate::ddl::validate_constraint(txn, &def, &copy.name, &catalog, env, state)?;
+        crate::row_checks::check_constraint(txn, &def, &copy.name, env, state)?;
     }
     for sub in catalog.partitions(part).into_iter().map(|(t, _)| t.oid) {
         inherit(txn, &def, &copy, sub, check, env, state)?;

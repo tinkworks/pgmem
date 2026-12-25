@@ -251,6 +251,41 @@ fn drop_index_keeps_the_concurrently_flag() {
 }
 
 #[test]
+fn cluster_lowers_its_table_and_index() {
+    let cluster = |sql: &str| match one(sql) {
+        Statement::Cluster { table, index } => (table.to_string(), index),
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(cluster("CLUSTER s.t USING \"I\""), ("s.t".into(), Some("I".into())));
+    assert_eq!(cluster("CLUSTER VERBOSE t"), ("t".into(), None));
+    assert_eq!(cluster("CLUSTER (VERBOSE) t USING i"), ("t".into(), Some("i".into())));
+    assert_eq!(cluster("CLUSTER i ON s.t"), ("s.t".into(), Some("i".into())));
+    assert!(matches!(one("CLUSTER"), Statement::Maintenance { in_block_ok: false, .. }));
+}
+
+#[test]
+fn attribute_actions_mix_with_the_others() {
+    use pgmem_ir::{AlterTableAction as A, ObjectType, StatisticsColumn};
+    let Statement::AlterTable(at) =
+        one("ALTER TABLE ONLY t ADD c numeric(5, 2), ALTER c SET STATISTICS DEFAULT, ALTER c DROP IDENTITY, ALTER CONSTRAINT k DEFERRABLE")
+    else {
+        panic!("not ALTER TABLE")
+    };
+    assert!(at.only);
+    let [A::AddColumn { .. }, A::SetStatistics { column, target: -1 }, A::DropIdentity { .. }, A::AlterConstraint { .. }] =
+        at.actions.as_slice()
+    else {
+        panic!("{:?}", at.actions)
+    };
+    assert_eq!(*column, StatisticsColumn::Name("c".into()));
+    let Statement::AlterTable(at) = one("ALTER INDEX IF EXISTS s.i ALTER 2 SET STATISTICS 7, SET (fillfactor = 50)") else {
+        panic!("not ALTER TABLE")
+    };
+    assert_eq!((at.object, at.if_exists, at.actions.len()), (ObjectType::Index, true, 2));
+    assert_eq!(at.actions[0], A::SetStatistics { column: StatisticsColumn::Number(2), target: 7 });
+}
+
+#[test]
 fn reindex_lowers_its_kind_name_and_concurrently() {
     use pgmem_ir::ReindexKind as K;
     let reindex = |sql: &str| match one(sql) {

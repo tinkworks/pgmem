@@ -2,10 +2,12 @@
 //! parameter inference), the executor (relational operators, DML with constraint
 //! enforcement, DDL), the builtin function library, and the per-connection [`Session`].
 
-pub mod agg;
+mod agg;
+mod alter_table;
 pub mod bind;
 pub mod cast;
 pub mod catalog_views;
+mod cluster;
 pub mod copy;
 pub mod ddl;
 mod ddl_attrs;
@@ -44,6 +46,7 @@ mod reindex;
 mod reloptions;
 pub mod rls;
 pub mod roles;
+mod row_checks;
 mod rowtype_deps;
 pub mod run;
 pub mod sequences;

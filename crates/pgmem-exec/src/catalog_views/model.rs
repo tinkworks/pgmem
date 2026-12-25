@@ -201,11 +201,14 @@ impl<'a> Model<'a> {
             })
             .collect();
         for e in &idx.exprs {
-            let name = match e {
-                pgmem_ir::Expr::Function(f) => f.name.base().to_owned(),
-                _ => "expr".to_owned(),
+            // A mixed index keeps its plain columns among the expressions.
+            let column = match e {
+                pgmem_ir::Expr::Column(parts) => parts.last().and_then(|n| t.column(n)),
+                _ => None,
             };
-            out.push(Att { attnum: 0, name, ty: Type::Text, typmod: -1, not_null: false, dropped: false, column: None });
+            let (ty, typmod) = column.map_or((Type::Text, -1), |c| (c.ty.clone(), c.typmod));
+            let name = crate::bind::like::index_key_name(e);
+            out.push(Att { attnum: 0, name, ty, typmod, not_null: false, dropped: false, column: None });
         }
         out.extend(idx.include.iter().filter_map(|&c| t.columns.get(c)).map(|c| Att {
             attnum: 0,

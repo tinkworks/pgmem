@@ -6,7 +6,7 @@ use crate::object_name;
 use pgmem_ir::{FetchDirection, ObjectName, Statement};
 use pgmem_types::SqlResult;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 /// A statement parsed here (tables still as sqlparser names).
 pub(crate) enum Utility {
@@ -29,13 +29,6 @@ pub(crate) enum Utility {
         names: Vec<sqlparser::ast::ObjectName>,
         deferred: bool,
     },
-    AlterConstraint {
-        table: sqlparser::ast::ObjectName,
-        if_exists: bool,
-        only: bool,
-        name: sqlparser::ast::Ident,
-        timing: pgmem_ir::ConstraintTiming,
-    },
     RenameIndex {
         name: sqlparser::ast::ObjectName,
         new_name: sqlparser::ast::Ident,
@@ -48,23 +41,22 @@ pub(crate) enum Utility {
     AlterSequence {
         name: sqlparser::ast::ObjectName,
         if_exists: bool,
-        options: RawSeqOptions,
+        options: Box<RawSeqOptions>,
         rename_to: Option<sqlparser::ast::Ident>,
     },
-    AlterColumn {
-        table: sqlparser::ast::ObjectName,
-        if_exists: bool,
-        only: bool,
-        column: sqlparser::ast::Ident,
-        action: ColumnAction,
-    },
     Copy(Box<crate::copy::RawCopy>),
-    /// `ALTER TABLE t` with column / table attribute actions only (`attr_action`).
-    AlterAttrs {
-        table: sqlparser::ast::ObjectName,
+    /// `ALTER {TABLE | INDEX | VIEW | MATERIALIZED VIEW} name` with at least one action
+    /// sqlparser lacks (or, but for a table, any).
+    AlterTable {
+        object: pgmem_ir::ObjectType,
+        name: sqlparser::ast::ObjectName,
         if_exists: bool,
         only: bool,
-        actions: Vec<pgmem_ir::AlterTableAction>,
+        actions: Vec<RawAction>,
+    },
+    Cluster {
+        table: sqlparser::ast::ObjectName,
+        index: Option<sqlparser::ast::Ident>,
     },
     RelOptions {
         object: pgmem_ir::ObjectType,
@@ -73,6 +65,14 @@ pub(crate) enum Utility {
         reset: bool,
         options: Vec<sqlparser::ast::SqlOption>,
     },
+}
+
+/// One action of an [`Utility::AlterTable`].
+pub(crate) enum RawAction {
+    Action(pgmem_ir::AlterTableAction),
+    Column(sqlparser::ast::Ident, ColumnAction),
+    /// Parsed by sqlparser.
+    Operation(Box<sqlparser::ast::AlterTableOperation>),
 }
 
 /// Sequence options as parsed (the type still a sqlparser type).
@@ -116,27 +116,24 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
         Utility::AlterSequence { name, if_exists, options, rename_to } => Statement::AlterSequence {
             name: object_name(&name)?,
             if_exists,
-            options: Box::new(lower_seq_options(options)?),
+            options: Box::new(lower_seq_options(*options)?),
             rename_to: rename_to.as_ref().map(crate::ident),
         },
-        Utility::AlterColumn { table, if_exists, only, column, action } => {
-            let column = crate::ident(&column);
-            let action = match action {
-                ColumnAction::SetIdentity { always, options } => {
-                    pgmem_ir::AlterTableAction::SetIdentity { column, always, options: lower_seq_options(options)? }
-                }
-                ColumnAction::DropIdentity { if_exists } => pgmem_ir::AlterTableAction::DropIdentity { column, if_exists },
-                ColumnAction::SetExpression(e) => pgmem_ir::AlterTableAction::SetExpression { column, expr: crate::expr::lower_expr(e)? },
-                ColumnAction::DropExpression { if_exists } => pgmem_ir::AlterTableAction::DropExpression { column, if_exists },
-            };
-            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { name: object_name(&table)?, if_exists, only, actions: vec![action] }))
-        }
         Utility::AttachIndex { index, partition } => {
             Statement::AttachIndexPartition { index: object_name(&index)?, partition: object_name(&partition)? }
         }
-        Utility::AlterAttrs { table, if_exists, only, actions } => {
-            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { name: object_name(&table)?, if_exists, only, actions }))
+        Utility::AlterTable { object, name, if_exists, only, actions } => {
+            let mut lowered = Vec::with_capacity(actions.len());
+            for a in actions {
+                match a {
+                    RawAction::Action(a) => lowered.push(a),
+                    RawAction::Column(column, action) => lowered.push(lower_column_action(&column, action)?),
+                    RawAction::Operation(op) => crate::ddl::lower_alter_operation(*op, &mut lowered)?,
+                }
+            }
+            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { object, name: object_name(&name)?, if_exists, only, actions: lowered }))
         }
+        Utility::Cluster { table, index } => Statement::Cluster { table: object_name(&table)?, index: index.as_ref().map(crate::ident) },
         Utility::RelOptions { object, name, if_exists, reset, options } => Statement::AlterRelOptions {
             object,
             name: object_name(&name)?,
@@ -147,12 +144,17 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
         Utility::RenameIndex { name, new_name, if_exists } => {
             Statement::RenameIndex { name: object_name(&name)?, new_name: crate::ident(&new_name), if_exists }
         }
-        Utility::AlterConstraint { table, if_exists, only, name, timing } => Statement::AlterTable(Box::new(pgmem_ir::AlterTable {
-            name: object_name(&table)?,
-            if_exists,
-            only,
-            actions: vec![pgmem_ir::AlterTableAction::AlterConstraint { name: crate::ident(&name), timing }],
-        })),
+    })
+}
+
+fn lower_column_action(column: &sqlparser::ast::Ident, action: ColumnAction) -> SqlResult<pgmem_ir::AlterTableAction> {
+    use pgmem_ir::AlterTableAction as A;
+    let column = crate::ident(column);
+    Ok(match action {
+        ColumnAction::SetIdentity { always, options } => A::SetIdentity { column, always, options: lower_seq_options(options)? },
+        ColumnAction::DropIdentity { if_exists } => A::DropIdentity { column, if_exists },
+        ColumnAction::SetExpression(e) => A::SetExpression { column, expr: crate::expr::lower_expr(e)? },
+        ColumnAction::DropExpression { if_exists } => A::DropExpression { column, if_exists },
     })
 }
 
@@ -179,26 +181,14 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Utility>, ParserError> 
         p.next_token();
         return set_constraints(p).map(Some);
     }
-    if word_at(p, 0, "ALTER") && word_at(p, 1, "TABLE") && alter_constraint_ahead(p) {
-        p.next_token();
-        p.next_token();
-        return alter_constraint(p).map(Some);
-    }
     // `ALTER SEQUENCE name OWNER TO role` is parsed with the other OWNER TO forms.
     if word_at(p, 0, "ALTER") && word_at(p, 1, "SEQUENCE") && !sequence_owner_to_ahead(p) {
         p.next_token();
         p.next_token();
         return alter_sequence(p).map(Some);
     }
-    if word_at(p, 0, "ALTER") && word_at(p, 1, "TABLE") && alter_attrs_ahead(p) {
-        p.next_token();
-        p.next_token();
-        return alter_attrs(p).map(Some);
-    }
-    if word_at(p, 0, "ALTER") && word_at(p, 1, "TABLE") && alter_column_ahead(p) {
-        p.next_token();
-        p.next_token();
-        return alter_column(p).map(Some);
+    if let Some(u) = alter_table(p)? {
+        return Ok(Some(u));
     }
     if let Some(u) = alter_rel_options(p)? {
         return Ok(Some(u));
@@ -340,7 +330,7 @@ fn signed_int(p: &mut Parser) -> Result<Option<i64>, ParserError> {
             let v: i64 = n.parse().map_err(|_| ParserError::ParserError(format!("invalid integer {n}")))?;
             Ok(Some(if neg { -v } else { v }))
         }
-        other => p.expected("an integer", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
+        other => p.expected("an integer", TokenWithSpan::wrap(other)),
     }
 }
 
@@ -440,9 +430,9 @@ fn reindex(p: &mut Parser) -> Result<Utility, ParserError> {
             "SCHEMA" => K::Schema,
             "DATABASE" => K::Database,
             "SYSTEM" => K::System,
-            _ => return p.expected("INDEX, TABLE, SCHEMA, DATABASE or SYSTEM", sqlparser::tokenizer::TokenWithSpan::wrap(Token::Word(w))),
+            _ => return p.expected("INDEX, TABLE, SCHEMA, DATABASE or SYSTEM", TokenWithSpan::wrap(Token::Word(w))),
         },
-        other => return p.expected("INDEX, TABLE, SCHEMA, DATABASE or SYSTEM", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
+        other => return p.expected("INDEX, TABLE, SCHEMA, DATABASE or SYSTEM", TokenWithSpan::wrap(other)),
     };
     concurrently |= eat_word(p, "CONCURRENTLY");
     let name = if matches!(p.peek_token().token, Token::Word(_)) { Some(p.parse_object_name(false)?) } else { None };
@@ -475,19 +465,21 @@ fn reindex_options(p: &mut Parser) -> Result<bool, ParserError> {
     }
 }
 
-/// `CLUSTER [VERBOSE] [(options)] [table [USING index]]`.
+/// `CLUSTER [VERBOSE | (options)] [table [USING index]]`, or the old `CLUSTER index ON table`.
 fn cluster(p: &mut Parser) -> Result<Utility, ParserError> {
     let _ = eat_word(p, "VERBOSE");
     skip_parens(p)?;
-    let mut tables = Vec::new();
-    if matches!(p.peek_token().token, Token::Word(_)) {
-        tables.push(p.parse_object_name(false)?);
-        if eat_word(p, "USING") {
-            let _ = p.parse_identifier()?;
-        }
+    if !matches!(p.peek_token().token, Token::Word(_)) {
+        return Ok(Utility::Maintenance { tag: "CLUSTER", tables: Vec::new(), in_block_ok: false });
     }
-    let in_block_ok = !tables.is_empty();
-    Ok(Utility::Maintenance { tag: "CLUSTER", tables, in_block_ok })
+    if word_at(p, 1, "ON") {
+        let index = p.parse_identifier()?;
+        p.next_token();
+        return Ok(Utility::Cluster { table: p.parse_object_name(false)?, index: Some(index) });
+    }
+    let table = p.parse_object_name(false)?;
+    let index = if eat_word(p, "USING") { Some(p.parse_identifier()?) } else { None };
+    Ok(Utility::Cluster { table, index })
 }
 
 /// `SET CONSTRAINTS {ALL | name [, ...]} {DEFERRED | IMMEDIATE}`.
@@ -511,7 +503,6 @@ fn set_constraints(p: &mut Parser) -> Result<Utility, ParserError> {
     Ok(Utility::SetConstraints { names, deferred })
 }
 
-/// Whether `ALTER TABLE [IF EXISTS] [ONLY] name ALTER CONSTRAINT` comes next.
 /// `ALTER SEQUENCE [IF EXISTS] name OWNER TO ...`.
 fn sequence_owner_to_ahead(p: &Parser) -> bool {
     let mut n = if word_at(p, 2, "IF") && word_at(p, 3, "EXISTS") { 5 } else { 3 };
@@ -521,29 +512,10 @@ fn sequence_owner_to_ahead(p: &Parser) -> bool {
     word_at(p, n, "OWNER") && word_at(p, n + 1, "TO")
 }
 
-fn alter_constraint_ahead(p: &Parser) -> bool {
-    let mut n = 2;
-    if word_at(p, n, "IF") && word_at(p, n + 1, "EXISTS") {
-        n += 2;
-    }
-    if word_at(p, n, "ONLY") {
-        n += 1;
-    }
-    // The (possibly qualified) table name.
-    n += 1;
-    while p.peek_nth_token(n).token == Token::Period {
-        n += 2;
-    }
-    word_at(p, n, "ALTER") && word_at(p, n + 1, "CONSTRAINT")
-}
-
-/// `... name ALTER CONSTRAINT cname [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]`.
-fn alter_constraint(p: &mut Parser) -> Result<Utility, ParserError> {
-    let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let only = eat_word(p, "ONLY");
-    let table = p.parse_object_name(false)?;
+/// `ALTER CONSTRAINT cname [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]`.
+fn alter_constraint(p: &mut Parser) -> Result<RawAction, ParserError> {
     let _ = eat_word(p, "ALTER") && eat_word(p, "CONSTRAINT");
-    let name = p.parse_identifier()?;
+    let name = crate::ident(&p.parse_identifier()?);
     let mut timing = pgmem_ir::ConstraintTiming::default();
     loop {
         if eat_word(p, "NOT") {
@@ -562,7 +534,7 @@ fn alter_constraint(p: &mut Parser) -> Result<Utility, ParserError> {
             break;
         }
     }
-    Ok(Utility::AlterConstraint { table, if_exists, only, name, timing })
+    Ok(RawAction::Action(pgmem_ir::AlterTableAction::AlterConstraint { name, timing }))
 }
 
 /// `ALTER SEQUENCE [IF EXISTS] name {options | RENAME TO new}` (after ALTER SEQUENCE).
@@ -574,14 +546,14 @@ fn alter_sequence(p: &mut Parser) -> Result<Utility, ParserError> {
             return p.expected("TO", p.peek_token());
         }
         let new = p.parse_identifier()?;
-        return Ok(Utility::AlterSequence { name, if_exists, options: RawSeqOptions::default(), rename_to: Some(new) });
+        return Ok(Utility::AlterSequence { name, if_exists, options: Box::default(), rename_to: Some(new) });
     }
     let mut options = RawSeqOptions::default();
     while seq_option(p, &mut options)? {}
     if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
         return p.expected("end of statement", p.peek_token());
     }
-    Ok(Utility::AlterSequence { name, if_exists, options, rename_to: None })
+    Ok(Utility::AlterSequence { name, if_exists, options: Box::new(options), rename_to: None })
 }
 
 fn required_int(p: &mut Parser) -> Result<i64, ParserError> {
@@ -633,20 +605,9 @@ fn seq_option(p: &mut Parser, o: &mut RawSeqOptions) -> Result<bool, ParserError
     Ok(true)
 }
 
-/// `ALTER TABLE [IF EXISTS] [ONLY] t ALTER [COLUMN] c` followed by an identity or generation
-/// expression action.
-fn alter_column_ahead(p: &Parser) -> bool {
-    let mut n = 2;
-    if word_at(p, n, "IF") && word_at(p, n + 1, "EXISTS") {
-        n += 2;
-    }
-    if word_at(p, n, "ONLY") {
-        n += 1;
-    }
-    n += 1;
-    while p.peek_nth_token(n).token == Token::Period {
-        n += 2;
-    }
+/// Whether the action at token `n` is an identity or generation expression one of a column
+/// that sqlparser lacks.
+fn column_action_at(p: &Parser, mut n: usize) -> bool {
     if !word_at(p, n, "ALTER") {
         return false;
     }
@@ -661,10 +622,7 @@ fn alter_column_ahead(p: &Parser) -> bool {
         || (word_at(p, n, "DROP") && (word_at(p, n + 1, "IDENTITY") || word_at(p, n + 1, "EXPRESSION")))
 }
 
-fn alter_column(p: &mut Parser) -> Result<Utility, ParserError> {
-    let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let only = eat_word(p, "ONLY");
-    let table = p.parse_object_name(false)?;
+fn alter_column(p: &mut Parser) -> Result<RawAction, ParserError> {
     let _ = eat_word(p, "ALTER");
     let _ = eat_word(p, "COLUMN");
     let column = p.parse_identifier()?;
@@ -712,43 +670,75 @@ fn alter_column(p: &mut Parser) -> Result<Utility, ParserError> {
         }
         ColumnAction::SetIdentity { always, options }
     };
-    if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
-        return p.expected("end of statement", p.peek_token());
-    }
-    Ok(Utility::AlterColumn { table, if_exists, only, column, action })
+    Ok(RawAction::Column(column, action))
 }
 
-/// The token index after `ALTER TABLE [IF EXISTS] [ONLY] name`.
-fn after_table_name(p: &Parser) -> usize {
-    let mut n = 2;
+/// `ALTER {TABLE | INDEX | VIEW | MATERIALIZED VIEW} [IF EXISTS] [ONLY] name action [, ...]`
+/// (gram.y `alter_table_cmds`), when sqlparser does not parse it: any action of a relation
+/// other than a table, or a table's with one of the actions parsed here. None for the rest,
+/// and for the single-action forms with a statement of their own (RENAME, SET SCHEMA, ...).
+fn alter_table(p: &mut Parser) -> Result<Option<Utility>, ParserError> {
+    use pgmem_ir::ObjectType as O;
+    if !word_at(p, 0, "ALTER") {
+        return Ok(None);
+    }
+    let (object, name_at) = if word_at(p, 1, "TABLE") {
+        (O::Table, 2)
+    } else if word_at(p, 1, "INDEX") {
+        (O::Index, 2)
+    } else if word_at(p, 1, "VIEW") {
+        (O::View, 2)
+    } else if word_at(p, 1, "MATERIALIZED") && word_at(p, 2, "VIEW") {
+        (O::MaterializedView, 3)
+    } else {
+        return Ok(None);
+    };
+    let mut n = name_at;
     if word_at(p, n, "IF") && word_at(p, n + 1, "EXISTS") {
         n += 2;
     }
-    if word_at(p, n, "ONLY") {
+    if object == O::Table && word_at(p, n, "ONLY") {
         n += 1;
     }
     n += 1;
     while p.peek_nth_token(n).token == Token::Period {
         n += 2;
     }
-    n
+    let table_only =
+        |n: usize| ["ALTER", "ADD", "DROP", "VALIDATE", "ENABLE", "DISABLE", "FORCE", "INHERIT"].iter().any(|w| word_at(p, n, w));
+    if !(own_action_ahead(p, n) || (object != O::Table && table_only(n))) {
+        return Ok(None);
+    }
+    for _ in 0..name_at {
+        p.next_token();
+    }
+    let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
+    let only = object == O::Table && eat_word(p, "ONLY");
+    let name = p.parse_object_name(false)?;
+    let mut actions = Vec::new();
+    loop {
+        actions.push(alter_action(p)?);
+        if !p.consume_token(&Token::Comma) {
+            break;
+        }
+    }
+    if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
+        return p.expected("end of statement", p.peek_token());
+    }
+    Ok(Some(Utility::AlterTable { object, name, if_exists, only, actions }))
 }
 
-/// Whether the first action of `ALTER TABLE name ...` is a column / table attribute one
-/// (`SET STATISTICS | STORAGE | COMPRESSION`, `REPLICA IDENTITY`, `CLUSTER ON`,
-/// `SET WITHOUT CLUSTER`, `SET [UN]LOGGED`).
-fn alter_attrs_ahead(p: &Parser) -> bool {
-    let mut n = after_table_name(p);
-    if attr_action_at(p, n) {
+/// Whether one of the comma-separated actions starting at token `n` is parsed here.
+fn own_action_ahead(p: &Parser, mut n: usize) -> bool {
+    if own_action_at(p, n) {
         return true;
     }
-    // A later comma-separated action may be an attribute one (`SET (fillfactor = 70), ALTER COLUMN ...`).
     let mut depth = 0usize;
     loop {
         match p.peek_nth_token(n).token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
-            Token::Comma if depth == 0 && attr_action_at(p, n + 1) => return true,
+            Token::Comma if depth == 0 && own_action_at(p, n + 1) => return true,
             Token::SemiColon | Token::EOF => return false,
             _ => {}
         }
@@ -756,13 +746,50 @@ fn alter_attrs_ahead(p: &Parser) -> bool {
     }
 }
 
+fn own_action_at(p: &Parser, n: usize) -> bool {
+    attr_action_at(p, n) || column_action_at(p, n) || (word_at(p, n, "ALTER") && word_at(p, n + 1, "CONSTRAINT"))
+}
+
+/// One action of ALTER TABLE.
+fn alter_action(p: &mut Parser) -> Result<RawAction, ParserError> {
+    if attr_action_at(p, 0) || rel_options_at(p) {
+        return attr_action(p).map(RawAction::Action);
+    }
+    if column_action_at(p, 0) {
+        return alter_column(p);
+    }
+    if word_at(p, 0, "ALTER") && word_at(p, 1, "CONSTRAINT") {
+        return alter_constraint(p);
+    }
+    // Statements of their own in gram.y, never one of several actions.
+    if word_at(p, 0, "RENAME") || word_at(p, 0, "ATTACH") || word_at(p, 0, "DETACH") {
+        return p.expected("an ALTER TABLE action", p.peek_token());
+    }
+    if word_at(p, 0, "SET") && word_at(p, 1, "SCHEMA") {
+        p.next_token();
+        return p.expected("an ALTER TABLE action", p.peek_token());
+    }
+    p.parse_alter_table_operation().map(|op| RawAction::Operation(Box::new(op)))
+}
+
+/// `SET (` or `RESET (`.
+fn rel_options_at(p: &Parser) -> bool {
+    (word_at(p, 0, "SET") || word_at(p, 0, "RESET")) && p.peek_nth_token(1).token == Token::LParen
+}
+
+/// Whether the action at token `n` is a column / table attribute one (`SET STATISTICS |
+/// STORAGE | COMPRESSION`, `REPLICA IDENTITY`, `CLUSTER ON`, `SET WITHOUT CLUSTER`,
+/// `SET [UN]LOGGED`).
 fn attr_action_at(p: &Parser, mut n: usize) -> bool {
     if word_at(p, n, "ALTER") {
         n += 1;
         if word_at(p, n, "COLUMN") {
             n += 1;
         }
-        // The column name (or number).
+        // Only SET STATISTICS takes a column number.
+        if matches!(p.peek_nth_token(n).token, Token::Number(..)) {
+            return true;
+        }
         n += 1;
         return word_at(p, n, "SET") && ["STATISTICS", "STORAGE", "COMPRESSION"].iter().any(|w| word_at(p, n + 1, w));
     }
@@ -774,36 +801,39 @@ fn attr_action_at(p: &Parser, mut n: usize) -> bool {
                 || (word_at(p, n + 1, "WITHOUT") && word_at(p, n + 2, "CLUSTER"))))
 }
 
-/// `ALTER TABLE [IF EXISTS] [ONLY] name action [, ...]` for the attribute actions.
-fn alter_attrs(p: &mut Parser) -> Result<Utility, ParserError> {
-    let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let only = eat_word(p, "ONLY");
-    let table = p.parse_object_name(false)?;
-    let mut actions = Vec::new();
-    loop {
-        actions.push(attr_action(p)?);
-        if p.consume_token(&Token::Comma) {
-            continue;
-        }
-        break;
+/// The error of a column number out of range, followed by its ` at Line: l, Column: c`
+/// (`map_parser_error` turns it into Postgres' 22023).
+pub(crate) const COLUMN_NUMBER_RANGE: &str = "column number must be in range from 1 to 32767";
+
+/// A `SET STATISTICS` column number, checked once its action is read, as gram.y does.
+fn column_number(number: &TokenWithSpan) -> Result<i16, ParserError> {
+    let Token::Number(n, _) = &number.token else { return Err(ParserError::ParserError("not a number".to_owned())) };
+    match n.parse::<i16>() {
+        Ok(v) if v > 0 => Ok(v),
+        _ => Err(ParserError::ParserError(format!("{COLUMN_NUMBER_RANGE}{}", number.span.start))),
     }
-    if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
-        return p.expected("end of statement", p.peek_token());
-    }
-    Ok(Utility::AlterAttrs { table, if_exists, only, actions })
 }
 
 fn attr_action(p: &mut Parser) -> Result<pgmem_ir::AlterTableAction, ParserError> {
     use pgmem_ir::AlterTableAction as A;
     if eat_word(p, "ALTER") {
         let _ = eat_word(p, "COLUMN");
-        let column = crate::ident(&p.parse_identifier()?);
+        let number = matches!(p.peek_token().token, Token::Number(..)).then(|| p.next_token());
+        let column = if number.is_none() { crate::ident(&p.parse_identifier()?) } else { String::new() };
         if !eat_word(p, "SET") {
             return p.expected("SET", p.peek_token());
         }
         if eat_word(p, "STATISTICS") {
-            let Some(target) = signed_int(p)? else { return p.expected("an integer", p.peek_token()) };
+            let target = if eat_word(p, "DEFAULT") { Some(-1) } else { signed_int(p)? };
+            let Some(target) = target else { return p.expected("an integer", p.peek_token()) };
+            let column = match &number {
+                Some(n) => pgmem_ir::StatisticsColumn::Number(column_number(n)?),
+                None => pgmem_ir::StatisticsColumn::Name(column),
+            };
             return Ok(A::SetStatistics { column, target });
+        }
+        if number.is_some() {
+            return p.expected("STATISTICS", p.peek_token());
         }
         let storage = eat_word(p, "STORAGE");
         if !storage && !eat_word(p, "COMPRESSION") {

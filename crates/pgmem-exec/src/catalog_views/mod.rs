@@ -40,6 +40,11 @@ pub struct VirtualTable {
     pub rows: VirtualRows,
 }
 
+/// The names of an index's columns (`attname` of its `pg_attribute` rows), INCLUDE ones last.
+pub(crate) fn index_column_names(table: &pgmem_catalog::TableDef, index: &pgmem_catalog::IndexDef) -> Vec<String> {
+    Model::index_atts(table, index).into_iter().map(|a| a.name).collect()
+}
+
 /// A relation's columns with the value each takes when a row doesn't set it.
 pub struct Spec(Vec<(String, Type, Value)>);
 
@@ -169,6 +174,11 @@ pub fn builtin_function_immutable(name: &str) -> bool {
     static NONIMMUTABLE: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     let nonimmutable = NONIMMUTABLE.get_or_init(|| PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split('\t').next()).collect());
     builtin_procs().iter().any(|p| p.name == name) && !nonimmutable.contains(name)
+}
+
+/// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
+pub fn builtin_function_volatile(name: &str) -> bool {
+    PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split_once('\t')).any(|(n, volatility)| n == name && volatility.contains('v'))
 }
 
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,
