@@ -818,7 +818,9 @@ impl Analyzer<'_> {
         if candidates.is_empty()
             || !other_schema
                 && !crate::functions::precedes_text_search(name, &candidates, types, f.variadic)
-                && (pg::known_function(name, types).is_some() || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_))))
+                && (pg::known_function(name, types).is_some()
+                    || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_)))
+                    || crate::funcs::tsearch::resolve_srf(name, types).is_some())
         {
             return None;
         }
@@ -899,6 +901,9 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
     if let Some(sig) = pg::known_function(name, types) {
         return sig;
+    }
+    if let Some((_, targets, _)) = crate::funcs::tsearch::resolve_srf(name, types) {
+        return (targets, Type::Record);
     }
     if let Ok(Some(r)) = crate::funcs::resolve_function(name, types)
         && r.args.len() == types.len()

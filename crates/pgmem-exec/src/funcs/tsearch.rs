@@ -409,17 +409,19 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
 /// The name a select-list call of `unnest(tsvector)` keeps, to tell it from the other `unnest`s.
 pub const UNNEST: &str = "unnest(tsvector)";
 
-pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<super::array::SrfResolution>> {
+/// Resolves a set-returning function here; `None` for arguments it does not take, which a user
+/// function of the same name may.
+pub fn resolve_srf(name: &str, args: &[Type]) -> Option<super::array::SrfResolution> {
     use Type::{Int2, Int4, Oid, Text, TsVector};
-    let parser = |t: &Type| if implicit_ok(t, &Text) { Text } else { Oid };
+    // The parser, by name or by OID.
+    let parser = |t: &Type| [Text, Oid].into_iter().find(|p| implicit_ok(t, p));
     let (outs, params, f): (_, _, SrfFn) = match (name, args) {
         ("unnest", [TsVector]) | (UNNEST, _) => (vec![Text, Type::array_of(Int2), Type::array_of(Text)], vec![TsVector], unnest),
-        ("ts_parse", [p, t]) if implicit_ok(t, &Text) => (vec![Int4, Text], vec![parser(p), Text], ts_parse),
-        ("ts_token_type", [p]) => (vec![Int4, Text, Text], vec![parser(p)], ts_token_type),
-        ("ts_parse" | "ts_token_type", _) => return Err(no_function(name, args)),
-        _ => return Ok(None),
+        ("ts_parse", [p, t]) if implicit_ok(t, &Text) => (vec![Int4, Text], vec![parser(p)?, Text], ts_parse),
+        ("ts_token_type", [p]) => (vec![Int4, Text, Text], vec![parser(p)?], ts_token_type),
+        _ => return None,
     };
-    Ok(Some((outs, params, f)))
+    Some((outs, params, f))
 }
 
 // ---------------------------------------------------------------------------------------------

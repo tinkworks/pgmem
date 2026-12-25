@@ -215,7 +215,7 @@ pub fn srf_record_name(name: &str, args: &[Type]) -> &'static str {
 /// Resolves a set-returning function in FROM: output column types and implementation, plus
 /// the argument coercion targets.
 pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>> {
-    if let Some(found) = super::tsearch::resolve_srf(name, args)? {
+    if let Some(found) = super::tsearch::resolve_srf(name, args) {
         return Ok(Some(found));
     }
     match name {

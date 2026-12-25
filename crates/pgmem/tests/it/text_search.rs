@@ -124,6 +124,44 @@ fn user_functions_named_like_builtins() {
 }
 
 #[test]
+fn user_functions_named_like_set_returning_builtins() {
+    let (_db, mut c) = setup();
+    let builtin = "SELECT count(*)::text, (SELECT count(*)::text FROM ts_token_type('default')) FROM ts_parse('default', 'a b')";
+    let missing = c.simple_query("SELECT ts_parse('a')").expect_err("no such function");
+    let missing = missing.as_db_error().expect("database error");
+    assert_eq!((missing.code().code(), missing.message()), ("42883", "function ts_parse(unknown) does not exist"));
+    // An argument the builtin does not take.
+    c.batch_execute(
+        "CREATE FUNCTION ts_parse(v text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(v)';
+         CREATE FUNCTION ts_parse(v jsonb, k text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT v->>k'",
+    )
+    .expect("functions");
+    assert_eq!(rows(&mut c, "SELECT ts_parse('a'), public.ts_parse('b'), ts_parse('{\"a\":\"b\"}'::jsonb, 'a')"), [["A", "B", "b"]]);
+    assert_eq!(rows(&mut c, "SELECT x, y FROM ts_parse('a') x, public.ts_parse('{\"a\":\"b\"}'::jsonb, 'a') y"), [["A", "b"]]);
+    let stmt = c.prepare("SELECT ts_parse($1)").expect("prepare");
+    assert_eq!((stmt.params(), stmt.columns()[0].type_()), (&[Type::TEXT][..], &Type::TEXT));
+    // An integer converts to the builtin's oid, but matches the user's function exactly.
+    c.batch_execute("CREATE FUNCTION ts_token_type(v int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''user '' || v'")
+        .expect("function");
+    assert_eq!(rows(&mut c, "SELECT ts_token_type(1), x FROM ts_token_type(2) x"), [["user 1", "user 2"]]);
+    // The builtins still take their own calls.
+    assert_eq!(rows(&mut c, builtin), [["3", "23"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*)::text FROM ts_token_type(3722::oid)"), [["23"]]);
+    c.batch_execute(
+        "CREATE VIEW v AS SELECT ts_parse('a') AS a, ts_token_type(1) AS b; CREATE VIEW w AS SELECT tokid FROM ts_parse('default', 'a b')",
+    )
+    .expect("views");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_viewdef('v'), pg_get_viewdef('w')"),
+        [[
+            " SELECT ts_parse('a'::text) AS a,\n    ts_token_type(1) AS b;",
+            " SELECT tokid\n   FROM ts_parse('default'::text, 'a b'::text) ts_parse(tokid, token);"
+        ]]
+    );
+    assert_eq!(rows(&mut c, "SELECT a, b FROM v"), [["A", "user 1"]]);
+}
+
+#[test]
 fn binary_format() {
     let (_db, mut c) = setup();
     let row = c.query_one("SELECT 'a:1A,2 b'::tsvector, 'a:*B <3> !b'::tsquery", &[]).expect("select");

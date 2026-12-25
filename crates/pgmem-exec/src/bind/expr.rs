@@ -1386,13 +1386,13 @@ impl Binder<'_> {
         }
         let bound = without_void_params(bound);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
-            return self.bind_srf_call(name, outs, targets, f, bound, ctx);
-        }
         if crate::functions::precedes_text_search(name, &self.catalog.find_functions(&f.name), &types, f.variadic)
             && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
         {
             return Ok(b);
+        }
+        if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
+            return self.bind_srf_call(name, outs, targets, f, bound, ctx);
         }
         let res = match resolve_function(name, &types) {
             Ok(Some(r)) => r,
