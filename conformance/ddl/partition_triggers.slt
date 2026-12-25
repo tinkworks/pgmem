@@ -614,9 +614,134 @@ DROP TRIGGER keeps ON m1; CREATE FUNCTION touch_next() RETURNS trigger LANGUAGE 
 statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
 UPDATE m SET id = 2
 
+# Nor does a trigger miss the rows that stay in the partition: it changes the new version of one scanned before the row that moves.
+statement ok
+CREATE TABLE stay (id int, k int, n int) PARTITION BY LIST (id); CREATE TABLE stay1 PARTITION OF stay FOR VALUES IN (1); CREATE TABLE stay2 PARTITION OF stay FOR VALUES IN (2); CREATE UNIQUE INDEX ON stay1 (k); INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0); CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE stay1 SET n = n + 1 WHERE k = 1; IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION bump(); CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$
+
+query
+UPDATE stay SET n = n + 10, id = k RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 10
+2 | 2 | 10
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 11
+stay2 | 2 | 2 | 10
+
+# One that it changes before the UPDATE reaches it is an error.
+statement ok
+TRUNCATE stay; INSERT INTO stay VALUES (1, 2, 0), (1, 1, 0)
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+statement ok
+CREATE TRIGGER u BEFORE UPDATE ON stay1 FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION same()
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 0
+stay1 | 1 | 2 | 0
+
+# The same for a BEFORE DELETE trigger.
+statement ok
+DROP TRIGGER u ON stay1; DROP TRIGGER t ON stay2; CREATE TRIGGER t BEFORE DELETE ON stay1 FOR EACH ROW EXECUTE FUNCTION bump()
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+statement ok
+TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0)
+
+statement ok
+UPDATE stay SET n = n + 10, id = k
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 11
+stay2 | 2 | 2 | 10
+
+# A trigger reads the new version of the rows before the one that moves, the old one of those after it.
+statement ok
+DROP TRIGGER t ON stay1; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 1), (1, 2, 2), (1, 3, 4), (1, 4, 8); CREATE FUNCTION total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT sum(n) FROM stay1); RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION total()
+
+query
+UPDATE stay SET n = n + 100, id = CASE WHEN k IN (2, 4) THEN 2 ELSE 1 END RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 101
+2 | 2 | 113
+1 | 3 | 104
+2 | 4 | 205
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 101
+stay2 | 2 | 2 | 113
+stay1 | 1 | 3 | 104
+stay2 | 2 | 4 | 205
+
+# A trigger may delete a row that stayed; it still counts as updated.
+statement ok
+DROP TRIGGER t ON stay2; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0); CREATE FUNCTION removes_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM stay1 WHERE k = 1; RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION removes_first()
+
+query
+UPDATE stay SET n = n + 10, id = k RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 10
+2 | 2 | 10
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay2 | 2 | 2 | 10
+
+# Unique keys of the rows that stay are checked row by row, those of a deferrable constraint at the end.
+statement ok
+DROP TRIGGER t ON stay2; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0), (1, 9, 0); CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION same()
+
+statement error 23505 duplicate key value violates unique constraint "stay1_k_idx"
+UPDATE stay SET k = 3 - k, id = CASE k WHEN 9 THEN 2 ELSE 1 END
+
+statement ok
+UPDATE stay SET k = CASE k WHEN 9 THEN 9 ELSE k - 1 END, id = CASE k WHEN 9 THEN 2 ELSE 1 END
+
+statement ok
+DROP INDEX stay1_k_idx; ALTER TABLE stay1 ADD CONSTRAINT stay1_k UNIQUE (k) DEFERRABLE; INSERT INTO stay VALUES (1, 8, 0)
+
+statement ok
+UPDATE stay SET k = 1 - k, id = CASE k WHEN 8 THEN 2 ELSE 1 END
+
+statement error 23505 duplicate key value violates unique constraint "stay1_k"
+UPDATE stay SET k = 5 WHERE id = 1
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | -8 | 0
+stay2 | 2 | -7 | 0
+stay1 | 1 | 0 | 0
+stay1 | 1 | 1 | 0
+
 # A moved row's foreign key may reference a row that the UPDATE moves or changes after it.
 statement ok
-CREATE TABLE f (id int, k int, pid int, par int, PRIMARY KEY (id, k), FOREIGN KEY (pid, par) REFERENCES f (id, k)) PARTITION BY LIST (id); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2); INSERT INTO f VALUES (1, 1), (1, 2), (1, 3); CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON f2 FOR EACH ROW EXECUTE FUNCTION same()
+CREATE TABLE f (id int, k int, pid int, par int, PRIMARY KEY (id, k), FOREIGN KEY (pid, par) REFERENCES f (id, k)) PARTITION BY LIST (id); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2); INSERT INTO f VALUES (1, 1), (1, 2), (1, 3); CREATE TRIGGER t BEFORE INSERT ON f2 FOR EACH ROW EXECUTE FUNCTION same()
 
 query
 UPDATE f SET id = CASE k WHEN 3 THEN 1 ELSE 2 END, k = k + 10, pid = CASE k WHEN 1 THEN 2 WHEN 2 THEN 1 END, par = CASE k WHEN 1 THEN 12 WHEN 2 THEN 13 END RETURNING *

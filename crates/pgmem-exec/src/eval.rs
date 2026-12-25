@@ -64,8 +64,8 @@ pub struct Moves {
     pub alias: Rc<str>,
     /// The UPDATE's RETURNING list, bound over `root`.
     pub returning: Rc<[Expr]>,
-    /// Each row moves as it is scanned, not once its partition is done: a BEFORE DELETE or BEFORE
-    /// INSERT trigger may look at the rows moved before it.
+    /// Each row moves, or is stored where it stays, as it is scanned, not once its partition is
+    /// done: a BEFORE DELETE or BEFORE INSERT trigger may look at, or change, the rows before it.
     pub at_once: bool,
     /// Rows that wait for their partition's UPDATE to end.
     pub waiting: Vec<MovedRow>,
