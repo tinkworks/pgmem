@@ -1033,7 +1033,7 @@ impl Session {
                 .with_bound_params(bound)
                 .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
-        binder.set_rls(crate::rls::RlsUser::from_env(&env));
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
@@ -1051,34 +1051,8 @@ impl Session {
         for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
             txn.lock_relation(oid, mode)?;
         }
-        // New relations: their owner (when not the session user) and default privileges.
-        let created = match stmt {
-            Statement::CreateTable(ct) => Some((&ct.name, 'r')),
-            Statement::CreateView(cv) => Some((&cv.name, 'r')),
-            Statement::CreateSequence(cs) => Some((&cs.name, 'S')),
-            _ => None,
-        };
-        if let Some((name, kind)) = created
-            && let Ok(Some(rel)) = txn.catalog().lookup_relation(name)
-            && !catalog.relation(rel.schema(), rel.name()).is_some_and(|r| r.oid() == rel.oid())
-        {
-            let role = crate::roles::current_role(&env);
-            if role != env.user {
-                txn.catalog_mut().set_owner(rel.oid(), Some(&role));
-            }
-            let schema = rel.schema().to_owned();
-            crate::roles::apply_defaults(txn, &env, rel.oid(), &schema, kind);
-            // Serial / identity sequences are created with their table.
-            if let Relation::Table(t) = &rel {
-                let seqs: Vec<(Oid, String)> = txn.catalog().owned_sequences(t).map(|q| (q.oid, q.schema.clone())).collect();
-                for (oid, schema) in seqs {
-                    if role != env.user {
-                        txn.catalog_mut().set_owner(oid, Some(&role));
-                    }
-                    crate::roles::apply_defaults(txn, &env, oid, &schema, 'S');
-                }
-            }
-        }
+        // New objects: their owner and default privileges.
+        crate::roles::record_new_relation(stmt, &catalog, txn, &env);
         record_new_owner(stmt, &catalog, txn, &env);
         if let Statement::CreateTable(ct) = stmt
             && ct.options.on_commit != ir::OnCommit::PreserveRows
@@ -1902,29 +1876,32 @@ fn ensure_temp_schema(txn: &mut Txn, temp: &str, user: &str) {
     }
 }
 
-/// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created with the new
-/// schema as the only search path entry, as Postgres does.
-/// A new type, domain or extension is owned by the role that creates it (the session user,
-/// the implicit owner, is not recorded).
-fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
-    let role = crate::roles::current_role(env);
-    if role == env.user {
-        return;
-    }
-    let oid = match stmt {
-        Statement::CreateType(ct) => txn.catalog().lookup_type(&ct.name).ok().flatten().map(|t| t.oid),
-        Statement::CreateDomain(cd) => txn.catalog().lookup_type(&cd.name).ok().flatten().map(|t| t.oid),
+/// A new type, domain or extension is owned by the role that creates it; types get its default
+/// privileges.
+pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
+    let name = match stmt {
+        Statement::CreateType(ct) => &ct.name,
+        Statement::CreateDomain(cd) => &cd.name,
         Statement::CreateExtension { name, .. } => {
-            txn.catalog().extension(name).filter(|_| before.extension(name).is_none()).map(|e| e.oid)
+            if before.extension(name).is_none()
+                && let Some(oid) = txn.catalog().extension(name).map(|e| e.oid)
+            {
+                crate::roles::own_new(txn, env, oid);
+            }
+            return;
         }
-        _ => None,
+        _ => return,
     };
-    let is_new = |oid: Oid| before.types().all(|t| t.oid != oid) && before.extensions().all(|e| e.oid != oid);
-    if let Some(oid) = oid.filter(|o| is_new(*o)) {
-        txn.catalog_mut().set_owner(oid, Some(&role));
+    if let Ok(Some(t)) = txn.catalog().lookup_type(name)
+        && before.types().all(|b| b.oid != t.oid)
+    {
+        crate::roles::own_new(txn, env, t.oid);
+        crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Type(t.oid), Some(&t.schema), 'T');
     }
 }
 
+/// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
+/// owner, with the new schema first in the search path, as Postgres does.
 fn create_schema_with_elements(
     cs: &ir::CreateSchema,
     txn: &mut Txn,
@@ -1937,13 +1914,23 @@ fn create_schema_with_elements(
     if !result.notices.is_empty() {
         return Ok(result);
     }
+    crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Schema(schema.clone()), None, 'n');
     let mut ctx = pgmem_types::context::current();
-    ctx.search_path.entries = vec![schema];
+    let mut env = env.clone();
+    if let Some(owner) = txn.catalog().schema(&schema).map(|s| s.owner.clone()) {
+        env.security_definer = Some(owner.clone());
+        ctx.search_path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &owner);
+        ctx.search_path.user = owner;
+    }
+    let env = &env;
+    ctx.search_path.entries.insert(0, schema);
     let _g = pgmem_types::context::enter(ctx);
     for element in &cs.elements {
         let catalog = Arc::new(txn.catalog().clone());
         let binder = Binder::new(&catalog, &[]);
+        crate::roles::check_statement(element, &catalog, env, &[])?;
         crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
+        crate::roles::record_new_relation(element, &catalog, txn, env);
     }
     Ok(result)
 }

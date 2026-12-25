@@ -194,9 +194,24 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
         "pg_partition_ancestors" => Some(&["relid"]),
         "pg_identify_object" => Some(&["type", "schema", "name", "identity"]),
         "pg_identify_object_as_address" => Some(&["type", "object_names", "object_args"]),
+        "aclexplode" => Some(&["grantor", "grantee", "privilege_type", "is_grantable"]),
         "pg_get_keywords" => Some(&["word", "catcode", "barelabel", "catdesc", "baredesc"]),
         _ => None,
     }
+}
+
+/// The name a select-list call keeps so that fields can be taken from its record: the
+/// function's when [`srf_column_names`] has it.
+pub fn srf_record_name(name: &str) -> &'static str {
+    const NAMED: &[&str] = &[
+        "aclexplode",
+        "pg_get_keywords",
+        "pg_identify_object",
+        "pg_identify_object_as_address",
+        "pg_partition_ancestors",
+        "pg_partition_tree",
+    ];
+    NAMED.iter().find(|n| **n == name).copied().unwrap_or("srf")
 }
 
 /// Resolves a set-returning function in FROM: output column types and implementation, plus
@@ -273,6 +288,9 @@ pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>
             }
             let out = targets[0].clone();
             Ok(Some((vec![out], targets, generate_series)))
+        }
+        "aclexplode" if args.len() == 1 => {
+            Ok(Some((vec![Type::Oid, Type::Oid, Type::Text, Type::Bool], vec![Type::array_of(Type::AclItem)], crate::acl::explode)))
         }
         "pg_get_keywords" if args.is_empty() => {
             Ok(Some((vec![Type::Text, Type::Char, Type::Bool, Type::Text, Type::Text], vec![], pg_get_keywords)))
@@ -802,6 +820,7 @@ pub fn resolve_operator(op: &str, l: &Type, r: &Type) -> SqlResult<Option<Resolv
         return Ok(None);
     }
     match op {
+        "@>" if *l == Type::array_of(Type::AclItem) && matches!(r, Type::AclItem | Type::Unknown) => crate::acl::contains(),
         "@>" | "<@" | "&&" => {
             let t = super::common_type(l, r).filter(|t| matches!(t, Type::Array(_))).ok_or_else(|| no_operator(op, Some(l), r))?;
             let f = match op {

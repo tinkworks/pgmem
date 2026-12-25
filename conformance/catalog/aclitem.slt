@@ -1,0 +1,157 @@
+# The aclitem type: input, output, operators, aclexplode, acldefault, makeaclitem (#201).
+
+statement ok
+CREATE ROLE slt_ai
+
+statement ok
+CREATE ROLE "slt ""q"
+
+query
+SELECT 'slt_ai=wr*a/slt_ai'::aclitem, '=r/slt_ai'::aclitem, 'group slt_ai=X/slt_ai'::aclitem, '"slt ""q"=U/slt_ai'::aclitem, pg_typeof('=/slt_ai'::aclitem)
+----
+aclitem:aclitem | aclitem:aclitem | aclitem:aclitem | aclitem:aclitem | pg_typeof:regtype
+slt_ai=ar*w/slt_ai | =r/slt_ai | slt_ai=X/slt_ai | "slt ""q"=U/slt_ai | aclitem
+
+query
+SELECT '{=r/slt_ai,slt_ai=arw/slt_ai}'::aclitem[], ('{=r/slt_ai}'::text)::aclitem[], '=r/slt_ai'::aclitem::text
+----
+aclitem:_aclitem | aclitem:_aclitem | text:text
+{=r/slt_ai,slt_ai=arw/slt_ai} | {=r/slt_ai} | =r/slt_ai
+
+statement error 42704 role "slt_nope" does not exist
+SELECT 'slt_nope=r/slt_ai'::aclitem
+
+statement error 42704 role "slt_nope" does not exist
+SELECT '=r/slt_nope'::aclitem
+
+statement error 22P02 unrecognized key word: "slt_ai"
+SELECT 'slt_ai'::aclitem
+
+statement error 22P02 invalid mode character: must be one of "arwdDxtXUCTcsAm"
+SELECT 'slt_ai=q/slt_ai'::aclitem
+
+statement error 22P02 a name must follow the "/" sign
+SELECT 'slt_ai=r/'::aclitem
+
+statement error 22P02 extra garbage at the end of the ACL specification
+SELECT 'slt_ai=r/slt_ai x'::aclitem
+
+statement error 42704 role "user" does not exist
+SELECT 'user =r/slt_ai'::aclitem
+
+query
+SELECT '=ar/slt_ai'::aclitem = '=ra/slt_ai'::aclitem, '{=r/slt_ai}'::aclitem[] = '{=w/slt_ai}'::aclitem[]
+----
+?column?:bool | ?column?:bool
+t | f
+
+statement error 42883 operator does not exist: aclitem < aclitem
+SELECT '=r/slt_ai'::aclitem < '=r/slt_ai'::aclitem
+
+statement error 42883 operator does not exist: aclitem <> aclitem
+SELECT '=r/slt_ai'::aclitem <> '=r/slt_ai'::aclitem
+
+query
+SELECT '{=r/slt_ai,slt_ai=ar*w/slt_ai}'::aclitem[] @> 'slt_ai=r*w/slt_ai'::aclitem, '{=r/slt_ai}'::aclitem[] @> '=w/slt_ai'::aclitem, aclcontains('{=r/slt_ai}', '=r/slt_ai')
+----
+?column?:bool | ?column?:bool | aclcontains:bool
+t | f | t
+
+query
+SELECT grantor::regrole, grantee::regrole, privilege_type, is_grantable FROM aclexplode('{=r/slt_ai,slt_ai=ar*wX/slt_ai}'::aclitem[])
+----
+grantor:regrole | grantee:regrole | privilege_type:text | is_grantable:bool
+slt_ai | - | SELECT | f
+slt_ai | slt_ai | INSERT | f
+slt_ai | slt_ai | SELECT | t
+slt_ai | slt_ai | UPDATE | f
+slt_ai | slt_ai | EXECUTE | f
+
+query
+SELECT k, acldefault(k::"char", 'slt_ai'::regrole) FROM unnest('{c,r,s,d,f,l,L,n,p,t,F,S,T}'::text[]) k
+----
+k:text | acldefault:_aclitem
+c | {}
+r | {slt_ai=arwdDxtm/slt_ai}
+s | {slt_ai=rwU/slt_ai}
+d | {=Tc/slt_ai,slt_ai=CTc/slt_ai}
+f | {=X/slt_ai,slt_ai=X/slt_ai}
+l | {=U/slt_ai,slt_ai=U/slt_ai}
+L | {slt_ai=rw/slt_ai}
+n | {slt_ai=UC/slt_ai}
+p | {slt_ai=sA/slt_ai}
+t | {slt_ai=C/slt_ai}
+F | {slt_ai=U/slt_ai}
+S | {slt_ai=U/slt_ai}
+T | {=U/slt_ai,slt_ai=U/slt_ai}
+
+statement error XX000 unrecognized object type abbreviation: Z
+SELECT acldefault('Z', 'slt_ai'::regrole)
+
+query
+SELECT makeaclitem('slt_ai'::regrole, 'slt_ai'::regrole, 'select, INSERT', true), makeaclitem(0, 'slt_ai'::regrole, 'execute', false)
+----
+makeaclitem:aclitem | makeaclitem:aclitem
+slt_ai=a*r*/slt_ai | =X/slt_ai
+
+statement error 22023 unrecognized privilege type: "nope"
+SELECT makeaclitem(0, 'slt_ai'::regrole, 'nope', false)
+
+query
+SELECT oid, typname, typlen, typarray, typinput, typoutput FROM pg_type WHERE typname = 'aclitem'
+----
+oid:oid | typname:name | typlen:int2 | typarray:oid | typinput:regproc | typoutput:regproc
+1033 | aclitem | 16 | 1034 | aclitemin | aclitemout
+
+query
+SELECT (SELECT pg_typeof(max(relacl::text)::aclitem[]) FROM pg_class WHERE false), (SELECT pg_typeof(relacl) FROM pg_class LIMIT 1), (SELECT pg_typeof(typacl) FROM pg_type LIMIT 1), (SELECT pg_typeof(nspacl[1]) FROM pg_namespace LIMIT 1)
+----
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+aclitem[] | aclitem[] | aclitem[] | aclitem
+
+statement ok
+CREATE TABLE slt_ai_t (a int)
+
+statement ok
+GRANT SELECT, UPDATE ON slt_ai_t TO slt_ai WITH GRANT OPTION
+
+query
+SELECT x.privilege_type, x.is_grantable FROM pg_class c, aclexplode(c.relacl) x WHERE c.oid = 'slt_ai_t'::regclass AND x.grantee = 'slt_ai'::regrole ORDER BY 1
+----
+privilege_type:text | is_grantable:bool
+SELECT | t
+UPDATE | t
+
+query
+SELECT (aclexplode(coalesce(relacl, acldefault('r', relowner)))).privilege_type FROM pg_class WHERE oid = 'slt_ai_t'::regclass ORDER BY 1
+----
+privilege_type:text
+DELETE
+INSERT
+MAINTAIN
+REFERENCES
+SELECT
+SELECT
+TRIGGER
+TRUNCATE
+UPDATE
+UPDATE
+
+query
+SELECT (aclexplode('{slt_ai=ar*/slt_ai}'::aclitem[])).grantee::regrole, ((aclexplode('{slt_ai=ar*/slt_ai}'::aclitem[]))).is_grantable
+----
+grantee:regrole | is_grantable:bool
+slt_ai | f
+slt_ai | t
+
+query
+SELECT pg_get_acl('pg_class'::regclass, 'slt_ai_t'::regclass, 0) = relacl FROM pg_class WHERE oid = 'slt_ai_t'::regclass
+----
+?column?:bool
+t
+
+statement ok
+DROP TABLE slt_ai_t
+
+statement ok
+DROP ROLE slt_ai, "slt ""q"

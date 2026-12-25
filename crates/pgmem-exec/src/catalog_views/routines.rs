@@ -140,11 +140,7 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("proretset", boolean(f.returns_set())),
                 ("provolatile", ch(f.volatility)),
                 ("proparallel", ch(f.parallel)),
-                (
-                    "proacl",
-                    crate::roles::acl_items(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid), f.oid, false)
-                        .map_or(Value::Null, |items| Value::Array(items.into_iter().map(Value::Text).collect())),
-                ),
+                ("proacl", crate::roles::acl_value(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid))),
                 (
                     "proconfig",
                     if f.config.is_empty() { Value::Null } else { Value::Array(f.config.iter().cloned().map(Value::Text).collect()) },

@@ -277,9 +277,9 @@ pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
     if *t == Type::Bpchar { bpchar_comparison(op) } else { comparison(op) }
 }
 
-fn comparable(t: &Type) -> bool {
-    // json has no equality or ordering operators (jsonb does).
-    !matches!(t, Type::Unknown | Type::Json)
+fn comparable(t: &Type, op: &str) -> bool {
+    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone.
+    !matches!(t, Type::Unknown | Type::Json) && (*t != Type::AclItem || op == "=")
 }
 
 /// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
@@ -497,7 +497,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             return res(func, l.clone(), r.clone(), Bool);
         }
         if let Some(t) = common_type(l, r)
-            && comparable(&t)
+            && comparable(&t, op)
         {
             let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
             return res(func, t.clone(), t, Bool);

@@ -181,6 +181,8 @@ fn builtin_type(ty: &Type) -> bool {
         Type::Array(t) => builtin_type(t),
         Type::Range(o) | Type::Multirange(o) => pgmem_types::range::entry(*o).is_some(),
         Type::Unknown
+        // Names roles.
+        | Type::AclItem
         | Type::Tid
         | Type::Xid
         | Type::Cid
