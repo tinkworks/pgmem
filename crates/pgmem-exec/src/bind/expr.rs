@@ -1,6 +1,6 @@
 //! Expression binding.
 
-use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_type_name, window_misuse};
+use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
@@ -220,7 +220,8 @@ pub fn output_name(e: &ir::Expr) -> String {
 /// a CASE, another cast) is named after its target type (strength 1).
 fn figure_colname(e: &ir::Expr) -> Option<(String, u8)> {
     match e {
-        ir::Expr::Column(parts) => parts.last().filter(|p| p.as_str() != "*").map(|p| (p.clone(), 2)),
+        // `t.*` as a value is named after `t`.
+        ir::Expr::Column(parts) => parts.iter().rfind(|p| p.as_str() != "*").map(|p| (p.clone(), 2)),
         // SQL/JSON constructs bound as internal functions keep their SQL names.
         ir::Expr::Function(f) if f.name.base() == "__pgmem_is_json" => None,
         ir::Expr::Function(f) if f.name.base().starts_with("__pgmem_json_") => {
@@ -1108,7 +1109,7 @@ impl Binder<'_> {
     }
 
     fn bind_cast(&self, expr: &ir::Expr, ty: &ir::TypeName, ctx: &Ctx) -> SqlResult<Bound> {
-        let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+        let (t, typmod) = resolve_cast_type(self.catalog, ty)?;
         if let ir::Expr::Array(items) = expr
             && items.is_empty()
             && matches!(t, Type::Array(_))

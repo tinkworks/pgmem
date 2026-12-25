@@ -6,7 +6,7 @@
 
 use super::pg;
 use super::query::Query;
-use crate::bind::resolve_type_name;
+use crate::bind::{resolve_cast_type, resolve_type_name};
 use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::{Numeric, Type, text};
@@ -691,7 +691,7 @@ impl Analyzer<'_> {
     }
 
     fn cast(&mut self, expr: &ir::Expr, ty: &ir::TypeName) -> Node {
-        let Ok((t, typmod)) = resolve_type_name(self.catalog, ty) else {
+        let Ok((t, typmod)) = resolve_cast_type(self.catalog, ty) else {
             let inner = self.expr(expr);
             let text = format!("({})::{}", super::print::expr_text(self.catalog, &inner), ty.name);
             return Node::Raw { text, ty: Type::Unknown };

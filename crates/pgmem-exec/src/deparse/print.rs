@@ -233,6 +233,27 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `get_rule_list_toplevel`.
+    fn list_toplevel(&mut self, items: &[Node], showimplicit: bool) {
+        for (i, n) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.expr_toplevel(n, showimplicit);
+        }
+    }
+
+    /// `get_rule_expr_toplevel`: where `t.*` would be read as the item's columns, a whole row
+    /// prints with its type.
+    fn expr_toplevel(&mut self, n: &Node, showimplicit: bool) {
+        self.expr(n, showimplicit);
+        if let Node::Var { name, ty, .. } = n
+            && name == super::WHOLE_ROW
+        {
+            self.push(&format!("::{}", format_type(ty, -1)));
+        }
+    }
+
     /// `get_rule_expr`.
     pub fn expr(&mut self, n: &Node, showimplicit: bool) {
         if super::out_of_stack() {
@@ -360,7 +381,7 @@ impl<'a> Printer<'a> {
         match n {
             Node::Row(items) => {
                 self.push("ROW(");
-                self.list(items, true);
+                self.list_toplevel(items, true);
                 self.push(")");
             }
             Node::SubLink { kind, test, op, query, .. } => self.sublink(*kind, test.as_deref(), op, query),
@@ -708,7 +729,7 @@ impl<'a> Printer<'a> {
                         if j > 0 {
                             self.push(",");
                         }
-                        self.expr(n, false);
+                        self.expr_toplevel(n, false);
                     }
                     self.push(")");
                 }
@@ -820,10 +841,8 @@ impl<'a> Printer<'a> {
             sep = ", ";
             let item = self.capture(|p| {
                 let attname = match &t.expr {
-                    // Without the type, `t.*` would be the item's columns.
-                    Node::Var { name, ty, .. } if name == super::WHOLE_ROW => {
-                        p.expr(&t.expr, false);
-                        p.push(&format!("::{}", format_type(ty, -1)));
+                    Node::Var { name, .. } if name == super::WHOLE_ROW => {
+                        p.expr_toplevel(&t.expr, false);
                         None
                     }
                     Node::Var { name, .. } => {

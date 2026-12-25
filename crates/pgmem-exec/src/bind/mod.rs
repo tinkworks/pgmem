@@ -767,6 +767,16 @@ pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult
     })
 }
 
+/// [`resolve_type_name`] for the target of a cast, which can also be `record` (view definitions
+/// print `s.*::record`). A column cannot have that type, so the other callers do not know it.
+pub fn resolve_cast_type(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
+    let builtin = matches!(t.schema.as_deref(), None | Some("pg_catalog")) && t.name == "record" && t.modifiers.is_empty();
+    if !builtin {
+        return resolve_type_name(catalog, t);
+    }
+    Ok((if t.array_dims > 0 { Type::array_of(Type::Record) } else { Type::Record }, -1))
+}
+
 fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
     let builtin = match t.schema.as_deref() {
         None | Some("pg_catalog") => Type::from_sql_name(&t.name),

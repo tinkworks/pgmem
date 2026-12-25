@@ -311,6 +311,12 @@ fn a_view_over_a_function_prints_its_columns() {
         ("SELECT u AS w, u.q FROM typed() u ORDER BY u", "typed() u(p, q)\n  ORDER BY u.*", "w,q"),
         ("SELECT t FROM item t WHERE t = t ORDER BY t.id", "SELECT t.*::item AS t\n   FROM item t\n  WHERE (t.* = t.*)", "t"),
         ("SELECT ROW(1, 'k')::wide AS r", "ROW((1)::bigint, 'k'::character varying(3))::wide AS r", "r"),
+        // Where `t.*` would be the item's columns, the whole row has its type.
+        ("SELECT id FROM item t WHERE (t, 1) IS NOT NULL", "WHERE (ROW(t.*::item, 1) IS NOT NULL)", "id"),
+        ("SELECT t.id, x.a FROM item t, LATERAL (VALUES (t, 1)) x(a, b)", "( VALUES (t.*::item,1)) x(a, b)", "id,a"),
+        ("SELECT count(q.s) AS n FROM (SELECT s FROM (SELECT 1 AS a, 2 AS b) s) q", "SELECT s.*::record AS s", "n"),
+        ("WITH c AS (SELECT 1 AS a) SELECT count(q.c) AS n FROM (SELECT c FROM c) q", "SELECT c.*::record AS c", "n"),
+        ("SELECT count(q.f) AS n FROM (SELECT f FROM two(1) f) q", "SELECT f.*::record AS f", "n"),
     ];
     let columns = "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = ";
     for (query, from, names) in cases {
@@ -337,6 +343,21 @@ fn a_whole_row_with_a_star() {
     // As a select item it is still the columns.
     assert_eq!(rows(&mut c, "SELECT t.*, t.id FROM item t ORDER BY id"), ["1|a|1", "2|NULL|2"]);
     expect_code(c.simple_query("SELECT count(nope.*) FROM item t"), "42P01");
+    // It is the row even where a column has the table's name, and is named after the table.
+    c.batch_execute("CREATE TABLE tag (tag text, n int); INSERT INTO tag VALUES (NULL, 1)").expect("setup");
+    assert_eq!(rows(&mut c, "SELECT tag.* IS NULL, tag.*::text, tag.* = tag.* FROM tag"), ["f|(,1)|t"]);
+    let named = c.prepare("SELECT x.*::text, x.*::record FROM tag x").expect("prepare");
+    assert_eq!(named.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["x", "x"]);
+}
+
+#[test]
+fn a_cast_to_record() {
+    let (_db, mut c) = setup();
+    assert_eq!(
+        rows(&mut c, "SELECT ROW(1, 'a')::record, NULL::pg_catalog.record, ARRAY[ROW(1, 2)]::record[]"),
+        [r#"(1,a)|NULL|{"(1,2)"}"#]
+    );
+    expect_code(c.simple_query("SELECT 1::record"), "42846");
 }
 
 /// A function's NULL composite is a row of NULLs as the item's whole row; the empty side of an
