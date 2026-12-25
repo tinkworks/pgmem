@@ -180,6 +180,8 @@ fn builtin_type(ty: &Type) -> bool {
         | Type::MacAddr8 => true,
         Type::Array(t) | Type::Range(t) | Type::Multirange(t) => builtin_type(t),
         Type::Unknown
+        // Names roles.
+        | Type::AclItem
         | Type::Tid
         | Type::Xid
         | Type::Cid

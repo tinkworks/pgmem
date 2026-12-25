@@ -64,13 +64,16 @@ impl GrantObject {
     }
 }
 
-/// One grantee's privileges on one object. `grantee` "" is PUBLIC.
+/// One grantee's privileges on one object. `grantee` "" is PUBLIC. An object with no entry has
+/// a NULL ACL (its hard-wired default privileges); GRANT and REVOKE first write those defaults
+/// out. An entry for PUBLIC with no privileges is all that is left of an ACL that REVOKE
+/// emptied (`{}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub object: GrantObject,
     pub grantee: String,
     pub grantor: String,
-    /// Privilege letters (`aclitem` codes): r a w d D x t X U C c T m.
+    /// Privilege letters (`aclitem` codes): a r w d D x t X U C T c m.
     pub privileges: Vec<char>,
     /// Privileges held WITH GRANT OPTION.
     pub grantable: Vec<char>,
@@ -86,7 +89,7 @@ pub struct DefaultItem {
 
 /// One `pg_default_acl` entry: what `ALTER DEFAULT PRIVILEGES FOR ROLE role [IN SCHEMA s]`
 /// grants on new objects of `kind` (`r` tables, `S` sequences, `f` functions, `T` types,
-/// `n` schemas). A global entry (no schema) starts from the hard-wired defaults.
+/// `n` schemas, `d` the database). A global entry (no schema) starts from the hard-wired defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefaultPrivilege {
     pub role: String,
@@ -103,14 +106,16 @@ impl DefaultPrivilege {
             'f' => ("X", "X"),
             'T' => ("U", "U"),
             'n' => ("UC", ""),
+            'd' => ("CTc", "Tc"),
             _ => ("arwdDxtm", ""),
         };
         let item =
             |grantee: &str, p: &str| DefaultItem { grantee: grantee.to_owned(), privileges: p.chars().collect(), grantable: Vec::new() };
-        let mut items = vec![item(owner, own)];
+        let mut items = Vec::new();
         if !public.is_empty() {
             items.push(item("", public));
         }
+        items.push(item(owner, own));
         items
     }
 
@@ -268,8 +273,11 @@ impl Catalog {
             if g.grantee == old {
                 new.clone_into(&mut g.grantee);
             }
+            if g.grantor == old {
+                new.clone_into(&mut g.grantor);
+            }
         }
-        for o in self.owners.values_mut() {
+        for o in self.owners.values_mut().chain(self.schemas.values_mut().map(|s| &mut s.owner)) {
             if o == old {
                 new.clone_into(o);
             }
@@ -315,9 +323,46 @@ impl Catalog {
         &self.grants
     }
 
-    /// Adds privileges for a grantee on an object (merging with what it has).
+    /// Whether `object` has an ACL of its own (a non-NULL `relacl`, `proacl`, ...).
+    pub fn has_acl(&self, object: &GrantObject) -> bool {
+        self.grants.iter().any(|g| g.object == *object)
+    }
+
+    /// The entries of `object`'s ACL, in order: none for a NULL ACL and for an emptied one.
+    pub fn acl(&self, object: &GrantObject) -> impl Iterator<Item = &Grant> {
+        self.grants.iter().filter(move |g| g.object == *object && !g.privileges.is_empty())
+    }
+
+    /// Replaces `object`'s ACL with `items`, granted by `grantor` (no items: an empty ACL).
+    pub fn set_acl(&mut self, object: &GrantObject, grantor: &str, items: Vec<DefaultItem>) {
+        self.grants.retain(|g| g.object != *object);
+        self.grants.extend(items.into_iter().map(|x| Grant {
+            object: object.clone(),
+            grantee: x.grantee,
+            grantor: grantor.to_owned(),
+            privileges: x.privileges,
+            grantable: x.grantable,
+        }));
+        self.keep_empty_acl(object, grantor);
+    }
+
+    /// Records that an ACL left without entries is empty, not NULL.
+    fn keep_empty_acl(&mut self, object: &GrantObject, grantor: &str) {
+        if !self.has_acl(object) {
+            self.grants.push(Grant {
+                object: object.clone(),
+                grantee: String::new(),
+                grantor: grantor.to_owned(),
+                privileges: Vec::new(),
+                grantable: Vec::new(),
+            });
+        }
+    }
+
+    /// Adds privileges for a grantee on an object (merging with what the grantor gave it).
     pub fn grant(&mut self, object: GrantObject, grantee: &str, grantor: &str, privileges: &[char], grantable: bool) {
-        let entry = match self.grants.iter_mut().find(|g| g.object == object && g.grantee == grantee) {
+        self.grants.retain(|g| g.object != object || !g.privileges.is_empty());
+        let entry = match self.grants.iter_mut().find(|g| g.object == object && g.grantee == grantee && g.grantor == grantor) {
             Some(g) => g,
             None => {
                 self.grants.push(Grant {
@@ -340,18 +385,60 @@ impl Catalog {
         }
     }
 
-    /// Removes privileges (or just their grant option).
+    /// Removes privileges (or just their grant option). A column's ACL left without entries is
+    /// NULL again; any other object's is empty.
     pub fn revoke(&mut self, object: &GrantObject, grantee: &str, privileges: &[char], grant_option_only: bool) {
+        let Some(grantor) = self.grants.iter().find(|g| g.object == *object).map(|g| g.grantor.clone()) else { return };
         for g in self.grants.iter_mut().filter(|g| g.object == *object && g.grantee == grantee) {
             g.grantable.retain(|p| !privileges.contains(p));
             if !grant_option_only {
                 g.privileges.retain(|p| !privileges.contains(p));
             }
         }
-        self.grants.retain(|g| !g.privileges.is_empty());
+        self.grants.retain(|g| g.object != *object || !g.privileges.is_empty());
+        if !matches!(object, GrantObject::Column(..)) {
+            self.keep_empty_acl(object, &grantor);
+        }
     }
 
-    /// Drops every grant on an object (when the object is dropped) or to a role.
+    /// Revokes everything granted to `role` (`DROP OWNED`).
+    pub fn revoke_all_from(&mut self, role: &str) {
+        let held: Vec<(GrantObject, Vec<char>)> =
+            self.grants.iter().filter(|g| g.grantee == role).map(|g| (g.object.clone(), g.privileges.clone())).collect();
+        for (object, privileges) in held {
+            self.revoke(&object, role, &privileges, false);
+        }
+    }
+
+    /// Rewrites the ACLs of the objects `on` accepts for a change of owner (`aclnewowner`): the
+    /// new owner takes the old one's place as grantor and grantee, and entries that become the
+    /// same grantee's from the same grantor merge.
+    pub fn change_acl_owner(&mut self, on: impl Fn(&GrantObject) -> bool, old: &str, new: &str) {
+        let mut out: Vec<Grant> = Vec::with_capacity(self.grants.len());
+        for mut g in std::mem::take(&mut self.grants) {
+            if on(&g.object) {
+                for name in [&mut g.grantee, &mut g.grantor] {
+                    if name == old {
+                        new.clone_into(name);
+                    }
+                }
+                if let Some(same) = out.iter_mut().find(|x| x.object == g.object && x.grantee == g.grantee && x.grantor == g.grantor) {
+                    for (to, from) in [(&mut same.privileges, &g.privileges), (&mut same.grantable, &g.grantable)] {
+                        for p in from {
+                            if !to.contains(p) {
+                                to.push(*p);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            out.push(g);
+        }
+        self.grants = out;
+    }
+
+    /// Drops every grant on an object (when the object is dropped).
     pub fn drop_grants(&mut self, f: impl Fn(&Grant) -> bool) {
         self.grants.retain(|g| !f(g));
     }
@@ -398,7 +485,14 @@ impl Catalog {
         }
     }
 
-    /// Objects owned by `role`, by OID.
+    /// Changes a schema's owner (`pg_namespace.nspowner`); its ACL is the caller's to change.
+    pub fn set_schema_owner(&mut self, schema: &str, owner: &str) {
+        if let Some(s) = self.schemas.get_mut(schema) {
+            owner.clone_into(&mut s.owner);
+        }
+    }
+
+    /// Objects other than schemas owned by `role`, by OID.
     pub fn owned_by(&self, role: &str) -> Vec<Oid> {
         self.owners.iter().filter(|(_, o)| *o == role).map(|(k, _)| *k).collect()
     }

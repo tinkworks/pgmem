@@ -121,6 +121,7 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Interval => parse_interval(s).map(Value::Interval),
         Type::Jsonb => Jsonb::parse(s).map(Value::Jsonb),
         Type::JsonPath => crate::jsonpath::normalize(s).map(Value::Text),
+        Type::AclItem => crate::acl::AclItem::parse(s).map(|i| Value::Text(i.to_string())),
         Type::Array(elem) => parse_bounded_array(s, elem),
         Type::Enum(oid) => crate::usertype::parse_enum(s, *oid),
         Type::Composite(oid) => crate::usertype::parse_record(s, *oid),

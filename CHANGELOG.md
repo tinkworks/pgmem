@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Default privileges, ownership and ACLs of functions, types and schemas follow PostgreSQL (#201):
+  - `ALTER DEFAULT PRIVILEGES` for functions, routines, types and schemas applies to the objects created afterwards. It was only stored. Privileges the owner revoked from itself are applied too, for every kind of object, and an owner without a privilege is refused.
+  - `pg_type.typacl` / `typowner` and `pg_namespace.nspacl` / `nspowner` show the real ACL and owner. An ACL that `REVOKE` emptied is `{}`, not NULL. The `public` schema has the ACL `initdb` gives it; one created again after `DROP SCHEMA public` does not.
+  - `USAGE` on types is enforced where an object is created with the type (42501 `permission denied for type t`). `REVOKE ... ON TYPE ... FROM PUBLIC` takes effect, and `GRANT ... ON TYPE` accepts row types and builtin types, and refuses array types (0LP01). `GRANT ... ON DOMAIN` refuses other types (42809). `has_type_privilege` exists.
+  - `OWNER TO` and `REASSIGN OWNED` rewrite the ACL for the new owner, and a table's sequences follow its owner. `REASSIGN OWNED`, `DROP OWNED` and the DETAIL of `DROP ROLE` cover types and schemas.
+  - A superuser's `GRANT` on another role's object is recorded as made by the owner.
+- The `aclitem` type exists: `relacl` and the other ACL columns are `aclitem[]` instead of `text[]`, with its input, `=`, `@>`, `aclexplode`, `acldefault`, `makeaclitem`, `aclcontains` and `pg_get_acl` (#201). As in PostgreSQL it has no binary format, so a driver that asks for binary results needs a cast to text.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
   - `MERGE INTO parent` matches, updates and deletes the children's rows, under each child's constraints, generated columns and row triggers. It saw only the parent's own rows, so it inserted rows a child already had. `MERGE INTO ONLY` leaves the children out.
   - `UPDATE` and `DELETE` through an updatable view of a parent reach its children, unless the view reads `FROM ONLY`.

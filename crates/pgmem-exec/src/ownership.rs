@@ -116,6 +116,23 @@ impl Checker<'_> {
         Ok(())
     }
 
+    /// USAGE on a type a new object uses (an array's element type). A name that resolves to no
+    /// type passes: the statement reports it.
+    fn type_privilege(&self, t: &ir::TypeName) -> SqlResult<()> {
+        crate::bind::resolve_type_name(self.catalog, t).map_or(Ok(()), |(ty, _)| self.resolved_type_privilege(&ty))
+    }
+
+    fn resolved_type_privilege(&self, ty: &pgmem_types::Type) -> SqlResult<()> {
+        let elem = match ty {
+            pgmem_types::Type::Array(e) => e,
+            other => other,
+        };
+        if has_privilege(self.catalog, self.env, &self.role, &GrantObject::Type(elem.oid()), 'U') {
+            return Ok(());
+        }
+        Err(denied("type", &self.type_display(elem)))
+    }
+
     /// CREATE on `schema` (`pg_namespace_aclcheck(ACL_CREATE)`); temporary schemas need none.
     fn schema_create(&self, schema: &str) -> SqlResult<()> {
         if self.catalog.schema(schema).is_some()
@@ -241,6 +258,16 @@ impl Checker<'_> {
     }
 }
 
+/// USAGE on the types of the columns a view or CREATE TABLE AS gets from its query.
+pub(crate) fn check_column_types(catalog: &Catalog, env: &SessionEnv, columns: &[crate::plan::OutCol]) -> SqlResult<()> {
+    let role = current_role(env);
+    if is_superuser(catalog, env, &role) {
+        return Ok(());
+    }
+    let ck = Checker { catalog, env, role };
+    columns.iter().try_for_each(|c| ck.resolved_type_privilege(&c.ty))
+}
+
 /// Checks the current role may run DDL statement `stmt` (a no-op for other statements and
 /// for superusers). Objects that do not exist pass: the statement reports them.
 pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -> SqlResult<()> {
@@ -271,10 +298,27 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             Ok(())
         }
         Statement::AlterFunction { name, types, kind, actions } => check_alter_function(&ck, name, types.as_deref(), *kind, actions),
-        Statement::CreateFunction(cf) => ck.create_in(&cf.name),
+        Statement::CreateFunction(cf) => {
+            ck.create_in(&cf.name)?;
+            let returned: Vec<&ir::TypeName> = match &cf.returns {
+                None => Vec::new(),
+                Some(ir::FunctionReturns::Type(t) | ir::FunctionReturns::SetOf(t)) => vec![t],
+                Some(ir::FunctionReturns::Table(columns)) => columns.iter().map(|(_, t)| t).collect(),
+            };
+            cf.args.iter().map(|a| &a.ty).chain(returned).try_for_each(|t| ck.type_privilege(t))
+        }
         Statement::CreateSequence(cs) => ck.create_in(&cs.name),
-        Statement::CreateType(ct) => ck.create_in(&ct.name),
-        Statement::CreateDomain(cd) => ck.create_in(&cd.name),
+        Statement::CreateType(ct) => {
+            ck.create_in(&ct.name)?;
+            match &ct.kind {
+                ir::CreateTypeKind::Enum(_) => Ok(()),
+                ir::CreateTypeKind::Composite(fields) => fields.iter().try_for_each(|(_, t, _)| ck.type_privilege(t)),
+            }
+        }
+        Statement::CreateDomain(cd) => {
+            ck.create_in(&cd.name)?;
+            ck.type_privilege(&cd.ty)
+        }
         Statement::CreateSchema(_) => ck.database_create(),
         Statement::CreateView(cv) => {
             ck.create_in(&cv.name)?;
@@ -296,7 +340,7 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             if let Some((parent, _)) = &ct.options.partition_of {
                 ck.relation_named(parent, Label::Kind, |_| true)?;
             }
-            Ok(())
+            ct.columns.iter().try_for_each(|c| ck.type_privilege(&c.ty))
         }
         Statement::AlterTable(at) => check_alter_table(&ck, at),
         // CREATE CAST checks ownership after resolving types and rejecting pseudo-types, in
@@ -533,6 +577,8 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
     if let Some(table) = ck.catalog.table_by_oid(rel.oid()) {
         for action in &at.actions {
             match action {
+                ir::AlterTableAction::AddColumn { column, .. } => ck.type_privilege(&column.ty)?,
+                ir::AlterTableAction::AlterType { ty, .. } => ck.type_privilege(ty)?,
                 ir::AlterTableAction::Inherit(name) => {
                     if ck.catalog.partition_of(table.oid).is_some() {
                         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));

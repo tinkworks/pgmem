@@ -194,7 +194,7 @@ and what comes next. Updated with every PR.
   GROUP, memberships (`IN ROLE`, `GRANT role TO`, REVOKE) with `pg_has_role`; GRANT / REVOKE
   (ALL or listed privileges, WITH GRANT OPTION, GRANT OPTION FOR) on tables, sequences, schemas,
   functions, types, `ALL TABLES / SEQUENCES / FUNCTIONS IN SCHEMA`, PUBLIC; `ALTER DEFAULT
-  PRIVILEGES`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
+  PRIVILEGES` (applied to new tables, sequences, functions, types and schemas); `aclitem`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
   AUTHORIZATION with `current_user`; privileges enforced for non-superusers (42501) on SELECT /
   INSERT / UPDATE / DELETE / TRUNCATE; `has_table_privilege`, `has_schema_privilege`,
   `has_sequence_privilege`; DROP ROLE dependency errors (2BP01); `pg_roles`, `pg_authid`,

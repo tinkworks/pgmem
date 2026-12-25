@@ -93,6 +93,9 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<Vec<u8>> {
             }
             _ => return Err(mismatch()),
         },
+        Type::AclItem => {
+            return Err(SqlError::undefined_function("no binary output function available for type aclitem"));
+        }
         Type::JsonPath => {
             let mut out = vec![1u8];
             out.extend_from_slice(crate::text::encode(v, ty)?.as_bytes());
@@ -377,6 +380,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
             let text = std::str::from_utf8(rest).map_err(|_| bad(ty, "invalid UTF-8"))?;
             Value::Jsonb(Jsonb::parse(text)?)
         }
+        Type::AclItem => return Err(SqlError::undefined_function("no binary input function available for type aclitem")),
         Type::JsonPath => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {

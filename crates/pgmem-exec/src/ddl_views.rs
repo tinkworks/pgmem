@@ -15,8 +15,10 @@ fn tag(t: &str) -> QueryResult {
 
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
-pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
+pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, env: &SessionEnv) -> SqlResult<QueryResult> {
     let mut def = bind::bind_create_view(binder, cv)?;
+    let top = Level::new(Scope::default());
+    crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
     let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
@@ -99,6 +101,7 @@ fn create_from_query(
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(query, &Ctx::new(&top))?;
     let columns = query_columns(names, &bound.columns)?;
+    crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = matview

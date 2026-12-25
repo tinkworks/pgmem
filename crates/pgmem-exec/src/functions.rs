@@ -228,10 +228,10 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
-    // A new function is owned by the role that creates it.
-    let role = crate::roles::current_role(env);
-    if new && role != env.user {
-        txn.catalog_mut().set_owner(oid, Some(&role));
+    // A new function is owned by the role that creates it and gets its default privileges.
+    if new {
+        crate::roles::own_new(txn, env, oid);
+        crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Function(oid), Some(&schema), 'f');
     }
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
 }

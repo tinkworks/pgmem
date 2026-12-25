@@ -26,7 +26,7 @@ fn message(tag: &str, severity: &'static str, text: String) -> QueryResult {
 
 /// Types without a default btree operator class cannot be used in statistics.
 fn has_btree_opclass(t: &Type) -> bool {
-    !matches!(t.base(), Type::Json | Type::JsonPath)
+    !matches!(t.base(), Type::Json | Type::JsonPath | Type::AclItem)
 }
 
 /// Resolves a statistics object name (qualified, or through the search path).

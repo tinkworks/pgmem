@@ -12,6 +12,10 @@ fn rows(c: &mut postgres::Client, sql: &str) -> Vec<Vec<String>> {
     texts(c, sql).into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into()).replace(&me, "ME")).collect()).collect()
 }
 
+fn detail(e: &postgres::Error) -> String {
+    e.as_db_error().and_then(|d| d.detail()).unwrap_or_default().to_owned()
+}
+
 fn cleanup(c: &mut postgres::Client) {
     for r in ["itr_a", "\"ITR b-2\"", "itr_c"] {
         let _ = c.batch_execute(&format!("DROP OWNED BY {r}"));
@@ -159,6 +163,82 @@ fn default_acl_is_applied_to_new_objects() {
         ]
     );
     cleanup(&mut c);
+}
+
+/// Default privileges on functions, types and schemas, and an owner's own revoked ones, reach
+/// new objects, and the owners show in the catalogs (#201). The corpus has the details
+/// (`conformance/catalog/default_privileges.slt`).
+#[test]
+fn default_acl_is_applied_to_functions_types_and_schemas() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    cleanup(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_a; CREATE ROLE itr_c; CREATE SCHEMA itr_s AUTHORIZATION itr_a; GRANT USAGE ON SCHEMA itr_s TO itr_c;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE USAGE ON TYPES FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a REVOKE INSERT ON TABLES FROM itr_a;
+         SET ROLE itr_a;
+         CREATE FUNCTION itr_s.f() RETURNS int LANGUAGE sql AS 'select 1';
+         CREATE TYPE itr_s.e AS ENUM ('x');
+         CREATE TABLE itr_s.t (a int);
+         CREATE TYPE itr_s.before AS (a int);
+         RESET ROLE",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT p.proowner::regrole, p.proacl, t.typowner::regrole, t.typacl, n.nspowner::regrole, n.nspacl
+             FROM pg_proc p, pg_type t, pg_namespace n WHERE p.proname = 'f' AND p.pronamespace = n.oid
+             AND t.typname = 'e' AND t.typnamespace = n.oid AND n.nspname = 'itr_s'"
+        ),
+        [["itr_a", "{itr_a=X/itr_a}", "itr_a", "{itr_a=U/itr_a}", "itr_a", "{itr_a=UC/itr_a,itr_c=U/itr_a}"]]
+    );
+    for (role, sql, message_text) in [
+        ("itr_c", "SELECT itr_s.f()", "permission denied for function f"),
+        ("itr_c", "CREATE TEMP TABLE x (a itr_s.e)", "permission denied for type itr_s.e"),
+        ("itr_a", "INSERT INTO itr_s.t VALUES (1)", "permission denied for table t"),
+    ] {
+        c.batch_execute(&format!("SET ROLE {role}")).expect("set role");
+        let e = expect_code(c.batch_execute(sql), "42501");
+        assert_eq!(message(&e), message_text, "{sql}");
+    }
+    c.batch_execute("RESET ROLE; GRANT USAGE ON TYPE itr_s.e TO itr_c").expect("grant");
+    c.batch_execute("SET ROLE itr_c; CREATE TEMP TABLE x (a itr_s.e); DROP TABLE x; RESET ROLE").expect("granted type");
+    // The owner's own ACL entries are not dependencies; its types and schemas are.
+    let e = expect_code(c.batch_execute("DROP ROLE itr_c"), "2BP01");
+    assert_eq!(detail(&e), "privileges for schema itr_s\nprivileges for type itr_s.e");
+    c.batch_execute(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT USAGE ON TYPES TO PUBLIC;
+         ALTER DEFAULT PRIVILEGES FOR ROLE itr_a GRANT INSERT ON TABLES TO itr_a",
+    )
+    .expect("defaults again");
+    let e = expect_code(c.batch_execute("DROP ROLE itr_a"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "owner of schema itr_s\nowner of function itr_s.f()\nowner of type itr_s.e\nowner of table itr_s.t\nowner of type itr_s.before"
+    );
+    // DROP OWNED drops them, unless something it does not drop depends on them.
+    c.batch_execute("CREATE TABLE itr_s.other (a int)").expect("another owner's table");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop desired object(s) because other objects depend on them");
+    assert_eq!(detail(&e), "table itr_s.other depends on schema itr_s");
+    c.batch_execute("DROP OWNED BY itr_a CASCADE; DROP ROLE itr_a").expect("drop owned");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 'itr_s'"), [["0"]]);
+    cleanup(&mut c);
+}
+
+/// ACL columns are `aclitem[]` on the wire; the type has no binary format.
+#[test]
+fn aclitem_on_the_wire() {
+    let (_db, mut c) = setup();
+    let stmt = c.prepare("SELECT relacl, relacl[1] FROM pg_class").expect("prepare");
+    let oids: Vec<u32> = stmt.columns().iter().map(|col| col.type_().oid()).collect();
+    assert_eq!(oids, [1034, 1033]);
+    let e = expect_code(c.query("SELECT acldefault('n', 10)", &[]), "42883");
+    assert_eq!(message(&e), "no binary output function available for type aclitem");
 }
 
 #[test]

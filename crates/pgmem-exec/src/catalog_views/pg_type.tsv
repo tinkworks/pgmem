@@ -29,6 +29,8 @@
 1021	_float4	-1	f	b	A	f	700	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
 1022	_float8	-1	f	b	A	f	701	0	array_in	array_out	array_recv	array_send	-	-	d	x	0	array_subscript_handler	array_typanalyze
 1028	_oid	-1	f	b	A	f	26	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
+1033	aclitem	16	f	b	U	f	0	1034	aclitemin	aclitemout	-	-	-	-	d	p	0	-	-
+1034	_aclitem	-1	f	b	A	f	1033	0	array_in	array_out	array_recv	array_send	-	-	d	x	0	array_subscript_handler	array_typanalyze
 1042	bpchar	-1	f	b	S	f	0	1014	bpcharin	bpcharout	bpcharrecv	bpcharsend	bpchartypmodin	bpchartypmodout	i	x	100	-	-
 1043	varchar	-1	f	b	S	f	0	1015	varcharin	varcharout	varcharrecv	varcharsend	varchartypmodin	varchartypmodout	i	x	100	-	-
 1082	date	4	t	b	D	f	0	1182	date_in	date_out	date_recv	date_send	-	-	i	p	0	-	-

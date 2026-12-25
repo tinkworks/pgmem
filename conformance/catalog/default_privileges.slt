@@ -1,0 +1,375 @@
+# ALTER DEFAULT PRIVILEGES for functions, types and schemas applied to new objects; owners and
+# ACLs in pg_proc, pg_type and pg_namespace (#201).
+
+statement ok
+CREATE ROLE slt_dp_a
+
+statement ok
+CREATE ROLE slt_dp_b
+
+statement ok
+CREATE ROLE slt_dp_c
+
+statement ok
+CREATE SCHEMA slt_dp AUTHORIZATION slt_dp_a
+
+statement ok
+GRANT USAGE ON SCHEMA slt_dp TO slt_dp_c
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a IN SCHEMA slt_dp GRANT EXECUTE ON ROUTINES TO slt_dp_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a REVOKE USAGE ON TYPES FROM PUBLIC
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a GRANT USAGE ON TYPES TO slt_dp_b WITH GRANT OPTION
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a GRANT USAGE ON SCHEMAS TO slt_dp_b
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a REVOKE INSERT, DELETE ON TABLES FROM slt_dp_a
+
+statement ok
+SET ROLE slt_dp_a
+
+statement ok
+CREATE FUNCTION slt_dp.f() RETURNS int LANGUAGE sql AS 'select 1'
+
+statement ok
+CREATE PROCEDURE slt_dp.p() LANGUAGE sql AS 'select 1'
+
+statement ok
+CREATE TYPE slt_dp.e AS ENUM ('x')
+
+statement ok
+CREATE DOMAIN slt_dp.d AS int
+
+statement ok
+CREATE TYPE slt_dp.c AS (a int)
+
+statement ok
+CREATE TABLE slt_dp.t (a serial)
+
+statement ok
+CREATE VIEW slt_dp.v AS SELECT 1 AS x
+
+statement ok
+CREATE MATERIALIZED VIEW slt_dp.m AS SELECT 1 AS x
+
+statement ok
+CREATE TABLE slt_dp.tas AS SELECT 1 AS x
+
+statement error 42501 permission denied for table t
+INSERT INTO slt_dp.t DEFAULT VALUES
+
+query
+SELECT * FROM slt_dp.t
+----
+a:int4
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE SCHEMA slt_dp_new AUTHORIZATION slt_dp_a
+
+query
+SELECT nspname, nspowner::regrole, nspacl FROM pg_namespace WHERE nspname LIKE 'slt\_dp%' ORDER BY 1
+----
+nspname:name | nspowner:regrole | nspacl:_aclitem
+slt_dp | slt_dp_a | {slt_dp_a=UC/slt_dp_a,slt_dp_c=U/slt_dp_a}
+slt_dp_new | slt_dp_a | {slt_dp_a=UC/slt_dp_a,slt_dp_b=U/slt_dp_a}
+
+query
+SELECT nspacl FROM pg_namespace WHERE nspname = 'public'
+----
+nspacl:_aclitem
+{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+
+query
+SELECT proname, proowner::regrole, proacl FROM pg_proc WHERE pronamespace = 'slt_dp'::regnamespace ORDER BY 1
+----
+proname:name | proowner:regrole | proacl:_aclitem
+f | slt_dp_a | {slt_dp_a=X/slt_dp_a,slt_dp_b=X/slt_dp_a}
+p | slt_dp_a | {slt_dp_a=X/slt_dp_a,slt_dp_b=X/slt_dp_a}
+
+query
+SELECT typname, typowner::regrole, typacl FROM pg_type WHERE typnamespace = 'slt_dp'::regnamespace ORDER BY 1
+----
+typname:name | typowner:regrole | typacl:_aclitem
+_c | slt_dp_a | NULL
+_d | slt_dp_a | NULL
+_e | slt_dp_a | NULL
+_m | slt_dp_a | NULL
+_t | slt_dp_a | NULL
+_tas | slt_dp_a | NULL
+_v | slt_dp_a | NULL
+c | slt_dp_a | {slt_dp_a=U/slt_dp_a,slt_dp_b=U*/slt_dp_a}
+d | slt_dp_a | {slt_dp_a=U/slt_dp_a,slt_dp_b=U*/slt_dp_a}
+e | slt_dp_a | {slt_dp_a=U/slt_dp_a,slt_dp_b=U*/slt_dp_a}
+m | slt_dp_a | NULL
+t | slt_dp_a | NULL
+tas | slt_dp_a | NULL
+v | slt_dp_a | NULL
+
+query
+SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relnamespace = 'slt_dp'::regnamespace AND relkind IN ('r', 'v', 'm', 'S') ORDER BY 1
+----
+relname:name | relowner:regrole | relacl:_aclitem
+m | slt_dp_a | {slt_dp_a=rwDxtm/slt_dp_a}
+t | slt_dp_a | {slt_dp_a=rwDxtm/slt_dp_a}
+t_a_seq | slt_dp_a | NULL
+tas | slt_dp_a | {slt_dp_a=rwDxtm/slt_dp_a}
+v | slt_dp_a | {slt_dp_a=rwDxtm/slt_dp_a}
+
+query
+SELECT grantor, grantee, privilege_type, is_grantable FROM information_schema.table_privileges WHERE table_schema = 'slt_dp' AND table_name = 't' ORDER BY 3
+----
+grantor:name | grantee:name | privilege_type:varchar | is_grantable:varchar
+slt_dp_a | slt_dp_a | REFERENCES | YES
+slt_dp_a | slt_dp_a | SELECT | YES
+slt_dp_a | slt_dp_a | TRIGGER | YES
+slt_dp_a | slt_dp_a | TRUNCATE | YES
+slt_dp_a | slt_dp_a | UPDATE | YES
+
+query
+SELECT has_type_privilege('slt_dp_c', 'slt_dp.d', 'USAGE'), has_type_privilege('slt_dp_b', 'slt_dp.d', 'USAGE WITH GRANT OPTION'), has_type_privilege('slt_dp_b', 'slt_dp.d[]', 'usage'), has_type_privilege('slt_dp_c', 'int4', 'USAGE'), has_type_privilege('slt_dp_c', 999999::oid, 'USAGE')
+----
+has_type_privilege:bool | has_type_privilege:bool | has_type_privilege:bool | has_type_privilege:bool | has_type_privilege:bool
+f | t | t | t | NULL
+
+statement error 22023 unrecognized privilege type: "EXECUTE"
+SELECT has_type_privilege('slt_dp_c', 'slt_dp.d', 'EXECUTE')
+
+query
+SELECT has_schema_privilege('slt_dp_b', 'slt_dp_new', 'USAGE'), has_schema_privilege('slt_dp_c', 'slt_dp_new', 'USAGE'), has_function_privilege('slt_dp_b', 'slt_dp.f()', 'EXECUTE'), has_function_privilege('slt_dp_c', 'slt_dp.f()', 'EXECUTE')
+----
+has_schema_privilege:bool | has_schema_privilege:bool | has_function_privilege:bool | has_function_privilege:bool
+t | f | t | f
+
+statement ok
+SET ROLE slt_dp_c
+
+statement error 42501 permission denied for function f
+SELECT slt_dp.f()
+
+statement error 42501 permission denied for procedure p
+CALL slt_dp.p()
+
+query
+SELECT 'x'::slt_dp.e, 1::slt_dp.d
+----
+e:e | d:int4
+x | 1
+
+statement error 42501 permission denied for type slt_dp.e
+CREATE TEMP TABLE slt_dp_tmp (a slt_dp.e)
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE TEMP TABLE slt_dp_tmp (a slt_dp.d[])
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE TEMP TABLE slt_dp_tmp AS SELECT 1::slt_dp.d
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE VIEW pg_temp.slt_dp_v AS SELECT 1::slt_dp.d
+
+statement ok
+CREATE TEMP TABLE slt_dp_tmp (a int)
+
+statement error 42501 permission denied for type slt_dp.d
+ALTER TABLE slt_dp_tmp ADD b slt_dp.d
+
+statement error 42501 permission denied for type slt_dp.d
+ALTER TABLE slt_dp_tmp ALTER a TYPE slt_dp.d
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE DOMAIN pg_temp.slt_dp_dd AS slt_dp.d
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE TYPE pg_temp.slt_dp_cc AS (a slt_dp.d)
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE FUNCTION pg_temp.slt_dp_f(slt_dp.d) RETURNS int LANGUAGE sql AS 'select 1'
+
+statement error 42501 permission denied for type slt_dp.d
+CREATE FUNCTION pg_temp.slt_dp_f() RETURNS slt_dp.d LANGUAGE sql AS 'select 1::slt_dp.d'
+
+statement ok
+DROP TABLE slt_dp_tmp
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT USAGE ON TYPE slt_dp.d TO slt_dp_c
+
+statement ok
+REVOKE ALL ON TYPE slt_dp.e FROM slt_dp_a, slt_dp_b
+
+statement ok
+GRANT USAGE ON TYPE slt_dp.t TO slt_dp_c
+
+statement error 0LP01 cannot set privileges of array types
+GRANT USAGE ON TYPE slt_dp._e TO slt_dp_c
+
+statement error 42809 "slt_dp.e" is not a domain
+GRANT USAGE ON DOMAIN slt_dp.e TO slt_dp_c
+
+statement ok
+GRANT USAGE ON DOMAIN slt_dp.d TO slt_dp_c
+
+statement error 42704 type "slt_dp.nope" does not exist
+GRANT USAGE ON TYPE slt_dp.nope TO slt_dp_c
+
+statement ok
+GRANT CREATE ON SCHEMA slt_dp TO slt_dp_b WITH GRANT OPTION
+
+query
+SELECT typname, typacl FROM pg_type WHERE typnamespace = 'slt_dp'::regnamespace AND typname IN ('d', 'e', 't') ORDER BY 1
+----
+typname:name | typacl:_aclitem
+d | {slt_dp_a=U/slt_dp_a,slt_dp_b=U*/slt_dp_a,slt_dp_c=U/slt_dp_a}
+e | {}
+t | {=U/slt_dp_a,slt_dp_a=U/slt_dp_a,slt_dp_c=U/slt_dp_a}
+
+query
+SELECT nspacl FROM pg_namespace WHERE nspname = 'slt_dp'
+----
+nspacl:_aclitem
+{slt_dp_a=UC/slt_dp_a,slt_dp_c=U/slt_dp_a,slt_dp_b=C*/slt_dp_a}
+
+statement ok
+ALTER TYPE slt_dp.d OWNER TO slt_dp_b
+
+statement ok
+ALTER SCHEMA slt_dp_new OWNER TO slt_dp_b
+
+statement ok
+ALTER FUNCTION slt_dp.f() OWNER TO slt_dp_b
+
+statement ok
+ALTER TABLE slt_dp.t OWNER TO slt_dp_b
+
+query
+SELECT typname, typowner::regrole, typacl FROM pg_type WHERE typnamespace = 'slt_dp'::regnamespace AND typname IN ('d', '_d', 't', '_t') ORDER BY 1
+----
+typname:name | typowner:regrole | typacl:_aclitem
+_d | slt_dp_b | NULL
+_t | slt_dp_b | NULL
+d | slt_dp_b | {slt_dp_b=U*/slt_dp_b,slt_dp_c=U/slt_dp_b}
+t | slt_dp_b | {=U/slt_dp_b,slt_dp_b=U/slt_dp_b,slt_dp_c=U/slt_dp_b}
+
+query
+SELECT nspowner::regrole, nspacl FROM pg_namespace WHERE nspname = 'slt_dp_new'
+----
+nspowner:regrole | nspacl:_aclitem
+slt_dp_b | {slt_dp_b=UC/slt_dp_b}
+
+query
+SELECT proowner::regrole, proacl FROM pg_proc WHERE pronamespace = 'slt_dp'::regnamespace AND proname = 'f'
+----
+proowner:regrole | proacl:_aclitem
+slt_dp_b | {slt_dp_b=X/slt_dp_b}
+
+query
+SELECT relname, relowner::regrole, relacl FROM pg_class WHERE relnamespace = 'slt_dp'::regnamespace AND relname IN ('t', 't_a_seq') ORDER BY 1
+----
+relname:name | relowner:regrole | relacl:_aclitem
+t | slt_dp_b | {slt_dp_b=rwDxtm/slt_dp_b}
+t_a_seq | slt_dp_b | NULL
+
+statement error 2BP01 role "slt_dp_c" cannot be dropped because some objects depend on it
+DROP ROLE slt_dp_c
+
+statement ok
+REASSIGN OWNED BY slt_dp_b TO slt_dp_c
+
+query
+SELECT nspowner::regrole, nspacl FROM pg_namespace WHERE nspname = 'slt_dp_new'
+----
+nspowner:regrole | nspacl:_aclitem
+slt_dp_c | {slt_dp_c=UC/slt_dp_c}
+
+query
+SELECT typowner::regrole, typacl FROM pg_type WHERE typnamespace = 'slt_dp'::regnamespace AND typname = 'd'
+----
+typowner:regrole | typacl:_aclitem
+slt_dp_c | {slt_dp_c=U*/slt_dp_c}
+
+statement ok
+ALTER SCHEMA slt_dp_new RENAME TO slt_dp_ren
+
+query
+SELECT nspowner::regrole, nspacl FROM pg_namespace WHERE nspname = 'slt_dp_ren'
+----
+nspowner:regrole | nspacl:_aclitem
+slt_dp_c | {slt_dp_c=UC/slt_dp_c}
+
+statement ok
+CREATE FUNCTION slt_dp_g() RETURNS int LANGUAGE sql AS 'select 1'
+
+statement ok
+REVOKE ALL ON FUNCTION slt_dp_g() FROM PUBLIC, slt_dp_a
+
+statement ok
+GRANT EXECUTE ON FUNCTION slt_dp_g() TO slt_dp_a
+
+query
+SELECT array_length(proacl, 1), (SELECT count(*) FROM aclexplode(proacl) x WHERE x.grantee = 0), (SELECT string_agg(x.privilege_type, ',') FROM aclexplode(proacl) x WHERE x.grantee = 'slt_dp_a'::regrole) FROM pg_proc WHERE proname = 'slt_dp_g'
+----
+array_length:int4 | count:int8 | string_agg:text
+2 | 0 | EXECUTE
+
+statement ok
+DROP FUNCTION slt_dp_g()
+
+statement ok
+ALTER DEFAULT PRIVILEGES FOR ROLE slt_dp_a IN SCHEMA slt_dp_ren GRANT EXECUTE ON FUNCTIONS TO slt_dp_c
+
+statement ok
+DROP SCHEMA slt_dp_ren
+
+query
+SELECT count(*) FROM pg_default_acl WHERE defaclrole = 'slt_dp_a'::regrole AND defaclnamespace <> 0
+----
+count:int8
+1
+
+statement ok
+DROP SCHEMA slt_dp CASCADE
+
+statement ok
+CREATE SCHEMA slt_dp_own AUTHORIZATION slt_dp_a
+
+statement ok
+CREATE TABLE slt_dp_own.other (a int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY slt_dp_a
+
+statement ok
+DROP TABLE slt_dp_own.other
+
+statement ok
+DROP OWNED BY slt_dp_a
+
+statement ok
+DROP OWNED BY slt_dp_b
+
+statement ok
+DROP OWNED BY slt_dp_c
+
+query
+SELECT count(*) FROM pg_namespace WHERE nspname = 'slt_dp_own'
+----
+count:int8
+0
+
+statement ok
+DROP ROLE slt_dp_a, slt_dp_b, slt_dp_c

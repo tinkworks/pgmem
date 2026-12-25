@@ -2,6 +2,7 @@
 //! and `ParameterDescription` match what drivers expect), runtime [`Value`]s, [`SqlError`]s
 //! carrying SQLSTATEs, and the text and binary wire codecs for every supported type.
 
+pub mod acl;
 pub mod binary;
 pub mod calendar;
 pub mod context;
@@ -57,6 +58,8 @@ pub enum Type {
     Jsonb,
     /// `jsonpath`: an SQL/JSON path expression, kept in its canonical text form.
     JsonPath,
+    /// `aclitem`: an entry of an access control list, kept in its canonical text form.
+    AclItem,
     /// `character varying`: text with an optional length limit (the typmod).
     Varchar,
     /// `character` (`bpchar`): blank-padded to its length; trailing spaces are insignificant.
@@ -169,6 +172,7 @@ impl Type {
             Type::Uuid => 2950,
             Type::Jsonb => 3802,
             Type::JsonPath => 4072,
+            Type::AclItem => 1033,
             Type::Varchar => 1043,
             Type::Bpchar => 1042,
             Type::Name => 19,
@@ -219,6 +223,7 @@ impl Type {
                 Type::Uuid => 2951,
                 Type::Jsonb => 3807,
                 Type::JsonPath => 4073,
+                Type::AclItem => 1034,
                 Type::Varchar => 1015,
                 Type::Bpchar => 1014,
                 Type::Name => 1003,
@@ -291,6 +296,7 @@ impl Type {
             2950 => Some(Type::Uuid),
             3802 => Some(Type::Jsonb),
             4072 => Some(Type::JsonPath),
+            1033 => Some(Type::AclItem),
             705 => Some(Type::Unknown),
             usertype::RECORD_OID => Some(Type::Record),
             1560 => Some(Type::Bit),
@@ -351,6 +357,7 @@ impl Type {
             2951 => Type::Uuid,
             3807 => Type::Jsonb,
             4073 => Type::JsonPath,
+            1034 => Type::AclItem,
             usertype::RECORD_ARRAY_OID => Type::Record,
             1561 => Type::Bit,
             1563 => Type::VarBit,
@@ -376,7 +383,7 @@ impl Type {
             Type::Tid => 6,
             Type::Int8 | Type::Float8 | Type::Timestamptz | Type::Timestamp | Type::Time => 8,
             Type::TimeTz => 12,
-            Type::Interval | Type::Uuid => 16,
+            Type::Interval | Type::Uuid | Type::AclItem => 16,
             Type::Money | Type::MacAddr8 => 8,
             Type::MacAddr => 6,
             Type::Bit | Type::VarBit | Type::Inet | Type::Cidr | Type::CiText | Type::HStore => -1,
@@ -430,6 +437,7 @@ impl Type {
             Type::Interval => "interval",
             Type::Jsonb => "jsonb",
             Type::JsonPath => "jsonpath",
+            Type::AclItem => "aclitem",
             Type::Varchar => "character varying",
             Type::Bpchar => "character",
             Type::Name => "name",
@@ -480,6 +488,7 @@ impl Type {
             Type::Interval => "interval".into(),
             Type::Jsonb => "jsonb".into(),
             Type::JsonPath => "jsonpath".into(),
+            Type::AclItem => "aclitem".into(),
             Type::Varchar => "varchar".into(),
             Type::Bpchar => "bpchar".into(),
             Type::Name => "name".into(),
@@ -571,6 +580,7 @@ impl Type {
             "interval" => Type::Interval,
             "jsonb" => Type::Jsonb,
             "jsonpath" => Type::JsonPath,
+            "aclitem" => Type::AclItem,
             "unknown" => Type::Unknown,
             "bit" => Type::Bit,
             "varbit" | "bit varying" => Type::VarBit,
@@ -649,7 +659,7 @@ impl Type {
             Type::Inet | Type::Cidr => 'I',
             Type::MacAddr | Type::MacAddr8 => 'U',
             Type::Domain(_) => self.base().category(),
-            Type::Bytea | Type::Uuid | Type::Jsonb | Type::JsonPath | Type::Tid | Type::Xid | Type::Cid => 'U',
+            Type::Bytea | Type::Uuid | Type::Jsonb | Type::JsonPath | Type::AclItem | Type::Tid | Type::Xid | Type::Cid => 'U',
         }
     }
 }

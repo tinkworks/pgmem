@@ -1508,6 +1508,7 @@ pub enum GrantTarget {
     Functions(Vec<(ObjectName, Option<Vec<TypeName>>)>),
     AllFunctionsInSchema(Vec<String>),
     Types(Vec<ObjectName>),
+    Domains(Vec<ObjectName>),
     /// Object kinds pgmem keeps no privileges for (languages, foreign servers, ...).
     Other,
 }

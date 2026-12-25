@@ -102,9 +102,12 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
 /// argument count (otherwise it falls through to the generic always-true arm).
 fn privilege_arity(name: &str, n: usize) -> bool {
     match name {
-        "has_table_privilege" | "has_schema_privilege" | "has_sequence_privilege" | "has_function_privilege" | "pg_has_role" => {
-            n == 2 || n == 3
-        }
+        "has_table_privilege"
+        | "has_schema_privilege"
+        | "has_sequence_privilege"
+        | "has_function_privilege"
+        | "has_type_privilege"
+        | "pg_has_role" => n == 2 || n == 3,
         "has_column_privilege" => n == 3 || n == 4,
         "has_any_column_privilege" => n == 2 || n == 3,
         _ => false,
@@ -118,6 +121,7 @@ fn privilege_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> 
         "has_sequence_privilege" => strict("has_sequence_privilege", |a, c| privilege_check(a, c, PrivKind::Sequence)),
         "has_schema_privilege" => strict("has_schema_privilege", |a, c| privilege_check(a, c, PrivKind::Schema)),
         "has_function_privilege" => strict("has_function_privilege", |a, c| privilege_check(a, c, PrivKind::Function)),
+        "has_type_privilege" => strict("has_type_privilege", |a, c| privilege_check(a, c, PrivKind::Type)),
         "has_column_privilege" => strict("has_column_privilege", |a, c| column_privilege_check(a, c, false)),
         "has_any_column_privilege" => strict("has_any_column_privilege", |a, c| column_privilege_check(a, c, true)),
         _ => strict("pg_has_role", |a, c| privilege_check(a, c, PrivKind::Role)),
@@ -208,6 +212,7 @@ enum PrivKind {
     Schema,
     Role,
     Function,
+    Type,
 }
 
 /// A role argument: a name, or an OID of the session user / a created role.
@@ -283,6 +288,22 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
                 }
             };
             (pgmem_catalog::GrantObject::Function(oid), "execute")
+        }
+        PrivKind::Type => {
+            // A type by name (42704 when there is none) or OID (NULL when unknown); an array
+            // type has its element type's privileges.
+            let oid = match object {
+                Value::Text(t) => oid_arg(&crate::reg::to_reg(Value::Text(t.clone()), RegKind::Type, cat, &ctx.env.user)?).unwrap_or(0),
+                other => oid_arg(other).unwrap_or(0),
+            };
+            match Type::from_oid(oid) {
+                Some(Type::Array(e)) => (pgmem_catalog::GrantObject::Type(e.oid()), "usage"),
+                Some(_) => (pgmem_catalog::GrantObject::Type(oid), "usage"),
+                None if crate::catalog_views::builtin_type_name(|o, _| o == oid).is_some() => {
+                    (pgmem_catalog::GrantObject::Type(oid), "usage")
+                }
+                None => return Ok(Value::Null),
+            }
         }
         _ => {
             let rel = match object {
@@ -754,6 +775,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_get_userbyid" if n == 1 => resolved(strict("pg_get_userbyid", userbyid_fn), vec![Oid], Type::Name),
         "pg_table_is_visible" | "row_security_active" if n == 1 => table_or_rls_fn(name),
         "pg_type_is_visible" | "pg_function_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", always_true), vec![Oid], Bool),
+        "acldefault" | "makeaclitem" | "aclcontains" | "pg_get_acl" => crate::acl::function(name, n),
         _ if privilege_arity(name, n) => privilege_function(name, args),
         "has_table_privilege"
         | "has_schema_privilege"
@@ -761,6 +783,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         | "has_column_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege"
+        | "has_type_privilege"
         | "has_any_column_privilege"
         | "pg_has_role"
             if (2..=4).contains(&n) =>
