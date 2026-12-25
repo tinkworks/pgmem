@@ -393,6 +393,15 @@ fn partitioned_key_adopts_the_partitions_key() {
     )
     .expect("primary key");
     assert_eq!(attached(&mut c, "qq_pkey"), ["q1_pkey"]);
+    // Or its unique key: only ATTACH PARTITION wants the same type of constraint.
+    c.batch_execute(
+        "CREATE TABLE uu (a int) PARTITION BY LIST (a);
+         CREATE TABLE u1 PARTITION OF uu (UNIQUE (a)) FOR VALUES IN (1);
+         ALTER TABLE uu ADD PRIMARY KEY (a);",
+    )
+    .expect("primary key over a unique key");
+    assert_eq!(keys(&mut c, "u1"), ["u1_a_key u"]);
+    assert_eq!(attached(&mut c, "uu_pkey"), ["u1_a_key"]);
 }
 
 // Keys written in one definition that would get the same index are one key (#271).

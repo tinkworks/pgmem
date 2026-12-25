@@ -66,7 +66,7 @@ fn attached_on(catalog: &Catalog, parent_index: Oid, part: &TableDef) -> Option<
 
 /// An index of `part` that `DefineIndex` / `AttachPartitionEnsureIndexes` would attach to
 /// `pidx` of `parent`: not attached yet, the same definition, a constraint index when the
-/// parent's is one, a primary key when the parent's is one.
+/// parent's is one (a UNIQUE key serves a PRIMARY KEY, as in `DefineIndex`).
 fn adoptable(catalog: &Catalog, parent: &TableDef, pidx: &IndexDef, part: &TableDef) -> Option<Oid> {
     let needs_constraint = is_constraint_index(parent, pidx);
     part.indexes
@@ -75,7 +75,6 @@ fn adoptable(catalog: &Catalog, parent: &TableDef, pidx: &IndexDef, part: &Table
             catalog.index_parent(i.oid).is_none()
                 && same_definition(parent, pidx, part, i)
                 && (!needs_constraint || is_constraint_index(part, i))
-                && (i.primary || !pidx.primary)
         })
         .map(|i| i.oid)
 }
