@@ -30,6 +30,7 @@ mod catalog_lookups;
 mod check;
 mod coalesce_nullif;
 mod column_default;
+mod column_dependencies;
 mod composite_type_ddl;
 mod concat;
 mod concurrent_ddl;

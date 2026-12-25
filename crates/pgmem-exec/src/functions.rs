@@ -240,22 +240,15 @@ fn procedure_attribute() -> SqlError {
     SqlError::new(code::INVALID_FUNCTION_DEFINITION, "invalid attribute in procedure definition")
 }
 
-/// Parameters whose values are lists that `proconfig` stores identifier-quoted.
-fn is_list_quote(name: &str) -> bool {
-    matches!(
-        name,
-        "search_path" | "temp_tablespaces" | "session_preload_libraries" | "shared_preload_libraries" | "local_preload_libraries"
-    )
-}
-
-/// A function `SET` parameter's name as `proconfig` spells it (`DateStyle`, `x.y`), erroring
+/// A function `SET` parameter's name as `proconfig` spells it (`DateStyle`, `X.y` as written), erroring
 /// for a parameter that does not exist.
 fn config_name(name: &str) -> SqlResult<String> {
     let lower = name.to_ascii_lowercase();
     match crate::settings::lookup(&lower) {
         Some(def) => Ok(def.name.to_owned()),
         // `role` is not listed in pg_settings, but a function may set it.
-        None if crate::settings::is_custom(&lower) || lower == "role" => Ok(lower),
+        None if lower == "role" => Ok(lower),
+        None if crate::settings::is_custom(name) => Ok(name.to_owned()),
         None => Err(crate::settings::unrecognized(&lower)),
     }
 }
@@ -269,6 +262,9 @@ fn apply_config(config: &mut Vec<String>, c: &ir::FunctionConfig, catalog: &Cata
         }
         ir::FunctionConfig::Reset(n) => {
             let n = config_name(n)?;
+            if !config.is_empty() {
+                crate::roles::check_store_parameter(catalog, env, &n)?;
+            }
             config.retain(|e| e.split_once('=').map(|(k, _)| k) != Some(n.as_str()));
             return Ok(());
         }
@@ -282,22 +278,19 @@ fn apply_config(config: &mut Vec<String>, c: &ir::FunctionConfig, catalog: &Cata
         ir::FunctionConfig::Set(n, values) => {
             let n = config_name(n)?;
             let lower = n.to_ascii_lowercase();
+            let value = crate::settings::flatten_values(&n, values)?;
             if lower == "role" {
-                let target = values.join(", ");
-                if !target.eq_ignore_ascii_case("none") && !crate::roles::role_exists(catalog, env, &target) {
+                let target = &value;
+                if target != "none" && !crate::roles::role_exists(catalog, env, target) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{target}\" does not exist")));
                 }
             } else {
-                crate::session::validate_setting(&lower, &values.join(", "), env.setting(&lower).as_deref())?;
+                crate::session::validate_setting(&lower, &value, env.setting(&lower).as_deref())?;
             }
-            let value = if is_list_quote(&lower) {
-                values.iter().map(|v| crate::deparse::pg::quote_ident(v)).collect::<Vec<_>>().join(", ")
-            } else {
-                values.join(", ")
-            };
             (n, value)
         }
     };
+    crate::roles::check_store_parameter(catalog, env, &name)?;
     let entry = format!("{name}={value}");
     match config.iter_mut().find(|e| e.split_once('=').map(|(k, _)| k) == Some(name.as_str())) {
         Some(slot) => *slot = entry,
@@ -775,6 +768,32 @@ pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     }
 }
 
+/// The columns of a function item by the declaration of the function, for a call that cannot
+/// be bound here.
+pub(crate) fn declared_columns(
+    catalog: &Catalog,
+    call: &ir::FunctionCall,
+    alias: Option<&ir::TableAlias>,
+    ordinality: bool,
+) -> Vec<crate::bind::ScopeCol> {
+    let item = alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
+    let candidates = catalog.find_functions(&call.name);
+    let def = candidates.iter().find(|f| f.input_types().len() == call.args.len()).or_else(|| candidates.first());
+    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f)).unwrap_or_default();
+    match cols.as_mut_slice() {
+        [] => cols.push((item.clone(), Type::Unknown)),
+        [(name, _)] if def.is_some_and(|f| *name == f.name) => name.clone_from(&item),
+        _ => {}
+    }
+    if ordinality {
+        cols.push(("ordinality".into(), Type::Int8));
+    }
+    for (col, name) in cols.iter_mut().zip(alias.iter().flat_map(|a| &a.columns)) {
+        col.0.clone_from(name);
+    }
+    cols.into_iter().map(|(name, ty)| crate::bind::ScopeCol::new(Some(item.clone()), name, ty)).collect()
+}
+
 /// The columns a set-returning (or table) function yields.
 pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {
@@ -981,6 +1000,9 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
         let lower = name.to_ascii_lowercase();
         if lower == "role" && env.security_definer.is_some() {
             return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, "cannot set parameter \"role\" within security-definer function"));
+        }
+        if let Some(def) = crate::settings::lookup(&lower) {
+            crate::roles::check_set_parameter(exec.txn().catalog(), &env, def)?;
         }
         if lower == "search_path" {
             path.entries = pgmem_types::context::SearchPath::parse(value);

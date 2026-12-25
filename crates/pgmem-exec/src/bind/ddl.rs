@@ -403,8 +403,7 @@ pub fn bind_create_table(
         }
     }
     // Constraints, column-level first (in column order), then table-level.
-    type Pending<'a> = (Option<String>, ir::TableConstraintKind, bool, ir::ConstraintTiming, &'a [ir::RelOption], &'a [String]);
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut pending: Vec<ir::TableConstraint> = Vec::new();
     for c in &ct.columns {
         for con in &c.constraints {
             let kind = match &con.kind {
@@ -418,22 +417,27 @@ pub fn bind_create_table(
                 }
                 _ => continue,
             };
-            pending.push((con.name.clone(), kind, true, con.timing, &con.reloptions, &[]));
+            pending.push(column_constraint(con, kind));
         }
     }
     for con in &ct.constraints {
         if matches!(con.kind, ir::TableConstraintKind::NotNull(_)) {
             continue;
         }
-        pending.push((con.name.clone(), con.kind.clone(), false, con.timing, &con.reloptions, &con.include));
+        pending.push(con.clone());
     }
-    for (name, kind, timing) in likes.constraints {
-        pending.push((name, kind, false, timing, &[], &[]));
-    }
+    // LIKE adds its keys after the statement's own, whatever those are.
+    let liked = |(name, kind, timing)| ir::TableConstraint { name, kind, timing, reloptions: Vec::new(), include: Vec::new() };
+    let (like_checks, like_keys): (Vec<_>, Vec<_>) =
+        likes.constraints.into_iter().map(liked).partition(|c| matches!(c.kind, ir::TableConstraintKind::Check(_)));
+    pending.extend(like_checks);
+    let mut pending = super::keys::merge_keys(pending);
+    let foreign_keys = pending.iter().position(|c| matches!(c.kind, ir::TableConstraintKind::ForeignKey { .. })).unwrap_or(pending.len());
+    pending.splice(foreign_keys..foreign_keys, like_keys);
     if resolve_not_null {
         let mut occupied: Vec<String> = table.constraints.iter().map(|c| c.name.clone()).collect();
         occupied.extend(table.live_columns().filter(|(_, c)| c.not_null).filter_map(|(_, c)| c.not_null_name.clone()));
-        occupied.extend(pending.iter().filter_map(|p| p.0.clone()));
+        occupied.extend(pending.iter().filter_map(|c| c.name.clone()));
         resolve_not_null_names(catalog, &mut table, &mut occupied);
     } else {
         check_not_null_names(&table)?;
@@ -452,12 +456,12 @@ pub fn bind_create_table(
             check_default_binds(b, col, d)?;
         }
     }
-    for (cname, kind, column_level, timing, reloptions, include) in pending {
+    for ir::TableConstraint { name: cname, kind, timing, reloptions, include } in pending {
         if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
-        add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include))?;
+        add_constraint(b, &mut table, cname, &kind, false, &mut taken, (timing, &reloptions, &include))?;
         if timing.no_inherit && table.constraints.len() > n {
             if ct.options.partition_by.is_some() {
                 return Err(crate::inherit::no_inherit_on_partitioned(&table.name));
@@ -480,6 +484,11 @@ pub fn bind_create_table(
         table.toast_reloptions.clear();
     }
     Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, statistics: likes.statistics, inherit }))
+}
+
+/// A column constraint of kind `kind`, as a table constraint.
+fn column_constraint(con: &ir::ColumnConstraint, kind: ir::TableConstraintKind) -> ir::TableConstraint {
+    ir::TableConstraint { name: con.name.clone(), kind, timing: con.timing, reloptions: con.reloptions.clone(), include: Vec::new() }
 }
 
 /// Functions whose result is not immutable: a generation expression may not call them.
@@ -778,16 +787,6 @@ pub fn add_constraint(
             }
             let include_cols = include.iter().map(|c| col_index(table, c)).collect::<SqlResult<Vec<_>>>()?;
             let nulls_not_distinct = matches!(kind, ir::TableConstraintKind::Unique { nulls_not_distinct: true, .. });
-            // Identical unique constraints are merged, as Postgres does.
-            if !primary
-                && table
-                    .indexes
-                    .iter()
-                    .any(|i| i.unique && i.exprs.is_empty() && i.columns == idx_cols && i.include == include_cols && i.predicate.is_none())
-                && cname.is_none()
-            {
-                return Ok(());
-            }
             if primary {
                 for &i in &idx_cols {
                     table.columns[i].not_null = true;
@@ -889,19 +888,23 @@ pub fn add_constraint(
                     })
                     .collect::<SqlResult<Vec<_>>>()?
             };
-            let mut sorted = ref_cols.clone();
-            sorted.sort_unstable();
-            let has_unique = parent.indexes.iter().any(|i| {
-                let mut c = i.columns.clone();
-                c.sort_unstable();
-                i.unique && i.valid && i.exprs.is_empty() && i.predicate.is_none() && c == sorted
-            });
-            if !has_unique {
+            if ref_cols.iter().enumerate().any(|(i, c)| ref_cols[..i].contains(c)) {
+                return Err(SqlError::new(code::INVALID_FOREIGN_KEY, "foreign key referenced-columns list must not contain duplicates"));
+            }
+            let primary = references.columns.is_empty();
+            if parent.fk_key_deferrable(&ref_cols, primary) {
+                let what = if primary { "primary key" } else { "unique constraint" };
+                return Err(SqlError::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot use a deferrable {what} for referenced table \"{ref_name}\""),
+                ));
+            }
+            let Some(ref_index) = parent.fk_index(&ref_cols, primary).map(|i| i.oid) else {
                 return Err(SqlError::new(
                     code::INVALID_FOREIGN_KEY,
                     format!("there is no unique constraint matching given keys for referenced table \"{ref_name}\""),
                 ));
-            }
+            };
             if ref_cols.len() != local.len() {
                 return Err(SqlError::new(
                     code::INVALID_FOREIGN_KEY,
@@ -950,6 +953,7 @@ pub fn add_constraint(
                     on_update: fk_action(references.on_update),
                     match_full: references.match_full,
                     delete_set_columns,
+                    ref_index,
                 },
                 deferrable: timing.deferrable,
                 initially_deferred: timing.initially_deferred,
@@ -987,9 +991,11 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
     let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
     let column_types = bound.columns.iter().map(column_type).collect();
+    let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def = ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, check_option, reloptions };
+    let def =
+        ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -1324,6 +1330,7 @@ fn add_column_action(
     let slot = def.columns.len() - 1;
     check_generated(b, &def, slot)?;
     let mut taken = Vec::new();
+    let mut constraints = Vec::new();
     for con in &column.constraints {
         let kind = match &con.kind {
             ir::ColumnConstraintKind::PrimaryKey => ir::TableConstraintKind::PrimaryKey(vec![column.name.clone()]),
@@ -1336,7 +1343,10 @@ fn add_column_action(
             }
             _ => continue,
         };
-        add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
+        constraints.push(column_constraint(con, kind));
+    }
+    for con in super::keys::merge_keys(constraints) {
+        add_constraint(b, &mut def, con.name, &con.kind, true, &mut taken, (con.timing, &con.reloptions, &con.include))?;
     }
     let validate = if needs_rewrite {
         Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
@@ -1791,7 +1801,7 @@ pub fn bind_alter_table(
 
 /// Whether an index reads the column: as a key, an INCLUDE column, inside a key expression
 /// or in its partial-index predicate. Postgres drops such an index with the column.
-fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
+pub(crate) fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
     i.columns.contains(&slot) || i.include.contains(&slot) || i.exprs.iter().chain(i.predicate.iter()).any(|e| expr_mentions(e, name))
 }
 

@@ -50,6 +50,8 @@ pub enum GrantObject {
     Function(Oid),
     Database,
     Type(Oid),
+    /// A configuration parameter, by lower-case name (`pg_parameter_acl`).
+    Parameter(String),
     /// A column of a table or view (`pg_attribute.attacl`): relation OID and attnum.
     Column(Oid, i16),
 }
@@ -107,6 +109,7 @@ impl DefaultPrivilege {
             'T' => ("U", "U"),
             'n' => ("UC", ""),
             'd' => ("CTc", "Tc"),
+            'p' => ("sA", ""),
             _ => ("arwdDxtm", ""),
         };
         let item =
@@ -218,6 +221,8 @@ impl Catalog {
     pub fn drop_role(&mut self, name: &str) -> Option<Arc<RoleDef>> {
         self.members.retain(|(r, m, _)| r != name && m != name);
         self.drop_default_privileges_of(name);
+        // What it still owns are databases dropped from a session of another database.
+        self.database_owners.retain(|_, owner| owner != name);
         let dropped = self.roles.remove(name);
         if let Some(r) = &dropped {
             self.db_role_settings.retain(|(_, role), _| *role != r.oid);
@@ -277,7 +282,7 @@ impl Catalog {
                 new.clone_into(&mut g.grantor);
             }
         }
-        for o in self.owners.values_mut().chain(self.schemas.values_mut().map(|s| &mut s.owner)) {
+        for o in self.owners.values_mut().chain(self.database_owners.values_mut()).chain(self.schemas.values_mut().map(|s| &mut s.owner)) {
             if o == old {
                 new.clone_into(o);
             }
@@ -488,6 +493,24 @@ impl Catalog {
                 self.owners.remove(&oid);
             }
         }
+    }
+
+    /// The recorded owner of a database (None: the bootstrap superuser).
+    pub fn database_owner(&self, database: &str) -> Option<&str> {
+        self.database_owners.get(database).map(String::as_str)
+    }
+
+    /// The databases `role` owns.
+    pub fn databases_owned_by(&self, role: &str) -> Vec<String> {
+        self.database_owners.iter().filter(|(_, o)| *o == role).map(|(d, _)| d.clone()).collect()
+    }
+
+    /// Records a database's owner (None: the bootstrap superuser, or the database is gone).
+    pub fn set_database_owner(&mut self, database: &str, owner: Option<&str>) {
+        match owner {
+            Some(o) => self.database_owners.insert(database.to_owned(), o.to_owned()),
+            None => self.database_owners.remove(database),
+        };
     }
 
     /// Changes a schema's owner (`pg_namespace.nspowner`); its ACL is the caller's to change.

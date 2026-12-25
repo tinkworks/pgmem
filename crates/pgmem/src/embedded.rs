@@ -65,6 +65,8 @@ impl Embedded {
     pub fn session(&self) -> EmbeddedSession {
         let mut session = self.new_session();
         let _ = session.apply_startup(&[]);
+        // A server sends the warnings about skipped settings to the client; here nobody reads them.
+        drop(session.take_notices());
         EmbeddedSession::new(session)
     }
 
@@ -77,6 +79,7 @@ impl Embedded {
         let mut session = self.new_session();
         let params: Vec<(String, String)> = params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         session.apply_startup(&params)?;
+        drop(session.take_notices());
         Ok(EmbeddedSession::new(session))
     }
 

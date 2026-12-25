@@ -867,11 +867,9 @@ pub(crate) fn create_partition(
     crate::partition_fk::link_copies(txn.catalog_mut(), &parent, &created);
     crate::triggers::clone_to_partition(txn, parent.oid, &created)?;
     let qualified = created.qualified();
-    for con in column_constraints.iter().chain(&ct.constraints) {
-        if matches!(con.kind, ir::TableConstraintKind::NotNull(_)) {
-            continue;
-        }
-        let action = ir::AlterTableAction::AddConstraint(con.clone());
+    column_constraints.extend(ct.constraints.iter().filter(|c| !matches!(c.kind, ir::TableConstraintKind::NotNull(_))).cloned());
+    for con in crate::bind::keys::merge_keys(column_constraints) {
+        let action = ir::AlterTableAction::AddConstraint(con);
         // Through the inheritance path, which records NO INHERIT (a new partition has no children).
         crate::inherit::alter(txn, &qualified, &action, false, env, state)?;
     }

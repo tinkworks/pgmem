@@ -1515,6 +1515,8 @@ pub enum ConfigAction {
     /// `SET name {TO | =} value [, ...]`, the values as a SET statement holds them
     /// (`["default"]` for `TO DEFAULT`).
     Set { name: String, value: Vec<String> },
+    /// `SET name FROM CURRENT`.
+    FromCurrent(String),
     /// `RESET name` / `RESET ALL` (None).
     Reset(Option<String>),
 }
@@ -1532,6 +1534,8 @@ pub enum GrantTarget {
     AllFunctionsInSchema(Vec<String>),
     Types(Vec<ObjectName>),
     Domains(Vec<ObjectName>),
+    /// `ON PARAMETER name, ...` (`pg_parameter_acl`).
+    Parameters(Vec<String>),
     /// Object kinds pgmem keeps no privileges for (languages, foreign servers, ...).
     Other,
 }

@@ -1316,8 +1316,9 @@ impl Txn {
             if self.catalog.is_some() && cur.catalog_version != self.catalog_base_version {
                 // Another transaction committed DDL since this one's catalog copy: replay this
                 // one's changes onto it unless they touch the same objects.
+                let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, &db));
                 let merged = match (&self.catalog, &self.catalog_base) {
-                    (Some(ours), Some(base)) => ours.rebase(base, &cur.catalog),
+                    (Some(ours), Some(base)) => ours.rebase(base, &cur.catalog, &is_current),
                     _ => None,
                 };
                 let Some(merged) = merged else {
