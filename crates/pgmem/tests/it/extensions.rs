@@ -315,3 +315,108 @@ fn alter_extension_members() {
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname IN ('f1', 'p1')"), [["0"]]);
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 's2'"), [["0"]]);
 }
+
+/// (message, detail) of a refused DROP.
+fn refused(c: &mut postgres::Client, sql: &str) -> (String, String) {
+    let e = expect_code(c.batch_execute(sql), "2BP01");
+    let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default().to_owned();
+    (message(&e), detail)
+}
+
+#[test]
+fn dropping_what_a_member_depends_on_takes_the_extension() {
+    let member = "ALTER EXTENSION hstore ADD";
+    // (setup, the DROP without CASCADE, the object it names, the dependents it lists)
+    let cases = [
+        ("CREATE TABLE s1.t (a int)", "TABLE s1.t", "DROP SCHEMA s1", "schema s1", "extension hstore depends on schema s1"),
+        (
+            "CREATE TABLE s1.t (a int); CREATE TABLE u (h hstore, hs hstore[], k int)",
+            "TABLE s1.t",
+            "DROP SCHEMA s1",
+            "schema s1",
+            "extension hstore depends on schema s1\ncolumn hs of table u depends on type hstore[]\ncolumn h of table u depends on type hstore",
+        ),
+        (
+            "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM t",
+            "VIEW v",
+            "DROP TABLE t",
+            "table t",
+            "extension hstore depends on table t",
+        ),
+        (
+            "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM t",
+            "VIEW v",
+            "ALTER TABLE t DROP COLUMN a",
+            "column a of table t",
+            "extension hstore depends on column a of table t",
+        ),
+        (
+            "CREATE TYPE ty AS ENUM ('a'); CREATE FUNCTION f(ty) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "FUNCTION f(ty)",
+            "DROP TYPE ty",
+            "type ty",
+            "extension hstore depends on type ty",
+        ),
+        ("CREATE TABLE t (a serial)", "SEQUENCE t_a_seq", "DROP TABLE t", "table t", "extension hstore depends on table t"),
+        (
+            "CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE c PARTITION OF p FOR VALUES IN (1)",
+            "TABLE c",
+            "DROP TABLE p",
+            "table p",
+            "extension hstore depends on table p",
+        ),
+    ];
+    for (setup_sql, object, drop, named, detail) in cases {
+        let (_db, mut c) = setup();
+        c.batch_execute(&format!("CREATE SCHEMA s1; CREATE EXTENSION hstore; {setup_sql}; {member} {object}")).expect(setup_sql);
+        let expected = format!("cannot drop {named} because other objects depend on it");
+        assert_eq!(refused(&mut c, drop), (expected, detail.to_owned()), "{setup_sql}");
+        c.batch_execute(&format!("{drop} CASCADE")).expect(setup_sql);
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"), [["0"]], "{setup_sql}");
+    }
+}
+
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_its_other_members() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE EXTENSION hstore; CREATE EXTENSION citext; CREATE TABLE s1.t (a int);
+         CREATE TABLE s2.other (a int); CREATE TABLE u (h hstore, k int); CREATE TABLE s2.free (a int);
+         ALTER EXTENSION hstore ADD TABLE s1.t; ALTER EXTENSION hstore ADD TABLE s2.other",
+    )
+    .expect("setup");
+    c.batch_execute("DROP SCHEMA s1 CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'"), [["citext"]]);
+    assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('t', 'other', 'u', 'free') ORDER BY 1"), [["free"], ["u"]]);
+    assert_eq!(
+        rows(&mut c, "SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped"),
+        [["k"]]
+    );
+    // The schema an extension is installed in takes it along too.
+    c.batch_execute("CREATE EXTENSION pg_trgm SCHEMA s2").expect("install");
+    let (message, _) = refused(&mut c, "DROP SCHEMA s2");
+    assert_eq!(message, "cannot drop schema s2 because other objects depend on it");
+    c.batch_execute("DROP SCHEMA s2 CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"), [["0"]]);
+}
+
+#[test]
+fn create_extension_refuses_versions_it_cannot_install() {
+    let (_db, mut c) = setup();
+    for v in ["bogus", "1.3", "9.9"] {
+        let e = expect_code(c.batch_execute(&format!("CREATE EXTENSION citext VERSION '{v}'")), "22023");
+        assert_eq!(message(&e), format!("extension \"citext\" has no installation script nor update path for version \"{v}\""));
+    }
+    for (v, detail) in [
+        ("", "Version names must not be empty."),
+        ("1--2", "Version names must not contain \"--\"."),
+        ("1.8-", "Version names must not begin or end with \"-\"."),
+        ("a/b", "Version names must not contain directory separator characters."),
+    ] {
+        let e = expect_code(c.batch_execute(&format!("CREATE EXTENSION citext VERSION '{v}'")), "22023");
+        assert_eq!(message(&e), format!("invalid extension version name: \"{v}\""));
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail));
+    }
+    c.batch_execute("CREATE EXTENSION citext VERSION '1.6'").expect("a shipped version");
+    assert_eq!(rows(&mut c, "SELECT version FROM pg_available_extension_versions WHERE name = 'citext' AND installed"), [["1.6"]]);
+}

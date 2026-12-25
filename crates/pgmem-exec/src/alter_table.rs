@@ -218,9 +218,21 @@ fn alter_columns(
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
             let table = current.clone();
+            let marks = (notices.len(), state.notices.borrow().len());
+            let reached = crate::ext_alter::drop_column_extensions(&table, &action, txn, env, state)?;
+            if let (Some(notice), A::DropColumn { name, .. }) = (&reached, &*action)
+                && txn.catalog().table_q(&table).is_none_or(|t| t.column_index(name).is_none())
+            {
+                // The column went with the extension.
+                notices.push(notice.clone());
+                continue;
+            }
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
             if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
                 crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices)?;
+            }
+            if let Some(notice) = reached {
+                crate::ext_alter::report_cascade(notice, notices, state, marks);
             }
             if i == INDEXES {
                 build_indexes(txn, env, state)?;

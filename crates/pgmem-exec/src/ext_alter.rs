@@ -2,8 +2,10 @@
 //! keep members from being dropped without their extension.
 
 use crate::bind::Binder;
+use crate::catalog_views::dropwalk::DropTarget;
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
+
 use pgmem_catalog::{Catalog, ExtMember, ExtMemberClass, Oid, QualName, Relation, TypeDefKind};
 use pgmem_ir::{self as ir, AlterExtensionAction, ExtensionMember, ObjectType};
 use pgmem_storage::Txn;
@@ -14,17 +16,70 @@ const PLPGSQL_OID: Oid = 13_558;
 
 const VERSIONS: &str = include_str!("catalog_views/pg_extension_versions.tsv");
 
+/// A version of an extension Postgres 18 can install, as its control file describes it.
+pub(crate) struct ExtensionVersion {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub relocatable: bool,
+    pub superuser: bool,
+    pub trusted: bool,
+    pub schema: Option<&'static str>,
+    /// The extensions it needs, comma-separated.
+    pub requires: Option<&'static str>,
+}
+
+/// Every version of every extension Postgres 18 ships (recorded from
+/// `pg_available_extension_versions`).
+pub(crate) fn all_versions() -> impl Iterator<Item = ExtensionVersion> {
+    VERSIONS.lines().filter_map(|l| {
+        let f: Vec<&'static str> = l.split('\t').collect();
+        let [name, version, relocatable, superuser, trusted, schema, requires] = f[..] else { return None };
+        let given = |s: &'static str| (!s.is_empty()).then_some(s);
+        Some(ExtensionVersion {
+            name,
+            version,
+            relocatable: relocatable == "t",
+            superuser: superuser == "t",
+            trusted: trusted == "t",
+            schema: given(schema),
+            requires: given(requires),
+        })
+    })
+}
+
 /// The versions of an extension Postgres 18 ships, oldest first, with whether it is relocatable.
 fn versions(name: &str) -> Vec<(&'static str, bool)> {
-    let mut v: Vec<_> = VERSIONS
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            (f.next()? == name).then_some((f.next()?, f.next()? == "t"))
-        })
-        .collect();
+    let mut v: Vec<_> = all_versions().filter(|v| v.name == name).map(|v| (v.version, v.relocatable)).collect();
     v.sort_by_key(|(ver, _)| version_key(ver));
     v
+}
+
+/// `check_valid_version_name`: versions are parts of script file names.
+fn check_version_name(version: &str) -> SqlResult<()> {
+    let detail = if version.is_empty() {
+        "Version names must not be empty."
+    } else if version.contains("--") {
+        "Version names must not contain \"--\"."
+    } else if version.starts_with('-') || version.ends_with('-') {
+        "Version names must not begin or end with \"-\"."
+    } else if version.contains('/') {
+        "Version names must not contain directory separator characters."
+    } else {
+        return Ok(());
+    };
+    Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid extension version name: \"{version}\"")).with_detail(detail))
+}
+
+/// Fails when `CREATE EXTENSION name VERSION version` names a version that cannot be installed.
+pub(crate) fn check_installable(name: &str, version: &str) -> SqlResult<()> {
+    check_version_name(version)?;
+    if versions(name).iter().any(|(v, _)| *v == version) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        code::INVALID_PARAMETER_VALUE,
+        format!("extension \"{name}\" has no installation script nor update path for version \"{version}\""),
+    ))
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -78,6 +133,7 @@ pub(crate) fn alter_extension(name: &str, action: &AlterExtensionAction, txn: &m
 fn update(name: &str, current: &str, target: Option<&str>, txn: &mut Txn) -> SqlResult<QueryResult> {
     let default = crate::catalog_views::available_extension(name).map_or(current, |(_, v)| v);
     let target = target.unwrap_or(default);
+    check_version_name(target)?;
     if target == current {
         return Ok(notice_result(format!("version \"{target}\" of extension \"{name}\" is already installed")));
     }
@@ -294,6 +350,142 @@ pub(crate) fn check_member_drop(stmt: &ir::Statement, cat: &Catalog) -> SqlResul
         }
     }
     Ok(())
+}
+
+/// What a statement drops, by the names it uses (`DropTarget`s of the names that resolve).
+fn drop_targets(stmt: &ir::Statement, cat: &Catalog) -> Vec<DropTarget> {
+    let object = |m: ExtMember| DropTarget::Object(m.class, m.oid);
+    match stmt {
+        ir::Statement::Drop(d) => d.names.iter().filter_map(|n| dropped_object(cat, d.object_type, n)).map(object).collect(),
+        ir::Statement::DropFunction { items, .. } => items
+            .iter()
+            .filter_map(|(n, ts)| crate::functions::find_routine(cat, n, ts.as_deref()).ok())
+            .map(|f| DropTarget::Object(ExtMemberClass::Function, f.oid))
+            .collect(),
+        ir::Statement::DropExtension { names, .. } => {
+            names.iter().filter_map(|n| cat.extension(n)).map(|e| DropTarget::Extension(e.oid)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Removes from a DROP the names of objects that went with an extension.
+fn forget_dropped(stmt: &mut ir::Statement, before: &Catalog, cat: &Catalog) {
+    match stmt {
+        ir::Statement::Drop(d) => {
+            let kind = d.object_type;
+            d.names.retain(|n| dropped_object(before, kind, n).is_none_or(|m| dropped_object(cat, kind, n) == Some(m)));
+        }
+        ir::Statement::DropFunction { items, .. } => {
+            let found = |cat: &Catalog, n: &ir::ObjectName, ts: &Option<Vec<ir::TypeName>>| {
+                crate::functions::find_routine(cat, n, ts.as_deref()).ok().map(|f| f.oid)
+            };
+            items.retain(|(n, ts)| found(before, n, ts).is_none_or(|oid| found(cat, n, ts) == Some(oid)));
+        }
+        ir::Statement::DropExtension { names, .. } => {
+            names.retain(|n| before.extension(n).is_none() || cat.extension(n).is_some());
+        }
+        _ => {}
+    }
+}
+
+/// Drops the cascade reports after the first `from` notices.
+fn forget_cascades(notices: &mut Vec<Notice>, from: usize) {
+    let mut i = 0;
+    notices.retain(|n| {
+        i += 1;
+        i <= from || !n.message.starts_with("drop cascades to ")
+    });
+}
+
+/// `ALTER TABLE ... DROP COLUMN` before the column goes: as [`drop_through_extensions`]. Returns
+/// the notice that reports the whole cascade.
+pub(crate) fn drop_column_extensions(
+    table: &QualName,
+    action: &ir::AlterTableAction,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Option<Notice>> {
+    let ir::AlterTableAction::DropColumn { name, cascade, .. } = action else { return Ok(None) };
+    let Some(target) = txn.catalog().table_q(table).and_then(|t| Some(DropTarget::Column(t.oid, t.column_index(name)?))) else {
+        return Ok(None);
+    };
+    drop_reached(&[target], *cascade, txn, env, state)
+}
+
+/// Replaces the cascade reports made since `marks` (of `notices` and the statement's) by `notice`.
+pub(crate) fn report_cascade(notice: Notice, notices: &mut Vec<Notice>, state: &StatementState, marks: (usize, usize)) {
+    forget_cascades(notices, marks.0);
+    forget_cascades(&mut state.notices.borrow_mut(), marks.1);
+    notices.push(notice);
+}
+
+/// Runs a DROP. When what it drops takes a member of an extension along, the whole extension
+/// goes too: refused without CASCADE, else dropped first. `None` when no extension is reached.
+pub(crate) fn drop_through_extensions(
+    stmt: &ir::Statement,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Option<QueryResult>> {
+    let cascade = match stmt {
+        ir::Statement::Drop(d) => d.cascade,
+        ir::Statement::DropFunction { cascade, .. } | ir::Statement::DropExtension { cascade, .. } => *cascade,
+        _ => return Ok(None),
+    };
+    let targets = drop_targets(stmt, txn.catalog());
+    let before = txn.catalog().clone();
+    let Some(notice) = drop_reached(&targets, cascade, txn, env, state)? else { return Ok(None) };
+    let mut rest = stmt.clone();
+    forget_dropped(&mut rest, &before, txn.catalog());
+    let snapshot = txn.catalog().clone();
+    let mark = state.notices.borrow().len();
+    let mut result = crate::ddl::execute_ddl(&rest, txn, &Binder::new(&snapshot, &[]), env, state)?;
+    // One notice reports all that went, after those about names that do not exist.
+    report_cascade(notice, &mut result.notices, state, (0, mark));
+    Ok(Some(result))
+}
+
+/// Drops the extensions that dropping `targets` reaches; returns the notice that reports
+/// everything the statement takes along, or `None` when it reaches no extension.
+fn drop_reached(
+    targets: &[DropTarget],
+    cascade: bool,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Option<Notice>> {
+    let cat = txn.catalog();
+    let holds_extension = |t: &DropTarget| match t {
+        DropTarget::Object(ExtMemberClass::Schema, oid) => {
+            cat.schema_by_oid(*oid).is_some_and(|s| cat.extensions().any(|e| e.schema == s.name))
+        }
+        _ => false,
+    };
+    if targets.is_empty() || (cat.extension_members().is_empty() && !targets.iter().any(holds_extension)) {
+        return Ok(None);
+    }
+    let Some(plan) = crate::catalog_views::dropwalk::extensions_reached(cat, env, targets) else { return Ok(None) };
+    if !cascade {
+        let lines: Vec<String> = plan.dependents.iter().map(|(what, on)| format!("{what} depends on {on}")).collect();
+        let message = match &plan.target {
+            Some(t) => format!("cannot drop {t} because other objects depend on it"),
+            None => "cannot drop desired object(s) because other objects depend on them".to_owned(),
+        };
+        return Err(SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, message)
+            .with_detail(lines.join("\n"))
+            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+    }
+    let reported = state.notices.borrow().len();
+    for name in &plan.extensions {
+        if txn.catalog().extension(name).is_some() {
+            crate::extensions::drop_extension(std::slice::from_ref(name), false, true, txn, env, state)?;
+        }
+    }
+    state.notices.borrow_mut().truncate(reported);
+    let members: Vec<String> = plan.dependents.into_iter().map(|(what, _)| what).collect();
+    Ok(Some(crate::ddl::cascade_notice(&members)))
 }
 
 /// The object `DROP <kind> name` would remove, when it is of that kind.

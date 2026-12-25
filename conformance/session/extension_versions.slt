@@ -1,0 +1,60 @@
+# CREATE EXTENSION ... VERSION and pg_available_extension_versions.
+
+statement error 22023 extension "citext" has no installation script nor update path for version "bogus"
+CREATE EXTENSION citext VERSION 'bogus'
+
+statement error 22023 extension "citext" has no installation script nor update path for version "1.3"
+CREATE EXTENSION citext VERSION '1.3'
+
+statement error 22023 extension "citext" has no installation script nor update path for version "bogus"
+CREATE EXTENSION citext SCHEMA nope VERSION 'bogus'
+
+statement error 22023 invalid extension version name: ""
+CREATE EXTENSION citext VERSION ''
+
+statement error 22023 invalid extension version name: "1--2"
+CREATE EXTENSION citext VERSION '1--2'
+
+statement error 22023 invalid extension version name: "-1"
+CREATE EXTENSION citext VERSION '-1'
+
+statement error 22023 invalid extension version name: "a/b"
+CREATE EXTENSION citext VERSION 'a/b'
+
+statement ok
+CREATE EXTENSION citext VERSION '1.5'
+
+statement error 22023 invalid extension version name: ""
+ALTER EXTENSION citext UPDATE TO ''
+
+query
+SELECT * FROM pg_available_extension_versions WHERE name IN ('citext', 'earthdistance', 'plpgsql') ORDER BY name, version
+----
+name:name | version:text | installed:bool | superuser:bool | trusted:bool | relocatable:bool | schema:name | requires:_name | comment:text
+citext | 1.4 | f | t | t | t | NULL | NULL | data type for case-insensitive character strings
+citext | 1.5 | t | t | t | t | NULL | NULL | data type for case-insensitive character strings
+citext | 1.6 | f | t | t | t | NULL | NULL | data type for case-insensitive character strings
+citext | 1.7 | f | t | t | t | NULL | NULL | data type for case-insensitive character strings
+citext | 1.8 | f | t | t | t | NULL | NULL | data type for case-insensitive character strings
+earthdistance | 1.1 | f | t | f | t | NULL | {cube} | calculate great-circle distances on the surface of the Earth
+earthdistance | 1.2 | f | t | f | t | NULL | {cube} | calculate great-circle distances on the surface of the Earth
+plpgsql | 1.0 | t | t | t | f | pg_catalog | NULL | PL/pgSQL procedural language
+
+query
+SELECT count(*), count(DISTINCT name) AS names FROM pg_available_extension_versions
+----
+count:int8 | names:int8
+117 | 46
+
+query
+SELECT extname, extconfig, extcondition FROM pg_extension ORDER BY extname
+----
+extname:name | extconfig:_oid | extcondition:_text
+citext | NULL | NULL
+plpgsql | NULL | NULL
+
+query
+SELECT pg_get_viewdef('pg_available_extension_versions'::regclass)
+----
+pg_get_viewdef:text
+ SELECT e.name,\n    e.version,\n    (x.extname IS NOT NULL) AS installed,\n    e.superuser,\n    e.trusted,\n    e.relocatable,\n    e.schema,\n    e.requires,\n    e.comment\n   FROM (pg_available_extension_versions() e(name, version, superuser, trusted, relocatable, schema, requires, comment)\n     LEFT JOIN pg_extension x ON (((e.name = x.extname) AND (e.version = x.extversion))));

@@ -476,7 +476,7 @@ fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr]) -> Refs 
 
 /// An object address: (classid, objid, objsubid).
 #[derive(Clone, Copy, PartialEq)]
-struct Addr(Oid, Oid, i32);
+pub(super) struct Addr(pub Oid, pub Oid, pub i32);
 
 struct Deps(Vec<(Addr, Addr, char)>);
 
@@ -750,7 +750,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
     }
 }
 
-fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
+pub(super) fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
     let mut d = Deps(Vec::new());
     relation_deps(m, &mut d);
     type_deps(m, &mut d);
@@ -1074,7 +1074,7 @@ fn rel_description(m: &Model, rel: Oid, sub: i32) -> Option<String> {
 }
 
 /// `pg_describe_object(classid, objid, objsubid)`.
-fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
+pub(super) fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
     let catalog = m.catalog;
     match class {
         CLASS_CLASS_OID => rel_description(m, o, sub),

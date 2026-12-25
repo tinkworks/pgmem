@@ -14,7 +14,7 @@ fn notice(tag: &str, message: String) -> QueryResult {
 }
 
 /// The types an extension provides (its columns depend on it).
-fn extension_types(name: &str) -> &'static [Type] {
+pub(crate) fn extension_types(name: &str) -> &'static [Type] {
     match name {
         "citext" => &[Type::CiText],
         "hstore" => &[Type::HStore],
@@ -42,6 +42,8 @@ pub(crate) fn create_extension(
         }
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("extension \"{name}\" already exists")));
     }
+    let version = version.unwrap_or(default_version).to_owned();
+    crate::ext_alter::check_installable(name, &version)?;
     let schema = match schema {
         Some(s) => {
             if txn.catalog().schema(s).is_none() {
@@ -52,7 +54,6 @@ pub(crate) fn create_extension(
         None => txn.catalog().creation_schema(&ir::ObjectName(vec![name.to_owned()]))?,
     };
     let oid = txn.catalog_mut().alloc_oid();
-    let version = version.map_or_else(|| default_version.to_owned(), str::to_owned);
     txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version });
     Ok(QueryResult { tag: "CREATE EXTENSION".into(), ..Default::default() })
 }

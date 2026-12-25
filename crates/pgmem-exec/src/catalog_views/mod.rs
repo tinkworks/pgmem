@@ -9,6 +9,7 @@
 
 pub mod cache;
 mod depend;
+pub(crate) mod dropwalk;
 mod information_schema;
 #[cfg(test)]
 pub(crate) mod keyed;
