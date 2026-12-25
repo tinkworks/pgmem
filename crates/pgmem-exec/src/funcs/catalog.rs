@@ -33,25 +33,29 @@ pub fn format_type(type_oid: u32, typmod: i32, catalog: &pgmem_catalog::Catalog)
         Type::Array(e) => ((**e).clone(), "[]"),
         other => (other.clone(), ""),
     };
-    let base = if typmod < 0 {
-        elem.name()
-    } else {
-        match elem {
-            Type::Varchar => format!("character varying({})", typmod - 4),
-            Type::Bpchar => format!("character({})", typmod - 4),
-            Type::Numeric => {
-                let (p, s) = crate::cast::numeric_typmod_parts(typmod);
-                format!("numeric({p},{s})")
-            }
-            Type::Timestamp => format!("timestamp({typmod}) without time zone"),
-            Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
-            Type::Time => format!("time({typmod}) without time zone"),
-            Type::TimeTz => format!("time({typmod}) with time zone"),
-            Type::Interval => format!("interval({typmod})"),
-            other => other.name(),
+    Some(format!("{}{array}", with_typmod(&elem, typmod)))
+}
+
+/// The name of a type that is not an array, with its modifier (none when negative).
+pub(crate) fn with_typmod(ty: &Type, typmod: i32) -> String {
+    if typmod < 0 {
+        return ty.name();
+    }
+    match ty {
+        Type::Varchar => format!("character varying({})", typmod - 4),
+        Type::Bpchar => format!("character({})", typmod - 4),
+        Type::Numeric => {
+            let (p, s) = crate::cast::numeric_typmod_parts(typmod);
+            format!("numeric({p},{s})")
         }
-    };
-    Some(format!("{base}{array}"))
+        Type::Timestamp => format!("timestamp({typmod}) without time zone"),
+        Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
+        Type::Time => format!("time({typmod}) without time zone"),
+        Type::TimeTz => format!("time({typmod}) with time zone"),
+        Type::Interval => format!("interval({typmod})"),
+        Type::Bit | Type::VarBit => format!("{}({typmod})", ty.name()),
+        other => other.name(),
+    }
 }
 
 fn format_type_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {

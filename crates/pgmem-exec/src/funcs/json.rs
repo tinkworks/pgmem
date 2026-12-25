@@ -1368,7 +1368,9 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
         (J::Null, _) => Value::Null,
         (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone())?.to_string()),
         (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
-        (J::Array(items), Type::Array(elem)) => Value::Array(items.iter().map(|i| json_to_field(i, elem, -1)).collect::<SqlResult<_>>()?),
+        (J::Array(items), Type::Array(elem)) => {
+            Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod)).collect::<SqlResult<_>>()?)
+        }
         (J::Object(m), Type::Composite(oid)) => {
             let fields = usertype::lookup(*oid).map(|t| t.fields().to_vec()).unwrap_or_default();
             Value::Record(

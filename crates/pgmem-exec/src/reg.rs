@@ -186,10 +186,15 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
             };
             format!("{}({},{})", o.name, ty(o.left), ty(o.right))
         }),
-        RegKind::Collation => COLLATIONS.iter().find(|(_, o)| *o == oid).map(|(n, _)| quote_ident(n)),
+        RegKind::Collation => Some(collation_display(oid)),
         RegKind::Config | RegKind::Dictionary => ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, n)| quote_ident(n)),
     };
     name.unwrap_or_else(|| oid.to_string())
+}
+
+/// `generate_collation_name` for one of [`COLLATIONS`].
+pub(crate) fn collation_display(oid: u32) -> String {
+    COLLATIONS.iter().find(|(_, o)| *o == oid).map_or_else(|| oid.to_string(), |(n, _)| quote_ident(n))
 }
 
 fn lookup_class(s: &str, catalog: &Catalog) -> SqlResult<Value> {
