@@ -561,3 +561,75 @@ SELECT pg_get_viewdef('firsts'::regclass)
 ----
 pg_get_viewdef:text
  SELECT first_of('a'::text, VARIADIC ARRAY[(1)::double precision, (2)::double precision]) AS f;
+
+# A call that omits a VARIADIC argument takes its default
+statement ok
+CREATE FUNCTION variadic_default(a int DEFAULT 1, VARIADIC b int[] DEFAULT '{7}') RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + $2[1]'
+
+statement ok
+CREATE FUNCTION only_variadic_default(VARIADIC b int[] DEFAULT '{7}') RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1[1]'
+
+query
+SELECT variadic_default(), variadic_default(2), variadic_default(2, 3), variadic_default(2, 3, 4), variadic_default(2, VARIADIC '{5}')
+----
+variadic_default:int4 | variadic_default:int4 | variadic_default:int4 | variadic_default:int4 | variadic_default:int4
+8 | 9 | 5 | 5 | 7
+
+query
+SELECT only_variadic_default(), only_variadic_default(3), only_variadic_default(3, 4), only_variadic_default(VARIADIC '{5}')
+----
+only_variadic_default:int4 | only_variadic_default:int4 | only_variadic_default:int4 | only_variadic_default:int4
+7 | 3 | 3 | 5
+
+statement ok
+CREATE VIEW variadic_defaults AS SELECT variadic_default() AS a, variadic_default(2) AS b, variadic_default(2, 3) AS c, only_variadic_default() AS d
+
+query
+SELECT * FROM variadic_defaults
+----
+a:int4 | b:int4 | c:int4 | d:int4
+8 | 9 | 5 | 7
+
+query
+SELECT pg_get_viewdef('variadic_defaults'::regclass)
+----
+pg_get_viewdef:text
+ SELECT variadic_default() AS a,\n    variadic_default(2) AS b,\n    variadic_default(2, VARIADIC ARRAY[3]) AS c,\n    only_variadic_default() AS d;
+
+# VARIADIC procedures
+statement ok
+CREATE TABLE variadic_calls (id serial, label text, v int[])
+
+statement ok
+CREATE PROCEDURE variadic_proc(VARIADIC items int[]) LANGUAGE sql AS 'INSERT INTO variadic_calls (v) VALUES ($1)'
+
+statement ok
+CREATE PROCEDURE variadic_label_proc(name text DEFAULT 'none', VARIADIC items int[] DEFAULT '{7}') LANGUAGE sql AS 'INSERT INTO variadic_calls (label, v) VALUES ($1, $2)'
+
+statement ok
+CALL variadic_proc(1, 2)
+
+statement ok
+CALL variadic_proc(NULL)
+
+statement ok
+CALL variadic_label_proc('a', 3, 4)
+
+statement ok
+CALL variadic_label_proc('b')
+
+statement ok
+CALL variadic_label_proc()
+
+statement error 42883 procedure variadic_proc() does not exist
+CALL variadic_proc()
+
+query
+SELECT label, v FROM variadic_calls ORDER BY id
+----
+label:text | v:_int4
+NULL | {1,2}
+NULL | {NULL}
+a | {3,4}
+b | {7}
+none | {7}

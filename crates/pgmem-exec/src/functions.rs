@@ -10,7 +10,7 @@
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
-use crate::plan::Row;
+use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE};
 use pgmem_ir as ir;
@@ -664,6 +664,17 @@ pub struct UserCall {
     pub variadic_from: Option<usize>,
 }
 
+impl UserCall {
+    /// Collects the arguments the VARIADIC parameter takes, the last of `args`, into its array.
+    /// `leading` is how many of `args` precede the call's own.
+    pub fn collect_variadic(&self, args: &mut Vec<Expr>, leading: usize) {
+        if let Some(from) = self.variadic_from {
+            let elements = args.split_off(leading + from);
+            args.push(Expr::Array(elements));
+        }
+    }
+}
+
 /// Picks the overload of `cands` for argument types `types` (Postgres' func_select_candidate,
 /// simplified: exact matches first, then string-category preference for unknown literals, then
 /// a function that is not VARIADIC). `variadic` is set for a call `f(..., VARIADIC array)`,
@@ -677,7 +688,8 @@ pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure
         // Defaults are trailing: the rest must be passed.
         let required = inputs.iter().filter(|a| a.default.is_none()).count();
         let element = inputs.last().filter(|a| a.mode == ArgMode::Variadic).and_then(|a| a.ty.element());
-        let expand = element.filter(|_| !variadic);
+        // A call that omits the VARIADIC argument takes its default, whole.
+        let expand = element.filter(|_| !variadic && types.len() >= inputs.len());
         if types.len() < required || (types.len() > inputs.len() && expand.is_none()) || (variadic && element.is_none()) {
             continue;
         }
@@ -1024,9 +1036,14 @@ pub(crate) fn call(
     let mut values = Vec::with_capacity(call.targets.len());
     {
         let ectx = EvalCtx::new(txn, &[], env, state);
-        for ((e, t), target) in bound.into_iter().zip(&call.targets) {
-            let e = crate::bind::coerce(&binder, e, &t, target, CoercionContext::Implicit)?;
-            values.push(crate::eval::eval(&e, &[], &ectx)?);
+        let mut passed = bound
+            .into_iter()
+            .zip(&call.targets)
+            .map(|((e, t), target)| crate::bind::coerce(&binder, e, &t, target, CoercionContext::Implicit))
+            .collect::<SqlResult<Vec<_>>>()?;
+        call.collect_variadic(&mut passed, 0);
+        for e in &passed {
+            values.push(crate::eval::eval(e, &[], &ectx)?);
         }
         // Defaults of omitted arguments.
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(values.len()) {

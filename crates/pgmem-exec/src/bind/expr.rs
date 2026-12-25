@@ -1333,11 +1333,8 @@ impl Binder<'_> {
         for ((e, et), target) in bound.into_iter().zip(&call.targets) {
             args.push(coerce(self, e, &et, target, CoercionContext::Implicit)?);
         }
-        if let Some(from) = call.variadic_from {
-            // The function's OID is the first argument.
-            let elements = args.split_off(from + 1);
-            args.push(Expr::Array(elements));
-        }
+        // The function's OID is the first argument.
+        call.collect_variadic(&mut args, 1);
         // Defaults are bound on their own (they cannot see the call's scope).
         let _ = ctx;
         let empty = Level::new(super::Scope::default());
