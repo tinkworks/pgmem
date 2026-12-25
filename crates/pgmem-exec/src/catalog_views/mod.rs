@@ -30,6 +30,7 @@ pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
 pub(crate) use depend::{COLLATION_CLASS_OID, Dependent, EVENT_TRIGGER_CLASS_OID, TYPE_CLASS_OID, default_column, dependents_of};
 pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn};
 pub(crate) use depend::{columns_seen, matview_reads_column, policy_reads_column, type_name_text, view_reads_column};
+pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,

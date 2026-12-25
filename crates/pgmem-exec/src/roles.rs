@@ -1273,21 +1273,34 @@ pub(crate) fn drop_owned(
     if !cascade {
         blockers.push((first_type, crate::typeddl::outside_dependents(txn.catalog(), &types)));
     }
-    // What the roles own is gone by now, but for the types.
-    for oid in roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.collation_by_oid(*o).is_some()) {
-        let mut users = crate::catalog_views::dependents_of(txn.catalog(), env, crate::catalog_views::COLLATION_CLASS_OID, oid);
+    // What the roles own is gone by now, but for the types and the schemas. What goes with these
+    // is left to them, and so is what depends on the types.
+    let mut listed = Vec::new();
+    for oid in &types {
+        crate::typeddl::listed_objects(txn.catalog(), *oid, &[], &mut listed);
+    }
+    let mut collations: Vec<Oid> =
+        roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.collation_by_oid(*o).is_some()).collect();
+    collations.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
+    for oid in collations {
+        use crate::catalog_views::{COLLATION_CLASS_OID, PROC_CLASS_OID, dependents_of};
+        let users = dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, &[oid]);
+        // Functions and statistics objects can have the name of a type.
+        let names_type = |class: Oid| class != PROC_CLASS_OID && class != crate::statistics::STATISTIC_EXT_CLASS_OID;
+        let goes = |u: &crate::catalog_views::Dependent| {
+            crate::ddl::container(txn.catalog(), env, u)
+                .is_some_and(|c| schemas.contains(&c.schema.as_str()) || names_type(u.class) && dropping.contains(&c))
+        };
+        let others: Vec<_> = users.into_iter().filter(|u| !goes(u) && !listed.contains(&(u.oid, u.sub))).collect();
+        listed.extend(others.iter().map(|u| (u.oid, u.sub)));
         if cascade {
-            crate::collation::drop_with_users(oid, &users, txn, env, state)?;
-        }
-        let own_type = |o: Oid| types.contains(&o) || catalog.composite_by_relid(o).is_some_and(|t| types.contains(&t.oid));
-        users.retain(|u| !own_type(u.oid));
-        if cascade {
-            cascaded.push((oid, users.iter().map(|u| u.label.clone()).collect()));
+            cascaded.push((oid, others.iter().map(|u| u.label.clone()).collect()));
         } else {
-            blockers.push((oid, users.iter().map(crate::catalog_views::Dependent::line).collect()));
+            blockers.push((oid, others.iter().map(crate::catalog_views::Dependent::line).collect()));
         }
-        if !cascade && users.is_empty() {
-            crate::collation::drop_with_users(oid, &[], txn, env, state)?;
+        // With users left and no CASCADE, the statement fails below.
+        if cascade || others.is_empty() {
+            crate::collation::drop_with_users(&[oid], &others, txn, env, state)?;
         }
     }
     if blockers.iter().all(|(_, lines)| lines.is_empty()) {

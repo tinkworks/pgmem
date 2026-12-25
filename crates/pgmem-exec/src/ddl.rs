@@ -1420,13 +1420,24 @@ pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
 pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
     let mut seen = Vec::new();
     let mut groups = Vec::new();
-    for (oid, member) in schema_members(cat, schema).into_iter().rev() {
+    let members = schema_members(cat, schema);
+    // What the lines of the schema's types and of the row types of listed readers name, columns
+    // included. (A column has its relation's OID, which stands for the relation in `seen`.)
+    let mut listed = Vec::new();
+    for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
+        crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
+    }
+    for (oid, member) in members.into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];
+        let before = seen.len();
         lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
+        for reader in &seen[before..] {
+            crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
+        }
         let mut users = outside_users(cat, env, schema, oid, dropping);
-        // A column has its relation's OID, which stands for the relation in `seen`.
-        users.retain(|u| u.sub != 0 || !seen.contains(&u.oid));
+        users.retain(|u| !listed.contains(&(u.oid, u.sub)) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
+        listed.extend(users.iter().map(|u| (u.oid, u.sub)));
         lines.extend(users.iter().map(crate::catalog_views::Dependent::line));
         groups.push(lines);
     }
@@ -1449,7 +1460,7 @@ pub(crate) fn drop_schema_cascade(
         let users = outside_users(txn.catalog(), env, schema, oid, dropping);
         dropped.extend(users.iter().map(|u| u.label.clone()));
         if txn.catalog().collation_by_oid(oid).is_some() {
-            crate::collation::drop_with_users(oid, &users, txn, env, state)?;
+            crate::collation::drop_with_users(&[oid], &users, txn, env, state)?;
         }
         groups.push(dropped);
     }
@@ -1468,21 +1479,21 @@ fn outside_users(
 ) -> Vec<crate::catalog_views::Dependent> {
     use crate::catalog_views::{COLLATION_CLASS_OID, EVENT_TRIGGER_CLASS_OID, PROC_CLASS_OID, dependents_of};
     if cat.collation_by_oid(oid).is_some() {
-        let mut users = dependents_of(cat, env, COLLATION_CLASS_OID, oid);
+        let mut users = dependents_of(cat, env, COLLATION_CLASS_OID, &[oid]);
         users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
         return users;
     }
     if cat.event_triggers().all(|t| t.function != oid) {
         return Vec::new();
     }
-    let mut users = dependents_of(cat, env, PROC_CLASS_OID, oid);
+    let mut users = dependents_of(cat, env, PROC_CLASS_OID, &[oid]);
     users.retain(|u| u.class == EVENT_TRIGGER_CLASS_OID);
     users
 }
 
 /// What an object that can use a collation is dropped with: itself, or the table of a
 /// constraint, policy, trigger or default, or the domain of a check.
-fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_views::Dependent) -> Option<QualName> {
+pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_views::Dependent) -> Option<QualName> {
     use crate::catalog_views as views;
     let table = |oid| cat.table_by_oid(oid).map(|t| t.qualified());
     match u.class {

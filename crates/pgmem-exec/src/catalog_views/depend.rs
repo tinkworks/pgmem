@@ -920,10 +920,14 @@ fn type_deps(m: &Model, d: &mut Deps) {
                 let b = type_oid(catalog, base);
                 if user_type(b) {
                     d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
+                }
+                if let Some(e) = default {
+                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e]);
                     // A constant default is cooked to a constant of the base type.
-                    if default.as_ref().is_some_and(|e| string_literal(e).is_some()) {
-                        d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
+                    if string_literal(e).is_some() && user_type(b) {
+                        push(&mut refs.types, b);
                     }
+                    d.add_refs(me, &refs, None, 'n', 'n');
                 }
                 for con in super::domain_constraints(catalog, ty) {
                     let ca = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
@@ -1086,12 +1090,15 @@ impl Dependent {
     }
 }
 
-/// What dropping object (`class`, `object`) takes along, in the order Postgres reports it.
+/// What dropping `objects` of class `class` together takes along, in the order Postgres reports
+/// it: the last object's dependents first, one that depends on several with the first of them.
 /// Objects that go silently with another one (a column's index, a view's rule) are left out.
-pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv, class: Oid, object: Oid) -> Vec<Dependent> {
+pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
     let m = Model::new(catalog, env);
     let mut walk = Walk { edges: dependencies(&m), path: Vec::new(), found: Vec::new() };
-    walk.dependents(Addr(class, object, 0));
+    for object in objects {
+        walk.dependents(Addr(class, *object, 0));
+    }
     let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
     let describe = |a: Addr| describe_object(&m, a.0, a.1, a.2).unwrap_or_default();
     // A partition's index or constraint goes silently with the parent's, when that is dropped too.

@@ -1093,6 +1093,33 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
     }
 }
 
+/// The objects [`dependent_lines`] lists for type `oid`, as OID and column number.
+pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let all = dependents(cat, oid);
+    let columns = columns_of(&all);
+    for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {
+        match dep {
+            Dependent::Column { table_oid, slot, column, .. } => {
+                out.push((table_oid, i32::try_from(slot + 1).unwrap_or(0)));
+                crate::column_drop::listed_objects(cat, table_oid, &column, &columns, dropping, out);
+            }
+            Dependent::Default { table_oid, slot, .. } => out.push((crate::catalog_views::attrdef_oid(table_oid, slot + 1), 0)),
+            Dependent::Type { oid, .. } => {
+                out.push((oid, 0));
+                listed_objects(cat, oid, dropping, out);
+            }
+            Dependent::Attribute { oid, field, .. } => {
+                if let Some(TypeDefKind::Composite { fields, relid }) = cat.type_by_oid(oid).map(|t| &t.kind)
+                    && let Some(i) = fields.iter().position(|f| f.name == field)
+                {
+                    out.push((*relid, i32::try_from(i + 1).unwrap_or(0)));
+                }
+            }
+            Dependent::Cast { oid, .. } => out.push((oid, 0)),
+        }
+    }
+}
+
 /// `DROP ... CASCADE` of the objects depending on type `oid`: columns and attributes using it
 /// are dropped (those of relations and types in `dropping` aside), types over it go with their own
 /// dependents. `dropped` collects their descriptions for the cascade notice.

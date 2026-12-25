@@ -737,3 +737,150 @@ fn dropping_a_schema_lists_each_user_once() {
     assert_eq!(detail.matches("index oi").count(), 1, "{detail}");
     assert!(detail.ends_with("collation s.late depends on schema s\nindex oi depends on collation s.late"), "{detail}");
 }
+
+/// A domain's default is a stored expression like a CHECK: what it names is a dependency.
+#[test]
+fn a_domain_default_depends_on_what_it_names() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE COLLATION ci (provider = icu, locale = 'und', deterministic = false);
+         CREATE FUNCTION f() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''x''::text';
+         CREATE TYPE mood AS ENUM ('a', 'b');
+         CREATE DOMAIN dd AS text;
+         ALTER DOMAIN dd SET DEFAULT lower('X' COLLATE ci);
+         CREATE DOMAIN df AS text DEFAULT f();
+         CREATE DOMAIN dm AS mood DEFAULT 'a'::mood;
+         CREATE TABLE t (id int, x dd)",
+    )
+    .expect("setup");
+    let needs = "SELECT objid::regtype::text, pg_describe_object(refclassid, refobjid, refobjsubid) FROM pg_depend
+                 WHERE classid = 'pg_type'::regclass AND deptype = 'n' AND refclassid <> 'pg_namespace'::regclass
+                   AND objid IN ('dd'::regtype, 'df'::regtype, 'dm'::regtype) ORDER BY 1, 2";
+    assert_eq!(rows(&mut c, needs), [["dd", "collation ci"], ["df", "function f()"], ["dm", "type mood"], ["dm", "type mood"]]);
+    let e = expect_code(c.batch_execute("DROP COLLATION ci"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some("type dd depends on collation ci\ncolumn x of table t depends on type dd"));
+    c.batch_execute("BEGIN; DROP COLLATION ci CASCADE; INSERT INTO t VALUES (1)").expect("the table still works");
+    assert_eq!(rows(&mut c, "SELECT to_regtype('dd')::text, t::text FROM t"), [["NULL", "(1)"]]);
+    c.batch_execute("ROLLBACK; ALTER DOMAIN dd DROP DEFAULT; DROP COLLATION ci").expect("no user is left");
+}
+
+/// `DROP OWNED` is not refused because of parts of what it drops itself, and lists what depends
+/// on several of the role's objects once.
+#[test]
+fn drop_owned_ignores_parts_of_the_roles_types() {
+    let (_db, mut c) = setup();
+    let role = format!("coll_owner_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE COLLATION theirs (provider = icu, locale = 'und');
+         CREATE DOMAIN checked AS text CHECK (value COLLATE theirs > 'a');
+         ALTER COLLATION theirs OWNER TO {role};
+         ALTER DOMAIN checked OWNER TO {role}",
+    ))
+    .expect("setup");
+    c.batch_execute(&format!("BEGIN; DROP OWNED BY {role}")).expect("the CHECK goes with its domain");
+    assert_eq!(rows(&mut c, "SELECT to_regtype('checked')::text, to_regcollation('theirs')::text"), [["NULL", "NULL"]]);
+    c.batch_execute(
+        "ROLLBACK;
+         ALTER DOMAIN checked SET DEFAULT lower('X' COLLATE theirs);
+         CREATE TABLE o (q checked, z text COLLATE theirs, n int);
+         CREATE VIEW ov AS SELECT q FROM o",
+    )
+    .expect("users of both");
+    let e = expect_code(c.batch_execute(&format!("DROP OWNED BY {role}")), "2BP01");
+    assert_eq!(message(&e), "cannot drop desired object(s) because other objects depend on them");
+    let users = "column z of table o depends on collation theirs\n\
+                 column q of table o depends on type checked\n\
+                 view ov depends on column q of table o";
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    c.batch_execute(&format!("DROP OWNED BY {role} CASCADE; INSERT INTO o VALUES (1); DROP TABLE o; DROP ROLE {role}")).expect("cascade");
+}
+
+/// A schema's domain and the collation it has share their users.
+#[test]
+fn dropping_a_schema_lists_the_columns_of_its_domains_once() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und');
+         CREATE DOMAIN s.d AS text COLLATE s.ci;
+         CREATE TABLE o (q s.d);
+         CREATE VIEW w AS SELECT q FROM o;
+         CREATE DOMAIN d2 AS s.d;
+         CREATE TABLE o2 (z d2, zz s.d[], k text COLLATE s.ci, kk s.d COLLATE s.ci);
+         CREATE TYPE co AS (a s.d, b text COLLATE s.ci)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    let users = "collation s.ci depends on schema s\n\
+                 column k of table o2 depends on collation s.ci\n\
+                 column b of composite type co depends on collation s.ci\n\
+                 type s.d depends on schema s\n\
+                 column zz of table o2 depends on type s.d[]\n\
+                 column q of table o depends on type s.d\n\
+                 view w depends on column q of table o\n\
+                 type d2 depends on type s.d\n\
+                 column z of table o2 depends on type d2\n\
+                 column kk of table o2 depends on type s.d\n\
+                 column a of composite type co depends on type s.d";
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+}
+
+/// `DROP COLLATION a, b` reports the users of both, each once.
+#[test]
+fn dropping_several_collations_reports_all_their_users() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE COLLATION c1 (provider = icu, locale = 'und');
+         CREATE COLLATION c2 (provider = icu, locale = 'und');
+         CREATE COLLATION c3 (provider = icu, locale = 'und');
+         CREATE TABLE t (a text COLLATE c1, b text COLLATE c2);
+         CREATE TABLE u (x text COLLATE c2, y text COLLATE c1);
+         CREATE VIEW v AS SELECT a, b FROM t",
+    )
+    .expect("setup");
+    let several = "cannot drop desired object(s) because other objects depend on them";
+    let both = "column b of table t depends on collation c2\n\
+                column x of table u depends on collation c2\n\
+                column a of table t depends on collation c1\n\
+                view v depends on column a of table t\n\
+                column y of table u depends on collation c1";
+    let first = "column a of table t depends on collation c1\n\
+                 view v depends on column a of table t\n\
+                 column y of table u depends on collation c1";
+    for (drop, error, detail) in [
+        ("DROP COLLATION c1, c2", several, both),
+        ("DROP COLLATION c3, c1", several, first),
+        ("DROP COLLATION c1, c1", several, first),
+        ("DROP COLLATION c1", "cannot drop collation c1 because other objects depend on it", first),
+    ] {
+        let e = expect_code(c.batch_execute(drop), "2BP01");
+        assert_eq!((message(&e), detail_and_hint(&e).0), (error.to_owned(), Some(detail)), "{drop}");
+    }
+    c.batch_execute("DROP COLLATION c1, c2 CASCADE; DROP COLLATION c3, c3").expect("cascade");
+    assert_eq!(
+        rows(&mut c, "SELECT to_regclass('v')::text, count(*)::text FROM pg_collation WHERE collname IN ('c1', 'c2', 'c3')"),
+        [["NULL", "0"]]
+    );
+}
+
+/// `COLLATION FOR` with collations of `CREATE COLLATION`.
+#[test]
+fn collation_for_names_user_collations() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION ci (provider = icu, locale = 'und');
+         CREATE COLLATION s.other (provider = icu, locale = 'und');
+         CREATE DOMAIN d AS text COLLATE s.other;
+         CREATE TYPE co AS (x text COLLATE ci);
+         CREATE TABLE t (a text COLLATE ci, b text COLLATE s.other, c text);
+         INSERT INTO t VALUES ('a', 'b', 'c')",
+    )
+    .expect("setup");
+    let named = "SELECT COLLATION FOR (a), COLLATION FOR (b), COLLATION FOR (a || c), COLLATION FOR (a || b),
+                        COLLATION FOR (a || c COLLATE s.other), COLLATION FOR ('x'::d), COLLATION FOR ((ROW('a')::co).x) FROM t";
+    assert_eq!(rows(&mut c, named), [["ci", "s.other", "ci", "NULL", "s.other", "s.other", "ci"]]);
+    c.batch_execute("SET search_path = s, public").expect("search_path");
+    assert_eq!(rows(&mut c, "SELECT COLLATION FOR (b) FROM t"), [["other"]]);
+}

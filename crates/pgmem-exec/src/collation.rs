@@ -563,30 +563,32 @@ pub(crate) fn drop_collations(
             None => return Err(missing(name)),
         }
     }
-    // No collation uses another, so each is checked on its own.
-    let mut dropped: Vec<String> = Vec::new();
-    for oid in found {
-        // Named twice.
-        if txn.catalog().collation_by_oid(oid).is_none() {
-            continue;
+    let users = views::dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, &found);
+    if !users.is_empty() && !cascade {
+        let shown = found.first().and_then(|oid| display(txn.catalog(), *oid)).unwrap_or_default();
+        let lines: Vec<String> = users.iter().map(Dependent::line).collect();
+        let mut e = crate::ddl::dependents_error("collation", &shown, lines.join("\n"));
+        if found.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }
-        let users = views::dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, oid);
-        if !users.is_empty() && !cascade {
-            let shown = display(txn.catalog(), oid).unwrap_or_default();
-            let lines: Vec<String> = users.iter().map(Dependent::line).collect();
-            return Err(crate::ddl::dependents_error("collation", &shown, lines.join("\n")));
-        }
-        dropped.extend(users.iter().map(|d| d.label.clone()));
-        drop_with_users(oid, &users, txn, env, state)?;
+        return Err(e);
     }
+    drop_with_users(&found, &users, txn, env, state)?;
+    let dropped: Vec<String> = users.into_iter().map(|d| d.label).collect();
     if !dropped.is_empty() {
         result.notices.push(crate::ddl::cascade_notice(&dropped));
     }
     Ok(result)
 }
 
-/// Drops the collation and `users`, the objects that depend on it, without a notice.
-pub(crate) fn drop_with_users(oid: Oid, users: &[Dependent], txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+/// Drops the collations and `users`, the objects that depend on them, without a notice.
+pub(crate) fn drop_with_users(
+    collations: &[Oid],
+    users: &[Dependent],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
     // Attribute numbers are looked up first: dropping an attribute moves the later ones down.
     let attributes: Vec<Option<(QualName, String)>> = users.iter().map(|u| attribute(txn.catalog(), u)).collect();
@@ -598,7 +600,9 @@ pub(crate) fn drop_with_users(oid: Oid, users: &[Dependent], txn: &mut Txn, env:
         }
     }
     state.notices.borrow_mut().truncate(notices);
-    txn.catalog_mut().drop_collation(oid);
+    for oid in collations {
+        txn.catalog_mut().drop_collation(*oid);
+    }
     Ok(())
 }
 
