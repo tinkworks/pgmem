@@ -23,7 +23,7 @@ use pgmem_catalog::{
     PartitionKeyPart, Relation, TableDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir as ir;
-use pgmem_types::{SqlResult, Type, Value};
+use pgmem_types::{SqlError, SqlResult, Type, Value};
 use std::cell::OnceCell;
 
 pub const TYPE_CLASS_OID: Oid = 1247;
@@ -32,9 +32,9 @@ pub const LANGUAGE_CLASS_OID: Oid = 2612;
 pub const EXTENSION_CLASS_OID: Oid = 3079;
 pub const COLLATION_CLASS_OID: Oid = 3456;
 pub const EVENT_TRIGGER_CLASS_OID: Oid = 3466;
-const PLPGSQL_LANGUAGE_OID: Oid = 13_562;
+pub const PLPGSQL_LANGUAGE_OID: Oid = 13_627;
 /// The built-in plpgsql extension's `pg_extension` OID.
-pub const PLPGSQL_EXTENSION_OID: Oid = 13_558;
+pub const PLPGSQL_EXTENSION_OID: Oid = 13_623;
 const PG_TOAST_NAMESPACE_OID: Oid = 99;
 
 const RULE_OID_BASE: Oid = 0x3000_0000;
@@ -990,13 +990,18 @@ fn routine_deps(m: &Model, d: &mut Deps) {
             }
         }
     }
-    // The cast from a range type to its multirange type goes with either.
     for c in catalog.casts() {
-        let Some(f) = c.function.filter(|f| catalog.range_constructor(*f).is_some()) else { continue };
         let me = Addr(CAST_CLASS_OID, c.oid, 0);
-        d.add(me, Addr(TYPE_CLASS_OID, type_oid(catalog, &c.source), 0), 'i');
-        d.add(me, Addr(TYPE_CLASS_OID, type_oid(catalog, &c.target), 0), 'i');
-        d.add(me, Addr(PROC_CLASS_OID, f, 0), 'i');
+        // The cast from a range type to its multirange type goes with either.
+        let deptype = if c.function.is_some_and(|f| catalog.range_constructor(f).is_some()) { 'i' } else { 'n' };
+        let mut types = vec![type_oid(catalog, &c.source)];
+        push(&mut types, type_oid(catalog, &c.target));
+        for t in types.into_iter().filter(|t| user_type(*t)) {
+            d.add(me, Addr(TYPE_CLASS_OID, t, 0), deptype);
+        }
+        if let Some(f) = c.function.filter(|f| *f >= FIRST_USER_OID) {
+            d.add(me, Addr(PROC_CLASS_OID, f, 0), deptype);
+        }
     }
     for tr in catalog.triggers() {
         let me = Addr(TRIGGER_CLASS_OID, tr.oid, 0);
@@ -1333,6 +1338,10 @@ fn type_info(catalog: &Catalog, o: Oid) -> Option<TypeInfo> {
         });
     }
     let (typname, formatted) = builtin_type_names(catalog, o)?;
+    // The types of information_schema print qualified already.
+    if formatted.starts_with("information_schema.") {
+        return Some(TypeInfo { schema: "information_schema".to_owned(), typname, short: formatted.clone(), full: formatted });
+    }
     let full = builtin_qualified(&typname, &formatted);
     Some(TypeInfo { schema: "pg_catalog".to_owned(), typname, short: formatted, full })
 }
@@ -1342,8 +1351,12 @@ fn builtin_type_names(catalog: &Catalog, o: Oid) -> Option<(String, String)> {
     if let Some((_, n, f)) = super::builtin_type_name(|x, _| x == o) {
         return Some((n.to_owned(), f.to_owned()));
     }
-    let b = super::pg_catalog::builtin_type(o)?;
-    let typname = (*b.fields.get(1)?).to_owned();
+    let row_type = super::system_row_types().iter().find(|t| t.oid == o || t.array_oid == o);
+    let typname = match row_type {
+        Some(t) if t.oid == o => t.name.clone(),
+        Some(t) => pgmem_catalog::default_array_name(&t.name),
+        None => (*super::pg_catalog::builtin_type(o)?.fields.get(1)?).to_owned(),
+    };
     let formatted = crate::funcs::catalog::format_type(o, -1, catalog).unwrap_or_else(|| typname.clone());
     Some((typname, formatted))
 }
@@ -1378,13 +1391,13 @@ fn builtin_qualified(typname: &str, formatted: &str) -> String {
 }
 
 /// A function: schema, name, whether the search path finds it, input argument types, and
-/// whether it is a procedure.
+/// `pg_identify_object`'s type: function, procedure or aggregate.
 struct ProcInfo {
     schema: String,
     name: String,
     visible: bool,
     args: Vec<Oid>,
-    procedure: bool,
+    kind: &'static str,
 }
 
 fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
@@ -1395,14 +1408,20 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
             name: f.name.clone(),
             visible: m.catalog.function_visible(f, &super::builtin_function_exists),
             args,
-            procedure: f.procedure,
+            kind: if f.procedure { "procedure" } else { "function" },
         });
     }
-    let p = super::builtin_procs().iter().find(|p| p.oid == o)?;
-    Some(ProcInfo { schema: "pg_catalog".to_owned(), name: p.name.to_owned(), visible: true, args: p.args.clone(), procedure: false })
+    let p = super::builtin_proc(o)?;
+    Some(ProcInfo {
+        schema: p.schema().to_owned(),
+        name: p.name.to_owned(),
+        visible: p.schema() == "pg_catalog",
+        args: p.args.clone(),
+        kind: if p.is_aggregate() { "aggregate" } else { "function" },
+    })
 }
 
-fn type_text(catalog: &Catalog, o: Oid, qualified: bool) -> String {
+pub(super) fn type_text(catalog: &Catalog, o: Oid, qualified: bool) -> String {
     type_info(catalog, o).map_or_else(|| "???".to_owned(), |t| if qualified { t.full } else { t.short })
 }
 
@@ -1601,8 +1620,7 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             let p = proc_info(m, o)?;
             let args: Vec<String> = p.args.iter().map(|a| type_text(catalog, *a, true)).collect();
             let identity = format!("{}({})", qualified(&p.schema, &p.name), args.join(","));
-            let kind = if p.procedure { "procedure" } else { "function" };
-            Some(ident(kind, Some(p.schema.clone()), None, identity, vec![p.schema, p.name], args))
+            Some(ident(p.kind, Some(p.schema.clone()), None, identity, vec![p.schema, p.name], args))
         }
         NAMESPACE_CLASS_OID => namespace_name(m, o).map(|n| global("schema", n)),
         LANGUAGE_CLASS_OID => language_name(o).map(|n| global("language", n.to_owned())),
@@ -1673,29 +1691,36 @@ fn text_array(items: Vec<String>) -> Value {
     Value::Array(items.into_iter().map(Value::Text).collect())
 }
 
+/// A record of the type whose OID the binder passed after the declared arguments.
+fn record(a: &[Value], fields: Row) -> SqlResult<Value> {
+    let Some(Value::Oid(record)) = a.get(3) else { return Err(SqlError::internal("a record without its type")) };
+    Ok(Value::Record(*record, fields))
+}
+
 /// `pg_describe_object(classid oid, objid oid, objsubid int4)`.
 pub fn describe_object_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let Some((class, o, sub)) = address_args(a) else { return Ok(Value::Null) };
     Ok(opt_text(describe_object(&snapshot(ctx), class, o, sub)))
 }
 
-/// `pg_identify_object(classid, objid, objsubid)`: one row (type, schema, name, identity).
-pub fn identify_object_srf(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let Some((class, o, sub)) = address_args(a) else { return Ok(vec![vec![Value::Null; 4]]) };
+/// `pg_identify_object(classid, objid, objsubid)`: a record of the type `a[3]` (type, schema,
+/// name, identity).
+pub fn identify_object_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let Some((class, o, sub)) = address_args(a) else { return Ok(Value::Null) };
     let row = match identify(&snapshot(ctx), class, o, sub) {
         Some(i) => vec![Value::Text(i.kind), opt_text(i.schema), opt_text(i.name), Value::Text(i.identity)],
         None => vec![opt_text(class_kind(class).map(str::to_owned)), Value::Null, Value::Null, Value::Null],
     };
-    Ok(vec![row])
+    record(a, row)
 }
 
-/// `pg_identify_object_as_address(classid, objid, objsubid)`: one row (type, object_names,
-/// object_args).
-pub fn identify_object_as_address_srf(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let Some((class, o, sub)) = address_args(a) else { return Ok(vec![vec![Value::Null; 3]]) };
+/// `pg_identify_object_as_address(classid, objid, objsubid)`: a record of the type `a[3]` (type,
+/// object_names, object_args).
+pub fn identify_object_as_address_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let Some((class, o, sub)) = address_args(a) else { return Ok(Value::Null) };
     let row = match identify(&snapshot(ctx), class, o, sub) {
         Some(i) => vec![Value::Text(i.kind), text_array(i.names), text_array(i.args)],
         None => vec![opt_text(class_kind(class).map(str::to_owned)), Value::Null, Value::Null],
     };
-    Ok(vec![row])
+    record(a, row)
 }

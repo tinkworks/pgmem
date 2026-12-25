@@ -72,8 +72,12 @@ pub(super) const ROUTINES: &str = "specific_catalog:name, specific_schema:name, 
     result_cast_type_udt_name:name, result_cast_scope_catalog:name, result_cast_scope_schema:name, \
     result_cast_scope_name:name, result_cast_maximum_cardinality:int4, result_cast_dtd_identifier:name";
 pub(super) const PARAMETERS: &str = "specific_catalog:name, specific_schema:name, specific_name:name, ordinal_position:int4, \
-    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, udt_name:name, \
-    parameter_default:varchar";
+    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, \
+    character_maximum_length:int4, character_octet_length:int4, character_set_catalog:name, character_set_schema:name, \
+    character_set_name:name, collation_catalog:name, collation_schema:name, collation_name:name, numeric_precision:int4, \
+    numeric_precision_radix:int4, numeric_scale:int4, datetime_precision:int4, interval_type:varchar, interval_precision:int4, \
+    udt_catalog:name, udt_schema:name, udt_name:name, scope_catalog:name, scope_schema:name, scope_name:name, \
+    maximum_cardinality:int4, dtd_identifier:name, parameter_default:varchar";
 pub(super) const TRIGGERS: &str = "trigger_catalog:name, trigger_schema:name, trigger_name:name, event_manipulation:varchar, \
     event_object_catalog:name, event_object_schema:name, event_object_table:name, action_order:int4, action_condition:varchar, \
     action_statement:varchar, action_orientation:varchar, action_timing:varchar, action_reference_old_table:name, \

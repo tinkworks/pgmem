@@ -2,23 +2,29 @@
 //! `information_schema.routines` / `parameters` / `triggers`, and the
 //! `pg_get_function_arguments` / `pg_get_function_result` / `pg_get_triggerdef` text.
 
-use super::{Spec, boolean, ch, int2, int4, name, oid, snapshot, txt};
+use super::{BuiltinProc, Spec, boolean, ch, int2, int4, name, oid, snapshot, txt};
 use crate::deparse::pg::format_type;
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{ArgMode, Catalog, FuncReturn, FunctionDef, TriggerDef, TriggerTiming};
 use pgmem_types::{SqlResult, Type, Value};
 
-const PLPGSQL_OID: u32 = 13_562;
 const SQL_OID: u32 = 14;
 const INTERNAL_OID: u32 = 12;
+const C_OID: u32 = 13;
 const TRIGGER_TYPE_OID: u32 = 2279;
 const EVENT_TRIGGER_TYPE_OID: u32 = 3838;
 
 fn lang_oid(f: &FunctionDef) -> u32 {
-    match f.language.as_str() {
-        "plpgsql" => PLPGSQL_OID,
+    language_oid(&f.language)
+}
+
+/// The `pg_language` OID of a language.
+pub(super) fn language_oid(language: &str) -> u32 {
+    match language {
+        "plpgsql" => super::depend::PLPGSQL_LANGUAGE_OID,
         pgmem_catalog::INTERNAL_LANGUAGE => INTERNAL_OID,
+        "c" => C_OID,
         _ => SQL_OID,
     }
 }
@@ -96,6 +102,67 @@ pub fn function_result(f: &FunctionDef) -> Option<String> {
     })
 }
 
+/// `pg_get_function_arguments` of a builtin function (ruleutils' `print_function_arguments`).
+pub fn builtin_arguments(catalog: &Catalog, p: &BuiltinProc, with_defaults: bool) -> String {
+    let all: Vec<_> = p.all_args().into_iter().filter(|(mode, ..)| *mode != 't').collect();
+    let defaults = if with_defaults { p.defaults() } else { Vec::new() };
+    let first_default = p.args.len() - defaults.len().min(p.args.len());
+    let mut inputs = 0usize;
+    let mut printed = Vec::new();
+    for (mode, ty, arg_name) in all {
+        let mut s = match mode {
+            'o' => "OUT ",
+            'b' => "INOUT ",
+            'v' => "VARIADIC ",
+            _ => "",
+        }
+        .to_owned();
+        if !arg_name.is_empty() {
+            s.push_str(&crate::funcs::string::quote_ident(arg_name));
+            s.push(' ');
+        }
+        s.push_str(&super::depend::type_text(catalog, ty, false));
+        if mode != 'o' {
+            if let Some(d) = inputs.checked_sub(first_default).and_then(|i| defaults.get(i)) {
+                s.push_str(&format!(" DEFAULT {d}"));
+            }
+            inputs += 1;
+        }
+        printed.push(s);
+    }
+    let Some(direct) = direct_arguments(p.oid) else { return printed.join(", ") };
+    // An ordered-set aggregate: a VARIADIC argument stands for the direct and the ordered ones.
+    let ordered = if printed.len() > direct { &printed[direct..] } else { &printed[..] };
+    let before = printed[..direct].join(", ");
+    format!("{before}{}ORDER BY {}", if before.is_empty() { "" } else { " " }, ordered.join(", "))
+}
+
+/// `pg_aggregate.aggnumdirectargs` of the ordered-set aggregates; None for other functions.
+fn direct_arguments(proc_oid: u32) -> Option<usize> {
+    match proc_oid {
+        // mode
+        3984 => Some(0),
+        // percentile_disc, percentile_cont, rank, percent_rank, cume_dist, dense_rank
+        3972 | 3974 | 3976 | 3978 | 3980 | 3982 | 3986 | 3988 | 3990 | 3992 => Some(1),
+        _ => None,
+    }
+}
+
+/// `pg_get_function_result` of a builtin function.
+pub fn builtin_result(catalog: &Catalog, p: &BuiltinProc) -> String {
+    let text = |ty: u32| super::depend::type_text(catalog, ty, false);
+    let columns: Vec<String> = p
+        .all_args()
+        .into_iter()
+        .filter(|(mode, ..)| *mode == 't')
+        .map(|(_, ty, n)| format!("{} {}", crate::funcs::string::quote_ident(n), text(ty)))
+        .collect();
+    if !columns.is_empty() {
+        return format!("TABLE({})", columns.join(", "));
+    }
+    format!("{}{}", if p.returns_set() { "SETOF " } else { "" }, text(p.ret()))
+}
+
 /// Every argument of `f` as (`proargmodes` letter, type, name): its parameters, then the columns
 /// of `RETURNS TABLE` with mode 't'. The columns a set-returning function's OUT parameters make
 /// are among its parameters already.
@@ -118,58 +185,64 @@ fn oid_array(oids: impl Iterator<Item = u32>) -> Value {
 }
 
 pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    Ok(proc_rows(ctx, |_| true))
+}
+
+/// The `pg_proc` rows of `oids`: the builtin functions alone are thousands.
+pub(super) fn pg_proc_keyed(ctx: &EvalCtx, oids: &[u32]) -> SqlResult<Vec<Row>> {
+    Ok(proc_rows(ctx, |o| oids.contains(&o)))
+}
+
+/// The rows of `pg_proc` whose OID `want` accepts, in the order of the whole relation.
+fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     let m = snapshot(ctx);
     let s = Spec::parse(super::pg_catalog::PG_PROC);
-    Ok(m.catalog
-        .functions()
-        .map(|f| {
-            let inputs: Vec<&pgmem_catalog::FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
-            let all = all_args(f);
-            let has_out = all.iter().any(|(mode, ..)| *mode != 'i');
-            let named = all.iter().any(|(_, _, name)| !name.is_empty());
-            s.row(vec![
-                ("oid", oid(f.oid)),
-                ("proname", name(&f.name)),
-                ("pronamespace", oid(m.namespace(&f.schema))),
-                ("proowner", oid(owner_oid(ctx, m.catalog, f.oid))),
-                ("prolang", oid(lang_oid(f))),
-                ("procost", Value::Float4(f.cost as f32)),
-                ("prorows", Value::Float4(f.rows as f32)),
-                ("provariadic", oid(variadic_element(f))),
-                ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
-                ("prokind", ch(if f.procedure { 'p' } else { 'f' })),
-                ("prosecdef", boolean(f.security_definer)),
-                ("proleakproof", boolean(f.leakproof)),
-                ("proisstrict", boolean(f.strict)),
-                ("proretset", boolean(f.returns_set())),
-                ("provolatile", ch(f.volatility)),
-                ("proparallel", ch(f.parallel)),
-                ("proacl", crate::roles::acl_value(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid))),
-                (
-                    "proconfig",
-                    if f.config.is_empty() { Value::Null } else { Value::Array(f.config.iter().cloned().map(Value::Text).collect()) },
-                ),
-                ("pronargs", int2(inputs.len())),
-                ("pronargdefaults", int2(inputs.iter().filter(|a| a.default.is_some()).count())),
-                ("prorettype", oid(ret_type_oid(f))),
-                ("proargtypes", Value::Array(inputs.iter().map(|a| Value::Oid(a.ty.oid())).collect())),
-                ("proallargtypes", if has_out { oid_array(all.iter().map(|(_, ty, _)| ty.oid())) } else { Value::Null }),
-                (
-                    "proargmodes",
-                    if has_out { Value::Array(all.iter().map(|(mode, ..)| Value::Text(mode.to_string())).collect()) } else { Value::Null },
-                ),
-                (
-                    "proargnames",
-                    if named {
-                        Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect())
-                    } else {
-                        Value::Null
-                    },
-                ),
-                ("prosrc", txt(f.body.clone())),
-            ])
-        })
-        .collect())
+    let mut rows = super::builtin::proc_rows(&crate::rls::bootstrap(m.catalog, ctx.env), &want);
+    let user = m.catalog.functions().filter(|f| want(f.oid)).map(|f| {
+        let inputs: Vec<&pgmem_catalog::FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
+        let all = all_args(f);
+        let has_out = all.iter().any(|(mode, ..)| *mode != 'i');
+        let named = all.iter().any(|(_, _, name)| !name.is_empty());
+        s.row(vec![
+            ("oid", oid(f.oid)),
+            ("proname", name(&f.name)),
+            ("pronamespace", oid(m.namespace(&f.schema))),
+            ("proowner", oid(owner_oid(ctx, m.catalog, f.oid))),
+            ("prolang", oid(lang_oid(f))),
+            ("procost", Value::Float4(f.cost as f32)),
+            ("prorows", Value::Float4(f.rows as f32)),
+            ("provariadic", oid(variadic_element(f))),
+            ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
+            ("prokind", ch(if f.procedure { 'p' } else { 'f' })),
+            ("prosecdef", boolean(f.security_definer)),
+            ("proleakproof", boolean(f.leakproof)),
+            ("proisstrict", boolean(f.strict)),
+            ("proretset", boolean(f.returns_set())),
+            ("provolatile", ch(f.volatility)),
+            ("proparallel", ch(f.parallel)),
+            ("proacl", crate::roles::acl_value(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid))),
+            (
+                "proconfig",
+                if f.config.is_empty() { Value::Null } else { Value::Array(f.config.iter().cloned().map(Value::Text).collect()) },
+            ),
+            ("pronargs", int2(inputs.len())),
+            ("pronargdefaults", int2(inputs.iter().filter(|a| a.default.is_some()).count())),
+            ("prorettype", oid(ret_type_oid(f))),
+            ("proargtypes", Value::Array(inputs.iter().map(|a| Value::Oid(a.ty.oid())).collect())),
+            ("proallargtypes", if has_out { oid_array(all.iter().map(|(_, ty, _)| ty.oid())) } else { Value::Null }),
+            (
+                "proargmodes",
+                if has_out { Value::Array(all.iter().map(|(mode, ..)| Value::Text(mode.to_string())).collect()) } else { Value::Null },
+            ),
+            (
+                "proargnames",
+                if named { Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect()) } else { Value::Null },
+            ),
+            ("prosrc", txt(f.body.clone())),
+        ])
+    });
+    rows.extend(user);
+    rows
 }
 
 /// `pg_trigger.tgtype` bits.
@@ -316,6 +389,14 @@ pub(super) fn owner_oid(ctx: &EvalCtx, catalog: &Catalog, object: u32) -> u32 {
     catalog.role(&owner).map(|r| r.oid).or_else(|| super::pg_catalog::predefined_role(&owner)).unwrap_or(super::model::SUPERUSER_OID)
 }
 
+/// `data_type` of a parameter or result: a domain is `USER-DEFINED`, not its base type.
+fn data_type(t: &Type) -> String {
+    match t {
+        Type::Domain(_) => "USER-DEFINED".to_owned(),
+        _ => super::information_schema::data_type_name(t),
+    }
+}
+
 /// `information_schema.routines`: the routines the current user owns (through membership)
 /// or may execute; the definition only to the owner.
 pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -339,15 +420,7 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 FuncReturn::EventTrigger => Some((txt("event_trigger"), "pg_catalog".to_owned(), "event_trigger".to_owned())),
                 FuncReturn::Table(_) => Some((txt("record"), "pg_catalog".to_owned(), "record".to_owned())),
                 FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => {
-                    let data_type = match t {
-                        Type::Domain(_) => "USER-DEFINED".to_owned(),
-                        _ => super::information_schema::data_type_name(t),
-                    };
-                    let schema = match t {
-                        Type::Array(_) => "pg_catalog".to_owned(),
-                        _ => super::information_schema::type_schema(t),
-                    };
-                    Some((txt(data_type), schema, t.typname()))
+                    Some((txt(data_type(t)), super::information_schema::type_schema(t), t.typname()))
                 }
             };
             let catalog = super::information_schema::catalog_name(ctx);
@@ -405,8 +478,11 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("is_result", txt("NO")),
                 ("as_locator", txt("NO")),
                 ("parameter_name", if arg_name.is_empty() { Value::Null } else { name(arg_name) }),
-                ("data_type", txt(super::information_schema::data_type_name(ty))),
+                ("data_type", txt(data_type(ty))),
+                ("udt_catalog", super::information_schema::catalog_name(ctx)),
+                ("udt_schema", name(&super::information_schema::type_schema(ty))),
                 ("udt_name", name(&ty.typname())),
+                ("dtd_identifier", name(&(i + 1).to_string())),
             ]));
         }
     }

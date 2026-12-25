@@ -477,6 +477,11 @@ impl<'a> Printer<'a> {
                 self.expr(s, false);
                 self.push(")");
             }
+            (Syntax::CollationFor, [x]) => {
+                self.push("COLLATION FOR (");
+                self.expr(x, false);
+                self.push(")");
+            }
             (Syntax::Overlay, [s, placing, from, rest @ ..]) => {
                 self.push("OVERLAY(");
                 self.expr(s, false);

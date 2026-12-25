@@ -2001,9 +2001,11 @@ fn pseudo_type_column(column: &str, ty: &ir::TypeName, e: SqlError) -> SqlError 
     SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" has pseudo-type {}", ty.name))
 }
 
-/// Postgres' built-in collations: name and OID.
+/// The collations pgmem knows (Postgres' builtin ones): name and OID.
+pub(crate) const DEFAULT_COLLATION: u32 = 100;
+pub(crate) const C_COLLATION: u32 = 950;
 pub const COLLATIONS: &[(&str, u32)] =
-    &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("unicode", 963), ("pg_c_utf8", 811)];
+    &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("pg_c_utf8", 811), ("unicode", 963), ("pg_unicode_fast", 6411)];
 
 fn key_column_missing(name: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" named in key does not exist"))
@@ -2019,7 +2021,7 @@ pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[Str
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).
 pub(crate) fn collatable(ty: &Type) -> bool {
     let base = ty.base();
-    let elem = base.element().cloned().unwrap_or(base);
+    let elem = base.element().map_or_else(|| base.clone(), Type::base);
     elem.is_string() || elem == Type::CiText || elem == Type::Name
 }
 

@@ -2,6 +2,7 @@
 //! depends on them. pgmem keeps the catalog entry only: text still compares bytewise, and
 //! values that a nondeterministic collation calls equal stay different.
 
+pub(crate) use crate::bind::ddl::DEFAULT_COLLATION;
 use crate::bind::ddl::{COLLATIONS, collatable, column_collation_oid};
 use crate::catalog_views::{self as views, COLLATION_CLASS_OID, Dependent};
 use crate::deparse::quote_ident;
@@ -11,8 +12,6 @@ use pgmem_catalog::{Catalog, CollationDef, FIRST_USER_OID, Oid, PG_CATALOG, Qual
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
-
-pub(crate) const DEFAULT_COLLATION: Oid = 100;
 
 /// `pg_enc2name_tbl`'s number of UTF8, the only encoding pgmem has.
 const UTF8: i32 = 6;
@@ -364,6 +363,7 @@ fn copied(cat: &Catalog, oid: Oid) -> SqlResult<CollationDef> {
         "C" | "POSIX" => (def.collate, def.ctype) = (text(&name), text(&name)),
         "ucs_basic" => (def.provider, def.encoding, def.locale) = ('b', UTF8, text("C")),
         "pg_c_utf8" => (def.provider, def.encoding, def.locale) = ('b', UTF8, text("C.UTF-8")),
+        "pg_unicode_fast" => (def.provider, def.encoding, def.locale) = ('b', UTF8, text("PG_UNICODE_FAST")),
         "unicode" => (def.provider, def.locale) = ('i', text("und")),
         _ => return Err(invalid(format!("collation \"{name}\" cannot be copied"))),
     }

@@ -910,7 +910,8 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
 /// Rewrites Postgres syntax that sqlparser does not accept into equivalent syntax it does,
 /// for constructs pgmem treats identically: `FOR NO KEY UPDATE` / `FOR KEY SHARE` row locks
 /// (row locks are no-ops), `DROP INDEX CONCURRENTLY` / `REINDEX`-style modifiers, `AT LOCAL`
-/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), the `TABLE t`
+/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), `COLLATION FOR (x)`
+/// (`pg_catalog.pg_collation_for(x)`), the `TABLE t`
 /// statement (`SELECT * FROM t`) and `BETWEEN [A]SYMMETRIC` (the low bound wrapped in
 /// [`SYMMETRIC_MARKER`]). Works on tokens, so string literals and identifiers are never
 /// touched. Returns None if nothing changed.
@@ -937,6 +938,25 @@ fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usiz
 }
 
 type Tokens = [sqlparser::tokenizer::Token];
+
+/// Whether `sig[k]` opens parentheses around one expression.
+fn one_argument(tokens: &Tokens, sig: &[usize], k: usize) -> bool {
+    use sqlparser::tokenizer::Token;
+    if sig.get(k).is_none_or(|&j| tokens[j] != Token::LParen) {
+        return false;
+    }
+    let Some(close) = matching_paren(tokens, sig, k) else { return false };
+    let mut depth = 0usize;
+    let list = sig[k + 1..close].iter().any(|&j| {
+        match tokens[j] {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && tokens[j] == Token::Comma
+    });
+    close > k + 1 && !list
+}
 
 fn is_word(tokens: &Tokens, sig: &[usize], k: usize, w: &str) -> bool {
     use sqlparser::tokenizer::Token;
@@ -1776,6 +1796,9 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
                 drop[sig[k + 2]] = true;
             }
             DROP_CONCURRENTLY.with(|c| c.borrow_mut().push_back(concurrently));
+        } else if word(&tokens[i], "COLLATION") && at(1, "FOR") && one_argument(&tokens, &sig, k + 2) {
+            replace[i] = Some("pg_catalog.pg_collation_for");
+            drop[sig[k + 1]] = true;
         } else if word(&tokens[i], "AT") && at(1, "LOCAL") {
             replace[sig[k + 1]] = Some("TIME ZONE current_setting('TimeZone')");
         } else if word(&tokens[i], "TABLE") && (k == 0 || tokens[sig[k - 1]] == Token::SemiColon) {

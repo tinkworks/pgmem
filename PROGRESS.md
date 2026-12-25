@@ -244,7 +244,7 @@ and what comes next. Updated with every PR.
   `information_schema.element_types`, `pg_policy` / `pg_partitioned_table` (empty),
   `pg_partition_ancestors`, system views' `pg_get_viewdef` (recorded from Postgres 18), `UPDATE
   pg_settings` (Postgres' rule: `set_config`), column `COLLATE` (C, POSIX, ucs_basic,
-  pg_c_utf8; `attcollation`, information_schema collation columns).
+  pg_c_utf8, unicode, pg_unicode_fast; `COLLATION FOR`, `attcollation`, information_schema collation columns).
 - **Functions**: string (format with `*` widths, VARIADIC calls, unistr, to_bin/to_oct,
   string_to_table, SIMILAR substring), regex (`~`, regexp_match(es)/replace/count/instr/substr/
   split with Postgres' flags and empty-match rules), LIKE/ILIKE/SIMILAR TO, math (numeric
@@ -278,8 +278,9 @@ and what comes next. Updated with every PR.
   inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
-- `pg_proc` has no rows for builtin functions (regproc / regprocedure resolve them from recorded
-  data).
+- `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
+  and `log_cnt` do not run ahead.
+- `pg_get_functiondef` of a builtin function is NULL.
 - COPY: errors carry no CONTEXT line; PROGRAM is not supported; FREEZE always fails (55000);
   rows COPY ... WHERE rejects and rows of a failed COPY do not consume sequence values; ON_ERROR
   IGNORE skips input-conversion errors but not typmod ones (`varchar(n)` too long).
@@ -291,10 +292,13 @@ and what comes next. Updated with every PR.
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an
   array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
   database collation does; column collations and those of `CREATE COLLATION` (nondeterministic ones
-  too) are recorded and reported but do not change comparison, and CREATE TABLE AS and views do
-  not carry them over to their columns. `CREATE COLLATION` does not check that the machine has a libc
-  locale nor that ICU rules parse; the libc and ICU locales PostgreSQL imports at initdb
+  too) are recorded and reported but do not change comparison (so `COLLATE unicode` or `"en_US"`
+  does not sort `a, A, b, B`, and conflicting collations are no error), and CREATE TABLE AS and
+  views do not carry them over to their columns. `CREATE COLLATION` does not check that the machine
+  has a libc locale nor that ICU rules parse; the libc and ICU locales PostgreSQL imports at initdb
   (`"en_US"`, `"de-x-icu"`) are accepted in expressions but not listed.
+- Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
+  modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every
   partition is scanned (pruning decides the locks and what EXPLAIN shows), rows moved by
   an UPDATE are re-inserted without their RETURNING seeing other FROM tables, and a partition
