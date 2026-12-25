@@ -480,6 +480,8 @@ fn create_table_elements_and_type_modifiers_are_located() {
     let (_db, mut c) = with_tables();
     at(&mut c, "CREATE TABLE t (x text COLLATE \"C\", a text NOT NULL COLLATE nope)", "42704", Some(53));
     at(&mut c, "CREATE TABLE t (x text COLLATE \"C\", a int COLLATE \"C\")", "42804", Some(43));
+    at(&mut c, "SELECT b COLLATE nope FROM pt", "42704", Some(10));
+    at(&mut c, "SELECT a COLLATE \"C\" FROM pt", "42804", Some(10));
     at(&mut c, "ALTER TABLE pt ALTER COLUMN b TYPE text COLLATE nope", "42704", Some(41));
     at(&mut c, "ALTER TABLE pt ADD COLUMN z text COLLATE nope", "42704", Some(34));
     at(&mut c, "CREATE TABLE t (a int, LIKE nope INCLUDING ALL)", "42P01", Some(29));

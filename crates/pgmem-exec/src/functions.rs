@@ -7,7 +7,7 @@
 //! are called (from a query they write through [`pgmem_storage::Txn::with_side`]); stable and
 //! immutable ones run read-only, as in Postgres.
 
-use crate::bind::{Binder, Ctx, Level, Scope};
+use crate::bind::{Binder, BodyArguments, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
@@ -16,6 +16,7 @@ use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn tag(t: &str) -> QueryResult {
@@ -77,6 +78,11 @@ fn resolve_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
     Ok(crate::bind::resolve_type_name(catalog, t)?.0)
 }
 
+/// Whether `t` names the pseudo-type `event_trigger`, which only functions return.
+fn is_event_trigger(t: &ir::TypeName) -> bool {
+    t.name == "event_trigger" && t.array_dims == 0 && t.schema.as_deref().is_none_or(|s| s == "pg_catalog")
+}
+
 /// [`resolve_type`] for a parameter (or `RETURNS TABLE` column), whose unknown type Postgres
 /// reports without quotes.
 fn resolve_param_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
@@ -127,6 +133,13 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     let body = cf.body.clone().ok_or_else(|| SqlError::new(code::INVALID_FUNCTION_DEFINITION, "no function body specified"))?;
     let mut args = Vec::with_capacity(cf.args.len());
     for a in &cf.args {
+        if is_event_trigger(&a.ty) {
+            return Err(if language == "sql" {
+                SqlError::new(code::INVALID_FUNCTION_DEFINITION, "SQL functions cannot have arguments of type event_trigger")
+            } else {
+                SqlError::feature_not_supported("PL/pgSQL functions cannot accept type event_trigger")
+            });
+        }
         args.push(FuncArg {
             name: a.name.clone(),
             ty: resolve_param_type(&catalog, &a.ty)?,
@@ -142,6 +155,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         .collect();
     let ret = match (&cf.returns, cf.procedure) {
         (_, true) => FuncReturn::None,
+        (Some(ir::FunctionReturns::Type(t)), false) if is_event_trigger(t) => FuncReturn::EventTrigger,
         (Some(ir::FunctionReturns::Type(t)), false) => FuncReturn::Scalar(resolve_type(&catalog, t)?),
         (Some(ir::FunctionReturns::SetOf(t)), false) if t.name == "record" && !outs.is_empty() => FuncReturn::Table(outs.clone()),
         (Some(ir::FunctionReturns::SetOf(t)), false) => FuncReturn::SetOf(resolve_type(&catalog, t)?),
@@ -155,6 +169,16 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
             _ => FuncReturn::Scalar(Type::Record),
         },
     };
+    if ret == FuncReturn::EventTrigger {
+        let problem = match language.as_str() {
+            "sql" => Some("SQL functions cannot return type event_trigger"),
+            _ if !args.is_empty() => Some("event trigger functions cannot have declared arguments"),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            return Err(SqlError::new(code::INVALID_FUNCTION_DEFINITION, problem));
+        }
+    }
     let mut def = FunctionDef {
         oid: 0,
         schema: schema.clone(),
@@ -495,6 +519,8 @@ pub(crate) struct FunctionDependents {
     triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
     /// Casts using the function (`cast from a to b`); `drop_function` removes them.
     casts: Vec<String>,
+    /// Event triggers running it; `drop_function` removes them.
+    event_triggers: Vec<String>,
     /// Row-level security policies whose expressions call it.
     policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
     /// Range types whose `subtype_diff` it is.
@@ -520,6 +546,8 @@ impl FunctionDependents {
         let casts: Vec<String> =
             catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
         lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
+        let event_triggers: Vec<String> = crate::event_triggers::running(catalog, f.oid).collect();
+        lines.extend(event_triggers.iter().map(|t| format!("{t} depends on function {sig}")));
         let policies = catalog.policies_calling(f.oid);
         lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
         let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
@@ -529,7 +557,7 @@ impl FunctionDependents {
             lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
             crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
         }
-        FunctionDependents { lines, defaults, triggers, casts, policies, types }
+        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, types }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -542,6 +570,7 @@ impl FunctionDependents {
         self.defaults.extend(other.defaults);
         self.triggers.extend(other.triggers);
         self.casts.extend(other.casts);
+        self.event_triggers.extend(other.event_triggers);
         self.policies.extend(other.policies);
         self.types.extend(other.types);
     }
@@ -574,6 +603,7 @@ impl FunctionDependents {
             cat.drop_trigger(t.oid);
         }
         dropped.extend(self.casts);
+        dropped.extend(self.event_triggers);
         for p in self.policies {
             // A policy that calls several of the functions is listed once.
             if txn.catalog().policy_by_oid(p.oid).is_some() {
@@ -807,7 +837,7 @@ pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {
         FuncReturn::Table(cols) => cols.clone(),
         FuncReturn::SetOf(t) | FuncReturn::Scalar(t) => vec![(def.name.clone(), t.clone())],
-        FuncReturn::None => Vec::new(),
+        FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
     }
 }
 
@@ -871,9 +901,20 @@ impl Exec<'_, '_> {
     /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.body_statement(None, stmt, types, params)
+    }
+
+    /// [`Self::statement`] of the body of a SQL function, which names its `arguments`.
+    fn body_statement(
+        &mut self,
+        arguments: Option<Rc<BodyArguments>>,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+    ) -> SqlResult<QueryResult> {
         let state = self.state();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = self.statement_inner(stmt, types, params);
+        let result = crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params));
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
@@ -956,30 +997,23 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
 }
 
-/// The names of the input arguments (`$n` for unnamed ones), with their types.
-fn input_names(def: &FunctionDef) -> Vec<(String, Type)> {
-    def.args
-        .iter()
-        .filter(|a| a.mode.is_input())
-        .enumerate()
-        .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("${}", i + 1)), a.ty.clone()))
-        .collect()
+/// The input arguments of the SQL function `def`: their names, and their types.
+fn body_arguments(def: &FunctionDef) -> (Rc<BodyArguments>, Vec<Type>) {
+    let (names, types) = def.args.iter().filter(|a| a.mode.is_input()).map(|a| (a.name.clone(), a.ty.clone())).unzip();
+    (Rc::new(BodyArguments { function: def.name.clone(), names }), types)
 }
 
 /// Runs a SQL function body; the rows of its last statement.
 fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
-    let names = input_names(def);
-    let text = crate::plpgsql::substitute(&def.body, &def.name, &names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-    // Errors point into the body as written.
-    let in_body = |n: usize, e: SqlError| pgmem_parse::locate_internal(&def.body, &text, n, e);
-    let stmts = pgmem_parse::parse(&text).map_err(|e| in_body(0, e))?;
-    let types: Vec<Type> = names.iter().map(|(_, t)| t.clone()).collect();
+    let in_body = |n: usize, e: SqlError| pgmem_parse::locate_internal(&def.body, &def.body, n, e);
+    let stmts = pgmem_parse::parse(&def.body).map_err(|e| in_body(0, e))?;
+    let (arguments, types) = body_arguments(def);
     let mut last = Vec::new();
     for (n, s) in stmts.iter().enumerate() {
         if matches!(s, ir::Statement::Empty) {
             continue;
         }
-        last = exec.statement(s, &types, args).map_err(|e| in_body(n, e))?.rows;
+        last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args).map_err(|e| in_body(n, e))?.rows;
     }
     Ok(last)
 }
@@ -992,7 +1026,8 @@ fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
     let stmts = pgmem_parse::parse(&def.body).map_err(|e| in_body(0, e))?;
     let mut last = None;
     for (n, s) in stmts.iter().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
-        last = Some(match body_columns(def, s, catalog) {
+        let (arguments, params) = body_arguments(def);
+        last = Some(match crate::bind::in_body(Some(arguments), || body_columns(s, &params, catalog)) {
             Ok(columns) => columns,
             // What only pgmem cannot do fails when the function runs.
             Err(e) if unsupported(&e) => return Ok(()),
@@ -1014,11 +1049,10 @@ fn unsupported(e: &SqlError) -> bool {
     }
 }
 
-/// The types of the columns statement `s` of the body of the SQL function `def` returns; `None`
-/// when it returns no rows.
-fn body_columns(def: &FunctionDef, s: &ir::Statement, catalog: &Catalog) -> SqlResult<Option<Vec<Type>>> {
-    let (names, params): (Vec<_>, Vec<_>) = def.args.iter().filter(|a| a.mode.is_input()).map(|a| (a.name.clone(), a.ty.clone())).unzip();
-    let binder = Binder::new(catalog, &params).with_arguments(&def.name, names);
+/// The types of the columns statement `s` of a SQL function body with these parameters returns;
+/// `None` when it returns no rows.
+fn body_columns(s: &ir::Statement, params: &[Type], catalog: &Catalog) -> SqlResult<Option<Vec<Type>>> {
+    let binder = Binder::new(catalog, params);
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
     let returning = |cols: Vec<crate::plan::OutCol>| (!cols.is_empty()).then_some(cols);
@@ -1046,7 +1080,9 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
     let outs: Vec<Type> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect();
     // The declared type's name, and its columns when it is a row.
     let (declared, row) = match &def.ret {
-        FuncReturn::None | FuncReturn::Scalar(Type::Void | Type::Unknown) => return Ok(()),
+        FuncReturn::None | FuncReturn::EventTrigger | FuncReturn::Scalar(Type::Void | Type::Unknown) | FuncReturn::SetOf(Type::Void) => {
+            return Ok(());
+        }
         FuncReturn::Table(cols) if cols.len() != 1 => ("record".to_owned(), Some(cols.iter().map(|(_, t)| t.clone()).collect())),
         FuncReturn::Table(cols) => (cols[0].1.name(), None),
         FuncReturn::Scalar(Type::Record) if outs.len() > 1 => ("record".to_owned(), Some(outs)),
@@ -1195,7 +1231,7 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
             rows.into_iter().map(|r| coerce_row(r, &types)).collect::<SqlResult<_>>()?
         }
         // A procedure's output arguments, as its CALL returns them.
-        FuncReturn::None => rows,
+        FuncReturn::EventTrigger | FuncReturn::None => rows,
     })
 }
 

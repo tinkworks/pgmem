@@ -775,7 +775,11 @@ impl Binder<'_> {
                 self.note_field_collation(&t, field);
                 select_field(e, &t, field)
             }
-            ir::Expr::Collate { expr, .. } => self.bind_expr(expr, ctx),
+            ir::Expr::Collate { expr, collation } => {
+                let bound = self.bind_expr(expr, ctx)?;
+                crate::collation::check_expr(self.catalog, &bound.1, collation).map_err(|err| super::at_part(err, "operator", e))?;
+                Ok(bound)
+            }
             ir::Expr::AtTimeZone { expr, zone } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
                 let (z, zt) = self.bind_expr(zone, ctx)?;
@@ -823,7 +827,7 @@ impl Binder<'_> {
     /// The argument of the SQL function being bound that `parts` names when it is no column
     /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either.
     fn bind_argument(&self, parts: &[String]) -> Option<SqlResult<Bound>> {
-        let (function, names) = self.arguments.as_ref()?;
+        let super::BodyArguments { function, names } = self.arguments.as_deref()?;
         let index = |name: &String| names.iter().position(|n| n.as_ref() == Some(name));
         let (i, field) = match parts {
             [name] => (index(name)?, None),
@@ -1542,7 +1546,7 @@ impl Binder<'_> {
             )));
         }
         let ret = match &def.ret {
-            pgmem_catalog::FuncReturn::Scalar(Type::Unknown) => {
+            pgmem_catalog::FuncReturn::Scalar(Type::Unknown) | pgmem_catalog::FuncReturn::EventTrigger => {
                 return Err(SqlError::feature_not_supported("trigger functions can only be called as triggers"));
             }
             pgmem_catalog::FuncReturn::Scalar(t) => t.clone(),

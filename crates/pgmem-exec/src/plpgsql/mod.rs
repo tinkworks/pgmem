@@ -10,7 +10,7 @@ use exec::{Interp, Var};
 use pgmem_catalog::{ArgMode, FuncReturn, FunctionDef};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Token, Tokenizer, Word};
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 /// `1..3` lexes as two numbers in SQL; PL/pgSQL's integer FOR needs `1 .. 3`.
 fn spread_ranges(src: &str) -> String {
@@ -47,50 +47,6 @@ fn parse_src(body: &str) -> SqlResult<parse::Block> {
 /// Checks a function body parses (`plpgsql_validator`).
 pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
-}
-
-/// Replaces references to `names`, the arguments of the function `function`, in a SQL function
-/// body with `$n`: `arg` and `function.arg`.
-pub fn substitute(body: &str, function: &str, names: &[String]) -> String {
-    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, body).tokenize() else { return body.to_owned() };
-    let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
-    let mut out = String::new();
-    let mut pos_of = std::collections::HashMap::new();
-    for (k, &i) in sig.iter().enumerate() {
-        pos_of.insert(i, k);
-    }
-    let folded = |w: &Word| if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
-    let mut skip_to = 0;
-    for (i, t) in toks.iter().enumerate() {
-        if i < skip_to {
-            continue;
-        }
-        let replaced = match (t, pos_of.get(&i)) {
-            (Token::Word(w), Some(&k)) => {
-                let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
-                let after = |n: usize| sig.get(k + n).map(|&j| &toks[j]);
-                let next = after(1);
-                let name = folded(w);
-                if !prev_dot
-                    && name == function
-                    && next == Some(&Token::Period)
-                    && let Some(Token::Word(arg)) = after(2)
-                    && !matches!(after(3), Some(Token::Period | Token::LParen))
-                    && let Some(p) = names.iter().position(|n| *n == folded(arg))
-                {
-                    skip_to = sig[k + 2] + 1;
-                    Some(format!("${}", p + 1))
-                } else if prev_dot || next == Some(&Token::LParen) || next == Some(&Token::Period) {
-                    None
-                } else {
-                    names.iter().position(|n| *n == name).map(|p| format!("${}", p + 1))
-                }
-            }
-            _ => None,
-        };
-        out.push_str(&replaced.unwrap_or_else(|| pgmem_parse::token_sql(t)));
-    }
-    out
 }
 
 /// The variables a function body starts with: its arguments by name and as `$n`.

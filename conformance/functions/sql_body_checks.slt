@@ -56,3 +56,79 @@ SELECT sbc_unchecked()
 
 statement ok
 RESET check_function_bodies
+
+# A column goes before an argument, also one written function.argument.
+statement ok
+CREATE TABLE sbc_users (id int, name text)
+
+statement ok
+INSERT INTO sbc_users VALUES (1, 'one'), (2, 'two')
+
+statement ok
+CREATE FUNCTION sbc_users(id int) RETURNS text LANGUAGE sql AS 'SELECT name FROM sbc_users WHERE sbc_users.id = $1'
+
+statement ok
+SELECT sbc_users(2)
+
+query
+SELECT public.sbc_users(2) AS name
+----
+name:text
+two
+
+statement ok
+CREATE FUNCTION sbc_alias(id int) RETURNS text LANGUAGE sql AS 'SELECT name FROM sbc_users sbc_alias WHERE sbc_alias.id = $1'
+
+query
+SELECT sbc_alias(2)
+----
+sbc_alias:text
+two
+
+statement ok
+CREATE FUNCTION sbc_bare(name text) RETURNS text LANGUAGE sql AS 'SELECT name FROM sbc_users WHERE id = 1'
+
+query
+SELECT sbc_bare('argument')
+----
+sbc_bare:text
+one
+
+statement ok
+CREATE FUNCTION sbc_row(u sbc_users) RETURNS text LANGUAGE sql AS 'SELECT u.name || sbc_row.u.id'
+
+query
+SELECT sbc_row(ROW(3, 'three')::sbc_users)
+----
+sbc_row:text
+three3
+
+statement ok
+CREATE FUNCTION sbc_writes(n int, v text) RETURNS int LANGUAGE sql AS 'INSERT INTO sbc_users VALUES (n, v); UPDATE sbc_users SET name = v || n WHERE id = n RETURNING id'
+
+query
+SELECT sbc_writes(4, 'four')
+----
+sbc_writes:int4
+4
+
+query
+SELECT name FROM sbc_users WHERE id = 4
+----
+name:text
+four4
+
+statement ok
+CREATE FUNCTION sbc_nested(n int) RETURNS int LANGUAGE sql AS 'SELECT sbc_writes(n + 1, ''x'') + n FROM generate_series(1, n) LIMIT n'
+
+query
+SELECT sbc_nested(1)
+----
+sbc_nested:int4
+3
+
+statement ok
+CREATE FUNCTION sbc_setof_void() RETURNS SETOF void LANGUAGE sql AS 'DELETE FROM sbc_users'
+
+statement ok
+CREATE FUNCTION sbc_setof_void_select() RETURNS SETOF void LANGUAGE sql AS 'SELECT 1, 2'

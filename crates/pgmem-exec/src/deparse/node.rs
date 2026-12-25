@@ -190,7 +190,7 @@ pub(super) enum Node {
     },
     Collate {
         arg: Box<Node>,
-        collation: String,
+        collation: ir::ObjectName,
     },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {

@@ -319,7 +319,7 @@ pub fn bind_create_table(
             col.default = Some(nextval_default(&schema, &seq));
             col
         } else {
-            let (ty, typmod) = resolve_type_name(catalog, &c.ty)?;
+            let (ty, typmod) = resolve_type_name(catalog, &c.ty).map_err(|e| pseudo_type_column(&c.name, &c.ty, e))?;
             let mut col = ColumnDef::new(c.name.clone(), ty);
             col.typmod = typmod;
             col.ndims = c.ty.attndims();
@@ -369,8 +369,8 @@ pub fn bind_create_table(
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
                 ir::ColumnConstraintKind::Collate(n) => {
-                    col.collation =
-                        resolve_column_collation(catalog, &col.ty, n).map_err(|e| super::at_part(e, "collate", &(&c.name, n)))?;
+                    col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)
+                        .map_err(|e| super::at_part(e, "collate", &(&c.name, n)))?;
                 }
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
@@ -959,6 +959,23 @@ pub fn add_constraint(
                         rt.name()
                     )));
                 }
+                let collation = |t: &TableDef, slot: usize| column_collation_oid(&t.columns[slot].ty, t.columns[slot].collation);
+                let (lc, rc) = (collation(table, *l), collation(&parent, *r));
+                if lc != rc && [lc, rc].iter().any(|c| catalog.collation_by_oid(*c).is_some_and(|c| !c.deterministic)) {
+                    let shown = |oid| crate::collation::names(catalog, oid).map(|(_, n)| n).unwrap_or_default();
+                    return Err(SqlError::new(
+                        code::COLLATION_MISMATCH,
+                        format!("foreign key constraint \"{name}\" cannot be implemented"),
+                    )
+                    .with_detail(format!(
+                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \
+                         \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                        table.columns[*l].name,
+                        parent.columns[*r].name,
+                        shown(lc),
+                        shown(rc)
+                    )));
+                }
             }
             let delete_set_columns = references
                 .delete_set_columns
@@ -1082,14 +1099,14 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
                 ty
             }
         };
-        let inherent = key_collation(&table, &ty, inner);
+        let inherent = key_collation(b.catalog, &table, &ty, inner);
         let (collation, shown_collation) = match explicit {
             Some(name) => {
-                column_collation(&ty, name)?;
-                let oid = collation_oid(Some(name));
-                (oid, (oid != inherent).then(|| name.to_owned()))
+                crate::collation::resolve_for_column(b.catalog, &ty, name)?;
+                let oid = crate::collation::lookup(b.catalog, name)?;
+                (oid, oid != inherent)
             }
-            None => (inherent, None),
+            None => (inherent, false),
         };
         key_options.push(IndexKeyOptions { desc: key.desc, nulls_first: key.nulls_first.unwrap_or(key.desc), collation, shown_collation });
         key_types.push(ty);
@@ -1575,7 +1592,7 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::AlterType { column, ty, collation, using } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
-            let (t, typmod) = resolve_type_name(b.catalog, ty)?;
+            let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
             if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
             }
@@ -1595,7 +1612,9 @@ pub fn bind_alter_table(
                 }
             }
             let collation = match collation {
-                Some(c) => resolve_column_collation(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?,
+                Some(c) => {
+                    crate::collation::resolve_for_column(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?
+                }
                 None => None,
             };
             let old = &def.columns[slot].ty;
@@ -2027,6 +2046,19 @@ fn is_constant_expr(e: &ir::Expr) -> bool {
     }
 }
 
+/// The error for column `column` of a type pgmem does not find: `CheckAttributeType`'s when the
+/// name is a trigger pseudo-type.
+fn pseudo_type_column(column: &str, ty: &ir::TypeName, e: SqlError) -> SqlError {
+    if e.code != code::UNDEFINED_OBJECT
+        || ty.schema.is_some()
+        || ty.array_dims != 0
+        || !matches!(ty.name.as_str(), "trigger" | "event_trigger")
+    {
+        return e;
+    }
+    SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" has pseudo-type {}", ty.name))
+}
+
 /// The collations pgmem knows (Postgres' builtin ones): name and OID.
 pub(crate) const DEFAULT_COLLATION: u32 = 100;
 pub(crate) const C_COLLATION: u32 = 950;
@@ -2051,46 +2083,42 @@ pub(crate) fn collatable(ty: &Type) -> bool {
     elem.is_string() || elem == Type::CiText || elem == Type::Name
 }
 
-/// `pg_collation.oid` of a collation name; None is the default collation.
-pub fn collation_oid(name: Option<&str>) -> u32 {
-    let name = name.unwrap_or("default");
-    COLLATIONS.iter().find(|(n, _)| *n == name).map_or(DEFAULT_COLLATION, |(_, oid)| *oid)
-}
-
-/// The collation a column or attribute declares, as [`super::ScopeCol::collation`] holds it.
-pub(crate) fn own_collation(name: Option<&str>) -> Option<u32> {
-    name.map(|n| collation_oid(Some(n)))
-}
-
 /// A column's effective collation OID: its own `COLLATE`, else its type's (a domain's
 /// `typcollation`, 100 for plain strings, 0 when the type has none).
-pub fn column_collation_oid(ty: &Type, own: Option<&str>) -> u32 {
-    match own {
-        Some(name) => collation_oid(Some(name)),
-        None => crate::catalog_views::type_storage(ty).4,
-    }
+pub fn column_collation_oid(ty: &Type, own: Option<u32>) -> u32 {
+    own.unwrap_or_else(|| crate::catalog_views::type_storage(ty).4)
 }
 
 /// The collation an index key sorts with when it has no `COLLATE` of its own
-/// (`exprCollation`): that of the column it is, or of the first column with a collation that an
-/// expression reads; 0 for a type without collations.
-fn key_collation(table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
+/// (`exprCollation`): one a `COLLATE` inside the expression gives, else that of the column it is,
+/// or of the first column with a collation that an expression reads; 0 for a type without
+/// collations.
+pub(crate) fn key_collation(cat: &Catalog, table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
     if !collatable(ty) {
         return 0;
+    }
+    let mut explicit = None;
+    key.walk(&mut |e| {
+        if let ir::Expr::Collate { collation, .. } = e {
+            explicit = explicit.or_else(|| crate::collation::find(cat, collation).ok().flatten());
+        }
+    });
+    if let Some(oid) = explicit {
+        return oid;
     }
     let column = key.referenced_columns().into_iter().find_map(|n| {
         table.column_index(&n).and_then(|i| {
             let col = &table.columns[i];
-            let oid = column_collation_oid(&col.ty, col.collation.as_deref());
+            let oid = column_collation_oid(&col.ty, col.collation);
             (oid != 0).then_some(oid)
         })
     });
-    column.unwrap_or(DEFAULT_COLLATION)
+    column.unwrap_or(crate::collation::DEFAULT_COLLATION)
 }
 
 /// The key and collation of `expr COLLATE name` (the outermost `COLLATE` wins); `expr` itself
 /// when there is none.
-fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
+fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&ir::ObjectName>) {
     match expr {
         ir::Expr::Collate { expr: inner, collation } => {
             let (inner, _) = split_collate(inner);
@@ -2098,12 +2126,6 @@ fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
         }
         e => (e, None),
     }
-}
-
-/// The name `information_schema` shows for a collation OID: None for no collation and for the
-/// database default.
-pub fn collation_name(oid: u32) -> Option<&'static str> {
-    COLLATIONS.iter().find(|(_, o)| *o == oid && *o != DEFAULT_COLLATION).map(|(n, _)| *n)
 }
 
 /// After a column's type or collation changed, its indexes are rebuilt by the type change:
@@ -2119,7 +2141,7 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
             for (k, &c) in idx.columns.iter().enumerate() {
                 if c == slot {
                     let col = &def.columns[slot];
-                    updates.push((i, k, column_collation_oid(&col.ty, col.collation.as_deref()), col.ty.clone()));
+                    updates.push((i, k, column_collation_oid(&col.ty, col.collation), col.ty.clone()));
                 }
             }
             continue;
@@ -2141,63 +2163,23 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
                 ty
             };
-            let inherent = key_collation(def, &key_ty, key);
+            let inherent = key_collation(b.catalog, def, &key_ty, key);
             updates.push((i, k, inherent, key_ty));
         }
     }
     for (i, k, inherent, key_ty) in updates {
         let Some(options) = def.indexes[i].key_options.get_mut(k) else { continue };
         if inherent == 0 {
-            if options.shown_collation.is_some() {
+            if options.shown_collation {
                 return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", key_ty.name())));
             }
             options.collation = 0;
-            options.shown_collation = None;
-        } else if options.shown_collation.is_some() && options.collation == inherent {
-            options.shown_collation = None;
-        } else if options.shown_collation.is_none() {
+            options.shown_collation = false;
+        } else if options.shown_collation && options.collation == inherent {
+            options.shown_collation = false;
+        } else if !options.shown_collation {
             options.collation = inherent;
         }
     }
     Ok(())
-}
-
-/// Validates `COLLATE schema.name` on a column of type `ty`: None for a plain type's default
-/// collation, Some("default") when an explicit DEFAULT overrides a domain's other collation.
-pub fn resolve_column_collation(cat: &Catalog, ty: &Type, name: &ir::ObjectName) -> SqlResult<Option<String>> {
-    let base = name.base();
-    if let Some(schema) = name.schema() {
-        if !cat.schema_exists(schema) {
-            return Err(pgmem_catalog::undefined_schema(schema));
-        }
-        if schema != "pg_catalog" {
-            return Err(SqlError::new(
-                code::UNDEFINED_OBJECT,
-                format!("collation \"{schema}.{base}\" for encoding \"UTF8\" does not exist"),
-            ));
-        }
-    }
-    check_collation(ty, name.schema(), base)
-}
-
-fn check_collation(ty: &Type, schema: Option<&str>, collation: &str) -> SqlResult<Option<String>> {
-    let shown = match schema {
-        Some(schema) => format!("{schema}.{collation}"),
-        None => collation.to_owned(),
-    };
-    if !COLLATIONS.iter().any(|(n, _)| *n == collation) {
-        return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("collation \"{shown}\" for encoding \"UTF8\" does not exist")));
-    }
-    if !collatable(ty) {
-        return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", ty.name())));
-    }
-    if collation == "default" && column_collation_oid(ty, None) != DEFAULT_COLLATION {
-        return Ok(Some("default".to_owned()));
-    }
-    Ok((collation != "default").then(|| collation.to_owned()))
-}
-
-/// Validates an unqualified `COLLATE name` on a column of type `ty`.
-pub fn column_collation(ty: &Type, collation: &str) -> SqlResult<Option<String>> {
-    check_collation(ty, None, collation)
 }

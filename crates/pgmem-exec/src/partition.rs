@@ -92,6 +92,17 @@ pub(crate) fn key_types(b: &Binder, table: &TableDef, key: &PartitionKey) -> Sql
         .collect()
 }
 
+/// The collation of a key part (`partcollation`); 0 for a type without collations.
+pub(crate) fn part_collation(b: &Binder, table: &TableDef, part: &PartitionKeyPart) -> SqlResult<u32> {
+    match part {
+        PartitionKeyPart::Column(slot) => {
+            let c = &table.columns[*slot];
+            Ok(crate::bind::ddl::column_collation_oid(&c.ty, c.collation))
+        }
+        PartitionKeyPart::Expr(e) => Ok(crate::bind::ddl::key_collation(b.catalog, table, &bind_key_expr(b, table, e)?.1, e)),
+    }
+}
+
 /// The partition key values of a row of `table` (its physical layout).
 fn key_values(b: &Binder, table: &TableDef, key: &PartitionKey, row: &Row, ectx: &EvalCtx) -> SqlResult<Vec<Value>> {
     key.parts
@@ -110,6 +121,21 @@ fn key_values(b: &Binder, table: &TableDef, key: &PartitionKey, row: &Row, ectx:
 fn key_part_text(catalog: &Catalog, table: &TableDef, part: &PartitionKeyPart, partkeydef: bool) -> String {
     match part {
         PartitionKeyPart::Column(slot) => crate::funcs::string::quote_ident(&table.columns[*slot].name),
+        // `key COLLATE name`: the key, with its collation when it is not the key's own.
+        PartitionKeyPart::Expr(ir::Expr::Collate { expr, .. }) => {
+            let inner = match expr.as_ref() {
+                ir::Expr::Column(names) => names.last().and_then(|n| table.column_index(n)).map(PartitionKeyPart::Column),
+                _ => None,
+            };
+            let inner = inner.unwrap_or_else(|| PartitionKeyPart::Expr((**expr).clone()));
+            let text = key_part_text(catalog, table, &inner, partkeydef);
+            let binder = Binder::new(catalog, &[]);
+            let collation = |p: &PartitionKeyPart| part_collation(&binder, table, p).unwrap_or_default();
+            match crate::collation::display(catalog, collation(part)) {
+                Some(name) if partkeydef && collation(part) != collation(&inner) => format!("{text} COLLATE {name}"),
+                _ => text,
+            }
+        }
         PartitionKeyPart::Expr(e) => {
             let text = crate::deparse::deparse_expr(catalog, table, e).unwrap_or_default();
             // A function call prints as is; other expressions keep their parentheses.

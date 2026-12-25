@@ -426,9 +426,34 @@ pub struct Binder<'a> {
     last_collation: Cell<collate::Collation>,
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
-    arguments: Option<(String, Vec<Option<String>>)>,
+    arguments: Option<Rc<BodyArguments>>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+}
+
+/// The SQL function a statement is in the body of.
+pub(crate) struct BodyArguments {
+    pub function: String,
+    /// The names of its arguments, which are the statement's parameters in order (`None`: unnamed).
+    pub names: Vec<Option<String>>,
+}
+
+thread_local! {
+    /// The function whose body statement is being bound or run, for every binder made for it.
+    static BODY_ARGUMENTS: RefCell<Option<Rc<BodyArguments>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, which binds a statement of a function body, with that function's `arguments`
+/// (`None` for one that does not refer to them by name).
+pub(crate) fn in_body<T>(arguments: Option<Rc<BodyArguments>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Rc<BodyArguments>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BODY_ARGUMENTS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(BODY_ARGUMENTS.replace(arguments));
+    f()
 }
 
 impl<'a> Binder<'a> {
@@ -451,7 +476,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
-            arguments: None,
+            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() == declared.len()),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
@@ -497,13 +522,6 @@ impl<'a> Binder<'a> {
     }
 
     /// The values bound to the statement's parameters (empty: not known).
-    /// Binds statements of the body of the SQL function `name`, whose arguments, in order, are
-    /// the declared parameters, and have these names.
-    pub(crate) fn with_arguments(mut self, name: &str, arguments: Vec<Option<String>>) -> Binder<'a> {
-        self.arguments = Some((name.to_owned(), arguments));
-        self
-    }
-
     pub(crate) fn bound_params(&self) -> &[pgmem_types::Value] {
         &self.bound
     }

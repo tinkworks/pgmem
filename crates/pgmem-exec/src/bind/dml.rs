@@ -143,7 +143,7 @@ pub fn physical_scope(table: &TableDef, qualifier: &str) -> Scope {
             sc.table_oid = table.oid;
             sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
             sc.typmod = c.typmod;
-            sc.collation = super::ddl::own_collation(c.collation.as_deref());
+            sc.collation = c.collation;
             sc.perm = Some((table.oid, sc.attnum));
             if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 sc.generated.clone_from(&c.generated);
@@ -532,10 +532,15 @@ fn arbiter_for(
             // With expression elements, the index's key expressions must be the same set.
             let mut keys: Vec<Expr> = wanted.iter().map(|i| Expr::Col(*i)).collect();
             for e in exprs {
-                let (bound, ty) = b.bind_expr(e, &row_ctx)?;
-                if let ir::Expr::Collate { collation, .. } = e {
-                    super::ddl::column_collation(&ty, collation).map_err(|e| super::at_part(e, "conflict target", inserted))?;
-                }
+                // The collation must exist; Postgres does not ask whether the type takes one.
+                let e = match e {
+                    ir::Expr::Collate { expr, collation } => {
+                        crate::collation::lookup(b.catalog, collation).map_err(|e| super::at_part(e, "conflict target", inserted))?;
+                        expr.as_ref()
+                    }
+                    e => e,
+                };
+                let bound = b.bind_expr(e, &row_ctx)?.0;
                 if !keys.contains(&bound) {
                     keys.push(bound);
                 }

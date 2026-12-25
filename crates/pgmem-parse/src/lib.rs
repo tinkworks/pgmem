@@ -10,6 +10,7 @@
 //! recognized by prefix as a fallback and become no-ops, so connection setup never fails.
 
 mod body;
+mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
@@ -972,6 +973,7 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::FuncDdl(f) => funcddl::lower(*f),
         Parsed::Role(r) => roles::lower(*r),
         Parsed::ObjDdl(o) => objddl::lower(*o),
+        Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
         Parsed::Schema(s, elements) => {
@@ -1023,6 +1025,7 @@ enum Parsed {
     FuncDdl(Box<funcddl::FuncDdl>),
     Role(Box<roles::RoleStmt>),
     ObjDdl(Box<objddl::ObjDdl>),
+    CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
     /// `CREATE SCHEMA ...` followed by its schema elements.
@@ -1055,6 +1058,11 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
             }
             if let Some(f) = funcddl::try_parse(&mut p)? {
                 out.push(Parsed::FuncDdl(Box::new(f)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(s) = catalogddl::try_parse(&mut p)? {
+                out.push(Parsed::CatalogDdl(Box::new(s)));
                 expecting_delimiter = true;
                 continue;
             }

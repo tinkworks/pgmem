@@ -66,6 +66,7 @@ fn keyword_operator(e: &sq::Expr) -> Option<sqlparser::tokenizer::Location> {
         E::Like { pattern, .. } | E::ILike { pattern, .. } => before(pattern, &["LIKE", "ILIKE"]),
         E::SimilarTo { pattern, .. } => before(pattern, &["SIMILAR"]),
         E::IsDistinctFrom(_, right) | E::IsNotDistinctFrom(_, right) => before(right, &["IS"]),
+        E::Collate { collation, .. } => crate::name_start(collation).and_then(crate::token_before),
         E::AnyOp { right, .. } | E::AllOp { right, .. } => crate::token_before(before(right, &["ANY", "SOME", "ALL"])?),
         _ => None,
     }
@@ -278,7 +279,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             }
             Expr::Function(Box::new(FunctionCall::new("overlay", args)))
         }
-        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)?.to_string() },
+        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)? },
         E::TypedString(ts) => {
             let ty = lower_type(&ts.data_type)?;
             match string_value(&ts.value.value) {

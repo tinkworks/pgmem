@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `CREATE COLLATION` (libc, ICU and builtin providers, `deterministic`, `rules`, `version`, `IF NOT EXISTS`, `FROM existing`), `ALTER COLLATION` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`, `REFRESH VERSION`), `DROP COLLATION` and `COMMENT ON COLLATION` (part of #159).
+  - Columns, composite type attributes, domains, range types, index keys and `COLLATE` in expressions take them. `pg_collation`, `information_schema`, `pg_get_indexdef`, `pg_get_viewdef` and the other `pg_get_*` functions show them, also after a rename.
+  - `DROP COLLATION` and `DROP SCHEMA` refuse while something uses the collation and list the users as PostgreSQL does; `CASCADE` drops them.
+  - The catalog only: text still compares bytewise, also under a nondeterministic collation.
+  - New `pg_collation_is_visible`, `pg_collation_actual_version`, `getdatabaseencoding` and `pg_char_to_encoding`, so psql's `\dO` works. `pg_collation` lists `unicode` and the versions of the builtin collations.
+- `CREATE EVENT TRIGGER`, `ALTER EVENT TRIGGER`, `DROP EVENT TRIGGER` and `COMMENT ON EVENT TRIGGER`, functions that return `event_trigger`, and `pg_event_trigger` (part of #159). They are stored, shown by psql's `\dy` and tracked as dependents of their function, but never fire.
+- `pg_depend`, `pg_describe_object` and `pg_identify_object` cover collations, event triggers and extended statistics objects.
 - Full-text search (#160): the types `tsvector` and `tsquery` with their array types, in text and binary format, usable in columns, `GIN` and `GiST` indexes, generated columns, constraints and views.
   - `to_tsvector` (also of `json` and `jsonb`), `json_to_tsvector`, `jsonb_to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`, with PostgreSQL 18's parser and its 30 built-in configurations: `simple`, and stemmers for 29 languages with their stop words.
   - The operators `@@`, `||`, `&&`, `!!`, `<->`, `@>` and `<@`, and `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_rank`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_lexize`, `ts_parse`, `ts_token_type`, `tsquery_phrase`, `tsvector_to_array`, `array_to_tsvector`, `unnest(tsvector)` and `get_current_ts_config`.
@@ -28,11 +35,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - Errors point at the place in the statement PostgreSQL reports in more cases (#308): the operator of `IN`, `LIKE`, `SIMILAR TO`, `BETWEEN`, `IS DISTINCT FROM` and `ANY` / `ALL`; column counts and types in set operations, subqueries, `INSERT` and `UPDATE`; missing windows; `ON CONFLICT`; `COLLATE` and `LIKE` in `CREATE TABLE`; type modifiers; and the relation named by `nextval('x')` or `regclass 'x'`. Syntax errors such as `SELECT a, FROM t`, `CASE WHEN a THEN END` and `OVER (PARTITION a)` name the token PostgreSQL does.
 - Errors inside SQL and PL/pgSQL function bodies and `DO` blocks carry the failing statement and the position in it (the `q` and `p` fields).
-- `CREATE FUNCTION` and `CREATE PROCEDURE` analyze a SQL body, as PostgreSQL does unless `check_function_bodies` is off: undefined tables and columns, and a last statement that does not return the declared type (`42P13`), fail there. They failed at the first call. An argument can be written `function.argument`.
+- `CREATE FUNCTION` and `CREATE PROCEDURE` analyze a SQL body, as PostgreSQL does unless `check_function_bodies` is off: undefined tables and columns, and a last statement that does not return the declared type (`42P13`), fail there. They failed at the first call. An argument can be written `function.argument`, and a column goes before an argument of the same name.
 - An untyped constant or parameter in the select list of `INSERT ... SELECT` takes the column's type: `INSERT INTO t SELECT '7'` works for an integer column, and `'x'` fails with `22P02`. It was `42804`.
 - `-'1'`, `~'1'` and `-NULL` fail with `42725` (`operator is not unique`), and `+'1'` is a `double precision`, as in PostgreSQL.
 - An invalid length or precision, such as `varchar(0)`, `numeric(1001)` or `varchar(10485761)`, fails with `22023`, and a modifier on a type without one (`int4(5)`) with `42601`. Several were accepted or had the wrong code.
 - A `DEFAULT` that calls `nextval` on a sequence that does not exist is refused when it is defined.
+- `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
+- `CREATE TABLE (LIKE ...)` copies the columns' collations.
+- `pg_partitioned_table.partcollation` holds the key's collation, and `pg_get_partkeydef` prints a key's `COLLATE` as PostgreSQL does. `pg_depend` lists what a trigger's `WHEN` condition and a partition key expression use.
+- `pg_get_viewdef(view, true)` and psql's `\d` print `COLLATE` without the parentheses PostgreSQL leaves out in pretty mode.
+- A foreign key between columns of different collations, one of them nondeterministic, fails with 42P21.
+- `CREATE TABLE t (a trigger)` fails with 42P16 `column "a" has pseudo-type trigger` instead of 42704.
 - An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
 - A schema-qualified call in `FROM` of a user function named like a set-returning builtin (`util.generate_series(...)`) runs the user's function, and fails with `42883` when the schema has none. It ran the builtin.
 - Type modifiers and defaults (#298):

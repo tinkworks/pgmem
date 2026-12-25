@@ -116,6 +116,7 @@ fn copy_columns(
     for (_, c) in src.live_columns() {
         let mut col = ColumnDef::new(c.name.clone(), c.ty.clone());
         col.typmod = c.typmod;
+        col.collation = c.collation;
         if c.not_null {
             col.not_null = true;
             col.not_null_name = Some(c.not_null_name.clone().unwrap_or_else(|| not_null_constraint_name(&src.name, &c.name)));
