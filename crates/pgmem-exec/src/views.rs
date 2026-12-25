@@ -222,20 +222,18 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
     if let Some(w) = &sel.selection {
         filters.push((w.clone(), qualifier.clone()));
         if checked {
-            // The view's own condition is checked before those of the views below it.
-            checks.insert(0, (v.name.clone(), w.clone(), qualifier.clone()));
+            // The conditions of the views below it are checked before the view's own.
+            checks.push((v.name.clone(), w.clone(), qualifier.clone()));
         }
     }
     Ok(Ok(Updatable { base, only, filters, checks, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search
-/// path), column names, and whether it selects `*`.
+/// path) and fields of composite columns.
 #[derive(Default)]
 pub struct Refs {
     pub relations: Vec<ir::ObjectName>,
-    pub columns: Vec<String>,
-    pub wildcard: bool,
     /// `(column).field` selections as (column, field); `(column).*` reads field `*`.
     pub fields: Vec<(String, String)>,
 }
@@ -281,7 +279,7 @@ fn collect_set(s: &ir::SetExpr, ctes: &[String], out: &mut Refs) {
                         }
                         collect_expr(expr, ctes, out);
                     }
-                    ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => out.wildcard = true,
+                    ir::SelectItem::Wildcard | ir::SelectItem::QualifiedWildcard(_) => {}
                 }
             }
             for e in sel.selection.iter().chain(sel.having.iter()).chain(sel.group_by.iter()) {
@@ -309,10 +307,8 @@ fn collect_ref(t: &ir::TableRef, ctes: &[String], out: &mut Refs) {
         ir::TableRef::Join { left, right, constraint, .. } => {
             collect_ref(left, ctes, out);
             collect_ref(right, ctes, out);
-            match constraint {
-                ir::JoinConstraint::On(e) => collect_expr(e, ctes, out),
-                ir::JoinConstraint::Using(cols) => out.columns.extend(cols.iter().cloned()),
-                _ => {}
+            if let ir::JoinConstraint::On(e) = constraint {
+                collect_expr(e, ctes, out);
             }
         }
         ir::TableRef::Function { .. } => {}
@@ -324,7 +320,6 @@ fn collect_expr(e: &ir::Expr, ctes: &[String], out: &mut Refs) {
     e.walk(&mut |x| match x {
         ir::Expr::Subquery(q) | ir::Expr::ArraySubquery(q) => queries.push((**q).clone()),
         ir::Expr::Exists { query, .. } | ir::Expr::InSubquery { query, .. } => queries.push((**query).clone()),
-        ir::Expr::Column(parts) => out.columns.extend(parts.last().cloned()),
         ir::Expr::FieldAccess { expr, field } => {
             if let ir::Expr::Column(parts) = &**expr {
                 out.fields.extend(parts.last().map(|c| (c.clone(), field.clone())));

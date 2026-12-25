@@ -317,6 +317,12 @@ impl Binder<'_> {
         r
     }
 
+    /// The partitioned table whose statement runs on its partition `table`, if that is so.
+    pub(crate) fn returning_root(&self, table: &TableDef) -> Option<Arc<TableDef>> {
+        let root = self.rls_root.borrow().clone();
+        root.filter(|r| r.oid != table.oid && self.catalog.partition_of(table.oid).is_some())
+    }
+
     /// Runs `f` and reports whether it read columns of DML target `table` (Postgres'
     /// `ACL_SELECT` in the target's required permissions).
     pub(crate) fn tracking_target_reads<T>(&self, table: Oid, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<(T, bool)> {
@@ -324,7 +330,9 @@ impl Binder<'_> {
         let previous = self.column_use.replace(Some(Vec::new()));
         let r = f();
         let used = self.column_use.replace(previous).unwrap_or_default();
-        let reads = used.iter().any(|(rel, _, p)| *p == 'r' && (*rel == table || *rel == shown));
+        // RETURNING on a partition reads the partitioned table the statement names.
+        let root = self.rls_root.borrow().as_ref().map(|r| r.oid);
+        let reads = used.iter().any(|(rel, _, p)| *p == 'r' && (*rel == table || *rel == shown || Some(*rel) == root));
         if let Some(prev) = self.column_use.borrow_mut().as_mut() {
             prev.extend(used);
         }

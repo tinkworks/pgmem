@@ -418,3 +418,37 @@ DELETE FROM tacct WHERE id = 50 RETURNING old.tableoid::regclass::text AS old_re
 ----
 old_rel:text | new_rel:text | no_new:bool
 tacct | NULL | t
+
+# RETURNING * lists the source's columns first
+statement ok
+CREATE TABLE star (a int PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO star VALUES (1, 'x')
+
+query
+MERGE INTO star USING (VALUES (1, 's'), (3, 'n')) AS v (k, w) ON star.a = v.k WHEN MATCHED THEN UPDATE SET b = w WHEN NOT MATCHED THEN INSERT VALUES (k, w) RETURNING *
+----
+k:int4 | w:text | a:int4 | b:text
+1 | s | 1 | s
+3 | n | 3 | n
+
+query
+MERGE INTO star USING (VALUES (1, 's')) AS v (k, w) ON star.a = v.k WHEN MATCHED THEN DELETE RETURNING *, star.*, v.*
+----
+k:int4 | w:text | a:int4 | b:text | a:int4 | b:text | k:int4 | w:text
+1 | s | 1 | s | 1 | s | 1 | s
+
+# ctid in RETURNING is where the new row version is stored
+statement ok
+CREATE TABLE returned (act text, was tid, now tid, cur tid)
+
+statement ok
+WITH m AS (MERGE INTO star USING (VALUES (3, 's'), (4, 'n')) AS v (k, w) ON star.a = v.k WHEN MATCHED THEN UPDATE SET b = w WHEN NOT MATCHED THEN INSERT VALUES (k, w) RETURNING merge_action() AS act, old.ctid AS was, new.ctid AS now, star.ctid AS cur) INSERT INTO returned SELECT * FROM m
+
+query
+SELECT act, was IS NULL AS no_old, was = now AS same, cur = now AS cur_is_new, (SELECT a FROM star WHERE ctid = now) FROM returned ORDER BY act
+----
+act:text | no_old:bool | same:bool | cur_is_new:bool | a:int4
+INSERT | t | NULL | t | 4
+UPDATE | f | f | t | 3

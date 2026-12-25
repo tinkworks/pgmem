@@ -36,10 +36,9 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     for action in &at.actions {
         kind.check(rel.name(), action)?;
     }
-    let mut notices = Vec::new();
     match &rel {
         Relation::Table(t) => {
-            alter_columns(at, t.qualified(), txn, env, state, &mut notices)?;
+            alter_columns(at, t.qualified(), txn, env, state)?;
         }
         _ => {
             let mut actions: Vec<&A> = at.actions.iter().collect();
@@ -64,7 +63,7 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
             }
         }
     }
-    Ok(QueryResult { tag: tag.to_owned(), notices, ..Default::default() })
+    Ok(QueryResult { tag: tag.to_owned(), ..Default::default() })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,14 +185,7 @@ fn action_name(action: &A) -> &'static str {
 }
 
 /// Runs the actions on table `current` pass by pass, then checks the existing rows.
-fn alter_columns(
-    at: &ir::AlterTable,
-    mut current: QualName,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<()> {
+fn alter_columns(at: &ir::AlterTable, mut current: QualName, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let mut passes: [Vec<Cow<A>>; PASSES] = Default::default();
     for action in &at.actions {
         passes[pass(action)].push(Cow::Borrowed(action));
@@ -220,10 +212,9 @@ fn alter_columns(
             for column in new_key_columns(txn, &current, &action, at.only) {
                 current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
             }
-            let table = current.clone();
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
-            if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
-                crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices, env, state)?;
+            if let Some(owned) = owned {
+                crate::ddl_sequences::drop_orphaned(txn, &owned);
             }
             if i == INDEXES {
                 build_indexes(txn, env, state)?;

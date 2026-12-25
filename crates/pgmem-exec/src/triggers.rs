@@ -211,25 +211,34 @@ fn rename_when_column(when: &mut ir::Expr, table: &str, old: &str, new: &str) {
     });
 }
 
-/// Trigger WHEN expressions reading a dropped column (ALTER TABLE DROP COLUMN's dependents).
+/// Triggers whose WHEN expression reads a column, or whose `UPDATE OF` lists it (ALTER TABLE DROP
+/// COLUMN's dependents).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<TriggerDef>> {
     let mut out: Vec<Arc<TriggerDef>> = catalog
         .triggers()
-        .filter(|t| t.table == table.oid && t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column)))
+        .filter(|t| t.table == table.oid)
+        .filter(|t| {
+            t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column))
+                || t.update.as_ref().is_some_and(|columns| columns.iter().any(|c| c == column))
+        })
         .cloned()
         .collect();
     out.sort_by_key(|t| t.oid);
     out
 }
 
-/// Keeps trigger WHEN expressions pointing at a renamed column (Postgres stores attnums).
+/// Keeps trigger WHEN expressions and `UPDATE OF` lists pointing at a renamed column (Postgres
+/// stores attnums).
 pub(crate) fn rename_column(catalog: &mut Catalog, table: Oid, table_name: &str, old: &str, new: &str) {
     let triggers: Vec<TriggerDef> = catalog.triggers().filter(|t| t.table == table).map(|t| (**t).clone()).collect();
     for mut def in triggers {
         if let Some(when) = &mut def.when {
             rename_when_column(when, table_name, old, new);
-            catalog.put_trigger(def);
         }
+        for column in def.update.iter_mut().flatten().filter(|c| *c == old) {
+            new.clone_into(column);
+        }
+        catalog.put_trigger(def);
     }
 }
 
@@ -664,28 +673,8 @@ fn instead_of_triggers(
     event: Event,
     env: &crate::session::SessionEnv,
 ) -> Vec<(Arc<TriggerDef>, Arc<FunctionDef>)> {
-    let pseudo = view_table(view);
+    let pseudo = crate::bind::merge_view::view_table(view);
     load(txn, &pseudo, event, TriggerTiming::InsteadOf, true, None, env)
-}
-
-/// A view as a table definition, for trigger calls.
-fn view_table(view: &pgmem_catalog::ViewDef) -> TableDef {
-    let columns =
-        view.columns.iter().zip(&view.column_types).map(|(n, (t, _))| pgmem_catalog::ColumnDef::new(n.clone(), t.clone())).collect();
-    TableDef {
-        oid: view.oid,
-        schema: view.schema.clone(),
-        name: view.name.clone(),
-        columns,
-        constraints: Vec::new(),
-        indexes: Vec::new(),
-        matview: None,
-        unlogged: false,
-        replident: 'd',
-        reloptions: Vec::new(),
-        toast_reloptions: Vec::new(),
-        has_toast_relation: false,
-    }
 }
 
 fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Expr>, selection: Option<ir::Expr>) -> ir::Query {
@@ -720,7 +709,7 @@ pub(crate) fn instead_of(
     if trigs.is_empty() {
         return Ok(None);
     }
-    let table = view_table(&view);
+    let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
     let binder = crate::bind::Binder::new(&catalog, &[]);

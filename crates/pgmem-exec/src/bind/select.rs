@@ -3,6 +3,7 @@
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol};
 use crate::cast::CoercionContext;
+use crate::catalog_views::FromRelation;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
@@ -243,6 +244,42 @@ impl Binder<'_> {
         Ok(self.bind_select_locking(s, order_by, &[], None, ctx)?.0)
     }
 
+    /// The GROUP BY keys of a query with these select-list expressions and output columns, and `scope`
+    /// from its FROM.
+    fn bind_group_by(&self, group_by: &[ir::Expr], exprs: &[Expr], columns: &[OutCol], scope: &Scope, sctx: &Ctx) -> SqlResult<Vec<Expr>> {
+        let gctx = sctx.with_clause(Clause::GroupBy);
+        let mut group = Vec::new();
+        for g in group_by {
+            let e = match ordinal(g) {
+                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
+                Some(n) => {
+                    return Err(super::at_expr_in_clause(
+                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
+                        "GROUP BY",
+                        g,
+                    ));
+                }
+                // A bare name that isn't an input column names an output column, before the columns of outer queries.
+                None if let Some(i) = bare_name(g)
+                    .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
+                    .and_then(|n| columns.iter().position(|c| c.name == n)) =>
+                {
+                    exprs[i].clone()
+                }
+                None => self.bind_expr(g, &gctx)?.0,
+            };
+            // An enclosing query's aggregate is a constant here.
+            if contains_agg(&e) && !only_outer_aggs(&e) {
+                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
+            }
+            if contains_window(&e) {
+                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
+            }
+            group.push(e);
+        }
+        Ok(group)
+    }
+
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
     /// `(tableoid, ctid)` follow the visible columns (their number is returned).
     fn bind_select_locking(
@@ -336,7 +373,12 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &list_ctx)?;
-                    for (fe, name, ty) in super::expr::expand_fields(e, &t)? {
+                    let fields = super::expr::expand_fields(e, &t)?;
+                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
+                        items.insert(super::expr_key(expr), cols.collect());
+                    }
+                    for (fe, name, ty) in fields {
                         exprs.push(fe);
                         columns.push(OutCol::new(name, ty));
                     }
@@ -363,39 +405,7 @@ impl Binder<'_> {
             }
         }
         // GROUP BY
-        let gctx = sctx.with_clause(Clause::GroupBy);
-        let mut group = Vec::new();
-        for g in &s.group_by {
-            let e = match ordinal(g) {
-                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
-                Some(n) => {
-                    return Err(super::at_expr_in_clause(
-                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
-                        "GROUP BY",
-                        g,
-                    ));
-                }
-                None => match self.bind_expr(g, &gctx) {
-                    Ok((e, _)) => e,
-                    // A bare name that isn't an input column may name an output column.
-                    Err(err) if err.code == code::UNDEFINED_COLUMN => {
-                        match bare_name(g).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(i) => exprs[i].clone(),
-                            None => return Err(err),
-                        }
-                    }
-                    Err(err) => return Err(err),
-                },
-            };
-            // An enclosing query's aggregate is a constant here.
-            if contains_agg(&e) && !only_outer_aggs(&e) {
-                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
-            }
-            if contains_window(&e) {
-                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
-            }
-            group.push(e);
-        }
+        let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
         let having = s.having.as_ref().map(|h| self.bind_predicate(h, "HAVING", &sctx.with_clause(Clause::Having))).transpose()?;
         // ORDER BY (bound against the input scope, or naming output columns).
@@ -1212,34 +1222,9 @@ impl Binder<'_> {
             }
             return Ok((Rel::CteScan { id: cte.id }, Scope::from_cols(cols)));
         }
-        if let Some(schema) = name.schema()
-            && (schema == "pg_catalog" || schema == "information_schema")
-        {
-            return self.bind_virtual(schema, name.base(), &qualifier, alias);
-        }
-        let base = name.base();
-        // The search path puts pg_catalog's (virtual) relations first unless it is listed later.
-        enum Found {
-            System,
-            User(Relation),
-        }
-        // A policy's subqueries read the relations resolved when it was created.
-        let found = if let Some(r) = self.catalog.pinned_relation(name) {
-            Some(Found::User(r))
-        } else {
-            self.catalog
-                .resolve(name, |schema, n| {
-                    if schema == pgmem_catalog::PG_CATALOG {
-                        crate::catalog_views::lookup("pg_catalog", n).map(|_| Found::System)
-                    } else {
-                        self.catalog.relation(schema, n).map(Found::User)
-                    }
-                })
-                .or_else(|e| if e.code == code::INVALID_SCHEMA_NAME { Ok(None) } else { Err(e) })?
-        };
-        let rel = match found {
-            Some(Found::System) => return self.bind_virtual("pg_catalog", base, &qualifier, alias),
-            Some(Found::User(r)) => Some(r),
+        let rel = match crate::catalog_views::from_relation(self.catalog, name)? {
+            Some(FromRelation::System(schema)) => return self.bind_virtual(schema, name.base(), &qualifier, alias),
+            Some(FromRelation::User(r)) => Some(r),
             None => None,
         };
         match rel {
@@ -1339,7 +1324,7 @@ impl Binder<'_> {
                 }
                 Ok((Rel::Values { rows: vec![row] }, Scope::from_cols(cols)))
             }
-            Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is an index"))),
+            Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", name.base()))),
             None => Err(SqlError::undefined_table(&name.to_string())),
         }
     }
@@ -1483,7 +1468,7 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> Scope {
     Scope { cols, star }
 }
 
-fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
+pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
     let live: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
     if aliases.len() > live.len() {
         return Err(SqlError::new(

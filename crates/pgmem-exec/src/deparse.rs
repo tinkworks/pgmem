@@ -296,7 +296,9 @@ pub fn deparse_constraint(catalog: &Catalog, table: &TableDef, constraint: &Cons
                 }
                 s
             }
-            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns } => {
+            ConstraintKind::ForeignKey {
+                columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns, ..
+            } => {
                 let ref_cols = match catalog.table_q(ref_table) {
                     Some(t) if *ref_table != table.qualified() => column_list(t, ref_columns),
                     _ => column_list(table, ref_columns),

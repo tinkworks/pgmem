@@ -1,6 +1,5 @@
-//! Foreign keys depend on the unique index and the key columns they reference: dropping either
-//! (DROP CONSTRAINT, DROP INDEX, DROP COLUMN) is refused, or with CASCADE drops the foreign
-//! keys too.
+//! Foreign keys depend on the unique index of the key they reference: DROP CONSTRAINT and DROP
+//! INDEX of it are refused, or with CASCADE drop the foreign keys too. `column_drop` has DROP COLUMN.
 
 use crate::ddl::{cascade_notice, dependents_error, display_name, drop_fk};
 use crate::session::Notice;
@@ -11,20 +10,14 @@ use pgmem_types::SqlResult;
 /// A foreign key: its table and constraint name.
 pub(crate) type Fk = (QualName, String);
 
-/// Foreign keys referencing `table` for which `uses(owner, columns, ref_columns)` holds, in
-/// creation order.
-fn referencing(cat: &Catalog, table: &TableDef, uses: impl Fn(&TableDef, &[usize], &[usize]) -> bool) -> Vec<Fk> {
-    let target = table.qualified();
+/// The foreign keys using index `index`, in creation order.
+pub(crate) fn on_index(cat: &Catalog, index: Oid) -> Vec<Fk> {
     let mut out: Vec<(Oid, Fk)> = cat
         .tables()
         .flat_map(|o| {
             // A partition's copy goes with its parent's.
             o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
-                ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. }
-                    if *ref_table == target && uses(o, columns, ref_columns) =>
-                {
-                    Some((c.oid, (o.qualified(), c.name.clone())))
-                }
+                ConstraintKind::ForeignKey { ref_index, .. } if *ref_index == index => Some((c.oid, (o.qualified(), c.name.clone()))),
                 _ => None,
             })
         })
@@ -33,18 +26,7 @@ fn referencing(cat: &Catalog, table: &TableDef, uses: impl Fn(&TableDef, &[usize
     out.into_iter().map(|(_, fk)| fk).collect()
 }
 
-/// Foreign keys using index `index` of `table`.
-pub(crate) fn on_index(cat: &Catalog, table: &TableDef, index: &str) -> Vec<Fk> {
-    referencing(cat, table, |_, _, refs| table.fk_index(refs).is_some_and(|i| i.name == index))
-}
-
-/// Foreign keys referencing column `slot` of `table`. A self-referencing key whose own
-/// columns include it goes with the column anyway.
-pub(crate) fn on_column(cat: &Catalog, table: &TableDef, slot: usize) -> Vec<Fk> {
-    referencing(cat, table, |owner, cols, refs| refs.contains(&slot) && !(owner.oid == table.oid && cols.contains(&slot)))
-}
-
-/// Refuses to drop `what` (`"constraint"`, `"index"`, `"column"`) named `name` while `fks`
+/// Refuses to drop `what` (`"constraint"`, `"index"`) named `name` while `fks`
 /// depend on it (as `on`, e.g. `index t_pkey`), or with CASCADE drops them.
 pub(crate) fn drop_dependents(
     txn: &mut Txn,
@@ -98,19 +80,10 @@ pub(crate) fn drop_key_constraint(txn: &mut Txn, table: &TableDef, name: &str, c
     if !is_key {
         return Ok(());
     }
+    let Some(oid) = table.indexes.iter().find(|i| i.name == name).map(|i| i.oid) else { return Ok(()) };
     let cat = txn.catalog();
-    let fks = on_index(cat, table, name);
+    let fks = on_index(cat, oid);
     let shown = display_name(cat, &table.qualified());
     let index = reported_index(cat, table, name);
     drop_dependents(txn, &fks, ("constraint", &format!("{name} on table {shown}"), &format!("index {index}")), cascade, notices)
-}
-
-/// ALTER TABLE ... DROP COLUMN of a column other tables' foreign keys reference.
-pub(crate) fn drop_column(txn: &mut Txn, table: &TableDef, column: &str, cascade: bool, notices: &mut Vec<Notice>) -> SqlResult<()> {
-    let Some(slot) = table.column_index(column) else { return Ok(()) };
-    let cat = txn.catalog();
-    let fks = on_column(cat, table, slot);
-    let shown = display_name(cat, &table.qualified());
-    let name = format!("{column} of table {shown}");
-    drop_dependents(txn, &fks, ("column", &name, &format!("column {name}")), cascade, notices)
 }
