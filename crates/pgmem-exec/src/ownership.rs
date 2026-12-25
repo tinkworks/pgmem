@@ -588,7 +588,7 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
         ck.schema_create(rel.schema())?;
     }
     if let Some(table) = ck.catalog.table_by_oid(rel.oid()) {
-        for (i, action) in at.actions.iter().enumerate() {
+        for action in &at.actions {
             match action {
                 ir::AlterTableAction::AddColumn { column, .. } => ck.type_privilege(&column.ty)?,
                 ir::AlterTableAction::AlterType { ty, .. } => ck.type_privilege(ty)?,
@@ -619,9 +619,9 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                 {
                     // Postgres binds and checks CHECK expressions and NOT NULL names/conflicts
                     // on the parent before checking ownership of the children it recurses into.
-                    // An earlier action may create the sequence a constant names: the constraint
-                    // is checked for it when it is added.
-                    let b = crate::bind::Binder::new(ck.catalog, &[]).with_stored_rules(i > 0);
+                    // Another action, written before or after it, may create the sequence a
+                    // constant names: the constraint is checked for it when it is added.
+                    let b = crate::bind::Binder::new(ck.catalog, &[]).with_stored_rules(at.actions.len() > 1);
                     let state = crate::eval::StatementState::default();
                     crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }

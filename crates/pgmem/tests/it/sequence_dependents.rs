@@ -292,7 +292,17 @@ fn stale_constants_in_stored_expressions_do_not_fail_other_statements() {
            WHEN (NEW.x > 0 OR NEW.r = 'a.s'::regclass) EXECUTE FUNCTION f();
          CREATE TRIGGER after_row AFTER INSERT OR UPDATE ON t FOR EACH ROW
            WHEN (NEW.x > 0 OR NEW.r = 'a.s'::regclass) EXECUTE FUNCTION f();
+         CREATE FUNCTION ret(x bigint) RETURNS bigint LANGUAGE sql
+           RETURN CASE WHEN x > 0 THEN x ELSE nextval('a.s') END;
+         CREATE FUNCTION atomic(x bigint) RETURNS bigint LANGUAGE sql
+           BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN x ELSE nextval('a.s'::regclass) END; END;
+         SET search_path = a, public;
+         CREATE FUNCTION public.on_path(x bigint) RETURNS bigint LANGUAGE sql
+           RETURN CASE WHEN x > 0 THEN x ELSE nextval('s') END;
+         SET search_path = public;
+         SELECT on_path(1);
          ALTER SCHEMA a RENAME TO b;
+         SELECT ret(1), atomic(1), on_path(1);
          INSERT INTO t (x) VALUES (1);
          UPDATE t SET x = 1;
          CREATE TABLE copied (LIKE t INCLUDING ALL);
@@ -304,6 +314,55 @@ fn stale_constants_in_stored_expressions_do_not_fail_other_statements() {
     )
     .expect("statements over stale constants");
     assert!(texts(&mut c, "SELECT x::text FROM v").is_empty());
+}
+
+// A function body written as a string is analyzed when it runs, constants included.
+#[test]
+fn a_string_body_must_name_a_relation_when_it_runs() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SEQUENCE s;
+         CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT CASE WHEN x > 0 THEN x ELSE nextval('s') END $$;
+         SELECT f(1);
+         DROP SEQUENCE s",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("SELECT f(1)"), "42P01");
+    assert_eq!(message(&e), "relation \"s\" does not exist");
+}
+
+// Actions run by kind, not in the order written: a constraint can name the sequence of a column
+// added before or after it, also when the owner is no superuser and the table has children.
+#[test]
+fn an_added_constraint_names_the_sequence_of_an_added_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "BEGIN;
+         CREATE ROLE seq_table_owner; CREATE SCHEMA o AUTHORIZATION seq_table_owner;
+         SET LOCAL ROLE seq_table_owner; SET LOCAL search_path = o;
+         CREATE TABLE t (a int); CREATE TABLE kid () INHERITS (t);
+         ALTER TABLE t ADD CONSTRAINT k CHECK (a > 0 OR 't_b_seq'::regclass IS NOT NULL), ADD COLUMN b serial;
+         ALTER TABLE t ADD COLUMN d serial, ADD CONSTRAINT l CHECK (a > 0 OR 't_d_seq'::regclass IS NOT NULL);
+         INSERT INTO kid VALUES (0)",
+    )
+    .expect("in either order");
+    let e = expect_code(c.batch_execute("ALTER TABLE t ADD CONSTRAINT m CHECK (a > 0 OR 'nope'::regclass IS NOT NULL)"), "42P01");
+    assert_eq!(message(&e), "relation \"nope\" does not exist");
+    c.batch_execute("ROLLBACK").expect("rollback");
+}
+
+// A constant naming the table's own sequence follows it when it is renamed.
+#[test]
+fn own_sequence_constants_follow_a_rename() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id serial, r regclass DEFAULT 't_id_seq', CHECK (r = 't_id_seq'::regclass));
+         ALTER TABLE t ADD COLUMN b serial CHECK (b > 0 AND 't_b_seq'::regclass IS NOT NULL);
+         ALTER SEQUENCE t_id_seq RENAME TO one; ALTER SEQUENCE t_b_seq RENAME TO two;
+         INSERT INTO t DEFAULT VALUES",
+    )
+    .expect("renamed");
+    assert_eq!(texts(&mut c, "SELECT r::text FROM t"), [[Some("one".to_owned())]]);
 }
 
 // A CREATE TABLE whose expressions name its own row type can name its own sequences too.

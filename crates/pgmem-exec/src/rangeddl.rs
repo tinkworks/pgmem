@@ -188,6 +188,7 @@ fn constructor(oid: u32, schema: &str, name: &str, args: Vec<(ArgMode, Type)>, r
         ret: FuncReturn::Scalar(ret),
         language: pgmem_catalog::INTERNAL_LANGUAGE.to_owned(),
         body: format!("{}range_constructor{kind}", if multi { "multi" } else { "" }),
+        standard_body: false,
         volatility: 'i',
         // A NULL bound means unbounded.
         strict: multi,

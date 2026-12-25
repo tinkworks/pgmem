@@ -164,6 +164,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         ret,
         language,
         body,
+        standard_body: cf.standard_body,
         volatility: cf.volatility.unwrap_or('v'),
         strict: cf.strict,
         security_definer: cf.security_definer,
@@ -819,8 +820,8 @@ impl Exec<'_, '_> {
         self.statement_or_stored(stmt, types, params, false)
     }
 
-    /// [`Exec::statement`]; `stored` when `stmt` evaluates an expression the catalog stores (a
-    /// trigger's WHEN condition) and not one the function's body supplies.
+    /// [`Exec::statement`]; `stored` when the catalog stores `stmt` analyzed (a trigger's
+    /// WHEN condition, a SQL-standard function body) and not as the text of a function's body.
     pub(crate) fn statement_or_stored(
         &mut self,
         stmt: &ir::Statement,
@@ -934,7 +935,7 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
         if matches!(s, ir::Statement::Empty) {
             continue;
         }
-        last = exec.statement(s, &types, args)?.rows;
+        last = exec.statement_or_stored(s, &types, args, def.standard_body)?.rows;
     }
     Ok(last)
 }

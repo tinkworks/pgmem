@@ -831,6 +831,7 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                 returns: f.returns.map(lower_returns).transpose()?,
                 language,
                 body,
+                standard_body: standard,
                 volatility: f.attrs.volatility,
                 strict: f.attrs.strict.unwrap_or(false),
                 security_definer: f.attrs.security_definer.unwrap_or(false),

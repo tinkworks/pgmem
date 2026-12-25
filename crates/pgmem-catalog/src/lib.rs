@@ -514,6 +514,9 @@ pub struct FunctionDef {
     pub language: String,
     /// The function body as written (`prosrc`).
     pub body: String,
+    /// Whether the body is SQL-standard (`RETURN` / `BEGIN ATOMIC`): Postgres analyzes it when
+    /// the function is created and stores the result, where a string is analyzed at each call.
+    pub standard_body: bool,
     /// `i`, `s` or `v`.
     pub volatility: char,
     pub strict: bool,
