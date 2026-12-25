@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **6931 / 6931 records (100.0%)**.
+pgmem passes **7020 / 7020 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -16,7 +16,7 @@ pgmem passes **6931 / 6931 records (100.0%)**.
 | ddl | 1907 | 1907 | 100.0% |
 | dml | 428 | 428 | 100.0% |
 | functions | 580 | 580 | 100.0% |
-| queries | 578 | 578 | 100.0% |
+| queries | 667 | 667 | 100.0% |
 | session | 976 | 976 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -116,6 +116,7 @@ pgmem passes **6931 / 6931 records (100.0%)**.
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
 | queries/errors.slt | 60 | 60 | 100.0% |
+| queries/explain_partitions.slt | 89 | 89 | 100.0% |
 | queries/grouped_subqueries.slt | 72 | 72 | 100.0% |
 | queries/joins.slt | 45 | 45 | 100.0% |
 | queries/ordering_limits.slt | 44 | 44 | 100.0% |

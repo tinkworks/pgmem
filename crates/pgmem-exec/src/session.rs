@@ -675,6 +675,8 @@ impl Session {
             Statement::Execute { name, .. } => self.prepared.get(name).and_then(|p| p.columns.clone()),
             Statement::Fetch { name, is_move: false, .. } => Some(self.cursor_columns(name)?),
             Statement::Explain(e) => {
+                // The parameters are those of the statement it explains.
+                *binder.params.borrow_mut() = self.describe_lenient(catalog, &e.statement, declared)?.param_types;
                 Some(vec![OutCol::new("QUERY PLAN", if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text })])
             }
             _ => None,
