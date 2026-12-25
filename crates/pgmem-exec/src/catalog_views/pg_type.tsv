@@ -77,6 +77,7 @@
 3770	_regdictionary	-1	f	b	A	f	3769	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
 3802	jsonb	-1	f	b	U	f	0	3807	jsonb_in	jsonb_out	jsonb_recv	jsonb_send	-	-	i	x	0	jsonb_subscript_handler	-
 3807	_jsonb	-1	f	b	A	f	3802	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
+3838	event_trigger	4	t	p	P	f	0	0	event_trigger_in	event_trigger_out	-	-	-	-	i	p	0	-	-
 4089	regnamespace	4	t	b	N	f	0	4090	regnamespacein	regnamespaceout	regnamespacerecv	regnamespacesend	-	-	i	p	0	-	-
 4090	_regnamespace	-1	f	b	A	f	4089	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
 4096	regrole	4	t	b	N	f	0	4097	regrolein	regroleout	regrolerecv	regrolesend	-	-	i	p	0	-	-

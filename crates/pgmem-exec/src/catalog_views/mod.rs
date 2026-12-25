@@ -22,6 +22,7 @@ use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_types::{Type, Value, text};
 
+pub(crate) use depend::{COLLATION_CLASS_OID, Dependent, EVENT_TRIGGER_CLASS_OID, TYPE_CLASS_OID, default_column, dependents_of};
 pub use depend::{describe_object_fn, identify_object_as_address_srf, identify_object_srf};
 pub(crate) use depend::{policy_reads_column, type_name_text};
 pub use model::rowtype_oid as rowtype_oid_of;

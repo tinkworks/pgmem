@@ -355,8 +355,8 @@ pub fn deparse_index(catalog: &Catalog, table: &TableDef, index: &IndexDef) -> S
         for k in 0..index.key_count() {
             let mut key = index_key_text(catalog, table, index, k)?.unwrap_or_default();
             let options = index.key_options.get(k);
-            if let Some(name) = options.and_then(|o| o.shown_collation.as_ref()) {
-                key.push_str(&format!(" COLLATE {}", quote_ident(name)));
+            if let Some(name) = options.filter(|o| o.shown_collation).and_then(|o| crate::collation::display(catalog, o.collation)) {
+                key.push_str(&format!(" COLLATE {name}"));
             }
             if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
                 key.push(' ');

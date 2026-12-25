@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **8205 / 8205 records (100.0%)**.
+pgmem passes **8423 / 8423 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 763 | 763 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2073 | 2073 | 100.0% |
+| ddl | 2291 | 2291 | 100.0% |
 | dml | 470 | 470 | 100.0% |
 | functions | 794 | 794 | 100.0% |
 | queries | 667 | 667 | 100.0% |
@@ -60,6 +60,7 @@ pgmem passes **8205 / 8205 records (100.0%)**.
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/casts.slt | 39 | 39 | 100.0% |
 | ddl/cluster.slt | 36 | 36 | 100.0% |
+| ddl/collations.slt | 137 | 137 | 100.0% |
 | ddl/composite_type_attributes.slt | 75 | 75 | 100.0% |
 | ddl/concurrent_index.slt | 94 | 94 | 100.0% |
 | ddl/create_table.slt | 40 | 40 | 100.0% |
@@ -69,6 +70,7 @@ pgmem passes **8205 / 8205 records (100.0%)**.
 | ddl/drop_column_sequences.slt | 22 | 22 | 100.0% |
 | ddl/drop_schema_functions.slt | 26 | 26 | 100.0% |
 | ddl/drop_type_names.slt | 24 | 24 | 100.0% |
+| ddl/event_triggers.slt | 81 | 81 | 100.0% |
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |

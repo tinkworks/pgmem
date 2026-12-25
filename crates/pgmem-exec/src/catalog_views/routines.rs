@@ -13,6 +13,7 @@ const PLPGSQL_OID: u32 = 13_562;
 const SQL_OID: u32 = 14;
 const INTERNAL_OID: u32 = 12;
 const TRIGGER_TYPE_OID: u32 = 2279;
+const EVENT_TRIGGER_TYPE_OID: u32 = 3838;
 
 fn lang_oid(f: &FunctionDef) -> u32 {
     match f.language.as_str() {
@@ -32,6 +33,7 @@ fn ret_type_oid(f: &FunctionDef) -> u32 {
     match &f.ret {
         FuncReturn::Scalar(Type::Unknown) => TRIGGER_TYPE_OID,
         FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => t.oid(),
+        FuncReturn::EventTrigger => EVENT_TRIGGER_TYPE_OID,
         FuncReturn::Table(_) => Type::Record.oid(),
         FuncReturn::None if f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)) => Type::Record.oid(),
         FuncReturn::None => Type::Void.oid(),
@@ -79,6 +81,7 @@ pub fn function_result(f: &FunctionDef) -> Option<String> {
     Some(match &f.ret {
         FuncReturn::None => return None,
         FuncReturn::Scalar(t) => type_text(t),
+        FuncReturn::EventTrigger => "event_trigger".to_owned(),
         FuncReturn::SetOf(t) => format!("SETOF {}", type_text(t)),
         // OUT parameters of a set-returning function: one gives its type, several a record.
         FuncReturn::Table(cols) if has_out_params(f) => match cols.as_slice() {
@@ -333,6 +336,7 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let ret = match &f.ret {
                 FuncReturn::None => None,
                 FuncReturn::Scalar(Type::Unknown) => Some((txt("trigger"), "pg_catalog".to_owned(), "trigger".to_owned())),
+                FuncReturn::EventTrigger => Some((txt("event_trigger"), "pg_catalog".to_owned(), "event_trigger".to_owned())),
                 FuncReturn::Table(_) => Some((txt("record"), "pg_catalog".to_owned(), "record".to_owned())),
                 FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => {
                     let data_type = match t {

@@ -1,0 +1,576 @@
+# CREATE / ALTER / DROP COLLATION, pg_collation, dependencies and object addresses. Versions
+# (collversion) depend on the machine's ICU and libc, so only their presence is checked.
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+
+statement ok
+CREATE COLLATION app.german (provider = icu, locale = 'de-DE')
+
+statement ok
+CREATE COLLATION "Mixed Case" (LOCALE = 'C')
+
+statement ok
+CREATE COLLATION libc_parts (lc_collate = 'C', lc_ctype = 'POSIX')
+
+statement ok
+CREATE COLLATION bi_c (provider = builtin, locale = 'C')
+
+statement ok
+CREATE COLLATION bi_utf8 (provider = builtin, locale = 'C.UTF-8')
+
+statement ok
+CREATE COLLATION bi_fast (provider = 'builtin', locale = 'PG_UNICODE_FAST')
+
+statement ok
+CREATE COLLATION ruled (provider = icu, locale = 'und', rules = '&V << w <<< W')
+
+statement ok
+CREATE COLLATION ci_copy FROM ci
+
+statement ok
+CREATE COLLATION posix_copy (FROM = "POSIX")
+
+statement ok
+CREATE COLLATION versioned (provider = icu, locale = 'und', version = 'mine')
+
+query
+SELECT collname, collnamespace::regnamespace, collowner::regrole = current_user::regrole AS own, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collicurules, collversion IS NOT NULL AS v FROM pg_collation WHERE oid >= 16384 ORDER BY collname COLLATE "C"
+----
+collname:name | collnamespace:regnamespace | own:bool | collprovider:char | collisdeterministic:bool | collencoding:int4 | collcollate:text | collctype:text | colllocale:text | collicurules:text | v:bool
+Mixed Case | public | t | c | t | 6 | C | C | NULL | NULL | f
+bi_c | public | t | b | t | -1 | NULL | NULL | C | NULL | t
+bi_fast | public | t | b | t | 6 | NULL | NULL | PG_UNICODE_FAST | NULL | t
+bi_utf8 | public | t | b | t | 6 | NULL | NULL | C.UTF-8 | NULL | t
+ci | public | t | i | f | -1 | NULL | NULL | und-u-ks-level2 | NULL | t
+ci_copy | public | t | i | f | -1 | NULL | NULL | und-u-ks-level2 | NULL | t
+german | app | t | i | t | -1 | NULL | NULL | de-DE | NULL | t
+libc_parts | public | t | c | t | 6 | C | POSIX | NULL | NULL | f
+posix_copy | public | t | c | t | -1 | POSIX | POSIX | NULL | NULL | f
+ruled | public | t | i | t | -1 | NULL | NULL | und | &V << w <<< W | t
+versioned | public | t | i | t | -1 | NULL | NULL | und | NULL | t
+
+query
+SELECT collname, collprovider, collencoding, colllocale FROM pg_collation WHERE oid < 1000 ORDER BY oid
+----
+collname:name | collprovider:char | collencoding:int4 | colllocale:text
+default | d | -1 | NULL
+pg_c_utf8 | b | 6 | C.UTF-8
+C | c | -1 | NULL
+POSIX | c | -1 | NULL
+ucs_basic | b | 6 | C
+unicode | i | -1 | und
+
+query
+SELECT collversion FROM pg_collation WHERE collname = 'versioned'
+----
+collversion:text
+mine
+
+statement ok
+ALTER COLLATION versioned REFRESH VERSION
+
+query
+SELECT collversion = pg_collation_actual_version(oid) FROM pg_collation WHERE collname IN ('versioned', 'ci') ORDER BY collname
+----
+?column?:bool
+t
+t
+
+query
+SELECT pg_collation_actual_version(950), pg_collation_actual_version(962), pg_collation_actual_version('bi_c'::regcollation)
+----
+pg_collation_actual_version:text | pg_collation_actual_version:text | pg_collation_actual_version:text
+NULL | 1 | 1
+
+statement error 42710 collation "ci" already exists
+CREATE COLLATION ci (locale = 'C')
+
+statement error 42710 collation "ci" already exists
+CREATE COLLATION ci (provider = icu, locale = 'und')
+
+statement ok
+CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und')
+
+statement error 3F000 schema "no_such_schema" does not exist
+CREATE COLLATION no_such_schema.c (locale = 'C')
+
+statement error 42601 collation attribute "nonsense" not recognized
+CREATE COLLATION x (locale = 'C', nonsense = 1)
+
+statement error 42601 conflicting or redundant options
+CREATE COLLATION x (locale = 'C', locale = 'POSIX')
+
+statement error 42601 conflicting or redundant options
+CREATE COLLATION x (locale = 'C', lc_ctype = 'POSIX')
+
+statement error 42601 conflicting or redundant options
+CREATE COLLATION x (from = "C", locale = 'C')
+
+statement error 42P17 collation "default" cannot be copied
+CREATE COLLATION x FROM "default"
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+CREATE COLLATION x FROM nope
+
+statement error 42P17 unrecognized collation provider: nope
+CREATE COLLATION x (provider = nope, locale = 'C')
+
+statement error 42P17 parameter "locale" must be specified
+CREATE COLLATION x (provider = icu)
+
+statement error 42P17 parameter "locale" must be specified
+CREATE COLLATION x (provider = builtin)
+
+statement error 42809 invalid locale name "en_US" for builtin provider
+CREATE COLLATION x (provider = builtin, locale = 'en_US')
+
+statement error 42P17 parameter "lc_ctype" must be specified
+CREATE COLLATION x (lc_collate = 'C')
+
+statement error 42P17 parameter "lc_collate" must be specified
+CREATE COLLATION x (lc_ctype = 'C')
+
+statement error 42601 syntax error at or near ")"
+CREATE COLLATION x ()
+
+statement error 42601 syntax error at end of input
+CREATE COLLATION x
+
+statement error 0A000 nondeterministic collations not supported with this provider
+CREATE COLLATION x (locale = 'C', deterministic = false)
+
+statement error 0A000 nondeterministic collations not supported with this provider
+CREATE COLLATION x (provider = builtin, locale = 'C', deterministic = false)
+
+statement error 42601 deterministic requires a Boolean value
+CREATE COLLATION x (locale = 'C', deterministic = maybe)
+
+statement error 42P17 ICU rules cannot be specified unless locale provider is ICU
+CREATE COLLATION x (locale = 'C', rules = '&a < b')
+
+statement error 42P17 parameter "locale" must be specified
+CREATE COLLATION x (provider = icu, lc_collate = 'C', lc_ctype = 'C')
+
+query
+SELECT 'ci'::regcollation, 'app.german'::regcollation, '"Mixed Case"'::regcollation::text, to_regcollation('nope'), to_regcollation('app.nope')
+----
+regcollation:regcollation | regcollation:regcollation | text:text | to_regcollation:regcollation | to_regcollation:regcollation
+ci | app.german | "Mixed Case" | NULL | NULL
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+SELECT 'nope'::regcollation
+
+query
+SELECT collname, pg_collation_is_visible(oid) FROM pg_collation WHERE collname IN ('ci', 'german', 'C') ORDER BY 1
+----
+collname:name | pg_collation_is_visible:bool
+C | t
+ci | t
+german | f
+
+statement ok
+CREATE TABLE people (id int, name text COLLATE ci, city varchar(20) COLLATE app.german, tag text COLLATE "Mixed Case", plain text)
+
+query
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'people'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attcollation:regcollation
+id | -
+name | ci
+city | app.german
+tag | "Mixed Case"
+plain | "default"
+
+query
+SELECT column_name, collation_schema, collation_name FROM information_schema.columns WHERE table_name = 'people' ORDER BY ordinal_position
+----
+column_name:name | collation_schema:name | collation_name:name
+id | NULL | NULL
+name | public | ci
+city | app | german
+tag | public | Mixed Case
+plain | NULL | NULL
+
+statement error 42804 collations are not supported by type integer
+CREATE TABLE bad (a int COLLATE ci)
+
+statement error 42704 collation "app.ci" for encoding "UTF8" does not exist
+CREATE TABLE bad (a text COLLATE app.ci)
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+CREATE TABLE bad (a text COLLATE nope)
+
+statement ok
+CREATE INDEX people_name ON people (name)
+
+statement ok
+CREATE INDEX people_plain ON people (plain COLLATE ci, plain COLLATE app.german DESC, lower(plain) COLLATE "Mixed Case")
+
+query
+SELECT pg_get_indexdef(indexrelid), indcollation[0]::regcollation FROM pg_index WHERE indrelid = 'people'::regclass ORDER BY 1
+----
+pg_get_indexdef:text | indcollation:regcollation
+CREATE INDEX people_name ON public.people USING btree (name) | ci
+CREATE INDEX people_plain ON public.people USING btree (plain COLLATE ci, plain COLLATE app.german DESC, lower(plain) COLLATE "Mixed Case") | ci
+
+statement ok
+CREATE DOMAIN app.citext_like AS text COLLATE ci
+
+query
+SELECT typcollation::regcollation FROM pg_type WHERE typname = 'citext_like'
+----
+typcollation:regcollation
+ci
+
+query
+SELECT collation_schema, collation_name FROM information_schema.domains WHERE domain_name = 'citext_like'
+----
+collation_schema:name | collation_name:name
+public | ci
+
+statement ok
+CREATE TYPE pair AS (a text COLLATE ci, b int)
+
+statement ok
+CREATE TYPE textrange AS RANGE (subtype = text, collation = ci)
+
+query
+SELECT rngcollation::regcollation FROM pg_range WHERE rngtypid = 'textrange'::regtype
+----
+rngcollation:regcollation
+ci
+
+statement ok
+CREATE VIEW v AS SELECT id, plain COLLATE ci AS p, plain COLLATE app.german AS g FROM people ORDER BY plain COLLATE "Mixed Case"
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT id,\n    (plain COLLATE ci) AS p,\n    (plain COLLATE app.german) AS g\n   FROM people\n  ORDER BY (plain COLLATE "Mixed Case");
+
+statement ok
+ALTER TABLE people ADD CONSTRAINT tag_check CHECK (plain COLLATE ci <> 'x')
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tag_check'
+----
+pg_get_constraintdef:text
+CHECK (((plain COLLATE ci) <> 'x'::text))
+
+query
+SELECT plain FROM people ORDER BY plain COLLATE ci
+----
+plain:text
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+SELECT 'a' COLLATE nope
+
+statement error 3F000 schema "no_such_schema" does not exist
+SELECT 'a' COLLATE no_such_schema.nope
+
+statement error 42804 collations are not supported by type integer
+SELECT 1 COLLATE ci
+
+statement ok
+COMMENT ON COLLATION ci IS 'case-insensitive'
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+COMMENT ON COLLATION nope IS 'x'
+
+query
+SELECT obj_description('ci'::regcollation, 'pg_collation')
+----
+obj_description:text
+case-insensitive
+
+query
+SELECT collname, pg_describe_object('pg_collation'::regclass, oid, 0), (pg_identify_object('pg_collation'::regclass, oid, 0)).*, (pg_identify_object_as_address('pg_collation'::regclass, oid, 0)).* FROM pg_collation WHERE collname IN ('ci', 'german', 'Mixed Case', 'C') ORDER BY collname COLLATE "C"
+----
+collname:name | pg_describe_object:text | type:text | schema:text | name:text | identity:text | type:text | object_names:_text | object_args:_text
+C | collation "C" | collation | pg_catalog | "C" | pg_catalog."C" | collation | {pg_catalog,C} | {}
+Mixed Case | collation "Mixed Case" | collation | public | "Mixed Case" | public."Mixed Case" | collation | {public,"Mixed Case"} | {}
+ci | collation ci | collation | public | ci | public.ci | collation | {public,ci} | {}
+german | collation app.german | collation | app | german | app.german | collation | {app,german} | {}
+
+statement ok
+SELECT pg_describe_object(classid, objid, objsubid), deptype FROM pg_depend WHERE refclassid = 'pg_collation'::regclass AND refobjid = 'ci'::regcollation ORDER BY pg_describe_object(classid, objid, objsubid) COLLATE "C"
+
+query
+SELECT pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_collation'::regclass AND objid = 'app.german'::regcollation
+----
+pg_describe_object:text | deptype:char
+schema app | n
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+ALTER COLLATION nope RENAME TO x
+
+statement error 42710 collation "ci_copy" already exists in schema "public"
+ALTER COLLATION ci RENAME TO ci_copy
+
+statement ok
+ALTER COLLATION ci RENAME TO "CI"
+
+statement error 3F000 schema "no_such_schema" does not exist
+ALTER COLLATION "CI" SET SCHEMA no_such_schema
+
+statement ok
+ALTER COLLATION "CI" SET SCHEMA app
+
+statement ok
+CREATE COLLATION "CI" (locale = 'C')
+
+statement error 42710 collation "CI" already exists in schema "app"
+ALTER COLLATION "CI" SET SCHEMA app
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT id,\n    (plain COLLATE app."CI") AS p,\n    (plain COLLATE app.german) AS g\n   FROM people\n  ORDER BY (plain COLLATE "Mixed Case");
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tag_check'
+----
+pg_get_constraintdef:text
+CHECK (((plain COLLATE app."CI") <> 'x'::text))
+
+query
+SELECT pg_get_indexdef('people_plain'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX people_plain ON public.people USING btree (plain COLLATE app."CI", plain COLLATE app.german DESC, lower(plain) COLLATE "Mixed Case")
+
+statement ok
+ALTER SCHEMA app RENAME TO app2
+
+query
+SELECT pg_get_viewdef('v')
+----
+pg_get_viewdef:text
+ SELECT id,\n    (plain COLLATE app2."CI") AS p,\n    (plain COLLATE app2.german) AS g\n   FROM people\n  ORDER BY (plain COLLATE "Mixed Case");
+
+statement ok
+SET search_path = app2, public
+
+query
+SELECT pg_get_viewdef('v'), 'app2."CI"'::regcollation
+----
+pg_get_viewdef:text | regcollation:regcollation
+ SELECT id,\n    (plain COLLATE "CI") AS p,\n    (plain COLLATE german) AS g\n   FROM people\n  ORDER BY (plain COLLATE "Mixed Case"); | "CI"
+
+statement ok
+RESET search_path
+
+statement ok
+CREATE ROLE coll_role
+
+statement ok
+ALTER COLLATION ci_copy OWNER TO coll_role
+
+query
+SELECT collowner::regrole FROM pg_collation WHERE collname = 'ci_copy'
+----
+collowner:regrole
+coll_role
+
+statement error 2BP01 role "coll_role" cannot be dropped because some objects depend on it
+DROP ROLE coll_role
+
+statement ok
+SET ROLE coll_role
+
+statement error 42501 permission denied for schema public
+CREATE COLLATION mine (locale = 'C')
+
+statement error 42501 must be owner of collation posix_copy
+DROP COLLATION posix_copy
+
+statement error 42501 must be owner of collation posix_copy
+ALTER COLLATION posix_copy RENAME TO x
+
+statement error 42501 must be owner of collation posix_copy
+ALTER COLLATION posix_copy REFRESH VERSION
+
+statement error 42501 must be owner of collation posix_copy
+COMMENT ON COLLATION posix_copy IS 'x'
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP OWNED BY coll_role
+
+query
+SELECT count(*) FROM pg_collation WHERE collname = 'ci_copy'
+----
+count:int8
+0
+
+statement ok
+DROP ROLE coll_role
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+DROP COLLATION nope
+
+statement ok
+DROP COLLATION IF EXISTS nope, no_such_schema.nope
+
+statement error 2BP01 cannot drop collation "C" because it is required by the database system
+DROP COLLATION "C"
+
+statement error 2BP01 cannot drop collation app2."CI" because other objects depend on it
+DROP COLLATION app2."CI"
+
+statement ok
+DROP COLLATION posix_copy, versioned
+
+statement ok
+DROP COLLATION app2."CI" CASCADE
+
+query
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'people'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name | attcollation:regcollation
+id | -
+city | app2.german
+tag | "Mixed Case"
+plain | "default"
+
+query
+SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'people'::regclass
+----
+indexrelid:regclass
+
+query
+SELECT typname FROM pg_type WHERE typname IN ('citext_like', 'textrange', 'pair') ORDER BY 1
+----
+typname:name
+pair
+
+query
+SELECT count(*) FROM pg_views WHERE viewname = 'v'
+----
+count:int8
+0
+
+query
+SELECT conname FROM pg_constraint WHERE conrelid = 'people'::regclass
+----
+conname:name
+
+statement error 2BP01 cannot drop schema app2 because other objects depend on it
+DROP SCHEMA app2
+
+statement ok
+DROP SCHEMA app2 CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'people'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+id
+tag
+plain
+
+query
+SELECT count(*) FROM pg_collation WHERE collname IN ('german', 'CI')
+----
+count:int8
+1
+
+statement ok
+BEGIN
+
+statement ok
+CREATE COLLATION in_txn (locale = 'C')
+
+statement ok
+ROLLBACK
+
+query
+SELECT to_regcollation('in_txn')
+----
+to_regcollation:regcollation
+NULL
+
+statement ok
+CREATE COLLATION nd (provider = icu, locale = 'und', deterministic = false)
+
+statement ok
+CREATE TABLE src (a text COLLATE nd PRIMARY KEY, b text COLLATE "C", n int)
+
+statement ok
+CREATE TABLE copied (LIKE src INCLUDING ALL)
+
+query
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'copied'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attcollation:regcollation
+a | nd
+b | "C"
+n | -
+
+statement error 42P21 foreign key constraint "refs_a_fkey" cannot be implemented
+CREATE TABLE refs (a text REFERENCES src)
+
+statement ok
+CREATE TABLE refs (a text COLLATE nd REFERENCES src)
+
+statement ok
+CREATE STATISTICS st ON (b COLLATE nd), lower(b COLLATE nd), n FROM src
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.st ON n, (b COLLATE nd), lower(b COLLATE nd) FROM src
+
+query
+SELECT pg_describe_object(refclassid, refobjid, refobjsubid) AS target, deptype FROM pg_depend WHERE classid = 'pg_statistic_ext'::regclass ORDER BY 1
+----
+target:text | deptype:char
+collation nd | n
+column b of table src | a
+column n of table src | a
+schema public | n
+
+query
+SELECT (pg_identify_object('pg_statistic_ext'::regclass, oid, 0)).* FROM pg_statistic_ext
+----
+type:text | schema:text | name:text | identity:text
+statistics object | public | st | public.st
+
+statement ok
+CREATE INDEX src_n ON src ((lower(b COLLATE nd)), (a || b COLLATE "C"))
+
+query
+SELECT pg_get_indexdef('src_n'::regclass), pg_get_indexdef('src_n'::regclass, 0, true), indcollation[0]::regcollation, indcollation[1]::regcollation FROM pg_index WHERE indexrelid = 'src_n'::regclass
+----
+pg_get_indexdef:text | pg_get_indexdef:text | indcollation:regcollation | indcollation:regcollation
+CREATE INDEX src_n ON public.src USING btree (lower((b COLLATE nd)), ((a || (b COLLATE "C")))) | CREATE INDEX src_n ON src USING btree (lower(b COLLATE nd), (a || (b COLLATE "C"))) | nd | "C"
+
+statement ok
+CREATE VIEW pretty AS SELECT lower(a COLLATE nd) AS x, a COLLATE nd AS y, (a COLLATE nd) || b AS z FROM src WHERE a COLLATE nd = 'x'
+
+query
+SELECT pg_get_viewdef('pretty'), pg_get_viewdef('pretty', true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT lower((a COLLATE nd)) AS x,\n    (a COLLATE nd) AS y,\n    ((a COLLATE nd) || b) AS z\n   FROM src\n  WHERE ((a COLLATE nd) = 'x'::text); |  SELECT lower(a COLLATE nd) AS x,\n    a COLLATE nd AS y,\n    (a COLLATE nd) || b AS z\n   FROM src\n  WHERE (a COLLATE nd) = 'x'::text;
+
+query
+SELECT getdatabaseencoding(), pg_char_to_encoding('UTF8'), pg_char_to_encoding('utf-8'), pg_char_to_encoding('nope')
+----
+getdatabaseencoding:name | pg_char_to_encoding:int4 | pg_char_to_encoding:int4 | pg_char_to_encoding:int4
+UTF8 | 6 | 6 | -1
+
+query
+SELECT pg_collation_is_visible(1)
+----
+pg_collation_is_visible:bool
+NULL

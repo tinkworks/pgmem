@@ -354,6 +354,31 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE COLLATION [IF NOT EXISTS] name (options)` or `FROM existing`.
+    CreateCollation(Box<CreateCollation>),
+    /// `ALTER COLLATION name REFRESH VERSION | RENAME TO | SET SCHEMA | OWNER TO`.
+    AlterCollation {
+        name: ObjectName,
+        action: AlterCollationAction,
+    },
+    /// `DROP COLLATION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropCollation {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// `CREATE EVENT TRIGGER name ON event [WHEN ...] EXECUTE FUNCTION function()`.
+    CreateEventTrigger(Box<CreateEventTrigger>),
+    /// `ALTER EVENT TRIGGER name DISABLE | ENABLE [REPLICA | ALWAYS] | RENAME TO | OWNER TO`.
+    AlterEventTrigger {
+        name: String,
+        action: AlterEventTriggerAction,
+    },
+    /// `DROP EVENT TRIGGER [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropEventTrigger {
+        names: Vec<String>,
+        if_exists: bool,
+    },
     DropTrigger {
         name: String,
         table: ObjectName,
@@ -516,6 +541,10 @@ pub enum CommentTarget {
     Statistics,
     /// `CAST (source AS target)`; the comment's name is empty.
     Cast(TypeName, TypeName),
+    /// `COLLATION name`.
+    Collation,
+    /// `EVENT TRIGGER name`.
+    EventTrigger,
     /// Object kinds pgmem has no catalog entry for (extensions, roles, databases, ...):
     /// accepted without effect.
     Other,
@@ -811,6 +840,8 @@ pub enum Leaf<'a> {
     Type(&'a mut TypeName),
     /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
     String(&'a mut String),
+    /// The collation of an [`Expr::Collate`].
+    Collation(&'a mut ObjectName),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -921,7 +952,8 @@ pub enum Expr {
     /// `expr COLLATE "C"` (collations are accepted and ignored: pgmem compares bytewise).
     Collate {
         expr: Box<Expr>,
-        collation: String,
+        /// As written; in a stored expression, qualified when it is a user collation.
+        collation: ObjectName,
     },
     /// `expr AT TIME ZONE zone`.
     AtTimeZone {
@@ -1742,6 +1774,50 @@ pub enum AlterStatisticsAction {
     OwnerTo(String),
 }
 
+/// `CREATE COLLATION`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateCollation {
+    pub name: ObjectName,
+    pub if_not_exists: bool,
+    /// The options as written, names lower-cased; `FROM existing` is the option `from`.
+    pub options: Vec<(String, Option<CollationValue>)>,
+}
+
+/// The value of a `CREATE COLLATION` option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollationValue {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name.
+    Name(ObjectName),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterCollationAction {
+    RefreshVersion,
+    RenameTo(String),
+    SetSchema(String),
+    OwnerTo(String),
+}
+
+/// `CREATE EVENT TRIGGER`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateEventTrigger {
+    pub name: String,
+    pub event: String,
+    /// `WHEN variable IN (values) AND ...`.
+    pub filters: Vec<(String, Vec<String>)>,
+    pub function: ObjectName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterEventTriggerAction {
+    /// The new `evtenabled`: `O`, `D`, `R` or `A`.
+    SetEnabled(char),
+    RenameTo(String),
+    OwnerTo(String),
+}
+
 /// `CREATE CAST (source AS target) ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateCast {
@@ -2345,11 +2421,14 @@ impl Expr {
                 f(Leaf::Type(ty));
                 expr.walk_leaves_mut(f);
             }
+            Expr::Collate { expr, collation } => {
+                f(Leaf::Collation(collation));
+                expr.walk_leaves_mut(f);
+            }
             Expr::Unary { expr, .. }
             | Expr::Not(expr)
             | Expr::IsNull { expr, .. }
             | Expr::IsBool { expr, .. }
-            | Expr::Collate { expr, .. }
             | Expr::FieldAccess { expr, .. } => expr.walk_leaves_mut(f),
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)

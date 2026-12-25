@@ -39,6 +39,8 @@ UPDAT = "UPDAT"
 alikes = "alikes"
 Millenium = "Millenium"
 onn = "onn"
+# The `ks` value of an ICU locale for identical strength.
+identic = "identic"
 # British spellings used in the project's prose.
 behaviour = "behaviour"
 behavioural = "behavioural"

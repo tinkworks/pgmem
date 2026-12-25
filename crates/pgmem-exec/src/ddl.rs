@@ -165,6 +165,8 @@ fn comment_target(
             };
             (crate::usercast::CAST_CLASS_OID, oid, 0)
         }
+        T::Collation => (crate::catalog_views::COLLATION_CLASS_OID, crate::collation::lookup(catalog, name)?, 0),
+        T::EventTrigger => (crate::catalog_views::EVENT_TRIGGER_CLASS_OID, crate::event_triggers::lookup(catalog, name.base())?.oid, 0),
         T::Other => return Ok(None),
     }))
 }
@@ -264,6 +266,14 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::DropStatistics { names, if_exists, .. } => crate::statistics::drop_statistics(names, *if_exists, txn),
         Statement::CreateCast(cc) => crate::usercast::create_cast(cc, txn, env),
         Statement::DropCast { source, target, if_exists, .. } => crate::usercast::drop_cast(source, target, *if_exists, txn),
+        Statement::CreateCollation(cc) => crate::collation::create_collation(cc, txn, env),
+        Statement::AlterCollation { name, action } => crate::collation::alter_collation(name, action, txn, env),
+        Statement::DropCollation { names, if_exists, cascade } => {
+            crate::collation::drop_collations(names, *if_exists, *cascade, txn, env, state)
+        }
+        Statement::CreateEventTrigger(ct) => crate::event_triggers::create_event_trigger(ct, txn, env),
+        Statement::AlterEventTrigger { name, action } => crate::event_triggers::alter_event_trigger(name, action, txn, env),
+        Statement::DropEventTrigger { names, if_exists } => crate::event_triggers::drop_event_triggers(names, *if_exists, txn),
         Statement::CreateTrigger(ct) => crate::triggers::create_trigger(ct, txn),
         Statement::RenameTrigger { name, table, new_name } => crate::triggers::rename_trigger(name, table, new_name, txn),
         Statement::DropTrigger { name, table, if_exists, .. } => crate::triggers::drop_trigger(name, table, *if_exists, txn),
@@ -1403,6 +1413,14 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, Strin
         let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
         found.push((f.oid, format!("function {}({args})", qual(&f.name))));
     }
+    // Those of the schema's own tables go with the tables.
+    let elsewhere = |st: &pgmem_catalog::StatisticsDef| cat.table_by_oid(st.table).is_none_or(|t| t.schema != schema);
+    for st in cat.statistics().filter(|st| st.schema == schema && elsewhere(st)) {
+        found.push((st.oid, format!("statistics object {}", qual(&st.name))));
+    }
+    for c in cat.collations().filter(|c| c.schema == schema) {
+        found.push((c.oid, format!("collation {}", crate::collation::display(cat, c.oid).unwrap_or_default())));
+    }
     // PostgreSQL reports dependents in creation (OID) order.
     found.sort_by_key(|(oid, _)| *oid);
     found
@@ -1417,12 +1435,13 @@ pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
 
 /// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
 /// depends on it outside of `dropping`. What depends on several is with the last of them.
-pub(crate) fn schema_lines(cat: &Catalog, schema: &str, dropping: &[QualName]) -> Vec<String> {
+pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
     let mut seen = Vec::new();
     let mut groups = Vec::new();
     for (oid, member) in schema_members(cat, schema).into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];
         lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
+        lines.extend(outside_users(cat, env, schema, oid).iter().map(crate::catalog_views::Dependent::line));
         groups.push(lines);
     }
     groups.into_iter().rev().flatten().collect()
@@ -1441,10 +1460,55 @@ pub(crate) fn drop_schema_cascade(
     for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
         let mut dropped = vec![member];
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
+        let users = outside_users(txn.catalog(), env, schema, oid);
+        dropped.extend(users.iter().map(|u| u.label.clone()));
+        if txn.catalog().collation_by_oid(oid).is_some() {
+            crate::collation::drop_with_users(oid, &users, txn, env, state)?;
+        }
         groups.push(dropped);
     }
     drop_schema_contents(txn, schema);
     Ok(groups.into_iter().rev().flatten().collect())
+}
+
+/// What outside `schema` uses its member `oid`, when that is a collation or an event trigger's
+/// function.
+fn outside_users(cat: &Catalog, env: &SessionEnv, schema: &str, oid: pgmem_catalog::Oid) -> Vec<crate::catalog_views::Dependent> {
+    use crate::catalog_views::{COLLATION_CLASS_OID, EVENT_TRIGGER_CLASS_OID, PROC_CLASS_OID, dependents_of};
+    if cat.collation_by_oid(oid).is_some() {
+        let mut users = dependents_of(cat, env, COLLATION_CLASS_OID, oid);
+        users.retain(|u| object_schema(cat, u.oid).as_deref() != Some(schema));
+        return users;
+    }
+    if cat.event_triggers().all(|t| t.function != oid) {
+        return Vec::new();
+    }
+    let mut users = dependents_of(cat, env, PROC_CLASS_OID, oid);
+    users.retain(|u| u.class == EVENT_TRIGGER_CLASS_OID);
+    users
+}
+
+/// The schema of an object that can use a collation: a constraint's or policy's is its table's.
+fn object_schema(cat: &Catalog, oid: pgmem_catalog::Oid) -> Option<String> {
+    if let Some(r) = cat.relation_by_oid(oid) {
+        return Some(r.schema().to_owned());
+    }
+    let constrained = |t: &&Arc<TableDef>| t.constraints.iter().any(|c| c.oid == oid);
+    if let Some(t) = cat.tables().find(constrained) {
+        return Some(t.schema.clone());
+    }
+    let is_type = |t: &&Arc<pgmem_catalog::TypeDef>| match &t.kind {
+        pgmem_catalog::TypeDefKind::Composite { relid, .. } => *relid == oid,
+        pgmem_catalog::TypeDefKind::Domain { checks, .. } => checks.iter().any(|c| c.oid == oid),
+        _ => false,
+    };
+    cat.types()
+        .find(|t| t.oid == oid)
+        .or_else(|| cat.types().find(is_type))
+        .map(|t| t.schema.clone())
+        .or_else(|| cat.function_by_oid(oid).map(|f| f.schema.clone()))
+        .or_else(|| cat.statistics_by_oid(oid).map(|s| s.schema.clone()))
+        .or_else(|| cat.table_by_oid(cat.policy_by_oid(oid)?.table).map(|t| t.schema.clone()))
 }
 
 pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
@@ -1471,7 +1535,7 @@ pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         }
         if !schema_members(txn.catalog(), &schema).is_empty() {
             if !d.cascade {
-                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), &schema, &dropping).join("\n")));
+                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), env, &schema, &dropping).join("\n")));
             }
             notices.push(cascade_notice(&drop_schema_cascade(txn, &schema, &dropping, env, state)?));
         }
@@ -1509,6 +1573,10 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
     for t in &tables {
         cat.drop_comments(t.oid);
         cat.drop_table(&t.qualified());
+    }
+    let collations: Vec<u32> = cat.collations().filter(|c| c.schema == schema).map(|c| c.oid).collect();
+    for oid in collations {
+        cat.drop_collation(oid);
     }
     let views: Vec<QualName> = cat.views().filter(|v| v.schema == schema).map(|v| QualName::new(&v.schema, &v.name)).collect();
     for v in views {

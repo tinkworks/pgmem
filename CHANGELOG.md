@@ -8,6 +8,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `CREATE COLLATION` (libc, ICU and builtin providers, `deterministic`, `rules`, `version`, `IF NOT EXISTS`, `FROM existing`), `ALTER COLLATION` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`, `REFRESH VERSION`), `DROP COLLATION` and `COMMENT ON COLLATION` (part of #159).
+  - Columns, composite type attributes, domains, range types, index keys and `COLLATE` in expressions take them. `pg_collation`, `information_schema`, `pg_get_indexdef`, `pg_get_viewdef` and the other `pg_get_*` functions show them, also after a rename.
+  - `DROP COLLATION` and `DROP SCHEMA` refuse while something uses the collation and list the users as PostgreSQL does; `CASCADE` drops them.
+  - The catalog only: text still compares bytewise, also under a nondeterministic collation.
+  - New `pg_collation_is_visible`, `pg_collation_actual_version`, `getdatabaseencoding` and `pg_char_to_encoding`, so psql's `\dO` works. `pg_collation` lists `unicode` and the versions of the builtin collations.
+- `CREATE EVENT TRIGGER`, `ALTER EVENT TRIGGER`, `DROP EVENT TRIGGER` and `COMMENT ON EVENT TRIGGER`, functions that return `event_trigger`, and `pg_event_trigger` (part of #159). They are stored, shown by psql's `\dy` and tracked as dependents of their function, but never fire.
+- `pg_depend`, `pg_describe_object` and `pg_identify_object` cover collations, event triggers and extended statistics objects.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
@@ -20,6 +27,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
+- `CREATE TABLE (LIKE ...)` copies the columns' collations.
+- `pg_get_viewdef(view, true)` and psql's `\d` print `COLLATE` without the parentheses PostgreSQL leaves out in pretty mode.
+- A foreign key between columns of different collations, one of them nondeterministic, fails with 42P21.
+- `CREATE TABLE t (a trigger)` fails with 42P16 `column "a" has pseudo-type trigger` instead of 42704.
 - A condition with an operator that is no comparison (`v ~ 'a'`, `tags @> ...`) on a hash-partitioned table, or one with a partition key of several columns, no longer overflows the stack and ends the server.
 - `EXPLAIN` of a statement with parameters can be prepared by a driver: its parameters are described. `EXPLAIN EXECUTE` checks the number of arguments, and `COSTS`, `ANALYZE` and `VERBOSE` refuse a value that is not a boolean.
 - `reg*` values and function names follow PostgreSQL (#282):

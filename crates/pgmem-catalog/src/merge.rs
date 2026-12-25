@@ -251,7 +251,9 @@ impl Closed<'_> {
             Expr::Param(_) | Expr::Default => false,
             Expr::TypedString { ty, .. } => self.type_name(ty),
             Expr::Unary { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => self.expr(expr),
-            Expr::Collate { expr, .. } | Expr::FieldAccess { expr, .. } => self.expr(expr),
+            // A stored user collation's name is qualified.
+            Expr::Collate { expr, collation } => collation.0.len() == 1 && self.expr(expr),
+            Expr::FieldAccess { expr, .. } => self.expr(expr),
             Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => self.expr(left) && self.expr(right),
             Expr::And(l, r) | Expr::Or(l, r) => self.expr(l) && self.expr(r),
             Expr::AtTimeZone { expr, zone } => self.expr(expr) && self.expr(zone),
@@ -288,6 +290,7 @@ impl Closed<'_> {
     fn index(&self, i: &IndexDef) -> bool {
         i.opclasses.iter().all(|o| o.shown.is_none())
             && i.exprs.iter().all(|e| self.expr(e))
+            && i.key_options.iter().all(|o| o.collation < super::FIRST_USER_OID)
             && i.predicate.as_ref().is_none_or(|e| self.expr(e))
     }
 
@@ -333,6 +336,8 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         triggers: b_triggers,
         statistics: b_statistics,
         casts: b_casts,
+        collations: b_collations,
+        event_triggers: b_event_triggers,
         roles: b_roles,
         db_role_settings: b_db_role_settings,
         owners: b_owners,
@@ -362,6 +367,8 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         triggers: c_triggers,
         statistics: c_statistics,
         casts: c_casts,
+        collations: c_collations,
+        event_triggers: c_event_triggers,
         roles: c_roles,
         db_role_settings: c_db_role_settings,
         owners: c_owners,
@@ -389,6 +396,8 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         && unchanged(b_triggers, c_triggers)
         && unchanged(b_statistics, c_statistics)
         && unchanged(b_casts, c_casts)
+        && unchanged(b_collations, c_collations)
+        && unchanged(b_event_triggers, c_event_triggers)
         && unchanged(b_roles, c_roles)
         && unchanged(b_db_role_settings, c_db_role_settings)
         && unchanged(b_extensions, c_extensions)
@@ -474,6 +483,8 @@ impl Catalog {
             triggers: b_triggers,
             statistics: b_statistics,
             casts: b_casts,
+            collations: b_collations,
+            event_triggers: b_event_triggers,
             roles: b_roles,
             db_role_settings: b_db_role_settings,
             owners: b_owners,
@@ -503,6 +514,8 @@ impl Catalog {
             triggers: o_triggers,
             statistics: o_statistics,
             casts: o_casts,
+            collations: o_collations,
+            event_triggers: o_event_triggers,
             roles: o_roles,
             db_role_settings: o_db_role_settings,
             owners: o_owners,
@@ -532,6 +545,8 @@ impl Catalog {
             triggers: c_triggers,
             statistics: c_statistics,
             casts: c_casts,
+            collations: c_collations,
+            event_triggers: c_event_triggers,
             roles: c_roles,
             db_role_settings: c_db_role_settings,
             owners: c_owners,
@@ -578,6 +593,12 @@ impl Catalog {
             return None;
         }
         if !map(b_casts, o_casts, c_casts, &mut out.casts) {
+            return None;
+        }
+        if !map(b_collations, o_collations, c_collations, &mut out.collations) {
+            return None;
+        }
+        if !map(b_event_triggers, o_event_triggers, c_event_triggers, &mut out.event_triggers) {
             return None;
         }
         if !map(b_roles, o_roles, c_roles, &mut out.roles) {
@@ -635,8 +656,8 @@ impl Catalog {
     }
 
     /// Whether every name is still unique in its namespace: relations (with indexes), types
-    /// (with row and array types), functions by signature, statistics, casts, triggers and
-    /// policies.
+    /// (with row and array types), functions by signature, statistics, casts, collations,
+    /// (event) triggers and policies.
     fn names_are_unique(&self) -> bool {
         fn add(set: &mut BTreeSet<(String, String)>, schema: &str, name: &str) -> bool {
             set.insert((schema.to_owned(), name.to_owned()))
@@ -673,6 +694,12 @@ impl Catalog {
         }
         for c in self.casts.values() {
             ok &= seen.insert(format!("cast {:?}->{:?}", c.source, c.target));
+        }
+        for c in self.collations.values() {
+            ok &= seen.insert(format!("collation {}.{}", c.schema, c.name));
+        }
+        for t in self.event_triggers.values() {
+            ok &= seen.insert(format!("event trigger {}", t.name));
         }
         for t in self.triggers.values() {
             ok &= seen.insert(format!("trigger {} {}", t.table, t.name));

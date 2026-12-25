@@ -719,6 +719,28 @@ fn function_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
     Ok(crate::reg::function_visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
 }
 
+/// `pg_collation_is_visible`: NULL when no collation has the OID.
+fn collation_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
+}
+
+fn collation_actual_version(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::actual_version_by_oid(c.txn.catalog(), o)?.map_or(Value::Null, Value::Text))
+}
+
+/// The number of an encoding, by its name or alias (case and punctuation ignored): those a
+/// client asks for; -1 for others.
+fn encoding_number(name: &str) -> i32 {
+    match name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase().as_str() {
+        "sqlascii" => 0,
+        "utf8" | "unicode" => 6,
+        "latin1" | "iso88591" => 8,
+        _ => -1,
+    }
+}
+
 fn row_security_active_fn() -> SqlResult<Option<Resolved>> {
     resolved(
         strict("row_security_active", |a, c| {
@@ -792,6 +814,10 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_table_is_visible" | "row_security_active" if n == 1 => table_or_rls_fn(name),
         "acldefault" | "makeaclitem" | "aclcontains" | "pg_get_acl" => crate::acl::function(name, n),
         "pg_type_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", type_is_visible), vec![Oid], Bool),
+        "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
+        "pg_collation_actual_version" if n == 1 => {
+            resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
+        }
         "pg_function_is_visible" if n == 1 => resolved(strict("pg_function_is_visible", function_is_visible), vec![Oid], Bool),
         _ if privilege_arity(name, n) => privilege_function(name, args),
         "has_table_privilege"
@@ -812,6 +838,12 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("pg_relation_size", relation_size_fn), vec![Type::Reg(RegKind::Class)], Type::Int8)
         }
         "pg_is_in_recovery" if n == 0 => resolved(lenient("pg_is_in_recovery", always_false), vec![], Bool),
+        "getdatabaseencoding" if n == 0 => {
+            resolved(strict("getdatabaseencoding", |_, _| Ok(Value::Text("UTF8".to_owned()))), vec![], Type::Name)
+        }
+        "pg_char_to_encoding" if n == 1 => {
+            resolved(strict("pg_char_to_encoding", |a, _| Ok(Value::Int4(encoding_number(text_arg(&a[0]))))), vec![Type::Name], Int4)
+        }
         "pg_encoding_to_char" if n == 1 => resolved(
             strict("pg_encoding_to_char", |a, _| Ok(Value::Text(if a[0].as_i64() == Some(6) { "UTF8" } else { "" }.to_owned()))),
             vec![Int4],

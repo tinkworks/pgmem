@@ -1,4 +1,5 @@
-//! CREATE / ALTER / DROP STATISTICS and CREATE / DROP CAST, checked against PostgreSQL 18.
+//! CREATE / ALTER / DROP STATISTICS, COLLATION and EVENT TRIGGER and CREATE / DROP CAST, checked
+//! against PostgreSQL 18.
 
 use crate::support::{expect_code, message, setup, texts};
 
@@ -471,4 +472,146 @@ fn builtin_cast_comments_and_multi_arg_function_dependency_detail() {
     assert_eq!(message(&e), "cannot drop function cfn(ct,integer) because other objects depend on it");
     assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("cast from ct to integer depends on function cfn(ct,integer)"));
     c.batch_execute("DROP FUNCTION rs.mf(integer, text) CASCADE; DROP FUNCTION rs.cfn(rs.ct, integer) CASCADE").expect("cleanup");
+}
+
+/// The DETAIL and HINT of a database error.
+fn detail_and_hint(e: &postgres::Error) -> (Option<&str>, Option<&str>) {
+    let d = e.as_db_error();
+    (d.and_then(|d| d.detail()), d.and_then(|d| d.hint()))
+}
+
+/// Everything that can use a collation, in the order PostgreSQL lists it.
+#[test]
+fn dropping_a_collation_lists_and_takes_what_uses_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE t (a text COLLATE s.ci, b text, CHECK (b COLLATE s.ci > 'a'));
+         CREATE INDEX ta ON t (a);
+         CREATE INDEX tb ON t (b COLLATE s.ci);
+         CREATE VIEW v AS SELECT b COLLATE s.ci AS q FROM t;
+         CREATE VIEW over_v AS SELECT q FROM v;
+         CREATE DOMAIN d AS text COLLATE s.ci;
+         CREATE TABLE t2 (x d, y text);
+         ALTER TABLE t2 ALTER y SET DEFAULT lower('X' COLLATE s.ci);
+         CREATE TYPE co AS (f text COLLATE s.ci, g int);
+         CREATE TYPE rg AS RANGE (subtype = text, collation = s.ci);
+         CREATE FUNCTION g(z text DEFAULT 'q' COLLATE s.ci) RETURNS text LANGUAGE sql AS 'SELECT z';
+         CREATE MATERIALIZED VIEW mv AS SELECT y COLLATE s.ci AS yy FROM t2;
+         CREATE POLICY p ON t2 USING (y COLLATE s.ci = 'x')",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP COLLATION s.ci"), "2BP01");
+    assert_eq!(message(&e), "cannot drop collation s.ci because other objects depend on it");
+    let users = "column a of table t depends on collation s.ci
+constraint t_b_check on table t depends on collation s.ci
+index tb depends on collation s.ci
+view v depends on collation s.ci
+view over_v depends on view v
+type d depends on collation s.ci
+column x of table t2 depends on collation s.ci
+default value for column y of table t2 depends on collation s.ci
+column f of composite type co depends on collation s.ci
+type rg depends on collation s.ci
+function g(text) depends on collation s.ci
+materialized view mv depends on collation s.ci
+policy p on table t2 depends on collation s.ci";
+    let sorted = |s: &str| {
+        let mut lines: Vec<String> = s.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let (detail, hint) = detail_and_hint(&e);
+    assert_eq!(sorted(detail.unwrap_or_default()), sorted(users));
+    assert_eq!(hint, Some("Use DROP ... CASCADE to drop the dependent objects too."));
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    let (detail, _) = detail_and_hint(&e);
+    assert_eq!(sorted(detail.unwrap_or_default()), sorted(&format!("collation s.ci depends on schema s\n{users}")));
+
+    let left =
+        "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'v', 'm', 'i', 'c') ORDER BY 1";
+    let columns = "SELECT attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid IN ('t'::regclass, 't2'::regclass, 'co'::regclass) \
+                   AND attnum > 0 AND NOT attisdropped ORDER BY 1, attnum";
+    for drop in ["DROP COLLATION s.ci CASCADE", "DROP SCHEMA s CASCADE"] {
+        c.batch_execute(&format!("BEGIN; {drop}")).expect(drop);
+        assert_eq!(rows(&mut c, left), [["co"], ["t"], ["t2"]], "{drop}");
+        assert_eq!(rows(&mut c, columns), [["co", "g"], ["t", "b"], ["t2", "y"]], "{drop}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typname IN ('d', 'rg')"), [["0"]], "{drop}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname = 'g'"), [["0"]], "{drop}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_policy"), [["0"]], "{drop}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_attrdef WHERE adrelid = 't2'::regclass"), [["0"]], "{drop}");
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+    assert_eq!(rows(&mut c, "SELECT collname FROM pg_collation WHERE collnamespace = 's'::regnamespace"), [["ci"]]);
+}
+
+#[test]
+fn drop_owned_drops_collations_and_event_triggers() {
+    let (db, mut c) = setup();
+    let role = format!("coll_owner_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE ROLE {role} SUPERUSER;
+         CREATE FUNCTION evt() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END';
+         CREATE COLLATION theirs (locale = 'C');
+         CREATE COLLATION unused (locale = 'C');
+         CREATE TABLE uses (a text COLLATE theirs, b int);
+         CREATE TYPE pair AS (x text COLLATE unused, y int);
+         CREATE EVENT TRIGGER et ON sql_drop EXECUTE FUNCTION evt();
+         ALTER COLLATION theirs OWNER TO {role};
+         ALTER COLLATION unused OWNER TO {role};
+         ALTER TYPE pair OWNER TO {role};
+         ALTER EVENT TRIGGER et OWNER TO {role}"
+    ))
+    .expect("setup");
+    let e = expect_code(c.batch_execute(&format!("DROP OWNED BY {role}")), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some("column a of table uses depends on collation theirs"));
+    c.batch_execute(&format!("DROP OWNED BY {role} CASCADE")).expect("cascade");
+    assert_eq!(
+        rows(&mut c, "SELECT attname FROM pg_attribute WHERE attrelid = 'uses'::regclass AND attnum > 0 AND NOT attisdropped"),
+        [["b"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_event_trigger"), [["0"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typname = 'pair'"), [["0"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_collation WHERE collname IN ('theirs', 'unused')"), [["0"]]);
+    c.batch_execute(&format!("DROP ROLE {role}")).expect("the role owns nothing any more");
+    drop(db);
+}
+
+#[test]
+fn collation_option_errors_carry_details() {
+    let (_db, mut c) = setup();
+    for (sql, detail) in [
+        ("CREATE COLLATION x (locale = 'C', lc_collate = 'C')", "LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE."),
+        ("CREATE COLLATION x (from = \"C\", locale = 'C')", "FROM cannot be specified together with any other options."),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42601");
+        assert_eq!(message(&e), "conflicting or redundant options");
+        assert_eq!(detail_and_hint(&e).0, Some(detail));
+    }
+}
+
+#[test]
+fn event_trigger_errors_carry_details_and_hints() {
+    let (_db, mut c) = setup();
+    let role = format!("evt_plain_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE FUNCTION evt() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END';
+         CREATE EVENT TRIGGER a ON ddl_command_start EXECUTE FUNCTION evt();
+         CREATE EVENT TRIGGER \"B b\" ON ddl_command_end EXECUTE FUNCTION evt()"
+    ))
+    .expect("setup");
+    let users = "event trigger a depends on function evt()\nevent trigger B b depends on function evt()";
+    let e = expect_code(c.batch_execute("DROP FUNCTION evt()"), "2BP01");
+    assert_eq!(detail_and_hint(&e), (Some(users), Some("Use DROP ... CASCADE to drop the dependent objects too.")));
+    let e = expect_code(c.batch_execute("DROP SCHEMA public"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(format!("function evt() depends on schema public\n{users}").as_str()));
+    let e = expect_code(c.batch_execute(&format!("ALTER EVENT TRIGGER a OWNER TO {role}")), "42501");
+    assert_eq!(detail_and_hint(&e).1, Some("The owner of an event trigger must be a superuser."));
+    c.batch_execute(&format!("SET ROLE {role}")).expect("set role");
+    let e = expect_code(c.batch_execute("CREATE EVENT TRIGGER x ON login EXECUTE FUNCTION evt()"), "42501");
+    assert_eq!(detail_and_hint(&e).1, Some("Must be superuser to create an event trigger."));
+    c.batch_execute(&format!("RESET ROLE; DROP FUNCTION evt() CASCADE; DROP ROLE {role}")).expect("cleanup");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_event_trigger"), [["0"]]);
 }
