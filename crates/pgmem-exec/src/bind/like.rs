@@ -2,7 +2,7 @@
 //! (names, types and NOT NULL always; defaults, generation expressions, identity, CHECKs,
 //! indexes and comments on request), as Postgres' `transformTableLikeClause` does.
 
-use super::{Binder, Ctx, Level, Scope};
+use super::Binder;
 use crate::catalog_views::{CLASS_CLASS_OID, not_null_constraint_name};
 use pgmem_catalog::{ColumnDef, ConstraintKind, IndexDef, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
@@ -64,20 +64,11 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
     match b.catalog.lookup_relation(name)? {
         Some(Relation::Table(t)) => Ok((*t).clone()),
         Some(Relation::View(v)) => {
-            // A view's columns, typed by binding its query.
-            let top = Level::new(Scope::default());
-            let bound = pgmem_types::context::with_search_path(&v.search_path, || {
-                b.binding_stored_rules(|| b.bind_query(&v.query, &Ctx::new(&top)))
-            })?;
-            let columns = bound
+            let columns = v
                 .columns
                 .iter()
-                .zip(&v.columns)
-                .map(|(c, n)| {
-                    let mut col = ColumnDef::new(n.clone(), c.ty.clone());
-                    col.typmod = c.typmod;
-                    col
-                })
+                .zip(&v.column_types)
+                .map(|(n, (ty, typmod))| ColumnDef { typmod: *typmod, ..ColumnDef::new(n.clone(), ty.clone()) })
                 .collect();
             let def = TableDef {
                 oid: v.oid,

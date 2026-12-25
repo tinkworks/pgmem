@@ -59,6 +59,7 @@ impl Var {
                     ty: ty.clone(),
                     typmod: -1,
                     collation: None,
+                    ndims: 0,
                 });
                 (Type::Record, usertype::bless(fields.collect()))
             }

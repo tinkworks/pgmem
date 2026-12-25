@@ -1,7 +1,7 @@
 //! Expression evaluation.
 
 use crate::catalog_views::cache::CatalogCache;
-use crate::plan::{Expr, Row, SubqueryKind};
+use crate::plan::{Expr, Row, StoreStep, SubqueryKind};
 use crate::run::run;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Oid, TableDef};
@@ -461,16 +461,9 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             Value::Null => Value::Null,
             other => return Err(SqlError::internal(format!("field selection from {}", other.kind()))),
         },
-        Expr::FieldStore { expr, idx, value, type_oid, width } => {
-            let mut fields = match eval(expr, row, ctx)? {
-                Value::Record(_, fields) => fields,
-                _ => vec![Value::Null; *width],
-            };
-            let v = eval(value, row, ctx)?;
-            if let Some(slot) = fields.get_mut(*idx) {
-                *slot = v;
-            }
-            Value::Record(*type_oid, fields)
+        Expr::Store { expr, steps, value } => {
+            let old = eval(expr, row, ctx)?;
+            store(old, steps, value, row, ctx)?
         }
         Expr::CoerceToDomain(d) => {
             let v = eval(&d.expr, row, ctx)?;
@@ -506,6 +499,45 @@ fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::
         return Ok(Value::Bool(all));
     }
     if saw_null { Ok(Value::Null) } else { Ok(Value::Bool(all)) }
+}
+
+/// `old` with what `steps` lead to replaced by `value` ([`Expr::Store`]).
+fn store(old: Value, steps: &[StoreStep], value: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let Some((step, rest)) = steps.split_first() else { return eval(value, row, ctx) };
+    match step {
+        StoreStep::Field { idx, type_oid, width } => {
+            let mut fields = match old {
+                Value::Record(_, fields) => fields,
+                _ => vec![Value::Null; *width],
+            };
+            if let Some(slot) = fields.get_mut(*idx) {
+                let field = std::mem::replace(slot, Value::Null);
+                *slot = store(field, rest, value, row, ctx)?;
+            }
+            Ok(Value::Record(*type_oid, fields))
+        }
+        StoreStep::Subscripts(parts) => {
+            let mut subs = Vec::with_capacity(parts.len());
+            for part in parts {
+                let bound = |e: &Option<Expr>| -> SqlResult<Option<i64>> {
+                    let Some(e) = e else { return Ok(None) };
+                    let v = eval(e, row, ctx)?;
+                    if v.is_null() {
+                        return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null"));
+                    }
+                    Ok(v.as_i64())
+                };
+                subs.push((bound(&part.lower)?, bound(&part.upper)?, part.range));
+            }
+            // A slice is replaced whole: only an element is stored into further.
+            let element = match &old {
+                Value::Array(items) | Value::BoundedArray(_, items) if !rest.is_empty() => array_element(items, &subs),
+                _ => Value::Null,
+            };
+            let new = store(element, rest, value, row, ctx)?;
+            crate::funcs::array::store(&old, &subs, new)
+        }
+    }
 }
 
 /// `arr[i][j]...`: NULL unless there is exactly one subscript per dimension, all in range.

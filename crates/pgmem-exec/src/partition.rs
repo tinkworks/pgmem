@@ -759,6 +759,7 @@ pub(crate) fn create_partition(
             .map(|(_, c)| {
                 let mut c = c.clone();
                 c.missing = Value::Null;
+                c.ndims = 0;
                 if c.not_null {
                     c.not_null_name =
                         Some(c.not_null_name.unwrap_or_else(|| crate::catalog_views::not_null_constraint_name(&parent.name, &c.name)));

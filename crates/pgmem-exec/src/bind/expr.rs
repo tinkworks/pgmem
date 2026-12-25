@@ -253,6 +253,18 @@ impl Binder<'_> {
     }
 }
 
+/// The field of the row constructor `item`, bound as `row`, that has no cast to its type in the
+/// composite type `to`: what `coerce_record_to_complex` reports.
+fn uncastable_field<'a>(item: &'a ir::Expr, row: &Expr, to: &Type) -> Option<&'a ir::Expr> {
+    let (ir::Expr::Row(items), Expr::Row { types, .. }, Type::Composite(oid)) = (item, row, to) else { return None };
+    let fields = crate::usertypes::composite_fields(*oid);
+    if fields.len() != items.len() {
+        return None;
+    }
+    let bad = types.iter().zip(&fields).position(|(t, f)| *t != Type::Unknown && cast_context(t, &f.ty).is_none())?;
+    items.get(bad)
+}
+
 /// The column name Postgres derives for an unaliased select-list expression (`FigureColname`).
 pub fn output_name(e: &ir::Expr) -> String {
     figure_colname(e).map_or_else(|| "?column?".into(), |(name, _)| name)
@@ -927,10 +939,10 @@ impl Binder<'_> {
         let fields = positions.iter().map(|&i| self.column_expr(&level.scope, i, depth)).collect::<SqlResult<Vec<_>>>()?;
         let types = cols.iter().map(|c| c.ty.clone()).collect();
         let table = cols.first().map(|c| c.table_oid).filter(|&t| t != 0 && cols.iter().all(|c| c.table_oid == t));
-        let row_type = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
-        Ok(match row_type {
-            Some(t) => {
-                let oid = crate::catalog_views::rowtype_oid_of(t.oid);
+        let table = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
+        Ok(match table.map(|t| t.oid).or_else(|| self.whole_view(&cols)) {
+            Some(relation) => {
+                let oid = crate::catalog_views::rowtype_oid_of(relation);
                 (Expr::Row { fields, types, type_oid: oid }, Type::Composite(oid))
             }
             None => {
@@ -940,11 +952,19 @@ impl Binder<'_> {
                     ty: c.ty.clone(),
                     typmod: c.typmod,
                     collation: None,
+                    ndims: 0,
                 });
                 let oid = pgmem_types::usertype::bless(named.collect());
                 (Expr::Row { fields, types, type_oid: oid }, Type::Record)
             }
         })
+    }
+
+    /// The view whose columns, in order, `cols` are.
+    fn whole_view(&self, cols: &[&super::ScopeCol]) -> Option<pgmem_catalog::Oid> {
+        let (oid, _) = cols.first()?.perm?;
+        let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
+        self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1017,7 +1037,11 @@ impl Binder<'_> {
         let common = match types.as_slice() {
             // One item is a plain comparison.
             [probe, item] if matches!(probe.base(), Type::Reg(_)) => funcs::comparison_type(probe, item).ok_or(()),
-            _ => common_of(&types, "IN").map_err(|_| ()),
+            _ => common_of(&types, "IN").or_else(|_| {
+                // Rows of different types are each compared with the probe, as records.
+                let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
+                if types.iter().all(row) { Ok(Type::Record) } else { Err(()) }
+            }),
         };
         let t = common.map_err(|()| {
             funcs::no_operator(
@@ -1170,30 +1194,10 @@ impl Binder<'_> {
         {
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
-        // ARRAY['t', 'u']::regclass[]: each element is converted (`transformArrayExpr`), so that a
-        // literal is a constant of the element type.
-        if let (ir::Expr::Array(items), Type::Array(element)) = (expr, &t)
-            && matches!(**element, Type::Reg(_))
-            && !items.iter().any(|i| matches!(i, ir::Expr::Array(_)))
-        {
-            let elements = items.iter().map(|i| {
-                let (e, et) = self.bind_expr(i, ctx)?;
-                if et != Type::Unknown && cast_context(&et, element).is_none() {
-                    return Err(SqlError::cannot_coerce(&et.name(), &element.name()));
-                }
-                coerce_inner(self, e, &et, element, -1, CoercionContext::Explicit, true)
-            });
-            return Ok((Expr::Array(elements.collect::<SqlResult<Vec<_>>>()?), t));
-        }
-        // ARRAY['a', 'b']::mood[]: the elements are of the element type.
-        if let (Some(_), ir::Expr::Array(items), Type::Array(element)) = (&self.constant_types, expr, &t) {
-            for item in items {
-                if let ir::Expr::Literal(ir::Literal::String(s)) = item {
-                    self.constant_text(s, element);
-                }
-            }
-        }
-        let (e, et) = self.bind_expr(expr, ctx)?;
+        let (e, et) = match (expr, t.base()) {
+            (ir::Expr::Array(items), Type::Array(element)) => self.bind_array_of(items, &element, ctx)?,
+            _ => self.bind_expr(expr, ctx)?,
+        };
         if et != Type::Unknown
             && cast_context(&et, &t).is_none()
             && crate::usercast::find(self.catalog, &et, &t, CoercionContext::Explicit).is_none()
@@ -1203,6 +1207,41 @@ impl Binder<'_> {
         let out = coerce_inner(self, e, &et, &t, typmod, CoercionContext::Explicit, true)?;
         // A cast always produces the target type even when no conversion was needed.
         Ok((out, t))
+    }
+
+    /// `ARRAY[items]::element[]`: each item is cast to the element type on its own
+    /// (`transformArrayExpr` with a target type), so an error is about the item.
+    fn bind_array_of(&self, items: &[ir::Expr], element: &Type, ctx: &Ctx) -> SqlResult<Bound> {
+        let array = Type::array_of(element.clone());
+        // The nested constructors (`None` marks the other items) are arrays of the same type.
+        let bound = items
+            .iter()
+            .map(|item| match item {
+                ir::Expr::Array(inner) => Ok((self.bind_array_of(inner, element, ctx)?.0, None)),
+                _ => self.bind_expr(item, ctx).map(|(e, from)| (e, Some(from))),
+            })
+            .collect::<SqlResult<Vec<_>>>()?;
+        // One array among the items makes them all arrays, constants and parameters included.
+        let nested = bound.iter().any(|(_, from)| matches!(from, None | Some(Type::Array(_))));
+        let to = if nested { &array } else { element };
+        let mut out = Vec::with_capacity(items.len());
+        for (item, (e, from)) in items.iter().zip(bound) {
+            let Some(from) = from else {
+                out.push(e);
+                continue;
+            };
+            let culprit = uncastable_field(item, &e, to).unwrap_or(item);
+            let cast = if from != Type::Unknown
+                && cast_context(&from, to).is_none()
+                && crate::usercast::find(self.catalog, &from, to, CoercionContext::Explicit).is_none()
+            {
+                Err(SqlError::cannot_coerce(&from.name(), &to.name()))
+            } else {
+                coerce_inner(self, e, &from, to, -1, CoercionContext::Explicit, true)
+            };
+            out.push(cast.map_err(|e| super::at_expr(e, culprit))?);
+        }
+        Ok((fold(Expr::Array(out)), array))
     }
 
     fn bind_function(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1330,6 +1369,10 @@ impl Binder<'_> {
             "nullif" => {
                 let [(a, at), (b, bt)] = <[Bound; 2]>::try_from(bound).map_err(|_| funcs::no_function(name, &[]))?;
                 let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
+                if t == Type::Record {
+                    // The result keeps the first row's own type.
+                    return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
+                }
                 let t = if t == Type::Unknown { Type::Text } else { t };
                 let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
                 let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
@@ -1927,6 +1970,7 @@ impl Binder<'_> {
             ty,
             typmod: -1,
             collation: None,
+            ndims: 0,
         });
         let oid = pgmem_types::usertype::bless(fields.collect());
         // The record's type goes along as a second argument.

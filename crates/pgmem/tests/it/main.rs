@@ -152,6 +152,7 @@ mod roles_privileges;
 mod row_lock_matrix;
 mod row_lock_waits;
 mod row_security;
+mod row_type_users;
 mod row_types;
 mod savepoint;
 mod schema_changes;

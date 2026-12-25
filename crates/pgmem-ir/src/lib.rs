@@ -799,6 +799,11 @@ impl TypeName {
     pub fn simple(name: impl Into<String>) -> TypeName {
         TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None }
     }
+
+    /// `pg_attribute.attndims` of a column declared with this type.
+    pub fn attndims(&self) -> i16 {
+        i16::try_from(self.array_dims).unwrap_or(i16::MAX)
+    }
 }
 
 /// What `walk_leaves_mut` visits.
@@ -1093,6 +1098,11 @@ pub enum ConflictAction {
     Nothing,
     Update { assignments: Vec<Assignment>, selection: Option<Expr> },
 }
+
+/// The function call standing for the value of a subscripted SET target: `SET c.f[i].g = v` is
+/// parsed as `SET c.f = store('i', i, '.', 'g', v)`. After an `i` comes a subscript, after an
+/// `r` the bounds of a slice (NULL when omitted), after a `.` a field name.
+pub const STORE_FUNCTION: &str = "__pgmem_store";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assignment {
@@ -2098,6 +2108,8 @@ pub struct Drop {
     pub cascade: bool,
     /// `DROP INDEX CONCURRENTLY`.
     pub concurrently: bool,
+    /// `DROP TYPE name[]`: which of `names` are written as array types; empty when none is.
+    pub arrays: Vec<bool>,
 }
 
 /// What a `REINDEX` names.

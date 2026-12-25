@@ -2,7 +2,7 @@
 //! RESTART), which change the column's sequence.
 
 use crate::eval::StatementState;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, Identity, Oid, QualName, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -241,10 +241,10 @@ pub(crate) fn alter_identity(
             let seq = identity_sequence_of(txn, table, column);
             remove_identity(txn, table.oid, column)?;
             if let Some(seq) = seq {
-                let users = crate::deps::sequence_users(txn.catalog(), std::slice::from_ref(&seq), &[]);
+                let users = readers_of(txn.catalog(), &[&seq]);
                 if !users.is_empty() {
                     let name = crate::deparse::relation_name(txn.catalog(), &seq.schema, &seq.name);
-                    let lines: Vec<String> = users.iter().map(|u| u.detail(txn.catalog())).collect();
+                    let lines = crate::readers::lines(txn.catalog(), &users, &[]);
                     return Err(crate::ddl::dependents_error("sequence", &name, lines.join("\n")));
                 }
                 txn.catalog_mut().drop_sequence(&QualName::new(&seq.schema, &seq.name));
@@ -285,6 +285,7 @@ fn owner_column_exists(catalog: &pgmem_catalog::Catalog, s: &SequenceDef) -> boo
 /// (Postgres' auto dependency of an owned sequence on its column), including those of inheritance
 /// children and partitions the drop recursed into. Defaults and views elsewhere drawing from such a
 /// sequence block the drop (2BP01) unless CASCADE, which drops them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_orphaned(
     txn: &mut Txn,
     before: &[Arc<SequenceDef>],
@@ -292,26 +293,32 @@ pub(crate) fn drop_orphaned(
     table: &QualName,
     cascade: bool,
     notices: &mut Vec<Notice>,
+    env: &SessionEnv,
+    state: &StatementState,
 ) -> SqlResult<()> {
-    let gone: Vec<Arc<SequenceDef>> = before
-        .iter()
-        .filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s))
-        .cloned()
-        .collect();
-    let users = crate::deps::sequence_users(txn.catalog(), &gone, &[]);
-    if !users.is_empty() {
+    let mut gone: Vec<&Arc<SequenceDef>> =
+        before.iter().filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s)).collect();
+    gone.sort_by_key(|s| s.oid);
+    let readers = readers_of(txn.catalog(), &gone);
+    if !readers.is_empty() {
         if !cascade {
-            let on = crate::deparse::relation_name(txn.catalog(), &table.schema, &table.name);
-            let what = format!("{column} of table {on}");
-            let lines: Vec<String> = users.iter().map(|u| u.detail(txn.catalog())).collect();
+            let what = format!("{column} of table {}", crate::deparse::relation_name(txn.catalog(), &table.schema, &table.name));
+            let lines = crate::readers::lines(txn.catalog(), &readers, &[]);
             return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
         }
-        let members: Vec<String> = users.iter().map(|u| u.describe(txn.catalog())).collect();
+        let mut members = Vec::new();
+        crate::readers::drop_all(txn, &readers, &[], &mut members, env, state)?;
         notices.push(crate::ddl::cascade_notice(&members));
-        users.iter().for_each(|u| u.drop(txn));
     }
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
     }
     Ok(())
+}
+
+/// What depends on `sequences`, given oldest first.
+fn readers_of(catalog: &pgmem_catalog::Catalog, sequences: &[&Arc<SequenceDef>]) -> crate::readers::Readers {
+    let shown = |s: &SequenceDef| format!("sequence {}", crate::deparse::relation_name(catalog, &s.schema, &s.name));
+    let roots: Vec<_> = sequences.iter().map(|s| (s.oid, shown(s))).collect();
+    crate::readers::of_relations(catalog, &roots, &[])
 }

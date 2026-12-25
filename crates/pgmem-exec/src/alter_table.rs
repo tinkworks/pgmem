@@ -229,7 +229,7 @@ fn alter_columns(
             let table = current.clone();
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
             if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
-                crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices)?;
+                crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices, env, state)?;
             }
             if i == INDEXES {
                 build_indexes(txn, env, state)?;

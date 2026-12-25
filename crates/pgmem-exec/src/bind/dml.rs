@@ -2,8 +2,8 @@
 
 use super::expr::output_name;
 use super::{Binder, Clause, Ctx, Level, Scope, ScopeCol, coerce_assignment};
-use crate::plan::{Expr, OutCol, Rel};
-use pgmem_catalog::{ConstraintKind, Identity, TableDef};
+use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
+use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::sync::Arc;
@@ -713,6 +713,8 @@ pub(crate) fn bind_assignments(
     ctx: &Ctx,
 ) -> SqlResult<Vec<(usize, Option<Expr>)>> {
     let mut out: Vec<(usize, Option<Expr>)> = Vec::new();
+    // Columns assigned in part, which may be assigned in part again.
+    let mut partly = Vec::new();
     for a in assignments {
         if a.columns.len() > 1
             && let ir::Expr::Subquery(q) = &a.value
@@ -738,10 +740,10 @@ pub(crate) fn bind_assignments(
                 return Err(SqlError::syntax("number of columns does not match number of values"));
             }
             for (c, v) in a.columns.iter().zip(values) {
-                out.push(bind_one_assignment(b, table, c, v, ctx)?);
+                bind_one_assignment(b, table, c, v, ctx, &mut out, &mut partly)?;
             }
         } else {
-            out.push(bind_one_assignment(b, table, &a.columns[0], &a.value, ctx)?);
+            bind_one_assignment(b, table, &a.columns[0], &a.value, ctx, &mut out, &mut partly)?;
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -754,28 +756,27 @@ pub(crate) fn bind_assignments(
     Ok(out)
 }
 
-/// One SET target: `col`, or `col.field` for a composite column. A qualified target whose
-/// first part is not a column is taken as `table.col` (pgmem accepts that; Postgres reads it
-/// as a field of a column named like the table and fails).
-fn bind_one_assignment(b: &Binder, table: &TableDef, target: &[String], value: &ir::Expr, ctx: &Ctx) -> SqlResult<(usize, Option<Expr>)> {
-    // `SET a.b = v` assigns field b of column a; Postgres reads a table qualifier the same way.
-    let (column, fields): (&str, &[String]) = match target {
-        [first, rest @ ..] => (first, rest),
-        [] => ("", &[]),
-    };
+/// One SET target: `col`, or a part of it (`col.field`, `col[i].field`). A qualified target whose
+/// first part is not a column is an error, as in Postgres, which reads it as a field too.
+fn bind_one_assignment(
+    b: &Binder,
+    table: &TableDef,
+    target: &[String],
+    value: &ir::Expr,
+    ctx: &Ctx,
+    out: &mut Vec<(usize, Option<Expr>)>,
+    partly: &mut Vec<usize>,
+) -> SqlResult<()> {
+    let column = target.first().map_or("", String::as_str);
     let slot = table.column_index(column).ok_or_else(|| {
         SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", table.name))
             .about(pgmem_types::ErrorRef::Target(column.to_owned()))
     })?;
     let col = &table.columns[slot];
-    if let [field] = fields {
-        return bind_field_assignment(b, table, slot, field, value, ctx);
-    }
-    if fields.len() > 1 {
-        return Err(super::feature("assignment to nested composite fields"));
-    }
-    if matches!(value, ir::Expr::Default) {
-        return Ok((slot, None));
+    let (steps, value) = target_steps(target, value)?;
+    if steps.is_empty() && matches!(value, ir::Expr::Default) {
+        out.push((slot, None));
+        return Ok(());
     }
     if col.generated.is_some() {
         return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{column}\" can only be updated to DEFAULT"))
@@ -785,40 +786,129 @@ fn bind_one_assignment(b: &Binder, table: &TableDef, target: &[String], value: &
         return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{column}\" can only be updated to DEFAULT"))
             .with_detail(format!("Column \"{column}\" is an identity column defined as GENERATED ALWAYS.")));
     }
-    let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::Other))?;
-    Ok((slot, Some(coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)))
+    if steps.is_empty() {
+        let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::Other))?;
+        out.push((slot, Some(coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)));
+        return Ok(());
+    }
+    // `SET c.a = x, c.b = y`: each changes what the ones before it made.
+    let earlier = if partly.contains(&slot) { out.iter_mut().find(|(s, _)| *s == slot) } else { None };
+    match earlier {
+        Some((_, e)) => *e = Some(bind_store(b, col, e.take().unwrap_or(Expr::Col(slot)), &steps, value, ctx)?),
+        None => {
+            out.push((slot, Some(bind_store(b, col, Expr::Col(slot), &steps, value, ctx)?)));
+            partly.push(slot);
+        }
+    }
+    Ok(())
 }
 
-/// `SET col.field = value`: the column's composite value with one field replaced.
-fn bind_field_assignment(
-    b: &Binder,
-    table: &TableDef,
-    slot: usize,
-    field: &str,
-    value: &ir::Expr,
-    ctx: &Ctx,
-) -> SqlResult<(usize, Option<Expr>)> {
-    let col = &table.columns[slot];
-    let Type::Composite(oid) = col.ty.base() else {
-        return Err(SqlError::datatype_mismatch(format!(
-            "cannot assign to field \"{field}\" of column \"{}\" because its type {} is not a composite type",
-            col.name,
-            col.ty.name()
-        )));
-    };
-    let fields = crate::usertypes::composite_fields(oid);
-    let idx = fields.iter().position(|f| f.name == field).ok_or_else(|| {
-        SqlError::undefined_column(&format!("\"{field}\" of relation \"{}\"", table.name)).with_detail(format!(
-            "cannot assign to field \"{field}\" of column \"{}\" because there is no such column in data type {}",
-            col.name,
-            col.ty.name()
-        ))
+/// A step of a SET target below its column, as written.
+enum TargetStep<'a> {
+    Field(&'a str),
+    /// Lower and upper bound of each subscript, and whether it is a range.
+    Subscripts(Vec<(Option<&'a ir::Expr>, Option<&'a ir::Expr>, bool)>),
+}
+
+/// The steps of the SET target `target` below its column, and the value stored there: the
+/// parser hands over the part from the first subscript on with the value
+/// ([`ir::STORE_FUNCTION`]).
+fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> SqlResult<(Vec<TargetStep<'a>>, &'a ir::Expr)> {
+    let mut steps: Vec<TargetStep> = target.iter().skip(1).map(|f| TargetStep::Field(f)).collect();
+    let ir::Expr::Function(f) = value else { return Ok((steps, value)) };
+    if f.name.base() != ir::STORE_FUNCTION {
+        return Ok((steps, value));
+    }
+    let malformed = || SqlError::internal("malformed assignment target");
+    let (value, path) = f.args.split_last().ok_or_else(malformed)?;
+    let given = |e: &'a ir::Expr| (!matches!(e, ir::Expr::Literal(ir::Literal::Null))).then_some(e);
+    let mut path = path.iter();
+    while let Some(ir::Expr::Literal(ir::Literal::String(kind))) = path.next() {
+        let first = path.next().ok_or_else(malformed)?;
+        let subscript = match (kind.as_str(), first) {
+            (".", ir::Expr::Literal(ir::Literal::String(field))) => {
+                steps.push(TargetStep::Field(field));
+                continue;
+            }
+            ("r", lower) => (given(lower), given(path.next().ok_or_else(malformed)?), true),
+            ("i", index) => (Some(index), None, false),
+            _ => return Err(malformed()),
+        };
+        match steps.last_mut() {
+            Some(TargetStep::Subscripts(subs)) => subs.push(subscript),
+            _ => steps.push(TargetStep::Subscripts(vec![subscript])),
+        }
+    }
+    Ok((steps, value))
+}
+
+/// `SET col.field = value`, `SET col[i].field = value`: `old`, the column's value, with the
+/// part `steps` lead to replaced (`transformAssignmentIndirection`).
+fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], value: &ir::Expr, ctx: &Ctx) -> SqlResult<Expr> {
+    let at_target = |e: SqlError| e.about(pgmem_types::ErrorRef::Target(col.name.clone()));
+    if matches!(value, ir::Expr::Default) {
+        let what = if matches!(steps, [TargetStep::Field(_), ..]) { "a subfield" } else { "an array element" };
+        return Err(at_target(SqlError::feature_not_supported(format!("cannot set {what} to DEFAULT"))));
+    }
+    let ctx = &ctx.with_clause(Clause::Other);
+    let (mut ty, mut typmod) = (col.ty.clone(), col.typmod);
+    let mut bound = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            TargetStep::Field(field) => {
+                let cannot = |code, why: String| {
+                    at_target(SqlError::new(code, format!("cannot assign to field \"{field}\" of column \"{}\" because {why}", col.name)))
+                };
+                let Type::Composite(oid) = ty.base() else {
+                    return Err(cannot(code::DATATYPE_MISMATCH, format!("its type {} is not a composite type", ty.name())));
+                };
+                let fields = crate::usertypes::composite_fields(oid);
+                let idx = fields
+                    .iter()
+                    .position(|f| f.name == *field)
+                    .ok_or_else(|| cannot(code::UNDEFINED_COLUMN, format!("there is no such column in data type {}", ty.name())))?;
+                (ty, typmod) = (fields[idx].ty.clone(), fields[idx].typmod);
+                bound.push(StoreStep::Field { idx, type_oid: oid, width: fields.len() });
+            }
+            TargetStep::Subscripts(subs) => {
+                let Type::Array(element) = ty.base() else {
+                    return Err(at_target(SqlError::datatype_mismatch(format!(
+                        "cannot subscript type {} because it does not support subscripting",
+                        ty.name()
+                    ))));
+                };
+                let subscript = |e: &ir::Expr| -> SqlResult<Expr> {
+                    let (x, t) = b.bind_expr(e, ctx)?;
+                    super::coerce(b, x, &t, &Type::Int4, crate::cast::CoercionContext::Assignment)
+                };
+                let part = |(lower, upper, range): &(Option<&ir::Expr>, Option<&ir::Expr>, bool)| -> SqlResult<SubscriptPart> {
+                    Ok(SubscriptPart { lower: lower.map(subscript).transpose()?, upper: upper.map(subscript).transpose()?, range: *range })
+                };
+                bound.push(StoreStep::Subscripts(subs.iter().map(part).collect::<SqlResult<_>>()?));
+                if subs.iter().all(|(_, _, range)| !range) {
+                    ty = *element;
+                }
+            }
+        }
+    }
+    let (e, t) = b.bind_expr(value, ctx)?;
+    let value = coerce_assignment(b, e, &t, &ty, typmod, &col.name).map_err(|e| {
+        if e.code != code::DATATYPE_MISMATCH {
+            return e;
+        }
+        // Named after the last field on the way, the column when there is none.
+        let name = steps.iter().rev().find_map(|s| if let TargetStep::Field(f) = s { Some(*f) } else { None }).unwrap_or(&col.name);
+        let (want, got) = (ty.name(), t.name());
+        let message = match steps.last() {
+            Some(TargetStep::Subscripts(_)) => {
+                format!("subscripted assignment to \"{name}\" requires type {want} but expression is of type {got}")
+            }
+            _ => format!("subfield \"{name}\" is of type {want} but expression is of type {got}"),
+        };
+        at_target(SqlError::datatype_mismatch(message).with_hint("You will need to rewrite or cast the expression."))
     })?;
-    let f = &fields[idx];
-    let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::Other))?;
-    let v = coerce_assignment(b, e, &t, &f.ty, f.typmod, &format!("{}.{field}", col.name))?;
-    let store = Expr::FieldStore { expr: Box::new(Expr::Col(slot)), idx, value: Box::new(v), type_oid: oid, width: fields.len() };
-    Ok((slot, Some(store)))
+    let stored = Expr::Store { expr: Box::new(old), steps: bound, value: Box::new(value) };
+    coerce_assignment(b, stored, &col.ty.base(), &col.ty, -1, &col.name)
 }
 
 pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<UpdatePlan> {

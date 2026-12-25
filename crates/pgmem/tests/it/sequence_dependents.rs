@@ -502,3 +502,31 @@ fn catalogs_type_the_columns_of_views_over_sequences() {
         );
     }
 }
+
+/// Defaults elsewhere and materialized views are listed with the other dependents of a dropped
+/// table or schema.
+#[test]
+fn defaults_and_materialized_views_go_with_tables_and_schemas() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE TABLE a.t (id serial, x int); CREATE TABLE u (z int DEFAULT nextval('a.t_id_seq'));
+         CREATE MATERIALIZED VIEW m AS SELECT x FROM a.t; CREATE VIEW over_m AS SELECT x FROM m;
+         CREATE TABLE p (id serial, k int) PARTITION BY LIST (k); CREATE TABLE p1 PARTITION OF p DEFAULT;
+         CREATE SEQUENCE p1_seq OWNED BY p1.k; CREATE VIEW on_p1 AS SELECT nextval('p1_seq')",
+    )
+    .expect("setup");
+    let users = "default value for column z of table u depends on sequence a.t_id_seq\n\
+                 materialized view m depends on table a.t\nview over_m depends on materialized view m";
+    assert_eq!(refused(&mut c, "DROP TABLE a.t", "table a.t"), users);
+    assert_eq!(refused(&mut c, "DROP SCHEMA a", "schema a"), format!("table a.t depends on schema a\n{users}"));
+    assert_eq!(refused(&mut c, "DROP TABLE p", "table p"), "view on_p1 depends on sequence p1_seq");
+
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query("DROP SCHEMA a CASCADE");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices.len(), 1, "{:?}", r.notices);
+    assert!(r.notices[0].starts_with("drop cascades to 4 other objects"), "{:?}", r.notices);
+    assert!(!exists(&mut c, "m") && !exists(&mut c, "over_m"));
+    c.batch_execute("INSERT INTO u DEFAULT VALUES").expect("the default is gone");
+    assert_eq!(texts(&mut c, "SELECT z::text FROM u"), vec![vec![None]]);
+}

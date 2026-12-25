@@ -1,0 +1,78 @@
+# Rows of different relations are compared as records, though they have no common type (#286)
+statement ok
+CREATE TABLE b (a int, t text)
+
+statement ok
+CREATE TABLE b2 (a int, t text)
+
+statement ok
+INSERT INTO b VALUES (1, 'x')
+
+statement ok
+INSERT INTO b2 VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE VIEW v AS SELECT * FROM b
+
+statement ok
+CREATE VIEW w AS SELECT * FROM b
+
+statement ok
+CREATE TYPE c1 AS (a int, t text)
+
+query
+SELECT b = v AS eq, v = w AS views, b < v AS lt, b.* = v.* AS stars, b <> v AS ne FROM b, v, w
+----
+eq:bool | views:bool | lt:bool | stars:bool | ne:bool
+t | t | f | t | f
+
+query
+SELECT b2.a, b = b2 AS eq, b < b2 AS lt FROM b, b2 ORDER BY 1
+----
+a:int4 | eq:bool | lt:bool
+1 | t | f
+2 | f | t
+
+query
+SELECT nullif(v, w) AS same, nullif(b2, v) AS other, pg_typeof(nullif(b2, v))::text AS ty FROM v, w, b2 ORDER BY b2.a
+----
+same:v | other:b2 | ty:text
+NULL | NULL | b2
+NULL | (2,y) | b2
+
+query
+SELECT b IS DISTINCT FROM v AS d, v IS NOT DISTINCT FROM w AS n FROM b, v, w
+----
+d:bool | n:bool
+f | t
+
+query
+SELECT b IN (SELECT v FROM v) AS i, v = ANY (SELECT w FROM w) AS a, v <> ALL (SELECT b2 FROM b2) AS l FROM b, v
+----
+i:bool | a:bool | l:bool
+t | t | f
+
+query
+SELECT b IN (v) AS one, b IN (v, w) AS two, b NOT IN (v, w) AS n, b IN (ROW(1, 'x')::c1, v) AS c FROM b, v, w
+----
+one:bool | two:bool | n:bool | c:bool
+t | t | f | t
+
+query
+SELECT b = ANY (ARRAY[v]) AS a, b BETWEEN v AND w AS bt, CASE v WHEN w THEN 1 ELSE 0 END AS c FROM b, v, w
+----
+a:bool | bt:bool | c:int4
+t | t | 1
+
+statement ok
+CREATE VIEW cmp AS SELECT b = v AS same FROM b, v
+
+query
+SELECT same, pg_get_viewdef('cmp') FROM cmp
+----
+same:bool | pg_get_viewdef:text
+t |  SELECT (b.* = v.*) AS same\n   FROM b,\n    v;
+
+# Arrays of them are not compared
+statement error 42883 operator does not exist: b[] = v[]
+SELECT ARRAY[b] = ARRAY[v] FROM b, v
