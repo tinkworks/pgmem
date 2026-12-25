@@ -516,6 +516,18 @@ fn rewrite_typed_table(
     insert_after.entry(last).or_default().push_str(" DEFAULT");
 }
 
+/// [`rewrite_typed_table`] at every token.
+fn rewrite_typed_tables(
+    tokens: &Tokens,
+    sig: &[usize],
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    for k in 0..sig.len() {
+        rewrite_typed_table(tokens, sig, k, replace, insert_after);
+    }
+}
+
 /// Whether the key over `columns` was written `WITHOUT OVERLAPS` (the record is consumed).
 pub(crate) fn take_temporal_key(columns: &[String]) -> bool {
     TEMPORAL_KEYS.with(|t| {
@@ -1866,9 +1878,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         }
     }
     rewrite_not_null_constraints(&tokens, &sig, &mut drop, &mut replace, &mut insert_after);
-    for k in 0..sig.len() {
-        rewrite_typed_table(&tokens, &sig, k, &mut replace, &mut insert_after);
-    }
+    rewrite_typed_tables(&tokens, &sig, &mut replace, &mut insert_after);
     if !drop.contains(&true) && replace.iter().all(Option::is_none) && insert_after.is_empty() {
         return assigned;
     }
