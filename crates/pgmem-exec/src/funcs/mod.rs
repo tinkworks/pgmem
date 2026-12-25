@@ -502,7 +502,13 @@ pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
     if op == "!!" {
         return tsearch::resolve_not(&t.base());
     }
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
+    // Postgres prefers double precision among an operator's numeric types, except that `-` and
+    // `~` also take types of other categories.
+    if *t == Type::Unknown && matches!(op, "-" | "~") {
+        return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {op} unknown"))
+            .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."));
+    }
+    let t = if *t == Type::Unknown { Type::Float8 } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
         "-" if t.is_numeric() || t == Type::Interval => ok(strict("-", op_neg)),
@@ -581,7 +587,8 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         "+" | "-" | "*" | "/" | "%" => {
             let t = match (l, r) {
                 (Unknown, Unknown) => {
-                    return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: unknown {op} unknown")));
+                    return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: unknown {op} unknown"))
+                        .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."));
                 }
                 (Unknown, t) | (t, Unknown) if t.is_numeric() => t.clone(),
                 _ => numeric_common(l, r).ok_or_else(|| no_operator(op, Some(l), r))?,

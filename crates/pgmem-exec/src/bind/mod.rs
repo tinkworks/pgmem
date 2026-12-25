@@ -175,6 +175,8 @@ pub enum Clause {
     /// Binding an operand of UNION/INTERSECT/EXCEPT: untyped select-list literals stay unknown
     /// until the set operation resolves the column type.
     SetOperand,
+    /// The SELECT an INSERT takes its rows from: likewise until the target column gives the type.
+    InsertSource,
     /// An aggregate's FILTER (WHERE ...).
     Filter,
     /// A window function's arguments, PARTITION BY and ORDER BY (aggregates of the query
@@ -211,7 +213,7 @@ impl Clause {
             Clause::ExecuteParam => "EXECUTE parameters",
             Clause::CallArg => "CALL arguments",
             Clause::Filter => "FILTER",
-            Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
+            Clause::SetOperand | Clause::InsertSource | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
 }
@@ -422,6 +424,9 @@ pub struct Binder<'a> {
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
     last_collation: Cell<collate::Collation>,
+    /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
+    /// A name that is no column can be one of them.
+    arguments: Option<(String, Vec<Option<String>>)>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
 }
@@ -446,6 +451,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            arguments: None,
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
@@ -491,6 +497,13 @@ impl<'a> Binder<'a> {
     }
 
     /// The values bound to the statement's parameters (empty: not known).
+    /// Binds statements of the body of the SQL function `name`, whose arguments, in order, are
+    /// the declared parameters, and have these names.
+    pub(crate) fn with_arguments(mut self, name: &str, arguments: Vec<Option<String>>) -> Binder<'a> {
+        self.arguments = Some((name.to_owned(), arguments));
+        self
+    }
+
     pub(crate) fn bound_params(&self) -> &[pgmem_types::Value] {
         &self.bound
     }
@@ -798,6 +811,9 @@ pub fn is_reserved_keyword(s: &str) -> bool {
 /// and typmod. `serial` family names are handled by CREATE TABLE before this is called.
 pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
     resolve_type_name_inner(catalog, t).map_err(|e| {
+        if !t.modifiers.is_empty() && matches!(e.code, code::INVALID_PARAMETER_VALUE | code::SYNTAX_ERROR) {
+            return e.about(pgmem_types::ErrorRef::TypeModifiers(t.name.clone(), t.modifiers.clone()));
+        }
         about(e, &[code::UNDEFINED_OBJECT, code::INVALID_SCHEMA_NAME], || {
             pgmem_types::ErrorRef::Type(t.schema.iter().chain([&t.name]).cloned().collect::<Vec<_>>().join("."))
         })
@@ -838,32 +854,41 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
             user
         }
     };
+    let length = |shown: &str, n: i64, max: i64| {
+        let e = |what: String| Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("length for type {shown} {what}")));
+        match n {
+            ..1 => e("must be at least 1".into()),
+            _ if n > max => e(format!("cannot exceed {max}")),
+            _ => Ok(()),
+        }
+    };
     let typmod = match (t.name.as_str(), t.modifiers.as_slice()) {
-        ("varchar" | "character varying" | "bpchar" | "char" | "character", [n]) => {
-            if *n < 1 {
-                return Err(SqlError::syntax(format!("length for type {} must be at least 1", t.name)));
-            }
+        (name @ ("varchar" | "character varying" | "bpchar" | "char" | "character"), [n]) => {
+            length(if matches!(name, "bpchar" | "character") { "char" } else { name }, *n, 10_485_760)?;
             crate::cast::varchar_typmod(*n)
         }
-        ("numeric" | "decimal", [p]) => crate::cast::numeric_typmod(*p, 0),
         ("bit" | "varbit", [-1]) => -1,
-        ("bit" | "varbit", [n]) => {
-            if *n < 1 {
-                return Err(SqlError::syntax(format!("length for type {} must be at least 1", t.name)));
-            }
+        (name @ ("bit" | "varbit"), [n]) => {
+            length(name, *n, 83_886_080)?;
             i32::try_from(*n).unwrap_or(i32::MAX)
         }
         // Fractional-second precision: timestamp(3), time(0), ...
         ("timestamp" | "timestamptz" | "time" | "timetz" | "interval", [p]) => i32::try_from(*p).unwrap_or(-1),
-        ("numeric" | "decimal", [p, s]) => {
+        ("numeric" | "decimal", [p] | [p, _]) => {
+            let s = t.modifiers.get(1).copied().unwrap_or(0);
             if *p < 1 || *p > 1000 {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC precision {p} must be between 1 and 1000")));
             }
-            if *s < -1000 || *s > 1000 {
+            if !(-1000..=1000).contains(&s) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("NUMERIC scale {s} must be between -1000 and 1000")));
             }
-            crate::cast::numeric_typmod(*p, *s)
+            crate::cast::numeric_typmod(*p, s)
         }
+        (
+            "int2" | "int4" | "int8" | "float4" | "float8" | "text" | "bool" | "uuid" | "json" | "jsonb" | "bytea" | "date" | "oid"
+            | "name",
+            [_, ..],
+        ) => return Err(SqlError::syntax(format!("type modifier is not allowed for type \"{}\"", t.name))),
         _ => -1,
     };
     // `int[]`, `int[][]` and `int[3]` are all the one array type (dimensions are per value).
@@ -902,6 +927,56 @@ pub(crate) fn at_expr_within(e: SqlError, parent: Option<pgmem_types::ErrorRef>,
         Some(key) => e.about(pgmem_types::ErrorRef::Within(Box::new(parent), Box::new(pgmem_types::ErrorRef::Expr(key)))),
         None => e,
     }
+}
+
+/// `e` about the piece `part` of `node` (see [`pgmem_types::ErrorRef::Part`]).
+pub(crate) fn at_part(e: SqlError, part: &'static str, node: &dyn std::fmt::Debug) -> SqlError {
+    e.about(pgmem_types::ErrorRef::Part(part, pgmem_types::node_hash(node)))
+}
+
+/// The select-list item computing output column `column` of the query `body`, in its leftmost
+/// SELECT: the SELECT and the item's index. `None` when a `*` before it hides which one that
+/// is, and for VALUES.
+fn output_item(body: &pgmem_ir::SetExpr, column: usize) -> Option<(&pgmem_ir::Select, usize)> {
+    use pgmem_ir::{SelectItem, SetExpr};
+    let mut body = body;
+    let select = loop {
+        match body {
+            SetExpr::Select(s) => break s.as_ref(),
+            SetExpr::Query(q) => body = &q.body,
+            SetExpr::SetOp { left, .. } => body = left,
+            SetExpr::Values(_) | SetExpr::Dml(_) => return None,
+        }
+    };
+    let star = select.projection.iter().position(|i| !matches!(i, SelectItem::Expr { .. }));
+    match star {
+        // Every column of the last item, a `*`, sits at it.
+        Some(star) if star <= column => (star == column || star + 1 == select.projection.len()).then_some((select, star)),
+        _ => Some((select, column)),
+    }
+}
+
+/// `e` about output column `column` of the query `body`: Postgres locates it at the
+/// expression that computes it.
+pub(crate) fn at_output(e: SqlError, body: &pgmem_ir::SetExpr, column: usize) -> SqlError {
+    match output_item(body, column) {
+        Some((select, item)) => at_part(e, "output", &(pgmem_types::node_hash(select), item)),
+        None => e,
+    }
+}
+
+/// The expression output column `column` of the query `body` is, when that is a SELECT.
+pub(crate) fn output_expr(body: &pgmem_ir::SetExpr, column: usize) -> Option<&pgmem_ir::Expr> {
+    let (select, item) = output_item(body, column)?;
+    match select.projection.get(item)? {
+        pgmem_ir::SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// `e` about expression `column` of row `row` of the VALUES list `rows`.
+pub(crate) fn at_value(e: SqlError, rows: &[Vec<pgmem_ir::Expr>], row: usize, column: usize) -> SqlError {
+    at_part(e, "value", &(pgmem_types::node_hash(&rows), row, column))
 }
 
 /// The reference to a whole expression, to name as the parent of its parts.

@@ -87,6 +87,26 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
     });
 }
 
+/// Fails when a sequence function in the DEFAULT expression `e` names a relation that does not
+/// exist: the constant is a `regclass`, resolved when the default is defined. `own`: sequences
+/// the statement itself creates.
+fn check_sequence_names(catalog: &Catalog, e: &ir::Expr, own: &[SequenceDef]) -> SqlResult<()> {
+    let mut result = Ok(());
+    e.walk(&mut |x| {
+        if let ir::Expr::Function(f) = x
+            && result.is_ok()
+            && matches!(f.name.base(), "nextval" | "currval" | "setval")
+            && let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first()
+            && !crate::reg::parse_qualified(s).is_ok_and(|n| own.iter().any(|q| n.last() == Some(&q.name)))
+        {
+            result = crate::reg::to_reg(Value::Text(s.clone()), RegKind::Class, catalog, "")
+                .map(|_| ())
+                .map_err(|e| e.about(pgmem_types::ErrorRef::Literal(s.clone())));
+        }
+    });
+    result
+}
+
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
     let qualified = format!("{}.{}", crate::funcs::string::quote_ident(schema), crate::funcs::string::quote_ident(seq));
     ir::FunctionCall::new("nextval", vec![ir::Expr::Literal(ir::Literal::String(qualified))])
@@ -348,7 +368,10 @@ pub fn bind_create_table(
                 ir::ColumnConstraintKind::Compression(method) => {
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
-                ir::ColumnConstraintKind::Collate(n) => col.collation = resolve_column_collation(catalog, &col.ty, n)?,
+                ir::ColumnConstraintKind::Collate(n) => {
+                    col.collation =
+                        resolve_column_collation(catalog, &col.ty, n).map_err(|e| super::at_part(e, "collate", &(&c.name, n)))?;
+                }
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
                         return Err(SqlError::syntax(format!(
@@ -375,6 +398,14 @@ pub fn bind_create_table(
             )));
         }
         table.columns.push(col);
+    }
+    // The sequences of serial and identity columns exist before the defaults are read.
+    for c in &ct.columns {
+        for con in &c.constraints {
+            if let ir::ColumnConstraintKind::Default(e) = &con.kind {
+                check_sequence_names(catalog, e, &sequences)?;
+            }
+        }
     }
     // Table-level NOT NULL constraints (Postgres 18): merge them into the columns' NOT NULL
     // constraints before inheriting, as Postgres' MergeAttributes sees them as constraints.
@@ -1530,6 +1561,7 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::SetDefault { column, expr } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
+            check_sequence_names(b.catalog, expr, &[])?;
             check_default_binds(b, &def.columns[slot], expr)?;
             let mut expr = expr.clone();
             qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
@@ -1562,7 +1594,10 @@ pub fn bind_alter_table(
                     )));
                 }
             }
-            let collation = collation.as_ref().map(|c| resolve_column_collation(b.catalog, &t, c)).transpose()?.flatten();
+            let collation = match collation {
+                Some(c) => resolve_column_collation(b.catalog, &t, c).map_err(|e| super::at_part(e, "collate", &(column, c)))?,
+                None => None,
+            };
             let old = &def.columns[slot].ty;
             if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))

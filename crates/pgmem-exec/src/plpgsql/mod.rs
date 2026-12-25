@@ -10,7 +10,7 @@ use exec::{Interp, Var};
 use pgmem_catalog::{ArgMode, FuncReturn, FunctionDef};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, Tokenizer, Word};
 
 /// `1..3` lexes as two numbers in SQL; PL/pgSQL's integer FOR needs `1 .. 3`.
 fn spread_ranges(src: &str) -> String {
@@ -34,7 +34,14 @@ fn spread_ranges(src: &str) -> String {
 }
 
 fn parse_src(body: &str) -> SqlResult<parse::Block> {
-    parse::parse_body(&spread_ranges(body))
+    let spread = spread_ranges(body);
+    parse::parse_body(&spread).map_err(|e| match e.position() {
+        Some(p) if spread != body => match pgmem_parse::position_before_rewrite(body, &spread, p) {
+            Some(p) => e.with_position(p),
+            None => e.without_position(),
+        },
+        _ => e,
+    })
 }
 
 /// Checks a function body parses (`plpgsql_validator`).
@@ -42,8 +49,9 @@ pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
 }
 
-/// Replaces references to `names` (function arguments) in a SQL function body with `$n`.
-pub fn substitute(body: &str, names: &[String]) -> String {
+/// Replaces references to `names`, the arguments of the function `function`, in a SQL function
+/// body with `$n`: `arg` and `function.arg`.
+pub fn substitute(body: &str, function: &str, names: &[String]) -> String {
     let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, body).tokenize() else { return body.to_owned() };
     let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
     let mut out = String::new();
@@ -51,13 +59,28 @@ pub fn substitute(body: &str, names: &[String]) -> String {
     for (k, &i) in sig.iter().enumerate() {
         pos_of.insert(i, k);
     }
+    let folded = |w: &Word| if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
+    let mut skip_to = 0;
     for (i, t) in toks.iter().enumerate() {
+        if i < skip_to {
+            continue;
+        }
         let replaced = match (t, pos_of.get(&i)) {
             (Token::Word(w), Some(&k)) => {
                 let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
-                let next = sig.get(k + 1).map(|&j| &toks[j]);
-                let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
-                if prev_dot || next == Some(&Token::LParen) || next == Some(&Token::Period) {
+                let after = |n: usize| sig.get(k + n).map(|&j| &toks[j]);
+                let next = after(1);
+                let name = folded(w);
+                if !prev_dot
+                    && name == function
+                    && next == Some(&Token::Period)
+                    && let Some(Token::Word(arg)) = after(2)
+                    && !matches!(after(3), Some(Token::Period | Token::LParen))
+                    && let Some(p) = names.iter().position(|n| *n == folded(arg))
+                {
+                    skip_to = sig[k + 2] + 1;
+                    Some(format!("${}", p + 1))
+                } else if prev_dot || next == Some(&Token::LParen) || next == Some(&Token::Period) {
                     None
                 } else {
                     names.iter().position(|n| *n == name).map(|p| format!("${}", p + 1))
@@ -123,9 +146,16 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
 
 /// Runs a DO block.
 pub fn run_block(body: &str, exec: &mut Exec) -> SqlResult<()> {
-    let block = parse_src(body)?;
+    let block = parse_src(body).map_err(|e| e.in_query(body, true))?;
     let mut it = Interp::new(exec, Vec::new());
-    it.run_block(&block)?;
+    it.run_block(&block).map_err(|e| match e.internal_query() {
+        // Postgres parses the block's SQL before it runs any: a syntax error points into the block.
+        Some(q) if e.code == code::SYNTAX_ERROR && !q.in_statement => match pgmem_parse::position_of_piece(body, q) {
+            Some(p) => e.moved_to_statement(p).in_query(body, true),
+            None => e,
+        },
+        _ => e,
+    })?;
     Ok(())
 }
 

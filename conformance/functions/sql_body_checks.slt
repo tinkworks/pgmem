@@ -1,0 +1,58 @@
+# SQL function bodies are analyzed when the function is created (#308).
+
+statement ok
+CREATE TABLE sbc_t (a int, b text)
+
+statement error 42703 column "nope" does not exist
+CREATE FUNCTION sbc_undefined_column() RETURNS int LANGUAGE sql AS 'SELECT nope'
+
+statement error 42703 column "nope" does not exist
+CREATE FUNCTION sbc_second_statement() RETURNS int LANGUAGE sql AS 'SELECT 1; SELECT nope'
+
+statement error 42P01 relation "sbc_none" does not exist
+CREATE FUNCTION sbc_undefined_table() RETURNS int LANGUAGE sql AS 'SELECT * FROM sbc_none'
+
+statement error 42P01 relation "sbc_later" does not exist
+CREATE FUNCTION sbc_created_later() RETURNS void LANGUAGE sql AS 'CREATE TABLE sbc_later (a int); INSERT INTO sbc_later VALUES (1)'
+
+statement error 42P02 there is no parameter $2
+CREATE FUNCTION sbc_parameter(int) RETURNS int LANGUAGE sql AS 'SELECT $2'
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbc_type() RETURNS int LANGUAGE sql AS $$SELECT 'x'::text$$
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbc_columns() RETURNS int LANGUAGE sql AS 'SELECT 1, 2'
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbc_empty() RETURNS int LANGUAGE sql AS ''
+
+statement error 42P13 return type mismatch in function declared to return record
+CREATE FUNCTION sbc_table() RETURNS TABLE (p int, q int) LANGUAGE sql AS 'SELECT a, b FROM sbc_t'
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbc_delete() RETURNS int LANGUAGE sql AS 'DELETE FROM sbc_t RETURNING b'
+
+statement ok
+CREATE FUNCTION sbc_argument(a int) RETURNS text LANGUAGE sql AS 'SELECT b FROM sbc_t WHERE sbc_t.a = sbc_argument.a'
+
+statement ok
+INSERT INTO sbc_t VALUES (1, 'one'), (2, 'two')
+
+query
+SELECT sbc_argument(2)
+----
+sbc_argument:text
+two
+
+statement ok
+SET check_function_bodies = off
+
+statement ok
+CREATE FUNCTION sbc_unchecked() RETURNS int LANGUAGE sql AS 'SELECT nope'
+
+statement error 42703 column "nope" does not exist
+SELECT sbc_unchecked()
+
+statement ok
+RESET check_function_bodies

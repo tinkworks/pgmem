@@ -30,6 +30,19 @@ pub struct ErrorFields {
     /// What the error is about, for [`SourceRefs::resolve`] to turn into a `position` once the
     /// statement's source locations are at hand (the binder only sees the IR).
     pub subject: Option<ErrorRef>,
+    /// The SQL text the error is in, when that is not the query string (`p` and `q`).
+    pub internal: Option<InternalQuery>,
+}
+
+/// A statement run on behalf of the client's (in a function body), and where in it the error is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternalQuery {
+    /// The 1-based character offset into `query`.
+    pub position: u32,
+    pub query: String,
+    /// Whether the query string itself holds `query`, as the body of the routine it defines or
+    /// runs: the error can then point into the query string.
+    pub in_statement: bool,
 }
 
 /// A reference in the statement text an error can point at, keyed by its folded name.
@@ -54,10 +67,12 @@ pub enum ErrorRef {
     Literal(String),
     /// A type name as written, parts joined with `.`.
     Type(String),
+    /// A `WITH` query by its name.
+    Cte(String),
+    /// A type written with these modifiers, by its internal name: `varchar(0)`.
+    TypeModifiers(String, Vec<i64>),
     /// A relation named in a `FOR UPDATE OF` / `FOR SHARE OF` clause.
     LockTarget(String),
-    /// The `.1`th (0-based) expression of the `.0`th row of a `VALUES` list.
-    ValuesItem(usize, usize),
     /// An expression, by its [`node_key`]: where it starts in the text (an expression's
     /// position is where it starts, whatever its operator or function).
     Expr(String),
@@ -75,6 +90,9 @@ pub enum ErrorRef {
     Operand(Box<ErrorRef>, usize),
     /// `.1` as found inside `.0` (the first `.1` at or after where `.0` starts).
     Within(Box<ErrorRef>, Box<ErrorRef>),
+    /// The piece `.0` (`operator`, `output`, ...) of the node whose [`node_hash`] is `.1`: for
+    /// what an error points at inside a node, where that is not where the node starts.
+    Part(&'static str, u64),
     /// Whichever of the alternatives comes first in the text (one thing spelled several ways).
     AnyOf(Vec<ErrorRef>),
 }
@@ -101,10 +119,12 @@ impl ErrorRef {
             | ErrorRef::Target(_)
             | ErrorRef::Relation(_)
             | ErrorRef::Type(_)
+            | ErrorRef::Cte(_)
+            | ErrorRef::TypeModifiers(..)
             | ErrorRef::LockTarget(_)
-            | ErrorRef::ValuesItem(..)
             | ErrorRef::Expr(_)
-            | ErrorRef::Subquery(_) => false,
+            | ErrorRef::Subquery(_)
+            | ErrorRef::Part(..) => false,
             ErrorRef::InClause(_, inner) | ErrorRef::Keyed(inner, _) | ErrorRef::Nth(inner, _) => inner.needs_unique(),
             ErrorRef::Within(_, child) => child.needs_unique(),
             ErrorRef::Operand(..) => false,
@@ -133,6 +153,24 @@ pub fn node_key(node: &dyn fmt::Debug) -> Option<String> {
     let mut out = Capped(String::new());
     write!(out, "{node:?}").ok()?;
     Some(out.0)
+}
+
+/// A structural hash of an IR node of any size, by its `Debug` text (see [`ErrorRef::Part`]).
+/// Only meaningful within the process.
+pub fn node_hash(node: &dyn fmt::Debug) -> u64 {
+    use fmt::Write;
+    use std::hash::Hasher;
+    struct Hashed(std::hash::DefaultHasher);
+    impl Write for Hashed {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut out = Hashed(std::hash::DefaultHasher::new());
+    // Writing into a hasher does not fail.
+    let _ = write!(out, "{node:?}");
+    out.0.finish()
 }
 
 /// The source positions of the references in one statement: `(ref, 1-based character offset
@@ -245,6 +283,45 @@ impl SqlError {
         self.about(subject)
     }
 
+    /// Records what the error is about, replacing what it was about before: for a node the
+    /// binder made up while binding `subject`, which the text does not hold.
+    pub fn about_instead(mut self, subject: ErrorRef) -> Self {
+        let f = self.fields_mut();
+        f.position = None;
+        f.subject = Some(subject);
+        self
+    }
+
+    /// What the error is about (see [`SqlError::about`]).
+    pub fn subject(&self) -> Option<&ErrorRef> {
+        self.fields().and_then(|f| f.subject.as_ref())
+    }
+
+    /// Moves the position, an offset into `query`, to the internal position fields: for errors in
+    /// SQL that is not the query string.
+    pub fn in_query(mut self, query: &str, in_statement: bool) -> Self {
+        if let Some(f) = self.fields.as_deref_mut()
+            && let Some(position) = f.position.take()
+            && f.internal.is_none()
+        {
+            f.internal = Some(InternalQuery { position, query: query.to_owned(), in_statement });
+        }
+        self
+    }
+
+    /// The SQL a function body ran that the error is in.
+    pub fn internal_query(&self) -> Option<&InternalQuery> {
+        self.fields().and_then(|f| f.internal.as_ref())
+    }
+
+    /// The error at `position` of the query string, not in an internal query.
+    pub fn moved_to_statement(mut self, position: u32) -> Self {
+        let f = self.fields_mut();
+        f.internal = None;
+        f.position = Some(position);
+        self
+    }
+
     /// Takes over what `other` is about: for an error that replaces `other`'s message.
     pub fn subject_of(mut self, other: &SqlError) -> Self {
         if self.fields().is_none_or(|f| f.position.is_none() && f.subject.is_none())
@@ -258,7 +335,7 @@ impl SqlError {
         self
     }
 
-    /// Drops the position and subject: for errors raised while processing text other than the
+    /// Drops the position in the query string and the subject (an internal query stays): for errors raised while processing text other than the
     /// query string (function bodies, stored definitions), whose offsets mean nothing to it.
     pub fn without_position(mut self) -> Self {
         if let Some(f) = self.fields.as_deref_mut() {
@@ -531,5 +608,29 @@ mod tests {
     fn node_keys_are_capped() {
         assert!(node_key(&"short").is_some());
         assert!(node_key(&"x".repeat(1000)).is_none());
+    }
+
+    #[test]
+    fn node_hashes_cover_the_whole_node() {
+        let long = |last: &str| format!("{}{last}", "x".repeat(1000));
+        assert_eq!(node_hash(&long("a")), node_hash(&long("a")));
+        assert_ne!(node_hash(&long("a")), node_hash(&long("b")));
+    }
+
+    #[test]
+    fn an_internal_query_takes_over_the_position_and_the_innermost_stays() {
+        let e = SqlError::new("42703", "x").with_position(8).in_query("SELECT nope", false);
+        assert_eq!(e.position(), None);
+        let inner = InternalQuery { position: 8, query: "SELECT nope".into(), in_statement: false };
+        assert_eq!(e.internal_query(), Some(&inner));
+        let outer = e.with_position(3).in_query("SELECT f()", false).without_position();
+        assert_eq!(outer.internal_query(), Some(&inner));
+        assert_eq!(outer.moved_to_statement(5).position(), Some(5));
+    }
+
+    #[test]
+    fn an_error_about_a_made_up_node_can_be_moved_to_the_written_one() {
+        let e = SqlError::new("42883", "x").about(operator(">=")).about_instead(ErrorRef::Part("operator", 1));
+        assert_eq!(e.subject(), Some(&ErrorRef::Part("operator", 1)));
     }
 }

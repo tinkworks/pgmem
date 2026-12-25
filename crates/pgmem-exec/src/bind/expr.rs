@@ -355,7 +355,7 @@ fn common_of_exprs(types: &[Type], what: &str, parent: Option<ErrorRef>, exprs: 
 }
 
 /// [`common_of`]; the error comes with the index of the type that did not fit.
-fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlError, usize)> {
+pub(super) fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlError, usize)> {
     let mut acc = Type::Unknown;
     for (i, t) in types.iter().enumerate() {
         acc = match (&acc, t) {
@@ -548,6 +548,10 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
     })
 }
 
+/// The errors about a function call Postgres reports at the call.
+const FUNCTION_ERRORS: [&str; 5] =
+    [code::UNDEFINED_FUNCTION, code::AMBIGUOUS_FUNCTION, code::GROUPING_ERROR, code::WINDOWING_ERROR, code::WRONG_OBJECT_TYPE];
+
 impl Binder<'_> {
     pub fn bind_expr(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         // Every level of nesting passes here: the frame stays small (the result is not taken
@@ -580,7 +584,7 @@ impl Binder<'_> {
         }
         match e {
             ir::Expr::Literal(l) => literal(l),
-            ir::Expr::Column(parts) => self.bind_column(parts, ctx).map_err(|e| {
+            ir::Expr::Column(parts) => self.bind_column(parts, ctx).or_else(|e| self.bind_argument(parts).unwrap_or(Err(e))).map_err(|e| {
                 super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
                     ErrorRef::Column(parts.join("."))
                 })
@@ -602,7 +606,8 @@ impl Binder<'_> {
                     };
                     return Ok((e, t));
                 }
-                let v = cast_value(text::decode(self.constant_text(value, &t), &t)?, &t, typmod)?;
+                let v = text::decode(self.constant_text(value, &t), &t).map_err(|e| e.about(ErrorRef::Literal(value.clone())))?;
+                let v = cast_value(v, &t, typmod)?;
                 Ok((Expr::Const(v), t))
             }
             ir::Expr::Unary { op, expr } => {
@@ -647,35 +652,53 @@ impl Binder<'_> {
                 ))
             }
             ir::Expr::IsDistinctFrom { left, right, negated } => {
+                self.check_rows_compare(e, left, right, ctx)?;
                 let (l, lt) = self.bind_expr(left, ctx)?;
                 let (r, rt) = self.bind_expr(right, ctx)?;
-                let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
+                let t = funcs::comparison_type(&lt, &rt)
+                    .ok_or_else(|| super::at_part(funcs::no_operator("=", Some(&lt), &rt), "operator", e))?;
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let r = coerce(self, r, &rt, &t, CoercionContext::Implicit)?;
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
-                let ge = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: low.clone() };
-                let le = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: high.clone() };
-                let mut combined = ir::Expr::And(Box::new(ge), Box::new(le));
-                if *symmetric {
-                    let ge2 = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: high.clone() };
-                    let le2 = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: low.clone() };
-                    combined = ir::Expr::Or(Box::new(combined), Box::new(ir::Expr::And(Box::new(ge2), Box::new(le2))));
-                }
-                let (b, _) = self.bind_expr(&combined, ctx)?;
-                Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
+                // `x >= low AND x <= high`; negated, `x < low OR x > high`.
+                let (below, above) = if *negated { ("<", ">") } else { (">=", "<=") };
+                let compare =
+                    |op: &str, bound: &ir::Expr| ir::Expr::Binary { op: op.into(), left: expr.clone(), right: Box::new(bound.clone()) };
+                let both = |l, r| ir::Expr::And(Box::new(l), Box::new(r));
+                let either = |l, r| ir::Expr::Or(Box::new(l), Box::new(r));
+                let range = |low, high| {
+                    let (l, r) = (compare(below, low), compare(above, high));
+                    if *negated { either(l, r) } else { both(l, r) }
+                };
+                let combined = match (*symmetric, *negated) {
+                    (false, _) => range(low, high),
+                    (true, false) => either(range(low, high), range(high, low)),
+                    (true, true) => both(range(low, high), range(high, low)),
+                };
+                self.bind_expr(&combined, ctx).map_err(|err| {
+                    // The comparisons are not in the text: Postgres points at BETWEEN.
+                    let made_up = [(below, low), (above, high), (below, high), (above, low)];
+                    let of_bound =
+                        |key: &str| made_up.iter().any(|(op, b)| pgmem_types::node_key(&(*op, expr, *b)).as_deref() == Some(key));
+                    match err.subject() {
+                        Some(ErrorRef::Keyed(_, key)) if of_bound(key) => {
+                            err.about_instead(ErrorRef::Part("operator", pgmem_types::node_hash(e)))
+                        }
+                        _ => err,
+                    }
+                })
             }
-            ir::Expr::InList { expr, list, negated } => self.bind_in_list(expr, list, *negated, ctx),
+            ir::Expr::InList { expr, list, negated } => self.bind_in_list(e, expr, list, *negated, ctx),
             ir::Expr::InSubquery { expr, query, negated } => {
                 if let ir::Expr::Row(items) = &**expr {
-                    return self.bind_row_in_subquery(items, query, *negated, ctx);
+                    return self.bind_row_in_subquery(e, items, query, *negated, ctx);
                 }
                 let (probe, pt) = self.bind_expr(expr, ctx)?;
-                let (plan, ct, correlated) = self.bind_subquery_column(query, ctx).map_err(|e| {
-                    if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
-                })?;
-                let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
+                let (plan, ct, correlated) = self.bind_compared_column(e, query, ctx)?;
+                let t = funcs::comparison_type(&pt, &ct)
+                    .ok_or_else(|| super::at_part(funcs::no_operator("=", Some(&pt), &ct), "operator", e))?;
                 let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 let sub = Expr::Subquery {
@@ -693,39 +716,33 @@ impl Binder<'_> {
                 Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
             }
             ir::Expr::Subquery(query) => {
-                let (plan, t, correlated) = self.bind_subquery_column(query, ctx)?;
+                let (plan, t, correlated) = self.bind_subquery_column(query, ctx, |err| err.about(ErrorRef::Subquery(format!("{e:?}"))))?;
                 Ok((Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind: SubqueryKind::Scalar, correlated }, t))
             }
             ir::Expr::ArraySubquery(query) => {
-                let (plan, t, correlated) = self.bind_subquery_column(query, ctx)?;
+                let (plan, t, correlated) = self.bind_subquery_column(query, ctx, |err| err.about(ErrorRef::Subquery(format!("{e:?}"))))?;
                 Ok((Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind: SubqueryKind::Array, correlated }, Type::array_of(t)))
             }
-            ir::Expr::AnyAll { left, op, right, all } => self.bind_any_all(left, op, right, *all, ctx),
+            ir::Expr::AnyAll { left, op, right, all } => self.bind_any_all(e, left, op, right, *all, ctx),
             ir::Expr::Like { expr, pattern, escape, negated, case_insensitive } => {
-                let func = if *case_insensitive {
-                    funcs::strict("~~*", funcs::string::ilike_fn)
-                } else {
-                    funcs::strict("~~", funcs::string::like_fn)
+                let (func, op) = match (*case_insensitive, *negated) {
+                    (true, false) => (funcs::strict("~~*", funcs::string::ilike_fn), "~~*"),
+                    (true, true) => (funcs::strict("~~*", funcs::string::ilike_fn), "!~~*"),
+                    (false, false) => (funcs::strict("~~", funcs::string::like_fn), "~~"),
+                    (false, true) => (funcs::strict("~~", funcs::string::like_fn), "!~~"),
                 };
-                let call =
-                    self.bind_text_call(func, expr, pattern, escape.as_deref(), if *case_insensitive { "~~*" } else { "~~" }, ctx)?;
+                let call = self.bind_text_call(e, func, expr, pattern, escape.as_deref(), op, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(call)) } else { call }, Type::Bool))
             }
             ir::Expr::SimilarTo { expr, pattern, escape, negated } => {
-                let call = self.bind_text_call(
-                    funcs::strict("similar to", funcs::string::similar_fn),
-                    expr,
-                    pattern,
-                    escape.as_deref(),
-                    "~",
-                    ctx,
-                )?;
+                let func = funcs::strict("similar to", funcs::string::similar_fn);
+                let call = self.bind_text_call(e, func, expr, pattern, escape.as_deref(), if *negated { "!~" } else { "~" }, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(call)) } else { call }, Type::Bool))
             }
             ir::Expr::Case { operand, whens, else_result } => self.bind_case(e, operand.as_deref(), whens, else_result.as_deref(), ctx),
             ir::Expr::Cast { expr, ty } => self.bind_cast(expr, ty, ctx),
             ir::Expr::Function(f) => self.bind_function(f, ctx).map_err(|e| {
-                super::about(e, &[code::UNDEFINED_FUNCTION, code::AMBIGUOUS_FUNCTION, code::GROUPING_ERROR, code::WINDOWING_ERROR], || {
+                super::about(e, &FUNCTION_ERRORS, || {
                     let name = ErrorRef::Function(f.name.0.join("."));
                     match pgmem_types::node_key(f.as_ref()) {
                         Some(key) => ErrorRef::Keyed(Box::new(name), key),
@@ -801,6 +818,25 @@ impl Binder<'_> {
             });
         }
         coerce(self, x, &t, &Type::Bool, CoercionContext::Implicit)
+    }
+
+    /// The argument of the SQL function being bound that `parts` names when it is no column
+    /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either.
+    fn bind_argument(&self, parts: &[String]) -> Option<SqlResult<Bound>> {
+        let (function, names) = self.arguments.as_ref()?;
+        let index = |name: &String| names.iter().position(|n| n.as_ref() == Some(name));
+        let (i, field) = match parts {
+            [name] => (index(name)?, None),
+            [f, name] if f == function && index(name).is_some() => (index(name)?, None),
+            [name, field] => (index(name)?, Some(field)),
+            [f, name, field] if f == function => (index(name)?, Some(field)),
+            _ => return None,
+        };
+        let ty = self.param_type(i);
+        Some(match field {
+            Some(field) => select_field(Expr::Param(i), &ty, field),
+            None => Ok((Expr::Param(i), ty)),
+        })
     }
 
     fn bind_column(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
@@ -980,14 +1016,35 @@ impl Binder<'_> {
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
+        self.bind_binary_at(op, left, right, None, ctx)
+    }
+
+    /// [`Self::bind_binary`] of a comparison the text writes some other way (`IN`, one pair of a
+    /// row comparison): its errors are about `at`.
+    fn bind_binary_at(
+        &self,
+        op: &str,
+        left: &ir::Expr,
+        right: &ir::Expr,
+        at: Option<&dyn Fn() -> ErrorRef>,
+        ctx: &Ctx,
+    ) -> SqlResult<Bound> {
+        let written = || {
+            let name = ErrorRef::Operator(op.to_owned());
+            match (at, pgmem_types::node_key(&(op, left, right))) {
+                (Some(at), _) => at(),
+                (None, Some(key)) => ErrorRef::Keyed(Box::new(name), key),
+                (None, None) => name,
+            }
+        };
         if let (ir::Expr::Row(l), ir::Expr::Row(r)) = (left, right) {
-            return self.bind_row_compare(op, l, r, ctx);
+            return self.bind_row_compare(op, l, r, &written, ctx);
         }
         let (l, lt) = self.bind_expr(left, ctx)?;
         let (r, rt) = self.bind_expr(right, ctx)?;
-        self.apply_binary(op, l, lt, r, rt).map_err(|err| match pgmem_types::node_key(&(op, left, right)) {
-            Some(key) => err.about(ErrorRef::Keyed(Box::new(ErrorRef::Operator(op.to_owned())), key)),
-            None => err,
+        self.apply_binary(op, l, lt, r, rt).map_err(|err| match err.subject() {
+            Some(ErrorRef::Operator(_)) => err.about_instead(written()),
+            _ => err,
         })
     }
 
@@ -998,13 +1055,14 @@ impl Binder<'_> {
         Ok((fold(Expr::Call { func: res.func, args: vec![l, r] }), res.ret))
     }
 
-    fn bind_row_compare(&self, op: &str, l: &[ir::Expr], r: &[ir::Expr], ctx: &Ctx) -> SqlResult<Bound> {
+    /// `(l...) op (r...)`, its errors about `at`, the operator.
+    fn bind_row_compare(&self, op: &str, l: &[ir::Expr], r: &[ir::Expr], at: &dyn Fn() -> ErrorRef, ctx: &Ctx) -> SqlResult<Bound> {
         if l.len() != r.len() {
-            return Err(SqlError::syntax("unequal number of entries in row expressions"));
+            return Err(SqlError::syntax("unequal number of entries in row expressions").about(at()));
         }
         let mut parts = Vec::new();
         for (a, b) in l.iter().zip(r) {
-            let (e, _) = self.bind_binary(if op == "<>" { "<>" } else { "=" }, a, b, ctx)?;
+            let (e, _) = self.bind_binary_at(op, a, b, Some(at), ctx)?;
             parts.push(e);
         }
         match op {
@@ -1021,10 +1079,10 @@ impl Binder<'_> {
                 for i in 0..l.len() {
                     let mut conj = Vec::new();
                     for j in 0..i {
-                        conj.push(self.bind_binary("=", &l[j], &r[j], ctx)?.0);
+                        conj.push(self.bind_binary_at("=", &l[j], &r[j], Some(at), ctx)?.0);
                     }
                     let last_op = if i == l.len() - 1 { op } else { strict_op };
-                    conj.push(self.bind_binary(last_op, &l[i], &r[i], ctx)?.0);
+                    conj.push(self.bind_binary_at(last_op, &l[i], &r[i], Some(at), ctx)?.0);
                     alternatives.push(Expr::And(conj));
                 }
                 Ok((Expr::Or(alternatives), Type::Bool))
@@ -1032,12 +1090,21 @@ impl Binder<'_> {
         }
     }
 
-    fn bind_in_list(&self, expr: &ir::Expr, list: &[ir::Expr], negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+    /// Fails when `left` and `right`, the operands of the IS DISTINCT FROM `node`, are rows with
+    /// fields that cannot be compared.
+    fn check_rows_compare(&self, node: &ir::Expr, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<()> {
+        let (ir::Expr::Row(l), ir::Expr::Row(r)) = (left, right) else { return Ok(()) };
+        let at = || ErrorRef::Part("operator", pgmem_types::node_hash(node));
+        self.quietly(|| self.bind_row_compare("=", l, r, &at, ctx)).map(|_| ())
+    }
+
+    fn bind_in_list(&self, node: &ir::Expr, expr: &ir::Expr, list: &[ir::Expr], negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
         if let ir::Expr::Row(lhs) = expr {
             let mut alts = Vec::new();
             for item in list {
                 let ir::Expr::Row(rhs) = item else { return Err(SqlError::syntax("IN list items must be row expressions")) };
-                alts.push(self.bind_row_compare("=", lhs, rhs, ctx)?.0);
+                let at = || ErrorRef::Part("operator", pgmem_types::node_hash(node));
+                alts.push(self.bind_row_compare("=", lhs, rhs, &at, ctx)?.0);
             }
             let e = Expr::Or(alts);
             return Ok((if negated { Expr::Not(Box::new(e)) } else { e }, Type::Bool));
@@ -1056,11 +1123,8 @@ impl Binder<'_> {
             }),
         };
         let t = common.map_err(|()| {
-            funcs::no_operator(
-                "=",
-                Some(&pt),
-                &items.iter().map(|(_, t)| t.clone()).find(|t| common_type(&pt, t).is_none()).unwrap_or(Type::Unknown),
-            )
+            let bad = items.iter().map(|(_, t)| t.clone()).find(|t| common_type(&pt, t).is_none()).unwrap_or(Type::Unknown);
+            super::at_part(funcs::no_operator(if negated { "<>" } else { "=" }, Some(&pt), &bad), "operator", node)
         })?;
         let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
         let list = items.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
@@ -1068,8 +1132,8 @@ impl Binder<'_> {
         Ok((Expr::InList { probe: Box::new(probe), list, cmp, negated }, Type::Bool))
     }
 
-    fn bind_any_all(&self, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
-        let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(left, op, right, all, ctx) };
+    fn bind_any_all(&self, node: &ir::Expr, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
+        let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(node, left, op, right, all, ctx) };
         let (l, lt) = self.bind_expr(left, ctx)?;
         match right {
             ir::AnyAllRight::Array(arr) => {
@@ -1091,22 +1155,19 @@ impl Binder<'_> {
                             lt.clone()
                         }
                     }
-                    other => {
-                        return Err(SqlError::datatype_mismatch(format!(
-                            "op ANY/ALL (array) requires array on right side, not {}",
-                            other.name()
-                        )));
-                    }
+                    _ => return Err(not_an_array(node)),
                 };
-                let t = funcs::comparison_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
+                let t = funcs::comparison_type(&lt, &elem)
+                    .ok_or_else(|| super::at_part(funcs::no_operator(op, Some(&lt), &elem), "operator", node))?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let a = coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?;
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
-                let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
-                let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
+                let (plan, ct, correlated) = self.bind_compared_column(node, q, ctx)?;
+                let t = funcs::comparison_type(&lt, &ct)
+                    .ok_or_else(|| super::at_part(funcs::no_operator(op, Some(&lt), &ct), "operator", node))?;
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 Ok((
@@ -1122,8 +1183,11 @@ impl Binder<'_> {
         }
     }
 
+    /// `node`: `expr` LIKE / SIMILAR TO `pattern` ESCAPE `escape`, the operator `opname` on text.
+    #[allow(clippy::too_many_arguments)]
     fn bind_text_call(
         &self,
+        node: &ir::Expr,
         func: crate::plan::Func,
         expr: &ir::Expr,
         pattern: &ir::Expr,
@@ -1135,32 +1199,44 @@ impl Binder<'_> {
         let (p, pt) = self.bind_expr(pattern, ctx)?;
         // citext's LIKE is case-insensitive.
         let func = if et == Type::CiText && func.name == "~~" { funcs::strict("~~*", funcs::string::ilike_fn) } else { func };
-        if !(et == Type::Unknown || funcs::implicit_ok(&et, &Type::Text))
-            || !(pt == Type::Unknown || funcs::implicit_ok(&pt, &Type::Text))
-            || matches!(
-                et,
-                Type::Int2
-                    | Type::Int4
-                    | Type::Int8
-                    | Type::Numeric
-                    | Type::Float4
-                    | Type::Float8
-                    | Type::Bool
-                    | Type::Uuid
-                    | Type::Jsonb
-                    | Type::Timestamptz
-                    | Type::Timestamp
-                    | Type::Date
-            )
-        {
-            return Err(funcs::no_operator(opname, Some(&et), &pt));
+        let escape = escape.map(|x| self.bind_expr(x, ctx)).transpose()?;
+        let textual = |t: &Type| {
+            *t == Type::Unknown
+                || funcs::implicit_ok(t, &Type::Text)
+                    && !matches!(
+                        t,
+                        Type::Int2
+                            | Type::Int4
+                            | Type::Int8
+                            | Type::Numeric
+                            | Type::Float4
+                            | Type::Float8
+                            | Type::Bool
+                            | Type::Uuid
+                            | Type::Jsonb
+                            | Type::Timestamptz
+                            | Type::Timestamp
+                            | Type::Date
+                    )
+        };
+        // The pattern of SIMILAR TO and of LIKE ... ESCAPE goes through a function first.
+        let similar = matches!(node, ir::Expr::SimilarTo { .. });
+        let through = if similar { Some("pg_catalog.similar_to_escape") } else { escape.as_ref().map(|_| "pg_catalog.like_escape") };
+        if let Some(function) = through {
+            let types: Vec<Type> = std::iter::once(&pt).chain(escape.iter().map(|(_, t)| t)).cloned().collect();
+            if !types.iter().all(textual) {
+                return Err(super::at_part(funcs::no_function(function, &types), "operator", node));
+            }
+        }
+        if !textual(&et) || !textual(&pt) {
+            let right = if through.is_some() { &Type::Text } else { &pt };
+            return Err(super::at_part(funcs::no_operator(opname, Some(&et), right), "operator", node));
         }
         let mut args = vec![
             coerce(self, e, &et, &Type::Text, CoercionContext::Implicit)?,
             coerce(self, p, &pt, &Type::Text, CoercionContext::Implicit)?,
         ];
-        if let Some(esc) = escape {
-            let (x, xt) = self.bind_expr(esc, ctx)?;
+        if let Some((x, xt)) = escape {
             args.push(coerce(self, x, &xt, &Type::Text, CoercionContext::Implicit)?);
         }
         Ok(Expr::Call { func, args })
@@ -1176,9 +1252,18 @@ impl Binder<'_> {
     ) -> SqlResult<Bound> {
         let mut conds = Vec::with_capacity(whens.len());
         let mut results = Vec::with_capacity(whens.len() + 1);
-        for (w, t) in whens {
+        for when in whens {
+            let (w, t) = when;
             let cond = match operand {
-                Some(op) => self.apart(|| self.bind_binary("=", op, w, ctx))?.0,
+                Some(op) => {
+                    let at = || ErrorRef::Part("when", pgmem_types::node_hash(when));
+                    self.apart(|| self.bind_binary("=", op, w, ctx))
+                        .map_err(|err| match (err.subject(), pgmem_types::node_key(&("=", op, w))) {
+                            (Some(ErrorRef::Keyed(_, key)), Some(own)) if *key == own => err.about_instead(at()),
+                            _ => err,
+                        })?
+                        .0
+                }
                 None => self.bind_bool(node, w, "CASE/WHEN", ctx)?,
             };
             conds.push(cond);
@@ -1429,7 +1514,9 @@ impl Binder<'_> {
         if matches!(name, "nextval" | "currval" | "setval")
             && let Some((Expr::Const(Value::Text(s)), Type::Unknown)) = bound.first_mut()
         {
-            *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
+            let class = Type::Reg(RegKind::Class);
+            *s = self.constant_text(s, &class).to_owned();
+            check_reg_constant(self, s, &class)?;
         }
         let mut args = bound
             .into_iter()
@@ -1701,7 +1788,8 @@ impl Binder<'_> {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("window function {name} requires an OVER clause")));
         };
         if !ctx.clause.window_allowed() {
-            return Err(window_misuse(ctx.clause));
+            let at = ErrorRef::InClause(ctx.clause.name(), Box::new(ErrorRef::Function(f.name.0.join("."))));
+            return Err(window_misuse(ctx.clause).about(at));
         }
         let spec = resolve_window_spec(over, &ctx.windows)?;
         let inner = ctx.with_clause(Clause::WindowArg);
@@ -1755,7 +1843,10 @@ impl Binder<'_> {
             .collect::<SqlResult<Vec<_>>>()?;
         let frame = match &spec.frame {
             None => Frame::default_frame(),
-            Some(fr) => self.bind_frame(fr, &spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
+            // Postgres points into the window definition, not at the call.
+            Some(fr) => self
+                .bind_frame(fr, &spec.order_by, &order_by, &ctx.with_clause(Clause::Other))
+                .map_err(|e| super::about(e, &[code::WINDOWING_ERROR], || ErrorRef::Part("window", pgmem_types::node_hash(&spec))))?,
         };
         let call = WinCall { kind, args, partition_by, order_by, frame, ty: ty.clone(), agg: agg_call };
         ctx.current().windows.borrow_mut().push(call.clone());
@@ -1840,13 +1931,23 @@ impl Binder<'_> {
 
     /// `x op ANY/ALL (...)` for a boolean operator other than a comparison (`~~`, `~`, `@>`...):
     /// the operator is resolved on the left type and the element type.
-    fn bind_any_all_operator(&self, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_any_all_operator(
+        &self,
+        node: &ir::Expr,
+        left: &ir::Expr,
+        op: &str,
+        right: &ir::AnyAllRight,
+        all: bool,
+        ctx: &Ctx,
+    ) -> SqlResult<Bound> {
+        let resolve = |l: &Type, r: &Type| funcs::resolve_binary(op, l, r).map_err(|err| super::at_part(err, "operator", node));
         let (l, lt) = self.bind_expr(left, ctx)?;
         let check = |res: &funcs::Resolved| {
             if res.ret == Type::Bool {
                 Ok(())
             } else {
-                Err(SqlError::datatype_mismatch("op ANY/ALL (array) requires operator to yield boolean"))
+                let err = SqlError::new(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean");
+                Err(super::at_part(err, "operator", node))
             }
         };
         match right {
@@ -1855,22 +1956,17 @@ impl Binder<'_> {
                 let elem = match &at {
                     Type::Array(e) => (**e).clone(),
                     Type::Unknown => Type::Unknown,
-                    other => {
-                        return Err(SqlError::datatype_mismatch(format!(
-                            "op ANY/ALL (array) requires array on right side, not {}",
-                            other.name()
-                        )));
-                    }
+                    _ => return Err(not_an_array(node)),
                 };
-                let res = funcs::resolve_binary(op, &lt, &elem)?;
+                let res = resolve(&lt, &elem)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
                 let a = coerce(self, a, &at, &Type::array_of(res.args[1].clone()), CoercionContext::Implicit)?;
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp: res.func, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
-                let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
-                let res = funcs::resolve_binary(op, &lt, &ct)?;
+                let (plan, ct, correlated) = self.bind_compared_column(node, q, ctx)?;
+                let res = resolve(&lt, &ct)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &res.args[1]);
@@ -2004,13 +2100,14 @@ impl Binder<'_> {
     }
 
     /// `(a, b) IN (SELECT x, y ...)`: compares row values against the subquery's rows.
-    fn bind_row_in_subquery(&self, items: &[ir::Expr], q: &ir::Query, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_row_in_subquery(&self, node: &ir::Expr, items: &[ir::Expr], q: &ir::Query, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
+        let at_operator = |e: SqlError| super::at_part(e, "operator", node);
         let level = Level::new(super::Scope::default());
         let nested = ctx.nested(&level);
         let bound = self.bind_query(q, &nested)?;
         match bound.columns.len().cmp(&items.len()) {
-            std::cmp::Ordering::Greater => return Err(SqlError::syntax("subquery has too many columns")),
-            std::cmp::Ordering::Less => return Err(SqlError::syntax("subquery has too few columns")),
+            std::cmp::Ordering::Greater => return Err(at_operator(SqlError::syntax("subquery has too many columns"))),
+            std::cmp::Ordering::Less => return Err(at_operator(SqlError::syntax("subquery has too few columns"))),
             std::cmp::Ordering::Equal => {}
         }
         let mut probe = Vec::new();
@@ -2018,7 +2115,7 @@ impl Binder<'_> {
         let mut types = Vec::new();
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
-            let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| funcs::no_operator("=", Some(&t), &c.ty))?;
+            let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| at_operator(funcs::no_operator("=", Some(&t), &c.ty)))?;
             probe.push(coerce(self, e, &t, &common, CoercionContext::Implicit)?);
             cols.push(if c.ty == common {
                 Expr::Col(i)
@@ -2044,16 +2141,31 @@ impl Binder<'_> {
         Ok((if negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
     }
 
-    fn bind_subquery_column(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<(crate::plan::Rel, Type, bool)> {
+    /// The subquery on the right of `node` (`IN`, `op ANY`), whose column the left side is
+    /// compared with.
+    fn bind_compared_column(&self, node: &ir::Expr, q: &ir::Query, ctx: &Ctx) -> SqlResult<(crate::plan::Rel, Type, bool)> {
+        self.bind_subquery_column(q, ctx, |e| {
+            let e = if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e };
+            super::at_part(e, "operator", node)
+        })
+    }
+
+    /// Binds a subquery of one column; `misfit` places the error when it has another number.
+    fn bind_subquery_column(
+        &self,
+        q: &ir::Query,
+        ctx: &Ctx,
+        misfit: impl FnOnce(SqlError) -> SqlError,
+    ) -> SqlResult<(crate::plan::Rel, Type, bool)> {
         let level = Level::new(super::Scope::default());
         let nested = ctx.nested(&level);
         let bound = self.bind_query(q, &nested)?;
         if bound.columns.len() != 1 {
-            return Err(SqlError::syntax(if bound.columns.len() > 1 {
+            return Err(misfit(SqlError::syntax(if bound.columns.len() > 1 {
                 "subquery must return only one column"
             } else {
                 "subquery has too few columns"
-            }));
+            })));
         }
         let column = &bound.columns[0];
         self.collation.set(Collation::of_column(column.collation, &column.ty));
@@ -2157,13 +2269,27 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     }
 }
 
+/// The error of `x op ANY (y)`, the expression `node`, for a `y` that is no array.
+fn not_an_array(node: &ir::Expr) -> SqlError {
+    super::at_part(SqlError::new(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires array on right side"), "operator", node)
+}
+
+/// Fails when `spec` refers to a window that is not among `named`.
+pub(super) fn check_window_base(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlResult<()> {
+    match &spec.base {
+        Some(base) if !named.iter().any(|w| &w.name == base) => {
+            let e = SqlError::new(code::UNDEFINED_OBJECT, format!("window \"{base}\" does not exist"));
+            Err(super::at_part(e, "window", spec))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Merges a named window into an OVER spec (`OVER (w ORDER BY x)`).
 fn resolve_window_spec(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlResult<ir::WindowSpec> {
     let Some(base) = &spec.base else { return Ok(spec.clone()) };
-    let parent = named
-        .iter()
-        .find(|w| &w.name == base)
-        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("window \"{base}\" does not exist")))?;
+    check_window_base(spec, named)?;
+    let Some(parent) = named.iter().find(|w| &w.name == base) else { return Ok(spec.clone()) };
     let parent = resolve_window_spec(&parent.spec, named)?;
     Ok(ir::WindowSpec {
         base: None,

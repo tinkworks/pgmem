@@ -26,6 +26,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Errors point at the place in the statement PostgreSQL reports in more cases (#308): the operator of `IN`, `LIKE`, `SIMILAR TO`, `BETWEEN`, `IS DISTINCT FROM` and `ANY` / `ALL`; column counts and types in set operations, subqueries, `INSERT` and `UPDATE`; missing windows; `ON CONFLICT`; `COLLATE` and `LIKE` in `CREATE TABLE`; type modifiers; and the relation named by `nextval('x')` or `regclass 'x'`. Syntax errors such as `SELECT a, FROM t`, `CASE WHEN a THEN END` and `OVER (PARTITION a)` name the token PostgreSQL does.
+- Errors inside SQL and PL/pgSQL function bodies and `DO` blocks carry the failing statement and the position in it (the `q` and `p` fields).
+- `CREATE FUNCTION` and `CREATE PROCEDURE` analyze a SQL body, as PostgreSQL does unless `check_function_bodies` is off: undefined tables and columns, and a last statement that does not return the declared type (`42P13`), fail there. They failed at the first call. An argument can be written `function.argument`.
+- An untyped constant or parameter in the select list of `INSERT ... SELECT` takes the column's type: `INSERT INTO t SELECT '7'` works for an integer column, and `'x'` fails with `22P02`. It was `42804`.
+- `-'1'`, `~'1'` and `-NULL` fail with `42725` (`operator is not unique`), and `+'1'` is a `double precision`, as in PostgreSQL.
+- An invalid length or precision, such as `varchar(0)`, `numeric(1001)` or `varchar(10485761)`, fails with `22023`, and a modifier on a type without one (`int4(5)`) with `42601`. Several were accepted or had the wrong code.
+- A `DEFAULT` that calls `nextval` on a sequence that does not exist is refused when it is defined.
 - An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
 - A schema-qualified call in `FROM` of a user function named like a set-returning builtin (`util.generate_series(...)`) runs the user's function, and fails with `42883` when the schema has none. It ran the builtin.
 - Type modifiers and defaults (#298):

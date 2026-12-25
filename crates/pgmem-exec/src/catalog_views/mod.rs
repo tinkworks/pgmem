@@ -197,6 +197,11 @@ pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
 }
 
+/// Whether PostgreSQL has a built-in function named `name`, whatever its arguments.
+pub fn builtin_function_named(name: &str) -> bool {
+    builtin_procs().iter().any(|p| p.name == name)
+}
+
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
 /// Functions missing from the recorded data are not assumed immutable.
 pub fn builtin_function_immutable(name: &str) -> bool {

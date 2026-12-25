@@ -7,7 +7,7 @@ use crate::catalog_views::FromRelation;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, Value, code};
 
 /// A bound query: its plan and result columns.
 #[derive(Clone, Debug)]
@@ -19,6 +19,7 @@ pub struct BoundQuery {
 impl Binder<'_> {
     pub fn bind_query(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<BoundQuery> {
         let inherited_lock = self.take_lock_next();
+        let inserted = ctx.clause == Clause::InsertSource;
         let mut ctx = ctx.fresh(Clause::Other);
         let mut cte_plans = Vec::new();
         if let Some(with) = &q.with {
@@ -39,11 +40,17 @@ impl Binder<'_> {
         let mut lock_targets = 0;
         let mut bound = match &q.body {
             ir::SetExpr::Select(s) => {
+                let ctx = if inserted { ctx.with_clause(Clause::InsertSource) } else { ctx.with_clause(Clause::Other) };
                 let (b, n) = self.bind_select_locking(s, &q.order_by, &q.locking, inherited_lock, &ctx)?;
                 lock_targets = n;
                 b
             }
             body => {
+                let ctx = if inserted && matches!(body, ir::SetExpr::Query(_)) {
+                    ctx.with_clause(Clause::InsertSource)
+                } else {
+                    ctx.with_clause(Clause::Other)
+                };
                 let mut b = self.bind_set_expr(body, &ctx)?;
                 if !q.order_by.is_empty() {
                     b = self.order_by_outputs(b, &q.order_by, matches!(body, ir::SetExpr::SetOp { .. }), &ctx)?;
@@ -116,19 +123,20 @@ impl Binder<'_> {
                 ));
             }
             if step.columns.len() != columns.len() {
-                return Err(SqlError::syntax("each UNION query must have the same number of columns"));
+                return Err(super::at_output(SqlError::syntax("each UNION query must have the same number of columns"), right, 0));
             }
             for (n, (c, s)) in columns.iter().zip(&step.columns).enumerate() {
-                let common = common_of(&[c.1.clone(), s.ty.clone()], "UNION")?;
+                let common = common_of(&[c.1.clone(), s.ty.clone()], "UNION").map_err(|e| super::at_output(e, right, n))?;
                 if common != c.1 {
-                    return Err(SqlError::datatype_mismatch(format!(
+                    let e = SqlError::datatype_mismatch(format!(
                         "recursive query \"{}\" column {} has type {} in non-recursive term but type {} overall",
                         cte.name,
                         n + 1,
                         c.1.name(),
                         common.name()
                     ))
-                    .with_hint("Cast the output of the non-recursive term to the correct type."));
+                    .with_hint("Cast the output of the non-recursive term to the correct type.");
+                    return Err(super::at_output(e, left, n));
                 }
             }
             let step_rel = coerce_columns(
@@ -168,11 +176,18 @@ impl Binder<'_> {
                     ir::SetOperator::Except => "EXCEPT",
                 };
                 if l.columns.len() != r.columns.len() {
-                    return Err(SqlError::syntax(format!("each {name} query must have the same number of columns")));
+                    let e = SqlError::syntax(format!("each {name} query must have the same number of columns"));
+                    return Err(super::at_output(e, right, 0));
                 }
                 let mut types = Vec::new();
-                for (a, b) in l.columns.iter().zip(&r.columns) {
-                    types.push(common_of(&[a.ty.clone(), b.ty.clone()], name)?);
+                for (n, (a, b)) in l.columns.iter().zip(&r.columns).enumerate() {
+                    let t = common_of(&[a.ty.clone(), b.ty.clone()], name).map_err(|e| super::at_output(e, right, n))?;
+                    for (side, from) in [(left, &a.ty), (right, &b.ty)] {
+                        self.check_output_constant(side, n, from, |x, unknown| {
+                            super::coerce(self, x, unknown, &t, CoercionContext::Implicit)
+                        })?;
+                    }
+                    types.push(t);
                 }
                 let lrel = coerce_columns(self, l.rel, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let rrel = coerce_columns(self, r.rel, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
@@ -191,14 +206,34 @@ impl Binder<'_> {
         }
     }
 
+    /// Fails as `convert` does on output column `column` of the query `body`, when that is a
+    /// string constant without a type (`from`) yet: Postgres converts it while it analyzes the
+    /// statement, whether or not a row needs it, and points at it.
+    pub(super) fn check_output_constant(
+        &self,
+        body: &ir::SetExpr,
+        column: usize,
+        from: &Type,
+        convert: impl FnOnce(Expr, &Type) -> SqlResult<Expr>,
+    ) -> SqlResult<()> {
+        if *from != Type::Unknown {
+            return Ok(());
+        }
+        let Some(ir::Expr::Literal(ir::Literal::String(s))) = super::output_expr(body, column) else { return Ok(()) };
+        match convert(Expr::Const(Value::Text(s.clone())), from) {
+            Err(e) if matches!(e.subject(), Some(ErrorRef::Literal(_))) => Err(super::at_output(e.without_position(), body, column)),
+            _ => Ok(()),
+        }
+    }
+
     fn bind_values(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<BoundQuery> {
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
         let mut collations = vec![collate::Collation::None; width];
-        for row in rows {
+        for (n, row) in rows.iter().enumerate() {
             if row.len() != width {
-                return Err(SqlError::syntax("VALUES lists must all be the same length"));
+                return Err(super::at_value(SqlError::syntax("VALUES lists must all be the same length"), rows, n, 0));
             }
             let mut bound = Vec::with_capacity(width);
             for (e, merged) in row.iter().zip(&mut collations) {
@@ -211,7 +246,7 @@ impl Binder<'_> {
         let mut types = Vec::with_capacity(width);
         for col in 0..width {
             let col_types: Vec<Type> = bound_rows.iter().map(|r| r[col].1.clone()).collect();
-            types.push(common_of(&col_types, "VALUES")?);
+            types.push(super::expr::common_of_idx(&col_types, "VALUES").map_err(|(e, n)| super::at_value(e, rows, n, col))?);
         }
         let out_rows = bound_rows
             .into_iter()
@@ -247,9 +282,10 @@ impl Binder<'_> {
                     ));
                 }
                 None if set_op && !matches!(&o.expr, ir::Expr::Column(p) if p.len() == 1) => {
-                    return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+                    let e = SqlError::new(code::FEATURE_NOT_SUPPORTED, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
                         .with_detail("Only result column names can be used, not expressions or functions.")
-                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."));
+                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.");
+                    return Err(super::at_expr_in_clause(e, "ORDER BY", &o.expr));
                 }
                 None => self.bind_expr(&o.expr, &octx)?.0,
             };
@@ -375,7 +411,7 @@ impl Binder<'_> {
                     let qual = q.base();
                     if !level.scope.has_qualifier(qual) {
                         return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
-                            .about(pgmem_types::ErrorRef::Column(format!("{q}.*"))));
+                            .about(ErrorRef::Column(format!("{q}.*"))));
                     }
                     for i in level.scope.qualified_star(qual) {
                         let c = &level.scope.cols[i];
@@ -406,8 +442,14 @@ impl Binder<'_> {
                 ir::SelectItem::Expr { expr, alias } => {
                     let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
                     // An untyped literal in the select list becomes text, as in Postgres (a set
-                    // operation operand leaves it to the set operation).
-                    let (e, t) = if t == Type::Unknown && ctx.clause != Clause::SetOperand {
+                    // operation operand leaves it to the set operation, the source of an INSERT to
+                    // the target column).
+                    let untyped = match ctx.clause {
+                        Clause::SetOperand => true,
+                        Clause::InsertSource => !compared_output(s, order_by, columns.len(), alias.as_deref()),
+                        _ => false,
+                    };
+                    let (e, t) = if t == Type::Unknown && !untyped {
                         (super::coerce(self, e, &t, &Type::Text, CoercionContext::Implicit)?, Type::Text)
                     } else {
                         (e, t)
@@ -424,6 +466,10 @@ impl Binder<'_> {
                     columns.push(col);
                 }
             }
+        }
+        // A named window can only refer to one before it.
+        for (i, w) in s.windows.iter().enumerate() {
+            super::expr::check_window_base(&w.spec, &s.windows[..i])?;
         }
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
@@ -742,7 +788,7 @@ impl Binder<'_> {
             ir::TableRef::Table { name, alias, only } => {
                 let (rel, scope) = self
                     .bind_relation(name, alias.as_ref(), *only, ctx)
-                    .map_err(|e| super::about(e, &[code::UNDEFINED_TABLE], || pgmem_types::ErrorRef::Relation(name.0.join("."))))?;
+                    .map_err(|e| super::about(e, &[code::UNDEFINED_TABLE], || ErrorRef::Relation(name.0.join("."))))?;
                 Ok((rel, scope, false))
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
@@ -1530,12 +1576,20 @@ pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], ta
     Ok(())
 }
 
+/// Whether output column `column` (named `alias`) of `s` is sorted or grouped by, which gives an
+/// untyped constant its type.
+fn compared_output(s: &ir::Select, order_by: &[ir::OrderByExpr], column: usize, alias: Option<&str>) -> bool {
+    let names = |e: &ir::Expr| ordinal(e) == Some(column + 1) || alias.is_some() && bare_name(e).as_deref() == alias;
+    !matches!(s.distinct, ir::Distinct::All) || order_by.iter().any(|o| names(&o.expr)) || s.group_by.iter().any(names)
+}
+
 pub(crate) fn rename_columns(columns: &mut [(String, Type)], names: &[String], cte: &str) -> SqlResult<()> {
     if names.len() > columns.len() {
         return Err(SqlError::new(
             code::INVALID_COLUMN_REFERENCE,
             format!("WITH query \"{cte}\" has {} columns available but {} columns specified", columns.len(), names.len()),
-        ));
+        )
+        .about(ErrorRef::Cte(cte.to_owned())));
     }
     for (c, n) in columns.iter_mut().zip(names) {
         c.0 = n.clone();
@@ -1746,8 +1800,7 @@ impl Grouping<'_> {
     }
 
     /// How the text can name column `i` of the scope: bare or qualified.
-    fn written_as(&self, i: usize) -> pgmem_types::ErrorRef {
-        use pgmem_types::ErrorRef;
+    fn written_as(&self, i: usize) -> ErrorRef {
         let c = &self.scope.cols[i];
         let mut names = vec![ErrorRef::Ungrouped(c.name.clone())];
         if let Some(q) = &c.qualifier {
@@ -1964,7 +2017,7 @@ fn lock_targets(scope: &Scope, locking: &[ir::LockClause]) -> SqlResult<Vec<Expr
                 code::UNDEFINED_TABLE,
                 format!("relation \"{n}\" in {} clause not found in FROM clause", lock_strength_name(first)),
             )
-            .about(pgmem_types::ErrorRef::LockTarget((*n).to_owned())));
+            .about(ErrorRef::LockTarget((*n).to_owned())));
         }
     }
     let mut out = Vec::new();

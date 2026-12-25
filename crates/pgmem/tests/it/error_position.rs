@@ -408,3 +408,240 @@ fn extended_protocol_parse_reports_the_new_positions() {
     assert_eq!(extended(&mut c, "SELECT a, count(*) FROM pt", "42803"), Some(8));
     assert_eq!(extended(&mut c, "SELECT a FROM pt WHERE a", "42804"), Some(24));
 }
+
+// The cases of #308.
+
+#[test]
+fn keyword_operators_are_located_at_their_first_word() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "SELECT 1, b IN (1, 2) FROM pt", "42883", Some(13));
+    at(&mut c, "SELECT b NOT IN (1) FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT a IN (SELECT b FROM pt) FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT (a, b) IN (SELECT 1, 2) FROM pt", "42883", Some(15));
+    at(&mut c, "SELECT (a, b) IN ((1, 2)) FROM pt", "42883", Some(15));
+    at(&mut c, "SELECT b LIKE 1 FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT b NOT ILIKE a FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT a SIMILAR TO 'x' FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT a IS DISTINCT FROM b FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT (a, b) IS DISTINCT FROM (1, 2) FROM pt", "42883", Some(15));
+    at(&mut c, "SELECT a NOT BETWEEN 1 AND b FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT CASE a WHEN 1 THEN 2 WHEN b THEN 3 END FROM pt", "42883", Some(29));
+    // ANY and ALL: at the operator before them.
+    at(&mut c, "SELECT a = 1, a = ANY (SELECT b FROM pt) FROM pt", "42883", Some(17));
+    at(&mut c, "SELECT a <> ALL (ARRAY['x'::text]) FROM pt", "42883", Some(10));
+    at(&mut c, "SELECT a = ANY (1) FROM pt", "42809", Some(10));
+    // Operands sqlparser gives no exact span: a cast, parentheses, a row.
+    at(&mut c, "SELECT a::text = 1 FROM pt", "42883", Some(16));
+    at(&mut c, "SELECT (a) = b FROM pt", "42883", Some(12));
+    at(&mut c, "SELECT (a, b) < (1, 2) FROM pt", "42883", Some(15));
+    let e = expect_code(c.batch_execute("SELECT b NOT LIKE a FROM pt"), "42883");
+    assert_eq!(crate::support::message(&e), "operator does not exist: text !~~ integer");
+}
+
+#[test]
+fn column_counts_and_set_operation_types_are_located_at_the_output() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "SELECT 1 UNION SELECT 1, 2", "42601", Some(23));
+    at(&mut c, "SELECT 1 UNION SELECT 2 UNION SELECT 3, 4", "42601", Some(38));
+    at(&mut c, "SELECT 1 EXCEPT SELECT * FROM pt", "42601", Some(24));
+    at(&mut c, "WITH RECURSIVE w AS (SELECT 1 UNION ALL SELECT 1, 2 FROM w) SELECT * FROM w", "42601", Some(48));
+    at(&mut c, "SELECT 1, 2 UNION SELECT 3, 'a'::text", "42804", Some(29));
+    at(&mut c, "SELECT 1 UNION SELECT 'x'", "22P02", Some(23));
+    at(&mut c, "SELECT 1, (SELECT a, b FROM pt)", "42601", Some(11));
+    at(&mut c, "SELECT ARRAY(SELECT 1, 2)", "42601", Some(8));
+    at(&mut c, "SELECT a IN (SELECT 1, 2) FROM pt", "42601", Some(10));
+    at(&mut c, "SELECT (a, b) IN (SELECT 1) FROM pt", "42601", Some(15));
+    at(&mut c, "WITH w(x, y, z) AS (SELECT 1, 2) SELECT 1", "42P10", Some(6));
+    at(&mut c, "UPDATE pt SET (a, b) = (SELECT 1)", "42601", Some(24));
+    at(&mut c, "INSERT INTO pt (a) SELECT 1, 2", "42601", Some(30));
+    at(&mut c, "INSERT INTO pt (a, b) VALUES (1)", "42601", Some(20));
+    at(&mut c, "VALUES (1), ('a'::text)", "42804", Some(14));
+}
+
+#[test]
+fn windows_and_on_conflict_positions() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute("CREATE TABLE pk (a int PRIMARY KEY, b text)").expect("create");
+    at(&mut c, "SELECT sum(a) OVER w FROM pt", "42704", Some(20));
+    at(&mut c, "SELECT sum(a) OVER (w ORDER BY a) FROM pt", "42704", Some(20));
+    at(&mut c, "SELECT 1 FROM pt WINDOW w AS (x)", "42704", Some(30));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT (a, zz) DO NOTHING", "42703", Some(44));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT DO UPDATE SET b = 'x'", "42601", Some(32));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET a = excluded.b", "42804", Some(66));
+    // Expression elements are lowered apart from the statement.
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT ((zz + 1)) DO NOTHING", "42703", Some(46));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT (nofunc(a)) DO NOTHING", "42883", Some(45));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT (a DESC) DO NOTHING", "42P10", Some(44));
+    at(&mut c, "INSERT INTO pk VALUES (1, 'x') ON CONFLICT (b) DO NOTHING", "42P10", None);
+}
+
+#[test]
+fn create_table_elements_and_type_modifiers_are_located() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "CREATE TABLE t (x text COLLATE \"C\", a text NOT NULL COLLATE nope)", "42704", Some(53));
+    at(&mut c, "CREATE TABLE t (x text COLLATE \"C\", a int COLLATE \"C\")", "42804", Some(43));
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN b TYPE text COLLATE nope", "42704", Some(41));
+    at(&mut c, "ALTER TABLE pt ADD COLUMN z text COLLATE nope", "42704", Some(34));
+    at(&mut c, "CREATE TABLE t (a int, LIKE nope INCLUDING ALL)", "42P01", Some(29));
+    // Postgres does not locate a repeated column.
+    at(&mut c, "CREATE TABLE t (a int, b int, a text)", "42701", None);
+    at(&mut c, "CREATE TABLE t (x varchar(5), a varchar(0))", "22023", Some(33));
+    at(&mut c, "CREATE TABLE t (a pg_catalog.varchar(0))", "22023", Some(19));
+    at(&mut c, "CREATE TABLE t (a bit varying(0)[])", "22023", Some(19));
+    at(&mut c, "SELECT 1::numeric(5), 1::numeric(0)", "22023", Some(26));
+    at(&mut c, "SELECT 1::numeric(10, -2000)", "22023", Some(11));
+    at(&mut c, "CREATE TABLE t (a int4(5))", "42601", Some(19));
+    at(&mut c, "CREATE TYPE cc AS (a varchar(0))", "22023", None);
+}
+
+#[test]
+fn names_of_sequences_and_relations_in_constants_are_located() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "SELECT nextval('nosuch')", "42P01", Some(16));
+    at(&mut c, "SELECT 1, nextval('nosch.nosuch')", "42P01", Some(19));
+    at(&mut c, "SELECT regclass 'nosuch'", "42P01", Some(17));
+    at(&mut c, "SELECT int 'x'", "22P02", Some(12));
+    at(&mut c, "CREATE TABLE t (a int DEFAULT nextval('nosuch'))", "42P01", Some(39));
+    at(&mut c, "ALTER TABLE pt ALTER COLUMN a SET DEFAULT nextval('nosuch')", "42P01", None);
+    // A sequence the statement creates itself.
+    c.batch_execute("CREATE TABLE own (id serial, b int DEFAULT nextval('own_id_seq'))").expect("own sequence");
+}
+
+#[test]
+fn syntax_errors_point_at_the_token_postgres_rejects() {
+    let (_db, mut c) = with_tables();
+    let near = |c: &mut Client, sql: &str, token: &str, position: u32| {
+        let e = expect_code(c.batch_execute(sql), "42601");
+        assert_eq!(crate::support::message(&e), format!("syntax error at or near \"{token}\""), "{sql}");
+        assert_eq!(original(&e), Some(position), "{sql}");
+    };
+    near(&mut c, "SELECT a, FROM pt", "FROM", 11);
+    near(&mut c, "SELECT CASE WHEN a THEN END FROM pt", "END", 25);
+    near(&mut c, "SELECT CASE WHEN a > 1 THEN 1 ELSE END FROM pt", "END", 36);
+    near(&mut c, "SELECT sum(a) OVER (PARTITION a) FROM pt", "a", 31);
+    near(&mut c, "SELECT sum(a) OVER (ORDER a) FROM pt", "a", 27);
+    near(&mut c, "UPDATE pt SET a = WHERE a = 1", "WHERE", 19);
+    near(&mut c, "DELETE pt", "pt", 8);
+    // The first error counts, not one after it.
+    near(&mut c, "SELECT 1 1, FROM pt", "1", 10);
+    at(&mut c, "SELECT ARRAY[1,", "42601", Some(16));
+}
+
+#[test]
+fn untyped_constants_in_an_insert_source_take_the_columns_type() {
+    let (_db, mut c) = with_tables();
+    at(&mut c, "INSERT INTO pt SELECT 'x'", "22P02", Some(23));
+    at(&mut c, "INSERT INTO pt (b, a) SELECT 'y', 'x'", "22P02", Some(35));
+    // Sorting, DISTINCT and a set operation make them text first.
+    at(&mut c, "INSERT INTO pt SELECT DISTINCT 'x'", "42804", Some(32));
+    at(&mut c, "INSERT INTO pt SELECT 'x' ORDER BY 1", "42804", Some(23));
+    at(&mut c, "INSERT INTO pt SELECT '1' UNION ALL SELECT '2'", "42804", Some(23));
+    c.batch_execute("INSERT INTO pt SELECT '7', 'y' WHERE true; INSERT INTO pt SELECT NULL, NULL").expect("insert");
+    let one = c.prepare("INSERT INTO pt SELECT $1, $2").expect("prepare");
+    assert_eq!(one.params(), [postgres::types::Type::INT4, postgres::types::Type::TEXT]);
+    assert_eq!(
+        crate::support::texts(&mut c, "SELECT a::text, b FROM pt ORDER BY a NULLS LAST"),
+        [[Some("7".to_owned()), Some("y".to_owned())], [None, None]]
+    );
+}
+
+#[test]
+fn prefix_operators_on_untyped_constants() {
+    let (_db, mut c) = setup();
+    let e = expect_code(c.batch_execute("SELECT 1, -'1'"), "42725");
+    assert_eq!(crate::support::message(&e), "operator is not unique: - unknown");
+    assert_eq!(original(&e), Some(11));
+    at(&mut c, "SELECT ~'1'", "42725", Some(8));
+    at(&mut c, "SELECT +'x'", "22P02", Some(9));
+    assert_eq!(crate::support::texts(&mut c, "SELECT (+'1')::text, (@ '-1')::text"), [[Some("1".to_owned()), Some("1".to_owned())]]);
+}
+
+/// The internal position and query (`p`, `q`) a statement fails with.
+#[track_caller]
+fn internal(c: &mut Client, sql: &str, code: &str) -> (u32, String) {
+    match expect_code(c.batch_execute(sql), code).as_db_error().and_then(|e| e.position().cloned()) {
+        Some(ErrorPosition::Internal { position, query }) => (position, query),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn errors_in_running_function_bodies_carry_the_internal_query() {
+    let (_db, mut c) = with_tables();
+    let mut inside = |sql: &str, code: &str, position: u32, query: &str| {
+        assert_eq!(internal(&mut c, sql, code), (position, query.to_owned()), "{sql}");
+    };
+    inside("DO $$BEGIN PERFORM nope; END$$", "42703", 8, "SELECT nope");
+    inside("DO $$DECLARE x int; BEGIN x := nope; END$$", "42703", 6, "x := nope");
+    inside("DO $$BEGIN IF nope THEN NULL; END IF; END$$", "42703", 1, "nope");
+    inside("DO $$BEGIN UPDATE pt SET a = 1 WHERE zz = 2; END$$", "42703", 27, "UPDATE pt SET a = 1 WHERE zz = 2");
+    // Variables stay names; the INTO clause is blanked out.
+    inside("DO $$DECLARE v int := 1; BEGIN PERFORM v + nope; END$$", "42703", 12, "SELECT v + nope");
+    inside("DO $$DECLARE x int; BEGIN SELECT a INTO x FROM pt WHERE zz = 1; END$$", "42703", 31, "SELECT a        FROM pt WHERE zz = 1");
+    inside("DO $$BEGIN EXECUTE 'SELECT nope'; END$$", "42703", 8, "SELECT nope");
+    inside(
+        "SET check_function_bodies = off; CREATE FUNCTION bad(x int) RETURNS int LANGUAGE sql AS 'SELECT x + nope'; SELECT bad(1)",
+        "42703",
+        12,
+        "SELECT x + nope",
+    );
+    inside(
+        "CREATE FUNCTION pl(x int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x + nope; END$$; SELECT pl(1)",
+        "42703",
+        5,
+        "x + nope",
+    );
+    // A syntax error is found before the block runs, and points into the statement.
+    at(&mut c, "DO $$BEGIN PERFORM 1 +; END$$", "42601", Some(23));
+    at(&mut c, "DO $$BEGIN PERFORM 1 END$$", "42601", Some(25));
+}
+
+#[test]
+fn sql_function_bodies_are_checked_when_created() {
+    let (_db, mut c) = with_tables();
+    // The position is in the CREATE FUNCTION statement.
+    at(&mut c, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT nope'", "42703", Some(57));
+    at(&mut c, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $b$\n SELECT 1; SELECT nope$b$", "42703", Some(71));
+    at(&mut c, "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS 'SELECT ''a'' || nope'", "42703", Some(67));
+    at(&mut c, "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS $$SELECT $2$$", "42P02", Some(63));
+    at(&mut c, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELEC 1$$", "42601", Some(51));
+    at(&mut c, "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN nope", "42703", Some(53));
+    at(&mut c, "CREATE PROCEDURE f() LANGUAGE sql AS $$INSERT INTO nope VALUES (1)$$", "42P01", Some(52));
+    let mut mismatch = |sql: &str, detail: &str| {
+        let e = expect_code(c.batch_execute(sql), "42P13");
+        assert!(crate::support::message(&e).starts_with("return type mismatch in function declared to return "), "{sql}");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(detail), "{sql}");
+    };
+    mismatch("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT 'x'$$", "Actual return type is text.");
+    mismatch("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT 1, 2$$", "Final statement must return exactly one column.");
+    mismatch("CREATE FUNCTION f() RETURNS SETOF pt LANGUAGE sql AS $$SELECT 1$$", "Final statement returns too few columns.");
+    mismatch("CREATE FUNCTION f() RETURNS pt LANGUAGE sql AS $$SELECT 1, 'x', 3$$", "Final statement returns too many columns.");
+    mismatch(
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$INSERT INTO pt VALUES (1)$$",
+        "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.",
+    );
+    // Valid bodies: a column goes before an argument of its name, which `function.argument`
+    // reaches; recursion; assignment casts; the function's own search_path.
+    c.batch_execute(
+        "CREATE SCHEMA apart; CREATE TABLE apart.only_here (n int);
+         CREATE FUNCTION f1(a int) RETURNS text LANGUAGE sql AS $$SELECT b FROM pt WHERE pt.a = f1.a$$;
+         CREATE FUNCTION f2(b int) RETURNS text LANGUAGE sql AS $$SELECT b FROM pt$$;
+         CREATE FUNCTION f3(n int) RETURNS int LANGUAGE sql AS $$SELECT CASE WHEN n = 0 THEN 1 ELSE n * f3(n - 1) END$$;
+         CREATE FUNCTION f4() RETURNS int LANGUAGE sql AS $$SELECT sum(a) FROM pt$$;
+         CREATE FUNCTION f5() RETURNS int LANGUAGE sql SET search_path = apart AS $$SELECT n FROM only_here$$;
+         INSERT INTO pt VALUES (1, 'one'), (2, 'two')",
+    )
+    .expect("valid bodies");
+    assert_eq!(crate::support::texts(&mut c, "SELECT f1(2), f3(4)::text, f4()::text"), [["two", "24", "3"].map(|v| Some(v.to_owned()))]);
+    // The setting turns the check off.
+    c.batch_execute("SET check_function_bodies = off; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT nope$$").expect("unchecked");
+}
+
+#[test]
+fn errors_of_statements_analyzed_when_they_run_are_located_in_the_extended_protocol_too() {
+    let (_db, mut c) = with_tables();
+    let e = expect_code(c.execute("CREATE TABLE t (a varchar(0))", &[]), "22023");
+    assert_eq!(original(&e), Some(19));
+    let e = expect_code(c.execute("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT nope'", &[]), "42703");
+    assert_eq!(original(&e), Some(57));
+}
