@@ -23,6 +23,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER TABLE ONLY ... ADD PRIMARY KEY` or `UNIQUE` leaves the index invalid until an index of every partition is attached. `ONLY` is refused for foreign keys, `DROP COLUMN` and `ALTER CONSTRAINT`, as in PostgreSQL.
   - `ALTER INDEX ... ATTACH PARTITION` refuses an index with another access method, `INCLUDE` list, collation or operator family, and accepts another sort order. `ATTACH PARTITION` and `CREATE INDEX` pick a partition's existing index by the same rules.
   - `ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` uses a partition's own matching constraint instead of failing or adding a second one.
+  - `EXCLUDE` constraints and `WITHOUT OVERLAPS` keys of a partitioned table reach every partition: a partition's plain index on the same columns no longer stands in for one, `ATTACH PARTITION` checks the existing rows, and `ADD CONSTRAINT name EXCLUDE` works on a table with partitions.
   - `RENAME CONSTRAINT` of a `CHECK` or `NOT NULL` constraint renames the partitions' copies, `ALTER CONSTRAINT` and `SET CONSTRAINTS` reach their foreign keys, and copies of unnamed constraints have the parent's name.
   - `ADD COLUMN` on a partition fails with `42809`, and `cannot alter inherited column` has a position.
   - Errors and notices about a referenced table name the partitioned table's foreign key, not each partition's copy, and a foreign key to a table without a usable primary key fails with `42704`.

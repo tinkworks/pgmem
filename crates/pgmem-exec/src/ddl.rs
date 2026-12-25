@@ -520,6 +520,13 @@ fn alter_partitions(
                 crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
                 continue;
             }
+            // An exclusion constraint (WITHOUT OVERLAPS keys too), copied as ATTACH PARTITION does.
+            if add_constraint
+                && updated.indexes.iter().any(|i| new_indexes.contains(&i.oid) && crate::partition_index::exclusion(&updated, i).is_some())
+            {
+                crate::partition_index::ensure_indexes(txn, oid, part, Some(&new_indexes), env, state)?;
+                continue;
+            }
             if add_constraint && crate::partition_index::adopt_new_index(txn.catalog_mut(), &updated, &new_indexes, part) {
                 continue;
             }

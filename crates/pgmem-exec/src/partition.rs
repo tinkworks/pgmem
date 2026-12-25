@@ -633,7 +633,7 @@ fn partitioned_parent(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<(Ar
     Ok((parent, key))
 }
 
-/// Index name for a partition's copy of a parent index (`<partition>_pkey`, `_key`, `_idx`),
+/// Index name for a partition's copy of a parent index (`<partition>_pkey`, `_key`, `_excl`, `_idx`),
 /// derived from its keys and `INCLUDE` columns as `CREATE INDEX` names its own.
 fn partition_index_name(catalog: &Catalog, parent: &TableDef, table: &TableDef, idx: &IndexDef, taken: &[String]) -> String {
     let keys: Vec<String> = if idx.exprs.is_empty() {
@@ -643,9 +643,15 @@ fn partition_index_name(catalog: &Catalog, parent: &TableDef, table: &TableDef, 
     };
     let include: Vec<String> = idx.include.iter().map(|c| table.columns[*c].name.clone()).collect();
     let names = crate::bind::ddl::index_name_columns(keys, &include);
-    let cols: Vec<&str> = if idx.primary { Vec::new() } else { names.iter().map(String::as_str).collect() };
-    let label = if idx.primary {
+    let temporal_key =
+        parent.constraints.iter().any(|c| c.name == idx.name && matches!(c.kind, ConstraintKind::Exclude { temporal: Some(true), .. }));
+    let primary = idx.primary || temporal_key;
+    let cols: Vec<&str> = if primary { Vec::new() } else { names.iter().map(String::as_str).collect() };
+    let label = if primary {
         "pkey"
+    } else if crate::partition_index::exclusion(parent, idx).is_some() {
+        // UNIQUE (... WITHOUT OVERLAPS) too: PostgreSQL copies it with its exclusion operators.
+        "excl"
     } else if crate::partition_index::is_constraint_index(parent, idx) {
         "key"
     } else {
@@ -1735,7 +1741,11 @@ pub(crate) fn primary_key_not_nulls(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    let ir::AlterTableAction::AddConstraint(ir::TableConstraint { kind: ir::TableConstraintKind::PrimaryKey(columns), .. }) = action else {
+    let ir::AlterTableAction::AddConstraint(ir::TableConstraint {
+        kind: ir::TableConstraintKind::PrimaryKey(columns) | ir::TableConstraintKind::Temporal { primary: true, columns },
+        ..
+    }) = action
+    else {
         return Ok(());
     };
     let parts: Vec<Arc<TableDef>> = txn.catalog().partitions(after.oid).into_iter().map(|(t, _)| t).collect();

@@ -1192,3 +1192,156 @@ p1 | own | n | t | 1 | t | NULL | NULL
 
 statement ok
 DROP TABLE IF EXISTS p CASCADE
+
+# Exclusion constraints: a plain index of the partition doesn't stand in for one, an equal constraint does.
+statement ok
+CREATE TABLE p (a int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE INDEX p1_plain ON p1 (a)
+
+statement ok
+INSERT INTO p VALUES (1), (1)
+
+statement error 23P01 could not create exclusion constraint "p1_a_excl"
+ALTER TABLE p ADD EXCLUDE USING btree (a WITH =)
+
+statement ok
+DELETE FROM p
+
+statement ok
+ALTER TABLE p ADD EXCLUDE USING btree (a WITH =)
+
+statement error 23P01 conflicting key value violates exclusion constraint "p1_a_excl"
+INSERT INTO p VALUES (1), (1)
+
+statement ok
+CREATE TABLE p2 (a int)
+
+statement ok
+CREATE INDEX p2_plain ON p2 (a)
+
+statement ok
+INSERT INTO p2 VALUES (11), (11)
+
+statement error 23P01 could not create exclusion constraint "p2_a_excl"
+ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+DELETE FROM p2
+
+statement ok
+ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM (10) TO (20)
+
+statement error 23P01 conflicting key value violates exclusion constraint "p2_a_excl"
+INSERT INTO p VALUES (11), (11)
+
+statement ok
+CREATE TABLE p3 (a int, CONSTRAINT own EXCLUDE USING btree (a WITH =))
+
+statement ok
+ALTER TABLE p ATTACH PARTITION p3 FOR VALUES FROM (20) TO (30)
+
+query
+SELECT i.indrelid::regclass AS rel, i.indexrelid::regclass AS index, h.inhparent::regclass AS parent, c.contype, c.conislocal, c.coninhcount
+FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
+WHERE i.indrelid IN ('p'::regclass, 'p1'::regclass, 'p2'::regclass, 'p3'::regclass) ORDER BY i.indrelid::regclass::text, i.indexrelid::regclass::text
+----
+rel:regclass | index:regclass | parent:regclass | contype:char | conislocal:bool | coninhcount:int2
+p | p_a_excl | NULL | x | t | 0
+p1 | p1_a_excl | p_a_excl | x | f | 1
+p1 | p1_plain | NULL | NULL | NULL | NULL
+p2 | p2_a_excl | p_a_excl | x | f | 1
+p2 | p2_plain | NULL | NULL | NULL | NULL
+p3 | own | p_a_excl | x | f | 1
+
+statement ok
+CREATE INDEX p_a ON ONLY p (a)
+
+statement error 55000 cannot attach index "p1_a_excl" as a partition of index "p_a"
+ALTER INDEX p_a ATTACH PARTITION p1_a_excl
+
+statement ok
+ALTER INDEX p_a ATTACH PARTITION p1_plain
+
+statement ok
+DROP TABLE p
+
+# The operators and WITHOUT OVERLAPS have to agree too.
+statement ok
+CREATE TABLE p (k int4range, v int4range) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN ('[1,2)')
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN ('[2,3)') PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE p21 PARTITION OF p2 FOR VALUES IN ('[2,3)')
+
+statement ok
+CREATE INDEX p21_plain ON p21 USING gist (k, v)
+
+statement ok
+ALTER TABLE p1 ADD CONSTRAINT ops EXCLUDE USING gist (k WITH =, v WITH =)
+
+statement ok
+ALTER TABLE p1 ADD CONSTRAINT excl EXCLUDE USING gist (k WITH =, v WITH &&) DEFERRABLE
+
+statement ok
+ALTER TABLE p ADD CONSTRAINT named EXCLUDE USING gist (k WITH =, v WITH &&)
+
+statement ok
+ALTER TABLE p ADD CONSTRAINT uo UNIQUE (k, v WITHOUT OVERLAPS)
+
+query
+SELECT i.indrelid::regclass AS rel, i.indexrelid::regclass AS index, h.inhparent::regclass AS parent, c.contype, c.conislocal, c.coninhcount
+FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
+WHERE i.indrelid IN ('p'::regclass, 'p1'::regclass, 'p2'::regclass, 'p21'::regclass) ORDER BY i.indrelid::regclass::text, i.indexrelid::regclass::text
+----
+rel:regclass | index:regclass | parent:regclass | contype:char | conislocal:bool | coninhcount:int2
+p | named | NULL | x | t | 0
+p | uo | NULL | u | t | 0
+p1 | excl | named | x | f | 1
+p1 | ops | NULL | x | t | 0
+p1 | p1_k_v_excl | uo | u | f | 1
+p2 | p2_k_v_excl | named | x | f | 1
+p2 | p2_k_v_excl1 | uo | u | f | 1
+p21 | p21_k_v_excl | p2_k_v_excl | x | f | 1
+p21 | p21_k_v_excl1 | p2_k_v_excl1 | u | f | 1
+p21 | p21_plain | NULL | NULL | NULL | NULL
+
+statement error 23P01 conflicting key value violates exclusion constraint "p21_k_v_excl"
+INSERT INTO p VALUES ('[2,3)', '[1,5)'), ('[2,3)', '[4,6)')
+
+statement ok
+ALTER TABLE p DROP CONSTRAINT uo, DROP CONSTRAINT named, ADD CONSTRAINT pk PRIMARY KEY (k, v WITHOUT OVERLAPS)
+
+query
+SELECT conrelid::regclass AS rel, conname, contype, conislocal, coninhcount FROM pg_constraint
+WHERE conrelid IN ('p'::regclass, 'p1'::regclass, 'p2'::regclass, 'p21'::regclass) ORDER BY conrelid::regclass::text, conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2
+p | p_k_not_null | n | t | 0
+p | p_v_not_null | n | t | 0
+p | pk | p | t | 0
+p1 | ops | x | t | 0
+p1 | p1_pkey | p | f | 1
+p1 | p_k_not_null | n | f | 1
+p1 | p_v_not_null | n | f | 1
+p2 | p2_pkey | p | f | 1
+p2 | p_k_not_null | n | f | 1
+p2 | p_v_not_null | n | f | 1
+p21 | p21_pkey | p | f | 1
+p21 | p_k_not_null | n | f | 1
+p21 | p_v_not_null | n | f | 1
+
+statement error 23P01 conflicting key value violates exclusion constraint "p21_pkey"
+INSERT INTO p VALUES ('[2,3)', '[1,5)'), ('[2,3)', '[4,6)')
+
+statement ok
+DROP TABLE p

@@ -18,7 +18,8 @@ pub(crate) fn slot_by_name(parent: &TableDef, part: &TableDef, slot: usize) -> O
 }
 
 /// `CompareIndexInfo`: the same access method, keys and `INCLUDE` columns (matched by name),
-/// collations, operator families, expressions, predicate, uniqueness and NULLS [NOT] DISTINCT.
+/// collations, operator families, expressions, predicate, uniqueness, NULLS [NOT] DISTINCT and
+/// exclusion operators (so a plain index never stands in for an exclusion constraint's).
 /// The sort order of the keys may differ.
 fn same_definition(ptable: &TableDef, parent: &IndexDef, ctable: &TableDef, child: &IndexDef) -> bool {
     use crate::catalog_views::{index_collations, index_opclasses};
@@ -36,6 +37,18 @@ fn same_definition(ptable: &TableDef, parent: &IndexDef, ctable: &TableDef, chil
         && parent.predicate == child.predicate
         && parent.unique == child.unique
         && parent.nulls_not_distinct == child.nulls_not_distinct
+        && exclusion(ptable, parent) == exclusion(ctable, child)
+}
+
+/// The operators of the exclusion constraint the index implements, if any, and whether it is a
+/// `WITHOUT OVERLAPS` key (a unique index in PostgreSQL, so it doesn't match an `EXCLUDE`).
+pub(crate) fn exclusion<'a>(table: &'a TableDef, idx: &IndexDef) -> Option<(bool, Vec<&'a str>)> {
+    table.constraints.iter().filter(|c| c.name == idx.name).find_map(|c| match &c.kind {
+        ConstraintKind::Exclude { elements, temporal, .. } => {
+            Some((temporal.is_some(), elements.iter().map(|(_, op)| op.as_str()).collect()))
+        }
+        _ => None,
+    })
 }
 
 /// Whether the index implements a PRIMARY KEY / UNIQUE constraint of its table.
@@ -125,6 +138,10 @@ pub(crate) fn ensure_indexes(
     link_by_name(txn.catalog_mut(), part, &links);
     for (_, name) in &built {
         crate::ddl::validate_index_build(txn, &def, name, env, state)?;
+        if def.constraints.iter().any(|c| c.name == *name && matches!(c.kind, ConstraintKind::Exclude { .. })) {
+            let def = txn.catalog().table_by_oid(part).cloned().ok_or_else(|| SqlError::internal("partition vanished"))?;
+            crate::row_checks::check_constraint(txn, &def, name, env, state)?;
+        }
     }
     if key.is_some() && !built.is_empty() {
         let built: Vec<Oid> = built.into_iter().map(|(oid, _)| oid).collect();
