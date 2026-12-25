@@ -123,6 +123,7 @@ mod nulls_order;
 mod numeric_fidelity;
 mod object_ddl;
 mod on_conflict;
+mod on_conflict_triggers;
 mod partition_pruning_oracle;
 mod partitioning;
 mod pg_depend;

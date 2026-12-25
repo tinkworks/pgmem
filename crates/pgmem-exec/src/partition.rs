@@ -1211,7 +1211,17 @@ pub(crate) fn exec_insert(
         binder.rls_unsupported(root, "INSERT ... ON CONFLICT DO UPDATE")?;
     }
     let columns = full.as_ref().map_or_else(Vec::new, |p| p.returning_cols.clone());
+    // The columns ON CONFLICT DO UPDATE sets: it fires the UPDATE triggers too.
+    let set_columns: Option<Vec<String>> = match &i.on_conflict {
+        Some(ir::OnConflict { action: ir::ConflictAction::Update { assignments, .. }, .. }) => {
+            Some(assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| c.first().cloned())).collect())
+        }
+        _ => None,
+    };
     crate::triggers::root_statement(txn, root, Event::Insert, TriggerTiming::Before, None, env, state)?;
+    if set_columns.is_some() {
+        crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, set_columns.as_deref(), env, state)?;
+    }
     let rows = crate::dml::insert_preview(&plan, txn, params, env, state)?;
     {
         // The partitioned table's policies check the rows (the partitions' own do not apply).
@@ -1240,6 +1250,9 @@ pub(crate) fn exec_insert(
         let on_conflict = i.on_conflict.clone();
         let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
         results.push(r);
+    }
+    if set_columns.is_some() {
+        crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::After, set_columns.as_deref(), env, state)?;
     }
     crate::triggers::root_statement(txn, root, Event::Insert, TriggerTiming::After, None, env, state)?;
     Ok(combine(results, "INSERT", columns))
