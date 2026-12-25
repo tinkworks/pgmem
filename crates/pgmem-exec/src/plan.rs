@@ -141,6 +141,44 @@ pub struct SubscriptPart {
     pub range: bool,
 }
 
+impl SubscriptPart {
+    fn bounds(&self) -> impl Iterator<Item = &Expr> {
+        self.lower.iter().chain(&self.upper)
+    }
+
+    pub fn try_map(self, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<SubscriptPart> {
+        Ok(SubscriptPart { lower: self.lower.map(&mut *f).transpose()?, upper: self.upper.map(&mut *f).transpose()?, range: self.range })
+    }
+}
+
+/// One step into the value an [`Expr::Store`] changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoreStep {
+    /// Field `idx` of a composite of type `type_oid` with `width` fields; a NULL composite
+    /// becomes a row of NULLs first, as in Postgres.
+    Field {
+        idx: usize,
+        type_oid: u32,
+        width: usize,
+    },
+    Subscripts(Vec<SubscriptPart>),
+}
+
+impl StoreStep {
+    fn bounds(&self) -> impl Iterator<Item = &Expr> {
+        let parts: &[SubscriptPart] = if let StoreStep::Subscripts(parts) = self { parts } else { &[] };
+        parts.iter().flat_map(SubscriptPart::bounds)
+    }
+
+    /// Applies `f` to the subscripts.
+    pub fn try_map(self, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<StoreStep> {
+        Ok(match self {
+            StoreStep::Subscripts(parts) => StoreStep::Subscripts(parts.into_iter().map(|p| p.try_map(f)).collect::<SqlResult<_>>()?),
+            field @ StoreStep::Field { .. } => field,
+        })
+    }
+}
+
 /// [`Expr::Grouping`]'s `col` when the grouping-set index is the value of its one argument
 /// (an outer reference to the grouped row, from a subquery) rather than a column of the row.
 pub const GROUPING_SET_ARG: usize = usize::MAX - 1;
@@ -251,14 +289,12 @@ pub enum Expr {
         expr: Box<Expr>,
         idx: usize,
     },
-    /// The composite `expr` with field `idx` replaced by `value` (`UPDATE ... SET col.f = v`);
-    /// a NULL composite becomes a row of NULLs first, as in Postgres.
-    FieldStore {
+    /// The composite or array `expr` with what `steps` lead to replaced by `value`
+    /// (`UPDATE ... SET col.f = v`, `SET col[i].f = v`).
+    Store {
         expr: Box<Expr>,
-        idx: usize,
+        steps: Vec<StoreStep>,
         value: Box<Expr>,
-        type_oid: u32,
-        width: usize,
     },
     /// Coercion to a domain (`CoerceToDomain`): the value passes through after the domain's
     /// NOT NULL and CHECK constraints accept it.
@@ -316,8 +352,9 @@ impl Expr {
             }
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => expr.walk(f),
             Expr::Row { fields, .. } => fields.iter().for_each(|a| a.walk(f)),
-            Expr::FieldStore { expr, value, .. } => {
+            Expr::Store { expr, steps, value } => {
                 expr.walk(f);
+                steps.iter().flat_map(StoreStep::bounds).for_each(|b| b.walk(f));
                 value.walk(f);
             }
             // The CHECK expressions run against their own one-column row.
@@ -387,8 +424,9 @@ impl Expr {
             | Expr::MinMax { args, .. } => out.extend(args),
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => out.push(expr),
             Expr::Row { fields, .. } => out.extend(fields),
-            Expr::FieldStore { expr, value, .. } => {
+            Expr::Store { expr, steps, value } => {
                 out.push(expr);
+                out.extend(steps.iter().flat_map(StoreStep::bounds));
                 out.push(value);
             }
             Expr::CoerceToDomain(d) => out.push(&d.expr),
@@ -495,9 +533,11 @@ impl Expr {
             },
             Expr::Row { fields, types, type_oid } => Expr::Row { fields: vec(fields, f)?, types, type_oid },
             Expr::Field { expr, idx } => Expr::Field { expr: boxed(expr, f)?, idx },
-            Expr::FieldStore { expr, idx, value, type_oid, width } => {
-                Expr::FieldStore { expr: boxed(expr, f)?, idx, value: boxed(value, f)?, type_oid, width }
-            }
+            Expr::Store { expr, steps, value } => Expr::Store {
+                expr: boxed(expr, f)?,
+                steps: steps.into_iter().map(|s| s.try_map(&mut |e| e.transform(f))).collect::<SqlResult<_>>()?,
+                value: boxed(value, f)?,
+            },
             Expr::CoerceToDomain(mut d) => {
                 d.expr = d.expr.transform(f)?;
                 Expr::CoerceToDomain(d)

@@ -1,0 +1,37 @@
+# Every system relation has a row type and an array type over it (#286)
+query
+SELECT n.nspname, count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typtype = 'c' AND n.nspname IN ('pg_catalog', 'information_schema') GROUP BY 1 ORDER BY 1
+----
+nspname:name | count:int8
+information_schema | 69
+pg_catalog | 144
+
+query
+SELECT t.typname, a.typname AS array_type, a.typcategory, t.typcategory AS category FROM pg_type t JOIN pg_type a ON a.oid = t.typarray AND a.typelem = t.oid WHERE t.typname IN ('pg_class', 'pg_stat_progress_analyze', 'administrable_role_authorizations', 'tables') ORDER BY 1
+----
+typname:name | array_type:name | typcategory:char | category:char
+administrable_role_authorizations | _administrable_role_authorizations | A | C
+pg_class | _pg_class | A | C
+pg_stat_progress_analyze | _pg_stat_progress_analyze | A | C
+tables | _tables | A | C
+
+query
+SELECT 'information_schema.administrable_role_authorizations'::regtype::text AS a, 'pg_stat_progress_analyze'::regtype::text AS b, '_pg_stat_progress_analyze'::regtype::text AS c
+----
+a:text | b:text | c:text
+information_schema.administrable_role_authorizations | pg_stat_progress_analyze | pg_stat_progress_analyze[]
+
+query
+SELECT count(*) FROM pg_class c LEFT JOIN pg_type t ON t.oid = c.reltype AND t.typname = c.relname AND t.typrelid = c.oid WHERE c.relkind IN ('r', 'v') AND c.relnamespace IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) AND t.oid IS NULL
+----
+count:int8
+0
+
+query
+SELECT (NULL::pg_tables).tablename, (NULL::pg_stat_progress_analyze).pid
+----
+tablename:name | pid:int4
+NULL | NULL
+
+statement error 2BP01 cannot drop type pg_tables because view pg_tables requires it
+DROP TYPE pg_tables

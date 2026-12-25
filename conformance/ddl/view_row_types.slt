@@ -1,0 +1,205 @@
+# A view's row type used by other objects (#286): as a column type, in arrays, domains and
+# composite types; DROP VIEW sees them, and CREATE OR REPLACE VIEW extends stored values
+statement ok
+CREATE VIEW v1 AS SELECT 1 AS a, 'x'::text AS b
+
+statement ok
+CREATE TABLE t (id int, v v1, w v1[])
+
+statement ok
+INSERT INTO t VALUES (1, ROW(5, 'q'), ARRAY[ROW(1, 'a')::v1])
+
+query
+SELECT v, w, (v).a, (w[1]).b FROM t
+----
+v:v1 | w:_v1 | a:int4 | b:text
+(5,q) | {"(1,a)"} | 5 | a
+
+query
+SELECT v1, pg_typeof(v1) FROM v1
+----
+v1:v1 | pg_typeof:regtype
+(1,x) | v1
+
+query
+SELECT typname, typelem::regtype::text, typarray::regtype::text, typrelid::regclass::text FROM pg_type WHERE typname IN ('v1', '_v1') ORDER BY 1
+----
+typname:name | typelem:text | typarray:text | typrelid:text
+_v1 | v1 | - | -
+v1 | - | v1[] | v1
+
+query
+SELECT '(1,z)'::v1, 'v1'::regtype::text AS r, '_v1'::regtype::text AS a
+----
+v1:v1 | r:text | a:text
+(1,z) | v1 | v1[]
+
+statement error 2BP01 cannot drop view v1 because other objects depend on it
+DROP VIEW v1
+
+statement ok
+CREATE DOMAIN dv AS v1
+
+statement ok
+CREATE TYPE cv AS (x v1)
+
+statement ok
+ALTER VIEW v1 RENAME TO v2
+
+query
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+format_type:text
+integer
+v2
+v2[]
+
+statement ok
+CREATE OR REPLACE VIEW v2 AS SELECT 1 AS a, 'x'::text AS b, 3 AS c
+
+statement ok
+INSERT INTO t VALUES (2, ROW(1, 'b', 3), NULL)
+
+query
+SELECT id, v, w, (v).c, row_to_json(v)::text AS j FROM t ORDER BY id
+----
+id:int4 | v:v1 | w:_v1 | c:int4 | j:text
+1 | (5,q,) | {"(1,a,)"} | NULL | {"a":5,"b":"q","c":null}
+2 | (1,b,3) | NULL | 3 | {"a":1,"b":"b","c":3}
+
+statement ok
+CREATE SCHEMA s9
+
+statement ok
+ALTER VIEW v2 SET SCHEMA s9
+
+query
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+format_type:text
+integer
+s9.v2
+s9.v2[]
+
+statement ok
+DROP VIEW s9.v2 CASCADE
+
+query
+SELECT * FROM t ORDER BY id
+----
+id:int4
+1
+2
+
+query
+SELECT typname FROM pg_type WHERE typname IN ('v2', '_v2', 'dv', 'cv') ORDER BY 1
+----
+typname:name
+cv
+
+# A row type cannot hold itself
+statement ok
+CREATE VIEW vc AS SELECT 1 AS a
+
+statement error 42P16 composite type vc cannot be made a member of itself
+CREATE OR REPLACE VIEW vc AS SELECT 1 AS a, NULL::vc AS b
+
+statement ok
+CREATE TABLE tt (v vc)
+
+statement error 42P16 composite type vc cannot be made a member of itself
+CREATE OR REPLACE VIEW vc AS SELECT 1 AS a, v FROM tt
+
+# DROP and ALTER TYPE on a view's row type
+statement error 2BP01 cannot drop type vc because view vc requires it
+DROP TYPE vc
+
+statement error 2BP01 cannot drop type vc[] because type vc requires it
+DROP TYPE _vc
+
+statement error 42809 vc is a table's row type
+ALTER TYPE vc RENAME TO foo
+
+statement error 42809 "vc" is not a composite type
+ALTER TYPE vc ADD ATTRIBUTE z int
+
+# Views dropped together do not block each other
+statement ok
+CREATE VIEW va AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW vb AS SELECT a FROM va
+
+statement error 2BP01 cannot drop view va because other objects depend on it
+DROP VIEW va
+
+statement ok
+DROP VIEW va, vb
+
+# A materialized view read by a view
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW vm AS SELECT a FROM mv
+
+statement error 2BP01 cannot drop materialized view mv because other objects depend on it
+DROP MATERIALIZED VIEW mv
+
+statement ok
+DROP MATERIALIZED VIEW mv CASCADE
+
+query
+SELECT count(*) FROM pg_class WHERE relname IN ('mv', 'vm')
+----
+count:int8
+0
+
+# System views
+statement ok
+CREATE TABLE zz (x pg_tables, y information_schema.tables[])
+
+query
+SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'zz'::regclass AND attnum > 0 ORDER BY attnum
+----
+format_type:text
+pg_tables
+information_schema.tables[]
+
+# regclass finds a composite type's relation
+statement ok
+CREATE TYPE ca AS (x int)
+
+query
+SELECT 'ca'::regclass::text, 'ca'::regclass::oid = (SELECT typrelid FROM pg_type WHERE typname = 'ca') AS same
+----
+text:text | same:bool
+ca | t
+
+# ALTER VIEW ... OWNER TO rewrites the ACL, also for a role of the same transaction
+statement ok
+CREATE VIEW owned AS SELECT 1 AS a
+
+statement ok
+BEGIN
+
+statement ok
+CREATE ROLE view_row_types_owner
+
+statement ok
+CREATE ROLE view_row_types_reader
+
+statement ok
+GRANT SELECT ON owned TO view_row_types_reader
+
+statement ok
+ALTER VIEW owned OWNER TO view_row_types_owner
+
+query
+SELECT relacl::text, pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'owned'
+----
+relacl:text | pg_get_userbyid:name
+{view_row_types_owner=arwdDxtm/view_row_types_owner,view_row_types_reader=r/view_row_types_owner} | view_row_types_owner
+
+statement ok
+ROLLBACK
