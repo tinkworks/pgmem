@@ -6,8 +6,19 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
+  - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
+  - `ALTER MATERIALIZED VIEW` takes `SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION`, `CLUSTER ON` and `SET WITHOUT CLUSTER`. `SET STATISTICS DEFAULT` is accepted.
+  - `CREATE TABLE (LIKE ... INCLUDING STATISTICS)` and `INCLUDING ALL` copy extended statistics objects, with their comments under `INCLUDING COMMENTS`.
+
 ### Fixed
 
+- `CLUSTER table [USING index]` marks the index (`pg_index.indisclustered`), those of the partitions for a partitioned table, and fails as in PostgreSQL for a missing or unsuitable index, a table never clustered, another kind of relation, or without the `MAINTAIN` privilege; it only checked that the table exists (#195). The rows keep their order. `CLUSTER ON` refuses an index whose access method cannot cluster.
+- `SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, `CLUSTER ON`, `SET [UN]LOGGED`, identity and `ALTER CONSTRAINT` actions work next to any other action of an `ALTER TABLE`; that was a syntax error (#195). The actions run in PostgreSQL's order, not the one written: drops, type changes, new columns, constraints, then the rest.
+- An `ALTER TABLE` action that does not apply to a view, materialized view, sequence or index fails with 42809 `ALTER action ... cannot be performed on relation "..."` (#195). `ADD COLUMN`, `DROP COLUMN` and others changed a materialized view.
+- `pg_attribute` names and types the plain columns of an index that also has expressions; they were `expr` of type `text`. The warning for a statistics target above 10000 has SQLSTATE 22023.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
   - `MERGE INTO parent` matches, updates and deletes the children's rows, under each child's constraints, generated columns and row triggers. It saw only the parent's own rows, so it inserted rows a child already had. `MERGE INTO ONLY` leaves the children out.
   - `UPDATE` and `DELETE` through an updatable view of a parent reach its children, unless the view reads `FROM ONLY`.

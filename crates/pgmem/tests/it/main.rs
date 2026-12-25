@@ -15,6 +15,7 @@ mod aggregates;
 mod alter_column_notnull;
 mod alter_table;
 mod alter_table_attrs;
+mod alter_table_combined;
 mod arithmetic;
 mod array;
 mod array_agg_unnest;

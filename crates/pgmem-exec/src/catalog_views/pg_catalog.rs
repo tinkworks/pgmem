@@ -681,6 +681,7 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
         row
     };
+    let stattarget = s.columns().iter().position(|(n, _)| n == "attstattarget");
     let local = s.columns().iter().position(|(n, _)| n == "attislocal");
     let inhcount = s.columns().iter().position(|(n, _)| n == "attinhcount");
     for t in m.tables() {
@@ -718,7 +719,13 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         }
     }
     for (t, idx) in m.indexes() {
-        rows.extend(Model::index_atts(t, idx).iter().map(|a| att_row(&s, idx.oid, a)));
+        rows.extend(Model::index_atts(t, idx).iter().map(|a| {
+            let mut row = att_row(&s, idx.oid, a);
+            if let (Some(i), Some(Some(target))) = (stattarget, idx.stattargets.get(a.attnum - 1)) {
+                row[i] = Value::Int2(*target);
+            }
+            row
+        }));
     }
     Ok(rows)
 }

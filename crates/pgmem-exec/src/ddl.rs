@@ -185,7 +185,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, inherit }) = bind::bind_create_table(binder, ct, state, true)?
+            let Some(CreateTablePlan { mut table, sequences, comments, statistics, inherit }) =
+                bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
                 return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
@@ -210,6 +211,9 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             cat.create_table(table)?;
             cat.set_partition_key(oid, key);
             crate::inherit::apply_plan(cat, oid, inherit);
+            for (def, comment) in &statistics {
+                crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env)?;
+            }
             txn.created_table(oid);
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
@@ -282,30 +286,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateIndex(ci) => crate::partition_index::create_index(ci, txn, binder, env, state),
         Statement::Reindex(r) => crate::reindex::reindex(r, txn, env, state),
         Statement::AttachIndexPartition { index, partition } => crate::partition_index::attach_index(index, partition, txn),
-        Statement::AlterTable(at) => {
-            let name = at.name.base().to_owned();
-            let current = match txn.catalog().lookup_relation(&at.name)? {
-                Some(Relation::Table(t)) => t.qualified(),
-                Some(r) => {
-                    return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a table (it is a {})", r.kind_name())));
-                }
-                None if at.if_exists => return Ok(notice("ALTER TABLE", format!("relation \"{name}\" does not exist, skipping"))),
-                None => return Err(SqlError::undefined_table(&at.name.to_string())),
-            };
-            let mut current = current;
-            let mut notices = Vec::new();
-            for action in &at.actions {
-                // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
-                let owned =
-                    matches!(action, ir::AlterTableAction::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
-                let table = current.clone();
-                current = crate::inherit::alter(txn, &current, action, at.only, env, state)?;
-                if let (Some(owned), ir::AlterTableAction::DropColumn { name, cascade, .. }) = (owned, action) {
-                    crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, &mut notices)?;
-                }
-            }
-            Ok(QueryResult { tag: "ALTER TABLE".into(), notices, ..Default::default() })
-        }
+        Statement::AlterTable(at) => crate::alter_table::alter_table(at, txn, env, state),
+        Statement::Cluster { table, index } => crate::cluster::cluster(table, index.as_deref(), txn),
         Statement::CreateType(ct) => crate::typeddl::create_type(ct, txn, binder),
         Statement::CreateDomain(cd) => crate::typeddl::create_domain(cd, txn, binder),
         Statement::AlterType(at) => crate::typeddl::alter_type(at, txn, binder, env, state),

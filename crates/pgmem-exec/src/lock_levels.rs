@@ -186,6 +186,11 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
         }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::Cluster { table, .. } => {
+            if let Some(def) = table_of(catalog, table) {
+                table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
+            }
+        }
         // Parse analysis of a view's query locks the relations it reads.
         Statement::CreateView(cv) if !cv.materialized => {
             for n in crate::views::referenced_relations(&cv.query) {

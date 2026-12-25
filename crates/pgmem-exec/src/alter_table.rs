@@ -1,0 +1,280 @@
+//! `ALTER {TABLE | INDEX | VIEW | MATERIALIZED VIEW} name action [, ...]`: which relation kinds
+//! an action applies to (`ATSimplePermissions`), the order actions run in (`AlterTablePass`) and
+//! the actions on indexes. What each action does to a table is in `ddl` and `ddl_attrs`.
+
+use crate::catalog_views::index_column_names;
+use crate::eval::StatementState;
+use crate::session::{Notice, QueryResult, SessionEnv};
+use pgmem_catalog::{Catalog, IndexDef, QualName, Relation};
+use pgmem_ir::{self as ir, AlterTableAction as A, ObjectType, StatisticsColumn, TableConstraintKind as K};
+use pgmem_storage::Txn;
+use pgmem_types::{SqlError, SqlResult, code};
+
+pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let tag = crate::reloptions::alter_tag(at.object);
+    let name = at.name.base();
+    let Some(rel) = txn.catalog().lookup_relation(&at.name)? else {
+        if !at.if_exists {
+            return Err(SqlError::undefined_table(&at.name.to_string()));
+        }
+        let message = format!("relation \"{name}\" does not exist, skipping");
+        let notices = vec![Notice { severity: "NOTICE", code: "00000", message }];
+        return Ok(QueryResult { tag: tag.to_owned(), notices, ..Default::default() });
+    };
+    let kind = RelKind::of(txn.catalog(), &rel);
+    let expected = match at.object {
+        ObjectType::Index => Some(("an index", matches!(kind, RelKind::Index | RelKind::PartitionedIndex))),
+        ObjectType::View => Some(("a view", kind == RelKind::View)),
+        ObjectType::MaterializedView => Some(("a materialized view", kind == RelKind::MatView)),
+        _ => None,
+    };
+    if let Some((what, false)) = expected {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not {what}")));
+    }
+    for action in &at.actions {
+        kind.check(rel.name(), action)?;
+    }
+    let mut actions: Vec<&A> = at.actions.iter().collect();
+    actions.sort_by_key(|a| pass(a));
+    let mut notices = Vec::new();
+    match &rel {
+        Relation::Table(t) => {
+            let mut current = t.qualified();
+            for action in actions {
+                // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
+                let owned = matches!(action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
+                let table = current.clone();
+                current = crate::inherit::alter(txn, &current, action, at.only, env, state)?;
+                if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, action) {
+                    crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, &mut notices)?;
+                }
+            }
+        }
+        _ => {
+            for action in actions {
+                match (action, &rel) {
+                    (A::RelOptions { reset, options }, _) => {
+                        crate::reloptions::alter_relation(at.object, &at.name, false, *reset, options, txn)?;
+                    }
+                    (A::SetStatistics { column, target }, Relation::Index { index, .. }) => {
+                        let target = statistics_target(*target, state)?;
+                        set_index_statistics(txn, index.oid, column, target, !at.only)?;
+                    }
+                    (A::SetDefault { .. } | A::DropDefault { .. }, Relation::View(_)) => {
+                        return Err(SqlError::feature_not_supported("column defaults of a view are not supported by pgmem"));
+                    }
+                    _ => {
+                        let kind = rel.kind_name();
+                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a table (it is a {kind})")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(QueryResult { tag: tag.to_owned(), notices, ..Default::default() })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RelKind {
+    Table,
+    PartitionedTable,
+    View,
+    MatView,
+    Sequence,
+    Index,
+    PartitionedIndex,
+}
+
+impl RelKind {
+    fn of(catalog: &Catalog, rel: &Relation) -> RelKind {
+        match rel {
+            Relation::Table(t) if t.matview.is_some() => RelKind::MatView,
+            Relation::Table(t) if catalog.is_partitioned(t.oid) => RelKind::PartitionedTable,
+            Relation::Table(_) => RelKind::Table,
+            Relation::View(_) => RelKind::View,
+            Relation::Sequence(_) => RelKind::Sequence,
+            Relation::Index { table, .. } => {
+                let partitioned = catalog.table_q(table).is_some_and(|t| catalog.is_partitioned(t.oid));
+                if partitioned { RelKind::PartitionedIndex } else { RelKind::Index }
+            }
+        }
+    }
+
+    /// `errdetail_relkind_not_supported`'s name for the kind.
+    fn plural(self) -> &'static str {
+        match self {
+            RelKind::Table => "tables",
+            RelKind::PartitionedTable => "partitioned tables",
+            RelKind::View => "views",
+            RelKind::MatView => "materialized views",
+            RelKind::Sequence => "sequences",
+            RelKind::Index => "indexes",
+            RelKind::PartitionedIndex => "partitioned indexes",
+        }
+    }
+
+    /// Whether PostgreSQL has `action` for this kind of relation (`ATPrepCmd`'s
+    /// `ATSimplePermissions` masks). The errors of ATTACH / DETACH PARTITION on a plain table
+    /// come from `partition`.
+    fn allows(self, action: &A) -> bool {
+        use RelKind as R;
+        match action {
+            // Statements of their own, or allowed for every kind.
+            A::RenameTable { .. } | A::RenameColumn { .. } | A::RenameConstraint { .. } | A::OwnerTo(_) => true,
+            A::SetDefault { .. } | A::DropDefault { .. } | A::AddIdentity { .. } | A::SetIdentity { .. } | A::DropIdentity { .. } => {
+                matches!(self, R::Table | R::PartitionedTable | R::View)
+            }
+            A::SetStatistics { .. } => matches!(self, R::Table | R::PartitionedTable | R::MatView | R::Index | R::PartitionedIndex),
+            A::SetStorage { .. } | A::SetCompression { .. } | A::ReplicaIdentity { .. } | A::ClusterOn(_) => {
+                matches!(self, R::Table | R::PartitionedTable | R::MatView)
+            }
+            A::SetUnlogged(_) => matches!(self, R::Table | R::Sequence),
+            A::RelOptions { .. } => !matches!(self, R::Sequence | R::PartitionedIndex),
+            _ => matches!(self, R::Table | R::PartitionedTable),
+        }
+    }
+
+    fn check(self, name: &str, action: &A) -> SqlResult<()> {
+        if self.allows(action) {
+            return Ok(());
+        }
+        let message = format!("ALTER action {} cannot be performed on relation \"{name}\"", action_name(action));
+        Err(SqlError::new(code::WRONG_OBJECT_TYPE, message).with_detail(format!("This operation is not supported for {}.", self.plural())))
+    }
+}
+
+/// `alter_table_type_to_string`.
+fn action_name(action: &A) -> &'static str {
+    match action {
+        A::AddColumn { .. } => "ADD COLUMN",
+        A::DropColumn { .. } => "DROP COLUMN",
+        A::SetDefault { .. } | A::DropDefault { .. } => "ALTER COLUMN ... SET DEFAULT",
+        A::SetNotNull { .. } => "ALTER COLUMN ... SET NOT NULL",
+        A::DropNotNull { .. } => "ALTER COLUMN ... DROP NOT NULL",
+        A::SetExpression { .. } => "ALTER COLUMN ... SET EXPRESSION",
+        A::DropExpression { .. } => "ALTER COLUMN ... DROP EXPRESSION",
+        A::SetStatistics { .. } => "ALTER COLUMN ... SET STATISTICS",
+        A::SetStorage { .. } => "ALTER COLUMN ... SET STORAGE",
+        A::SetCompression { .. } => "ALTER COLUMN ... SET COMPRESSION",
+        A::AlterType { .. } => "ALTER COLUMN ... SET DATA TYPE",
+        A::AddIdentity { .. } => "ALTER COLUMN ... ADD IDENTITY",
+        A::SetIdentity { .. } => "ALTER COLUMN ... SET",
+        A::DropIdentity { .. } => "ALTER COLUMN ... DROP IDENTITY",
+        A::AddConstraint(_) => "ADD CONSTRAINT",
+        A::AlterConstraint { .. } => "ALTER CONSTRAINT",
+        A::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
+        A::DropConstraint { .. } => "DROP CONSTRAINT",
+        A::OwnerTo(_) => "OWNER TO",
+        A::ClusterOn(Some(_)) => "CLUSTER ON",
+        A::ClusterOn(None) => "SET WITHOUT CLUSTER",
+        A::SetUnlogged(false) => "SET LOGGED",
+        A::SetUnlogged(true) => "SET UNLOGGED",
+        A::RelOptions { reset: false, .. } => "SET",
+        A::RelOptions { reset: true, .. } => "RESET",
+        A::EnableTrigger { name, mode } => match (mode, name) {
+            ('D', None) => "DISABLE TRIGGER ALL",
+            ('D', Some(_)) => "DISABLE TRIGGER",
+            ('R', _) => "ENABLE REPLICA TRIGGER",
+            ('A', _) => "ENABLE ALWAYS TRIGGER",
+            (_, None) => "ENABLE TRIGGER ALL",
+            (_, Some(_)) => "ENABLE TRIGGER",
+        },
+        A::Inherit(_) => "INHERIT",
+        A::NoInherit(_) => "NO INHERIT",
+        A::ReplicaIdentity { .. } => "REPLICA IDENTITY",
+        A::RowSecurity(true) => "ENABLE ROW SECURITY",
+        A::RowSecurity(false) => "DISABLE ROW SECURITY",
+        A::ForceRowSecurity(true) => "FORCE ROW SECURITY",
+        A::ForceRowSecurity(false) => "NO FORCE ROW SECURITY",
+        A::AttachPartition { .. } => "ATTACH PARTITION",
+        A::DetachPartition { .. } => "DETACH PARTITION",
+        A::RenameTable { .. } | A::RenameColumn { .. } | A::RenameConstraint { .. } => "RENAME",
+    }
+}
+
+/// The pass an action runs in (`AlterTablePass`): whatever their order in the statement, drops
+/// come first, then type changes, new columns, constraints, and the attribute actions last.
+fn pass(action: &A) -> u8 {
+    match action {
+        A::DropColumn { .. }
+        | A::DropDefault { .. }
+        | A::DropNotNull { .. }
+        | A::DropExpression { .. }
+        | A::DropIdentity { .. }
+        | A::DropConstraint { .. } => 0,
+        A::AlterType { .. } => 1,
+        A::AddColumn { .. } => 2,
+        A::SetExpression { .. } => 3,
+        A::AddConstraint(c) => match c.kind {
+            K::Check(_) | K::NotNull(_) => 4,
+            K::ForeignKey { .. } => 7,
+            _ => 6,
+        },
+        A::SetNotNull { .. } => 5,
+        A::SetDefault { .. } | A::AddIdentity { .. } => 7,
+        _ => 8,
+    }
+}
+
+/// A `SET STATISTICS` target as stored: None for the default (-1), at most 10000.
+pub(crate) fn statistics_target(target: i64, state: &StatementState) -> SqlResult<Option<i16>> {
+    const MAX: i16 = 10_000;
+    if target == -1 {
+        return Ok(None);
+    }
+    if target < 0 {
+        return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("statistics target {target} is too low")));
+    }
+    Ok(Some(i16::try_from(target).ok().filter(|t| *t <= MAX).unwrap_or_else(|| {
+        state.notices.borrow_mut().push(Notice {
+            severity: "WARNING",
+            code: code::INVALID_PARAMETER_VALUE,
+            message: format!("lowering statistics target to {MAX}"),
+        });
+        MAX
+    })))
+}
+
+/// `ALTER INDEX ... SET STATISTICS`, which only expression columns take; a partitioned index's
+/// partitions get it too.
+fn set_index_statistics(txn: &mut Txn, index: u32, column: &StatisticsColumn, target: Option<i16>, recurse: bool) -> SqlResult<()> {
+    let Some(Relation::Index { table, index }) = txn.catalog().relation_by_oid(index) else {
+        return Err(SqlError::internal("index disappeared"));
+    };
+    let mut def = txn.catalog().table_q(&table).map(|t| (**t).clone()).ok_or_else(|| SqlError::undefined_table(&table.name))?;
+    let names = index_column_names(&def, &index);
+    let slot = index_column(&index, &names, column)?;
+    let unsupported = |what: &str| {
+        SqlError::feature_not_supported(format!("cannot alter statistics on {what} column \"{}\" of index \"{}\"", names[slot], index.name))
+    };
+    match index.key_attnums(&def).get(slot) {
+        None => return Err(unsupported("included")),
+        Some(0) => {}
+        Some(_) => return Err(unsupported("non-expression").with_hint("Alter statistics on table column instead.")),
+    }
+    for i in def.indexes.iter_mut().filter(|i| i.oid == index.oid) {
+        i.stattargets.resize(names.len(), None);
+        i.stattargets[slot] = target;
+    }
+    replace(txn, &table, def);
+    if recurse {
+        for child in txn.catalog().index_children(index.oid) {
+            set_index_statistics(txn, child, column, target, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn index_column(index: &IndexDef, names: &[String], column: &StatisticsColumn) -> SqlResult<usize> {
+    let (slot, shown) = match column {
+        StatisticsColumn::Name(n) => (names.iter().position(|c| c == n), format!("\"{n}\"")),
+        StatisticsColumn::Number(n) => {
+            (usize::try_from(*n).ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < names.len()), format!("number {n}"))
+        }
+    };
+    slot.ok_or_else(|| SqlError::undefined_column(&format!("{shown} of relation \"{}\"", index.name)))
+}
+
+fn replace(txn: &mut Txn, name: &QualName, def: pgmem_catalog::TableDef) {
+    txn.catalog_mut().replace_table(name, def);
+}

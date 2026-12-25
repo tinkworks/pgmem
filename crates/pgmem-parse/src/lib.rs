@@ -1532,14 +1532,18 @@ fn precheck_column_attrs(original: &str, sql: &str) -> SqlResult<()> {
         tokens.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_) | Token::EOF)).map(|(i, _)| i).collect();
     let positions = Positions::new(original, sql);
     for k in 0..sig.len() {
-        if inline_column_attr_site(&tokens, &sig, k).is_none() {
-            continue;
-        }
+        let Some((_, is_storage, _)) = inline_column_attr_site(&tokens, &sig, k) else { continue };
         let Some(&next) = sig.get(k + 1) else {
             return Err(SqlError::syntax("syntax error at end of input"));
         };
         let valid = matches!(&tokens[next], Token::Word(w) if w.quote_style.is_some() || !colid_rejected(&w.value));
-        if !valid {
+        // STORAGE comes before COMPRESSION, each at most once: a repeated or misplaced one is
+        // the error, not the option before it.
+        let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+        let misplaced =
+            sig.get(k + 2).copied().filter(|&t| valid && (word(&tokens[t], "STORAGE") || (word(&tokens[t], "COMPRESSION") && !is_storage)));
+        if !valid || misplaced.is_some() {
+            let next = misplaced.unwrap_or(next);
             let e = SqlError::syntax(format!("syntax error at or near \"{}\"", tokens[next]));
             let e = match positions.at(with_loc[next].span.start) {
                 Some(p) => e.with_position(p),
@@ -2074,6 +2078,13 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
     }
     if let Some(e) = lexer_error(&text, sql, positions) {
         return e;
+    }
+    if text.contains(utility::COLUMN_NUMBER_RANGE) {
+        let e = SqlError::new(code::INVALID_PARAMETER_VALUE, utility::COLUMN_NUMBER_RANGE);
+        return match error_location(&text).and_then(|at| positions.at(at)) {
+            Some(p) => e.with_position(p),
+            None => e,
+        };
     }
     // sqlparser's own MERGE checks: `UPDATE is not allowed in a NOT MATCHED merge clause`.
     if let Some((what, _)) = text.split_once(" is not allowed in a ")

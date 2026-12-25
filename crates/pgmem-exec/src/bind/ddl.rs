@@ -89,6 +89,8 @@ pub struct CreateTablePlan {
     pub sequences: Vec<SequenceDef>,
     /// Column comments copied by `LIKE ... INCLUDING COMMENTS`: (column, text).
     pub comments: Vec<(String, String)>,
+    /// Statistics objects copied by `LIKE ... INCLUDING STATISTICS`.
+    pub statistics: Vec<super::like::ClonedStatistics>,
     /// `INHERITS` parents and what the table inherits; `NO INHERIT` constraints.
     pub inherit: crate::inherit::InheritPlan,
 }
@@ -458,7 +460,7 @@ pub fn bind_create_table(
     if !table.has_toast_relation {
         table.toast_reloptions.clear();
     }
-    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, inherit }))
+    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, statistics: likes.statistics, inherit }))
 }
 
 /// Functions whose result is not immutable: a generation expression may not call them.
@@ -760,6 +762,7 @@ pub fn add_constraint(
                 nulls_not_distinct,
                 predicate: None,
                 clustered: false,
+                stattargets: Vec::new(),
                 replica: false,
                 reloptions: crate::reloptions::create(crate::reloptions::Target::Index(Some("btree")), reloptions)?,
                 valid: true,
@@ -1074,6 +1077,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             nulls_not_distinct: ci.nulls_not_distinct,
             predicate: ci.predicate.clone(),
             clustered: false,
+            stattargets: Vec::new(),
             replica: false,
             reloptions,
             valid: true,
@@ -1544,6 +1548,11 @@ pub fn bind_alter_table(
                 def.toast_reloptions.clear();
             }
             update_index_collations(b, &mut def, slot)?;
+            // Postgres rebuilds the column's indexes from their definitions, which do not
+            // include statistics targets.
+            for i in def.indexes.iter_mut().filter(|i| index_uses(i, slot, column)) {
+                i.stattargets.clear();
+            }
             let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 Validation::None
             } else {
@@ -1826,6 +1835,7 @@ fn add_exclusion(
         nulls_not_distinct: false,
         predicate: predicate.clone(),
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         reloptions: index_reloptions,
         valid: true,

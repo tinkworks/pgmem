@@ -39,6 +39,11 @@ pub struct VirtualTable {
     pub rows: VirtualRows,
 }
 
+/// The names of an index's columns (`attname` of its `pg_attribute` rows), INCLUDE ones last.
+pub(crate) fn index_column_names(table: &pgmem_catalog::TableDef, index: &pgmem_catalog::IndexDef) -> Vec<String> {
+    Model::index_atts(table, index).into_iter().map(|a| a.name).collect()
+}
+
 /// A relation's columns with the value each takes when a row doesn't set it.
 pub struct Spec(Vec<(String, Type, Value)>);
 
