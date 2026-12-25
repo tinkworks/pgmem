@@ -167,9 +167,7 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
     let role = crate::roles::current_role(env);
     let cat = txn.catalog_mut();
     cat.put_statistics(StatisticsDef { oid, name, schema, table: table.oid, columns, exprs, kinds, target: None });
-    if role != env.user {
-        cat.set_owner(oid, Some(&role));
-    }
+    cat.set_owner(oid, Some(&role));
     Ok(done(tag))
 }
 

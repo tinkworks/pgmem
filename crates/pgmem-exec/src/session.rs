@@ -1027,7 +1027,7 @@ impl Session {
                 .with_bound_params(bound)
                 .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),
         };
-        binder.set_rls(crate::rls::RlsUser::from_env(&env));
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
@@ -1045,7 +1045,7 @@ impl Session {
         for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
             txn.lock_relation(oid, mode)?;
         }
-        // New objects: their owner (when not the session user) and default privileges.
+        // New objects: their owner and default privileges.
         crate::roles::record_new_relation(stmt, &catalog, txn, &env);
         record_new_owner(stmt, &catalog, txn, &env);
         if let Statement::CreateTable(ct) = stmt
@@ -1872,7 +1872,7 @@ fn ensure_temp_schema(txn: &mut Txn, temp: &str, user: &str) {
 
 /// A new type, domain or extension is owned by the role that creates it; types get its default
 /// privileges.
-fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
+pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut Txn, env: &SessionEnv) {
     let name = match stmt {
         Statement::CreateType(ct) => &ct.name,
         Statement::CreateDomain(cd) => &cd.name,
@@ -1894,8 +1894,8 @@ fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog, txn: &mut
     }
 }
 
-/// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created with the new
-/// schema as the only search path entry, as Postgres does.
+/// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
+/// owner, with the new schema first in the search path, as Postgres does.
 fn create_schema_with_elements(
     cs: &ir::CreateSchema,
     txn: &mut Txn,
@@ -1910,11 +1910,19 @@ fn create_schema_with_elements(
     }
     crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Schema(schema.clone()), None, 'n');
     let mut ctx = pgmem_types::context::current();
-    ctx.search_path.entries = vec![schema];
+    let mut env = env.clone();
+    if let Some(owner) = txn.catalog().schema(&schema).map(|s| s.owner.clone()) {
+        env.security_definer = Some(owner.clone());
+        ctx.search_path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &owner);
+        ctx.search_path.user = owner;
+    }
+    let env = &env;
+    ctx.search_path.entries.insert(0, schema);
     let _g = pgmem_types::context::enter(ctx);
     for element in &cs.elements {
         let catalog = Arc::new(txn.catalog().clone());
         let binder = Binder::new(&catalog, &[]);
+        crate::roles::check_statement(element, &catalog, env, &[])?;
         crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
         crate::roles::record_new_relation(element, &catalog, txn, env);
     }

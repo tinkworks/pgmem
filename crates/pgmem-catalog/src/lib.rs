@@ -812,7 +812,7 @@ pub struct Catalog {
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
     db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
-    /// Object owners other than the bootstrap superuser, by OID.
+    /// The owners of created objects, by OID.
     owners: BTreeMap<Oid, String>,
     /// Installed extensions (plpgsql is implicit).
     extensions: BTreeMap<String, ExtensionDef>,

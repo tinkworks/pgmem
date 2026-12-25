@@ -1,6 +1,6 @@
 //! Roles (`pg_authid`), memberships (`pg_auth_members`), privileges (the `*acl` columns) and
-//! object owners. The session user is the bootstrap superuser and owns objects with no
-//! recorded owner.
+//! object owners. A login name without a role row is the bootstrap superuser. Every created
+//! object has its owner recorded; the ones without are builtin.
 
 use crate::{Catalog, Oid};
 use std::collections::BTreeMap;
@@ -469,7 +469,7 @@ impl Catalog {
         }
     }
 
-    /// The recorded owner of an object (None: the bootstrap superuser).
+    /// The recorded owner of an object (None: a builtin one, the bootstrap superuser's).
     pub fn owner(&self, oid: Oid) -> Option<&str> {
         self.owners.get(&oid).map(String::as_str)
     }

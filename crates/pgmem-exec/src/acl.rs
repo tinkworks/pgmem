@@ -69,7 +69,9 @@ fn items(v: &Value) -> SqlResult<Vec<AclItem>> {
 pub fn explode(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut rows = Vec::new();
     for item in items(&a[0])? {
-        let oid = |name: &str| Value::Oid(role_oid(ctx, name).or_else(|| name.parse().ok()).unwrap_or(0));
+        // A name without a role is the bootstrap superuser's, seen from another role's session.
+        let bootstrap = |name: &str| if name.is_empty() { 0 } else { crate::catalog_views::SUPERUSER_OID };
+        let oid = |name: &str| Value::Oid(role_oid(ctx, name).or_else(|| name.parse().ok()).unwrap_or_else(|| bootstrap(name)));
         for (letter, name) in NAMES.iter().filter(|(c, _)| item.privileges.contains(c)) {
             rows.push(vec![
                 oid(item.grantor.as_deref().unwrap_or("")),

@@ -50,9 +50,15 @@ fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<St
 pub fn is_superuser(catalog: &Catalog, env: &SessionEnv, role: &str) -> bool {
     match catalog.role(role) {
         Some(r) => r.superuser,
-        // The bootstrap session user is superuser even before a role row exists for it.
-        None => role == env.user,
+        // The bootstrap superuser has no role row: it is the session user, or the owner of the
+        // SECURITY DEFINER function a session of another role runs.
+        None => role == env.user || (env.security_definer.as_deref() == Some(role) && is_bootstrap(catalog, role)),
     }
+}
+
+/// Whether `role`, which exists, is the bootstrap superuser: a login name without a role row.
+pub(crate) fn is_bootstrap(catalog: &Catalog, role: &str) -> bool {
+    catalog.role(role).is_none() && crate::catalog_views::predefined_role(role).is_none()
 }
 
 /// The existing schemas `role` may not use (none for superusers).
@@ -151,13 +157,16 @@ fn letters(privs: Option<&[String]>, object: &GrantObject, sequence: bool) -> Sq
     }
 }
 
-/// The role that owns `object`: a column's is its relation's, the database's the session user.
+/// The role that owns `object`: a column's is its relation's. The database is the bootstrap
+/// superuser's; in a session of another role that has no name, so `pg_database_owner`, which
+/// has no members, stands for it.
 fn object_owner(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> String {
     match object {
         GrantObject::Relation(o) | GrantObject::Function(o) | GrantObject::Column(o, _) => owner_of(catalog, env, *o),
         GrantObject::Type(o) => type_owner(catalog, env, *o),
         GrantObject::Schema(s) => catalog.schema(s).map_or_else(|| env.user.clone(), |sc| sc.owner.clone()),
-        GrantObject::Database => env.user.clone(),
+        GrantObject::Database if is_superuser(catalog, env, &env.user) => env.user.clone(),
+        GrantObject::Database => "pg_database_owner".to_owned(),
     }
 }
 
@@ -266,7 +275,7 @@ fn column_granted(catalog: &Catalog, role: &str, rel: Oid, attnum: i16, p: char)
     catalog.grants().iter().any(|g| g.object == object && (g.grantee.is_empty() || roles.contains(&g.grantee)) && g.privileges.contains(&p))
 }
 
-/// The owner of an object (the session user when none is recorded).
+/// The owner of an object (the session user for builtin ones, which have none recorded).
 pub fn owner_of(catalog: &Catalog, env: &SessionEnv, oid: Oid) -> String {
     catalog.owner(oid).map_or_else(|| env.user.clone(), str::to_owned)
 }
@@ -955,19 +964,18 @@ pub(crate) fn apply_defaults(txn: &mut Txn, env: &SessionEnv, object: &GrantObje
     txn.catalog_mut().set_acl(object, &owner, merged.items);
 }
 
-/// Records that the current role owns the object `oid` it just created (the session user, the
-/// implicit owner, is not recorded).
+/// Records that the current role owns the object `oid` it just created. The session user is
+/// recorded too: another login must not take the object for its own.
 pub(crate) fn own_new(txn: &mut Txn, env: &SessionEnv, oid: Oid) {
     let role = current_role(env);
-    if role != env.user {
-        txn.catalog_mut().set_owner(oid, Some(&role));
-    }
+    txn.catalog_mut().set_owner(oid, Some(&role));
 }
 
 /// The owner and default privileges of the relation `stmt` created and of the sequences created
 /// with it (`before`: the catalog without them).
 pub(crate) fn record_new_relation(stmt: &ir::Statement, before: &Catalog, txn: &mut Txn, env: &SessionEnv) {
     let (name, kind) = match stmt {
+        ir::Statement::AlterTable(at) => return record_new_sequences(&at.name, before, txn, env),
         ir::Statement::CreateTable(ct) => (&ct.name, 'r'),
         ir::Statement::CreateView(cv) => (&cv.name, 'r'),
         ir::Statement::CreateSequence(cs) => (&cs.name, 'S'),
@@ -989,6 +997,32 @@ pub(crate) fn record_new_relation(stmt: &ir::Statement, before: &Catalog, txn: &
     }
 }
 
+/// The owner and default privileges of the sequences ALTER TABLE made for `table`: they belong
+/// to the table's owner.
+fn record_new_sequences(table: &ir::ObjectName, before: &Catalog, txn: &mut Txn, env: &SessionEnv) {
+    let Ok(Some(Relation::Table(t))) = before.lookup_relation(table) else { return };
+    let Some(t) = txn.catalog().table_by_oid(t.oid) else { return };
+    let owner = owner_of(txn.catalog(), env, t.oid);
+    let sequences: Vec<(Oid, String)> = txn.catalog().owned_sequences(t).map(|q| (q.oid, q.schema.clone())).collect();
+    for (oid, schema) in sequences {
+        if before.relation_by_oid(oid).is_none() {
+            txn.catalog_mut().set_owner(oid, Some(&owner));
+            apply_defaults(txn, env, &GrantObject::Relation(oid), Some(&schema), 'S');
+        }
+    }
+}
+
+/// `DROP OWNED` and `REASSIGN OWNED` refuse the roles initdb made (`IsPinnedObject`).
+fn refuse_pinned(catalog: &Catalog, role: &str, what: &str) -> SqlResult<()> {
+    if catalog.role(role).is_some() {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        code::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot {what} objects owned by role {role} because they are required by the database system"),
+    ))
+}
+
 /// `DROP OWNED`: revokes what the roles were granted and drops what they own; types and schemas
 /// other objects depend on only with CASCADE.
 pub(crate) fn drop_owned(
@@ -1002,6 +1036,7 @@ pub(crate) fn drop_owned(
     let catalog = txn.catalog().clone();
     let roles: Vec<String> = roles.iter().map(|r| resolve_role(&catalog, env, r)).collect::<SqlResult<_>>()?;
     for r in &roles {
+        refuse_pinned(&catalog, r, "drop")?;
         let cat = txn.catalog_mut();
         cat.revoke_all_from(r);
         cat.drop_default_privileges_of(r);
@@ -1061,6 +1096,7 @@ pub(crate) fn reassign_owned(roles: &[String], to: &str, txn: &mut Txn, env: &Se
     let to = resolve_role(&catalog, env, to)?;
     for r in roles {
         let r = resolve_role(&catalog, env, r)?;
+        refuse_pinned(&catalog, &r, "reassign ownership of")?;
         for oid in catalog.owned_by(&r) {
             change_owner(txn, env, oid, &to);
         }
@@ -1084,13 +1120,12 @@ pub(crate) fn set_owner(txn: &mut Txn, env: &SessionEnv, oid: Oid, owner: &str) 
     Ok(())
 }
 
-/// Records the new owner of `oid` (the session user is the implicit owner), which takes the old
-/// one's place in the ACLs of the object, its columns and its row type.
+/// Records the new owner of `oid`, which takes the old one's place in the ACLs of the object, its columns and its row type.
 fn change_owner(txn: &mut Txn, env: &SessionEnv, oid: Oid, owner: &str) {
     let old = owner_of(txn.catalog(), env, oid);
     let row_type = crate::catalog_views::rowtype_oid_of(oid);
     let cat = txn.catalog_mut();
-    cat.set_owner(oid, (owner != env.user).then_some(owner));
+    cat.set_owner(oid, Some(owner));
     let on = |object: &GrantObject| match object {
         GrantObject::Relation(o) | GrantObject::Column(o, _) | GrantObject::Function(o) => *o == oid,
         GrantObject::Type(o) => *o == oid || *o == row_type,
