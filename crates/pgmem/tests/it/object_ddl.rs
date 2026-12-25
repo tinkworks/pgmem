@@ -648,3 +648,59 @@ fn dropping_schemas_lists_only_outside_users_of_a_collation() {
         [["0"]]
     );
 }
+
+/// A partition's index goes with the partitioned table's index, which is the one listed.
+#[test]
+fn dropping_a_collation_takes_partitioned_indexes_with_their_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und', deterministic = false);
+         CREATE TABLE pt (a text, b int, c int) PARTITION BY LIST (b);
+         CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1) PARTITION BY LIST (c);
+         CREATE TABLE pt11 PARTITION OF pt1 FOR VALUES IN (1);
+         CREATE TABLE pt2 PARTITION OF pt FOR VALUES IN (2);
+         CREATE INDEX pti ON pt (a COLLATE s.ci);
+         CREATE INDEX own ON pt2 (lower(a) COLLATE s.ci)",
+    )
+    .expect("setup");
+    let users = "index pti depends on collation s.ci\nindex own depends on collation s.ci";
+    let e = expect_code(c.batch_execute("DROP COLLATION s.ci"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(format!("collation s.ci depends on schema s\n{users}").as_str()));
+    let left = "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1";
+    for drop in ["DROP COLLATION s.ci CASCADE", "DROP SCHEMA s CASCADE"] {
+        c.batch_execute(&format!("BEGIN; {drop}")).expect(drop);
+        assert_eq!(rows(&mut c, left), [["pt"], ["pt1"], ["pt11"], ["pt2"]], "{drop}");
+        c.batch_execute("INSERT INTO pt VALUES ('x', 1, 1), ('x', 2, 1); ROLLBACK").expect("the partitions still work");
+    }
+}
+
+/// What uses several of a schema's objects is listed once.
+#[test]
+fn dropping_a_schema_lists_each_user_once() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und');
+         CREATE TABLE s.t (a text COLLATE s.ci);
+         CREATE VIEW w AS SELECT a FROM s.t",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    assert_eq!(
+        detail_and_hint(&e).0,
+        Some("collation s.ci depends on schema s\ntable s.t depends on schema s\nview w depends on table s.t")
+    );
+    c.batch_execute(
+        "CREATE COLLATION s.late (provider = icu, locale = 'und');
+         CREATE TABLE o (a text);
+         CREATE INDEX oi ON o (a COLLATE s.ci, (a || a) COLLATE s.late)",
+    )
+    .expect("an index with two of the schema's collations");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    let detail = detail_and_hint(&e).0.unwrap_or_default();
+    assert_eq!(detail.matches("index oi").count(), 1, "{detail}");
+    assert!(detail.ends_with("collation s.late depends on schema s\nindex oi depends on collation s.late"), "{detail}");
+}

@@ -928,7 +928,12 @@ pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv,
     walk.dependents(Addr(class, object, 0));
     let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
     let describe = |a: Addr| describe_object(&m, a.0, a.1, a.2).unwrap_or_default();
-    let shown = walk.found.iter().rev().filter(|f| !f.silent && !whole(f.object));
+    // A partition's index or constraint goes silently with the parent's, when that is dropped too.
+    let with_parent = |a: Addr| {
+        let mut parents = walk.edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
+        parents.any(|p| walk.found.iter().any(|f| f.object == p))
+    };
+    let shown = walk.found.iter().rev().filter(|f| !f.silent && !whole(f.object) && !with_parent(f.object));
     shown
         .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
         .collect()

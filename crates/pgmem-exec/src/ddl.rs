@@ -1442,7 +1442,11 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
     for (oid, member) in schema_members(cat, schema).into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];
         lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
-        lines.extend(outside_users(cat, env, schema, oid, dropping).iter().map(crate::catalog_views::Dependent::line));
+        let mut users = outside_users(cat, env, schema, oid, dropping);
+        // A column has its relation's OID, which stands for the relation in `seen`.
+        users.retain(|u| u.sub != 0 || !seen.contains(&u.oid));
+        seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
+        lines.extend(users.iter().map(crate::catalog_views::Dependent::line));
         groups.push(lines);
     }
     groups.into_iter().rev().flatten().collect()
