@@ -46,11 +46,7 @@ impl Triggers {
         let routed = state.routed_leaf.take() == Some(table.oid);
         let stmt = |when| if routed { Vec::new() } else { triggers::load(txn, table, event, when, false, updated, env) };
         Triggers {
-            before_row: if state.before_rows_fired.take() {
-                Vec::new()
-            } else {
-                triggers::load(txn, table, event, TriggerTiming::Before, true, updated, env)
-            },
+            before_row: triggers::load(txn, table, event, TriggerTiming::Before, true, updated, env),
             after_row: Rc::new(triggers::load(txn, table, event, TriggerTiming::After, true, updated, env)),
             before_stmt: stmt(TriggerTiming::Before),
             after_stmt: stmt(TriggerTiming::After),
@@ -969,7 +965,9 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
     let ck = Checks { env, state };
     let written: Vec<(Option<&Row>, &Row)> =
         inserted_rows.iter().map(|r| (None, r)).chain(old_versions.iter().map(Some).zip(&updated_new)).collect();
-    check_foreign_keys(&table, &written, txn, None, ck)?;
+    if !crate::partition::postpone_foreign_keys(&table, &inserted_rows, state) {
+        check_foreign_keys(&table, &written, txn, None, ck)?;
+    }
     referential_actions(txn, &table, &old_versions, &updated_new, false, 0, ck)?;
     let after = changed_rows.iter().map(|new| (Some(new), None));
     triggers::after_rows(&trig.after_row, &table, Event::Insert, after, trig.routed, txn, env, state)?;
@@ -1079,10 +1077,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             let is_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
             if !was_self_modified && is_self_modified {
-                return Err(SqlError::new(
-                    code::TRIGGERED_DATA_CHANGE_VIOLATION,
-                    "tuple to be updated was already modified by an operation triggered by the current command",
-                ));
+                return Err(modified_by_trigger("updated"));
             }
             apply_generated(&plan.rules, &mut new_row, &ctx)?;
             // A row whose new partition key belongs to another partition: moved there when the
@@ -1093,22 +1088,26 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
                 // A moved row is checked like the UPDATE's other new rows.
                 crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
-                // It is deleted here, with this partition's BEFORE DELETE triggers, and inserted
-                // there, with that one's BEFORE INSERT triggers.
+                // It is deleted here, with this partition's DELETE triggers, and inserted there, with
+                // that one's INSERT triggers.
+                let modified = || ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
                 let before_delete = before_delete
                     .get_or_insert_with(|| triggers::load(ctx.txn, &table, Event::Delete, TriggerTiming::Before, true, None, env));
-                if !before_delete.is_empty()
-                    && triggers::fire_row(before_delete, &table, Event::Delete, None, Some(&old), &mut Exec::Read(&ctx))?.is_none()
-                {
-                    continue;
+                if !before_delete.is_empty() {
+                    if modified() {
+                        return Err(modified_by_trigger("updated"));
+                    }
+                    if triggers::fire_row(before_delete, &table, Event::Delete, None, Some(&old), &mut Exec::Read(&ctx))?.is_none() {
+                        continue;
+                    }
                 }
-                let root = state.moved_rows.borrow().as_ref().map_or(0, |m| m.root);
-                let to = crate::partition::place_moved(root, &table, &new_row, &ctx)?;
+                if modified() {
+                    return Err(modified_by_trigger("deleted"));
+                }
                 let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
                 let (pos, stayed) = (returning_rows.len(), changes.len());
-                if let Some(moved) = state.moved_rows.borrow_mut().as_mut() {
-                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, to, from, pos, stayed });
-                }
+                let moved = crate::eval::MovedRow { leaf: Arc::clone(&table), id, old, new: new_row, from, pos, stayed };
+                crate::partition::move_or_queue(moved, &ctx)?;
                 continue;
             }
             crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
@@ -1159,6 +1158,15 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     triggers::after_rows(&trig.after_row, &table, Event::Update, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
+}
+
+/// A BEFORE trigger changed or deleted the row that the statement is about to change.
+fn modified_by_trigger(verb: &str) -> SqlError {
+    SqlError::new(
+        code::TRIGGERED_DATA_CHANGE_VIOLATION,
+        format!("tuple to be {verb} was already modified by an operation triggered by the current command"),
+    )
+    .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
 }
 
 /// Drops the target rows `lock_row` said to skip (this transaction already replaced or

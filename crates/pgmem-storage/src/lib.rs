@@ -760,6 +760,16 @@ impl Txn {
     /// copy replaces this transaction's state on its next change ([`Txn::settle`]), which
     /// is sound because a transaction cannot change while it is borrowed for reading.
     pub fn with_side<R>(&self, f: impl FnOnce(&mut Txn) -> SqlResult<R>) -> SqlResult<R> {
+        self.on_side(false, f)
+    }
+
+    /// [`Txn::with_side`] for the statement's own row changes: a copy made here records them, so
+    /// the statement can still be undone and rerun ([`Txn::undo_statement`]).
+    pub fn with_statement_side<R>(&self, f: impl FnOnce(&mut Txn) -> SqlResult<R>) -> SqlResult<R> {
+        self.on_side(true, f)
+    }
+
+    fn on_side<R>(&self, undoable: bool, f: impl FnOnce(&mut Txn) -> SqlResult<R>) -> SqlResult<R> {
         let mut side = self.side.try_borrow_mut().map_err(|_| SqlError::internal("nested write in a function call"))?;
         let fork = side.get_or_insert_with(|| {
             Box::new(Txn {
@@ -770,7 +780,7 @@ impl Txn {
                 held_rows: std::cell::RefCell::new(Vec::new()),
                 claims: std::cell::RefCell::new(Vec::new()),
                 wait: self.wait,
-                stmt_undo: None,
+                stmt_undo: (undoable && self.stmt_undo.is_some()).then(Vec::new),
                 stmt_dirty: false,
                 stmt_claims: 0,
                 undone: Arc::clone(&self.undone),
@@ -861,13 +871,16 @@ impl Txn {
         Ok(())
     }
 
-    /// Takes over the changes functions made through [`Txn::with_side`].
-    fn settle(&mut self) {
+    /// Takes over the changes made through [`Txn::with_side`] and [`Txn::with_statement_side`].
+    pub fn settle(&mut self) {
         let Some(mut fork) = self.side.get_mut().take() else { return };
-        // Functions' writes replace the changes wholesale: the statement can no longer be
-        // undone row by row.
-        self.stmt_dirty = true;
         fork.settle();
+        match (&mut self.stmt_undo, fork.stmt_undo.take()) {
+            (Some(log), Some(mut more)) if !fork.stmt_dirty => log.append(&mut more),
+            // Functions' writes replace the changes wholesale: the statement can no longer be
+            // undone row by row.
+            _ => self.stmt_dirty = true,
+        }
         self.changes = std::mem::take(&mut fork.changes);
         self.catalog = fork.catalog.take();
         self.catalog_base_version = fork.catalog_base_version;

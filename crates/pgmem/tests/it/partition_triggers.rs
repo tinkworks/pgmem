@@ -1,6 +1,7 @@
 //! Triggers on partitioned tables and TRUNCATE triggers: the error details and notices, which
 //! `conformance/ddl/partition_triggers.slt` (firing order, results) does not record.
 
+use crate::row_lock_waits::{ints, spawn};
 use crate::support::{RawConn, expect_code, message, setup, texts};
 
 fn detail(e: &postgres::Error) -> Option<String> {
@@ -72,4 +73,51 @@ fn truncate_reaches_referencing_tables_and_fires_triggers() {
     let r = raw.query("TRUNCATE r CASCADE");
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.notices, ["truncate cascades to table \"s\"", "BEFORE TRUNCATE r1", "AFTER TRUNCATE r1", "AFTER TRUNCATE s"]);
+}
+
+#[test]
+fn before_delete_trigger_may_not_change_the_moving_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int, v text) PARTITION BY LIST (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         INSERT INTO p VALUES (1, 'a');
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE p1 SET v = 'x'; RETURN OLD; END $$;
+         CREATE TRIGGER t BEFORE DELETE ON p1 FOR EACH ROW EXECUTE FUNCTION f()",
+    )
+    .expect("schema");
+    let e = expect_code(c.batch_execute("UPDATE p SET id = 2"), "27000");
+    assert_eq!(message(&e), "tuple to be deleted was already modified by an operation triggered by the current command");
+    assert_eq!(
+        hint(&e).as_deref(),
+        Some("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
+    );
+    assert_eq!(texts(&mut c, "SELECT tableoid::regclass::text, v FROM p"), [[Some("p1".to_owned()), Some("a".to_owned())]]);
+}
+
+/// The UPDATE has moved a row, past a BEFORE INSERT trigger, when it meets a row that a concurrent
+/// transaction changed: it still goes on with that row's new version.
+#[test]
+fn an_update_that_moved_rows_waits_for_a_concurrent_change() {
+    let (db, mut a) = setup();
+    a.batch_execute(
+        "CREATE TABLE p (id int, n int) PARTITION BY LIST (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3);
+         INSERT INTO p VALUES (1, 1), (2, 2);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           NEW.n := NEW.n + (SELECT count(*) FROM p3) * 1000; RETURN NEW; END $$;
+         CREATE TRIGGER t BEFORE INSERT ON p3 FOR EACH ROW EXECUTE FUNCTION f()",
+    )
+    .expect("schema");
+    let b = db.connect();
+    a.batch_execute("BEGIN; UPDATE p2 SET n = 20").expect("A");
+    let w = spawn(b, "UPDATE p SET id = CASE id WHEN 1 THEN 3 ELSE id END, n = n + 100 RETURNING n");
+    w.assert_waiting(&db);
+    a.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![101, 120]));
+    w.join();
+    assert_eq!(ints(&mut a, "SELECT n FROM p ORDER BY id"), [120, 101]);
 }
