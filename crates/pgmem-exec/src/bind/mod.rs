@@ -336,12 +336,18 @@ impl<'l> Ctx<'l> {
     }
 }
 
-/// The scope columns of the function items of a query, by the address of their call in it.
+/// The scope columns of the function items of a query, by the address of their call in it, and the
+/// fields each `(expr).*` stands for, by the address of the expression.
 pub type FunctionItems = std::collections::HashMap<usize, Vec<ScopeCol>>;
 
 /// The key of `call` in [`FunctionItems`].
 pub fn function_item_key(call: &pgmem_ir::FunctionCall) -> usize {
     std::ptr::from_ref(call) as usize
+}
+
+/// The key of the `expr` of `(expr).*` in [`FunctionItems`].
+pub fn expr_key(expr: &pgmem_ir::Expr) -> usize {
+    std::ptr::from_ref(expr) as usize
 }
 
 /// Statement-wide binder state.

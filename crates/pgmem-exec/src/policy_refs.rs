@@ -288,7 +288,14 @@ impl Walk<'_> {
         if let ir::Distinct::On(on) = &mut sel.distinct {
             on.iter_mut().for_each(|e| self.expr(e, &levels));
         }
-        sel.selection.iter_mut().chain(&mut sel.group_by).chain(&mut sel.having).for_each(|e| self.expr(e, &levels));
+        sel.selection.iter_mut().chain(&mut sel.having).for_each(|e| self.expr(e, &levels));
+        for e in &mut sel.group_by {
+            // A bare output name comes before a column of an outer query, not before one of FROM.
+            let own = |c: &String| levels.last().is_some_and(|items| items.iter().any(|i| i.cols.iter().any(|(n, _)| n == c)));
+            if !matches!(e, ir::Expr::Column(parts) if matches!(parts.as_slice(), [c] if out.names.contains(c) && !own(c))) {
+                self.expr(e, &levels);
+            }
+        }
         sel.windows.iter_mut().for_each(|w| self.window(&mut w.spec, &levels));
         for o in order_by {
             // A bare output name comes before an input column.

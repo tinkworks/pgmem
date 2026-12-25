@@ -19,10 +19,11 @@ pub mod routines;
 
 use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
-use pgmem_types::{Type, Value, text};
+use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
+use pgmem_types::{SqlResult, Type, Value, code, text};
 
-pub use depend::{describe_object_fn, identify_object_as_address_srf, identify_object_srf};
 pub(crate) use depend::{columns_seen, matview_reads_column, policy_reads_column, type_name_text, view_reads_column};
+pub use depend::{describe_object_fn, identify_object_as_address_srf, identify_object_srf};
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
@@ -134,6 +135,35 @@ pub fn lookup(schema: &str, name: &str) -> Option<VirtualTable> {
         columns: Spec::parse(d.spec).columns(),
         rows: VirtualRows { rows: d.rows, fixed: d.fixed, keyed: d.keyed },
     })
+}
+
+/// What a relation name in FROM means.
+pub(crate) enum FromRelation {
+    /// A virtual relation of this schema.
+    System(&'static str),
+    User(Relation),
+}
+
+/// Finds the relation `name` in FROM names, when it isn't a CTE.
+pub(crate) fn from_relation(catalog: &Catalog, name: &pgmem_ir::ObjectName) -> SqlResult<Option<FromRelation>> {
+    match name.schema() {
+        Some("pg_catalog") => return Ok(Some(FromRelation::System("pg_catalog"))),
+        Some("information_schema") => return Ok(Some(FromRelation::System("information_schema"))),
+        _ => {}
+    }
+    // A policy's subqueries read the relations resolved when it was created.
+    if let Some(r) = catalog.pinned_relation(name) {
+        return Ok(Some(FromRelation::User(r)));
+    }
+    // The search path puts pg_catalog's (virtual) relations first unless it is listed later.
+    let found = catalog.resolve(name, |schema, n| {
+        if schema == PG_CATALOG {
+            lookup(PG_CATALOG, n).map(|_| FromRelation::System(PG_CATALOG))
+        } else {
+            catalog.relation(schema, n).map(FromRelation::User)
+        }
+    });
+    found.or_else(|e| if e.code == code::INVALID_SCHEMA_NAME { Ok(None) } else { Err(e) })
 }
 
 /// A virtual relation by name in `pg_catalog` (what an unqualified catalog name resolves to)

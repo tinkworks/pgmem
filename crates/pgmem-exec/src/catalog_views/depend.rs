@@ -9,8 +9,8 @@ use super::model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
     TRIGGER_CLASS_OID, attrdef_oid, rowtype_array_oid, rowtype_oid, rowtype_relid,
 };
-use super::{Spec, ch, name, oid, snapshot, txt};
-use crate::bind::{Binder, FunctionItems, Scope, ScopeCol, function_item_key, output_name};
+use super::{FromRelation, Spec, ch, name, oid, snapshot, txt};
+use crate::bind::{Binder, FunctionItems, Scope, ScopeCol, expr_key, function_item_key, output_name};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
@@ -121,6 +121,15 @@ struct Analyzer<'a> {
     function_items: OnceCell<FunctionItems>,
 }
 
+/// The columns of a CTE: its column list may be shorter than its query's columns.
+fn listed(mut names: Vec<String>, columns: &[String]) -> Vec<String> {
+    for (n, c) in names.iter_mut().zip(columns) {
+        n.clone_from(c);
+    }
+    names.extend(columns.iter().skip(names.len()).cloned());
+    names
+}
+
 fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
     f.args.iter().filter(|a| a.mode.is_input()).collect()
 }
@@ -135,11 +144,10 @@ impl<'a> Analyzer<'a> {
         if let Some(w) = &q.with {
             for c in &w.ctes {
                 if w.recursive {
-                    let cols = if c.columns.is_empty() { self.seed_names(&c.query, outer) } else { c.columns.clone() };
+                    let cols = listed(self.seed_names(&c.query, outer), &c.columns);
                     self.ctes.push((c.name.clone(), cols));
                 }
-                let names = self.query(&c.query, outer);
-                let cols = if c.columns.is_empty() { names } else { c.columns.clone() };
+                let cols = listed(self.query(&c.query, outer), &c.columns);
                 if w.recursive {
                     self.ctes.pop();
                 }
@@ -195,7 +203,7 @@ impl<'a> Analyzer<'a> {
         }
         let mut levels = outer.to_vec();
         levels.push(items.clone());
-        let mut names = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for p in &sel.projection {
             match p {
                 ir::SelectItem::Expr { expr, alias } => {
@@ -222,11 +230,20 @@ impl<'a> Analyzer<'a> {
                         && let Some(it) = self.item_named(&levels, parts)
                     {
                         names.extend(self.all_columns(it));
+                    } else if let Some(fields) = self.bound_columns().get(&expr_key(e)) {
+                        names.extend(fields.iter().map(|c| c.name.clone()));
                     }
                 }
             }
         }
-        let mut exprs: Vec<&ir::Expr> = sel.selection.iter().chain(sel.group_by.iter()).chain(sel.having.iter()).collect();
+        let mut exprs: Vec<&ir::Expr> = sel.selection.iter().chain(sel.having.iter()).collect();
+        // A bare name in GROUP BY is a column of FROM, then an output column, then one of an outer query.
+        let is_input = |c: &String| levels.last().is_some_and(|items| items.iter().any(|i| i.cols.iter().any(|x| x.name == *c)));
+        exprs.extend(
+            sel.group_by
+                .iter()
+                .filter(|e| !matches!(e, ir::Expr::Column(parts) if matches!(parts.as_slice(), [c] if names.contains(c) && !is_input(c)))),
+        );
         // A bare name in ORDER BY or DISTINCT ON is an output column first.
         let is_output = |e: &ir::Expr| matches!(e, ir::Expr::Column(parts) if matches!(parts.as_slice(), [c] if names.contains(c)));
         if let ir::Distinct::On(on) = &sel.distinct {
@@ -270,7 +287,18 @@ impl<'a> Analyzer<'a> {
                     items.push(Item { alias: alias_name, rel: None, cols });
                     return;
                 }
-                let Some(rel) = self.catalog.find_relation(name).ok().flatten() else { return };
+                let rel = match crate::catalog_views::from_relation(self.catalog, name) {
+                    Ok(Some(FromRelation::User(rel))) => rel,
+                    // Its columns hide those of outer queries; nothing depends on them.
+                    Ok(Some(FromRelation::System(schema))) => {
+                        let columns = crate::catalog_views::lookup(schema, name.base()).map(|v| v.columns).unwrap_or_default();
+                        let mut cols: Vec<ItemColumn> = columns.iter().map(|(c, _)| ItemColumn::new(c, None)).collect();
+                        rename(&mut cols, alias.as_ref());
+                        items.push(Item { alias: alias_name, rel: None, cols });
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
+                };
                 let column = |i: usize| Some((rel.oid(), attnum(i)));
                 // Columns are only ever added at the end; the view knows none added since.
                 let seen = self.seen.iter().find(|(o, _)| *o == rel.oid()).map_or(usize::MAX, |(_, n)| *n);
@@ -351,6 +379,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// What the binder recorded for the query analyzed.
+    fn bound_columns(&self) -> &FunctionItems {
+        self.function_items.get_or_init(|| self.root.map(|q| Binder::new(self.catalog, &[]).function_items(q)).unwrap_or_default())
+    }
+
     /// The output columns of a function item, as the binder has them. `levels` ends with the items
     /// before it.
     fn function_columns(
@@ -361,8 +394,7 @@ impl<'a> Analyzer<'a> {
         levels: &[Vec<Item>],
     ) -> Vec<ItemColumn> {
         let binder = || Binder::new(self.catalog, &[]);
-        let items = self.function_items.get_or_init(|| self.root.map(|q| binder().function_items(q)).unwrap_or_default());
-        let bound = items.get(&function_item_key(call)).cloned().or_else(|| {
+        let bound = self.bound_columns().get(&function_item_key(call)).cloned().or_else(|| {
             // Not reached when the whole query was bound: only the scopes known here.
             let mut scopes: Vec<Scope> = levels.iter().map(|items| self.binder_scope(items)).collect();
             let left = scopes.pop().unwrap_or_default();

@@ -242,6 +242,77 @@ fn a_subquerys_output_columns_hide_the_outer_tables() {
     assert_eq!(e.as_db_error().expect("db error").detail(), Some("materialized view m_unnest depends on column pairs of table o"));
 }
 
+// The system catalogs, `(row).*` and a CTE with a short column list have columns of their own too.
+#[test]
+fn a_subquerys_system_relations_hide_the_outer_tables() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE pair AS (l int, r int);
+         CREATE TABLE o (id int, tbl text, p pair, table_name text, relname text, nspname text, renamed text, l int, w int, g int);
+         INSERT INTO o VALUES (1, 'o', '(3,4)', 'x', 'x', 'x', 'x', 9, 9, 9);
+         CREATE MATERIALIZED VIEW m_information AS
+           SELECT id, (SELECT count(*) FROM information_schema.columns WHERE table_name = o.tbl) AS n FROM o;
+         CREATE VIEW v_information AS
+           SELECT id, (SELECT count(*) FROM information_schema.columns WHERE table_name = o.tbl) AS n FROM o;
+         CREATE MATERIALIZED VIEW m_class AS SELECT id, (SELECT count(*) FROM pg_class WHERE relname = o.tbl) AS n FROM o;
+         CREATE MATERIALIZED VIEW m_qualified AS
+           SELECT id, (SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = 'public') AS n FROM o;
+         CREATE MATERIALIZED VIEW m_alias AS
+           SELECT id, (SELECT count(*) FROM pg_namespace AS s (a, renamed) WHERE renamed = 'public') AS n FROM o;
+         CREATE MATERIALIZED VIEW m_fields AS SELECT id, (SELECT max(l) FROM (SELECT (o.p).*) q) AS n FROM o;
+         CREATE MATERIALIZED VIEW m_cte AS SELECT id, (WITH q (a) AS (SELECT 1, 2 AS w) SELECT w FROM q) AS n FROM o;
+         ALTER TABLE o DROP COLUMN table_name, DROP COLUMN relname, DROP COLUMN nspname, DROP COLUMN renamed, DROP COLUMN l,
+           DROP COLUMN w;",
+    )
+    .expect("no view reads these columns of o");
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT m_class.n::text, m_qualified.n::text, m_alias.n::text, m_fields.n::text, m_cte.n::text
+             FROM m_class, m_qualified, m_alias, m_fields, m_cte"
+        ),
+        [[some("1"), some("1"), some("1"), some("3"), some("2")]]
+    );
+    // The other side of the comparison is a column of the table.
+    let e = expect_code(c.batch_execute("ALTER TABLE o DROP COLUMN tbl"), "2BP01");
+    assert_eq!(
+        e.as_db_error().expect("db error").detail(),
+        Some(
+            "materialized view m_information depends on column tbl of table o\n\
+             view v_information depends on column tbl of table o\n\
+             materialized view m_class depends on column tbl of table o"
+        )
+    );
+}
+
+// A bare name in GROUP BY is a column of the query's own FROM, then an output column, and only then a
+// column of an outer query.
+#[test]
+fn group_by_an_output_name_an_outer_table_has() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE o (id int, k int);
+         CREATE TABLE i (a int, b int);
+         INSERT INTO o VALUES (1, 7);
+         INSERT INTO i VALUES (1, 1), (2, 1), (3, 2);
+         CREATE MATERIALIZED VIEW m AS
+           SELECT id, (SELECT string_agg(q.k || ':' || q.n, ',' ORDER BY q.k) FROM (SELECT b + 10 AS k, count(*) AS n FROM i GROUP BY k) q) AS t
+           FROM o;
+         CREATE MATERIALIZED VIEW m_nested AS SELECT id, ARRAY(SELECT b * 2 AS k FROM i GROUP BY k ORDER BY k)::text AS t FROM o;",
+    )
+    .expect("setup");
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(texts(&mut c, "SELECT m.t, m_nested.t FROM m, m_nested"), [[some("11:2,12:1"), some("{2,4}")]]);
+    // A column of FROM comes before the output column.
+    assert_eq!(texts(&mut c, "SELECT count(*)::text FROM (SELECT 0 AS b FROM i GROUP BY b) q"), [[some("2")]]);
+    // A name that is neither is the outer query's.
+    assert_eq!(texts(&mut c, "SELECT (SELECT count(*) FROM i GROUP BY k)::text FROM o"), [[some("3")]]);
+    // Nor is it the column of a policy's table.
+    c.batch_execute("CREATE POLICY p ON o USING (id IN (SELECT count(*) FROM (SELECT b * 2 AS k FROM i GROUP BY k) q))").expect("policy");
+    c.batch_execute("ALTER TABLE o DROP COLUMN k").expect("neither the views nor the policy read it");
+}
+
 #[test]
 fn a_star_leaves_out_columns_added_later() {
     let (db, mut c) = setup();
