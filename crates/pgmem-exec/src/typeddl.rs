@@ -1014,6 +1014,15 @@ fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
     }
 }
 
+/// The table columns among `dependents`.
+fn columns_of(dependents: &[(Dependent, Via)]) -> Vec<crate::column_drop::Column> {
+    let column = |(d, _): &(Dependent, Via)| match d {
+        Dependent::Column { table_oid, slot, .. } => Some((*table_oid, *slot)),
+        _ => None,
+    };
+    dependents.iter().filter_map(column).collect()
+}
+
 /// Whether `dep` is one of `types`, or a part of one.
 fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
     matches!(dep, Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if types.contains(oid))
@@ -1065,8 +1074,12 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 
 /// [`dependent_lines`] without the types in `types` and their parts.
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
-    for (dep, via) in dependents(cat, oid) {
-        if is_part_of(&dep, types) || is_dropped(&dep, dropping) {
+    let all = dependents(cat, oid);
+    let columns = columns_of(&all);
+    // A materialized view already listed, as a reader of a column, takes its own columns along.
+    let mut dropping = dropping.to_vec();
+    for (dep, via) in all {
+        if is_part_of(&dep, types) || is_dropped(&dep, &dropping) {
             continue;
         }
         let target = match via {
@@ -1076,12 +1089,12 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         };
         out.push(format!("{} depends on {target}", dep.describe()));
         if let Dependent::Type { name: over, oid } = &dep {
-            dependent_lines_outside(cat, *oid, &display(*oid, &over.name), dropping, types, out);
+            dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
         }
-        if let Dependent::Column { table_oid, column, .. } = &dep
-            && let Some(t) = cat.table_by_oid(*table_oid)
-        {
-            out.extend(crate::readers::lines(cat, &crate::readers::of_column(cat, t, column, dropping), dropping));
+        if let Dependent::Column { table_oid, column, .. } = &dep {
+            let (lines, views) = crate::column_drop::lines(cat, *table_oid, column, &columns, &dropping);
+            out.extend(lines);
+            dropping.extend(views);
         }
     }
 }
@@ -1097,17 +1110,19 @@ pub(crate) fn drop_dependents(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    for (dep, _) in dependents(txn.catalog(), oid) {
-        if is_dropped(&dep, dropping) {
+    let all = dependents(txn.catalog(), oid);
+    let columns = columns_of(&all);
+    for (dep, _) in all {
+        // An earlier dependent's cascade may have taken the table already.
+        let gone =
+            matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if txn.catalog().table_q(table).is_none());
+        if gone || is_dropped(&dep, dropping) {
             continue;
         }
         dropped.push(dep.describe());
         match dep {
             Dependent::Column { table, column, .. } => {
-                // An earlier dependent's cascade may have taken it already.
-                let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
-                let readers = crate::readers::of_column(txn.catalog(), &def, &column, dropping);
-                crate::readers::drop_all(txn, &readers, dropping, dropped, env, state)?;
+                dropped.extend(crate::column_drop::cascade(txn, &table, &column, &columns, dropping, env, state)?);
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 alter_table_action(txn, &table, &action, true, env, state)?;
             }

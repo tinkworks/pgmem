@@ -83,6 +83,7 @@ fn object_privileges(object: &GrantObject, sequence: bool) -> &'static str {
         GrantObject::Function(_) => "X",
         GrantObject::Type(_) => "U",
         GrantObject::Column(..) => "arwx",
+        GrantObject::Parameter(_) => "sA",
     }
 }
 
@@ -102,6 +103,8 @@ fn privilege_letter(word: &str) -> Option<char> {
         "connect" => 'c',
         "temporary" | "temp" => 'T',
         "execute" => 'X',
+        "set" => 's',
+        "alter system" => 'A',
         _ => return None,
     })
 }
@@ -133,6 +136,7 @@ fn kind_name(object: &GrantObject, sequence: bool) -> &'static str {
         GrantObject::Function(_) => "function",
         GrantObject::Type(_) => "type",
         GrantObject::Column(..) => "column",
+        GrantObject::Parameter(_) => "parameter",
     }
 }
 
@@ -157,16 +161,17 @@ fn letters(privs: Option<&[String]>, object: &GrantObject, sequence: bool) -> Sq
     }
 }
 
-/// The role that owns `object`: a column's is its relation's. The database is the bootstrap
-/// superuser's; in a session of another role that has no name, so `pg_database_owner`, which
+/// The role that owns `object`: a column's is its relation's. The database and parameters are the
+/// bootstrap superuser's; in a session of another role that has no name, so `pg_database_owner`, which
 /// has no members, stands for it.
 fn object_owner(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> String {
     match object {
         GrantObject::Relation(o) | GrantObject::Function(o) | GrantObject::Column(o, _) => owner_of(catalog, env, *o),
         GrantObject::Type(o) => type_owner(catalog, env, *o),
         GrantObject::Schema(s) => catalog.schema(s).map_or_else(|| env.user.clone(), |sc| sc.owner.clone()),
-        GrantObject::Database if is_superuser(catalog, env, &env.user) => env.user.clone(),
-        GrantObject::Database => "pg_database_owner".to_owned(),
+        GrantObject::Database if let Some(owner) = catalog.database_owner(&env.database) => owner.to_owned(),
+        GrantObject::Database | GrantObject::Parameter(_) if is_superuser(catalog, env, &env.user) => env.user.clone(),
+        GrantObject::Database | GrantObject::Parameter(_) => "pg_database_owner".to_owned(),
     }
 }
 
@@ -193,6 +198,7 @@ fn default_acl(catalog: &Catalog, env: &SessionEnv, object: &GrantObject) -> Vec
         GrantObject::Function(_) => 'f',
         GrantObject::Type(_) => 'T',
         GrantObject::Database => 'd',
+        GrantObject::Parameter(_) => 'p',
     };
     let mut items = DefaultPrivilege::hardwired(&object_owner(catalog, env, object), kind);
     if let GrantObject::Schema(s) = object
@@ -468,30 +474,61 @@ pub(crate) fn alter_role_config(
 ) -> SqlResult<QueryResult> {
     let what = if is_database { "ALTER DATABASE" } else { "ALTER ROLE" };
     let role_oid = match role {
-        Some(r) => setting_role_oid(txn.catalog(), &resolve_role(txn.catalog(), env, r)?),
+        Some(r) => {
+            let name = resolve_role(txn.catalog(), env, r)?;
+            check_alter_role_settings(txn.catalog(), env, &name)?;
+            setting_role_oid(txn.catalog(), &name)
+        }
         None => 0,
     };
     let database = database.unwrap_or("");
     if !database.is_empty() && !database_exists(env, database) {
         return Err(SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{database}\" does not exist")));
     }
+    if role.is_none() && !owns_database(txn.catalog(), env, database) {
+        return Err(if database.is_empty() {
+            SqlError::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to alter setting")
+                .with_detail("Only roles with the SUPERUSER attribute may alter settings globally.")
+        } else {
+            not_database_owner(database)
+        });
+    }
     let mut config = txn.catalog().db_role_setting(database, role_oid).to_vec();
     let mut notices = Vec::new();
-    let key_of = |entry: &str| entry.split_once('=').map_or(entry, |(k, _)| k).to_ascii_lowercase();
-    match action {
-        ir::ConfigAction::Reset(None) => config.clear(),
+    // Entries keep the spelling of a custom parameter's name, and are told apart by it.
+    let key_of = |entry: &str| entry.split_once('=').map_or(entry, |(k, _)| k).to_owned();
+    let may_set = |name: &str| check_store_parameter(txn.catalog(), env, name);
+    let item = match action {
+        // What the current role may not set stays.
+        ir::ConfigAction::Reset(None) => {
+            config.retain(|c| may_set(&key_of(c)).is_err());
+            None
+        }
         ir::ConfigAction::Set { name, value } if !(value.len() == 1 && value[0].eq_ignore_ascii_case("default")) => {
-            let (canonical, flat) = validate_config_item(name, value, txn.catalog(), env, &mut notices)?;
-            let entry = format!("{canonical}={flat}");
-            let key = canonical.to_ascii_lowercase();
-            match config.iter_mut().find(|c| key_of(c) == key) {
-                Some(slot) => *slot = entry,
-                None => config.push(entry),
-            }
+            let canonical = config_name(name)?;
+            Some((crate::settings::flatten_values(&canonical, value)?, canonical))
+        }
+        ir::ConfigAction::FromCurrent(name) => {
+            let canonical = if name.eq_ignore_ascii_case("is_superuser") { name.clone() } else { config_name(name)? };
+            Some((current_value(&canonical, env)?, canonical))
         }
         ir::ConfigAction::Set { name, .. } | ir::ConfigAction::Reset(Some(name)) => {
-            let key = config_name(name)?.to_ascii_lowercase();
-            config.retain(|c| key_of(c) != key);
+            // Without settings to look through, PostgreSQL does not look at the name either.
+            if !config.is_empty() {
+                let canonical = config_name(name)?;
+                may_set(&canonical)?;
+                config.retain(|c| key_of(c) != canonical);
+            }
+            None
+        }
+    };
+    if let Some((value, canonical)) = item {
+        may_set(&canonical)?;
+        validate_config_item(&canonical, &value, txn.catalog(), env, &mut notices)?;
+        let entry = format!("{canonical}={value}");
+        match config.iter_mut().find(|c| key_of(c) == canonical) {
+            Some(slot) => *slot = entry,
+            None => config.push(entry),
         }
     }
     txn.catalog_mut().set_db_role_setting(database, role_oid, config);
@@ -507,26 +544,62 @@ fn config_name(name: &str) -> SqlResult<String> {
     match crate::settings::lookup(&name) {
         Some(def) => Ok(def.name.to_owned()),
         None if crate::settings::is_custom(&name) => Ok(name),
-        None if matches!(name.as_str(), "role" | "session_authorization") => Ok(name),
+        None if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") => Ok(name.to_ascii_lowercase()),
         None => Err(crate::settings::unrecognized(&name)),
     }
 }
 
-/// Validates one `SET name = value` of ALTER ROLE / DATABASE: (canonical name, value as stored).
-fn validate_config_item(
-    name: &str,
-    value: &[String],
-    catalog: &Catalog,
-    env: &SessionEnv,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<(String, String)> {
-    let canonical = config_name(name)?;
-    let key = canonical.to_ascii_lowercase();
-    let flat = crate::session::flatten_set_value(&key, value);
+/// Whether the current role may change a role's settings (`AlterRoleSet`): its own, or with
+/// CREATEROLE another's, but a superuser's only as a superuser. (PostgreSQL also asks for the
+/// ADMIN option on the role, which it gives a role's creator; pgmem does not record that.)
+fn check_alter_role_settings(catalog: &Catalog, env: &SessionEnv, role: &str) -> SqlResult<()> {
+    if crate::catalog_views::predefined_role(role).is_some() {
+        return Err(
+            SqlError::new(code::RESERVED_NAME, format!("role name \"{role}\" is reserved")).with_detail("Cannot alter reserved roles.")
+        );
+    }
+    let me = current_role(env);
+    if is_superuser(catalog, env, &me) {
+        return Ok(());
+    }
+    let detail = if is_bootstrap(catalog, role) || catalog.role(role).is_some_and(|r| r.superuser) {
+        "Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.".to_owned()
+    } else if me == role || catalog.role(&me).is_some_and(|r| r.createrole) {
+        return Ok(());
+    } else {
+        format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{role}\" may alter this role.")
+    };
+    Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to alter role").with_detail(detail))
+}
+
+/// The session's value of a parameter as SHOW prints it (`SET name FROM CURRENT`).
+fn current_value(name: &str, env: &SessionEnv) -> SqlResult<String> {
+    let key = name.to_ascii_lowercase();
+    if key == "session_authorization" {
+        return Ok(env.user.clone());
+    }
+    let def = crate::settings::lookup(&key);
+    let stored = env.setting(&key).or_else(|| def.and_then(|d| d.boot).map(str::to_owned));
+    stored.map(|v| crate::settings::show(def, &v)).ok_or_else(|| crate::settings::unrecognized(name))
+}
+
+/// Whether the current role is a superuser or the owner of `database` ("": of none).
+fn owns_database(catalog: &Catalog, env: &SessionEnv, database: &str) -> bool {
+    let me = current_role(env);
+    is_superuser(catalog, env, &me) || catalog.database_owner(database).is_some_and(|o| catalog.roles_of(&me).iter().any(|r| r == o))
+}
+
+fn not_database_owner(database: &str) -> SqlError {
+    SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("must be owner of database {database}"))
+}
+
+/// Validates one `SET name = value` of ALTER ROLE / DATABASE.
+fn validate_config_item(name: &str, flat: &str, catalog: &Catalog, env: &SessionEnv, notices: &mut Vec<Notice>) -> SqlResult<()> {
+    let key = name.to_ascii_lowercase();
     match key.as_str() {
         // check_role / check_session_authorization at PGC_S_TEST: a missing role is a NOTICE.
         "role" | "session_authorization" => {
-            if !flat.eq_ignore_ascii_case("none") && !role_exists(catalog, env, &flat) {
+            if flat != "none" && !role_exists(catalog, env, flat) {
                 notices.push(Notice {
                     severity: "NOTICE",
                     code: code::UNDEFINED_OBJECT,
@@ -534,14 +607,15 @@ fn validate_config_item(
                 });
             }
         }
-        "transaction_isolation" => {
+        "is_superuser" => return Err(crate::session::startup::is_superuser_fixed()),
+        "transaction_isolation" if env.setting(&key).is_none_or(|v| !v.eq_ignore_ascii_case(flat)) => {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "SET TRANSACTION ISOLATION LEVEL must be called before any query"));
         }
         _ => {
-            crate::session::validate_setting(&key, &flat, None)?;
+            crate::session::validate_setting(&key, flat, None)?;
         }
     }
-    Ok((canonical, flat))
+    Ok(())
 }
 
 /// A relation, function or type as DROP ROLE's DETAIL names it (`table s.t`, `function f(integer)`).
@@ -566,7 +640,8 @@ fn object_description(catalog: &Catalog, oid: Oid) -> Option<String> {
 }
 
 /// What depends on a role (DROP ROLE's DETAIL lines).
-fn role_dependencies(catalog: &Catalog, role: &str) -> Vec<String> {
+fn role_dependencies(txn: &Txn, env: &SessionEnv, role: &str) -> Vec<String> {
+    let catalog = txn.catalog();
     let mut out = Vec::new();
     // PostgreSQL lists the objects by OID.
     let mut found: Vec<(Oid, String)> = Vec::new();
@@ -575,6 +650,9 @@ fn role_dependencies(catalog: &Catalog, role: &str) -> Vec<String> {
             found.push((oid, format!("owner of {shown}")));
         }
     }
+    // One dropped from a session of another database is still recorded here.
+    let registered = |d: &String| *d == env.database || txn.database().database_by_name(d).is_some();
+    found.extend(catalog.databases_owned_by(role).into_iter().filter(registered).map(|d| (0, format!("owner of database {d}"))));
     found.extend(catalog.schemas().filter(|s| s.owner == role).map(|s| (s.oid, format!("owner of schema {}", s.name))));
     for g in catalog.grants().iter().filter(|g| g.grantee == role) {
         // The owner's own ACL entry is not a dependency.
@@ -589,6 +667,7 @@ fn role_dependencies(catalog: &Catalog, role: &str) -> Vec<String> {
                 (def.map_or(0, |d| d.oid), def.map(|d| d.owner.as_str()), Some(format!("schema {s}")))
             }
             GrantObject::Database => (0, None, Some("database".to_owned())),
+            GrantObject::Parameter(p) => (0, None, Some(format!("parameter {p}"))),
             GrantObject::Column(o, attnum) => {
                 let column = relation_columns(catalog, *o).into_iter().find(|(a, _)| a == attnum);
                 let relation = object_description(catalog, *o);
@@ -642,7 +721,7 @@ pub(crate) fn drop_role(names: &[String], if_exists: bool, txn: &mut Txn, env: &
             }
             return Err(missing_role(name));
         }
-        let deps = role_dependencies(txn.catalog(), name);
+        let deps = role_dependencies(txn, env, name);
         if !deps.is_empty() {
             return Err(SqlError::new(
                 code::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -720,6 +799,13 @@ fn target_objects(catalog: &Catalog, target: &ir::GrantTarget) -> SqlResult<Vec<
                 _ => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a domain"))),
             })
             .collect::<SqlResult<_>>()?,
+        ir::GrantTarget::Parameters(ps) => ps
+            .iter()
+            .map(|p| match crate::settings::lookup(p) {
+                None if !crate::settings::is_custom(p) => Err(crate::settings::unrecognized(p)),
+                _ => Ok((GrantObject::Parameter(p.to_ascii_lowercase()), false)),
+            })
+            .collect::<SqlResult<_>>()?,
         ir::GrantTarget::Other => Vec::new(),
     })
 }
@@ -786,11 +872,15 @@ pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlRe
         }
         (privs, None) => privs.clone(),
     };
+    let mut notices = Vec::new();
     for (object, sequence) in target_objects(&catalog, &g.target)? {
-        let privs = match &table_words {
+        let mut privs = match &table_words {
             Some(ws) if ws.is_empty() => Vec::new(),
             ws => letters(ws.as_deref(), &object, sequence)?,
         };
+        if let GrantObject::Parameter(name) = &object {
+            grantable_on_parameter(&catalog, env, name, &mut privs, g.revoke, &mut notices)?;
+        }
         let rel = object.relation_oid().unwrap_or(0);
         // Column grants: (column object, letters), the columns resolved by name.
         let mut column_grants: Vec<(GrantObject, Vec<char>)> = Vec::new();
@@ -846,7 +936,80 @@ pub(crate) fn grant(g: &ir::GrantStmt, txn: &mut Txn, env: &SessionEnv) -> SqlRe
             }
         }
     }
-    Ok(tag(if g.revoke { "REVOKE" } else { "GRANT" }))
+    drop_default_parameter_acls(txn.catalog_mut());
+    Ok(QueryResult { tag: if g.revoke { "REVOKE" } else { "GRANT" }.into(), notices, ..Default::default() })
+}
+
+/// Keeps the privileges on a parameter the current role may grant or revoke: a role without a
+/// grant option on any gets a warning, and one without any privilege at all an error
+/// (`restrict_and_check_grant`).
+fn grantable_on_parameter(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    name: &str,
+    privs: &mut Vec<char>,
+    revoke: bool,
+    notices: &mut Vec<Notice>,
+) -> SqlResult<()> {
+    let (me, object) = (current_role(env), GrantObject::Parameter(name.to_owned()));
+    if is_superuser(catalog, env, &me) || privs.is_empty() {
+        return Ok(());
+    }
+    let wanted = privs.len();
+    privs.retain(|p| has_grant_option(catalog, env, &me, &object, *p));
+    if privs.is_empty() && !"sA".chars().any(|p| has_privilege(catalog, env, &me, &object, p)) {
+        return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for parameter {name}")));
+    }
+    if privs.len() < wanted {
+        let (code, what) = match (revoke, privs.is_empty()) {
+            (false, true) => ("01007", "no privileges were granted"),
+            (false, false) => ("01007", "not all privileges were granted"),
+            (true, true) => ("01006", "no privileges could be revoked"),
+            (true, false) => ("01006", "not all privileges could be revoked"),
+        };
+        notices.push(Notice { severity: "WARNING", code, message: format!("{what} for \"{name}\"") });
+    }
+    Ok(())
+}
+
+/// Removes the parameter ACLs that hold only the owner's entry: PostgreSQL deletes the
+/// `pg_parameter_acl` row of a parameter whose ACL is its default again.
+fn drop_default_parameter_acls(catalog: &mut Catalog) {
+    let parameters: Vec<GrantObject> =
+        catalog.grants().iter().map(|g| &g.object).filter(|o| matches!(o, GrantObject::Parameter(_))).cloned().collect();
+    for object in parameters {
+        let is_default = catalog.acl(&object).all(|g| g.grantee == g.grantor && g.privileges.len() == 2 && g.grantable.is_empty());
+        if is_default {
+            catalog.drop_grants(|g| g.object == object);
+        }
+    }
+}
+
+/// Refuses a superuser-only parameter to a role that is not a superuser and holds no SET
+/// privilege on it (`pg_parameter_aclcheck`).
+pub(crate) fn check_set_parameter(catalog: &Catalog, env: &SessionEnv, def: &crate::settings::Def) -> SqlResult<()> {
+    if !matches!(def.context, "superuser" | "superuser-backend") {
+        return Ok(());
+    }
+    check_parameter_privilege(catalog, env, def.name)
+}
+
+/// Whether the current role may store a setting for a role, database or function
+/// (`validate_option_array_item`): as in [`check_set_parameter`], and a custom parameter, which
+/// anyone may SET, needs a superuser or the SET privilege too.
+pub(crate) fn check_store_parameter(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<()> {
+    match crate::settings::lookup(name) {
+        Some(def) => check_set_parameter(catalog, env, def),
+        None if crate::settings::is_custom(name) => check_parameter_privilege(catalog, env, name),
+        None => Ok(()),
+    }
+}
+
+fn check_parameter_privilege(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<()> {
+    if has_privilege(catalog, env, &current_role(env), &GrantObject::Parameter(name.to_ascii_lowercase()), 's') {
+        return Ok(());
+    }
+    Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
 }
 
 pub(crate) fn grant_role(
@@ -1075,6 +1238,7 @@ pub(crate) fn drop_owned(
     for r in &roles {
         let cat = txn.catalog_mut();
         cat.revoke_all_from(r);
+        drop_default_parameter_acls(cat);
         cat.drop_default_privileges_of(r);
         crate::rls::drop_owned(cat, r);
         // Owned objects are dropped.
@@ -1179,6 +1343,9 @@ pub(crate) fn reassign_owned(roles: &[String], to: &str, txn: &mut Txn, env: &Se
         for s in catalog.schemas().filter(|s| s.owner == r) {
             change_schema_owner(txn, &s.name, &to);
         }
+        for d in catalog.databases_owned_by(&r) {
+            change_database_owner(txn, env, &d, &to);
+        }
     }
     Ok(tag("REASSIGN OWNED"))
 }
@@ -1205,9 +1372,44 @@ fn change_owner(txn: &mut Txn, env: &SessionEnv, oid: Oid, owner: &str) {
     let on = |object: &GrantObject| match object {
         GrantObject::Relation(o) | GrantObject::Column(o, _) | GrantObject::Function(o) => *o == oid,
         GrantObject::Type(o) => *o == oid || *o == row_type,
-        GrantObject::Schema(_) | GrantObject::Database => false,
+        GrantObject::Schema(_) | GrantObject::Database | GrantObject::Parameter(_) => false,
     };
     cat.change_acl_owner(on, &old, owner);
+}
+
+/// Records a database's new owner; the session's database has an ACL to rewrite.
+fn change_database_owner(txn: &mut Txn, env: &SessionEnv, database: &str, owner: &str) {
+    let old = object_owner(txn.catalog(), env, &GrantObject::Database);
+    let cat = txn.catalog_mut();
+    cat.set_database_owner(database, Some(owner));
+    if database == env.database {
+        cat.change_acl_owner(|object| matches!(object, GrantObject::Database), &old, owner);
+    }
+}
+
+/// `ALTER DATABASE name OWNER TO owner` (`AlterDatabaseOwner`): for the owner, to a role it
+/// belongs to, and only with CREATEDB.
+fn alter_database_owner(txn: &mut Txn, env: &SessionEnv, database: &str, owner: &str) -> SqlResult<()> {
+    let catalog = txn.catalog();
+    let owner = resolve_role(catalog, env, owner)?;
+    if !database_exists(env, database) && txn.database().database_by_name(database).is_none() {
+        return Err(SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{database}\" does not exist")));
+    }
+    let me = current_role(env);
+    if catalog.database_owner(database) != Some(&owner) && !is_superuser(catalog, env, &me) {
+        let denied = |message: String| Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, message));
+        if !owns_database(catalog, env, database) {
+            return Err(not_database_owner(database));
+        }
+        if !catalog.roles_of(&me).contains(&owner) {
+            return denied(format!("must be able to SET ROLE \"{owner}\""));
+        }
+        if !catalog.role(&me).is_some_and(|r| r.createdb) {
+            return denied("permission denied to change owner of database".to_owned());
+        }
+    }
+    change_database_owner(txn, env, database, &owner);
+    Ok(())
 }
 
 fn change_schema_owner(txn: &mut Txn, schema: &str, owner: &str) {
@@ -1253,7 +1455,7 @@ pub(crate) fn alter_owner(
             (t.oid, if object == ir::OwnedObject::Type { "ALTER TYPE" } else { "ALTER DOMAIN" })
         }
         ir::OwnedObject::Database => {
-            resolve_role(&catalog, env, owner)?;
+            alter_database_owner(txn, env, name.base(), owner)?;
             return Ok(tag("ALTER DATABASE"));
         }
     };
@@ -1604,9 +1806,21 @@ fn check_function_use(binder: &crate::bind::Binder, catalog: &Catalog, env: &Ses
     Ok(())
 }
 
+/// Validates a `session_authorization` given at session start or stored for the role: another
+/// role's is for superusers.
+pub(crate) fn check_session_authorization(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<()> {
+    if !role_exists(catalog, env, name) {
+        return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{name}\" does not exist")));
+    }
+    if name == env.user || is_superuser(catalog, env, &env.user) {
+        return Ok(());
+    }
+    Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set session authorization \"{name}\"")))
+}
+
 /// Validates `SET ROLE name` (22023 for an unknown role, 42501 without membership).
 pub(crate) fn check_set_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<()> {
-    if name.eq_ignore_ascii_case("none") || name.eq_ignore_ascii_case("default") {
+    if name == "none" {
         return Ok(());
     }
     if !role_exists(catalog, env, name) {

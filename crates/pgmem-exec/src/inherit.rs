@@ -717,6 +717,9 @@ pub(crate) fn alter(
             }
         }
     }
+    if let A::DropColumn { name, cascade, .. } = action {
+        crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
+    }
     alter_tree(txn, current, action, !only, env, state)
 }
 

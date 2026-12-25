@@ -81,16 +81,6 @@ fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -
     out
 }
 
-/// The views and policies reading column `column` of table `table`, with their own readers.
-pub(crate) fn of_column(cat: &Catalog, table: &TableDef, column: &str, dropping: &[QualName]) -> Readers {
-    let on = format!("column {column} of table {}", display_name(cat, &table.qualified()));
-    let views = crate::deps::views_using_column(cat, table.oid, column).into_iter().map(Reader::View);
-    let policies = crate::rls::column_dependents(cat, table, column).into_iter().map(Reader::Policy);
-    let mut out = Vec::new();
-    add(cat, views.chain(policies).collect(), &on, dropping, &mut out);
-    reported(out)
-}
-
 /// View `oid`, which reads `on`, with its own readers.
 pub(crate) fn of_view(cat: &Catalog, oid: Oid, on: &str) -> Readers {
     let mut out = Vec::new();

@@ -677,6 +677,39 @@ fn dropping_a_collation_takes_partitioned_indexes_with_their_partitions() {
     }
 }
 
+/// What depends on a column that goes with a collation goes too, also through a generated column.
+#[test]
+fn dropping_a_collation_takes_what_reads_its_columns() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und', deterministic = false);
+         CREATE TABLE p (id int, a text COLLATE s.ci UNIQUE, g text COLLATE \"C\" GENERATED ALWAYS AS (a || 'x') STORED);
+         CREATE TABLE f (x text COLLATE \"C\", y text COLLATE s.ci REFERENCES p (a));
+         CREATE VIEW va AS SELECT a FROM p;
+         CREATE VIEW vg AS SELECT g FROM p;
+         CREATE POLICY po ON p USING (a = 'x')",
+    )
+    .expect("setup");
+    let users = "column a of table p depends on collation s.ci\n\
+                 column g of table p depends on column a of table p\n\
+                 view vg depends on column g of table p\n\
+                 view va depends on column a of table p\n\
+                 policy po on table p depends on column a of table p\n\
+                 column y of table f depends on collation s.ci";
+    let e = expect_code(c.batch_execute("DROP COLLATION s.ci"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    let left =
+        "SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE c.relnamespace = 'public'::regnamespace ORDER BY 1, 2";
+    for drop in ["DROP COLLATION s.ci CASCADE", "DROP SCHEMA s CASCADE"] {
+        c.batch_execute(&format!("BEGIN; {drop}")).expect(drop);
+        assert_eq!(rows(&mut c, left), [["f", "x"], ["p", "id"]], "{drop}");
+        assert!(rows(&mut c, "SELECT polname::text FROM pg_policy").is_empty(), "{drop}");
+        c.batch_execute("INSERT INTO p VALUES (1); INSERT INTO f VALUES ('x'); ROLLBACK").expect("the tables still work");
+    }
+}
+
 /// What uses several of a schema's objects is listed once.
 #[test]
 fn dropping_a_schema_lists_each_user_once() {

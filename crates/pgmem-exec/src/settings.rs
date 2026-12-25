@@ -65,6 +65,138 @@ pub fn is_custom(name: &str) -> bool {
     name.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
+/// Parameters whose value is a list (`GUC_LIST_INPUT`): SET takes several values for them.
+fn is_list(name: &str) -> bool {
+    const LISTS: &[&str] = &[
+        "createrole_self_grant",
+        "datestyle",
+        "debug_io_direct",
+        "listen_addresses",
+        "log_connections",
+        "log_destination",
+        "oauth_validator_libraries",
+        "restrict_nonsystem_relation_kind",
+        "synchronized_standby_slots",
+        "synchronous_standby_names",
+        "unix_socket_directories",
+        "wal_consistency_checking",
+    ];
+    is_list_quote(name) || LISTS.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// List parameters whose elements are identifiers, quoted where they need it (`GUC_LIST_QUOTE`).
+fn is_list_quote(name: &str) -> bool {
+    const LISTS: &[&str] =
+        &["local_preload_libraries", "search_path", "session_preload_libraries", "shared_preload_libraries", "temp_tablespaces"];
+    LISTS.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// A SET statement's values as one setting string (`flatten_set_variable_args`): the elements of
+/// a list joined with ", ", identifiers quoted; any other parameter takes one value.
+pub fn flatten_values(name: &str, values: &[String]) -> SqlResult<String> {
+    if values.len() > 1 && !is_list(name) {
+        return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("SET {name} takes only one argument")));
+    }
+    if is_list_quote(name) {
+        return Ok(values.iter().map(|v| crate::deparse::pg::quote_ident(v)).collect::<Vec<_>>().join(", "));
+    }
+    Ok(values.join(", "))
+}
+
+/// `SplitIdentifierString`'s syntax check: comma-separated names, each double-quoted (`""`
+/// escapes a quote) or a run of characters without whitespace or commas, with optional
+/// whitespace around them. An empty string is an empty list.
+pub fn is_identifier_list(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let skip_ws = |c: &mut std::iter::Peekable<std::str::Chars>| while c.next_if(char::is_ascii_whitespace).is_some() {};
+    skip_ws(&mut chars);
+    if chars.peek().is_none() {
+        return true;
+    }
+    loop {
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next() {
+                    None => return false,
+                    Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                    Some(_) => {}
+                }
+            }
+        } else {
+            let mut empty = true;
+            while chars.next_if(|c| !c.is_ascii_whitespace() && *c != ',').is_some() {
+                empty = false;
+            }
+            if empty {
+                return false;
+            }
+        }
+        skip_ws(&mut chars);
+        match chars.next() {
+            None => return true,
+            Some(',') => skip_ws(&mut chars),
+            Some(_) => return false,
+        }
+    }
+}
+
+/// The client encodings PostgreSQL knows, by its name for them, with their aliases as
+/// `pg_char_to_encoding` compares them (lower case, letters and digits only).
+const ENCODINGS: &[(&str, &[&str])] = &[
+    ("BIG5", &["big5", "win950", "windows950"]),
+    ("EUC_CN", &["euccn"]),
+    ("EUC_JIS_2004", &["eucjis2004"]),
+    ("EUC_JP", &["eucjp"]),
+    ("EUC_KR", &["euckr"]),
+    ("EUC_TW", &["euctw"]),
+    ("GB18030", &["gb18030"]),
+    ("GBK", &["gbk", "win936", "windows936"]),
+    ("ISO_8859_5", &["iso88595"]),
+    ("ISO_8859_6", &["iso88596"]),
+    ("ISO_8859_7", &["iso88597"]),
+    ("ISO_8859_8", &["iso88598"]),
+    ("JOHAB", &["johab"]),
+    ("KOI8R", &["koi8", "koi8r"]),
+    ("KOI8U", &["koi8u"]),
+    ("LATIN1", &["iso88591", "latin1"]),
+    ("LATIN10", &["iso885916", "latin10"]),
+    ("LATIN2", &["iso88592", "latin2"]),
+    ("LATIN3", &["iso88593", "latin3"]),
+    ("LATIN4", &["iso88594", "latin4"]),
+    ("LATIN5", &["iso88599", "latin5"]),
+    ("LATIN6", &["iso885910", "latin6"]),
+    ("LATIN7", &["iso885913", "latin7"]),
+    ("LATIN8", &["iso885914", "latin8"]),
+    ("LATIN9", &["iso885915", "latin9"]),
+    ("SHIFT_JIS_2004", &["shiftjis2004"]),
+    ("SJIS", &["mskanji", "shiftjis", "sjis", "win932", "windows932"]),
+    ("SQL_ASCII", &["sqlascii"]),
+    ("UHC", &["uhc", "win949", "windows949"]),
+    ("UTF8", &["unicode", "utf8"]),
+    ("WIN1250", &["win1250", "windows1250"]),
+    ("WIN1251", &["win", "win1251", "windows1251"]),
+    ("WIN1252", &["win1252", "windows1252"]),
+    ("WIN1253", &["win1253", "windows1253"]),
+    ("WIN1254", &["win1254", "windows1254"]),
+    ("WIN1255", &["win1255", "windows1255"]),
+    ("WIN1256", &["win1256", "windows1256"]),
+    ("WIN1257", &["win1257", "windows1257"]),
+    ("WIN1258", &["abc", "tcvn", "tcvn5712", "vscii", "win1258", "windows1258"]),
+    ("WIN866", &["alt", "win866", "windows866"]),
+    ("WIN874", &["win874", "windows874"]),
+];
+
+/// `client_encoding`: UTF8, or SQL_ASCII (no conversion, so the same bytes). An encoding
+/// PostgreSQL would convert to is refused with 0A000, an unknown one with 22023.
+pub fn client_encoding(raw: &str) -> SqlResult<String> {
+    let key: String = raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+    match ENCODINGS.iter().find(|(_, aliases)| aliases.contains(&key.as_str())).map(|(name, _)| *name) {
+        Some(name @ ("UTF8" | "SQL_ASCII")) => Ok(name.to_owned()),
+        Some(_) => Err(SqlError::feature_not_supported(format!("conversion to encoding \"{raw}\" is not supported by pgmem"))),
+        None => Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"client_encoding\": \"{raw}\""))),
+    }
+}
+
 pub fn unrecognized(name: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{name}\""))
 }
@@ -178,6 +310,23 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// The boolean spellings an enum parameter with the members `on` and `off` also accepts. They are
+/// hidden: `pg_settings.enumvals` and the hint of an invalid value leave them out. Unlike
+/// [`parse_bool`], prefixes do not count.
+fn hidden_boolean(def: &Def, v: &str) -> Option<&'static str> {
+    if !(def.enumvals.contains(&"on") && def.enumvals.contains(&"off")) {
+        return None;
+    }
+    let is = |words: [&str; 3]| words.iter().any(|w| w.eq_ignore_ascii_case(v));
+    if is(["true", "yes", "1"]) {
+        Some("on")
+    } else if is(["false", "no", "0"]) {
+        Some("off")
+    } else {
+        None
+    }
+}
+
 /// Validates a value and returns the form it is stored in: integers in the base unit,
 /// booleans as on/off, enum members in their canonical spelling, DateStyle normalized.
 pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<String> {
@@ -210,7 +359,11 @@ pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<Strin
             def.enumvals
                 .iter()
                 .find(|e| e.eq_ignore_ascii_case(v))
-                .map(|e| (*e).to_owned())
+                .copied()
+                .or_else(|| hidden_boolean(def, v))
+                // `on` is another name of its default method.
+                .map(|e| if def.name == "wal_compression" && e == "on" { "pglz" } else { e })
+                .map(str::to_owned)
                 .ok_or_else(|| invalid_value(def, raw).with_hint(format!("Available values: {}.", def.enumvals.join(", "))))
         }
         _ if def.name == "DateStyle" => datestyle(def, raw, current),
@@ -290,4 +443,27 @@ pub fn show(def: Option<&Def>, stored: &str) -> String {
         }
     }
     format!("{v}{unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_lists() {
+        for ok in ["", " a , \"b c\"\"d\",e", "\"$user\", public"] {
+            assert!(is_identifier_list(ok), "{ok}");
+        }
+        for bad in ["a b,c", "a,,b", "a,", "\"a"] {
+            assert!(!is_identifier_list(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_encodings() {
+        assert_eq!(client_encoding("'utf-8'").expect("alias"), "UTF8");
+        assert_eq!(client_encoding("sql_ascii").expect("no conversion"), "SQL_ASCII");
+        assert_eq!(client_encoding("Latin-1").expect_err("conversion").code, "0A000");
+        assert_eq!(client_encoding("zork").expect_err("unknown").code, "22023");
+    }
 }

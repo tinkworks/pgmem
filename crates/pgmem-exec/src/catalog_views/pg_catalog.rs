@@ -83,6 +83,7 @@ pub(super) const PG_PROC: &str = "oid:oid, proname:name, pronamespace:oid, proow
 const PG_ENUM: &str = "oid:oid, enumtypid:oid, enumsortorder:float4, enumlabel:name";
 pub(super) const PG_DEPEND: &str =
     "classid:oid, objid:oid, objsubid:int4, refclassid:oid, refobjid:oid, refobjsubid:int4, deptype:\"char\"";
+const PG_PARAMETER_ACL: &str = "oid:oid, parname:text, paracl:aclitem[]";
 const PG_DB_ROLE_SETTING: &str = "setdatabase:oid, setrole:oid, setconfig:text[]";
 const PG_DEFAULT_ACL: &str = "oid:oid, defaclrole:oid, defaclnamespace:oid, defaclobjtype:\"char\", defaclacl:aclitem[]";
 const PG_PARTITIONED_TABLE: &str = "partrelid:oid, partstrat:\"char\", partnatts:int2, partdefid:oid, partattrs:int2vector, \
@@ -154,6 +155,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_inherits", 2611, 'r', PG_INHERITS, pg_inherits),
     def!("pg_default_acl", 826, 'r', PG_DEFAULT_ACL, pg_default_acl),
     live!("pg_db_role_setting", 2964, 'r', PG_DB_ROLE_SETTING, pg_db_role_setting),
+    def!("pg_parameter_acl", 6243, 'r', PG_PARAMETER_ACL, pg_parameter_acl),
     def!("pg_policy", 3256, 'r', super::policies::PG_POLICY, super::policies::pg_policy),
     def!("pg_statistic_ext", 3381, 'r', PG_STATISTIC_EXT, pg_statistic_ext),
     def!("pg_cast", 2605, 'r', PG_CAST, pg_cast),
@@ -298,6 +300,29 @@ fn pg_db_role_setting(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ]))
             })
             .collect()
+    }))
+}
+
+/// The parameters `GRANT ... ON PARAMETER` gave privileges on.
+fn pg_parameter_acl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    let mut names: Vec<&str> = Vec::new();
+    for g in m.catalog.grants() {
+        if let GrantObject::Parameter(p) = &g.object
+            && !names.contains(&p.as_str())
+        {
+            names.push(p);
+        }
+    }
+    Ok(rows_of(PG_PARAMETER_ACL, |s| {
+        let row = |(i, p): (usize, &&str)| {
+            s.row(vec![
+                ("oid", oid(u32::try_from(75_000 + i).unwrap_or(75_000))),
+                ("parname", txt(*p)),
+                ("paracl", crate::roles::acl_value(m.catalog, ctx.env, &GrantObject::Parameter((*p).to_owned()))),
+            ])
+        };
+        names.iter().enumerate().map(row).collect()
     }))
 }
 
@@ -1489,12 +1514,16 @@ fn pg_event_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let dbs = ctx.txn.database().database_names();
+    let catalog = ctx.txn.catalog();
+    let owner =
+        |db: &str| catalog.database_owner(db).and_then(|o| crate::reg::role_oid(catalog, &ctx.env.user, o)).unwrap_or(SUPERUSER_OID);
     Ok(rows_of(PG_DATABASE, |s| {
         dbs.into_iter()
             .map(|(o, n, template)| {
                 s.row(vec![
                     ("oid", oid(o)),
                     ("datname", name(&n)),
+                    ("datdba", oid(owner(&n))),
                     ("datistemplate", boolean(template)),
                     ("datallowconn", boolean(o != 4)),
                     ("datcollate", txt("C.UTF-8")),

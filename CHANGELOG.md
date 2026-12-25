@@ -48,6 +48,19 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Deparsed function calls are qualified by visibility: `app.f(1)`, or `f(1)` when `app` is on the path. A call to a schema's own `lower(text)` no longer deparses as the built-in one.
   - Comparisons of `reg*` values are `oid` comparisons and deparse as such: `((r)::oid = ('t'::regclass)::oid)`. An untyped literal compared with one is an `oid`, so `r = 'name'` fails with `22P02` as in PostgreSQL; write `r = 'name'::regclass`. `max`, `min` and `nullif` of them return `oid`.
   - Names are accepted as `reg*` input in `COPY`, bound parameters, arrays (`'{a,b}'::regclass[]`) and PL/pgSQL assignments, and a constant that names nothing fails even if no row needs it. `reg*` types of different kinds no longer convert to each other.
+- Role and database settings follow PostgreSQL more closely (#284):
+  - A `role` stored by `ALTER ROLE` or `ALTER DATABASE ... SET`, or given at startup, applies when a session starts, and `RESET ROLE` and `DISCARD ALL` restore it. `RESET ALL` leaves the role alone.
+  - A stored setting that cannot apply, such as a role that no longer exists, sends a WARNING. It was skipped silently.
+  - `ALTER ROLE / DATABASE ... SET name FROM CURRENT` works.
+  - Several values for a parameter that takes one fail with `22023` (`SET work_mem takes only one argument`), also in `CREATE FUNCTION ... SET`.
+  - `ALTER ROLE / DATABASE ... SET` and functions keep a boolean's spelling and the case of a quoted custom name. `SET x.y = true` stores `true`, not `on`.
+  - `search_path` is checked as a list of identifiers wherever it is set, and `SET search_path` quotes the names that need it: `SET search_path = ''` shows as `""`.
+  - `options` takes the other `postgres` switches (`-S 2048`, `-e`, `-f s`, `-d 2`, ...), with PostgreSQL's error for those a session cannot set.
+  - The startup parameters `TimeZone` and `client_encoding` are applied. They were ignored, so a session of a driver that sends its own zone, such as pgjdbc, now runs in that zone. `client_encoding` can be `UTF8` or `SQL_ASCII`; a startup value pgmem cannot convert to leaves `UTF8`, with a WARNING.
+  - Superuser-only parameters are refused to other roles (`42501`) in `SET`, `RESET`, `set_config`, startup options, `ALTER ROLE ... SET` and functions. `GRANT SET ON PARAMETER`, which was accepted and ignored, lifts that; `pg_parameter_acl` and `has_parameter_privilege` show it.
+  - `ALTER ROLE / DATABASE ... SET` and `RESET` check that the current role may change the settings.
+  - Storing a custom parameter for a role, database or function needs a superuser or `GRANT SET ON PARAMETER`. Plain `SET` stays open to everyone.
+  - `ALTER DATABASE ... OWNER TO` records the owner (`pg_database.datdba`), who may then change the database's settings. `REASSIGN OWNED` and `DROP ROLE` take it into account.
 - Row types and the statements around them follow PostgreSQL (#286):
   - A view's row type, or a system view's, can be the type of a column, domain, attribute or cast. `DROP VIEW` refuses while something uses it and `CASCADE` drops the users, `CREATE OR REPLACE VIEW` extends stored values, and a view read as a whole row (`SELECT v FROM v`) has the view's type instead of `record`.
   - Rows of different tables, views and composite types can be compared (`a = b`, `<`, `IN`, `IS DISTINCT FROM`, `nullif`). Rows of two different tables failed with `42883`.
@@ -102,6 +115,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - The role a policy applies to (inside a view, its owner) needs the privileges for the tables only the policy names; `EXECUTE` on its functions is checked for the current user.
   - Policies block `DROP FUNCTION` of a function they call, and dropping or changing the type of a column of another table they read; `CASCADE` drops them, with the notice, and `DROP SCHEMA` and `DROP OWNED` list them. `pg_depend`, `pg_describe_object` and `pg_identify_object` know them.
   - Policy expressions follow renamed columns, tables, views and functions everywhere, subqueries included, and `pg_policies` shows the new names. Names added later no longer change what a policy means.
+- A bare name in the `GROUP BY` of a subquery is one of its output columns before it is a column of an outer query, as in PostgreSQL (#271).
 - `ON CONFLICT ON CONSTRAINT` needs `SELECT` on the constraint's columns, as listing the columns does.
 - PL/pgSQL reads row variables as a whole (#243): `to_jsonb(NEW)`, `RETURN COALESCE(NEW, OLD)`, `OLD.* IS DISTINCT FROM NEW.*`, `VALUES (NEW.*)`. `NEW` is NULL in a `DELETE` trigger and `OLD` in an `INSERT` trigger. They failed with `column "new" does not exist`.
 - A PL/pgSQL variable no longer replaces a column of the same name in an `INSERT` column list, a `SET` target, `USING (...)`, or a `WITH` query's or alias's column list; it was a syntax error. Nor does it replace a relation in a `FROM` list (`FROM s, item`), an alias after a constant (`SELECT 1 item`), a window (`WINDOW item AS (...)`), the name of a named argument (`f(item => 1)`), or a name in `TRUNCATE`, `DROP`, `ALTER`, `CREATE`, `GRANT`, `REVOKE` and other utility statements. In `ON CONFLICT (...)` it is 42702 `column reference "..." is ambiguous`, as in PostgreSQL (#243).
@@ -154,6 +168,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `ALTER COLUMN ... TYPE` converts the column's default without evaluating it (#474), and so do `CREATE TABLE` and `SET DEFAULT`: a default that does not fit the type fails in the statement that uses it, not before. The default keeps its old type (`pg_get_expr` prints `'2020-01-01 00:00:00+00'::timestamp with time zone`), one that no assignment cast converts fails with 42804 `default for column "c" cannot be cast automatically to type ...`, and `DROP TYPE` sees the types that a default names.
 - Statements that pgmem rewrites before parsing (`CREATE INDEX ... ON ONLY`, storage parameters, `CREATE FUNCTION` and others) and PL/pgSQL bodies keep string constants and quoted names that hold a quote or a backslash, and a batch is split into statements only at the semicolons outside strings, dollar quotes, comments and quoted names (#475). `SELECT 'it''s'; CREATE INDEX i ON ONLY t (id)` was a syntax error.
 - `ALTER TYPE ... RENAME VALUE` reaches the constants of stored expressions (#476): defaults, generated columns, `CHECK` and `EXCLUDE` constraints, index and partition key expressions, views, materialized views, domains, function argument defaults, policies, extended statistics and trigger conditions. They kept the old name and failed with 22P02. A string that only looks like the label stays.
+- `ALTER TABLE ... DROP COLUMN` finds and reports what depends on the column as PostgreSQL does (#271):
+  - A drop that reaches inheritance children or partitions looks at their dependents too, and fails with `cannot drop desired object(s) because other objects depend on them`.
+  - `CASCADE` lists everything it drops in one notice: views, materialized views, foreign keys, generated columns, triggers, policies and defaults. Views, generated columns and policies went without one, and materialized views and `UPDATE OF` triggers stayed behind.
+  - A view depends on the columns it reads, not on every column of that name: in `SELECT o.id, c.name FROM o JOIN c ...`, `o.name` can be dropped, and its type changed.
+  - A column of a partition key cannot be dropped, nor a column of `ONLY` a partitioned table that has partitions (42P16).
+- Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing. Added to a partitioned table, a key takes the matching key that a partition already has.
+- A foreign key keeps the unique index it was created with (`pg_constraint.conindid`), and only that index is protected from being dropped (#271). It moved to another index when a key was added or dropped. A deferrable key cannot be referenced (55000).
 
 ## [0.2.3] - 2026-12-21
 
