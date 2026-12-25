@@ -1,0 +1,231 @@
+# Documents and search terms: the parser, the dictionaries and the configurations.
+
+query
+SELECT to_tsvector('english', 'The quick brown foxes jumped over the lazy dogs'), to_tsvector('simple', 'The Cats'), to_tsvector('english', ''), to_tsvector('The running cats')
+----
+to_tsvector:tsvector | to_tsvector:tsvector | to_tsvector:tsvector | to_tsvector:tsvector
+'brown':3 'dog':9 'fox':4 'jump':5 'lazi':8 'quick':2 | 'cats':2 'the':1 | (empty) | 'cat':3 'run':2
+
+query
+SELECT to_tsquery('english', 'cats & running'), to_tsquery('english', 'the & cat'), to_tsquery('english', 'cat <-> the <-> dogs'), to_tsquery('english', '''super cats'':*A'), to_tsquery('simple', 'The'), to_tsquery('english', 'the')
+----
+to_tsquery:tsquery | to_tsquery:tsquery | to_tsquery:tsquery | to_tsquery:tsquery | to_tsquery:tsquery | to_tsquery:tsquery
+'cat' & 'run' | 'cat' | 'cat' <2> 'dog' | 'super':*A <-> 'cat':*A | 'the' | (empty)
+
+query
+SELECT plainto_tsquery('english', 'The fat & rats:C'), phraseto_tsquery('english', 'the cat and the dog'), plainto_tsquery('english', ''), plainto_tsquery('running cats')
+----
+plainto_tsquery:tsquery | phraseto_tsquery:tsquery | plainto_tsquery:tsquery | plainto_tsquery:tsquery
+'fat' & 'rat' & 'c' | 'cat' <3> 'dog' | (empty) | 'run' & 'cat'
+
+query
+SELECT websearch_to_tsquery('english', '"fat rats" or cats -dogs'), websearch_to_tsquery('english', 'signal -"segmentation fault"'), websearch_to_tsquery('english', '"" )( dummy \\ query <->'), websearch_to_tsquery('simple', 'or cat or'), websearch_to_tsquery('english', 'cat OR ')
+----
+websearch_to_tsquery:tsquery | websearch_to_tsquery:tsquery | websearch_to_tsquery:tsquery | websearch_to_tsquery:tsquery | websearch_to_tsquery:tsquery
+'fat' <-> 'rat' | 'cat' & !'dog' | 'signal' & !( 'segment' <-> 'fault' ) | 'dummi' & 'queri' | 'or' & 'cat' & 'or' | 'cat'
+
+statement error 42601 syntax error in tsquery: "a b"
+SELECT to_tsquery('english', 'a b')
+
+statement error 42601 syntax error in tsquery: "fat <->"
+SELECT to_tsquery('english', 'fat <->')
+
+query
+SELECT to_tsvector('english', 'well-known up-to-date x-1 foo_bar'), to_tsvector('english', 'http://www.example.com/a/b.html?q=1 me@example.org /usr/local/bin'), to_tsvector('english', '-12 3.14 1e-10 8.0.1 a1 1a <b>bold</b> &amp; naïve Ünïcode')
+----
+to_tsvector:tsvector | to_tsvector:tsvector | to_tsvector:tsvector
+'-1':9 'bar':11 'date':7 'foo':10 'known':3 'up-to-d':4 'well':2 'well-known':1 'x':8 | '/a/b.html?q=1':3 '/usr/local/bin':5 'me@example.org':4 'www.example.com':2 'www.example.com/a/b.html?q=1':1 | '-12':1 '1a':6 '1e-10':3 '3.14':2 '8.0.1':4 'a1':5 'bold':7 'naïv':8 'ünïcode':9
+
+query
+SELECT to_tsvector('english', 'cat cat the cat') @@ phraseto_tsquery('english', 'cat the cat'), to_tsvector('english', 'cat dog') @@ phraseto_tsquery('english', 'cat the dog')
+----
+?column?:bool | ?column?:bool
+t | f
+
+query
+SELECT * FROM ts_parse('default', 'Say <i>foo-bar</i> to http://a.com/x?y&z 3.5')
+----
+tokid:int4 | token:text
+1 | Say
+12 |  
+13 | <i>
+16 | foo-bar
+11 | foo
+12 | -
+11 | bar
+13 | </i>
+12 |  
+1 | to
+12 |  
+14 | http://
+5 | a.com/x?y&z
+6 | a.com
+18 | /x?y&z
+12 |  
+20 | 3.5
+
+query
+SELECT * FROM ts_token_type('default')
+----
+tokid:int4 | alias:text | description:text
+1 | asciiword | Word, all ASCII
+2 | word | Word, all letters
+3 | numword | Word, letters and digits
+4 | email | Email address
+5 | url | URL
+6 | host | Host
+7 | sfloat | Scientific notation
+8 | version | Version number
+9 | hword_numpart | Hyphenated word part, letters and digits
+10 | hword_part | Hyphenated word part, all letters
+11 | hword_asciipart | Hyphenated word part, all ASCII
+12 | blank | Space symbols
+13 | tag | XML tag
+14 | protocol | Protocol head
+15 | numhword | Hyphenated word, letters and digits
+16 | asciihword | Hyphenated word, all ASCII
+17 | hword | Hyphenated word, all letters
+18 | url_path | URL path
+19 | file | File or path name
+20 | float | Decimal notation
+21 | int | Signed integer
+22 | uint | Unsigned integer
+23 | entity | XML entity
+
+statement error 42704 text search parser "nope" does not exist
+SELECT * FROM ts_parse('nope', 'x')
+
+query
+SELECT ts_lexize('english_stem', 'stars'), ts_lexize('english_stem', 'the'), ts_lexize('simple', 'The')
+----
+ts_lexize:_text | ts_lexize:_text | ts_lexize:_text
+{star} | {} | {the}
+
+query
+SELECT ts_lexize('arabic_stem', 'الكتاب'), ts_lexize('danish_stem', 'bilerne'), ts_lexize('dutch_stem', 'lopende'), ts_lexize('finnish_stem', 'taloissa'), ts_lexize('french_stem', 'continuellement'), ts_lexize('german_stem', 'häuser'), ts_lexize('greek_stem', 'ανθρώπους'), ts_lexize('hindi_stem', 'लड़कियाँ'), ts_lexize('hungarian_stem', 'házakban'), ts_lexize('italian_stem', 'abbandonata')
+----
+ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text
+{كتاب} | {bil} | {lopend} | {talo} | {continuel} | {haus} | {ανθρωπ} | {लड़क} | {ház} | {abbandon}
+
+query
+SELECT ts_lexize('norwegian_stem', 'havnedistriktene'), ts_lexize('portuguese_stem', 'quilométricas'), ts_lexize('romanian_stem', 'copiilor'), ts_lexize('russian_stem', 'важнейшими'), ts_lexize('serbian_stem', 'књигама'), ts_lexize('spanish_stem', 'chicharrones'), ts_lexize('swedish_stem', 'jakten'), ts_lexize('tamil_stem', 'பூக்கள்'), ts_lexize('turkish_stem', 'kitaplar'), ts_lexize('yiddish_stem', 'ביכער')
+----
+ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text
+{havnedistrikt} | {quilométr} | {cop} | {важн} | {knjig} | {chicharron} | {jakt} | {பூக்} | {kitap} | {ביכ}
+
+query
+SELECT ts_lexize('armenian_stem', 'գրքերի'), ts_lexize('basque_stem', 'etxeetan'), ts_lexize('catalan_stem', 'cantaven'), ts_lexize('estonian_stem', 'raamatutele'), ts_lexize('indonesian_stem', 'pembangunan'), ts_lexize('irish_stem', 'bhfocail'), ts_lexize('lithuanian_stem', 'knygomis'), ts_lexize('nepali_stem', 'केटाहरूले')
+----
+ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text | ts_lexize:_text
+{գրքերի} | {etxe} | {cant} | {raama} | {bangun} | {focail} | {knyg} | {केटा}
+
+query
+SELECT to_tsvector('russian', 'Running коты'), to_tsvector('german', 'Die Häuser und die Katzen'), to_tsvector('french', 'Les chevaux mangeaient')
+----
+to_tsvector:tsvector | to_tsvector:tsvector | to_tsvector:tsvector
+'run':1 'кот':2 | 'haus':2 'katz':5 | 'cheval':2 'le':1 'mang':3
+
+query
+SELECT to_tsvector('english', '{"b": "cats", "a": ["dogs run", 1, true], "a": "x"}'::json), to_tsvector('english', '{"b": "cats", "a": ["dogs run", 1, true]}'::jsonb), to_tsvector('{"a": "birds"}'::jsonb)
+----
+to_tsvector:tsvector | to_tsvector:tsvector | to_tsvector:tsvector
+'cat':1 'dog':3 'run':4 'x':6 | 'cat':4 'dog':1 'run':2 | 'bird':1
+
+query
+SELECT jsonb_to_tsvector('english', '{"keys": "cats", "n": [12.50, true]}'::jsonb, '["numeric", "boolean"]'), json_to_tsvector('english', '{"keys": "cats", "n": 12.50}'::json, '"all"'), jsonb_to_tsvector('{"keys": "cats"}'::jsonb, '["key"]')
+----
+jsonb_to_tsvector:tsvector | json_to_tsvector:tsvector | jsonb_to_tsvector:tsvector
+'12.50':1 'true':3 | '12.50':7 'cat':3 'key':1 'n':5 | 'key':1
+
+statement error 22023 wrong flag type, only arrays and scalars are allowed
+SELECT jsonb_to_tsvector('english', '{"a": 1}'::jsonb, '{}')
+
+statement error 22023 wrong flag in flag array: "nope"
+SELECT jsonb_to_tsvector('english', '{"a": 1}'::jsonb, '["nope"]')
+
+statement error 22023 flag array element is not a string
+SELECT jsonb_to_tsvector('english', '{"a": 1}'::jsonb, '[1]')
+
+query
+SHOW default_text_search_config
+----
+default_text_search_config:text
+pg_catalog.english
+
+statement ok
+SET default_text_search_config = 'german'
+
+query
+SELECT current_setting('default_text_search_config'), get_current_ts_config(), to_tsvector('Die Katzen'), to_tsvector('english'::regconfig, 'The cats')
+----
+current_setting:text | get_current_ts_config:regconfig | to_tsvector:tsvector | to_tsvector:tsvector
+pg_catalog.german | german | 'katz':2 | 'cat':2
+
+statement error 22023 invalid value for parameter "default_text_search_config": "nope"
+SET default_text_search_config = 'nope'
+
+statement ok
+RESET default_text_search_config
+
+query
+SELECT get_current_ts_config()
+----
+get_current_ts_config:regconfig
+english
+
+statement error 42704 text search configuration "nope" does not exist
+SELECT to_tsvector('nope', 'x')
+
+statement error XX000 cache lookup failed for text search configuration 999
+SELECT to_tsvector(999::regconfig, 'x')
+
+statement error 42883 function to_tsvector(text, unknown) does not exist
+SELECT to_tsvector('english'::text, 'x')
+
+statement error 42883 function to_tsvector(numeric, unknown) does not exist
+SELECT to_tsvector(1.5, 'x')
+
+statement ok
+CREATE FUNCTION strip(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT btrim(t)'
+
+query
+SELECT strip('  a b  ') AS a, strip(NULL) AS b, strip('b a'::tsvector) AS c, pg_catalog.strip('b a') AS d
+----
+a:text | b:text | c:tsvector | d:tsvector
+a b | NULL | 'a' 'b' | 'a' 'b'
+
+statement ok
+CREATE FUNCTION ts_delete(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a || b'
+
+query
+SELECT ts_delete('a', 'b') AS a, ts_delete('a', 'b'::text) AS b, ts_delete('a'::tsvector, 'b') AS c
+----
+a:text | b:text | c:tsvector
+ab | ab | 'a'
+
+statement ok
+CREATE FUNCTION tsquery_phrase(a text, b int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a'
+
+query
+SELECT tsquery_phrase('a', 1) AS a, tsquery_phrase('a', 'b'::tsquery) AS b
+----
+a:text | b:tsquery
+a | 'a' <-> 'b'
+
+statement ok
+CREATE FUNCTION to_tsvector(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a || b'
+
+query
+SELECT to_tsvector('english', 'b') AS a, to_tsvector('english'::regconfig, 'b') AS b, to_tsvector('b') AS c
+----
+a:text | b:tsvector | c:tsvector
+englishb | 'b':1 | 'b':1
+
+statement ok
+CREATE VIEW stripped AS SELECT strip(' x ') AS a, strip('a'::tsvector) AS b
+
+query
+SELECT pg_get_viewdef('stripped')
+----
+pg_get_viewdef:text
+ SELECT strip(' x '::text) AS a,\n    strip('''a'''::tsvector) AS b;

@@ -64,4 +64,8 @@ extend-exclude = [
     "clients/",
     # Builtin catalog data recorded from PostgreSQL.
     "*.tsv",
+    # Stemming algorithms, stop words and stems of 29 languages.
+    "crates/pgmem-exec/src/tsearch/snowball/algorithms/",
+    "crates/pgmem-exec/src/tsearch/stopwords/",
+    "crates/pgmem-exec/src/tsearch/snowball/stems.txt",
 ]

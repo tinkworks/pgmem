@@ -17,6 +17,7 @@ pub mod range;
 pub mod sqljson;
 pub mod string;
 pub mod trgm;
+pub mod tsearch;
 
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::EvalCtx;
@@ -36,6 +37,9 @@ pub struct Resolved {
 /// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
 /// functions and names absent from that data are not considered immutable.
 pub fn is_immutable(func: &Func) -> bool {
+    if let Some(immutable) = tsearch::is_immutable(func) {
+        return immutable;
+    }
     if func.name.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
         crate::catalog_views::builtin_function_immutable(func.name)
     } else {
@@ -127,6 +131,9 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         return Ok(Some(r));
     }
     if let Some(r) = hstore::resolve(name, args)? {
+        return Ok(Some(r));
+    }
+    if let Some(r) = tsearch::resolve(name, args)? {
         return Ok(Some(r));
     }
     if let Some(r) = math::resolve(name, args)? {
@@ -492,6 +499,9 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// Resolves a unary (prefix) operator.
 pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
+    if op == "!!" {
+        return tsearch::resolve_not(&t.base());
+    }
     let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
@@ -542,6 +552,9 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         return Ok(r);
     }
     if let Some(r) = hstore::resolve_operator(op, l, r)? {
+        return Ok(r);
+    }
+    if let Some(r) = tsearch::resolve_operator(op, l, r)? {
         return Ok(r);
     }
     if let Some(r) = trgm::resolve_operator(op, l, r)? {

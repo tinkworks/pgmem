@@ -97,7 +97,8 @@ under the released version. Merging a pull request never releases anything.
 - `crates/pgmem-storage` — committed state + per-transaction row overlays, snapshots, savepoints,
   sequences.
 - `crates/pgmem-exec` — binder (`bind/`), executor (`run.rs`, `agg.rs`, `window.rs`), DML/DDL,
-  builtins (`funcs/`), `Session` (transaction state machine, settings), virtual
+  builtins (`funcs/`), text search (`tsearch/`: parser, dictionaries, and the Snowball stemmers as
+  upstream sources with an interpreter), `Session` (transaction state machine, settings), virtual
   `pg_catalog`/`information_schema` relations (`catalog_views/`, builtin data recorded from
   Postgres in `*.tsv`, some of it by `scripts/record-catalog.sh`), and `deparse/`
   (ruleutils-compatible SQL for defaults, CHECKs, indexes, views).
