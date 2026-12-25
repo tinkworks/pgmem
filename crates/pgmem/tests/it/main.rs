@@ -124,6 +124,7 @@ mod numeric_fidelity;
 mod object_ddl;
 mod on_conflict;
 mod partition_pruning_oracle;
+mod partition_triggers;
 mod partitioning;
 mod pg_depend;
 mod pg_sleep;

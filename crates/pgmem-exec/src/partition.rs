@@ -8,7 +8,7 @@ use crate::cast::CoercionContext;
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::plan::Row;
 use crate::session::{QueryResult, SessionEnv};
-use crate::triggers::{Event, routed};
+use crate::triggers::{self, Event, routed};
 use pgmem_catalog::{
     Catalog, ColumnDef, ConstraintKind, IndexDef, Inherited, PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf,
     PartitionStrategy, RangeDatum, Relation, TableDef, TriggerTiming,
@@ -17,6 +17,7 @@ use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{Format, SqlError, SqlResult, Type, Value, code, compare_values};
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn bad_definition(msg: impl Into<String>) -> SqlError {
@@ -1235,12 +1236,15 @@ pub(crate) fn exec_insert(
         }
     }
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
-    let mut results = Vec::new();
-    for (leaf, rows) in groups {
-        let on_conflict = i.on_conflict.clone();
-        let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
-        results.push(r);
-    }
+    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for (leaf, rows) in groups {
+            let on_conflict = i.on_conflict.clone();
+            let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
+            results.push(r);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Insert, TriggerTiming::After, None, env, state)?;
     Ok(combine(results, "INSERT", columns))
 }
@@ -1272,7 +1276,7 @@ pub(crate) fn exec_update(
     let owner = state.moved_rows.borrow().is_none();
     if owner {
         let horizon = txn.database().next_row_id();
-        *state.moved_rows.borrow_mut() = Some(crate::eval::Moves { horizon, rows: Vec::new() });
+        *state.moved_rows.borrow_mut() = Some(crate::eval::Moves { horizon, root: root.oid, rows: Vec::new() });
     }
     // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
     let (hint, _) = crate::partition_prune::dml_hints(
@@ -1285,60 +1289,85 @@ pub(crate) fn exec_update(
     );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-    let mut results = Vec::new();
-    for leaf in &leaves {
-        let mut lu = u.clone();
-        lu.table = leaf_name(leaf);
-        lu.alias = Some(alias.clone());
-        crate::inherit::root_defaults(&mut lu.assignments, root, leaf, &|c| Some(c));
-        let stmt = Statement::Update(Box::new(lu));
-        let r = binder.with_policy_root(root, || {
-            routed(state, leaf.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
-        });
-        // The partition's moved rows go to their new partitions before the next partition is
-        // scanned (so they follow there the rows already stored, and precede the rows that
-        // partition's own UPDATE rewrites), their RETURNING rows in scan order.
-        let r = r.and_then(|mut r| {
-            if owner {
-                let moved = state.moved_rows.borrow_mut().as_mut().map(|m| std::mem::take(&mut m.rows)).unwrap_or_default();
-                let (moved, mut placed) = move_rows(moved, root, &alias, &returning, txn, params, env, state)?;
-                let count = r.tag.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) + moved;
-                r.tag = format!("UPDATE {count}");
-                if !returning.is_empty() {
-                    let stayed = std::mem::take(&mut r.rows);
-                    let mut rows = Vec::with_capacity(stayed.len() + placed.len());
-                    let mut placed = placed.drain(..).peekable();
-                    for (i, row) in stayed.into_iter().enumerate() {
-                        while let Some((_, moved)) = placed.next_if(|(pos, _)| *pos <= i) {
-                            rows.push(moved);
-                        }
-                        rows.push(row);
-                    }
-                    rows.extend(placed.map(|(_, row)| row));
-                    r.rows = rows;
-                }
-            }
-            Ok(r)
-        });
-        match r {
-            Ok(r) => results.push(r),
-            Err(e) => {
+    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for leaf in &leaves {
+            let events = triggers::queued_after_rows(state);
+            let mut lu = u.clone();
+            lu.table = leaf_name(leaf);
+            lu.alias = Some(alias.clone());
+            crate::inherit::root_defaults(&mut lu.assignments, root, leaf, &|c| Some(c));
+            let stmt = Statement::Update(Box::new(lu));
+            let r = binder.with_policy_root(root, || {
+                routed(state, leaf.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
+            });
+            // The partition's moved rows go to their new partitions before the next partition is
+            // scanned (so they follow there the rows already stored, and precede the rows that
+            // partition's own UPDATE rewrites), their RETURNING rows in scan order.
+            let r = r.and_then(|mut r| {
                 if owner {
-                    *state.moved_rows.borrow_mut() = None;
+                    let moved = state.moved_rows.borrow_mut().as_mut().map(|m| std::mem::take(&mut m.rows)).unwrap_or_default();
+                    let (moved, mut placed) = move_rows(moved, root, &alias, &returning, txn, params, env, state)?;
+                    let count = r.tag.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) + moved;
+                    r.tag = format!("UPDATE {count}");
+                    if !returning.is_empty() {
+                        let stayed = std::mem::take(&mut r.rows);
+                        let mut rows = Vec::with_capacity(stayed.len() + placed.len());
+                        let mut placed = placed.drain(..).peekable();
+                        for (i, row) in stayed.into_iter().enumerate() {
+                            while let Some((_, moved)) = placed.next_if(|(pos, _)| *pos <= i) {
+                                rows.push(moved);
+                            }
+                            rows.push(row);
+                        }
+                        rows.extend(placed.map(|(_, row)| row));
+                        r.rows = rows;
+                    }
+                    triggers::order_after_rows(state, events);
                 }
-                return Err(e);
+                Ok(r)
+            });
+            match r {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    if owner {
+                        *state.moved_rows.borrow_mut() = None;
+                    }
+                    return Err(e);
+                }
             }
         }
-    }
-    if owner {
-        *state.moved_rows.borrow_mut() = None;
-    }
+        if owner {
+            *state.moved_rows.borrow_mut() = None;
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::After, Some(&set_columns), env, state)?;
     Ok(combine(results, "UPDATE", columns))
 }
 
+/// Where a row that an UPDATE of the partitioned table `root` takes out of partition `leaf` goes:
+/// the partition it routes to and the row there after that partition's BEFORE INSERT triggers;
+/// None when one of them skips it.
+pub(crate) fn place_moved(
+    root: pgmem_catalog::Oid,
+    leaf: &TableDef,
+    row: &Row,
+    ctx: &EvalCtx,
+) -> SqlResult<Option<(pgmem_catalog::Oid, Row)>> {
+    let catalog = ctx.txn.catalog();
+    let Some(root) = catalog.table_by_oid(root) else { return Ok(None) };
+    let (target, row) = route(catalog, &Binder::new(catalog, &[]), root, &remap(row, leaf, root), ctx)?;
+    let before = triggers::load(ctx.txn, &target, Event::Insert, TriggerTiming::Before, true, None, ctx.env);
+    if before.is_empty() {
+        return Ok(Some((target.oid, row)));
+    }
+    let row = triggers::fire_row(&before, &target, Event::Insert, Some(row), None, &mut crate::functions::Exec::Read(ctx))?;
+    Ok(row.map(|r| (target.oid, r)))
+}
+
 /// Moves rows an UPDATE of a partitioned table took out of a partition: each is deleted, then
-/// inserted through the root into the partition it now belongs to. Returns how many moved and,
+/// inserted into the partition it now belongs to ([`place_moved`]). Returns how many moved and,
 /// with RETURNING (bound over the root), each one's place among the partition's RETURNING rows
 /// and its RETURNING row.
 #[allow(clippy::too_many_arguments)]
@@ -1352,18 +1381,23 @@ fn move_rows(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<(u64, Vec<(usize, Row)>)> {
-    let count = moved.len() as u64;
+    let mut count = 0;
     let mut out = Vec::new();
+    // The AFTER DELETE triggers of the partition the rows leave.
+    let mut after_delete = None;
     for m in moved {
         let Some(leaf) = txn.catalog().table_by_oid(m.leaf).cloned() else { continue };
         txn.delete(m.leaf, m.id);
-        let root_row = remap(&m.new, &leaf, root);
+        let events = triggers::queued_after_rows(state);
+        let after =
+            after_delete.get_or_insert_with(|| Rc::new(triggers::load(txn, &leaf, Event::Delete, TriggerTiming::After, true, None, env)));
+        triggers::after_rows(after, &leaf, Event::Delete, std::iter::once((None, Some(&m.old))), true, txn, env, state)?;
+        triggers::place_after_rows(state, events, m.stayed);
+        // A row that a BEFORE INSERT trigger skipped is gone, and does not count as updated.
+        let Some((target, target_row)) = m.to else { continue };
         let catalog = Arc::new(txn.catalog().clone());
-        let b = Binder::new(&catalog, &[]);
-        let (target, target_row) = {
-            let ectx = EvalCtx::new(txn, params, env, state);
-            route(&catalog, &b, root, &root_row, &ectx)?
-        };
+        let Some(target) = catalog.table_by_oid(target).cloned() else { continue };
+        count += 1;
         // Routing opens the partition, and the partitioned tables on the way to it, with
         // their indexes (`ExecFindPartition`): an UPDATE locks the partitions it moves rows to.
         let locker = txn.locker();
@@ -1380,7 +1414,7 @@ fn move_rows(
                 locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
             }
         }
-        // The inserted row (after the target's BEFORE triggers and generated columns) comes
+        // The inserted row (with the target's generated columns) comes
         // back through the INSERT's RETURNING; the UPDATE's RETURNING is evaluated here.
         let live: Vec<usize> = target.live_columns().map(|(i, _)| i).collect();
         let inserted_cols = if returning.is_empty() {
@@ -1394,7 +1428,11 @@ fn move_rows(
                 .map(|n| ir::SelectItem::Expr { expr: ir::Expr::Column(vec![n.to_owned()]), alias: None })
                 .collect()
         };
-        let r = routed(state, target.oid, || insert_into(&target, vec![target_row], alias, None, inserted_cols, txn, env, state))?;
+        state.before_rows_fired.set(true);
+        let r = routed(state, target.oid, || insert_into(&target, vec![target_row], alias, None, inserted_cols, txn, env, state));
+        state.before_rows_fired.set(false);
+        let r = r?;
+        triggers::place_after_rows(state, events, m.stayed);
         if returning.is_empty() {
             continue;
         }
@@ -1442,16 +1480,19 @@ pub(crate) fn exec_delete(
         binder.bound_params(),
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-    let mut results = Vec::new();
-    for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
-        let mut ld = d.clone();
-        ld.table = leaf_name(&leaf);
-        ld.alias = Some(alias.clone());
-        let stmt = Statement::Delete(Box::new(ld));
-        results.push(binder.with_policy_root(root, || {
-            routed(state, leaf.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
-        })?);
-    }
+    let results = triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for leaf in crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)? {
+            let mut ld = d.clone();
+            ld.table = leaf_name(&leaf);
+            ld.alias = Some(alias.clone());
+            let stmt = Statement::Delete(Box::new(ld));
+            results.push(binder.with_policy_root(root, || {
+                routed(state, leaf.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
+            })?);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::After, None, env, state)?;
     Ok(combine(results, "DELETE", columns))
 }

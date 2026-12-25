@@ -226,7 +226,11 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
         events.push("DELETE".to_owned());
     }
     if let Some(cols) = &t.update {
-        events.push(if cols.is_empty() { "UPDATE".to_owned() } else { format!("UPDATE OF {}", cols.join(", ")) });
+        events.push(if cols.is_empty() {
+            "UPDATE".to_owned()
+        } else {
+            format!("UPDATE OF {}", cols.iter().map(|c| crate::funcs::string::quote_ident(c)).collect::<Vec<_>>().join(", "))
+        });
     }
     if t.truncate {
         events.push("TRUNCATE".to_owned());
@@ -422,9 +426,9 @@ pub(super) fn is_triggers(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 (
                     "action_condition",
                     t.when.as_ref().map_or(Value::Null, |w| {
-                        m.catalog.table_by_oid(t.table).map_or(Value::Null, |table| {
-                            crate::deparse::deparse_trigger_when(m.catalog, table, w).map_or(Value::Null, |w| txt(format!("({w})")))
-                        })
+                        m.catalog
+                            .table_by_oid(t.table)
+                            .map_or(Value::Null, |table| crate::deparse::deparse_trigger_when(m.catalog, table, w).map_or(Value::Null, txt))
                     }),
                 ),
                 ("action_statement", txt(format!("EXECUTE FUNCTION {func}()"))),

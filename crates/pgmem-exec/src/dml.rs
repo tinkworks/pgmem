@@ -15,6 +15,7 @@ use pgmem_storage::locks::RowLockMode;
 use pgmem_storage::{Isolation, LockWait, RowId, Txn};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) mod commit_unique;
@@ -25,15 +26,17 @@ mod unique;
 use unique::Inserter;
 
 use crate::functions::Exec;
-use crate::triggers::{self, Event};
+use crate::triggers::{self, Event, TriggerList};
 use pgmem_catalog::TriggerTiming;
 
 /// A statement's triggers on its target table, loaded once.
 struct Triggers {
-    before_row: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    after_row: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    before_stmt: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    after_stmt: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
+    before_row: TriggerList,
+    after_row: Rc<TriggerList>,
+    before_stmt: TriggerList,
+    after_stmt: TriggerList,
+    /// The statement is part of one on the table's partitioned table (or inheritance parent).
+    routed: bool,
 }
 
 impl Triggers {
@@ -43,10 +46,15 @@ impl Triggers {
         let routed = state.routed_leaf.take() == Some(table.oid);
         let stmt = |when| if routed { Vec::new() } else { triggers::load(txn, table, event, when, false, updated, env) };
         Triggers {
-            before_row: triggers::load(txn, table, event, TriggerTiming::Before, true, updated, env),
-            after_row: triggers::load(txn, table, event, TriggerTiming::After, true, updated, env),
+            before_row: if state.before_rows_fired.take() {
+                Vec::new()
+            } else {
+                triggers::load(txn, table, event, TriggerTiming::Before, true, updated, env)
+            },
+            after_row: Rc::new(triggers::load(txn, table, event, TriggerTiming::After, true, updated, env)),
             before_stmt: stmt(TriggerTiming::Before),
             after_stmt: stmt(TriggerTiming::After),
+            routed,
         }
     }
 
@@ -963,10 +971,8 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
         inserted_rows.iter().map(|r| (None, r)).chain(old_versions.iter().map(Some).zip(&updated_new)).collect();
     check_foreign_keys(&table, &written, txn, None, ck)?;
     referential_actions(txn, &table, &old_versions, &updated_new, false, 0, ck)?;
-    for row in changed_rows.iter().filter(|_| !trig.after_row.is_empty()) {
-        let mut exec = Exec::Write { txn, env, state };
-        triggers::fire_row(&trig.after_row, &table, Event::Insert, Some(row.clone()), None, &mut exec)?;
-    }
+    let after = changed_rows.iter().map(|new| (Some(new), None));
+    triggers::after_rows(&trig.after_row, &table, Event::Insert, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Insert, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
 }
@@ -1051,6 +1057,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         // BEFORE ROW triggers or checking unique indexes, and skips it.
         targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
+        let mut before_delete: Option<TriggerList> = None;
         for (id, old, combined) in targets {
             let was_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
             let mut new_row = old.clone();
@@ -1086,10 +1093,21 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
                 // A moved row is checked like the UPDATE's other new rows.
                 crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
+                // It is deleted here, with this partition's BEFORE DELETE triggers, and inserted
+                // there, with that one's BEFORE INSERT triggers.
+                let before_delete = before_delete
+                    .get_or_insert_with(|| triggers::load(ctx.txn, &table, Event::Delete, TriggerTiming::Before, true, None, env));
+                if !before_delete.is_empty()
+                    && triggers::fire_row(before_delete, &table, Event::Delete, None, Some(&old), &mut Exec::Read(&ctx))?.is_none()
+                {
+                    continue;
+                }
+                let root = state.moved_rows.borrow().as_ref().map_or(0, |m| m.root);
+                let to = crate::partition::place_moved(root, &table, &new_row, &ctx)?;
                 let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
-                let pos = returning_rows.len();
+                let (pos, stayed) = (returning_rows.len(), changes.len());
                 if let Some(moved) = state.moved_rows.borrow_mut().as_mut() {
-                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from, pos });
+                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, to, from, pos, stayed });
                 }
                 continue;
             }
@@ -1137,10 +1155,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let ck = Checks { env, state };
     check_foreign_keys(&table, &old_versions.iter().map(Some).zip(&new_versions).collect::<Vec<_>>(), txn, None, ck)?;
     referential_actions(txn, &table, &old_versions, &new_versions, false, 0, ck)?;
-    for (old, new) in old_versions.iter().zip(&new_versions).filter(|_| !trig.after_row.is_empty()) {
-        let mut exec = Exec::Write { txn, env, state };
-        triggers::fire_row(&trig.after_row, &table, Event::Update, Some(new.clone()), Some(old), &mut exec)?;
-    }
+    let after = new_versions.iter().map(Some).zip(old_versions.iter().map(Some));
+    triggers::after_rows(&trig.after_row, &table, Event::Update, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
 }
@@ -1209,10 +1225,8 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
         removed.push(row);
     }
     referential_actions(txn, &table, &removed, &[], true, 0, Checks { env, state })?;
-    for row in removed.iter().filter(|_| !trig.after_row.is_empty()) {
-        let mut exec = Exec::Write { txn, env, state };
-        triggers::fire_row(&trig.after_row, &table, Event::Delete, None, Some(row), &mut exec)?;
-    }
+    let after = removed.iter().map(|old| (None, Some(old)));
+    triggers::after_rows(&trig.after_row, &table, Event::Delete, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Delete, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
 }

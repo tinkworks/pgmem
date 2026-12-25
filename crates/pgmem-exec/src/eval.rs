@@ -34,6 +34,14 @@ pub struct StatementState {
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
     /// key belongs to another partition, moved once the partition they leave is done.
     pub moved_rows: RefCell<Option<Moves>>,
+    /// While a statement on a partitioned table (or inheritance parent) changes its leaves: the
+    /// AFTER ROW trigger events, fired once every leaf is done (`triggers::defer_after_rows`).
+    pub after_rows: RefCell<Option<Vec<crate::triggers::AfterRow>>>,
+    /// `pg_trigger_depth()`: how many trigger functions are running.
+    pub trigger_depth: std::cell::Cell<i32>,
+    /// The next INSERT stores a row that an UPDATE moves to its partition: the partition's
+    /// BEFORE ROW triggers already fired.
+    pub before_rows_fired: std::cell::Cell<bool>,
     /// The leaf partition the next INSERT / UPDATE / DELETE runs on for a statement on its
     /// partitioned table: its statement-level triggers do not fire (`triggers::routed`).
     pub routed_leaf: std::cell::Cell<Option<Oid>>,
@@ -50,6 +58,8 @@ pub struct Moves {
     /// versions): its scans of later partitions do not see them, as Postgres' scan does not
     /// see the statement's own changes.
     pub horizon: pgmem_storage::RowId,
+    /// The partitioned table the UPDATE names: moved rows are routed from it.
+    pub root: Oid,
     pub rows: Vec<MovedRow>,
 }
 
@@ -59,14 +69,18 @@ pub struct MovedRow {
     /// The partition the row leaves.
     pub leaf: Oid,
     pub id: pgmem_storage::RowId,
-    /// Old and new versions, in the leaving partition's layout.
+    /// The old version, in the leaving partition's layout.
     pub old: Row,
-    pub new: Row,
+    /// The partition the row goes to and its new version in that partition's layout, after its
+    /// BEFORE INSERT triggers; None when one of them skipped the row, which is then only deleted.
+    pub to: Option<(Oid, Row)>,
     /// The FROM row it was joined with (empty without FROM), for RETURNING.
     pub from: Row,
     /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
     /// scan order, moved or not).
     pub pos: usize,
+    /// How many rows scanned before it stay in the partition.
+    pub stayed: usize,
 }
 
 impl StatementState {

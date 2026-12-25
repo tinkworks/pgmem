@@ -126,6 +126,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             vec![Type::Oid],
             Type::Bool,
         ),
+        "pg_trigger_depth" if n == 0 => {
+            resolved(lenient("pg_trigger_depth", |_, c| Ok(Value::Int4(c.state.trigger_depth.get()))), vec![], Type::Int4)
+        }
         "pg_backend_pid" if n == 0 => resolved(lenient("pg_backend_pid", |_, c| Ok(Value::Int4(c.env.backend_pid))), vec![], Type::Int4),
         "nextval" if n == 1 => resolved(strict("nextval", nextval), vec![Type::Text], Type::Int8),
         "currval" if n == 1 => resolved(strict("currval", currval), vec![Type::Text], Type::Int8),
