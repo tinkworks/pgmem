@@ -222,8 +222,8 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
     if let Some(w) = &sel.selection {
         filters.push((w.clone(), qualifier.clone()));
         if checked {
-            // The view's own condition is checked before those of the views below it.
-            checks.insert(0, (v.name.clone(), w.clone(), qualifier.clone()));
+            // The conditions of the views below it are checked before the view's own.
+            checks.push((v.name.clone(), w.clone(), qualifier.clone()));
         }
     }
     Ok(Ok(Updatable { base, only, filters, checks, columns }))
