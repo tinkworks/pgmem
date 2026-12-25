@@ -277,13 +277,17 @@ jobs:
         run: clients/python/.venv/bin/pytest clients/python
         env:
           PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('clients/jdbc/pom.xml') }}
       # The runner image has a JDK (17 or later) and Maven.
       - name: pgjdbc against pgmem
-        run: mvn --batch-mode --no-transfer-progress --file clients/jdbc/pom.xml test
+        run: mvn --batch-mode --no-transfer-progress --settings clients/jdbc/ci-settings.xml --file clients/jdbc/pom.xml test
         env:
           PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
       - name: pgjdbc against PostgreSQL
-        run: mvn --batch-mode --no-transfer-progress --file clients/jdbc/pom.xml test
+        run: mvn --batch-mode --no-transfer-progress --settings clients/jdbc/ci-settings.xml --file clients/jdbc/pom.xml test
         env:
           PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
 
