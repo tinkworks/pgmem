@@ -1,0 +1,146 @@
+# CLUSTER table [USING index]: which index is marked (indisclustered), and what it refuses.
+
+statement ok
+CREATE TABLE t (a int, b text); CREATE INDEX t_a ON t (a); CREATE INDEX t_b ON t (b); CREATE INDEX t_part ON t (a) WHERE a > 0; CREATE INDEX t_hash ON t USING hash (a); CREATE TABLE o (a int); CREATE INDEX o_a ON o (a); CREATE VIEW v AS SELECT 1 AS a; CREATE SEQUENCE s; CREATE MATERIALIZED VIEW m AS SELECT 1 AS a; CREATE INDEX m_a ON m (a)
+
+statement error 42704 there is no previously clustered index for table "t"
+CLUSTER t
+
+statement ok
+CLUSTER t USING t_a
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('t'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+t_a | t
+t_b | f
+t_hash | f
+t_part | f
+
+statement ok
+CLUSTER t USING t_b
+
+statement ok
+CLUSTER t
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('t'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+t_a | f
+t_b | t
+t_hash | f
+t_part | f
+
+statement ok
+CLUSTER t_a ON t
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('t'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+t_a | t
+t_b | f
+t_hash | f
+t_part | f
+
+statement error 42704 index "nope" for table "t" does not exist
+CLUSTER t USING nope
+
+statement error 42809 "o_a" is not an index for table "t"
+CLUSTER t USING o_a
+
+statement error 42809 "o" is not an index
+CLUSTER t USING o
+
+statement error 0A000 cannot cluster on partial index "t_part"
+CLUSTER t USING t_part
+
+statement error 0A000 cannot cluster on index "t_hash" because access method does not support clustering
+CLUSTER t USING t_hash
+
+statement error 0A000 cannot cluster on index "t_hash" because access method does not support clustering
+ALTER TABLE t CLUSTER ON t_hash
+
+statement error 42P01 relation "nope" does not exist
+CLUSTER nope
+
+statement error 42P01 relation "nope" does not exist
+CLUSTER nope USING t_a
+
+statement error 42809 "v" is not a table or materialized view
+CLUSTER v
+
+statement error 42809 "s" is not a table or materialized view
+CLUSTER s USING t_a
+
+statement error 42809 "o_a" is not a table or materialized view
+CLUSTER o_a
+
+statement ok
+CLUSTER m USING m_a
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('m'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+m_a | t
+
+# In a transaction block, and rolled back.
+
+statement ok
+BEGIN
+
+statement ok
+CLUSTER t USING t_b
+
+statement ok
+ROLLBACK
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('t'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+t_a | t
+t_b | f
+t_hash | f
+t_part | f
+
+# A partitioned table: its partitions' indexes are marked, not in a transaction block.
+
+statement ok
+CREATE TABLE p (a int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a); CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (10) TO (15); CREATE INDEX p_a ON p (a)
+
+statement ok
+CLUSTER p USING p_a
+
+query
+SELECT indexrelid::regclass::text, indisclustered FROM pg_index WHERE indrelid IN ('p'::regclass, 'p1'::regclass, 'p2'::regclass, 'p21'::regclass) ORDER BY 1
+----
+indexrelid:text | indisclustered:bool
+p1_a_idx | t
+p21_a_idx | t
+p2_a_idx | f
+p_a | f
+
+statement error 42704 there is no previously clustered index for table "p"
+CLUSTER p
+
+statement ok
+BEGIN
+
+statement error 25001 CLUSTER cannot run inside a transaction block
+CLUSTER p USING p_a
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement error 42704 index "nope" for table "p" does not exist
+CLUSTER p USING nope
+
+statement ok
+ROLLBACK

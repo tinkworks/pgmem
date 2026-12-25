@@ -173,6 +173,45 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
     Ok(done(tag))
 }
 
+/// The statement that recreates `st`, of table `source`, on a table with the same column names
+/// (`generateClonedExtStatsStmt`): unnamed, without its statistics target.
+pub(crate) fn clone_statement(st: &StatisticsDef, source: &TableDef) -> ir::CreateStatistics {
+    let columns = st.columns.iter().filter_map(|&c| source.columns.get(c)).map(|c| ir::StatisticsKey::Column(c.name.clone()));
+    let kind = |k: &char| match k {
+        'd' => Some("ndistinct"),
+        'f' => Some("dependencies"),
+        'm' => Some("mcv"),
+        _ => None,
+    };
+    ir::CreateStatistics {
+        name: None,
+        if_not_exists: false,
+        kinds: st.kinds.iter().filter_map(kind).map(str::to_owned).collect(),
+        keys: columns.chain(st.exprs.iter().cloned().map(ir::StatisticsKey::Expr)).collect(),
+        tables: Vec::new(),
+    }
+}
+
+/// Creates a statistics object copied by `LIKE ... INCLUDING STATISTICS` on the new table.
+pub(crate) fn clone_onto(
+    cs: &ir::CreateStatistics,
+    comment: Option<&str>,
+    table: u32,
+    txn: &mut Txn,
+    binder: &Binder,
+    env: &SessionEnv,
+) -> SqlResult<()> {
+    let table = txn.catalog().table_by_oid(table).cloned().ok_or_else(|| SqlError::internal("new table disappeared"))?;
+    let cs = ir::CreateStatistics { tables: vec![ir::ObjectName(vec![table.schema.clone(), table.name.clone()])], ..cs.clone() };
+    create_statistics(&cs, txn, binder, env)?;
+    if let Some(text) = comment
+        && let Some(oid) = txn.catalog().statistics().filter(|s| s.table == table.oid).map(|s| s.oid).max()
+    {
+        txn.catalog_mut().set_comment(STATISTIC_EXT_CLASS_OID, oid, 0, Some(text.to_owned()));
+    }
+    Ok(())
+}
+
 /// ALTER STATISTICS.
 pub(crate) fn alter_statistics(
     name: &ir::ObjectName,
@@ -216,7 +255,11 @@ pub(crate) fn alter_statistics(
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("statistics target {n} is too low")));
             }
             let n = if *n > 10_000 {
-                result.notices.push(Notice { severity: "WARNING", code: "01000", message: "lowering statistics target to 10000".into() });
+                result.notices.push(Notice {
+                    severity: "WARNING",
+                    code: code::INVALID_PARAMETER_VALUE,
+                    message: "lowering statistics target to 10000".into(),
+                });
                 10_000
             } else {
                 *n

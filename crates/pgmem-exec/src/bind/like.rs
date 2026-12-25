@@ -19,7 +19,13 @@ pub struct LikeExtras {
     pub indexes: Vec<LikeIndex>,
     /// Column comments: (column name, text).
     pub comments: Vec<(String, String)>,
+    /// `INCLUDING STATISTICS`: the source's statistics objects, each with its comment when
+    /// comments are copied too.
+    pub statistics: Vec<ClonedStatistics>,
 }
+
+/// An extended statistics object to copy, by column name, and its comment.
+pub type ClonedStatistics = (ir::CreateStatistics, Option<String>);
 
 pub struct LikeIndex {
     pub columns: Vec<String>,
@@ -190,6 +196,12 @@ fn copy_columns(
             }
         }
     }
+    if like.statistics {
+        for st in b.catalog.statistics().filter(|s| s.table == src.oid) {
+            let comment = like.comments.then(|| b.catalog.comment(crate::statistics::STATISTIC_EXT_CLASS_OID, st.oid, 0)).flatten();
+            extras.statistics.push((crate::statistics::clone_statement(st, &src), comment.map(str::to_owned)));
+        }
+    }
     Ok(out)
 }
 
@@ -260,6 +272,7 @@ pub fn build_index(b: &Binder, table: &TableDef, li: &LikeIndex, taken: &mut Vec
         nulls_not_distinct: li.nulls_not_distinct,
         predicate: li.predicate.clone(),
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         reloptions: li.reloptions.clone(),
         valid: true,

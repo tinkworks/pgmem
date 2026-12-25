@@ -1,0 +1,133 @@
+# ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS (attstattarget of index columns).
+
+statement ok
+CREATE TABLE t (a int, b text, c int); CREATE INDEX i ON t (a, (b || 'x'), lower(b)); CREATE INDEX i2 ON t (a) INCLUDE (c); CREATE VIEW v AS SELECT 1 AS a; CREATE MATERIALIZED VIEW m AS SELECT 1 AS a
+
+statement ok
+ALTER INDEX i ALTER COLUMN 2 SET STATISTICS 100
+
+statement ok
+ALTER INDEX i ALTER lower SET STATISTICS 200
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attstattarget FROM pg_attribute WHERE attrelid IN ('i'::regclass) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attstattarget:int2
+i | 1 | a | NULL
+i | 2 | expr | 100
+i | 3 | lower | 200
+
+statement error 0A000 cannot alter statistics on non-expression column "a" of index "i"
+ALTER INDEX i ALTER COLUMN 1 SET STATISTICS 100
+
+statement error 0A000 cannot alter statistics on non-expression column "a" of index "i"
+ALTER INDEX i ALTER COLUMN a SET STATISTICS 100
+
+statement error 0A000 cannot alter statistics on included column "c" of index "i2"
+ALTER INDEX i2 ALTER COLUMN 2 SET STATISTICS 100
+
+statement error 42703 column number 4 of relation "i" does not exist
+ALTER INDEX i ALTER COLUMN 4 SET STATISTICS 100
+
+statement error 42703 column "nope" of relation "i" does not exist
+ALTER INDEX i ALTER COLUMN nope SET STATISTICS 100
+
+statement error 22023 column number must be in range from 1 to 32767
+ALTER INDEX i ALTER COLUMN 0 SET STATISTICS 100
+
+statement error 22023 column number must be in range from 1 to 32767
+ALTER INDEX i ALTER COLUMN 32768 SET STATISTICS 100
+
+statement error 22023 statistics target -2 is too low
+ALTER INDEX i ALTER COLUMN 2 SET STATISTICS -2
+
+statement error 42601 syntax error at or near "STORAGE"
+ALTER INDEX i ALTER COLUMN 2 SET STORAGE plain
+
+statement error 42809 ALTER action ALTER COLUMN ... SET STORAGE cannot be performed on relation "i"
+ALTER INDEX i ALTER COLUMN expr SET STORAGE plain
+
+statement error 42809 ALTER action ALTER COLUMN ... SET COMPRESSION cannot be performed on relation "i"
+ALTER INDEX i ALTER COLUMN expr SET COMPRESSION pglz
+
+statement error 42P01 relation "nope" does not exist
+ALTER INDEX nope ALTER COLUMN 1 SET STATISTICS 5
+
+statement ok
+ALTER INDEX IF EXISTS nope ALTER COLUMN 1 SET STATISTICS 5
+
+statement error 42809 "t" is not an index
+ALTER INDEX t ALTER COLUMN 1 SET STATISTICS 5
+
+statement error 42809 "v" is not an index
+ALTER INDEX v ALTER COLUMN a SET STATISTICS 5
+
+statement error 42809 "m" is not an index
+ALTER INDEX m ALTER COLUMN 1 SET STATISTICS 5
+
+# Only an index's columns go by number.
+
+statement error 0A000 cannot refer to non-index column by number
+ALTER TABLE t ALTER COLUMN 1 SET STATISTICS 5
+
+statement error 0A000 cannot refer to non-index column by number
+ALTER MATERIALIZED VIEW m ALTER COLUMN 1 SET STATISTICS 5
+
+# Several actions, ALTER TABLE on an index, and DEFAULT.
+
+statement ok
+ALTER INDEX i ALTER COLUMN 3 SET STATISTICS DEFAULT, SET (fillfactor = 50)
+
+statement ok
+ALTER TABLE i ALTER COLUMN 2 SET STATISTICS 101
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attstattarget FROM pg_attribute WHERE attrelid IN ('i'::regclass) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attstattarget:int2
+i | 1 | a | NULL
+i | 2 | expr | 101
+i | 3 | lower | NULL
+
+query
+SELECT reloptions FROM pg_class WHERE oid = 'i'::regclass
+----
+reloptions:_text
+{fillfactor=50}
+
+# A new column type rebuilds the index, without its targets.
+
+statement ok
+ALTER TABLE t ALTER COLUMN c TYPE bigint
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attstattarget FROM pg_attribute WHERE attrelid IN ('i'::regclass) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attstattarget:int2
+i | 1 | a | NULL
+i | 2 | expr | 101
+i | 3 | lower | NULL
+
+statement ok
+ALTER TABLE t ALTER COLUMN b TYPE varchar(20)
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attstattarget FROM pg_attribute WHERE attrelid IN ('i'::regclass) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attstattarget:int2
+i | 1 | a | NULL
+i | 2 | expr | NULL
+i | 3 | lower | NULL
+
+# A partitioned index passes the target on, except with ONLY; a later partition does not get it.
+
+statement ok
+CREATE TABLE p (a int, b int) PARTITION BY LIST (a); CREATE INDEX pi ON p ((a + b)); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); ALTER INDEX pi ALTER COLUMN 1 SET STATISTICS 9; ALTER TABLE ONLY pi ALTER COLUMN 1 SET STATISTICS 19; CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attstattarget FROM pg_attribute WHERE attrelid IN ('pi'::regclass, 'p1_expr_idx'::regclass, 'p2_expr_idx'::regclass) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attstattarget:int2
+p1_expr_idx | 1 | expr | 9
+p2_expr_idx | 1 | expr | NULL
+pi | 1 | expr | 19

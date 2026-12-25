@@ -391,6 +391,7 @@ fn db_with_unique_id() -> (Arc<Database>, Oid) {
         include: vec![],
         reloptions: vec![],
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         method: "btree".into(),
         opclasses: Vec::new(),

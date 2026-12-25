@@ -41,6 +41,8 @@ pub struct StatementState {
     /// (`CREATE INDEX CONCURRENTLY` leaves an invalid index behind): the implicit transaction
     /// the statement ran in is committed instead of rolled back.
     pub keep_on_error: std::cell::Cell<bool>,
+    /// While an ALTER TABLE runs: the checks on existing rows its actions queued.
+    pub row_checks: RefCell<Option<crate::row_checks::RowChecks>>,
 }
 
 /// The row movement of an UPDATE of a partitioned table.

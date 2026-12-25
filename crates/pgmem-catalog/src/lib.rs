@@ -250,6 +250,9 @@ pub struct IndexDef {
     pub clustered: bool,
     /// `REPLICA IDENTITY USING INDEX` (`indisreplident`).
     pub replica: bool,
+    /// `ALTER INDEX ... ALTER COLUMN n SET STATISTICS` per index column (`attstattarget`);
+    /// None, and every column past the end, is the default.
+    pub stattargets: Vec<Option<i16>>,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
     pub reloptions: Vec<String>,
     /// `pg_index.indisvalid`: false for a failed `CREATE INDEX CONCURRENTLY` (until REINDEX or
