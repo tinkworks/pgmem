@@ -66,7 +66,9 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
         Some(Relation::View(v)) => {
             // A view's columns, typed by binding its query.
             let top = Level::new(Scope::default());
-            let bound = pgmem_types::context::with_search_path(&v.search_path, || b.bind_query(&v.query, &Ctx::new(&top)))?;
+            let bound = pgmem_types::context::with_search_path(&v.search_path, || {
+                b.binding_stored_rules(|| b.bind_query(&v.query, &Ctx::new(&top)))
+            })?;
             let columns = bound
                 .columns
                 .iter()

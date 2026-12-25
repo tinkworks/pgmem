@@ -126,7 +126,7 @@ impl Rename<'_> {
             });
             let mut b = Binder::new(self.catalog, &[]);
             b.constant_types = Some(types);
-            if b.quietly(|| b.deferring_conversions(|| bind(&b, &numbered))).is_err() {
+            if b.quietly(|| b.binding_stored_rules(|| b.deferring_conversions(|| bind(&b, &numbered)))).is_err() {
                 continue;
             }
             let read_as = b.constant_types.take().map(|t| t.read_as.into_inner()).unwrap_or_default();

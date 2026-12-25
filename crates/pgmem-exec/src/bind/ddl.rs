@@ -158,6 +158,13 @@ fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlRe
     Ok(())
 }
 
+/// Whether `ct` itself gives column `name` a default or generation expression.
+fn supplies_expression(ct: &ir::CreateTable, name: &str) -> bool {
+    use ir::ColumnConstraintKind as C;
+    let own = |c: &ir::ColumnConstraint| matches!(c.kind, C::Default(_) | C::Generated { .. });
+    ct.columns.iter().any(|c| c.name == name && c.constraints.iter().any(own))
+}
+
 /// Merges one NOT NULL declaration into a column's NOT NULL constraint, with Postgres 18's
 /// conflicts: different NO INHERIT status or two different explicit names.
 fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bool) -> SqlResult<()> {
@@ -436,6 +443,7 @@ pub fn bind_create_table(
         }
         pending.push((con.name.clone(), con.kind.clone(), false, con.timing, &con.reloptions, &con.include));
     }
+    let supplied = pending.len();
     for (name, kind, timing) in likes.constraints {
         pending.push((name, kind, false, timing, &[], &[]));
     }
@@ -450,23 +458,30 @@ pub fn bind_create_table(
     // Validate expressions now that every column is known.
     let own_type = super::own_type::enter(ct, catalog, &mut table)?;
     let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
+    if let Some(own) = &with_own_type {
+        own.new_sequences.replace(b.new_sequences.borrow().clone());
+    }
     let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
-        if col.generated.is_some() {
-            check_generated(b, &table, slot)?;
-        }
-        if let Some(d) = &col.default
-            && col.identity.is_none()
-        {
-            check_default_binds(b, col, d)?;
-        }
+        let check = || {
+            if col.generated.is_some() {
+                check_generated(b, &table, slot)?;
+            }
+            match &col.default {
+                Some(d) if col.identity.is_none() => check_default_binds(b, col, d),
+                _ => Ok(()),
+            }
+        };
+        // A default or generation expression copied by LIKE or inherited is a stored one.
+        if supplies_expression(ct, &col.name) { check() } else { b.binding_stored_rules(check) }?;
     }
-    for (cname, kind, column_level, timing, reloptions, include) in pending {
+    for (i, (cname, kind, column_level, timing, reloptions, include)) in pending.into_iter().enumerate() {
         if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
-        add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include))?;
+        let add = || add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include));
+        if i < supplied { add() } else { b.binding_stored_rules(add) }?;
         if timing.no_inherit && table.constraints.len() > n {
             if ct.options.partition_by.is_some() {
                 return Err(crate::inherit::no_inherit_on_partitioned(&table.name));
@@ -1511,7 +1526,7 @@ pub fn bind_alter_table(
             if let Some(g) = &def.columns[slot].generated {
                 let level = Level::new(physical_scope(&def, &def.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::Check);
-                let (_, gty) = b.bind_expr(g, &ctx)?;
+                let (_, gty) = b.binding_stored_rules(|| b.bind_expr(g, &ctx))?;
                 if matches!(crate::cast::cast_context(&gty, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                     return Err(SqlError::datatype_mismatch(format!(
                         "generation expression for column \"{}\" cannot be cast automatically to type {}",
@@ -1890,7 +1905,8 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
             ir::Expr::Literal(ir::Literal::String(_)) => old.clone(),
             _ => {
                 let empty = Level::new(Scope::default());
-                b.deferring_conversions(|| b.bind_expr(d, &Ctx::new(&empty).with_clause(Clause::Default)))?.1
+                let ctx = Ctx::new(&empty).with_clause(Clause::Default);
+                b.binding_stored_rules(|| b.deferring_conversions(|| b.bind_expr(d, &ctx)))?.1
             }
         };
         if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
@@ -2055,7 +2071,8 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let ctx = Ctx::new(&level).with_clause(Clause::Other);
+                let (_, ty) = b2.binding_stored_rules(|| b2.bind_expr(key, &ctx))?;
                 ty
             };
             let inherent = key_collation(def, &key_ty, key);

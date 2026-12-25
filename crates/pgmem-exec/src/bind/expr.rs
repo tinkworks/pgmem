@@ -32,6 +32,14 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
     coerce_inner(b, e, from, to, typmod, CoercionContext::Assignment, false)
 }
 
+/// Types whose input names catalog objects: `reg*`, and `aclitem` (roles).
+fn resolved_at_run_time(t: &Type) -> bool {
+    match t {
+        Type::Array(e) => **e == Type::AclItem,
+        t => matches!(t, Type::Reg(_) | Type::AclItem),
+    }
+}
+
 fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
     if *to == Type::Unknown {
         return Ok(e);
@@ -83,7 +91,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         return coerce_inner(b, trimmed, &Type::Text, to, typmod, context, explicit);
     }
     // reg* values are resolved against the catalog when the statement runs.
-    if let Type::Reg(_) = to {
+    if resolved_at_run_time(to) {
         if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
             return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
         }
@@ -162,7 +170,10 @@ impl Binder<'_> {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
         let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit)?;
-        let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        let checks = checks
+            .iter()
+            .map(|c| Ok((c.name.clone(), self.binding_stored_rules(|| self.bind_domain_check(&c.expr, base))?)))
+            .collect::<SqlResult<Vec<_>>>()?;
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
             domain: def.name.clone(),
@@ -522,8 +533,8 @@ impl Binder<'_> {
             }
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
-                if let Type::Reg(kind) = t {
-                    if kind == RegKind::Class {
+                if resolved_at_run_time(&t) {
+                    if t == Type::Reg(RegKind::Class) {
                         self.check_regclass_constant(value)?;
                     }
                     let e = Expr::Cast {
@@ -849,7 +860,7 @@ impl Binder<'_> {
         }
         let level = Level::new(super::Scope { cols: temp_cols, star: Vec::new() });
         let tctx = Ctx::new(&level).with_clause(Clause::Check);
-        let (e, t) = self.bind_expr(g, &tctx)?;
+        let (e, t) = self.binding_stored_rules(|| self.bind_expr(g, &tctx))?;
         let e = super::coerce_assignment(self, e, &t, &col.ty, col.typmod, &col.name)?;
         if depth == 0 {
             Ok(e)
@@ -1363,7 +1374,7 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.bind_expr(d, &dctx)?;
+            let (e, t) = self.binding_stored_rules(|| self.bind_expr(d, &dctx))?;
             args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
         }
         Ok(Some((call.def, args)))
@@ -1831,7 +1842,6 @@ impl Binder<'_> {
                 Clause::Returning => "RETURNING",
                 _ => "this context",
             };
-            let _ = name;
             return Err(SqlError::feature_not_supported(format!("set-returning functions are not allowed in {what}")));
         }
         let args = bound
@@ -1841,7 +1851,7 @@ impl Binder<'_> {
             .collect::<SqlResult<Vec<_>>>()?;
         let ty = if outs.len() == 1 { outs[0].clone() } else { Type::Record };
         let cols = outs.len();
-        Ok((Expr::SrfCall { srf: crate::plan::Srf { name: "srf", f }, args, cols }, ty))
+        Ok((Expr::SrfCall { srf: crate::plan::Srf { name: funcs::array::srf_record_name(name), f }, args, cols }, ty))
     }
 
     /// `information_schema._pg_expandarray(anyarray)` in the select list: a record (x, n) for
@@ -1920,6 +1930,15 @@ impl Binder<'_> {
     }
 }
 
+/// The columns of the record a builtin set-returning function in the select list returns
+/// (`(aclexplode(acl)).grantee`), when it names them.
+fn srf_record_columns(e: &Expr) -> Option<Vec<(&'static str, Type)>> {
+    let Expr::SrfCall { srf, args, .. } = e else { return None };
+    let names = funcs::array::srf_column_names(srf.name)?;
+    let (types, ..) = funcs::array::resolve_srf(srf.name, &vec![Type::Unknown; args.len()]).ok()??;
+    Some(names.iter().copied().zip(types).collect())
+}
+
 /// `(expr).field` on a bound composite expression.
 pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
     match t {
@@ -1939,6 +1958,10 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
         // The fields of ROW(...) are f1, f2, ...
         Type::Record => {
             let unknown = || SqlError::new(code::UNDEFINED_COLUMN, format!("could not identify column \"{field}\" in record data type"));
+            if let Some(columns) = srf_record_columns(&e) {
+                let i = columns.iter().position(|(n, _)| *n == field).ok_or_else(unknown)?;
+                return Ok((field_of(e, i), columns[i].1.clone()));
+            }
             let Expr::Row { types, .. } = &e else { return Err(unknown()) };
             let n = field
                 .strip_prefix('f')
@@ -1962,7 +1985,10 @@ pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> 
         Type::Composite(oid) => crate::usertypes::composite_fields(*oid).into_iter().map(|f| f.name).collect(),
         Type::Record => match &e {
             Expr::Row { fields, .. } => (1..=fields.len()).map(|n| format!("f{n}")).collect(),
-            _ => return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "record type has not been registered")),
+            _ => match srf_record_columns(&e) {
+                Some(columns) => columns.into_iter().map(|(n, _)| n.to_owned()).collect(),
+                None => return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "record type has not been registered")),
+            },
         },
         Type::Domain(_) => return expand_fields(e, &t.base()),
         other => return Err(SqlError::syntax(format!("type {} is not composite", other.name()))),

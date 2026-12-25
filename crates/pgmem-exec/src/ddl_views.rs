@@ -15,8 +15,10 @@ fn tag(t: &str) -> QueryResult {
 
 /// CREATE [OR REPLACE] VIEW. Replacing keeps the view's OID and may only add columns at the
 /// end: the existing ones keep their names and types (42P16).
-pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
+pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, env: &SessionEnv) -> SqlResult<QueryResult> {
     let mut def = bind::bind_create_view(binder, cv)?;
+    let top = Level::new(Scope::default());
+    crate::ownership::check_column_types(binder.catalog, env, &binder.bind_query(&cv.query, &Ctx::new(&top))?.columns)?;
     let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
@@ -56,7 +58,7 @@ fn bind_query_types(binder: &Binder, q: &ir::Query) -> SqlResult<Vec<pgmem_types
 }
 
 fn view_column_types(binder: &Binder, v: &pgmem_catalog::ViewDef) -> SqlResult<Vec<pgmem_types::Type>> {
-    pgmem_types::context::with_search_path(&v.search_path, || bind_query_types(binder, &v.query))
+    pgmem_types::context::with_search_path(&v.search_path, || binder.binding_stored_rules(|| bind_query_types(binder, &v.query)))
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
@@ -99,6 +101,7 @@ fn create_from_query(
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(query, &Ctx::new(&top))?;
     let columns = query_columns(names, &bound.columns)?;
+    crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = matview
@@ -217,11 +220,11 @@ pub(crate) fn refresh_matview(
         let catalog = txn.catalog().clone();
         let binder = Binder::new(&catalog, &[]);
         // The query runs as the materialized view's owner, under the owner's policies.
-        let user = crate::rls::RlsUser::from_env(env);
-        let owner = catalog.owner(def.oid).unwrap_or(&user.bootstrap).to_owned();
-        binder.set_rls(crate::rls::RlsUser { role: owner, ..user });
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
-        let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
+        let bound = pgmem_types::context::with_search_path(&mv.search_path, || {
+            binder.binding_stored_rules(|| binder.bind_query(&mv.query, &Ctx::new(&top)))
+        })?;
         run(&bound.rel, &EvalCtx::new(txn, &[], env, state))?
     } else {
         Vec::new()

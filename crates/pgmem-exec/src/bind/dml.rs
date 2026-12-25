@@ -216,7 +216,7 @@ impl ViewTarget {
     /// the base table's physical row.
     fn bind_predicates(&self, b: &Binder, table: &TableDef, checks: bool) -> SqlResult<Vec<(String, Expr)>> {
         // The view's own conditions run with its owner's privileges.
-        b.quietly(|| self.bind_predicates_inner(b, table, checks))
+        b.quietly(|| b.binding_stored_rules(|| self.bind_predicates_inner(b, table, checks)))
     }
 
     fn bind_predicates_inner(&self, b: &Binder, table: &TableDef, checks: bool) -> SqlResult<Vec<(String, Expr)>> {

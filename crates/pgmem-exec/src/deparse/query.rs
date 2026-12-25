@@ -587,7 +587,11 @@ impl Analyzer<'_> {
         if let Some(pgmem_catalog::Relation::View(v)) = &rel {
             let binder = crate::bind::Binder::new(self.catalog, &[]);
             let top = crate::bind::Level::new(crate::bind::Scope::default());
-            let types = binder.bind_query(&v.query, &crate::bind::Ctx::new(&top)).map(|b| b.columns).unwrap_or_default();
+            let types = pgmem_types::context::with_search_path(&v.search_path, || {
+                binder.binding_stored_rules(|| binder.bind_query(&v.query, &crate::bind::Ctx::new(&top)))
+            })
+            .map(|b| b.columns)
+            .unwrap_or_default();
             return v
                 .columns
                 .iter()

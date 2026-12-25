@@ -1069,7 +1069,7 @@ impl Binder<'_> {
         *self.function_items.borrow_mut() = Some(super::FunctionItems::new());
         let top = Level::new(Scope::default());
         // What was bound before an error counts: the printer has no use for the error.
-        let _ = self.bind_query(q, &Ctx::new(&top));
+        let _ = self.binding_stored_rules(|| self.bind_query(q, &Ctx::new(&top)));
         self.function_items.take().unwrap_or_default()
     }
 
@@ -1085,7 +1085,7 @@ impl Binder<'_> {
     ) -> SqlResult<Vec<ScopeCol>> {
         let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
         let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
-        let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
+        let (_, scope, _) = self.binding_stored_rules(|| self.bind_function_scan(call, alias, ordinality, &ctx, left))?;
         Ok(scope.cols)
     }
 
@@ -1295,7 +1295,9 @@ impl Binder<'_> {
                 let run = || {
                     self.as_view_owner(&view, || {
                         pgmem_types::context::with_search_path(&view.search_path, || {
-                            self.with_pins(Vec::new(), || self.locking_into(&qualifier, || self.bind_query(&view.query, &vctx)))
+                            self.with_pins(Vec::new(), || {
+                                self.locking_into(&qualifier, || self.binding_stored_rules(|| self.bind_query(&view.query, &vctx)))
+                            })
                         })
                     })
                 };

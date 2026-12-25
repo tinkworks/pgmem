@@ -17,6 +17,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Default privileges, ownership and ACLs of functions, types and schemas follow PostgreSQL (#201):
+  - `ALTER DEFAULT PRIVILEGES` for functions, routines, types and schemas applies to the objects created afterwards. It was only stored. Privileges the owner revoked from itself are applied too, for every kind of object, and an owner without a privilege is refused.
+  - `pg_type.typacl` / `typowner` and `pg_namespace.nspacl` / `nspowner` show the real ACL and owner. An ACL that `REVOKE` emptied is `{}`, not NULL. The `public` schema has the ACL `initdb` gives it; one created again after `DROP SCHEMA public` does not.
+  - `USAGE` on types is enforced where an object is created with the type (42501 `permission denied for type t`). `REVOKE ... ON TYPE ... FROM PUBLIC` takes effect, and `GRANT ... ON TYPE` accepts row types and builtin types, and refuses array types (0LP01). `GRANT ... ON DOMAIN` refuses other types (42809). `has_type_privilege` exists.
+  - `OWNER TO` and `REASSIGN OWNED` rewrite the ACL for the new owner, and a table's sequences follow its owner. `REASSIGN OWNED`, `DROP OWNED` and the DETAIL of `DROP ROLE` cover types and schemas.
+  - A superuser's `GRANT` on another role's object is recorded as made by the owner.
+  - An object belongs to the role that created it in every session. A role that logged in itself counted as the owner of everything the superuser had made; it now needs a grant, as in PostgreSQL. This includes objects made in a `DO` block or function, and sequences `ALTER TABLE` makes.
+  - The elements of `CREATE SCHEMA ... AUTHORIZATION role` are created by that role, and find names on the search path after the new schema.
+  - `DROP OWNED` and `REASSIGN OWNED` refuse the superuser's and predefined roles (2BP01).
+  - `DROP OWNED` drops a role's types and schemas together, so types that use each other do not block it, and its error lists everything that does.
+  - `pg_get_userbyid` knows created and predefined roles; psql's `\dt` showed `unknown (OID=...)` as their tables' owner.
+- The `aclitem` type exists: `relacl` and the other ACL columns are `aclitem[]` instead of `text[]`, with its input, `=`, `@>`, `aclexplode`, `acldefault`, `makeaclitem`, `aclcontains` and `pg_get_acl` (#201). As in PostgreSQL it has no binary format, so a driver that asks for binary results needs a cast to text.
 - pgjdbc's `DatabaseMetaData` works (#144), so Hibernate, Flyway and jOOQ can read a schema: `information_schema._pg_expandarray`, `OPERATOR(pg_catalog.=) ANY (...)`, `pg_type` rows for `inet`, `cidr`, `bit`, `varbit`, `record` and `trigger`, and the columns of `RETURNS TABLE` in `pg_proc` and `information_schema.parameters`. `getExportedKeys` used memory until the server was killed: a condition with an array subscript (`a.attnum = con.conkey[i]`) kept the ones after it from narrowing the join.
 - `pg_type_is_visible` and `pg_function_is_visible` follow the search path; they were always true.
 - A prepared statement whose result columns have changed fails with 0A000 `cached plan must not change result type`, as in PostgreSQL; drivers look for it to prepare the statement again. It ran and returned columns the client did not expect. In a `READ COMMITTED` block, DDL another session committed since the last statement counts too, and a statement prepared then has the new columns.
@@ -47,6 +59,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Views and column defaults that draw from a sequence keep it from being dropped, as in PostgreSQL (#257). `DROP TABLE`, `DROP SEQUENCE`, `ALTER TABLE ... DROP COLUMN` and `ALTER COLUMN ... DROP IDENTITY` fail with `2BP01` when a view, a materialized view or another table's default uses the sequence, and `CASCADE` drops those too, in one NOTICE. The sequence was dropped and the view or default left broken.
 - A `regclass` constant that names no relation (`nextval('s')`, `'s'::regclass`) fails with `42P01` when the statement is analyzed, so `CREATE TABLE`, `CREATE VIEW`, `ADD COLUMN` and `SET DEFAULT` refuse it (#257). They accepted it, and the first `INSERT` or `SELECT` failed.
 - `ALTER TABLE ... DROP COLUMN IF EXISTS` sends the NOTICE `column "c" of relation "t" does not exist, skipping` (#257).
+- Triggers follow PostgreSQL on partitioned tables, and `TRUNCATE` triggers fire (#198):
+  - An `UPDATE` that moves a row to another partition fires the `DELETE` row triggers of the partition it leaves and, as before, the `INSERT` ones of the partition it enters. A `BEFORE DELETE` trigger that returns NULL keeps the row, and one that changes or deletes it fails with 27000; a row that a `BEFORE INSERT` trigger skips is not counted as updated. Both see the rows the `UPDATE` moved or changed before in that partition.
+  - `AFTER ... FOR EACH ROW` triggers of a statement on a partitioned table or inheritance parent fire once all its partitions or children are changed; each one's fired before the next was changed.
+  - A `BEFORE INSERT` row trigger of a partitioned table that changes the row so that it belongs to another partition fails with 0A000 `moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported`; it was 23514.
+  - `BEFORE` and `AFTER TRUNCATE` triggers fire, for each partition, child and table that `CASCADE` adds too; they never did, on any table. `TRUNCATE ... CASCADE` sends its notices, truncating a partition takes the tables that reference its partitioned table into account, and `TRUNCATE ONLY` of a partitioned table fails with 42809.
+  - `pg_trigger_depth()` exists.
+  - `ALTER TABLE ONLY ... ENABLE / DISABLE TRIGGER` leaves the partitions' triggers alone, and `ENABLE REPLICA / ALWAYS TRIGGER ALL` is a syntax error.
+  - `pg_get_triggerdef` quotes `UPDATE OF` columns, and `information_schema.triggers.action_condition` has no extra parentheses.
 - `SELECT ... FOR KEY SHARE` locks a row whose key stayed the same, also when another transaction has updated the row and committed since the snapshot, as in PostgreSQL. At `REPEATABLE READ` and `SERIALIZABLE` it failed with `40001`; at `READ COMMITTED` the statement ran again and returned the new version.
 - `INSERT ... ON CONFLICT DO UPDATE` fires the `UPDATE` triggers, as in PostgreSQL: the row-level ones, `BEFORE` and `AFTER`, for each row it updates, with `OLD` and `NEW`, and the statement-level ones even when it updates none. `UPDATE OF` looks at the columns `DO UPDATE` sets. It fired none of them, and fired the `AFTER INSERT` row triggers for the rows it updated.
 - A statement-level trigger's `WHEN` condition is evaluated; the trigger always fired.

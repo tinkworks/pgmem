@@ -217,7 +217,11 @@ fn stale_defaults_do_not_fail_statements_that_skip_them() {
                  MERGE INTO t USING (VALUES (2), (3)) v(x) ON t.x = v.x
                    WHEN MATCHED THEN UPDATE SET x = 5 WHEN NOT MATCHED THEN INSERT VALUES (3, v.x, 1);
                  DELETE FROM parent WHERE k = 1;
-                 ALTER TABLE t ADD CONSTRAINT x_id UNIQUE (id)",
+                 ALTER TABLE t ADD CONSTRAINT x_id UNIQUE (id);
+                 CREATE TABLE copied (LIKE t INCLUDING ALL);
+                 CREATE TABLE child () INHERITS (t);
+                 CREATE TABLE child_x (x int DEFAULT 3) INHERITS (t);
+                 ALTER TABLE t ALTER COLUMN id TYPE bigint",
                 schema_b = if change.ends_with("SET SCHEMA b") { "CREATE SCHEMA b;" } else { "" },
             );
             c.batch_execute(&sql).unwrap_or_else(|e| panic!("{change}, {default}: {e:?}"));
@@ -228,5 +232,80 @@ fn stale_defaults_do_not_fail_statements_that_skip_them() {
             );
             c.batch_execute("ROLLBACK").expect("rollback");
         }
+    }
+}
+
+// The same for the other expressions a table or view stores: what copies, reads or checks them
+// again must not look up the relation a constant named when it was stored.
+#[test]
+fn stale_constants_in_stored_expressions_do_not_fail_other_statements() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SEQUENCE a.s;
+         CREATE DOMAIN d AS int CHECK (VALUE > 0 OR 'a.s'::regclass IS NULL);
+         CREATE TABLE t (x int, r regclass, CONSTRAINT r_s CHECK (x > 0 OR r = 'a.s'::regclass),
+                         g bool GENERATED ALWAYS AS (x > 0 OR r = 'a.s'::regclass) STORED);
+         CREATE INDEX ON t (x) WHERE x > 0 OR r = 'a.s'::regclass;
+         CREATE VIEW v AS SELECT x, nextval('a.s') AS n FROM t WHERE x > 1;
+         ALTER SCHEMA a RENAME TO b;
+         INSERT INTO t (x) VALUES (1);
+         CREATE TABLE copied (LIKE t INCLUDING ALL);
+         CREATE TABLE child () INHERITS (t);
+         CREATE TABLE columns (LIKE v);
+         CREATE TABLE with_d (v d);
+         INSERT INTO with_d VALUES (1);
+         ALTER TABLE t ADD COLUMN y int",
+    )
+    .expect("statements over stale constants");
+    assert!(texts(&mut c, "SELECT x::text FROM v").is_empty());
+}
+
+// A CREATE TABLE whose expressions name its own row type can name its own sequences too.
+#[test]
+fn own_row_type_and_own_sequence_in_one_table() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE z (id serial, x int, CHECK (ROW(z.*::z, 1) IS NOT NULL), CHECK (x <> 0 OR 'z_id_seq'::regclass IS NOT NULL));
+         INSERT INTO z (x) VALUES (5)",
+    )
+    .expect("own type and sequence");
+    assert_eq!(texts(&mut c, "SELECT id::text, x::text FROM z"), [[Some("1".to_owned()), Some("5".to_owned())]]);
+}
+
+// The catalogs type a view's columns whatever the session's search_path, also once the
+// sequence has moved.
+#[test]
+fn catalogs_type_the_columns_of_views_over_sequences() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SEQUENCE a.s; SET search_path = a;
+         CREATE VIEW v AS SELECT nextval('s') AS n, 's'::regclass AS r;
+         SET search_path = public",
+    )
+    .expect("view");
+    for schema in ["a", "b"] {
+        if schema == "b" {
+            c.batch_execute("ALTER SCHEMA a RENAME TO b").expect("rename");
+        }
+        assert_eq!(
+            texts(
+                &mut c,
+                &format!(
+                    "SELECT data_type::text FROM information_schema.columns WHERE table_schema = '{schema}' ORDER BY ordinal_position"
+                )
+            ),
+            [[Some("bigint".to_owned())], [Some("regclass".to_owned())]],
+            "{schema}"
+        );
+        assert_eq!(
+            texts(
+                &mut c,
+                &format!(
+                    "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '{schema}.v'::regclass ORDER BY attnum"
+                )
+            ),
+            [[Some("bigint".to_owned())], [Some("regclass".to_owned())]],
+            "{schema}"
+        );
     }
 }

@@ -2,12 +2,12 @@
 
 use super::model::{
     self, Att, C_COLLATION_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, DEFAULT_COLLATION_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model,
-    PG_DATABASE_OWNER_OID, SUPERUSER_OID, attrdef_oid, rowtype_oid,
+    SUPERUSER_OID, attrdef_oid, rowtype_oid,
 };
 use super::{Def, Spec, boolean, ch, int2, int4, name, oid, rows_of, snapshot, txt};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
-use pgmem_catalog::{Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
+use pgmem_catalog::{GrantObject, Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
 use pgmem_types::{RegKind, SqlResult, Type, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -302,16 +302,14 @@ fn pg_default_acl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 let mut items: Vec<_> = d.items.iter().collect();
                 items.sort_by_key(|x| role_oid(&x.grantee));
                 let acl = items
-                    .iter()
-                    .map(|x| {
-                        let privs: String = "arwdDxtXUCcTsAm"
-                            .chars()
-                            .filter(|c| x.privileges.contains(c))
-                            .map(|c| if x.grantable.contains(&c) { format!("{c}*") } else { c.to_string() })
-                            .collect();
-                        let who = if x.grantee.is_empty() { String::new() } else { crate::roles::acl_name(&x.grantee) };
-                        Value::Text(format!("{who}={privs}/{}", crate::roles::acl_name(&d.role)))
+                    .into_iter()
+                    .map(|x| pgmem_types::acl::AclItem {
+                        grantee: x.grantee.clone(),
+                        grantor: Some(d.role.clone()),
+                        privileges: x.privileges.clone(),
+                        grantable: x.grantable.clone(),
                     })
+                    .map(|item| Value::Text(item.to_string()))
                     .collect();
                 s.row(vec![
                     ("oid", oid(u32::try_from(70_000 + i).unwrap_or(70_000))),
@@ -399,26 +397,38 @@ fn regproc(name: &str) -> Value {
 
 fn pg_namespace(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
-    let mut all: Vec<(String, u32, u32)> = vec![
-        ("pg_toast".into(), 99, SUPERUSER_OID),
-        ("pg_catalog".into(), PG_CATALOG_NAMESPACE_OID, SUPERUSER_OID),
-        ("information_schema".into(), INFORMATION_SCHEMA_NAMESPACE_OID, SUPERUSER_OID),
-    ];
-    for sc in m.catalog.schemas() {
-        let owner = if sc.oid == PUBLIC_NAMESPACE_OID { PG_DATABASE_OWNER_OID } else { SUPERUSER_OID };
-        all.push((sc.name.clone(), sc.oid, owner));
-    }
+    let mut all: Vec<(String, u32, String)> = [
+        ("pg_toast", PG_TOAST_NAMESPACE_OID),
+        ("pg_catalog", PG_CATALOG_NAMESPACE_OID),
+        ("information_schema", INFORMATION_SCHEMA_NAMESPACE_OID),
+    ]
+    .into_iter()
+    .map(|(n, o)| (n.to_owned(), o, ctx.env.user.clone()))
+    .collect();
+    all.extend(m.catalog.schemas().map(|sc| (sc.name.clone(), sc.oid, sc.owner.clone())));
     all.sort_by_key(|(_, o, _)| *o);
     Ok(rows_of(PG_NAMESPACE, |s| {
-        all.iter().map(|(n, o, owner)| s.row(vec![("oid", oid(*o)), ("nspname", name(n)), ("nspowner", oid(*owner))])).collect()
+        all.iter()
+            .map(|(n, o, owner)| {
+                s.row(vec![
+                    ("oid", oid(*o)),
+                    ("nspname", name(n)),
+                    ("nspowner", owner_oid(ctx, &m, owner)),
+                    ("nspacl", crate::roles::acl_value(m.catalog, ctx.env, &GrantObject::Schema(n.clone()))),
+                ])
+            })
+            .collect()
     }))
 }
 
+/// The OID of the role that owns an object (the bootstrap superuser's once it is gone).
+pub(super) fn owner_oid(ctx: &EvalCtx, m: &Model, owner: &str) -> Value {
+    oid(crate::reg::role_oid(m.catalog, &ctx.env.user, owner).unwrap_or(SUPERUSER_OID))
+}
+
 /// A relation's `relacl` (NULL while it has its default privileges).
-fn acl(ctx: &EvalCtx, m: &Model, rel: u32, sequence: bool) -> Value {
-    let object = pgmem_catalog::GrantObject::Relation(rel);
-    crate::roles::acl_items(m.catalog, ctx.env, &object, rel, sequence)
-        .map_or(Value::Null, |items| Value::Array(items.into_iter().map(Value::Text).collect()))
+fn acl(ctx: &EvalCtx, m: &Model, rel: u32) -> Value {
+    crate::roles::acl_value(m.catalog, ctx.env, &GrantObject::Relation(rel))
 }
 
 /// The OID of a table's synthesized TOAST relation (derived from the table's OID, like the
@@ -488,7 +498,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     ("relam", oid(if partitioned { 0 } else { 2 })),
                     ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
                     ("reltoastrelid", oid(toast)),
-                    ("relacl", acl(ctx, &m, t.oid, false)),
+                    ("relacl", acl(ctx, &m, t.oid)),
                     ("reloptions", crate::reloptions::as_value(&t.reloptions)),
                     ("relispartition", boolean(bound.is_some())),
                     ("relpartbound", bound.map_or(Value::Null, txt)),
@@ -533,7 +543,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             v.columns.len(),
             vec![
                 ("reltype", oid(rowtype_oid(v.oid))),
-                ("relacl", acl(ctx, &m, v.oid, false)),
+                ("relacl", acl(ctx, &m, v.oid)),
                 temp_persistence(&v.schema),
                 ("relhasrules", boolean(true)),
                 ("reloptions", crate::reloptions::as_value(&v.reloptions)),
@@ -548,7 +558,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             m.namespace(&seq.schema),
             'S',
             3,
-            vec![("relfilenode", oid(seq.oid)), ("relacl", acl(ctx, &m, seq.oid, true)), temp_persistence(&seq.schema)],
+            vec![("relfilenode", oid(seq.oid)), ("relacl", acl(ctx, &m, seq.oid)), temp_persistence(&seq.schema)],
         ));
     }
     for t in m.catalog.types() {
@@ -679,9 +689,10 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let attacl = s.columns().iter().position(|(n, _)| n == "attacl");
     let with_acl = |relid: u32, a: &Att| {
         let mut row = att_row(&s, relid, a);
-        let items = i16::try_from(a.attnum).ok().filter(|_| !a.dropped).and_then(|n| crate::roles::column_acl_items(m.catalog, relid, n));
-        if let (Some(i), Some(items)) = (attacl, items) {
-            row[i] = Value::Array(items.into_iter().map(Value::Text).collect());
+        if let (Some(i), Ok(attnum)) = (attacl, i16::try_from(a.attnum))
+            && !a.dropped
+        {
+            row[i] = crate::roles::column_acl(m.catalog, relid, attnum);
         }
         row
     };
@@ -824,7 +835,21 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }
     rows.extend(range_type_rows(&s));
     rows.extend(extension_type_rows(&s, &m));
+    set_type_owners(ctx, &m, &s, &mut rows);
     Ok(rows)
+}
+
+/// Fills `typowner` and `typacl` of the types another role than the session user owns, or that
+/// have an ACL.
+fn set_type_owners(ctx: &EvalCtx, m: &Model, s: &Spec, rows: &mut [Row]) {
+    let columns = s.columns();
+    let at = |name: &str| columns.iter().position(|(n, _)| n == name);
+    let (Some(oid_col), Some(owner_col), Some(acl_col)) = (at("oid"), at("typowner"), at("typacl")) else { return };
+    for row in rows {
+        let Value::Oid(o) = row[oid_col] else { continue };
+        row[owner_col] = owner_oid(ctx, m, &crate::roles::type_owner(m.catalog, ctx.env, o));
+        row[acl_col] = crate::roles::acl_value(m.catalog, ctx.env, &GrantObject::Type(o));
+    }
 }
 
 /// A varlena base or array type row (ranges, multiranges, extension types).

@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **6247 / 6247 records (100.0%)**.
+pgmem passes **6563 / 6563 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 563 | 563 | 100.0% |
+| catalog | 724 | 724 | 100.0% |
 | constraints | 283 | 283 | 100.0% |
-| ddl | 1529 | 1529 | 100.0% |
+| ddl | 1684 | 1684 | 100.0% |
 | dml | 428 | 428 | 100.0% |
 | functions | 580 | 580 | 100.0% |
 | queries | 578 | 578 | 100.0% |
@@ -26,8 +26,10 @@ pgmem passes **6247 / 6247 records (100.0%)**.
 
 | File | Records | Pass | Rate |
 |---|---:|---:|---:|
+| catalog/aclitem.slt | 30 | 30 | 100.0% |
 | catalog/comments.slt | 32 | 32 | 100.0% |
 | catalog/composite_type_comments.slt | 60 | 60 | 100.0% |
+| catalog/default_privileges.slt | 131 | 131 | 100.0% |
 | catalog/dependencies.slt | 15 | 15 | 100.0% |
 | catalog/information_schema.slt | 38 | 38 | 100.0% |
 | catalog/int2vector.slt | 15 | 15 | 100.0% |
@@ -74,6 +76,7 @@ pgmem passes **6247 / 6247 records (100.0%)**.
 | ddl/like_statistics.slt | 12 | 12 | 100.0% |
 | ddl/long_names.slt | 31 | 31 | 100.0% |
 | ddl/migrations.slt | 58 | 58 | 100.0% |
+| ddl/partition_triggers.slt | 155 | 155 | 100.0% |
 | ddl/partitioning.slt | 135 | 135 | 100.0% |
 | ddl/reloptions.slt | 96 | 96 | 100.0% |
 | ddl/rowtype_dependencies.slt | 35 | 35 | 100.0% |
