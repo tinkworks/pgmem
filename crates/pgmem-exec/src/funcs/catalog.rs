@@ -704,6 +704,31 @@ fn table_is_visible_fn() -> SqlResult<Option<Resolved>> {
     )
 }
 
+/// `pg_type_is_visible`: whether the search path finds the type by its bare name. NULL when no
+/// type has the OID.
+fn type_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    let cat = c.txn.catalog();
+    if let Some(t) = cat.type_by_oid(o) {
+        return Ok(Value::Bool(pgmem_types::usertype::lookup(t.oid).is_some_and(|t| pgmem_types::usertype::type_visible(&t))));
+    }
+    // A table's or view's row type has the relation's name and schema.
+    let row_type = |r: u32| [crate::catalog_views::rowtype_oid_of(r), crate::catalog_views::rowtype_array_oid_of(r)].contains(&o);
+    let tables = cat.tables().map(|t| (t.oid, &t.schema, &t.name));
+    if let Some((_, schema, name)) = tables.chain(cat.views().map(|v| (v.oid, &v.schema, &v.name))).find(|(r, ..)| row_type(*r)) {
+        return Ok(Value::Bool(crate::reg::relation_visible(cat, schema, name)));
+    }
+    let builtin = crate::catalog_views::builtin_type_name(|t, _| t == o).is_some() || Type::from_oid(o).is_some();
+    Ok(if builtin { Value::Bool(true) } else { Value::Null })
+}
+
+/// `pg_function_is_visible`: whether the search path finds the function by its bare name and
+/// argument types. NULL when no function has the OID.
+fn function_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::reg::function_visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
+}
+
 fn row_security_active_fn() -> SqlResult<Option<Resolved>> {
     resolved(
         strict("row_security_active", |a, c| {
@@ -772,8 +797,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "shobj_description" if n == 2 => resolved(strict("shobj_description", |_, _| Ok(Value::Null)), vec![Oid, name_arg], Text),
         "pg_get_userbyid" if n == 1 => resolved(strict("pg_get_userbyid", userbyid_fn), vec![Oid], Type::Name),
         "pg_table_is_visible" | "row_security_active" if n == 1 => table_or_rls_fn(name),
-        "pg_type_is_visible" | "pg_function_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", always_true), vec![Oid], Bool),
         "acldefault" | "makeaclitem" | "aclcontains" | "pg_get_acl" => crate::acl::function(name, n),
+        "pg_type_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", type_is_visible), vec![Oid], Bool),
+        "pg_function_is_visible" if n == 1 => resolved(strict("pg_function_is_visible", function_is_visible), vec![Oid], Bool),
         _ if privilege_arity(name, n) => privilege_function(name, args),
         "has_table_privilege"
         | "has_schema_privilege"

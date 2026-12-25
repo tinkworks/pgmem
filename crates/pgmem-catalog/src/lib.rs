@@ -319,6 +319,24 @@ pub struct TableDef {
 }
 
 impl TableDef {
+    /// A table without columns, not in the catalog yet (OID 0).
+    pub fn empty(schema: &str, name: &str) -> TableDef {
+        TableDef {
+            oid: 0,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            columns: Vec::new(),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            matview: None,
+            unlogged: false,
+            replident: 'd',
+            reloptions: Vec::new(),
+            toast_reloptions: Vec::new(),
+            has_toast_relation: false,
+        }
+    }
+
     /// Live (not dropped) columns as (physical index, def), in attnum order.
     pub fn live_columns(&self) -> impl Iterator<Item = (usize, &ColumnDef)> {
         self.columns.iter().enumerate().filter(|(_, c)| !c.dropped)
