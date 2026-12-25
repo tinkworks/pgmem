@@ -318,6 +318,8 @@ impl Conn {
                         let (base, dmod) = pgmem_types::usertype::domain_base(*oid).unwrap_or((Type::Unknown, -1));
                         (base, if c.typmod >= 0 { c.typmod } else { dmod })
                     }
+                    // An anonymous record with known fields.
+                    Type::Composite(oid) if pgmem_types::usertype::is_blessed(*oid) => (Type::Record, c.typmod),
                     other => (other.clone(), c.typmod),
                 };
                 (c.name.clone(), c.table_oid, c.attnum, ty.oid(), ty.size(), typmod, format_for(formats, i).code())
@@ -559,6 +561,7 @@ impl Conn {
         if !portal.is_empty() && self.portals.contains_key(&portal) {
             return Err(SqlError::new(code::DUPLICATE_CURSOR, format!("cursor \"{portal}\" already exists")));
         }
+        self.session.revalidate(&stmt).map_err(|e| pgmem_parse::locate_error(&stmt.text, 0, e))?;
         self.session.open_portal(&portal, &stmt.text);
         self.portals.insert(portal, Portal { stmt, params, result_formats, result: None, sent: 0 });
         self.out.bind_complete();

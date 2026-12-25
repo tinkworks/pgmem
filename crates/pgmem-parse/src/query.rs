@@ -131,7 +131,7 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
                             crate::note_ref(pgmem_types::ErrorRef::ValuesItem(n, i), e.span().start);
                         }
                     }
-                    in_clause("VALUES", || lower_exprs(row.content))
+                    in_clause("VALUES", || crate::expr::row_items(lower_exprs(row.content)?))
                 })
                 .collect::<SqlResult<Vec<_>>>()?,
         ),
@@ -375,6 +375,17 @@ fn lower_alias(a: Option<sq::TableAlias>) -> Option<TableAlias> {
     Some(TableAlias { name: ident(&a.name), columns: a.columns.iter().map(|c| ident(&c.name)).collect(), column_types })
 }
 
+/// The arguments of a function in `FROM`; `t.*` is the whole row of `t`.
+fn lower_table_function_args(args: Vec<sq::FunctionArg>) -> SqlResult<Vec<Expr>> {
+    args.into_iter()
+        .map(|a| match a {
+            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => in_clause("functions in FROM", || lower_expr(e)),
+            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::QualifiedWildcard(n)) => crate::expr::whole_row(&n),
+            _ => Err(unsupported("this table function argument")),
+        })
+        .collect()
+}
+
 pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
     Ok(match f {
         sq::TableFactor::Table { name: written, alias, args, with_ordinality, inheritance, .. } => {
@@ -389,14 +400,7 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
                     let mut call = FunctionCall::new(name.base(), Vec::new());
                     call.name = name;
                     crate::note_function(&written, &call.name);
-                    for a in args.args {
-                        match a {
-                            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => {
-                                call.args.push(in_clause("functions in FROM", || lower_expr(e))?)
-                            }
-                            _ => return Err(unsupported("this table function argument")),
-                        }
-                    }
+                    call.args = lower_table_function_args(args.args)?;
                     crate::expr::note_keyed_call(&written, &call);
                     TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality }
                 }
@@ -411,14 +415,7 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
             let mut call = FunctionCall::new(name.base(), Vec::new());
             call.name = name;
             crate::note_function(&written, &call.name);
-            for a in args {
-                match a {
-                    sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => {
-                        call.args.push(in_clause("functions in FROM", || lower_expr(e))?)
-                    }
-                    _ => return Err(unsupported("this table function argument")),
-                }
-            }
+            call.args = lower_table_function_args(args)?;
             crate::expr::note_keyed_call(&written, &call);
             TableRef::Function { call, alias: lower_alias(alias), lateral, with_ordinality }
         }

@@ -305,3 +305,15 @@ fn reindex_lowers_its_kind_name_and_concurrently() {
     assert!(parse_one("REINDEX INDEX").is_err());
     assert!(parse_one("REINDEX TABLE").is_err());
 }
+
+/// PostgreSQL expands `t.*` in a row into the columns of `t`; it must not pass for the whole row.
+#[test]
+fn a_star_in_a_row_is_refused() {
+    for sql in [
+        "SELECT ROW(t.*) FROM t",
+        "SELECT x.* FROM t, LATERAL (VALUES (t.*)) x",
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.*)",
+    ] {
+        assert_eq!(crate::parse(sql).expect_err(sql).code, "0A000", "{sql}");
+    }
+}

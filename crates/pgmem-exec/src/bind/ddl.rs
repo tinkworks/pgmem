@@ -423,6 +423,9 @@ pub fn bind_create_table(
         check_not_null_names(&table)?;
     }
     // Validate expressions now that every column is known.
+    let own_type = super::own_type::enter(ct, catalog, &mut table)?;
+    let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
+    let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
         if col.generated.is_some() {
             check_generated(b, &table, slot)?;

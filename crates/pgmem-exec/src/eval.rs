@@ -162,6 +162,16 @@ fn grouping(col: usize, values: &[i32], args: &[Expr], row: &[Value], ctx: &Eval
     Ok(Value::Int4(values.get(set).copied().unwrap_or(0)))
 }
 
+/// `v IS NULL`, or `v IS NOT NULL` when `negated`. A row is NULL when all its fields are, and not
+/// NULL when none is, so a row with some NULL fields is neither. Fields that are rows themselves
+/// are not looked into.
+fn null_test(v: &Value, negated: bool) -> bool {
+    match v {
+        Value::Record(_, fields) => fields.iter().all(|f| f.is_null() != negated),
+        v => v.is_null() != negated,
+    }
+}
+
 pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     pgmem_types::stack::check()?;
     Ok(match expr {
@@ -227,8 +237,7 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         },
         Expr::IsNull { expr, negated } => {
             let v = eval(expr, row, ctx)?;
-            // For row values Postgres checks every field; arrays and scalars are NULL or not.
-            Value::Bool(v.is_null() != *negated)
+            Value::Bool(null_test(&v, *negated))
         }
         Expr::IsDistinct { left, right, negated } => {
             let l = eval(left, row, ctx)?;
