@@ -13,6 +13,7 @@ use super::{Spec, ch, name, oid, snapshot, txt};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
+use crate::rls::POLICY_CLASS_OID;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
     ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart,
@@ -462,6 +463,24 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     })
 }
 
+/// What a policy's expression references. The functions are those it was analyzed with.
+fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> Refs {
+    e.in_context(|| {
+        let mut a = Analyzer::new(catalog);
+        let cols = table.live_columns().map(|(i, c)| (c.name.clone(), attnum(i))).collect();
+        a.expr(&e.expr, &[vec![Item { alias: table.name.clone(), rel: Some(table.oid), cols }]]);
+        a.refs.funcs.clear();
+        e.pins.functions.iter().for_each(|(_, f)| push(&mut a.refs.funcs, *f));
+        a.refs
+    })
+}
+
+/// Whether policy `p` reads the column in `slot` of relation `rel`.
+pub(crate) fn policy_reads_column(catalog: &Catalog, p: &pgmem_catalog::PolicyDef, rel: Oid, slot: usize) -> bool {
+    let Some(table) = catalog.table_by_oid(p.table) else { return false };
+    p.exprs().any(|e| policy_expr_refs(catalog, table, e).cols.contains(&(rel, attnum(slot))))
+}
+
 /// What an expression over no relation (a domain CHECK, an argument default) references.
 fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr]) -> Refs {
     let path = [schema.to_owned(), "public".to_owned()];
@@ -778,11 +797,23 @@ fn routine_deps(m: &Model, d: &mut Deps) {
     }
 }
 
+fn policy_deps(m: &Model, d: &mut Deps) {
+    for p in m.catalog.policies() {
+        let Some(table) = m.catalog.table_by_oid(p.table) else { continue };
+        let me = Addr(POLICY_CLASS_OID, p.oid, 0);
+        d.add(me, Addr(CLASS_CLASS_OID, p.table, 0), 'a');
+        for e in p.exprs() {
+            d.add_refs(me, &policy_expr_refs(m.catalog, table, e), None, 'n', 'n');
+        }
+    }
+}
+
 fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
     let mut d = Deps(Vec::new());
     relation_deps(m, &mut d);
     type_deps(m, &mut d);
     routine_deps(m, &mut d);
+    policy_deps(m, &mut d);
     d.0
 }
 
@@ -1132,6 +1163,10 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
             let t = m.catalog.triggers().find(|t| t.oid == o)?;
             Some(format!("trigger {} on {}", t.name, rel_description(m, t.table, 0)?))
         }
+        POLICY_CLASS_OID => {
+            let p = m.catalog.policy_by_oid(o)?;
+            Some(format!("policy {} on {}", p.name, rel_description(m, p.table, 0)?))
+        }
         CAST_CLASS_OID => {
             let (s, t) = cast_info(m, o)?;
             Some(format!("cast from {} to {}", type_text(catalog, s, false), type_text(catalog, t, false)))
@@ -1163,6 +1198,7 @@ fn class_kind(class: Oid) -> Option<&'static str> {
         ATTRDEF_CLASS_OID => "default value",
         REWRITE_CLASS_OID => "rule",
         TRIGGER_CLASS_OID => "trigger",
+        POLICY_CLASS_OID => "policy",
         CAST_CLASS_OID => "cast",
         _ => return None,
     })
@@ -1233,6 +1269,12 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             let r = rel_info(catalog, t.table)?;
             let identity = format!("{} on {}", quote_ident(&t.name), r.identity());
             Some(ident("trigger", None, None, identity, vec![r.schema, r.name, t.name.clone()], vec![]))
+        }
+        POLICY_CLASS_OID => {
+            let p = catalog.policy_by_oid(o)?;
+            let r = rel_info(catalog, p.table)?;
+            let identity = format!("{} on {}", quote_ident(&p.name), r.identity());
+            Some(ident("policy", None, None, identity, vec![r.schema, r.name, p.name.clone()], vec![]))
         }
         CAST_CLASS_OID => {
             let (s, t) = cast_info(m, o)?;
