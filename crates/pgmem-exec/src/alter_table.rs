@@ -253,8 +253,9 @@ pub(crate) fn nullable_key_columns(table: &TableDef, kind: &K) -> Vec<String> {
     let key: Vec<&String> = match kind {
         K::PrimaryKey(columns) | K::Temporal { primary: true, columns } => columns.iter().collect(),
         K::UsingIndex { primary: true, index } => {
-            let index = table.indexes.iter().find(|i| i.name == *index);
-            index.map_or_else(Vec::new, |i| i.columns.iter().map(|&c| &table.columns[c].name).collect())
+            // An index that can't back the key reaches no children: `add_constraint` reports it.
+            let Ok(pos) = crate::bind::ddl::constraint_index(table, index) else { return Vec::new() };
+            table.indexes[pos].columns.iter().map(|&c| &table.columns[c].name).collect()
         }
         _ => return Vec::new(),
     };
