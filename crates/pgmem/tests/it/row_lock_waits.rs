@@ -1094,3 +1094,62 @@ fn a_locking_cursor_waits_at_fetch_and_reports_a_timeout_once() {
     assert_eq!(ints(&mut b, "FETCH 1 FROM c"), [1]);
     b.batch_execute("COMMIT").expect("COMMIT");
 }
+
+#[test]
+fn key_share_locks_a_row_whose_committed_update_kept_the_key() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    let mut b = db.connect();
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+    a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+    a.batch_execute("BEGIN; UPDATE item SET n = 11 WHERE id = 1; UPDATE item SET n = 12 WHERE id = 1; COMMIT").expect("updates");
+    // The version the snapshot shows; the lock is on the latest one too.
+    assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE"), [1]);
+    assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE NOWAIT"), [1]);
+    a.batch_execute("UPDATE item SET n = 13 WHERE id = 1").expect("an update that keeps the key doesn't wait");
+    let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+    w.assert_waiting(&db);
+    // The stronger modes need the latest version.
+    expect_code(b.query("SELECT n FROM item WHERE id = 1 FOR SHARE", &[]), "40001");
+    b.batch_execute("ROLLBACK").expect("ROLLBACK");
+    assert_eq!(w.outcome(), Ok(vec![13]));
+    w.join();
+}
+
+#[test]
+fn key_share_fails_at_repeatable_read_when_the_key_did_not_stay() {
+    for change in [
+        "UPDATE item SET id = 3 WHERE id = 1",
+        "UPDATE item SET n = 10 WHERE id = 1; UPDATE item SET id = 3 WHERE id = 1",
+        "BEGIN; UPDATE item SET n = 10 WHERE id = 1; UPDATE item SET id = 3 WHERE id = 1; UPDATE item SET n = 11 WHERE id = 3; COMMIT",
+        "UPDATE item SET n = 10 WHERE id = 1; DELETE FROM item WHERE id = 1; INSERT INTO item (id, n) VALUES (1, 1)",
+        "BEGIN; SAVEPOINT s; UPDATE item SET n = 10 WHERE id = 1; ROLLBACK TO s; DELETE FROM item WHERE id = 1; COMMIT",
+        // An update after the transaction's own FOR UPDATE counts as one of the key.
+        "BEGIN; SELECT 1 FROM item WHERE id = 1 FOR UPDATE; UPDATE item SET n = 10 WHERE id = 1; COMMIT",
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+        a.batch_execute(change).expect(change);
+        expect_code(b.query("SELECT n FROM item WHERE id = 1 FOR KEY SHARE", &[]), "40001");
+    }
+}
+
+#[test]
+fn key_share_waits_for_a_key_change_after_a_committed_update() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    for (end, want) in [("ROLLBACK", Ok(vec![1])), ("COMMIT", Err("40001".to_owned()))] {
+        let mut b = db.connect();
+        a.batch_execute("UPDATE item SET n = 1 WHERE id = 1").expect("reset");
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+        a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+        a.batch_execute("BEGIN; UPDATE item SET id = 3 WHERE id = 1").expect("key change");
+        let w = spawn(b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE");
+        w.assert_waiting(&db);
+        a.batch_execute(end).expect(end);
+        assert_eq!(w.outcome(), want, "{end}");
+        w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
