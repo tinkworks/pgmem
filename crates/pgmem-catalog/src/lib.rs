@@ -150,6 +150,9 @@ pub enum ConstraintKind {
         match_full: bool,
         /// `ON DELETE SET NULL / SET DEFAULT (cols)`: the referencing columns set (empty = all).
         delete_set_columns: Vec<usize>,
+        /// The unique index of the referenced key (`pg_constraint.conindid`), chosen when the
+        /// foreign key is created. 0 until a new table's own index has its OID.
+        ref_index: Oid,
     },
     /// An exclusion constraint: no two rows (where `predicate` holds) for which every
     /// `key op key` is true. Temporal keys (`WITHOUT OVERLAPS`) are exclusions too, reported
@@ -361,18 +364,34 @@ impl TableDef {
         self.constraints.iter().any(|c| c.name == name)
     }
 
-    /// The unique index a foreign key referencing `ref_columns` of this table uses
-    /// (`pg_constraint.conindid`): the primary key when it has exactly those columns, else the
-    /// first plain, non-partial unique index on that set of columns.
-    pub fn fk_index(&self, ref_columns: &[usize]) -> Option<&IndexDef> {
-        let same = |i: &IndexDef| {
-            i.exprs.is_empty()
+    /// The unique index a new foreign key referencing `ref_columns` of this table uses: the primary
+    /// key's when the REFERENCES names no columns (`primary`), else the oldest plain, non-partial
+    /// unique index on that set of columns whose constraint is not deferrable.
+    pub fn fk_index(&self, ref_columns: &[usize], primary: bool) -> Option<&IndexDef> {
+        self.fk_candidates(ref_columns, primary)
+            .filter(|i| !self.is_deferrable(i))
+            .min_by_key(|i| if i.oid == 0 { Oid::MAX } else { i.oid })
+    }
+
+    /// Whether only deferrable constraints cover `ref_columns`, which no foreign key can use.
+    pub fn fk_key_deferrable(&self, ref_columns: &[usize], primary: bool) -> bool {
+        self.fk_index(ref_columns, primary).is_none() && self.fk_candidates(ref_columns, primary).next().is_some()
+    }
+
+    fn fk_candidates(&self, ref_columns: &[usize], primary: bool) -> impl Iterator<Item = &IndexDef> {
+        self.indexes.iter().filter(move |i| {
+            i.valid
+                && i.unique
+                && (i.primary || !primary)
+                && i.exprs.is_empty()
                 && i.predicate.is_none()
                 && i.columns.len() == ref_columns.len()
                 && ref_columns.iter().all(|c| i.columns.contains(c))
-        };
-        let usable = |i: &&IndexDef| i.valid && same(i);
-        self.indexes.iter().filter(usable).find(|i| i.primary).or_else(|| self.indexes.iter().filter(usable).find(|i| i.unique))
+        })
+    }
+
+    fn is_deferrable(&self, index: &IndexDef) -> bool {
+        self.constraints.iter().any(|c| c.name == index.name && c.deferrable)
     }
 
     pub fn qualified(&self) -> QualName {

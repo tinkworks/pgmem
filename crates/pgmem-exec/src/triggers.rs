@@ -205,11 +205,16 @@ fn rename_when_column(when: &mut ir::Expr, table: &str, old: &str, new: &str) {
     });
 }
 
-/// Trigger WHEN expressions reading a dropped column (ALTER TABLE DROP COLUMN's dependents).
+/// Triggers whose WHEN expression reads a column, or whose `UPDATE OF` lists it (ALTER TABLE DROP
+/// COLUMN's dependents).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<TriggerDef>> {
     let mut out: Vec<Arc<TriggerDef>> = catalog
         .triggers()
-        .filter(|t| t.table == table.oid && t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column)))
+        .filter(|t| t.table == table.oid)
+        .filter(|t| {
+            t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column))
+                || t.update.as_ref().is_some_and(|columns| columns.iter().any(|c| c == column))
+        })
         .cloned()
         .collect();
     out.sort_by_key(|t| t.oid);

@@ -5,6 +5,7 @@
 pub mod ddl;
 pub mod dml;
 mod expr;
+pub(crate) mod keys;
 pub(crate) mod like;
 
 pub(crate) fn like_key_name(e: &pgmem_ir::Expr) -> String {

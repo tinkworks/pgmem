@@ -261,3 +261,126 @@ fn rollback_restores_foreign_keys() {
     expect_code(c.batch_execute("INSERT INTO c VALUES (42)"), "23503");
     c.batch_execute("INSERT INTO c VALUES (1)").expect("parent row exists");
 }
+
+/// The index each foreign key of `table` uses.
+fn fk_indexes(c: &mut Client, table: &str) -> Vec<String> {
+    let sql =
+        format!("SELECT conindid::regclass::text FROM pg_constraint WHERE conrelid = '{table}'::regclass AND contype = 'f' ORDER BY oid");
+    texts(c, &sql).into_iter().map(|r| r[0].clone().unwrap_or_default()).collect()
+}
+
+/// The keys of `table` in creation order, with their type.
+fn keys(c: &mut Client, table: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT conname::text || ' ' || contype::text FROM pg_constraint WHERE conrelid = '{table}'::regclass AND contype IN ('p', 'u', 'x') ORDER BY oid"
+    );
+    texts(c, &sql).into_iter().map(|r| r[0].clone().unwrap_or_default()).collect()
+}
+
+// A foreign key keeps the index it was created with, whatever keys come and go (#271).
+#[test]
+fn foreign_key_keeps_its_index() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE m (a int);
+         CREATE UNIQUE INDEX m1 ON m (a);
+         CREATE UNIQUE INDEX m2 ON m (a);
+         CREATE TABLE mr (r int REFERENCES m (a));
+         DROP INDEX m2;
+         ALTER TABLE m ADD PRIMARY KEY (a);
+         CREATE TABLE named (r int REFERENCES m (a));
+         CREATE TABLE implied (r int REFERENCES m);",
+    )
+    .expect("setup");
+    assert_eq!(fk_indexes(&mut c, "mr"), ["m1"]);
+    // The oldest index when the columns are named, the primary key's when they are not.
+    assert_eq!(fk_indexes(&mut c, "named"), ["m1"]);
+    assert_eq!(fk_indexes(&mut c, "implied"), ["m_pkey"]);
+    dependents(
+        c.batch_execute("ALTER TABLE m DROP CONSTRAINT m_pkey"),
+        "cannot drop constraint m_pkey on table m because other objects depend on it",
+        "constraint implied_r_fkey on table implied depends on index m_pkey",
+    );
+    c.batch_execute("DROP TABLE implied; ALTER TABLE m DROP CONSTRAINT m_pkey").expect("nothing uses the primary key");
+    dependents(
+        c.batch_execute("DROP INDEX m1"),
+        "cannot drop index m1 because other objects depend on it",
+        "constraint mr_r_fkey on table mr depends on index m1\nconstraint named_r_fkey on table named depends on index m1",
+    );
+}
+
+#[test]
+fn dropping_an_included_column_drops_the_index() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE xx (a int, b int);
+         CREATE UNIQUE INDEX xi ON xx (a) INCLUDE (b);
+         CREATE TABLE xr (a int REFERENCES xx (a));",
+    )
+    .expect("setup");
+    dependents(
+        c.batch_execute("ALTER TABLE xx DROP COLUMN b"),
+        "cannot drop column b of table xx because other objects depend on it",
+        "constraint xr_a_fkey on table xr depends on index xi",
+    );
+}
+
+#[test]
+fn deferrable_keys_are_not_referenced() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE d (a int PRIMARY KEY DEFERRABLE)").expect("setup");
+    let e = expect_code(c.batch_execute("CREATE TABLE r (a int REFERENCES d)"), "55000");
+    assert_eq!(message(&e), "cannot use a deferrable primary key for referenced table \"d\"");
+    let e = expect_code(c.batch_execute("CREATE TABLE r (a int REFERENCES d (a))"), "55000");
+    assert_eq!(message(&e), "cannot use a deferrable unique constraint for referenced table \"d\"");
+    c.batch_execute("CREATE UNIQUE INDEX di ON d (a); CREATE TABLE r (a int REFERENCES d (a))").expect("plain index");
+    assert_eq!(fk_indexes(&mut c, "r"), ["di"]);
+}
+
+// Keys written in one definition that would get the same index are one key (#271).
+#[test]
+fn redundant_keys_of_one_definition() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE u1 (id int PRIMARY KEY UNIQUE);
+         CREATE TABLE u2 (id int, CONSTRAINT nm UNIQUE (id), PRIMARY KEY (id));
+         CREATE TABLE u3 (id int, CONSTRAINT nm3 UNIQUE (id), CONSTRAINT np3 PRIMARY KEY (id));
+         CREATE TABLE u4 (id int, UNIQUE (id) DEFERRABLE, PRIMARY KEY (id));
+         CREATE TABLE u5 (id int, UNIQUE NULLS NOT DISTINCT (id), PRIMARY KEY (id));
+         CREATE TABLE u6 (id int, b int, UNIQUE (id) INCLUDE (b), PRIMARY KEY (id));
+         CREATE TABLE u7 (a int, b int, UNIQUE (b, a), UNIQUE (a, b), PRIMARY KEY (a, b));
+         CREATE TABLE u8 (a int UNIQUE, CONSTRAINT x8 UNIQUE (a), CONSTRAINT y8 UNIQUE (a), b int REFERENCES u8 (a));
+         CREATE TABLE ex (a int, EXCLUDE USING btree (a WITH =), CONSTRAINT exn EXCLUDE USING btree (a WITH =), UNIQUE (a));
+         CREATE TABLE li (LIKE u2 INCLUDING ALL, UNIQUE (id));
+         CREATE TABLE ow (a int, b int) PARTITION BY LIST (a);
+         CREATE TABLE ow1 PARTITION OF ow (UNIQUE (a), PRIMARY KEY (a), UNIQUE (b), CONSTRAINT nb UNIQUE (b)) FOR VALUES IN (1);",
+    )
+    .expect("tables");
+    for (table, want) in [
+        ("u1", &["u1_pkey p"][..]),
+        ("u2", &["nm p"]),
+        ("u3", &["np3 p"]),
+        ("u4", &["u4_pkey p", "u4_id_key u"]),
+        ("u5", &["u5_pkey p", "u5_id_key u"]),
+        ("u6", &["u6_pkey p", "u6_id_b_key u"]),
+        ("u7", &["u7_pkey p", "u7_b_a_key u"]),
+        ("u8", &["x8 u"]),
+        ("ex", &["exn x", "ex_a_key u"]),
+        ("li", &["li_id_key u", "li_pkey p"]),
+        ("ow1", &["ow1_pkey p", "nb u"]),
+    ] {
+        assert_eq!(keys(&mut c, table), want, "{table}");
+    }
+    assert_eq!(fk_indexes(&mut c, "u8"), ["x8"]);
+    // Separate definitions stay separate.
+    c.batch_execute(
+        "CREATE TABLE al (a int);
+         ALTER TABLE al ADD UNIQUE (a);
+         ALTER TABLE al ADD UNIQUE (a);
+         ALTER TABLE al ADD COLUMN c int UNIQUE CONSTRAINT cc UNIQUE;",
+    )
+    .expect("alter");
+    assert_eq!(keys(&mut c, "al"), ["al_a_key u", "al_a_key1 u", "cc u"]);
+    let e = expect_code(c.batch_execute("CREATE TABLE mp (a int PRIMARY KEY, PRIMARY KEY (a))"), "42P16");
+    assert_eq!(message(&e), "multiple primary keys for table \"mp\" are not allowed");
+}

@@ -959,13 +959,22 @@ pub(crate) fn drop_dependents(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    for (dep, _) in dependents(txn.catalog(), oid) {
+    let all = dependents(txn.catalog(), oid);
+    let columns: Vec<crate::column_drop::Column> = all
+        .iter()
+        .filter_map(|(dep, _)| match dep {
+            Dependent::Column { table_oid, slot, .. } => Some((*table_oid, *slot)),
+            _ => None,
+        })
+        .collect();
+    for (dep, _) in all {
         if matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if dropping.contains(table)) {
             continue;
         }
         dropped.push(dep.describe());
         match dep {
             Dependent::Column { table, column, .. } => {
+                dropped.extend(crate::column_drop::cascade(txn, &table, &column, &columns)?);
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 alter_table_action(txn, &table, &action, true, env, state)?;
             }

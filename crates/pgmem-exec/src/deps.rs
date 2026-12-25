@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 /// The OIDs of the relations `view` reads.
 fn view_reads(catalog: &Catalog, view: &ViewDef) -> Vec<Oid> {
-    let names = crate::views::referenced_relations(&view.query);
-    pgmem_types::context::with_search_path(&view.search_path, || {
+    reads(catalog, &view.query, &view.search_path)
+}
+
+fn reads(catalog: &Catalog, query: &ir::Query, search_path: &[String]) -> Vec<Oid> {
+    let names = crate::views::referenced_relations(query);
+    pgmem_types::context::with_search_path(search_path, || {
         names.iter().filter_map(|n| catalog.find_relation(n).ok().flatten().map(|r| r.oid())).collect()
     })
 }
@@ -37,6 +41,18 @@ pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDe
 /// Views reading column `column` of table `oid` directly (a `*` reads every column).
 pub fn views_using_column(catalog: &Catalog, oid: Oid, column: &str) -> Vec<Arc<ViewDef>> {
     dependent_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
+}
+
+/// The materialized views reading relation `oid`, or its column `column`, directly.
+pub(crate) fn dependent_matviews(catalog: &Catalog, oid: Oid, column: Option<&str>) -> Vec<Oid> {
+    let reads = |query: &ir::Query, path: &[String]| reads(catalog, query, path).contains(&oid);
+    let tables = catalog.tables().filter(|t| t.oid != oid);
+    tables
+        .filter(|t| {
+            t.matview.as_ref().is_some_and(|m| reads(&m.query, &m.search_path) && column.is_none_or(|c| query_mentions(&m.query, c)))
+        })
+        .map(|t| t.oid)
+        .collect()
 }
 
 fn query_mentions(q: &ir::Query, column: &str) -> bool {

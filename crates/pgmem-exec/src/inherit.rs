@@ -708,6 +708,9 @@ pub(crate) fn alter(
             check_only(action)?;
         }
     }
+    if let A::DropColumn { name, cascade, .. } = action {
+        crate::column_drop::prepare(txn, &table, name, !only, *cascade, &mut state.notices.borrow_mut())?;
+    }
     alter_tree(txn, current, action, !only, env, state)
 }
 

@@ -348,42 +348,18 @@ pub(crate) fn alter_table_action(
         crate::triggers::set_enabled(&table, name.as_deref(), *mode, txn)?;
         return Ok(current.clone());
     }
-    // Generated columns reading a dropped column: an error, or dropped too with CASCADE.
-    if let ir::AlterTableAction::DropColumn { name, cascade, .. } = action {
+    // Generated columns reading a dropped column go with it. `column_drop` has refused the drop or
+    // dropped the other dependents.
+    if let ir::AlterTableAction::DropColumn { name, .. } = action {
         let users: Vec<String> = table
             .live_columns()
             .filter(|(_, c)| c.name != *name && c.generated.as_ref().is_some_and(|g| g.referenced_columns().iter().any(|r| r == name)))
             .map(|(_, c)| c.name.clone())
             .collect();
-        if !users.is_empty() && !cascade {
-            let lines: Vec<String> = users.iter().map(|u| format!("column {u} of table {} depends on column {name}", table.name)).collect();
-            return Err(dependents_error("column", &format!("{name} of table {}", table.name), lines.join("\n")));
-        }
         for u in users {
             let drop = ir::AlterTableAction::DropColumn { name: u, if_exists: true, cascade: true };
             alter_table_action(txn, current, &drop, recurse, env, state)?;
         }
-        let policies = crate::rls::column_dependents(txn.catalog(), &table, name);
-        let triggers = crate::triggers::column_dependents(txn.catalog(), &table, name);
-        if (!policies.is_empty() || !triggers.is_empty()) && !cascade {
-            let t = &table.name;
-            let mut lines: Vec<String> =
-                policies.iter().map(|p| format!("policy {} on table {t} depends on column {name} of table {t}", p.name)).collect();
-            lines.extend(triggers.iter().map(|tr| format!("trigger {} on table {t} depends on column {name} of table {t}", tr.name)));
-            return Err(dependents_error("column", &format!("{name} of table {t}"), lines.join("\n")));
-        }
-        for p in policies {
-            txn.catalog_mut().drop_policy(p.oid);
-        }
-        for tr in triggers {
-            state.notices.borrow_mut().push(crate::session::Notice {
-                severity: "NOTICE",
-                code: "00000",
-                message: format!("drop cascades to trigger {} on table {}", tr.name, table.name),
-            });
-            txn.catalog_mut().drop_trigger(tr.oid);
-        }
-        crate::fk_deps::drop_column(txn, &table, name, *cascade, &mut state.notices.borrow_mut())?;
     }
     // Foreign keys use the unique index of a primary key or unique constraint.
     if let ir::AlterTableAction::DropConstraint { name, cascade, .. } = action {
@@ -549,31 +525,11 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
     Ok(tag("ALTER INDEX"))
 }
 
-/// Views reading a column block DROP COLUMN (CASCADE drops them) and ALTER COLUMN TYPE.
+/// Views reading a column block ALTER COLUMN TYPE. A dropped column's privileges go with it.
 fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterTableAction) -> SqlResult<()> {
     match action {
-        ir::AlterTableAction::DropColumn { name, cascade, .. } if let Some(slot) = table.column_index(name) => {
-            let views = crate::deps::views_using_column(txn.catalog(), table.oid, name);
-            // The column's privileges go with it.
+        ir::AlterTableAction::DropColumn { name, .. } if let Some(slot) = table.column_index(name) => {
             let column = pgmem_catalog::GrantObject::Column(table.oid, i16::try_from(slot + 1).unwrap_or(i16::MAX));
-            if views.is_empty() {
-                txn.catalog_mut().drop_grants(|g| g.object == column);
-                return Ok(());
-            }
-            if !cascade {
-                let lines: Vec<String> =
-                    views.iter().map(|v| format!("view {} depends on column {name} of table {}", v.name, table.name)).collect();
-                return Err(dependents_error("column", &format!("{name} of table {}", table.name), lines.join("\n")));
-            }
-            let mut all = Vec::new();
-            for v in views {
-                for d in crate::deps::dependent_views_transitive(txn.catalog(), v.oid).into_iter().chain([v]) {
-                    if !all.iter().any(|x: &Arc<pgmem_catalog::ViewDef>| x.oid == d.oid) {
-                        all.push(d);
-                    }
-                }
-            }
-            drop_views_cascade(txn, &all, &mut Vec::new());
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
         }
@@ -590,14 +546,24 @@ pub(crate) fn assign_oids(cat: &mut Catalog, table: &mut TableDef) {
     if table.oid == 0 {
         table.oid = cat.alloc_oid();
     }
-    for c in &mut table.constraints {
-        if c.oid == 0 {
-            c.oid = cat.alloc_oid();
-        }
+    let foreign = |c: &pgmem_catalog::Constraint| matches!(c.kind, ConstraintKind::ForeignKey { .. });
+    for c in table.constraints.iter_mut().filter(|c| c.oid == 0 && !foreign(c)) {
+        c.oid = cat.alloc_oid();
     }
-    for i in &mut table.indexes {
-        if i.oid == 0 {
-            i.oid = cat.alloc_oid();
+    for i in table.indexes.iter_mut().filter(|i| i.oid == 0) {
+        i.oid = cat.alloc_oid();
+    }
+    // Foreign keys are created last.
+    for c in table.constraints.iter_mut().filter(|c| c.oid == 0) {
+        c.oid = cat.alloc_oid();
+    }
+    // A foreign key on a key of the same CREATE TABLE: the index had no OID until now.
+    for c in 0..table.constraints.len() {
+        if let ConstraintKind::ForeignKey { ref_columns, ref_index: 0, .. } = &table.constraints[c].kind {
+            let index = table.fk_index(ref_columns, false).map_or(0, |i| i.oid);
+            if let ConstraintKind::ForeignKey { ref_index, .. } = &mut table.constraints[c].kind {
+                *ref_index = index;
+            }
         }
     }
 }
@@ -1091,7 +1057,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                     )
                     .with_hint(format!("You can drop constraint {} on table {tname} instead.", index.name)));
                 }
-                let fks = crate::fk_deps::on_index(txn.catalog(), &t, &index.name);
+                let fks = crate::fk_deps::on_index(txn.catalog(), index.oid);
                 let shown = display_name(txn.catalog(), &QualName::new(&table.schema, &index.name));
                 let on = format!("index {}", crate::fk_deps::reported_index(txn.catalog(), &t, &index.name));
                 crate::fk_deps::drop_dependents(txn, &fks, ("index", &shown, &on), d.cascade, &mut notices)?;
