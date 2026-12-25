@@ -1112,6 +1112,40 @@ pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv,
         .collect()
 }
 
+/// Those of `users` that go silently with one of `listed` (both as OID and column number): a
+/// column with its relation, an index or a constraint with a column or domain it is on.
+pub(crate) fn silent_users<'a>(
+    catalog: &Catalog,
+    env: &crate::session::SessionEnv,
+    users: impl IntoIterator<Item = &'a Dependent>,
+    listed: &[(Oid, i32)],
+) -> Vec<(Oid, i32)> {
+    let mut users = users.into_iter().peekable();
+    if users.peek().is_none() || listed.is_empty() {
+        return Vec::new();
+    }
+    let edges = dependencies(&Model::new(catalog, env));
+    let goes = |a: &Addr| listed.contains(&(a.1, a.2)) || listed.contains(&(a.1, 0));
+    let silent = |u: &&Dependent| {
+        let mut wholes = vec![Addr(u.class, u.oid, u.sub)];
+        if u.sub != 0 {
+            wholes.push(Addr(u.class, u.oid, 0));
+        }
+        let mut next = 0;
+        while let Some(part) = wholes.get(next).copied() {
+            for (from, to, deptype) in &edges {
+                if *from == part && matches!(deptype, 'a' | 'i') && !wholes.contains(to) {
+                    wholes.push(*to);
+                }
+            }
+            next += 1;
+        }
+        // The user itself can be in `listed`.
+        wholes.iter().skip(1).any(goes)
+    };
+    users.filter(silent).map(|u| (u.oid, u.sub)).collect()
+}
+
 struct Found {
     object: Addr,
     on: Addr,

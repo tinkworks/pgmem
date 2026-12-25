@@ -1418,6 +1418,26 @@ pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
 /// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
 /// depends on it outside of `dropping`. What depends on several is with the last of them.
 pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
+    let (groups, silent) = schema_users(cat, env, schema, dropping);
+    let mut out = Vec::new();
+    for (lines, users) in groups {
+        out.extend(lines);
+        out.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(crate::catalog_views::Dependent::line));
+    }
+    out
+}
+
+/// The lines for one object of a schema, and what else uses it (see [`outside_users`]).
+type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
+
+/// For each object in `schema`, what depends on it outside of `dropping`; and which of these users
+/// `DROP SCHEMA` does not report, as they go with another one.
+fn schema_users(
+    cat: &Catalog,
+    env: &SessionEnv,
+    schema: &str,
+    dropping: &[QualName],
+) -> (Vec<MemberUsers>, Vec<(pgmem_catalog::Oid, i32)>) {
     let mut seen = Vec::new();
     let mut groups = Vec::new();
     let members = schema_members(cat, schema);
@@ -1438,10 +1458,13 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
         users.retain(|u| !listed.contains(&(u.oid, u.sub)) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
         listed.extend(users.iter().map(|u| (u.oid, u.sub)));
-        lines.extend(users.iter().map(crate::catalog_views::Dependent::line));
-        groups.push(lines);
+        groups.push((lines, users));
     }
-    groups.into_iter().rev().flatten().collect()
+    groups.reverse();
+    // Only now is everything known that a user can go with.
+    listed.extend(seen.into_iter().map(|oid| (oid, 0)));
+    let silent = crate::catalog_views::silent_users(cat, env, groups.iter().flat_map(|(_, users)| users), &listed);
+    (groups, silent)
 }
 
 /// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
@@ -1454,11 +1477,12 @@ pub(crate) fn drop_schema_cascade(
     state: &StatementState,
 ) -> SqlResult<Vec<String>> {
     let mut groups = Vec::new();
+    let (_, silent) = schema_users(txn.catalog(), env, schema, dropping);
     for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
         let mut dropped = vec![member];
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
         let users = outside_users(txn.catalog(), env, schema, oid, dropping);
-        dropped.extend(users.iter().map(|u| u.label.clone()));
+        dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
         if txn.catalog().collation_by_oid(oid).is_some() {
             crate::collation::drop_with_users(&[oid], &users, txn, env, state)?;
         }

@@ -1291,7 +1291,9 @@ pub(crate) fn drop_owned(
             crate::ddl::container(txn.catalog(), env, u)
                 .is_some_and(|c| schemas.contains(&c.schema.as_str()) || names_type(u.class) && dropping.contains(&c))
         };
-        let others: Vec<_> = users.into_iter().filter(|u| !goes(u) && !listed.contains(&(u.oid, u.sub))).collect();
+        let mut others: Vec<_> = users.into_iter().filter(|u| !goes(u) && !listed.contains(&(u.oid, u.sub))).collect();
+        let silent = crate::catalog_views::silent_users(txn.catalog(), env, &others, &listed);
+        others.retain(|u| !silent.contains(&(u.oid, u.sub)));
         listed.extend(others.iter().map(|u| (u.oid, u.sub)));
         if cascade {
             cascaded.push((oid, others.iter().map(|u| u.label.clone()).collect()));

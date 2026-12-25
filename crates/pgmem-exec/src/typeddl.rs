@@ -1093,17 +1093,23 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
     }
 }
 
-/// The objects [`dependent_lines`] lists for type `oid`, as OID and column number.
+/// Adds the objects [`dependent_lines`] lists for type `oid` to `out`, as OID and column number.
+/// What `out` has already is not followed again: a view can read a column of its own row type.
 pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
     let all = dependents(cat, oid);
     let columns = columns_of(&all);
     for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {
         match dep {
             Dependent::Column { table_oid, slot, column, .. } => {
-                out.push((table_oid, i32::try_from(slot + 1).unwrap_or(0)));
+                let object = (table_oid, i32::try_from(slot + 1).unwrap_or(0));
+                if out.contains(&object) {
+                    continue;
+                }
+                out.push(object);
                 crate::column_drop::listed_objects(cat, table_oid, &column, &columns, dropping, out);
             }
             Dependent::Default { table_oid, slot, .. } => out.push((crate::catalog_views::attrdef_oid(table_oid, slot + 1), 0)),
+            Dependent::Type { oid, .. } if out.contains(&(oid, 0)) => {}
             Dependent::Type { oid, .. } => {
                 out.push((oid, 0));
                 listed_objects(cat, oid, dropping, out);

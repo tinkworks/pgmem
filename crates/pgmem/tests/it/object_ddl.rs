@@ -826,6 +826,77 @@ fn dropping_a_schema_lists_the_columns_of_its_domains_once() {
     assert_eq!(detail_and_hint(&e).0, Some(users));
 }
 
+/// A view can read a column of its own row type: what it takes along is followed once.
+#[test]
+fn dropping_what_a_view_over_its_own_row_type_reads() {
+    let (_db, mut c) = setup();
+    let role = format!("loop_owner_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE SCHEMA s;
+         CREATE TABLE s.t (x int);
+         CREATE VIEW v AS SELECT x FROM s.t;
+         CREATE TABLE u (r v);
+         CREATE OR REPLACE VIEW v AS SELECT x, (SELECT count(r) FROM u) AS n FROM s.t;
+         CREATE SCHEMA s2;
+         CREATE DOMAIN s2.d AS int;
+         CREATE TABLE o (q s2.d);
+         CREATE VIEW v2 AS SELECT q FROM o;
+         CREATE TABLE u2 (r v2);
+         CREATE OR REPLACE VIEW v2 AS SELECT q, (SELECT count(r) FROM u2) AS n FROM o;
+         ALTER DOMAIN s2.d OWNER TO {role}",
+    ))
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    let users = "table s.t depends on schema s\nview v depends on table s.t\ncolumn r of table u depends on type v";
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    let users = "column q of table o depends on type s2.d\nview v2 depends on column q of table o\ncolumn r of table u2 depends on type v2";
+    let e = expect_code(c.batch_execute("DROP SCHEMA s2"), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(format!("type s2.d depends on schema s2\n{users}").as_str()));
+    let e = expect_code(c.batch_execute(&format!("DROP OWNED BY {role}")), "2BP01");
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    c.batch_execute(&format!("DROP OWNED BY {role} CASCADE; DROP SCHEMA s, s2 CASCADE; DROP ROLE {role}")).expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT to_regclass('v')::text, to_regclass('v2')::text"), [["NULL", "NULL"]]);
+}
+
+/// An index or a CHECK goes with its column or domain, and is not listed next to it.
+#[test]
+fn parts_of_listed_columns_and_domains_are_not_listed() {
+    let (_db, mut c) = setup();
+    let role = format!("part_owner_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE SCHEMA s;
+         CREATE DOMAIN s.d AS text;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und');
+         CREATE TABLE o (q s.d CHECK (q COLLATE s.ci > 'a'), z text);
+         CREATE INDEX oi ON o (z, (q COLLATE s.ci));
+         CREATE INDEX kept ON o (z COLLATE s.ci);
+         CREATE DOMAIN d2 AS s.d CHECK (value COLLATE s.ci > 'a');
+         ALTER DOMAIN s.d OWNER TO {role};
+         ALTER COLLATION s.ci OWNER TO {role}",
+    ))
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    let users = "type s.d depends on schema s\n\
+                 column q of table o depends on type s.d\n\
+                 type d2 depends on type s.d\n\
+                 collation s.ci depends on schema s\n\
+                 index kept depends on collation s.ci";
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    let e = expect_code(c.batch_execute(&format!("DROP OWNED BY {role}")), "2BP01");
+    let users = "column q of table o depends on type s.d\n\
+                 type d2 depends on type s.d\n\
+                 index kept depends on collation s.ci";
+    assert_eq!(detail_and_hint(&e).0, Some(users));
+    for drop in ["DROP SCHEMA s CASCADE".to_owned(), format!("DROP OWNED BY {role} CASCADE")] {
+        c.batch_execute(&format!("BEGIN; {drop}; INSERT INTO o VALUES ('z')")).expect(&drop);
+        assert_eq!(rows(&mut c, "SELECT to_regclass('oi')::text, to_regclass('kept')::text, to_regtype('d2')::text"), [["NULL"; 3]]);
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+    c.batch_execute(&format!("DROP SCHEMA s CASCADE; DROP ROLE {role}")).expect("cleanup");
+}
+
 /// `DROP COLLATION a, b` reports the users of both, each once.
 #[test]
 fn dropping_several_collations_reports_all_their_users() {
