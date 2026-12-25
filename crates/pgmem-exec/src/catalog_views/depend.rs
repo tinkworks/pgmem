@@ -508,6 +508,12 @@ impl Deps {
         }
     }
 
+    /// A partition's index or constraint goes with its parent's (`P`) and with its table (`S`).
+    fn partition(&mut self, from: Addr, parent: Addr, table: Oid) {
+        self.add(from, parent, 'P');
+        self.add(from, Addr(CLASS_CLASS_OID, table, 0), 'S');
+    }
+
     fn namespace(&mut self, from: Addr, ns: Oid) {
         if ns != PG_CATALOG_NAMESPACE_OID && ns != PG_TOAST_NAMESPACE_OID {
             self.add(from, Addr(NAMESPACE_CLASS_OID, ns, 0), 'n');
@@ -579,6 +585,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         }
         for idx in &t.indexes {
             let me = Addr(CLASS_CLASS_OID, idx.oid, 0);
+            if let Some(parent) = catalog.index_parent(idx.oid) {
+                d.partition(me, Addr(CLASS_CLASS_OID, parent, 0), t.oid);
+            }
             // An index enforcing a constraint depends on the constraint only.
             if let Some(con) =
                 constraints.iter().find(|c| c.conindid == idx.oid && c.table.oid == t.oid && matches!(c.contype, 'p' | 'u' | 'x'))
@@ -586,7 +595,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
                 d.add(me, Addr(CONSTRAINT_CLASS_OID, con.oid, 0), 'i');
                 continue;
             }
-            for c in &idx.columns {
+            for c in idx.columns.iter().chain(&idx.include) {
                 d.add(me, Addr(CLASS_CLASS_OID, t.oid, attnum(*c)), 'a');
             }
             if idx.columns.is_empty() {
@@ -600,6 +609,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
     }
     for c in &constraints {
         let me = Addr(CONSTRAINT_CLASS_OID, c.oid, 0);
+        if c.parent != 0 {
+            d.partition(me, Addr(CONSTRAINT_CLASS_OID, c.parent, 0), c.table.oid);
+        }
         for a in &c.conkey {
             d.add(me, Addr(CLASS_CLASS_OID, c.table.oid, i32::try_from(*a).unwrap_or(0)), 'a');
         }

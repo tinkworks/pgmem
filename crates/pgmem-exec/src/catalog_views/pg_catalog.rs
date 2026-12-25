@@ -200,6 +200,26 @@ fn pg_inherits(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
+/// `pg_index.indclass`: the operator class of each key.
+pub(crate) fn index_opclasses(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
+    if idx.opclasses.len() == idx.key_count() {
+        return idx.opclasses.iter().map(|o| o.oid).collect();
+    }
+    let method = crate::opclass::method_oid(&idx.method).unwrap_or(403);
+    let col = |c: &usize| t.columns.get(*c).map_or(0, |col| default_opclass(method, &col.ty));
+    idx.columns.iter().map(col).chain(idx.exprs.iter().map(|_| 0)).collect()
+}
+
+/// `pg_index.indcollation`: per key the stored collation, or that of the column when none was
+/// recorded.
+pub(crate) fn index_collations(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
+    let column = |attnum: &usize| {
+        let col = attnum.checked_sub(1).and_then(|c| t.columns.get(c));
+        col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation.as_deref()))
+    };
+    idx.key_attnums(t).iter().enumerate().map(|(k, a)| idx.key_options.get(k).map_or_else(|| column(a), |o| o.collation)).collect()
+}
+
 fn default_opclass(method: u32, ty: &Type) -> u32 {
     crate::opclass::default_for(method, ty).map_or(0, |o| o.oid)
 }
@@ -583,6 +603,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 ("relam", oid(crate::opclass::method_oid(&idx.method).unwrap_or(403))),
                 ("relfilenode", oid(if partitioned { 0 } else { idx.oid })),
                 ("relispartition", boolean(m.catalog.index_parent(idx.oid).is_some())),
+                ("relhassubclass", boolean(m.catalog.had_inherit_children(idx.oid))),
                 temp_persistence(&t.schema),
                 ("reloptions", crate::reloptions::as_value(&idx.reloptions)),
             ],
@@ -1129,28 +1150,11 @@ fn pg_index(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let attnums = idx.key_attnums(t);
             let mut keys: Vec<Value> = attnums.iter().map(|a| int2(*a)).collect();
             let nkey = keys.len();
-            // Per key: the stored collation, or that of the column when none was recorded.
-            let collations: Vec<Value> = (0..nkey)
-                .map(|k| {
-                    oid(idx.key_options.get(k).map_or_else(
-                        || {
-                            let col = attnums.get(k).and_then(|a| a.checked_sub(1)).and_then(|c| t.columns.get(c));
-                            col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation.as_deref()))
-                        },
-                        |o| o.collation,
-                    ))
-                })
-                .collect();
+            let collations: Vec<Value> = index_collations(t, idx).into_iter().map(oid).collect();
             let options: Vec<Value> = (0..nkey).map(|k| Value::Int2(idx.key_options.get(k).map_or(0, |o| o.indoption()))).collect();
             keys.extend(idx.include.iter().map(|c| int2(c + 1)));
             let n = keys.len();
-            let method = crate::opclass::method_oid(&idx.method).unwrap_or(403);
-            let classes: Vec<Value> = if idx.opclasses.len() == nkey {
-                idx.opclasses.iter().map(|o| oid(o.oid)).collect()
-            } else {
-                let col = |c: &usize| t.columns.get(*c).map_or(0, |col| default_opclass(method, &col.ty));
-                idx.columns.iter().map(|c| oid(col(c))).chain(idx.exprs.iter().map(|_| oid(0))).collect()
-            };
+            let classes: Vec<Value> = index_opclasses(t, idx).into_iter().map(oid).collect();
             let exprs = (!idx.exprs.is_empty()).then(|| {
                 idx.true_exprs(t).map(|e| crate::deparse::deparse_expr(m.catalog, t, e).unwrap_or_default()).collect::<Vec<_>>().join(", ")
             });
@@ -1323,6 +1327,7 @@ fn pg_constraint(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("contype", ch(c.contype)),
                 ("conrelid", oid(c.table.oid)),
                 ("conindid", oid(c.conindid)),
+                ("conparentid", oid(c.parent)),
                 ("conkey", int2_array(&c.conkey)),
             ];
             let (islocal, inhcount, noinherit) = crate::inherit::constraint_flags(m.catalog, c.table.oid, c.oid, c.contype, &c.conkey);
