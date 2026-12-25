@@ -475,6 +475,10 @@ impl<'a> Multi<'a> {
                         Some(_) => return Ok(Synth::Nothing),
                     },
                 };
+                // An operator the strategy does not prune by, before its NULL elements count.
+                if op == Op::Ne || op != Op::Eq && matches!(self.info, Info::Hash(_)) {
+                    return Ok(Synth::Nothing);
+                }
                 any(i, op, operands, all)
             }
             Expr::Between { expr, low, high, negated, symmetric } => {

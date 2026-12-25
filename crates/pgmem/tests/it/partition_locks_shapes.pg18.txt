@@ -221,3 +221,33 @@ DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v	rows 1	s1
 SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)	rows 1	sp11
 SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)	rows 2	sp1d
 DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k	rows 1	sp11
+SELECT v FROM kt WHERE k = date '2021-01-01'	rows 1	kt2
+SELECT v FROM ks WHERE k = '2021-01-01 12:00'	rows 1	ks2
+SELECT v FROM ks WHERE k = timestamp '2021-01-01 12:00'	rows 1	ks2
+SELECT v FROM ks WHERE k = date '2020-01-01'	rows 1	ks1
+SELECT v FROM ks WHERE k = '2020-01-01 00:00'::text::timestamp	rows 1	ks1,ks2,ksd
+SELECT v FROM ks WHERE k = timestamptz '2020-01-01'	rows 1	ks1,ks2,ksd
+SELECT v FROM ks WHERE k IN ('2020-01-01', '2021-01-01 12:00')	rows 2	ks1,ks2
+SELECT v FROM ks WHERE k <> '2020-01-01'	rows 2	ks2,ksd
+SELECT v FROM ks WHERE k IS NULL	rows 1	ksd
+SELECT v FROM ks WHERE k = $1 | 2021-01-01 12:00	rows 1	ks2
+UPDATE ks SET v = 3 WHERE k = '2020-01-01'	rows 0	ks1
+SELECT v FROM kz WHERE k >= '2021-01-01 00:00+00'	rows 2	kz2,kzd
+SELECT v FROM kz WHERE k >= '2021-01-01 00:00+00' AND k < '2022-01-01 00:00+00'	rows 1	kz2
+SELECT v FROM kz WHERE k = '2021-01-01 01:00+02'	rows 0	kz1
+SELECT v FROM kz WHERE k >= timestamptz '2022-01-01 00:00+00'	rows 1	kzd
+SELECT v FROM kz WHERE k >= date '2022-01-01'	rows 1	kz1,kz2,kzd
+SELECT v FROM kz WHERE k >= timestamp '2022-01-01 00:00'	rows 1	kz1,kz2,kzd
+SELECT v FROM kz WHERE k >= '2022-01-01 00:00+00'::text::timestamptz	rows 1	kz1,kz2,kzd
+SELECT v FROM kz WHERE k = ANY ('{2021-01-01 12:00+00}')	rows 1	kz2
+SELECT v FROM kz WHERE k BETWEEN $1 AND $2 | 2021-02-01 00:00+00;2021-03-01 00:00+00	rows 0	kz2
+DELETE FROM kz WHERE k < '2020-06-01 00:00+00'	rows 0	kz1
+SELECT ks.v FROM ks JOIN kz ON kz.v = ks.v WHERE ks.k = '2020-01-01' AND kz.k < '2020-06-01 00:00+00'	rows 1	ks1,kz1
+SELECT v FROM rg WHERE k <> ALL ('{NULL}'::int[])	rows 0	rg1,rg2,rg3
+SELECT v FROM rg WHERE k NOT IN (5, NULL)	rows 0	rg1,rg2,rg3
+SELECT v FROM rg WHERE k < ALL ('{5,NULL}'::int[])	rows 0	-
+SELECT v FROM t WHERE k <> ALL ('{NULL}'::int[])	rows 0	-
+SELECT z FROM h WHERE k <> ALL ('{NULL}'::int[])	rows 0	h0,h1,h2
+SELECT z FROM h WHERE k < ALL ('{1,NULL}'::int[])	rows 0	h0,h1,h2
+SELECT z FROM h WHERE k = ALL ('{1,NULL}'::int[])	rows 0	-
+SELECT y FROM m WHERE a <> ALL ('{NULL}'::int[])	rows 0	m1,m2,m3

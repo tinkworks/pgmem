@@ -444,8 +444,12 @@ impl<'a> Level<'a> {
     }
 
     /// `key op ANY / ALL (operands)`: NULL elements are skipped for ANY and make ALL reach
-    /// nothing; no element left reaches every partition (`match_clause_to_partition_key`).
+    /// nothing; no element left reaches every partition (`match_clause_to_partition_key`), nor
+    /// does `<>` on a range level prune, whatever the elements.
     fn any(&self, op: Op, operands: Vec<Operand>, all: bool) -> Option<Hit> {
+        if op == Op::Ne && matches!(self.cells, Cells::Range { .. }) {
+            return None;
+        }
         let mut hits = Vec::new();
         for o in operands {
             match o {
@@ -592,18 +596,9 @@ impl Fold<'_> {
                 }
                 Some(Value::Array(values))
             }
-            Expr::Cast { expr, ty } => {
-                let Some(v) = self.scalar(expr)? else { return Ok(None) };
-                let Ok((target, typmod)) = crate::bind::resolve_type_name(self.catalog, ty) else { return Ok(None) };
-                let base = match &target {
-                    Type::Array(t) => &**t,
-                    t => t,
-                };
-                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date) {
-                    return Ok(None);
-                }
-                if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }
-            }
+            // `date '2024-01-01'` is the cast of the string.
+            Expr::TypedString { ty, value } => self.cast(&Expr::Literal(Literal::String(value.clone())), ty)?,
+            Expr::Cast { expr, ty } => self.cast(expr, ty)?,
             Expr::Unary { op: UnaryOp::Minus, expr } => match self.scalar(expr)? {
                 Some(Value::Null) => Some(Value::Null),
                 Some(v) => arith('-', &int_zero(&v), &v)?,
@@ -619,6 +614,39 @@ impl Fold<'_> {
             }
             _ => None,
         })
+    }
+
+    /// The value of `expr` cast to `ty`, a type [`Fold::scalar`] takes.
+    fn cast(&self, expr: &Expr, ty: &pgmem_ir::TypeName) -> SqlResult<Option<Value>> {
+        let Some(v) = self.scalar(expr)? else { return Ok(None) };
+        let Ok((target, typmod)) = crate::bind::resolve_type_name(self.catalog, ty) else { return Ok(None) };
+        let base = match &target {
+            Type::Array(t) => &**t,
+            t => t,
+        };
+        let folds = match base {
+            Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date => true,
+            Type::Timestamp | Type::Timestamptz => v.is_null() || folds_to_timestamp(expr, &v, base),
+            _ => false,
+        };
+        if !folds {
+            return Ok(None);
+        }
+        if v.is_null() { Ok(Some(Value::Null)) } else { crate::cast::cast_value(v, &target, typmod).map(Some) }
+    }
+}
+
+/// Whether the planner folds the cast of `e`, whose value is `v`, to `ty`, a timestamp type:
+/// an untyped literal (or an array of them) is read as one when the statement is parsed, and
+/// date to timestamp is immutable. A cast from text or between time zones is only stable.
+fn folds_to_timestamp(e: &Expr, v: &Value, ty: &Type) -> bool {
+    match (e, v) {
+        (Expr::Literal(Literal::String(_)), _) => true,
+        (Expr::Array(items), Value::Array(values)) => items.iter().zip(values).all(|(e, v)| v.is_null() || folds_to_timestamp(e, v, ty)),
+        (_, Value::Timestamp(_) | Value::Date(_)) => *ty == Type::Timestamp,
+        (_, Value::Timestamptz(_)) => *ty == Type::Timestamptz,
+        (_, Value::Array(values)) => values.iter().all(|v| v.is_null() || folds_to_timestamp(&Expr::Param(0), v, ty)),
+        _ => false,
     }
 }
 

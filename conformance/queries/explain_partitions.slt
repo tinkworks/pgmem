@@ -611,3 +611,258 @@ Append
         Filter: ((a < 5) AND (t !~* 'a'::text))
   ->  Seq Scan on h1 h_2
         Filter: ((a < 5) AND (t !~* 'a'::text))
+
+# Timestamp keys
+statement ok
+CREATE TABLE ev (at timestamptz NOT NULL, kind text) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM ('2024-01-01 00:00+00') TO ('2024-02-01 00:00+00')
+
+statement ok
+CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM ('2024-02-01 00:00+00') TO ('2024-03-01 00:00+00')
+
+statement ok
+CREATE TABLE evd PARTITION OF ev DEFAULT
+
+statement ok
+CREATE TABLE ms (at timestamp, n int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE ms1 PARTITION OF ms FOR VALUES FROM ('2024-01-01') TO ('2024-02-01')
+
+statement ok
+CREATE TABLE ms2 PARTITION OF ms FOR VALUES FROM ('2024-02-01') TO ('2024-03-01')
+
+statement ok
+CREATE TABLE da (at date, n int) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE da1 PARTITION OF da FOR VALUES FROM ('2024-01-01') TO ('2024-02-01')
+
+statement ok
+CREATE TABLE da2 PARTITION OF da FOR VALUES FROM ('2024-02-01') TO ('2024-03-01')
+
+statement ok
+CREATE TABLE hz (at timestamptz) PARTITION BY HASH (at)
+
+statement ok
+CREATE TABLE hz0 PARTITION OF hz FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+
+statement ok
+CREATE TABLE hz1 PARTITION OF hz FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= '2024-02-01' AND at < '2024-03-01'
+----
+QUERY PLAN:text
+Seq Scan on ev2 ev
+  Filter: ((at >= '2024-02-01 00:00:00+00'::timestamp with time zone) AND (at < '2024-03-01 00:00:00+00'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at = '2024-02-01 01:00+02'
+----
+QUERY PLAN:text
+Seq Scan on ev1 ev
+  Filter: (at = '2024-01-31 23:00:00+00'::timestamp with time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at = timestamptz '2024-01-15' OR at = '2024-02-15'::timestamptz
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: ((at = '2024-01-15 00:00:00+00'::timestamp with time zone) OR (at = '2024-02-15 00:00:00+00'::timestamp with time zone))
+  ->  Seq Scan on ev2 ev_2
+        Filter: ((at = '2024-01-15 00:00:00+00'::timestamp with time zone) OR (at = '2024-02-15 00:00:00+00'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at IN ('2024-01-05', '2024-02-06')
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ev1 ev_1
+        Filter: (at = ANY ('{"2024-01-05 00:00:00+00","2024-02-06 00:00:00+00"}'::timestamp with time zone[]))
+  ->  Seq Scan on ev2 ev_2
+        Filter: (at = ANY ('{"2024-01-05 00:00:00+00","2024-02-06 00:00:00+00"}'::timestamp with time zone[]))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at BETWEEN '2024-01-05' AND '2024-01-06' AND kind = 'x'
+----
+QUERY PLAN:text
+Seq Scan on ev1 ev
+  Filter: ((at >= '2024-01-05 00:00:00+00'::timestamp with time zone) AND (at <= '2024-01-06 00:00:00+00'::timestamp with time zone) AND (kind = 'x'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at > 'infinity'
+----
+QUERY PLAN:text
+Seq Scan on evd ev
+  Filter: (at > 'infinity'::timestamp with time zone)
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM ev WHERE at < '2024-01-05'
+----
+QUERY PLAN:text
+Delete on ev
+  Delete on ev1 ev_1
+  Delete on evd ev_2
+  ->  Append
+        ->  Seq Scan on ev1 ev_1
+              Filter: (at < '2024-01-05 00:00:00+00'::timestamp with time zone)
+        ->  Seq Scan on evd ev_2
+              Filter: (at < '2024-01-05 00:00:00+00'::timestamp with time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE at >= '2024-02-05'::date
+----
+QUERY PLAN:text
+Seq Scan on ms2 ms
+  Filter: (at >= '2024-02-05'::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE timestamp '2024-01-05 10:00' >= at
+----
+QUERY PLAN:text
+Seq Scan on ms1 ms
+  Filter: ('2024-01-05 10:00:00'::timestamp without time zone >= at)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE at < '2024-01-03 12:00' OR at IS NULL
+----
+QUERY PLAN:text
+Seq Scan on ms1 ms
+  Filter: ((at < '2024-01-03 12:00:00'::timestamp without time zone) OR (at IS NULL))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM da WHERE at = date '2024-02-05'
+----
+QUERY PLAN:text
+Seq Scan on da2 da
+  Filter: (at = '2024-02-05'::date)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM hz WHERE at = '2024-01-01'
+----
+QUERY PLAN:text
+Seq Scan on hz1 hz
+  Filter: (at = '2024-01-01 00:00:00+00'::timestamp with time zone)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM hz WHERE at = '2024-01-02 03:04:05.678'
+----
+QUERY PLAN:text
+Seq Scan on hz1 hz
+  Filter: (at = '2024-01-02 03:04:05.678+00'::timestamp with time zone)
+
+# The time zone reads the constant, not the bounds
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ev WHERE at >= '2024-01-31 19:00' AND at < '2024-02-29 19:00'
+----
+QUERY PLAN:text
+Seq Scan on ev2 ev
+  Filter: ((at >= '2024-01-31 19:00:00-05'::timestamp with time zone) AND (at < '2024-02-29 19:00:00-05'::timestamp with time zone))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE at >= '2024-02-01'
+----
+QUERY PLAN:text
+Seq Scan on ms2 ms
+  Filter: (at >= '2024-02-01 00:00:00'::timestamp without time zone)
+
+statement ok
+RESET TIME ZONE
+
+statement ok
+PREPARE since(date) AS SELECT * FROM ms WHERE at >= $1
+
+query
+EXPLAIN (COSTS OFF) EXECUTE since('2024-02-05')
+----
+QUERY PLAN:text
+Seq Scan on ms2 ms
+  Filter: (at >= '2024-02-05'::date)
+
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+query
+EXPLAIN (COSTS OFF) EXECUTE since('2024-02-05')
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on ms2 ms_1
+        Filter: (at >= $1)
+
+statement ok
+RESET plan_cache_mode
+
+# A sequential scan PostgreSQL uses although it is disabled
+statement ok
+SET enable_seqscan = off
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Disabled: true
+  Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) UPDATE pt SET v = 'x' WHERE id < 15
+----
+QUERY PLAN:text
+Update on pt
+  Update on pt1 pt_1
+  Update on pt2 pt_2
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+              Disabled: true
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 pt_2
+              Disabled: true
+              Filter: (id < 15)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE false
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+statement ok
+RESET enable_seqscan
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id <> ALL ('{NULL}'::int[])
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: (id <> ALL ('{NULL}'::integer[]))
+  ->  Seq Scan on pt2 pt_2
+        Filter: (id <> ALL ('{NULL}'::integer[]))
+  ->  Seq Scan on pt3 pt_3
+        Filter: (id <> ALL ('{NULL}'::integer[]))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id NOT IN (1, NULL)
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE at > '2024-02-05' AND n = 1 AND at <= date '2024-02-05'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false

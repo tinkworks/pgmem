@@ -19,7 +19,9 @@
 //! row of it can satisfy the conditions (`partition_pruning_oracle` checks this on generated
 //! clauses). Everything else reaches every partition: functions other than integer `+`, `-`,
 //! `*` and casts, subqueries, expression keys, and a value that is not an integer for an
-//! integer key, a string for a text key or a date for a date key.
+//! integer key, a string for a text key, a date for a date key, a timestamp or date for a
+//! timestamp key or a timestamptz for a timestamptz key (its comparison with the other two
+//! depends on the time zone, so the planner does not fold it).
 
 mod joins;
 mod multi;
@@ -83,7 +85,8 @@ fn integer(v: &Value) -> Option<i64> {
 /// A value compared with the key as a value of the key's type: an integer of any width for
 /// an integer key (PostgreSQL's `integer_ops` compare across widths; a value out of the key's
 /// range prunes nothing), an integer or numeric for a numeric key (the integer is cast to
-/// numeric), a string for a text key, a date for a date key. A domain key is its base type:
+/// numeric), a string for a text key, a date for a date key, a timestamp or a date (its
+/// midnight) for a timestamp key, a timestamptz for a timestamptz key. A domain key is its base type:
 /// the comparison relabels the column, and pruning looks through that (`RelabelType`).
 fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
     match (&col.ty.base(), &v) {
@@ -100,7 +103,8 @@ fn value_as(ty: &Type, v: Value) -> Option<Value> {
         (Type::Int8, _) => integer(&v).map(Value::Int8),
         (Type::Numeric, Value::Numeric(_)) => Some(v),
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
-        (Type::Date, Value::Date(_)) => Some(v),
+        (Type::Date, Value::Date(_)) | (Type::Timestamp, Value::Timestamp(_)) | (Type::Timestamptz, Value::Timestamptz(_)) => Some(v),
+        (Type::Timestamp, Value::Date(_)) => crate::cast::cast_value(v, ty, -1).ok(),
         _ => None,
     }
 }
@@ -135,6 +139,8 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
             pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
         }
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
+        (Type::Timestamp, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamp(s).ok().map(Value::Timestamp),
+        (Type::Timestamptz, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamptz(s).ok().map(Value::Timestamptz),
         _ => None,
     }
 }

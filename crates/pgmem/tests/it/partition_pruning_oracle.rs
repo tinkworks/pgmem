@@ -43,6 +43,8 @@ enum Kind {
     Int,
     Text,
     Date,
+    Timestamp,
+    Timestamptz,
 }
 
 struct Table {
@@ -186,6 +188,40 @@ const TABLES: &[Table] = &[
     },
 ];
 
+/// Timestamp keys, in a time zone where a day is not UTC's.
+const TIME_TABLES: &[Table] = &[
+    Table {
+        name: "sr",
+        setup: "SET TIME ZONE 'America/New_York'; CREATE TABLE sr (k timestamp, v int) PARTITION BY RANGE (k); \
+                CREATE TABLE sr1 PARTITION OF sr FOR VALUES FROM (MINVALUE) TO ('2024-02-01'); \
+                CREATE TABLE sr2 PARTITION OF sr FOR VALUES FROM ('2024-02-01') TO ('2024-04-01'); \
+                CREATE TABLE sr3 PARTITION OF sr FOR VALUES FROM ('2024-05-01') TO ('2024-06-01'); \
+                CREATE TABLE srd PARTITION OF sr DEFAULT; \
+                INSERT INTO sr SELECT d + t, extract(month FROM d) * 100 + extract(hour FROM t) \
+                FROM generate_series(timestamp '2024-01-01', '2024-08-01', '1 month') d, (VALUES (interval '0'), ('-1 us'), ('4 hours'), ('5 hours')) t(t); \
+                INSERT INTO sr VALUES (NULL, 100)",
+        keys: &[("k", Kind::Timestamp)],
+        overflow: false,
+        movable: false,
+        points: &[],
+    },
+    Table {
+        name: "zr",
+        setup: "SET TIME ZONE 'America/New_York'; CREATE TABLE zr (k timestamptz, v int) PARTITION BY RANGE (k); \
+                CREATE TABLE zr1 PARTITION OF zr FOR VALUES FROM (MINVALUE) TO ('2024-02-01'); \
+                CREATE TABLE zr2 PARTITION OF zr FOR VALUES FROM ('2024-02-01') TO ('2024-04-01'); \
+                CREATE TABLE zr3 PARTITION OF zr FOR VALUES FROM ('2024-05-01') TO ('2024-06-01'); \
+                CREATE TABLE zrd PARTITION OF zr DEFAULT; \
+                INSERT INTO zr SELECT d + t, extract(month FROM d) * 100 + extract(hour FROM t) \
+                FROM generate_series(timestamptz '2024-01-01', '2024-08-01', '1 month') d, (VALUES (interval '0'), ('-1 us'), ('4 hours'), ('5 hours')) t(t); \
+                INSERT INTO zr VALUES (NULL, 100)",
+        keys: &[("k", Kind::Timestamptz)],
+        overflow: false,
+        movable: false,
+        points: &[],
+    },
+];
+
 /// One generated clause: its text and, with parameters, their values.
 struct Gen<'r> {
     rng: &'r mut Rng,
@@ -232,10 +268,22 @@ impl<'r> Gen<'r> {
             }
             Kind::Text if self.rng.chance(8) => "NULL".to_owned(),
             Kind::Text => format!("'{}'", ["a", "b", "c", "d", "e", "f", ""][self.rng.below(7)]),
-            Kind::Date if self.rng.chance(8) => "NULL".to_owned(),
+            Kind::Date | Kind::Timestamp | Kind::Timestamptz if self.rng.chance(8) => "NULL".to_owned(),
             Kind::Date => {
                 format!("'2024-{:02}-{:02}'", 1 + self.rng.below(12), 1 + self.rng.below(28))
                     + if self.rng.chance(50) { "" } else { "::date" }
+            }
+            Kind::Timestamp | Kind::Timestamptz => {
+                let day = format!("2024-{:02}-{:02}", 1 + self.rng.below(8), [1, 15][self.rng.below(2)]);
+                let time = ["", " 04:00", " 05:00", " 23:59:59.999999", " 00:00-05"][self.rng.below(5)];
+                let ty = Self::type_name(kind);
+                match self.rng.below(5) {
+                    0 | 1 => format!("'{day}{time}'"),
+                    2 => format!("{ty} '{day}{time}'"),
+                    3 => format!("'{day}{time}'::{ty}"),
+                    // Of another type, or cast when the statement runs.
+                    _ => format!("'{day}'::{}", ["date", "timestamp", "timestamptz", "text::timestamptz"][self.rng.below(4)]),
+                }
             }
         }
     }
@@ -245,6 +293,8 @@ impl<'r> Gen<'r> {
             Kind::Int => "int",
             Kind::Text => "text",
             Kind::Date => "date",
+            Kind::Timestamp => "timestamp",
+            Kind::Timestamptz => "timestamptz",
         }
     }
 
@@ -407,9 +457,17 @@ fn check(c: &mut Client, table: &Table, clause: &str, set_key: Option<&str>, all
 
 #[test]
 fn pruned_statements_reach_every_matching_row() {
-    let mut rng = Rng(0x5EED_0414_0000_0001);
+    reach_every_matching_row(TABLES, Rng(0x5EED_0414_0000_0001));
+}
+
+#[test]
+fn pruned_statements_on_timestamp_keys_reach_every_matching_row() {
+    reach_every_matching_row(TIME_TABLES, Rng(0x5EED_0142_0000_0001));
+}
+
+fn reach_every_matching_row(tables: &'static [Table], mut rng: Rng) {
     let mut failures = Vec::new();
-    for table in TABLES {
+    for table in tables {
         let db = TestDb::new();
         let mut c = db.connect();
         c.batch_execute(table.setup).expect("setup");
@@ -861,8 +919,8 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// text (`s`) and varchar (`v`, `w`) with partitions `1` and `2` (`'a'` and `'b'`) and a
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
-/// list tables over numeric (`kn`), date (`kt`) and a domain over int (`km`), and `sp` by list
-/// with a sub-partition by range.
+/// list tables over numeric (`kn`), date (`kt`), timestamp (`ks`) and a domain over int (`km`),
+/// `kz` by range over timestamptz, and `sp` by list with a sub-partition by range.
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -915,6 +973,14 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE kt (k date, v int) PARTITION BY LIST (k); CREATE TABLE kt1 PARTITION OF kt FOR VALUES IN ('2020-01-01'); \
         CREATE TABLE kt2 PARTITION OF kt FOR VALUES IN ('2021-01-01'); CREATE TABLE ktd PARTITION OF kt DEFAULT; \
         INSERT INTO kt VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE ks (k timestamp, v int) PARTITION BY LIST (k); CREATE TABLE ks1 PARTITION OF ks FOR VALUES IN ('2020-01-01'); \
+        CREATE TABLE ks2 PARTITION OF ks FOR VALUES IN ('2021-01-01 12:00'); CREATE TABLE ksd PARTITION OF ks DEFAULT; \
+        INSERT INTO ks VALUES ('2020-01-01', 1), ('2021-01-01 12:00', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE kz (k timestamptz, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE kz1 PARTITION OF kz FOR VALUES FROM (MINVALUE) TO ('2021-01-01 00:00+00'); \
+        CREATE TABLE kz2 PARTITION OF kz FOR VALUES FROM ('2021-01-01 00:00+00') TO ('2022-01-01 00:00+00'); \
+        CREATE TABLE kzd PARTITION OF kz DEFAULT; \
+        INSERT INTO kz VALUES ('2020-01-01 00:00+00', 1), ('2021-01-01 12:00+00', 2), ('2027-01-01 00:00+00', 7), (NULL, 0); \
         CREATE TABLE km (k dint, v int) PARTITION BY LIST (k); CREATE TABLE km1 PARTITION OF km FOR VALUES IN (1); \
         CREATE TABLE km2 PARTITION OF km FOR VALUES IN (2); CREATE TABLE kmd PARTITION OF km DEFAULT; \
         INSERT INTO km VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
@@ -963,6 +1029,12 @@ const SHAPES: Fixture = Fixture {
         ("kt1", "kt"),
         ("kt2", "kt"),
         ("ktd", "kt"),
+        ("ks1", "ks"),
+        ("ks2", "ks"),
+        ("ksd", "ks"),
+        ("kz1", "kz"),
+        ("kz2", "kz"),
+        ("kzd", "kz"),
         ("km1", "km"),
         ("km2", "km"),
         ("kmd", "km"),

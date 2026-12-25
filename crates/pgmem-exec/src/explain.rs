@@ -32,19 +32,33 @@ struct Named {
 }
 
 enum Node {
-    Result { never: bool },
-    SeqScan { on: Named, filter: Option<String> },
-    Append { removed: usize },
-    Modify { op: &'static str, on: Named, targets: Vec<Named> },
+    Result {
+        never: bool,
+    },
+    /// `disabled`: under `enable_seqscan` off, which PostgreSQL shows when it scans all the same.
+    SeqScan {
+        on: Named,
+        filter: Option<String>,
+        disabled: bool,
+    },
+    Append {
+        removed: usize,
+    },
+    Modify {
+        op: &'static str,
+        on: Named,
+        targets: Vec<Named>,
+    },
 }
 
-/// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan, and
-/// `enable_partition_pruning`.
+/// How EXPLAIN runs: the parameters of the statement, whether it is a generic plan,
+/// `enable_partition_pruning` and `enable_seqscan`.
 pub(crate) struct Context<'a> {
     pub types: &'a [Type],
     pub values: &'a [Value],
     pub generic: bool,
     pub pruning: bool,
+    pub seqscan: bool,
 }
 
 impl Plan {
@@ -124,7 +138,7 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
     let Some(scans) = target.scans(catalog, s.selection.as_ref(), hint.as_ref(), cx)? else { return Ok(None) };
     // One partition alone is read under the name of its table.
     let alone = scans.planned <= 1;
-    Ok(Some(scans.plan(&target.alias, !alone)))
+    Ok(Some(scans.plan(&target.alias, !alone, cx)))
 }
 
 fn modify(
@@ -144,7 +158,7 @@ fn modify(
     let partitioned = catalog.is_partitioned(target.table.oid);
     let targets = if partitioned { scans.scans.iter().map(|s| s.named(&target.alias, true)).collect() } else { Vec::new() };
     let on = Named { table: target.table.name.clone(), alias: target.alias.clone() };
-    Ok(Some(Plan { node: Node::Modify { op, on, targets }, children: vec![scans.plan(&target.alias, partitioned)] }))
+    Ok(Some(Plan { node: Node::Modify { op, on, targets }, children: vec![scans.plan(&target.alias, partitioned, cx)] }))
 }
 
 impl<'a> Context<'a> {
@@ -195,10 +209,10 @@ fn numbered_name(alias: &str, n: usize) -> String {
 }
 
 impl Scans {
-    fn plan(self, alias: &str, numbered: bool) -> Plan {
+    fn plan(self, alias: &str, numbered: bool, cx: &Context) -> Plan {
         let removed = self.planned - self.scans.len();
-        let mut scans: Vec<Plan> =
-            self.scans.into_iter().map(|s| Plan::leaf(Node::SeqScan { on: s.named(alias, numbered), filter: s.filter })).collect();
+        let scan = |s: Scan| Node::SeqScan { on: s.named(alias, numbered), filter: s.filter, disabled: !cx.seqscan };
+        let mut scans: Vec<Plan> = self.scans.into_iter().map(|s| Plan::leaf(scan(s))).collect();
         match self.planned {
             0 => Plan::leaf(Node::Result { never: true }),
             1 if removed == 0 => scans.remove(0),
@@ -313,8 +327,18 @@ fn prunable(catalog: &Catalog, root: &TableDef, quals: &Quals) -> bool {
         catalog.partition_key(t.oid).is_none_or(|key| {
             key.parts.iter().all(|part| match part {
                 PartitionKeyPart::Column(slot) => t.columns.get(*slot).is_some_and(|c| {
-                    let known =
-                        matches!(c.ty, Type::Int2 | Type::Int4 | Type::Int8 | Type::Numeric | Type::Text | Type::Varchar | Type::Date);
+                    let known = matches!(
+                        c.ty,
+                        Type::Int2
+                            | Type::Int4
+                            | Type::Int8
+                            | Type::Numeric
+                            | Type::Text
+                            | Type::Varchar
+                            | Type::Date
+                            | Type::Timestamp
+                            | Type::Timestamptz
+                    );
                     known && c.collation.is_none() && quals.fit(&c.name, &c.ty) || !quals.mention(&c.name)
                 }),
                 PartitionKeyPart::Expr(_) => false,
@@ -416,8 +440,11 @@ impl Plan {
                     details.push("One-Time Filter: false".to_owned());
                 }
             }
-            Node::SeqScan { on, filter } => {
+            Node::SeqScan { on, filter, disabled } => {
                 let _ = write!(head, "Seq Scan on {on}");
+                if *disabled {
+                    details.push("Disabled: true".to_owned());
+                }
                 details.extend(filter.iter().map(|f| format!("Filter: {f}")));
             }
             Node::Append { removed } => {
@@ -471,7 +498,8 @@ impl Plan {
         if let Some(n) = show.rows {
             out.extend([("Actual Rows", Word(n.to_string())), ("Actual Loops", word("1"))]);
         }
-        out.push(("Disabled", word("false")));
+        let disabled = matches!(self.node, Node::SeqScan { disabled: true, .. });
+        out.push(("Disabled", word(if disabled { "true" } else { "false" })));
         let member = match &self.node {
             Node::Append { .. } => "Member",
             _ => "Outer",

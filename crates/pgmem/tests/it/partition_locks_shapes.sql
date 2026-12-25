@@ -234,3 +234,35 @@ DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v
 SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)
 SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)
 DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k
+-- Timestamp keys, and typed literals
+SELECT v FROM kt WHERE k = date '2021-01-01'
+SELECT v FROM ks WHERE k = '2021-01-01 12:00'
+SELECT v FROM ks WHERE k = timestamp '2021-01-01 12:00'
+SELECT v FROM ks WHERE k = date '2020-01-01'
+SELECT v FROM ks WHERE k = '2020-01-01 00:00'::text::timestamp
+SELECT v FROM ks WHERE k = timestamptz '2020-01-01'
+SELECT v FROM ks WHERE k IN ('2020-01-01', '2021-01-01 12:00')
+SELECT v FROM ks WHERE k <> '2020-01-01'
+SELECT v FROM ks WHERE k IS NULL
+SELECT v FROM ks WHERE k = $1 | 2021-01-01 12:00
+UPDATE ks SET v = 3 WHERE k = '2020-01-01'
+SELECT v FROM kz WHERE k >= '2021-01-01 00:00+00'
+SELECT v FROM kz WHERE k >= '2021-01-01 00:00+00' AND k < '2022-01-01 00:00+00'
+SELECT v FROM kz WHERE k = '2021-01-01 01:00+02'
+SELECT v FROM kz WHERE k >= timestamptz '2022-01-01 00:00+00'
+SELECT v FROM kz WHERE k >= date '2022-01-01'
+SELECT v FROM kz WHERE k >= timestamp '2022-01-01 00:00'
+SELECT v FROM kz WHERE k >= '2022-01-01 00:00+00'::text::timestamptz
+SELECT v FROM kz WHERE k = ANY ('{2021-01-01 12:00+00}')
+SELECT v FROM kz WHERE k BETWEEN $1 AND $2 | 2021-02-01 00:00+00;2021-03-01 00:00+00
+DELETE FROM kz WHERE k < '2020-06-01 00:00+00'
+SELECT ks.v FROM ks JOIN kz ON kz.v = ks.v WHERE ks.k = '2020-01-01' AND kz.k < '2020-06-01 00:00+00'
+-- `<>` prunes no range or hash level, whatever the array holds
+SELECT v FROM rg WHERE k <> ALL ('{NULL}'::int[])
+SELECT v FROM rg WHERE k NOT IN (5, NULL)
+SELECT v FROM rg WHERE k < ALL ('{5,NULL}'::int[])
+SELECT v FROM t WHERE k <> ALL ('{NULL}'::int[])
+SELECT z FROM h WHERE k <> ALL ('{NULL}'::int[])
+SELECT z FROM h WHERE k < ALL ('{1,NULL}'::int[])
+SELECT z FROM h WHERE k = ALL ('{1,NULL}'::int[])
+SELECT y FROM m WHERE a <> ALL ('{NULL}'::int[])
