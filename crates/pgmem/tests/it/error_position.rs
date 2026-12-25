@@ -304,6 +304,19 @@ fn alter_column_type_using_carries_positions() {
 }
 
 #[test]
+fn altering_an_inherited_columns_type_points_at_the_column() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute(
+        "CREATE TABLE ip (a int, x int) PARTITION BY RANGE (a); CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10);
+         CREATE TABLE ii (x int); CREATE TABLE ij () INHERITS (ii)",
+    )
+    .expect("tables");
+    at(&mut c, "ALTER TABLE ip1 ALTER COLUMN x TYPE bigint", "42P16", Some(30));
+    at(&mut c, "ALTER TABLE ip1 ALTER x TYPE bigint USING x::bigint", "42P16", Some(23));
+    at(&mut c, "ALTER TABLE ij ALTER x TYPE bigint", "42P16", Some(22));
+}
+
+#[test]
 fn alter_column_type_using_incompatible_type_and_constant_errors() {
     let (_db, mut c) = with_tables();
     let e = expect_code(c.simple_query("ALTER TABLE pt ALTER COLUMN a TYPE int USING b"), "42804");
