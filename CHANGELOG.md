@@ -22,6 +22,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Partition pruning no longer folds casts that depend on settings (`text::date`, `date::text`), so such a condition locks every partition, as in PostgreSQL (#142).
 - Partition pruning takes a typed literal (`k = date '2024-01-05'`) for the constant it is; it locked and showed every partition. `k <> ALL ('{NULL}')` and `NOT IN` with a NULL lock every partition of a range or hash level, as in PostgreSQL (#142).
 - A condition with an operator that is no comparison (`v ~ 'a'`, `tags @> ...`) on a hash-partitioned table, or one with a partition key of several columns, no longer overflows the stack and ends the server.
 - `EXPLAIN` of a statement with parameters can be prepared by a driver: its parameters are described. `EXPLAIN EXECUTE` checks the number of arguments, and `COSTS`, `ANALYZE` and `VERBOSE` refuse a value that is not a boolean.

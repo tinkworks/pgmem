@@ -920,7 +920,7 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
 /// list tables over numeric (`kn`), date (`kt`), timestamp (`ks`) and a domain over int (`km`),
-/// `kz` by range over timestamptz, and `sp` by list with a sub-partition by range.
+/// `ht` hashed over timestamp, `kz` by range over timestamptz, and `sp` by list with a sub-partition by range.
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -976,6 +976,11 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE ks (k timestamp, v int) PARTITION BY LIST (k); CREATE TABLE ks1 PARTITION OF ks FOR VALUES IN ('2020-01-01'); \
         CREATE TABLE ks2 PARTITION OF ks FOR VALUES IN ('2021-01-01 12:00'); CREATE TABLE ksd PARTITION OF ks DEFAULT; \
         INSERT INTO ks VALUES ('2020-01-01', 1), ('2021-01-01 12:00', 2), ('2027-01-01', 7), (NULL, 0); \
+        CREATE TABLE ht (k timestamp, v int) PARTITION BY HASH (k); \
+        CREATE TABLE ht0 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+        CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+        CREATE TABLE ht2 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+        INSERT INTO ht VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2021-01-01 12:00', 3), (NULL, 0); \
         CREATE TABLE kz (k timestamptz, v int) PARTITION BY RANGE (k); \
         CREATE TABLE kz1 PARTITION OF kz FOR VALUES FROM (MINVALUE) TO ('2021-01-01 00:00+00'); \
         CREATE TABLE kz2 PARTITION OF kz FOR VALUES FROM ('2021-01-01 00:00+00') TO ('2022-01-01 00:00+00'); \
@@ -1032,6 +1037,9 @@ const SHAPES: Fixture = Fixture {
         ("ks1", "ks"),
         ("ks2", "ks"),
         ("ksd", "ks"),
+        ("ht0", "ht"),
+        ("ht1", "ht"),
+        ("ht2", "ht"),
         ("kz1", "kz"),
         ("kz2", "kz"),
         ("kzd", "kz"),

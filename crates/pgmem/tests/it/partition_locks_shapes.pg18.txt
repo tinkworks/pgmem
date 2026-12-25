@@ -251,3 +251,22 @@ SELECT z FROM h WHERE k <> ALL ('{NULL}'::int[])	rows 0	h0,h1,h2
 SELECT z FROM h WHERE k < ALL ('{1,NULL}'::int[])	rows 0	h0,h1,h2
 SELECT z FROM h WHERE k = ALL ('{1,NULL}'::int[])	rows 0	-
 SELECT y FROM m WHERE a <> ALL ('{NULL}'::int[])	rows 0	m1,m2,m3
+SELECT v FROM kt WHERE k = '2021-01-01 12:00+00'::timestamptz::date	rows 1	kt1,kt2,ktd
+SELECT v FROM kt WHERE k = '2021-01-01 12:00'::timestamp::date	rows 1	kt2
+SELECT v FROM kt WHERE k = '2021-01-01'::text::date	rows 1	kt1,kt2,ktd
+SELECT v FROM kt WHERE k = ANY (ARRAY['2021-01-01 12:00+00'::timestamptz]::date[])	rows 1	kt1,kt2,ktd
+SELECT v FROM kt WHERE k = ANY (ARRAY['2021-01-01', '2020-01-01']::date[])	rows 2	kt1,kt2
+SELECT v FROM kt WHERE k = $1::date | 2021-01-01	rows 1	kt2
+SELECT v FROM s WHERE k = '2021-01-01'::timestamp::text	rows 0	s1,s2,sd
+SELECT v FROM s WHERE k = '2021-01-01 00:00+00'::timestamptz::text	rows 0	s1,s2,sd
+SELECT v FROM s WHERE k = '2021-01-01'::date::text	rows 0	s1,s2,sd
+SELECT v FROM s WHERE k = ANY (ARRAY['2021-01-01'::timestamp]::text[])	rows 0	s1,s2,sd
+SELECT v FROM ks WHERE k = '2021-01-01 12:00+00'::timestamptz::timestamp	rows 1	ks1,ks2,ksd
+SELECT v FROM ht WHERE k = '2021-01-01'	rows 1	ht2
+SELECT v FROM ht WHERE k = timestamp '2021-01-01'	rows 1	ht2
+SELECT v FROM ht WHERE k = date '2021-01-01'	rows 1	ht0,ht1,ht2
+SELECT v FROM ht WHERE k = ANY ('{2021-01-01}'::date[])	rows 1	ht0,ht1,ht2
+SELECT v FROM ht WHERE k = ANY (ARRAY[date '2021-01-01'])	rows 1	ht0,ht1,ht2
+SELECT v FROM ht WHERE k IN (date '2021-01-01', date '2020-01-01')	rows 2	ht0,ht2
+SELECT v FROM ht WHERE k = '2021-01-01'::date::timestamp	rows 1	ht2
+SELECT v FROM ht WHERE k = $1::date | 2021-01-01	rows 1	ht0,ht1,ht2

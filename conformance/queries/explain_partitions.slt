@@ -866,3 +866,30 @@ EXPLAIN (COSTS OFF) SELECT * FROM ms WHERE at > '2024-02-05' AND n = 1 AND at <=
 QUERY PLAN:text
 Result
   One-Time Filter: false
+
+# A date prunes no hash level of a timestamp key
+statement ok
+CREATE TABLE ht (at timestamp) PARTITION BY HASH (at)
+
+statement ok
+CREATE TABLE ht0 PARTITION OF ht FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+
+statement ok
+CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ht WHERE at = ANY ('{2021-01-01}'::date[])
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ht0 ht_1
+        Filter: (at = ANY ('{2021-01-01}'::date[]))
+  ->  Seq Scan on ht1 ht_2
+        Filter: (at = ANY ('{2021-01-01}'::date[]))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ht WHERE at = timestamp '2021-01-01'
+----
+QUERY PLAN:text
+Seq Scan on ht0 ht
+  Filter: (at = '2021-01-01 00:00:00'::timestamp without time zone)

@@ -625,8 +625,9 @@ impl Fold<'_> {
             t => t,
         };
         let folds = match base {
-            Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date => true,
-            Type::Timestamp | Type::Timestamptz => v.is_null() || folds_to_timestamp(expr, &v, base),
+            Type::Int2 | Type::Int4 | Type::Int8 => true,
+            Type::Text | Type::Varchar => !holds_time(&v),
+            Type::Date | Type::Timestamp | Type::Timestamptz => v.is_null() || folds_to_time(expr, &v, base),
             _ => false,
         };
         if !folds {
@@ -636,16 +637,27 @@ impl Fold<'_> {
     }
 }
 
-/// Whether the planner folds the cast of `e`, whose value is `v`, to `ty`, a timestamp type:
-/// an untyped literal (or an array of them) is read as one when the statement is parsed, and
-/// date to timestamp is immutable. A cast from text or between time zones is only stable.
-fn folds_to_timestamp(e: &Expr, v: &Value, ty: &Type) -> bool {
+/// Whether the planner folds the cast of `e`, whose value is `v`, to `ty`, a date or timestamp
+/// type: an untyped literal (or an array of them) is read as one when the statement is parsed,
+/// and the casts between date and timestamp are immutable. A cast from text, or from or to
+/// timestamptz, depends on settings, so it is only stable.
+fn folds_to_time(e: &Expr, v: &Value, ty: &Type) -> bool {
     match (e, v) {
         (Expr::Literal(Literal::String(_)), _) => true,
-        (Expr::Array(items), Value::Array(values)) => items.iter().zip(values).all(|(e, v)| v.is_null() || folds_to_timestamp(e, v, ty)),
-        (_, Value::Timestamp(_) | Value::Date(_)) => *ty == Type::Timestamp,
+        (Expr::Array(items), Value::Array(values)) => items.iter().zip(values).all(|(e, v)| v.is_null() || folds_to_time(e, v, ty)),
+        (_, Value::Timestamp(_) | Value::Date(_)) => *ty != Type::Timestamptz,
         (_, Value::Timestamptz(_)) => *ty == Type::Timestamptz,
-        (_, Value::Array(values)) => values.iter().all(|v| v.is_null() || folds_to_timestamp(&Expr::Param(0), v, ty)),
+        (_, Value::Array(values)) => values.iter().all(|v| v.is_null() || folds_to_time(&Expr::Param(0), v, ty)),
+        _ => false,
+    }
+}
+
+/// Whether `v` is a date or timestamp or an array with one: its text depends on `DateStyle`, so
+/// the planner does not fold the cast to text.
+fn holds_time(v: &Value) -> bool {
+    match v {
+        Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
+        Value::Array(items) | Value::BoundedArray(_, items) => items.iter().any(holds_time),
         _ => false,
     }
 }

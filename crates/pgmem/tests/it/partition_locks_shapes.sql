@@ -266,3 +266,24 @@ SELECT z FROM h WHERE k <> ALL ('{NULL}'::int[])
 SELECT z FROM h WHERE k < ALL ('{1,NULL}'::int[])
 SELECT z FROM h WHERE k = ALL ('{1,NULL}'::int[])
 SELECT y FROM m WHERE a <> ALL ('{NULL}'::int[])
+-- Casts of the date and time types that depend on settings are not folded
+SELECT v FROM kt WHERE k = '2021-01-01 12:00+00'::timestamptz::date
+SELECT v FROM kt WHERE k = '2021-01-01 12:00'::timestamp::date
+SELECT v FROM kt WHERE k = '2021-01-01'::text::date
+SELECT v FROM kt WHERE k = ANY (ARRAY['2021-01-01 12:00+00'::timestamptz]::date[])
+SELECT v FROM kt WHERE k = ANY (ARRAY['2021-01-01', '2020-01-01']::date[])
+SELECT v FROM kt WHERE k = $1::date | 2021-01-01
+SELECT v FROM s WHERE k = '2021-01-01'::timestamp::text
+SELECT v FROM s WHERE k = '2021-01-01 00:00+00'::timestamptz::text
+SELECT v FROM s WHERE k = '2021-01-01'::date::text
+SELECT v FROM s WHERE k = ANY (ARRAY['2021-01-01'::timestamp]::text[])
+SELECT v FROM ks WHERE k = '2021-01-01 12:00+00'::timestamptz::timestamp
+-- A date compares with a timestamp in the btree family only: it prunes no hash level
+SELECT v FROM ht WHERE k = '2021-01-01'
+SELECT v FROM ht WHERE k = timestamp '2021-01-01'
+SELECT v FROM ht WHERE k = date '2021-01-01'
+SELECT v FROM ht WHERE k = ANY ('{2021-01-01}'::date[])
+SELECT v FROM ht WHERE k = ANY (ARRAY[date '2021-01-01'])
+SELECT v FROM ht WHERE k IN (date '2021-01-01', date '2020-01-01')
+SELECT v FROM ht WHERE k = '2021-01-01'::date::timestamp
+SELECT v FROM ht WHERE k = $1::date | 2021-01-01
