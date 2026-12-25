@@ -667,3 +667,39 @@ fn an_extension_dropped_by_a_cascade_takes_callers_through_the_search_path() {
         assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_index WHERE indrelid = 'x'::regclass"), [["0"]], "{path}");
     }
 }
+
+/// A stored call means the function it was created with, also when the session that drops finds
+/// another one of the same signature first.
+#[test]
+fn a_drop_from_another_search_path_finds_the_callers_of_the_right_function() {
+    let schemas = "CREATE SCHEMA a; CREATE SCHEMA b; CREATE EXTENSION hstore; SET search_path = a;
+         CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+         CREATE TABLE t (k int CHECK (g(k) > 0), d int DEFAULT g(1)); CREATE INDEX t_expr ON t (g(k));
+         SET search_path = b; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'";
+    let left = "SELECT (SELECT count(*) FROM pg_constraint WHERE conrelid = 'a.t'::regclass AND contype = 'c'),
+         (SELECT count(*) FROM pg_attrdef WHERE adrelid = 'a.t'::regclass), (SELECT count(*) FROM pg_index WHERE indrelid = 'a.t'::regclass)";
+
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SCHEMA b; SET search_path = a; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+         CREATE TABLE t (k int, d int DEFAULT g(1)); SET search_path = b; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'",
+    )
+    .expect("setup");
+    expect_code(c.batch_execute("DROP FUNCTION a.g(int)"), "2BP01");
+    c.batch_execute("DROP FUNCTION b.g(int); SET search_path = a; INSERT INTO t (k) VALUES (1)").expect("b.g has no callers");
+    assert_eq!(rows(&mut c, "SELECT * FROM t"), [["1", "1"]]);
+    c.batch_execute(
+        "CREATE FUNCTION b.g(int) RETURNS int LANGUAGE sql AS 'SELECT $1'; SET search_path = b; DROP FUNCTION a.g(int) CASCADE;
+         SET search_path = a; INSERT INTO t (k) VALUES (2)",
+    )
+    .expect("the default goes with a.g");
+    assert_eq!(rows(&mut c, "SELECT k, d IS NULL FROM t ORDER BY k"), [["1", "f"], ["2", "t"]]);
+
+    for (member, kept) in [("a", "0"), ("b", "1")] {
+        let (_db, mut c) = setup();
+        c.batch_execute(schemas).expect("setup");
+        c.batch_execute(&format!("ALTER EXTENSION hstore ADD FUNCTION {member}.g(int); DROP EXTENSION hstore CASCADE")).expect(member);
+        assert_eq!(rows(&mut c, left), [[kept; 3]], "{member}");
+        c.batch_execute("SET search_path = a; INSERT INTO t (k) VALUES (1)").expect(member);
+    }
+}

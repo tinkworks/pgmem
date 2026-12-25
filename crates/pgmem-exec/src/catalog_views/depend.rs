@@ -380,22 +380,29 @@ impl<'a> Analyzer<'a> {
 
     /// Adds the user functions the calls met since the last time stand for: those the binder
     /// picks, by argument type, when `bind` binds what was analyzed. An expression without a
-    /// search path of its own is bound with the session's, as a statement that uses it does,
-    /// then, when that fails, with `path` and the schemas that have functions of these names.
+    /// search path of its own comes with the session's: it is bound with `path`, its object's
+    /// schema first, as the session may not be the one that stored it. When that fails, the
+    /// session's path is added, then the schemas that have functions of these names.
     fn resolve_calls(&mut self, path: &[String], session: Option<&[String]>, bind: &dyn Fn(&Binder) -> SqlResult<()>) {
         let mut calls = std::mem::take(&mut self.calls);
         calls.retain(|c| self.catalog.functions().any(|f| f.name == c.name.base()));
         if calls.is_empty() {
             return;
         }
-        let mut wide = path.to_vec();
-        if session.is_some() {
+        let mut paths = vec![path.to_vec()];
+        if let Some(session) = session {
+            let mut wide = path.to_vec();
+            for schema in session {
+                push(&mut wide, schema.clone());
+            }
+            paths.push(wide.clone());
             let unqualified = |name: &str| calls.iter().any(|c| c.name.0.len() == 1 && c.name.base() == name);
             for f in self.catalog.functions().filter(|f| unqualified(&f.name)) {
                 push(&mut wide, f.schema.clone());
             }
+            paths.push(wide);
         }
-        for path in session.into_iter().chain([wide.as_slice()]) {
+        for path in &paths {
             let bound = with_search_path(path, || {
                 let b = Binder::new(self.catalog, &[]);
                 b.quietly(|| b.deferring_conversions(|| bind(&b))).ok()?;
