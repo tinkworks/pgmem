@@ -19,7 +19,7 @@
 //! Column references are resolved to tables (a bare name through USING merges, an alias to
 //! the table it renames), so a condition reaches only the table it names.
 
-use super::PruneHint;
+use super::{Params, PruneHint};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{Type, Value};
 use std::collections::BTreeSet;
@@ -116,6 +116,7 @@ struct Planner<'a> {
     /// The constant folding, with the values bound for this execution (empty: none, or a
     /// generic plan).
     fold: super::steps::Fold<'a>,
+    params: Params<'a>,
     leaves: Vec<Leaf>,
     domains: usize,
     pushed: Vec<Pushed>,
@@ -162,12 +163,12 @@ fn conjuncts(e: &Expr, neg: bool, out: &mut Vec<Expr>) {
 /// `BETWEEN` the two comparisons the parser makes of it; and `canonicalize_qual`
 /// (`find_duplicate_ors`) drops a NULL or false argument of an OR and makes an AND with one
 /// false, through the AND/OR tree from the top (in a qual NULL is as good as false).
-fn qual(e: &Expr, params: &[Value]) -> Expr {
+fn qual(e: &Expr, params: Params) -> Expr {
     canonical(&negated(e, false, params))
 }
 
 /// `e` (negated when `neg`) with `NOT` pushed in as `negate_clause` does.
-fn negated(e: &Expr, neg: bool, params: &[Value]) -> Expr {
+fn negated(e: &Expr, neg: bool, params: Params) -> Expr {
     let both = |a: &Expr, b: &Expr, and: bool| {
         let (a, b) = (Box::new(negated(a, neg, params)), Box::new(negated(b, neg, params)));
         if and != neg { Expr::And(a, b) } else { Expr::Or(a, b) }
@@ -216,17 +217,26 @@ fn negator(op: &str) -> Option<&'static str> {
 }
 
 /// `e` with the parameters bound to NULL as NULL constants (a custom plan has every bound
-/// value as a constant). Not inside `||`, whose function the parameter's type decides.
-fn bound_nulls(e: &Expr, params: &[Value]) -> Expr {
+/// value as a constant), of their type when it is a date or time one: that type decides how the
+/// untyped literals beside it in a list or an array are read. Not inside `||`, whose
+/// function the parameter's type decides.
+fn bound_nulls(e: &Expr, params: Params) -> Expr {
     let mut e = e.clone();
     let mut concat = false;
     e.walk(&mut |x| concat |= matches!(x, Expr::Binary { op, .. } if op == "||"));
     if !concat {
         e.walk_mut(&mut |x| {
             if let Expr::Param(n) = x
-                && n.checked_sub(1).and_then(|i| params.get(i)).is_some_and(Value::is_null)
+                && let Some(i) = n.checked_sub(1)
+                && params.values.get(i).is_some_and(Value::is_null)
             {
-                *x = Expr::Literal(Literal::Null);
+                let null = Expr::Literal(Literal::Null);
+                *x = match params.types.get(i).map(Type::base) {
+                    Some(ty @ (Type::Date | Type::Timestamp | Type::Timestamptz)) => {
+                        Expr::Cast { expr: Box::new(null), ty: ir::TypeName::simple(ty.typname()) }
+                    }
+                    _ => null,
+                };
             }
         });
     }
@@ -431,7 +441,7 @@ impl<'a> Planner<'a> {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(&qual(e, self.fold.params), false, &mut on);
+                    conjuncts(&qual(e, self.params), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -1025,11 +1035,13 @@ pub(super) fn for_from(
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
     columns: Columns,
-    fold: super::steps::Fold<'_>,
+    catalog: &pgmem_catalog::Catalog,
+    params: Params,
 ) -> Vec<PruneHint> {
     let mut p = Planner {
         columns,
-        fold,
+        fold: super::steps::Fold { catalog, params: params.values },
+        params,
         leaves: Vec::new(),
         domains: 1,
         pushed: Vec::new(),
@@ -1048,7 +1060,7 @@ pub(super) fn for_from(
     let single = p.leaves.len() == 1;
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(&qual(w, fold.params), false, &mut where_);
+        conjuncts(&qual(w, params), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();

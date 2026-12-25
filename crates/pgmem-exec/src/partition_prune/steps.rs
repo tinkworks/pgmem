@@ -329,7 +329,7 @@ impl<'a> Level<'a> {
             },
             Expr::InList { expr, list, negated } if self.is_key(expr) => {
                 let not_in = *negated != neg;
-                let operands = list.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?;
+                let operands = self.fold.list(self.col, list)?;
                 match operands.as_slice() {
                     // `k IN (x)` is `k = x` (`transformAExprIn`).
                     [one] => self.compare(if not_in { Op::Ne } else { Op::Eq }, one),
@@ -569,6 +569,37 @@ impl Fold<'_> {
         })
     }
 
+    /// The values `col IN (items)` compares key column `col` with. A list of several takes the
+    /// type it shares with the key (`transformAExprIn`), as which its untyped literals are read.
+    /// Beside a timestamptz the operator depends on the time zone, so the planner prunes by none
+    /// of the elements, NULL ones included. A date key beside a timestamp could be pruned, but
+    /// timestamps are no values of that key here ([`key_value`]): it keeps every partition.
+    pub(super) fn list(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let wider: &[Type] = match col.ty.base() {
+            Type::Date => &[Type::Timestamp, Type::Timestamptz],
+            Type::Timestamp => &[Type::Timestamptz],
+            _ => &[],
+        };
+        // Every element is folded, also when none prunes, for its errors.
+        let operands = items.iter().map(|e| self.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
+        if items.len() > 1 && !wider.is_empty() {
+            for e in items {
+                let other_type = match e {
+                    Expr::Literal(_) => false,
+                    e => match self.time_type_of(e)? {
+                        Some(ty) => wider.contains(&ty),
+                        // A NULL whose type is not known here may be of a wider one.
+                        None => matches!(self.scalar(e)?, Some(Value::Null)),
+                    },
+                };
+                if other_type {
+                    return Ok(items.iter().map(|_| Operand::Unknown).collect());
+                }
+            }
+        }
+        Ok(operands)
+    }
+
     /// The values `ARRAY[items]` compares key column `col` with. The array has one type, which
     /// its untyped literals are read as and which picks the operator: beside a date, also
     /// `NULL::date`, `'2024-01-01 13:00'` is a date, whatever the type of the key.
@@ -602,19 +633,10 @@ impl Fold<'_> {
     pub(super) fn time_type(&self, items: &[Expr]) -> SqlResult<Option<Type>> {
         let mut common = None;
         for e in items {
-            let ty = match e {
-                Expr::Literal(Literal::String(_) | Literal::Null) => continue,
-                Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => {
-                    crate::bind::resolve_type_name(self.catalog, ty).ok().map(|(t, _)| t.base())
-                }
-                e => match self.scalar(e)? {
-                    Some(Value::Date(_)) => Some(Type::Date),
-                    Some(Value::Timestamp(_)) => Some(Type::Timestamp),
-                    Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
-                    _ => None,
-                },
-            };
-            common = match (ty, common) {
+            if matches!(e, Expr::Literal(Literal::String(_) | Literal::Null)) {
+                continue;
+            }
+            common = match (self.time_type_of(e)?, common) {
                 (Some(Type::Timestamptz), _) | (Some(Type::Date | Type::Timestamp), Some(Type::Timestamptz)) => Some(Type::Timestamptz),
                 (Some(Type::Timestamp), _) | (Some(Type::Date), Some(Type::Timestamp)) => Some(Type::Timestamp),
                 (Some(Type::Date), _) => Some(Type::Date),
@@ -622,6 +644,21 @@ impl Fold<'_> {
             };
         }
         Ok(common)
+    }
+
+    /// The type of `e`: that of a cast, or of a value when it is a date or time one.
+    fn time_type_of(&self, e: &Expr) -> SqlResult<Option<Type>> {
+        Ok(match e {
+            Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => {
+                crate::bind::resolve_type_name(self.catalog, ty).ok().map(|(t, _)| t.base())
+            }
+            e => match self.scalar(e)? {
+                Some(Value::Date(_)) => Some(Type::Date),
+                Some(Value::Timestamp(_)) => Some(Type::Timestamp),
+                Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
+                _ => None,
+            },
+        })
     }
 
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {

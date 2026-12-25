@@ -134,7 +134,7 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
             _ => break,
         }
     }
-    let hint = PruneHint::for_from(catalog, &s.from, s.selection.as_ref(), cx.plan_values()).into_iter().find(|h| h.is_for(&target.alias));
+    let hint = PruneHint::for_from(catalog, &s.from, s.selection.as_ref(), cx.plan_params()).into_iter().find(|h| h.is_for(&target.alias));
     let Some(scans) = target.scans(catalog, s.selection.as_ref(), hint.as_ref(), cx)? else { return Ok(None) };
     // One partition alone is read under the name of its table.
     let alone = scans.planned <= 1;
@@ -149,7 +149,7 @@ fn modify(
     cx: &Context,
 ) -> SqlResult<Option<Plan>> {
     let Some(target) = Target::find(catalog, name, alias, only) else { return Ok(None) };
-    let (hint, _) = partition_prune::dml_hints(catalog, name, alias, &[], selection, cx.plan_values());
+    let (hint, _) = partition_prune::dml_hints(catalog, name, alias, &[], selection, cx.plan_params());
     let Some(scans) = target.scans(catalog, selection, hint.as_ref(), cx)? else { return Ok(None) };
     // Below a second level PostgreSQL goes on listing some of those as targets.
     if (scans.excluded || scans.planned == 0) && catalog.partitions(target.table.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid)) {
@@ -165,6 +165,10 @@ impl<'a> Context<'a> {
     /// The parameters' values the planner sees: none in a generic plan.
     fn plan_values(&self) -> &'a [Value] {
         if self.generic { &[] } else { self.values }
+    }
+
+    fn plan_params(&self) -> partition_prune::Params<'a> {
+        partition_prune::Params { values: self.plan_values(), types: self.types }
     }
 }
 

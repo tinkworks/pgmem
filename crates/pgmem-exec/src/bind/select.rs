@@ -298,7 +298,12 @@ impl Binder<'_> {
         } else {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
-        let hints = crate::partition_prune::PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params());
+        let hints = crate::partition_prune::PruneHint::for_from(
+            self.catalog,
+            &s.from,
+            s.selection.as_ref(),
+            crate::partition_prune::Params { values: self.bound_params(), types: &self.params.borrow() },
+        );
         let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?

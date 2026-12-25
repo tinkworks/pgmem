@@ -449,7 +449,7 @@ impl<'a> Multi<'a> {
                 if list.len() == 1 && self.no_hash_operator(i, list)? {
                     return Ok(Synth::Nothing);
                 }
-                let operands = list.iter().map(|e| self.fold.operand(self.keys[i], e)).collect::<SqlResult<Vec<_>>>()?;
+                let operands = self.fold.list(self.keys[i], list)?;
                 match (operands.len(), not_in) {
                     (1, _) => {
                         let o = operands.into_iter().next().unwrap_or(Operand::Unknown);
