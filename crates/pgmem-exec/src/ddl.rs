@@ -394,7 +394,7 @@ pub(crate) fn alter_table_action(
     let retype = matches!(action, ir::AlterTableAction::AlterType { .. });
     if !retype {
         crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
-        column_view_dependencies(txn, &table, action)?;
+        column_view_dependencies(txn, &table, action, env, state)?;
     }
     match action {
         ir::AlterTableAction::DropColumn { name, .. } => {
@@ -414,7 +414,7 @@ pub(crate) fn alter_table_action(
         AlterOutcome::Replace { def, rename_from, sequences, validate } => {
             if retype {
                 crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
-                column_view_dependencies(txn, &table, action)?;
+                column_view_dependencies(txn, &table, action, env, state)?;
             }
             let mut def = *def;
             assign_oids(txn.catalog_mut(), &mut def);
@@ -591,7 +591,13 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
 }
 
 /// Views reading a column block DROP COLUMN (CASCADE drops them) and ALTER COLUMN TYPE.
-fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterTableAction) -> SqlResult<()> {
+fn column_view_dependencies(
+    txn: &mut Txn,
+    table: &TableDef,
+    action: &ir::AlterTableAction,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
     match action {
         ir::AlterTableAction::DropColumn { name, cascade, .. } if let Some(slot) = table.column_index(name) => {
             let views = crate::deps::views_using_column(txn.catalog(), table.oid, name);
@@ -601,20 +607,14 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
                 txn.catalog_mut().drop_grants(|g| g.object == column);
                 return Ok(());
             }
+            let readers = crate::readers::of_column(txn.catalog(), table, name, &[]);
             if !cascade {
-                let lines: Vec<String> =
-                    views.iter().map(|v| format!("view {} depends on column {name} of table {}", v.name, table.name)).collect();
+                let lines = crate::readers::lines(txn.catalog(), &readers, &[]);
                 return Err(dependents_error("column", &format!("{name} of table {}", table.name), lines.join("\n")));
             }
-            let mut all = Vec::new();
-            for v in views {
-                for d in crate::deps::dependent_views_transitive(txn.catalog(), v.oid).into_iter().chain([v]) {
-                    if !all.iter().any(|x: &Arc<pgmem_catalog::ViewDef>| x.oid == d.oid) {
-                        all.push(d);
-                    }
-                }
-            }
-            drop_views_cascade(txn, &all, &mut Vec::new());
+            let mut dropped = Vec::new();
+            crate::readers::drop_all(txn, &readers, &[], &mut dropped, env, state)?;
+            state.notices.borrow_mut().push(cascade_notice(&dropped));
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
         }
@@ -1031,7 +1031,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         ObjectType::MaterializedView => "MATERIALIZED VIEW",
         ObjectType::Index => "INDEX",
         ObjectType::Sequence => "SEQUENCE",
-        ObjectType::Schema => return drop_schemas(d, txn),
+        ObjectType::Schema => return drop_schemas(d, txn, env, state),
         ObjectType::Extension => return Ok(tag("DROP EXTENSION")),
         ObjectType::Type | ObjectType::Domain => return Err(SqlError::internal("DROP TYPE is handled by typeddl")),
         ObjectType::Function => return Err(SqlError::feature_not_supported("DROP FUNCTION is not supported by pgmem")),
@@ -1091,8 +1091,8 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             (ObjectType::View, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a view"))),
             (ObjectType::Sequence, Some(Relation::Sequence(s))) => {
                 let defaults = crate::deps::defaults_using_sequence(txn.catalog(), s.oid);
-                let views = crate::deps::dependent_views_transitive(txn.catalog(), s.oid);
-                if !defaults.is_empty() || !views.is_empty() {
+                let users = crate::readers::user_lines(txn.catalog(), s.oid, &named);
+                if !defaults.is_empty() || !users.is_empty() {
                     let describe = |(t, slot): &(QualName, usize), cat: &Catalog| {
                         let col = cat.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
                         format!("default value for column {col} of table {}", display_name(cat, t))
@@ -1100,22 +1100,20 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                     if !d.cascade {
                         let mut lines: Vec<String> =
                             defaults.iter().map(|x| format!("{} depends on sequence {base}", describe(x, txn.catalog()))).collect();
-                        lines.extend(views.iter().map(|v| format!("view {} depends on sequence {base}", v.name)));
+                        lines.extend(users);
                         return Err(dependents_error("sequence", &base, lines.join("\n")));
                     }
+                    let mut dropped = Vec::new();
                     for x in &defaults {
-                        notices.push(Notice {
-                            severity: "NOTICE",
-                            code: "00000",
-                            message: format!("drop cascades to {}", describe(x, txn.catalog())),
-                        });
+                        dropped.push(describe(x, txn.catalog()));
                         if let Some(t) = txn.catalog().table_q(&x.0).cloned() {
                             let mut def = (*t).clone();
                             def.columns[x.1].default = None;
                             txn.catalog_mut().replace_table(&x.0, def);
                         }
                     }
-                    drop_views_cascade(txn, &views, &mut notices);
+                    crate::readers::drop_users(txn, s.oid, &named, &mut dropped, env, state)?;
+                    notices.push(cascade_notice(&dropped));
                 }
                 txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
             }
@@ -1176,35 +1174,15 @@ fn drop_table(
 ) -> SqlResult<()> {
     let base = t.name.clone();
     let referencing = referencing_fks(txn.catalog(), t);
-    let shown = display_name(txn.catalog(), &t.qualified());
-    let mut readers = crate::readers::of_relation(txn.catalog(), t.oid, &format!("table {shown}"), named);
-    // The sequences its columns own go with it.
-    for s in txn.catalog().owned_sequences(t) {
-        let on = format!("sequence {}", display_name(txn.catalog(), &QualName::new(&s.schema, &s.name)));
-        crate::readers::collect(txn.catalog(), s.oid, &on, named, &mut readers);
-    }
-    // Inheritance children go with their parent (CASCADE), unless dropped here too.
-    let children = crate::inherit::dependents(txn.catalog(), t);
-    let blocking: Vec<&(Arc<TableDef>, String)> = children.iter().filter(|(c, _)| !named.contains(&c.qualified())).collect();
-    let type_lines = crate::rowtype_deps::drop_lines(txn.catalog(), t.oid, &t.name, named);
-    if !cascade && (!type_lines.is_empty() || !referencing.is_empty() || !readers.is_empty() || !blocking.is_empty()) {
-        let mut lines = type_lines;
-        lines.extend(
-            blocking.iter().map(|(c, parent)| format!("table {} depends on table {parent}", display_name(txn.catalog(), &c.qualified()))),
-        );
-        lines.extend(crate::readers::lines(txn.catalog(), &readers, named));
+    let mut lines = crate::readers::user_lines(txn.catalog(), t.oid, named);
+    if !cascade && (!lines.is_empty() || !referencing.is_empty()) {
         for (child, con) in &referencing {
             lines.push(format!("constraint {con} on table {} depends on table {base}", display_name(txn.catalog(), child)));
         }
         return Err(still_used("table", &base, &lines, named));
     }
     let mut members = Vec::new();
-    crate::typeddl::drop_dependents(txn, crate::catalog_views::rowtype_oid_of(t.oid), named, &mut members, env, state)?;
-    for (c, _) in blocking.iter().rev() {
-        members.push(format!("table {}", display_name(txn.catalog(), &c.qualified())));
-        txn.catalog_mut().drop_table(&c.qualified());
-    }
-    crate::readers::drop_all(txn, &readers, named, &mut members, env, state)?;
+    crate::readers::drop_users(txn, t.oid, named, &mut members, env, state)?;
     for (child, con) in &referencing {
         drop_fk(txn, child, con);
         members.push(format!("constraint {con} on table {}", display_name(txn.catalog(), child)));
@@ -1246,9 +1224,7 @@ fn drop_users(
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
     let shown = display_name(txn.catalog(), name);
-    let readers = crate::readers::of_relation(txn.catalog(), oid, &format!("{what} {shown}"), named);
-    let mut lines = crate::rowtype_deps::drop_lines(txn.catalog(), oid, &name.name, named);
-    lines.extend(crate::readers::lines(txn.catalog(), &readers, named));
+    let lines = crate::readers::user_lines(txn.catalog(), oid, named);
     if lines.is_empty() {
         return Ok(());
     }
@@ -1256,18 +1232,9 @@ fn drop_users(
         return Err(still_used(what, &shown, &lines, named));
     }
     let mut members = Vec::new();
-    crate::typeddl::drop_dependents(txn, crate::catalog_views::rowtype_oid_of(oid), named, &mut members, env, state)?;
-    crate::readers::drop_all(txn, &readers, named, &mut members, env, state)?;
+    crate::readers::drop_users(txn, oid, named, &mut members, env, state)?;
     notices.push(cascade_notice(&members));
     Ok(())
-}
-
-/// DROP ... CASCADE of the views depending on the dropped object.
-pub(crate) fn drop_views_cascade(txn: &mut Txn, views: &[Arc<pgmem_catalog::ViewDef>], notices: &mut Vec<Notice>) {
-    for v in views {
-        notices.push(Notice { severity: "NOTICE", code: "00000", message: format!("drop cascades to view {}", v.name) });
-        txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));
-    }
 }
 
 /// Adds `table` to `out`, and with `recurse` the partitions and inheritance children below it,
@@ -1414,7 +1381,7 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
 
 /// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
 /// creation (OID) order. Postgres names procedures "function" here too.
-pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
+fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, String)> {
     let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
     // Partitions are dropped with their parent, so they are not listed.
     for t in cat.tables().filter(|t| t.schema == schema && cat.partition_of(t.oid).is_none()) {
@@ -1446,11 +1413,47 @@ pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     }
     // PostgreSQL reports dependents in creation (OID) order.
     found.sort_by_key(|(oid, _)| *oid);
-    found.into_iter().map(|(_, m)| m).collect()
+    found
 }
 
-pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
+/// The relations and types in `schema`, by name.
+pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
+    let relations = cat.tables().map(|t| (&t.schema, &t.name)).chain(cat.views().map(|v| (&v.schema, &v.name)));
+    let named = relations.chain(cat.types().map(|t| (&t.schema, &t.name)));
+    named.filter(|(s, _)| *s == schema).map(|(s, n)| QualName::new(s, n)).collect()
+}
+
+/// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
+/// depends on it outside of `dropping`.
+pub(crate) fn schema_lines(cat: &Catalog, schema: &str, dropping: &[QualName]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (oid, member) in schema_members(cat, schema) {
+        lines.push(format!("{member} depends on schema {schema}"));
+        lines.extend(crate::readers::user_lines(cat, oid, dropping));
+    }
+    lines
+}
+
+/// Drops the objects in `schema` and what depends on them; returns what the notice lists.
+pub(crate) fn drop_schema_cascade(
+    txn: &mut Txn,
+    schema: &str,
+    dropping: &[QualName],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
+    let mut dropped = Vec::new();
+    for (oid, member) in schema_members(txn.catalog(), schema) {
+        dropped.push(member);
+        crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
+    }
+    drop_schema_contents(txn, schema);
+    Ok(dropped)
+}
+
+pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
+    let dropping: Vec<QualName> = d.names.iter().flat_map(|n| schema_names(txn.catalog(), n.base())).collect();
     for name in &d.names {
         let schema = name.base().to_owned();
         if pgmem_catalog::is_system_schema(&schema) || schema == "pg_toast" {
@@ -1470,14 +1473,11 @@ pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult
             }
             return Err(pgmem_catalog::undefined_schema(&schema));
         }
-        let members = schema_members(txn.catalog(), &schema);
-        if !members.is_empty() {
+        if !schema_members(txn.catalog(), &schema).is_empty() {
             if !d.cascade {
-                let detail: Vec<String> = members.iter().map(|m| format!("{m} depends on schema {schema}")).collect();
-                return Err(dependents_error("schema", &schema, detail.join("\n")));
+                return Err(dependents_error("schema", &schema, schema_lines(txn.catalog(), &schema, &dropping).join("\n")));
             }
-            drop_schema_contents(txn, &schema);
-            notices.push(cascade_notice(&members));
+            notices.push(cascade_notice(&drop_schema_cascade(txn, &schema, &dropping, env, state)?));
         }
         txn.catalog_mut().drop_schema(&schema);
     }

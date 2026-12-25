@@ -2,7 +2,7 @@
 //! RESTART), which change the column's sequence.
 
 use crate::eval::StatementState;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{ColumnDef, Identity, Oid, QualName, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
@@ -279,6 +279,7 @@ fn owner_column_exists(catalog: &pgmem_catalog::Catalog, s: &SequenceDef) -> boo
 /// (Postgres' auto dependency of an owned sequence on its column), including those of inheritance
 /// children and partitions the drop recursed into. Defaults elsewhere drawing from such a sequence
 /// block the drop (2BP01) unless CASCADE, which drops those defaults.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_orphaned(
     txn: &mut Txn,
     before: &[Arc<SequenceDef>],
@@ -286,6 +287,8 @@ pub(crate) fn drop_orphaned(
     table: &QualName,
     cascade: bool,
     notices: &mut Vec<Notice>,
+    env: &SessionEnv,
+    state: &StatementState,
 ) -> SqlResult<()> {
     let gone: Vec<&Arc<SequenceDef>> =
         before.iter().filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s)).collect();
@@ -304,17 +307,17 @@ pub(crate) fn drop_orphaned(
             }
         }
     }
-    let gone_owned: Vec<Arc<SequenceDef>> = gone.iter().map(|s| Arc::clone(s)).collect();
-    let views = crate::deps::owned_sequence_views(txn.catalog(), &gone_owned, &[]);
-    lines.extend(views.iter().map(|(_, line)| line.clone()));
+    let mut readers = Vec::new();
+    for s in &gone {
+        let on = format!("sequence {}", crate::ddl::display_name(txn.catalog(), &QualName::new(&s.schema, &s.name)));
+        crate::readers::collect(txn.catalog(), s.oid, &on, &[], &mut readers);
+    }
+    lines.extend(crate::readers::lines(txn.catalog(), &readers, &[]));
     if !lines.is_empty() && !cascade {
         let what = format!("{column} of table {}", crate::ddl::display_name(txn.catalog(), table));
         return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
     }
-    if !users.is_empty() {
-        let members: Vec<String> = users.iter().map(|d| describe(txn.catalog(), d)).collect();
-        notices.push(crate::ddl::cascade_notice(&members));
-    }
+    let mut members: Vec<String> = users.iter().map(|d| describe(txn.catalog(), d)).collect();
     for d in &users {
         if let Some(t) = txn.catalog().table_q(&d.0).cloned() {
             let mut def = (*t).clone();
@@ -322,8 +325,10 @@ pub(crate) fn drop_orphaned(
             txn.catalog_mut().replace_table(&d.0, def);
         }
     }
-    let views: Vec<_> = views.into_iter().map(|(v, _)| v).collect();
-    crate::ddl::drop_views_cascade(txn, &views, notices);
+    crate::readers::drop_all(txn, &readers, &[], &mut members, env, state)?;
+    if !members.is_empty() {
+        notices.push(crate::ddl::cascade_notice(&members));
+    }
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
     }

@@ -579,7 +579,7 @@ impl FunctionDependents {
         }
         for t in self.types {
             let mut dropped = vec![format!("type {}", t.as_type().name())];
-            crate::typeddl::drop_one(txn, &t, true, &mut dropped, env, state)?;
+            crate::typeddl::drop_one(txn, &t, true, &[], &mut dropped, env, state)?;
             notices.push(crate::ddl::cascade_notice(&dropped));
         }
         Ok(())

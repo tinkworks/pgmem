@@ -113,3 +113,37 @@ SELECT ARRAY[ROW(date '2020-01-01')]::pt[]
 
 statement error 42846 cannot cast type boolean to date
 SELECT ARRAY[true]::date[]
+
+# One array among the items makes the others arrays too
+query
+SELECT ARRAY[ARRAY[1,2], '{3,4}']::int[], ARRAY['{3,4}', ARRAY[1,2]]::text[]
+----
+array:_int4 | array:_text
+{{1,2},{3,4}} | {{3,4},{1,2}}
+
+query
+SELECT ARRAY[ARRAY[ARRAY[1,2], '{3,4}'], ARRAY['{5,6}', ARRAY[7,8]]]::int[]
+----
+array:_int4
+{{{1,2},{3,4}},{{5,6},{7,8}}}
+
+query
+SELECT ARRAY[(SELECT ARRAY[1,2]), '{3,4}']::int[], ARRAY[ARRAY[ROW(1)], '{(2)}']::pt[]
+----
+array:_int4 | array:_pt
+{{1,2},{3,4}} | {{(1)},{(2)}}
+
+statement error 22P02 invalid input syntax for type integer: "{3,4}"
+SELECT ARRAY['{3,4}', '{1,2}']::int[]
+
+statement error 42846 cannot cast type integer to integer[]
+SELECT ARRAY[ARRAY[1,2], 3]::int[]
+
+statement ok
+PREPARE q AS SELECT ARRAY[ARRAY[1], $1]::int[]
+
+query
+EXECUTE q('{5}')
+----
+array:_int4
+{{1},{5}}

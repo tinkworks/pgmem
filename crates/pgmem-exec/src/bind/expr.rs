@@ -1202,15 +1202,24 @@ impl Binder<'_> {
     /// (`transformArrayExpr` with a target type), so an error is about the item.
     fn bind_array_of(&self, items: &[ir::Expr], element: &Type, ctx: &Ctx) -> SqlResult<Bound> {
         let array = Type::array_of(element.clone());
+        // The nested constructors (`None` marks the other items) are arrays of the same type.
+        let bound = items
+            .iter()
+            .map(|item| match item {
+                ir::Expr::Array(inner) => Ok((self.bind_array_of(inner, element, ctx)?.0, None)),
+                _ => self.bind_expr(item, ctx).map(|(e, from)| (e, Some(from))),
+            })
+            .collect::<SqlResult<Vec<_>>>()?;
+        // One array among the items makes them all arrays, constants and parameters included.
+        let nested = bound.iter().any(|(_, from)| matches!(from, None | Some(Type::Array(_))));
+        let to = if nested { &array } else { element };
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            if let ir::Expr::Array(inner) = item {
-                out.push(self.bind_array_of(inner, element, ctx)?.0);
+        for (item, (e, from)) in items.iter().zip(bound) {
+            let Some(from) = from else {
+                out.push(e);
                 continue;
-            }
-            let (e, from) = self.bind_expr(item, ctx)?;
-            let culprit = uncastable_field(item, &e, element).unwrap_or(item);
-            let to = if matches!(from, Type::Array(_)) { &array } else { element };
+            };
+            let culprit = uncastable_field(item, &e, to).unwrap_or(item);
             let cast = if from != Type::Unknown
                 && cast_context(&from, to).is_none()
                 && crate::usercast::find(self.catalog, &from, to, CoercionContext::Explicit).is_none()

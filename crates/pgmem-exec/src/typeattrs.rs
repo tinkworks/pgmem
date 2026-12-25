@@ -169,13 +169,12 @@ fn drop_attribute(
     let users = fielddeps::users(txn.catalog(), def.oid, attr);
     if !users.is_empty() {
         if !cascade {
-            let lines: Vec<String> =
-                users.iter().map(|u| format!("{} depends on column {attr} of composite type {ty_name}", u.describe())).collect();
+            let on = format!("column {attr} of composite type {ty_name}");
+            let lines: Vec<String> = users.iter().flat_map(|u| u.lines(txn.catalog(), &on)).collect();
             return Err(crate::ddl::dependents_error("column", &format!("{attr} of composite type {ty_name}"), lines.join("\n")));
         }
         let mut described = Vec::new();
         for u in users {
-            described.push(u.describe());
             described.extend(fielddeps::drop_user(txn, u, env, state)?);
         }
         notices.push(crate::ddl::cascade_notice(&described));

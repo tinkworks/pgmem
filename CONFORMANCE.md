@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **7064 / 7064 records (100.0%)**.
+pgmem passes **7127 / 7127 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 763 | 763 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2007 | 2007 | 100.0% |
+| ddl | 2063 | 2063 | 100.0% |
 | dml | 470 | 470 | 100.0% |
 | functions | 580 | 580 | 100.0% |
 | queries | 578 | 578 | 100.0% |
 | session | 938 | 938 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 821 | 821 | 100.0% |
+| types | 828 | 828 | 100.0% |
 
 ## By file
 
@@ -84,6 +84,7 @@ pgmem passes **7064 / 7064 records (100.0%)**.
 | ddl/partition_triggers.slt | 155 | 155 | 100.0% |
 | ddl/partitioning.slt | 135 | 135 | 100.0% |
 | ddl/reloptions.slt | 96 | 96 | 100.0% |
+| ddl/row_type_cascade.slt | 56 | 56 | 100.0% |
 | ddl/rowtype_dependencies.slt | 35 | 35 | 100.0% |
 | ddl/schema.slt | 31 | 31 | 100.0% |
 | ddl/sequences.slt | 34 | 34 | 100.0% |
@@ -157,7 +158,7 @@ pgmem passes **7064 / 7064 records (100.0%)**.
 | transactions/settings.slt | 52 | 52 | 100.0% |
 | transactions/table_locks.slt | 47 | 47 | 100.0% |
 | transactions/visibility.slt | 55 | 55 | 100.0% |
-| types/array_dimensions.slt | 23 | 23 | 100.0% |
+| types/array_dimensions.slt | 30 | 30 | 100.0% |
 | types/arrays.slt | 37 | 37 | 100.0% |
 | types/boolean.slt | 17 | 17 | 100.0% |
 | types/bytea.slt | 18 | 18 | 100.0% |

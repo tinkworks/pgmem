@@ -617,34 +617,6 @@ pub(crate) fn exec_delete(
 }
 
 // ---------------------------------------------------------------------------------------------
-// DROP TABLE
-
-/// The tables that must go with `table` (its inheritance descendants), each with the parent it
-/// depends on, for DROP's dependency report.
-pub(crate) fn dependents(catalog: &Catalog, table: &TableDef) -> Vec<(Arc<TableDef>, String)> {
-    let mut seen = vec![table.oid];
-    let mut out: Vec<(Arc<TableDef>, String)> = Vec::new();
-    let mut i = 0;
-    let mut queue = vec![table.oid];
-    while i < queue.len() {
-        let parent = queue[i];
-        let pname = catalog.table_by_oid(parent).map(|t| t.name.clone()).unwrap_or_default();
-        for c in catalog.inherit_children(parent) {
-            if seen.contains(&c) {
-                continue;
-            }
-            seen.push(c);
-            queue.push(c);
-            if let Some(t) = catalog.table_by_oid(c) {
-                out.push((Arc::clone(t), pname.clone()));
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------------------------
 // ALTER TABLE
 
 /// One ALTER TABLE action on the named table and, unless `only`, on its inheritance children.

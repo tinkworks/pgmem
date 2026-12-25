@@ -32,7 +32,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `DROP TYPE` and `DROP DOMAIN` take array types (`DROP TYPE a[]`), and builtin types are refused with `2BP01` instead of reported missing.
   - `pg_attribute.attndims` is the number of dimensions the column was declared with: 2 for `int[][]`, 0 for `_int4` and in views, `LIKE`, `INHERITS` and partitions. It was always 1.
   - `ARRAY[...]::t[]` casts each item on its own, so errors have the position of the item.
-  - `DROP TABLE ... CASCADE` reports row-level security policies in the same notice as everything else, in PostgreSQL's order.
+  - Every `CASCADE` that takes a view or table along (`DROP SCHEMA`, `SEQUENCE`, `TYPE`, `OWNED`, `DROP COLUMN`, `DROP ATTRIBUTE`) also drops the views, policies, columns and domains that use it, and lists them with row-level security policies in one notice, in PostgreSQL's order. Without `CASCADE` they are in the DETAIL.
   - `pg_type` has the row type and array type of every system catalog and view, and `pg_class.reltype` points to them. The OIDs of system views are PostgreSQL 18's.
 - Indexes and constraints of partitioned tables follow PostgreSQL (#205):
   - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.

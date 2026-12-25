@@ -1,0 +1,192 @@
+# Every CASCADE that takes a view or table along drops the columns of its row type (#286)
+statement ok
+CREATE SEQUENCE s
+
+statement ok
+CREATE VIEW v AS SELECT nextval('s'::regclass) AS n
+
+statement ok
+CREATE TABLE u (x v, y int)
+
+statement error 2BP01 cannot drop sequence s because other objects depend on it
+DROP SEQUENCE s
+
+statement ok
+DROP SEQUENCE s CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+statement ok
+INSERT INTO u VALUES (1)
+
+statement ok
+DROP TABLE u
+
+statement ok
+CREATE TABLE t (a int, k int)
+
+statement ok
+CREATE VIEW v1 AS SELECT a FROM t
+
+statement ok
+CREATE VIEW v2 AS SELECT a FROM v1
+
+statement ok
+CREATE TABLE u (x v1, y int, z v2[])
+
+statement error 2BP01 cannot drop column a of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN a
+
+statement ok
+ALTER TABLE t DROP COLUMN a CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+statement ok
+DROP TABLE u
+
+statement ok
+CREATE TYPE ct AS (f int, g int)
+
+statement ok
+CREATE TABLE tc (c ct)
+
+statement ok
+CREATE VIEW v3 AS SELECT (c).f AS f FROM tc
+
+statement ok
+CREATE TABLE u (x v3, y int)
+
+statement error 2BP01 cannot drop column f of composite type ct because other objects depend on it
+ALTER TYPE ct DROP ATTRIBUTE f
+
+statement ok
+ALTER TYPE ct DROP ATTRIBUTE f CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+statement ok
+DROP TABLE u
+
+statement ok
+CREATE TYPE en AS ENUM ('a')
+
+statement ok
+CREATE TABLE te (e en, k int)
+
+statement ok
+CREATE VIEW v4 AS SELECT e FROM te
+
+statement ok
+CREATE TABLE u (x v4, y int)
+
+statement ok
+CREATE VIEW v5 AS SELECT x FROM u
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement ok
+DROP TYPE en CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+query
+SELECT count(*) FROM pg_class WHERE relname IN ('v4', 'v5')
+----
+count:int8
+0
+
+statement ok
+DROP TABLE u
+
+statement ok
+CREATE SCHEMA sc
+
+statement ok
+CREATE VIEW sc.v AS SELECT 1 AS a
+
+statement ok
+CREATE TABLE sc.t (a int)
+
+statement ok
+CREATE TYPE sc.ty AS (a int)
+
+statement ok
+CREATE TABLE u (x sc.v, z sc.t[], q sc.ty, y int)
+
+statement ok
+CREATE VIEW rd AS SELECT a FROM sc.t
+
+statement ok
+CREATE DOMAIN dsc AS sc.t
+
+statement error 2BP01 cannot drop schema sc because other objects depend on it
+DROP SCHEMA sc
+
+statement ok
+DROP SCHEMA sc CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+query
+SELECT count(*) FROM pg_class WHERE relname = 'rd'
+----
+count:int8
+0
+
+statement ok
+DROP TABLE u
+
+statement ok
+CREATE ROLE row_type_cascade
+
+statement ok
+CREATE VIEW ov AS SELECT 1 AS a
+
+statement ok
+ALTER VIEW ov OWNER TO row_type_cascade
+
+statement ok
+CREATE TABLE ot (a int)
+
+statement ok
+ALTER TABLE ot OWNER TO row_type_cascade
+
+statement ok
+CREATE TABLE u (x ov, z ot, y int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY row_type_cascade
+
+statement ok
+DROP OWNED BY row_type_cascade CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+y
+
+statement ok
+DROP ROLE row_type_cascade

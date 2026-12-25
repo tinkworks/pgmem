@@ -70,7 +70,8 @@ pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
 /// those of tables in `dropping` (dropped by the same statement) aside.
 pub(crate) fn drop_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName]) -> Vec<String> {
     let mut lines = Vec::new();
-    crate::typeddl::dependent_lines(cat, rowtype_oid_of(oid), name, dropping, &mut lines);
+    let row_type = rowtype_oid_of(oid);
+    crate::typeddl::dependent_lines(cat, row_type, &crate::typeddl::display(row_type, name), dropping, &mut lines);
     lines
 }
 
