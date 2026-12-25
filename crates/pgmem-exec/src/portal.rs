@@ -56,6 +56,8 @@ pub struct CursorInfo {
     /// `WHERE CURRENT OF` can name it: a FOR UPDATE / SHARE cursor, or a plain scan of one
     /// table (no ORDER BY / LIMIT).
     pub updatable: bool,
+    /// The OIDs of the tables such a cursor scans: the one it names and those below it.
+    pub tables: Vec<u32>,
 }
 
 /// An open cursor over its (materialized) result.
@@ -278,6 +280,7 @@ mod tests {
             creation_time: 0,
             current: None,
             updatable: false,
+            tables: Vec::new(),
         };
         Cursor::new(info, Vec::new(), (1..=n).map(|i| vec![Value::Int4(i)]).collect(), 0)
     }

@@ -6,6 +6,10 @@
 //! layout, inserted rows are routed to their leaf, and an UPDATE whose new row belongs to
 //! another partition moves it there.
 //!
+//! An inheritance parent's rows are its own and its children's (without `ONLY`). A child's row
+//! is matched in the parent's layout and changed in its own, under the child's constraints,
+//! generated columns and row triggers; inserted rows go to the parent, as for INSERT.
+//!
 //! Triggers fire as in Postgres: the target's statement triggers for every action type the
 //! WHEN clauses list (BEFORE: INSERT, UPDATE, DELETE; AFTER: DELETE, UPDATE, INSERT), and the
 //! row triggers of the leaf each row is stored in (a move is a DELETE from one leaf and an
@@ -16,12 +20,13 @@ use super::{
     Checks, DmlResult, apply_generated, check_checks, check_foreign_keys, check_not_null, identity_always_error, pad, referential_actions,
     returning_row, system_values, update_lock_mode,
 };
+use crate::bind::dml::RowRules;
 use crate::bind::merge::{MergeActionPlan, MergeClausePlan, MergePlan};
 use crate::bind::{Binder, SYSTEM_COLUMNS};
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::functions::Exec;
 use crate::partition::{constraint_error, remap, route};
-use crate::plan::Row;
+use crate::plan::{Expr, Row};
 use crate::run::run;
 use crate::session::SessionEnv;
 use crate::triggers::{self, Event};
@@ -127,8 +132,9 @@ impl MergeTriggers {
 /// An applied change for the AFTER row triggers: (leaf, event, new row, old row).
 type AfterRow = (Oid, Event, Option<Row>, Option<Row>);
 
-/// A change, with rows in the target's layout and the leaf partition (the target itself when
-/// it is not partitioned) that stores them.
+/// A change and the table that stores the row: the target, a leaf partition of it or an
+/// inheritance child. Inserted and moved rows are in the target's layout, updated and deleted
+/// ones in their table's.
 enum Effect {
     Insert(Oid, Row),
     Update(Oid, RowId, Row, Row),
@@ -153,8 +159,15 @@ impl Effect {
     }
 }
 
-/// A stored target row: (leaf, row id, row in the target's layout).
-type Target = (Oid, RowId, Row);
+/// A stored target row.
+struct Target {
+    leaf: Oid,
+    id: RowId,
+    /// In the target's layout.
+    row: Row,
+    /// An inheritance child's row in the child's layout, which can have more columns.
+    own: Option<Row>,
+}
 
 /// A row of `target`'s layout in `leaf`'s.
 fn leaf_row(txn: &Txn, target: &TableDef, leaf: Oid, row: &Row) -> Row {
@@ -178,6 +191,8 @@ struct Merger<'a, 'c> {
     returning: Vec<Row>,
     /// Target rows already updated or deleted by this command.
     touched: HashSet<(Oid, RowId)>,
+    /// The row rules of the inheritance children the command reaches.
+    children: HashMap<Oid, RowRules>,
 }
 
 impl<'a> Merger<'a, '_> {
@@ -260,15 +275,39 @@ impl<'a> Merger<'a, '_> {
     /// to use (the old one for DELETE), or `None` when a trigger skipped it.
     fn before_row(&self, leaf: Oid, event: Event, new: Option<Row>, old: Option<&Row>) -> SqlResult<Option<Row>> {
         let (txn, table) = (self.ctx.txn, &self.plan.rules.table);
-        let list = self.triggers.row(txn, table, leaf, event, true, self.ctx.env);
-        if list.is_empty() {
+        if self.triggers.row(txn, table, leaf, event, true, self.ctx.env).is_empty() {
             return Ok(new.or_else(|| old.cloned()));
         }
         let def = leaf_def(txn, table, leaf);
         let to_leaf = |r: &Row| leaf_row(txn, table, leaf, r);
-        let old_leaf = old.map(to_leaf);
-        let out = triggers::fire_row(&list, &def, event, new.as_ref().map(to_leaf), old_leaf.as_ref(), &mut Exec::Read(self.ctx))?;
+        let out = self.before_own_row(&def, event, new.as_ref().map(to_leaf), old.map(to_leaf).as_ref())?;
         Ok(out.map(|r| if def.oid == table.oid { r } else { remap(&r, &def, table) }))
+    }
+
+    /// [`Self::before_row`] on rows of `def`'s own layout.
+    fn before_own_row(&self, def: &TableDef, event: Event, new: Option<Row>, old: Option<&Row>) -> SqlResult<Option<Row>> {
+        let list = self.triggers.row(self.ctx.txn, &self.plan.rules.table, def.oid, event, true, self.ctx.env);
+        if list.is_empty() {
+            return Ok(new.or_else(|| old.cloned()));
+        }
+        triggers::fire_row(&list, def, event, new, old, &mut Exec::Read(self.ctx))
+    }
+
+    /// The inheritance child's row `own` with the columns the UPDATE sets taken from `new` (the
+    /// target's layout), after the child's BEFORE triggers, generated columns and constraints;
+    /// `None` when a trigger skipped it.
+    fn updated_child_row(&self, rules: &RowRules, own: &Row, new: &Row, assignments: &[(usize, Option<Expr>)]) -> SqlResult<Option<Row>> {
+        let mut row = own.clone();
+        for (slot, _) in assignments {
+            if let Some(i) = rules.table.column_index(&self.plan.rules.table.columns[*slot].name) {
+                row[i] = new[*slot].clone();
+            }
+        }
+        let Some(mut row) = self.before_own_row(&rules.table, Event::Update, Some(row), Some(own))? else { return Ok(None) };
+        apply_generated(rules, &mut row, self.ctx)?;
+        check_not_null(&rules.table, &row)?;
+        check_checks(rules, &row, self.ctx)?;
+        Ok(Some(row))
     }
 
     /// The new row of an UPDATE of `leaf`'s row `old` after the BEFORE triggers, with the leaf
@@ -294,7 +333,9 @@ impl<'a> Merger<'a, '_> {
     /// columns ++ source).
     fn target_action(&mut self, kind: MergeMatch, t: &Target, combined: &Row) -> SqlResult<()> {
         let Some(clause) = self.clause(kind, combined)? else { return Ok(()) };
-        let (leaf, id, target) = (t.0, t.1, &t.2);
+        let (leaf, id, target) = (t.leaf, t.id, &t.row);
+        let child = t.own.as_ref().zip(self.children.get(&leaf));
+        let in_leaf = |r: &Row| leaf_row(self.ctx.txn, &self.plan.rules.table, leaf, r);
         match &clause.action {
             MergeActionPlan::DoNothing | MergeActionPlan::Insert { .. } => return Ok(()),
             MergeActionPlan::Update(_) | MergeActionPlan::Delete if self.touched.contains(&(leaf, id)) => {
@@ -302,12 +343,17 @@ impl<'a> Merger<'a, '_> {
                     .with_hint("Ensure that not more than one source row matches any one target row."));
             }
             MergeActionPlan::Delete => {
-                if self.before_row(leaf, Event::Delete, None, Some(target))?.is_none() {
+                let kept = match child {
+                    Some((own, rules)) => self.before_own_row(&rules.table, Event::Delete, None, Some(own))?,
+                    None => self.before_row(leaf, Event::Delete, None, Some(target))?,
+                };
+                if kept.is_none() {
                     return Ok(());
                 }
+                let old = t.own.clone().unwrap_or_else(|| in_leaf(target));
                 self.touched.insert((leaf, id));
                 self.emit("DELETE", combined, Some((target, self.system(combined))), None)?;
-                self.effects.push(Effect::Delete(leaf, id, target.clone()));
+                self.effects.push(Effect::Delete(leaf, id, old));
             }
             MergeActionPlan::Update(assignments) => {
                 let mut new_row = target.clone();
@@ -320,18 +366,26 @@ impl<'a> Merger<'a, '_> {
                         },
                     };
                 }
-                let Some((to, new_row)) = self.updated_row(leaf, target, new_row)? else { return Ok(()) };
+                let (to, new_row, effect) = if let Some((own, rules)) = child {
+                    let Some(new_own) = self.updated_child_row(rules, own, &new_row, assignments)? else { return Ok(()) };
+                    let new_row = remap(&new_own, &rules.table, &self.plan.rules.table);
+                    (leaf, new_row, Effect::Update(leaf, id, own.clone(), new_own))
+                } else {
+                    let Some((to, new_row)) = self.updated_row(leaf, target, new_row)? else { return Ok(()) };
+                    check_not_null(&self.plan.rules.table, &new_row)?;
+                    check_checks(&self.plan.rules, &new_row, self.ctx)?;
+                    let effect = if to == leaf {
+                        Effect::Update(leaf, id, in_leaf(target), in_leaf(&new_row))
+                    } else {
+                        Effect::Move { from: leaf, id, to, old: target.clone(), new: new_row.clone() }
+                    };
+                    (to, new_row, effect)
+                };
                 self.touched.insert((leaf, id));
-                check_not_null(&self.plan.rules.table, &new_row)?;
-                check_checks(&self.plan.rules, &new_row, self.ctx)?;
                 let current = self.current(&new_row, to, Some(id), combined);
                 let new_system = self.system(&current).to_vec();
                 self.emit("UPDATE", &current, Some((target, self.system(combined))), Some((&new_row, &new_system)))?;
-                self.effects.push(if to == leaf {
-                    Effect::Update(leaf, id, target.clone(), new_row)
-                } else {
-                    Effect::Move { from: leaf, id, to, old: target.clone(), new: new_row }
-                });
+                self.effects.push(effect);
             }
         }
         Ok(())
@@ -400,10 +454,9 @@ impl<'a> Merger<'a, '_> {
                     Effect::Insert(to, new) if *to == oid => rows.push(in_leaf(new)),
                     Effect::Move { to, new, .. } if *to == oid => rows.push(in_leaf(new)),
                     Effect::Update(of, id, old, new) if *of == oid => {
-                        let (old, new) = (in_leaf(old), in_leaf(new));
-                        lock(*id, update_lock_mode(&rules, &old, &new))?;
-                        inserter.add(Some((*id, &old)), &new, self.ctx)?;
-                        rows.push(new);
+                        lock(*id, update_lock_mode(&rules, old, new))?;
+                        inserter.add(Some((*id, old)), new, self.ctx)?;
+                        rows.push(new.clone());
                         continue;
                     }
                     Effect::Delete(from, id, _) | Effect::Move { from, id, .. } if *from == oid => {
@@ -423,28 +476,41 @@ impl<'a> Merger<'a, '_> {
     }
 }
 
-/// The target's stored rows, in its layout (a partitioned target's from its leaves).
-fn target_rows(txn: &Txn, table: &TableDef) -> Vec<Target> {
-    crate::partition::scan(txn, table.oid).unwrap_or_else(|| {
-        txn.scan(table.oid)
-            .into_iter()
-            .map(|(id, mut r)| {
-                pad(&mut r, table);
-                (table.oid, id, r)
-            })
-            .collect()
-    })
+/// The target's stored rows: a partitioned target's from its leaves, an inheritance parent's
+/// own and then those of `children`.
+fn target_rows(txn: &Txn, table: &TableDef, children: &[Arc<TableDef>]) -> Vec<Target> {
+    if let Some(rows) = crate::partition::scan(txn, table.oid) {
+        return rows.into_iter().map(|(leaf, id, row)| Target { leaf, id, row, own: None }).collect();
+    }
+    let mut out = Vec::new();
+    for (id, mut row) in txn.scan(table.oid) {
+        pad(&mut row, table);
+        out.push(Target { leaf: table.oid, id, row, own: None });
+    }
+    for child in children {
+        txn.note_read(child.oid);
+        for (id, mut own) in txn.scan(child.oid) {
+            pad(&mut own, child);
+            out.push(Target { leaf: child.oid, id, row: remap(&own, child, table), own: Some(own) });
+        }
+    }
+    out
 }
 
 /// Joins the source with the target and decides each row's action.
 fn plan_effects(m: &mut Merger) -> SqlResult<()> {
     let (plan, ctx) = (m.plan, m.ctx);
     let sources = run(&plan.source, ctx)?;
-    let targets = target_rows(ctx.txn, &plan.rules.table);
+    let catalog = ctx.txn.catalog();
+    let children = if plan.only { Vec::new() } else { catalog.inherit_descendants(plan.rules.table.oid) };
+    for child in &children {
+        m.children.insert(child.oid, Binder::new(catalog, &[]).bind_row_rules(child)?);
+    }
+    let targets = target_rows(ctx.txn, &plan.rules.table, &children);
     let mut matched = vec![false; targets.len()];
     let with_system = |t: &Target| {
-        let mut combined = t.2.clone();
-        combined.extend(system_values(t.0, Some(t.1), 0));
+        let mut combined = t.row.clone();
+        combined.extend(system_values(t.leaf, Some(t.id), 0));
         combined
     };
     for s in &sources {
@@ -500,6 +566,7 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
             effects: Vec::new(),
             returning: Vec::new(),
             touched: HashSet::new(),
+            children: HashMap::new(),
         };
         plan_effects(&mut m)?;
         (m.effects, m.returning)
@@ -518,7 +585,6 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
                 txn.insert(oid, row);
             }
             Effect::Update(oid, id, old, new) => {
-                let (old, new) = (leaf_row(txn, &table, oid, &old), leaf_row(txn, &table, oid, &new));
                 let lc = leaves.entry(oid).or_default();
                 lc.updated_new.push(new.clone());
                 lc.updated_old.push(old.clone());
@@ -526,7 +592,6 @@ pub fn exec_merge(plan: &MergePlan, txn: &mut Txn, params: &[Value], env: &Sessi
                 txn.update(oid, id, new);
             }
             Effect::Delete(oid, id, old) => {
-                let old = leaf_row(txn, &table, oid, &old);
                 leaves.entry(oid).or_default().deleted.push(old.clone());
                 after.push((oid, Event::Delete, None, Some(old)));
                 txn.delete(oid, id);

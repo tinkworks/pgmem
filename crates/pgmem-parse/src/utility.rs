@@ -62,6 +62,7 @@ pub(crate) enum Utility {
     AlterAttrs {
         table: sqlparser::ast::ObjectName,
         if_exists: bool,
+        only: bool,
         actions: Vec<pgmem_ir::AlterTableAction>,
     },
     RelOptions {
@@ -118,7 +119,6 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
             rename_to: rename_to.as_ref().map(crate::ident),
         },
         Utility::AlterColumn { table, if_exists, only, column, action } => {
-            let only = only && matches!(action, ColumnAction::SetIdentity { .. } | ColumnAction::DropIdentity { .. });
             let column = crate::ident(&column);
             let action = match action {
                 ColumnAction::SetIdentity { always, options } => {
@@ -133,8 +133,8 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
         Utility::AttachIndex { index, partition } => {
             Statement::AttachIndexPartition { index: object_name(&index)?, partition: object_name(&partition)? }
         }
-        Utility::AlterAttrs { table, if_exists, actions } => {
-            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { name: object_name(&table)?, if_exists, only: false, actions }))
+        Utility::AlterAttrs { table, if_exists, only, actions } => {
+            Statement::AlterTable(Box::new(pgmem_ir::AlterTable { name: object_name(&table)?, if_exists, only, actions }))
         }
         Utility::RelOptions { object, name, if_exists, reset, options } => Statement::AlterRelOptions {
             object,
@@ -776,7 +776,7 @@ fn attr_action_at(p: &Parser, mut n: usize) -> bool {
 /// `ALTER TABLE [IF EXISTS] [ONLY] name action [, ...]` for the attribute actions.
 fn alter_attrs(p: &mut Parser) -> Result<Utility, ParserError> {
     let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let _ = eat_word(p, "ONLY");
+    let only = eat_word(p, "ONLY");
     let table = p.parse_object_name(false)?;
     let mut actions = Vec::new();
     loop {
@@ -789,7 +789,7 @@ fn alter_attrs(p: &mut Parser) -> Result<Utility, ParserError> {
     if !matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
         return p.expected("end of statement", p.peek_token());
     }
-    Ok(Utility::AlterAttrs { table, if_exists, actions })
+    Ok(Utility::AlterAttrs { table, if_exists, only, actions })
 }
 
 fn attr_action(p: &mut Parser) -> Result<pgmem_ir::AlterTableAction, ParserError> {

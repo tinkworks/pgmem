@@ -1647,3 +1647,260 @@ fn not_valid_inherited_checks() {
     let e = expect_code(c.batch_execute("ALTER TABLE mc INHERIT mn"), "42804");
     assert_eq!(message(&e), "child table is missing constraint \"mk\"");
 }
+
+/// A parent `t` with children `a` and `b` (which has a column of its own).
+fn merge_schema(c: &mut postgres::Client) {
+    c.batch_execute(
+        "CREATE TABLE t (k int, v int DEFAULT 1);
+         CREATE TABLE a (UNIQUE (k)) INHERITS (t);
+         CREATE TABLE b (w int DEFAULT 5) INHERITS (t);
+         INSERT INTO t VALUES (1, 1);
+         INSERT INTO a VALUES (2, 2), (3, 3);
+         INSERT INTO b VALUES (4, 4, 40), (5, 5, 50)",
+    )
+    .expect("schema");
+}
+
+const T_ROWS: &str = "SELECT tableoid::regclass::text, k::text, v::text FROM t ORDER BY k, 1";
+
+#[test]
+fn merge_recurses_unless_only() {
+    let (_db, mut c) = setup();
+    merge_schema(&mut c);
+    // Rows of every table match; a source row that matches none goes to the parent.
+    let n = c
+        .execute(
+            "MERGE INTO t USING (VALUES (1, 10), (2, 20), (4, 40), (5, 50), (9, 90)) s (i, n) ON k = i
+             WHEN MATCHED AND i = 4 THEN DELETE
+             WHEN MATCHED THEN UPDATE SET v = n
+             WHEN NOT MATCHED THEN INSERT VALUES (i, n)",
+            &[],
+        )
+        .expect("merge");
+    assert_eq!(n, 5);
+    assert_eq!(rows(&mut c, T_ROWS), [["t", "1", "10"], ["a", "2", "20"], ["a", "3", "3"], ["b", "5", "50"], ["t", "9", "90"]]);
+    // A child's own columns keep their values.
+    assert_eq!(rows(&mut c, "SELECT k::text, v::text, w::text FROM b"), [["5", "50", "50"]]);
+    // ONLY leaves the children out: the source row matches nothing.
+    let n = c
+        .execute(
+            "MERGE INTO ONLY t USING (VALUES (2)) s (i) ON k = i
+             WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (i, 0)",
+            &[],
+        )
+        .expect("merge only");
+    assert_eq!(n, 1);
+    assert_eq!(rows(&mut c, "SELECT tableoid::regclass::text FROM t WHERE k = 2 ORDER BY 1"), [["a"], ["t"]]);
+    expect_code(c.execute("MERGE INTO t USING (VALUES (5, 1), (5, 2)) s (i, n) ON k = i WHEN MATCHED THEN UPDATE SET v = n", &[]), "21000");
+}
+
+#[test]
+fn merge_applies_the_rules_of_each_child() {
+    let (db, mut c) = setup();
+    merge_schema(&mut c);
+    c.batch_execute(
+        "ALTER TABLE b ADD CONSTRAINT small CHECK (v < 100);
+         CREATE TABLE r (k int REFERENCES a (k) ON DELETE CASCADE);
+         INSERT INTO r VALUES (2), (3);
+         CREATE FUNCTION tell() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+           RAISE NOTICE '% % %', TG_TABLE_NAME, TG_OP, TG_LEVEL;
+           IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+           RETURN NEW;
+         END$$;
+         CREATE TRIGGER tr BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION tell();
+         CREATE TRIGGER ts AFTER UPDATE ON t FOR EACH STATEMENT EXECUTE FUNCTION tell();
+         CREATE TRIGGER br BEFORE UPDATE OR DELETE ON b FOR EACH ROW EXECUTE FUNCTION tell();
+         CREATE TRIGGER bs AFTER UPDATE ON b FOR EACH STATEMENT EXECUTE FUNCTION tell()",
+    )
+    .expect("rules");
+    let update = |k: i32, set: &str| format!("MERGE INTO t USING (VALUES ({k})) s (i) ON k = i WHEN MATCHED THEN UPDATE SET {set}");
+    let e = expect_code(c.execute(&update(5, "v = 500"), &[]), "23514");
+    assert_eq!(message(&e), "new row for relation \"b\" violates check constraint \"small\"");
+    // The parent's columns only, as the statement names the parent.
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("Failing row contains (5, 500)."));
+    expect_code(c.execute(&update(2, "k = 3"), &[]), "23505");
+    assert_eq!(notices(&db, &mut c, &update(5, "v = 6")), ["b UPDATE ROW", "t UPDATE STATEMENT"]);
+    c.execute("MERGE INTO t USING (VALUES (2)) s (i) ON k = i WHEN MATCHED THEN DELETE", &[]).expect("delete");
+    assert_eq!(rows(&mut c, "SELECT k::text FROM r"), [["3"]]);
+}
+
+#[test]
+fn set_default_uses_the_parents_default() {
+    let (_db, mut c) = setup();
+    merge_schema(&mut c);
+    c.batch_execute("ALTER TABLE a ALTER v SET DEFAULT 77; ALTER TABLE b ALTER v DROP DEFAULT").expect("defaults");
+    c.batch_execute("UPDATE t SET v = DEFAULT WHERE k < 5; UPDATE t SET (k, v) = (6, DEFAULT) WHERE k = 5").expect("update");
+    assert_eq!(rows(&mut c, "SELECT DISTINCT v::text FROM t"), [["1"]]);
+    c.batch_execute("UPDATE a SET v = DEFAULT").expect("the child's own");
+    assert_eq!(rows(&mut c, "SELECT DISTINCT v::text FROM a"), [["77"]]);
+    c.batch_execute(
+        "CREATE TABLE pt (k int, v int DEFAULT 1) PARTITION BY LIST (k);
+         CREATE TABLE pt1 PARTITION OF pt (v DEFAULT 9) FOR VALUES IN (1);
+         INSERT INTO pt VALUES (1, 0);
+         UPDATE pt SET v = DEFAULT",
+    )
+    .expect("partition");
+    assert_eq!(rows(&mut c, "SELECT v::text FROM pt"), [["1"]]);
+}
+
+#[test]
+fn views_over_a_parent_write_its_children() {
+    let (_db, mut c) = setup();
+    merge_schema(&mut c);
+    c.batch_execute(
+        "CREATE VIEW tv AS SELECT * FROM t WHERE k > 1;
+         CREATE VIEW tvv AS SELECT k, v FROM tv;
+         CREATE VIEW own AS SELECT * FROM ONLY t;
+         CREATE VIEW checked AS SELECT * FROM t WHERE k > 1 WITH CHECK OPTION",
+    )
+    .expect("views");
+    let mut updated = rows(&mut c, "UPDATE tv SET v = v + 1 RETURNING k::text, v::text");
+    updated.sort();
+    assert_eq!(updated, [["2", "3"], ["3", "4"], ["4", "5"], ["5", "6"]]);
+    // ONLY before the view changes nothing; ONLY inside it does.
+    assert_eq!(c.execute("UPDATE ONLY tvv SET v = 0 WHERE k = 4", &[]).expect("update only"), 1);
+    assert_eq!(c.execute("UPDATE own SET v = 8", &[]).expect("own"), 1);
+    assert_eq!(c.execute("DELETE FROM tvv WHERE k IN (1, 2)", &[]).expect("delete"), 1);
+    assert_eq!(rows(&mut c, T_ROWS), [["t", "1", "8"], ["a", "3", "4"], ["b", "4", "0"], ["b", "5", "6"]]);
+    expect_code(c.execute("UPDATE checked SET k = 0 WHERE k = 5", &[]), "44000");
+}
+
+#[test]
+fn copy_to_reads_only_the_parent() {
+    use std::io::Read;
+    let (_db, mut c) = setup();
+    merge_schema(&mut c);
+    let mut out = String::new();
+    c.copy_out("COPY t TO STDOUT").expect("copy").read_to_string(&mut out).expect("read");
+    assert_eq!(out, "1\t1\n");
+}
+
+#[test]
+fn where_current_of_a_parent() {
+    let (_db, mut c) = setup();
+    merge_schema(&mut c);
+    for lock in ["", " FOR UPDATE"] {
+        c.batch_execute(&format!("BEGIN; DECLARE cur CURSOR FOR SELECT * FROM t{lock}; MOVE 4 FROM cur")).expect("cursor");
+        // The row is `b`'s; the other tables of the tree have none.
+        assert_eq!(c.execute("UPDATE a SET v = 0 WHERE CURRENT OF cur", &[]).expect("a"), 0);
+        assert_eq!(
+            rows(&mut c, "UPDATE t SET v = 44 WHERE CURRENT OF cur RETURNING tableoid::regclass::text, k::text, v::text"),
+            [["b", "4", "44"]]
+        );
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+    c.batch_execute("BEGIN; DECLARE cur CURSOR FOR SELECT * FROM ONLY t; MOVE 1 FROM cur").expect("cursor");
+    let e = expect_code(c.execute("UPDATE b SET v = 0 WHERE CURRENT OF cur", &[]), "24000");
+    assert_eq!(message(&e), "cursor \"cur\" is not a simply updatable scan of table \"b\"");
+}
+
+#[test]
+fn child_rows_convert_to_the_parents_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int, b text);
+         CREATE TABLE c (x int, b text, a int);
+         ALTER TABLE c INHERIT p;
+         CREATE TABLE g (y int) INHERITS (c);
+         INSERT INTO c VALUES (9, 'c', 1);
+         INSERT INTO g VALUES (8, 'g', 2, 7);
+         CREATE FUNCTION a_of(p) RETURNS int LANGUAGE sql AS 'SELECT $1.a';
+         CREATE TABLE holder (v p);
+         INSERT INTO holder SELECT g FROM g",
+    )
+    .expect("schema");
+    // By column name, whatever the order in the child.
+    assert_eq!(rows(&mut c, "SELECT (c::p)::text FROM ONLY c"), [["(1,c)"]]);
+    assert_eq!(rows(&mut c, "SELECT a_of(g)::text, (v).b FROM g, holder"), [["2", "g"]]);
+    assert_eq!(rows(&mut c, "SELECT (NULL::c::p IS NULL)::text"), [["true"]]);
+    expect_code(c.simple_query("SELECT p::c FROM p"), "42846");
+}
+
+#[test]
+fn generated_columns_must_agree() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE plain (a int, b int);
+         CREATE TABLE gen (a int, b int GENERATED ALWAYS AS (a + 1) STORED);
+         CREATE TABLE gen2 (a int, b int GENERATED ALWAYS AS (a + 2) STORED);
+         CREATE TABLE own (b int GENERATED ALWAYS AS (a + 3) STORED) INHERITS (gen, gen2)",
+    )
+    .expect("schema");
+    for (sql, code, text) in [
+        ("CREATE TABLE x (b int DEFAULT 1) INHERITS (gen)", "42611", "column \"b\" inherits from generated column but specifies default"),
+        (
+            "CREATE TABLE x (b int GENERATED ALWAYS AS IDENTITY) INHERITS (gen)",
+            "42611",
+            "column \"b\" inherits from generated column but specifies identity",
+        ),
+        (
+            "CREATE TABLE x (b int GENERATED ALWAYS AS (a) STORED) INHERITS (plain)",
+            "42611",
+            "child column \"b\" specifies generation expression",
+        ),
+        ("CREATE TABLE x () INHERITS (gen, gen2)", "42611", "column \"b\" inherits conflicting generation expressions"),
+        ("CREATE TABLE x () INHERITS (gen, plain)", "42804", "inherited column \"b\" has a generation conflict"),
+        ("ALTER TABLE plain INHERIT gen", "42804", "column \"b\" in child table must be a generated column"),
+        ("ALTER TABLE gen INHERIT plain", "42804", "column \"b\" in child table must not be a generated column"),
+        ("CREATE TABLE x (c int) INHERITS (plain) PARTITION BY LIST (c)", "42P17", "cannot create partitioned table as inheritance child"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), code);
+        assert_eq!(message(&e), text, "{sql}");
+    }
+}
+
+#[test]
+fn drop_expression_recurses() {
+    let (_db, mut c) = setup();
+    for (schema, child) in [
+        ("CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a + 1) STORED); CREATE TABLE g1 () INHERITS (g)", "g1"),
+        (
+            "CREATE TABLE h (a int, b int GENERATED ALWAYS AS (a + 1) STORED) PARTITION BY LIST (a);
+             CREATE TABLE h1 PARTITION OF h FOR VALUES IN (1)",
+            "h1",
+        ),
+    ] {
+        let parent = &child[..1];
+        c.batch_execute(schema).expect("schema");
+        let e = expect_code(c.batch_execute(&format!("ALTER TABLE ONLY {parent} ALTER b DROP EXPRESSION")), "0A000");
+        assert_eq!(message(&e), "ALTER TABLE / DROP EXPRESSION must be applied to child tables too");
+        let e = expect_code(c.batch_execute(&format!("ALTER TABLE {child} ALTER b DROP EXPRESSION")), "42P16");
+        assert_eq!(message(&e), "cannot drop generation expression from inherited column");
+        c.batch_execute(&format!("ALTER TABLE {parent} ALTER b DROP EXPRESSION; INSERT INTO {child} VALUES (1, 100)")).expect("drop");
+        assert_eq!(rows(&mut c, &format!("SELECT b::text FROM {parent}")), [["100"]]);
+    }
+}
+
+#[test]
+fn add_column_merges_once() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int);
+         CREATE TABLE c (d int, t text) INHERITS (p);
+         ALTER TABLE p ADD COLUMN IF NOT EXISTS d int",
+    )
+    .expect("schema");
+    let again = ["column \"d\" of relation \"p\" already exists, skipping"];
+    assert_eq!(notices(&db, &mut c, "ALTER TABLE p ADD COLUMN IF NOT EXISTS d int"), again);
+    assert_eq!(notices(&db, &mut c, "ALTER TABLE ONLY p ADD COLUMN IF NOT EXISTS d int"), again);
+    let inherited = "SELECT attinhcount::text, attislocal::text FROM pg_attribute WHERE attrelid = 'c'::regclass AND attname = 'd'";
+    assert_eq!(rows(&mut c, inherited), [["1", "true"]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE p ADD COLUMN t text COLLATE \"C\""), "42P21");
+    assert_eq!(message(&e), "child table \"c\" has different collation for column \"t\"");
+}
+
+#[test]
+fn only_column_attributes_stay_on_the_parent() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int, b text);
+         CREATE TABLE c () INHERITS (p);
+         ALTER TABLE p ALTER b SET STATISTICS 5;
+         ALTER TABLE ONLY p ALTER b SET STATISTICS 7;
+         ALTER TABLE ONLY p ALTER b SET STORAGE EXTERNAL",
+    )
+    .expect("schema");
+    let attrs = "SELECT attrelid::regclass::text, attstattarget::text, attstorage::text FROM pg_attribute
+        WHERE attname = 'b' AND attrelid IN ('p'::regclass, 'c'::regclass) ORDER BY 1";
+    assert_eq!(rows(&mut c, attrs), [["c", "5", "x"], ["p", "7", "e"]]);
+}

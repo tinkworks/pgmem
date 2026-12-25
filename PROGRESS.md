@@ -294,8 +294,8 @@ and what comes next. Updated with every PR.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, partition
   pruning is not modelled (every partition is scanned; EXPLAIN shows no Append), rows moved by
   an UPDATE are re-inserted without their RETURNING seeing other FROM tables, and a partition
-  created with PARTITION OF keeps the parent's dropped-column slots. Table inheritance
-  (INHERITS) is not supported.
+  created with PARTITION OF keeps the parent's dropped-column slots. UPDATE and
+  DELETE through a view of a partitioned table reach no rows.
 - `ctid` and `xmin` derive from pgmem's row ids (they change with every row version, but xmin is
   not the inserting transaction's id).
   UNION without ORDER BY returns rows in first-seen order where Postgres' hash order can differ.
@@ -315,6 +315,6 @@ Hill-climb, ordered by conformance records recovered per unit of work and by wha
 clients. Each item names the corpus area it moves (see CONFORMANCE.md for per-file rates).
 
 1. Known gaps above, by what real test suites hit first: BEFORE row triggers that write,
-   select-list user SRFs, collation-aware comparison, table inheritance, error CONTEXT and
+   select-list user SRFs, collation-aware comparison, error CONTEXT and
    position fields (psql's `LINE n:` markers).
 2. What the pgjdbc suite leaves out: `CALL` with parameters and `INOUT` results, and `refcursor`.

@@ -221,8 +221,8 @@ pub(crate) const MERGE_DEFAULT_VALUES: &str = "__pgmem_default_values";
 
 pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
     use pgmem_ir::{MergeAction, MergeMatch, MergeWhen};
-    let (table, alias) = match crate::query::lower_table_factor(m.table)? {
-        TableRef::Table { name, alias, .. } => (name, alias.map(|a| a.name)),
+    let (table, alias, only) = match crate::query::lower_table_factor(m.table)? {
+        TableRef::Table { name, alias, only } => (name, alias.map(|a| a.name), only),
         _ => return Err(unsupported("this MERGE target")),
     };
     let source = crate::query::lower_table_factor(m.source)?;
@@ -265,7 +265,7 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
         Some(sq::OutputClause::Output { .. }) => return Err(SqlError::syntax("syntax error at or near \"OUTPUT\"")),
         None => Vec::new(),
     };
-    Ok(pgmem_ir::Merge { with: None, table, alias, source, on: lower_expr(*m.on)?, clauses, returning })
+    Ok(pgmem_ir::Merge { with: None, table, alias, only, source, on: lower_expr(*m.on)?, clauses, returning })
 }
 
 /// An ON CONFLICT target element that is an expression (`lower(email)`, `(a + b)`).
