@@ -1,0 +1,57 @@
+# ADD PRIMARY KEY makes the children's key columns NOT NULL, so it needs to own the children.
+
+statement ok
+CREATE ROLE slt_pkc
+
+statement ok
+CREATE TABLE pkc_p (a int, b int NOT NULL)
+
+statement ok
+CREATE UNIQUE INDEX pkc_a ON pkc_p (a)
+
+statement ok
+CREATE UNIQUE INDEX pkc_b ON pkc_p (b)
+
+statement ok
+CREATE TABLE pkc_c () INHERITS (pkc_p)
+
+statement ok
+ALTER TABLE pkc_p OWNER TO slt_pkc
+
+statement ok
+GRANT CREATE ON SCHEMA public TO slt_pkc
+
+statement ok
+SET ROLE slt_pkc
+
+statement error 42501 must be owner of table pkc_c
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_a
+
+statement error 42501 must be owner of table pkc_c
+ALTER TABLE pkc_p ADD PRIMARY KEY (a)
+
+query
+SELECT relname, attnotnull FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relname IN ('pkc_p', 'pkc_c') AND attname = 'a' ORDER BY 1
+----
+relname:name | attnotnull:bool
+pkc_c | f
+pkc_p | f
+
+# UNIQUE leaves the children alone, and so does a key on a column that is NOT NULL already.
+statement ok
+ALTER TABLE pkc_p ADD UNIQUE USING INDEX pkc_a
+
+statement ok
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_b
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE pkc_p CASCADE
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM slt_pkc
+
+statement ok
+DROP ROLE slt_pkc

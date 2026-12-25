@@ -6,7 +6,7 @@ use crate::catalog_views::index_column_names;
 use crate::eval::StatementState;
 use crate::row_checks::RowChecks;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, IndexDef, QualName, Relation};
+use pgmem_catalog::{Catalog, IndexDef, QualName, Relation, TableDef};
 use pgmem_ir::{self as ir, AlterTableAction as A, ObjectType, StatisticsColumn, TableConstraintKind as K};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -238,11 +238,19 @@ fn build_indexes(txn: &Txn, env: &SessionEnv, state: &StatementState) -> SqlResu
     state.row_checks.borrow_mut().as_mut().map_or(Ok(()), |checks| checks.build_indexes(txn, env, state))
 }
 
-/// The nullable columns of the primary key that `action` adds. They are set NOT NULL first, on
-/// the children too (`ATPrepAddPrimaryKey`). With `ONLY` they are left to `add_constraint`.
+/// The columns to set NOT NULL, on the children too, before `action` adds its primary key
+/// (`ATPrepAddPrimaryKey`). With `ONLY` they are left to `add_constraint`.
 fn new_key_columns(txn: &Txn, table: &QualName, action: &A, only: bool) -> Vec<String> {
-    let (A::AddConstraint(c), Some(table), false) = (action, txn.catalog().table_q(table), only) else { return Vec::new() };
-    let key: Vec<&String> = match &c.kind {
+    match (action, txn.catalog().table_q(table)) {
+        (A::AddConstraint(c), Some(table)) if !only && table.primary_key().is_none() => nullable_key_columns(table, &c.kind),
+        _ => Vec::new(),
+    }
+}
+
+/// The nullable columns of the primary key that constraint `kind` gives `table`. The key makes
+/// them NOT NULL in the children as well, so `ownership` checks those when there are any.
+pub(crate) fn nullable_key_columns(table: &TableDef, kind: &K) -> Vec<String> {
+    let key: Vec<&String> = match kind {
         K::PrimaryKey(columns) | K::Temporal { primary: true, columns } => columns.iter().collect(),
         K::UsingIndex { primary: true, index } => {
             let index = table.indexes.iter().find(|i| i.name == *index);
@@ -250,9 +258,6 @@ fn new_key_columns(txn: &Txn, table: &QualName, action: &A, only: bool) -> Vec<S
         }
         _ => return Vec::new(),
     };
-    if table.primary_key().is_some() {
-        return Vec::new();
-    }
     key.into_iter().filter(|name| table.column(name).is_some_and(|c| !c.not_null)).cloned().collect()
 }
 
