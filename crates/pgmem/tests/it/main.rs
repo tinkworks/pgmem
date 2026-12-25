@@ -76,6 +76,7 @@ mod exec_join;
 mod exec_join_left_cross;
 mod exec_update;
 mod exists;
+mod explain;
 mod extensions;
 mod extract;
 mod fk_dependencies;

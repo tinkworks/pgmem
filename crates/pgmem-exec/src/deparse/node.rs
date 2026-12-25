@@ -367,6 +367,8 @@ pub(super) struct Analyzer<'a> {
     pub root: Option<&'a ir::Query>,
     /// The function items of `root`, bound when the first one is met.
     pub function_items: std::cell::OnceCell<crate::bind::FunctionItems>,
+    /// The types of the parameters, where they are known (a statement EXPLAIN shows).
+    pub param_types: Vec<Type>,
 }
 
 impl Analyzer<'_> {
@@ -377,7 +379,10 @@ impl Analyzer<'_> {
         match e {
             ir::Expr::Literal(l) => literal(l),
             ir::Expr::Column(parts) => self.column(parts),
-            ir::Expr::Param(n) => Node::Param { n: *n, ty: Type::Unknown },
+            ir::Expr::Param(n) => {
+                let ty = n.checked_sub(1).and_then(|i| self.param_types.get(i)).cloned().unwrap_or(Type::Unknown);
+                Node::Param { n: *n, ty }
+            }
             ir::Expr::TypedString { ty, value } => typed_string(self.catalog, ty, value),
             ir::Expr::Unary { op, expr } => self.unary(*op, expr),
             ir::Expr::Binary { op, left, right } => {
