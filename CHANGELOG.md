@@ -33,6 +33,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `pg_get_viewdef(view, true)` and psql's `\d` print `COLLATE` without the parentheses PostgreSQL leaves out in pretty mode.
 - A foreign key between columns of different collations, one of them nondeterministic, fails with 42P21.
 - `CREATE TABLE t (a trigger)` fails with 42P16 `column "a" has pseudo-type trigger` instead of 42704.
+- `MERGE` and DML on partitions follow PostgreSQL more closely (#224):
+  - `MERGE` works on views: automatically updatable ones, with their `WHERE`, renamed and computed columns, `CHECK OPTION`, privileges and policies, and ones with `INSTEAD OF` triggers for every action. It failed with "cannot modify view".
+  - `MERGE ... RETURNING *` lists the source's columns before the target's.
+  - `ctid` in `MERGE ... RETURNING` is the new row version's after an `UPDATE` or `INSERT`. It was the old version's, or `(0,0)`.
+  - `MERGE` through a partitioned table enforces the `CHECK` and `NOT NULL` constraints that only a partition has, names the partition in the error, and computes generated columns as the partition does.
+  - `INSERT`, `UPDATE` and `DELETE ... RETURNING *` through a partitioned table return its columns in its own order. Rows of a partition that was attached with another column order came back in the partition's order.
+  - A row that breaks the `CHECK OPTION`s of several nested views is reported for the innermost one.
 - A condition with an operator that is no comparison (`v ~ 'a'`, `tags @> ...`) on a hash-partitioned table, or one with a partition key of several columns, no longer overflows the stack and ends the server.
 - `EXPLAIN` of a statement with parameters can be prepared by a driver: its parameters are described. `EXPLAIN EXECUTE` checks the number of arguments, and `COSTS`, `ANALYZE` and `VERBOSE` refuse a value that is not a boolean.
 - `reg*` values and function names follow PostgreSQL (#282):

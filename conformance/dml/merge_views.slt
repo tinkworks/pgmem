@@ -1,0 +1,305 @@
+# MERGE into views: automatically updatable ones and ones with INSTEAD OF triggers
+statement ok
+CREATE TABLE b (id int PRIMARY KEY, v int DEFAULT 42, hidden text)
+
+statement ok
+INSERT INTO b VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 30, 'c')
+
+# Renamed, reordered and computed columns; the rows the view hides are not matched
+statement ok
+CREATE VIEW w AS SELECT v AS x, id AS i, v + id AS s FROM b WHERE v < 10
+
+query
+MERGE INTO w USING (VALUES (1), (3)) AS n (k) ON w.i = n.k WHEN MATCHED THEN UPDATE SET x = w.x + w.s WHEN NOT MATCHED THEN INSERT (i, x) VALUES (n.k + 10, 5) RETURNING merge_action(), *, old.x AS old_x, new.s AS new_s
+----
+merge_action:text | k:int4 | x:int4 | i:int4 | s:int4 | old_x:int4 | new_s:int4
+UPDATE | 1 | 3 | 1 | 4 | 1 | 4
+INSERT | 3 | 5 | 13 | 18 | NULL | 18
+
+query rowsort
+MERGE INTO w AS t USING (VALUES (1)) AS n (k) ON t.i = n.k WHEN NOT MATCHED BY SOURCE AND t.s > 10 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET x = 100 RETURNING merge_action(), n.k, t
+----
+merge_action:text | k:int4 | t:w
+UPDATE | NULL | (100,2,102)
+DELETE | NULL | (5,13,18)
+
+query
+SELECT * FROM b ORDER BY id
+----
+id:int4 | v:int4 | hidden:text
+1 | 3 | a
+2 | 100 | b
+3 | 30 | c
+
+statement error 42703 column w.id does not exist
+MERGE INTO w USING (VALUES (1)) AS n (k) ON w.id = n.k WHEN MATCHED THEN DELETE
+
+statement error 42703 column "ctid" does not exist
+MERGE INTO w USING (VALUES (1)) AS n (k) ON w.i = n.k WHEN MATCHED THEN DELETE RETURNING ctid
+
+statement error 42703 column old.tableoid does not exist
+MERGE INTO w USING (VALUES (1)) AS n (k) ON w.i = n.k WHEN MATCHED THEN DELETE RETURNING old.tableoid
+
+# Columns that cannot be assigned to
+statement error 0A000 cannot merge into column "s" of view "w"
+MERGE INTO w USING (VALUES (1)) AS n (k) ON w.i = n.k WHEN MATCHED THEN UPDATE SET s = 1
+
+statement error 0A000 cannot merge into column "s" of view "w"
+MERGE INTO w USING (VALUES (99)) AS n (k) ON w.i = n.k WHEN NOT MATCHED THEN INSERT VALUES (1, 2, 3)
+
+statement error 42703 column "hidden" of relation "w" does not exist
+MERGE INTO w USING (VALUES (1)) AS n (k) ON w.i = n.k WHEN MATCHED THEN UPDATE SET hidden = 1
+
+statement ok
+CREATE VIEW odd AS SELECT id, ctid AS c, b AS r, v FROM b
+
+statement error 0A000 cannot merge into column "c" of view "odd"
+MERGE INTO odd USING (VALUES (1)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET c = NULL
+
+statement error 0A000 cannot merge into column "r" of view "odd"
+MERGE INTO odd USING (VALUES (1)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET r = NULL
+
+statement ok
+CREATE VIEW twice AS SELECT id, v AS v1, v AS v2 FROM b
+
+statement error 42601 multiple assignments to same column "v"
+MERGE INTO twice USING (VALUES (1)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET v1 = 1, v2 = 2
+
+statement ok
+CREATE VIEW computed AS SELECT id + 1 AS n FROM b
+
+statement error 55000 cannot update view "computed"
+MERGE INTO computed USING (VALUES (1)) AS s (k) ON n = k WHEN MATCHED THEN UPDATE SET n = 1
+
+query
+MERGE INTO computed USING (VALUES (14)) AS s (k) ON n = k WHEN MATCHED THEN DELETE RETURNING *
+----
+k:int4 | n:int4
+
+# DEFAULT in SET is the view column's (NULL), in INSERT the table's
+statement ok
+CREATE VIEW d AS SELECT id, v FROM b
+
+query
+MERGE INTO d USING (VALUES (1), (20), (21)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET v = DEFAULT WHEN NOT MATCHED AND k = 20 THEN INSERT VALUES (k, DEFAULT) WHEN NOT MATCHED THEN INSERT (id) VALUES (k) RETURNING *
+----
+k:int4 | id:int4 | v:int4
+1 | 1 | NULL
+20 | 20 | 42
+21 | 21 | 42
+
+# CHECK OPTION: views below first
+statement ok
+CREATE VIEW c1 AS SELECT id, v FROM b WHERE v < 100
+
+statement ok
+CREATE VIEW c2 AS SELECT id AS i, v AS w FROM c1 WHERE v > 0 WITH CASCADED CHECK OPTION
+
+statement ok
+CREATE VIEW c3 AS SELECT id, v FROM c1 WHERE v > 0 WITH LOCAL CHECK OPTION
+
+statement error 44000 new row violates check option for view "c1"
+MERGE INTO c2 USING (VALUES (20)) AS n (k) ON i = k WHEN MATCHED THEN UPDATE SET w = 100
+
+statement error 44000 new row violates check option for view "c2"
+MERGE INTO c2 USING (VALUES (20)) AS n (k) ON i = k WHEN MATCHED THEN UPDATE SET w = 0
+
+statement error 44000 new row violates check option for view "c1"
+MERGE INTO c2 USING (VALUES (30)) AS n (k) ON i = k WHEN NOT MATCHED THEN INSERT VALUES (k, 100)
+
+query
+MERGE INTO c3 USING (VALUES (20)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET v = 100 RETURNING *
+----
+k:int4 | id:int4 | v:int4
+20 | 20 | 100
+
+statement ok
+CREATE VIEW c4 AS SELECT * FROM b WHERE v < 50 WITH CHECK OPTION
+
+statement ok
+CREATE VIEW c5 AS SELECT id, v FROM c4 WHERE v < 40 WITH CHECK OPTION
+
+# UPDATE checks them in the same order
+statement error 44000 new row violates check option for view "c4"
+UPDATE c5 SET v = 50 WHERE id = 3
+
+statement error 44000 new row violates check option for view "c4"
+MERGE INTO c5 USING (VALUES (3)) AS n (k) ON id = k WHEN MATCHED THEN UPDATE SET v = 50
+
+# Views that are not automatically updatable
+statement ok
+CREATE VIEW agg AS SELECT count(*) AS n FROM b
+
+statement ok
+CREATE VIEW over_agg AS SELECT n FROM agg
+
+statement error 55000 cannot delete from view "agg"
+MERGE INTO agg USING (VALUES (1)) AS s (k) ON n = k WHEN MATCHED THEN DELETE
+
+statement error 55000 cannot update view "agg"
+MERGE INTO agg USING (VALUES (1)) AS s (k) ON n = k WHEN MATCHED THEN UPDATE SET n = 1
+
+statement error 55000 cannot insert into view "agg"
+MERGE INTO over_agg USING (VALUES (1)) AS s (k) ON n = k WHEN NOT MATCHED THEN INSERT VALUES (1)
+
+statement ok
+MERGE INTO agg USING (VALUES (1)) AS s (k) ON true WHEN MATCHED THEN DO NOTHING
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT * FROM b
+
+statement error 0A000 cannot execute MERGE on relation "mv"
+MERGE INTO mv USING (VALUES (1)) AS s (k) ON id = k WHEN MATCHED THEN DELETE
+
+# A partitioned table below the view
+statement ok
+CREATE TABLE p (id int, k int, v int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE p2 (v int, k int, id int, CONSTRAINT small CHECK (v < 100)); ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2)
+
+statement ok
+INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)
+
+statement ok
+CREATE VIEW pv AS SELECT k AS kk, id, v FROM p
+
+query rowsort
+MERGE INTO pv USING (VALUES (1), (2), (3)) AS s (i) ON pv.id = s.i WHEN MATCHED THEN UPDATE SET kk = 3 - pv.kk WHEN NOT MATCHED THEN INSERT VALUES (2, s.i, s.i) RETURNING merge_action(), pv, old.kk, new.kk
+----
+merge_action:text | pv:pv | kk:int4 | kk:int4
+UPDATE | (2,1,1) | 1 | 2
+UPDATE | (1,2,2) | 2 | 1
+INSERT | (2,3,3) | NULL | 2
+
+statement error 23514 new row for relation "p2" violates check constraint "small"
+MERGE INTO pv USING (VALUES (1)) AS s (i) ON pv.id = s.i WHEN MATCHED THEN UPDATE SET v = 100
+
+query
+SELECT tableoid::regclass::text, id, k, v FROM p ORDER BY id
+----
+tableoid:text | id:int4 | k:int4 | v:int4
+p2 | 1 | 2 | 1
+p1 | 2 | 1 | 2
+p2 | 3 | 2 | 3
+
+# INSTEAD OF triggers
+statement ok
+CREATE TABLE log (n serial, m text)
+
+statement ok
+CREATE FUNCTION instead() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (m) VALUES (concat_ws(' ', tg_op, tg_table_name, old, new)); IF tg_op = 'DELETE' THEN RETURN old; END IF; IF new.v = 0 THEN RETURN NULL; END IF; new.v := new.v + 1000; RETURN new; END $$
+
+statement ok
+CREATE VIEW tv AS SELECT id, v FROM b WHERE id < 10
+
+statement ok
+CREATE TRIGGER ins INSTEAD OF INSERT ON tv FOR EACH ROW EXECUTE FUNCTION instead()
+
+statement ok
+MERGE INTO tv USING (VALUES (9)) AS s (k) ON id = k WHEN NOT MATCHED THEN INSERT VALUES (k, k)
+
+statement error 0A000 cannot merge into view "tv"
+MERGE INTO tv USING (VALUES (9)) AS s (k) ON id = k WHEN NOT MATCHED THEN INSERT VALUES (k, k) WHEN MATCHED THEN DELETE
+
+statement ok
+CREATE TRIGGER upd INSTEAD OF UPDATE OR DELETE ON tv FOR EACH ROW EXECUTE FUNCTION instead()
+
+query rowsort
+MERGE INTO tv USING (VALUES (1, 5), (2, 0), (3, 1), (8, 8)) AS s (k, n) ON id = k WHEN MATCHED AND k = 3 THEN DELETE WHEN MATCHED THEN UPDATE SET v = n WHEN NOT MATCHED THEN INSERT VALUES (k, n) RETURNING merge_action(), *, old.v AS old_v, new.v AS new_v
+----
+merge_action:text | k:int4 | n:int4 | id:int4 | v:int4 | old_v:int4 | new_v:int4
+UPDATE | 1 | 5 | 1 | 1005 | NULL | 1005
+DELETE | 3 | 1 | 3 | 30 | 30 | NULL
+INSERT | 8 | 8 | 8 | 1008 | NULL | 1008
+
+# A view over the one with triggers
+statement ok
+CREATE VIEW otv AS SELECT v AS w, id AS i FROM tv WHERE id > 1 WITH CHECK OPTION
+
+query rowsort
+MERGE INTO otv USING (VALUES (1), (3)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET w = 7 WHEN NOT MATCHED THEN INSERT (i, w) VALUES (k + 5, 6) RETURNING merge_action(), *
+----
+merge_action:text | k:int4 | w:int4 | i:int4
+INSERT | 1 | 1006 | 6
+UPDATE | 3 | 1007 | 3
+
+statement error 44000 new row violates check option for view "otv"
+MERGE INTO otv USING (VALUES (1)) AS s (k) ON i = k WHEN NOT MATCHED THEN INSERT (i, w) VALUES (k, 6)
+
+query rowsort
+SELECT m FROM log
+----
+m:text
+INSERT tv (9,9)
+UPDATE tv (1,) (1,5)
+UPDATE tv (2,100) (2,0)
+DELETE tv (3,30)
+INSERT tv (8,8)
+INSERT tv (6,6)
+UPDATE tv (3,30) (3,7)
+
+query
+SELECT * FROM b ORDER BY id
+----
+id:int4 | v:int4 | hidden:text
+1 | NULL | a
+2 | 100 | b
+3 | 30 | c
+20 | 100 | NULL
+21 | 42 | NULL
+
+# Privileges are those on the view; policies are the ones of its owner
+statement ok
+CREATE ROLE mv_owner; CREATE ROLE mv_user
+
+statement ok
+CREATE TABLE sec (id int, v int); INSERT INTO sec VALUES (1, 1), (2, 2), (3, 3); ALTER TABLE sec OWNER TO mv_owner
+
+statement ok
+CREATE VIEW sv AS SELECT v AS x, id AS i FROM sec; ALTER VIEW sv OWNER TO mv_owner
+
+statement ok
+GRANT SELECT (i), UPDATE (x) ON sv TO mv_user
+
+statement ok
+SET ROLE mv_user
+
+statement ok
+MERGE INTO sv USING (VALUES (1)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET x = 5
+
+statement error 42501 permission denied for view sv
+MERGE INTO sv USING (VALUES (1)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET x = sv.x + 5
+
+statement error 42501 permission denied for view sv
+MERGE INTO sv USING (VALUES (1)) AS s (k) ON i = k WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE; GRANT ALL ON sv TO mv_user
+
+statement ok
+ALTER TABLE sec ENABLE ROW LEVEL SECURITY; ALTER TABLE sec FORCE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY s ON sec FOR SELECT USING (id < 3); CREATE POLICY u ON sec FOR UPDATE USING (id = 1) WITH CHECK (v < 50)
+
+statement ok
+SET ROLE mv_user
+
+query
+MERGE INTO sv USING (VALUES (1), (3)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET x = 6 RETURNING *
+----
+k:int4 | x:int4 | i:int4
+1 | 6 | 1
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "sec"
+MERGE INTO sv USING (VALUES (2)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET x = 6
+
+statement error 42501 new row violates row-level security policy for table "sec"
+MERGE INTO sv USING (VALUES (1)) AS s (k) ON i = k WHEN MATCHED THEN UPDATE SET x = 60
+
+statement ok
+RESET ROLE; DROP VIEW sv; DROP TABLE sec; DROP ROLE mv_owner, mv_user

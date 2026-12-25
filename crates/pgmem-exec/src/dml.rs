@@ -189,14 +189,15 @@ fn check_checks(rules: &RowRules, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
     Ok(())
 }
 
+fn check_option_violation(table: &TableDef, view: &str, row: &Row) -> SqlError {
+    with_detail(SqlError::new("44000", format!("new row violates check option for view \"{view}\"")), failing_row(table, row))
+}
+
 /// WITH CHECK OPTION: a row written through a view must satisfy its WHERE.
 fn check_view_options(table: &TableDef, checks: &[(String, crate::plan::Expr)], row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
     for (view, pred) in checks {
         if !eval_pred(pred, row, ctx)? {
-            return Err(with_detail(
-                SqlError::new("44000", format!("new row violates check option for view \"{view}\"")),
-                failing_row(table, row),
-            ));
+            return Err(check_option_violation(table, view, row));
         }
     }
     Ok(())
@@ -723,6 +724,25 @@ pub(crate) fn returning_row(current: &[Value], old: Option<(&Row, &[Value])>, ne
     out
 }
 
+/// [`returning_row`] for a statement on `table`, in the layout of partitioned table `root` when
+/// it runs on the partition `table` for that one.
+fn target_returning_row(
+    table: &TableDef,
+    root: Option<&Arc<TableDef>>,
+    current: &[Value],
+    old: Option<(&Row, &[Value])>,
+    new: Option<(&Row, &[Value])>,
+) -> Row {
+    let width = table.columns.len();
+    let Some(root) = root else { return returning_row(current, old, new, width) };
+    let shown = |r: &[Value]| crate::partition::remap(&r.to_vec(), table, root);
+    let mut row = shown(&current[..width]);
+    row.extend_from_slice(&current[width..]);
+    let version = |v: Option<(&Row, &[Value])>| v.map(|(r, system)| (shown(r), system.to_vec()));
+    let (old, new) = (version(old), version(new));
+    returning_row(&row, old.as_ref().map(|(r, s)| (r, s.as_slice())), new.as_ref().map(|(r, s)| (r, s.as_slice())), root.columns.len())
+}
+
 /// The system columns of the statement's target row in `combined` (target ++ system ++ ...).
 fn system_of(combined: &[Value], width: usize) -> &[Value] {
     &combined[width..width + SYSTEM_COLUMNS.len()]
@@ -940,7 +960,8 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                 let mut current = new_row.clone();
                                 current.extend(system_values(table.oid, Some(id), env.txid));
                                 let system = system_of(&current, width);
-                                let r = returning_row(&current, Some((&existing_row, system)), Some((&new_row, system)), width);
+                                let versions = (Some((&existing_row, system)), Some((&new_row, system)));
+                                let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, versions.0, versions.1);
                                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
                             }
                             effects.push(Effect::Update(id, existing_row, new_row));
@@ -964,7 +985,8 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             if !plan.returning.is_empty() {
                 let mut current = row.clone();
                 current.extend(system_values(table.oid, None, 0));
-                let r = returning_row(&current, None, Some((&row, system_of(&current, width))), width);
+                let new = Some((&row, system_of(&current, width)));
+                let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, None, new);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             inserter.add(None, &row, &ctx)?;
@@ -1178,7 +1200,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 let mut out_row = new_row.clone();
                 out_row.extend(combined.iter().skip(width).cloned());
                 let system = system_of(&combined, width);
-                let out_row = returning_row(&out_row, Some((&old, system)), Some((&new_row, system)), width);
+                let versions = (Some((&old, system)), Some((&new_row, system)));
+                let out_row = target_returning_row(&table, plan.returning_root.as_ref(), &out_row, versions.0, versions.1);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &out_row, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             changes.push((id, old, new_row));
@@ -1328,7 +1351,8 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             if !plan.returning.is_empty() {
                 let width = table.columns.len();
-                let r = returning_row(&combined, Some((&row, system_of(&combined, width))), None, width);
+                let old = Some((&row, system_of(&combined, width)));
+                let r = target_returning_row(&table, plan.returning_root.as_ref(), &combined, old, None);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             targets.push((id, row));
