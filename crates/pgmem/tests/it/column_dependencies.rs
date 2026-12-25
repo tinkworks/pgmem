@@ -244,18 +244,18 @@ fn every_way_a_view_reads_a_column() {
          CREATE MATERIALIZED VIEW u7 AS SELECT j.n FROM (u JOIN c ON u.id = c.id) AS j (i, n);
          CREATE MATERIALIZED VIEW u8 AS SELECT j.name FROM (c JOIN u USING (id, name)) AS j;
          CREATE MATERIALIZED VIEW u9 AS SELECT id FROM c WHERE id = ANY (SELECT u.id FROM u WHERE name <> '');
-         CREATE MATERIALIZED VIEW ua AS SELECT DISTINCT ON (u.name) u.id FROM u;
-         CREATE MATERIALIZED VIEW ub AS SELECT u.id FROM u ORDER BY name;
-         CREATE MATERIALIZED VIEW uc AS SELECT q.id FROM (SELECT * FROM u) q;
-         CREATE VIEW ud AS SELECT count(*) OVER (PARTITION BY name) FROM u;
-         CREATE VIEW ue AS SELECT 1 AS one FROM public.u WHERE public.u.name = '';",
+         CREATE MATERIALIZED VIEW w1 AS SELECT DISTINCT ON (u.name) u.id FROM u;
+         CREATE MATERIALIZED VIEW w2 AS SELECT u.id FROM u ORDER BY name;
+         CREATE MATERIALIZED VIEW w3 AS SELECT q.id FROM (SELECT * FROM u) q;
+         CREATE VIEW w4 AS SELECT count(*) OVER (PARTITION BY name) FROM u;
+         CREATE VIEW w5 AS SELECT 1 AS one FROM public.u WHERE public.u.name = '';",
     )
     .expect("setup");
     let e = expect_code(c.batch_execute("ALTER TABLE u DROP COLUMN name"), "2BP01");
     let detail = e.as_db_error().and_then(|e| e.detail()).unwrap_or_default().to_owned();
     let mut found: Vec<&str> = detail.lines().filter_map(|l| l.split(" depends on ").next()?.rsplit(' ').next()).collect();
     found.sort_unstable();
-    assert_eq!(found, ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "ua", "ub", "uc", "ud", "ue"]);
+    assert_eq!(found, ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "w1", "w2", "w3", "w4", "w5"]);
     let mut raw = RawConn::connect(&db, &mut c);
     let r = raw.query("ALTER TABLE u DROP COLUMN name CASCADE");
     assert!(r.errors.is_empty(), "{:?}", r.errors);
