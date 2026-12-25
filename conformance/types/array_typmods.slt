@@ -184,6 +184,34 @@ SELECT x FROM json_to_record('{"x": [1.239]}') AS r (x numeric(10,2)[])
 x:_numeric
 {1.24}
 
+# JSON strings are read with the modifier, as an assignment is: too long is an error
+statement ok
+CREATE TYPE ajson AS (v varchar(3)[], b bit(3)[], s varchar(3), t bit(3))
+
+statement error 22001 value too long for type character varying(3)
+SELECT v FROM json_populate_record(NULL::ajson, '{"v": ["abcd"]}')
+
+statement error 22026 bit string length 4 does not match type bit(3)
+SELECT b FROM json_populate_record(NULL::ajson, '{"b": ["1010"]}')
+
+statement error 22001 value too long for type character varying(3)
+SELECT s FROM jsonb_populate_record(NULL::ajson, '{"s": "abcd"}')
+
+statement error 22026 bit string length 4 does not match type bit(3)
+SELECT t FROM json_populate_record(NULL::ajson, '{"t": "1010"}')
+
+statement error 22001 value too long for type character varying(3)
+SELECT x FROM json_to_record('{"x": ["abcd"]}') AS r (x varchar(3)[])
+
+statement error 22001 value too long for type character varying(3)
+SELECT x FROM json_to_record('{"x": 12345}') AS r (x varchar(3))
+
+query
+SELECT * FROM json_populate_record(NULL::ajson, '{"v": ["abc", "d  "], "b": ["101"], "s": "ab   ", "t": "110"}')
+----
+v:_varchar | b:_bit | s:varchar | t:bit
+{abc,"d  "} | {101} | ab  | 110
+
 # Copies of the column keep the modifier
 statement ok
 CREATE TABLE at4 (LIKE at1)

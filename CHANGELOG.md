@@ -22,7 +22,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - Type modifiers and defaults (#298):
-  - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
+  - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. `json_populate_record` and `json_to_record` refuse such a string for a plain `varchar(3)` too, instead of cutting it. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
   - `format_type` prints the length of `bit(n)` and `bit varying(n)`, and deparsed casts keep the precision of date and time types.
   - `CREATE DOMAIN d AS varchar(3) DEFAULT 'abcdef'` is accepted, as `ALTER DOMAIN ... SET DEFAULT` was: the length is checked when the default is used. An `interval(p)` default is stored rounded to its precision.
   - `attcollation` of a `citext` column, and of an array of a domain over text, is that of the element type; it was 0.
