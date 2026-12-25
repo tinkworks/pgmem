@@ -174,7 +174,7 @@ impl Binder<'_> {
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
             domain: def.name.clone(),
-            not_null: *not_null,
+            not_null: not_null.is_some(),
             checks,
         })))
     }

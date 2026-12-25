@@ -165,7 +165,7 @@ fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bo
 
 /// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
 /// every name in the schema's `pg_constraint` namespace, not just the relation's own.
-fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
+pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
     for t in catalog.tables() {
         if t.schema != schema {
             continue;
@@ -185,7 +185,7 @@ fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> boo
             if checks.iter().any(|c| c.name == name) {
                 return true;
             }
-            if *not_null && pgmem_catalog::default_constraint_name(&t.name, &[], "not_null") == name {
+            if not_null.as_deref() == Some(name) {
                 return true;
             }
         }
@@ -1634,6 +1634,14 @@ pub fn bind_alter_table(
             let mut taken = Vec::new();
             let before = def.constraints.len();
             add_constraint(b, &mut def, con.name.clone(), &con.kind, false, &mut taken, (con.timing, &con.reloptions, &con.include))?;
+            // The columns of `ADD PRIMARY KEY` that were nullable (only with ONLY: see `alter_table`).
+            let mut occupied: Vec<String> = def.constraints.iter().map(|c| c.name.clone()).collect();
+            for (slot, old) in table.columns.iter().enumerate() {
+                if def.columns[slot].not_null && !old.not_null {
+                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &old.name, &mut occupied);
+                    def.columns[slot].not_null_name = Some(name);
+                }
+            }
             // NOT VALID skips the existing rows (new ones are checked).
             let validate = match def.constraints.get(before) {
                 Some(c) if !con.timing.not_valid => Validation::Constraint(c.name.clone()),
@@ -1928,17 +1936,7 @@ fn key_column_missing(name: &str) -> SqlError {
 /// The column names of an index's default name (`ChooseIndexColumnNames`): the key columns,
 /// then the `INCLUDE` ones, each repeat of a name getting a number (`a`, `a1`).
 pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for base in keys.into_iter().chain(include.iter().cloned()) {
-        let mut name = base.clone();
-        let mut n = 0;
-        while out.contains(&name) {
-            n += 1;
-            name = format!("{base}{n}");
-        }
-        out.push(name);
-    }
-    out
+    pgmem_catalog::choose_index_column_names(keys.into_iter().chain(include.iter().cloned()))
 }
 
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).

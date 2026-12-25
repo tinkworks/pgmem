@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **6379 / 6379 records (100.0%)**.
+pgmem passes **6438 / 6438 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 724 | 724 | 100.0% |
-| constraints | 283 | 283 | 100.0% |
-| ddl | 1500 | 1500 | 100.0% |
+| catalog | 730 | 730 | 100.0% |
+| constraints | 331 | 331 | 100.0% |
+| ddl | 1505 | 1505 | 100.0% |
 | dml | 428 | 428 | 100.0% |
 | functions | 580 | 580 | 100.0% |
 | queries | 578 | 578 | 100.0% |
@@ -39,7 +39,7 @@ pgmem passes **6379 / 6379 records (100.0%)**.
 | catalog/pg_cast.slt | 20 | 20 | 100.0% |
 | catalog/pg_catalog.slt | 58 | 58 | 100.0% |
 | catalog/psql_describe.slt | 22 | 22 | 100.0% |
-| catalog/public_schema_comment.slt | 12 | 12 | 100.0% |
+| catalog/public_schema_comment.slt | 18 | 18 | 100.0% |
 | catalog/reg_visibility.slt | 125 | 125 | 100.0% |
 | catalog/regrole_default_acl.slt | 48 | 48 | 100.0% |
 | catalog/regtypes.slt | 33 | 33 | 100.0% |
@@ -52,6 +52,7 @@ pgmem passes **6379 / 6379 records (100.0%)**.
 | constraints/foreign_keys.slt | 46 | 46 | 100.0% |
 | constraints/include.slt | 16 | 16 | 100.0% |
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
+| constraints/not_null_names.slt | 48 | 48 | 100.0% |
 | ddl/alter_table.slt | 46 | 46 | 100.0% |
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
@@ -74,7 +75,7 @@ pgmem passes **6379 / 6379 records (100.0%)**.
 | ddl/indexes.slt | 36 | 36 | 100.0% |
 | ddl/inheritance.slt | 54 | 54 | 100.0% |
 | ddl/like_statistics.slt | 12 | 12 | 100.0% |
-| ddl/long_names.slt | 31 | 31 | 100.0% |
+| ddl/long_names.slt | 36 | 36 | 100.0% |
 | ddl/migrations.slt | 58 | 58 | 100.0% |
 | ddl/partitioning.slt | 135 | 135 | 100.0% |
 | ddl/reloptions.slt | 96 | 96 | 100.0% |

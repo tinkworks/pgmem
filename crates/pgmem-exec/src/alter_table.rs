@@ -217,6 +217,9 @@ fn alter_columns(
             passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
+            for column in new_key_columns(txn, &current, &action, at.only) {
+                current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
+            }
             let table = current.clone();
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
             if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
@@ -233,6 +236,24 @@ fn alter_columns(
 
 fn build_indexes(txn: &Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     state.row_checks.borrow_mut().as_mut().map_or(Ok(()), |checks| checks.build_indexes(txn, env, state))
+}
+
+/// The nullable columns of the primary key that `action` adds. They are set NOT NULL first, on
+/// the children too (`ATPrepAddPrimaryKey`). With `ONLY` they are left to `add_constraint`.
+fn new_key_columns(txn: &Txn, table: &QualName, action: &A, only: bool) -> Vec<String> {
+    let (A::AddConstraint(c), Some(table), false) = (action, txn.catalog().table_q(table), only) else { return Vec::new() };
+    let key: Vec<&String> = match &c.kind {
+        K::PrimaryKey(columns) | K::Temporal { primary: true, columns } => columns.iter().collect(),
+        K::UsingIndex { primary: true, index } => {
+            let index = table.indexes.iter().find(|i| i.name == *index);
+            index.map_or_else(Vec::new, |i| i.columns.iter().map(|&c| &table.columns[c].name).collect())
+        }
+        _ => return Vec::new(),
+    };
+    if table.primary_key().is_some() {
+        return Vec::new();
+    }
+    key.into_iter().filter(|name| table.column(name).is_some_and(|c| !c.not_null)).cloned().collect()
 }
 
 /// A new column without its `REFERENCES`, and those as `ADD FOREIGN KEY` actions.

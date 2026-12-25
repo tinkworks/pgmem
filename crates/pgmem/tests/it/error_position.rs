@@ -382,6 +382,7 @@ fn constraint_and_domain_grammar_errors_have_positions() {
     at(&mut c, "CREATE TABLE k4 (a int) PARTITION BY RANGE (zz)", "42703", Some(45));
     // Conflicting domain clauses: at the one that conflicts.
     at(&mut c, "CREATE DOMAIN dm AS int NOT NULL NULL", "42601", Some(34));
+    at(&mut c, "CREATE DOMAIN dm AS int NOT NULL CONSTRAINT n NOT NULL", "42P17", Some(34));
     at(&mut c, "CREATE DOMAIN dm AS int DEFAULT 1 DEFAULT 2", "42601", Some(35));
     at(&mut c, "CREATE DOMAIN dm AS int COLLATE \"C\" COLLATE \"C\"", "42601", Some(37));
     at(&mut c, "CREATE DOMAIN dm AS int COLLATE \"C\"", "42804", Some(21));
