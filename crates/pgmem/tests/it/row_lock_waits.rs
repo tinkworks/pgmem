@@ -179,6 +179,45 @@ fn a_waiting_delete_proceeds_when_the_holder_rolls_back() {
     w.join();
 }
 
+/// #224: MERGE locks the rows it changes, works on their new versions and leaves the rest alone.
+#[test]
+fn a_waiting_merge_works_on_the_new_version() {
+    const MERGE: &str = "MERGE INTO item USING (VALUES (1), (2)) s (i) ON id = i
+         WHEN MATCHED AND state = 'free' THEN UPDATE SET n = item.n * 2 WHEN MATCHED THEN DELETE
+         WHEN NOT MATCHED THEN INSERT VALUES (i, -1) RETURNING n";
+    // Changed, changed so that another clause applies, deleted.
+    for (change, left) in [
+        ("UPDATE item SET n = 50 WHERE id = 1", vec![100, 4]),
+        ("UPDATE item SET state = 'taken' WHERE id = 1", vec![4]),
+        ("DELETE FROM item WHERE id = 1", vec![-1, 4]),
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        a.batch_execute(&format!("BEGIN; {change}")).expect(change);
+        let w = spawn(db.connect(), MERGE);
+        w.assert_waiting(&db);
+        a.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome().map(|rows| rows.len()), Ok(2), "{change}");
+        w.join();
+        assert_eq!(ints(&mut a, "SELECT n FROM item ORDER BY id"), left, "{change}");
+    }
+}
+
+#[test]
+fn a_merge_locks_only_the_rows_it_changes() {
+    let (db, mut a) = setup();
+    item_table(&mut a);
+    a.batch_execute(
+        "BEGIN; MERGE INTO item USING (VALUES (1), (2)) s (i) ON id = i
+         WHEN MATCHED AND i = 1 THEN UPDATE SET n = 5 WHEN MATCHED THEN DO NOTHING",
+    )
+    .expect("MERGE");
+    let mut b = db.connect();
+    assert_eq!(ints(&mut b, "SELECT id FROM item ORDER BY id FOR UPDATE SKIP LOCKED"), [2]);
+    assert_eq!(ints(&mut b, "SELECT id FROM item ORDER BY id FOR KEY SHARE SKIP LOCKED"), [1, 2]);
+    expect_code(b.query("SELECT id FROM item WHERE id = 1 FOR UPDATE NOWAIT", &[]), "55P03");
+}
+
 /// #478: sessions that wait for one row get it in the order they came.
 #[test]
 fn a_freed_row_goes_to_its_waiters_in_order() {

@@ -7,15 +7,15 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **8331 / 8331 records (100.0%)**.
+pgmem passes **8471 / 8471 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 763 | 763 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2117 | 2117 | 100.0% |
-| dml | 470 | 470 | 100.0% |
-| functions | 825 | 825 | 100.0% |
+| ddl | 2137 | 2137 | 100.0% |
+| dml | 580 | 580 | 100.0% |
+| functions | 835 | 835 | 100.0% |
 | queries | 667 | 667 | 100.0% |
 | session | 1686 | 1686 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -81,7 +81,7 @@ pgmem passes **8331 / 8331 records (100.0%)**.
 | ddl/long_names.slt | 36 | 36 | 100.0% |
 | ddl/migrations.slt | 58 | 58 | 100.0% |
 | ddl/partition_constraints.slt | 247 | 247 | 100.0% |
-| ddl/partition_triggers.slt | 155 | 155 | 100.0% |
+| ddl/partition_triggers.slt | 166 | 166 | 100.0% |
 | ddl/partitioning.slt | 135 | 135 | 100.0% |
 | ddl/reloptions.slt | 96 | 96 | 100.0% |
 | ddl/row_type_cascade.slt | 66 | 66 | 100.0% |
@@ -91,7 +91,7 @@ pgmem passes **8331 / 8331 records (100.0%)**.
 | ddl/set_schema_type_names.slt | 26 | 26 | 100.0% |
 | ddl/statistics.slt | 50 | 50 | 100.0% |
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
-| ddl/text_search.slt | 44 | 44 | 100.0% |
+| ddl/text_search.slt | 53 | 53 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
 | ddl/view_row_types.slt | 50 | 50 | 100.0% |
@@ -99,9 +99,11 @@ pgmem passes **8331 / 8331 records (100.0%)**.
 | dml/delete.slt | 32 | 32 | 100.0% |
 | dml/insert.slt | 45 | 45 | 100.0% |
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
-| dml/merge.slt | 85 | 85 | 100.0% |
+| dml/merge.slt | 92 | 92 | 100.0% |
+| dml/merge_views.slt | 78 | 78 | 100.0% |
 | dml/on_conflict.slt | 45 | 45 | 100.0% |
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
+| dml/partition_leaf_layout.slt | 25 | 25 | 100.0% |
 | dml/partition_row_movement.slt | 42 | 42 | 100.0% |
 | dml/returning_order.slt | 7 | 7 | 100.0% |
 | dml/subscripted_targets.slt | 42 | 42 | 100.0% |
@@ -121,7 +123,7 @@ pgmem passes **8331 / 8331 records (100.0%)**.
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
-| functions/text_search.slt | 31 | 31 | 100.0% |
+| functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregates.slt | 53 | 53 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |

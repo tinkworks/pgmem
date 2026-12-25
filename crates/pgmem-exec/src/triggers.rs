@@ -664,28 +664,8 @@ fn instead_of_triggers(
     event: Event,
     env: &crate::session::SessionEnv,
 ) -> Vec<(Arc<TriggerDef>, Arc<FunctionDef>)> {
-    let pseudo = view_table(view);
+    let pseudo = crate::bind::merge_view::view_table(view);
     load(txn, &pseudo, event, TriggerTiming::InsteadOf, true, None, env)
-}
-
-/// A view as a table definition, for trigger calls.
-fn view_table(view: &pgmem_catalog::ViewDef) -> TableDef {
-    let columns =
-        view.columns.iter().zip(&view.column_types).map(|(n, (t, _))| pgmem_catalog::ColumnDef::new(n.clone(), t.clone())).collect();
-    TableDef {
-        oid: view.oid,
-        schema: view.schema.clone(),
-        name: view.name.clone(),
-        columns,
-        constraints: Vec::new(),
-        indexes: Vec::new(),
-        matview: None,
-        unlogged: false,
-        replident: 'd',
-        reloptions: Vec::new(),
-        toast_reloptions: Vec::new(),
-        has_toast_relation: false,
-    }
 }
 
 fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Expr>, selection: Option<ir::Expr>) -> ir::Query {
@@ -720,7 +700,7 @@ pub(crate) fn instead_of(
     if trigs.is_empty() {
         return Ok(None);
     }
-    let table = view_table(&view);
+    let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
     let binder = crate::bind::Binder::new(&catalog, &[]);
