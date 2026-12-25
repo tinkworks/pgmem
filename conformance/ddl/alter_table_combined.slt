@@ -362,3 +362,166 @@ okc_b_check | c
 okc_b_fkey | f
 okc_b_not_null | n
 okc_pkey | p
+
+# A new column's REFERENCES is its own action: it can name a key added in the same statement.
+
+statement ok
+CREATE TABLE sr1 (a int, b int); CREATE TABLE sr2 (a int, b int); CREATE TABLE sr3 (a int, b int); CREATE TABLE sr4 (a int, b int); CREATE TABLE sr5 (a int, b int); CREATE TABLE sr6 (a int, b int)
+
+statement ok
+ALTER TABLE sr1 ADD PRIMARY KEY (a), ADD COLUMN p int REFERENCES sr1
+
+statement ok
+ALTER TABLE sr2 ADD PRIMARY KEY (a), ADD COLUMN p int REFERENCES sr2 (a)
+
+statement ok
+ALTER TABLE sr3 ADD CONSTRAINT u UNIQUE (b), ADD COLUMN p int REFERENCES sr3 (b) ON DELETE CASCADE
+
+statement ok
+ALTER TABLE sr4 ADD COLUMN p int REFERENCES sr4, ADD PRIMARY KEY (a)
+
+statement ok
+ALTER TABLE sr5 ADD COLUMN p int REFERENCES sr5 (b) ON DELETE CASCADE, ADD CONSTRAINT u5 UNIQUE (b)
+
+statement ok
+ALTER TABLE sr6 ADD COLUMN p int REFERENCES sr6 (k), ADD COLUMN k int UNIQUE, DROP COLUMN b
+
+query
+SELECT conrelid::regclass::text, conname::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text ~ '^sr[0-9]$' ORDER BY 1, 2
+----
+conrelid:text | conname:text | pg_get_constraintdef:text
+sr1 | sr1_a_not_null | NOT NULL a
+sr1 | sr1_p_fkey | FOREIGN KEY (p) REFERENCES sr1(a)
+sr1 | sr1_pkey | PRIMARY KEY (a)
+sr2 | sr2_a_not_null | NOT NULL a
+sr2 | sr2_p_fkey | FOREIGN KEY (p) REFERENCES sr2(a)
+sr2 | sr2_pkey | PRIMARY KEY (a)
+sr3 | sr3_p_fkey | FOREIGN KEY (p) REFERENCES sr3(b) ON DELETE CASCADE
+sr3 | u | UNIQUE (b)
+sr4 | sr4_a_not_null | NOT NULL a
+sr4 | sr4_p_fkey | FOREIGN KEY (p) REFERENCES sr4(a)
+sr4 | sr4_pkey | PRIMARY KEY (a)
+sr5 | sr5_p_fkey | FOREIGN KEY (p) REFERENCES sr5(b) ON DELETE CASCADE
+sr5 | u5 | UNIQUE (b)
+sr6 | sr6_k_key | UNIQUE (k)
+sr6 | sr6_p_fkey | FOREIGN KEY (p) REFERENCES sr6(k)
+
+# An existing column skipped by IF NOT EXISTS gets no foreign key; a dropped one does.
+
+statement ok
+ALTER TABLE sr1 ADD COLUMN IF NOT EXISTS b int REFERENCES sr1
+
+statement ok
+ALTER TABLE sr2 DROP COLUMN b, ADD COLUMN IF NOT EXISTS b int REFERENCES sr2
+
+query
+SELECT conrelid::regclass::text, conname::text FROM pg_constraint WHERE contype = 'f' AND conrelid IN ('sr1'::regclass, 'sr2'::regclass) ORDER BY 1, 2
+----
+conrelid:text | conname:text
+sr1 | sr1_p_fkey
+sr2 | sr2_b_fkey
+sr2 | sr2_p_fkey
+
+statement error 42804 foreign key constraint "sr1_q_fkey" cannot be implemented
+ALTER TABLE sr1 ADD COLUMN q text REFERENCES sr1
+
+# Rows are checked after all actions: duplicate keys first, then NOT NULL and CHECK row by row, then foreign keys.
+
+statement ok
+CREATE TABLE rc (a int, b int); INSERT INTO rc VALUES (1, NULL), (1, 2)
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD UNIQUE (a), ADD CONSTRAINT nn NOT NULL b
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD CONSTRAINT nn NOT NULL b, ADD UNIQUE (a)
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD UNIQUE (a), ADD COLUMN c int NOT NULL
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD COLUMN c int NOT NULL, ADD UNIQUE (a)
+
+statement error 23505 could not create unique index "rc_pkey"
+ALTER TABLE rc ADD PRIMARY KEY (a), ADD CONSTRAINT nn NOT NULL b
+
+statement error 23505 could not create unique index "rc_pkey"
+ALTER TABLE rc ADD CONSTRAINT nn NOT NULL b, ADD PRIMARY KEY (a)
+
+statement error 23505 could not create unique index "rc_pkey"
+ALTER TABLE rc ADD PRIMARY KEY (a), ADD COLUMN c int NOT NULL
+
+statement error 23505 could not create unique index "rc_pkey"
+ALTER TABLE rc ADD COLUMN c int NOT NULL, ADD PRIMARY KEY (a)
+
+statement error 23P01 could not create exclusion constraint "rc_a_excl"
+ALTER TABLE rc ADD EXCLUDE (a WITH =), ADD CONSTRAINT nn NOT NULL b
+
+statement error 23P01 could not create exclusion constraint "rc_a_excl"
+ALTER TABLE rc ADD CONSTRAINT nn NOT NULL b, ADD EXCLUDE (a WITH =)
+
+statement error 23P01 could not create exclusion constraint "rc_a_excl"
+ALTER TABLE rc ADD EXCLUDE (a WITH =), ADD COLUMN c int NOT NULL
+
+statement error 23P01 could not create exclusion constraint "rc_a_excl"
+ALTER TABLE rc ADD COLUMN c int NOT NULL, ADD EXCLUDE (a WITH =)
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD UNIQUE (a), ADD UNIQUE (nope)
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD UNIQUE (a), ADD COLUMN c int GENERATED ALWAYS AS (b) VIRTUAL NOT NULL
+
+statement error 23505 could not create unique index "rc_c_key"
+ALTER TABLE rc ADD COLUMN c int DEFAULT 1 UNIQUE
+
+statement error 23514 check constraint "rc_c_check" of relation "rc" is violated by some row
+ALTER TABLE rc ADD COLUMN c int DEFAULT 1 CHECK (c > 1)
+
+statement error 23503 insert or update on table "rc" violates foreign key constraint "rc_c_fkey"
+ALTER TABLE rc ADD COLUMN c int DEFAULT 1 REFERENCES sr1
+
+# A rewritten table's indexes are built after the rows are checked.
+
+statement error 23502 column "b" of relation "rc" contains null values
+ALTER TABLE rc ADD UNIQUE (a), ALTER a TYPE bigint, ALTER b SET NOT NULL
+
+statement error 23502 column "b" of relation "rc" contains null values
+ALTER TABLE rc ADD UNIQUE (a), ADD COLUMN c serial, ALTER b SET NOT NULL
+
+statement error 23505 could not create unique index "rc_a_key"
+ALTER TABLE rc ADD UNIQUE (a), ADD COLUMN c timestamptz DEFAULT now(), ALTER b SET NOT NULL
+
+statement ok
+CREATE TABLE rows (a int, b int); INSERT INTO rows VALUES (1, -1), (NULL, 1)
+
+statement error 23514 check constraint "rows_b_check" of relation "rows" is violated by some row
+ALTER TABLE rows ALTER a SET NOT NULL, ADD CHECK (b > 0)
+
+statement ok
+CREATE TABLE idn (b int, d int NOT NULL DEFAULT 0); INSERT INTO idn VALUES (NULL)
+
+statement error 55000 column "d" of relation "idn" already has a default value
+ALTER TABLE idn ALTER d ADD GENERATED ALWAYS AS IDENTITY, ALTER b SET NOT NULL
+
+# SET NOT NULL runs before a named NOT NULL constraint, which is then a second one.
+
+statement ok
+CREATE TABLE nn2 (a int, b int)
+
+statement error 55000 cannot create not-null constraint "nn" on column "b" of table "nn2"
+ALTER TABLE nn2 ALTER b SET NOT NULL, ADD CONSTRAINT nn NOT NULL b
+
+statement error 55000 cannot create not-null constraint "nn" on column "b" of table "nn2"
+ALTER TABLE nn2 ADD CONSTRAINT nn NOT NULL b, ALTER b SET NOT NULL
+
+# Children are checked after their parent, and after every index is built.
+
+statement ok
+CREATE TABLE par (a int, b int); CREATE TABLE chi () INHERITS (par); INSERT INTO chi VALUES (1, NULL); INSERT INTO par VALUES (1, -1), (1, 1)
+
+statement error 23505 could not create unique index "par_a_key"
+ALTER TABLE par ALTER b SET NOT NULL, ADD UNIQUE (a)
+
+statement error 23514 check constraint "par_b_check" of relation "par" is violated by some row
+ALTER TABLE par ALTER b SET NOT NULL, ADD CHECK (b > 0)

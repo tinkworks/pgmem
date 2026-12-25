@@ -1159,7 +1159,6 @@ fn add_column_action(
     mut def: TableDef,
     if_not_exists: bool,
     column: &ir::ColumnDef,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
@@ -1258,12 +1257,6 @@ fn add_column_action(
             col.missing = v;
         }
     }
-    if col.not_null && col.missing.is_null() && has_rows && !needs_rewrite {
-        return Err(SqlError::new(
-            code::NOT_NULL_VIOLATION,
-            format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
-        ));
-    }
     if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
         def.has_toast_relation = true;
     }
@@ -1285,8 +1278,13 @@ fn add_column_action(
         };
         add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
     }
-    let validate =
-        if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
+    let validate = if needs_rewrite {
+        Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
+    } else if def.columns[slot].not_null {
+        Validation::NotNull(slot)
+    } else {
+        Validation::None
+    };
     Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
 }
 
@@ -1294,7 +1292,6 @@ pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
     action: &ir::AlterTableAction,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
@@ -1308,9 +1305,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::RelOptions { .. } => {
             Err(SqlError::internal("ATTACH / DETACH PARTITION, [NO] INHERIT and SET / RESET are applied by the executor"))
         }
-        ir::AlterTableAction::AddColumn { if_not_exists, column } => {
-            add_column_action(b, table, def, *if_not_exists, column, has_rows, state)
-        }
+        ir::AlterTableAction::AddColumn { if_not_exists, column } => add_column_action(b, table, def, *if_not_exists, column, state),
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
             let Some(slot) = def.column_index(name) else {
                 if *if_exists {
@@ -1892,6 +1887,19 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
         }
     }
     Ok(())
+}
+
+/// Whether a default calls a volatile function (`contain_volatile_functions`).
+pub(crate) fn expr_is_volatile(catalog: &Catalog, e: &ir::Expr) -> bool {
+    let mut volatile = false;
+    e.walk(&mut |e| {
+        if let ir::Expr::Function(f) = e {
+            let name = f.name.base();
+            volatile |= crate::catalog_views::builtin_function_volatile(name)
+                || catalog.functions().any(|def| def.name == name && def.volatility == 'v');
+        }
+    });
+    volatile
 }
 
 /// True for literal-only expressions (no function calls), which can serve as fast defaults.

@@ -175,6 +175,11 @@ pub fn builtin_function_immutable(name: &str) -> bool {
     builtin_procs().iter().any(|p| p.name == name) && !nonimmutable.contains(name)
 }
 
+/// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
+pub fn builtin_function_volatile(name: &str) -> bool {
+    PG_PROC_NONIMMUTABLE_DATA.lines().filter_map(|l| l.split_once('\t')).any(|(n, volatility)| n == name && volatility.contains('v'))
+}
+
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,
 /// `typname`, `format_type(oid, NULL)`), for the types pgmem does not model.
 const PG_TYPE_NAMES: &str = include_str!("pg_type_names.tsv");

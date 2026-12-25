@@ -572,7 +572,7 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                     // on the parent before checking ownership of the children it recurses into.
                     let b = crate::bind::Binder::new(ck.catalog, &[]);
                     let state = crate::eval::StatementState::default();
-                    crate::bind::bind_alter_table(&b, table, action, false, &state)?;
+                    crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }
                 check_owned_children(ck, table.oid, action)?;
             }

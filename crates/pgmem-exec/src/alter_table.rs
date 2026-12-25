@@ -4,11 +4,13 @@
 
 use crate::catalog_views::index_column_names;
 use crate::eval::StatementState;
+use crate::row_checks::RowChecks;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, IndexDef, QualName, Relation};
 use pgmem_ir::{self as ir, AlterTableAction as A, ObjectType, StatisticsColumn, TableConstraintKind as K};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
+use std::borrow::Cow;
 
 pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let tag = crate::reloptions::alter_tag(at.object);
@@ -34,23 +36,14 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     for action in &at.actions {
         kind.check(rel.name(), action)?;
     }
-    let mut actions: Vec<&A> = at.actions.iter().collect();
-    actions.sort_by_key(|a| pass(a));
     let mut notices = Vec::new();
     match &rel {
         Relation::Table(t) => {
-            let mut current = t.qualified();
-            for action in actions {
-                // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
-                let owned = matches!(action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
-                let table = current.clone();
-                current = crate::inherit::alter(txn, &current, action, at.only, env, state)?;
-                if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, action) {
-                    crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, &mut notices)?;
-                }
-            }
+            alter_columns(at, t.qualified(), txn, env, state, &mut notices)?;
         }
         _ => {
+            let mut actions: Vec<&A> = at.actions.iter().collect();
+            actions.sort_by_key(|a| pass(a));
             for action in actions {
                 match (action, &rel) {
                     (A::RelOptions { reset, options }, _) => {
@@ -192,14 +185,84 @@ fn action_name(action: &A) -> &'static str {
     }
 }
 
+/// Runs the actions on table `current` pass by pass, then checks the existing rows.
+fn alter_columns(
+    at: &ir::AlterTable,
+    mut current: QualName,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+    notices: &mut Vec<Notice>,
+) -> SqlResult<()> {
+    let mut passes: [Vec<Cow<A>>; PASSES] = Default::default();
+    for action in &at.actions {
+        passes[pass(action)].push(Cow::Borrowed(action));
+    }
+    *state.row_checks.borrow_mut() = Some(RowChecks::default());
+    for i in 0..PASSES {
+        if i == INDEXES {
+            build_indexes(txn, env, state)?;
+        }
+        for action in std::mem::take(&mut passes[i]) {
+            // A new column's REFERENCES can name a key that a later pass adds.
+            let (action, foreign_keys) = match &*action {
+                A::AddColumn { if_not_exists, column } => {
+                    let exists = txn.catalog().table_q(&current).is_some_and(|t| t.column_index(&column.name).is_some());
+                    let (column, foreign_keys) = split_references(column);
+                    let action = A::AddColumn { if_not_exists: *if_not_exists, column };
+                    (Cow::Owned(action), if exists { Vec::new() } else { foreign_keys })
+                }
+                _ => (action, Vec::new()),
+            };
+            passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
+            // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
+            let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
+            let table = current.clone();
+            current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
+            if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
+                crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices)?;
+            }
+            if i == INDEXES {
+                build_indexes(txn, env, state)?;
+            }
+        }
+    }
+    let checks = state.row_checks.borrow_mut().take().unwrap_or_default();
+    checks.finish(txn, env, state)
+}
+
+fn build_indexes(txn: &Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    state.row_checks.borrow_mut().as_mut().map_or(Ok(()), |checks| checks.build_indexes(txn, env, state))
+}
+
+/// A new column without its `REFERENCES`, and those as `ADD FOREIGN KEY` actions.
+fn split_references(column: &ir::ColumnDef) -> (ir::ColumnDef, Vec<A>) {
+    let mut column = column.clone();
+    let mut foreign_keys = Vec::new();
+    column.constraints.retain(|c| {
+        let ir::ColumnConstraintKind::References(references) = &c.kind else { return true };
+        foreign_keys.push(A::AddConstraint(ir::TableConstraint {
+            name: c.name.clone(),
+            kind: K::ForeignKey { columns: vec![column.name.clone()], references: references.clone() },
+            timing: c.timing,
+            reloptions: Vec::new(),
+            include: Vec::new(),
+        }));
+        false
+    });
+    (column, foreign_keys)
+}
+
+const PASSES: usize = 11;
+/// The pass of constraints with an index. Those written with a new column are built first.
+const INDEXES: usize = 6;
+/// The pass of the foreign keys written with a new column, ahead of the other constraints.
+const INLINE_REFERENCES: usize = 8;
+
 /// The pass an action runs in (`AlterTablePass`): whatever their order in the statement, drops
-/// come first, then type changes, new columns, constraints, and the attribute actions last.
-///
-/// PostgreSQL builds indexes while it runs the actions, scans the rows for NOT NULL and then CHECK
-/// once all have run, and checks foreign keys after that. pgmem checks the rows in each action, so
-/// the constraints are ordered by when PostgreSQL would report the rows that break them. A NOT NULL
-/// constraint still comes before a primary key, which would otherwise add its own.
-fn pass(action: &A) -> u8 {
+/// come first, then type changes, new columns, constraints, and the attribute actions last. The
+/// rows are checked after all of them (`row_checks`).
+fn pass(action: &A) -> usize {
     match action {
         A::DropColumn { .. }
         | A::DropDefault { .. }
@@ -210,14 +273,13 @@ fn pass(action: &A) -> u8 {
         A::AlterType { .. } => 1,
         A::AddColumn { .. } => 2,
         A::SetExpression { .. } => 3,
+        A::SetNotNull { .. } => 4,
         A::AddConstraint(c) => match c.kind {
-            K::NotNull(_) => 4,
-            K::Check(_) => 7,
-            K::ForeignKey { .. } => 8,
-            _ => 5,
+            K::NotNull(_) => 5,
+            K::Check(_) | K::ForeignKey { .. } => 9,
+            _ => INDEXES,
         },
-        A::SetNotNull { .. } => 6,
-        A::SetDefault { .. } | A::AddIdentity { .. } => 9,
+        A::SetDefault { .. } | A::AddIdentity { .. } => 7,
         _ => 10,
     }
 }

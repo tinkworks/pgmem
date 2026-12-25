@@ -45,6 +45,7 @@ mod reindex;
 mod reloptions;
 pub mod rls;
 pub mod roles;
+mod row_checks;
 mod rowtype_deps;
 pub mod run;
 pub mod sequences;
