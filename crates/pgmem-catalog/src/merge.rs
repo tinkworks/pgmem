@@ -178,7 +178,8 @@ fn builtin_type(ty: &Type) -> bool {
         | Type::Cidr
         | Type::MacAddr
         | Type::MacAddr8 => true,
-        Type::Array(t) | Type::Range(t) | Type::Multirange(t) => builtin_type(t),
+        Type::Array(t) => builtin_type(t),
+        Type::Range(o) | Type::Multirange(o) => pgmem_types::range::entry(*o).is_some(),
         Type::Unknown
         // Names roles.
         | Type::AclItem

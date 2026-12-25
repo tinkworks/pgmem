@@ -48,7 +48,7 @@ fn rowtype_relation(catalog: &Catalog, type_oid: Oid) -> Option<(Oid, bool)> {
 fn type_oid(catalog: &Catalog, ty: &Type) -> Oid {
     match ty {
         Type::Array(e) => match e.as_ref() {
-            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => match catalog.type_by_oid(*o) {
+            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => match catalog.type_by_oid(*o) {
                 Some(t) => t.array_oid,
                 None if let Some((rel, false)) = rowtype_relid(*o) => rowtype_array_oid(rel),
                 None => ty.oid(),
@@ -669,6 +669,16 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     }
                 }
             }
+            TypeDefKind::Range { subtype, subdiff, .. } => {
+                let sub = type_oid(catalog, subtype);
+                if user_type(sub) {
+                    d.add(me, Addr(TYPE_CLASS_OID, sub, 0), 'n');
+                }
+                if let Some(pgmem_catalog::SubtypeDiff::User(f)) = subdiff {
+                    d.add(me, Addr(PROC_CLASS_OID, *f, 0), 'n');
+                }
+            }
+            TypeDefKind::Multirange { range, .. } => d.add(me, Addr(TYPE_CLASS_OID, *range, 0), 'i'),
             TypeDefKind::Enum { .. } => {}
         }
     }
@@ -681,6 +691,9 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&f.schema));
         if f.language == "plpgsql" {
             d.add(me, Addr(LANGUAGE_CLASS_OID, PLPGSQL_LANGUAGE_OID, 0), 'n');
+        }
+        if let Some(t) = catalog.range_constructor(f.oid) {
+            d.add(me, Addr(TYPE_CLASS_OID, type_oid(catalog, &t), 0), 'i');
         }
         let mut types: Vec<Oid> = Vec::new();
         match &f.ret {
@@ -711,6 +724,14 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 d.add(me, Addr(EXTENSION_CLASS_OID, ext, 0), 'x');
             }
         }
+    }
+    // The cast from a range type to its multirange type goes with either.
+    for c in catalog.casts() {
+        let Some(f) = c.function.filter(|f| catalog.range_constructor(*f).is_some()) else { continue };
+        let me = Addr(CAST_CLASS_OID, c.oid, 0);
+        d.add(me, Addr(TYPE_CLASS_OID, type_oid(catalog, &c.source), 0), 'i');
+        d.add(me, Addr(TYPE_CLASS_OID, type_oid(catalog, &c.target), 0), 'i');
+        d.add(me, Addr(PROC_CLASS_OID, f, 0), 'i');
     }
     for tr in catalog.triggers() {
         let me = Addr(TRIGGER_CLASS_OID, tr.oid, 0);

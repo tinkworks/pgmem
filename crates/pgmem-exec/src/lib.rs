@@ -38,6 +38,7 @@ pub mod plan;
 pub mod plpgsql;
 pub mod portal;
 mod privilege_uses;
+mod rangeddl;
 pub mod reg;
 mod reindex;
 mod reloptions;

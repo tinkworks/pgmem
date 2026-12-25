@@ -77,8 +77,7 @@ impl Checker<'_> {
     }
 
     /// COMMENT ON / DROP / CREATE CAST: the owner of the source or target type. Builtin types
-    /// (and types created by the bootstrap superuser) have no recorded owner; only a superuser
-    /// owns them (and superusers bypass these checks).
+    /// have no recorded owner; only a superuser owns them (and superusers bypass these checks).
     fn owns_cast_type(&self, ty: &pgmem_types::Type) -> bool {
         self.catalog.owner(ty.oid()).is_some_and(|owner| self.owns(owner))
     }
@@ -313,6 +312,10 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             match &ct.kind {
                 ir::CreateTypeKind::Enum(_) => Ok(()),
                 ir::CreateTypeKind::Composite(fields) => fields.iter().try_for_each(|(_, t, _)| ck.type_privilege(t)),
+                ir::CreateTypeKind::Range(attributes) => attributes.iter().try_for_each(|(name, a)| match a {
+                    ir::RangeAttribute::Type(t) if name == "subtype" => ck.type_privilege(t),
+                    _ => Ok(()),
+                }),
             }
         }
         Statement::CreateDomain(cd) => {

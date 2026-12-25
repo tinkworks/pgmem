@@ -128,7 +128,10 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         // Domain input is the base type's; the executor checks the constraints.
         Type::Domain(_) => decode(s, &ty.base()),
         Type::Record => Err(SqlError::feature_not_supported("input of anonymous composite types is not implemented")),
-        Type::Range(sub) => crate::range::parse(s, sub, &|b| decode(b, sub)).map(|r| Value::Range(Box::new(r))),
+        Type::Range(o) => {
+            let sub = crate::range::subtype(*o);
+            crate::range::parse(s, *o, &|b| decode(b, &sub)).map(|r| Value::Range(Box::new(r)))
+        }
         Type::Bit | Type::VarBit => crate::netbits::parse_bits(s).map(Value::Bit),
         Type::CiText => Ok(Value::CiText(s.to_owned())),
         Type::HStore => crate::hstore::parse(s).map(Value::HStore),
@@ -136,16 +139,19 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Inet | Type::Cidr => crate::netbits::parse_inet(s, *ty == Type::Cidr).map(|(ip, b)| Value::Inet(ip, b)),
         Type::MacAddr => crate::netbits::parse_mac(s, 6).map(Value::MacAddr),
         Type::MacAddr8 => crate::netbits::parse_mac(s, 8).map(Value::MacAddr),
-        Type::Multirange(sub) => crate::range::parse_multi(s, sub, &|b| decode(b, sub)).map(|rs| Value::Multirange((**sub).clone(), rs)),
+        Type::Multirange(o) => {
+            let sub = crate::range::subtype(*o);
+            crate::range::parse_multi(s, crate::range::range_of(*o), &|b| decode(b, &sub)).map(|rs| Value::Multirange(*o, rs))
+        }
     }
 }
 
 /// The subtype a range value's bounds print as.
 fn range_subtype(ty: &Type, v: &Value) -> Type {
     match ty {
-        Type::Range(s) | Type::Multirange(s) => (**s).clone(),
+        Type::Range(o) | Type::Multirange(o) => crate::range::subtype(*o),
         _ => match v.natural_type() {
-            Type::Range(s) | Type::Multirange(s) => *s,
+            Type::Range(o) | Type::Multirange(o) => crate::range::subtype(o),
             _ => Type::Text,
         },
     }

@@ -474,7 +474,12 @@ impl Catalog {
         self.owners.get(&oid).map(String::as_str)
     }
 
+    /// Sets an object's owner; a multirange type has its range type's.
     pub fn set_owner(&mut self, oid: Oid, owner: Option<&str>) {
+        if let Some(crate::TypeDefKind::Range { multirange, .. }) = self.type_by_oid(oid).map(|t| &t.kind) {
+            let multirange = *multirange;
+            self.set_owner(multirange, owner);
+        }
         match owner {
             Some(o) => {
                 self.owners.insert(oid, o.to_owned());
