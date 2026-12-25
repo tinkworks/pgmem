@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist; like the others, they do not change how text compares.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
@@ -24,6 +25,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - Partition pruning no longer folds casts that depend on settings (`text::date`, `date::text`), so such a condition locks every partition, as in PostgreSQL (#142).
 - Partition pruning takes a typed literal (`k = date '2024-01-05'`) for the constant it is; it locked and showed every partition. `k <> ALL ('{NULL}')` and `NOT IN` with a NULL lock every partition of a range or hash level, as in PostgreSQL (#142).
+- Type modifiers and defaults (#298):
+  - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. `json_populate_record` and `json_to_record` refuse such a string for a plain `varchar(3)` too, instead of cutting it. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
+  - `format_type` prints the length of `bit(n)` and `bit varying(n)`, and deparsed casts keep the precision of date and time types.
+  - `CREATE DOMAIN d AS varchar(3) DEFAULT 'abcdef'` is accepted, as `ALTER DOMAIN ... SET DEFAULT` was: the length is checked when the default is used. An `interval(p)` default is stored rounded to its precision.
+  - `attcollation` of a `citext` column, and of an array of a domain over text, is that of the element type; it was 0.
+- The system catalogs describe the built-in objects as PostgreSQL 18 does (#292):
+  - `pg_proc` lists the built-in functions, with their arguments, defaults and attributes. It had only the user's. `pg_get_function_arguments`, `pg_get_function_identity_arguments` and `pg_get_function_result` answer for them.
+  - `pg_attribute` has the columns of the system tables and views, and `information_schema.parameters` has all of its own. There and in `information_schema.routines`, an array of a user type is in that type's schema, and a parameter of a domain type is `USER-DEFINED`.
+  - `pg_type` has every built-in type, among them the pseudo-types, `box`, `tsvector` and `pg_lsn`, and the domains of `information_schema`.
+  - `pg_depend` records that a cast depends on its source type, target type and function.
+  - `pg_identify_object` and `pg_identify_object_as_address` return one record, so `(pg_identify_object(...)).type` works, also in `WHERE` and in aggregates. They were set-returning functions. An aggregate is identified as `aggregate`.
+- Sequences keep their state as PostgreSQL does (#292): `ALTER SEQUENCE ... START n` on a sequence that was never used no longer changes the next value, a rolled back `ALTER SEQUENCE` takes back the values drawn after it, and `log_cnt` is counted. It was always 0.
 - `MERGE` and DML on partitions follow PostgreSQL more closely (#224):
   - `MERGE` works on views: automatically updatable ones, with their `WHERE`, renamed and computed columns, `CHECK OPTION`, privileges and policies, and ones with `INSTEAD OF` triggers for every action. It failed with "cannot modify view".
   - `MERGE ... RETURNING *` lists the source's columns before the target's.

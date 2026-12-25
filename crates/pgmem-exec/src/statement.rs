@@ -94,7 +94,8 @@ fn run_with(
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns }
+                let collations = cols.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
             }
             ir::SetExpr::Dml(inner) => {
                 if leading_with(inner).is_some() {
@@ -107,7 +108,8 @@ fn run_with(
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
                 state.ctes.borrow_mut().insert(id, Rc::new(r.rows));
-                CteBinding { name: cte.name.clone(), id, columns, no_returning: !r.returns_rows }
+                let collations = r.columns.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: !r.returns_rows }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
@@ -152,7 +154,8 @@ pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> Sql
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns }
+                let collations = cols.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
             }
             _ => binder.bind_cte(cte, with.recursive, &ctx)?.1,
         };

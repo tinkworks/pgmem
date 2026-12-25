@@ -610,6 +610,12 @@ pub fn sequence_last_value(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Int8(ctx.txn.database().sequence_state(&seq).0))
 }
 
+/// `SELECT log_cnt FROM seq`.
+pub fn sequence_log_count(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let seq = sequence_by_oid(ctx, &a[0])?;
+    Ok(Value::Int8(ctx.txn.database().sequence_log_count(&seq)))
+}
+
 /// `SELECT is_called FROM seq`.
 pub fn sequence_is_called(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let seq = sequence_by_oid(ctx, &a[0])?;

@@ -43,3 +43,21 @@ fn array_bigint_literal() {
     let ids: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
     assert_eq!(ids, vec![2, 4]);
 }
+
+/// Bound and copied arrays take the column's type modifier, which RowDescription and
+/// `pg_attribute` show.
+#[test]
+fn array_elements_take_the_columns_typmod() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE tm (v varchar(3)[], n numeric(10,2)[])").expect("create");
+    c.execute("INSERT INTO tm (v) VALUES ($1)", &[&vec!["ab", "c  \u{20}"]]).expect("insert");
+    let v: Vec<String> = c.query_one("SELECT v FROM tm", &[]).expect("query").get(0);
+    assert_eq!(v, ["ab", "c  "]);
+    let e = c.execute("INSERT INTO tm (v) VALUES ($1)", &[&vec!["abcd"]]).expect_err("too long");
+    assert_eq!(e.code().map(postgres::error::SqlState::code), Some("22001"));
+    let mut w = c.copy_in("COPY tm (n) FROM STDIN").expect("copy");
+    std::io::Write::write_all(&mut w, b"{1.239,NULL,5}\n").expect("write");
+    w.finish().expect("finish");
+    let n: String = c.query_one("SELECT n::text FROM tm WHERE n IS NOT NULL", &[]).expect("query").get(0);
+    assert_eq!(n, "{1.24,NULL,5.00}");
+}

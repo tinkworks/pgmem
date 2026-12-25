@@ -1,0 +1,132 @@
+# pg_identify_object and pg_identify_object_as_address return a record, not a set (#292), and
+# pg_depend has the dependencies of casts.
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TYPE pt AS (x int)
+
+query
+SELECT (pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0)).type, (pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0)).identity
+----
+type:text | identity:text
+type | public.mood
+
+query
+SELECT (pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0)).*
+----
+type:text | schema:text | name:text | identity:text
+type | public | mood | public.mood
+
+query
+SELECT pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0), pg_identify_object_as_address('pg_type'::regclass, 'mood'::regtype, 0), pg_typeof(pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0))
+----
+pg_identify_object:record | pg_identify_object_as_address:record | pg_typeof:regtype
+(type,public,mood,public.mood) | (type,{public.mood},{}) | record
+
+query
+SELECT (pg_identify_object(NULL, 1, 0)).type IS NULL, pg_identify_object(NULL, 1, 0) IS NULL
+----
+?column?:bool | ?column?:bool
+t | t
+
+query
+SELECT * FROM pg_identify_object(NULL, 1, 0)
+----
+type:text | schema:text | name:text | identity:text
+NULL | NULL | NULL | NULL
+
+query
+SELECT * FROM pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0) WITH ORDINALITY
+----
+type:text | schema:text | name:text | identity:text | ordinality:int8
+type | public | mood | public.mood | 1
+
+query
+SELECT x.a, x.b, x.identity FROM pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0) AS x(a, b)
+----
+a:text | b:text | identity:text
+type | public | public.mood
+
+query
+SELECT i, row_to_json(i) FROM pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0) i
+----
+i:record | row_to_json:json
+(type,public,mood,public.mood) | {"type":"type","schema":"public","name":"mood","identity":"public.mood"}
+
+statement error 42703 could not identify column "nope" in record data type
+SELECT (pg_identify_object('pg_type'::regclass, 'mood'::regtype, 0)).nope
+
+query
+SELECT string_agg((pg_identify_object('pg_type'::regclass, t.oid, 0)).identity, ',' ORDER BY t.oid) FROM pg_type t WHERE typname IN ('mood', 'pt', 'int4')
+----
+string_agg:text
+integer,public.mood,public.pt
+
+query
+SELECT count(pg_identify_object('pg_type'::regclass, t.oid, 0)) FROM pg_type t WHERE typname IN ('mood', 'pt')
+----
+count:int8
+2
+
+query
+SELECT typname FROM pg_type t WHERE (pg_identify_object('pg_type'::regclass, t.oid, 0)).identity LIKE '%.mood'
+----
+typname:name
+mood
+
+query
+SELECT typname, (pg_identify_object_as_address('pg_type'::regclass, t.oid, 0)).object_names FROM pg_type t WHERE typname IN ('mood', 'pt') ORDER BY (pg_identify_object('pg_type'::regclass, t.oid, 0)).identity
+----
+typname:name | object_names:_text
+mood | {public.mood}
+pt | {public.pt}
+
+statement ok
+CREATE FUNCTION mood_text(mood) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''x''::text'
+
+statement ok
+CREATE CAST (mood AS text) WITH FUNCTION mood_text(mood) AS ASSIGNMENT
+
+statement ok
+CREATE CAST (text AS mood) WITH INOUT
+
+statement ok
+CREATE CAST (pt AS mood) WITH INOUT
+
+statement ok
+CREATE CAST (int4 AS pt) WITH INOUT
+
+statement ok
+CREATE TYPE span AS RANGE (subtype = float8)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype FROM pg_depend WHERE classid = 'pg_cast'::regclass ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+cast from integer to pt | type pt | n
+cast from mood to text | function mood_text(mood) | n
+cast from mood to text | type mood | n
+cast from pt to mood | type mood | n
+cast from pt to mood | type pt | n
+cast from span to span_multirange | function span_multirange(span) | i
+cast from span to span_multirange | type span | i
+cast from span to span_multirange | type span_multirange | i
+cast from text to mood | type mood | n
+
+statement ok
+DROP CAST (mood AS text)
+
+statement ok
+DROP TYPE pt CASCADE
+
+query
+SELECT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype FROM pg_depend WHERE classid = 'pg_cast'::regclass ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+cast from span to span_multirange | function span_multirange(span) | i
+cast from span to span_multirange | type span | i
+cast from span to span_multirange | type span_multirange | i
+cast from text to mood | type mood | n
+
