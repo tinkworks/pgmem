@@ -94,6 +94,8 @@ pub struct Con<'a> {
     pub confkey: Vec<usize>,
     /// The index enforcing (or, for a foreign key, referenced by) the constraint.
     pub conindid: Oid,
+    /// The constraint of the partitioned parent this partition's one belongs to, or 0.
+    pub parent: Oid,
     pub on_update: char,
     pub on_delete: char,
     pub kind: Option<&'a ConstraintKind>,
@@ -264,6 +266,7 @@ impl<'a> Model<'a> {
             confrelid: 0,
             confkey: vec![],
             conindid: 0,
+            parent: 0,
             on_update: ' ',
             on_delete: ' ',
             kind: None,
@@ -282,6 +285,7 @@ impl<'a> Model<'a> {
             confrelid: 0,
             confkey: vec![],
             conindid: 0,
+            parent: self.catalog.constraint_parent(t, c).unwrap_or(0),
             on_update: ' ',
             on_delete: ' ',
             kind: Some(&c.kind),

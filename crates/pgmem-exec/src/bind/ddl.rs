@@ -191,7 +191,7 @@ fn merge_not_null_decl(col: &mut ColumnDef, name: Option<String>, no_inherit: bo
 
 /// Whether a constraint name is used anywhere in `schema`: `ChooseConstraintName` avoids
 /// every name in the schema's `pg_constraint` namespace, not just the relation's own.
-fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
+pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &str) -> bool {
     for t in catalog.tables() {
         if t.schema != schema {
             continue;
@@ -862,8 +862,10 @@ pub fn add_constraint(
             let ref_name = parent.name.clone();
             let ref_q = QualName::new(&parent.schema, &parent.name);
             let ref_cols = if references.columns.is_empty() {
-                parent.primary_key().map(<[usize]>::to_vec).ok_or_else(|| {
-                    SqlError::new(code::INVALID_FOREIGN_KEY, format!("there is no primary key for referenced table \"{ref_name}\""))
+                // Not that of a partitioned table with partitions that lack it.
+                let unusable = parent.indexes.iter().any(|i| i.primary && !i.valid);
+                parent.primary_key().filter(|_| !unusable).map(<[usize]>::to_vec).ok_or_else(|| {
+                    SqlError::new(code::UNDEFINED_OBJECT, format!("there is no primary key for referenced table \"{ref_name}\""))
                 })?
             } else {
                 references
@@ -896,7 +898,11 @@ pub fn add_constraint(
                 ));
             }
             let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &names, "fkey"));
+            let name = cname.unwrap_or_else(|| {
+                pgmem_catalog::choose_object_name(&tname, &names, "fkey", |n| {
+                    !used.iter().any(|u| u == n) && !constraint_name_in_schema(catalog, &schema, n)
+                })
+            });
             for (l, r) in local.iter().zip(&ref_cols) {
                 let (lt, rt) = (&table.columns[*l].ty, &parent.columns[*r].ty);
                 if crate::funcs::common_type(lt, rt).is_none() {
