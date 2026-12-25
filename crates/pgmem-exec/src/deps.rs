@@ -1,7 +1,7 @@
 //! What depends on a relation (Postgres' `pg_depend` for the cases pgmem models): views on
 //! the relations they read, column defaults on the sequences they draw from.
 
-use pgmem_catalog::{Catalog, Oid, QualName, ViewDef};
+use pgmem_catalog::{Catalog, Oid, QualName, SequenceDef, ViewDef};
 use pgmem_ir as ir;
 use std::sync::Arc;
 
@@ -34,6 +34,22 @@ pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDe
             if !out.iter().any(|x| x.oid == v.oid) {
                 frontier.push(v.oid);
                 out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// The views depending on the sequences `seqs`, which go with their owner, each with the DETAIL
+/// line that says so; those in `known` are left out.
+pub fn owned_sequence_views(catalog: &Catalog, seqs: &[Arc<SequenceDef>], known: &[Arc<ViewDef>]) -> Vec<(Arc<ViewDef>, String)> {
+    let mut out: Vec<(Arc<ViewDef>, String)> = Vec::new();
+    for s in seqs {
+        for v in dependent_views_transitive(catalog, s.oid) {
+            if !known.iter().chain(out.iter().map(|(v, _)| v)).any(|k| k.oid == v.oid) {
+                let on = crate::ddl::display_name(catalog, &QualName::new(&s.schema, &s.name));
+                let line = format!("view {} depends on sequence {on}", v.name);
+                out.push((v, line));
             }
         }
     }

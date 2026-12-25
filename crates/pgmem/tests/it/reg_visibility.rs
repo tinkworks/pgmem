@@ -467,3 +467,42 @@ fn deparsed_function_calls_are_qualified_by_visibility() {
     let off = shown("pg_catalog");
     assert_eq!(off[..4], ["public.f(1)", "app.f(1)", "lower('X'::text)", "CHECK ((app.f(a) > 0))"]);
 }
+
+#[test]
+fn an_exception_block_that_rolls_back_restores_the_names() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int)").expect("setup");
+    for (i, ddl) in ["DROP TABLE t", "ALTER TABLE t RENAME TO u"].iter().enumerate() {
+        c.batch_execute(&format!(
+            "CREATE FUNCTION g{i}() RETURNS text LANGUAGE plpgsql AS $$
+             DECLARE r regclass := 't'::regclass; s regclass; inside text;
+             BEGIN
+               BEGIN {ddl}; RAISE EXCEPTION 'undo'; EXCEPTION WHEN OTHERS THEN inside := r::text; END;
+               s := 't';
+               RETURN format('%s %s %s', inside, r, s);
+             END $$"
+        ))
+        .expect("function");
+        // Called from a query and from a statement of its own.
+        assert_eq!(one(&mut c, &format!("SELECT g{i}()")), "t t t", "{ddl}");
+        c.batch_execute(&format!("DO $$ BEGIN IF g{i}() <> 't t t' THEN RAISE EXCEPTION 'wrong name'; END IF; END $$")).expect(ddl);
+    }
+}
+
+#[test]
+fn a_view_naming_a_sequence_blocks_dropping_what_owns_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE o (id serial, id2 serial); CREATE VIEW v AS SELECT nextval('o_id_seq') AS n; CREATE VIEW v2 AS SELECT n FROM v;
+         CREATE VIEW w AS SELECT currval('o_id2_seq') AS n",
+    )
+    .expect("setup");
+    for sql in ["DROP TABLE o", "ALTER TABLE o DROP COLUMN id"] {
+        assert_eq!(c.batch_execute(sql).expect_err(sql).code().map(postgres::error::SqlState::code), Some("2BP01"), "{sql}");
+    }
+    let views = "SELECT string_agg(relname, ',' ORDER BY relname) FROM pg_class WHERE relname IN ('v', 'v2', 'w')";
+    c.batch_execute("ALTER TABLE o DROP COLUMN id CASCADE").expect("column");
+    assert_eq!(one(&mut c, views), "w");
+    c.batch_execute("DROP TABLE o CASCADE").expect("table");
+    assert_eq!(text_value(&mut c, views), None);
+}

@@ -90,15 +90,23 @@ pub fn names(catalog: Arc<Catalog>, user: String) -> RegNames {
     RegNames(Arc::new(SessionCatalog { catalog: Mutex::new(catalog), user }))
 }
 
+/// Runs `f` with the running statement's [`SessionCatalog`], if it is in a session.
+fn with_session<R>(f: impl FnOnce(&SessionCatalog) -> R) -> Option<R> {
+    let names = pgmem_types::context::reg_names()?;
+    let names: &dyn Any = &*names.0;
+    names.downcast_ref::<SessionCatalog>().map(f)
+}
+
+/// The catalog the `reg*` input and output functions of the running statement read. A
+/// subtransaction that rolls back gives it back to [`refresh_names`].
+pub fn names_catalog() -> Option<Arc<Catalog>> {
+    with_session(SessionCatalog::catalog)
+}
+
 /// Makes the `reg*` input and output functions of the running statement read `catalog`: a
-/// statement in a function body changed it.
+/// statement in a function body changed it, or its change was undone.
 pub fn refresh_names(catalog: Arc<Catalog>) {
-    if let Some(names) = pgmem_types::context::reg_names() {
-        let names: &dyn Any = &*names.0;
-        if let Some(session) = names.downcast_ref::<SessionCatalog>() {
-            *session.catalog.lock().unwrap_or_else(PoisonError::into_inner) = catalog;
-        }
-    }
+    with_session(|s| *s.catalog.lock().unwrap_or_else(PoisonError::into_inner) = catalog);
 }
 
 /// Splits a possibly qualified, possibly quoted name (`public."My Table"`) into folded parts.
