@@ -930,10 +930,10 @@ pub(crate) fn drop_one(
 
 /// The DETAIL lines of `DROP` refused because of the objects depending on type `oid` (named
 /// `name`): depth first through types over it, as `reportDependentObjects` lists them.
-/// Columns of the tables in `dropping` (dropped by the same statement) are left out.
+/// Columns and defaults of the tables in `dropping` (dropped by the same statement) are left out.
 pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], out: &mut Vec<String>) {
     for (dep, via) in dependents(cat, oid) {
-        if matches!(&dep, Dependent::Column { table, .. } if dropping.contains(table)) {
+        if matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if dropping.contains(table)) {
             continue;
         }
         let target = match via {
@@ -960,7 +960,7 @@ pub(crate) fn drop_dependents(
     state: &StatementState,
 ) -> SqlResult<()> {
     for (dep, _) in dependents(txn.catalog(), oid) {
-        if matches!(&dep, Dependent::Column { table, .. } if dropping.contains(table)) {
+        if matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if dropping.contains(table)) {
             continue;
         }
         dropped.push(dep.describe());

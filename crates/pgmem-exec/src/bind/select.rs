@@ -737,7 +737,11 @@ impl Binder<'_> {
                 Ok((bound.rel, Scope::from_cols(cols), correlated))
             }
             ir::TableRef::Function { call, alias, with_ordinality, .. } => {
-                self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)
+                let bound = self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)?;
+                if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                    items.insert(super::function_item_key(call), bound.1.cols.clone());
+                }
+                Ok(bound)
             }
             ir::TableRef::Join { left: l, right: r, kind, constraint, using_alias, alias } => {
                 let (rel, scope) = self.bind_join(l, r, *kind, constraint, using_alias.as_deref(), ctx, left)?;
@@ -888,16 +892,20 @@ impl Binder<'_> {
         let own_level = Level::new(Scope::default());
         let fctx = if left.cols.is_empty() { ctx.from_item(&[&own_level]) } else { ctx.from_item(&[&left_level, &own_level]) }
             .with_clause(Clause::FromFunction);
-        let bound = call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?;
+        let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         if let Some(kind) = crate::funcs::json::record_function(name) {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
         }
-        let (out_cols, targets, srf): (Vec<(String, Type)>, Vec<Type>, crate::plan::SrfFn) = if let Some((outs, targets, f)) =
-            crate::funcs::array::resolve_srf(name, &types)?
+        let (out_cols, targets, srf): (Vec<(String, Type)>, Vec<Type>, crate::plan::SrfFn) = if name == crate::funcs::array::EXPAND_ARRAY
+            && matches!(call.name.0.as_slice(), [s, _] if s == "information_schema")
+            && let Some((outs, targets)) = crate::funcs::array::expand_array_types(&types)
         {
+            let names = crate::funcs::array::EXPAND_ARRAY_COLUMNS.iter().map(|n| (*n).to_owned());
+            (names.zip(outs).collect(), targets, crate::funcs::array::expand_array)
+        } else if let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)? {
             let names: Vec<String> = match crate::funcs::array::srf_column_names(name) {
                 Some(cols) => cols.iter().map(|c| (*c).to_owned()).collect(),
                 None if outs.len() == 1 => vec![name.to_owned()],
@@ -923,22 +931,16 @@ impl Binder<'_> {
                 }
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
             }
+            if let [c] = cols.as_mut_slice() {
+                c.whole_item = true;
+            }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let srf = crate::plan::Srf { name: "user function", f: crate::functions::call_set };
             return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
         } else {
-            // A scalar function in FROM yields one row with one column.
-            let (e, t) = self.bind_expr(&ir::Expr::Function(Box::new(call.clone())), &fctx)?;
-            let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
-            let mut cols = vec![ScopeCol::new(Some(alias_name.clone()), name.to_owned(), t)];
-            if let Some(a) = alias {
-                apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-                if a.columns.is_empty() {
-                    cols[0].name = a.name.clone();
-                }
-            }
+            let (rel, scope) = self.bind_scalar_function_scan(call, alias, ordinality, &fctx)?;
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            return Ok((Rel::Values { rows: vec![vec![e]] }, Scope::from_cols(cols), correlated));
+            return Ok((rel, scope, correlated));
         };
         let args = bound
             .into_iter()
@@ -952,6 +954,7 @@ impl Binder<'_> {
             [(_, Type::Composite(oid))] if !pgmem_types::usertype::is_blessed(*oid) => crate::usertypes::composite_fields(*oid),
             _ => Vec::new(),
         };
+        let composite = out_cols.first().filter(|_| !ordinality && !fields.is_empty()).map(|(_, t)| t.clone());
         let mut cols: Vec<ScopeCol> = if fields.is_empty() {
             out_cols.into_iter().map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t)).collect()
         } else {
@@ -966,6 +969,8 @@ impl Binder<'_> {
         };
         if ordinality {
             cols.push(ScopeCol::new(Some(alias_name.clone()), "ordinality", Type::Int8));
+        } else if let [c] = cols.as_mut_slice() {
+            c.whole_item = fields.is_empty();
         }
         if let Some(a) = alias {
             // For single-column functions the alias also names the column.
@@ -981,9 +986,122 @@ impl Binder<'_> {
             if ordinality {
                 exprs.push(Expr::Col(1));
             }
+            if let Some(t) = composite {
+                exprs.push(row_or_nulls(&t, fields.len()));
+                cols.push(ScopeCol::whole_item(alias_name, t));
+            }
             rel = Rel::Project { input: Box::new(rel), exprs };
         }
         Ok((rel, Scope::from_cols(cols), correlated))
+    }
+
+    /// A scalar function in `FROM` yields one row: of one column, or of the fields of its
+    /// composite result.
+    fn bind_scalar_function_scan(
+        &self,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+        fctx: &Ctx,
+    ) -> SqlResult<(Rel, Scope)> {
+        let name = call.name.base();
+        let (e, t) = self.bind_expr(&ir::Expr::Function(Box::new(call.clone())), fctx)?;
+        let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
+        let outs = self.out_columns(&e);
+        let fields = match (&t, outs.len()) {
+            (Type::Composite(oid), _) if !pgmem_types::usertype::is_blessed(*oid) => {
+                crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty, f.typmod)).collect()
+            }
+            (_, 2..) => {
+                let name = |i: usize, n: &Option<String>| n.clone().unwrap_or_else(|| format!("column{}", i + 1));
+                outs.iter().enumerate().map(|(i, (n, ty))| (name(i, n), ty.clone(), -1)).collect()
+            }
+            _ => Vec::new(),
+        };
+        // One OUT parameter names the column, unless it has no name itself.
+        let out_name = outs.into_iter().next().and_then(|(n, _)| n);
+        let named = out_name.is_some();
+        // With ordinality, or several OUT parameters, the whole item is a record.
+        let composite = (!ordinality && !fields.is_empty() && t != Type::Record).then(|| t.clone());
+        let mut cols: Vec<ScopeCol> = if fields.is_empty() {
+            vec![ScopeCol::new(Some(alias_name.clone()), out_name.unwrap_or_else(|| name.to_owned()), t)]
+        } else {
+            let col = |(n, ty, typmod): &(String, Type, i32)| {
+                let mut c = ScopeCol::new(Some(alias_name.clone()), n.clone(), ty.clone());
+                c.typmod = *typmod;
+                c
+            };
+            fields.iter().map(col).collect()
+        };
+        if let Some(a) = alias
+            && a.columns.is_empty()
+            && fields.is_empty()
+            && !named
+        {
+            cols[0].name = a.name.clone();
+        }
+        cols[0].whole_item = !ordinality && fields.is_empty();
+        let mut row = vec![e];
+        if ordinality {
+            cols.push(ScopeCol::new(Some(alias_name), "ordinality", Type::Int8));
+            row.push(Expr::Const(Value::Int8(1)));
+        }
+        if let Some(a) = alias {
+            apply_column_aliases(&mut cols, &a.columns, &a.name)?;
+        }
+        let mut rel = Rel::Values { rows: vec![row] };
+        if !fields.is_empty() {
+            let mut exprs: Vec<Expr> = (0..fields.len()).map(|idx| Expr::Field { expr: Box::new(Expr::Col(0)), idx }).collect();
+            if ordinality {
+                exprs.push(Expr::Col(1));
+            }
+            if let Some(t) = composite {
+                exprs.push(row_or_nulls(&t, fields.len()));
+                cols.push(ScopeCol::whole_item(cols[0].qualifier.clone().unwrap_or_default(), t));
+            }
+            rel = Rel::Project { input: Box::new(rel), exprs };
+        }
+        Ok((rel, Scope::from_cols(cols)))
+    }
+
+    /// The scope columns of every function item of `q`, for the printer of view definitions.
+    pub(crate) fn function_items(self, q: &ir::Query) -> super::FunctionItems {
+        *self.function_items.borrow_mut() = Some(super::FunctionItems::new());
+        let top = Level::new(Scope::default());
+        // What was bound before an error counts: the printer has no use for the error.
+        let _ = self.bind_query(q, &Ctx::new(&top));
+        self.function_items.take().unwrap_or_default()
+    }
+
+    /// The scope columns of the function item `call` outside a whole query. `outer` holds the scopes of the enclosing queries,
+    /// outermost first, and `left` the items before it.
+    pub(crate) fn function_item_columns(
+        &self,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+        outer: Vec<Scope>,
+        left: &Scope,
+    ) -> SqlResult<Vec<ScopeCol>> {
+        let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
+        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
+        let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
+        Ok(scope.cols)
+    }
+
+    /// The OUT parameters (name, type) of the user function `e` calls.
+    fn out_columns(&self, e: &Expr) -> Vec<(Option<String>, Type)> {
+        let Expr::Call { func, args } = e else { return Vec::new() };
+        let def = match args.first() {
+            Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
+            _ => None,
+        };
+        let Some(def) = def else { return Vec::new() };
+        def.args
+            .iter()
+            .filter(|a| matches!(a.mode, pgmem_catalog::ArgMode::Out | pgmem_catalog::ArgMode::InOut))
+            .map(|a| (a.name.clone(), a.ty.clone()))
+            .collect()
     }
 
     /// `json(b)_populate_record(set)` / `json(b)_to_record(set)`: output columns come from the
@@ -1242,6 +1360,13 @@ impl Binder<'_> {
 enum OrderTarget {
     Output(usize),
     Expr(Expr),
+}
+
+/// The composite result (column 0) of a function item as the item's whole row: a row of NULLs
+/// where the function gave NULL, as in Postgres, which forms it from the item's columns.
+fn row_or_nulls(t: &Type, width: usize) -> Expr {
+    let Type::Composite(oid) = t else { return Expr::Col(0) };
+    Expr::Coalesce(vec![Expr::Col(0), Expr::Const(Value::Record(*oid, vec![Value::Null; width]))])
 }
 
 fn ordinal(e: &ir::Expr) -> Option<usize> {

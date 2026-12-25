@@ -356,7 +356,8 @@ impl Database {
     }
 
     /// `pg_cancel_backend` and a cancel request: ends the lock wait of backend `pid` with
-    /// `57014`, or its statement when that starts over ([`Txn::start_over`]). Returns whether
+    /// `57014`, or its statement when that starts over ([`Txn::start_over`]) or sleeps
+    /// ([`Txn::sleep`]). Returns whether
     /// `pid` is a backend of this database; any other has nothing to cancel (pgmem runs every
     /// other statement to completion).
     pub fn cancel_backend(&self, pid: i32) -> bool {
@@ -1063,6 +1064,16 @@ impl Txn {
         }
     }
 
+    /// The committed catalog the next statement will read ([`Txn::begin_statement`]): at READ
+    /// COMMITTED the newest one. `None` once the transaction has a catalog of its own.
+    pub fn next_shared_catalog(&self) -> Option<Arc<Catalog>> {
+        if self.catalog.is_some() {
+            return None;
+        }
+        let refreshes = self.cursor_read.is_none() && (!self.started || self.isolation == Isolation::ReadCommitted);
+        Some(if refreshes { Arc::clone(&self.db.current().catalog) } else { Arc::clone(&self.base.catalog) })
+    }
+
     /// A mutable catalog for DDL. The first call copies the visible catalog.
     pub fn catalog_mut(&mut self) -> &mut Catalog {
         self.settle();
@@ -1615,6 +1626,31 @@ impl Txn {
             return Ok(());
         };
         Err(SqlError::new(code::QUERY_CANCELED, message))
+    }
+
+    /// Blocks the session for `want`, or until a cancel request ends its statement (`57014`).
+    pub fn sleep(&self, want: std::time::Duration) -> SqlResult<()> {
+        /// How long a cancel request may go unseen.
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+        let started = std::time::Instant::now();
+        let cancelled = loop {
+            if self.db.waits.repeats(self.pid) {
+                break true;
+            }
+            let left = want.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break false;
+            }
+            std::thread::sleep(left.min(STEP));
+        };
+        // A statement that started over is still open to cancel requests: it ends that itself.
+        if !lock(&self.undone).started_over {
+            self.db.waits.statement_ended(self.pid);
+        }
+        if cancelled {
+            return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to user request"));
+        }
+        Ok(())
     }
 
     /// A number that moves when a commit changes the rows of `table`, but not when it only

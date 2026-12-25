@@ -248,7 +248,7 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
                         if rows.len() != 1 {
                             return Err(SqlError::syntax("syntax error at or near \",\""));
                         }
-                        let row = crate::expr::lower_exprs(rows.remove(0).content)?;
+                        let row = crate::expr::row_items(crate::expr::lower_exprs(rows.remove(0).content)?)?;
                         let default_values =
                             matches!(row.as_slice(), [pgmem_ir::Expr::Function(f)] if f.name.base() == MERGE_DEFAULT_VALUES);
                         (!default_values).then_some(row)

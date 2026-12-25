@@ -361,6 +361,15 @@ fn procedure_name(catalog: &Catalog, oid: u32) -> Option<String> {
     Some(format!("{name}({})", types.join(",")))
 }
 
+/// `FunctionIsVisible` for the function `oid`; `None` when there is none.
+pub fn function_visible(catalog: &Catalog, oid: u32) -> Option<bool> {
+    if let Some(f) = catalog.function_by_oid(oid) {
+        return Some(catalog.function_visible(f, &crate::catalog_views::builtin_function_exists));
+    }
+    let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
+    Some(builtin_visible(catalog, p.name, &p.args))
+}
+
 /// `FunctionIsVisible` for a pg_catalog function: no user function with the same signature
 /// sits in a schema searched before pg_catalog (which is first unless listed later).
 fn builtin_visible(catalog: &Catalog, name: &str, args: &[u32]) -> bool {

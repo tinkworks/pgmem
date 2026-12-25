@@ -136,7 +136,7 @@ impl QueuedWait {
 struct GraphState {
     edges: HashMap<i32, Edge>,
     queue: Vec<QueuedWait>,
-    /// The backends whose statement started a check or itself over, and whether a cancel
+    /// The backends whose statement started a check or itself over or sleeps, and whether a cancel
     /// request arrived since: it may come between two waits.
     repeating: HashMap<i32, bool>,
 }
@@ -305,7 +305,7 @@ impl WaitGraph {
         found
     }
 
-    /// `pid`'s statement starts a check or itself over: until [`WaitGraph::statement_ended`] a
+    /// `pid`'s statement starts a check or itself over, or sleeps: until [`WaitGraph::statement_ended`] a
     /// cancel request reaches it also while it does not wait. True when one has.
     pub(crate) fn repeats(&self, pid: i32) -> bool {
         *self.lock().repeating.entry(pid).or_insert(false)
