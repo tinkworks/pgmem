@@ -241,6 +241,12 @@ pub(crate) fn alter_identity(
             let seq = identity_sequence_of(txn, table, column);
             remove_identity(txn, table.oid, column)?;
             if let Some(seq) = seq {
+                let users = crate::deps::sequence_users(txn.catalog(), std::slice::from_ref(&seq), &[]);
+                if !users.is_empty() {
+                    let name = crate::deparse::relation_name(txn.catalog(), &seq.schema, &seq.name);
+                    let lines: Vec<String> = users.iter().map(|u| u.detail(txn.catalog())).collect();
+                    return Err(crate::ddl::dependents_error("sequence", &name, lines.join("\n")));
+                }
                 txn.catalog_mut().drop_sequence(&QualName::new(&seq.schema, &seq.name));
             }
         }
@@ -277,8 +283,8 @@ fn owner_column_exists(catalog: &pgmem_catalog::Catalog, s: &SequenceDef) -> boo
 
 /// After ALTER TABLE ... DROP COLUMN: drops the sequences in `before` whose owning column is gone
 /// (Postgres' auto dependency of an owned sequence on its column), including those of inheritance
-/// children and partitions the drop recursed into. Defaults elsewhere drawing from such a sequence
-/// block the drop (2BP01) unless CASCADE, which drops those defaults.
+/// children and partitions the drop recursed into. Defaults and views elsewhere drawing from such a
+/// sequence block the drop (2BP01) unless CASCADE, which drops them.
 pub(crate) fn drop_orphaned(
     txn: &mut Txn,
     before: &[Arc<SequenceDef>],
@@ -287,37 +293,22 @@ pub(crate) fn drop_orphaned(
     cascade: bool,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let gone: Vec<&Arc<SequenceDef>> =
-        before.iter().filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s)).collect();
-    let describe = |cat: &pgmem_catalog::Catalog, (t, slot): &(QualName, usize)| {
-        let col = cat.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
-        format!("default value for column {col} of table {}", crate::ddl::display_name(cat, t))
-    };
-    let mut users = Vec::new();
-    let mut lines = Vec::new();
-    for s in &gone {
-        let name = crate::ddl::display_name(txn.catalog(), &QualName::new(&s.schema, &s.name));
-        for d in crate::deps::defaults_using_sequence(txn.catalog(), s.oid) {
-            lines.push(format!("{} depends on sequence {name}", describe(txn.catalog(), &d)));
-            if !users.contains(&d) {
-                users.push(d);
-            }
-        }
-    }
-    if !users.is_empty() && !cascade {
-        let what = format!("{column} of table {}", crate::ddl::display_name(txn.catalog(), table));
-        return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
-    }
+    let gone: Vec<Arc<SequenceDef>> = before
+        .iter()
+        .filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s))
+        .cloned()
+        .collect();
+    let users = crate::deps::sequence_users(txn.catalog(), &gone, &[]);
     if !users.is_empty() {
-        let members: Vec<String> = users.iter().map(|d| describe(txn.catalog(), d)).collect();
-        notices.push(crate::ddl::cascade_notice(&members));
-    }
-    for d in &users {
-        if let Some(t) = txn.catalog().table_q(&d.0).cloned() {
-            let mut def = (*t).clone();
-            def.columns[d.1].default = None;
-            txn.catalog_mut().replace_table(&d.0, def);
+        if !cascade {
+            let on = crate::deparse::relation_name(txn.catalog(), &table.schema, &table.name);
+            let what = format!("{column} of table {on}");
+            let lines: Vec<String> = users.iter().map(|u| u.detail(txn.catalog())).collect();
+            return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
         }
+        let members: Vec<String> = users.iter().map(|u| u.describe(txn.catalog())).collect();
+        notices.push(crate::ddl::cascade_notice(&members));
+        users.iter().for_each(|u| u.drop(txn));
     }
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));

@@ -45,11 +45,15 @@ pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
-pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mut ir::Expr) {
+///
+/// `new` holds the sequences the statement creates, which the catalog lacks yet.
+pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, new: &[QualName], e: &mut ir::Expr) {
     let qualify = |s: &mut String| {
+        let quote = crate::funcs::string::quote_ident;
         if let Ok(Some(rel)) = crate::reg::relation_from_text(s, catalog) {
-            let quote = crate::funcs::string::quote_ident;
             *s = format!("{}.{}", quote(rel.schema()), quote(rel.name()));
+        } else if let Some(seq) = new_sequence(s, catalog, new) {
+            *s = format!("{}.{}", quote(&seq.schema), quote(&seq.name));
         }
     };
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
@@ -70,6 +74,18 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
         }
         _ => {}
     });
+}
+
+/// The sequence of `new` that `text` names, as a statement creating them would find it.
+pub(crate) fn new_sequence<'s>(text: &str, catalog: &Catalog, new: &'s [QualName]) -> Option<&'s QualName> {
+    match crate::reg::parse_qualified(text).ok()?.as_slice() {
+        [name] => {
+            let path = catalog.resolved_search_path();
+            new.iter().find(|s| s.name == *name && path.contains(&s.schema))
+        }
+        [schema, name] => new.iter().find(|s| s.name == *name && s.schema == *schema),
+        _ => None,
+    }
 }
 
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
@@ -128,6 +144,9 @@ pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> 
 fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
+    if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (&col.ty, e) {
+        b.check_regclass_constant(s)?;
+    }
     let (bound, t) = b.bind_expr(e, &ctx).map_err(|err| {
         if err.code == code::UNDEFINED_COLUMN {
             SqlError::feature_not_supported("cannot use column reference in DEFAULT expression").subject_of(&err)
@@ -316,9 +335,7 @@ pub fn bind_create_table(
                     saw_null = true;
                 }
                 ir::ColumnConstraintKind::Default(e) => {
-                    let mut e = e.clone();
-                    qualify_regclass_literals(catalog, &col.ty, &mut e);
-                    col.default = Some(e);
+                    col.default = Some(e.clone());
                 }
                 ir::ColumnConstraintKind::Generated { expr, kind } => {
                     let mut expr = expr.clone();
@@ -360,6 +377,14 @@ pub fn bind_create_table(
         }
         table.columns.push(col);
     }
+    // The columns' sequences are created before the table: any of its expressions can name them.
+    let new_sequences: Vec<QualName> = sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect();
+    for col in &mut table.columns {
+        if let Some(e) = &mut col.default {
+            qualify_regclass_literals(catalog, &col.ty, &new_sequences, e);
+        }
+    }
+    b.new_sequences.replace(new_sequences);
     // Table-level NOT NULL constraints (Postgres 18): merge them into the columns' NOT NULL
     // constraints before inheriting, as Postgres' MergeAttributes sees them as constraints.
     for con in &ct.constraints {
@@ -1462,7 +1487,7 @@ pub fn bind_alter_table(
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
             check_default_binds(b, &def.columns[slot], expr)?;
             let mut expr = expr.clone();
-            qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
+            qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &[], &mut expr);
             def.columns[slot].default = Some(expr);
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }

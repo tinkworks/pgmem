@@ -922,7 +922,7 @@ fn apply_column_options(
                 }
                 let mut e = e.clone();
                 let col = &table.columns[slot];
-                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &mut e);
+                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &[], &mut e);
                 crate::bind::ddl::check_default_binds(b, col, &e)?;
                 table.columns[slot].default = Some(e);
             }

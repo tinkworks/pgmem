@@ -215,6 +215,12 @@ fn alter_columns(
                 _ => (action, Vec::new()),
             };
             passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
+            if let A::DropColumn { name, if_exists: true, .. } = &*action
+                && txn.catalog().table_q(&current).is_some_and(|t| t.column_index(name).is_none())
+            {
+                let message = format!("column \"{name}\" of relation \"{}\" does not exist, skipping", current.name);
+                notices.push(Notice { severity: "NOTICE", code: "00000", message });
+            }
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
             let table = current.clone();

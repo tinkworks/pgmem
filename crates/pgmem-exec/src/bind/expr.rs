@@ -6,7 +6,7 @@ use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_fu
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
-use pgmem_types::{ErrorRef, Numeric, SqlError, SqlResult, Type, Value, code, text};
+use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text};
 
 pub type Bound = (Expr, Type);
 
@@ -521,7 +521,10 @@ impl Binder<'_> {
             }
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
-                if let Type::Reg(_) = t {
+                if let Type::Reg(kind) = t {
+                    if kind == RegKind::Class {
+                        self.check_regclass_constant(value)?;
+                    }
                     let e = Expr::Cast {
                         expr: Box::new(Expr::Const(Value::Text(value.clone()))),
                         to: t.clone(),
@@ -1108,6 +1111,9 @@ impl Binder<'_> {
         {
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
+        if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (&t, expr) {
+            self.check_regclass_constant(s)?;
+        }
         // ARRAY['a', 'b']::mood[]: the elements are of the element type.
         if let (Some(_), ir::Expr::Array(items), Type::Array(element)) = (&self.constant_types, expr, &t) {
             for item in items {
@@ -1139,6 +1145,9 @@ impl Binder<'_> {
                 return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
             }
         };
+        if let Some(sequence) = crate::deps::sequence_argument(f) {
+            self.check_regclass_constant(sequence)?;
+        }
         if name == "grouping" && f.name.0.len() == 1 {
             // Resolved against the GROUP BY when the query is aggregated.
             if matches!(ctx.clause, Clause::Where | Clause::GroupBy | Clause::JoinOn) {

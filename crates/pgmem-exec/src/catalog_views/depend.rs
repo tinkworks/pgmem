@@ -299,7 +299,7 @@ impl<'a> Analyzer<'a> {
             ir::Expr::Exists { query, .. } | ir::Expr::InSubquery { query, .. } => queries.push((**query).clone()),
             ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(q), .. } => queries.push((**q).clone()),
             ir::Expr::Function(call) => calls.push((**call).clone()),
-            ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), string_literal(expr).map(str::to_owned))),
+            ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), regclass_literal(expr).map(str::to_owned))),
             ir::Expr::TypedString { ty, value } => casts.push((ty.clone(), Some(value.clone()))),
             _ => {}
         });
@@ -345,8 +345,7 @@ impl<'a> Analyzer<'a> {
 
     /// The relation a regclass string constant names (`'public.s'`).
     fn relation_named(&self, s: &str) -> Option<Oid> {
-        let parts = ir::ObjectName(s.split('.').map(|p| p.trim_matches('"').to_owned()).collect());
-        self.catalog.find_relation(&parts).ok().flatten().map(|r| r.oid())
+        crate::reg::relation_from_text(s, self.catalog).ok().flatten().map(|r| r.oid())
     }
 
     fn call(&mut self, call: &ir::FunctionCall, levels: &[Vec<Item>]) {
@@ -358,10 +357,7 @@ impl<'a> Analyzer<'a> {
         for e in extra {
             self.expr(e, levels);
         }
-        if matches!(call.name.base(), "nextval" | "currval" | "setval")
-            && call.name.0.len() == 1
-            && let Some(rel) = call.args.first().and_then(string_literal).and_then(|l| self.relation_named(l))
-        {
+        if let Some(rel) = crate::deps::sequence_argument(call).and_then(|l| self.relation_named(l)) {
             push(&mut self.refs.rels, rel);
         }
         let n = call.args.len();
@@ -388,6 +384,17 @@ impl<'a> Analyzer<'a> {
 
 fn attnum(i: usize) -> i32 {
     i32::try_from(i + 1).unwrap_or(0)
+}
+
+/// The text of a string read as a `regclass` constant: a literal, or one cast to `regclass`
+/// (`'s'::text` is converted when it runs, so it names no relation yet).
+pub(crate) fn regclass_literal(e: &ir::Expr) -> Option<&str> {
+    match e {
+        ir::Expr::Literal(ir::Literal::String(s)) => Some(s),
+        ir::Expr::Cast { expr, ty } if ty.name == "regclass" && ty.array_dims == 0 => regclass_literal(expr),
+        ir::Expr::TypedString { ty, value } if ty.name == "regclass" && ty.array_dims == 0 => Some(value),
+        _ => None,
+    }
 }
 
 fn string_literal(e: &ir::Expr) -> Option<&str> {
@@ -442,6 +449,12 @@ fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs 
         a.query(q, &[]);
         a.refs
     })
+}
+
+/// The relations a view's query depends on: those it reads, and those its `regclass` constants
+/// (`nextval('s')`) name.
+pub(crate) fn query_relations(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Vec<Oid> {
+    query_refs(catalog, q, search_path).rels
 }
 
 /// What an expression over table `t`'s columns (a default, CHECK, index key) references.
