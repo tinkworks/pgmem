@@ -6,15 +6,23 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- User-defined range types (#116): `CREATE TYPE floatrange AS RANGE (subtype = float8, subtype_diff = float8mi)` with `subtype_opclass`, `collation` and `multirange_type_name`. It creates the multirange type, the constructor functions (`floatrange(a, b [, '[]'])`, `floatmultirange(VARIADIC floatrange[])`) and the cast between the two, with their `pg_type`, `pg_range`, `pg_proc`, `pg_cast` and `pg_depend` rows, so drivers find the subtype. All range operators, functions, aggregates, `EXCLUDE` constraints, and text and binary I/O work on them. `ALTER TYPE` renames, moves and changes the owner as in PostgreSQL (the constructors keep their names), and `DROP TYPE` takes the multirange type and constructors along. A `canonical` function is refused with PostgreSQL's error for a missing shell type, as pgmem has no shell types.
+- Calls of `VARIADIC` SQL and PL/pgSQL functions and procedures: `f(1, 2)` and `CALL p(1, 2)` collect their last arguments into the array, and `f(VARIADIC array)` passes any array expression. They failed with `42883`. `pg_proc.provariadic` holds the element type.
+
 ### Fixed
 
 - pgjdbc's `DatabaseMetaData` works (#144), so Hibernate, Flyway and jOOQ can read a schema: `information_schema._pg_expandarray`, `OPERATOR(pg_catalog.=) ANY (...)`, `pg_type` rows for `inet`, `cidr`, `bit`, `varbit`, `record` and `trigger`, and the columns of `RETURNS TABLE` in `pg_proc` and `information_schema.parameters`. `getExportedKeys` used memory until the server was killed: a condition with an array subscript (`a.attnum = con.conkey[i]`) kept the ones after it from narrowing the join.
 - `pg_type_is_visible` and `pg_function_is_visible` follow the search path; they were always true.
 - A prepared statement whose result columns have changed fails with 0A000 `cached plan must not change result type`, as in PostgreSQL; drivers look for it to prepare the statement again. It ran and returned columns the client did not expect. In a `READ COMMITTED` block, DDL another session committed since the last statement counts too, and a statement prepared then has the new columns.
 - The alias of a function in `FROM` is the function's value, as in PostgreSQL, whatever its column is called: `SELECT r + 1 FROM f() r(x)` for a scalar, `SELECT (r).a FROM f() r` for a composite type. Unnamed `OUT` parameters are called `column1`, `column2` by their place among the output parameters.
-- `pg_get_viewdef` prints all the columns of a function in `FROM` (`FROM json_each(...) json_each(key, value)`) and the type of a cast row (`ROW(1, 'a'::text)::pair`), so its text makes the same view again. It printed one column, named after the alias.
+- `pg_get_viewdef` prints all the columns of a function in `FROM` (`FROM json_each(...) json_each(key, value)`) and the type of a cast row (`ROW(1, 'a'::text)::pair`), so its text makes the same view again. It printed one column, named after the alias. The whole row of a `FROM` item prints as `t.*`, under the name the item is printed with; an inner `t` that printed as `t_1` left a reference to the outer one.
+- `t.*` as a value is the whole row of `t`: `count(t.*)`, `t.* = u.*`, `ORDER BY t.*`, `t.*::t`. It was refused.
 - A function in `FROM` with several `OUT` parameters or a composite result gives a column for each, `WITH ORDINALITY` works on every function there, and parameters declared `void` are left out of a call's arguments, as JDBC's `{call f(?, ?)}` needs.
 - A cancel request ends `pg_sleep` with 57014 (JDBC's `setQueryTimeout`).
+- `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
+- `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
   - `MERGE INTO parent` matches, updates and deletes the children's rows, under each child's constraints, generated columns and row triggers. It saw only the parent's own rows, so it inserted rows a child already had. `MERGE INTO ONLY` leaves the children out.
   - `UPDATE` and `DELETE` through an updatable view of a parent reach its children, unless the view reads `FROM ONLY`.

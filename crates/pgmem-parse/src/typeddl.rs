@@ -1,4 +1,5 @@
-//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN` and `ALTER TYPE`, parsed here because
+//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`, `ALTER TYPE` and `CREATE TYPE ... AS RANGE`,
+//! parsed here because
 //! sqlparser covers them only partly (no `NOT NULL` domain constraints, no `ALTER DOMAIN`, no
 //! `ALTER TYPE ... ATTRIBUTE`). The statement structure follows Postgres' grammar (gram.y
 //! `CreateDomainStmt`, `AlterDomainStmt`, `AlterEnumStmt`, `AlterCompositeTypeStmt`); the
@@ -8,7 +9,8 @@
 use crate::expr::{lower_expr, lower_type};
 use crate::{ident, object_name};
 use pgmem_ir::{
-    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, Drop, ObjectType, Statement, TypeAttributeAction,
+    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType, CreateTypeKind, Drop, ObjectType, RangeAttribute,
+    Statement, TypeAttributeAction,
 };
 use pgmem_types::SqlResult;
 use sqlparser::ast as sq;
@@ -45,6 +47,10 @@ pub(crate) enum TypeDdl {
         name: sq::ObjectName,
         action: TypeAction,
     },
+    CreateRange {
+        name: sq::ObjectName,
+        attributes: Vec<(sq::Ident, RangeValue)>,
+    },
     /// `ALTER {TABLE|VIEW|SEQUENCE|TYPE|DOMAIN} [IF EXISTS] name SET SCHEMA new_schema`.
     SetSchema {
         object_type: pgmem_ir::ObjectType,
@@ -52,6 +58,16 @@ pub(crate) enum TypeDdl {
         if_exists: bool,
         schema: sq::Ident,
     },
+}
+
+/// The value of a `CREATE TYPE ... AS RANGE` attribute.
+pub(crate) enum RangeValue {
+    Type(sq::DataType),
+    Name(sq::ObjectName),
+    /// A quoted name (`subtype = 'int4'`).
+    Text(String),
+    Number,
+    Missing,
 }
 
 pub(crate) enum DomainAction {
@@ -175,6 +191,50 @@ fn set_schema_ahead(p: &Parser) -> Option<(pgmem_ir::ObjectType, usize)> {
     (is_word(p, i, Keyword::SET) && is_word(p, i + 1, Keyword::SCHEMA)).then_some((kind, start))
 }
 
+/// Whether the statement ahead is `CREATE TYPE name AS RANGE`.
+fn create_range_ahead(p: &Parser) -> bool {
+    if !is_word(p, 0, Keyword::CREATE) || !is_word(p, 1, Keyword::TYPE) {
+        return false;
+    }
+    let mut i = 2;
+    while matches!(&p.peek_nth_token(i).token, Token::Word(_)) {
+        i += 1;
+        if p.peek_nth_token(i).token != Token::Period {
+            return is_word(p, i, Keyword::AS) && is_word(p, i + 1, Keyword::RANGE);
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `CREATE TYPE name AS RANGE (attribute = value, ...)`, positioned at the name.
+fn create_range(p: &mut Parser) -> Result<TypeDdl, ParserError> {
+    let name = p.parse_object_name(false)?;
+    p.expect_keywords(&[Keyword::AS, Keyword::RANGE])?;
+    p.expect_token(&Token::LParen)?;
+    let attributes = p.parse_comma_separated(|p| {
+        let attribute = p.parse_identifier()?;
+        if !p.consume_token(&Token::Eq) {
+            return Ok((attribute, RangeValue::Missing));
+        }
+        let value = match p.peek_token().token {
+            Token::SingleQuotedString(s) => {
+                p.next_token();
+                RangeValue::Text(s)
+            }
+            Token::Number(..) => {
+                p.next_token();
+                RangeValue::Number
+            }
+            _ if ident(&attribute) == "subtype" => RangeValue::Type(p.parse_data_type()?),
+            _ => RangeValue::Name(p.parse_object_name(false)?),
+        };
+        Ok((attribute, value))
+    })?;
+    p.expect_token(&Token::RParen)?;
+    Ok(TypeDdl::CreateRange { name, attributes })
+}
+
 pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<TypeDdl>, ParserError> {
     if let Some((object_type, skip)) = set_schema_ahead(p) {
         for _ in 0..skip {
@@ -204,6 +264,10 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<TypeDdl>, ParserError> 
         p.next_token();
         p.next_token();
         alter_type(p)?
+    } else if create_range_ahead(p) {
+        p.next_token();
+        p.next_token();
+        create_range(p)?
     } else {
         return Ok(None);
     };
@@ -408,6 +472,29 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
     Ok(match stmt {
         TypeDdl::SetSchema { object_type, name, if_exists, schema } => {
             Statement::SetSchema { object_type, name: object_name(&name)?, if_exists, schema: ident(&schema) }
+        }
+        TypeDdl::CreateRange { name, attributes } => {
+            let mut lowered: Vec<(String, RangeAttribute)> = Vec::with_capacity(attributes.len());
+            for (attribute, value) in attributes {
+                let n = ident(&attribute);
+                if lowered.iter().any(|(seen, _)| *seen == n) {
+                    let e = pgmem_types::SqlError::syntax("conflicting or redundant options");
+                    return Err(match crate::position_in_parsed(attribute.span.start) {
+                        Some(p) => e.with_position(p),
+                        None => e,
+                    });
+                }
+                let value = match value {
+                    RangeValue::Type(ty) => RangeAttribute::Type(crate::quietly(crate::QUIET_TYPES, || lower_type(&ty))?),
+                    RangeValue::Text(s) if n == "subtype" => RangeAttribute::Type(pgmem_ir::TypeName::simple(s)),
+                    RangeValue::Text(s) => RangeAttribute::Name(pgmem_ir::ObjectName(vec![s])),
+                    RangeValue::Name(o) => RangeAttribute::Name(object_name(&o)?),
+                    RangeValue::Number => RangeAttribute::Number,
+                    RangeValue::Missing => RangeAttribute::Missing,
+                };
+                lowered.push((n, value));
+            }
+            Statement::CreateType(Box::new(CreateType { name: object_name(&name)?, kind: CreateTypeKind::Range(lowered) }))
         }
         TypeDdl::CreateDomain { conflict: Some((message, at)), .. } => {
             let e = pgmem_types::SqlError::syntax(message);

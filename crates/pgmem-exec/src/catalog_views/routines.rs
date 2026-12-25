@@ -11,10 +11,20 @@ use pgmem_types::{SqlResult, Type, Value};
 
 const PLPGSQL_OID: u32 = 13_562;
 const SQL_OID: u32 = 14;
+const INTERNAL_OID: u32 = 12;
 const TRIGGER_TYPE_OID: u32 = 2279;
 
 fn lang_oid(f: &FunctionDef) -> u32 {
-    if f.language == "plpgsql" { PLPGSQL_OID } else { SQL_OID }
+    match f.language.as_str() {
+        "plpgsql" => PLPGSQL_OID,
+        pgmem_catalog::INTERNAL_LANGUAGE => INTERNAL_OID,
+        _ => SQL_OID,
+    }
+}
+
+/// `pg_proc.provariadic`: the element type of the VARIADIC parameter, 0 without one.
+fn variadic_element(f: &FunctionDef) -> u32 {
+    f.args.iter().find(|a| a.mode == ArgMode::Variadic).and_then(|a| a.ty.element()).map_or(0, Type::oid)
 }
 
 /// The OID `pg_proc.prorettype` reports.
@@ -117,11 +127,11 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("oid", oid(f.oid)),
                 ("proname", name(&f.name)),
                 ("pronamespace", oid(m.namespace(&f.schema))),
-                ("proowner", oid(owner_oid(ctx, m.catalog, f))),
+                ("proowner", oid(owner_oid(ctx, m.catalog, f.oid))),
                 ("prolang", oid(lang_oid(f))),
                 ("procost", Value::Float4(f.cost as f32)),
                 ("prorows", Value::Float4(f.rows as f32)),
-                ("provariadic", oid(0)),
+                ("provariadic", oid(variadic_element(f))),
                 ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
                 ("prokind", ch(if f.procedure { 'p' } else { 'f' })),
                 ("prosecdef", boolean(f.security_definer)),
@@ -293,9 +303,9 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
     s
 }
 
-/// The OID of the role that owns function `f` (`proowner`).
-fn owner_oid(ctx: &EvalCtx, catalog: &Catalog, f: &FunctionDef) -> u32 {
-    let owner = crate::roles::owner_of(catalog, ctx.env, f.oid);
+/// The OID of the role that owns function or type `object` (`proowner`, `typowner`).
+pub(super) fn owner_oid(ctx: &EvalCtx, catalog: &Catalog, object: u32) -> u32 {
+    let owner = crate::roles::owner_of(catalog, ctx.env, object);
     if owner == ctx.env.user {
         return super::model::SUPERUSER_OID;
     }
