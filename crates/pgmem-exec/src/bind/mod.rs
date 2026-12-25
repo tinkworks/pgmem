@@ -2,6 +2,7 @@
 //! types, resolves operators and functions, and produces executable plans. It follows the
 //! structure of Postgres' parse analysis (`parser/analyze.c`, `parse_expr.c`, `parse_agg.c`).
 
+pub(crate) mod collate;
 pub mod ddl;
 pub mod dml;
 mod expr;
@@ -36,6 +37,9 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    /// Its collation, when known not to be its type's default one (0: none, see
+    /// [`collate::Collation::of_output`]).
+    pub collation: Option<Oid>,
     pub table_oid: Oid,
     pub attnum: i16,
     /// Not addressable by unqualified name (the right copy of a JOIN ... USING column, or a
@@ -72,6 +76,7 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
+            collation: None,
             table_oid: 0,
             attnum: 0,
             hidden_unqualified: false,
@@ -143,6 +148,8 @@ pub struct CteBinding {
     pub name: String,
     pub id: crate::plan::BindId,
     pub columns: Vec<(String, Type)>,
+    /// The columns' collations (see [`ScopeCol::collation`]).
+    pub collations: Vec<Option<Oid>>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
 }
@@ -433,6 +440,10 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// While an expression binds: the collation its children bound so far merge to.
+    collation: Cell<collate::Collation>,
+    /// The collation of the expression bound last.
+    last_collation: Cell<collate::Collation>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
 }
@@ -458,6 +469,8 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            collation: Cell::new(collate::Collation::None),
+            last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
             locker: None,
             row_share: RefCell::new(None),
@@ -892,7 +905,8 @@ fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResu
     };
     // `int[]`, `int[][]` and `int[3]` are all the one array type (dimensions are per value).
     let ty = if t.array_dims > 0 && !matches!(base, Type::Array(_)) { Type::array_of(base) } else { base };
-    Ok((ty, if t.array_dims > 0 { -1 } else { typmod }))
+    // An array type's typmod is that of its elements.
+    Ok((ty, typmod))
 }
 
 /// `e` about the reference `subject` when its SQLSTATE is one of `codes` (see
