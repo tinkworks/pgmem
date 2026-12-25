@@ -196,9 +196,13 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
                 return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
+            let own_sequences = !sequences.is_empty();
             for mut seq in sequences {
                 seq.oid = cat.alloc_oid();
                 cat.create_sequence(seq)?;
+            }
+            if own_sequences {
+                bind::ddl::store_new_sequences(cat, &mut table);
             }
             assign_oids(cat, &mut table);
             let oid = table.oid;
@@ -423,8 +427,11 @@ pub(crate) fn alter_table_action(
                 seq.oid = txn.catalog_mut().alloc_oid();
                 renamed_seqs.push(seq);
             }
-            for seq in renamed_seqs {
-                txn.catalog_mut().create_sequence(seq)?;
+            if !renamed_seqs.is_empty() {
+                for seq in renamed_seqs {
+                    txn.catalog_mut().create_sequence(seq)?;
+                }
+                bind::ddl::store_new_sequences(txn.catalog(), &mut def);
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);

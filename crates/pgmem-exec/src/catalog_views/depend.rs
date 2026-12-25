@@ -345,6 +345,10 @@ impl<'a> Analyzer<'a> {
 
     /// The relation a regclass string constant names (`'public.s'`).
     fn relation_named(&self, s: &str) -> Option<Oid> {
+        // Stored constants are OIDs.
+        if let Ok(oid) = s.parse::<Oid>() {
+            return self.catalog.relation_by_oid(oid).map(|r| r.oid());
+        }
         crate::reg::relation_from_text(s, self.catalog).ok().flatten().map(|r| r.oid())
     }
 
@@ -545,10 +549,22 @@ impl Deps {
         self.add(Addr(TYPE_CLASS_OID, rowtype_array_oid(rel), 0), Addr(TYPE_CLASS_OID, rowtype_oid(rel), 0), 'i');
     }
 
-    fn rule(&mut self, catalog: &Catalog, rel: Oid, q: &ir::Query, search_path: &[String]) {
+    fn rule(&mut self, catalog: &Catalog, rel: Oid, q: &ir::Query, constants: &[Oid], search_path: &[String]) {
         let r = Addr(REWRITE_CLASS_OID, rule_oid(rel), 0);
         self.add(r, Addr(CLASS_CLASS_OID, rel, 0), 'i');
-        self.add_refs(r, &query_refs(catalog, q, search_path), None, 'n', 'n');
+        let mut refs = query_refs(catalog, q, search_path);
+        for o in constants {
+            if catalog.function_by_oid(*o).is_some() {
+                push(&mut refs.funcs, *o);
+            } else if catalog.type_by_oid(*o).is_some() || matches!(Type::from_oid(*o), Some(Type::Composite(_))) {
+                push(&mut refs.types, *o);
+            } else if catalog.schema_by_oid(*o).is_some() {
+                self.add(r, Addr(NAMESPACE_CLASS_OID, *o, 0), 'n');
+            } else {
+                push(&mut refs.rels, *o);
+            }
+        }
+        self.add_refs(r, &refs, None, 'n', 'n');
     }
 }
 
@@ -566,7 +582,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&t.schema));
         d.rowtype(t.oid);
         if let Some(mv) = &t.matview {
-            d.rule(catalog, t.oid, &mv.query, &mv.search_path);
+            d.rule(catalog, t.oid, &mv.query, &mv.constants, &mv.search_path);
         }
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
@@ -647,7 +663,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         let me = Addr(CLASS_CLASS_OID, v.oid, 0);
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
-        d.rule(catalog, v.oid, &v.query, &v.search_path);
+        d.rule(catalog, v.oid, &v.query, &v.constants, &v.search_path);
         let atts = m.view_atts(v);
         for a in atts {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));

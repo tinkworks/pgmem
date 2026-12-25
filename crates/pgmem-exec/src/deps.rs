@@ -14,8 +14,14 @@ fn view_reads(catalog: &Catalog, view: &ViewDef) -> Vec<Oid> {
 }
 
 /// Views reading relation `oid` directly.
-pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
+pub fn reading_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
     catalog.views().filter(|v| v.oid != oid && view_reads(catalog, v).contains(&oid)).cloned().collect()
+}
+
+/// Views depending on relation `oid` directly: they read it or name it in a `regclass` constant.
+pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
+    let depends = |v: &ViewDef| v.constants.contains(&oid) || view_reads(catalog, v).contains(&oid);
+    catalog.views().filter(|v| v.oid != oid && depends(v)).cloned().collect()
 }
 
 /// Every view depending on `oid`, directly or through other views (dependents first in
@@ -36,7 +42,7 @@ pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDe
 
 /// Views reading column `column` of table `oid` directly (a `*` reads every column).
 pub fn views_using_column(catalog: &Catalog, oid: Oid, column: &str) -> Vec<Arc<ViewDef>> {
-    dependent_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
+    reading_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
 }
 
 fn query_mentions(q: &ir::Query, column: &str) -> bool {
@@ -215,13 +221,19 @@ pub(crate) fn sequence_users(catalog: &Catalog, sequences: &[Arc<SequenceDef>], 
     if sequences.is_empty() {
         return Vec::new();
     }
-    let views = catalog.views().map(|v| (v.oid, Dependent::View(QualName::new(&v.schema, &v.name)), &v.query, &v.search_path));
-    let matviews =
-        catalog.tables().filter_map(|t| t.matview.as_ref().map(|m| (t.oid, Dependent::MatView(t.qualified()), &m.query, &m.search_path)));
+    let views =
+        catalog.views().map(|v| (v.oid, Dependent::View(QualName::new(&v.schema, &v.name)), &v.query, &v.constants, &v.search_path));
+    let matviews = catalog
+        .tables()
+        .filter_map(|t| t.matview.as_ref().map(|m| (t.oid, Dependent::MatView(t.qualified()), &m.query, &m.constants, &m.search_path)));
     let readers = views
         .chain(matviews)
         .filter(|(oid, ..)| !gone.contains(oid))
-        .map(|(oid, what, query, path)| Reader { oid, what, reads: crate::catalog_views::query_relations(catalog, query, path) })
+        .map(|(oid, what, query, constants, path)| {
+            let mut reads = crate::catalog_views::query_relations(catalog, query, path);
+            reads.extend(constants);
+            Reader { oid, what, reads }
+        })
         .collect();
     let mut users = SequenceUsers { catalog, readers, seen: Vec::new(), out: Vec::new() };
     let mut newest_first: Vec<&Arc<SequenceDef>> = sequences.iter().collect();

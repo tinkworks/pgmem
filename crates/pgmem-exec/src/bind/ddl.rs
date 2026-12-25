@@ -38,10 +38,10 @@ pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
     ir::Expr::Function(Box::new(nextval_call(schema, seq)))
 }
 
-/// A stored default with its `regclass` constants (`'seq'::regclass`, the sequence argument of
-/// `nextval` / `currval` / `setval`) resolved to schema-qualified names. Postgres resolves them
-/// when the default is stored and keeps the OID; the name written here must keep finding the
-/// same relation whatever the search path is later, and prints per the path in force then.
+/// A stored expression with its `regclass` constants resolved as Postgres does when it stores
+/// one: to the relation's OID (`'16384'::regclass`), which prints as the name it has when read.
+/// The sequence argument of `nextval` / `currval` / `setval` becomes a schema-qualified name
+/// instead, by which the sequence's defaults are found when it is renamed or dropped.
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
@@ -56,20 +56,35 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, new: &
             *s = format!("{}.{}", quote(&seq.schema), quote(&seq.name));
         }
     };
+    // A new sequence has no OID yet: [`store_new_sequences`] replaces its name.
+    let store = |s: &mut String| match crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
+        Some(oid) => *s = oid,
+        None => qualify(s),
+    };
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
     if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (column, &mut *e) {
-        qualify(s);
+        store(s);
     }
     e.walk_mut(&mut |x| match x {
         ir::Expr::Cast { expr, ty } if is_regclass(ty) => {
             if let ir::Expr::Literal(ir::Literal::String(s)) = expr.as_mut() {
-                qualify(s);
+                store(s);
             }
         }
-        ir::Expr::TypedString { ty, value } if is_regclass(ty) => qualify(value),
+        ir::Expr::TypedString { ty, value } if is_regclass(ty) => store(value),
         ir::Expr::Function(f) if matches!(f.name.base(), "nextval" | "currval" | "setval") => {
-            if let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut() {
-                qualify(s);
+            let Some(arg) = f.args.first_mut() else { return };
+            let name = match arg {
+                ir::Expr::Literal(ir::Literal::String(s)) | ir::Expr::TypedString { value: s, .. } => Some(s.clone()),
+                ir::Expr::Cast { expr, ty } if is_regclass(ty) => match expr.as_ref() {
+                    ir::Expr::Literal(ir::Literal::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mut s) = name {
+                qualify(&mut s);
+                *arg = ir::Expr::Literal(ir::Literal::String(s));
             }
         }
         _ => {}
@@ -96,6 +111,21 @@ fn name_new_sequences(b: &Binder, table: &mut TableDef, sequences: &[SequenceDef
         }
     }
     b.new_sequences.replace(new);
+}
+
+/// Stores the OIDs of the sequences created with `table`, or with a column of it, in the
+/// `regclass` constants of its defaults and CHECKs that name them. `catalog` has the sequences.
+pub(crate) fn store_new_sequences(catalog: &Catalog, table: &mut TableDef) {
+    for col in &mut table.columns {
+        if let Some(e) = &mut col.default {
+            qualify_regclass_literals(catalog, &col.ty, &[], e);
+        }
+    }
+    for con in &mut table.constraints {
+        if let ConstraintKind::Check { expr } = &mut con.kind {
+            qualify_regclass_literals(catalog, &Type::Bool, &[], expr);
+        }
+    }
 }
 
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
@@ -154,9 +184,6 @@ pub(crate) fn check_default_binds(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> 
 fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
-    if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (&col.ty, e) {
-        b.check_regclass_constant(s)?;
-    }
     let (bound, t) = b.bind_expr(e, &ctx).map_err(|err| {
         if err.code == code::UNDEFINED_COLUMN {
             SqlError::feature_not_supported("cannot use column reference in DEFAULT expression").subject_of(&err)
@@ -221,7 +248,7 @@ pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &
             if checks.iter().any(|c| c.name == name) {
                 return true;
             }
-            if *not_null && pgmem_catalog::default_constraint_name(&t.name, &[], "not_null") == name {
+            if not_null.as_deref() == Some(name) {
                 return true;
             }
         }
@@ -632,6 +659,40 @@ fn expr_mentions(e: &ir::Expr, column: &str) -> bool {
     e.referenced_columns().iter().any(|c| c == column)
 }
 
+/// The position in `table.indexes` of the index that `USING INDEX` names, or the error when it
+/// can't back a primary key or unique constraint (`transformIndexConstraint`).
+pub(crate) fn constraint_index(table: &TableDef, index: &str) -> SqlResult<usize> {
+    let pos = table
+        .indexes
+        .iter()
+        .position(|i| i.name == index)
+        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
+    if table.constraints.iter().any(|c| c.name == index) {
+        return Err(SqlError::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("index \"{index}\" is already associated with a constraint"),
+        ));
+    }
+    let idx = &table.indexes[pos];
+    if !idx.valid {
+        return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
+    }
+    let unusable = if !idx.unique {
+        Some(format!("\"{index}\" is not a unique index"))
+    } else if idx.predicate.is_some() {
+        Some(format!("\"{index}\" is a partial index"))
+    } else if !idx.exprs.is_empty() {
+        Some(format!("index \"{index}\" contains expressions"))
+    } else {
+        None
+    };
+    if let Some(msg) = unusable {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
+            .with_detail("Cannot create a primary key or unique constraint using such an index."));
+    }
+    Ok(pos)
+}
+
 /// Adds one constraint (and its backing index) to `table`. `rows` lets ALTER TABLE validate
 /// existing data.
 pub fn add_constraint(
@@ -707,34 +768,8 @@ pub fn add_constraint(
             return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
         }
         ir::TableConstraintKind::UsingIndex { primary, index } => {
-            let pos = table
-                .indexes
-                .iter()
-                .position(|i| &i.name == index)
-                .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
-            if table.constraints.iter().any(|c| &c.name == index) {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("index \"{index}\" is already associated with a constraint"),
-                ));
-            }
+            let pos = constraint_index(table, index)?;
             let idx = &table.indexes[pos];
-            if !idx.valid {
-                return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
-            }
-            let unusable = if !idx.unique {
-                Some(format!("\"{index}\" is not a unique index"))
-            } else if idx.predicate.is_some() {
-                Some(format!("\"{index}\" is a partial index"))
-            } else if !idx.exprs.is_empty() {
-                Some(format!("index \"{index}\" contains expressions"))
-            } else {
-                None
-            };
-            if let Some(msg) = unusable {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
-                    .with_detail("Cannot create a primary key or unique constraint using such an index."));
-            }
             if *primary && table.primary_key().is_some() {
                 return Err(SqlError::new(
                     code::INVALID_TABLE_DEFINITION,
@@ -846,10 +881,12 @@ pub fn add_constraint(
             };
             let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
             taken.push(name.clone());
+            let mut expr = e.clone();
+            qualify_regclass_literals(catalog, &Type::Bool, &b.new_sequences.borrow(), &mut expr);
             table.constraints.push(Constraint {
                 oid: 0,
                 name,
-                kind: ConstraintKind::Check { expr: e.clone() },
+                kind: ConstraintKind::Check { expr },
                 deferrable: false,
                 initially_deferred: false,
                 validated: !timing.not_valid,
@@ -983,7 +1020,9 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
-    let def = ViewDef { oid: 0, schema, name, columns, query: (*cv.query).clone(), search_path, check_option, reloptions };
+    let mut query = (*cv.query).clone();
+    let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
+    let def = ViewDef { oid: 0, schema, name, columns, query, constants, search_path, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -1691,6 +1730,14 @@ pub fn bind_alter_table(
             let mut taken = Vec::new();
             let before = def.constraints.len();
             add_constraint(b, &mut def, con.name.clone(), &con.kind, false, &mut taken, (con.timing, &con.reloptions, &con.include))?;
+            // The columns of `ADD PRIMARY KEY` that were nullable (only with ONLY: see `alter_table`).
+            let mut occupied: Vec<String> = def.constraints.iter().map(|c| c.name.clone()).collect();
+            for (slot, old) in table.columns.iter().enumerate() {
+                if def.columns[slot].not_null && !old.not_null {
+                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &old.name, &mut occupied);
+                    def.columns[slot].not_null_name = Some(name);
+                }
+            }
             // NOT VALID skips the existing rows (new ones are checked).
             let validate = match def.constraints.get(before) {
                 Some(c) if !con.timing.not_valid => Validation::Constraint(c.name.clone()),
@@ -1986,17 +2033,7 @@ fn key_column_missing(name: &str) -> SqlError {
 /// The column names of an index's default name (`ChooseIndexColumnNames`): the key columns,
 /// then the `INCLUDE` ones, each repeat of a name getting a number (`a`, `a1`).
 pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for base in keys.into_iter().chain(include.iter().cloned()) {
-        let mut name = base.clone();
-        let mut n = 0;
-        while out.contains(&name) {
-            n += 1;
-            name = format!("{base}{n}");
-        }
-        out.push(name);
-    }
-    out
+    pgmem_catalog::choose_index_column_names(keys.into_iter().chain(include.iter().cloned()))
 }
 
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).

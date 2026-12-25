@@ -35,9 +35,36 @@ pub fn coerce_assignment(b: &Binder, e: Expr, from: &Type, to: &Type, typmod: i3
 /// Types whose input names catalog objects: `reg*`, and `aclitem` (roles).
 fn resolved_at_run_time(t: &Type) -> bool {
     match t {
-        Type::Array(e) => **e == Type::AclItem,
+        Type::Array(e) => matches!(**e, Type::AclItem | Type::Reg(_)),
         t => matches!(t, Type::Reg(_) | Type::AclItem),
     }
+}
+
+/// A `reg*` constant that names nothing fails when the statement is analyzed, whether or not a
+/// row needs it, and the error points at it. One in a stored expression was checked when it was
+/// stored.
+fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
+    if *to == Type::Reg(RegKind::Class) {
+        return b.check_regclass_constant(s);
+    }
+    if b.defer_conversions.get() || b.stored_rules.get() {
+        return Ok(());
+    }
+    let v = Value::Text(s.to_owned());
+    // Role names depend on the session user, which only the running statement knows.
+    let read = |kind: RegKind| kind != RegKind::Role;
+    match to {
+        Type::Reg(kind) if read(*kind) => crate::reg::to_reg(v, *kind, b.catalog, ""),
+        Type::Array(e)
+            if let Type::Reg(kind) = **e
+                && read(kind) =>
+        {
+            crate::reg::to_reg_array(v, kind, b.catalog, "")
+        }
+        _ => return Ok(()),
+    }
+    .map(|_| ())
+    .map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))
 }
 
 fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
@@ -98,6 +125,11 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
         if let (Expr::Param(i), Type::Unknown) = (&e, from) {
             b.set_param_type(*i, to);
             return Ok(e);
+        }
+        if let (Expr::Const(Value::Text(s)), Type::Unknown) = (&e, from) {
+            let s = b.constant_text(s, to).to_owned();
+            check_reg_constant(b, &s, to)?;
+            e = Expr::Const(Value::Text(s));
         }
         return Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod: -1, explicit: true, total: false });
     }
@@ -177,7 +209,7 @@ impl Binder<'_> {
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
             domain: def.name.clone(),
-            not_null: *not_null,
+            not_null: not_null.is_some(),
             checks,
         })))
     }
@@ -428,7 +460,12 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
             (vec![t], ret)
         }
         AggKind::Min | AggKind::Max => {
-            let t = if first == Type::Unknown { Type::Text } else { first };
+            let t = match first {
+                Type::Unknown => Type::Text,
+                // The reg* types are compared as OIDs.
+                Type::Reg(_) => Type::Oid,
+                t => t,
+            };
             // No min/max over these (ranges have btree ordering but no aggregate).
             if matches!(t, Type::Jsonb | Type::Bool | Type::Range(_) | Type::Multirange(_)) {
                 return Err(err());
@@ -534,11 +571,9 @@ impl Binder<'_> {
             ir::Expr::TypedString { ty, value } => {
                 let (t, typmod) = resolve_type_name(self.catalog, ty)?;
                 if resolved_at_run_time(&t) {
-                    if t == Type::Reg(RegKind::Class) {
-                        self.check_regclass_constant(value)?;
-                    }
+                    check_reg_constant(self, self.constant_text(value, &t), &t)?;
                     let e = Expr::Cast {
-                        expr: Box::new(Expr::Const(Value::Text(value.clone()))),
+                        expr: Box::new(Expr::Const(Value::Text(self.constant_text(value, &t).to_owned()))),
                         to: t.clone(),
                         typmod: -1,
                         explicit: true,
@@ -593,7 +628,7 @@ impl Binder<'_> {
             ir::Expr::IsDistinctFrom { left, right, negated } => {
                 let (l, lt) = self.bind_expr(left, ctx)?;
                 let (r, rt) = self.bind_expr(right, ctx)?;
-                let t = common_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
+                let t = funcs::comparison_type(&lt, &rt).ok_or_else(|| funcs::no_operator("=", Some(&lt), &rt))?;
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let r = coerce(self, r, &rt, &t, CoercionContext::Implicit)?;
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
@@ -619,7 +654,7 @@ impl Binder<'_> {
                 let (plan, ct, correlated) = self.bind_subquery_column(query, ctx).map_err(|e| {
                     if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
                 })?;
-                let t = common_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
+                let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
                 let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 let sub = Expr::Subquery {
@@ -979,7 +1014,12 @@ impl Binder<'_> {
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
         let mut types = vec![pt.clone()];
         types.extend(items.iter().map(|(_, t)| t.clone()));
-        let t = common_of(&types, "IN").map_err(|_| {
+        let common = match types.as_slice() {
+            // One item is a plain comparison.
+            [probe, item] if matches!(probe.base(), Type::Reg(_)) => funcs::comparison_type(probe, item).ok_or(()),
+            _ => common_of(&types, "IN").map_err(|_| ()),
+        };
+        let t = common.map_err(|()| {
             funcs::no_operator(
                 "=",
                 Some(&pt),
@@ -1022,7 +1062,7 @@ impl Binder<'_> {
                         )));
                     }
                 };
-                let t = common_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
+                let t = funcs::comparison_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let a = coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?;
@@ -1030,7 +1070,7 @@ impl Binder<'_> {
             }
             ir::AnyAllRight::Subquery(q) => {
                 let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
-                let t = common_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
+                let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 Ok((
@@ -1130,8 +1170,20 @@ impl Binder<'_> {
         {
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
-        if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (&t, expr) {
-            self.check_regclass_constant(s)?;
+        // ARRAY['t', 'u']::regclass[]: each element is converted (`transformArrayExpr`), so that a
+        // literal is a constant of the element type.
+        if let (ir::Expr::Array(items), Type::Array(element)) = (expr, &t)
+            && matches!(**element, Type::Reg(_))
+            && !items.iter().any(|i| matches!(i, ir::Expr::Array(_)))
+        {
+            let elements = items.iter().map(|i| {
+                let (e, et) = self.bind_expr(i, ctx)?;
+                if et != Type::Unknown && cast_context(&et, element).is_none() {
+                    return Err(SqlError::cannot_coerce(&et.name(), &element.name()));
+                }
+                coerce_inner(self, e, &et, element, -1, CoercionContext::Explicit, true)
+            });
+            return Ok((Expr::Array(elements.collect::<SqlResult<Vec<_>>>()?), t));
         }
         // ARRAY['a', 'b']::mood[]: the elements are of the element type.
         if let (Some(_), ir::Expr::Array(items), Type::Array(element)) = (&self.constant_types, expr, &t) {
@@ -1277,7 +1329,7 @@ impl Binder<'_> {
             }
             "nullif" => {
                 let [(a, at), (b, bt)] = <[Bound; 2]>::try_from(bound).map_err(|_| funcs::no_function(name, &[]))?;
-                let t = common_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
+                let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
                 let t = if t == Type::Unknown { Type::Text } else { t };
                 let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
                 let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
@@ -1286,9 +1338,11 @@ impl Binder<'_> {
             "pg_typeof" if bound.len() == 1 => {
                 // Keep the argument in the tree (it may hold an aggregate) but return its type.
                 let (arg, t) = bound.into_iter().next().unwrap_or((Expr::null(), Type::Unknown));
-                let v = Value::Reg(pgmem_types::RegKind::Type, t.oid(), t.name());
+                // The row type of a call is known to pgmem alone: to clients it is `record`.
+                let oid = if t.oid() >= pgmem_types::usertype::BLESSED_BASE { RECORD_OID } else { t.oid() };
+                let v = Value::Reg(RegKind::Type, oid, t.name());
                 let func = funcs::lenient("pg_typeof", |a, _| Ok(a[1].clone()));
-                return Ok((Expr::Call { func, args: vec![arg, Expr::Const(v)] }, Type::Reg(pgmem_types::RegKind::Type)));
+                return Ok((Expr::Call { func, args: vec![arg, Expr::Const(v)] }, Type::Reg(RegKind::Type)));
             }
             _ => {}
         }
@@ -1309,6 +1363,13 @@ impl Binder<'_> {
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
         };
+        let mut bound = bound;
+        // The sequence functions take a regclass, which pgmem resolves in the function itself.
+        if matches!(name, "nextval" | "currval" | "setval")
+            && let Some((Expr::Const(Value::Text(s)), Type::Unknown)) = bound.first_mut()
+        {
+            *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
+        }
         let args = bound
             .into_iter()
             .zip(&res.args)
@@ -1889,7 +1950,7 @@ impl Binder<'_> {
         let mut types = Vec::new();
         for (i, (item, c)) in items.iter().zip(&bound.columns).enumerate() {
             let (e, t) = self.bind_expr(item, ctx)?;
-            let common = common_type(&t, &c.ty).ok_or_else(|| funcs::no_operator("=", Some(&t), &c.ty))?;
+            let common = funcs::comparison_type(&t, &c.ty).ok_or_else(|| funcs::no_operator("=", Some(&t), &c.ty))?;
             probe.push(coerce(self, e, &t, &common, CoercionContext::Implicit)?);
             cols.push(if c.ty == common {
                 Expr::Col(i)

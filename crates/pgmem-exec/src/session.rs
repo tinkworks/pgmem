@@ -599,6 +599,10 @@ impl Session {
         };
         let bytea_escape = self.settings.get("bytea_output").is_some_and(|v| v.eq_ignore_ascii_case("escape"));
         let search_path = self.search_path_context();
+        let catalog = match &self.txn {
+            Some(t) => t.next_shared_catalog().unwrap_or_else(|| Arc::new(t.catalog().clone())),
+            None => Arc::clone(&self.db.current().catalog),
+        };
         Context {
             zone,
             date_order,
@@ -609,6 +613,7 @@ impl Session {
             types,
             bytea_escape,
             search_path,
+            reg_names: Some(crate::reg::names(catalog, self.user.clone())),
         }
     }
 

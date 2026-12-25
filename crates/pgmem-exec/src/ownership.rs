@@ -650,11 +650,7 @@ fn alter_reaches_children(catalog: &Catalog, table: &TableDef, action: &ir::Alte
         A::AddConstraint(c) => match &c.kind {
             ir::TableConstraintKind::Check(_) => !c.timing.no_inherit,
             ir::TableConstraintKind::NotNull(column) => !c.timing.no_inherit && table.column(column).is_some_and(|col| !col.not_null),
-            ir::TableConstraintKind::PrimaryKey(columns) => columns.iter().any(|c| table.column(c).is_some_and(|col| !col.not_null)),
-            ir::TableConstraintKind::Temporal { primary, columns } => {
-                *primary && columns.iter().any(|c| table.column(c).is_some_and(|col| !col.not_null))
-            }
-            _ => false,
+            kind => !crate::alter_table::nullable_key_columns(table, kind).is_empty(),
         },
         A::DropConstraint { name, .. } => {
             if let Some(con) = table.constraints.iter().find(|c| c.name == *name) {

@@ -663,7 +663,7 @@ impl<'a> Binder<'a> {
             return Ok(());
         };
         let found = ddl::new_sequence(text, self.catalog, &self.new_sequences.borrow()).is_some();
-        if found { Ok(()) } else { Err(e) }
+        if found { Ok(()) } else { Err(e.about(pgmem_types::ErrorRef::Literal(text.to_owned()))) }
     }
 
     /// The text of a string constant that is read as `ty`.
