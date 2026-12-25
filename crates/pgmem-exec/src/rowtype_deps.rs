@@ -1,4 +1,4 @@
-//! A table's row type (and its array type) used by other objects: columns of other tables,
+//! A table's or view's row type (and its array type) used by other objects: columns of other tables,
 //! domains, attributes of composite types. They block DROP TABLE (CASCADE drops them), block
 //! ALTER TABLE actions that would rewrite the table (`find_composite_type_dependencies`), and
 //! follow ADD / DROP COLUMN in the values stored with the row type.
@@ -66,12 +66,17 @@ pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
     })
 }
 
-/// DETAIL lines for DROP of relation `rel`: the objects using its row type, those of tables in
-/// `dropping` (dropped by the same statement) aside.
-pub(crate) fn drop_lines(cat: &Catalog, rel: &TableDef, dropping: &[QualName]) -> Vec<String> {
+/// DETAIL lines for DROP of the relation `oid` called `name`: the objects using its row type,
+/// those of tables in `dropping` (dropped by the same statement) aside.
+pub(crate) fn drop_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName]) -> Vec<String> {
     let mut lines = Vec::new();
-    crate::typeddl::dependent_lines(cat, rowtype_oid_of(rel.oid), &rel.name, dropping, &mut lines);
+    crate::typeddl::dependent_lines(cat, rowtype_oid_of(oid), name, dropping, &mut lines);
     lines
+}
+
+/// A row type given a column of itself, directly or inside another type.
+pub(crate) fn self_member(name: &str) -> SqlError {
+    SqlError::new(code::INVALID_TABLE_DEFINITION, format!("composite type {name} cannot be made a member of itself"))
 }
 
 /// How ADD / DROP COLUMN changes the values of a row type.

@@ -1,0 +1,115 @@
+# pg_attribute.attndims: the dimensions a column was declared with (#286)
+statement ok
+CREATE TYPE pt AS (x int)
+
+statement ok
+CREATE TABLE t (a int, b int[], c int[][], d _int4, e int ARRAY, f int[3], g int[2][3], h pt[], i _pt, j text[][][])
+
+query
+SELECT attname, atttypid::regtype::text, attndims FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atttypid:text | attndims:int2
+a | integer | 0
+b | integer[] | 1
+c | integer[] | 2
+d | integer[] | 0
+e | integer[] | 1
+f | integer[] | 1
+g | integer[] | 2
+h | pt[] | 1
+i | pt[] | 0
+j | text[] | 3
+
+statement ok
+CREATE VIEW v AS SELECT b, c FROM t
+
+statement ok
+CREATE TABLE ta AS SELECT b, c FROM t
+
+statement ok
+CREATE TABLE tl (LIKE t)
+
+statement ok
+CREATE TABLE ti () INHERITS (t)
+
+statement ok
+CREATE TYPE ct AS (b int[], c int[][], d _int4)
+
+statement ok
+CREATE TABLE p (c int[][]) PARTITION BY RANGE (c)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('{1}') TO ('{2}')
+
+statement ok
+CREATE INDEX ix ON t (c, d)
+
+query
+SELECT attrelid::regclass::text, attname, attndims FROM pg_attribute WHERE attrelid IN ('v'::regclass, 'ta'::regclass, 'tl'::regclass, 'ti'::regclass, 'ct'::regclass, 'p'::regclass, 'p1'::regclass, 'ix'::regclass) AND attname IN ('b', 'c', 'd') AND attnum > 0 ORDER BY 1, attnum
+----
+attrelid:text | attname:name | attndims:int2
+ct | b | 1
+ct | c | 2
+ct | d | 0
+ix | c | 2
+ix | d | 0
+p | c | 2
+p1 | c | 0
+ta | b | 0
+ta | c | 0
+ti | b | 0
+ti | c | 0
+ti | d | 0
+tl | b | 0
+tl | c | 0
+tl | d | 0
+v | b | 0
+v | c | 0
+
+# ALTER sets them
+statement ok
+ALTER TABLE t ADD COLUMN z int[][]
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER COLUMN c TYPE _int4
+
+statement ok
+ALTER TABLE t ALTER COLUMN a TYPE int[][] USING NULL
+
+statement ok
+ALTER TYPE ct ADD ATTRIBUTE z int[][]
+
+query
+SELECT attrelid::regclass::text, attname, attndims FROM pg_attribute WHERE attrelid IN ('t'::regclass, 'ct'::regclass) AND attname IN ('a', 'c', 'z') ORDER BY 1, attnum
+----
+attrelid:text | attname:name | attndims:int2
+ct | c | 2
+ct | z | 2
+t | a | 2
+t | c | 2
+t | z | 2
+
+# Each item of an ARRAY[...] is cast to the element type on its own
+query
+SELECT ARRAY[ROW(1), ROW('2')]::pt[]
+----
+array:_pt
+{(1),(2)}
+
+query
+SELECT ARRAY['1', 2]::text[], ARRAY[ARRAY['3'], ARRAY[4]]::int[]
+----
+array:_text | array:_int4
+{1,2} | {{3},{4}}
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT ARRAY[ROW('a')]::pt[]
+
+statement error 42846 cannot cast type record to pt
+SELECT ARRAY[ROW(1, 2)]::pt[]
+
+statement error 42846 cannot cast type record to pt
+SELECT ARRAY[ROW(date '2020-01-01')]::pt[]
+
+statement error 42846 cannot cast type boolean to date
+SELECT ARRAY[true]::date[]

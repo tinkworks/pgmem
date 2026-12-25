@@ -1141,7 +1141,7 @@ impl Binder<'_> {
                 let mut fields = Vec::new();
                 for (n, t) in defs.columns.iter().zip(&defs.column_types) {
                     let (ty, typmod) = super::resolve_type_name(self.catalog, t)?;
-                    fields.push(pgmem_types::usertype::Field { name: n.clone(), ty, typmod, collation: None });
+                    fields.push(pgmem_types::usertype::Field { name: n.clone(), ty, typmod, collation: None, ndims: 0 });
                 }
                 if kind == RecordFn::JsonTable {
                     // (ctx, path, vars, spec, on_error) + the descriptor.
@@ -1827,9 +1827,11 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             Expr::Row { fields: fields.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, types, type_oid }
         }
         Expr::Field { expr, idx } => Expr::Field { expr: b(expr, f)?, idx },
-        Expr::FieldStore { expr, idx, value, type_oid, width } => {
-            Expr::FieldStore { expr: b(expr, f)?, idx, value: b(value, f)?, type_oid, width }
-        }
+        Expr::Store { expr, steps, value } => Expr::Store {
+            expr: b(expr, f)?,
+            steps: steps.into_iter().map(|s| s.try_map(f)).collect::<SqlResult<_>>()?,
+            value: b(value, f)?,
+        },
         Expr::CoerceToDomain(mut d) => {
             d.expr = f(d.expr)?;
             Expr::CoerceToDomain(d)

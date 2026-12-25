@@ -153,7 +153,7 @@ fn add_parent_column(
 ) -> SqlResult<()> {
     let inheritable_nn = pc.not_null && !pc.not_null_no_inherit;
     let Some(e) = inh.iter_mut().find(|e| e.col.name == pc.name) else {
-        let mut col = pc.clone();
+        let mut col = ColumnDef { ndims: 0, ..pc.clone() };
         if col.identity.take().is_some() {
             col.default = None;
         }

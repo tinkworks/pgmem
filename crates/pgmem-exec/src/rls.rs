@@ -397,32 +397,6 @@ pub(crate) fn rename_table(catalog: &mut Catalog, oid: Oid, old: &str, new: &str
     }
 }
 
-/// DROP of relation `oid` (named `what` `name`): the policies reading it block the drop, or
-/// go with it under CASCADE.
-pub(crate) fn drop_dependents(txn: &mut Txn, oid: Oid, what: &str, name: &str, cascade: bool, notices: &mut Vec<Notice>) -> SqlResult<()> {
-    let policies = txn.catalog().policies_reading(oid);
-    let describe =
-        |p: &PolicyDef, cat: &Catalog| format!("policy {} on table {}", p.name, cat.table_by_oid(p.table).map_or("?", |t| t.name.as_str()));
-    if policies.is_empty() {
-        return Ok(());
-    }
-    if !cascade {
-        let lines: Vec<String> = policies.iter().map(|p| format!("{} depends on {what} {name}", describe(p, txn.catalog()))).collect();
-        return Err(SqlError::new(
-            code::DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop {what} {name} because other objects depend on it"),
-        )
-        .with_detail(lines.join("\n"))
-        .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
-    }
-    for p in policies {
-        let message = format!("drop cascades to {}", describe(&p, txn.catalog()));
-        notices.push(Notice { severity: "NOTICE", code: "00000", message });
-        txn.catalog_mut().drop_policy(p.oid);
-    }
-    Ok(())
-}
-
 /// Keeps policy expressions pointing at a renamed column (Postgres stores attnums).
 pub(crate) fn rename_column(catalog: &mut Catalog, table: &TableDef, old: &str, new: &str) {
     for p in catalog.table_policies(table.oid) {

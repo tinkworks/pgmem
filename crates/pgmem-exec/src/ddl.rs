@@ -1037,13 +1037,14 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         ObjectType::Function => return Err(SqlError::feature_not_supported("DROP FUNCTION is not supported by pgmem")),
     };
     let mut notices = Vec::new();
-    // Tables (and materialized views) dropped by this statement: their columns using another
-    // dropped table's row type are no dependents.
+    // Tables and views dropped by this statement: they and their columns are no dependents of
+    // the others.
     let named: Vec<QualName> = d
         .names
         .iter()
         .filter_map(|n| match txn.catalog().lookup_relation(n) {
             Ok(Some(Relation::Table(x))) => Some(x.qualified()),
+            Ok(Some(Relation::View(x))) => Some(QualName::new(&x.schema, &x.name)),
             _ => None,
         })
         .collect();
@@ -1061,7 +1062,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         };
         match (d.object_type, rel) {
             (ObjectType::MaterializedView, Some(Relation::Table(t))) if t.matview.is_some() => {
-                drop_rowtype_users(txn, &t, "materialized view", &named, d.cascade, env, state, &mut notices)?;
+                drop_users(txn, t.oid, "materialized view", &t.qualified(), &named, d.cascade, env, state, &mut notices)?;
                 txn.catalog_mut().drop_table(&t.qualified());
             }
             (ObjectType::MaterializedView, Some(_)) => {
@@ -1083,14 +1084,9 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                 )));
             }
             (ObjectType::View, Some(Relation::View(v))) => {
-                let views = crate::deps::dependent_views_transitive(txn.catalog(), v.oid);
-                if !views.is_empty() && !d.cascade {
-                    let lines: Vec<String> = views.iter().map(|x| format!("view {} depends on view {base}", x.name)).collect();
-                    return Err(dependents_error("view", &base, lines.join("\n")));
-                }
-                crate::rls::drop_dependents(txn, v.oid, "view", &base, d.cascade, &mut notices)?;
-                drop_views_cascade(txn, &views, &mut notices);
-                txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));
+                let name = QualName::new(&v.schema, &v.name);
+                drop_users(txn, v.oid, "view", &name, &named, d.cascade, env, state, &mut notices)?;
+                txn.catalog_mut().drop_view(&name);
             }
             (ObjectType::View, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a view"))),
             (ObjectType::Sequence, Some(Relation::Sequence(s))) => {
@@ -1180,47 +1176,35 @@ fn drop_table(
 ) -> SqlResult<()> {
     let base = t.name.clone();
     let referencing = referencing_fks(txn.catalog(), t);
-    let mut views = crate::deps::dependent_views_transitive(txn.catalog(), t.oid);
-    let mut view_lines: Vec<String> = views.iter().map(|v| format!("view {} depends on table {base}", v.name)).collect();
-    let owned: Vec<_> = txn.catalog().owned_sequences(t).cloned().collect();
-    for (v, line) in crate::deps::owned_sequence_views(txn.catalog(), &owned, &views) {
-        views.push(v);
-        view_lines.push(line);
+    let shown = display_name(txn.catalog(), &t.qualified());
+    let mut readers = crate::readers::of_relation(txn.catalog(), t.oid, &format!("table {shown}"), named);
+    // The sequences its columns own go with it.
+    for s in txn.catalog().owned_sequences(t) {
+        let on = format!("sequence {}", display_name(txn.catalog(), &QualName::new(&s.schema, &s.name)));
+        crate::readers::collect(txn.catalog(), s.oid, &on, named, &mut readers);
     }
     // Inheritance children go with their parent (CASCADE), unless dropped here too.
     let children = crate::inherit::dependents(txn.catalog(), t);
     let blocking: Vec<&(Arc<TableDef>, String)> = children.iter().filter(|(c, _)| !named.contains(&c.qualified())).collect();
-    let type_lines = crate::rowtype_deps::drop_lines(txn.catalog(), t, named);
-    if !cascade && (!type_lines.is_empty() || !referencing.is_empty() || !views.is_empty() || !blocking.is_empty()) {
+    let type_lines = crate::rowtype_deps::drop_lines(txn.catalog(), t.oid, &t.name, named);
+    if !cascade && (!type_lines.is_empty() || !referencing.is_empty() || !readers.is_empty() || !blocking.is_empty()) {
         let mut lines = type_lines;
         lines.extend(
             blocking.iter().map(|(c, parent)| format!("table {} depends on table {parent}", display_name(txn.catalog(), &c.qualified()))),
         );
-        lines.extend(view_lines);
+        lines.extend(crate::readers::lines(txn.catalog(), &readers, named));
         for (child, con) in &referencing {
             lines.push(format!("constraint {con} on table {} depends on table {base}", display_name(txn.catalog(), child)));
         }
-        if named.len() > 1 {
-            return Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop desired object(s) because other objects depend on them",
-            )
-            .with_detail(lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
-        }
-        return Err(dependents_error("table", &base, lines.join("\n")));
+        return Err(still_used("table", &base, &lines, named));
     }
-    crate::rls::drop_dependents(txn, t.oid, "table", &base, cascade, notices)?;
     let mut members = Vec::new();
     crate::typeddl::drop_dependents(txn, crate::catalog_views::rowtype_oid_of(t.oid), named, &mut members, env, state)?;
     for (c, _) in blocking.iter().rev() {
         members.push(format!("table {}", display_name(txn.catalog(), &c.qualified())));
         txn.catalog_mut().drop_table(&c.qualified());
     }
-    for v in &views {
-        members.push(format!("view {}", v.name));
-        txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));
-    }
+    crate::readers::drop_all(txn, &readers, named, &mut members, env, state)?;
     for (child, con) in &referencing {
         drop_fk(txn, child, con);
         members.push(format!("constraint {con} on table {}", display_name(txn.catalog(), child)));
@@ -1236,27 +1220,44 @@ fn drop_table(
     Ok(())
 }
 
-/// DROP of a relation whose row type other objects use: refused, or they go with CASCADE.
+/// `DROP` refused because of the objects in `lines`: about the relation, or about all of them
+/// when the statement drops several.
+fn still_used(what: &str, name: &str, lines: &[String], named: &[QualName]) -> SqlError {
+    if named.len() > 1 {
+        return SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop desired object(s) because other objects depend on them")
+            .with_detail(lines.join("\n"))
+            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    dependents_error(what, name, lines.join("\n"))
+}
+
+/// What depends on the view or materialized view `oid` a `DROP` names, through its row type or
+/// by reading it: the drop is refused, or they go with CASCADE.
 #[allow(clippy::too_many_arguments)]
-fn drop_rowtype_users(
+fn drop_users(
     txn: &mut Txn,
-    rel: &TableDef,
+    oid: pgmem_catalog::Oid,
     what: &str,
+    name: &QualName,
     named: &[QualName],
     cascade: bool,
     env: &SessionEnv,
     state: &StatementState,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let lines = crate::rowtype_deps::drop_lines(txn.catalog(), rel, named);
+    let shown = display_name(txn.catalog(), name);
+    let readers = crate::readers::of_relation(txn.catalog(), oid, &format!("{what} {shown}"), named);
+    let mut lines = crate::rowtype_deps::drop_lines(txn.catalog(), oid, &name.name, named);
+    lines.extend(crate::readers::lines(txn.catalog(), &readers, named));
     if lines.is_empty() {
         return Ok(());
     }
     if !cascade {
-        return Err(dependents_error(what, &rel.name, lines.join("\n")));
+        return Err(still_used(what, &shown, &lines, named));
     }
     let mut members = Vec::new();
-    crate::typeddl::drop_dependents(txn, crate::catalog_views::rowtype_oid_of(rel.oid), named, &mut members, env, state)?;
+    crate::typeddl::drop_dependents(txn, crate::catalog_views::rowtype_oid_of(oid), named, &mut members, env, state)?;
+    crate::readers::drop_all(txn, &readers, named, &mut members, env, state)?;
     notices.push(cascade_notice(&members));
     Ok(())
 }
@@ -1581,9 +1582,7 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         if def.schema == target {
             return Ok(tag(tag_name));
         }
-        if txn.catalog().type_by_name(&target, &def.name).is_some() {
-            return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{}\" already exists in schema \"{target}\"", def.name)));
-        }
+        txn.catalog().ensure_type_movable(def.oid, &def.name, &target)?;
         let mut moved = (*def).clone();
         moved.schema = target.clone();
         txn.catalog_mut().replace_type(&QualName::new(&def.schema, &def.name), moved);
@@ -1602,6 +1601,9 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     }
     if txn.catalog().relation(&target, &old.name).is_some() {
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{}\" already exists in schema \"{target}\"", old.name)));
+    }
+    if matches!(rel, Relation::Table(_) | Relation::View(_)) {
+        txn.catalog().ensure_type_movable(rel.oid(), &old.name, &target)?;
     }
     match rel {
         Relation::Table(t) => {
@@ -1638,8 +1640,9 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
         }
         Relation::View(v) => {
             let mut def = (*v).clone();
-            def.schema = target;
+            def.schema.clone_from(&target);
             txn.catalog_mut().replace_view(&old, def);
+            crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &target, &old.name);
         }
         Relation::Sequence(s) => {
             if s.owned_by.is_some() {

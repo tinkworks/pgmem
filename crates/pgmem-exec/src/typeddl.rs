@@ -61,7 +61,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                     Some(c) => crate::bind::ddl::resolve_column_collation(binder.catalog, &ty, c)?,
                     None => None,
                 };
-                fields.push(Field { name: n.clone(), ty, typmod, collation });
+                fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
             }
             TypeDefKind::Composite { fields, relid: 0 }
         }
@@ -216,7 +216,7 @@ fn user_type(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<TypeDef> {
     if let Some(t) = cat.lookup_type(name)? {
         return Ok((*t).clone());
     }
-    if matches!(cat.lookup_relation(name)?, Some(Relation::Table(_))) {
+    if matches!(cat.lookup_relation(name)?, Some(Relation::Table(_) | Relation::View(_))) {
         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{base} is a table's row type")).with_hint("Use ALTER TABLE instead."));
     }
     Err(not_found(base))
@@ -872,34 +872,74 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     via_array
 }
 
+/// What a relation with a row type is called in messages about it.
+fn row_type_owner(r: &Relation) -> Option<&'static str> {
+    match r {
+        Relation::Table(t) if t.matview.is_some() => Some("materialized view"),
+        Relation::Table(_) => Some("table"),
+        Relation::View(_) => Some("view"),
+        Relation::Sequence(_) | Relation::Index { .. } => None,
+    }
+}
+
+/// Objects with lower OIDs are part of the system itself (`FirstUnpinnedObjectId`); later ones
+/// were made by initdb's scripts.
+const FIRST_UNPINNED_OID: Oid = 12_000;
+
+/// Why `DROP TYPE name` (or `name[]`, with `array`) cannot drop a type that is no `pg_type`
+/// entry of its own making: a builtin type, a relation's row type, or an array type, which goes
+/// with its element type. `None` when there is no such type.
+fn undroppable(cat: &Catalog, name: &ir::ObjectName, array: bool, domain_only: bool) -> SqlResult<Option<SqlError>> {
+    let builtin = || matches!(name.schema(), None | Some("pg_catalog")).then(|| Type::from_sql_name(name.base())).flatten();
+    let Some(ty) = crate::usertypes::lookup_type(cat, name)?.or_else(builtin) else { return Ok(None) };
+    if domain_only {
+        let brackets = if array { "[]" } else { "" };
+        return Ok(Some(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}{brackets}\" is not a domain"))));
+    }
+    let ty = if array && !matches!(ty, Type::Array(_)) { Type::array_of(ty) } else { ty };
+    let element = if let Type::Array(e) = &ty { e.as_ref() } else { &ty };
+    if element.oid() < FIRST_UNPINNED_OID {
+        return Ok(Some(SqlError::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop type {} because it is required by the database system", ty.name()),
+        )));
+    }
+    let shown = format!("type {}", ty.name());
+    if *element != ty {
+        return Ok(Some(crate::rangeddl::required(&shown, &format!("type {}", element.name()))));
+    }
+    if ty.oid() < pgmem_catalog::FIRST_USER_OID {
+        // initdb's scripts make views, but for information_schema's `sql_*` tables.
+        let kind = if name.base().starts_with("sql_") { "table" } else { "view" };
+        return Ok(Some(crate::rangeddl::required(&shown, &format!("{kind} {}", ty.name()))));
+    }
+    let relation = cat.lookup_relation(name)?;
+    Ok(relation.as_ref().and_then(row_type_owner).map(|kind| crate::rangeddl::required(&shown, &format!("{kind} {}", ty.name()))))
+}
+
 pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let domain_only = d.object_type == ir::ObjectType::Domain;
     let tag_name = if domain_only { "DROP DOMAIN" } else { "DROP TYPE" };
     let mut notices = Vec::new();
-    for name in &d.names {
-        let base = name.base().to_owned();
-        let Some(def) = txn.catalog().lookup_type(name)? else {
-            if !domain_only && matches!(txn.catalog().lookup_relation(name)?, Some(Relation::Table(_))) {
-                return Err(SqlError::new(
-                    code::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop type {base} because table {base} requires it"),
-                )
-                .with_hint(format!("You can drop table {base} instead.")));
-            }
-            // An array type goes with its element type.
-            if !domain_only && let Some(Type::Array(elem)) = crate::usertypes::lookup_type(txn.catalog(), name)? {
-                let elem = elem.name();
-                return Err(SqlError::new(
-                    code::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop type {elem}[] because type {elem} requires it"),
-                )
-                .with_hint(format!("You can drop type {elem} instead.")));
-            }
-            if d.if_exists {
-                notices.push(notice("00000", format!("type \"{base}\" does not exist, skipping")));
+    for (i, name) in d.names.iter().enumerate() {
+        let array = d.arrays.get(i).copied().unwrap_or(false);
+        let found = match txn.catalog().lookup_type(name) {
+            Err(e) if d.if_exists && e.code == code::INVALID_SCHEMA_NAME => {
+                notices.push(notice("00000", format!("{}, skipping", e.message)));
                 continue;
             }
-            return Err(not_found(&base));
+            found => found?.filter(|_| !array),
+        };
+        let Some(def) = found else {
+            if let Some(e) = undroppable(txn.catalog(), name, array, domain_only)? {
+                return Err(e);
+            }
+            let shown = format!("{}{}", name.base(), if array { "[]" } else { "" });
+            if d.if_exists {
+                notices.push(notice("00000", format!("type \"{shown}\" does not exist, skipping")));
+                continue;
+            }
+            return Err(not_found(&shown));
         };
         if domain_only && !matches!(def.kind, TypeDefKind::Domain { .. }) {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a domain")));

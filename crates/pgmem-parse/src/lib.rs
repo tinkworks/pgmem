@@ -1612,7 +1612,7 @@ fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bo
 
 fn rewrite_unsupported(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
-    let assigned = rewrite_array_assignments(sql);
+    let assigned = rewrite_subscripted_targets(sql);
     let sql = assigned.as_deref().unwrap_or(sql);
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
@@ -1988,96 +1988,146 @@ fn rewrite_drop_database_force(tokens: &[sqlparser::tokenizer::Token], sig: &[us
     DROP_DATABASE_FORCE.with(|q| q.borrow_mut().push_back(force.is_some()));
 }
 
-/// `UPDATE t SET col[i] = v, col[lo:hi][...] = w`: subscripted assignment targets become
-/// `col = __pgmem_array_set(col, (v), 'flags', bounds...)`, where each flag is `i` (an index,
-/// one bound follows) or `r` (a range, lower and upper follow; NULL for an omitted bound).
-fn rewrite_array_assignments(sql: &str) -> Option<String> {
+/// `UPDATE t SET col[i] = v, col[i].f = w`: a subscripted assignment target becomes
+/// `col = store('i', (i), '.', 'f', w)` ([`pgmem_ir::STORE_FUNCTION`]).
+fn rewrite_subscripted_targets(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
-    let next_sig = |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
     let mut out = String::new();
-    let mut in_set = false;
+    // Whether the next significant token starts a target of a SET list.
+    let mut at_target = false;
     let mut changed = false;
+    let mut depth = 0usize;
+    let mut set_depth = None;
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
-        if word(t, "SET") {
-            in_set = true;
-        } else if word(t, "WHERE") || word(t, "FROM") || word(t, "RETURNING") || *t == Token::SemiColon {
-            in_set = false;
-        }
-        let starts_target =
-            in_set && matches!(t, Token::Word(_)) && !word(t, "SET") && next_sig(i + 1).is_some_and(|j| tokens[j] == Token::LBracket);
-        if !starts_target {
-            out.push_str(&token_sql(t));
-            i += 1;
+        if at_target
+            && matches!(t, Token::Word(_))
+            && let Some((eq, path)) = subscripted_target(&tokens, i)
+        {
+            let end = set_value_end(&tokens, eq + 1);
+            let value = tokens_sql(&tokens[eq + 1..end]);
+            let (column, path) = path;
+            out.push_str(&format!("{column} = {}({path}{}) ", pgmem_ir::STORE_FUNCTION, value.trim()));
+            changed = true;
+            at_target = false;
+            i = end;
             continue;
         }
-        // Subscripts: [a] or [a:b] (either side optional), possibly several.
-        let col = token_sql(t);
-        let mut j = next_sig(i + 1)?;
-        let mut flags = String::new();
-        let mut bounds: Vec<String> = Vec::new();
-        while tokens.get(j) == Some(&Token::LBracket) {
-            let mut depth = 0usize;
-            let mut k = j + 1;
-            let mut colon = None;
-            while k < tokens.len() {
-                match &tokens[k] {
-                    Token::LBracket | Token::LParen => depth += 1,
-                    Token::RBracket if depth == 0 => break,
-                    Token::RBracket | Token::RParen => depth -= 1,
-                    Token::Colon if depth == 0 => colon = Some(k),
-                    _ => {}
-                }
-                k += 1;
+        match t {
+            Token::Whitespace(_) => {}
+            Token::LParen | Token::LBracket => {
+                depth += 1;
+                at_target = false;
             }
-            let text = |a: usize, b: usize| -> String {
-                let s = tokens_sql(&tokens[a..b]);
-                if s.trim().is_empty() { "NULL".to_owned() } else { format!("({})", s.trim()) }
-            };
-            match colon {
-                Some(c) => {
-                    flags.push('r');
-                    bounds.push(text(j + 1, c));
-                    bounds.push(text(c + 1, k));
-                }
-                None => {
-                    flags.push('i');
-                    bounds.push(text(j + 1, k));
-                }
+            Token::RParen | Token::RBracket => {
+                depth = depth.saturating_sub(1);
+                at_target = false;
             }
-            j = next_sig(k + 1)?;
-        }
-        if tokens.get(j) != Some(&Token::Eq) {
-            out.push_str(&token_sql(t));
-            i += 1;
-            continue;
-        }
-        // The value: up to a top-level comma or the end of the SET list.
-        let start = j + 1;
-        let mut depth = 0usize;
-        let mut k = start;
-        while k < tokens.len() {
-            match &tokens[k] {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-                Token::Comma if depth == 0 => break,
-                Token::SemiColon => break,
-                t if depth == 0 && (word(t, "WHERE") || word(t, "FROM") || word(t, "RETURNING")) => break,
-                _ => {}
+            Token::Comma => at_target = set_depth == Some(depth),
+            t if word(t, "SET") => {
+                set_depth = Some(depth);
+                at_target = true;
             }
-            k += 1;
+            t if set_depth == Some(depth)
+                && (*t == Token::SemiColon || ["WHERE", "FROM", "RETURNING", "WHEN"].iter().any(|w| word(t, w))) =>
+            {
+                set_depth = None;
+                at_target = false;
+            }
+            _ => at_target = false,
         }
-        let value = tokens_sql(&tokens[start..k]);
-        let func = if flags.contains('r') { "__pgmem_array_set_slice" } else { "__pgmem_array_set" };
-        out.push_str(&format!("{col} = {func}({col}, ({}), '{flags}', {})", value.trim(), bounds.join(", ")));
-        out.push(' ');
-        changed = true;
-        i = k;
+        out.push_str(&token_sql(t));
+        i += 1;
     }
     changed.then_some(out)
+}
+
+/// The assignment target starting at token `start` when it has a subscript and `=` follows it:
+/// where the `=` is, the text up to the first subscript, and the rest as leading arguments of
+/// [`pgmem_ir::STORE_FUNCTION`].
+fn subscripted_target(tokens: &[sqlparser::tokenizer::Token], start: usize) -> Option<(usize, (String, String))> {
+    use sqlparser::tokenizer::Token;
+    let next_sig = |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
+    let mut column = token_sql(&tokens[start]);
+    let mut path = String::new();
+    let mut j = next_sig(start + 1)?;
+    loop {
+        match &tokens[j] {
+            Token::Eq if !path.is_empty() => return Some((j, (column, path))),
+            Token::Period => {
+                j = next_sig(j + 1)?;
+                let Token::Word(field) = &tokens[j] else { return None };
+                if path.is_empty() {
+                    column.push('.');
+                    column.push_str(&token_sql(&tokens[j]));
+                } else {
+                    let name = if field.quote_style.is_some() { field.value.clone() } else { field.value.to_lowercase() };
+                    path.push_str(&format!("'.', '{}', ", name.replace('\'', "''")));
+                }
+            }
+            Token::LBracket => {
+                let (close, colon) = subscript_end(tokens, j)?;
+                let bound = |a: usize, b: usize| -> String {
+                    let s = tokens_sql(&tokens[a..b]);
+                    if s.trim().is_empty() { "NULL".to_owned() } else { format!("({})", s.trim()) }
+                };
+                match colon {
+                    Some(c) => path.push_str(&format!("'r', {}, {}, ", bound(j + 1, c), bound(c + 1, close))),
+                    None => path.push_str(&format!("'i', {}, ", bound(j + 1, close))),
+                }
+                j = close;
+            }
+            _ => return None,
+        }
+        j = next_sig(j + 1)?;
+    }
+}
+
+/// The `]` closing the `[` at `open`, and the `:` between a slice's bounds.
+fn subscript_end(tokens: &[sqlparser::tokenizer::Token], open: usize) -> Option<(usize, Option<usize>)> {
+    use sqlparser::tokenizer::Token;
+    let mut depth = 0usize;
+    let mut colon = None;
+    for (k, t) in tokens.iter().enumerate().skip(open + 1) {
+        match t {
+            Token::LBracket | Token::LParen => depth += 1,
+            Token::RBracket if depth == 0 => return Some((k, colon)),
+            Token::RBracket | Token::RParen => depth = depth.checked_sub(1)?,
+            Token::Colon if depth == 0 => colon = Some(k),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the value of a SET item starting at token `start` ends: at a top-level comma or the
+/// end of the SET list.
+fn set_value_end(tokens: &[sqlparser::tokenizer::Token], start: usize) -> usize {
+    use sqlparser::tokenizer::Token;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let mut depth = 0usize;
+    let mut after_distinct = false;
+    for (k, t) in tokens.iter().enumerate().skip(start) {
+        match t {
+            Token::Whitespace(_) => continue,
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket if depth == 0 => return k,
+            Token::RParen | Token::RBracket => depth -= 1,
+            // CASE ... END has its own WHEN.
+            t if word(t, "CASE") => depth += 1,
+            t if word(t, "END") => depth = depth.saturating_sub(1),
+            Token::Comma | Token::SemiColon if depth == 0 => return k,
+            // `a IS DISTINCT FROM b` is part of the value.
+            t if depth == 0 && word(t, "FROM") && !after_distinct => return k,
+            t if depth == 0 && ["WHERE", "RETURNING", "WHEN"].iter().any(|w| word(t, w)) => return k,
+            _ => {}
+        }
+        after_distinct = word(t, "DISTINCT");
+    }
+    tokens.len()
 }
 
 /// Prefix recognition for utility statements sqlparser can't parse.
@@ -2422,7 +2472,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             };
             let names = names.iter().map(object_name).collect::<SqlResult<Vec<_>>>()?;
             let concurrently = object_type == ObjectType::Index && take_drop_concurrently();
-            Statement::Drop(Box::new(pgmem_ir::Drop { object_type, names, if_exists, cascade, concurrently }))
+            Statement::Drop(Box::new(pgmem_ir::Drop { object_type, names, if_exists, cascade, concurrently, arrays: Vec::new() }))
         }
         S::CreateType { name, representation } => {
             use pgmem_ir::CreateTypeKind as K;
@@ -2448,6 +2498,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             if_exists: d.if_exists,
             cascade: matches!(d.drop_behavior, Some(sq::DropBehavior::Cascade)),
             concurrently: false,
+            arrays: Vec::new(),
         })),
         S::Truncate(t) => Statement::Truncate(Box::new(pgmem_ir::Truncate {
             tables: t.table_names.iter().map(|tt| object_name(&tt.name)).collect::<SqlResult<Vec<_>>>()?,
