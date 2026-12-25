@@ -15,8 +15,8 @@ use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
-    ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart,
-    Relation, TableDef, TypeDefKind,
+    ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, MatView, Oid, PG_CATALOG_NAMESPACE_OID,
+    PartitionKeyPart, Relation, TableDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type, Value};
@@ -84,8 +84,7 @@ fn push<T: PartialEq>(v: &mut Vec<T>, x: T) {
     }
 }
 
-/// A FROM item: its name and columns, each with the relation column (relation, attnum) it is, if
-/// it isn't derived.
+/// A FROM item: its name and columns.
 #[derive(Clone)]
 struct Item {
     alias: String,
@@ -93,12 +92,28 @@ struct Item {
     cols: Vec<ItemColumn>,
 }
 
-type ItemColumn = (String, Option<(Oid, i32)>);
+#[derive(Clone)]
+struct ItemColumn {
+    name: String,
+    /// The relation column (relation, attnum) it is, if it isn't derived.
+    source: Option<(Oid, i32)>,
+    /// `JOIN ... USING` merged it into the left side's column: `*` leaves it out.
+    merged: bool,
+}
+
+impl ItemColumn {
+    fn new(name: &str, source: Option<(Oid, i32)>) -> ItemColumn {
+        ItemColumn { name: name.to_owned(), source, merged: false }
+    }
+}
 
 struct Analyzer<'a> {
     catalog: &'a Catalog,
     refs: Refs,
     ctes: Vec<(String, Vec<String>)>,
+    /// How many columns a view had when it was created: a `*` of its select list stands for no
+    /// column added since. Taken by the view's outermost query.
+    width: Option<usize>,
 }
 
 fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
@@ -107,11 +122,12 @@ fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
 
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a Catalog) -> Analyzer<'a> {
-        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new() }
+        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), width: None }
     }
 
     fn query(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
         let depth = self.ctes.len();
+        let width = self.width.take().unwrap_or(usize::MAX);
         if let Some(w) = &q.with {
             for c in &w.ctes {
                 if w.recursive {
@@ -125,7 +141,7 @@ impl<'a> Analyzer<'a> {
                 self.ctes.push((c.name.clone(), cols));
             }
         }
-        let names = self.set(&q.body, outer, &q.order_by);
+        let names = self.set(&q.body, outer, &q.order_by, width);
         for e in q.limit.iter().chain(q.offset.iter()) {
             self.expr(e, outer);
         }
@@ -133,9 +149,9 @@ impl<'a> Analyzer<'a> {
         names
     }
 
-    fn set(&mut self, s: &ir::SetExpr, outer: &[Vec<Item>], order_by: &[ir::OrderByExpr]) -> Vec<String> {
+    fn set(&mut self, s: &ir::SetExpr, outer: &[Vec<Item>], order_by: &[ir::OrderByExpr], width: usize) -> Vec<String> {
         match s {
-            ir::SetExpr::Select(sel) => self.select(sel, outer, order_by),
+            ir::SetExpr::Select(sel) => self.select(sel, outer, order_by, width),
             ir::SetExpr::Values(rows) => {
                 for e in rows.iter().flatten() {
                     self.expr(e, outer);
@@ -143,16 +159,19 @@ impl<'a> Analyzer<'a> {
                 (1..=rows.first().map_or(0, Vec::len)).map(|i| format!("column{i}")).collect()
             }
             ir::SetExpr::SetOp { left, right, .. } => {
-                let names = self.set(left, outer, &[]);
-                self.set(right, outer, &[]);
+                let names = self.set(left, outer, &[], width);
+                self.set(right, outer, &[], width);
                 names
             }
-            ir::SetExpr::Query(q) => self.query(q, outer),
+            ir::SetExpr::Query(q) => {
+                self.width = Some(width);
+                self.query(q, outer)
+            }
             ir::SetExpr::Dml(_) => Vec::new(),
         }
     }
 
-    fn select(&mut self, sel: &ir::Select, outer: &[Vec<Item>], order_by: &[ir::OrderByExpr]) -> Vec<String> {
+    fn select(&mut self, sel: &ir::Select, outer: &[Vec<Item>], order_by: &[ir::OrderByExpr], width: usize) -> Vec<String> {
         let mut items = Vec::new();
         for t in &sel.from {
             self.table_ref(t, outer, &mut items);
@@ -168,12 +187,14 @@ impl<'a> Analyzer<'a> {
                 }
                 ir::SelectItem::Wildcard => {
                     for it in &items {
-                        names.extend(self.all_columns(it));
+                        let mut shown = it.clone();
+                        shown.cols.retain(|c| !c.merged);
+                        names.extend(self.all_columns(&shown, width.saturating_sub(names.len())));
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(n) => {
                     if let Some(it) = self.item_named(&levels, &n.0) {
-                        names.extend(self.all_columns(it));
+                        names.extend(self.all_columns(it, width.saturating_sub(names.len())));
                     }
                 }
                 ir::SelectItem::FieldStar(e) => {
@@ -183,7 +204,7 @@ impl<'a> Analyzer<'a> {
                         && self.resolve_column(&levels, parts).is_none()
                         && let Some(it) = self.item_named(&levels, parts)
                     {
-                        names.extend(self.all_columns(it));
+                        names.extend(self.all_columns(it, width.saturating_sub(names.len())));
                     }
                 }
             }
@@ -205,18 +226,19 @@ impl<'a> Analyzer<'a> {
         names
     }
 
-    fn all_columns(&mut self, it: &Item) -> Vec<String> {
-        for column in it.cols.iter().filter_map(|(_, column)| *column) {
+    /// The columns of `it`, of which a `*` reads the first `width`.
+    fn all_columns(&mut self, it: &Item, width: usize) -> Vec<String> {
+        for column in it.cols.iter().take(width).filter_map(|c| c.source) {
             push(&mut self.refs.cols, column);
         }
-        it.cols.iter().map(|(n, _)| n.clone()).collect()
+        it.cols.iter().map(|c| c.name.clone()).collect()
     }
 
     fn table_ref(&mut self, t: &ir::TableRef, outer: &[Vec<Item>], items: &mut Vec<Item>) {
         let rename = |cols: &mut Vec<ItemColumn>, alias: Option<&ir::TableAlias>| {
             if let Some(a) = alias {
                 for (c, n) in cols.iter_mut().zip(&a.columns) {
-                    c.0.clone_from(n);
+                    c.name.clone_from(n);
                 }
             }
         };
@@ -226,7 +248,7 @@ impl<'a> Analyzer<'a> {
                 if name.0.len() == 1
                     && let Some((_, cols)) = self.ctes.iter().rev().find(|(n, _)| n == name.base())
                 {
-                    let mut cols: Vec<ItemColumn> = cols.iter().map(|c| (c.clone(), None)).collect();
+                    let mut cols: Vec<ItemColumn> = cols.iter().map(|c| ItemColumn::new(c, None)).collect();
                     rename(&mut cols, alias.as_ref());
                     items.push(Item { alias: alias_name, rel: None, cols });
                     return;
@@ -234,10 +256,10 @@ impl<'a> Analyzer<'a> {
                 let Some(rel) = self.catalog.find_relation(name).ok().flatten() else { return };
                 let column = |i: usize| Some((rel.oid(), attnum(i)));
                 let mut cols: Vec<ItemColumn> = match &rel {
-                    Relation::Table(t) => t.live_columns().map(|(i, c)| (c.name.clone(), column(i))).collect(),
-                    Relation::View(v) => v.columns.iter().enumerate().map(|(i, c)| (c.clone(), column(i))).collect(),
+                    Relation::Table(t) => t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, column(i))).collect(),
+                    Relation::View(v) => v.columns.iter().enumerate().map(|(i, c)| ItemColumn::new(c, column(i))).collect(),
                     Relation::Sequence(_) => {
-                        ["last_value", "log_cnt", "is_called"].iter().enumerate().map(|(i, c)| ((*c).to_owned(), column(i))).collect()
+                        ["last_value", "log_cnt", "is_called"].iter().enumerate().map(|(i, c)| ItemColumn::new(c, column(i))).collect()
                     }
                     Relation::Index { .. } => Vec::new(),
                 };
@@ -251,7 +273,7 @@ impl<'a> Analyzer<'a> {
                     levels.push(items.clone());
                 }
                 let names = self.query(query, &levels);
-                let mut cols: Vec<ItemColumn> = names.into_iter().map(|n| (n, None)).collect();
+                let mut cols: Vec<ItemColumn> = names.iter().map(|n| ItemColumn::new(n, None)).collect();
                 rename(&mut cols, alias.as_ref());
                 items.push(Item { alias: alias.as_ref().map_or_else(String::new, |a| a.name.clone()), rel: None, cols });
             }
@@ -261,8 +283,8 @@ impl<'a> Analyzer<'a> {
                 self.expr(&ir::Expr::Function(Box::new(call.clone())), &levels);
                 let alias_name = alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
                 let cols = match alias {
-                    Some(a) if !a.columns.is_empty() => a.columns.iter().map(|c| (c.clone(), None)).collect(),
-                    _ => vec![(alias_name.clone(), None)],
+                    Some(a) if !a.columns.is_empty() => a.columns.iter().map(|c| ItemColumn::new(c, None)).collect(),
+                    _ => vec![ItemColumn::new(&alias_name, None)],
                 };
                 items.push(Item { alias: alias_name, rel: None, cols });
             }
@@ -280,13 +302,9 @@ impl<'a> Analyzer<'a> {
                     }
                     ir::JoinConstraint::Using(cols) => cols.clone(),
                     ir::JoinConstraint::Natural => {
-                        let right_names: Vec<&String> = items[mid..].iter().flat_map(|i| i.cols.iter().map(|(n, _)| n)).collect();
-                        items[start..mid]
-                            .iter()
-                            .flat_map(|i| i.cols.iter().map(|(n, _)| n))
-                            .filter(|n| right_names.contains(n))
-                            .cloned()
-                            .collect()
+                        let right_names: Vec<&String> = items[mid..].iter().flat_map(|i| i.cols.iter().map(|c| &c.name)).collect();
+                        let left_names = items[start..mid].iter().flat_map(|i| i.cols.iter().filter(|c| !c.merged).map(|c| &c.name));
+                        left_names.filter(|n| right_names.contains(n)).cloned().collect()
                     }
                     ir::JoinConstraint::None => Vec::new(),
                 };
@@ -297,12 +315,17 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
+                for c in &using {
+                    let mut right = items[mid..].iter_mut().flat_map(|i| i.cols.iter_mut());
+                    if let Some(column) = right.find(|column| column.name == *c && !column.merged) {
+                        column.merged = true;
+                    }
+                }
                 // An aliased join hides its items behind its output: the merged columns, then
                 // the rest of each side.
                 if let Some(a) = alias {
-                    let inner: Vec<ItemColumn> = items.drain(start..).flat_map(|i| i.cols).collect();
-                    let merged = using.iter().filter_map(|c| inner.iter().find(|(n, _)| n == c));
-                    let mut cols: Vec<ItemColumn> = merged.chain(inner.iter().filter(|(n, _)| !using.contains(n))).cloned().collect();
+                    let mut cols: Vec<ItemColumn> = items.drain(start..).flat_map(|i| i.cols).filter(|c| !c.merged).collect();
+                    cols.sort_by_key(|c| using.iter().position(|u| *u == c.name).unwrap_or(using.len()));
                     rename(&mut cols, Some(a));
                     items.push(Item { alias: a.name.clone(), rel: None, cols });
                 }
@@ -370,7 +393,7 @@ impl<'a> Analyzer<'a> {
     fn resolve_column(&self, levels: &[Vec<Item>], parts: &[String]) -> Option<(Oid, i32)> {
         let (column, qualifier) = parts.split_last()?;
         let item = if qualifier.is_empty() {
-            levels.iter().rev().find_map(|items| items.iter().find(|i| i.cols.iter().any(|(n, _)| n == column)))
+            levels.iter().rev().find_map(|items| items.iter().find(|i| i.cols.iter().any(|c| c.name == *column)))
         } else {
             self.item_named(levels, qualifier)
         };
@@ -470,21 +493,29 @@ fn output_name(e: &ir::Expr) -> String {
 }
 
 fn find_column(items: &[Item], column: &str) -> Option<(Oid, i32)> {
-    items.iter().find_map(|i| i.cols.iter().find(|(n, _)| n == column).and_then(|(_, c)| *c))
+    items.iter().find_map(|i| i.cols.iter().find(|c| c.name == column).and_then(|c| c.source))
 }
 
-/// What a view's query references.
-fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs {
+/// What the query of a view with `width` columns references.
+fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String], width: usize) -> Refs {
     pgmem_types::context::with_search_path(search_path, || {
         let mut a = Analyzer::new(catalog);
+        a.width = Some(width);
         a.query(q, &[]);
         a.refs
     })
 }
 
-/// Whether `q` reads the column in `slot` of relation `rel`. A whole-row reference (`t`) reads none.
-pub(crate) fn query_reads_column(catalog: &Catalog, q: &ir::Query, search_path: &[String], rel: Oid, slot: usize) -> bool {
-    query_refs(catalog, q, search_path).cols.contains(&(rel, attnum(slot)))
+/// Whether view `v` reads the column in `slot` of relation `rel`. A whole-row reference (`t`)
+/// reads none.
+pub(crate) fn view_reads_column(catalog: &Catalog, v: &ViewDef, rel: Oid, slot: usize) -> bool {
+    query_refs(catalog, &v.query, &v.search_path, v.columns.len()).cols.contains(&(rel, attnum(slot)))
+}
+
+/// [`view_reads_column`] for materialized view `t`.
+pub(crate) fn matview_reads_column(catalog: &Catalog, t: &TableDef, rel: Oid, slot: usize) -> bool {
+    let reads = |m: &MatView| query_refs(catalog, &m.query, &m.search_path, t.columns.len()).cols.contains(&(rel, attnum(slot)));
+    t.matview.as_deref().is_some_and(reads)
 }
 
 /// What an expression over table `t`'s columns (a default, CHECK, index key) references.
@@ -492,7 +523,7 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     let path = [t.schema.clone(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
-        let cols = t.live_columns().map(|(i, c)| (c.name.clone(), Some((t.oid, attnum(i))))).collect();
+        let cols = t.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((t.oid, attnum(i))))).collect();
         let levels = vec![vec![Item { alias: t.name.clone(), rel: Some(t.oid), cols }]];
         for e in exprs {
             a.expr(e, &levels);
@@ -569,10 +600,10 @@ impl Deps {
         self.add(Addr(TYPE_CLASS_OID, rowtype_array_oid(rel), 0), Addr(TYPE_CLASS_OID, rowtype_oid(rel), 0), 'i');
     }
 
-    fn rule(&mut self, catalog: &Catalog, rel: Oid, q: &ir::Query, search_path: &[String]) {
+    fn rule(&mut self, rel: Oid, refs: &Refs) {
         let r = Addr(REWRITE_CLASS_OID, rule_oid(rel), 0);
         self.add(r, Addr(CLASS_CLASS_OID, rel, 0), 'i');
-        self.add_refs(r, &query_refs(catalog, q, search_path), None, 'n', 'n');
+        self.add_refs(r, refs, None, 'n', 'n');
     }
 }
 
@@ -590,7 +621,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&t.schema));
         d.rowtype(t.oid);
         if let Some(mv) = &t.matview {
-            d.rule(catalog, t.oid, &mv.query, &mv.search_path);
+            d.rule(t.oid, &query_refs(catalog, &mv.query, &mv.search_path, t.columns.len()));
         }
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
@@ -665,7 +696,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         let me = Addr(CLASS_CLASS_OID, v.oid, 0);
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
-        d.rule(catalog, v.oid, &v.query, &v.search_path);
+        d.rule(v.oid, &query_refs(catalog, &v.query, &v.search_path, v.columns.len()));
         let atts = pgmem_types::context::with_search_path(&v.search_path, || m.view_atts(v));
         for a in atts {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));

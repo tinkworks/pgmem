@@ -1,7 +1,7 @@
 //! What depends on a relation (Postgres' `pg_depend` for the cases pgmem models): views on
 //! the relations they read, column defaults on the sequences they draw from.
 
-use pgmem_catalog::{Catalog, MatView, Oid, QualName, ViewDef};
+use pgmem_catalog::{Catalog, Oid, QualName, TableDef, ViewDef};
 use pgmem_ir as ir;
 use std::sync::Arc;
 
@@ -38,19 +38,19 @@ pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDe
     out
 }
 
-/// Views reading the column in `slot` of relation `oid` directly (a `*` reads every column).
+/// Views reading the column in `slot` of relation `oid` directly (a `*` reads every
+/// column the relation had when the view was created).
 pub fn views_using_column(catalog: &Catalog, oid: Oid, slot: usize) -> Vec<Arc<ViewDef>> {
-    let reads = |v: &ViewDef| crate::catalog_views::query_reads_column(catalog, &v.query, &v.search_path, oid, slot);
-    catalog.views().filter(|v| v.oid != oid && reads(v)).cloned().collect()
+    catalog.views().filter(|v| v.oid != oid && crate::catalog_views::view_reads_column(catalog, v, oid, slot)).cloned().collect()
 }
 
 /// The materialized views reading relation `oid`, or its column in `slot`, directly.
 pub(crate) fn dependent_matviews(catalog: &Catalog, oid: Oid, slot: Option<usize>) -> Vec<Oid> {
-    let reads = |m: &MatView| match slot {
-        Some(slot) => crate::catalog_views::query_reads_column(catalog, &m.query, &m.search_path, oid, slot),
-        None => reads(catalog, &m.query, &m.search_path).contains(&oid),
+    let reads = |t: &TableDef| match slot {
+        Some(slot) => crate::catalog_views::matview_reads_column(catalog, t, oid, slot),
+        None => t.matview.as_ref().is_some_and(|m| reads(catalog, &m.query, &m.search_path).contains(&oid)),
     };
-    catalog.tables().filter(|t| t.oid != oid && t.matview.as_ref().is_some_and(|m| reads(m))).map(|t| t.oid).collect()
+    catalog.tables().filter(|t| t.oid != oid && reads(t)).map(|t| t.oid).collect()
 }
 
 /// The sequence a `nextval('name')` / `currval` / `setval` call in `e` names.

@@ -199,6 +199,37 @@ fn same_column_name_in_two_joined_tables() {
 }
 
 #[test]
+fn a_star_leaves_out_columns_added_later() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE s (id int, a int);
+         CREATE VIEW sv AS SELECT * FROM s;
+         CREATE MATERIALIZED VIEW sm AS SELECT 1 AS one, s.* FROM s;
+         CREATE TABLE s2 (id int, z int);
+         CREATE TABLE s3 (k int);
+         CREATE VIEW merged AS SELECT * FROM s2 JOIN s USING (id);
+         CREATE VIEW nested AS SELECT * FROM (SELECT * FROM s3 x NATURAL JOIN s3 y) q, s;
+         CREATE VIEW aliased AS SELECT * FROM (s2 JOIN s USING (id)) AS j (k);
+         ALTER TABLE s ADD COLUMN later int;
+         ALTER TABLE s DROP COLUMN later;",
+    )
+    .expect("no view reads the new column");
+    refused_then_cascades(
+        &db,
+        &mut c,
+        "s DROP COLUMN a",
+        "cannot drop column a of table s because other objects depend on it",
+        &[
+            "view sv depends on column a of table s",
+            "materialized view sm depends on column a of table s",
+            "view merged depends on column a of table s",
+            "view nested depends on column a of table s",
+            "view aliased depends on column a of table s",
+        ],
+    );
+}
+
+#[test]
 fn every_way_a_view_reads_a_column() {
     let (db, mut c) = setup();
     c.batch_execute(
