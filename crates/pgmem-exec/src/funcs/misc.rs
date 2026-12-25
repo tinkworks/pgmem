@@ -349,11 +349,13 @@ fn current_of(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         let table_name = ctx.txn.catalog().table_by_oid(table).map(|t| t.name.clone()).unwrap_or_default();
         SqlError::new("24000", format!("cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\""))
     };
-    if !cursor.updatable {
-        return Err(not_updatable());
-    }
+    // A cursor over a partitioned table or an inheritance parent is on a row of one of its
+    // tables, and on none of the others.
+    let below = cursor.tables.contains(&table);
     match &cursor.current {
+        _ if !cursor.updatable => Err(not_updatable()),
         Some((t, ctid)) if *t == table => Ok(Value::Bool(*ctid == a[1])),
+        Some(_) if below => Ok(Value::Bool(false)),
         Some(_) => Err(not_updatable()),
         None => Err(SqlError::new("24000", format!("cursor \"{name}\" is not positioned on a row"))),
     }

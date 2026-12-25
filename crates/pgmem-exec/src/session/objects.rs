@@ -151,6 +151,7 @@ impl Session {
             creation_time: self.clock.now_micros(),
             current: None,
             updatable: false,
+            tables: Vec::new(),
         };
         self.protocol_portals.insert(name.to_owned(), info);
     }
@@ -317,6 +318,7 @@ impl Session {
             creation_time: self.clock.now_micros(),
             current: None,
             updatable: deferred || !row_ids.is_empty(),
+            tables: self.scanned_tables(&d.query),
         };
         let mut cursor = Cursor::new(info, r.columns, r.rows, self.setting_marks.len()).with_row_ids(row_ids);
         if deferred {
@@ -397,6 +399,19 @@ impl Session {
         let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[]);
         leave(self);
         Ok((r?, Vec::new()))
+    }
+
+    /// The table a single-table SELECT names and, unless ONLY, its partitions and children.
+    fn scanned_tables(&self, q: &ir::Query) -> Vec<u32> {
+        let ir::SetExpr::Select(s) = &q.body else { return Vec::new() };
+        let [ir::TableRef::Table { name, only, .. }] = s.from.as_slice() else { return Vec::new() };
+        let Some(catalog) = self.txn.as_ref().map(pgmem_storage::Txn::catalog) else { return Vec::new() };
+        let Ok(Some(pgmem_catalog::Relation::Table(t))) = catalog.find_relation(name) else { return Vec::new() };
+        let mut out = vec![t.oid];
+        if !only {
+            out.extend(catalog.partition_descendants(t.oid).iter().chain(&catalog.inherit_descendants(t.oid)).map(|c| c.oid));
+        }
+        out
     }
 
     /// The columns a FETCH from `name` returns (Describe).

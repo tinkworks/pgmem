@@ -1161,6 +1161,11 @@ fn add_column_action(
     let tname = table.name.clone();
     if def.column_index(&column.name).is_some() {
         if if_not_exists {
+            state.notices.borrow_mut().push(crate::session::Notice {
+                severity: "NOTICE",
+                code: code::DUPLICATE_COLUMN,
+                message: format!("column \"{}\" of relation \"{tname}\" already exists, skipping", column.name),
+            });
             return Ok(AlterOutcome::Nothing);
         }
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));

@@ -1081,6 +1081,7 @@ fn check_attach_columns(parent: &TableDef, part: &TableDef) -> SqlResult<()> {
         if p.not_null && !c.not_null {
             return Err(mismatch(format!("column \"{}\" in child table \"{}\" must be marked NOT NULL", p.name, part.name)));
         }
+        crate::inherit::check_generated_match(c, p)?;
     }
     Ok(())
 }
@@ -1289,6 +1290,7 @@ pub(crate) fn exec_update(
         let mut lu = u.clone();
         lu.table = leaf_name(leaf);
         lu.alias = Some(alias.clone());
+        crate::inherit::root_defaults(&mut lu.assignments, root, leaf, &|c| Some(c));
         let stmt = Statement::Update(Box::new(lu));
         let r = binder.with_policy_root(root, || {
             routed(state, leaf.oid, || crate::statement::exec_statement(&stmt, binder, ctx, txn, params, env, state))
@@ -1547,9 +1549,13 @@ pub(crate) fn recurses(
             }
             A::AddColumn { if_not_exists: *if_not_exists, column }
         }
-        A::DropColumn { .. } | A::RenameColumn { .. } | A::SetDefault { .. } | A::DropDefault { .. } | A::AlterType { .. } => {
-            action.clone()
-        }
+        A::DropColumn { .. }
+        | A::RenameColumn { .. }
+        | A::SetDefault { .. }
+        | A::DropDefault { .. }
+        | A::AlterType { .. }
+        | A::SetExpression { .. }
+        | A::DropExpression { .. } => action.clone(),
         A::SetNotNull { column } => {
             if parent.column(column).is_some_and(|c| c.not_null) {
                 return None;
