@@ -739,8 +739,11 @@ impl Binder<'_> {
             [_, q, n] => (Some(q.as_str()), n.as_str()),
             _ => return Err(SqlError::syntax(format!("improper qualified name (too many dotted names): {}", parts.join(".")))),
         };
-        if name == "*" {
-            return Err(SqlError::syntax("row expansion via \"*\" is not supported here"));
+        // `t.*` as a value: the whole row of `t`.
+        if let (Some(q), "*") = (qualifier, name)
+            && let Some(depth) = ctx.levels.iter().rev().position(|l| l.scope.has_qualifier(q))
+        {
+            return self.whole_row(q, depth, ctx);
         }
         let mut qualifier_seen = false;
         for (depth, level) in ctx.levels.iter().rev().enumerate() {

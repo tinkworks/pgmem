@@ -732,6 +732,21 @@ pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure
     }
 }
 
+/// The columns of `def` as a FROM item, by its declaration.
+pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+    let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
+    match (&def.ret, outs.as_slice()) {
+        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| def.name.clone()), t.clone())],
+        (FuncReturn::Scalar(_), [_, _, ..]) => {
+            outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
+        }
+        (FuncReturn::Scalar(Type::Composite(oid)), _) => {
+            crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
+        }
+        _ => result_columns(def),
+    }
+}
+
 /// The columns a set-returning (or table) function yields.
 pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {

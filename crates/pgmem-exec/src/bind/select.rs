@@ -737,7 +737,11 @@ impl Binder<'_> {
                 Ok((bound.rel, Scope::from_cols(cols), correlated))
             }
             ir::TableRef::Function { call, alias, with_ordinality, .. } => {
-                self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)
+                let bound = self.bind_function_scan(call, alias.as_ref(), *with_ordinality, ctx, left)?;
+                if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                    items.insert(super::function_item_key(call), bound.1.cols.clone());
+                }
+                Ok(bound)
             }
             ir::TableRef::Join { left: l, right: r, kind, constraint, using_alias, alias } => {
                 let (rel, scope) = self.bind_join(l, r, *kind, constraint, using_alias.as_deref(), ctx, left)?;
@@ -1060,8 +1064,16 @@ impl Binder<'_> {
         Ok((rel, Scope::from_cols(cols)))
     }
 
-    /// The columns the function item `call` has in a FROM clause: what the binder makes of it, for
-    /// the printer of view definitions. `outer` holds the scopes of the enclosing queries,
+    /// The scope columns of every function item of `q`, for the printer of view definitions.
+    pub(crate) fn function_items(self, q: &ir::Query) -> super::FunctionItems {
+        *self.function_items.borrow_mut() = Some(super::FunctionItems::new());
+        let top = Level::new(Scope::default());
+        // What was bound before an error counts: the printer has no use for the error.
+        let _ = self.bind_query(q, &Ctx::new(&top));
+        self.function_items.take().unwrap_or_default()
+    }
+
+    /// The scope columns of the function item `call` outside a whole query. `outer` holds the scopes of the enclosing queries,
     /// outermost first, and `left` the items before it.
     pub(crate) fn function_item_columns(
         &self,
@@ -1074,7 +1086,7 @@ impl Binder<'_> {
         let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
         let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
         let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
-        Ok(scope.cols.into_iter().filter(|c| !c.dropped).collect())
+        Ok(scope.cols)
     }
 
     /// The OUT parameters (name, type) of the user function `e` calls.

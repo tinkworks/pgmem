@@ -245,6 +245,7 @@ impl<'a> Printer<'a> {
             }
             // A domain constraint's placeholder (`CoerceToDomainValue`).
             Node::Var { refname, .. } if refname == super::DOMAIN_VALUE_REF => self.push("VALUE"),
+            Node::Var { refname, name, .. } if name == super::WHOLE_ROW => self.push(&format!("{}.*", quote_ident(refname))),
             Node::Var { refname, name, .. } => {
                 if self.varprefix && !refname.is_empty() {
                     self.push(&quote_ident(refname));
@@ -819,6 +820,12 @@ impl<'a> Printer<'a> {
             sep = ", ";
             let item = self.capture(|p| {
                 let attname = match &t.expr {
+                    // Without the type, `t.*` would be the item's columns.
+                    Node::Var { name, ty, .. } if name == super::WHOLE_ROW => {
+                        p.expr(&t.expr, false);
+                        p.push(&format!("::{}", format_type(ty, -1)));
+                        None
+                    }
                     Node::Var { name, .. } => {
                         p.expr(&t.expr, false);
                         Some(name.as_str())

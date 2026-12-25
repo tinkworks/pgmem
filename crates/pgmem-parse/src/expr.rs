@@ -278,7 +278,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         },
         E::Exists { subquery, negated } => Expr::Exists { query: Box::new(lower_query(*subquery)?), negated },
         E::Subquery(q) => Expr::Subquery(Box::new(lower_query(*q)?)),
-        E::Tuple(items) => Expr::Row(lower_exprs(items)?),
+        E::Tuple(items) => Expr::Row(row_items(lower_exprs(items)?)?),
         E::Array(arr) => Expr::Array(lower_exprs(arr.elem)?),
         E::CompoundFieldAccess { root, access_chain } => {
             // `t.col[1]` arrives as `t` with `.col[1]` accessors: dotted names right after a
@@ -329,7 +329,13 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             }
             cur
         }
-        E::Wildcard(_) | E::QualifiedWildcard(..) => return Err(SqlError::syntax("syntax error at or near \"*\"")),
+        // `t.*` as a value: the whole row of `t`.
+        E::QualifiedWildcard(name, _) => {
+            let mut parts = object_name(&name)?.0;
+            parts.push("*".into());
+            Expr::Column(parts)
+        }
+        E::Wildcard(_) => return Err(SqlError::syntax("syntax error at or near \"*\"")),
         other => return Err(unsupported(&format!("expression `{other}`"))),
     })
 }
@@ -457,6 +463,13 @@ pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
         B::PGCustomBinaryOperator(parts) => parts.last().cloned().unwrap_or_default(),
         other => return Err(unsupported(&format!("operator {other}"))),
     })
+}
+
+/// The items of a row constructor. Postgres expands `t.*` there into the columns of `t`, which
+/// pgmem does not: it must not pass for the whole row.
+fn row_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
+    let star = |e: &Expr| matches!(e, Expr::Column(parts) if parts.last().is_some_and(|p| p == "*"));
+    if items.iter().any(star) { Err(unsupported("row expansion with \"*\" in a row constructor")) } else { Ok(items) }
 }
 
 /// Parameter names (and defaults) of the built-in functions that take named arguments.
@@ -993,7 +1006,7 @@ fn lower_function_call(f: sq::Function, name: pgmem_ir::ObjectName) -> SqlResult
     }
     // `ROW(a, b)` is a row constructor, not a function call.
     if base == "row" && call.name.0.len() == 1 && f.filter.is_none() && f.over.is_none() && !call.star {
-        return Ok(Expr::Row(call.args));
+        return Ok(Expr::Row(row_items(call.args)?));
     }
     if let Some(filter) = f.filter {
         call.filter = Some(b(lower_expr(*filter)?));

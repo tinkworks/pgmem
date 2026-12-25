@@ -1573,6 +1573,20 @@ fn rewrite_column_attrs(
     insert_after.entry(prev).or_default().push_str(&format!(" COMMENT '{prefix}{literal}'"));
 }
 
+/// `t.*::type` or `t.* = u`, a whole row in a select item (view definitions print the first) →
+/// `t::type`, `t = u`: sqlparser ends the item after `t.*`.
+fn rewrite_whole_row(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bool]) {
+    use sqlparser::tokenizer::Token;
+    let token = |k: usize| sig.get(k).map(|&j| &tokens[j]);
+    let row = matches!(token(k), Some(Token::Word(_))) && token(k + 1) == Some(&Token::Period) && token(k + 2) == Some(&Token::Mul);
+    use Token::{DoubleColon, Eq, Gt, GtEq, Lt, LtEq, Minus, Neq, Plus};
+    let operator = matches!(token(k + 3), Some(DoubleColon | Eq | Neq | Lt | LtEq | Gt | GtEq | Plus | Minus));
+    if row && (operator || is_word(tokens, sig, k + 3, "IS")) {
+        drop[sig[k + 1]] = true;
+        drop[sig[k + 2]] = true;
+    }
+}
+
 /// `x OPERATOR(pg_catalog.=) ANY (...)` → `x = ANY (...)`: sqlparser takes only the bare
 /// comparison operators before `ANY`, `SOME` and `ALL`.
 fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bool]) {
@@ -1691,6 +1705,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
             continue;
         }
         rewrite_operator_any(&tokens, &sig, k, &mut drop);
+        rewrite_whole_row(&tokens, &sig, k, &mut drop);
         rewrite_frame_exclude(&tokens, &sig, k, &mut drop, &mut insert_after);
         rewrite_current_of(&tokens, &sig, k, &mut drop, &mut insert_after);
         rewrite_fk_set_columns(&tokens, &sig, k, &mut drop);

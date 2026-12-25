@@ -334,8 +334,18 @@ impl<'l> Ctx<'l> {
     }
 }
 
+/// The scope columns of the function items of a query, by the address of their call in it.
+pub type FunctionItems = std::collections::HashMap<usize, Vec<ScopeCol>>;
+
+/// The key of `call` in [`FunctionItems`].
+pub fn function_item_key(call: &pgmem_ir::FunctionCall) -> usize {
+    std::ptr::from_ref(call) as usize
+}
+
 /// Statement-wide binder state.
 pub struct Binder<'a> {
+    /// The scope columns of each function item bound, when they are asked for.
+    function_items: RefCell<Option<FunctionItems>>,
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
@@ -395,6 +405,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, declared: &[Type]) -> Binder<'a> {
         Binder {
+            function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
             next_id: Cell::new(1),

@@ -269,7 +269,11 @@ fn a_view_over_a_function_prints_its_columns() {
          CREATE FUNCTION unnamed(OUT int, OUT text) LANGUAGE sql AS $$ SELECT 1, 'z'::text $$;
          CREATE FUNCTION typed() RETURNS pair LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(1, 'x')::pair; END $$;
          CREATE FUNCTION tab(a int) RETURNS TABLE (x int, y text) LANGUAGE sql AS $$ SELECT a, 't'::text $$;
-         CREATE FUNCTION plain(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+         CREATE FUNCTION plain(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+         CREATE FUNCTION maybe(b bool) RETURNS pair LANGUAGE plpgsql AS $$ BEGIN IF b THEN RETURN ROW(1, 'x')::pair; END IF; RETURN NULL; END $$;
+         CREATE FUNCTION lookup(k text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+         CREATE TYPE wide AS (p bigint, q varchar(3));
+         CREATE TABLE item (id int, name text); INSERT INTO item VALUES (1, 'a'), (2, NULL)",
     )
     .expect("setup");
     // The query, the FROM clause it prints, and the columns of the view.
@@ -294,6 +298,19 @@ fn a_view_over_a_function_prints_its_columns() {
             "x,n",
         ),
         ("SELECT t.a, z.* FROM (VALUES (1)) t(a) LEFT JOIN LATERAL two(t.a) z ON true", "LATERAL two(t.a) z(b, c) ON (true))", "a,b,c"),
+        // Arguments from a user function, and from a CTE.
+        ("SELECT * FROM (SELECT lookup('k') AS id) s, LATERAL two(s.id)", "two(s.id) two(b, c)", "id,b,c"),
+        ("WITH c AS (SELECT 1 AS x) SELECT * FROM two((SELECT max(x) FROM c))", ") two(b, c)", "b,c"),
+        // The whole row of an item, also of an inner one that is printed under another name.
+        (
+            "SELECT u.p, EXISTS (SELECT 1 FROM maybe(false) u WHERE u IS DISTINCT FROM ROW(NULL::int, NULL::text)::pair) AS e FROM maybe(true) u",
+            "(u_1.* IS DISTINCT FROM ",
+            "p,e",
+        ),
+        ("SELECT t.id, (SELECT count(t) FROM item t WHERE t.id = 1) AS n FROM item t", "SELECT count(t_1.*) AS count", "id,n"),
+        ("SELECT u AS w, u.q FROM typed() u ORDER BY u", "typed() u(p, q)\n  ORDER BY u.*", "w,q"),
+        ("SELECT t FROM item t WHERE t = t ORDER BY t.id", "SELECT t.*::item AS t\n   FROM item t\n  WHERE (t.* = t.*)", "t"),
+        ("SELECT ROW(1, 'k')::wide AS r", "ROW((1)::bigint, 'k'::character varying(3))::wide AS r", "r"),
     ];
     let columns = "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = ";
     for (query, from, names) in cases {
@@ -306,6 +323,20 @@ fn a_view_over_a_function_prints_its_columns() {
         assert_eq!(rows(&mut c, "SELECT * FROM v"), rows(&mut c, "SELECT * FROM again"), "{def}");
         c.batch_execute("DROP VIEW v, again").expect("drop");
     }
+}
+
+#[test]
+fn a_whole_row_with_a_star() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE item (id int, name text); INSERT INTO item VALUES (1, 'a'), (2, NULL)").expect("setup");
+    assert_eq!(rows(&mut c, "SELECT count(t.*), array_agg(t.* ORDER BY t.*) FROM item t"), [r#"2|{"(1,a)","(2,)"}"#]);
+    assert_eq!(
+        rows(&mut c, "SELECT t.*::text, t.* = t, coalesce(t.*, NULL) FROM item t WHERE t.* IS DISTINCT FROM NULL ORDER BY t.*"),
+        ["(1,a)|t|(1,a)", "(2,)|t|(2,)"]
+    );
+    // As a select item it is still the columns.
+    assert_eq!(rows(&mut c, "SELECT t.*, t.id FROM item t ORDER BY id"), ["1|a|1", "2|NULL|2"]);
+    expect_code(c.simple_query("SELECT count(nope.*) FROM item t"), "42P01");
 }
 
 /// A function's NULL composite is a row of NULLs as the item's whole row; the empty side of an
