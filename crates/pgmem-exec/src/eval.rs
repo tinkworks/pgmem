@@ -4,12 +4,13 @@ use crate::catalog_views::cache::CatalogCache;
 use crate::plan::{Expr, Row, SubqueryKind};
 use crate::run::run;
 use crate::session::SessionEnv;
-use pgmem_catalog::Oid;
+use pgmem_catalog::{Oid, TableDef};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Per-statement mutable state shared by every evaluation in the statement.
 #[derive(Default)]
@@ -32,8 +33,13 @@ pub struct StatementState {
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
-    /// key belongs to another partition, moved once the partition they leave is done.
+    /// key belongs to another partition.
     pub moved_rows: RefCell<Option<Moves>>,
+    /// While a statement on a partitioned table (or inheritance parent) changes its leaves: the
+    /// AFTER ROW trigger events, fired once every leaf is done (`triggers::defer_after_rows`).
+    pub after_rows: RefCell<Option<Vec<crate::triggers::AfterRow>>>,
+    /// `pg_trigger_depth()`: how many trigger functions are running.
+    pub trigger_depth: std::cell::Cell<i32>,
     /// The leaf partition the next INSERT / UPDATE / DELETE runs on for a statement on its
     /// partitioned table: its statement-level triggers do not fire (`triggers::routed`).
     pub routed_leaf: std::cell::Cell<Option<Oid>>,
@@ -52,16 +58,35 @@ pub struct Moves {
     /// versions): its scans of later partitions do not see them, as Postgres' scan does not
     /// see the statement's own changes.
     pub horizon: pgmem_storage::RowId,
-    pub rows: Vec<MovedRow>,
+    /// The partitioned table the UPDATE names: moved rows are routed from it.
+    pub root: Arc<TableDef>,
+    /// The name RETURNING knows it by.
+    pub alias: Rc<str>,
+    /// The UPDATE's RETURNING list, bound over `root`.
+    pub returning: Rc<[Expr]>,
+    /// Each row moves, or is stored where it stays, as it is scanned, not once its partition is
+    /// done: a BEFORE DELETE or BEFORE INSERT trigger may look at, or change, the rows before it.
+    pub at_once: bool,
+    /// Rows that wait for their partition's UPDATE to end.
+    pub waiting: Vec<MovedRow>,
+    /// An INSERT stores a moved row: its foreign keys go to `unchecked`.
+    pub storing: bool,
+    /// The moved rows stored since the partition's UPDATE began. Their foreign keys are checked
+    /// at its end: they may reference a row that it moves or changes later.
+    pub unchecked: Vec<(Arc<TableDef>, Row)>,
+    /// How many rows moved since the partition's UPDATE began.
+    pub count: u64,
+    /// Their RETURNING rows, each with its place among the partition's (`MovedRow::pos`).
+    pub returned: Vec<(usize, Row)>,
 }
 
 /// A row an UPDATE of a partitioned table moves to another partition.
 #[derive(Debug)]
 pub struct MovedRow {
     /// The partition the row leaves.
-    pub leaf: Oid,
+    pub leaf: Arc<TableDef>,
     pub id: pgmem_storage::RowId,
-    /// Old and new versions, in the leaving partition's layout.
+    /// The old and the new version, in the leaving partition's layout.
     pub old: Row,
     pub new: Row,
     /// The FROM row it was joined with (empty without FROM), for RETURNING.
@@ -69,6 +94,8 @@ pub struct MovedRow {
     /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
     /// scan order, moved or not).
     pub pos: usize,
+    /// How many rows scanned before it stay in the partition.
+    pub stayed: usize,
 }
 
 impl StatementState {
@@ -206,6 +233,10 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             let v = eval(expr, row, ctx)?;
             match to {
                 pgmem_types::Type::Reg(kind) => crate::reg::to_reg(v, *kind, ctx.txn.catalog(), &ctx.env.user)?,
+                pgmem_types::Type::AclItem => crate::acl::with_roles(crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?, ctx)?,
+                pgmem_types::Type::Array(e) if **e == pgmem_types::Type::AclItem => {
+                    crate::acl::with_roles(crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?, ctx)?
+                }
                 _ => crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?,
             }
         }

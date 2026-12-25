@@ -22,16 +22,24 @@ pub const POLICY_CLASS_OID: Oid = 3256;
 pub struct RlsUser {
     /// The role checked (`current_user`, or a view's owner inside the view).
     pub role: String,
-    /// The bootstrap superuser (the session user).
+    /// The role taken for the bootstrap superuser: the session user, or the superuser that owns
+    /// the SECURITY DEFINER function or the view the statement runs in.
     pub bootstrap: String,
     /// The `row_security` setting.
     pub row_security: bool,
 }
 
 impl RlsUser {
-    pub fn from_env(env: &SessionEnv) -> RlsUser {
+    pub fn from_env(catalog: &Catalog, env: &SessionEnv) -> RlsUser {
         let row_security = env.settings.get("row_security").is_none_or(|v| crate::settings::parse_bool(v).unwrap_or(true));
-        RlsUser { role: crate::roles::current_role(env), bootstrap: env.user.clone(), row_security }
+        RlsUser { role: crate::roles::current_role(env), bootstrap: bootstrap(catalog, env), row_security }
+    }
+
+    /// This user inside a view (or materialized view) `oid`: its owner.
+    pub fn as_owner_of(self, catalog: &Catalog, oid: Oid) -> RlsUser {
+        let role = catalog.owner(oid).unwrap_or(&self.bootstrap).to_owned();
+        let bootstrap = if crate::roles::is_bootstrap(catalog, &role) { role.clone() } else { self.bootstrap };
+        RlsUser { role, bootstrap, row_security: self.row_security }
     }
 }
 
@@ -58,6 +66,14 @@ pub(crate) fn check_new_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> Sq
         }
     }
     Ok(())
+}
+
+/// The role taken for the bootstrap superuser in `env`.
+fn bootstrap(catalog: &Catalog, env: &SessionEnv) -> String {
+    match &env.security_definer {
+        Some(owner) if crate::roles::is_bootstrap(catalog, owner) => owner.clone(),
+        _ => env.user.clone(),
+    }
 }
 
 fn is_superuser(catalog: &Catalog, bootstrap: &str, role: &str) -> bool {
@@ -204,7 +220,7 @@ pub(crate) fn create_policy(p: &ir::CreatePolicy, txn: &mut Txn, env: &SessionEn
     let mut notices = Vec::new();
     let roles = resolve_roles(&catalog, env, &p.roles, &mut notices)?;
     let table = policy_table(&catalog, &p.table)?;
-    if !owns(&catalog, &env.user, &crate::roles::current_role(env), table.oid) {
+    if !owns(&catalog, &bootstrap(&catalog, env), &crate::roles::current_role(env), table.oid) {
         return Err(not_owner("table", &table.name));
     }
     for e in p.using.iter().chain(p.with_check.iter()) {
@@ -234,7 +250,7 @@ pub(crate) fn create_policy(p: &ir::CreatePolicy, txn: &mut Txn, env: &SessionEn
 pub(crate) fn alter_policy(p: &ir::AlterPolicy, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {
     let catalog = txn.catalog().clone();
     let table = policy_table(&catalog, &p.table)?;
-    if !owns(&catalog, &env.user, &crate::roles::current_role(env), table.oid) {
+    if !owns(&catalog, &bootstrap(&catalog, env), &crate::roles::current_role(env), table.oid) {
         return Err(not_owner("table", &table.name));
     }
     let policies = catalog.table_policies(table.oid);
@@ -307,7 +323,7 @@ pub(crate) fn drop_policy(name: &str, table: &ir::ObjectName, if_exists: bool, t
         }
         return Err(missing_policy(name, &t.name));
     };
-    if !owns(&catalog, &env.user, &crate::roles::current_role(env), t.oid) {
+    if !owns(&catalog, &bootstrap(&catalog, env), &crate::roles::current_role(env), t.oid) {
         return Err(not_owner("relation", &t.name));
     }
     txn.catalog_mut().drop_policy(p.oid);
@@ -321,7 +337,7 @@ pub(crate) fn alter_row_security(txn: &mut Txn, env: &SessionEnv, table: &TableD
         ir::AlterTableAction::ForceRowSecurity(on) => (None, Some(*on)),
         _ => return Ok(false),
     };
-    if !owns(txn.catalog(), &env.user, &crate::roles::current_role(env), table.oid) {
+    if !owns(txn.catalog(), &bootstrap(txn.catalog(), env), &crate::roles::current_role(env), table.oid) {
         return Err(not_owner("table", &table.name));
     }
     txn.catalog_mut().set_row_security(table.oid, enabled, forced);
@@ -436,12 +452,12 @@ pub(crate) fn row_security_active(ctx: &EvalCtx, table: Oid) -> SqlResult<bool> 
     let Some(t) = catalog.table_by_oid(table) else {
         return Err(SqlError::new(code::UNDEFINED_TABLE, format!("relation with OID {table} does not exist")));
     };
-    enabled_for(catalog, &RlsUser::from_env(ctx.env), t, true)
+    enabled_for(catalog, &RlsUser::from_env(catalog, ctx.env), t, true)
 }
 
 /// COPY FROM into a table whose policies apply to the current role is refused.
 pub(crate) fn check_copy_from(catalog: &Catalog, env: &SessionEnv, table: &TableDef) -> SqlResult<()> {
-    if enabled_for(catalog, &RlsUser::from_env(env), table, false)? {
+    if enabled_for(catalog, &RlsUser::from_env(catalog, env), table, false)? {
         return Err(
             SqlError::feature_not_supported("COPY FROM not supported with row-level security").with_hint("Use INSERT statements instead.")
         );

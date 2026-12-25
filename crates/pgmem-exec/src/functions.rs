@@ -228,10 +228,10 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
-    // A new function is owned by the role that creates it.
-    let role = crate::roles::current_role(env);
-    if new && role != env.user {
-        txn.catalog_mut().set_owner(oid, Some(&role));
+    // A new function is owned by the role that creates it and gets its default privileges.
+    if new {
+        crate::roles::own_new(txn, env, oid);
+        crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Function(oid), Some(&schema), 'f');
     }
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
 }
@@ -813,16 +813,17 @@ impl Exec<'_, '_> {
     }
 
     /// Runs one statement with `params` ($1, $2, ... of `types`). It caches its own CTEs and
-    /// subqueries, and collects its own partition row movement: the calling statement's are
+    /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let state = self.state();
-        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take());
+        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
         let result = self.statement_inner(stmt, types, params);
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
         *state.moved_rows.borrow_mut() = saved.2;
+        *state.after_rows.borrow_mut() = saved.3;
         result
     }
 
@@ -864,9 +865,13 @@ impl Exec<'_, '_> {
                     ..pgmem_types::context::current()
                 });
                 let binder = Binder::new(&catalog, types);
-                binder.set_rls(crate::rls::RlsUser::from_env(env));
+                binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
                 let top = Level::new(Scope::default());
-                crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)
+                let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
+                // New objects: their owner and default privileges.
+                crate::roles::record_new_relation(stmt, &catalog, txn, env);
+                crate::session::record_new_owner(stmt, &catalog, txn, env);
+                Ok(result)
             }
         }
     }
@@ -878,7 +883,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     let catalog = c.txn.catalog().clone();
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
     let binder = Binder::new(&catalog, types);
-    binder.set_rls(crate::rls::RlsUser::from_env(c.env));
+    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
@@ -929,9 +934,9 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     let mut path = pgmem_types::context::search_path();
     if def.security_definer {
         let owner = crate::roles::owner_of(exec.txn().catalog(), &env, def.oid);
+        env.security_definer = Some(owner.clone());
         path.no_usage = crate::roles::schemas_without_usage(exec.txn().catalog(), &env, &owner);
-        path.user.clone_from(&owner);
-        env.security_definer = Some(owner);
+        path.user = owner;
     }
     for entry in &def.config {
         let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
@@ -1036,7 +1041,7 @@ pub(crate) fn call(
 ) -> SqlResult<QueryResult> {
     let catalog = txn.catalog().clone();
     let binder = Binder::new(&catalog, &[]);
-    binder.set_rls(crate::rls::RlsUser::from_env(env));
+    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
     let arg_ctx = ctx.with_clause(crate::bind::Clause::CallArg);

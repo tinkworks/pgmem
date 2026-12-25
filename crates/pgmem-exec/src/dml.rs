@@ -15,6 +15,7 @@ use pgmem_storage::locks::RowLockMode;
 use pgmem_storage::{Isolation, LockWait, RowId, Txn};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) mod commit_unique;
@@ -25,15 +26,17 @@ mod unique;
 use unique::Inserter;
 
 use crate::functions::Exec;
-use crate::triggers::{self, Event};
+use crate::triggers::{self, Event, TriggerList};
 use pgmem_catalog::TriggerTiming;
 
 /// A statement's triggers on its target table, loaded once.
 struct Triggers {
-    before_row: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    after_row: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    before_stmt: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
-    after_stmt: Vec<(Arc<pgmem_catalog::TriggerDef>, Arc<pgmem_catalog::FunctionDef>)>,
+    before_row: TriggerList,
+    after_row: Rc<TriggerList>,
+    before_stmt: TriggerList,
+    after_stmt: TriggerList,
+    /// The statement is part of one on the table's partitioned table (or inheritance parent).
+    routed: bool,
 }
 
 impl Triggers {
@@ -44,9 +47,10 @@ impl Triggers {
         let stmt = |when| if routed { Vec::new() } else { triggers::load(txn, table, event, when, false, updated, env) };
         Triggers {
             before_row: triggers::load(txn, table, event, TriggerTiming::Before, true, updated, env),
-            after_row: triggers::load(txn, table, event, TriggerTiming::After, true, updated, env),
+            after_row: Rc::new(triggers::load(txn, table, event, TriggerTiming::After, true, updated, env)),
             before_stmt: stmt(TriggerTiming::Before),
             after_stmt: stmt(TriggerTiming::After),
+            routed,
         }
     }
 
@@ -71,14 +75,6 @@ impl Triggers {
 /// Whether this transaction, or a function the statement called, changed or deleted row `id`.
 fn self_modified(table: &TableDef, id: RowId, ctx: &EvalCtx) -> bool {
     ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id)
-}
-
-/// The error for a row that a trigger or function of the statement changed before the statement did.
-fn modified_by_trigger() -> SqlError {
-    SqlError::new(
-        code::TRIGGERED_DATA_CHANGE_VIOLATION,
-        "tuple to be updated was already modified by an operation triggered by the current command",
-    )
 }
 mod merge;
 
@@ -922,7 +918,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                     None => continue,
                                 }
                                 if !was_self_modified && self_modified(&table, id, &ctx) {
-                                    return Err(modified_by_trigger());
+                                    return Err(modified_by_trigger("updated"));
                                 }
                                 // A trigger may have changed the key.
                                 let changed = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
@@ -1006,16 +1002,18 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
     let ck = Checks { env, state };
     let written: Vec<(Option<&Row>, &Row)> =
         inserted_rows.iter().map(|r| (None, r)).chain(old_versions.iter().map(Some).zip(&updated_new)).collect();
-    check_foreign_keys(&table, &written, txn, None, ck)?;
+    if !crate::partition::postpone_foreign_keys(&table, &inserted_rows, state) {
+        check_foreign_keys(&table, &written, txn, None, ck)?;
+    }
     referential_actions(txn, &table, &old_versions, &updated_new, false, 0, ck)?;
-    for (old, new) in changed_rows {
-        let (fired, event) = match &old {
+    for (old, new) in &changed_rows {
+        let (fired, event) = match old {
             Some(_) => (on_update.as_ref(), Event::Update),
             None => (Some(&trig), Event::Insert),
         };
-        if let Some(fired) = fired.filter(|t| !t.after_row.is_empty()) {
-            let mut exec = Exec::Write { txn, env, state };
-            triggers::fire_row(&fired.after_row, &table, event, Some(new), old.as_ref(), &mut exec)?;
+        if let Some(fired) = fired {
+            let row = std::iter::once((Some(new), old.as_ref()));
+            triggers::after_rows(&fired.after_row, &table, event, row, fired.routed, txn, env, state)?;
         }
     }
     if let Some(on_update) = &on_update {
@@ -1089,6 +1087,9 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let trig = Triggers::load(txn, &table, Event::Update, Some(&set_columns), env, state);
     let is_partition = txn.catalog().partition_of(table.oid).is_some();
     let moving = is_partition && state.moved_rows.borrow().is_some();
+    // Rows that move do so during the scan, for triggers to see: those that stay are stored in
+    // step with them.
+    let at_once = moving && state.moved_rows.borrow().as_ref().is_some_and(|m| m.at_once);
     trig.statement(TriggerTiming::Before, &table, Event::Update, txn, env, state)?;
     let mut changes: Vec<(RowId, Row, Row)> = Vec::new();
     let mut returning_rows = Vec::new();
@@ -1105,6 +1106,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         // BEFORE ROW triggers or checking unique indexes, and skips it.
         targets.retain(|(id, _, _)| !ctx.txn.self_modified(table.oid, *id));
         let width = table.columns.len();
+        let mut before_delete: Option<TriggerList> = None;
         for (id, old, combined) in targets {
             let was_self_modified = self_modified(&table, id, &ctx);
             let mut new_row = old.clone();
@@ -1118,6 +1120,10 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 };
             }
             if !trig.before_row.is_empty() {
+                // Changed by a trigger of a row scanned before it.
+                if at_once && self_modified(&table, id, &ctx) {
+                    return Err(modified_by_trigger("updated"));
+                }
                 let mut exec = Exec::Read(&ctx);
                 match triggers::fire_row(&trig.before_row, &table, Event::Update, Some(new_row), Some(&old), &mut exec)? {
                     Some(r) => new_row = r,
@@ -1125,7 +1131,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
             }
             if !was_self_modified && self_modified(&table, id, &ctx) {
-                return Err(modified_by_trigger());
+                return Err(modified_by_trigger("updated"));
             }
             apply_generated(&plan.rules, &mut new_row, &ctx)?;
             // A row whose new partition key belongs to another partition: moved there when the
@@ -1136,17 +1142,35 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
                 // A moved row is checked like the UPDATE's other new rows.
                 crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
-                let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
-                let pos = returning_rows.len();
-                if let Some(moved) = state.moved_rows.borrow_mut().as_mut() {
-                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from, pos });
+                // It is deleted here, with this partition's DELETE triggers, and inserted there, with
+                // that one's INSERT triggers.
+                let modified = || self_modified(&table, id, &ctx);
+                let before_delete = before_delete
+                    .get_or_insert_with(|| triggers::load(ctx.txn, &table, Event::Delete, TriggerTiming::Before, true, None, env));
+                if !before_delete.is_empty() {
+                    if modified() {
+                        return Err(modified_by_trigger("updated"));
+                    }
+                    if triggers::fire_row(before_delete, &table, Event::Delete, None, Some(&old), &mut Exec::Read(&ctx))?.is_none() {
+                        continue;
+                    }
                 }
+                if modified() {
+                    return Err(modified_by_trigger("deleted"));
+                }
+                let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
+                let (pos, stayed) = (returning_rows.len(), changes.len());
+                let moved = crate::eval::MovedRow { leaf: Arc::clone(&table), id, old, new: new_row, from, pos, stayed };
+                crate::partition::move_or_queue(moved, &ctx)?;
                 continue;
             }
             crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
             check_checks(&plan.rules, &new_row, &ctx)?;
             check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;
+            if at_once {
+                ctx.txn.with_statement_side(|txn| store_update(&plan.rules, (id, &old), &new_row, txn, params, env, state))?;
+            }
             if !plan.returning.is_empty() {
                 let mut out_row = new_row.clone();
                 out_row.extend(combined.iter().skip(width).cloned());
@@ -1157,42 +1181,95 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             changes.push((id, old, new_row));
         }
     }
-    // Row by row, as Postgres updates them: a row is locked, given up in its old version and
-    // checked in its new one before the next is locked.
-    let mut keep = Vec::with_capacity(changes.len());
-    {
-        let ctx = EvalCtx::new(txn, params, env, state);
-        let mut inserter = Inserter::new(&plan.rules, false);
-        let mut new_rows = Vec::with_capacity(changes.len());
-        for (id, old, new) in &changes {
-            let mode = update_lock_mode(&plan.rules, old, new);
-            let locked = ctx.txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
-            keep.push(locked);
-            if locked {
-                inserter.add(Some((*id, old)), new, &ctx)?;
-                new_rows.push(new);
+    let changes = if at_once {
+        txn.settle();
+        check_deferrable(&plan.rules, &EvalCtx::new(txn, params, env, state))?;
+        changes
+    } else {
+        // Row by row, as Postgres updates them: a row is locked, given up in its old version and
+        // checked in its new one before the next is locked.
+        let mut keep = Vec::with_capacity(changes.len());
+        {
+            let ctx = EvalCtx::new(txn, params, env, state);
+            let mut inserter = Inserter::new(&plan.rules, false);
+            let mut new_rows = Vec::with_capacity(changes.len());
+            for (id, old, new) in &changes {
+                let mode = update_lock_mode(&plan.rules, old, new);
+                let locked = ctx.txn.lock_row(table.oid, &table.name, *id, mode, LockWait::Block)?;
+                keep.push(locked);
+                if locked {
+                    inserter.add(Some((*id, old)), new, &ctx)?;
+                    new_rows.push(new);
+                }
             }
+            inserter.finish(&new_rows, &ctx)?;
         }
-        inserter.finish(&new_rows, &ctx)?;
-    }
-    let changes = skip_self_modified(changes, &keep, &mut returning_rows);
+        skip_self_modified(changes, &keep, &mut returning_rows)
+    };
     let count = changes.len() as u64;
     let mut old_versions = Vec::new();
     let mut new_versions = Vec::new();
     for (id, old, new) in changes {
         old_versions.push(old);
         new_versions.push(new.clone());
-        txn.update(table.oid, id, new);
+        if !at_once {
+            txn.update(table.oid, id, new);
+        }
     }
     let ck = Checks { env, state };
     check_foreign_keys(&table, &old_versions.iter().map(Some).zip(&new_versions).collect::<Vec<_>>(), txn, None, ck)?;
     referential_actions(txn, &table, &old_versions, &new_versions, false, 0, ck)?;
-    for (old, new) in old_versions.iter().zip(&new_versions).filter(|_| !trig.after_row.is_empty()) {
-        let mut exec = Exec::Write { txn, env, state };
-        triggers::fire_row(&trig.after_row, &table, Event::Update, Some(new.clone()), Some(old), &mut exec)?;
-    }
+    let after = new_versions.iter().map(Some).zip(old_versions.iter().map(Some));
+    triggers::after_rows(&trig.after_row, &table, Event::Update, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
+}
+
+/// Stores one updated row while its statement still scans: locks the stored version `old`, checks
+/// the new one's keys against the rows as they are now, and replaces it. The deferrable constraints
+/// wait for the end of the statement ([`check_deferrable`]).
+fn store_update(
+    rules: &RowRules,
+    (id, old): (RowId, &Row),
+    new: &Row,
+    txn: &mut Txn,
+    params: &[Value],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let table = &rules.table;
+    {
+        let ctx = EvalCtx::new(txn, params, env, state);
+        // Only a version that this transaction already replaced or deleted is refused here.
+        if !ctx.txn.lock_row(table.oid, &table.name, id, update_lock_mode(rules, old, new), LockWait::Block)? {
+            return Err(modified_by_trigger("updated"));
+        }
+        Inserter::new(rules, false).add(Some((id, old)), new, &ctx)?;
+    }
+    txn.update(table.oid, id, new.clone());
+    Ok(())
+}
+
+/// Checks the deferrable unique and exclusion constraints that are not deferred, over the rows
+/// this transaction has stored; the deferred ones are queued.
+fn check_deferrable(rules: &RowRules, ctx: &EvalCtx) -> SqlResult<()> {
+    let ck = Checks { env: ctx.env, state: ctx.state };
+    let names = rules.uniques.iter().map(|u| &u.name).chain(rules.exclusions.iter().map(|x| &x.name));
+    for name in names {
+        if rules.table.constraints.iter().any(|c| c.name == *name && c.deferrable && !ck.defer(&rules.table, c)) {
+            check_deferred(rules, name, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// A BEFORE trigger changed or deleted the row that the statement is about to change.
+fn modified_by_trigger(verb: &str) -> SqlError {
+    SqlError::new(
+        code::TRIGGERED_DATA_CHANGE_VIOLATION,
+        format!("tuple to be {verb} was already modified by an operation triggered by the current command"),
+    )
+    .with_hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.")
 }
 
 /// Drops the target rows `lock_row` said to skip (this transaction already replaced or
@@ -1270,10 +1347,8 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
         removed.push(row);
     }
     referential_actions(txn, &table, &removed, &[], true, 0, Checks { env, state })?;
-    for row in removed.iter().filter(|_| !trig.after_row.is_empty()) {
-        let mut exec = Exec::Write { txn, env, state };
-        triggers::fire_row(&trig.after_row, &table, Event::Delete, None, Some(row), &mut exec)?;
-    }
+    let after = removed.iter().map(|old| (None, Some(old)));
+    triggers::after_rows(&trig.after_row, &table, Event::Delete, after, trig.routed, txn, env, state)?;
     trig.statement(TriggerTiming::After, &table, Event::Delete, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
 }

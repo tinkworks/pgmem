@@ -1,23 +1,28 @@
 //! Triggers: CREATE / DROP TRIGGER, ENABLE / DISABLE, and firing row- and statement-level
-//! triggers around INSERT, UPDATE and DELETE (`trigger.c`). Trigger functions see the live
+//! triggers around INSERT, UPDATE, DELETE and TRUNCATE (`trigger.c`). Trigger functions see the live
 //! columns of the row as NEW / OLD.
 
-use crate::eval::StatementState;
+use crate::eval::{EvalCtx, StatementState};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::plpgsql::TriggerCall;
-use crate::session::{Notice, QueryResult};
+use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef, TriggerDef, TriggerTiming};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::rc::Rc;
 use std::sync::Arc;
+
+/// Triggers in firing order, with their functions.
+pub(crate) type TriggerList = Vec<(Arc<TriggerDef>, Arc<FunctionDef>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
     Insert,
     Update,
     Delete,
+    Truncate,
 }
 
 impl Event {
@@ -26,6 +31,7 @@ impl Event {
             Event::Insert => "INSERT",
             Event::Update => "UPDATE",
             Event::Delete => "DELETE",
+            Event::Truncate => "TRUNCATE",
         }
     }
 }
@@ -323,8 +329,9 @@ fn set_clones_enabled(txn: &mut Txn, trigger: Oid, enabled: char) {
     }
 }
 
-/// `ALTER TABLE ... {ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {name | ALL | USER}`.
-pub(crate) fn set_enabled(table: &TableDef, name: Option<&str>, enabled: char, txn: &mut Txn) -> SqlResult<()> {
+/// `ALTER TABLE [ONLY] ... {ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {name | ALL | USER}`;
+/// `recurse` without ONLY.
+pub(crate) fn set_enabled(table: &TableDef, name: Option<&str>, enabled: char, recurse: bool, txn: &mut Txn) -> SqlResult<()> {
     let triggers = txn.catalog().table_triggers(table.oid);
     let mut any = false;
     for t in triggers {
@@ -332,7 +339,7 @@ pub(crate) fn set_enabled(table: &TableDef, name: Option<&str>, enabled: char, t
             any = true;
             txn.catalog_mut().put_trigger(TriggerDef { enabled, ..(*t).clone() });
             // On a partitioned table the row triggers' clones follow (`EnableDisableTrigger`).
-            if t.for_each_row {
+            if t.for_each_row && recurse {
                 set_clones_enabled(txn, t.oid, enabled);
             }
         }
@@ -366,6 +373,7 @@ pub(crate) fn load(
         .filter(|t| match event {
             Event::Insert => t.insert,
             Event::Delete => t.delete,
+            Event::Truncate => t.truncate,
             // `UPDATE OF cols` fires only when one of them is a SET target.
             Event::Update => {
                 t.update.as_ref().is_some_and(|cols| cols.is_empty() || updated.is_none_or(|u| cols.iter().any(|c| u.contains(c))))
@@ -395,6 +403,15 @@ fn timing_word(t: TriggerTiming) -> &'static str {
         TriggerTiming::After => "AFTER",
         TriggerTiming::InsteadOf => "INSTEAD OF",
     }
+}
+
+/// Calls trigger function `f`, one level deeper for `pg_trigger_depth()` (`ExecCallTriggerFunc`).
+fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResult<Option<Row>> {
+    let depth = exec.state().trigger_depth.get();
+    exec.state().trigger_depth.set(depth + 1);
+    let result = crate::functions::in_function_env(f, exec, |exec| crate::plpgsql::run_trigger(f, call, exec));
+    exec.state().trigger_depth.set(depth);
+    result.map_err(SqlError::without_position)
 }
 
 /// Whether the trigger's WHEN condition, if it has one, lets it fire.
@@ -435,8 +452,7 @@ pub(crate) fn fire_row(
         if !when_holds(t, table, &call, exec)? {
             continue;
         }
-        let result = crate::functions::in_function_env(f, exec, |exec| crate::plpgsql::run_trigger(f, &call, exec))
-            .map_err(SqlError::without_position)?;
+        let result = call_trigger(f, &call, exec)?;
         if t.timing == TriggerTiming::After {
             continue;
         }
@@ -447,6 +463,10 @@ pub(crate) fn fire_row(
                 if event == Event::Delete {
                     continue;
                 }
+                let changed = current.as_ref() != Some(&row);
+                if changed && event == Event::Insert && t.timing == TriggerTiming::Before && t.parent != 0 {
+                    check_same_partition(t, table, &to_physical(table, row.clone(), &template), exec)?;
+                }
                 current = Some(row);
             }
         }
@@ -455,6 +475,127 @@ pub(crate) fn fire_row(
         Event::Delete => old.cloned(),
         _ => current.map(|r| to_physical(table, r, &template)),
     })
+}
+
+/// A BEFORE INSERT row trigger cloned from a partitioned table may not change the row so that it
+/// belongs to another partition (`ExecBRInsertTriggers`). A trigger of the partition's own fails
+/// the partition constraint instead.
+fn check_same_partition(t: &TriggerDef, table: &TableDef, row: &Row, exec: &Exec) -> SqlResult<()> {
+    let ok = match exec {
+        Exec::Read(ctx) | Exec::Volatile(ctx) => crate::partition::satisfies_constraint(ctx.txn.catalog(), table, row, ctx)?,
+        Exec::Write { txn, env, state } => {
+            let ctx = EvalCtx::new(txn, &[], env, state);
+            crate::partition::satisfies_constraint(txn.catalog(), table, row, &ctx)?
+        }
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(SqlError::feature_not_supported("moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported")
+        .with_detail(format!(
+            "Before executing trigger \"{}\", the row was to be in partition \"{}.{}\".",
+            t.name, table.schema, table.name
+        )))
+}
+
+/// An AFTER ROW trigger event of a statement on a partitioned table or inheritance parent.
+#[derive(Debug)]
+pub struct AfterRow {
+    triggers: Rc<TriggerList>,
+    table: Arc<TableDef>,
+    event: Event,
+    new: Option<Row>,
+    old: Option<Row>,
+    /// The row's place among the rows of the partition being changed ([`order_after_rows`]).
+    order: usize,
+}
+
+/// Runs `f`, the part of a statement on a partitioned table (or inheritance parent) that changes
+/// its leaves. Their AFTER ROW triggers fire once every leaf is done, as PostgreSQL fires its
+/// queue of trigger events at the end of the statement.
+pub(crate) fn defer_after_rows<R>(
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+    f: impl FnOnce(&mut Txn) -> SqlResult<R>,
+) -> SqlResult<R> {
+    let outer = state.after_rows.replace(Some(Vec::new()));
+    let result = f(txn);
+    let queue = state.after_rows.replace(outer).unwrap_or_default();
+    let result = result?;
+    for e in queue {
+        fire_row(&e.triggers, &e.table, e.event, e.new, e.old.as_ref(), &mut Exec::Write { txn, env, state })?;
+    }
+    Ok(result)
+}
+
+/// Fires the AFTER ROW triggers `list` for changed rows (new, old) of `table`, or queues them when
+/// the change is part of a statement on its partitioned table ([`defer_after_rows`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn after_rows<'r>(
+    list: &Rc<TriggerList>,
+    table: &Arc<TableDef>,
+    event: Event,
+    rows: impl Iterator<Item = (Option<&'r Row>, Option<&'r Row>)>,
+    routed: bool,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    if routed && let Some(queue) = state.after_rows.borrow_mut().as_mut() {
+        // Odd places: a row moved away between two others takes the even one.
+        queue.extend(rows.enumerate().map(|(i, (new, old))| AfterRow {
+            triggers: Rc::clone(list),
+            table: Arc::clone(table),
+            event,
+            new: new.cloned(),
+            old: old.cloned(),
+            order: 2 * i + 1,
+        }));
+        return Ok(());
+    }
+    for (new, old) in rows {
+        fire_row(list, table, event, new.cloned(), old, &mut Exec::Write { txn, env, state })?;
+    }
+    Ok(())
+}
+
+/// How many AFTER ROW events are queued.
+pub(crate) fn queued_after_rows(state: &StatementState) -> usize {
+    state.after_rows.borrow().as_ref().map_or(0, Vec::len)
+}
+
+/// Gives the events queued since `from` the place before the partition's `stayed`-th row that
+/// did not move.
+pub(crate) fn place_after_rows(state: &StatementState, from: usize, stayed: usize) {
+    for e in state.after_rows.borrow_mut().iter_mut().flatten().skip(from) {
+        e.order = 2 * stayed;
+    }
+}
+
+/// Puts the events queued since `from`, those of one partition's UPDATE, in the order its rows
+/// were scanned, moved or not.
+pub(crate) fn order_after_rows(state: &StatementState, from: usize) {
+    if let Some(events) = state.after_rows.borrow_mut().as_mut().and_then(|q| q.get_mut(from..)) {
+        events.sort_by_key(|e| e.order);
+    }
+}
+
+/// Fires the enabled BEFORE or AFTER TRUNCATE triggers of `tables`, in order.
+pub(crate) fn truncate(
+    tables: &[Arc<TableDef>],
+    when: TriggerTiming,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    for t in tables {
+        root_statement(txn, t, Event::Truncate, when, None, env, state)?;
+    }
+    Ok(())
 }
 
 /// Runs `f`, a statement on leaf partition `leaf` that a statement on a partitioned table
@@ -509,8 +650,7 @@ pub(crate) fn fire_statement(
         if !when_holds(t, table, &call, exec)? {
             continue;
         }
-        crate::functions::in_function_env(f, exec, |exec| crate::plpgsql::run_trigger(f, &call, exec))
-            .map_err(SqlError::without_position)?;
+        call_trigger(f, &call, exec)?;
     }
     Ok(())
 }
@@ -595,7 +735,7 @@ pub(crate) fn instead_of(
     let binder = crate::bind::Binder::new(&catalog, &[]);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
-    binder.set_rls(crate::rls::RlsUser::from_env(env));
+    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
     let top = crate::bind::Level::new(crate::bind::Scope::default());
     let ctx = crate::bind::Ctx::new(&top);
     // The (old, new) row pairs the trigger runs for.
@@ -710,7 +850,7 @@ pub(crate) fn instead_of(
     let tag = match event {
         Event::Insert => format!("INSERT 0 {count}"),
         Event::Update => format!("UPDATE {count}"),
-        Event::Delete => format!("DELETE {count}"),
+        Event::Delete | Event::Truncate => format!("DELETE {count}"),
     };
     Ok(Some(QueryResult { tag, ..Default::default() }))
 }

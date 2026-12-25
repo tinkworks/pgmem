@@ -2,6 +2,7 @@
 //! parameter inference), the executor (relational operators, DML with constraint
 //! enforcement, DDL), the builtin function library, and the per-connection [`Session`].
 
+pub mod acl;
 mod agg;
 mod alter_table;
 pub mod bind;

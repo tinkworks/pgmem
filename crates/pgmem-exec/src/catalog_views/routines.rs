@@ -140,11 +140,7 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("proretset", boolean(f.returns_set())),
                 ("provolatile", ch(f.volatility)),
                 ("proparallel", ch(f.parallel)),
-                (
-                    "proacl",
-                    crate::roles::acl_items(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid), f.oid, false)
-                        .map_or(Value::Null, |items| Value::Array(items.into_iter().map(Value::Text).collect())),
-                ),
+                ("proacl", crate::roles::acl_value(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Function(f.oid))),
                 (
                     "proconfig",
                     if f.config.is_empty() { Value::Null } else { Value::Array(f.config.iter().cloned().map(Value::Text).collect()) },
@@ -255,7 +251,11 @@ pub fn trigger_def(catalog: &Catalog, t: &TriggerDef, pretty: bool) -> String {
         events.push("DELETE".to_owned());
     }
     if let Some(cols) = &t.update {
-        events.push(if cols.is_empty() { "UPDATE".to_owned() } else { format!("UPDATE OF {}", cols.join(", ")) });
+        events.push(if cols.is_empty() {
+            "UPDATE".to_owned()
+        } else {
+            format!("UPDATE OF {}", cols.iter().map(|c| crate::funcs::string::quote_ident(c)).collect::<Vec<_>>().join(", "))
+        });
     }
     if t.truncate {
         events.push("TRUNCATE".to_owned());
@@ -451,9 +451,9 @@ pub(super) fn is_triggers(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 (
                     "action_condition",
                     t.when.as_ref().map_or(Value::Null, |w| {
-                        m.catalog.table_by_oid(t.table).map_or(Value::Null, |table| {
-                            crate::deparse::deparse_trigger_when(m.catalog, table, w).map_or(Value::Null, |w| txt(format!("({w})")))
-                        })
+                        m.catalog
+                            .table_by_oid(t.table)
+                            .map_or(Value::Null, |table| crate::deparse::deparse_trigger_when(m.catalog, table, w).map_or(Value::Null, txt))
                     }),
                 ),
                 ("action_statement", txt(format!("EXECUTE FUNCTION {func}()"))),
