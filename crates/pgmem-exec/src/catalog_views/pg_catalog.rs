@@ -1468,12 +1468,16 @@ fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let dbs = ctx.txn.database().database_names();
+    let catalog = ctx.txn.catalog();
+    let owner =
+        |db: &str| catalog.database_owner(db).and_then(|o| crate::reg::role_oid(catalog, &ctx.env.user, o)).unwrap_or(SUPERUSER_OID);
     Ok(rows_of(PG_DATABASE, |s| {
         dbs.into_iter()
             .map(|(o, n, template)| {
                 s.row(vec![
                     ("oid", oid(o)),
                     ("datname", name(&n)),
+                    ("datdba", oid(owner(&n))),
                     ("datistemplate", boolean(template)),
                     ("datallowconn", boolean(o != 4)),
                     ("datcollate", txt("C.UTF-8")),

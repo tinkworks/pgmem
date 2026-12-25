@@ -120,6 +120,7 @@ fn startup_option_errors_fail_the_connection() {
         ("-f z", "42601", "invalid command-line argument for server process: z"),
         ("-c startup_t_nosuch=1 -Z", "42704", "unrecognized configuration parameter \"startup_t_nosuch\""),
         ("-c role=startup_t_nosuch", "22023", "role \"startup_t_nosuch\" does not exist"),
+        ("-c role=default", "22023", "role \"default\" does not exist"),
         ("-c timezone=nowhere", "22023", "invalid value for parameter \"TimeZone\": \"nowhere\""),
         ("-c client_encoding=zork", "22023", "invalid value for parameter \"client_encoding\": \"zork\""),
     ];
@@ -431,6 +432,58 @@ fn stored_role_applies_at_connect_or_warns() {
     );
     assert_eq!(who, [GROUP, GROUP]);
     c.batch_execute(&format!("ALTER DATABASE \"{dbname}\" RESET role")).expect("reset");
+    cleanup(&mut c);
+}
+
+/// A database's owner, and a member of it, may change its settings without being a superuser.
+#[test]
+fn database_owner_changes_its_settings() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = crate::support::setup();
+    cleanup(&mut c);
+    let dbname = current_db(&mut c);
+    c.batch_execute(&format!("CREATE ROLE {ROLE} LOGIN; CREATE ROLE {GROUP} LOGIN; CREATE ROLE {OTHER} LOGIN; GRANT {GROUP} TO {ROLE}"))
+        .expect("roles");
+    let datdba = format!("SELECT datdba::regrole::text FROM pg_database WHERE datname = '{dbname}'");
+    let refused = |r: &mut Client, sql: &str, msg: &str| {
+        let e = r.batch_execute(sql).expect_err(sql);
+        assert_eq!((sqlstate(&e), message(&e)), ("42501".to_owned(), msg.to_owned()), "{sql}");
+    };
+    let statements = [
+        format!("ALTER DATABASE \"{dbname}\" SET work_mem = '2MB'"),
+        format!("ALTER ROLE ALL IN DATABASE \"{dbname}\" SET lock_timeout = '3s'"),
+        format!("ALTER DATABASE \"{dbname}\" RESET lock_timeout"),
+    ];
+    let not_owner = format!("must be owner of database {dbname}");
+    let mut other = config(&db).user(OTHER).connect(NoTls).expect("connect");
+    refused(&mut other, &format!("ALTER DATABASE \"{dbname}\" OWNER TO {OTHER}"), &not_owner);
+    c.batch_execute(&format!("ALTER DATABASE \"{dbname}\" OWNER TO {GROUP}")).expect("owner");
+    assert_eq!(rows(&mut c, &datdba), [[GROUP]]);
+    for user in [GROUP, ROLE] {
+        let mut r = config(&db).user(user).connect(NoTls).expect("connect");
+        for sql in &statements {
+            r.batch_execute(sql).expect(sql);
+        }
+        refused(
+            &mut r,
+            &format!("ALTER DATABASE \"{dbname}\" SET log_statement = 'all'"),
+            "permission denied to set parameter \"log_statement\"",
+        );
+    }
+    for sql in &statements {
+        refused(&mut other, sql, &not_owner);
+    }
+    let mut r = config(&db).user(ROLE).connect(NoTls).expect("connect");
+    assert_eq!(sources(&mut r, "'work_mem'"), [["work_mem", "2048", "database", "2048"]]);
+    refused(&mut r, &format!("ALTER DATABASE \"{dbname}\" OWNER TO {OTHER}"), &format!("must be able to SET ROLE \"{OTHER}\""));
+    refused(&mut r, &format!("ALTER DATABASE \"{dbname}\" OWNER TO {ROLE}"), "permission denied to change owner of database");
+    let e = c.batch_execute(&format!("DROP ROLE {GROUP}")).expect_err("owner");
+    assert_eq!(sqlstate(&e), "2BP01");
+    c.batch_execute(&format!("REASSIGN OWNED BY {GROUP} TO {OTHER}")).expect("reassign");
+    assert_eq!(rows(&mut c, &datdba), [[OTHER]]);
+    other.batch_execute(&statements[0]).expect("new owner");
+    c.batch_execute(&format!("ALTER DATABASE \"{dbname}\" OWNER TO CURRENT_USER")).expect("owner back");
+    refused(&mut other, &statements[0], &not_owner);
     cleanup(&mut c);
 }
 

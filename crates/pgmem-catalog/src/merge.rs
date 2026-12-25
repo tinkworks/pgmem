@@ -335,6 +335,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: b_casts,
         roles: b_roles,
         db_role_settings: b_db_role_settings,
+        database_owners: b_database_owners,
         owners: b_owners,
         extensions: b_extensions,
         ext_members: b_ext_members,
@@ -364,6 +365,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: c_casts,
         roles: c_roles,
         db_role_settings: c_db_role_settings,
+        database_owners: c_database_owners,
         owners: c_owners,
         extensions: c_extensions,
         ext_members: c_ext_members,
@@ -391,6 +393,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         && unchanged(b_casts, c_casts)
         && unchanged(b_roles, c_roles)
         && unchanged(b_db_role_settings, c_db_role_settings)
+        && unchanged(b_database_owners, c_database_owners)
         && unchanged(b_extensions, c_extensions)
         && unchanged(b_ext_members, c_ext_members)
         && unchanged(b_comments, c_comments)
@@ -480,6 +483,7 @@ impl Catalog {
             casts: b_casts,
             roles: b_roles,
             db_role_settings: b_db_role_settings,
+            database_owners: b_database_owners,
             owners: b_owners,
             extensions: b_extensions,
             ext_members: b_ext_members,
@@ -509,6 +513,7 @@ impl Catalog {
             casts: o_casts,
             roles: o_roles,
             db_role_settings: o_db_role_settings,
+            database_owners: o_database_owners,
             owners: o_owners,
             extensions: o_extensions,
             ext_members: o_ext_members,
@@ -538,6 +543,7 @@ impl Catalog {
             casts: c_casts,
             roles: c_roles,
             db_role_settings: c_db_role_settings,
+            database_owners: c_database_owners,
             owners: c_owners,
             extensions: c_extensions,
             ext_members: c_ext_members,
@@ -588,6 +594,9 @@ impl Catalog {
             return None;
         }
         if !map(b_db_role_settings, o_db_role_settings, c_db_role_settings, &mut out.db_role_settings) {
+            return None;
+        }
+        if !map(b_database_owners, o_database_owners, c_database_owners, &mut out.database_owners) {
             return None;
         }
         if !map(b_owners, o_owners, c_owners, &mut out.owners) {

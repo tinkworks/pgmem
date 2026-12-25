@@ -292,6 +292,121 @@ all
 statement ok
 RESET ROLE
 
+# Storing a custom parameter needs the privilege, SET and calling a function do not.
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement ok
+ALTER ROLE slt_rsv_a SET slt_rsv.y = '1'
+
+statement ok
+CREATE FUNCTION slt_rsv_h() RETURNS int LANGUAGE sql SET slt_rsv.y = '1' SET log_statement = 'all' SET work_mem = '1MB' AS 'SELECT 1'
+
+statement ok
+ALTER FUNCTION slt_rsv_h() OWNER TO slt_rsv_a
+
+statement ok
+GRANT CREATE ON SCHEMA public TO slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+SET slt_rsv.x = '2'
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+ALTER ROLE slt_rsv_a SET slt_rsv.x = '1'
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+ALTER ROLE slt_rsv_a SET slt_rsv.x FROM CURRENT
+
+statement error 42501 permission denied to set parameter "slt_rsv.y"
+ALTER ROLE slt_rsv_a RESET slt_rsv.y
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement error 42501 permission denied to set parameter "slt_rsv.x"
+CREATE FUNCTION slt_rsv_i() RETURNS int LANGUAGE sql SET slt_rsv.x = '1' AS 'SELECT 1'
+
+statement error 42501 permission denied to set parameter "slt_rsv.y"
+ALTER FUNCTION slt_rsv_h() RESET slt_rsv.y
+
+statement error 42501 permission denied to set parameter "log_statement"
+ALTER FUNCTION slt_rsv_h() RESET log_statement
+
+statement ok
+ALTER FUNCTION slt_rsv_h() RESET work_mem
+
+statement error 42501 permission denied to set parameter "log_statement"
+SELECT slt_rsv_h()
+
+statement ok
+RESET ROLE
+
+query
+SELECT rolconfig FROM pg_roles WHERE rolname = 'slt_rsv_a'
+----
+rolconfig:_text
+{slt_rsv.y=1}
+
+query
+SELECT proconfig FROM pg_proc WHERE proname = 'slt_rsv_h'
+----
+proconfig:_text
+{slt_rsv.y=1,log_statement=all}
+
+statement ok
+GRANT SET ON PARAMETER slt_rsv.x TO slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+statement ok
+ALTER ROLE slt_rsv_a SET slt_rsv.x = '1'
+
+statement ok
+ALTER ROLE slt_rsv_a RESET ALL
+
+statement ok
+CREATE FUNCTION slt_rsv_i() RETURNS text LANGUAGE sql SET slt_rsv.x = '1' AS $$SELECT current_setting('slt_rsv.x')$$
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE SET ON PARAMETER slt_rsv.x FROM slt_rsv_a
+
+statement ok
+SET ROLE slt_rsv_a
+
+query
+SELECT slt_rsv_i()
+----
+slt_rsv_i:text
+1
+
+statement ok
+DROP FUNCTION slt_rsv_h()
+
+statement ok
+DROP FUNCTION slt_rsv_i()
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM slt_rsv_a
+
+statement error 22023 role "NONE" does not exist
+SET role = 'NONE'
+
+statement error 3D000 database "slt_rsv_nosuch" does not exist
+ALTER DATABASE slt_rsv_nosuch OWNER TO slt_rsv_a
+
+statement error 42704 role "slt_rsv_nosuch" does not exist
+ALTER DATABASE template1 OWNER TO slt_rsv_nosuch
+
 # GRANT ... ON PARAMETER.
 statement ok
 GRANT SET ON PARAMETER log_statement TO slt_rsv_a

@@ -262,6 +262,9 @@ fn apply_config(config: &mut Vec<String>, c: &ir::FunctionConfig, catalog: &Cata
         }
         ir::FunctionConfig::Reset(n) => {
             let n = config_name(n)?;
+            if !config.is_empty() {
+                crate::roles::check_store_parameter(catalog, env, &n)?;
+            }
             config.retain(|e| e.split_once('=').map(|(k, _)| k) != Some(n.as_str()));
             return Ok(());
         }
@@ -278,7 +281,7 @@ fn apply_config(config: &mut Vec<String>, c: &ir::FunctionConfig, catalog: &Cata
             let value = crate::settings::flatten_values(&n, values)?;
             if lower == "role" {
                 let target = &value;
-                if !target.eq_ignore_ascii_case("none") && !crate::roles::role_exists(catalog, env, target) {
+                if target != "none" && !crate::roles::role_exists(catalog, env, target) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{target}\" does not exist")));
                 }
             } else {
@@ -287,9 +290,7 @@ fn apply_config(config: &mut Vec<String>, c: &ir::FunctionConfig, catalog: &Cata
             (n, value)
         }
     };
-    if let Some(def) = crate::settings::lookup(&name) {
-        crate::roles::check_set_parameter(catalog, env, def)?;
-    }
+    crate::roles::check_store_parameter(catalog, env, &name)?;
     let entry = format!("{name}={value}");
     match config.iter_mut().find(|e| e.split_once('=').map(|(k, _)| k) == Some(name.as_str())) {
         Some(slot) => *slot = entry,

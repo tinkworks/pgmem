@@ -826,6 +826,7 @@ fn check_alter_owner(ck: &Checker, object: ir::OwnedObject, name: &ir::ObjectNam
                 None => Ok(()),
             }
         }
+        // Checked where it is changed: only there are the server's databases known.
         O::Database => Ok(()),
     }
 }

@@ -839,6 +839,9 @@ pub struct Catalog {
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
     db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
+    /// The owners of databases (`pg_database.datdba`), by database name; the bootstrap superuser's
+    /// are left out.
+    database_owners: BTreeMap<String, String>,
     /// The owners of created objects, by OID.
     owners: BTreeMap<Oid, String>,
     /// Installed extensions (plpgsql is implicit).
@@ -916,6 +919,7 @@ impl Catalog {
             grants: Vec::new(),
             default_privileges: Vec::new(),
             db_role_settings: BTreeMap::new(),
+            database_owners: BTreeMap::new(),
             owners: BTreeMap::new(),
             extensions: BTreeMap::new(),
             ext_members: BTreeMap::new(),

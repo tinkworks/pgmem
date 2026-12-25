@@ -852,6 +852,14 @@ impl Session {
                 .ok_or_else(|| SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{template}\" does not exist")))?,
             None => registry.new_database(),
         };
+        // The creator owns it. Each database has its own roles: one copied from a template may
+        // have the creator's.
+        let creator = crate::roles::current_role(&self.env());
+        if db.current().catalog.role(&creator).is_some() {
+            let mut txn = db.begin(Isolation::ReadCommitted);
+            txn.catalog_mut().set_database_owner(name, &creator);
+            txn.commit()?;
+        }
         registry
             .register_database(name.to_owned(), db)
             .map_err(|_| SqlError::new("42P04", format!("database \"{name}\" already exists")))?;
@@ -1402,10 +1410,10 @@ impl Session {
             let catalog = self.catalog_snapshot();
             let env = self.env();
             if name == "role" {
-                crate::roles::check_set_role(&catalog, &env, &target)?;
-                let stored =
-                    if target.eq_ignore_ascii_case("none") || target.eq_ignore_ascii_case("default") { "none".to_owned() } else { target };
-                self.store_setting("role", stored, local);
+                // SET role TO DEFAULT is RESET ROLE.
+                let role = if target == "default" { self.default_role() } else { target };
+                crate::roles::check_set_role(&catalog, &env, &role)?;
+                self.store_setting("role", role, local);
             } else {
                 if !target.eq_ignore_ascii_case("default") && !crate::roles::role_exists(&catalog, &env, &target) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{target}\" does not exist")));

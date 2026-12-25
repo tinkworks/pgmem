@@ -280,7 +280,7 @@ impl Catalog {
                 new.clone_into(&mut g.grantor);
             }
         }
-        for o in self.owners.values_mut().chain(self.schemas.values_mut().map(|s| &mut s.owner)) {
+        for o in self.owners.values_mut().chain(self.database_owners.values_mut()).chain(self.schemas.values_mut().map(|s| &mut s.owner)) {
             if o == old {
                 new.clone_into(o);
             }
@@ -491,6 +491,20 @@ impl Catalog {
                 self.owners.remove(&oid);
             }
         }
+    }
+
+    /// The recorded owner of a database (None: the bootstrap superuser).
+    pub fn database_owner(&self, database: &str) -> Option<&str> {
+        self.database_owners.get(database).map(String::as_str)
+    }
+
+    /// The databases `role` owns.
+    pub fn databases_owned_by(&self, role: &str) -> Vec<String> {
+        self.database_owners.iter().filter(|(_, o)| *o == role).map(|(d, _)| d.clone()).collect()
+    }
+
+    pub fn set_database_owner(&mut self, database: &str, owner: &str) {
+        self.database_owners.insert(database.to_owned(), owner.to_owned());
     }
 
     /// Changes a schema's owner (`pg_namespace.nspowner`); its ACL is the caller's to change.
