@@ -616,3 +616,51 @@ fn utility_statements_in_non_volatile_functions() {
         assert_eq!(message(&e), format!("{what} is not allowed in a non-volatile function"), "{sql}");
     }
 }
+
+#[test]
+fn call_returns_the_output_arguments() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE PROCEDURE bump(INOUT a int, INOUT note text DEFAULT 'n', b int DEFAULT 1) LANGUAGE plpgsql AS
+           $$ BEGIN a := a + b; note := note || a; END $$;
+         CREATE PROCEDURE quiet(a int) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+    )
+    .expect("procedures");
+    // Simple protocol: a row description and one row.
+    let row = c.simple_query("CALL bump(1)").expect("call").into_iter().find_map(|m| match m {
+        postgres::SimpleQueryMessage::Row(r) => {
+            Some((r.columns()[0].name().to_owned(), r.get(0).map(str::to_owned), r.get(1).map(str::to_owned)))
+        }
+        _ => None,
+    });
+    assert_eq!(row, Some(("a".to_owned(), Some("2".to_owned()), Some("n2".to_owned()))));
+    // Extended protocol, with parameters.
+    let row = c.query_one("CALL bump($1, $2, 5)", &[&1i32, &"x"]).expect("call");
+    assert_eq!((row.get::<_, i32>("a"), row.get::<_, &str>("note")), (6, "x6"));
+    assert!(c.query("CALL quiet($1)", &[&1i32]).expect("call").is_empty());
+}
+
+#[test]
+fn delete_triggers_read_new_as_null() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE nt (id int, x text);
+         CREATE TABLE nlog (op text, o jsonb, n jsonb);
+         INSERT INTO nt VALUES (1, 'a');
+         CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO nlog VALUES (TG_OP, to_jsonb(OLD), to_jsonb(NEW));
+           RETURN COALESCE(NEW, OLD);
+         END $$;
+         CREATE TRIGGER tr BEFORE INSERT OR UPDATE OR DELETE ON nt FOR EACH ROW EXECUTE FUNCTION audit()",
+    )
+    .expect("setup");
+    assert_eq!(c.execute("UPDATE nt SET x = 'b'", &[]).expect("update"), 1);
+    assert_eq!(c.execute("DELETE FROM nt", &[]).expect("delete"), 1);
+    let logged: Vec<(String, Option<String>, Option<String>)> =
+        c.query("SELECT op, o->>'x', n->>'x' FROM nlog", &[]).expect("log").iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    assert_eq!(
+        logged,
+        [("UPDATE".to_owned(), Some("a".to_owned()), Some("b".to_owned())), ("DELETE".to_owned(), Some("b".to_owned()), None)]
+    );
+}

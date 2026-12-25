@@ -7,10 +7,12 @@
 use crate::bind::{Binder, Clause, Ctx, Level};
 use crate::eval::{EvalCtx, eval_pred};
 use crate::plan::{Expr, Row};
+use crate::policy_refs;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, Oid, PolicyDef, TableDef};
+use pgmem_catalog::{Catalog, Oid, PolicyDef, PolicyExpr, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
+use pgmem_types::context::Pins;
 use pgmem_types::{SqlError, SqlResult, code};
 use std::sync::Arc;
 
@@ -43,26 +45,56 @@ impl RlsUser {
     }
 }
 
-/// A WITH CHECK condition new rows must satisfy (Postgres' `WithCheckOption` of kind
-/// `WCO_RLS_INSERT_CHECK` / `WCO_RLS_UPDATE_CHECK`), bound over the table's physical row.
+/// Which row a check is about, as its error names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckKind {
+    /// A row INSERT or UPDATE writes (`WCO_RLS_INSERT_CHECK` / `WCO_RLS_UPDATE_CHECK`).
+    NewRow,
+    /// The row ON CONFLICT DO UPDATE is about to update (`WCO_RLS_CONFLICT_CHECK`).
+    Conflict,
+    /// The row MERGE is about to update or delete (`WCO_RLS_MERGE_UPDATE_CHECK` /
+    /// `WCO_RLS_MERGE_DELETE_CHECK`).
+    MergeTarget,
+}
+
+/// A condition rows must satisfy (Postgres' `WithCheckOption`), bound over the table's
+/// physical row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RlsCheck {
+    pub kind: CheckKind,
     /// The restrictive policy checked alone, named in the error; None for the permissive ones.
     pub policy: Option<String>,
     pub table: String,
     pub pred: Expr,
 }
 
-/// Fails like `ExecWithCheckOptions` when the new row does not satisfy every check (NULL
-/// fails).
-pub(crate) fn check_new_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
+/// A policy expression a statement applies, and what it uses: the role it applies to needs the
+/// privileges for the relations, and the current role EXECUTE on the functions.
+#[derive(Clone, Debug)]
+pub(crate) struct PolicyUse {
+    pub role: String,
+    /// It checks rows (its privileges are checked before those of the ones that filter them).
+    pub check: bool,
+    pub expr: PolicyExpr,
+    /// Columns read, as [`Binder::column_use`] lists them.
+    pub columns: Vec<(Oid, i16, char)>,
+    pub functions: Vec<Oid>,
+}
+
+/// Fails like `ExecWithCheckOptions` when the row does not satisfy every check (NULL fails).
+pub(crate) fn check_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
     for c in checks {
         if !eval_pred(&c.pred, row, ctx)? {
-            let message = match &c.policy {
-                Some(p) => format!("new row violates row-level security policy \"{p}\" for table \"{}\"", c.table),
-                None => format!("new row violates row-level security policy for table \"{}\"", c.table),
+            let (row, using) = match c.kind {
+                CheckKind::NewRow => ("new", ""),
+                CheckKind::Conflict => ("new", " (USING expression)"),
+                CheckKind::MergeTarget => ("target", " (USING expression)"),
             };
-            return Err(SqlError::new(code::INSUFFICIENT_PRIVILEGE, message));
+            let policy = c.policy.as_ref().map(|p| format!(" \"{p}\"")).unwrap_or_default();
+            return Err(SqlError::new(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("{row} row violates row-level security policy{policy}{using} for table \"{}\"", c.table),
+            ));
         }
     }
     Ok(())
@@ -201,11 +233,25 @@ fn resolve_roles(catalog: &Catalog, env: &SessionEnv, roles: &[ir::PolicyRole], 
 }
 
 /// Parse-analyzes a policy expression on `table` (`transformWhereClause` with
-/// `EXPR_KIND_POLICY`): it must bind over the table's columns and be boolean.
-fn validate_expr(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<()> {
+/// `EXPR_KIND_POLICY`): it must bind over the table's columns and be boolean. What its names
+/// stand for is kept with it.
+fn analyze(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> SqlResult<PolicyExpr> {
     let b = Binder::new(catalog, &[]);
     let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
-    b.bind_predicate(e, "POLICY", &Ctx::new(&level).with_clause(Clause::Policy)).map(drop)
+    let ctx = Ctx::new(&level).with_clause(Clause::Policy);
+    b.bind_predicate(e, "POLICY", &ctx)?;
+    let functions = b.function_names();
+    let search_path = catalog.resolved_search_path();
+    let mut resolved = e.clone();
+    let relations = policy_refs::resolve(catalog, table, &mut resolved);
+    let resolved = PolicyExpr { expr: resolved, search_path, pins: Arc::new(Pins { relations, functions }) };
+    let binds = resolved.in_context(|| b.bind_predicate(&resolved.expr, "POLICY", &ctx).is_ok());
+    if binds {
+        return Ok(resolved);
+    }
+    // A form the rewrite does not follow: the names stay as written.
+    let relations = expr_relations(catalog, e);
+    Ok(PolicyExpr { expr: e.clone(), pins: Arc::new(Pins { relations, functions: resolved.pins.functions.clone() }), ..resolved })
 }
 
 /// CREATE POLICY.
@@ -223,9 +269,8 @@ pub(crate) fn create_policy(p: &ir::CreatePolicy, txn: &mut Txn, env: &SessionEn
     if !owns(&catalog, &bootstrap(&catalog, env), &crate::roles::current_role(env), table.oid) {
         return Err(not_owner("table", &table.name));
     }
-    for e in p.using.iter().chain(p.with_check.iter()) {
-        validate_expr(&catalog, &table, e)?;
-    }
+    let using = p.using.as_ref().map(|e| analyze(&catalog, &table, e)).transpose()?;
+    let with_check = p.with_check.as_ref().map(|e| analyze(&catalog, &table, e)).transpose()?;
     if catalog.table_policies(table.oid).iter().any(|x| x.name == p.name) {
         return Err(duplicate_policy(&p.name, &table.name));
     }
@@ -238,10 +283,8 @@ pub(crate) fn create_policy(p: &ir::CreatePolicy, txn: &mut Txn, env: &SessionEn
         command: p.command,
         permissive: p.permissive,
         roles,
-        using: p.using.clone(),
-        with_check: p.with_check.clone(),
-        search_path: catalog.resolved_search_path(),
-        relations: expr_relations(&catalog, p.using.iter().chain(p.with_check.iter())),
+        using,
+        with_check,
     });
     Ok(QueryResult { tag: "CREATE POLICY".into(), notices, ..Default::default() })
 }
@@ -276,26 +319,11 @@ pub(crate) fn alter_policy(p: &ir::AlterPolicy, txn: &mut Txn, env: &SessionEnv)
         if let Some(roles) = &p.roles {
             def.roles = resolve_roles(&catalog, env, roles, &mut notices)?;
         }
-        for e in p.using.iter().chain(p.with_check.iter()) {
-            validate_expr(&catalog, &table, e)?;
+        if let Some(e) = &p.using {
+            def.using = Some(analyze(&catalog, &table, e)?);
         }
-        if p.using.is_some() {
-            def.using.clone_from(&p.using);
-        }
-        if p.with_check.is_some() {
-            def.with_check.clone_from(&p.with_check);
-        }
-        if p.using.is_some() || p.with_check.is_some() {
-            // Both expressions are re-analyzed under the current search_path, as the new
-            // one is; the relations the old one reads keep their pins.
-            let mut relations = expr_relations(&catalog, p.using.iter().chain(p.with_check.iter()));
-            for (name, oid) in &def.relations {
-                if !relations.iter().any(|(n, _)| n == name) {
-                    relations.push((name.clone(), *oid));
-                }
-            }
-            def.relations = relations;
-            def.search_path = catalog.resolved_search_path();
+        if let Some(e) = &p.with_check {
+            def.with_check = Some(analyze(&catalog, &table, e)?);
         }
     }
     txn.catalog_mut().put_policy(def);
@@ -367,47 +395,65 @@ pub(crate) fn drop_owned(catalog: &mut Catalog, role: &str) {
     }
 }
 
-/// The user relations the subqueries of `exprs` read, resolved with the current search_path.
-fn expr_relations<'e>(catalog: &Catalog, exprs: impl Iterator<Item = &'e ir::Expr>) -> Vec<(ir::ObjectName, Oid)> {
-    let projection = exprs.map(|e| ir::SelectItem::Expr { expr: e.clone(), alias: None }).collect();
-    let q = ir::Query::from_body(ir::SetExpr::Select(Box::new(ir::Select { projection, ..Default::default() })));
-    crate::views::referenced_relations(&q)
+/// The user relations the subqueries of `e` read, resolved with the current search_path.
+fn expr_relations(catalog: &Catalog, e: &ir::Expr) -> Vec<(Vec<String>, Oid)> {
+    crate::views::referenced_relations(&query_of(e))
         .into_iter()
-        .filter_map(|n| catalog.find_relation(&n).ok().flatten().map(|r| (n, r.oid())))
+        .filter_map(|n| catalog.find_relation(&n).ok().flatten().map(|r| (n.0, r.oid())))
         .collect()
 }
 
-/// Keeps a renamed table's policies working: qualified references to the table by its old
-/// name follow it (relations read by subqueries are pinned by OID).
-pub(crate) fn rename_table(catalog: &mut Catalog, oid: Oid, old: &str, new: &str) {
-    for p in catalog.table_policies(oid) {
+/// `SELECT e`.
+pub(crate) fn query_of(e: &ir::Expr) -> ir::Query {
+    let projection = vec![ir::SelectItem::Expr { expr: e.clone(), alias: None }];
+    ir::Query::from_body(ir::SetExpr::Select(Box::new(ir::Select { projection, ..Default::default() })))
+}
+
+/// Keeps the policies that use relation `oid` working when it is renamed (`catalog` still has
+/// the old name): references to it by name follow it.
+pub(crate) fn rename_relation(catalog: &mut Catalog, oid: Oid, new: &str) {
+    update_users(catalog, oid, |before, table, e, pins| policy_refs::rename_relation(before, table, e, pins, (oid, new)));
+}
+
+/// Keeps policy expressions pointing at a renamed column (Postgres stores attnums), in the
+/// policies of its table and in the others that read it.
+pub(crate) fn rename_column(catalog: &mut Catalog, table: &TableDef, old: &str, new: &str) {
+    update_users(catalog, table.oid, |before, t, e, _| policy_refs::rename_column(before, t, e, (table.oid, old, new)));
+}
+
+/// Applies `change` to every expression of the policies on relation `oid` or reading it.
+fn update_users(catalog: &mut Catalog, oid: Oid, change: impl Fn(&Catalog, &TableDef, &mut ir::Expr, &mut Pins)) {
+    let users: Vec<Arc<PolicyDef>> = catalog.policies().filter(|p| p.table == oid || p.reads(oid)).cloned().collect();
+    if users.is_empty() {
+        return;
+    }
+    let before = catalog.clone();
+    for p in users {
+        let Some(table) = before.table_by_oid(p.table) else { continue };
         let mut def = (*p).clone();
-        for e in def.using.iter_mut().chain(def.with_check.iter_mut()) {
-            e.walk_mut(&mut |x| {
-                if let ir::Expr::Column(parts) = x
-                    && parts.len() >= 2
-                    && parts[parts.len() - 2] == old
-                {
-                    let i = parts.len() - 2;
-                    new.clone_into(&mut parts[i]);
-                }
-            });
+        for x in def.exprs_mut() {
+            let stored = x.clone();
+            stored.in_context(|| change(&before, table, &mut x.expr, Arc::make_mut(&mut x.pins)));
         }
         catalog.put_policy(def);
     }
+}
+
+/// How dependency reports name a policy.
+pub(crate) fn describe(catalog: &Catalog, p: &PolicyDef) -> String {
+    let table = catalog.table_by_oid(p.table).map_or_else(|| "?".to_owned(), |t| crate::ddl::display_name(catalog, &t.qualified()));
+    format!("policy {} on table {table}", p.name)
 }
 
 /// DROP of relation `oid` (named `what` `name`): the policies reading it block the drop, or
 /// go with it under CASCADE.
 pub(crate) fn drop_dependents(txn: &mut Txn, oid: Oid, what: &str, name: &str, cascade: bool, notices: &mut Vec<Notice>) -> SqlResult<()> {
     let policies = txn.catalog().policies_reading(oid);
-    let describe =
-        |p: &PolicyDef, cat: &Catalog| format!("policy {} on table {}", p.name, cat.table_by_oid(p.table).map_or("?", |t| t.name.as_str()));
     if policies.is_empty() {
         return Ok(());
     }
     if !cascade {
-        let lines: Vec<String> = policies.iter().map(|p| format!("{} depends on {what} {name}", describe(p, txn.catalog()))).collect();
+        let lines: Vec<String> = policies.iter().map(|p| format!("{} depends on {what} {name}", describe(txn.catalog(), p))).collect();
         return Err(SqlError::new(
             code::DEPENDENT_OBJECTS_STILL_EXIST,
             format!("cannot drop {what} {name} because other objects depend on it"),
@@ -416,30 +462,21 @@ pub(crate) fn drop_dependents(txn: &mut Txn, oid: Oid, what: &str, name: &str, c
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
     }
     for p in policies {
-        let message = format!("drop cascades to {}", describe(&p, txn.catalog()));
+        let message = format!("drop cascades to {}", describe(txn.catalog(), &p));
         notices.push(Notice { severity: "NOTICE", code: "00000", message });
         txn.catalog_mut().drop_policy(p.oid);
     }
     Ok(())
 }
 
-/// Keeps policy expressions pointing at a renamed column (Postgres stores attnums).
-pub(crate) fn rename_column(catalog: &mut Catalog, table: &TableDef, old: &str, new: &str) {
-    for p in catalog.table_policies(table.oid) {
-        let mut def = (*p).clone();
-        for e in def.using.iter_mut().chain(def.with_check.iter_mut()) {
-            crate::ddl::rename_in_expr(e, &table.name, old, new);
-        }
-        catalog.put_policy(def);
-    }
-}
-
-/// The policies reading `column` of `table` (ALTER TABLE DROP COLUMN's dependents).
+/// The policies reading `column` of `table`, theirs or another table's (what ALTER TABLE DROP
+/// COLUMN takes along).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<PolicyDef>> {
+    let Some(slot) = table.column_index(column) else { return Vec::new() };
     let mut out: Vec<Arc<PolicyDef>> = catalog
         .policies()
-        .filter(|p| p.table == table.oid)
-        .filter(|p| p.using.iter().chain(p.with_check.iter()).any(|e| e.referenced_columns().iter().any(|c| c == column)))
+        .filter(|p| p.table == table.oid || p.reads(table.oid))
+        .filter(|p| crate::catalog_views::policy_reads_column(catalog, p, table.oid, slot))
         .cloned()
         .collect();
     out.sort_by_key(|p| p.oid);

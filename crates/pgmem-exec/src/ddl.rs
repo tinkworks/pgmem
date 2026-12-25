@@ -258,7 +258,6 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::DropFunction { items, if_exists, cascade, kind } => {
             crate::functions::drop_function(items, *if_exists, *cascade, *kind, txn, env, state)
         }
-        Statement::Call { name, args } => crate::functions::call(name, args, txn, env, state),
         Statement::Do { language, body } => crate::functions::do_block(language, body, txn, env, state),
         Statement::CreateStatistics(cs) => crate::statistics::create_statistics(cs, txn, binder, env),
         Statement::AlterStatistics { name, if_exists, action } => crate::statistics::alter_statistics(name, *if_exists, action, txn, env),
@@ -410,7 +409,7 @@ pub(crate) fn alter_table_action(
             let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
-                crate::rls::rename_table(txn.catalog_mut(), def.oid, &old.name, &def.name);
+                crate::rls::rename_relation(txn.catalog_mut(), def.oid, &def.name);
             }
             let new_name = def.qualified();
             if let Some(key) = txn.catalog().partition_key(def.oid).cloned() {
@@ -573,6 +572,12 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
             let column = pgmem_catalog::GrantObject::Column(table.oid, i16::try_from(slot + 1).unwrap_or(i16::MAX));
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
+        }
+        ir::AlterTableAction::AlterType { column, .. }
+            if let Some(p) = crate::rls::column_dependents(txn.catalog(), table, column).first() =>
+        {
+            Err(SqlError::feature_not_supported("cannot alter type of a column used in a policy definition")
+                .with_detail(format!("{} depends on column \"{column}\"", crate::rls::describe(txn.catalog(), p))))
         }
         ir::AlterTableAction::AlterType { column, .. } if let Some(slot) = table.column_index(column) => {
             match crate::deps::views_using_column(txn.catalog(), table.oid, slot).first() {
@@ -1381,7 +1386,7 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
 
 /// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
 /// creation (OID) order. Postgres names procedures "function" here too.
-pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
+pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, String)> {
     let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
     // Partitions are dropped with their parent, so they are not listed.
     for t in cat.tables().filter(|t| t.schema == schema && cat.partition_of(t.oid).is_none()) {
@@ -1413,7 +1418,21 @@ pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     }
     // PostgreSQL reports dependents in creation (OID) order.
     found.sort_by_key(|(oid, _)| *oid);
-    found.into_iter().map(|(_, m)| m).collect()
+    found
+}
+
+/// The policies on tables outside `schema` that use one of its `members`, each with the first
+/// member it uses.
+pub(crate) fn policies_using(
+    cat: &Catalog,
+    schema: &str,
+    members: &[(pgmem_catalog::Oid, String)],
+) -> Vec<(usize, Arc<pgmem_catalog::PolicyDef>)> {
+    let outside = |p: &pgmem_catalog::PolicyDef| cat.table_by_oid(p.table).is_some_and(|t| t.schema != schema);
+    cat.policies()
+        .filter(|p| outside(p))
+        .filter_map(|p| Some((members.iter().position(|(oid, _)| p.reads(*oid) || p.calls(*oid))?, Arc::clone(p))))
+        .collect()
 }
 
 pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
@@ -1439,12 +1458,26 @@ pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult
         }
         let members = schema_members(txn.catalog(), &schema);
         if !members.is_empty() {
+            let policies = policies_using(txn.catalog(), &schema, &members);
             if !d.cascade {
-                let detail: Vec<String> = members.iter().map(|m| format!("{m} depends on schema {schema}")).collect();
+                let mut detail = Vec::new();
+                for (i, (_, m)) in members.iter().enumerate() {
+                    detail.push(format!("{m} depends on schema {schema}"));
+                    let users = policies.iter().filter(|(n, _)| *n == i);
+                    detail.extend(users.map(|(_, p)| format!("{} depends on {m}", crate::rls::describe(txn.catalog(), p))));
+                }
                 return Err(dependents_error("schema", &schema, detail.join("\n")));
             }
+            let mut dropped = Vec::new();
+            for (i, (_, m)) in members.into_iter().enumerate() {
+                dropped.push(m);
+                dropped.extend(policies.iter().filter(|(n, _)| *n == i).map(|(_, p)| crate::rls::describe(txn.catalog(), p)));
+            }
+            for (_, p) in &policies {
+                txn.catalog_mut().drop_policy(p.oid);
+            }
             drop_schema_contents(txn, &schema);
-            notices.push(cascade_notice(&members));
+            notices.push(cascade_notice(&dropped));
         }
         txn.catalog_mut().drop_schema(&schema);
     }

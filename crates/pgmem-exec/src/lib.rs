@@ -41,6 +41,7 @@ mod partition_index;
 mod partition_prune;
 pub mod plan;
 pub mod plpgsql;
+mod policy_refs;
 pub mod portal;
 mod privilege_uses;
 mod rangeddl;
