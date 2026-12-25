@@ -219,7 +219,7 @@ impl ViewTarget {
     /// the base table's physical row.
     fn bind_predicates(&self, b: &Binder, table: &TableDef, checks: bool) -> SqlResult<Vec<(String, Expr)>> {
         // The view's own conditions run with its owner's privileges.
-        b.quietly(|| self.bind_predicates_inner(b, table, checks))
+        b.quietly(|| b.binding_stored_rules(|| self.bind_predicates_inner(b, table, checks)))
     }
 
     fn bind_predicates_inner(&self, b: &Binder, table: &TableDef, checks: bool) -> SqlResult<Vec<(String, Expr)>> {
@@ -268,7 +268,7 @@ impl Binder<'_> {
     /// unique indexes.
     pub fn bind_row_rules(&self, table: &Arc<TableDef>) -> SqlResult<RowRules> {
         // Defaults, generated columns and constraints read no privileges of the role.
-        self.quietly(|| self.bind_row_rules_inner(table))
+        self.quietly(|| self.binding_stored_rules(|| self.bind_row_rules_inner(table)))
     }
 
     fn bind_row_rules_inner(&self, table: &Arc<TableDef>) -> SqlResult<RowRules> {

@@ -619,7 +619,9 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                 {
                     // Postgres binds and checks CHECK expressions and NOT NULL names/conflicts
                     // on the parent before checking ownership of the children it recurses into.
-                    let b = crate::bind::Binder::new(ck.catalog, &[]);
+                    // Another action, written before or after it, may create the sequence a
+                    // constant names: the constraint is checked for it when it is added.
+                    let b = crate::bind::Binder::new(ck.catalog, &[]).with_stored_rules(at.actions.len() > 1);
                     let state = crate::eval::StatementState::default();
                     crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }

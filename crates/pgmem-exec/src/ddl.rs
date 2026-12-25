@@ -196,9 +196,13 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
                 return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
+            let own_sequences = !sequences.is_empty();
             for mut seq in sequences {
                 seq.oid = cat.alloc_oid();
                 cat.create_sequence(seq)?;
+            }
+            if own_sequences {
+                bind::ddl::store_new_sequences(cat, &mut table);
             }
             assign_oids(cat, &mut table);
             let oid = table.oid;
@@ -216,7 +220,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             cat.set_partition_key(oid, key);
             crate::inherit::apply_plan(cat, oid, inherit);
             for (def, comment) in &statistics {
-                crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env)?;
+                binder.binding_stored_rules(|| crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env))?;
             }
             txn.created_table(oid);
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
@@ -402,8 +406,11 @@ pub(crate) fn alter_table_action(
                 seq.oid = txn.catalog_mut().alloc_oid();
                 renamed_seqs.push(seq);
             }
-            for seq in renamed_seqs {
-                txn.catalog_mut().create_sequence(seq)?;
+            if !renamed_seqs.is_empty() {
+                for seq in renamed_seqs {
+                    txn.catalog_mut().create_sequence(seq)?;
+                }
+                bind::ddl::store_new_sequences(txn.catalog(), &mut def);
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
@@ -799,7 +806,8 @@ fn apply_validation(
                 let ctx = Ctx::new(&level);
                 let u = using.as_ref().map(|u| b.bind_expr(u, &ctx)).transpose()?;
                 let rules_def = Arc::new(def.clone());
-                let mut cat2 = snapshot.clone();
+                // With the sequence a new serial column draws from.
+                let mut cat2 = txn.catalog().clone();
                 cat2.replace_table(&def.qualified(), def.clone());
                 let b2 = Binder::new(&cat2, &[]);
                 let rules = b2.bind_row_rules(&rules_def)?;
@@ -1029,14 +1037,15 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
         ObjectType::Function => return Err(SqlError::feature_not_supported("DROP FUNCTION is not supported by pgmem")),
     };
     let mut notices = Vec::new();
-    // Tables and views dropped by this statement: they and their columns are no dependents of
-    // the others.
+    // Tables, views and sequences dropped by this statement: they and their columns are no
+    // dependents of the others.
     let named: Vec<QualName> = d
         .names
         .iter()
         .filter_map(|n| match txn.catalog().lookup_relation(n) {
             Ok(Some(Relation::Table(x))) => Some(x.qualified()),
             Ok(Some(Relation::View(x))) => Some(QualName::new(&x.schema, &x.name)),
+            Ok(Some(Relation::Sequence(x))) => Some(QualName::new(&x.schema, &x.name)),
             _ => None,
         })
         .collect();
@@ -1082,32 +1091,9 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             }
             (ObjectType::View, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a view"))),
             (ObjectType::Sequence, Some(Relation::Sequence(s))) => {
-                let defaults = crate::deps::defaults_using_sequence(txn.catalog(), s.oid);
-                let users = crate::readers::user_lines(txn.catalog(), s.oid, &named);
-                if !defaults.is_empty() || !users.is_empty() {
-                    let describe = |(t, slot): &(QualName, usize), cat: &Catalog| {
-                        let col = cat.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
-                        format!("default value for column {col} of table {}", display_name(cat, t))
-                    };
-                    if !d.cascade {
-                        let mut lines: Vec<String> =
-                            defaults.iter().map(|x| format!("{} depends on sequence {base}", describe(x, txn.catalog()))).collect();
-                        lines.extend(users);
-                        return Err(dependents_error("sequence", &base, lines.join("\n")));
-                    }
-                    let mut dropped = Vec::new();
-                    for x in &defaults {
-                        dropped.push(describe(x, txn.catalog()));
-                        if let Some(t) = txn.catalog().table_q(&x.0).cloned() {
-                            let mut def = (*t).clone();
-                            def.columns[x.1].default = None;
-                            txn.catalog_mut().replace_table(&x.0, def);
-                        }
-                    }
-                    crate::readers::drop_users(txn, s.oid, &named, &mut dropped, env, state)?;
-                    notices.push(cascade_notice(&dropped));
-                }
-                txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
+                let name = QualName::new(&s.schema, &s.name);
+                drop_users(txn, s.oid, "sequence", &name, &named, d.cascade, env, state, &mut notices)?;
+                txn.catalog_mut().drop_sequence(&name);
             }
             (ObjectType::Sequence, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a sequence"))),
             (ObjectType::Index, Some(Relation::Index { table, index })) => {
@@ -1154,7 +1140,8 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
 }
 
 /// DROP TABLE of one table: refused while other objects depend on it (its row type's users,
-/// inheritance children not dropped too, views, foreign keys), else those go with CASCADE.
+/// inheritance children not dropped too, views, foreign keys, and what draws from the sequences
+/// its columns own), else those go with CASCADE.
 fn drop_table(
     txn: &mut Txn,
     t: &Arc<TableDef>,
@@ -1164,7 +1151,7 @@ fn drop_table(
     state: &StatementState,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let base = t.name.clone();
+    let base = crate::deparse::relation_name(txn.catalog(), &t.schema, &t.name);
     let referencing = referencing_fks(txn.catalog(), t);
     let mut lines = crate::readers::user_lines(txn.catalog(), t.oid, named);
     if !cascade && (!lines.is_empty() || !referencing.is_empty()) {
@@ -1201,8 +1188,8 @@ fn still_used(what: &str, name: &str, lines: &[String], named: &[QualName]) -> S
     dependents_error(what, name, lines.join("\n"))
 }
 
-/// What depends on the view or materialized view `oid` a `DROP` names, through its row type or
-/// by reading it: the drop is refused, or they go with CASCADE.
+/// What depends on the view, materialized view or sequence `oid` a `DROP` names, through its row
+/// type or by using it: the drop is refused, or they go with CASCADE.
 #[allow(clippy::too_many_arguments)]
 fn drop_users(
     txn: &mut Txn,
@@ -1215,7 +1202,7 @@ fn drop_users(
     state: &StatementState,
     notices: &mut Vec<Notice>,
 ) -> SqlResult<()> {
-    let shown = display_name(txn.catalog(), name);
+    let shown = crate::deparse::relation_name(txn.catalog(), &name.schema, &name.name);
     let lines = crate::readers::user_lines(txn.catalog(), oid, named);
     if lines.is_empty() {
         return Ok(());

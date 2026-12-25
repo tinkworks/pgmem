@@ -84,6 +84,8 @@ pub enum Flow {
 
 pub struct Interp<'x, 'b, 'a> {
     exec: &'x mut Exec<'b, 'a>,
+    /// The expressions come from the catalog (a trigger's WHEN condition), not a function's body.
+    stored: bool,
     vars: Vec<Var>,
     /// The function returns a set (RETURN NEXT / RETURN QUERY accumulate here).
     pub set: Vec<Row>,
@@ -546,7 +548,25 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     pub fn new(exec: &'x mut Exec<'b, 'a>, vars: Vec<Var>) -> Self {
         let mut vars = vars;
         vars.push(Var::scalar("found", Type::Bool, Value::Bool(false)));
-        Interp { exec, vars, set: Vec::new(), result: None, result_row: None, row_count: 0, current_error: Vec::new(), savepoints: 0 }
+        Interp {
+            exec,
+            stored: false,
+            vars,
+            set: Vec::new(),
+            result: None,
+            result_row: None,
+            row_count: 0,
+            current_error: Vec::new(),
+            savepoints: 0,
+        }
+    }
+
+    /// Evaluates the condition `cond` that the catalog stores.
+    pub fn eval_stored_bool(&mut self, cond: &str) -> SqlResult<bool> {
+        self.stored = true;
+        let r = self.eval_bool(cond);
+        self.stored = false;
+        r
     }
 
     fn var_index(&self, name: &str) -> Option<usize> {
@@ -690,7 +710,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             return Err(SqlError::syntax(format!("syntax error at or near \"{sql}\"")));
         }
         let stmt = stmts.remove(0);
-        let r = self.exec.statement(&stmt, &types, &values)?;
+        let r = self.exec.statement_or_stored(&stmt, &types, &values, self.stored)?;
         self.row_count = row_count(&r);
         Ok(r)
     }

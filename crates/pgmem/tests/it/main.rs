@@ -159,6 +159,7 @@ mod schema_changes;
 mod schemas;
 mod select_scaling;
 mod select_star;
+mod sequence_dependents;
 mod sequence_identity;
 mod serial;
 mod serialization;

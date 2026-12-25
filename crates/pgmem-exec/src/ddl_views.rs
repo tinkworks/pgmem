@@ -225,7 +225,9 @@ pub(crate) fn refresh_matview(
         // The query runs as the materialized view's owner, under the owner's policies.
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env).as_owner_of(&catalog, def.oid));
         let top = Level::new(Scope::default());
-        let bound = pgmem_types::context::with_search_path(&mv.search_path, || binder.bind_query(&mv.query, &Ctx::new(&top)))?;
+        let bound = pgmem_types::context::with_search_path(&mv.search_path, || {
+            binder.binding_stored_rules(|| binder.bind_query(&mv.query, &Ctx::new(&top)))
+        })?;
         run(&bound.rel, &EvalCtx::new(txn, &[], env, state))?
     } else {
         Vec::new()

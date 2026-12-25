@@ -144,7 +144,7 @@ impl TableChecks {
         let mut checks = Vec::new();
         for name in &self.checks {
             if let Some(ConstraintKind::Check { expr }) = def.constraints.iter().find(|c| c.name == *name).map(|c| &c.kind) {
-                checks.push((name, b.bind_predicate(expr, "CHECK", &Ctx::new(&level))?));
+                checks.push((name, b.binding_stored_rules(|| b.bind_predicate(expr, "CHECK", &Ctx::new(&level)))?));
             }
         }
         let has_nulls = |slot: usize| {

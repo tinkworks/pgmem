@@ -98,7 +98,7 @@ impl Binder<'_> {
         let level = Level::new(scope.clone());
         let ctx = Ctx::new(&level).with_clause(Clause::Policy);
         let bind = |e: &&PolicyExpr| self.recording_policy(e, check, || e.in_context(|| self.bind_predicate(&e.expr, "POLICY", &ctx)));
-        let r = exprs.iter().map(bind).collect::<SqlResult<Vec<_>>>();
+        let r = self.binding_stored_rules(|| exprs.iter().map(bind).collect::<SqlResult<Vec<_>>>());
         self.rls_expanding.borrow_mut().pop();
         r
     }

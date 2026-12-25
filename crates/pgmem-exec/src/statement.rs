@@ -186,7 +186,7 @@ pub(crate) fn exec_statement(
     if let Some(with) = leading_with(stmt) {
         return exec_with(stmt, with, binder, ctx, txn, params, env, state);
     }
-    if let Some(r) = crate::triggers::instead_of(stmt, txn, params, env, state)? {
+    if let Some(r) = crate::triggers::instead_of(stmt, binder.binds_stored_rules(), txn, params, env, state)? {
         return Ok(r);
     }
     Ok(match stmt {

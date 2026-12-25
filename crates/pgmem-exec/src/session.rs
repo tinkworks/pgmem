@@ -1045,7 +1045,7 @@ impl Session {
         binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
-        crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
+        crate::roles::check_statement(stmt, &catalog, &env, param_types, false)?;
         claim_created_name(stmt, &catalog, txn)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
         let locker = txn.locker();
@@ -1909,8 +1909,24 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
     }
 }
 
+/// The place of a `CREATE SCHEMA` element's kind (`transformCreateSchemaStmtElements`): a table
+/// can use a sequence written after it. Elements of one kind keep the order written. Kinds
+/// Postgres does not accept here come first: the others may use them.
+fn schema_element_rank(element: &Statement) -> u8 {
+    match element {
+        Statement::CreateSequence(_) => 1,
+        Statement::CreateTable(_) => 2,
+        Statement::CreateView(_) => 3,
+        Statement::CreateIndex(_) => 4,
+        Statement::CreateTrigger(_) => 5,
+        Statement::Grant(_) => 6,
+        _ => 0,
+    }
+}
+
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
-/// owner, with the new schema first in the search path, as Postgres does.
+/// owner, with the new schema first in the search path and in the order of
+/// [`schema_element_rank`], as Postgres does.
 fn create_schema_with_elements(
     cs: &ir::CreateSchema,
     txn: &mut Txn,
@@ -1934,10 +1950,12 @@ fn create_schema_with_elements(
     let env = &env;
     ctx.search_path.entries.insert(0, schema);
     let _g = pgmem_types::context::enter(ctx);
-    for element in &cs.elements {
+    let mut elements: Vec<&Statement> = cs.elements.iter().collect();
+    elements.sort_by_key(|e| schema_element_rank(e));
+    for element in elements {
         let catalog = Arc::new(txn.catalog().clone());
         let binder = Binder::new(&catalog, &[]);
-        crate::roles::check_statement(element, &catalog, env, &[])?;
+        crate::roles::check_statement(element, &catalog, env, &[], false)?;
         crate::ddl::execute_ddl(element, txn, &binder, env, state)?;
         crate::roles::record_new_relation(element, &catalog, txn, env);
     }

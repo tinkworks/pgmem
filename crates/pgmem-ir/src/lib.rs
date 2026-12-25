@@ -1605,6 +1605,8 @@ pub struct CreateFunction {
     /// The body text: `AS '...'` / `AS $$...$$`, or a SQL-standard `RETURN expr` as
     /// `SELECT expr` / `BEGIN ATOMIC ... END` as its statements.
     pub body: Option<String>,
+    /// Whether the body is SQL-standard (`RETURN` / `BEGIN ATOMIC`), not a string.
+    pub standard_body: bool,
     pub volatility: Option<char>,
     pub strict: bool,
     pub security_definer: bool,

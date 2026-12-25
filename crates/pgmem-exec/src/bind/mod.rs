@@ -23,7 +23,7 @@ pub(crate) use select::{dml_not_top_level, rename_columns, select_contains_windo
 
 use crate::plan::{Expr, WinCall};
 use pgmem_catalog::{Catalog, Oid};
-use pgmem_types::{SqlError, SqlResult, Type, code};
+use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -403,6 +403,12 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// While binding a table's stored rules: a `regclass` constant whose relation is gone fails
+    /// when it is evaluated (see [`Binder::check_regclass_constant`]).
+    stored_rules: Cell<bool>,
+    /// While analyzing CREATE TABLE: the sequences its columns will own, which its expressions
+    /// can already name.
+    pub(crate) new_sequences: RefCell<Vec<pgmem_catalog::QualName>>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
 }
@@ -427,6 +433,8 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            stored_rules: Cell::new(false),
+            new_sequences: RefCell::new(Vec::new()),
             constant_types: None,
             locker: None,
             row_share: RefCell::new(None),
@@ -642,6 +650,41 @@ impl<'a> Binder<'a> {
         let r = f();
         self.defer_conversions.set(before);
         r
+    }
+
+    /// Runs `f`, which binds expressions already stored with a table, without
+    /// [`Binder::check_regclass_constant`]: they were checked when they were stored.
+    pub(crate) fn binding_stored_rules<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.stored_rules.replace(true);
+        let r = f();
+        self.stored_rules.set(before);
+        r
+    }
+
+    /// Whether everything this binder binds is a stored expression (see
+    /// [`Binder::binding_stored_rules`]).
+    pub(crate) fn with_stored_rules(self, stored: bool) -> Self {
+        self.stored_rules.set(stored);
+        self
+    }
+
+    /// For a second binder of the same statement: the argument to give its
+    /// [`Binder::with_stored_rules`].
+    pub(crate) fn binds_stored_rules(&self) -> bool {
+        self.stored_rules.get()
+    }
+
+    /// Checks that the relation a `regclass` constant names exists: Postgres resolves the constant
+    /// when the statement is analyzed, also when the expression is only stored.
+    pub(crate) fn check_regclass_constant(&self, text: &str) -> SqlResult<()> {
+        if self.stored_rules.get() {
+            return Ok(());
+        }
+        let Err(e) = crate::reg::to_reg(Value::Text(text.to_owned()), RegKind::Class, self.catalog, "") else {
+            return Ok(());
+        };
+        let found = ddl::new_sequence(text, self.catalog, &self.new_sequences.borrow()).is_some();
+        if found { Ok(()) } else { Err(e.about(pgmem_types::ErrorRef::Literal(text.to_owned()))) }
     }
 
     /// The text of a string constant that is read as `ty`.

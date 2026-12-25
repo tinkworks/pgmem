@@ -654,7 +654,7 @@ pub fn alter_domain(
                 ));
             }
             let check = checks.iter_mut().find(|x| &x.name == c).ok_or_else(|| missing(c))?;
-            let bound = binder.bind_domain_check(&check.expr, &base)?;
+            let bound = binder.binding_stored_rules(|| binder.bind_domain_check(&check.expr, &base))?;
             validate_check(txn, oid, &bound, env, state)?;
             check.validated = true;
         }

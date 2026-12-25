@@ -87,7 +87,7 @@ pub(crate) fn key_types(b: &Binder, table: &TableDef, key: &PartitionKey) -> Sql
         .iter()
         .map(|p| match p {
             PartitionKeyPart::Column(slot) => Ok(table.columns[*slot].ty.clone()),
-            PartitionKeyPart::Expr(e) => bind_key_expr(b, table, e).map(|(_, t)| t),
+            PartitionKeyPart::Expr(e) => b.binding_stored_rules(|| bind_key_expr(b, table, e)).map(|(_, t)| t),
         })
         .collect()
 }
@@ -99,7 +99,7 @@ fn key_values(b: &Binder, table: &TableDef, key: &PartitionKey, row: &Row, ectx:
         .map(|p| match p {
             PartitionKeyPart::Column(slot) => Ok(row.get(*slot).cloned().unwrap_or(Value::Null)),
             PartitionKeyPart::Expr(e) => {
-                let (bound, _) = bind_key_expr(b, table, e)?;
+                let (bound, _) = b.binding_stored_rules(|| bind_key_expr(b, table, e))?;
                 eval(&bound, row, ectx)
             }
         })
@@ -939,7 +939,7 @@ fn apply_column_options(
                 }
                 let mut e = e.clone();
                 let col = &table.columns[slot];
-                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &mut e);
+                crate::bind::ddl::qualify_regclass_literals(catalog, &col.ty, &[], &mut e);
                 crate::bind::ddl::check_default_binds(b, col, &e)?;
                 table.columns[slot].default = Some(e);
             }
@@ -1164,7 +1164,8 @@ struct LeafPolicies<'a> {
 }
 
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
-/// statement's ON CONFLICT and RETURNING.
+/// statement's ON CONFLICT and RETURNING. `stored`: that statement was analyzed when it was
+/// stored (see `Binder::with_stored_rules`).
 #[allow(clippy::too_many_arguments)]
 fn insert_into(
     leaf: &TableDef,
@@ -1172,6 +1173,7 @@ fn insert_into(
     alias: &str,
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
+    stored: bool,
     policies: LeafPolicies,
     txn: &mut Txn,
     env: &SessionEnv,
@@ -1202,7 +1204,7 @@ fn insert_into(
         returning,
     };
     let catalog = Arc::new(txn.catalog().clone());
-    let b = Binder::new(&catalog, &types);
+    let b = Binder::new(&catalog, &types).with_stored_rules(stored);
     if let Some(user) = policies.user {
         b.set_rls(user);
     }
@@ -1281,8 +1283,10 @@ pub(crate) fn exec_insert(
             let on_conflict = i.on_conflict.clone();
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
-            let r =
-                routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, txn, env, state))?;
+            let stored = binder.binds_stored_rules();
+            let r = routed(state, leaf.oid, || {
+                insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), stored, policies, txn, env, state)
+            })?;
             results.push(r);
         }
         Ok(results)
@@ -1513,7 +1517,8 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     };
     let policies = LeafPolicies { user, root, moved: Some(m.reads) };
     storing(true);
-    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, txn, env, state));
+    let r =
+        routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, false, policies, txn, env, state));
     storing(false);
     let r = r?;
     triggers::place_after_rows(state, events, m.stayed);

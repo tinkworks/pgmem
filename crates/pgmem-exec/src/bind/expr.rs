@@ -41,9 +41,13 @@ fn resolved_at_run_time(t: &Type) -> bool {
 }
 
 /// A `reg*` constant that names nothing fails when the statement is analyzed, whether or not a
-/// row needs it, and the error points at it.
+/// row needs it, and the error points at it. One in a stored expression was checked when it was
+/// stored.
 fn check_reg_constant(b: &Binder, s: &str, to: &Type) -> SqlResult<()> {
-    if b.defer_conversions.get() {
+    if *to == Type::Reg(RegKind::Class) {
+        return b.check_regclass_constant(s);
+    }
+    if b.defer_conversions.get() || b.stored_rules.get() {
         return Ok(());
     }
     let v = Value::Text(s.to_owned());
@@ -198,7 +202,10 @@ impl Binder<'_> {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
         let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit)?;
-        let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
+        let checks = checks
+            .iter()
+            .map(|c| Ok((c.name.clone(), self.binding_stored_rules(|| self.bind_domain_check(&c.expr, base))?)))
+            .collect::<SqlResult<Vec<_>>>()?;
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
             domain: def.name.clone(),
@@ -900,7 +907,7 @@ impl Binder<'_> {
         }
         let level = Level::new(super::Scope { cols: temp_cols, star: Vec::new() });
         let tctx = Ctx::new(&level).with_clause(Clause::Check);
-        let (e, t) = self.bind_expr(g, &tctx)?;
+        let (e, t) = self.binding_stored_rules(|| self.bind_expr(g, &tctx))?;
         let e = super::coerce_assignment(self, e, &t, &col.ty, col.typmod, &col.name)?;
         if depth == 0 {
             Ok(e)
@@ -1252,6 +1259,9 @@ impl Binder<'_> {
                 return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
             }
         };
+        if let Some(sequence) = crate::deps::sequence_argument(f) {
+            self.check_regclass_constant(sequence)?;
+        }
         if name == "grouping" && f.name.0.len() == 1 {
             // Resolved against the GROUP BY when the query is aggregated.
             if matches!(ctx.clause, Clause::Where | Clause::GroupBy | Clause::JoinOn) {
@@ -1468,7 +1478,7 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.quietly(|| self.bind_expr(d, &dctx))?;
+            let (e, t) = self.quietly(|| self.binding_stored_rules(|| self.bind_expr(d, &dctx)))?;
             args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
         }
         Ok(Some((call.def, args)))

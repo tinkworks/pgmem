@@ -45,17 +45,21 @@ pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
-pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mut ir::Expr) {
+///
+/// `new` holds the sequences the statement creates, which the catalog lacks yet.
+pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, new: &[QualName], e: &mut ir::Expr) {
     let qualify = |s: &mut String| {
+        let quote = crate::funcs::string::quote_ident;
         if let Ok(Some(rel)) = crate::reg::relation_from_text(s, catalog) {
-            let quote = crate::funcs::string::quote_ident;
             *s = format!("{}.{}", quote(rel.schema()), quote(rel.name()));
+        } else if let Some(seq) = new_sequence(s, catalog, new) {
+            *s = format!("{}.{}", quote(&seq.schema), quote(&seq.name));
         }
     };
-    let store = |s: &mut String| {
-        if let Some(oid) = crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
-            *s = oid;
-        }
+    // A new sequence has no OID yet: [`store_new_sequences`] replaces its name.
+    let store = |s: &mut String| match crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
+        Some(oid) => *s = oid,
+        None => qualify(s),
     };
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
     if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (column, &mut *e) {
@@ -85,6 +89,43 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
         }
         _ => {}
     });
+}
+
+/// The sequence of `new` that `text` names, as a statement creating them would find it.
+pub(crate) fn new_sequence<'s>(text: &str, catalog: &Catalog, new: &'s [QualName]) -> Option<&'s QualName> {
+    let name = ir::ObjectName(crate::reg::parse_qualified(text).ok()?);
+    catalog.resolve(&name, |schema, name| new.iter().find(|s| s.name == name && s.schema == schema)).ok()?
+}
+
+fn sequence_names(sequences: &[SequenceDef]) -> Vec<QualName> {
+    sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect()
+}
+
+/// Lets the expressions of `table`, which is being created, name `sequences`, created with it;
+/// its defaults store their qualified names.
+fn name_new_sequences(b: &Binder, table: &mut TableDef, sequences: &[SequenceDef]) {
+    let new = sequence_names(sequences);
+    for col in &mut table.columns {
+        if let Some(e) = &mut col.default {
+            qualify_regclass_literals(b.catalog, &col.ty, &new, e);
+        }
+    }
+    b.new_sequences.replace(new);
+}
+
+/// Stores the OIDs of the sequences created with `table`, or with a column of it, in the
+/// `regclass` constants of its defaults and CHECKs that name them. `catalog` has the sequences.
+pub(crate) fn store_new_sequences(catalog: &Catalog, table: &mut TableDef) {
+    for col in &mut table.columns {
+        if let Some(e) = &mut col.default {
+            qualify_regclass_literals(catalog, &col.ty, &[], e);
+        }
+    }
+    for con in &mut table.constraints {
+        if let ConstraintKind::Check { expr } = &mut con.kind {
+            qualify_regclass_literals(catalog, &Type::Bool, &[], expr);
+        }
+    }
 }
 
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
@@ -152,6 +193,13 @@ fn check_default_binds_inner(b: &Binder, col: &ColumnDef, e: &ir::Expr) -> SqlRe
     })?;
     super::coerce_assignment(b, bound, &t, &col.ty, col.typmod, &col.name)?;
     Ok(())
+}
+
+/// Whether `ct` itself gives column `name` a default or generation expression.
+fn supplies_expression(ct: &ir::CreateTable, name: &str) -> bool {
+    use ir::ColumnConstraintKind as C;
+    let own = |c: &ir::ColumnConstraint| matches!(c.kind, C::Default(_) | C::Generated { .. });
+    ct.columns.iter().any(|c| c.name == name && c.constraints.iter().any(own))
 }
 
 /// Merges one NOT NULL declaration into a column's NOT NULL constraint, with Postgres 18's
@@ -332,9 +380,7 @@ pub fn bind_create_table(
                     saw_null = true;
                 }
                 ir::ColumnConstraintKind::Default(e) => {
-                    let mut e = e.clone();
-                    qualify_regclass_literals(catalog, &col.ty, &mut e);
-                    col.default = Some(e);
+                    col.default = Some(e.clone());
                 }
                 ir::ColumnConstraintKind::Generated { expr, kind } => {
                     let mut expr = expr.clone();
@@ -376,6 +422,8 @@ pub fn bind_create_table(
         }
         table.columns.push(col);
     }
+    // The columns' sequences are created before the table: any of its expressions can name them.
+    name_new_sequences(b, &mut table, &sequences);
     // Table-level NOT NULL constraints (Postgres 18): merge them into the columns' NOT NULL
     // constraints before inheriting, as Postgres' MergeAttributes sees them as constraints.
     for con in &ct.constraints {
@@ -394,7 +442,12 @@ pub fn bind_create_table(
     if !ct.options.inherits.is_empty() {
         inherit = crate::inherit::merge_columns(b, ct, &mut table, state)?;
     }
+    let declared = sequences.len();
     let likes = super::like::expand(b, ct, &mut table, &mut sequences, &mut taken)?;
+    if sequences.len() > declared {
+        // The sequences of the identity columns LIKE copies.
+        name_new_sequences(b, &mut table, &sequences);
+    }
     if !ct.options.likes.is_empty() {
         for (i, c) in table.columns.iter().enumerate() {
             if table.columns[..i].iter().any(|x| x.name == c.name) {
@@ -427,6 +480,7 @@ pub fn bind_create_table(
         }
         pending.push((con.name.clone(), con.kind.clone(), false, con.timing, &con.reloptions, &con.include));
     }
+    let supplied = pending.len();
     for (name, kind, timing) in likes.constraints {
         pending.push((name, kind, false, timing, &[], &[]));
     }
@@ -441,23 +495,30 @@ pub fn bind_create_table(
     // Validate expressions now that every column is known.
     let own_type = super::own_type::enter(ct, catalog, &mut table)?;
     let with_own_type = own_type.as_ref().map(|(catalog, _)| Binder::new(catalog, &[]));
+    if let Some(own) = &with_own_type {
+        own.new_sequences.replace(b.new_sequences.borrow().clone());
+    }
     let b = with_own_type.as_ref().unwrap_or(b);
     for (slot, col) in table.columns.iter().enumerate() {
-        if col.generated.is_some() {
-            check_generated(b, &table, slot)?;
-        }
-        if let Some(d) = &col.default
-            && col.identity.is_none()
-        {
-            check_default_binds(b, col, d)?;
-        }
+        let check = || {
+            if col.generated.is_some() {
+                check_generated(b, &table, slot)?;
+            }
+            match &col.default {
+                Some(d) if col.identity.is_none() => check_default_binds(b, col, d),
+                _ => Ok(()),
+            }
+        };
+        // A default or generation expression copied by LIKE or inherited is a stored one.
+        if supplies_expression(ct, &col.name) { check() } else { b.binding_stored_rules(check) }?;
     }
-    for (cname, kind, column_level, timing, reloptions, include) in pending {
+    for (i, (cname, kind, column_level, timing, reloptions, include)) in pending.into_iter().enumerate() {
         if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
-        add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include))?;
+        let add = || add_constraint(b, &mut table, cname, &kind, column_level, &mut taken, (timing, reloptions, include));
+        if i < supplied { add() } else { b.binding_stored_rules(add) }?;
         if timing.no_inherit && table.constraints.len() > n {
             if ct.options.partition_by.is_some() {
                 return Err(crate::inherit::no_inherit_on_partitioned(&table.name));
@@ -822,7 +883,7 @@ pub fn add_constraint(
             let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
             taken.push(name.clone());
             let mut expr = e.clone();
-            qualify_regclass_literals(catalog, &Type::Bool, &mut expr);
+            qualify_regclass_literals(catalog, &Type::Bool, &b.new_sequences.borrow(), &mut expr);
             table.constraints.push(Constraint {
                 oid: 0,
                 name,
@@ -1213,7 +1274,7 @@ fn add_column_action(
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
     }
     // Analyze the column through a one-column CREATE TABLE to reuse all the rules (a
-    // generation expression is checked against the whole table afterwards).
+    // generation expression and CHECKs are checked against the whole table afterwards).
     let mut probe_column = column.clone();
     let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
         ir::ColumnConstraintKind::Generated { expr, kind } => {
@@ -1223,7 +1284,7 @@ fn add_column_action(
         }
         _ => None,
     });
-    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
+    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. } | ir::ColumnConstraintKind::Check(_)));
     let ct = ir::CreateTable {
         name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
         if_not_exists: false,
@@ -1278,6 +1339,8 @@ fn add_column_action(
             **f = nextval_call(&s.schema, &s.name);
         }
     }
+    // The column's CHECKs can name its sequence.
+    b.new_sequences.replace(sequence_names(&sequences));
     // Existing rows read the new column as its default when the default is a constant
     // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
     // column is evaluated when read, unless NOT NULL must be checked on existing rows.
@@ -1501,7 +1564,7 @@ pub fn bind_alter_table(
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
             check_default_binds(b, &def.columns[slot], expr)?;
             let mut expr = expr.clone();
-            qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &mut expr);
+            qualify_regclass_literals(b.catalog, &def.columns[slot].ty, &[], &mut expr);
             def.columns[slot].default = Some(expr);
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
@@ -1522,7 +1585,7 @@ pub fn bind_alter_table(
             if let Some(g) = &def.columns[slot].generated {
                 let level = Level::new(physical_scope(&def, &def.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::Check);
-                let (_, gty) = b.bind_expr(g, &ctx)?;
+                let (_, gty) = b.binding_stored_rules(|| b.bind_expr(g, &ctx))?;
                 if matches!(crate::cast::cast_context(&gty, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                     return Err(SqlError::datatype_mismatch(format!(
                         "generation expression for column \"{}\" cannot be cast automatically to type {}",
@@ -1910,7 +1973,8 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
             ir::Expr::Literal(ir::Literal::String(_)) => old.clone(),
             _ => {
                 let empty = Level::new(Scope::default());
-                b.deferring_conversions(|| b.bind_expr(d, &Ctx::new(&empty).with_clause(Clause::Default)))?.1
+                let ctx = Ctx::new(&empty).with_clause(Clause::Default);
+                b.binding_stored_rules(|| b.deferring_conversions(|| b.bind_expr(d, &ctx)))?.1
             }
         };
         if crate::cast::cast_context(&from, new).is_none_or(|c| c > crate::cast::CoercionContext::Assignment)
@@ -2065,7 +2129,8 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let ctx = Ctx::new(&level).with_clause(Clause::Other);
+                let (_, ty) = b2.binding_stored_rules(|| b2.bind_expr(key, &ctx))?;
                 ty
             };
             let inherent = key_collation(def, &key_ty, key);

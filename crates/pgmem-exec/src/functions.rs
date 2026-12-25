@@ -164,6 +164,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         ret,
         language,
         body,
+        standard_body: cf.standard_body,
         volatility: cf.volatility.unwrap_or('v'),
         strict: cf.strict,
         security_definer: cf.security_definer,
@@ -824,9 +825,21 @@ impl Exec<'_, '_> {
     /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.statement_or_stored(stmt, types, params, false)
+    }
+
+    /// [`Exec::statement`]; `stored` when the catalog stores `stmt` analyzed (a trigger's
+    /// WHEN condition, a SQL-standard function body) and not as the text of a function's body.
+    pub(crate) fn statement_or_stored(
+        &mut self,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+        stored: bool,
+    ) -> SqlResult<QueryResult> {
         let state = self.state();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = self.statement_inner(stmt, types, params);
+        let result = self.statement_inner(stmt, types, params, stored);
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
@@ -835,18 +848,18 @@ impl Exec<'_, '_> {
         result
     }
 
-    fn statement_inner(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+    fn statement_inner(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value], stored: bool) -> SqlResult<QueryResult> {
         let plain_query = matches!(stmt, ir::Statement::Query(_)) && crate::statement::leading_with(stmt).is_none();
         match self {
-            Exec::Read(c) if plain_query => read_query(stmt, types, params, c),
+            Exec::Read(c) if plain_query => read_query(stmt, types, params, c, stored),
             Exec::Read(_) => Err(match crate::session::command_name(stmt) {
                 Some(what) => SqlError::feature_not_supported(format!("{what} is not allowed in a non-volatile function")),
                 None => SqlError::feature_not_supported("pgmem runs this statement only in volatile functions"),
             }),
-            Exec::Volatile(c) if plain_query && !c.txn.has_side() => read_query(stmt, types, params, c),
+            Exec::Volatile(c) if plain_query && !c.txn.has_side() => read_query(stmt, types, params, c, stored),
             Exec::Volatile(c) => {
                 let (env, state) = (c.env, c.state);
-                c.txn.with_side(|txn| Exec::Write { txn, env, state }.statement_inner(stmt, types, params))
+                c.txn.with_side(|txn| Exec::Write { txn, env, state }.statement_inner(stmt, types, params, stored))
             }
             Exec::Write { txn, env, state } => {
                 if matches!(stmt, ir::Statement::Transaction(_)) {
@@ -864,7 +877,7 @@ impl Exec<'_, '_> {
                 let catalog = txn.catalog().clone();
                 // Statements in a function body are checked for the current user: the
                 // caller, or the owner of a SECURITY DEFINER function.
-                crate::roles::check_statement(stmt, &catalog, env, types)?;
+                crate::roles::check_statement(stmt, &catalog, env, types, stored)?;
                 txn.begin_statement();
                 // Statements in a function body run in the transaction's current type
                 // registry (DDL earlier in the body may have added types or enum labels).
@@ -872,7 +885,7 @@ impl Exec<'_, '_> {
                     types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
                     ..pgmem_types::context::current()
                 });
-                let binder = Binder::new(&catalog, types);
+                let binder = Binder::new(&catalog, types).with_stored_rules(stored);
                 binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
                 let top = Level::new(Scope::default());
                 let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
@@ -896,11 +909,11 @@ impl Exec<'_, '_> {
 }
 
 /// Runs a plain query of a function body on the calling statement's transaction.
-fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx) -> SqlResult<QueryResult> {
+fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx, stored: bool) -> SqlResult<QueryResult> {
     let ir::Statement::Query(q) = stmt else { return Err(SqlError::internal("not a query")) };
     let catalog = c.txn.catalog().clone();
-    crate::roles::check_statement(stmt, &catalog, c.env, types)?;
-    let binder = Binder::new(&catalog, types);
+    crate::roles::check_statement(stmt, &catalog, c.env, types, stored)?;
+    let binder = Binder::new(&catalog, types).with_stored_rules(stored);
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
@@ -930,7 +943,7 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
         if matches!(s, ir::Statement::Empty) {
             continue;
         }
-        last = exec.statement(s, &types, args)?.rows;
+        last = exec.statement_or_stored(s, &types, args, def.standard_body)?.rows;
     }
     Ok(last)
 }
@@ -1150,7 +1163,7 @@ pub(crate) fn call(
         let top = Level::new(Scope::default());
         for a in call.def.args.iter().skip(given).filter(|a| a.mode.is_input()) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("missing argument"))?;
-            let (e, t) = binder.bind_expr(d, &Ctx::new(&top))?;
+            let (e, t) = binder.binding_stored_rules(|| binder.bind_expr(d, &Ctx::new(&top)))?;
             let e = crate::bind::coerce(binder, e, &t, &a.ty, CoercionContext::Assignment)?;
             values.push(crate::eval::eval(&e, &[], &ectx)?);
         }
