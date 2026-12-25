@@ -361,10 +361,11 @@ fn like_clause(spec: &str, position: usize) -> SqlResult<pgmem_ir::LikeClause> {
                 like.comments = on;
                 like.storage = on;
                 like.compression = on;
+                like.statistics = on;
             }
             "STORAGE" => like.storage = on,
             "COMPRESSION" => like.compression = on,
-            "STATISTICS" => {}
+            "STATISTICS" => like.statistics = on,
             other => return Err(SqlError::syntax(format!("syntax error at or near \"{other}\""))),
         }
     }
@@ -493,113 +494,118 @@ fn partition_bound(b: sq::ForValues) -> SqlResult<pgmem_ir::PartitionBoundSpec> 
 pub(crate) fn lower_alter_table(at: sq::AlterTable) -> SqlResult<AlterTable> {
     let mut actions = Vec::new();
     for op in at.operations {
-        use sq::AlterTableOperation as O;
-        match op {
-            O::Inherit { parent } => actions.push(AlterTableAction::Inherit(object_name(&parent)?)),
-            O::NoInherit { parent } => actions.push(AlterTableAction::NoInherit(object_name(&parent)?)),
-            O::AttachPartitionOf { partition, for_values } => {
-                actions
-                    .push(AlterTableAction::AttachPartition { partition: object_name(&partition)?, bound: partition_bound(for_values)? });
-            }
-            O::DetachPartitionOf { partition, .. } => {
-                actions.push(AlterTableAction::DetachPartition { partition: object_name(&partition)? });
-            }
-            O::AddColumn { if_not_exists, column_def, .. } => {
-                actions.push(AlterTableAction::AddColumn {
-                    if_not_exists,
-                    column: crate::quietly(crate::QUIET_EXPRS, || lower_column_def(column_def, false))?,
-                });
-            }
-            O::DropColumn { column_names, if_exists, drop_behavior, .. } => {
-                for name in column_names {
-                    actions.push(AlterTableAction::DropColumn {
-                        name: ident(&name),
-                        if_exists,
-                        cascade: matches!(drop_behavior, Some(sq::DropBehavior::Cascade)),
-                    });
-                }
-            }
-            O::RenameColumn { old_column_name, new_column_name } => {
-                actions.push(AlterTableAction::RenameColumn { old: ident(&old_column_name), new: ident(&new_column_name) });
-            }
-            O::RenameConstraint { old_name, new_name } => {
-                actions.push(AlterTableAction::RenameConstraint { old: ident(&old_name), new: ident(&new_name) });
-            }
-            O::RenameTable { table_name } => {
-                let n = match table_name {
-                    sq::RenameTableNameKind::As(n) | sq::RenameTableNameKind::To(n) => object_name(&n)?,
-                };
-                actions.push(AlterTableAction::RenameTable { new: n.base().to_owned() });
-            }
-            O::AlterColumn { column_name, op } => {
-                let column = ident(&column_name);
-                actions.push(match op {
-                    sq::AlterColumnOperation::SetNotNull => AlterTableAction::SetNotNull { column },
-                    sq::AlterColumnOperation::DropNotNull => AlterTableAction::DropNotNull { column },
-                    sq::AlterColumnOperation::SetDefault { value } => {
-                        AlterTableAction::SetDefault { column, expr: crate::quietly(crate::QUIET_EXPRS, || lower_expr(value))? }
-                    }
-                    sq::AlterColumnOperation::DropDefault => AlterTableAction::DropDefault { column },
-                    sq::AlterColumnOperation::SetDataType { data_type, using, .. } => {
-                        let collation = crate::take_alter_type_collation();
-                        AlterTableAction::AlterType {
-                            column,
-                            ty: lower_type(&data_type)?,
-                            collation,
-                            using: using.map(lower_expr).transpose()?,
-                        }
-                    }
-                    sq::AlterColumnOperation::AddGenerated { generated_as, sequence_options } => AlterTableAction::AddIdentity {
-                        column,
-                        always: !matches!(generated_as, Some(sq::GeneratedAs::ByDefault)),
-                        options: lower_sequence_options(sequence_options.as_deref().unwrap_or_default())?,
-                    },
-                    _ => return Err(unsupported("this ALTER COLUMN action")),
-                });
-            }
-            O::AddConstraint { constraint, not_valid } => {
-                let mut c = crate::quietly(crate::QUIET_EXPRS, || lower_table_constraint(constraint))?;
-                c.timing.not_valid = not_valid;
-                actions.push(AlterTableAction::AddConstraint(c));
-            }
-            O::ValidateConstraint { name } => actions.push(AlterTableAction::ValidateConstraint { name: ident(&name) }),
-            O::DropConstraint { if_exists, name, drop_behavior } => actions.push(AlterTableAction::DropConstraint {
-                name: ident(&name),
-                if_exists,
-                cascade: matches!(drop_behavior, Some(sq::DropBehavior::Cascade)),
-            }),
-            O::SetOptionsParens { options } => {
-                actions.push(AlterTableAction::RelOptions {
-                    reset: false,
-                    options: options.iter().map(rel_option).collect::<SqlResult<Vec<_>>>()?,
-                });
-            }
-            O::ResetOptions { options } => {
-                actions.push(AlterTableAction::RelOptions {
-                    reset: true,
-                    options: options.iter().map(|n| rel_option(&sq::SqlOption::Ident(n.clone()))).collect::<SqlResult<Vec<_>>>()?,
-                });
-            }
-            O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')),
-            O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')),
-            O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')),
-            O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')),
-            O::OwnerTo { new_owner } => actions.push(AlterTableAction::OwnerTo(match new_owner {
-                sq::Owner::Ident(i) => ident(&i),
-                sq::Owner::CurrentRole => "current_role".to_owned(),
-                sq::Owner::CurrentUser => "current_user".to_owned(),
-                sq::Owner::SessionUser => "session_user".to_owned(),
-            })),
-            O::EnableRowLevelSecurity => actions.push(AlterTableAction::RowSecurity(true)),
-            O::DisableRowLevelSecurity => actions.push(AlterTableAction::RowSecurity(false)),
-            O::ForceRowLevelSecurity => actions.push(AlterTableAction::ForceRowSecurity(true)),
-            O::NoForceRowLevelSecurity => actions.push(AlterTableAction::ForceRowSecurity(false)),
-            O::SetLogged => actions.push(AlterTableAction::SetUnlogged(false)),
-            O::SetUnlogged => actions.push(AlterTableAction::SetUnlogged(true)),
-            other => return Err(unsupported(&format!("ALTER TABLE {other}"))),
-        }
+        lower_alter_operation(op, &mut actions)?;
     }
-    Ok(AlterTable { name: object_name(&at.name)?, if_exists: at.if_exists, only: at.only, actions })
+    Ok(AlterTable { object: pgmem_ir::ObjectType::Table, name: object_name(&at.name)?, if_exists: at.if_exists, only: at.only, actions })
+}
+
+/// Appends the action(s) of one ALTER TABLE operation (`DROP COLUMN a, b` is several).
+pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut Vec<AlterTableAction>) -> SqlResult<()> {
+    use sq::AlterTableOperation as O;
+    match op {
+        O::Inherit { parent } => actions.push(AlterTableAction::Inherit(object_name(&parent)?)),
+        O::NoInherit { parent } => actions.push(AlterTableAction::NoInherit(object_name(&parent)?)),
+        O::AttachPartitionOf { partition, for_values } => {
+            actions.push(AlterTableAction::AttachPartition { partition: object_name(&partition)?, bound: partition_bound(for_values)? });
+        }
+        O::DetachPartitionOf { partition, .. } => {
+            actions.push(AlterTableAction::DetachPartition { partition: object_name(&partition)? });
+        }
+        O::AddColumn { if_not_exists, column_def, .. } => {
+            actions.push(AlterTableAction::AddColumn {
+                if_not_exists,
+                column: crate::quietly(crate::QUIET_EXPRS, || lower_column_def(column_def, false))?,
+            });
+        }
+        O::DropColumn { column_names, if_exists, drop_behavior, .. } => {
+            for name in column_names {
+                actions.push(AlterTableAction::DropColumn {
+                    name: ident(&name),
+                    if_exists,
+                    cascade: matches!(drop_behavior, Some(sq::DropBehavior::Cascade)),
+                });
+            }
+        }
+        O::RenameColumn { old_column_name, new_column_name } => {
+            actions.push(AlterTableAction::RenameColumn { old: ident(&old_column_name), new: ident(&new_column_name) });
+        }
+        O::RenameConstraint { old_name, new_name } => {
+            actions.push(AlterTableAction::RenameConstraint { old: ident(&old_name), new: ident(&new_name) });
+        }
+        O::RenameTable { table_name } => {
+            let n = match table_name {
+                sq::RenameTableNameKind::As(n) | sq::RenameTableNameKind::To(n) => object_name(&n)?,
+            };
+            actions.push(AlterTableAction::RenameTable { new: n.base().to_owned() });
+        }
+        O::AlterColumn { column_name, op } => {
+            let column = ident(&column_name);
+            actions.push(match op {
+                sq::AlterColumnOperation::SetNotNull => AlterTableAction::SetNotNull { column },
+                sq::AlterColumnOperation::DropNotNull => AlterTableAction::DropNotNull { column },
+                sq::AlterColumnOperation::SetDefault { value } => {
+                    AlterTableAction::SetDefault { column, expr: crate::quietly(crate::QUIET_EXPRS, || lower_expr(value))? }
+                }
+                sq::AlterColumnOperation::DropDefault => AlterTableAction::DropDefault { column },
+                sq::AlterColumnOperation::SetDataType { data_type, using, .. } => {
+                    let collation = crate::take_alter_type_collation();
+                    AlterTableAction::AlterType {
+                        column,
+                        ty: lower_type(&data_type)?,
+                        collation,
+                        using: using.map(lower_expr).transpose()?,
+                    }
+                }
+                sq::AlterColumnOperation::AddGenerated { generated_as, sequence_options } => AlterTableAction::AddIdentity {
+                    column,
+                    always: !matches!(generated_as, Some(sq::GeneratedAs::ByDefault)),
+                    options: lower_sequence_options(sequence_options.as_deref().unwrap_or_default())?,
+                },
+                _ => return Err(unsupported("this ALTER COLUMN action")),
+            });
+        }
+        O::AddConstraint { constraint, not_valid } => {
+            let mut c = crate::quietly(crate::QUIET_EXPRS, || lower_table_constraint(constraint))?;
+            c.timing.not_valid = not_valid;
+            actions.push(AlterTableAction::AddConstraint(c));
+        }
+        O::ValidateConstraint { name } => actions.push(AlterTableAction::ValidateConstraint { name: ident(&name) }),
+        O::DropConstraint { if_exists, name, drop_behavior } => actions.push(AlterTableAction::DropConstraint {
+            name: ident(&name),
+            if_exists,
+            cascade: matches!(drop_behavior, Some(sq::DropBehavior::Cascade)),
+        }),
+        O::SetOptionsParens { options } => {
+            actions.push(AlterTableAction::RelOptions {
+                reset: false,
+                options: options.iter().map(rel_option).collect::<SqlResult<Vec<_>>>()?,
+            });
+        }
+        O::ResetOptions { options } => {
+            actions.push(AlterTableAction::RelOptions {
+                reset: true,
+                options: options.iter().map(|n| rel_option(&sq::SqlOption::Ident(n.clone()))).collect::<SqlResult<Vec<_>>>()?,
+            });
+        }
+        O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')),
+        O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')),
+        O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')),
+        O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')),
+        O::OwnerTo { new_owner } => actions.push(AlterTableAction::OwnerTo(match new_owner {
+            sq::Owner::Ident(i) => ident(&i),
+            sq::Owner::CurrentRole => "current_role".to_owned(),
+            sq::Owner::CurrentUser => "current_user".to_owned(),
+            sq::Owner::SessionUser => "session_user".to_owned(),
+        })),
+        O::EnableRowLevelSecurity => actions.push(AlterTableAction::RowSecurity(true)),
+        O::DisableRowLevelSecurity => actions.push(AlterTableAction::RowSecurity(false)),
+        O::ForceRowLevelSecurity => actions.push(AlterTableAction::ForceRowSecurity(true)),
+        O::NoForceRowLevelSecurity => actions.push(AlterTableAction::ForceRowSecurity(false)),
+        O::SetLogged => actions.push(AlterTableAction::SetUnlogged(false)),
+        O::SetUnlogged => actions.push(AlterTableAction::SetUnlogged(true)),
+        other => return Err(unsupported(&format!("ALTER TABLE {other}"))),
+    }
+    Ok(())
 }
 
 /// The `WITH (...)` storage parameters of a CREATE TABLE / VIEW.

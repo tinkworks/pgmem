@@ -3,9 +3,9 @@
 //! `SET WITHOUT CLUSTER` and `SET [UN]LOGGED`.
 
 use crate::catalog_views::type_storage;
+use crate::cluster::{check_clusterable, find_index};
 use crate::eval::StatementState;
-use crate::session::Notice;
-use pgmem_catalog::{ConstraintKind, IndexDef, QualName, Relation, TableDef};
+use pgmem_catalog::{ConstraintKind, QualName, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -26,28 +26,19 @@ pub(crate) fn apply(
     let mut child_action = None;
     match action {
         A::SetStatistics { column, target } => {
-            let i = column_index(&def, column)?;
-            let target = match *target {
-                t if t < -1 => {
-                    return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("statistics target {t} is too low")));
-                }
-                t if t > 10000 => {
-                    state.notices.borrow_mut().push(Notice {
-                        severity: "WARNING",
-                        code: "01000",
-                        message: "lowering statistics target to 10000".to_owned(),
-                    });
-                    10000
-                }
-                t => t,
+            let ir::StatisticsColumn::Name(name) = column else {
+                return Err(SqlError::feature_not_supported("cannot refer to non-index column by number"));
             };
+            let stattarget = crate::alter_table::statistics_target(*target, state)?;
+            let i = column_index(&def, name)?;
             if def.columns[i].generated.is_some() && def.columns[i].generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 return Err(SqlError::feature_not_supported(format!(
                     "cannot alter statistics on virtual generated column \"{}\"",
                     def.columns[i].name
                 )));
             }
-            def.columns[i].stattarget = if target == -1 { None } else { i16::try_from(target).ok() };
+            def.columns[i].stattarget = stattarget;
+            let target = stattarget.map_or(-1, i64::from);
             child_action = Some(A::SetStatistics { column: column.clone(), target });
         }
         A::SetStorage { column, storage } => {
@@ -62,7 +53,7 @@ pub(crate) fn apply(
         }
         A::ReplicaIdentity { kind, index } => {
             let chosen = match index {
-                Some(name) => Some(find_index(txn, &def, name)?),
+                Some(name) => Some(find_index(txn.catalog(), &def, name)?),
                 None => None,
             };
             if let Some(pos) = chosen {
@@ -110,13 +101,8 @@ pub(crate) fn apply(
             }
             let chosen = match index {
                 Some(name) => {
-                    let pos = find_index(txn, &def, name)?;
-                    if def.indexes[pos].predicate.is_some() {
-                        return Err(SqlError::feature_not_supported(format!("cannot cluster on partial index \"{name}\"")));
-                    }
-                    if !def.indexes[pos].valid {
-                        return Err(SqlError::feature_not_supported(format!("cannot cluster on invalid index \"{name}\"")));
-                    }
+                    let pos = find_index(txn.catalog(), &def, name)?;
+                    check_clusterable(&def.indexes[pos])?;
                     Some(pos)
                 }
                 None => None,
@@ -127,24 +113,6 @@ pub(crate) fn apply(
         }
         A::SetUnlogged(unlogged) => {
             let cat = txn.catalog();
-            let kind = if def.matview.is_some() {
-                Some("materialized views")
-            } else if cat.partition_key(def.oid).is_some() {
-                Some("partitioned tables")
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                return Err(SqlError::new(
-                    code::WRONG_OBJECT_TYPE,
-                    format!(
-                        "ALTER action SET {} cannot be performed on relation \"{}\"",
-                        if *unlogged { "UNLOGGED" } else { "LOGGED" },
-                        def.name
-                    ),
-                )
-                .with_detail(format!("This operation is not supported for {kind}.")));
-            }
             if def.schema.starts_with("pg_temp_") {
                 return Err(SqlError::new(
                     code::INVALID_TABLE_DEFINITION,
@@ -246,19 +214,4 @@ fn column_index(def: &TableDef, name: &str) -> SqlResult<usize> {
             SqlError::undefined_column(&format!("\"{name}\" of relation \"{}\"", def.name))
         }
     })
-}
-
-/// The position of index `name` among the table's indexes, with Postgres' errors for a name
-/// that is no index of this table.
-fn find_index(txn: &Txn, def: &TableDef, name: &str) -> SqlResult<usize> {
-    if let Some(pos) = def.indexes.iter().position(|i: &IndexDef| i.name == name) {
-        return Ok(pos);
-    }
-    match txn.catalog().relation(&def.schema, name) {
-        Some(Relation::Index { .. }) => {
-            Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not an index for table \"{}\"", def.name)))
-        }
-        Some(_) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not an index"))),
-        None => Err(SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{name}\" for table \"{}\" does not exist", def.name))),
-    }
 }

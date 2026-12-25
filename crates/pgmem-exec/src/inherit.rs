@@ -703,7 +703,7 @@ pub(crate) fn alter(
                 let snapshot = txn.catalog().clone();
                 let table = snapshot.table_q(current).cloned().ok_or_else(|| SqlError::undefined_table(&current.name))?;
                 let b = Binder::new(&snapshot, &[]);
-                crate::bind::bind_alter_table(&b, &table, action, false, state)?;
+                crate::bind::bind_alter_table(&b, &table, action, state)?;
             }
             check_only(action)?;
         }

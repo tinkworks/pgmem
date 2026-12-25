@@ -89,6 +89,8 @@ pub struct CreateTablePlan {
     pub sequences: Vec<SequenceDef>,
     /// Column comments copied by `LIKE ... INCLUDING COMMENTS`: (column, text).
     pub comments: Vec<(String, String)>,
+    /// Statistics objects copied by `LIKE ... INCLUDING STATISTICS`.
+    pub statistics: Vec<super::like::ClonedStatistics>,
     /// `INHERITS` parents and what the table inherits; `NO INHERIT` constraints.
     pub inherit: crate::inherit::InheritPlan,
 }
@@ -458,7 +460,7 @@ pub fn bind_create_table(
     if !table.has_toast_relation {
         table.toast_reloptions.clear();
     }
-    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, inherit }))
+    Ok(Some(CreateTablePlan { table, sequences, comments: likes.comments, statistics: likes.statistics, inherit }))
 }
 
 /// Functions whose result is not immutable: a generation expression may not call them.
@@ -760,6 +762,7 @@ pub fn add_constraint(
                 nulls_not_distinct,
                 predicate: None,
                 clustered: false,
+                stattargets: Vec::new(),
                 replica: false,
                 reloptions: crate::reloptions::create(crate::reloptions::Target::Index(Some("btree")), reloptions)?,
                 valid: true,
@@ -1074,6 +1077,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             nulls_not_distinct: ci.nulls_not_distinct,
             predicate: ci.predicate.clone(),
             clustered: false,
+            stattargets: Vec::new(),
             replica: false,
             reloptions,
             valid: true,
@@ -1155,7 +1159,6 @@ fn add_column_action(
     mut def: TableDef,
     if_not_exists: bool,
     column: &ir::ColumnDef,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
@@ -1254,12 +1257,6 @@ fn add_column_action(
             col.missing = v;
         }
     }
-    if col.not_null && col.missing.is_null() && has_rows && !needs_rewrite {
-        return Err(SqlError::new(
-            code::NOT_NULL_VIOLATION,
-            format!("column \"{}\" of relation \"{tname}\" contains null values", col.name),
-        ));
-    }
     if crate::reloptions::column_needs_toast(&col) && !b.catalog.is_partitioned(def.oid) {
         def.has_toast_relation = true;
     }
@@ -1281,8 +1278,13 @@ fn add_column_action(
         };
         add_constraint(b, &mut def, con.name.clone(), &kind, true, &mut taken, (con.timing, &con.reloptions, &[]))?;
     }
-    let validate =
-        if needs_rewrite { Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) } } else { Validation::None };
+    let validate = if needs_rewrite {
+        Validation::ConvertColumn { slot, using: generated.map(|(expr, _)| expr) }
+    } else if def.columns[slot].not_null {
+        Validation::NotNull(slot)
+    } else {
+        Validation::None
+    };
     Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences, validate })
 }
 
@@ -1290,7 +1292,6 @@ pub fn bind_alter_table(
     b: &Binder,
     table: &TableDef,
     action: &ir::AlterTableAction,
-    has_rows: bool,
     state: &crate::eval::StatementState,
 ) -> SqlResult<AlterOutcome> {
     let tname = table.name.clone();
@@ -1304,9 +1305,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::RelOptions { .. } => {
             Err(SqlError::internal("ATTACH / DETACH PARTITION, [NO] INHERIT and SET / RESET are applied by the executor"))
         }
-        ir::AlterTableAction::AddColumn { if_not_exists, column } => {
-            add_column_action(b, table, def, *if_not_exists, column, has_rows, state)
-        }
+        ir::AlterTableAction::AddColumn { if_not_exists, column } => add_column_action(b, table, def, *if_not_exists, column, state),
         ir::AlterTableAction::DropColumn { name, if_exists, cascade } => {
             let Some(slot) = def.column_index(name) else {
                 if *if_exists {
@@ -1544,6 +1543,11 @@ pub fn bind_alter_table(
                 def.toast_reloptions.clear();
             }
             update_index_collations(b, &mut def, slot)?;
+            // Postgres rebuilds the column's indexes from their definitions, which do not
+            // include statistics targets.
+            for i in def.indexes.iter_mut().filter(|i| index_uses(i, slot, column)) {
+                i.stattargets.clear();
+            }
             let validate = if def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 Validation::None
             } else {
@@ -1826,6 +1830,7 @@ fn add_exclusion(
         nulls_not_distinct: false,
         predicate: predicate.clone(),
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         reloptions: index_reloptions,
         valid: true,
@@ -1882,6 +1887,19 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
         }
     }
     Ok(())
+}
+
+/// Whether a default calls a volatile function (`contain_volatile_functions`).
+pub(crate) fn expr_is_volatile(catalog: &Catalog, e: &ir::Expr) -> bool {
+    let mut volatile = false;
+    e.walk(&mut |e| {
+        if let ir::Expr::Function(f) = e {
+            let name = f.name.base();
+            volatile |= crate::catalog_views::builtin_function_volatile(name)
+                || catalog.functions().any(|def| def.name == name && def.volatility == 'v');
+        }
+    });
+    volatile
 }
 
 /// True for literal-only expressions (no function calls), which can serve as fast defaults.
