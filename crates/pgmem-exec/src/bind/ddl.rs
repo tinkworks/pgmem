@@ -86,6 +86,18 @@ fn sequence_names(sequences: &[SequenceDef]) -> Vec<QualName> {
     sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect()
 }
 
+/// Lets the expressions of `table`, which is being created, name `sequences`, created with it;
+/// its defaults store their qualified names.
+fn name_new_sequences(b: &Binder, table: &mut TableDef, sequences: &[SequenceDef]) {
+    let new = sequence_names(sequences);
+    for col in &mut table.columns {
+        if let Some(e) = &mut col.default {
+            qualify_regclass_literals(b.catalog, &col.ty, &new, e);
+        }
+    }
+    b.new_sequences.replace(new);
+}
+
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
     let qualified = format!("{}.{}", crate::funcs::string::quote_ident(schema), crate::funcs::string::quote_ident(seq));
     ir::FunctionCall::new("nextval", vec![ir::Expr::Literal(ir::Literal::String(qualified))])
@@ -383,13 +395,7 @@ pub fn bind_create_table(
         table.columns.push(col);
     }
     // The columns' sequences are created before the table: any of its expressions can name them.
-    let new_sequences = sequence_names(&sequences);
-    for col in &mut table.columns {
-        if let Some(e) = &mut col.default {
-            qualify_regclass_literals(catalog, &col.ty, &new_sequences, e);
-        }
-    }
-    b.new_sequences.replace(new_sequences);
+    name_new_sequences(b, &mut table, &sequences);
     // Table-level NOT NULL constraints (Postgres 18): merge them into the columns' NOT NULL
     // constraints before inheriting, as Postgres' MergeAttributes sees them as constraints.
     for con in &ct.constraints {
@@ -412,13 +418,7 @@ pub fn bind_create_table(
     let likes = super::like::expand(b, ct, &mut table, &mut sequences, &mut taken)?;
     if sequences.len() > declared {
         // The sequences of the identity columns LIKE copies.
-        let new_sequences = sequence_names(&sequences);
-        for col in &mut table.columns {
-            if let Some(e) = &mut col.default {
-                qualify_regclass_literals(catalog, &col.ty, &new_sequences, e);
-            }
-        }
-        b.new_sequences.replace(new_sequences);
+        name_new_sequences(b, &mut table, &sequences);
     }
     if !ct.options.likes.is_empty() {
         for (i, c) in table.columns.iter().enumerate() {
