@@ -16,6 +16,10 @@
 //! - sequences (standalone, or owned by a column of an added table);
 //! - grants on the added tables and sequences.
 //!
+//! Theirs may also have changed the owners of databases, which `CREATE` / `DROP DATABASE` and
+//! `ALTER DATABASE ... OWNER TO` record: no object of ours refers to one. They merge per database,
+//! unless ours changed the grants on the session's database, whose grantor is its owner.
+//!
 //! An added table qualifies only if it is closed: every column type is a built-in type (no enum,
 //! domain, composite or row type, `reg*`, extension type, or array or range of those); defaults,
 //! generated columns, CHECK constraints, exclusion constraints and index expressions consist of
@@ -25,7 +29,7 @@
 //! an inheritance child or a materialized view and has no non-default operator class, collation
 //! or storage reference. Added sequences must not be owned by an existing table.
 //!
-//! The merge itself also requires that neither side dropped anything, no object was changed by
+//! The merge itself also requires that neither side dropped anything (but a database's owner), no object was changed by
 //! both, ours did not change role members or default privileges (they decide how theirs' new
 //! objects would have been created), and that after the merge every name is still unique in its
 //! namespace (relations with indexes, types with row and array types, functions by signature,
@@ -96,6 +100,30 @@ fn map<K: Ord + Clone, V: Same + Clone>(
                 out.insert(k.clone(), o.clone());
             }
         }
+    }
+    true
+}
+
+/// Merges the owners of databases per database, into `out` (a copy of the current ones): an entry
+/// one side added, changed or removed is taken, one both sides changed differently is a conflict.
+fn database_owners(
+    base: &BTreeMap<String, String>,
+    ours: &BTreeMap<String, String>,
+    cur: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, String>,
+) -> bool {
+    for k in base.keys().chain(ours.keys()) {
+        let (b, o, c) = (base.get(k), ours.get(k), cur.get(k));
+        if o == b || o == c {
+            continue;
+        }
+        if c != b {
+            return false;
+        }
+        match o {
+            Some(o) => out.insert(k.clone(), o.clone()),
+            None => out.remove(k),
+        };
     }
     true
 }
@@ -320,7 +348,8 @@ impl Closed<'_> {
     }
 }
 
-/// Whether theirs (`cur`) only added closed tables and sequences to the base.
+/// Whether theirs (`cur`) only added closed tables and sequences to the base, or changed the
+/// owners of databases (which [`Catalog::rebase`] checks).
 fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     // Every field is named, with no `..`: see the module comment.
     let Catalog {
@@ -335,7 +364,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: b_casts,
         roles: b_roles,
         db_role_settings: b_db_role_settings,
-        database_owners: b_database_owners,
+        database_owners: _,
         owners: b_owners,
         extensions: b_extensions,
         ext_members: b_ext_members,
@@ -365,7 +394,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: c_casts,
         roles: c_roles,
         db_role_settings: c_db_role_settings,
-        database_owners: c_database_owners,
+        database_owners: _,
         owners: c_owners,
         extensions: c_extensions,
         ext_members: c_ext_members,
@@ -393,7 +422,6 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         && unchanged(b_casts, c_casts)
         && unchanged(b_roles, c_roles)
         && unchanged(b_db_role_settings, c_db_role_settings)
-        && unchanged(b_database_owners, c_database_owners)
         && unchanged(b_extensions, c_extensions)
         && unchanged(b_ext_members, c_ext_members)
         && unchanged(b_comments, c_comments)
@@ -463,8 +491,8 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
 
 impl Catalog {
     /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided
-    /// `cur` only added closed tables and sequences to the base (see the module comment);
-    /// `None` otherwise. OIDs come from a counter the catalogs share, so the new objects of both
+    /// `cur` only added closed tables and sequences to the base or changed the owners of databases
+    /// (see the module comment); `None` otherwise. OIDs come from a counter the catalogs share, so the new objects of both
     /// sides never collide.
     pub fn rebase(&self, base: &Catalog, cur: &Catalog) -> Option<Catalog> {
         if !only_closed_additions(base, cur) {
@@ -596,7 +624,13 @@ impl Catalog {
         if !map(b_db_role_settings, o_db_role_settings, c_db_role_settings, &mut out.db_role_settings) {
             return None;
         }
-        if !map(b_database_owners, o_database_owners, c_database_owners, &mut out.database_owners) {
+        if !database_owners(b_database_owners, o_database_owners, c_database_owners, &mut out.database_owners) {
+            return None;
+        }
+        // A grant on the session's database names its owner as the grantor. (An owner's role cannot
+        // be gone: ours dropped or renamed none, see above.)
+        let on_database = |l: &[Grant]| -> Vec<Grant> { l.iter().filter(|g| g.object == GrantObject::Database).cloned().collect() };
+        if b_database_owners != c_database_owners && on_database(b_grants) != on_database(o_grants) {
             return None;
         }
         if !map(b_owners, o_owners, c_owners, &mut out.owners) {
@@ -694,5 +728,60 @@ impl Catalog {
             ok &= seen.insert(format!("policy {} {}", p.table, p.name));
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Catalog, GrantObject};
+    use crate::RoleDef;
+
+    fn with_roles() -> Catalog {
+        let mut c = Catalog::new();
+        for name in ["a", "b"] {
+            let oid = c.alloc_oid();
+            c.put_role(RoleDef::new(oid, name));
+        }
+        c.set_database_owner("kept", Some("a"));
+        c.set_database_owner("dropped", Some("a"));
+        c
+    }
+
+    fn changed(base: &Catalog, change: impl FnOnce(&mut Catalog)) -> Catalog {
+        let mut c = base.clone();
+        change(&mut c);
+        c
+    }
+
+    #[test]
+    fn database_owners_merge_per_database() {
+        let base = with_roles();
+        let theirs = changed(&base, |c| {
+            c.set_database_owner("dropped", None);
+            c.set_database_owner("new", Some("b"));
+        });
+        let ours = changed(&base, |c| c.set_database_owner("kept", Some("b")));
+        let merged = ours.rebase(&base, &theirs).expect("different databases");
+        assert_eq!(["kept", "dropped", "new"].map(|d| merged.database_owner(d)), [Some("b"), None, Some("b")]);
+        let ours = changed(&base, |c| c.set_database_owner("dropped", Some("b")));
+        assert!(ours.rebase(&base, &theirs).is_none(), "both changed the owner of one database");
+    }
+
+    #[test]
+    fn a_role_made_owner_meanwhile_cannot_go() {
+        let base = with_roles();
+        let theirs = changed(&base, |c| c.set_database_owner("new", Some("b")));
+        let ours = changed(&base, |c| {
+            c.drop_role("b");
+        });
+        assert!(ours.rebase(&base, &theirs).is_none());
+    }
+
+    #[test]
+    fn grants_on_the_database_conflict_with_a_new_owner() {
+        let base = with_roles();
+        let theirs = changed(&base, |c| c.set_database_owner("new", Some("b")));
+        let ours = changed(&base, |c| c.grant(GrantObject::Database, "b", "a", &['c'], false));
+        assert!(ours.rebase(&base, &theirs).is_none());
     }
 }

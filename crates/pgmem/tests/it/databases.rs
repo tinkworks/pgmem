@@ -202,3 +202,32 @@ fn recreated_database_belongs_to_its_creator() {
     admin.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
     admin.batch_execute(&format!("DROP ROLE {owner}")).expect("drop role");
 }
+
+/// Creating, giving away and dropping a database records its owner, which leaves the DDL another
+/// session has open alone.
+#[test]
+fn database_owner_changes_do_not_disturb_open_ddl() {
+    let db = TestDb::new();
+    let mut admin = db.connect();
+    let mut creator = db.connect();
+    let (owner, target) = (name("db_owner"), name("owned"));
+    admin.batch_execute(&format!("CREATE ROLE {owner} CREATEDB; CREATE TABLE altered (i int)")).expect("setup");
+    creator.batch_execute(&format!("SET ROLE {owner}")).expect("set role");
+    let statements =
+        [format!("CREATE DATABASE {target}"), format!("ALTER DATABASE {target} OWNER TO {owner}"), format!("DROP DATABASE {target}")];
+    for (i, sql) in statements.iter().enumerate() {
+        admin.batch_execute(&format!("BEGIN; CREATE TABLE made{i} (i int); ALTER TABLE altered ADD COLUMN c{i} int")).expect("open DDL");
+        if sql.starts_with("ALTER") {
+            // From the bootstrap superuser, so that the owner changes.
+            creator.batch_execute(&format!("RESET ROLE; ALTER DATABASE {target} OWNER TO CURRENT_USER")).expect("take");
+        }
+        creator.batch_execute(sql).expect(sql);
+        creator.batch_execute(&format!("SET ROLE {owner}")).expect("set role");
+        admin.batch_execute("COMMIT").expect(sql);
+        admin.batch_execute(&format!("SELECT c{i} FROM altered, made{i}")).expect("both changes are there");
+        if !sql.starts_with("DROP") {
+            assert_eq!(owner_of(&mut admin, &target), owner, "{sql}");
+        }
+    }
+    admin.batch_execute(&format!("DROP ROLE {owner}")).expect("drop role");
+}

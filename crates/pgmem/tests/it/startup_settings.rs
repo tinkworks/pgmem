@@ -131,6 +131,9 @@ fn startup_option_errors_fail_the_connection() {
     // Backend-context parameters can be set at connection start.
     let mut c = config(&db).options("-c ignore_system_indexes=on").connect(NoTls).expect("backend parameter");
     assert_eq!(rows(&mut c, "SHOW ignore_system_indexes"), [["on"]]);
+    // An enum parameter with on and off takes the boolean spellings.
+    let mut c = config(&db).options("-c synchronous_commit=false -c constraint_exclusion=yes").connect(NoTls).expect("booleans");
+    assert_eq!(rows(&mut c, "SELECT current_setting('synchronous_commit'), current_setting('constraint_exclusion')"), [["off", "on"]]);
 }
 
 #[test]

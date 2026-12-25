@@ -343,14 +343,20 @@ const MAX_RESTARTS: u32 = 1000;
 /// Records in `db`'s catalog who owns the database `name`: nobody (None) once it is dropped. A
 /// role `db` does not have, such as the bootstrap superuser, is not recorded.
 fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) -> SqlResult<()> {
-    let state = db.current();
-    let owner = owner.filter(|o| state.catalog.role(o).is_some());
-    if state.catalog.database_owner(name) != owner {
+    loop {
+        let state = db.current();
+        let owner = owner.filter(|o| state.catalog.role(o).is_some());
+        if state.catalog.database_owner(name) == owner {
+            return Ok(());
+        }
         let mut txn = db.begin(Isolation::ReadCommitted);
         txn.catalog_mut().set_database_owner(name, owner);
-        txn.commit()?;
+        match txn.commit() {
+            // Another session committed DDL since `begin`; the statement does not depend on it.
+            Err(e) if e.code == code::SERIALIZATION_FAILURE => {}
+            done => return done,
+        }
     }
-    Ok(())
 }
 
 impl Session {

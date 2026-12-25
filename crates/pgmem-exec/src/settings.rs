@@ -310,6 +310,23 @@ pub fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// The boolean spellings an enum parameter with the members `on` and `off` also accepts. They are
+/// hidden: `pg_settings.enumvals` and the hint of an invalid value leave them out. Unlike
+/// [`parse_bool`], prefixes do not count.
+fn hidden_boolean(def: &Def, v: &str) -> Option<&'static str> {
+    if !(def.enumvals.contains(&"on") && def.enumvals.contains(&"off")) {
+        return None;
+    }
+    let is = |words: [&str; 3]| words.iter().any(|w| w.eq_ignore_ascii_case(v));
+    if is(["true", "yes", "1"]) {
+        Some("on")
+    } else if is(["false", "no", "0"]) {
+        Some("off")
+    } else {
+        None
+    }
+}
+
 /// Validates a value and returns the form it is stored in: integers in the base unit,
 /// booleans as on/off, enum members in their canonical spelling, DateStyle normalized.
 pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<String> {
@@ -342,7 +359,11 @@ pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<Strin
             def.enumvals
                 .iter()
                 .find(|e| e.eq_ignore_ascii_case(v))
-                .map(|e| (*e).to_owned())
+                .copied()
+                .or_else(|| hidden_boolean(def, v))
+                // `on` is another name of its default method.
+                .map(|e| if def.name == "wal_compression" && e == "on" { "pglz" } else { e })
+                .map(str::to_owned)
                 .ok_or_else(|| invalid_value(def, raw).with_hint(format!("Available values: {}.", def.enumvals.join(", "))))
         }
         _ if def.name == "DateStyle" => datestyle(def, raw, current),
