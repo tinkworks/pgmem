@@ -280,6 +280,25 @@ impl Binder<'_> {
         Ok(group)
     }
 
+    /// The DISTINCT ON expressions of a query with these select-list expressions and output columns;
+    /// `octx` is the context its ORDER BY is bound in.
+    fn bind_distinct_on(&self, distinct: &ir::Distinct, exprs: &[Expr], columns: &[OutCol], octx: &Ctx) -> SqlResult<Option<Vec<Expr>>> {
+        let ir::Distinct::On(items) = distinct else {
+            return Ok(None);
+        };
+        let mut on = Vec::new();
+        for i in items {
+            on.push(match ordinal(i) {
+                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
+                _ => match bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)) {
+                    Some(p) => exprs[p].clone(),
+                    None => self.bind_expr(i, octx)?.0,
+                },
+            });
+        }
+        Ok(Some(on))
+    }
+
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
     /// `(tableoid, ctid)` follow the visible columns (their number is returned).
     fn bind_select_locking(
@@ -446,22 +465,7 @@ impl Binder<'_> {
             };
             order_keys.push(OrderKey { expr, output, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc), written: &o.expr });
         }
-        // DISTINCT ON expressions.
-        let distinct_on: Option<Vec<Expr>> = match &s.distinct {
-            ir::Distinct::On(items) => Some(
-                items
-                    .iter()
-                    .map(|i| match ordinal(i) {
-                        Some(n) if n >= 1 && n <= exprs.len() => Ok(exprs[n - 1].clone()),
-                        _ => match bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(p) => Ok(exprs[p].clone()),
-                            None => Ok(self.bind_expr(i, &octx)?.0),
-                        },
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?,
-            ),
-            _ => None,
-        };
+        let distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
 
         // Aggregation.
         let mut all_aggs: Vec<AggCall> = Vec::new();
