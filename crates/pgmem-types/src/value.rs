@@ -63,8 +63,9 @@ pub enum Value {
     /// `macaddr` (6 bytes) / `macaddr8` (8 bytes).
     MacAddr(Vec<u8>),
     Range(Box<crate::range::Range>),
-    /// A multirange: canonical (sorted, non-overlapping, no empty ranges).
-    Multirange(Type, Vec<crate::range::Range>),
+    /// A multirange: its type's OID and its ranges, canonical (sorted, non-overlapping, no
+    /// empty ranges).
+    Multirange(u32, Vec<crate::range::Range>),
 }
 
 impl Value {
@@ -374,7 +375,7 @@ impl Value {
             Value::Record(crate::usertype::RECORD_OID, _) => Type::Record,
             Value::Record(t, _) if crate::usertype::is_blessed(*t) => Type::Record,
             Value::Record(t, _) => Type::Composite(*t),
-            Value::Range(r) => Type::Range(Box::new(r.sub.clone())),
+            Value::Range(r) => Type::Range(r.ty),
             Value::Bit(_) => Type::VarBit,
             Value::CiText(_) => Type::CiText,
             Value::HStore(_) => Type::HStore,
@@ -387,7 +388,7 @@ impl Value {
                     Type::MacAddr
                 }
             }
-            Value::Multirange(sub, _) => Type::Multirange(Box::new(sub.clone())),
+            Value::Multirange(t, _) => Type::Multirange(*t),
         }
     }
 }

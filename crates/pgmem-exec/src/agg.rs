@@ -347,8 +347,7 @@ fn range_agg_finish(kind: AggKind, items: &[Value]) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     if kind == AggKind::RangeAgg {
-        let sub = ranges[0].sub.clone();
-        return Ok(Value::Multirange(sub, range::normalize(ranges)?));
+        return Ok(Value::Multirange(range::multirange_of(ranges[0].ty), range::normalize(ranges)?));
     }
     let mut acc = ranges[0].clone();
     for r in &ranges[1..] {

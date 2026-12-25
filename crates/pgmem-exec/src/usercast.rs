@@ -48,12 +48,13 @@ fn binary_coercible(a: &Type, b: &Type) -> bool {
 
 /// The type as an error message prints it, qualified (`format_type_be_qualified`).
 fn qualified(cat: &Catalog, t: &Type) -> String {
+    let builtin = |t: &Type| format!("pg_catalog.{}", t.typname());
     match t {
         Type::Array(e) => format!("{}[]", qualified(cat, e)),
-        Type::Enum(_) | Type::Composite(_) | Type::Domain(_) => {
-            cat.type_by_oid(t.oid()).map_or_else(|| t.name(), |d| format!("{}.{}", d.schema, d.name))
+        Type::Enum(_) | Type::Composite(_) | Type::Domain(_) | Type::Range(_) | Type::Multirange(_) => {
+            cat.type_by_oid(t.oid()).map_or_else(|| builtin(t), |d| format!("{}.{}", d.schema, d.name))
         }
-        other => format!("pg_catalog.{}", other.typname()),
+        other => builtin(other),
     }
 }
 
@@ -162,6 +163,10 @@ pub(crate) fn drop_cast(source: &ir::TypeName, target: &ir::TypeName, if_exists:
     };
     match cat.find_cast(&s, &t) {
         Some(c) => {
+            if let Some(f) = c.function.filter(|f| cat.range_constructor(*f).is_some()).and_then(|f| cat.function_by_oid(f)) {
+                let f = crate::functions::qualified_signature(&cat, f);
+                return Err(crate::rangeddl::required(&describe(&cat, c), &format!("function {f}")));
+            }
             txn.catalog_mut().drop_cast(c.oid);
             Ok(QueryResult { tag: "DROP CAST".into(), ..Default::default() })
         }

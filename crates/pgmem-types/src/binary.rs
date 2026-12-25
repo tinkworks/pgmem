@@ -145,15 +145,16 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<Vec<u8>> {
             Value::MacAddr(b) => b.clone(),
             _ => return Err(mismatch()),
         },
-        Type::Range(sub) => match v {
-            Value::Range(r) => encode_range(r, sub)?,
+        Type::Range(o) => match v {
+            Value::Range(r) => encode_range(r, &crate::range::subtype(*o))?,
             _ => return Err(mismatch()),
         },
-        Type::Multirange(sub) => match v {
+        Type::Multirange(o) => match v {
             Value::Multirange(_, rs) => {
+                let sub = crate::range::subtype(*o);
                 let mut out = u32::try_from(rs.len()).unwrap_or(u32::MAX).to_be_bytes().to_vec();
                 for r in rs {
-                    let body = encode_range(r, sub)?;
+                    let body = encode_range(r, &sub)?;
                     out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
                     out.extend_from_slice(&body);
                 }
@@ -197,10 +198,11 @@ fn encode_range(r: &crate::range::Range, sub: &Type) -> SqlResult<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_range(b: &[u8], sub: &Type, ty: &Type) -> SqlResult<crate::range::Range> {
+/// `range_recv` for range type `range`; `ty` is the type an error names.
+fn decode_range(b: &[u8], range: u32, sub: &Type, ty: &Type) -> SqlResult<crate::range::Range> {
     let (flags, mut rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
     if flags & RANGE_EMPTY != 0 {
-        return Ok(crate::range::Range::empty(sub));
+        return Ok(crate::range::Range::empty(range));
     }
     let mut bound = |inf: u8| -> SqlResult<Option<Value>> {
         if flags & inf != 0 {
@@ -214,7 +216,7 @@ fn decode_range(b: &[u8], sub: &Type, ty: &Type) -> SqlResult<crate::range::Rang
     };
     let lower = bound(RANGE_LB_INF)?;
     let upper = bound(RANGE_UB_INF)?;
-    crate::range::make(sub, lower, upper, flags & RANGE_LB_INC != 0, flags & RANGE_UB_INC != 0)
+    crate::range::make(range, lower, upper, flags & RANGE_LB_INC != 0, flags & RANGE_UB_INC != 0)
 }
 
 /// `record_send`: the column count, then each column's type OID, length (-1 for NULL) and
@@ -397,7 +399,7 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         Type::Domain(_) => decode(b, &ty.base())?,
         Type::Composite(oid) => decode_record(b, *oid, ty)?,
         Type::Record => return Err(SqlError::feature_not_supported("input of anonymous composite types is not implemented")),
-        Type::Range(sub) => Value::Range(Box::new(decode_range(b, sub, ty)?)),
+        Type::Range(o) => Value::Range(Box::new(decode_range(b, *o, &crate::range::subtype(*o), ty)?)),
         Type::Bit | Type::VarBit => Value::Bit(crate::netbits::bits_from_binary(b)?),
         Type::CiText => Value::CiText(
             String::from_utf8(b.to_vec())
@@ -411,7 +413,8 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
         }
         Type::MacAddr => Value::MacAddr(fixed::<6>(b, ty)?.to_vec()),
         Type::MacAddr8 => Value::MacAddr(fixed::<8>(b, ty)?.to_vec()),
-        Type::Multirange(sub) => {
+        Type::Multirange(o) => {
+            let (range, sub) = (crate::range::range_of(*o), crate::range::subtype(*o));
             let count = b.get(..4).ok_or_else(|| bad(ty, "short"))?;
             let count = u32::from_be_bytes(count.try_into().map_err(|_| bad(ty, "short"))?);
             let mut rest = &b[4..];
@@ -419,10 +422,10 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
             for _ in 0..count {
                 let len = rest.get(..4).ok_or_else(|| bad(ty, "short"))?;
                 let n = u32::from_be_bytes(len.try_into().map_err(|_| bad(ty, "short"))?) as usize;
-                out.push(decode_range(rest.get(4..4 + n).ok_or_else(|| bad(ty, "short"))?, sub, ty)?);
+                out.push(decode_range(rest.get(4..4 + n).ok_or_else(|| bad(ty, "short"))?, range, &sub, ty)?);
                 rest = &rest[4 + n..];
             }
-            Value::Multirange((**sub).clone(), crate::range::normalize(out)?)
+            Value::Multirange(*o, crate::range::normalize(out)?)
         }
     })
 }
@@ -520,16 +523,16 @@ mod tests {
 
     #[test]
     fn ranges_round_trip_in_range_send_format() {
-        let r = crate::range::make(&Type::Int4, Some(Value::Int4(1)), None, true, false).expect("range");
-        let ty = Type::Range(Box::new(Type::Int4));
+        let r = crate::range::make(crate::range::INT4RANGE, Some(Value::Int4(1)), None, true, false).expect("range");
+        let ty = Type::Range(crate::range::INT4RANGE);
         let bytes = encode(&Value::Range(Box::new(r.clone())), &ty).expect("encode");
         // flags (lower inclusive, upper infinite), then the lower bound as int4.
         assert_eq!(bytes, [0x02 | 0x10, 0, 0, 0, 4, 0, 0, 0, 1]);
         assert_eq!(decode(&bytes, &ty).expect("decode"), Value::Range(Box::new(r.clone())));
-        let empty = encode(&Value::Range(Box::new(crate::range::Range::empty(&Type::Int4))), &ty).expect("encode empty");
+        let empty = encode(&Value::Range(Box::new(crate::range::Range::empty(crate::range::INT4RANGE))), &ty).expect("encode empty");
         assert_eq!(empty, [0x01]);
-        let mty = Type::Multirange(Box::new(Type::Int4));
-        let m = Value::Multirange(Type::Int4, vec![r]);
+        let mty = Type::Multirange(crate::range::multirange_of(crate::range::INT4RANGE));
+        let m = Value::Multirange(crate::range::multirange_of(crate::range::INT4RANGE), vec![r]);
         assert_eq!(decode(&encode(&m, &mty).expect("encode"), &mty).expect("decode"), m);
     }
 
