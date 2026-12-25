@@ -61,6 +61,7 @@ pub mod settings;
 mod statement;
 pub mod statistics;
 mod triggers;
+mod tsearch;
 mod typeattrs;
 pub mod typeddl;
 pub mod usercast;

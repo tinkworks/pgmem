@@ -180,6 +180,7 @@ mod table_alias;
 mod table_fk;
 mod table_locks;
 mod text_numeric_funcs;
+mod text_search;
 mod time_zones;
 mod timestamptz;
 mod transactions;

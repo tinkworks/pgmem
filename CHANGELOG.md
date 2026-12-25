@@ -9,6 +9,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - `COLLATE` changes how text compares and sorts (#298): with `unicode`, an ICU locale (`"de-x-icu"`) or a libc one (`"en_US"`), `a, A, b, B` is the order of `ORDER BY`, `<` and `BETWEEN`, `ANY` / `ALL`, `min` / `max`, `greatest` / `least`, `array_sort`, ordered and ordered-set aggregates, window functions and range partition bounds. The collation comes from the clause, the column or the domain. Without one, text still compares bytewise, as in a `C.UTF-8` database. ICU collations sort as in PostgreSQL; libc ones may place strings with several punctuation characters differently.
+- Full-text search (#160): the types `tsvector` and `tsquery` with their array types, in text and binary format, usable in columns, `GIN` and `GiST` indexes, generated columns, constraints and views.
+  - `to_tsvector` (also of `json` and `jsonb`), `json_to_tsvector`, `jsonb_to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`, with PostgreSQL 18's parser and its 30 built-in configurations: `simple`, and stemmers for 29 languages with their stop words.
+  - The operators `@@`, `||`, `&&`, `!!`, `<->`, `@>` and `<@`, and `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_rank`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_lexize`, `ts_parse`, `ts_token_type`, `tsquery_phrase`, `tsvector_to_array`, `array_to_tsvector`, `unnest(tsvector)` and `get_current_ts_config`.
+  - `default_text_search_config` is `pg_catalog.english`, as `initdb` sets it for an English locale (it was `pg_catalog.simple`), and must name a configuration.
+  - Not there yet: `ts_headline`, `ts_rewrite`, `ts_stat`, `ts_debug`, `tsvector_update_trigger`, the `pg_ts_*` catalogs and `CREATE TEXT SEARCH ...`.
 - `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
@@ -23,6 +28,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `SELECT DISTINCT a ... ORDER BY a COLLATE "x"` fails with `42P10`, as in PostgreSQL, unless the select list has the same `COLLATE` (#298).
+- An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
+- A schema-qualified call in `FROM` of a user function named like a set-returning builtin (`util.generate_series(...)`) runs the user's function, and fails with `42883` when the schema has none. It ran the builtin.
 - Type modifiers and defaults (#298):
   - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. `json_populate_record` and `json_to_record` refuse such a string for a plain `varchar(3)` too, instead of cutting it. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
   - `format_type` prints the length of `bit(n)` and `bit varying(n)`, and deparsed casts keep the precision of date and time types.
