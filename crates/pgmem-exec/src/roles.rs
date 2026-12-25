@@ -634,7 +634,8 @@ fn object_description(catalog: &Catalog, oid: Oid) -> Option<String> {
 }
 
 /// What depends on a role (DROP ROLE's DETAIL lines).
-fn role_dependencies(catalog: &Catalog, role: &str) -> Vec<String> {
+fn role_dependencies(txn: &Txn, env: &SessionEnv, role: &str) -> Vec<String> {
+    let catalog = txn.catalog();
     let mut out = Vec::new();
     // PostgreSQL lists the objects by OID.
     let mut found: Vec<(Oid, String)> = Vec::new();
@@ -643,7 +644,9 @@ fn role_dependencies(catalog: &Catalog, role: &str) -> Vec<String> {
             found.push((oid, format!("owner of {shown}")));
         }
     }
-    found.extend(catalog.databases_owned_by(role).into_iter().map(|d| (0, format!("owner of database {d}"))));
+    // One dropped from a session of another database is still recorded here.
+    let registered = |d: &String| *d == env.database || txn.database().database_by_name(d).is_some();
+    found.extend(catalog.databases_owned_by(role).into_iter().filter(registered).map(|d| (0, format!("owner of database {d}"))));
     found.extend(catalog.schemas().filter(|s| s.owner == role).map(|s| (s.oid, format!("owner of schema {}", s.name))));
     for g in catalog.grants().iter().filter(|g| g.grantee == role) {
         // The owner's own ACL entry is not a dependency.
@@ -712,7 +715,7 @@ pub(crate) fn drop_role(names: &[String], if_exists: bool, txn: &mut Txn, env: &
             }
             return Err(missing_role(name));
         }
-        let deps = role_dependencies(txn.catalog(), name);
+        let deps = role_dependencies(txn, env, name);
         if !deps.is_empty() {
             return Err(SqlError::new(
                 code::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -1314,7 +1317,7 @@ fn change_owner(txn: &mut Txn, env: &SessionEnv, oid: Oid, owner: &str) {
 fn change_database_owner(txn: &mut Txn, env: &SessionEnv, database: &str, owner: &str) {
     let old = object_owner(txn.catalog(), env, &GrantObject::Database);
     let cat = txn.catalog_mut();
-    cat.set_database_owner(database, owner);
+    cat.set_database_owner(database, Some(owner));
     if database == env.database {
         cat.change_acl_owner(|object| matches!(object, GrantObject::Database), &old, owner);
     }

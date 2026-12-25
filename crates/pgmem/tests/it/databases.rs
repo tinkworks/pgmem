@@ -152,3 +152,53 @@ fn unknown_database_is_rejected_at_startup() {
     let message = error.as_db_error().map_or_else(|| error.to_string(), |e| e.message().to_owned());
     assert!(message.contains("does not exist"), "{message}");
 }
+
+fn owner_of(client: &mut Client, database: &str) -> String {
+    let sql = "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = $1::text";
+    client.query_one(sql, &[&database]).expect("database owner").get(0)
+}
+
+/// A dropped database no longer counts as its owner's, whichever database it was dropped from.
+#[test]
+fn dropped_database_releases_its_owner() {
+    let db = TestDb::new();
+    let mut admin = db.connect();
+    let mut elsewhere = Client::connect(&dbname(db.conninfo(), "postgres"), NoTls).expect("postgres connection");
+    for from_elsewhere in [false, true] {
+        let (owner, target) = (name("db_owner"), name("owned"));
+        admin.batch_execute(&format!("CREATE ROLE {owner}")).expect("role");
+        admin.batch_execute(&format!("CREATE DATABASE {target}")).expect("create");
+        admin.batch_execute(&format!("ALTER DATABASE {target} OWNER TO {owner}")).expect("owner");
+        assert_eq!(owner_of(&mut admin, &target), owner);
+        expect_code(admin.batch_execute(&format!("DROP ROLE {owner}")), "2BP01");
+        let dropper = if from_elsewhere { &mut elsewhere } else { &mut admin };
+        dropper.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
+        admin.batch_execute(&format!("DROP ROLE {owner}")).expect("drop role");
+    }
+}
+
+/// A new database is its creator's, not the owner's of an earlier one with its name.
+#[test]
+fn recreated_database_belongs_to_its_creator() {
+    let db = TestDb::new();
+    let mut admin = db.connect();
+    let mut elsewhere = Client::connect(&dbname(db.conninfo(), "postgres"), NoTls).expect("postgres connection");
+    let me: String = admin.query_one("SELECT current_user::text", &[]).expect("current user").get(0);
+    let (owner, target) = (name("db_owner"), name("owned"));
+    admin.batch_execute(&format!("CREATE ROLE {owner} CREATEDB")).expect("role");
+    for from_elsewhere in [false, true] {
+        admin.batch_execute(&format!("CREATE DATABASE {target}")).expect("create");
+        admin.batch_execute(&format!("ALTER DATABASE {target} OWNER TO {owner}")).expect("owner");
+        let dropper = if from_elsewhere { &mut elsewhere } else { &mut admin };
+        dropper.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
+        admin.batch_execute(&format!("CREATE DATABASE {target}")).expect("create again");
+        assert_eq!(owner_of(&mut admin, &target), me);
+        admin.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
+    }
+    admin.batch_execute(&format!("SET ROLE {owner}")).expect("set role");
+    admin.batch_execute(&format!("CREATE DATABASE {target}")).expect("create as the role");
+    admin.batch_execute("RESET ROLE").expect("reset role");
+    assert_eq!(owner_of(&mut admin, &target), owner);
+    admin.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
+    admin.batch_execute(&format!("DROP ROLE {owner}")).expect("drop role");
+}

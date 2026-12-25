@@ -340,6 +340,19 @@ struct Mark {
 /// Postgres).
 const MAX_RESTARTS: u32 = 1000;
 
+/// Records in `db`'s catalog who owns the database `name`: nobody (None) once it is dropped. A
+/// role `db` does not have, such as the bootstrap superuser, is not recorded.
+fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) -> SqlResult<()> {
+    let state = db.current();
+    let owner = owner.filter(|o| state.catalog.role(o).is_some());
+    if state.catalog.database_owner(name) != owner {
+        let mut txn = db.begin(Isolation::ReadCommitted);
+        txn.catalog_mut().set_database_owner(name, owner);
+        txn.commit()?;
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
         db.session_started();
@@ -857,14 +870,13 @@ impl Session {
         // The creator owns it. Each database has its own roles: one copied from a template may
         // have the creator's.
         let creator = crate::roles::current_role(&self.env());
-        if db.current().catalog.role(&creator).is_some() {
-            let mut txn = db.begin(Isolation::ReadCommitted);
-            txn.catalog_mut().set_database_owner(name, &creator);
-            txn.commit()?;
-        }
+        record_database_owner(&db, name, Some(&creator))?;
         registry
             .register_database(name.to_owned(), db)
             .map_err(|_| SqlError::new("42P04", format!("database \"{name}\" already exists")))?;
+        // This also replaces the owner of an earlier database of that name, dropped from a
+        // session of another database.
+        record_database_owner(registry, name, Some(&creator))?;
         Ok(QueryResult { tag: "CREATE DATABASE".into(), ..Default::default() })
     }
 
@@ -888,6 +900,7 @@ impl Session {
             if db.live_sessions() > 0 && !force {
                 return Err(SqlError::new("55006", format!("database \"{name}\" is being accessed by other users")));
             }
+            record_database_owner(&self.db, name, None)?;
             self.db.drop_database(name);
         }
         Ok(result)

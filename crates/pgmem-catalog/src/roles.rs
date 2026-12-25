@@ -221,6 +221,8 @@ impl Catalog {
     pub fn drop_role(&mut self, name: &str) -> Option<Arc<RoleDef>> {
         self.members.retain(|(r, m, _)| r != name && m != name);
         self.drop_default_privileges_of(name);
+        // What it still owns are databases dropped from a session of another database.
+        self.database_owners.retain(|_, owner| owner != name);
         let dropped = self.roles.remove(name);
         if let Some(r) = &dropped {
             self.db_role_settings.retain(|(_, role), _| *role != r.oid);
@@ -503,8 +505,12 @@ impl Catalog {
         self.database_owners.iter().filter(|(_, o)| *o == role).map(|(d, _)| d.clone()).collect()
     }
 
-    pub fn set_database_owner(&mut self, database: &str, owner: &str) {
-        self.database_owners.insert(database.to_owned(), owner.to_owned());
+    /// Records a database's owner (None: the bootstrap superuser, or the database is gone).
+    pub fn set_database_owner(&mut self, database: &str, owner: Option<&str>) {
+        match owner {
+            Some(o) => self.database_owners.insert(database.to_owned(), o.to_owned()),
+            None => self.database_owners.remove(database),
+        };
     }
 
     /// Changes a schema's owner (`pg_namespace.nspowner`); its ACL is the caller's to change.
