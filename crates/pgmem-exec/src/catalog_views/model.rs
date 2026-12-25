@@ -19,7 +19,6 @@ pub const TRIGGER_CLASS_OID: Oid = 2620;
 pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_000;
 /// The bootstrap superuser every pgmem session runs as.
 pub const SUPERUSER_OID: Oid = 10;
-pub const PG_DATABASE_OWNER_OID: Oid = 6171;
 pub const DEFAULT_COLLATION_OID: Oid = 100;
 pub const C_COLLATION_OID: Oid = 950;
 
