@@ -221,14 +221,18 @@ pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &st
     out
 }
 
-/// Keeps trigger WHEN expressions pointing at a renamed column (Postgres stores attnums).
+/// Keeps trigger WHEN expressions and `UPDATE OF` lists pointing at a renamed column (Postgres
+/// stores attnums).
 pub(crate) fn rename_column(catalog: &mut Catalog, table: Oid, table_name: &str, old: &str, new: &str) {
     let triggers: Vec<TriggerDef> = catalog.triggers().filter(|t| t.table == table).map(|t| (**t).clone()).collect();
     for mut def in triggers {
         if let Some(when) = &mut def.when {
             rename_when_column(when, table_name, old, new);
-            catalog.put_trigger(def);
         }
+        for column in def.update.iter_mut().flatten().filter(|c| *c == old) {
+            new.clone_into(column);
+        }
+        catalog.put_trigger(def);
     }
 }
 

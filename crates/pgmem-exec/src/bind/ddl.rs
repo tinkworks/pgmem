@@ -835,6 +835,9 @@ pub fn add_constraint(
                     })
                     .collect::<SqlResult<Vec<_>>>()?
             };
+            if ref_cols.iter().enumerate().any(|(i, c)| ref_cols[..i].contains(c)) {
+                return Err(SqlError::new(code::INVALID_FOREIGN_KEY, "foreign key referenced-columns list must not contain duplicates"));
+            }
             let primary = references.columns.is_empty();
             if parent.fk_key_deferrable(&ref_cols, primary) {
                 let what = if primary { "primary key" } else { "unique constraint" };

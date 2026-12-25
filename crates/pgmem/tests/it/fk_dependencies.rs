@@ -337,6 +337,64 @@ fn deferrable_keys_are_not_referenced() {
     assert_eq!(fk_indexes(&mut c, "r"), ["di"]);
 }
 
+#[test]
+fn referenced_columns_are_not_repeated() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE p (a int, b int, UNIQUE (a, b)); CREATE TABLE r (x int, y int)").expect("setup");
+    for sql in [
+        "CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, a))",
+        "CREATE TABLE c (x int, FOREIGN KEY (x) REFERENCES p (b, b))",
+        "ALTER TABLE r ADD FOREIGN KEY (x, y) REFERENCES p (a, a)",
+    ] {
+        let e = expect_code(c.batch_execute(sql), "42830");
+        assert_eq!(message(&e), "foreign key referenced-columns list must not contain duplicates", "{sql}");
+    }
+    c.batch_execute("ALTER TABLE r ADD FOREIGN KEY (x, y) REFERENCES p (b, a)").expect("any order");
+}
+
+// A key added to a partitioned table takes the matching key a partition already has (#271).
+#[test]
+fn partitioned_key_adopts_the_partitions_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE pp (a int) PARTITION BY LIST (a);
+         CREATE TABLE p1 PARTITION OF pp (UNIQUE (a)) FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF pp (PRIMARY KEY (a)) FOR VALUES IN (2);
+         CREATE TABLE p3 PARTITION OF pp FOR VALUES IN (3);
+         CREATE TABLE p4 PARTITION OF pp (UNIQUE (a)) FOR VALUES IN (4, 5) PARTITION BY LIST (a);
+         CREATE TABLE p41 PARTITION OF p4 FOR VALUES IN (4);
+         ALTER TABLE pp ADD UNIQUE (a);",
+    )
+    .expect("setup");
+    let attached = |c: &mut Client, index: &str| {
+        let sql = format!("SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = '{index}'::regclass ORDER BY 1");
+        texts(c, &sql).into_iter().filter_map(|r| r[0].clone()).collect::<Vec<String>>()
+    };
+    assert_eq!(keys(&mut c, "p1"), ["p1_a_key u"]);
+    assert_eq!(keys(&mut c, "p2"), ["p2_pkey p"]);
+    assert_eq!(keys(&mut c, "p3"), ["p3_a_key u"]);
+    assert_eq!(keys(&mut c, "p4"), ["p4_a_key u"]);
+    assert_eq!(keys(&mut c, "p41"), ["p41_a_key u"]);
+    assert_eq!(attached(&mut c, "pp_a_key"), ["p1_a_key", "p2_pkey", "p3_a_key", "p4_a_key"]);
+    assert_eq!(attached(&mut c, "p4_a_key"), ["p41_a_key"]);
+    let inherited = "SELECT coninhcount::text FROM pg_constraint WHERE conname = 'p1_a_key' AND NOT conislocal";
+    assert_eq!(texts(&mut c, inherited), [[Some("1".to_owned())]]);
+    let e = expect_code(c.batch_execute("ALTER TABLE p1 DROP CONSTRAINT p1_a_key"), "42P16");
+    assert_eq!(message(&e), "cannot drop inherited constraint \"p1_a_key\" of relation \"p1\"");
+    // The next key finds the partitions' keys taken.
+    c.batch_execute("ALTER TABLE pp ADD UNIQUE (a)").expect("second key");
+    assert_eq!(keys(&mut c, "p1"), ["p1_a_key u", "p1_a_key1 u"]);
+    assert_eq!(attached(&mut c, "pp_a_key1"), ["p1_a_key1", "p2_a_key", "p3_a_key1", "p4_a_key1"]);
+    // A primary key takes a partition's primary key.
+    c.batch_execute(
+        "CREATE TABLE qq (a int) PARTITION BY LIST (a);
+         CREATE TABLE q1 PARTITION OF qq (PRIMARY KEY (a)) FOR VALUES IN (1);
+         ALTER TABLE qq ADD PRIMARY KEY (a);",
+    )
+    .expect("primary key");
+    assert_eq!(attached(&mut c, "qq_pkey"), ["q1_pkey"]);
+}
+
 // Keys written in one definition that would get the same index are one key (#271).
 #[test]
 fn redundant_keys_of_one_definition() {

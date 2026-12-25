@@ -338,8 +338,8 @@ fn column_dependents(cat: &Catalog, table: &TableDef, slot: usize) -> Vec<Node> 
     out.extend(table.indexes.iter().filter(|i| crate::bind::ddl::index_uses(i, slot, name)).map(|i| Node::Index(i.oid)));
     out.extend(crate::rls::column_dependents(cat, table, name).iter().map(|p| Node::Policy(p.oid)));
     out.extend(crate::triggers::column_dependents(cat, table, name).iter().map(|t| Node::Trigger(t.oid)));
-    out.extend(crate::deps::views_using_column(cat, table.oid, name).iter().map(|v| Node::View(v.oid)));
-    out.extend(crate::deps::dependent_matviews(cat, table.oid, Some(name)).into_iter().map(Node::MatView));
+    out.extend(crate::deps::views_using_column(cat, table.oid, slot).iter().map(|v| Node::View(v.oid)));
+    out.extend(crate::deps::dependent_matviews(cat, table.oid, Some(slot)).into_iter().map(Node::MatView));
     // A foreign key referencing a partitioned table references its partitions too.
     let referenced: Vec<(QualName, usize)> = std::iter::once(table.oid)
         .chain(cat.partition_ancestors(table.oid))

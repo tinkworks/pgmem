@@ -69,8 +69,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `ALTER TABLE ... DROP COLUMN` finds and reports what depends on the column as PostgreSQL does (#271):
   - A drop that reaches inheritance children or partitions looks at their dependents too, and fails with `cannot drop desired object(s) because other objects depend on them`.
   - `CASCADE` lists everything it drops in one notice: views, materialized views, foreign keys, generated columns, triggers, policies and defaults. Views, generated columns and policies went without one, and materialized views and `UPDATE OF` triggers stayed behind.
+  - A view depends on the columns it reads, not on every column of that name: in `SELECT o.id, c.name FROM o JOIN c ...`, `o.name` can be dropped, and its type changed.
   - A column of a partition key cannot be dropped, nor a column of `ONLY` a partitioned table that has partitions (42P16).
-- Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing.
+- Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing. Added to a partitioned table, a key takes the matching key that a partition already has.
 - A foreign key keeps the unique index it was created with (`pg_constraint.conindid`), and only that index is protected from being dropped (#271). It moved to another index when a key was added or dropped. A deferrable key cannot be referenced (55000).
 
 ## [0.2.3] - 2026-12-21

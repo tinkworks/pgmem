@@ -43,7 +43,7 @@ fn attached_on(catalog: &Catalog, parent_index: Oid, part: &TableDef) -> Option<
 
 /// An index of `part` that `DefineIndex` / `AttachPartitionEnsureIndexes` would attach to
 /// `pidx` of `parent`: not attached yet, the same definition, a constraint index when the
-/// parent's is one.
+/// parent's is one, a primary key when the parent's is one.
 fn adoptable(catalog: &Catalog, parent: &TableDef, pidx: &IndexDef, part: &TableDef) -> Option<Oid> {
     let needs_constraint = is_constraint_index(parent, pidx);
     part.indexes
@@ -52,6 +52,7 @@ fn adoptable(catalog: &Catalog, parent: &TableDef, pidx: &IndexDef, part: &Table
             catalog.index_parent(i.oid).is_none()
                 && same_definition(pidx, i, &|s| slot_by_name(parent, part, s))
                 && (!needs_constraint || is_constraint_index(part, i))
+                && (i.primary || !pidx.primary)
         })
         .map(|i| i.oid)
 }
@@ -286,6 +287,29 @@ pub(crate) fn detach_indexes(catalog: &mut Catalog, part: &TableDef) {
     for i in &part.indexes {
         catalog.set_index_parent(i.oid, None);
     }
+}
+
+/// ALTER TABLE ADD PRIMARY KEY / UNIQUE reaching partition `part`: attaches a key the partition
+/// already has to the parent's new one. False when it has none, and needs one of its own.
+pub(crate) fn adopt_keys(
+    catalog: &mut Catalog,
+    parent: Oid,
+    new_parent_indexes: &[Oid],
+    part: &TableDef,
+    action: &ir::AlterTableAction,
+) -> bool {
+    let ir::AlterTableAction::AddConstraint(c) = action else { return false };
+    if !matches!(c.kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. }) {
+        return false;
+    }
+    let Some(pt) = catalog.table_by_oid(parent).cloned() else { return false };
+    let Some(pidx) = pt.indexes.iter().find(|i| new_parent_indexes.contains(&i.oid)) else { return false };
+    let Some(child) = adoptable(catalog, &pt, pidx, part) else { return false };
+    catalog.set_index_parent(child, Some(pidx.oid));
+    if !catalog.index_valid(child) {
+        catalog.set_index_valid(pidx.oid, false);
+    }
+    true
 }
 
 /// After ALTER TABLE ADD PRIMARY KEY / UNIQUE recursed into a partition: attaches the

@@ -468,6 +468,9 @@ pub(crate) fn alter_table_action(
                     .map(|t| t.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect())
                     .unwrap_or_default();
                 for (part, p, part_def, before) in partitions {
+                    if crate::partition_index::adopt_keys(txn.catalog_mut(), oid, &new_indexes, &part_def, action) {
+                        continue;
+                    }
                     let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), &table, &part_def, action) else {
                         continue;
                     };
@@ -533,11 +536,13 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
         }
-        ir::AlterTableAction::AlterType { column, .. } => match crate::deps::views_using_column(txn.catalog(), table.oid, column).first() {
-            Some(v) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
-                .with_detail(format!("rule _RETURN on view {} depends on column \"{column}\"", v.name))),
-            None => Ok(()),
-        },
+        ir::AlterTableAction::AlterType { column, .. } if let Some(slot) = table.column_index(column) => {
+            match crate::deps::views_using_column(txn.catalog(), table.oid, slot).first() {
+                Some(v) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
+                    .with_detail(format!("rule _RETURN on view {} depends on column \"{column}\"", v.name))),
+                None => Ok(()),
+            }
+        }
         _ => Ok(()),
     }
 }

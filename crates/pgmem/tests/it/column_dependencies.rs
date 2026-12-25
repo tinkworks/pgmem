@@ -175,6 +175,86 @@ fn generated_columns_triggers_and_policies() {
     assert_eq!(count(&mut c, "pg_attribute WHERE attrelid = 'tr'::regclass AND attnum > 0 AND NOT attisdropped"), "1");
 }
 
+// A view depends on the columns it reads, not on others of the same name.
+#[test]
+fn same_column_name_in_two_joined_tables() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE o (id int, name text);
+         CREATE TABLE c (id int, name text);
+         INSERT INTO o VALUES (1, 'o');
+         INSERT INTO c VALUES (1, 'c');
+         CREATE MATERIALIZED VIEW m AS SELECT o.id, c.name FROM o JOIN c ON c.id = o.id;
+         CREATE MATERIALIZED VIEW m_star AS SELECT c.* FROM o JOIN c ON c.id = o.id;
+         CREATE MATERIALIZED VIEW m_sub AS SELECT o.id, (SELECT name FROM c LIMIT 1) FROM o;
+         CREATE MATERIALIZED VIEW m_lateral AS SELECT o.id, q.name FROM o, LATERAL (SELECT c.name FROM c WHERE c.id = o.id) q;
+         CREATE MATERIALIZED VIEW m_order AS SELECT o.id, c.name FROM o JOIN c ON c.id = o.id ORDER BY name;
+         CREATE MATERIALIZED VIEW m_row AS SELECT row_to_json(o) AS j FROM o;
+         CREATE VIEW v AS WITH q AS (SELECT name FROM c) SELECT o.id, q.name FROM o, q;
+         ALTER TABLE o DROP COLUMN name;",
+    )
+    .expect("nothing reads o.name");
+    c.batch_execute("REFRESH MATERIALIZED VIEW m").expect("still there");
+    assert_eq!(texts(&mut c, "SELECT id::text, name FROM m"), [[Some("1".to_owned()), Some("c".to_owned())]]);
+}
+
+#[test]
+fn every_way_a_view_reads_a_column() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE u (id int, name text, a int);
+         CREATE TABLE c (id int, name text);
+         CREATE MATERIALIZED VIEW u1 AS SELECT id FROM u JOIN c USING (id, name);
+         CREATE MATERIALIZED VIEW u2 AS SELECT c.id FROM u NATURAL JOIN c;
+         CREATE MATERIALIZED VIEW u3 AS SELECT u.id FROM u WHERE EXISTS (SELECT 1 FROM c WHERE c.name = u.name);
+         CREATE MATERIALIZED VIEW u4 AS SELECT x.q FROM u AS x (p, q);
+         CREATE MATERIALIZED VIEW u5 AS SELECT (u).name FROM u;
+         CREATE MATERIALIZED VIEW u6 AS SELECT (u).* FROM u;
+         CREATE MATERIALIZED VIEW u7 AS SELECT j.n FROM (u JOIN c ON u.id = c.id) AS j (i, n);
+         CREATE MATERIALIZED VIEW u8 AS SELECT j.name FROM (c JOIN u USING (id, name)) AS j;
+         CREATE MATERIALIZED VIEW u9 AS SELECT id FROM c WHERE id = ANY (SELECT u.id FROM u WHERE name <> '');
+         CREATE MATERIALIZED VIEW ua AS SELECT DISTINCT ON (u.name) u.id FROM u;
+         CREATE MATERIALIZED VIEW ub AS SELECT u.id FROM u ORDER BY name;
+         CREATE MATERIALIZED VIEW uc AS SELECT q.id FROM (SELECT * FROM u) q;
+         CREATE VIEW ud AS SELECT count(*) OVER (PARTITION BY name) FROM u;
+         CREATE VIEW ue AS SELECT 1 AS one FROM public.u WHERE public.u.name = '';",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("ALTER TABLE u DROP COLUMN name"), "2BP01");
+    let detail = e.as_db_error().and_then(|e| e.detail()).unwrap_or_default().to_owned();
+    let mut found: Vec<&str> = detail.lines().filter_map(|l| l.split(" depends on ").next()?.rsplit(' ').next()).collect();
+    found.sort_unstable();
+    assert_eq!(found, ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "ua", "ub", "uc", "ud", "ue"]);
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query("ALTER TABLE u DROP COLUMN name CASCADE");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(count(&mut c, "pg_class WHERE relkind = 'm'"), "0");
+}
+
+#[test]
+fn update_of_trigger_follows_a_renamed_column() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int, z int);
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE TRIGGER trg BEFORE UPDATE OF a, z ON t FOR EACH ROW EXECUTE FUNCTION tf();
+         ALTER TABLE t RENAME COLUMN a TO b;",
+    )
+    .expect("setup");
+    assert_eq!(
+        texts(&mut c, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg'")[0][0].as_deref(),
+        Some("CREATE TRIGGER trg BEFORE UPDATE OF b, z ON public.t FOR EACH ROW EXECUTE FUNCTION tf()")
+    );
+    refused_then_cascades(
+        &db,
+        &mut c,
+        "t DROP COLUMN b",
+        "cannot drop column b of table t because other objects depend on it",
+        &["trigger trg on table t depends on column b of table t"],
+    );
+    assert_eq!(count(&mut c, "pg_trigger WHERE tgname = 'trg'"), "0");
+}
+
 #[test]
 fn default_drawing_from_the_columns_sequence() {
     let (db, mut c) = setup();
