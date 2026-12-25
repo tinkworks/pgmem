@@ -17,6 +17,7 @@
 
 pub mod activity;
 pub mod advisory;
+mod lineage;
 pub mod locks;
 pub mod notify;
 pub mod wait;
@@ -153,6 +154,8 @@ pub struct DbState {
     pub tables: HashMap<Oid, Arc<TableData>>,
     /// Bumped on every committed catalog change; used to detect concurrent DDL.
     pub catalog_version: u64,
+    /// The rows later commits replaced without changing their keys.
+    later: lineage::Lineage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -342,6 +345,8 @@ impl Database {
         // The fork hands out OIDs of its own: the two catalogs diverge from here on.
         let mut state = (*self.current()).clone();
         state.catalog = Arc::new(state.catalog.with_own_oid_counter());
+        // And so do their rows.
+        state.later = lineage::Lineage::default();
         *fork.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
         *lock(&fork.sequences) = lock(&self.sequences).clone();
         // Row ids only need to be unique within a database: continue after the source's.
@@ -1307,11 +1312,18 @@ impl Txn {
                 }
             }
         }
+        // Before the state is locked: a session that holds the row locks reads the state.
+        let mut replaced = lineage::Replaced::new();
+        for (oid, ch) in self.changes.iter().filter(|(_, ch)| !ch.truncated && !ch.inserted.is_empty()) {
+            let kept = db.locks.kept_keys(self.id, *oid, ch.deleted.iter().copied(), |id| ch.inserted.contains_key(&id));
+            replaced.extend(kept.into_iter().map(|(old, new)| ((*oid, old), new)));
+        }
         // Apply in place when no snapshot shares the committed state (the usual case), so a
         // commit costs O(its changes), not O(the database).
         self.base = empty_state();
         let mut state = db.state.write().unwrap_or_else(PoisonError::into_inner);
         let next = Arc::make_mut(&mut state);
+        next.later.advance(replaced);
         if let Some(catalog) = self.catalog.take() {
             next.tables.retain(|oid, _| catalog.table_by_oid(*oid).is_some());
             next.catalog = Arc::new(catalog);
@@ -1408,20 +1420,36 @@ impl Txn {
     /// Locks row version `id`. When a transaction that committed has replaced it, `follow` at READ
     /// COMMITTED goes on to the new version, and from there to the next, until it locks one, as
     /// Postgres' `heapam_tuple_lock` does: each is a wait of its own.
+    ///
+    /// FOR KEY SHARE only keeps the row's key, so updates that didn't change it are not in its
+    /// way, also when they are committed: version `id` is locked, by a lock on the latest one
+    /// (Postgres' `heap_lock_updated_tuple` locks them all). That waits only for a conflicting lock,
+    /// so such a request doesn't count as one that follows the row. It waits with NOWAIT and SKIP
+    /// LOCKED too: Postgres applies those only to the version the statement read.
     fn lock_version(&self, table: Oid, id: RowId, mode: locks::RowLockMode, wait: LockWait, follow: bool) -> SqlResult<Locked> {
         let mut at = id;
+        // `at` is the same row with the same key.
+        let mut kept = true;
         loop {
-            let req = locks::RowRequest { owner: self.id, pid: self.pid, row: (table, at), mode, follows: at != id };
+            let req = locks::RowRequest { owner: self.id, pid: self.pid, row: (table, at), mode, follows: !kept };
+            let wait = if kept && at != id { LockWait::Block } else { wait };
             // Not self_modified(): it takes a version newer than the snapshot for this transaction's own.
             let is_current = || self.row_is_current(table, at);
             match self.db.locks.acquire_row(&req, wait, &self.wait, &self.db.waits, is_current)? {
                 locks::RowAcquired::Busy => return Ok(Locked::Busy),
                 locks::RowAcquired::Granted { .. } => {
                     self.held_rows.borrow_mut().push((table, at, mode));
-                    return Ok(if at == id { Locked::Yes } else { Locked::Outdated });
+                    return Ok(if kept { Locked::Yes } else { Locked::Outdated });
+                }
+                locks::RowAcquired::Gone { .. }
+                    if mode == locks::RowLockMode::KeyShare && kept && self.base.later.latest(table, id) != at =>
+                {
+                    self.start_over()?;
+                    at = self.base.later.latest(table, id);
                 }
                 locks::RowAcquired::Gone { next: Some(next) } if follow && self.isolation == Isolation::ReadCommitted => {
                     self.start_over()?;
+                    kept = false;
                     at = next;
                 }
                 locks::RowAcquired::Gone { .. } => return Ok(Locked::Outdated),
