@@ -888,16 +888,20 @@ impl Binder<'_> {
         let own_level = Level::new(Scope::default());
         let fctx = if left.cols.is_empty() { ctx.from_item(&[&own_level]) } else { ctx.from_item(&[&left_level, &own_level]) }
             .with_clause(Clause::FromFunction);
-        let bound = call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?;
+        let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         if let Some(kind) = crate::funcs::json::record_function(name) {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
         }
-        let (out_cols, targets, srf): (Vec<(String, Type)>, Vec<Type>, crate::plan::SrfFn) = if let Some((outs, targets, f)) =
-            crate::funcs::array::resolve_srf(name, &types)?
+        let (out_cols, targets, srf): (Vec<(String, Type)>, Vec<Type>, crate::plan::SrfFn) = if name == crate::funcs::array::EXPAND_ARRAY
+            && matches!(call.name.0.as_slice(), [s, _] if s == "information_schema")
+            && let Some((outs, targets)) = crate::funcs::array::expand_array_types(&types)
         {
+            let names = crate::funcs::array::EXPAND_ARRAY_COLUMNS.iter().map(|n| (*n).to_owned());
+            (names.zip(outs).collect(), targets, crate::funcs::array::expand_array)
+        } else if let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)? {
             let names: Vec<String> = match crate::funcs::array::srf_column_names(name) {
                 Some(cols) => cols.iter().map(|c| (*c).to_owned()).collect(),
                 None if outs.len() == 1 => vec![name.to_owned()],
@@ -927,18 +931,55 @@ impl Binder<'_> {
             let srf = crate::plan::Srf { name: "user function", f: crate::functions::call_set };
             return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
         } else {
-            // A scalar function in FROM yields one row with one column.
+            // A scalar function in FROM yields one row: of one column, or of the fields of its
+            // composite result.
             let (e, t) = self.bind_expr(&ir::Expr::Function(Box::new(call.clone())), &fctx)?;
             let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
-            let mut cols = vec![ScopeCol::new(Some(alias_name.clone()), name.to_owned(), t)];
+            let outs = self.out_columns(&e);
+            let named = !outs.is_empty();
+            let fields = match (&t, outs.len()) {
+                (Type::Composite(oid), _) if !pgmem_types::usertype::is_blessed(*oid) => {
+                    crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty, f.typmod)).collect()
+                }
+                (_, 2..) => outs.clone(),
+                _ => Vec::new(),
+            };
+            let mut cols: Vec<ScopeCol> = if fields.is_empty() {
+                let column = outs.into_iter().next().map_or_else(|| name.to_owned(), |(n, ..)| n);
+                vec![ScopeCol::new(Some(alias_name.clone()), column, t)]
+            } else {
+                let col = |(n, ty, typmod): &(String, Type, i32)| {
+                    let mut c = ScopeCol::new(Some(alias_name.clone()), n.clone(), ty.clone());
+                    c.typmod = *typmod;
+                    c
+                };
+                fields.iter().map(col).collect()
+            };
+            if let Some(a) = alias
+                && a.columns.is_empty()
+                && fields.is_empty()
+                && !named
+            {
+                cols[0].name = a.name.clone();
+            }
+            let mut row = vec![e];
+            if ordinality {
+                cols.push(ScopeCol::new(Some(alias_name), "ordinality", Type::Int8));
+                row.push(Expr::Const(Value::Int8(1)));
+            }
             if let Some(a) = alias {
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-                if a.columns.is_empty() {
-                    cols[0].name = a.name.clone();
+            }
+            let mut rel = Rel::Values { rows: vec![row] };
+            if !fields.is_empty() {
+                let mut exprs: Vec<Expr> = (0..fields.len()).map(|idx| Expr::Field { expr: Box::new(Expr::Col(0)), idx }).collect();
+                if ordinality {
+                    exprs.push(Expr::Col(1));
                 }
+                rel = Rel::Project { input: Box::new(rel), exprs };
             }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            return Ok((Rel::Values { rows: vec![vec![e]] }, Scope::from_cols(cols), correlated));
+            return Ok((rel, Scope::from_cols(cols), correlated));
         };
         let args = bound
             .into_iter()
@@ -984,6 +1025,22 @@ impl Binder<'_> {
             rel = Rel::Project { input: Box::new(rel), exprs };
         }
         Ok((rel, Scope::from_cols(cols), correlated))
+    }
+
+    /// The OUT parameters (name, type, typmod) of the user function `e` calls.
+    fn out_columns(&self, e: &Expr) -> Vec<(String, Type, i32)> {
+        let Expr::Call { func, args } = e else { return Vec::new() };
+        let def = match args.first() {
+            Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
+            _ => None,
+        };
+        let Some(def) = def else { return Vec::new() };
+        def.args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| matches!(a.mode, pgmem_catalog::ArgMode::Out | pgmem_catalog::ArgMode::InOut))
+            .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone(), -1))
+            .collect()
     }
 
     /// `json(b)_populate_record(set)` / `json(b)_to_record(set)`: output columns come from the

@@ -1,0 +1,190 @@
+//! What pgjdbc sends that other clients don't: the catalog queries of `DatabaseMetaData`, calls
+//! with `void` parameters for OUT arguments, and cancel requests from a query timeout. The
+//! driver itself runs in `clients/jdbc`.
+
+use crate::support::{expect_code, message, setup, texts};
+use postgres::types::Type;
+use std::time::{Duration, Instant};
+
+fn rows(c: &mut postgres::Client, sql: &str) -> Vec<String> {
+    let text = |r: Vec<Option<String>>| r.into_iter().map(|v| v.unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("|");
+    texts(c, sql).into_iter().map(text).collect()
+}
+
+#[test]
+fn pg_expandarray() {
+    let (_db, mut c) = setup();
+    let f = "information_schema._pg_expandarray";
+    assert_eq!(rows(&mut c, &format!("SELECT * FROM {f}(ARRAY['a', NULL, 'c'])")), ["a|1", "NULL|2", "c|3"]);
+    assert_eq!(rows(&mut c, &format!("SELECT x, n FROM {f}('5 6'::int2vector)")), ["5|1", "6|2"]);
+    assert!(rows(&mut c, &format!("SELECT * FROM {f}('{{}}'::int[])")).is_empty());
+    assert!(rows(&mut c, &format!("SELECT * FROM {f}(NULL::int[])")).is_empty());
+    assert_eq!(rows(&mut c, &format!("SELECT {f}(ARRAY[7, 8])")), ["(7,1)", "(8,2)"]);
+    assert_eq!(rows(&mut c, &format!("SELECT ({f}(ARRAY[7, 8])).n")), ["1", "2"]);
+    assert_eq!(rows(&mut c, &format!("SELECT (k).x, (k).n FROM (SELECT {f}(ARRAY[7, 8]) AS k) s ORDER BY 2 DESC")), ["8|2", "7|1"]);
+    assert_eq!(rows(&mut c, &format!("SELECT pg_typeof({f}(ARRAY[1]))")), ["record"]);
+    let e = expect_code(c.simple_query(&format!("SELECT (k).z FROM (SELECT {f}(ARRAY[7]) AS k) s")), "42703");
+    assert_eq!(message(&e), "could not identify column \"z\" in record data type");
+    // The function is not on the search path.
+    expect_code(c.simple_query("SELECT _pg_expandarray(ARRAY[1])"), "42883");
+}
+
+#[test]
+fn qualified_operator_before_any_and_all() {
+    let (_db, mut c) = setup();
+    let sql = "SELECT 3 OPERATOR(pg_catalog.=) ANY (ARRAY[1, 3]), 3 OPERATOR(<) ALL (ARRAY[4, 3]),
+        'ab' OPERATOR(pg_catalog.~~) SOME (ARRAY['a%']), 1 + 2 OPERATOR(pg_catalog.=) ANY (SELECT 3)";
+    assert_eq!(rows(&mut c, sql), ["t|f|t|t"]);
+}
+
+/// The FROM list of `getExportedKeys`: the conditions after the array subscripts must narrow the
+/// join too, or it holds every pair of columns of the database.
+#[test]
+fn conditions_after_an_array_subscript_narrow_the_join() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE author (id int PRIMARY KEY, a int, b int, c int);
+         CREATE TABLE book (author_id int REFERENCES author, editor_id int REFERENCES author, title text)",
+    )
+    .expect("setup");
+    let start = Instant::now();
+    let got = rows(
+        &mut c,
+        "SELECT pka.attname, fka.attname, pos.n, pkic.relname
+         FROM pg_namespace pkn, pg_class pkc, pg_attribute pka, pg_namespace fkn, pg_class fkc, pg_attribute fka,
+              pg_constraint con, generate_series(1, 32) pos(n), pg_class pkic
+         WHERE pkn.oid = pkc.relnamespace AND pkc.oid = pka.attrelid AND pka.attnum = con.confkey[pos.n]
+           AND con.confrelid = pkc.oid AND fkn.oid = fkc.relnamespace AND fkc.oid = fka.attrelid
+           AND fka.attnum = con.conkey[pos.n] AND con.conrelid = fkc.oid AND con.contype = 'f'
+           AND (pkic.relkind = 'i' OR pkic.relkind = 'I') AND pkic.oid = con.conindid
+           AND pkn.nspname OPERATOR(pg_catalog.=) 'public' AND pkc.relname OPERATOR(pg_catalog.=) 'author'
+         ORDER BY fkn.nspname, fkc.relname, con.conname, pos.n",
+    );
+    assert_eq!(got, ["id|author_id|1|author_pkey", "id|editor_id|1|author_pkey"]);
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+#[test]
+fn type_and_function_visibility() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('ok'); CREATE TYPE here AS ENUM ('ok'); CREATE TYPE text AS (a int);
+         CREATE TABLE app.tab (id int); CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    )
+    .expect("setup");
+    let types = "SELECT typname, pg_type_is_visible(oid) FROM pg_type
+        WHERE typname IN ('mood', '_mood', 'here', 'tab', 'int4') OR typname = 'text' AND typnamespace = 'public'::regnamespace ORDER BY 1";
+    assert_eq!(rows(&mut c, types), ["_mood|f", "here|t", "int4|t", "mood|f", "tab|f", "text|f"]);
+    let functions = "SELECT proname, pg_function_is_visible(oid) FROM pg_proc WHERE proname IN ('f', 'g') ORDER BY 1";
+    assert_eq!(rows(&mut c, functions), ["f|f", "g|t"]);
+    assert_eq!(rows(&mut c, "SELECT pg_type_is_visible(99999999), pg_function_is_visible(99999999)"), ["NULL|NULL"]);
+    c.batch_execute("SET search_path = app").expect("path");
+    assert_eq!(rows(&mut c, types), ["_mood|t", "here|f", "int4|t", "mood|t", "tab|t", "text|f"]);
+    assert_eq!(rows(&mut c, functions), ["f|t", "g|f"]);
+}
+
+#[test]
+fn table_function_columns_are_arguments() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION tf(k int) RETURNS TABLE (x int, y text) LANGUAGE sql AS $$ SELECT k, 'y' $$;
+         CREATE FUNCTION so(a int, OUT b int, OUT c text) RETURNS SETOF record LANGUAGE sql AS $$ SELECT 1, 'x' $$;
+         CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT proname, typname, proargmodes, proargnames, proallargtypes, pg_get_function_result(p.oid)
+             FROM pg_proc p JOIN pg_type t ON t.oid = prorettype WHERE proname IN ('tf', 'so', 'tr') ORDER BY 1"
+        ),
+        [
+            "so|record|{i,o,o}|{a,b,c}|{23,23,25}|SETOF record",
+            "tf|record|{i,t,t}|{k,x,y}|{23,23,25}|TABLE(x integer, y text)",
+            "tr|trigger|NULL|NULL|NULL|trigger",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT parameter_name, parameter_mode, ordinal_position FROM information_schema.parameters
+             WHERE specific_name LIKE 'tf%' ORDER BY 3"
+        ),
+        ["k|IN|1", "x|OUT|2", "y|OUT|3"]
+    );
+}
+
+#[test]
+fn out_parameters_are_columns_in_from() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION split(v text, OUT l text, OUT r int) LANGUAGE plpgsql AS $$ BEGIN l := upper(v); r := length(v); END $$;
+         CREATE FUNCTION one(a int, OUT b int) LANGUAGE sql AS 'SELECT a'",
+    )
+    .expect("setup");
+    let r = c.query("SELECT * FROM split('abc') AS result", &[]).expect("split");
+    assert_eq!(r[0].columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["l", "r"]);
+    assert_eq!((r[0].get::<_, String>(0), r[0].get::<_, i32>(1)), ("ABC".to_owned(), 3));
+    assert_eq!(rows(&mut c, "SELECT p, q, o FROM split('abc') WITH ORDINALITY AS s(p, q, o)"), ["ABC|3|1"]);
+    assert_eq!(rows(&mut c, "SELECT x.v, s.* FROM (VALUES ('a'), ('bb')) x(v), split(x.v) s"), ["a|A|1", "bb|BB|2"]);
+    assert_eq!(rows(&mut c, "SELECT split('abc')"), ["(ABC,3)"]);
+    // One OUT parameter names the column, whatever the alias.
+    assert_eq!(rows(&mut c, "SELECT result.b FROM one(1) AS result"), ["1"]);
+    // JDBC sends a `void` parameter for each OUT argument.
+    let s = c.prepare_typed("SELECT * FROM split($1, $2, $3) AS result", &[Type::TEXT, Type::VOID, Type::VOID]).expect("void");
+    assert_eq!(s.columns().len(), 2);
+    let s = c.prepare_typed("SELECT one($1, $2)", &[Type::VOID, Type::INT4]).expect("void in the select list");
+    assert_eq!(s.columns().len(), 1);
+}
+
+#[test]
+fn a_prepared_statement_keeps_its_result_columns() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int, name text); INSERT INTO t VALUES (1, 'a')").expect("setup");
+    let mut other = db.connect();
+    let star = c.prepare("SELECT * FROM t").expect("star");
+    let name = c.prepare("SELECT name FROM t").expect("name");
+    let returning = c.prepare("INSERT INTO t (id) VALUES (2) RETURNING *").expect("returning");
+    c.batch_execute("PREPARE p AS SELECT * FROM t").expect("PREPARE");
+    let changed = |r: Result<u64, postgres::Error>| {
+        assert_eq!(message(&expect_code(r, "0A000")), "cached plan must not change result type");
+    };
+
+    other.batch_execute("ALTER TABLE t ADD COLUMN n int").expect("add");
+    changed(c.execute(&star, &[]));
+    changed(c.execute(&returning, &[]));
+    changed(c.batch_execute("EXECUTE p").map(|()| 0));
+    assert_eq!(c.query(&name, &[]).expect("unaffected").len(), 1);
+    // With the columns it was prepared with, it works again.
+    other.batch_execute("ALTER TABLE t DROP COLUMN n").expect("drop");
+    assert_eq!(c.query(&star, &[]).expect("as before").len(), 1);
+    // DDL of the session's own, not committed.
+    let mut txn = c.transaction().expect("begin");
+    txn.batch_execute("ALTER TABLE t ALTER COLUMN id TYPE bigint").expect("type");
+    changed(txn.execute(&star, &[]));
+    txn.rollback().expect("rollback");
+    assert_eq!(c.query(&star, &[]).expect("rolled back").len(), 1);
+    // The search path finds another table.
+    c.batch_execute("CREATE SCHEMA s; CREATE TABLE s.t (z int); SET search_path = s").expect("path");
+    changed(c.execute(&star, &[]));
+    c.batch_execute("RESET search_path").expect("reset");
+    other.batch_execute("DROP TABLE t").expect("drop table");
+    expect_code(c.execute(&star, &[]), "42P01");
+}
+
+#[test]
+fn a_cancel_request_ends_pg_sleep() {
+    let (_db, mut c) = setup();
+    let token = c.cancel_token();
+    let sleeper = std::thread::spawn(move || c.simple_query("SELECT pg_sleep(60)").map(|_| ()));
+    // A request that comes before the statement has started cancels nothing: ask until it ends.
+    let start = Instant::now();
+    while !sleeper.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(30), "still asleep");
+        std::thread::sleep(Duration::from_millis(50));
+        token.cancel_query(postgres::NoTls).expect("cancel");
+    }
+    let r = sleeper.join().expect("join");
+    assert_eq!(message(&expect_code(r, "57014")), "canceling statement due to user request");
+}

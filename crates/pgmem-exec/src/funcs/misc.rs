@@ -679,7 +679,7 @@ fn pg_sleep_until(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// Blocks the calling session for `secs` of wall time; zero, negative and NaN return at once.
-/// Query cancellation is not implemented, but `statement_timeout` is honoured (`57014`).
+/// `statement_timeout` and a cancel request end it with `57014`.
 fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     use std::time::Duration;
     if secs.is_nan() || secs <= 0.0 {
@@ -689,14 +689,9 @@ fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     let want = Duration::from_secs_f64(secs.min(1e9));
     let ms: u64 = ctx.state.setting(ctx.env, "statement_timeout").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let timeout = (ms > 0).then(|| Duration::from_millis(ms));
-    match timeout {
-        Some(t) if t < want => {
-            std::thread::sleep(t);
-            Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"))
-        }
-        _ => {
-            std::thread::sleep(want);
-            Ok(Value::Text(String::new()))
-        }
+    ctx.txn.sleep(timeout.map_or(want, |t| t.min(want)))?;
+    if timeout.is_some_and(|t| t < want) {
+        return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));
     }
+    Ok(Value::Text(String::new()))
 }

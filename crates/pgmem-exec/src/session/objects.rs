@@ -135,9 +135,41 @@ impl Session {
             from_sql: false,
             prepare_time: self.clock.now_micros(),
             plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(self.checked_against())),
         });
         self.prepared.insert(name.to_owned(), Arc::clone(&p));
         Ok(p)
+    }
+
+    fn checked_against(&self) -> crate::portal::CheckedAgainst {
+        let catalog = match &self.txn {
+            Some(t) => t.shared_catalog().map(Arc::downgrade).unwrap_or_default(),
+            None => Arc::downgrade(&self.db.current().catalog),
+        };
+        crate::portal::CheckedAgainst { catalog, search_path: self.settings.get("search_path").cloned() }
+    }
+
+    /// `RevalidateCachedQuery` (plancache.c): a prepared query is analyzed again when the
+    /// catalog or the search path is another than before, and fails when its result columns
+    /// are no longer those the client was told.
+    pub fn revalidate(&self, p: &PreparedStatement) -> SqlResult<()> {
+        let query = matches!(
+            p.stmt,
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
+        );
+        let Some(before) = p.columns.as_ref().filter(|_| query && self.status != super::TxStatus::Failed) else { return Ok(()) };
+        let now = self.checked_against();
+        if p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_same(&now) {
+            return Ok(());
+        }
+        let after = self.describe_lenient(&p.stmt, &p.param_types)?.columns.unwrap_or_default();
+        let same =
+            before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.typmod == b.typmod);
+        if !same {
+            return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "cached plan must not change result type"));
+        }
+        *p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        Ok(())
     }
 
     /// Protocol `Bind`: a portal over prepared statement text `text`.
@@ -189,6 +221,7 @@ impl Session {
             from_sql: true,
             prepare_time: self.clock.now_micros(),
             plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(self.checked_against())),
         };
         self.prepared.insert(p.name.clone(), Arc::new(prepared));
         Ok(tag("PREPARE"))
@@ -248,6 +281,7 @@ impl Session {
             )));
         }
         let values = self.eval_args(args, &p.param_types)?;
+        self.revalidate(&p)?;
         self.choose_plan(&p, &values);
         let r = self.run_in_txn(&p.stmt, &p.param_types, &values);
         self.generic_plan = false;

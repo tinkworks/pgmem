@@ -1573,6 +1573,25 @@ fn rewrite_column_attrs(
     insert_after.entry(prev).or_default().push_str(&format!(" COMMENT '{prefix}{literal}'"));
 }
 
+/// `x OPERATOR(pg_catalog.=) ANY (...)` → `x = ANY (...)`: sqlparser takes only the bare
+/// comparison operators before `ANY`, `SOME` and `ALL`.
+fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bool]) {
+    use sqlparser::tokenizer::Token;
+    if !is_word(tokens, sig, k, "OPERATOR") || sig.get(k + 1).is_none_or(|&j| tokens[j] != Token::LParen) {
+        return;
+    }
+    let Some(close) = matching_paren(tokens, sig, k + 1) else { return };
+    let quantified = ["ANY", "SOME", "ALL"].iter().any(|w| is_word(tokens, sig, close + 1, w));
+    let qualified = is_word(tokens, sig, k + 2, "pg_catalog") && sig.get(k + 3).is_some_and(|&j| tokens[j] == Token::Period);
+    // What is left must be one operator token.
+    let operator = k + if qualified { 4 } else { 2 };
+    if quantified && operator + 1 == close {
+        for &j in sig[k..=close].iter().filter(|&&j| j != sig[operator]) {
+            drop[j] = true;
+        }
+    }
+}
+
 fn rewrite_unsupported(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let assigned = rewrite_array_assignments(sql);
@@ -1671,6 +1690,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         if rewrite_returning_with(&tokens, &sig, k, &mut drop, &mut insert_after) || rewrite_search_cycle(&tokens, &sig, k, &mut drop) {
             continue;
         }
+        rewrite_operator_any(&tokens, &sig, k, &mut drop);
         rewrite_frame_exclude(&tokens, &sig, k, &mut drop, &mut insert_after);
         rewrite_current_of(&tokens, &sig, k, &mut drop, &mut insert_after);
         rewrite_fk_set_columns(&tokens, &sig, k, &mut drop);

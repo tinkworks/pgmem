@@ -21,6 +21,22 @@ pub struct PreparedStatement {
     /// whether a generic plan was planned for it (`generic_cost` known): see
     /// `Session::choose_plan`.
     pub plans: std::sync::Arc<std::sync::Mutex<(u32, bool)>>,
+    /// What [`PreparedStatement::columns`] was last checked against.
+    pub checked: std::sync::Arc<std::sync::Mutex<CheckedAgainst>>,
+}
+
+/// What the result columns of a statement depend on: while it stays the same, so do they.
+#[derive(Clone, Debug, Default)]
+pub struct CheckedAgainst {
+    /// The committed catalog; dangling for a transaction's own one, which never counts as the same.
+    pub catalog: std::sync::Weak<pgmem_catalog::Catalog>,
+    pub search_path: Option<String>,
+}
+
+impl CheckedAgainst {
+    pub fn is_same(&self, now: &CheckedAgainst) -> bool {
+        now.catalog.strong_count() > 0 && self.catalog.ptr_eq(&now.catalog) && self.search_path == now.search_path
+    }
 }
 
 /// A cursor row's table OID and `ctid` (what `WHERE CURRENT OF` compares with).

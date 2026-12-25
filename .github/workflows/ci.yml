@@ -199,8 +199,8 @@ jobs:
 
   # Client compatibility: psql's output (describe commands, \copy, variables) must match
   # PostgreSQL's for the same scripts, and the tokio-postgres and sqlx suites (clients/rust, a
-  # crate outside the workspace), node-postgres (clients/node) and psycopg 3 (clients/python)
-  # suites pass against both pgmem and PostgreSQL.
+  # crate outside the workspace), node-postgres (clients/node), psycopg 3 (clients/python) and
+  # pgjdbc (clients/jdbc) suites pass against both pgmem and PostgreSQL.
 
   clients:
     needs: scope
@@ -275,6 +275,15 @@ jobs:
           PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
       - name: psycopg against PostgreSQL
         run: clients/python/.venv/bin/pytest clients/python
+        env:
+          PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
+      # The runner image has a JDK (17 or later) and Maven.
+      - name: pgjdbc against pgmem
+        run: mvn --batch-mode --no-transfer-progress --file clients/jdbc/pom.xml test
+        env:
+          PGMEM_BIN: ${{ github.workspace }}/target/release/pgmem
+      - name: pgjdbc against PostgreSQL
+        run: mvn --batch-mode --no-transfer-progress --file clients/jdbc/pom.xml test
         env:
           PGMEM_CLIENT_DSN: postgres://postgres@127.0.0.1:5432/postgres
 

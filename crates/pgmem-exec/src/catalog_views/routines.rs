@@ -69,12 +69,34 @@ pub fn function_result(f: &FunctionDef) -> Option<String> {
         FuncReturn::None => return None,
         FuncReturn::Scalar(t) => type_text(t),
         FuncReturn::SetOf(t) => format!("SETOF {}", type_text(t)),
+        // OUT parameters of a set-returning function: one gives its type, several a record.
+        FuncReturn::Table(cols) if has_out_params(f) => match cols.as_slice() {
+            [(_, t)] => format!("SETOF {}", type_text(t)),
+            _ => "SETOF record".to_owned(),
+        },
         FuncReturn::Table(cols) => {
             let cols: Vec<String> =
                 cols.iter().map(|(n, t)| format!("{} {}", crate::funcs::string::quote_ident(n), type_text(t))).collect();
             format!("TABLE({})", cols.join(", "))
         }
     })
+}
+
+/// Every argument of `f` as (`proargmodes` letter, type, name): its parameters, then the columns
+/// of `RETURNS TABLE` with mode 't'. The columns a set-returning function's OUT parameters make
+/// are among its parameters already.
+fn all_args(f: &FunctionDef) -> Vec<(char, &Type, &str)> {
+    let mut all: Vec<(char, &Type, &str)> = f.args.iter().map(|a| (a.mode.code(), &a.ty, a.name.as_deref().unwrap_or_default())).collect();
+    if let FuncReturn::Table(cols) = &f.ret
+        && !has_out_params(f)
+    {
+        all.extend(cols.iter().map(|(n, t)| ('t', t, n.as_str())));
+    }
+    all
+}
+
+fn has_out_params(f: &FunctionDef) -> bool {
+    f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
 }
 
 fn oid_array(oids: impl Iterator<Item = u32>) -> Value {
@@ -88,8 +110,9 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         .functions()
         .map(|f| {
             let inputs: Vec<&pgmem_catalog::FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
-            let has_out = f.args.iter().any(|a| a.mode != ArgMode::In);
-            let named = f.args.iter().any(|a| a.name.is_some());
+            let all = all_args(f);
+            let has_out = all.iter().any(|(mode, ..)| *mode != 'i');
+            let named = all.iter().any(|(_, _, name)| !name.is_empty());
             s.row(vec![
                 ("oid", oid(f.oid)),
                 ("proname", name(&f.name)),
@@ -120,19 +143,15 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("pronargdefaults", int2(inputs.iter().filter(|a| a.default.is_some()).count())),
                 ("prorettype", oid(ret_type_oid(f))),
                 ("proargtypes", Value::Array(inputs.iter().map(|a| Value::Oid(a.ty.oid())).collect())),
-                ("proallargtypes", if has_out { oid_array(f.args.iter().map(|a| a.ty.oid())) } else { Value::Null }),
+                ("proallargtypes", if has_out { oid_array(all.iter().map(|(_, ty, _)| ty.oid())) } else { Value::Null }),
                 (
                     "proargmodes",
-                    if has_out {
-                        Value::Array(f.args.iter().map(|a| Value::Text(a.mode.code().to_string())).collect())
-                    } else {
-                        Value::Null
-                    },
+                    if has_out { Value::Array(all.iter().map(|(mode, ..)| Value::Text(mode.to_string())).collect()) } else { Value::Null },
                 ),
                 (
                     "proargnames",
                     if named {
-                        Value::Array(f.args.iter().map(|a| Value::Text(a.name.clone().unwrap_or_default())).collect())
+                        Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect())
                     } else {
                         Value::Null
                     },
@@ -354,7 +373,7 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut out = Vec::new();
     for f in m.catalog.functions() {
         let specific = format!("{}_{}", f.name, f.oid);
-        for (i, a) in f.args.iter().enumerate() {
+        for (i, (mode, ty, arg_name)) in all_args(f).into_iter().enumerate() {
             out.push(s.row(vec![
                 ("specific_catalog", super::information_schema::catalog_name(ctx)),
                 ("specific_schema", name(&f.schema)),
@@ -362,17 +381,17 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("ordinal_position", int4(i64::try_from(i + 1).unwrap_or(0))),
                 (
                     "parameter_mode",
-                    txt(match a.mode {
-                        ArgMode::In | ArgMode::Variadic => "IN",
-                        ArgMode::Out => "OUT",
-                        ArgMode::InOut => "INOUT",
+                    txt(match mode {
+                        'o' | 't' => "OUT",
+                        'b' => "INOUT",
+                        _ => "IN",
                     }),
                 ),
                 ("is_result", txt("NO")),
                 ("as_locator", txt("NO")),
-                ("parameter_name", a.name.as_deref().map_or(Value::Null, name)),
-                ("data_type", txt(super::information_schema::data_type_name(&a.ty))),
-                ("udt_name", name(&a.ty.typname())),
+                ("parameter_name", if arg_name.is_empty() { Value::Null } else { name(arg_name) }),
+                ("data_type", txt(super::information_schema::data_type_name(ty))),
+                ("udt_name", name(&ty.typname())),
             ]));
         }
     }

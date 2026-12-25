@@ -171,11 +171,15 @@ fn blessed(oid: u32) -> Option<Arc<UserType>> {
 /// `format_type`'s name for a user type: schema-qualified when the search path doesn't find
 /// it by name (`TypeIsVisible`).
 pub fn type_name(oid: u32) -> String {
+    if is_blessed(oid) {
+        return "record".to_owned();
+    }
     let Some(t) = lookup(oid) else { return "???".to_owned() };
     if type_visible(&t) { quote_ident(&t.name) } else { format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name)) }
 }
 
-fn type_visible(t: &UserType) -> bool {
+/// `TypeIsVisible`: whether the search path finds `t` by its bare name.
+pub fn type_visible(t: &UserType) -> bool {
     let path = crate::context::search_path();
     let mut schemas: Vec<String> = Vec::new();
     if let Some(temp) = &path.temp_schema {

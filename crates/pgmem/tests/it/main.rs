@@ -52,6 +52,7 @@ mod derived_table;
 mod distinct;
 mod distinct_on;
 mod dml_scaling;
+mod driver_queries;
 mod drop_table;
 mod embedded;
 mod error_position;
