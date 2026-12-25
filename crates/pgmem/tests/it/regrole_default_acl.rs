@@ -373,6 +373,38 @@ fn schema_elements_belong_to_the_authorized_role() {
     drop_login_roles(&mut c);
 }
 
+/// `DROP OWNED` names what outside the role's own objects keeps its types, all of it at once,
+/// and a range type counts as one object with its multirange type.
+#[test]
+fn drop_owned_takes_types_together() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_db, mut c) = setup();
+    cleanup(&mut c);
+    c.batch_execute(
+        "CREATE ROLE itr_a; CREATE SCHEMA itr_s; GRANT ALL ON SCHEMA itr_s TO itr_a; SET ROLE itr_a;
+         CREATE TYPE itr_s.floatrange AS RANGE (subtype = float8); RESET ROLE; CREATE TABLE itr_s.ext (b itr_s.floatmultirange)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP ROLE itr_a"), "2BP01");
+    assert_eq!(detail(&e), "privileges for schema itr_s\nowner of type itr_s.floatrange");
+    c.batch_execute("SET search_path = itr_s").expect("search_path");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop type floatrange because other objects depend on it");
+    assert_eq!(detail(&e), "column b of table ext depends on type floatmultirange");
+    c.batch_execute(
+        "SET ROLE itr_a; CREATE TYPE mood AS ENUM ('a'); CREATE TYPE person AS (m mood); CREATE DOMAIN happy AS mood; RESET ROLE;
+         DROP TABLE ext; CREATE TABLE ext (p person, h happy)",
+    )
+    .expect("types over types");
+    let e = expect_code(c.batch_execute("DROP OWNED BY itr_a"), "2BP01");
+    assert_eq!(message(&e), "cannot drop desired object(s) because other objects depend on them");
+    assert_eq!(detail(&e), "column p of table ext depends on type person\ncolumn h of table ext depends on type happy");
+    c.batch_execute("DROP TABLE ext; DROP OWNED BY itr_a; DROP ROLE itr_a").expect("drop owned");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typnamespace = 'itr_s'::regnamespace"), [["0"]]);
+    c.batch_execute("RESET search_path").expect("reset");
+    cleanup(&mut c);
+}
+
 /// ACL columns are `aclitem[]` on the wire; the type has no binary format.
 #[test]
 fn aclitem_on_the_wire() {

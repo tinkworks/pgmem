@@ -981,7 +981,9 @@ pub(crate) fn record_new_relation(stmt: &ir::Statement, before: &Catalog, txn: &
         ir::Statement::CreateSequence(cs) => (&cs.name, 'S'),
         _ => return,
     };
-    let Ok(Some(rel)) = txn.catalog().lookup_relation(name) else { return };
+    // Not through the search path, where a temporary relation of the same name comes first.
+    let Ok(schema) = before.creation_schema(name) else { return };
+    let Some(rel) = txn.catalog().relation(&schema, name.base()) else { return };
     if before.relation(rel.schema(), rel.name()).is_some_and(|r| r.oid() == rel.oid()) {
         return;
     }
@@ -1032,7 +1034,6 @@ pub(crate) fn drop_owned(
     env: &SessionEnv,
     state: &crate::eval::StatementState,
 ) -> SqlResult<QueryResult> {
-    let mut notices = Vec::new();
     let catalog = txn.catalog().clone();
     let roles: Vec<String> = roles.iter().map(|r| resolve_role(&catalog, env, r)).collect::<SqlResult<_>>()?;
     for r in &roles {
@@ -1062,32 +1063,43 @@ pub(crate) fn drop_owned(
             cat.set_owner(oid, None);
         }
     }
-    // An error names the object only when there is no other to drop.
-    let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
-        + catalog.schemas().filter(|s| roles.contains(&s.owner)).count()
-        + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
-    let several = |mut e: SqlError| {
-        if owned > 1 && e.code == code::DEPENDENT_OBJECTS_STILL_EXIST {
+    // Types and schemas go together: one that another owned object uses is no obstacle.
+    let types: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.types().any(|t| t.oid == *o)).collect();
+    let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
+    let mut blockers = Vec::new();
+    let mut cascaded = Vec::new();
+    if !cascade {
+        blockers = crate::typeddl::outside_dependents(txn.catalog(), &types);
+    }
+    if blockers.is_empty() {
+        crate::typeddl::drop_together(txn, types.clone(), &mut cascaded, env, state)?;
+        for schema in &schemas {
+            let members = crate::ddl::schema_members(txn.catalog(), schema);
+            if cascade {
+                crate::ddl::drop_schema_contents(txn, schema);
+                cascaded.extend(members);
+            } else {
+                blockers.extend(members.iter().map(|m| format!("{m} depends on schema {schema}")));
+            }
+            txn.catalog_mut().drop_schema(schema);
+        }
+    }
+    if !blockers.is_empty() {
+        // The error names the object only when there is no other to drop.
+        let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
+            + schemas.len()
+            + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
+        let (what, name) = match (types.first(), schemas.first()) {
+            (Some(t), _) => ("type", pgmem_types::Type::from_oid(*t).map(|t| t.name()).unwrap_or_default()),
+            (None, s) => ("schema", s.copied().unwrap_or_default().to_owned()),
+        };
+        let mut e = crate::ddl::dependents_error(what, &name, blockers.join("\n"));
+        if owned > 1 {
             "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
         }
-        e
-    };
-    let mut drop = |object_type, names: Vec<ir::ObjectName>, txn: &mut Txn| -> SqlResult<()> {
-        for name in names {
-            let d = ir::Drop { object_type, if_exists: true, names: vec![name], cascade, concurrently: false };
-            let dropped = match object_type {
-                ir::ObjectType::Schema => crate::ddl::drop_schemas(&d, txn),
-                _ => crate::typeddl::drop_types(&d, txn, env, state),
-            }
-            .map_err(several)?;
-            notices.extend(dropped.notices.into_iter().filter(|n| n.message.starts_with("drop cascades")));
-        }
-        Ok(())
-    };
-    let types = catalog.types().filter(|t| catalog.owner(t.oid).is_some_and(|o| roles.iter().any(|r| r == o)));
-    drop(ir::ObjectType::Type, types.map(|t| ir::ObjectName(vec![t.schema.clone(), t.name.clone()])).collect(), txn)?;
-    let schemas = catalog.schemas().filter(|s| roles.contains(&s.owner));
-    drop(ir::ObjectType::Schema, schemas.map(|s| ir::ObjectName(vec![s.name.clone()])).collect(), txn)?;
+        return Err(e);
+    }
+    let notices = if cascaded.is_empty() { Vec::new() } else { vec![crate::ddl::cascade_notice(&cascaded)] };
     Ok(QueryResult { tag: "DROP OWNED".into(), notices, ..Default::default() })
 }
 

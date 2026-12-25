@@ -22,6 +22,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - An object belongs to the role that created it in every session. A role that logged in itself counted as the owner of everything the superuser had made; it now needs a grant, as in PostgreSQL. This includes objects made in a `DO` block or function, and sequences `ALTER TABLE` makes.
   - The elements of `CREATE SCHEMA ... AUTHORIZATION role` are created by that role, and find names on the search path after the new schema.
   - `DROP OWNED` and `REASSIGN OWNED` refuse the superuser's and predefined roles (2BP01).
+  - `DROP OWNED` drops a role's types and schemas together, so types that use each other do not block it, and its error lists everything that does.
+  - `pg_get_userbyid` knows created and predefined roles; psql's `\dt` showed `unknown (OID=...)` as their tables' owner.
 - The `aclitem` type exists: `relacl` and the other ACL columns are `aclitem[]` instead of `text[]`, with its input, `=`, `@>`, `aclexplode`, `acldefault`, `makeaclitem`, `aclcontains` and `pg_get_acl` (#201). As in PostgreSQL it has no binary format, so a driver that asks for binary results needs a cast to text.
 - `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
 - `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.

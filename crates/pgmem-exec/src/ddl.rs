@@ -1316,7 +1316,7 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
 
 /// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
 /// creation (OID) order. Postgres names procedures "function" here too.
-fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
+pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
     // Partitions are dropped with their parent, so they are not listed.
     for t in cat.tables().filter(|t| t.schema == schema && cat.partition_of(t.oid).is_none()) {

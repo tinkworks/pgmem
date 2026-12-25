@@ -497,8 +497,10 @@ impl Catalog {
         }
     }
 
-    /// Objects other than schemas owned by `role`, by OID.
+    /// Objects other than schemas owned by `role`, by OID. A multirange type is not one of its
+    /// own: it goes with its range type.
     pub fn owned_by(&self, role: &str) -> Vec<Oid> {
-        self.owners.iter().filter(|(_, o)| *o == role).map(|(k, _)| *k).collect()
+        let multirange = |oid: Oid| matches!(self.type_by_oid(oid).map(|t| &t.kind), Some(crate::TypeDefKind::Multirange { .. }));
+        self.owners.iter().filter(|(k, o)| *o == role && !multirange(**k)).map(|(k, _)| *k).collect()
     }
 }

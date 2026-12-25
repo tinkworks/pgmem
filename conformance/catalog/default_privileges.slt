@@ -373,3 +373,135 @@ count:int8
 
 statement ok
 DROP ROLE slt_dp_a, slt_dp_b, slt_dp_c
+
+# DROP OWNED takes a role's types together, with range types and types that use each other.
+
+statement ok
+CREATE ROLE slt_do_a
+
+statement ok
+CREATE SCHEMA slt_do
+
+statement ok
+GRANT ALL ON SCHEMA slt_do TO slt_do_a
+
+statement ok
+SET ROLE slt_do_a
+
+statement ok
+CREATE TYPE slt_do.floatrange AS RANGE (subtype = float8)
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE TABLE slt_do.ext (a slt_do.floatrange)
+
+statement error 2BP01 cannot drop type slt_do.floatrange because other objects depend on it
+DROP OWNED BY slt_do_a
+
+statement ok
+DROP TABLE slt_do.ext
+
+statement ok
+DROP OWNED BY slt_do_a
+
+query
+SELECT count(*) FROM pg_type WHERE typnamespace = 'slt_do'::regnamespace
+----
+count:int8
+0
+
+statement ok
+GRANT ALL ON SCHEMA slt_do TO slt_do_a
+
+statement ok
+SET ROLE slt_do_a
+
+statement ok
+CREATE TYPE slt_do.mood AS ENUM ('a')
+
+statement ok
+CREATE TYPE slt_do.person AS (m slt_do.mood)
+
+statement ok
+CREATE DOMAIN slt_do.happy AS slt_do.mood
+
+statement ok
+CREATE TYPE slt_do.moodrange AS RANGE (subtype = slt_do.mood)
+
+statement ok
+CREATE TABLE slt_do.own (p slt_do.person[])
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE TABLE slt_do.ext (p slt_do.person, h slt_do.happy, k int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP OWNED BY slt_do_a
+
+statement ok
+DROP TABLE slt_do.ext
+
+statement ok
+DROP OWNED BY slt_do_a
+
+query
+SELECT count(*) FROM pg_type WHERE typnamespace = 'slt_do'::regnamespace
+----
+count:int8
+0
+
+statement ok
+GRANT ALL ON SCHEMA slt_do TO slt_do_a
+
+statement ok
+SET ROLE slt_do_a
+
+statement ok
+CREATE TYPE slt_do.mood AS ENUM ('a')
+
+statement ok
+CREATE TYPE slt_do.person AS (m slt_do.mood)
+
+statement ok
+CREATE TEMP TABLE slt_do_t (a int)
+
+statement ok
+CREATE TABLE slt_do.slt_do_t (a int)
+
+statement ok
+RESET ROLE
+
+query
+SELECT pg_get_userbyid(relowner), relnamespace = 'slt_do'::regnamespace FROM pg_class WHERE relname = 'slt_do_t' ORDER BY 2
+----
+pg_get_userbyid:name | ?column?:bool
+slt_do_a | f
+slt_do_a | t
+
+statement ok
+CREATE TABLE slt_do.ext (p slt_do.person, k int)
+
+statement ok
+DROP OWNED BY slt_do_a CASCADE
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'slt_do.ext'::regclass AND attnum > 0 AND NOT attisdropped
+----
+attname:name
+k
+
+query
+SELECT pg_get_userbyid(6171), pg_get_userbyid(999999), pg_get_userbyid(0)
+----
+pg_get_userbyid:name | pg_get_userbyid:name | pg_get_userbyid:name
+pg_database_owner | unknown (OID=999999) | unknown (OID=0)
+
+statement ok
+DROP SCHEMA slt_do CASCADE
+
+statement ok
+DROP ROLE slt_do_a

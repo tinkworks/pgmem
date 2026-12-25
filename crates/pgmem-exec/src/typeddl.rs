@@ -928,12 +928,59 @@ pub(crate) fn drop_one(
     Ok(())
 }
 
+/// Whether `dep` is one of `types`, or a part of one.
+fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
+    matches!(dep, Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if types.contains(oid))
+}
+
+/// The DETAIL lines for the objects outside `types` that keep the types from being dropped
+/// together (`DROP OWNED`).
+pub(crate) fn outside_dependents(cat: &Catalog, types: &[Oid]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for def in types.iter().filter_map(|o| cat.type_by_oid(*o)) {
+        dependent_lines_outside(cat, def.oid, &display(def.oid, &def.name), &[], types, &mut lines);
+    }
+    lines
+}
+
+/// Drops `types` and what depends on them; `dropped` collects only the objects that are not
+/// among them. A type goes after the types of the list that use it.
+pub(crate) fn drop_together(
+    txn: &mut Txn,
+    mut types: Vec<Oid>,
+    dropped: &mut Vec<String>,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let mut groups: Vec<(Oid, Vec<String>)> = types.iter().map(|o| (*o, Vec::new())).collect();
+    while !types.is_empty() {
+        let unused = types.iter().position(|o| !dependents(txn.catalog(), *o).iter().any(|(d, _)| is_part_of(d, &types)));
+        let oid = types.remove(unused.unwrap_or(0));
+        // A dependent's cascade may have taken it already.
+        if let Some(def) = txn.catalog().type_by_oid(oid).cloned() {
+            let mut lines = Vec::new();
+            drop_one(txn, &def, true, &mut lines, env, state)?;
+            if let Some((_, group)) = groups.iter_mut().find(|(o, _)| *o == oid) {
+                *group = lines;
+            }
+        }
+    }
+    // The notice lists them in the order of `types`, not in the order they went.
+    dropped.extend(groups.into_iter().flat_map(|(_, lines)| lines));
+    Ok(())
+}
+
 /// The DETAIL lines of `DROP` refused because of the objects depending on type `oid` (named
 /// `name`): depth first through types over it, as `reportDependentObjects` lists them.
 /// Columns of the tables in `dropping` (dropped by the same statement) are left out.
 pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], out: &mut Vec<String>) {
+    dependent_lines_outside(cat, oid, name, dropping, &[], out);
+}
+
+/// [`dependent_lines`] without the types in `types` and their parts.
+fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
     for (dep, via) in dependents(cat, oid) {
-        if matches!(&dep, Dependent::Column { table, .. } if dropping.contains(table)) {
+        if is_part_of(&dep, types) || matches!(&dep, Dependent::Column { table, .. } if dropping.contains(table)) {
             continue;
         }
         let target = match via {
@@ -943,7 +990,7 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
         };
         out.push(format!("{} depends on {target}", dep.describe()));
         if let Dependent::Type { name: over, oid } = &dep {
-            dependent_lines(cat, *oid, &display(*oid, &over.name), dropping, out);
+            dependent_lines_outside(cat, *oid, &display(*oid, &over.name), dropping, types, out);
         }
     }
 }

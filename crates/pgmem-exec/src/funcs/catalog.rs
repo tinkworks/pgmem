@@ -581,11 +581,8 @@ fn col_description_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 
 fn userbyid_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
-    let name = match o {
-        10 => ctx.env.user.clone(),
-        6171 => "pg_database_owner".to_owned(),
-        _ => format!("unknown (OID={o})"),
-    };
+    let bootstrap = (o == 10).then(|| ctx.env.user.clone());
+    let name = crate::acl::role_by_oid(ctx, o).or(bootstrap).unwrap_or_else(|| format!("unknown (OID={o})"));
     Ok(Value::Text(name))
 }
 

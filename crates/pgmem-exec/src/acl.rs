@@ -22,15 +22,17 @@ fn role_oid(ctx: &EvalCtx, name: &str) -> Option<u32> {
 
 /// A role's name by OID: PUBLIC for 0, the number of one that does not exist.
 fn role_name(ctx: &EvalCtx, oid: u32) -> String {
+    if oid == 0 { String::new() } else { role_by_oid(ctx, oid).unwrap_or_else(|| oid.to_string()) }
+}
+
+/// The session user, created or predefined role with this OID.
+pub fn role_by_oid(ctx: &EvalCtx, oid: u32) -> Option<String> {
     let user = &ctx.env.user;
-    if oid == 0 {
-        return String::new();
-    }
     if role_oid(ctx, user) == Some(oid) {
-        return user.clone();
+        return Some(user.clone());
     }
     let created = ctx.txn.catalog().roles().find(|r| r.oid == oid).map(|r| r.name.clone());
-    created.or_else(|| crate::catalog_views::predefined_role_name(oid).map(str::to_owned)).unwrap_or_else(|| oid.to_string())
+    created.or_else(|| crate::catalog_views::predefined_role_name(oid).map(str::to_owned))
 }
 
 /// An `aclitem` (or an array of them) just read from text: its roles must exist, and the
