@@ -20,6 +20,7 @@
 use super::{constant, key_value};
 use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
 use pgmem_ir::{AnyAllRight, Expr, Literal, UnaryOp};
+use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
 use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
 use std::cmp::Ordering;
 
@@ -92,7 +93,8 @@ struct Hit {
     default: bool,
 }
 
-/// A value a comparison is made with: known (of the key's type), NULL, or not known before the
+/// A value a comparison is made with: known (of the key's type, or a timestamp for a date key
+/// compared with a list or an array of them), NULL, or not known before the
 /// statement runs.
 pub(super) enum Operand {
     Value(Value),
@@ -135,7 +137,27 @@ pub(super) fn names(e: &Expr, qualifier: &str, col: &ColumnDef) -> bool {
 }
 
 pub(super) fn cmp(a: &Value, b: &Value) -> Ordering {
-    compare_values(a, b).unwrap_or(Ordering::Equal)
+    match (a, b) {
+        (Value::Date(d), Value::Timestamp(t)) => date_cmp_timestamp(*d, *t),
+        (Value::Timestamp(t), Value::Date(d)) => date_cmp_timestamp(*d, *t).reverse(),
+        _ => compare_values(a, b).unwrap_or(Ordering::Equal),
+    }
+}
+
+/// `date_cmp_timestamp_internal`: a date is its midnight, also one past the last timestamp,
+/// which is still below infinity.
+fn date_cmp_timestamp(d: i32, t: i64) -> Ordering {
+    let midnight = match d {
+        DATE_INFINITY => i128::MAX,
+        DATE_NEG_INFINITY => i128::MIN,
+        d => i128::from(d) * i128::from(USECS_PER_DAY),
+    };
+    let t = match t {
+        TS_INFINITY => i128::MAX,
+        TS_NEG_INFINITY => i128::MIN,
+        t => i128::from(t),
+    };
+    midnight.cmp(&t)
 }
 
 /// The cells of range partitions with one key column; None for several.
@@ -329,7 +351,7 @@ impl<'a> Level<'a> {
             },
             Expr::InList { expr, list, negated } if self.is_key(expr) => {
                 let not_in = *negated != neg;
-                let operands = list.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?;
+                let operands = self.fold.list(self.col, list)?;
                 match operands.as_slice() {
                     // `k IN (x)` is `k = x` (`transformAExprIn`).
                     [one] => self.compare(if not_in { Op::Ne } else { Op::Eq }, one),
@@ -342,7 +364,7 @@ impl<'a> Level<'a> {
                 // `NOT (k op ANY (a))` is `k negator ALL (a)`.
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let operands = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) => self.fold.elements(self.col, items)?,
                     // An unknown-typed literal takes the array type of the key.
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
@@ -444,8 +466,12 @@ impl<'a> Level<'a> {
     }
 
     /// `key op ANY / ALL (operands)`: NULL elements are skipped for ANY and make ALL reach
-    /// nothing; no element left reaches every partition (`match_clause_to_partition_key`).
+    /// nothing; no element left reaches every partition (`match_clause_to_partition_key`), nor
+    /// does `<>` on a range level prune, whatever the elements.
     fn any(&self, op: Op, operands: Vec<Operand>, all: bool) -> Option<Hit> {
+        if op == Op::Ne && matches!(self.cells, Cells::Range { .. }) {
+            return None;
+        }
         let mut hits = Vec::new();
         for o in operands {
             match o {
@@ -565,6 +591,139 @@ impl Fold<'_> {
         })
     }
 
+    /// The values `col IN (items)` compares key column `col` with. A list of several takes the
+    /// type it shares with the key (`transformAExprIn`), as which its untyped literals are read.
+    /// Beside a timestamptz the operator depends on the time zone, so the planner prunes by none
+    /// of the elements, NULL ones included. Beside a timestamp a date key is compared as one.
+    pub(super) fn list(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let key = col.ty.base();
+        // Every element is folded, also when none prunes, for its errors.
+        let operands = items.iter().map(|e| self.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
+        if items.len() < 2 || !matches!(key, Type::Date | Type::Timestamp | Type::Timestamptz) {
+            return Ok(operands);
+        }
+        if self.stable_element(items, Some(&key))? {
+            return Ok(items.iter().map(|_| Operand::Unknown).collect());
+        }
+        if key == Type::Timestamptz {
+            return Ok(operands);
+        }
+        let mut timestamps = false;
+        for e in items.iter().filter(|e| !matches!(e, Expr::Literal(_))) {
+            let unknown = match self.time_type_of(e)? {
+                Some(Type::Timestamptz) => true,
+                Some(Type::Timestamp) => {
+                    timestamps = true;
+                    false
+                }
+                Some(_) => false,
+                // A NULL whose type is not known here may be of a wider one.
+                None => matches!(self.scalar(e)?, Some(Value::Null)),
+            };
+            if unknown {
+                return Ok(items.iter().map(|_| Operand::Unknown).collect());
+            }
+        }
+        if timestamps && key == Type::Date { items.iter().map(|e| self.as_timestamp(e)).collect() } else { Ok(operands) }
+    }
+
+    /// Whether an element of a list or an array of type `ty` depends on settings: a stable cast,
+    /// or a date or timestamp made a timestamptz. The array is no constant then, so none of its
+    /// elements prunes, NULL ones and those under ALL included.
+    fn stable_element(&self, items: &[Expr], ty: Option<&Type>) -> SqlResult<bool> {
+        for e in items {
+            let stable = match self.scalar(e)? {
+                None => matches!(e, Expr::Cast { expr, ty } if self.stable_cast(expr, ty)),
+                Some(Value::Date(_) | Value::Timestamp(_)) => ty == Some(&Type::Timestamptz),
+                Some(_) => false,
+            };
+            if stable {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// An element of a list or an array of timestamps, for a date key. A date stays one: it
+    /// compares as its midnight ([`cmp`]).
+    fn as_timestamp(&self, e: &Expr) -> SqlResult<Operand> {
+        if matches!(e, Expr::Literal(Literal::String(_))) {
+            return Ok(super::constant_as(&Type::Timestamp, e).map_or(Operand::Unknown, Operand::Value));
+        }
+        Ok(match self.scalar(e)? {
+            Some(Value::Null) => Operand::Null,
+            Some(v @ (Value::Date(_) | Value::Timestamp(_))) => Operand::Value(v),
+            _ => Operand::Unknown,
+        })
+    }
+
+    /// The values `ARRAY[items]` compares key column `col` with. The array has one type, which
+    /// its untyped literals are read as and which picks the operator: beside a date, also
+    /// `NULL::date`, `'2024-01-01 13:00'` is a date, whatever the type of the key.
+    pub(super) fn elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let key = col.ty.base();
+        if !matches!(key, Type::Date | Type::Timestamp | Type::Timestamptz) {
+            return items.iter().map(|e| self.operand(col, e)).collect();
+        }
+        let ty = self.time_type(items)?;
+        if self.stable_element(items, ty.as_ref())? {
+            return Ok(items.iter().map(|_| Operand::Unknown).collect());
+        }
+        // The operators between timestamptz and the other two depend on the time zone, so the
+        // planner prunes by none of the elements, NULL ones included.
+        if ty.as_ref().is_some_and(|ty| (*ty == Type::Timestamptz) != (key == Type::Timestamptz)) {
+            return Ok(items.iter().map(|_| Operand::Unknown).collect());
+        }
+        if key == Type::Date && ty == Some(Type::Timestamp) {
+            return items.iter().map(|e| self.as_timestamp(e)).collect();
+        }
+        items
+            .iter()
+            .map(|e| match (e, &ty) {
+                (Expr::Literal(Literal::String(_)), Some(ty)) => {
+                    Ok(super::constant_as(ty, e).map_or(Operand::Unknown, |v| Self::typed(col, v)))
+                }
+                (Expr::Literal(Literal::String(_)), None) => Ok(Operand::Unknown),
+                _ => self.operand(col, e),
+            })
+            .collect()
+    }
+
+    /// The type of `ARRAY[items]` when it is a date or time one (`select_common_type`):
+    /// timestamptz when an element is one, else timestamp, else date. Untyped literals do not
+    /// count. None when it is another type or an element does not tell (a parameter bound to
+    /// NULL).
+    pub(super) fn time_type(&self, items: &[Expr]) -> SqlResult<Option<Type>> {
+        let mut common = None;
+        for e in items {
+            if matches!(e, Expr::Literal(Literal::String(_) | Literal::Null)) {
+                continue;
+            }
+            common = match (self.time_type_of(e)?, common) {
+                (Some(Type::Timestamptz), _) | (Some(Type::Date | Type::Timestamp), Some(Type::Timestamptz)) => Some(Type::Timestamptz),
+                (Some(Type::Timestamp), _) | (Some(Type::Date), Some(Type::Timestamp)) => Some(Type::Timestamp),
+                (Some(Type::Date), _) => Some(Type::Date),
+                _ => return Ok(None),
+            };
+        }
+        Ok(common)
+    }
+
+    /// The type of `e`: that of a cast, or of a value when it is a date or time one.
+    fn time_type_of(&self, e: &Expr) -> SqlResult<Option<Type>> {
+        Ok(match e {
+            Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => {
+                crate::bind::resolve_type_name(self.catalog, ty).ok().map(|(t, _)| t.base())
+            }
+            e => match self.scalar(e)? {
+                Some(Value::Date(_)) => Some(Type::Date),
+                Some(Value::Timestamp(_)) => Some(Type::Timestamp),
+                Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
+                _ => None,
+            },
+        })
+    }
+
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
         if v.is_null() {
             return Operand::Null;
@@ -592,18 +751,9 @@ impl Fold<'_> {
                 }
                 Some(Value::Array(values))
             }
-            Expr::Cast { expr, ty } => {
-                let Some(v) = self.scalar(expr)? else { return Ok(None) };
-                let Ok((target, typmod)) = crate::bind::resolve_type_name(self.catalog, ty) else { return Ok(None) };
-                let base = match &target {
-                    Type::Array(t) => &**t,
-                    t => t,
-                };
-                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date) {
-                    return Ok(None);
-                }
-                if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }
-            }
+            // `date '2024-01-01'` is the cast of the string.
+            Expr::TypedString { ty, value } => self.cast(&Expr::Literal(Literal::String(value.clone())), ty)?,
+            Expr::Cast { expr, ty } => self.cast(expr, ty)?,
             Expr::Unary { op: UnaryOp::Minus, expr } => match self.scalar(expr)? {
                 Some(Value::Null) => Some(Value::Null),
                 Some(v) => arith('-', &int_zero(&v), &v)?,
@@ -619,6 +769,63 @@ impl Fold<'_> {
             }
             _ => None,
         })
+    }
+
+    /// The value of `expr` cast to `ty`, a type [`Fold::scalar`] takes.
+    fn cast(&self, expr: &Expr, ty: &pgmem_ir::TypeName) -> SqlResult<Option<Value>> {
+        let Some(v) = self.scalar(expr)? else { return Ok(None) };
+        let Ok((target, typmod)) = crate::bind::resolve_type_name(self.catalog, ty) else { return Ok(None) };
+        let base = match &target {
+            Type::Array(t) => &**t,
+            t => t,
+        };
+        let folds = match base {
+            Type::Int2 | Type::Int4 | Type::Int8 => true,
+            Type::Text | Type::Varchar => !holds_time(&v),
+            Type::Date | Type::Timestamp | Type::Timestamptz => v.is_null() || folds_to_time(expr, &v, base),
+            _ => false,
+        };
+        if !folds {
+            return Ok(None);
+        }
+        if v.is_null() { Ok(Some(Value::Null)) } else { crate::cast::cast_value(v, &target, typmod).map(Some) }
+    }
+
+    /// Whether `expr::ty`, which [`Fold::scalar`] does not take, is a cast of a value it takes that
+    /// depends on settings. A cast to another type may be one the planner folds.
+    pub(super) fn stable_cast(&self, expr: &Expr, ty: &pgmem_ir::TypeName) -> bool {
+        let Ok((target, _)) = crate::bind::resolve_type_name(self.catalog, ty) else { return false };
+        let base = match &target {
+            Type::Array(t) => &**t,
+            t => t,
+        };
+        matches!(base, Type::Text | Type::Varchar | Type::Date | Type::Timestamp | Type::Timestamptz)
+            && matches!(self.scalar(expr), Ok(Some(_)))
+    }
+}
+
+/// Whether the planner folds the cast of `e`, whose value is `v`, to `ty`, a date or timestamp
+/// type: an untyped literal (or an array of them) is read as one when the statement is parsed,
+/// and the casts between date and timestamp are immutable. A cast from text, or from or to
+/// timestamptz, depends on settings, so it is only stable.
+fn folds_to_time(e: &Expr, v: &Value, ty: &Type) -> bool {
+    match (e, v) {
+        (Expr::Literal(Literal::String(_)), _) => true,
+        (Expr::Array(items), Value::Array(values)) => items.iter().zip(values).all(|(e, v)| v.is_null() || folds_to_time(e, v, ty)),
+        (_, Value::Timestamp(_) | Value::Date(_)) => *ty != Type::Timestamptz,
+        (_, Value::Timestamptz(_)) => *ty == Type::Timestamptz,
+        (_, Value::Array(values)) => values.iter().all(|v| v.is_null() || folds_to_time(&Expr::Param(0), v, ty)),
+        _ => false,
+    }
+}
+
+/// Whether `v` is a date or timestamp or an array with one: its text depends on `DateStyle`, so
+/// the planner does not fold the cast to text.
+fn holds_time(v: &Value) -> bool {
+    match v {
+        Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => true,
+        Value::Array(items) | Value::BoundedArray(_, items) => items.iter().any(holds_time),
+        _ => false,
     }
 }
 

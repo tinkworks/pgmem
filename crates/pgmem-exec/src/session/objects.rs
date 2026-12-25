@@ -871,6 +871,7 @@ impl Session {
             values,
             generic: prepared && is("plan_cache_mode", "force_generic_plan"),
             pruning: !is("enable_partition_pruning", "off"),
+            seqscan: !is("enable_seqscan", "off"),
         };
         crate::deparse::guarded(|| Plan::of(&self.next_catalog().0, stmt, &cx))
     }

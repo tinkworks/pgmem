@@ -19,7 +19,9 @@
 //! row of it can satisfy the conditions (`partition_pruning_oracle` checks this on generated
 //! clauses). Everything else reaches every partition: functions other than integer `+`, `-`,
 //! `*` and casts, subqueries, expression keys, and a value that is not an integer for an
-//! integer key, a string for a text key or a date for a date key.
+//! integer key, a string for a text key, a date for a date key, a timestamp or date for a
+//! timestamp key or a timestamptz for a timestamptz key (its comparison with the other two
+//! depends on the time zone, so the planner does not fold it).
 
 mod joins;
 mod multi;
@@ -42,6 +44,15 @@ pub(crate) struct PruneHint {
     selection: Expr,
 }
 
+/// The parameters of a statement as the planner has them.
+#[derive(Clone, Copy)]
+pub(crate) struct Params<'a> {
+    /// The values bound for this execution (empty: none, or a generic plan).
+    pub values: &'a [Value],
+    /// Their types, declared by the client or inferred: a NULL has no other trace of its type.
+    pub types: &'a [Type],
+}
+
 impl PruneHint {
     /// The hint of the WHERE clause `selection`.
     pub(crate) fn new(qualifier: &str, selection: &Expr) -> Option<PruneHint> {
@@ -50,9 +61,8 @@ impl PruneHint {
 
     /// The hints of the tables a FROM list reads, with its WHERE clause `selection`, as
     /// PostgreSQL's planner gathers each one's `baserestrictinfo` (`joins`).
-    /// `params`: the values bound for this execution (empty: none, or a generic plan).
-    pub(crate) fn for_from(catalog: &Catalog, from: &[ir::TableRef], selection: Option<&Expr>, params: &[Value]) -> Vec<PruneHint> {
-        joins::for_from(from, selection, None, &|n| columns_of(catalog, n), params)
+    pub(crate) fn for_from(catalog: &Catalog, from: &[ir::TableRef], selection: Option<&Expr>, params: Params) -> Vec<PruneHint> {
+        joins::for_from(from, selection, None, &|n| columns_of(catalog, n), catalog, params)
     }
 
     /// Whether the hint is for the relation read as `qualifier`.
@@ -83,7 +93,8 @@ fn integer(v: &Value) -> Option<i64> {
 /// A value compared with the key as a value of the key's type: an integer of any width for
 /// an integer key (PostgreSQL's `integer_ops` compare across widths; a value out of the key's
 /// range prunes nothing), an integer or numeric for a numeric key (the integer is cast to
-/// numeric), a string for a text key, a date for a date key. A domain key is its base type:
+/// numeric), a string for a text key, a date for a date key, a timestamp or a date (its
+/// midnight) for a timestamp key, a timestamptz for a timestamptz key. A domain key is its base type:
 /// the comparison relabels the column, and pruning looks through that (`RelabelType`).
 fn key_value(col: &pgmem_catalog::ColumnDef, v: Value) -> Option<Value> {
     match (&col.ty.base(), &v) {
@@ -100,7 +111,8 @@ fn value_as(ty: &Type, v: Value) -> Option<Value> {
         (Type::Int8, _) => integer(&v).map(Value::Int8),
         (Type::Numeric, Value::Numeric(_)) => Some(v),
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
-        (Type::Date, Value::Date(_)) => Some(v),
+        (Type::Date, Value::Date(_)) | (Type::Timestamp, Value::Timestamp(_)) | (Type::Timestamptz, Value::Timestamptz(_)) => Some(v),
+        (Type::Timestamp, Value::Date(_)) => crate::cast::cast_value(v, ty, -1).ok(),
         _ => None,
     }
 }
@@ -135,6 +147,8 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
             pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
         }
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
+        (Type::Timestamp, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamp(s).ok().map(Value::Timestamp),
+        (Type::Timestamptz, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_timestamptz(s).ok().map(Value::Timestamptz),
         _ => None,
     }
 }
@@ -328,12 +342,12 @@ pub(crate) fn dml_hints(
     alias: Option<&str>,
     from: &[ir::TableRef],
     selection: Option<&Expr>,
-    params: &[Value],
+    params: Params,
 ) -> (Option<PruneHint>, Vec<PruneHint>) {
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
     let target = ir::TableRef::Table { name: table.clone(), alias, only: false };
-    let mut hints = joins::for_from(from, selection, Some(&target), &|n| columns_of(catalog, n), params);
+    let mut hints = joins::for_from(from, selection, Some(&target), &|n| columns_of(catalog, n), catalog, params);
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));
     (own, hints)
 }

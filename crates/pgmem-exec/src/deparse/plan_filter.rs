@@ -136,9 +136,14 @@ impl Quals {
         matches!(self, Quals::All(quals) if quals.iter().any(|q| matches!(q.0, Node::Or(_))))
     }
 
-    /// Whether the integer constants of the conditions on the integer column are values of
-    /// its type.
+    /// Whether the constants compared with the column are ones pruning takes: integers that
+    /// are values of an integer column's type; for a date or timestamp column, values of its
+    /// type (or a date, for a timestamp). PostgreSQL compares the date and time types with
+    /// each other, and prunes by that when it plans, or when the plan starts.
     pub(crate) fn fit(&self, column: &str, ty: &Type) -> bool {
+        if matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz) {
+            return matches!(self, Quals::All(quals) if quals.iter().all(|q| same_time_type(&q.0, column, ty)));
+        }
         fn fits(n: &Node, ty: &Type) -> bool {
             let all = |items: &[Node]| items.iter().all(|n| fits(n, ty));
             match n {
@@ -167,6 +172,19 @@ impl Quals {
             }
         }
         matches!(self, Quals::All(quals) if quals.iter().any(|q| found(&q.0)))
+    }
+}
+
+/// Whether what `n` compares the date or timestamp `column` with is of its type `ty`.
+fn same_time_type(n: &Node, column: &str, ty: &Type) -> bool {
+    let is_column = |n: &Node| matches!(n, Node::Var { name, .. } if name == column);
+    let same = |other: &Type| other == ty || (ty, other) == (&Type::Timestamp, &Type::Date);
+    match n {
+        Node::Op { left: Some(l), right: r, .. } => (!is_column(l) || same(&r.ty())) && (!is_column(r) || same(&l.ty())),
+        Node::ScalarArrayOp { left, right, .. } => !is_column(left) || matches!(right.ty(), Type::Array(e) if same(&e)),
+        Node::And(items) | Node::Or(items) => items.iter().all(|n| same_time_type(n, column, ty)),
+        Node::Not(n) => same_time_type(n, column, ty),
+        _ => true,
     }
 }
 

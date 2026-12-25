@@ -13,7 +13,7 @@
 use super::steps::{Fold, Op, Operand, cmp, flatten, names};
 use pgmem_catalog::{ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
 use pgmem_ir::{AnyAllRight, Expr, Literal};
-use pgmem_types::{SqlResult, Value};
+use pgmem_types::{SqlResult, Type, Value};
 use std::cmp::Ordering;
 
 /// What a step reaches: bound offsets (range: into the sorted bounds, each the upper bound of
@@ -433,6 +433,9 @@ impl<'a> Multi<'a> {
                     (None, Some(i)) => (i, left, op.commuted()),
                     _ => return Ok(Synth::Nothing),
                 };
+                if self.no_hash_operator(i, std::slice::from_ref(other))? {
+                    return Ok(Synth::Nothing);
+                }
                 Synth::Compare(i, op, self.fold.operand(self.keys[i], other)?)
             }
             Expr::IsNull { expr, negated } => match self.key_of(expr) {
@@ -442,7 +445,12 @@ impl<'a> Multi<'a> {
             Expr::InList { expr, list, negated } => {
                 let Some(i) = self.key_of(expr) else { return Ok(Synth::Nothing) };
                 let not_in = *negated != neg;
-                let operands = list.iter().map(|e| self.fold.operand(self.keys[i], e)).collect::<SqlResult<Vec<_>>>()?;
+                // `k IN (x)` is `k = x`; a longer list is cast to the type it shares with the key.
+                let no_operator = if list.len() == 1 { self.no_hash_operator(i, list)? } else { self.date_as_timestamp(i, list)? };
+                if no_operator {
+                    return Ok(Synth::Nothing);
+                }
+                let operands = self.fold.list(self.keys[i], list)?;
                 match (operands.len(), not_in) {
                     (1, _) => {
                         let o = operands.into_iter().next().unwrap_or(Operand::Unknown);
@@ -457,8 +465,12 @@ impl<'a> Multi<'a> {
                 let Some(op) = Op::parse(op) else { return Ok(Synth::Nothing) };
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let col = self.keys[i];
+                let elements = if let Expr::Array(items) = &**array { items.as_slice() } else { std::slice::from_ref(&**array) };
+                if self.no_hash_operator(i, elements)? || self.date_as_timestamp(i, elements)? {
+                    return Ok(Synth::Nothing);
+                }
                 let operands: Vec<Operand> = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) => self.fold.elements(col, items)?,
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
                         flatten(&pgmem_types::text::parse_array(s, &col.ty.base())?, &mut flat);
@@ -475,6 +487,10 @@ impl<'a> Multi<'a> {
                         Some(_) => return Ok(Synth::Nothing),
                     },
                 };
+                // An operator the strategy does not prune by, before its NULL elements count.
+                if op == Op::Ne || op != Op::Eq && matches!(self.info, Info::Hash(_)) {
+                    return Ok(Synth::Nothing);
+                }
                 any(i, op, operands, all)
             }
             Expr::Between { expr, low, high, negated, symmetric } => {
@@ -494,6 +510,37 @@ impl<'a> Multi<'a> {
             Expr::And(..) | Expr::Or(..) | Expr::Not(..) => Synth::Expr((e, neg)),
             _ => Synth::Nothing,
         })
+    }
+
+    /// Whether hash key `i`, a date, is compared with the elements of a list or an array as
+    /// timestamps, whose `=` with a date prunes no hash level either.
+    fn date_as_timestamp(&self, i: usize, items: &[Expr]) -> SqlResult<bool> {
+        Ok(matches!(self.info, Info::Hash(_))
+            && self.keys[i].ty.base() == Type::Date
+            && self.fold.time_type(items)? == Some(Type::Timestamp))
+    }
+
+    /// Whether hash key `i`, a timestamp, is compared with a date (`with`: the value, or the
+    /// elements of an array, which are timestamps when one is): that `=` is in the btree
+    /// operator family only, so it prunes no hash level.
+    fn no_hash_operator(&self, i: usize, with: &[Expr]) -> SqlResult<bool> {
+        if !matches!(self.info, Info::Hash(_)) || self.keys[i].ty.base() != Type::Timestamp {
+            return Ok(false);
+        }
+        let mut dates = self.fold.time_type(with)? == Some(Type::Date);
+        for e in with {
+            match self.fold.scalar(e)? {
+                Some(Value::Timestamp(_)) => return Ok(false),
+                Some(Value::Date(_)) => dates = true,
+                Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
+                    let mut flat = Vec::new();
+                    flatten(&items, &mut flat);
+                    dates |= flat.iter().any(|v| matches!(v, Value::Date(_)));
+                }
+                _ => {}
+            }
+        }
+        Ok(dates)
     }
 
     /// The steps of one ANDed list, intersected (None: no step, every partition).
