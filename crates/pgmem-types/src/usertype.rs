@@ -98,6 +98,8 @@ pub struct Registry {
     /// Enum labels the running transaction added that it may not use yet (Postgres'
     /// `uncommitted_enum_values`, see [`check_safe_enum_use`]).
     uncommitted_enum_values: HashSet<u32>,
+    /// Row type OID → the row types of the table's direct parents (inheritance, partitions).
+    row_parents: HashMap<u32, Vec<u32>>,
 }
 
 impl Registry {
@@ -117,6 +119,20 @@ impl Registry {
     pub fn with_uncommitted_enum_values(mut self, labels: impl IntoIterator<Item = u32>) -> Registry {
         self.uncommitted_enum_values.extend(labels);
         self
+    }
+
+    /// Records (child, parent) row type pairs, for [`inherits_from`].
+    #[must_use]
+    pub fn with_row_parents(mut self, links: impl IntoIterator<Item = (u32, u32)>) -> Registry {
+        for (child, parent) in links {
+            self.row_parents.entry(child).or_default().push(parent);
+        }
+        self
+    }
+
+    fn inherits_from(&self, child: u32, parent: u32) -> bool {
+        let direct = self.row_parents.get(&child).map_or(&[][..], Vec::as_slice);
+        direct.iter().any(|p| *p == parent || self.inherits_from(*p, parent))
     }
 
     pub fn get(&self, oid: u32) -> Option<&Arc<UserType>> {
@@ -139,6 +155,12 @@ pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
         return blessed(oid);
     }
     crate::context::with_types(|r| r.get(oid).cloned())
+}
+
+/// Whether the table of row type `child` inherits, directly or not, from that of row type
+/// `parent` (`typeInheritsFrom`).
+pub fn inherits_from(child: u32, parent: u32) -> bool {
+    crate::context::with_types(|r| r.inherits_from(child, parent))
 }
 
 /// Anonymous record types with field names are given OIDs from here up, like Postgres'

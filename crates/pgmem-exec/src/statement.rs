@@ -205,16 +205,10 @@ pub(crate) fn exec_statement(
         Statement::Delete(d) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &d.table) => {
             crate::partition::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
         }
-        Statement::Update(u)
-            if !u.only
-                && let Some(root) = crate::inherit::target(txn.catalog(), &u.table) =>
-        {
+        Statement::Update(u) if let Some(root) = crate::inherit::target(txn.catalog(), &u.table, u.only) => {
             crate::inherit::exec_update(u, &root, binder, ctx, txn, params, env, state)?
         }
-        Statement::Delete(d)
-            if !d.only
-                && let Some(root) = crate::inherit::target(txn.catalog(), &d.table) =>
-        {
+        Statement::Delete(d) if let Some(root) = crate::inherit::target(txn.catalog(), &d.table, d.only) => {
             crate::inherit::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
         }
         Statement::Insert(i) => {
@@ -241,7 +235,7 @@ pub(crate) fn exec_statement(
     })
 }
 
-fn dml_result(tag: String, cols: Vec<crate::plan::OutCol>, r: crate::dml::DmlResult) -> QueryResult {
+pub(crate) fn dml_result(tag: String, cols: Vec<crate::plan::OutCol>, r: crate::dml::DmlResult) -> QueryResult {
     let returns_rows = !cols.is_empty();
     QueryResult { tag, columns: cols, returns_rows, rows: r.rows, ..Default::default() }
 }

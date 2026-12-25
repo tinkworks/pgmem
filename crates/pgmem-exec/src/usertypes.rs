@@ -25,7 +25,14 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
             kind: UserKind::Composite { fields, relid: t.oid },
         })
     });
-    Arc::new(Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()))
+    let parents = catalog
+        .tables()
+        .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
+        .chain(catalog.inherit_links().into_iter().map(|(child, parent, _)| (child, parent)))
+        .map(|(child, parent)| (rowtype_oid_of(child), rowtype_oid_of(parent)));
+    Arc::new(
+        Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()).with_row_parents(parents),
+    )
 }
 
 /// A user type (or a table's row type) by possibly qualified name, through the search path.

@@ -1124,6 +1124,8 @@ pub struct Merge {
     pub with: Option<With>,
     pub table: ObjectName,
     pub alias: Option<String>,
+    /// `MERGE INTO ONLY t`: not its inheritance children.
+    pub only: bool,
     pub source: TableRef,
     pub on: Expr,
     pub clauses: Vec<MergeWhen>,
