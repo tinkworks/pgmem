@@ -109,17 +109,7 @@ pub fn defaults_using_function(catalog: &Catalog, f: &pgmem_catalog::FunctionDef
     for t in catalog.tables() {
         for (i, c) in t.live_columns() {
             let Some(d) = &c.default else { continue };
-            let mut uses = false;
-            d.walk(&mut |x| {
-                if let ir::Expr::Function(call) = x
-                    && call.name.base() == f.name
-                    && (call.name.0.len() == 1 || call.name.0[0] == f.schema)
-                    && call.args.len() <= f.input_types().len()
-                {
-                    uses = true;
-                }
-            });
-            if uses {
+            if crate::catalog_views::depend::default_functions(catalog, t, d).contains(&f.oid) {
                 out.push((t.qualified(), i));
             }
         }

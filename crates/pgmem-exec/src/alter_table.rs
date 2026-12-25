@@ -221,9 +221,21 @@ fn alter_columns(
                 current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
             }
             let table = current.clone();
+            let marks = (notices.len(), state.notices.borrow().len());
+            let reached = crate::ext_alter::drop_column_extensions(&table, &action, at.only, txn, env, state)?;
+            if let (Some(notice), A::DropColumn { name, .. }) = (&reached, &*action)
+                && txn.catalog().table_q(&table).is_none_or(|t| t.column_index(name).is_none())
+            {
+                // The column went with the extension.
+                notices.push(notice.clone());
+                continue;
+            }
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
             if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
                 crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices)?;
+            }
+            if let Some(notice) = reached {
+                crate::ext_alter::report_cascade(notice, notices, state, marks);
             }
             if i == INDEXES {
                 build_indexes(txn, env, state)?;

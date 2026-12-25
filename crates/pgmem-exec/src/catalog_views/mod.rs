@@ -8,7 +8,8 @@
 //! Postgres 18 in the `*.tsv` files next to this module.
 
 pub mod cache;
-mod depend;
+pub(crate) mod depend;
+pub(crate) mod dropwalk;
 mod information_schema;
 #[cfg(test)]
 pub(crate) mod keyed;

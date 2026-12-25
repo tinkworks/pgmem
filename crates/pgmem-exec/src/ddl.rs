@@ -177,6 +177,9 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
     let stmt = &canonical;
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
+    if let Some(done) = crate::ext_alter::drop_through_extensions(stmt, txn, env, state)? {
+        return Ok(done);
+    }
     match stmt {
         Statement::Comment { target, name, text } => {
             if let Some((classoid, objoid, subid)) = comment_target(txn.catalog(), target, name)? {

@@ -62,6 +62,8 @@ const PG_LANGUAGE: &str = "oid:oid, lanname:name, lanowner:oid=10, lanispl:bool,
 const PG_EXTENSION: &str = "oid:oid, extname:name, extowner:oid=10, extnamespace:oid=11, extrelocatable:bool=f, extversion:text, \
     extconfig:oid[], extcondition:text[]";
 const PG_AVAILABLE_EXTENSIONS: &str = "name:name, default_version:text, installed_version:text, comment:text";
+const PG_AVAILABLE_EXTENSION_VERSIONS: &str = "name:name, version:text, installed:bool, superuser:bool, trusted:bool, \
+    relocatable:bool, schema:name, requires:name[], comment:text";
 const PG_TABLES: &str = "schemaname:name, tablename:name, tableowner:name, tablespace:name, hasindexes:bool, hasrules:bool=f, \
     hastriggers:bool, rowsecurity:bool=f";
 const PG_VIEWS: &str = "schemaname:name, viewname:name, viewowner:name, definition:text";
@@ -172,6 +174,7 @@ pub static DEFS: &[Def] = &[
     live!("pg_sequences", 12_007, 'v', PG_SEQUENCES, pg_sequences),
     live!("pg_settings", 12_008, 'v', PG_SETTINGS, pg_settings),
     def!("pg_available_extensions", 12_009, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
+    def!("pg_available_extension_versions", 12_015, 'v', PG_AVAILABLE_EXTENSION_VERSIONS, pg_available_extension_versions),
     live!("pg_prepared_statements", 12_010, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
     live!("pg_cursors", 12_011, 'v', PG_CURSORS, pg_cursors),
     live!("pg_locks", 12_012, 'v', PG_LOCKS, pg_locks),
@@ -1580,11 +1583,15 @@ fn pg_language(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// An extension Postgres 18 ships: (name, default version).
 pub fn available_extension(ext: &str) -> Option<(&'static str, &'static str)> {
-    PG_EXTENSIONS_DATA.lines().filter(|l| !l.is_empty()).find_map(|l| {
+    extension_row(ext).map(|[n, v, _]| (n, v))
+}
+
+/// An extension's name, default version and comment.
+fn extension_row(ext: &str) -> Option<[&'static str; 3]> {
+    PG_EXTENSIONS_DATA.lines().find_map(|l| {
         let mut f = l.splitn(3, '\t');
         let n = f.next()?;
-        let v = f.next()?;
-        (n == ext).then_some((n, v))
+        (n == ext).then_some([n, f.next()?, f.next()?])
     })
 }
 
@@ -1626,6 +1633,30 @@ fn pg_available_extensions(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     ("installed_version", installed),
                     ("comment", txt(get(2))),
                 ])
+            })
+            .collect()
+    }))
+}
+
+fn pg_available_extension_versions(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let catalog = ctx.txn.catalog();
+    Ok(rows_of(PG_AVAILABLE_EXTENSION_VERSIONS, |s| {
+        crate::ext_alter::all_versions()
+            .map(|v| {
+                let installed = catalog.extension(v.name).map_or(v.name == "plpgsql", |e| e.version == v.version);
+                let requires = |r: &str| Value::Array(r.split(',').map(name).collect());
+                let mut cols = vec![
+                    ("name", name(v.name)),
+                    ("version", txt(v.version)),
+                    ("installed", boolean(installed)),
+                    ("superuser", boolean(v.superuser)),
+                    ("trusted", boolean(v.trusted)),
+                    ("relocatable", boolean(v.relocatable)),
+                    ("comment", extension_row(v.name).map_or(Value::Null, |[_, _, comment]| txt(comment))),
+                ];
+                cols.extend(v.schema.map(|n| ("schema", name(n))));
+                cols.extend(v.requires.map(|r| ("requires", requires(r))));
+                s.row(cols)
             })
             .collect()
     }))

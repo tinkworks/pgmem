@@ -173,6 +173,14 @@ fn drop_clones_of(txn: &mut Txn, trigger: Oid) {
     }
 }
 
+/// Drops a trigger with its comment and its clones on partitions.
+pub(crate) fn drop_with_clones(txn: &mut Txn, trigger: Oid) {
+    let cat = txn.catalog_mut();
+    cat.drop_comments(trigger);
+    cat.drop_trigger(trigger);
+    drop_clones_of(txn, trigger);
+}
+
 /// DETACH PARTITION: the partition's cloned triggers (and their clones below it) go
 /// (`DropClonedTriggersFromPartition`).
 pub(crate) fn drop_partition_clones(txn: &mut Txn, part: Oid) {

@@ -1,0 +1,86 @@
+# Extension members reached by a DROP: the whole extension goes, or the DROP is refused.
+
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE SCHEMA s1
+
+statement ok
+CREATE TABLE s1.t (a int)
+
+statement ok
+CREATE TABLE s1.other (a int)
+
+statement ok
+CREATE TABLE u (h hstore, k int)
+
+statement ok
+ALTER EXTENSION hstore ADD TABLE s1.t
+
+statement error 2BP01 cannot drop schema s1 because other objects depend on it
+DROP SCHEMA s1
+
+statement ok
+DROP SCHEMA s1 CASCADE
+
+query
+SELECT count(*) FROM pg_extension WHERE extname = 'hstore'
+----
+count:int8
+0
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 AND NOT attisdropped
+----
+attname:name
+k
+
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE TABLE t (a int, b int)
+
+statement ok
+CREATE VIEW v AS SELECT a FROM t
+
+statement ok
+ALTER EXTENSION hstore ADD VIEW v
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement error 2BP01 cannot drop column a of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN a
+
+statement ok
+ALTER TABLE t DROP COLUMN b
+
+statement ok
+ALTER TABLE t DROP COLUMN a CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_extension WHERE extname = 'hstore') AS extensions, (SELECT count(*) FROM pg_class WHERE relname = 'v') AS views
+----
+extensions:int8 | views:int8
+0 | 0
+
+# A member can move to another schema.
+statement ok
+CREATE EXTENSION hstore
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+ALTER EXTENSION hstore ADD TABLE t
+
+statement ok
+ALTER TABLE t SET SCHEMA s2
+
+statement error 2BP01 cannot drop table s2.t because extension hstore requires it
+DROP TABLE s2.t
+
+statement error 0A000 extension "hstore" does not support SET SCHEMA
+ALTER EXTENSION hstore SET SCHEMA s2
