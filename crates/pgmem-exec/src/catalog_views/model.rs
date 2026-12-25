@@ -308,12 +308,12 @@ impl<'a> Model<'a> {
                 con.conkey = elements.iter().flat_map(|(e, _)| check_columns(t, e)).collect();
                 con.conindid = index_named(&c.name);
             }
-            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, .. } => {
+            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, ref_index, .. } => {
                 con.conkey = attnums(columns);
                 con.confkey = attnums(ref_columns);
                 if let Some(rt) = self.catalog.table_q(ref_table) {
                     con.confrelid = rt.oid;
-                    con.conindid = rt.fk_index(ref_columns).map_or(0, |i| i.oid);
+                    con.conindid = *ref_index;
                 }
                 con.on_update = on_update.code();
                 con.on_delete = on_delete.code();
