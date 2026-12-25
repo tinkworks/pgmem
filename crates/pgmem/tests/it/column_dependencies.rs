@@ -503,6 +503,27 @@ fn views_naming_the_columns_sequence() {
     assert_eq!(count(&mut c, "pg_class WHERE relname IN ('qv', 'qw', 'qm', 'q1_a_seq')"), "0");
 }
 
+#[test]
+fn policies_reading_the_columns_sequence() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE ps1 (id serial, b int);
+         CREATE TABLE ps2 (x int);
+         CREATE POLICY p ON ps2 USING (x < (SELECT last_value FROM ps1_id_seq));
+         CREATE POLICY own ON ps1 USING (b < (SELECT last_value FROM ps1_id_seq));",
+    )
+    .expect("setup");
+    refused_then_cascades(
+        &db,
+        &mut c,
+        "ps1 DROP COLUMN id",
+        "cannot drop column id of table ps1 because other objects depend on it",
+        &["policy p on table ps2 depends on sequence ps1_id_seq", "policy own on table ps1 depends on sequence ps1_id_seq"],
+    );
+    assert_eq!(count(&mut c, "pg_policy WHERE polname IN ('p', 'own')"), "0");
+    assert_eq!(count(&mut c, "pg_class WHERE relname = 'ps1_id_seq'"), "0");
+}
+
 // Partitions' copies of a foreign key or trigger go with the original, unreported.
 #[test]
 fn partitions_lose_the_column_too() {

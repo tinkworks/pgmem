@@ -383,6 +383,7 @@ impl Node {
                 .filter_map(|(t, slot)| Some(Node::Default((cat.table_q(&t)?.oid, slot))))
                 .chain(crate::deps::dependent_views(cat, oid).iter().map(|v| Node::View(v.oid)))
                 .chain(crate::deps::dependent_matviews(cat, oid, None).into_iter().map(Node::MatView))
+                .chain(cat.policies_reading(oid).iter().map(|p| Node::Policy(p.oid)))
                 .collect(),
             Node::Index(oid) => {
                 // A foreign key on a partitioned table uses its partitions' indexes too.
