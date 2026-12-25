@@ -200,7 +200,7 @@ pub(crate) fn constraint_name_in_schema(catalog: &Catalog, schema: &str, name: &
             if checks.iter().any(|c| c.name == name) {
                 return true;
             }
-            if *not_null && pgmem_catalog::default_constraint_name(&t.name, &[], "not_null") == name {
+            if not_null.as_deref() == Some(name) {
                 return true;
             }
         }
@@ -598,6 +598,40 @@ fn expr_mentions(e: &ir::Expr, column: &str) -> bool {
     e.referenced_columns().iter().any(|c| c == column)
 }
 
+/// The position in `table.indexes` of the index that `USING INDEX` names, or the error when it
+/// can't back a primary key or unique constraint (`transformIndexConstraint`).
+pub(crate) fn constraint_index(table: &TableDef, index: &str) -> SqlResult<usize> {
+    let pos = table
+        .indexes
+        .iter()
+        .position(|i| i.name == index)
+        .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
+    if table.constraints.iter().any(|c| c.name == index) {
+        return Err(SqlError::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("index \"{index}\" is already associated with a constraint"),
+        ));
+    }
+    let idx = &table.indexes[pos];
+    if !idx.valid {
+        return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
+    }
+    let unusable = if !idx.unique {
+        Some(format!("\"{index}\" is not a unique index"))
+    } else if idx.predicate.is_some() {
+        Some(format!("\"{index}\" is a partial index"))
+    } else if !idx.exprs.is_empty() {
+        Some(format!("index \"{index}\" contains expressions"))
+    } else {
+        None
+    };
+    if let Some(msg) = unusable {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
+            .with_detail("Cannot create a primary key or unique constraint using such an index."));
+    }
+    Ok(pos)
+}
+
 /// Adds one constraint (and its backing index) to `table`. `rows` lets ALTER TABLE validate
 /// existing data.
 pub fn add_constraint(
@@ -673,34 +707,8 @@ pub fn add_constraint(
             return Err(SqlError::internal("NOT NULL constraints are handled before add_constraint"));
         }
         ir::TableConstraintKind::UsingIndex { primary, index } => {
-            let pos = table
-                .indexes
-                .iter()
-                .position(|i| &i.name == index)
-                .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("index \"{index}\" does not exist")))?;
-            if table.constraints.iter().any(|c| &c.name == index) {
-                return Err(SqlError::new(
-                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("index \"{index}\" is already associated with a constraint"),
-                ));
-            }
+            let pos = constraint_index(table, index)?;
             let idx = &table.indexes[pos];
-            if !idx.valid {
-                return Err(SqlError::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("index \"{index}\" is not valid")));
-            }
-            let unusable = if !idx.unique {
-                Some(format!("\"{index}\" is not a unique index"))
-            } else if idx.predicate.is_some() {
-                Some(format!("\"{index}\" is a partial index"))
-            } else if !idx.exprs.is_empty() {
-                Some(format!("index \"{index}\" contains expressions"))
-            } else {
-                None
-            };
-            if let Some(msg) = unusable {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, msg)
-                    .with_detail("Cannot create a primary key or unique constraint using such an index."));
-            }
             if *primary && table.primary_key().is_some() {
                 return Err(SqlError::new(
                     code::INVALID_TABLE_DEFINITION,
@@ -1659,6 +1667,14 @@ pub fn bind_alter_table(
             let mut taken = Vec::new();
             let before = def.constraints.len();
             add_constraint(b, &mut def, con.name.clone(), &con.kind, false, &mut taken, (con.timing, &con.reloptions, &con.include))?;
+            // The columns of `ADD PRIMARY KEY` that were nullable (only with ONLY: see `alter_table`).
+            let mut occupied: Vec<String> = def.constraints.iter().map(|c| c.name.clone()).collect();
+            for (slot, old) in table.columns.iter().enumerate() {
+                if def.columns[slot].not_null && !old.not_null {
+                    let name = choose_not_null_name(b.catalog, &def.schema, &def.name, &old.name, &mut occupied);
+                    def.columns[slot].not_null_name = Some(name);
+                }
+            }
             // NOT VALID skips the existing rows (new ones are checked).
             let validate = match def.constraints.get(before) {
                 Some(c) if !con.timing.not_valid => Validation::Constraint(c.name.clone()),
@@ -1953,17 +1969,7 @@ fn key_column_missing(name: &str) -> SqlError {
 /// The column names of an index's default name (`ChooseIndexColumnNames`): the key columns,
 /// then the `INCLUDE` ones, each repeat of a name getting a number (`a`, `a1`).
 pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for base in keys.into_iter().chain(include.iter().cloned()) {
-        let mut name = base.clone();
-        let mut n = 0;
-        while out.contains(&name) {
-            n += 1;
-            name = format!("{base}{n}");
-        }
-        out.push(name);
-    }
-    out
+    pgmem_catalog::choose_index_column_names(keys.into_iter().chain(include.iter().cloned()))
 }
 
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).
