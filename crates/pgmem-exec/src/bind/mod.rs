@@ -11,6 +11,7 @@ pub(crate) fn like_key_name(e: &pgmem_ir::Expr) -> String {
     like::index_key_name(e)
 }
 pub mod merge;
+pub(crate) mod own_type;
 mod rls;
 mod select;
 mod sublink;
@@ -50,9 +51,17 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// The column holds the value of its whole FROM item, a function: its only column, or for
+    /// a composite result an extra `dropped` one next to the fields.
+    pub whole_item: bool,
 }
 
 impl ScopeCol {
+    /// The unaddressable column with the composite result of the function item `qualifier`.
+    pub fn whole_item(qualifier: String, ty: Type) -> ScopeCol {
+        ScopeCol { dropped: true, whole_item: true, ..ScopeCol::new(Some(qualifier), "", ty) }
+    }
+
     pub fn new(qualifier: Option<String>, name: impl Into<String>, ty: Type) -> ScopeCol {
         ScopeCol {
             qualifier,
@@ -66,6 +75,7 @@ impl ScopeCol {
             system: false,
             perm: None,
             generated: None,
+            whole_item: false,
         }
     }
 }
@@ -325,8 +335,18 @@ impl<'l> Ctx<'l> {
     }
 }
 
+/// The scope columns of the function items of a query, by the address of their call in it.
+pub type FunctionItems = std::collections::HashMap<usize, Vec<ScopeCol>>;
+
+/// The key of `call` in [`FunctionItems`].
+pub fn function_item_key(call: &pgmem_ir::FunctionCall) -> usize {
+    std::ptr::from_ref(call) as usize
+}
+
 /// Statement-wide binder state.
 pub struct Binder<'a> {
+    /// The scope columns of each function item bound, when they are asked for.
+    function_items: RefCell<Option<FunctionItems>>,
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
@@ -390,6 +410,7 @@ pub struct Binder<'a> {
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, declared: &[Type]) -> Binder<'a> {
         Binder {
+            function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
             next_id: Cell::new(1),
@@ -760,6 +781,16 @@ pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult
             pgmem_types::ErrorRef::Type(t.schema.iter().chain([&t.name]).cloned().collect::<Vec<_>>().join("."))
         })
     })
+}
+
+/// [`resolve_type_name`] for the target of a cast, which can also be `record` (view definitions
+/// print `s.*::record`). A column cannot have that type, so the other callers do not know it.
+pub fn resolve_cast_type(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
+    let builtin = matches!(t.schema.as_deref(), None | Some("pg_catalog")) && t.name == "record" && t.modifiers.is_empty();
+    if !builtin {
+        return resolve_type_name(catalog, t);
+    }
+    Ok((if t.array_dims > 0 { Type::array_of(Type::Record) } else { Type::Record }, -1))
 }
 
 fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {

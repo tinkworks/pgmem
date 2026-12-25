@@ -6,7 +6,7 @@
 
 use super::pg;
 use super::query::Query;
-use crate::bind::resolve_type_name;
+use crate::bind::{resolve_cast_type, resolve_type_name};
 use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::{Numeric, Type, text};
@@ -333,6 +333,10 @@ pub(super) struct Rte {
     /// The name printed (made unique across enclosing levels, like `set_rtable_names`).
     pub refname: String,
     pub cols: Vec<ScopeCol>,
+    /// The type of the whole-row value the item's name stands for (`record` when it has no
+    /// type of its own). For a function with one column it is that column.
+    pub row_type: Type,
+    pub is_value: bool,
 }
 
 /// A CTE visible by name.
@@ -356,6 +360,10 @@ pub(super) struct Analyzer<'a> {
     /// The search path names print against (the session's), when the analysis itself runs
     /// under a stored one (a view's creation path): relations not visible print qualified.
     pub display_path: Option<Vec<String>>,
+    /// The view's query, when it is one that is printed.
+    pub root: Option<&'a ir::Query>,
+    /// The function items of `root`, bound when the first one is met.
+    pub function_items: std::cell::OnceCell<crate::bind::FunctionItems>,
 }
 
 impl Analyzer<'_> {
@@ -537,6 +545,18 @@ impl Analyzer<'_> {
                 }
             }
         }
+        // No column: the name of a FROM item stands for its whole row (`t` or `t.*`).
+        let item = match (qualifier, name) {
+            (None, name) => Some(name),
+            (Some(q), "*") => Some(q),
+            _ => None,
+        };
+        if let Some(rte) = item.and_then(|n| self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == n))) {
+            return match rte.cols.as_slice() {
+                [c] if rte.is_value => Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
+                _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
+            };
+        }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
     }
 
@@ -681,7 +701,7 @@ impl Analyzer<'_> {
     }
 
     fn cast(&mut self, expr: &ir::Expr, ty: &ir::TypeName) -> Node {
-        let Ok((t, typmod)) = resolve_type_name(self.catalog, ty) else {
+        let Ok((t, typmod)) = resolve_cast_type(self.catalog, ty) else {
             let inner = self.expr(expr);
             let text = format!("({})::{}", super::print::expr_text(self.catalog, &inner), ty.name);
             return Node::Raw { text, ty: Type::Unknown };
@@ -692,6 +712,13 @@ impl Analyzer<'_> {
             return Node::Array { elems, ty: t.clone() };
         }
         let inner = self.expr(expr);
+        // `ROW(...)::type` converts each field.
+        if let (Node::Row(items), Type::Composite(oid)) = (&inner, &t) {
+            let fields = crate::usertypes::composite_fields(*oid);
+            let field = |(i, n): (usize, &Node)| fields.get(i).map_or_else(|| n.clone(), |f| coerce(n.clone(), &f.ty, f.typmod, true));
+            let row = Node::Row(items.iter().enumerate().map(field).collect());
+            return Node::Coerce { arg: Box::new(row), ty: t, typmod, implicit: false };
+        }
         coerce(inner, &t, typmod, true)
     }
 

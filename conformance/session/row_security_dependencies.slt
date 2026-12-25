@@ -950,3 +950,142 @@ DROP TYPE pr
 
 statement ok
 DROP ROLE conf_rlsd_n
+
+# a function's column in a policy's subquery: a named OUT parameter names it, with an alias too
+statement ok
+CREATE ROLE conf_rlsd_f
+
+statement ok
+CREATE TABLE fc (id int, x int, r int)
+
+statement ok
+INSERT INTO fc VALUES (1, 1, 7), (2, 2, 8), (3, 3, 9)
+
+statement ok
+GRANT SELECT ON fc TO conf_rlsd_f
+
+statement ok
+ALTER TABLE fc ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE FUNCTION fc_out(OUT x int) LANGUAGE sql AS 'SELECT 2'
+
+statement ok
+CREATE FUNCTION fc_unnamed(OUT int) LANGUAGE sql AS 'SELECT 2'
+
+statement ok
+CREATE FUNCTION fc_two(OUT x int, OUT y int) LANGUAGE sql AS 'SELECT 2, 3'
+
+statement ok
+CREATE POLICY p ON fc USING (id IN (SELECT x FROM fc_out() q))
+
+statement ok
+SET ROLE conf_rlsd_f
+
+query
+SELECT * FROM fc ORDER BY 1
+----
+id:int4 | x:int4 | r:int4
+2 | 2 | 8
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON fc USING (id IN (SELECT x FROM fc_out() WITH ORDINALITY q))
+
+statement ok
+SET ROLE conf_rlsd_f
+
+query
+SELECT * FROM fc ORDER BY 1
+----
+id:int4 | x:int4 | r:int4
+2 | 2 | 8
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON fc USING (id IN (SELECT r - 5 FROM fc_out() r))
+
+statement ok
+SET ROLE conf_rlsd_f
+
+query
+SELECT * FROM fc ORDER BY 1
+----
+id:int4 | x:int4 | r:int4
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON fc USING (id IN (SELECT x FROM fc_two() q))
+
+statement ok
+SET ROLE conf_rlsd_f
+
+query
+SELECT * FROM fc ORDER BY 1
+----
+id:int4 | x:int4 | r:int4
+2 | 2 | 8
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON fc USING (id IN (SELECT q FROM fc_unnamed() q))
+
+statement ok
+SET ROLE conf_rlsd_f
+
+query
+SELECT * FROM fc ORDER BY 1
+----
+id:int4 | x:int4 | r:int4
+2 | 2 | 8
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE fc
+
+statement ok
+DROP ROLE conf_rlsd_f
+
+# DROP OWNED of a schema whose function a policy elsewhere calls
+statement ok
+CREATE ROLE conf_rlsd_o
+
+statement ok
+CREATE SCHEMA conf_rlsd_s AUTHORIZATION conf_rlsd_o
+
+statement ok
+CREATE FUNCTION conf_rlsd_s.ok(int) RETURNS boolean LANGUAGE sql AS 'SELECT $1 = 1'
+
+statement ok
+CREATE TABLE fo (id int)
+
+statement ok
+CREATE POLICY p ON fo USING (conf_rlsd_s.ok(id))
+
+statement error 2BP01 cannot drop schema conf_rlsd_s because other objects depend on it
+DROP OWNED BY conf_rlsd_o
+
+statement ok
+DROP OWNED BY conf_rlsd_o CASCADE
+
+query
+SELECT count(*) FROM pg_policies WHERE tablename = 'fo'
+----
+count:int8
+0
+
+statement ok
+DROP TABLE fo
+
+statement ok
+DROP ROLE conf_rlsd_o

@@ -69,8 +69,7 @@ impl Binder<'_> {
         if crate::reloptions::bool_option(&view.reloptions, "security_invoker") {
             return f();
         }
-        let owner = self.catalog.owner(view.oid).unwrap_or(&user.bootstrap).to_owned();
-        let previous = self.rls.replace(Some(RlsUser { role: owner, ..user }));
+        let previous = self.rls.replace(Some(user.as_owner_of(self.catalog, view.oid)));
         let r = f();
         *self.rls.borrow_mut() = previous;
         r

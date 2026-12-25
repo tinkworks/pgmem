@@ -233,6 +233,27 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `get_rule_list_toplevel`.
+    fn list_toplevel(&mut self, items: &[Node], showimplicit: bool) {
+        for (i, n) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.expr_toplevel(n, showimplicit);
+        }
+    }
+
+    /// `get_rule_expr_toplevel`: where `t.*` would be read as the item's columns, a whole row
+    /// prints with its type.
+    fn expr_toplevel(&mut self, n: &Node, showimplicit: bool) {
+        self.expr(n, showimplicit);
+        if let Node::Var { name, ty, .. } = n
+            && name == super::WHOLE_ROW
+        {
+            self.push(&format!("::{}", format_type(ty, -1)));
+        }
+    }
+
     /// `get_rule_expr`.
     pub fn expr(&mut self, n: &Node, showimplicit: bool) {
         if super::out_of_stack() {
@@ -245,6 +266,7 @@ impl<'a> Printer<'a> {
             }
             // A domain constraint's placeholder (`CoerceToDomainValue`).
             Node::Var { refname, .. } if refname == super::DOMAIN_VALUE_REF => self.push("VALUE"),
+            Node::Var { refname, name, .. } if name == super::WHOLE_ROW => self.push(&format!("{}.*", quote_ident(refname))),
             Node::Var { refname, name, .. } => {
                 if self.varprefix && !refname.is_empty() {
                     self.push(&quote_ident(refname));
@@ -364,7 +386,7 @@ impl<'a> Printer<'a> {
         match n {
             Node::Row(items) => {
                 self.push("ROW(");
-                self.list(items, true);
+                self.list_toplevel(items, true);
                 self.push(")");
             }
             Node::SubLink { kind, test, op, query, .. } => self.sublink(*kind, test.as_deref(), op, query),
@@ -413,6 +435,8 @@ impl<'a> Printer<'a> {
                 let s = self.const_text(cty, -1, value.as_deref(), -1);
                 self.push(&s);
             }
+            // A row and its type are one node in Postgres.
+            Node::Row(_) => self.expr(arg, false),
             _ => {
                 self.open();
                 self.paren(arg, false, node, true);
@@ -478,6 +502,9 @@ impl<'a> Printer<'a> {
                 self.push(")");
             }
             _ => {
+                if name == crate::funcs::array::EXPAND_ARRAY {
+                    self.push("information_schema.");
+                }
                 self.push(&format!("{}(", quote_ident(name)));
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -707,7 +734,7 @@ impl<'a> Printer<'a> {
                         if j > 0 {
                             self.push(",");
                         }
-                        self.expr(n, false);
+                        self.expr_toplevel(n, false);
                     }
                     self.push(")");
                 }
@@ -819,6 +846,10 @@ impl<'a> Printer<'a> {
             sep = ", ";
             let item = self.capture(|p| {
                 let attname = match &t.expr {
+                    Node::Var { name, .. } if name == super::WHOLE_ROW => {
+                        p.expr_toplevel(&t.expr, false);
+                        None
+                    }
                     Node::Var { name, .. } => {
                         p.expr(&t.expr, false);
                         Some(name.as_str())

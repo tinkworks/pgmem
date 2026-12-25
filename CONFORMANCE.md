@@ -7,17 +7,17 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **7061 / 7061 records (100.0%)**.
+pgmem passes **7262 / 7262 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
-| catalog | 563 | 563 | 100.0% |
+| catalog | 724 | 724 | 100.0% |
 | constraints | 283 | 283 | 100.0% |
 | ddl | 1500 | 1500 | 100.0% |
 | dml | 428 | 428 | 100.0% |
 | functions | 740 | 740 | 100.0% |
 | queries | 578 | 578 | 100.0% |
-| session | 1595 | 1595 | 100.0% |
+| session | 1635 | 1635 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
 | types | 798 | 798 | 100.0% |
@@ -26,8 +26,10 @@ pgmem passes **7061 / 7061 records (100.0%)**.
 
 | File | Records | Pass | Rate |
 |---|---:|---:|---:|
+| catalog/aclitem.slt | 30 | 30 | 100.0% |
 | catalog/comments.slt | 32 | 32 | 100.0% |
 | catalog/composite_type_comments.slt | 60 | 60 | 100.0% |
+| catalog/default_privileges.slt | 131 | 131 | 100.0% |
 | catalog/dependencies.slt | 15 | 15 | 100.0% |
 | catalog/information_schema.slt | 38 | 38 | 100.0% |
 | catalog/int2vector.slt | 15 | 15 | 100.0% |
@@ -133,7 +135,7 @@ pgmem passes **7061 / 7061 records (100.0%)**.
 | session/role_database_settings.slt | 51 | 51 | 100.0% |
 | session/roles.slt | 46 | 46 | 100.0% |
 | session/row_security.slt | 197 | 197 | 100.0% |
-| session/row_security_dependencies.slt | 238 | 238 | 100.0% |
+| session/row_security_dependencies.slt | 278 | 278 | 100.0% |
 | session/row_security_privileges.slt | 249 | 249 | 100.0% |
 | session/row_security_upsert_merge.slt | 196 | 196 | 100.0% |
 | session/schema_create.slt | 28 | 28 | 100.0% |

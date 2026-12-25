@@ -126,7 +126,8 @@ impl Session {
         if !name.is_empty() && self.prepared.contains_key(name) {
             return Err(SqlError::new(code::DUPLICATE_PREPARED_STATEMENT, format!("prepared statement \"{name}\" already exists")));
         }
-        let desc = self.describe(&stmt, declared)?;
+        let (catalog, checked) = self.next_catalog();
+        let desc = self.describe_in(&catalog, &stmt, declared)?;
         let p = Arc::new(PreparedStatement {
             stmt,
             param_types: desc.param_types,
@@ -135,9 +136,47 @@ impl Session {
             from_sql: false,
             prepare_time: self.clock.now_micros(),
             plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(checked)),
         });
         self.prepared.insert(name.to_owned(), Arc::clone(&p));
         Ok(p)
+    }
+
+    /// The catalog the next statement will read, which another session's DDL may have changed
+    /// since the transaction's last one, and what a statement analyzed with it depends on.
+    pub(super) fn next_catalog(&self) -> (Arc<pgmem_catalog::Catalog>, crate::portal::CheckedAgainst) {
+        let shared = match &self.txn {
+            Some(t) => t.next_shared_catalog(),
+            None => Some(Arc::clone(&self.db.current().catalog)),
+        };
+        let checked = crate::portal::CheckedAgainst {
+            catalog: shared.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            search_path: self.settings.get("search_path").cloned(),
+        };
+        (shared.unwrap_or_else(|| self.catalog_snapshot()), checked)
+    }
+
+    /// `RevalidateCachedQuery` (plancache.c): a prepared query is analyzed again when the
+    /// catalog or the search path is another than before, and fails when its result columns
+    /// are no longer those the client was told.
+    pub fn revalidate(&self, p: &PreparedStatement) -> SqlResult<()> {
+        let query = matches!(
+            p.stmt,
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
+        );
+        let Some(before) = p.columns.as_ref().filter(|_| query && self.status != super::TxStatus::Failed) else { return Ok(()) };
+        let (catalog, now) = self.next_catalog();
+        if p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_same(&now) {
+            return Ok(());
+        }
+        let after = self.describe_lenient(&catalog, &p.stmt, &p.param_types)?.columns.unwrap_or_default();
+        let same = before.len() == after.len()
+            && before.iter().zip(&after).all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty) && a.typmod == b.typmod);
+        if !same {
+            return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "cached plan must not change result type"));
+        }
+        *p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        Ok(())
     }
 
     /// Protocol `Bind`: a portal over prepared statement text `text`.
@@ -174,13 +213,13 @@ impl Session {
         if self.prepared.contains_key(&p.name) {
             return Err(SqlError::new(code::DUPLICATE_PREPARED_STATEMENT, format!("prepared statement \"{}\" already exists", p.name)));
         }
-        let catalog = self.catalog_snapshot();
+        let (catalog, checked) = self.next_catalog();
         let declared = {
             let _ctx = pgmem_types::context::enter(self.format_context());
             p.param_types.iter().map(|t| bind::resolve_type_name(&catalog, t).map(|(ty, _)| ty)).collect::<SqlResult<Vec<_>>>()?
         };
         // Parameters whose type the statement leaves open are text, as in Postgres.
-        let desc = self.describe_lenient(&p.statement, &declared)?;
+        let desc = self.describe_lenient(&catalog, &p.statement, &declared)?;
         let param_types = desc.param_types.into_iter().map(|t| if t == Type::Unknown { Type::Text } else { t }).collect();
         let prepared = PreparedStatement {
             stmt: p.statement.clone(),
@@ -190,6 +229,7 @@ impl Session {
             from_sql: true,
             prepare_time: self.clock.now_micros(),
             plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(checked)),
         };
         self.prepared.insert(p.name.clone(), Arc::new(prepared));
         Ok(tag("PREPARE"))
@@ -249,6 +289,7 @@ impl Session {
             )));
         }
         let values = self.eval_args(args, &p.param_types)?;
+        self.revalidate(&p)?;
         self.choose_plan(&p, &values);
         let r = self.run_in_txn(&p.stmt, &p.param_types, &values);
         self.generic_plan = false;
@@ -265,7 +306,7 @@ impl Session {
         let txn = self.txn.as_ref().ok_or_else(|| SqlError::internal("no transaction"))?;
         let catalog = Arc::new(txn.catalog().clone());
         let binder = Binder::new(&catalog, &[]);
-        binder.set_rls(crate::rls::RlsUser::from_env(&env));
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top).with_clause(crate::bind::Clause::ExecuteParam);
         let ectx = EvalCtx::new(txn, &[], &env, &state);
@@ -786,7 +827,7 @@ impl Session {
                     self.prepared.get(name).ok_or_else(|| no_prepared(name))?;
                 }
                 other => {
-                    self.describe_lenient(other, param_types)?;
+                    self.describe_lenient(&self.next_catalog().0, other, param_types)?;
                 }
             }
             None
@@ -915,4 +956,14 @@ fn keeps_generic_plan(stmt: &Statement) -> bool {
     let Statement::Query(q) = stmt else { return false };
     let ir::SetExpr::Select(s) = &q.body else { return false };
     q.limit.is_some() && q.order_by.is_empty() && s.from.len() == 1 && matches!(s.from[0], ir::TableRef::Table { .. })
+}
+
+/// Whether a client is told the same type for both: every anonymous record is `record`.
+fn same_type(a: &Type, b: &Type) -> bool {
+    let record = |t: &Type| match t {
+        Type::Record => true,
+        Type::Composite(oid) => pgmem_types::usertype::is_blessed(*oid),
+        _ => false,
+    };
+    a == b || record(a) && record(b)
 }

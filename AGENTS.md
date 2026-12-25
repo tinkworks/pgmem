@@ -47,6 +47,7 @@ clients/psql/compare.sh target/release/pgmem postgres://postgres@127.0.0.1:5432/
 cargo test --manifest-path clients/rust/Cargo.toml   # tokio-postgres + sqlx (PGMEM_CLIENT_DSN=<PG URL> for PG)
 (cd clients/node && npm ci && npm test)              # node-postgres (PGMEM_BIN or PGMEM_CLIENT_DSN as above)
 (cd clients/python && uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt && .venv/bin/pytest)  # psycopg 3
+mvn -B -f clients/jdbc/pom.xml test                  # pgjdbc (JDK 17+; PGMEM_BIN or PGMEM_CLIENT_DSN as above)
 PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgmem --test it
 ```
 
@@ -108,5 +109,6 @@ under the released version. Merging a pull request never releases anything.
   and tokio-postgres / sqlx suites in a crate outside the workspace (its own lockfile; the
   workspace dependency policy does not apply), plus node-postgres (`clients/node`, node:test,
   exact-pinned `package-lock.json`) and psycopg 3 (`clients/python`, pytest, pinned
-  `requirements.txt`). Every suite runs against the pgmem binary and against PostgreSQL
-  (`PGMEM_CLIENT_DSN`); pgjdbc is not covered yet.
+  `requirements.txt`) and pgjdbc (`clients/jdbc`, JUnit through Maven, exact versions in
+  `pom.xml`). Every suite runs against the pgmem binary and against PostgreSQL
+  (`PGMEM_CLIENT_DSN`).

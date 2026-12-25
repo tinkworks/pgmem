@@ -136,8 +136,8 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let outs: Vec<(String, Type)> = args
         .iter()
+        .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
         .enumerate()
-        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
         .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone()))
         .collect();
     let ret = match (&cf.returns, cf.procedure) {
@@ -228,10 +228,10 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
-    // A new function is owned by the role that creates it.
-    let role = crate::roles::current_role(env);
-    if new && role != env.user {
-        txn.catalog_mut().set_owner(oid, Some(&role));
+    // A new function is owned by the role that creates it and gets its default privileges.
+    if new {
+        crate::roles::own_new(txn, env, oid);
+        crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Function(oid), Some(&schema), 'f');
     }
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
 }
@@ -740,6 +740,21 @@ pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure
     }
 }
 
+/// The columns of `def` as a FROM item, by its declaration.
+pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
+    let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
+    match (&def.ret, outs.as_slice()) {
+        (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| def.name.clone()), t.clone())],
+        (FuncReturn::Scalar(_), [_, _, ..]) => {
+            outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
+        }
+        (FuncReturn::Scalar(Type::Composite(oid)), _) => {
+            crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
+        }
+        _ => result_columns(def),
+    }
+}
+
 /// The columns a set-returning (or table) function yields.
 pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {
@@ -857,9 +872,13 @@ impl Exec<'_, '_> {
                     ..pgmem_types::context::current()
                 });
                 let binder = Binder::new(&catalog, types);
-                binder.set_rls(crate::rls::RlsUser::from_env(env));
+                binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
                 let top = Level::new(Scope::default());
-                crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)
+                let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
+                // New objects: their owner and default privileges.
+                crate::roles::record_new_relation(stmt, &catalog, txn, env);
+                crate::session::record_new_owner(stmt, &catalog, txn, env);
+                Ok(result)
             }
         }
     }
@@ -871,7 +890,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     let catalog = c.txn.catalog().clone();
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
     let binder = Binder::new(&catalog, types);
-    binder.set_rls(crate::rls::RlsUser::from_env(c.env));
+    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
@@ -922,9 +941,9 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     let mut path = pgmem_types::context::search_path();
     if def.security_definer {
         let owner = crate::roles::owner_of(exec.txn().catalog(), &env, def.oid);
+        env.security_definer = Some(owner.clone());
         path.no_usage = crate::roles::schemas_without_usage(exec.txn().catalog(), &env, &owner);
-        path.user.clone_from(&owner);
-        env.security_definer = Some(owner);
+        path.user = owner;
     }
     for entry in &def.config {
         let (name, value) = entry.split_once('=').unwrap_or((entry, ""));

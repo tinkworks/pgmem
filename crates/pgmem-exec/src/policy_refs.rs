@@ -5,7 +5,7 @@
 //! ([`rename_column`], [`rename_relation`]).
 
 use crate::bind::output_name;
-use pgmem_catalog::{Catalog, FuncReturn, Oid, Relation, TableDef};
+use pgmem_catalog::{ArgMode, Catalog, FuncReturn, FunctionDef, Oid, Relation, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::Type;
 use pgmem_types::context::Pins;
@@ -305,9 +305,15 @@ impl Walk<'_> {
     fn function_columns(&self, call: &ir::FunctionCall, alias: Option<&ir::TableAlias>, ordinality: bool, levels: &[Vec<Item>]) -> Columns {
         let base = call.name.base();
         let scalar = || Some(vec![base.to_owned()]);
-        let of_user = |ret: &FuncReturn| match ret {
-            FuncReturn::Table(cols) => Some(cols.iter().map(|(n, _)| n.clone()).collect()),
-            FuncReturn::Scalar(t) | FuncReturn::SetOf(t) if !is_row(t) => scalar(),
+        // The columns, and whether an alias names a single one: not when an OUT parameter does.
+        let of_user = |def: &FunctionDef| match &def.ret {
+            FuncReturn::Table(cols) => Some((cols.iter().map(|(n, _)| n.clone()).collect(), true)),
+            FuncReturn::Scalar(t) if !is_row(t) => {
+                let out = def.args.iter().find(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).and_then(|a| a.name.clone());
+                let renamed = out.is_none();
+                Some((vec![out.unwrap_or_else(|| base.to_owned())], renamed))
+            }
+            FuncReturn::SetOf(t) if !is_row(t) => Some((vec![base.to_owned()], true)),
             _ => None,
         };
         let of_builtin = || match base {
@@ -317,20 +323,21 @@ impl Walk<'_> {
                 .map(|(cols, _)| cols.into_iter().map(|(n, _)| n.to_owned()).collect()),
         };
         let overloads = self.catalog.find_functions(&call.name);
-        let names = match alias {
+        let names: Option<(Vec<String>, bool)> = match alias {
             // A column definition list names them all.
-            Some(a) if !a.column_types.is_empty() => Some(a.columns.clone()),
-            _ if overloads.is_empty() => of_builtin(),
+            Some(a) if !a.column_types.is_empty() => Some((a.columns.clone(), false)),
+            _ if overloads.is_empty() => of_builtin().map(|names| (names, true)),
             _ => {
-                let mut each = overloads.iter().map(|f| of_user(&f.ret));
+                let mut each = overloads.iter().map(|f| of_user(f));
                 let first = each.next().flatten();
                 if each.all(|o| o == first) { first } else { None }
             }
         };
-        let mut columns = names.map_or_else(Columns::unknown, Columns::known);
+        let renamed = names.as_ref().is_some_and(|(_, renamed)| *renamed);
+        let mut columns = names.map_or_else(Columns::unknown, |(names, _)| Columns::known(names));
         // A single column is named after the alias.
         if let (Some(a), [name]) = (alias, columns.names.as_mut_slice())
-            && a.column_types.is_empty()
+            && renamed
         {
             name.clone_from(&a.name);
         }

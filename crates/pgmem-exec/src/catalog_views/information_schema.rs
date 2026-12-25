@@ -268,8 +268,7 @@ fn schemata(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut schemas: Vec<(String, String)> =
         ["information_schema", "pg_catalog", "pg_toast"].into_iter().map(|n| (n.to_owned(), ctx.env.user.clone())).collect();
     for sc in m.catalog.schemas() {
-        let owner = if sc.name == "public" { "pg_database_owner".to_owned() } else { sc.owner.clone() };
-        schemas.push((sc.name.clone(), owner));
+        schemas.push((sc.name.clone(), sc.owner.clone()));
     }
     Ok(schemas
         .into_iter()
@@ -724,21 +723,19 @@ fn table_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<Ro
     };
     let mut rows = Vec::new();
     for (oid, schema, rel) in rels {
-        // The owner holds every privilege, grantable.
+        // What the owner holds is grantable.
         let owner = crate::roles::owner_of(m.catalog, ctx.env, oid);
-        if visible(&owner, &owner) {
-            for p in ["INSERT", "SELECT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
-                rows.push(row(&owner, &owner, &schema, &rel, p, true));
-            }
-        }
-        for g in m
-            .catalog
-            .grants()
-            .iter()
-            .filter(|g| g.object == pgmem_catalog::GrantObject::Relation(oid) && g.grantee != owner && visible(&g.grantor, &g.grantee))
-        {
+        let entries = crate::roles::effective_acl(m.catalog, ctx.env, &pgmem_catalog::GrantObject::Relation(oid));
+        for g in entries.iter().filter(|g| visible(&g.grantor, &g.grantee)) {
             for c in "arwdDxt".chars().filter(|c| g.privileges.contains(c)) {
-                rows.push(row(&g.grantor, &g.grantee, &schema, &rel, crate::roles::privilege_name(c), g.grantable.contains(&c)));
+                rows.push(row(
+                    &g.grantor,
+                    &g.grantee,
+                    &schema,
+                    &rel,
+                    crate::roles::privilege_name(c),
+                    g.grantee == owner || g.grantable.contains(&c),
+                ));
             }
         }
     }
@@ -784,12 +781,9 @@ fn column_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<R
                 entries.push(e);
             }
         };
-        for (_, col) in &columns {
-            for p in "arwx".chars() {
-                push((owner.clone(), owner.clone(), col.clone(), p, true));
-            }
-        }
-        for g in m.catalog.grants().iter().filter(|g| g.grantee != owner && g.object.relation_oid() == Some(oid)) {
+        let mut acl = crate::roles::effective_acl(m.catalog, ctx.env, &GrantObject::Relation(oid));
+        acl.extend(m.catalog.grants().iter().filter(|g| matches!(g.object, GrantObject::Column(o, _) if o == oid)).cloned());
+        for g in &acl {
             let cols: Vec<&String> = match g.object {
                 GrantObject::Relation(_) => columns.iter().map(|(_, c)| c).collect(),
                 GrantObject::Column(_, attnum) => columns.iter().filter(|(a, _)| *a == attnum).map(|(_, c)| c).collect(),
@@ -797,7 +791,7 @@ fn column_privilege_rows(ctx: &EvalCtx, public_visible: bool) -> SqlResult<Vec<R
             };
             for col in cols {
                 for p in "arwx".chars().filter(|p| g.privileges.contains(p)) {
-                    push((g.grantor.clone(), g.grantee.clone(), col.clone(), p, g.grantable.contains(&p)));
+                    push((g.grantor.clone(), g.grantee.clone(), col.clone(), p, g.grantee == owner || g.grantable.contains(&p)));
                 }
             }
         }

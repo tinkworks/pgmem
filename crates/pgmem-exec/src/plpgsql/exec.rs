@@ -184,6 +184,40 @@ struct Level {
     by: bool,
 }
 
+impl Level {
+    /// Moves to the clause that `keyword` (after the keyword `previous`) starts, if it does.
+    fn enter(&mut self, keyword: Keyword, previous: Option<Keyword>) {
+        self.query |= matches!(keyword, Keyword::SELECT | Keyword::DELETE);
+        match keyword {
+            Keyword::BY => self.by = true,
+            Keyword::FROM if self.query && previous != Some(Keyword::DISTINCT) => {
+                (self.from, self.on, self.by) = (true, false, false);
+            }
+            Keyword::INTO | Keyword::UPDATE | Keyword::JOIN | Keyword::TABLE => (self.from, self.on) = (true, false),
+            Keyword::OF if matches!(previous, Some(Keyword::UPDATE | Keyword::SHARE)) => (self.from, self.on) = (true, false),
+            Keyword::ON => self.on = true,
+            Keyword::SELECT
+            | Keyword::SET
+            | Keyword::VALUES
+            | Keyword::WHERE
+            | Keyword::GROUP
+            | Keyword::HAVING
+            | Keyword::WINDOW
+            | Keyword::UNION
+            | Keyword::INTERSECT
+            | Keyword::EXCEPT
+            | Keyword::ORDER
+            | Keyword::LIMIT
+            | Keyword::OFFSET
+            | Keyword::FETCH
+            | Keyword::FOR
+            | Keyword::RETURNING
+            | Keyword::WHEN => (self.from, self.on, self.by) = (false, false, false),
+            _ => {}
+        }
+    }
+}
+
 /// How many of `toks` belong to a utility statement, where Postgres replaces no variable: all of
 /// them, or those before the query of a `CREATE TABLE ... AS`.
 fn utility_prefix(toks: &[&Token]) -> usize {
@@ -307,35 +341,7 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
                 } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1])) {
                     names.push(k);
                 }
-                let here = &mut levels[depth - 1];
-                here.query |= matches!(w.keyword, Keyword::SELECT | Keyword::DELETE);
-                match w.keyword {
-                    Keyword::BY => here.by = true,
-                    Keyword::FROM if here.query && previous != Some(Keyword::DISTINCT) => {
-                        (here.from, here.on, here.by) = (true, false, false)
-                    }
-                    Keyword::INTO | Keyword::UPDATE | Keyword::JOIN | Keyword::TABLE => (here.from, here.on) = (true, false),
-                    Keyword::OF if matches!(previous, Some(Keyword::UPDATE | Keyword::SHARE)) => (here.from, here.on) = (true, false),
-                    Keyword::ON => here.on = true,
-                    Keyword::SELECT
-                    | Keyword::SET
-                    | Keyword::VALUES
-                    | Keyword::WHERE
-                    | Keyword::GROUP
-                    | Keyword::HAVING
-                    | Keyword::WINDOW
-                    | Keyword::UNION
-                    | Keyword::INTERSECT
-                    | Keyword::EXCEPT
-                    | Keyword::ORDER
-                    | Keyword::LIMIT
-                    | Keyword::OFFSET
-                    | Keyword::FETCH
-                    | Keyword::FOR
-                    | Keyword::RETURNING
-                    | Keyword::WHEN => (here.from, here.on, here.by) = (false, false, false),
-                    _ => {}
-                }
+                levels[depth - 1].enter(w.keyword, previous);
                 match w.keyword {
                     Keyword::CASE => levels.push(Level { case: true, ..Level::default() }),
                     Keyword::END if level.case => drop(levels.pop()),
