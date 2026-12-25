@@ -2681,11 +2681,32 @@ fn set_value(e: &sq::Expr) -> String {
         sq::Expr::Identifier(i) => ident(i),
         sq::Expr::Value(v) => match &v.value {
             sq::Value::SingleQuotedString(s) | sq::Value::EscapedStringLiteral(s) => s.clone(),
-            sq::Value::Number(n, _) => n.clone(),
-            sq::Value::Boolean(b) => if *b { "on" } else { "off" }.to_owned(),
+            sq::Value::Number(n, _) => set_number(n, false),
+            sq::Value::Boolean(b) => b.to_string(),
             other => other.to_string(),
         },
+        sq::Expr::UnaryOp { op: op @ (sq::UnaryOperator::Minus | sq::UnaryOperator::Plus), expr } => match expr.as_ref() {
+            sq::Expr::Value(sq::ValueWithSpan { value: sq::Value::Number(n, _), .. }) => set_number(n, *op == sq::UnaryOperator::Minus),
+            _ => e.to_string(),
+        },
         other => other.to_string(),
+    }
+}
+
+/// A number in a SET value (`flatten_set_variable_args`): an integer constant prints as the
+/// integer (`0x10` is `16`), any other number as written.
+pub(crate) fn set_number(n: &str, negative: bool) -> String {
+    let digits = n.replace('_', "");
+    let radix = |r: u32| digits.get(2..).and_then(|d| i64::from_str_radix(d, r).ok());
+    let integer = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => radix(16),
+        Some("0o") => radix(8),
+        Some("0b") => radix(2),
+        _ => digits.parse().ok(),
+    };
+    match integer.filter(|i| i32::try_from(*i).is_ok()) {
+        Some(i) => if negative { -i } else { i }.to_string(),
+        None => format!("{}{n}", if negative { "-" } else { "" }),
     }
 }
 
@@ -2703,7 +2724,7 @@ fn show_name(parts: &[String]) -> String {
 pub(crate) fn lower_set(set: sq::Set) -> SqlResult<Statement> {
     Ok(match set {
         sq::Set::SingleAssignment { scope, variable, values, .. } => Statement::Set {
-            name: object_name(&variable)?.to_string().to_ascii_lowercase(),
+            name: object_name(&variable)?.to_string(),
             value: values.iter().map(set_value).collect(),
             local: matches!(scope, Some(sq::ContextModifier::Local)),
         },

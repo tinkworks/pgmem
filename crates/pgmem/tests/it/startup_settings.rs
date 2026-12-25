@@ -8,6 +8,29 @@
 use crate::support::{RawConn, TestDb, message, sqlstate, text_value, texts};
 use postgres::{Client, Config, NoTls};
 
+/// The other `postgres` switches stand for settings too.
+#[test]
+fn postgres_switches_are_settings() {
+    let db = TestDb::new();
+    let mut c = config(&db).options("-S 2048 -es -fsx -f n -d 2 -W0 -j").connect(NoTls).expect("connect with switches");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT name, setting FROM pg_settings WHERE source = 'client' AND name NOT IN ('application_name', 'client_encoding', 'TimeZone') ORDER BY name COLLATE \"C\""
+        ),
+        [
+            ["DateStyle", "ISO, DMY"],
+            ["enable_nestloop", "off"],
+            ["enable_seqscan", "off"],
+            ["log_min_messages", "debug2"],
+            ["log_statement", "all"],
+            ["log_statement_stats", "on"],
+            ["post_auth_delay", "0"],
+            ["work_mem", "2048"],
+        ]
+    );
+}
+
 /// Roles and global settings are cluster-wide: the tests that touch them run one at a time.
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -89,6 +112,16 @@ fn startup_option_errors_fail_the_connection() {
         ("-c search_path", "42601", "-c search_path requires a value"),
         ("--work_mem", "42601", "--work_mem requires a value"),
         ("search_path=x", "42601", "invalid command-line argument for server process: search_path=x"),
+        ("-B 100", "55P02", "parameter \"shared_buffers\" cannot be changed without restarting the server"),
+        ("-F", "55P02", "parameter \"fsync\" cannot be changed now"),
+        ("-S abc", "22023", "invalid value for parameter \"work_mem\": \"abc\""),
+        ("-S", "42601", "invalid command-line argument for server process: -S"),
+        ("-e -xe", "42601", "invalid command-line argument for server process: -e"),
+        ("-f z", "42601", "invalid command-line argument for server process: z"),
+        ("-c startup_t_nosuch=1 -Z", "42704", "unrecognized configuration parameter \"startup_t_nosuch\""),
+        ("-c role=startup_t_nosuch", "22023", "role \"startup_t_nosuch\" does not exist"),
+        ("-c timezone=nowhere", "22023", "invalid value for parameter \"TimeZone\": \"nowhere\""),
+        ("-c client_encoding=zork", "22023", "invalid value for parameter \"client_encoding\": \"zork\""),
     ];
     for (options, code, msg) in cases {
         let Err(e) = config(&db).options(options).connect(NoTls) else { panic!("{options}: connected") };
@@ -107,6 +140,10 @@ fn plain_startup_parameters_are_settings() {
         "SELECT concat_ws('|', current_setting('search_path'), current_setting('startup_t.custom'), source) FROM pg_settings WHERE name = 'search_path'",
     );
     assert_eq!(r.values, [Some("plain, public|y|client".into())]);
+    let mut raw =
+        RawConn::connect_with(&db, &mut c, &[("TimeZone", "America/New_York"), ("client_encoding", "sql_ascii")]).expect("connect");
+    let r = raw.query("SELECT concat_ws('|', current_setting('timezone'), current_setting('client_encoding'))");
+    assert_eq!(r.values, [Some("America/New_York|SQL_ASCII".into())]);
     // Parameters are applied after the options switches.
     let mut raw = RawConn::connect_with(&db, &mut c, &[("options", "-c search_path=opt -c work_mem=2MB"), ("search_path", "param")])
         .expect("connect");
@@ -115,6 +152,8 @@ fn plain_startup_parameters_are_settings() {
     for (params, code, msg) in [
         (("startup_t_nosuch", "1"), "42704", "unrecognized configuration parameter \"startup_t_nosuch\""),
         (("work_mem", "abc"), "22023", "invalid value for parameter \"work_mem\": \"abc\""),
+        (("timezone", "nowhere"), "22023", "invalid value for parameter \"TimeZone\": \"nowhere\""),
+        (("client_encoding", "zork"), "22023", "invalid value for parameter \"client_encoding\": \"zork\""),
         (("server_version", "1"), "55P02", "parameter \"server_version\" cannot be changed"),
     ] {
         let e = RawConn::connect_with(&db, &mut c, &[params]).err().expect("refused");
@@ -124,8 +163,29 @@ fn plain_startup_parameters_are_settings() {
 
 const ROLE: &str = "startup_t_role";
 
+/// A role `ROLE` is a member of.
+const GROUP: &str = "startup_t_group";
+/// A role `ROLE` is not a member of.
+const OTHER: &str = "startup_t_other";
+
+/// The WARNINGs of a new connection as `user`, with (current_user, the role setting).
+fn connect_notices(db: &TestDb, user: &str) -> (Vec<(String, String)>, Vec<String>, Client) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    let mut c = config(db)
+        .user(user)
+        .notice_callback(move |n| log.lock().expect("notices").push((n.code().code().to_owned(), n.message().to_owned())))
+        .connect(NoTls)
+        .expect("connect");
+    let who = rows(&mut c, "SELECT current_user::text, current_setting('role')").remove(0);
+    let seen = seen.lock().expect("notices").clone();
+    (seen, who, c)
+}
+
 fn cleanup(c: &mut Client) {
     let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS {ROLE}"));
+    let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS {GROUP}"));
+    let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS {OTHER}"));
     let _ = c.batch_execute("ALTER ROLE ALL RESET startup_t.global");
 }
 
@@ -321,5 +381,99 @@ fn alter_role_and_database_set_store_pg_db_role_setting() {
     let oid = text_value(&mut c, &format!("SELECT oid FROM pg_roles WHERE rolname = '{ROLE}'")).expect("oid");
     c.batch_execute(&format!("DROP ROLE {ROLE}")).expect("drop role");
     assert_eq!(rows(&mut c, &format!("SELECT count(*) FROM pg_db_role_setting WHERE setrole = {oid}")), [["0"]]);
+    cleanup(&mut c);
+}
+
+#[test]
+fn stored_role_applies_at_connect_or_warns() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = crate::support::setup();
+    cleanup(&mut c);
+    let dbname = current_db(&mut c);
+    c.batch_execute(&format!(
+        "CREATE ROLE {ROLE} LOGIN; CREATE ROLE {GROUP}; GRANT {GROUP} TO {ROLE}; ALTER ROLE {ROLE} SET role TO {GROUP}"
+    ))
+    .expect("roles");
+    let (notices, who, mut r) = connect_notices(&db, ROLE);
+    assert_eq!((notices, who), (Vec::new(), vec![GROUP.to_owned(), GROUP.to_owned()]));
+    let user = |r: &mut Client| text_value(r, "SELECT current_user::text").expect("current_user");
+    // SET ROLE NONE is the login role, RESET ROLE and DISCARD ALL the stored one.
+    r.batch_execute("SET ROLE NONE").expect("set role none");
+    assert_eq!(user(&mut r), ROLE);
+    r.batch_execute("RESET ALL").expect("reset all");
+    assert_eq!(user(&mut r), ROLE);
+    r.batch_execute("RESET ROLE").expect("reset role");
+    assert_eq!(user(&mut r), GROUP);
+    r.batch_execute("SET ROLE NONE").expect("set role none");
+    r.batch_execute("BEGIN; RESET ROLE; ROLLBACK").expect("rolled back");
+    assert_eq!(user(&mut r), ROLE);
+    r.batch_execute("DISCARD ALL").expect("discard all");
+    assert_eq!(user(&mut r), GROUP);
+    drop(r);
+    // Entries that cannot apply are skipped, each with a warning, highest priority first.
+    c.batch_execute(&format!(
+        "CREATE ROLE {OTHER};
+         ALTER ROLE {ROLE} IN DATABASE \"{dbname}\" SET role = {OTHER};
+         ALTER ROLE {ROLE} SET role = startup_t_nosuch;
+         ALTER ROLE {ROLE} SET session_authorization = {GROUP};
+         ALTER DATABASE \"{dbname}\" SET role = {GROUP}"
+    ))
+    .expect("settings");
+    let (notices, who, _r) = connect_notices(&db, ROLE);
+    let warning = |code: &str, message: String| (code.to_owned(), message);
+    assert_eq!(
+        notices,
+        [
+            warning("42501", format!("permission denied to set role \"{OTHER}\"")),
+            warning("22023", "role \"startup_t_nosuch\" does not exist".to_owned()),
+            warning("42501", format!("permission denied to set session authorization \"{GROUP}\"")),
+        ]
+    );
+    assert_eq!(who, [GROUP, GROUP]);
+    c.batch_execute(&format!("ALTER DATABASE \"{dbname}\" RESET role")).expect("reset");
+    cleanup(&mut c);
+}
+
+/// Superuser-only parameters need a superuser or `GRANT SET ON PARAMETER`; a stored one was
+/// checked when it was stored.
+#[test]
+fn superuser_parameters_need_a_privilege() {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, mut c) = crate::support::setup();
+    cleanup(&mut c);
+    c.batch_execute(&format!("CREATE ROLE {ROLE} LOGIN")).expect("role");
+    let denied = ("42501".to_owned(), "permission denied to set parameter \"log_statement\"".to_owned());
+    for options in ["-c log_statement=all", "-d2 -c log_statement=all"] {
+        let Err(e) = config(&db).user(ROLE).options(options).connect(NoTls) else { panic!("{options}: connected") };
+        assert_eq!(sqlstate(&e), "42501", "{options}");
+    }
+    let mut r = config(&db).user(ROLE).connect(NoTls).expect("connect");
+    for sql in [
+        "SET log_statement = 'all'",
+        "RESET log_statement",
+        "SELECT set_config('log_statement', 'all', false)",
+        "SELECT set_config('log_statement', NULL, false)",
+        &format!("ALTER ROLE {ROLE} SET log_statement = 'all'"),
+        &format!("ALTER ROLE {ROLE} SET log_statement FROM CURRENT"),
+    ] {
+        let e = r.batch_execute(sql).expect_err(sql);
+        assert_eq!((sqlstate(&e), message(&e)), denied, "{sql}");
+    }
+    c.batch_execute(&format!("ALTER ROLE {ROLE} SET log_statement = 'mod'; ALTER ROLE {ROLE} SET work_mem = '1MB'")).expect("as superuser");
+    let mut r = config(&db).user(ROLE).connect(NoTls).expect("connect");
+    assert_eq!(sources(&mut r, "'log_statement'"), [["log_statement", "mod", "user", "mod"]]);
+    let e = r.batch_execute(&format!("ALTER ROLE {ROLE} RESET log_statement")).expect_err("reset");
+    assert_eq!((sqlstate(&e), message(&e)), denied);
+    // RESET ALL keeps the setting the role could not have made.
+    r.batch_execute(&format!("ALTER ROLE {ROLE} RESET ALL")).expect("reset all");
+    let config_of = format!("SELECT rolconfig::text FROM pg_roles WHERE rolname = '{ROLE}'");
+    assert_eq!(rows(&mut c, &config_of), [["{log_statement=mod}"]]);
+    c.batch_execute(&format!("GRANT SET ON PARAMETER log_statement TO {ROLE}")).expect("grant");
+    r.batch_execute(&format!("SET log_statement = 'ddl'; ALTER ROLE {ROLE} RESET ALL")).expect("granted");
+    assert_eq!(rows(&mut c, &config_of), [["NULL"]]);
+    drop(config(&db).user(ROLE).options("-c log_statement=all").connect(NoTls).expect("granted at start"));
+    c.batch_execute(&format!("REVOKE SET ON PARAMETER log_statement FROM {ROLE}")).expect("revoke");
+    let e = r.batch_execute("SET log_statement = 'all'").expect_err("revoked");
+    assert_eq!((sqlstate(&e), message(&e)), denied);
     cleanup(&mut c);
 }

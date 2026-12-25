@@ -24,6 +24,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Deparsed function calls are qualified by visibility: `app.f(1)`, or `f(1)` when `app` is on the path. A call to a schema's own `lower(text)` no longer deparses as the built-in one.
   - Comparisons of `reg*` values are `oid` comparisons and deparse as such: `((r)::oid = ('t'::regclass)::oid)`. An untyped literal compared with one is an `oid`, so `r = 'name'` fails with `22P02` as in PostgreSQL; write `r = 'name'::regclass`. `max`, `min` and `nullif` of them return `oid`.
   - Names are accepted as `reg*` input in `COPY`, bound parameters, arrays (`'{a,b}'::regclass[]`) and PL/pgSQL assignments, and a constant that names nothing fails even if no row needs it. `reg*` types of different kinds no longer convert to each other.
+- Role and database settings follow PostgreSQL more closely (#284):
+  - A `role` stored by `ALTER ROLE` or `ALTER DATABASE ... SET`, or given at startup, applies when a session starts, and `RESET ROLE` and `DISCARD ALL` restore it. `RESET ALL` leaves the role alone.
+  - A stored setting that cannot apply, such as a role that no longer exists, sends a WARNING. It was skipped silently.
+  - `ALTER ROLE / DATABASE ... SET name FROM CURRENT` works.
+  - Several values for a parameter that takes one fail with `22023` (`SET work_mem takes only one argument`), also in `CREATE FUNCTION ... SET`.
+  - `ALTER ROLE / DATABASE ... SET` and functions keep a boolean's spelling and the case of a quoted custom name. `SET x.y = true` stores `true`, not `on`.
+  - `search_path` is checked as a list of identifiers wherever it is set, and `SET search_path` quotes the names that need it: `SET search_path = ''` shows as `""`.
+  - `options` takes the other `postgres` switches (`-S 2048`, `-e`, `-f s`, `-d 2`, ...), with PostgreSQL's error for those a session cannot set.
+  - The startup parameters `TimeZone` and `client_encoding` are applied. They were ignored, so a session of a driver that sends its own zone, such as pgjdbc, now runs in that zone. `client_encoding` can be `UTF8` or `SQL_ASCII`; a startup value pgmem cannot convert to leaves `UTF8`, with a WARNING.
+  - Superuser-only parameters are refused to other roles (`42501`) in `SET`, `RESET`, `set_config`, startup options, `ALTER ROLE ... SET` and functions. `GRANT SET ON PARAMETER`, which was accepted and ignored, lifts that; `pg_parameter_acl` and `has_parameter_privilege` show it.
+  - `ALTER ROLE / DATABASE ... SET` and `RESET` check that the current role may change the settings.
 - Indexes and constraints of partitioned tables follow PostgreSQL (#205):
   - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.
   - `pg_constraint.conparentid` links the primary key, unique and foreign key constraints of partitions to their parent's, `pg_depend` has the `P` and `S` rows of partitions' indexes and constraints, and `pg_class.relhassubclass` is set for partitioned indexes.

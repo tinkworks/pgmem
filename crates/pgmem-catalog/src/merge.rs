@@ -449,7 +449,11 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     let grants_ok = b_grants.iter().all(|g| c_grants.contains(g))
         && c_grants.iter().filter(|g| !b_grants.contains(g)).all(|g| match &g.object {
             GrantObject::Relation(o) | GrantObject::Column(o, _) => new_oids.contains(o),
-            GrantObject::Schema(_) | GrantObject::Function(_) | GrantObject::Database | GrantObject::Type(_) => false,
+            GrantObject::Schema(_)
+            | GrantObject::Function(_)
+            | GrantObject::Database
+            | GrantObject::Type(_)
+            | GrantObject::Parameter(_) => false,
         });
     owners_ok && array_names_ok && grants_ok
 }

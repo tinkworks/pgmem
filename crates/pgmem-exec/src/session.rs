@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 mod copy;
 mod objects;
-mod startup;
+pub(crate) mod startup;
 pub use startup::parse_options;
 
 pub use copy::{CopyIn, CopyOut};
@@ -184,6 +184,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("synchronous_commit", "on"),
         ("work_mem", "4096"),
         ("max_connections", "100"),
+        ("role", "none"),
         ("session_authorization", "pgmem"),
     ]
     .into_iter()
@@ -1367,20 +1368,6 @@ impl Session {
     }
 }
 
-/// A SET statement's values as one setting string (`flatten_set_variable_args`): joined with
-/// ", ", search_path entries that need it double-quoted.
-pub fn flatten_set_value(name: &str, value: &[String]) -> String {
-    if name == "search_path" {
-        value
-            .iter()
-            .map(|v| if v.contains('$') || v.chars().any(|c| c.is_ascii_uppercase()) { format!("\"{v}\"") } else { v.clone() })
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        value.join(", ")
-    }
-}
-
 /// Validates `raw` for setting `name` (lower case) given its current value: the stored form.
 pub fn validate_setting(name: &str, raw: &str, current: Option<&str>) -> SqlResult<String> {
     if crate::settings::is_custom(name) && crate::settings::lookup(name).is_none() {
@@ -1390,12 +1377,10 @@ pub fn validate_setting(name: &str, raw: &str, current: Option<&str>) -> SqlResu
     crate::settings::check_settable(def)?;
     match name {
         "timezone" => timezone_setting(raw),
-        "client_encoding" => {
-            if raw.eq_ignore_ascii_case("utf8") || raw.eq_ignore_ascii_case("utf-8") || raw.eq_ignore_ascii_case("unicode") {
-                Ok("UTF8".to_owned())
-            } else {
-                Err(SqlError::feature_not_supported(format!("conversion to encoding \"{raw}\" is not supported by pgmem")))
-            }
+        "client_encoding" => crate::settings::client_encoding(raw),
+        "search_path" if !crate::settings::is_identifier_list(raw) => {
+            Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"search_path\": \"{raw}\""))
+                .with_detail("List syntax is invalid."))
         }
         "application_name" => Ok(raw.chars().filter(|c| (' '..='~').contains(c)).take(63).collect()),
         _ => crate::settings::normalize(def, raw, current),
@@ -1411,8 +1396,9 @@ impl Session {
             "session characteristics as transaction isolation level" => "default_transaction_isolation".to_owned(),
             _ => name,
         };
+        let flat = crate::settings::flatten_values(&name, value)?;
         if name == "role" || name == "session_authorization" {
-            let target = value.join(", ");
+            let target = flat;
             let catalog = self.catalog_snapshot();
             let env = self.env();
             if name == "role" {
@@ -1424,10 +1410,13 @@ impl Session {
                 if !target.eq_ignore_ascii_case("default") && !crate::roles::role_exists(&catalog, &env, &target) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{target}\" does not exist")));
                 }
-                self.store_setting("role", "none".to_owned(), local);
+                // The session user's own authorization brings back the role the session started with.
+                let role = if target.eq_ignore_ascii_case("default") { self.default_role() } else { "none".to_owned() };
+                self.store_setting("role", role, local);
             }
             return Ok(QueryResult { tag: "SET".into(), ..Default::default() });
         }
+        self.check_set_privilege(&name)?;
         let is_default = value.len() == 1 && value[0].eq_ignore_ascii_case("default");
         if is_default {
             match crate::settings::lookup(&name) {
@@ -1440,7 +1429,7 @@ impl Session {
             }
         }
         if name == "transaction_isolation" {
-            let level = match value.join(", ").to_ascii_lowercase().as_str() {
+            let level = match flat.to_ascii_lowercase().as_str() {
                 "repeatable read" => ir::IsolationLevel::RepeatableRead,
                 "serializable" => ir::IsolationLevel::Serializable,
                 "read uncommitted" => ir::IsolationLevel::ReadUncommitted,
@@ -1457,8 +1446,8 @@ impl Session {
         }
         if local && !self.in_block() {
             // Validated anyway, then ignored outside a transaction block.
-            if crate::settings::lookup(&name).is_none() && !crate::settings::is_custom(&name) {
-                return Err(crate::settings::unrecognized(&name));
+            if !is_default {
+                self.validate_setting(&name, &flat)?;
             }
             return Ok(QueryResult {
                 tag: "SET".into(),
@@ -1470,11 +1459,8 @@ impl Session {
                 ..Default::default()
             });
         }
-        let stored = if is_default {
-            reset_value(&self.session_defaults, &name).unwrap_or_default()
-        } else {
-            self.validate_setting(&name, &flatten_set_value(&name, value))?
-        };
+        let stored =
+            if is_default { reset_value(&self.session_defaults, &name).unwrap_or_default() } else { self.validate_setting(&name, &flat)? };
         if name == "default_transaction_isolation" {
             self.default_isolation = isolation_of(&stored);
             if self.txn.is_none() {
@@ -1494,6 +1480,20 @@ impl Session {
         Ok(QueryResult { tag: "SET".into(), changed_settings: reported, ..Default::default() })
     }
 
+    /// The role RESET ROLE restores: the one stored for the user or database, or given at
+    /// startup, else none.
+    fn default_role(&self) -> String {
+        reset_value(&self.session_defaults, "role").unwrap_or_default()
+    }
+
+    /// Refuses a superuser-only parameter to a role that may not set it.
+    fn check_set_privilege(&self, name: &str) -> SqlResult<()> {
+        match crate::settings::lookup(name) {
+            Some(def) if def.context == "superuser" => crate::roles::check_set_parameter(&self.catalog_snapshot(), &self.env(), def),
+            _ => Ok(()),
+        }
+    }
+
     /// A setting as SHOW prints it.
     pub fn show_value(&self, name: &str) -> String {
         crate::settings::show(crate::settings::lookup(name), &self.setting_value(name).unwrap_or_default())
@@ -1508,7 +1508,7 @@ impl Session {
                 for k in keys {
                     let resettable = crate::settings::lookup(&k)
                         .is_none_or(|d| crate::settings::check_settable(d).is_ok() && !crate::settings::no_reset(d));
-                    if k == "session_authorization" || !resettable {
+                    if matches!(k.as_str(), "role" | "session_authorization") || !resettable {
                         continue;
                     }
                     let v = defaults.get(&k).cloned();
@@ -1532,13 +1532,14 @@ impl Session {
                 let n = if n == "time zone" { "timezone".to_owned() } else { n };
                 if n == "role" || n == "session_authorization" {
                     // Not in pg_settings; SET ROLE / SESSION AUTHORIZATION state.
-                    if n == "role" {
-                        self.settings.remove(&n);
-                    } else {
+                    if n == "session_authorization" {
                         self.settings.insert(n, self.user.clone());
                     }
+                    let role = self.default_role();
+                    self.store_setting("role", role, false);
                     return Ok(QueryResult { tag: "RESET".into(), ..Default::default() });
                 }
+                self.check_set_privilege(&n)?;
                 match crate::settings::lookup(&n) {
                     Some(def) => {
                         crate::settings::check_settable(def)?;

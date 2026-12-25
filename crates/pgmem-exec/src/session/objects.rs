@@ -793,7 +793,7 @@ impl Session {
                 self.prepared.clear();
                 self.pending_listen.push(None);
                 self.apply_listens();
-                self.settings.insert("session_authorization".into(), self.user.clone());
+                self.reset(Some("session_authorization"))?;
                 self.reset(None)?;
                 self.currval.clear();
                 self.lastval = None;

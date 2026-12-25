@@ -50,6 +50,8 @@ pub enum GrantObject {
     Function(Oid),
     Database,
     Type(Oid),
+    /// A configuration parameter, by lower-case name (`pg_parameter_acl`).
+    Parameter(String),
     /// A column of a table or view (`pg_attribute.attacl`): relation OID and attnum.
     Column(Oid, i16),
 }
@@ -107,6 +109,7 @@ impl DefaultPrivilege {
             'T' => ("U", "U"),
             'n' => ("UC", ""),
             'd' => ("CTc", "Tc"),
+            'p' => ("sA", ""),
             _ => ("arwdDxtm", ""),
         };
         let item =
