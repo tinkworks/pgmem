@@ -761,3 +761,119 @@ DROP FUNCTION sq, ins, rq, ac, wn, nb, ct, cs, wu
 
 statement ok
 DROP TABLE s, item, tt
+
+# Columns and aliases spelled like keywords start no clause
+statement ok
+CREATE TABLE kw(id int PRIMARY KEY, "set" int, "update" int, "from" int, "table" int, "join" int)
+
+statement ok
+INSERT INTO kw VALUES (1, 3, 3, 3, 3, 3)
+
+statement ok
+CREATE FUNCTION kw_check() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE max_sets int := 10; BEGIN
+ IF NEW.set > max_sets THEN RAISE EXCEPTION 'too many'; END IF;
+ RETURN NEW;
+END $$
+
+statement ok
+CREATE TRIGGER kw_check BEFORE INSERT ON kw FOR EACH ROW EXECUTE FUNCTION kw_check()
+
+statement ok
+INSERT INTO kw VALUES (2, 4, 4, 4, 4, 4)
+
+statement error P0001 too many
+INSERT INTO kw VALUES (3, 11, 4, 4, 4, 4)
+
+statement ok
+CREATE FUNCTION kw_dot() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT count(*) INTO x FROM kw w WHERE w.set = v; RETURN NEXT 'set ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.update = v; RETURN NEXT 'update ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.from = v; RETURN NEXT 'from ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.table = v; RETURN NEXT 'table ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.join = v; RETURN NEXT 'join ' || x;
+END $$
+
+query
+SELECT * FROM kw_dot()
+----
+kw_dot:text
+set 1
+update 1
+from 1
+table 1
+join 1
+
+statement ok
+CREATE FUNCTION kw_rec() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT * INTO r FROM kw WHERE id = 1;
+ IF r.set <= v THEN RETURN NEXT 'set'; END IF;
+ IF r.update <= v THEN RETURN NEXT 'update'; END IF;
+ IF r.table <= v THEN RETURN NEXT 'table'; END IF;
+ IF r.join <= v THEN RETURN NEXT 'join'; END IF;
+END $$
+
+query
+SELECT * FROM kw_rec()
+----
+kw_rec:text
+set
+update
+table
+join
+
+statement ok
+CREATE FUNCTION kw_bare() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT count(*) INTO x FROM kw WHERE set = v; RETURN NEXT 'set ' || x;
+ SELECT count(*) INTO x FROM kw WHERE update = v; RETURN NEXT 'update ' || x;
+END $$
+
+query
+SELECT * FROM kw_bare()
+----
+kw_bare:text
+set 1
+update 1
+
+statement ok
+CREATE FUNCTION kw_as() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ FOR r IN SELECT id AS set, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS update, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS from, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS table, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS join, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM kw_as()
+----
+kw_as:text
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+
+statement ok
+CREATE FUNCTION kw_dml() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ UPDATE kw SET set = v + 1, update = set + v WHERE set = v;
+ INSERT INTO kw (id, set, update) VALUES (1, v, v) ON CONFLICT (id) DO UPDATE SET set = excluded.set + v, update = v WHERE kw.set > v;
+ FOR r IN SELECT id, set, update FROM kw ORDER BY id LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM kw_dml()
+----
+kw_dml:text
+(1,6,3)
+(2,4,4)
+
+statement ok
+DROP TABLE kw
+
+statement ok
+DROP FUNCTION kw_check, kw_dot, kw_rec, kw_bare, kw_as, kw_dml
