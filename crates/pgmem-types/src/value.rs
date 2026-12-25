@@ -36,8 +36,8 @@ pub enum Value {
     Oid(u32),
     /// A `tid`: block number and item (line pointer) number.
     Tid(u32, u16),
-    /// A `reg*` value: the OID and the name it prints as (resolved when the value was made,
-    /// so output needs no catalog).
+    /// A `reg*` value: the OID and the name it had when the value was made. In a session the
+    /// output functions print the name the OID has then ([`crate::context::RegNames`]).
     Reg(crate::RegKind, u32, String),
     /// A one-dimensional array; elements may be `Null`.
     Array(Vec<Value>),

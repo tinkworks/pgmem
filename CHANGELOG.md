@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
   - `ALTER MATERIALIZED VIEW` takes `SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION`, `CLUSTER ON` and `SET WITHOUT CLUSTER`. `SET STATISTICS DEFAULT` is accepted.
@@ -17,6 +18,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `reg*` values and function names follow PostgreSQL (#282):
+  - A `regclass`, `regtype`, `regproc`, `regprocedure` or `regnamespace` value in a table prints the name its object has when it is read, under the current `search_path`. It kept the name it had when it was cast. A dropped object prints as its OID.
+  - `reg*` constants in views are resolved when the view is created, including `nextval('s')` and literals passed as `regclass`. They followed the reader's `search_path` and broke when the object was renamed. The view depends on the relations it names this way, and one that names nothing is refused (as is a `regrole` constant). `regclass` constants in defaults and `CHECK` constraints follow renames too.
+  - Deparsed function calls are qualified by visibility: `app.f(1)`, or `f(1)` when `app` is on the path. A call to a schema's own `lower(text)` no longer deparses as the built-in one.
+  - Comparisons of `reg*` values are `oid` comparisons and deparse as such: `((r)::oid = ('t'::regclass)::oid)`. An untyped literal compared with one is an `oid`, so `r = 'name'` fails with `22P02` as in PostgreSQL; write `r = 'name'::regclass`. `max`, `min` and `nullif` of them return `oid`.
+  - Names are accepted as `reg*` input in `COPY`, bound parameters, arrays (`'{a,b}'::regclass[]`) and PL/pgSQL assignments, and a constant that names nothing fails even if no row needs it. `reg*` types of different kinds no longer convert to each other.
 - Indexes and constraints of partitioned tables follow PostgreSQL (#205):
   - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.
   - `pg_constraint.conparentid` links the primary key, unique and foreign key constraints of partitions to their parent's, `pg_depend` has the `P` and `S` rows of partitions' indexes and constraints, and `pg_class.relhassubclass` is set for partitioned indexes.

@@ -112,7 +112,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     let (default, typdefault) = match &cd.default {
         Some(d) => {
             validate_default(binder, d, &base, typmod)?;
-            let text = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, d).or_else(too_deep_only)?;
+            let text = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, d).or_else(too_deep_only)?;
             (Some(d.clone()), text)
         }
         // A domain over a domain starts with a copy of the base domain's default (DefineDomain
@@ -618,7 +618,7 @@ pub fn alter_domain(
         ir::AlterDomainAction::SetDefault(e) => {
             validate_default(binder, e, &base, -1)?;
             *default = Some(e.clone());
-            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, &base, typmod, e).or_else(too_deep_only)?;
+            *typdefault = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, e).or_else(too_deep_only)?;
         }
         ir::AlterDomainAction::DropDefault => {
             *default = None;

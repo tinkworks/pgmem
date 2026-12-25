@@ -304,7 +304,10 @@ pub(crate) fn drop_orphaned(
             }
         }
     }
-    if !users.is_empty() && !cascade {
+    let gone_owned: Vec<Arc<SequenceDef>> = gone.iter().map(|s| Arc::clone(s)).collect();
+    let views = crate::deps::owned_sequence_views(txn.catalog(), &gone_owned, &[]);
+    lines.extend(views.iter().map(|(_, line)| line.clone()));
+    if !lines.is_empty() && !cascade {
         let what = format!("{column} of table {}", crate::ddl::display_name(txn.catalog(), table));
         return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
     }
@@ -319,6 +322,8 @@ pub(crate) fn drop_orphaned(
             txn.catalog_mut().replace_table(&d.0, def);
         }
     }
+    let views: Vec<_> = views.into_iter().map(|(v, _)| v).collect();
+    crate::ddl::drop_views_cascade(txn, &views, notices);
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
     }

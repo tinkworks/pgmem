@@ -871,6 +871,16 @@ impl Exec<'_, '_> {
                 // New objects: their owner and default privileges.
                 crate::roles::record_new_relation(stmt, &catalog, txn, env);
                 crate::session::record_new_owner(stmt, &catalog, txn, env);
+                if !matches!(
+                    stmt,
+                    ir::Statement::Query(_)
+                        | ir::Statement::Insert(_)
+                        | ir::Statement::Update(_)
+                        | ir::Statement::Delete(_)
+                        | ir::Statement::Merge(_)
+                ) {
+                    crate::reg::refresh_names(Arc::new(txn.catalog().clone()));
+                }
                 Ok(result)
             }
         }

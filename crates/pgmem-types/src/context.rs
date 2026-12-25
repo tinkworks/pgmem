@@ -10,6 +10,8 @@
 
 use crate::usertype::Registry;
 use crate::zone::Zone;
+use crate::{RegKind, SqlResult, Value};
+use std::any::Any;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -62,6 +64,31 @@ impl Default for OutputStyle {
     }
 }
 
+/// The input and output functions of the `reg*` types, over the session's catalog and the
+/// search path in effect.
+pub trait RegCatalog: Any + Send + Sync {
+    /// The name the object `oid` prints as.
+    fn name(&self, kind: RegKind, oid: u32) -> String;
+    /// The value `text` names.
+    fn read(&self, kind: RegKind, text: &str) -> SqlResult<Value>;
+}
+
+/// The session's [`RegCatalog`].
+#[derive(Clone)]
+pub struct RegNames(pub Arc<dyn RegCatalog>);
+
+impl std::fmt::Debug for RegNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegNames")
+    }
+}
+
+impl PartialEq for RegNames {
+    fn eq(&self, other: &RegNames) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
     pub zone: Zone,
@@ -76,6 +103,8 @@ pub struct Context {
     /// `bytea_output = escape` (the default is hex).
     pub bytea_escape: bool,
     pub search_path: SearchPath,
+    /// `None` outside a session: a `reg*` value prints the name it was made with.
+    pub reg_names: Option<RegNames>,
 }
 
 /// The session's `search_path` setting, as the catalog resolves names with it.
@@ -149,6 +178,7 @@ impl Default for Context {
             types: Arc::default(),
             bytea_escape: false,
             search_path: SearchPath::default(),
+            reg_names: None,
         }
     }
 }
@@ -195,6 +225,22 @@ pub fn with_search_path<R>(entries: &[String], f: impl FnOnce() -> R) -> R {
     ctx.search_path.entries = entries.to_vec();
     let _g = enter(ctx);
     f()
+}
+
+/// The name the object `oid` prints as under the search path in effect; `None` outside a
+/// session.
+pub fn reg_name(kind: RegKind, oid: u32) -> Option<String> {
+    reg_names().map(|n| n.0.name(kind, oid))
+}
+
+/// The `reg*` value `text` names under the search path in effect; `None` outside a session.
+pub fn read_reg(kind: RegKind, text: &str) -> Option<SqlResult<Value>> {
+    reg_names().map(|n| n.0.read(kind, text))
+}
+
+/// The [`RegCatalog`] in effect on this thread.
+pub fn reg_names() -> Option<RegNames> {
+    CURRENT.with(|c| c.borrow().as_ref().and_then(|ctx| ctx.reg_names.clone()))
 }
 
 /// Whether `bytea_output` is `escape` on this thread.

@@ -6,15 +6,17 @@
 //! The text alone does not say whether `'teal'` is the enum's label or just a string, so each
 //! expression that contains the label is bound once more with its string constants numbered
 //! ([`ConstantTypes`]), and only the ones the binder reads as a type holding the label change.
+//!
+//! A view's `reg*` constants are found the same way when it is created ([`store_reg_constants`]).
 
 use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::plan::{self, Rel};
-use pgmem_catalog::{Catalog, ConstraintKind, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
+use pgmem_catalog::{Catalog, ConstraintKind, FIRST_USER_OID, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
 use pgmem_ir::{Expr, Leaf, Query};
 use pgmem_storage::Txn;
 use pgmem_types::context::{self, with_search_path};
-use pgmem_types::{SqlResult, Type, Value, text};
+use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, text};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,6 +89,94 @@ impl Stored for Query {
     }
 }
 
+/// Replaces the string constants of `stored` that are `wanted` with what `new_text` makes of
+/// them and the types the binder reads them as; `bind` binds `stored` where it is used.
+fn rewrite_constants<S: Stored>(
+    catalog: &Catalog,
+    stored: &mut S,
+    wanted: impl Fn(&str) -> bool,
+    bind: impl Fn(&Binder, &S) -> SqlResult<()>,
+    mut new_text: impl FnMut(&str, &[&Type]) -> Option<String>,
+) {
+    let mut holds = false;
+    stored.strings(&mut |s| holds = holds || wanted(s));
+    if !holds {
+        return;
+    }
+    // Constants are told apart by their place. An expression that has to equal another
+    // one (GROUP BY and the select list) binds only when equal constants stay equal: then
+    // they are told apart by their text.
+    for by_place in [true, false] {
+        let mut types = ConstantTypes::default();
+        let mut numbered = stored.clone();
+        let mut n = 0;
+        let mut texts: Vec<String> = Vec::new();
+        numbered.strings(&mut |s| {
+            if wanted(s) {
+                let id = if by_place { None } else { texts.iter().position(|t| t == s) }.unwrap_or(texts.len());
+                if id == texts.len() {
+                    texts.push(s.clone());
+                }
+                let stand_in = format!("\u{1}{id}\u{1}");
+                types.originals.insert(stand_in.clone(), (id, std::mem::replace(s, stand_in)));
+            }
+        });
+        let mut b = Binder::new(catalog, &[]);
+        b.constant_types = Some(types);
+        if b.quietly(|| b.deferring_conversions(|| bind(&b, &numbered))).is_err() {
+            continue;
+        }
+        let read_as = b.constant_types.take().map(|t| t.read_as.into_inner()).unwrap_or_default();
+        stored.strings(&mut |s| {
+            if wanted(s) {
+                let id = if by_place { n } else { texts.iter().position(|t| t == s).unwrap_or(usize::MAX) };
+                n += 1;
+                let types: Vec<&Type> = read_as.iter().filter(|(i, _)| *i == id).map(|(_, ty)| ty).collect();
+                if let Some(new) = new_text(s, &types) {
+                    *s = new;
+                }
+            }
+        });
+        return;
+    }
+}
+
+/// Replaces the `reg*` constants of a view's query, written under the current search path, with
+/// the OIDs they name, and returns the user objects among them. Postgres stores OIDs: the view
+/// keeps meaning the same objects when the search path changes or they are renamed.
+pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult<Vec<Oid>> {
+    let user = context::search_path().user;
+    let mut constants: Vec<Oid> = Vec::new();
+    let mut refused = false;
+    let top = Level::new(Scope::default());
+    let bind = |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ());
+    rewrite_constants(
+        catalog,
+        q,
+        |s| crate::reg::names_object(s, catalog, &user),
+        bind,
+        |s, types| {
+            let (first, rest) = types.split_first()?;
+            if rest.iter().any(|t| t != first) {
+                return None;
+            }
+            let oids = crate::reg::const_oids(first, s, catalog, &user)?;
+            refused |= **first == Type::Reg(RegKind::Role);
+            let number = |c: char| !c.is_ascii_digit();
+            for oid in oids.split(number).filter_map(|n| n.parse().ok()).filter(|o| *o >= FIRST_USER_OID) {
+                if !constants.contains(&oid) {
+                    constants.push(oid);
+                }
+            }
+            Some(oids)
+        },
+    );
+    if refused {
+        return Err(SqlError::feature_not_supported("constant of the type regrole cannot be used here"));
+    }
+    Ok(constants)
+}
+
 struct Rename<'a> {
     /// The catalog before the rename.
     catalog: &'a Catalog,
@@ -101,46 +191,8 @@ impl Rename<'_> {
     /// Rewrites the constants of `stored` that hold the label; `bind` binds it where it is
     /// used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
-        let mut holds = false;
-        stored.strings(&mut |s| holds |= s.contains(self.from));
-        if !holds {
-            return;
-        }
-        // Constants are told apart by their place. An expression that has to equal another
-        // one (GROUP BY and the select list) binds only when equal constants stay equal: then
-        // they are told apart by their text.
-        for by_place in [true, false] {
-            let mut types = ConstantTypes::default();
-            let mut numbered = stored.clone();
-            let mut n = 0;
-            let mut texts: Vec<String> = Vec::new();
-            numbered.strings(&mut |s| {
-                if s.contains(self.from) {
-                    let id = if by_place { None } else { texts.iter().position(|t| t == s) }.unwrap_or(texts.len());
-                    if id == texts.len() {
-                        texts.push(s.clone());
-                    }
-                    let stand_in = format!("\u{1}{id}\u{1}");
-                    types.originals.insert(stand_in.clone(), (id, std::mem::replace(s, stand_in)));
-                }
-            });
-            let mut b = Binder::new(self.catalog, &[]);
-            b.constant_types = Some(types);
-            if b.quietly(|| b.deferring_conversions(|| bind(&b, &numbered))).is_err() {
-                continue;
-            }
-            let read_as = b.constant_types.take().map(|t| t.read_as.into_inner()).unwrap_or_default();
-            stored.strings(&mut |s| {
-                if s.contains(self.from) {
-                    let id = if by_place { n } else { texts.iter().position(|t| t == s).unwrap_or(usize::MAX) };
-                    n += 1;
-                    if let Some(new) = read_as.iter().filter(|(i, _)| *i == id).find_map(|(_, ty)| self.renamed_text(s, ty)) {
-                        *s = new;
-                    }
-                }
-            });
-            return;
-        }
+        let new_text = |s: &str, types: &[&Type]| types.iter().find_map(|ty| self.renamed_text(s, ty));
+        rewrite_constants(self.catalog, stored, |s| s.contains(self.from), bind, new_text);
     }
 
     /// The text of constant `s` of type `ty` after the rename, when that changes it.

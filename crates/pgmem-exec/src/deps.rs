@@ -1,7 +1,7 @@
 //! What depends on a relation (Postgres' `pg_depend` for the cases pgmem models): views on
 //! the relations they read, column defaults on the sequences they draw from.
 
-use pgmem_catalog::{Catalog, Oid, QualName, ViewDef};
+use pgmem_catalog::{Catalog, Oid, QualName, SequenceDef, ViewDef};
 use pgmem_ir as ir;
 use std::sync::Arc;
 
@@ -14,8 +14,14 @@ fn view_reads(catalog: &Catalog, view: &ViewDef) -> Vec<Oid> {
 }
 
 /// Views reading relation `oid` directly.
-pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
+pub fn reading_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
     catalog.views().filter(|v| v.oid != oid && view_reads(catalog, v).contains(&oid)).cloned().collect()
+}
+
+/// Views depending on relation `oid` directly: they read it or name it in a `regclass` constant.
+pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
+    let depends = |v: &ViewDef| v.constants.contains(&oid) || view_reads(catalog, v).contains(&oid);
+    catalog.views().filter(|v| v.oid != oid && depends(v)).cloned().collect()
 }
 
 /// Every view depending on `oid`, directly or through other views (dependents first in
@@ -34,9 +40,25 @@ pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDe
     out
 }
 
+/// The views depending on the sequences `seqs`, which go with their owner, each with the DETAIL
+/// line that says so; those in `known` are left out.
+pub fn owned_sequence_views(catalog: &Catalog, seqs: &[Arc<SequenceDef>], known: &[Arc<ViewDef>]) -> Vec<(Arc<ViewDef>, String)> {
+    let mut out: Vec<(Arc<ViewDef>, String)> = Vec::new();
+    for s in seqs {
+        for v in dependent_views_transitive(catalog, s.oid) {
+            if !known.iter().chain(out.iter().map(|(v, _)| v)).any(|k| k.oid == v.oid) {
+                let on = crate::ddl::display_name(catalog, &QualName::new(&s.schema, &s.name));
+                let line = format!("view {} depends on sequence {on}", v.name);
+                out.push((v, line));
+            }
+        }
+    }
+    out
+}
+
 /// Views reading column `column` of table `oid` directly (a `*` reads every column).
 pub fn views_using_column(catalog: &Catalog, oid: Oid, column: &str) -> Vec<Arc<ViewDef>> {
-    dependent_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
+    reading_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
 }
 
 fn query_mentions(q: &ir::Query, column: &str) -> bool {
