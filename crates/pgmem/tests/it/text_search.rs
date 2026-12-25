@@ -162,6 +162,45 @@ fn user_functions_named_like_set_returning_builtins() {
 }
 
 #[test]
+fn schema_qualified_calls_in_from_reach_user_functions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA util;
+         CREATE FUNCTION util.ts_parse(v text, fmt text) RETURNS timestamp LANGUAGE sql IMMUTABLE
+           AS 'SELECT to_timestamp(v, fmt)::timestamp';
+         CREATE FUNCTION util.ts_token_type(v text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(v)';
+         CREATE FUNCTION util.unnest(v tsvector) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''user ''::text || v::text';
+         CREATE FUNCTION util.generate_series(a int, b int) RETURNS SETOF int LANGUAGE sql IMMUTABLE AS 'SELECT a * b';
+         CREATE FUNCTION util.jsonb_array_elements(v jsonb) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''user ''::text || v::text'",
+    )
+    .expect("functions");
+    // The user's functions take exactly the builtins' arguments.
+    let parsed = [["2026-01-02 00:00:00"]];
+    assert_eq!(rows(&mut c, "SELECT util.ts_parse('2026-01-02', 'YYYY-MM-DD')::text"), parsed);
+    assert_eq!(rows(&mut c, "SELECT x::text FROM util.ts_parse('2026-01-02', 'YYYY-MM-DD') x"), parsed);
+    assert_eq!(rows(&mut c, "SELECT x FROM util.ts_token_type('default') x"), [["DEFAULT"]]);
+    assert_eq!(rows(&mut c, "SELECT x FROM util.unnest('a'::tsvector) x"), [["user 'a'"]]);
+    assert_eq!(rows(&mut c, "SELECT x::text FROM util.generate_series(3, 4) x"), [["12"]]);
+    assert_eq!(rows(&mut c, "SELECT x FROM util.jsonb_array_elements('[1]') x"), [["user [1]"]]);
+    // pg_catalog and unqualified names are still the builtins.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT (SELECT count(*)::text FROM ts_token_type('default')), (SELECT count(*)::text FROM pg_catalog.ts_token_type('default')),
+                    (SELECT count(*)::text FROM pg_catalog.ts_parse('default', 'a b')), (SELECT count(*)::text FROM pg_catalog.generate_series(3, 4))"
+        ),
+        [["23", "23", "3", "2"]]
+    );
+    // A schema without such a function has none.
+    let missing = c.simple_query("SELECT * FROM util.ts_parse(1)").expect_err("no such function");
+    let missing = missing.as_db_error().expect("database error");
+    assert_eq!((missing.code().code(), missing.message()), ("42883", "function util.ts_parse(integer) does not exist"));
+    let missing = c.simple_query("SELECT * FROM public.generate_series(1, 2)").expect_err("no such function");
+    let missing = missing.as_db_error().expect("database error");
+    assert_eq!((missing.code().code(), missing.message()), ("42883", "function public.generate_series(integer, integer) does not exist"));
+}
+
+#[test]
 fn binary_format() {
     let (_db, mut c) = setup();
     let row = c.query_one("SELECT 'a:1A,2 b'::tsvector, 'a:*B <3> !b'::tsquery", &[]).expect("select");

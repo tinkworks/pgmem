@@ -928,7 +928,9 @@ impl Binder<'_> {
             .with_clause(Clause::FromFunction);
         let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        if let Some(kind) = crate::funcs::json::record_function(name) {
+        // Another schema has only user functions, besides information_schema._pg_expandarray.
+        let builtin = !matches!(call.name.0.as_slice(), [.., s, _] if s != "pg_catalog");
+        if builtin && let Some(kind) = crate::funcs::json::record_function(name) {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
@@ -939,7 +941,8 @@ impl Binder<'_> {
         {
             let names = crate::funcs::array::EXPAND_ARRAY_COLUMNS.iter().map(|n| (*n).to_owned());
             (names.zip(outs).collect(), targets, crate::funcs::array::expand_array)
-        } else if !crate::functions::precedes_text_search(name, &self.catalog.find_functions(&call.name), &types, call.variadic)
+        } else if builtin
+            && !crate::functions::precedes_text_search(name, &self.catalog.find_functions(&call.name), &types, call.variadic)
             && let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)?
         {
             let names: Vec<String> = match crate::funcs::array::srf_column_names(crate::funcs::array::srf_record_name(name, &types)) {
@@ -948,9 +951,9 @@ impl Binder<'_> {
                 None => (0..outs.len()).map(|_| name.to_owned()).collect(),
             };
             (names.into_iter().zip(outs).collect(), targets, f)
-        } else if let Some((cols, f)) = crate::funcs::json::resolve_srf(name, &types) {
+        } else if builtin && let Some((cols, f)) = crate::funcs::json::resolve_srf(name, &types) {
             (cols.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(), vec![crate::funcs::json::srf_arg_type(name)], f)
-        } else if let Some((cols, targets, f)) = crate::funcs::json::resolve_path_srf(name, &types) {
+        } else if builtin && let Some((cols, targets, f)) = crate::funcs::json::resolve_path_srf(name, &types) {
             (cols.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(), targets, f)
         } else if let Some((def, uargs)) = self.user_call_args(call, bound.clone(), &fctx)?
             && def.returns_set()

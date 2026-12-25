@@ -27,6 +27,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
+- A schema-qualified call in `FROM` of a user function named like a set-returning builtin (`util.generate_series(...)`) runs the user's function, and fails with `42883` when the schema has none. It ran the builtin.
 - Type modifiers and defaults (#298):
   - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. `json_populate_record` and `json_to_record` refuse such a string for a plain `varchar(3)` too, instead of cutting it. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
   - `format_type` prints the length of `bit(n)` and `bit varying(n)`, and deparsed casts keep the precision of date and time types.
