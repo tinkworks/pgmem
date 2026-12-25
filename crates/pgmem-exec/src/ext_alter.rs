@@ -672,8 +672,7 @@ fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, st
             (kind, ir::ObjectName(vec![rel.schema().to_owned(), rel.name().to_owned()]))
         }
         ExtMemberClass::Function => {
-            // What the dependency walk does not find: range types over the function, and defaults
-            // that reach it through the search path.
+            // What the dependency walk does not find: range types over the function.
             if cascade && let Some(f) = cat.function_by_oid(m.oid).cloned() {
                 let deps = crate::functions::FunctionDependents::of(cat, &f);
                 deps.drop(txn, &mut Vec::new(), env, state)?;

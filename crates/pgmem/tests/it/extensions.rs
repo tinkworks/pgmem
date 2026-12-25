@@ -590,3 +590,80 @@ fn dropping_a_parents_column_reaches_members_over_its_children() {
         assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'v'"), [[left]], "{tables}");
     }
 }
+
+/// Only what calls the member itself goes: a call of another overload, or of a builtin of the
+/// member's name, stays.
+#[test]
+fn an_extension_dropped_by_a_cascade_leaves_what_calls_another_overload() {
+    // (the member's argument type, what stays: constraint, column with a default, tables)
+    let cases = [("text", "x_k_check", "kd", ["x", "zk", "zk1"]), ("int", "x_s_check", "sd", ["x", "zs", "zs1"])];
+    for (member, check, default, tables) in cases {
+        for drop in ["DROP SCHEMA ext CASCADE", "DROP EXTENSION hstore CASCADE"] {
+            let (_db, mut c) = setup();
+            c.batch_execute(&format!(
+                "CREATE SCHEMA ext; CREATE EXTENSION hstore SCHEMA ext; CREATE SCHEMA app;
+                 CREATE FUNCTION app.g(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT length($1)';
+                 CREATE FUNCTION app.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+                 CREATE TABLE app.x (k int CHECK (app.g(k) > 0), s text CHECK (app.g(s) > 0),
+                                     kd int DEFAULT app.g(5), sd int DEFAULT app.g('a'::text));
+                 CREATE TABLE app.zk (k int) PARTITION BY LIST (app.g(k)); CREATE TABLE app.zk1 PARTITION OF app.zk DEFAULT;
+                 CREATE TABLE app.zs (s text) PARTITION BY LIST (app.g(s)); CREATE TABLE app.zs1 PARTITION OF app.zs DEFAULT;
+                 ALTER EXTENSION hstore ADD FUNCTION app.g({member})"
+            ))
+            .expect("setup");
+            c.batch_execute(drop).expect(drop);
+            c.batch_execute(&format!("INSERT INTO app.x (k, s) VALUES (1, 'a'); INSERT INTO app.{} VALUES ('1')", tables[1])).expect(drop);
+            assert_eq!(
+                rows(&mut c, "SELECT conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace AND contype = 'c'"),
+                [[check]],
+                "{member}: {drop}"
+            );
+            assert_eq!(
+                rows(
+                    &mut c,
+                    "SELECT attname FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid = 'app.x'::regclass"
+                ),
+                [[default]],
+                "{member}: {drop}"
+            );
+            assert_eq!(
+                rows(&mut c, "SELECT relname FROM pg_class WHERE relnamespace = 'app'::regnamespace ORDER BY relname COLLATE \"C\""),
+                tables.map(|t| [t]),
+                "{member}: {drop}"
+            );
+        }
+    }
+
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION hstore; CREATE TYPE mood AS ENUM ('ok'); CREATE FUNCTION length(mood) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+         CREATE TABLE t (name text CHECK (length(name) > 0), n int DEFAULT length('ab'));
+         ALTER EXTENSION hstore ADD FUNCTION length(mood); DROP EXTENSION hstore CASCADE; INSERT INTO t (name) VALUES ('a')",
+    )
+    .expect("a builtin of the member's name");
+    expect_code(c.batch_execute("INSERT INTO t (name) VALUES ('')"), "23514");
+    assert_eq!(rows(&mut c, "SELECT * FROM t"), [["a", "2"]]);
+}
+
+/// A call that names its function through the search path is a call of the member too.
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_callers_through_the_search_path() {
+    for path in ["app, ext", "public"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(&format!(
+            "CREATE SCHEMA ext; CREATE SCHEMA app; CREATE EXTENSION hstore; SET search_path = app, ext;
+             CREATE FUNCTION ext.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+             CREATE FUNCTION ext.g(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+             CREATE TABLE x (k int CHECK (g(k) > 0), d int DEFAULT g(1), e int GENERATED ALWAYS AS (g(k)) STORED, EXCLUDE USING btree (g(k) WITH =),
+                             s text CHECK (g(s) > 0));
+             CREATE INDEX x_expr ON x (g(k));
+             ALTER EXTENSION hstore ADD FUNCTION ext.g(int); SET search_path = {path}"
+        ))
+        .expect(path);
+        c.batch_execute("DROP EXTENSION hstore CASCADE; SET search_path = app, ext").expect(path);
+        c.batch_execute("INSERT INTO x (k, s) VALUES (-1, 'a'), (-1, 'b')").expect(path);
+        assert_eq!(rows(&mut c, "SELECT k, d IS NULL, s FROM x ORDER BY s"), [["-1", "t", "a"], ["-1", "t", "b"]], "{path}");
+        assert_eq!(rows(&mut c, "SELECT conname FROM pg_constraint WHERE conrelid = 'x'::regclass"), [["x_s_check"]], "{path}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_index WHERE indrelid = 'x'::regclass"), [["0"]], "{path}");
+    }
+}

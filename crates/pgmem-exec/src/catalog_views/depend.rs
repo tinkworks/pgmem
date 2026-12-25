@@ -10,6 +10,8 @@ use super::model::{
     TRIGGER_CLASS_OID, attrdef_oid, rowtype_array_oid, rowtype_oid, rowtype_relid,
 };
 use super::{Spec, ch, name, oid, snapshot, txt};
+use crate::bind::dml::physical_scope;
+use crate::bind::{Binder, Clause, Ctx, Level, Scope, ScopeCol};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
@@ -17,10 +19,11 @@ use crate::rls::POLICY_CLASS_OID;
 use crate::statistics::STATISTIC_EXT_CLASS_OID;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
-    ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart,
-    Relation, TableDef, TypeDefKind,
+    Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, Oid, PG_CATALOG_NAMESPACE_OID, PartitionKeyPart, Relation,
+    TableDef, TypeDefKind,
 };
 use pgmem_ir as ir;
+use pgmem_types::context::with_search_path;
 use pgmem_types::{SqlResult, Type, Value};
 
 pub const TYPE_CLASS_OID: Oid = 1247;
@@ -98,6 +101,8 @@ struct Analyzer<'a> {
     catalog: &'a Catalog,
     refs: Refs,
     ctes: Vec<(String, Vec<String>)>,
+    /// The function calls met since the last [`Analyzer::resolve_calls`].
+    calls: Vec<ir::FunctionCall>,
 }
 
 fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
@@ -106,7 +111,7 @@ fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
 
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a Catalog) -> Analyzer<'a> {
-        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new() }
+        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), calls: Vec::new() }
     }
 
     fn query(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
@@ -366,24 +371,49 @@ impl<'a> Analyzer<'a> {
         {
             push(&mut self.refs.rels, rel);
         }
-        let n = call.args.len();
-        let candidates = self.catalog.find_functions(&call.name);
-        let Some(f) = candidates.iter().find(|f| {
-            let inputs = input_args(f);
-            let required = inputs.iter().filter(|a| a.default.is_none()).count();
-            (required..=inputs.len()).contains(&n) || inputs.last().is_some_and(|a| a.mode == ArgMode::Variadic)
-        }) else {
+        self.calls.push(call.clone());
+    }
+
+    /// Adds the user functions the calls met since the last time stand for: those the binder
+    /// picks, by argument type, when `bind` binds what was analyzed. An expression without a
+    /// search path of its own is bound with the session's, as a statement that uses it does,
+    /// then, when that fails, with `path` and the schemas that have functions of these names.
+    fn resolve_calls(&mut self, path: &[String], session: Option<&[String]>, bind: &dyn Fn(&Binder) -> SqlResult<()>) {
+        let mut calls = std::mem::take(&mut self.calls);
+        calls.retain(|c| self.catalog.functions().any(|f| f.name == c.name.base()));
+        if calls.is_empty() {
             return;
-        };
-        push(&mut self.refs.funcs, f.oid);
-        // An untyped string argument becomes a constant of the parameter's type.
-        for (arg, param) in call.args.iter().zip(input_args(f)) {
-            if matches!(arg, ir::Expr::Literal(ir::Literal::String(_))) {
-                let o = type_oid(self.catalog, &param.ty);
-                if user_type(o) {
-                    push(&mut self.refs.types, o);
+        }
+        let mut wide = path.to_vec();
+        if session.is_some() {
+            let unqualified = |name: &str| calls.iter().any(|c| c.name.0.len() == 1 && c.name.base() == name);
+            for f in self.catalog.functions().filter(|f| unqualified(&f.name)) {
+                push(&mut wide, f.schema.clone());
+            }
+        }
+        for path in session.into_iter().chain([wide.as_slice()]) {
+            let bound = with_search_path(path, || {
+                let b = Binder::new(self.catalog, &[]);
+                b.quietly(|| b.deferring_conversions(|| bind(&b))).ok()?;
+                let used = b.function_use();
+                // The binder also notes the functions of the views and argument defaults it expands.
+                let picked = |c: &ir::FunctionCall| self.catalog.find_functions(&c.name).into_iter().filter(|f| used.contains(&f.oid));
+                Some(calls.iter().flat_map(|c| picked(c).map(move |f| (c, f))).collect::<Vec<_>>())
+            });
+            let Some(bound) = bound else { continue };
+            for (call, f) in bound {
+                push(&mut self.refs.funcs, f.oid);
+                // An untyped string argument becomes a constant of the parameter's type.
+                for (arg, param) in call.args.iter().zip(input_args(&f)) {
+                    if matches!(arg, ir::Expr::Literal(ir::Literal::String(_))) {
+                        let o = type_oid(self.catalog, &param.ty);
+                        if user_type(o) {
+                            push(&mut self.refs.types, o);
+                        }
+                    }
                 }
             }
+            return;
         }
     }
 }
@@ -439,41 +469,76 @@ fn resolve_column(levels: &[Vec<Item>], parts: &[String]) -> Option<(Oid, i32)> 
 
 /// What a view's query references.
 fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String]) -> Refs {
-    pgmem_types::context::with_search_path(search_path, || {
+    let top = Level::new(Scope::default());
+    with_search_path(search_path, || {
         let mut a = Analyzer::new(catalog);
         a.query(q, &[]);
+        a.resolve_calls(search_path, None, &|b| b.bind_query(q, &Ctx::new(&top)).map(drop));
         a.refs
     })
+}
+
+/// What `exprs`, stored with an object of schema `schema`, reference: `items` are the relations
+/// whose columns they see, and `scope` is the same for the binder.
+fn expr_refs(catalog: &Catalog, schema: &str, items: Vec<Item>, scope: Scope, exprs: &[&ir::Expr]) -> Refs {
+    let session = pgmem_types::context::search_path().entries;
+    let path = [schema.to_owned(), "public".to_owned()];
+    let level = Level::new(scope);
+    let levels = [items];
+    with_search_path(&path, || {
+        let mut a = Analyzer::new(catalog);
+        for e in exprs {
+            a.expr(e, &levels);
+            a.resolve_calls(&path, Some(&session), &|b| b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Check)).map(drop));
+        }
+        a.refs
+    })
+}
+
+fn table_item(t: &TableDef, alias: &str) -> Item {
+    let cols = t.live_columns().map(|(i, c)| (c.name.clone(), attnum(i))).collect();
+    Item { alias: alias.to_owned(), rel: Some(t.oid), cols }
 }
 
 /// What an expression over table `t`'s columns (a default, CHECK, index key) references.
 fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs {
-    row_expr_refs(catalog, t, &[&t.name], &[t.schema.clone(), "public".to_owned()], exprs)
+    expr_refs(catalog, &t.schema, vec![table_item(t, &t.name)], physical_scope(t, &t.name), exprs)
 }
 
-/// What an expression over rows of table `t`, visible as each of `aliases`, references.
-fn row_expr_refs(catalog: &Catalog, t: &TableDef, aliases: &[&str], path: &[String], exprs: &[&ir::Expr]) -> Refs {
-    pgmem_types::context::with_search_path(path, || {
+/// What a trigger's WHEN condition references.
+fn trigger_expr_refs(catalog: &Catalog, t: &TableDef, when: &ir::Expr) -> Refs {
+    let mut scope = physical_scope(t, "new");
+    scope.cols.extend(physical_scope(t, "old").cols);
+    expr_refs(catalog, &t.schema, vec![table_item(t, "new"), table_item(t, "old")], scope, &[when])
+}
+
+/// What an expression of policy `p` on table `t` references.
+fn policy_expr_refs(catalog: &Catalog, t: &TableDef, p: &pgmem_catalog::PolicyDef, e: &ir::Expr) -> Refs {
+    let level = Level::new(physical_scope(t, &t.name));
+    with_search_path(&p.search_path, || {
         let mut a = Analyzer::new(catalog);
-        let cols: Vec<(String, i32)> = t.live_columns().map(|(i, c)| (c.name.clone(), attnum(i))).collect();
-        let levels = vec![aliases.iter().map(|n| Item { alias: (*n).to_owned(), rel: Some(t.oid), cols: cols.clone() }).collect()];
-        for e in exprs {
-            a.expr(e, &levels);
-        }
+        a.expr(e, &[vec![table_item(t, &t.name)]]);
+        a.resolve_calls(&p.search_path, None, &|b| {
+            b.with_pins(p.relations.clone(), || b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Policy))).map(drop)
+        });
         a.refs
     })
 }
 
-/// What an expression over no relation (a domain CHECK, an argument default) references.
+/// What an expression over no relation (a domain or argument default) references.
 fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr]) -> Refs {
-    let path = [schema.to_owned(), "public".to_owned()];
-    pgmem_types::context::with_search_path(&path, || {
-        let mut a = Analyzer::new(catalog);
-        for e in exprs {
-            a.expr(e, &[]);
-        }
-        a.refs
-    })
+    expr_refs(catalog, schema, Vec::new(), Scope::default(), exprs)
+}
+
+/// What a CHECK of a domain over `base` references.
+fn domain_check_refs(catalog: &Catalog, schema: &str, base: &Type, check: &ir::Expr) -> Refs {
+    let scope = Scope::from_cols(vec![ScopeCol::new(None, "value", base.clone())]);
+    expr_refs(catalog, schema, Vec::new(), scope, &[check])
+}
+
+/// The user functions the default `e` of a column of table `t` calls.
+pub(crate) fn default_functions(catalog: &Catalog, t: &TableDef, e: &ir::Expr) -> Vec<Oid> {
+    table_expr_refs(catalog, t, &[e]).funcs
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -647,7 +712,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
         d.rule(catalog, v.oid, &v.query, &v.search_path);
-        let atts = pgmem_types::context::with_search_path(&v.search_path, || m.view_atts(v));
+        let atts = with_search_path(&v.search_path, || m.view_atts(v));
         for a in atts {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));
         }
@@ -692,7 +757,7 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     let ca = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
                     d.add(ca, me, 'a');
                     if let Some(check) = checks.iter().find(|c| c.oid == con.oid) {
-                        d.add_refs(ca, &free_expr_refs(catalog, &ty.schema, &[&check.expr]), None, 'n', 'n');
+                        d.add_refs(ca, &domain_check_refs(catalog, &ty.schema, base, &check.expr), None, 'n', 'n');
                     }
                 }
             }
@@ -770,8 +835,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         }
         // A partition's clone leaves the condition's dependencies to the trigger it comes from.
         if let Some(when) = tr.when.as_ref().filter(|_| tr.parent == 0) {
-            let path = [t.schema.clone(), "public".to_owned()];
-            d.add_refs(me, &row_expr_refs(catalog, t, &["new", "old"], &path, &[when]), None, 'n', 'n');
+            d.add_refs(me, &trigger_expr_refs(catalog, t, when), None, 'n', 'n');
         }
     }
     for e in catalog.extensions() {
@@ -785,7 +849,7 @@ fn policy_deps(m: &Model, d: &mut Deps) {
         let me = Addr(POLICY_CLASS_OID, p.oid, 0);
         d.add(me, Addr(CLASS_CLASS_OID, p.table, 0), 'a');
         for e in p.using.iter().chain(p.with_check.iter()) {
-            d.add_refs(me, &row_expr_refs(m.catalog, t, &[&t.name], &p.search_path, &[e]), None, 'n', 'n');
+            d.add_refs(me, &policy_expr_refs(m.catalog, t, p, e), None, 'n', 'n');
         }
     }
 }
