@@ -10,9 +10,9 @@
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
-use crate::plan::Row;
+use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -105,7 +105,7 @@ pub(crate) fn visible_name(catalog: &Catalog, f: &FunctionDef) -> String {
 
 /// `format_procedure` as dependency errors and `DROP FUNCTION` name it: the function is
 /// schema-qualified unless visible on the search path, as are its argument types.
-fn qualified_signature(catalog: &Catalog, f: &FunctionDef) -> String {
+pub(crate) fn qualified_signature(catalog: &Catalog, f: &FunctionDef) -> String {
     let name = visible_name(catalog, f);
     let args: Vec<String> = f.input_types().iter().map(|t| crate::catalog_views::type_name_text(catalog, t, false)).collect();
     format!("{name}({})", args.join(","))
@@ -496,6 +496,8 @@ pub(crate) struct FunctionDependents {
     triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
     /// Casts using the function (`cast from a to b`); `drop_function` removes them.
     casts: Vec<String>,
+    /// Range types whose `subtype_diff` it is.
+    types: Vec<Arc<pgmem_catalog::TypeDef>>,
 }
 
 impl FunctionDependents {
@@ -517,7 +519,14 @@ impl FunctionDependents {
         let casts: Vec<String> =
             catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
         lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
-        FunctionDependents { lines, defaults, triggers, casts }
+        let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
+        let mut types: Vec<_> = catalog.types().filter(|t| uses(t)).cloned().collect();
+        types.sort_by_key(|t| t.oid);
+        for t in &types {
+            lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
+            crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
+        }
+        FunctionDependents { lines, defaults, triggers, casts, types }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -530,6 +539,7 @@ impl FunctionDependents {
         self.defaults.extend(other.defaults);
         self.triggers.extend(other.triggers);
         self.casts.extend(other.casts);
+        self.types.extend(other.types);
     }
 
     /// 2BP01 `cannot drop <what> because other objects depend on it`, the dependents as DETAIL.
@@ -540,8 +550,14 @@ impl FunctionDependents {
     }
 
     /// DROP ... CASCADE: the defaults are removed and the triggers dropped, each reported; casts
-    /// are reported here and removed with the function.
-    pub(crate) fn drop(self, txn: &mut Txn, notices: &mut Vec<crate::session::Notice>) {
+    /// are reported here and removed with the function. Range types go with what depends on them.
+    pub(crate) fn drop(
+        self,
+        txn: &mut Txn,
+        notices: &mut Vec<crate::session::Notice>,
+        env: &SessionEnv,
+        state: &StatementState,
+    ) -> SqlResult<()> {
         let notice = |message: String| crate::session::Notice { severity: "NOTICE", code: "00000", message };
         for (t, slot) in self.defaults {
             if let Some(def) = txn.catalog().table_q(&t).cloned() {
@@ -561,6 +577,12 @@ impl FunctionDependents {
         for c in self.casts {
             notices.push(notice(format!("drop cascades to {c}")));
         }
+        for t in self.types {
+            let mut dropped = vec![format!("type {}", t.as_type().name())];
+            crate::typeddl::drop_one(txn, &t, true, &mut dropped, env, state)?;
+            notices.push(crate::ddl::cascade_notice(&dropped));
+        }
+        Ok(())
     }
 }
 
@@ -571,6 +593,8 @@ pub(crate) fn drop_function(
     cascade: bool,
     kind: ir::RoutineKind,
     txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let word = match kind {
         ir::RoutineKind::Procedure => "procedure",
@@ -604,12 +628,16 @@ pub(crate) fn drop_function(
         if kind == ir::RoutineKind::Procedure && !f.procedure {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a procedure", signature(&f.name, &f.input_types()))));
         }
+        if let Some(t) = catalog.range_constructor(f.oid) {
+            let what = format!("function {}", qualified_signature(&catalog, &f));
+            return Err(crate::rangeddl::required(&what, &format!("type {}", t.name())));
+        }
         let deps = FunctionDependents::of(&catalog, &f);
         if !deps.is_empty() && !cascade {
             let sig = qualified_signature(&catalog, &f);
             return Err(deps.error(&format!("function {sig}")));
         }
-        deps.drop(txn, &mut notices);
+        deps.drop(txn, &mut notices, env, state)?;
         let cat = txn.catalog_mut();
         cat.drop_comments(f.oid);
         cat.drop_function(f.oid);
@@ -631,48 +659,75 @@ pub(crate) fn drop_function(
 pub struct UserCall {
     pub def: Arc<FunctionDef>,
     pub targets: Vec<Type>,
+    /// The number of arguments before those collected into the VARIADIC array, for a call that
+    /// passes its elements one by one.
+    pub variadic_from: Option<usize>,
+}
+
+impl UserCall {
+    /// Collects the arguments the VARIADIC parameter takes, the last of `args`, into its array.
+    /// `leading` is how many of `args` precede the call's own.
+    pub fn collect_variadic(&self, args: &mut Vec<Expr>, leading: usize) {
+        if let Some(from) = self.variadic_from {
+            let elements = args.split_off(leading + from);
+            args.push(Expr::Array(elements));
+        }
+    }
 }
 
 /// Picks the overload of `cands` for argument types `types` (Postgres' func_select_candidate,
-/// simplified: exact matches first, then string-category preference for unknown literals).
-pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure: bool) -> SqlResult<Option<UserCall>> {
-    let mut best: Vec<(usize, usize, &Arc<FunctionDef>)> = Vec::new();
+/// simplified: exact matches first, then string-category preference for unknown literals, then
+/// a function that is not VARIADIC). `variadic` is set for a call `f(..., VARIADIC array)`,
+/// which passes the array itself.
+pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure: bool, variadic: bool) -> SqlResult<Option<UserCall>> {
+    // Exact matches, unknown literals for text, and whether the call names every parameter.
+    type Rank = (usize, usize, bool);
+    let mut best: Vec<(Rank, &Arc<FunctionDef>)> = Vec::new();
     for f in cands.iter().filter(|f| f.procedure == procedure) {
         let inputs: Vec<&FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
         // Defaults are trailing: the rest must be passed.
         let required = inputs.iter().filter(|a| a.default.is_none()).count();
-        if types.len() < required || types.len() > inputs.len() {
+        let element = inputs.last().filter(|a| a.mode == ArgMode::Variadic).and_then(|a| a.ty.element());
+        // A call that omits the VARIADIC argument takes its default, whole.
+        let expand = element.filter(|_| !variadic && types.len() >= inputs.len());
+        if types.len() < required || (types.len() > inputs.len() && expand.is_none()) || (variadic && element.is_none()) {
             continue;
         }
+        let params = inputs.iter().map(|a| &a.ty).take(inputs.len() - usize::from(expand.is_some())).chain(expand.into_iter().cycle());
         let mut exact = 0;
         let mut preferred = 0;
         let mut ok = true;
-        for (t, a) in types.iter().zip(&inputs) {
-            if *t == a.ty {
+        for (t, param) in types.iter().zip(params) {
+            if t == param {
                 exact += 1;
             } else if *t == Type::Unknown {
-                if a.ty == Type::Text {
+                if *param == Type::Text {
                     preferred += 1;
                 }
-            } else if !can_coerce(t, &a.ty, CoercionContext::Implicit) {
+            } else if !can_coerce(t, param, CoercionContext::Implicit) {
                 ok = false;
                 break;
             }
         }
         if ok {
-            best.push((exact, preferred, f));
+            best.push(((exact, preferred, expand.is_none()), f));
         }
     }
-    best.sort_by_key(|b| std::cmp::Reverse((b.0, b.1)));
+    best.sort_by_key(|b| std::cmp::Reverse(b.0));
     match best.as_slice() {
         [] => Ok(None),
-        [(e, p, _), (e2, p2, _), ..] if (e, p) == (e2, p2) => {
+        [(rank, _), (next, _), ..] if rank == next => {
             Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("function {} is not unique", signature(name, types)))
                 .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."))
         }
-        [(_, _, f), ..] => {
-            let targets = f.args.iter().filter(|a| a.mode.is_input()).map(|a| a.ty.clone()).collect();
-            Ok(Some(UserCall { def: Arc::clone(f), targets }))
+        [((.., whole), f), ..] => {
+            let mut targets = f.input_types();
+            let mut variadic_from = None;
+            if !whole && let Some(Type::Array(element)) = targets.pop() {
+                variadic_from = Some(targets.len());
+                targets.resize(types.len(), *element);
+            }
+            Ok(Some(UserCall { def: Arc::clone(f), targets, variadic_from }))
         }
     }
 }
@@ -900,6 +955,10 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
     let rows = exec
         .for_function(def, |exec| match def.language.as_str() {
             "plpgsql" => crate::plpgsql::run_function(def, args, exec),
+            INTERNAL_LANGUAGE => match &def.ret {
+                FuncReturn::Scalar(t) => Ok(vec![vec![crate::funcs::range::run_constructor(t, args)?]]),
+                _ => Err(SqlError::internal("not a range constructor")),
+            },
             _ => run_sql(def, args, exec),
         })
         .map_err(SqlError::without_position)?;
@@ -970,7 +1029,7 @@ pub(crate) fn call(
     let bound = args.iter().map(|a| binder.bind_expr(a, &arg_ctx)).collect::<SqlResult<Vec<_>>>()?;
     let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
     let cands = catalog.find_functions(name);
-    let Some(call) = resolve(name.base(), &cands, &types, true)? else {
+    let Some(call) = resolve(name.base(), &cands, &types, true, false)? else {
         return Err(SqlError::undefined_function(format!("procedure {} does not exist", signature(&name.to_string(), &types)))
             .with_hint("No procedure matches the given name and argument types. You might need to add explicit type casts."));
     };
@@ -978,9 +1037,14 @@ pub(crate) fn call(
     let mut values = Vec::with_capacity(call.targets.len());
     {
         let ectx = EvalCtx::new(txn, &[], env, state);
-        for ((e, t), target) in bound.into_iter().zip(&call.targets) {
-            let e = crate::bind::coerce(&binder, e, &t, target, CoercionContext::Implicit)?;
-            values.push(crate::eval::eval(&e, &[], &ectx)?);
+        let mut passed = bound
+            .into_iter()
+            .zip(&call.targets)
+            .map(|((e, t), target)| crate::bind::coerce(&binder, e, &t, target, CoercionContext::Implicit))
+            .collect::<SqlResult<Vec<_>>>()?;
+        call.collect_variadic(&mut passed, 0);
+        for e in &passed {
+            values.push(crate::eval::eval(e, &[], &ectx)?);
         }
         // Defaults of omitted arguments.
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(values.len()) {

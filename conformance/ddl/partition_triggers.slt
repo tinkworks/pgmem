@@ -570,19 +570,19 @@ c m1=1 m2=2
 
 # A BEFORE DELETE trigger may not change or delete the row that moves, nor one that moves later.
 statement ok
-DROP TRIGGER t ON m1; TRUNCATE m; INSERT INTO m VALUES (1, 1, 'a'), (1, 2, 'b'); CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_ARGV[0] = 'delete' THEN DELETE FROM m1 WHERE pos = OLD.pos AND pg_trigger_depth() = 1; ELSE UPDATE m1 SET v = 'x' WHERE pos = OLD.pos + TG_ARGV[0]::int; END IF; IF TG_ARGV[1] = 'keep' THEN RETURN NULL; END IF; RETURN OLD; END $$; CREATE TRIGGER t BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch('0', '')
+DROP TRIGGER t ON m1; TRUNCATE m; INSERT INTO m VALUES (1, 1, 'a'), (1, 2, 'b'); CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_NAME = 'removes' THEN DELETE FROM m1 WHERE pos = OLD.pos AND pg_trigger_depth() = 1; ELSE UPDATE m1 SET v = 'x' WHERE pos = OLD.pos + CASE TG_NAME WHEN 'next' THEN 1 ELSE 0 END; END IF; IF TG_NAME = 'keeps' THEN RETURN NULL; END IF; RETURN OLD; END $$; CREATE TRIGGER changes BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
 
 statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
 UPDATE m SET id = 2
 
 statement ok
-CREATE OR REPLACE TRIGGER t BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch('delete', '')
+DROP TRIGGER changes ON m1; CREATE TRIGGER removes BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
 
 statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
 UPDATE m SET id = 2
 
 statement ok
-CREATE OR REPLACE TRIGGER t BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch('1', '')
+DROP TRIGGER removes ON m1; CREATE TRIGGER next BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
 
 statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
 UPDATE m SET id = 2
@@ -595,7 +595,7 @@ m1 | 1 | 1 | a
 m1 | 1 | 2 | b
 
 statement ok
-CREATE OR REPLACE TRIGGER t BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch('0', 'keep')
+DROP TRIGGER next ON m1; CREATE TRIGGER keeps BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
 
 statement ok
 UPDATE m SET id = 2
@@ -606,6 +606,13 @@ SELECT tableoid::regclass::text AS part, * FROM m ORDER BY pos
 part:text | id:int4 | pos:int4 | v:text
 m1 | 1 | 1 | x
 m1 | 1 | 2 | x
+
+# Nor may a BEFORE INSERT trigger, even one that skips its row.
+statement ok
+DROP TRIGGER keeps ON m1; CREATE FUNCTION touch_next() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE m1 SET v = 'y' WHERE pos = NEW.pos + 1; RETURN NULL; END $$; CREATE TRIGGER t BEFORE INSERT ON m2 FOR EACH ROW EXECUTE FUNCTION touch_next()
+
+statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
+UPDATE m SET id = 2
 
 # A moved row's foreign key may reference a row that the UPDATE moves or changes after it.
 statement ok

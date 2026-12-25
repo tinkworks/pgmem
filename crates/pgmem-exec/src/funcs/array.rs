@@ -204,8 +204,8 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
 pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>> {
     match name {
         // unnest(anymultirange): its ranges in order.
-        "unnest" if let [m @ Type::Multirange(sub)] = args => {
-            Ok(Some((vec![Type::Range(sub.clone())], vec![m.clone()], unnest_multirange)))
+        "unnest" if let [m @ Type::Multirange(o)] = args => {
+            Ok(Some((vec![Type::Range(pgmem_types::range::range_of(*o))], vec![m.clone()], unnest_multirange)))
         }
         "unnest" => {
             if args.is_empty() {

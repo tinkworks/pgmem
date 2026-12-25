@@ -6,8 +6,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ## [Unreleased]
 
+### Added
+
+- User-defined range types (#116): `CREATE TYPE floatrange AS RANGE (subtype = float8, subtype_diff = float8mi)` with `subtype_opclass`, `collation` and `multirange_type_name`. It creates the multirange type, the constructor functions (`floatrange(a, b [, '[]'])`, `floatmultirange(VARIADIC floatrange[])`) and the cast between the two, with their `pg_type`, `pg_range`, `pg_proc`, `pg_cast` and `pg_depend` rows, so drivers find the subtype. All range operators, functions, aggregates, `EXCLUDE` constraints, and text and binary I/O work on them. `ALTER TYPE` renames, moves and changes the owner as in PostgreSQL (the constructors keep their names), and `DROP TYPE` takes the multirange type and constructors along. A `canonical` function is refused with PostgreSQL's error for a missing shell type, as pgmem has no shell types.
+- Calls of `VARIADIC` SQL and PL/pgSQL functions and procedures: `f(1, 2)` and `CALL p(1, 2)` collect their last arguments into the array, and `f(VARIADIC array)` passes any array expression. They failed with `42883`. `pg_proc.provariadic` holds the element type.
+
 ### Fixed
 
+- `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
+- `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
   - `MERGE INTO parent` matches, updates and deletes the children's rows, under each child's constraints, generated columns and row triggers. It saw only the parent's own rows, so it inserted rows a child already had. `MERGE INTO ONLY` leaves the children out.
   - `UPDATE` and `DELETE` through an updatable view of a parent reach its children, unless the view reads `FROM ONLY`.
@@ -19,7 +26,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `INHERITS`, `ALTER TABLE ... INHERIT` and `ATTACH PARTITION` check that generated columns agree, and `ADD COLUMN` that a merged column's collation does. `ADD COLUMN IF NOT EXISTS` of an existing column sends its NOTICE and no longer counts as inherited once more.
   - The DETAIL of a child row that fails a constraint shows the columns of the table the statement names.
 - Triggers follow PostgreSQL on partitioned tables, and `TRUNCATE` triggers fire (#198):
-  - An `UPDATE` that moves a row to another partition fires the `DELETE` row triggers of the partition it leaves and, as before, the `INSERT` ones of the partition it enters. A `BEFORE DELETE` trigger that returns NULL keeps the row; a row that a `BEFORE INSERT` trigger skips is not counted as updated.
+  - An `UPDATE` that moves a row to another partition fires the `DELETE` row triggers of the partition it leaves and, as before, the `INSERT` ones of the partition it enters. A `BEFORE DELETE` trigger that returns NULL keeps the row, and one that changes or deletes it fails with 27000; a row that a `BEFORE INSERT` trigger skips is not counted as updated. Both see the rows moved before.
   - `AFTER ... FOR EACH ROW` triggers of a statement on a partitioned table or inheritance parent fire once all its partitions or children are changed; each one's fired before the next was changed.
   - A `BEFORE INSERT` row trigger of a partitioned table that changes the row so that it belongs to another partition fails with 0A000 `moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported`; it was 23514.
   - `BEFORE` and `AFTER TRUNCATE` triggers fire, for each partition, child and table that `CASCADE` adds too; they never did, on any table. `TRUNCATE ... CASCADE` sends its notices, truncating a partition takes the tables that reference its partitioned table into account, and `TRUNCATE ONLY` of a partitioned table fails with 42809.

@@ -1496,6 +1496,8 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
             returned.push((m.pos, returning.iter().map(|e| eval(e, &row, &ectx)).collect::<SqlResult<Vec<_>>>()?));
         }
     }
+    // What the triggers wrote: the next row may be one of theirs (`Txn::side_self_modified`).
+    txn.settle();
     if let Some(s) = state.moved_rows.borrow_mut().as_mut() {
         s.count += count;
         s.returned.append(&mut returned);

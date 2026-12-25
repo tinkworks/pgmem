@@ -425,8 +425,8 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
         }
         AggKind::BoolAnd | AggKind::BoolOr => (vec![Type::Bool], Type::Bool),
         AggKind::RangeAgg | AggKind::RangeIntersectAgg => match &first {
-            Type::Range(s) => {
-                let ret = if kind == AggKind::RangeAgg { Type::Multirange(s.clone()) } else { first.clone() };
+            Type::Range(o) => {
+                let ret = if kind == AggKind::RangeAgg { Type::Multirange(pgmem_types::range::multirange_of(*o)) } else { first.clone() };
                 (vec![first.clone()], ret)
             }
             Type::Multirange(_) => (vec![first.clone()], first.clone()),
@@ -1190,6 +1190,13 @@ impl Binder<'_> {
             return Err(SqlError::syntax(format!("{name}(*) specified, but {name} is not an aggregate function")));
         }
         let mut bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        // A user VARIADIC function takes the array as it is.
+        if f.variadic
+            && matches!(bound.last(), Some((_, Type::Array(_) | Type::Unknown)))
+            && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
+        {
+            return Ok(b);
+        }
         // `f(VARIADIC arr)`: the array's elements become the arguments (an array known when the
         // statement is bound: an ARRAY[...] constructor or a constant).
         if f.variadic
@@ -1310,8 +1317,9 @@ impl Binder<'_> {
             return Ok(None);
         }
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        let Some(call) = crate::functions::resolve(f.name.base(), &cands, &types, false)? else {
-            if crate::functions::resolve(f.name.base(), &cands, &types, true)?.is_some() {
+        let array = f.variadic && matches!(types.last(), Some(Type::Array(_) | Type::Unknown));
+        let Some(call) = crate::functions::resolve(f.name.base(), &cands, &types, false, array)? else {
+            if crate::functions::resolve(f.name.base(), &cands, &types, true, array)?.is_some() {
                 return Err(SqlError::new(
                     code::WRONG_OBJECT_TYPE,
                     format!("{} is a procedure", crate::functions::signature(f.name.base(), &types)),
@@ -1325,6 +1333,8 @@ impl Binder<'_> {
         for ((e, et), target) in bound.into_iter().zip(&call.targets) {
             args.push(coerce(self, e, &et, target, CoercionContext::Implicit)?);
         }
+        // The function's OID is the first argument.
+        call.collect_variadic(&mut args, 1);
         // Defaults are bound on their own (they cannot see the call's scope).
         let _ = ctx;
         let empty = Level::new(super::Scope::default());
