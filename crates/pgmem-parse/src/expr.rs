@@ -11,6 +11,13 @@ fn b(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
+/// `t.*` as a value: the whole row of `t`.
+pub(crate) fn whole_row(name: &sq::ObjectName) -> SqlResult<Expr> {
+    let mut parts = object_name(name)?.0;
+    parts.push("*".into());
+    Ok(Expr::Column(parts))
+}
+
 pub(crate) fn lower_expr(e: sq::Expr) -> SqlResult<Expr> {
     if matches!(&e, sq::Expr::BinaryOp { op, .. } if !matches!(op, sq::BinaryOperator::Overlaps)) {
         return lower_chain(e);
@@ -329,12 +336,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             }
             cur
         }
-        // `t.*` as a value: the whole row of `t`.
-        E::QualifiedWildcard(name, _) => {
-            let mut parts = object_name(&name)?.0;
-            parts.push("*".into());
-            Expr::Column(parts)
-        }
+        E::QualifiedWildcard(name, _) => whole_row(&name)?,
         E::Wildcard(_) => return Err(SqlError::syntax("syntax error at or near \"*\"")),
         other => return Err(unsupported(&format!("expression `{other}`"))),
     })
@@ -465,9 +467,9 @@ pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
     })
 }
 
-/// The items of a row constructor. Postgres expands `t.*` there into the columns of `t`, which
+/// The items of a row constructor or a `VALUES` row. Postgres expands `t.*` there into the columns of `t`, which
 /// pgmem does not: it must not pass for the whole row.
-fn row_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
+pub(crate) fn row_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
     let star = |e: &Expr| matches!(e, Expr::Column(parts) if parts.last().is_some_and(|p| p == "*"));
     if items.iter().any(star) { Err(unsupported("row expansion with \"*\" in a row constructor")) } else { Ok(items) }
 }
@@ -965,11 +967,7 @@ fn lower_function_call(f: sq::Function, name: pgmem_ir::ObjectName) -> SqlResult
                     }
                     sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Wildcard) => call.star = true,
                     sq::FunctionArg::Unnamed(sq::FunctionArgExpr::QualifiedWildcard(n)) => {
-                        call.args.push(Expr::Column({
-                            let mut parts = object_name(&n)?.0;
-                            parts.push("*".into());
-                            parts
-                        }));
+                        call.args.push(whole_row(&n)?);
                     }
                     _ => return Err(unsupported("named function arguments")),
                 }

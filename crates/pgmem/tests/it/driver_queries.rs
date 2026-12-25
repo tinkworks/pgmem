@@ -273,7 +273,9 @@ fn a_view_over_a_function_prints_its_columns() {
          CREATE FUNCTION maybe(b bool) RETURNS pair LANGUAGE plpgsql AS $$ BEGIN IF b THEN RETURN ROW(1, 'x')::pair; END IF; RETURN NULL; END $$;
          CREATE FUNCTION lookup(k text) RETURNS int LANGUAGE sql AS 'SELECT 1';
          CREATE TYPE wide AS (p bigint, q varchar(3));
-         CREATE TABLE item (id int, name text); INSERT INTO item VALUES (1, 'a'), (2, NULL)",
+         CREATE TABLE item (id int, name text); INSERT INTO item VALUES (1, 'a'), (2, NULL);
+         CREATE FUNCTION same(i item) RETURNS item LANGUAGE plpgsql AS 'BEGIN RETURN i; END';
+         CREATE FUNCTION tags(i item) RETURNS SETOF text LANGUAGE plpgsql AS 'BEGIN RETURN NEXT i.name; RETURN NEXT i.id; END'",
     )
     .expect("setup");
     // The query, the FROM clause it prints, and the columns of the view.
@@ -317,6 +319,20 @@ fn a_view_over_a_function_prints_its_columns() {
         ("SELECT count(q.s) AS n FROM (SELECT s FROM (SELECT 1 AS a, 2 AS b) s) q", "SELECT s.*::record AS s", "n"),
         ("WITH c AS (SELECT 1 AS a) SELECT count(q.c) AS n FROM (SELECT c FROM c) q", "SELECT c.*::record AS c", "n"),
         ("SELECT count(q.f) AS n FROM (SELECT f FROM two(1) f) q", "SELECT f.*::record AS f", "n"),
+        // The whole row as the argument of a function in FROM.
+        ("SELECT t.id, x.x FROM item t, LATERAL tags(t) x", "LATERAL tags(t.*) x(x)", "id,x"),
+        (
+            "SELECT t.id, x.n FROM item t LEFT JOIN LATERAL tags(t.*) WITH ORDINALITY x(x, n) ON true",
+            "tags(t.*) WITH ORDINALITY x(x, n)",
+            "id,n",
+        ),
+        ("SELECT t.id, x.name FROM item t, LATERAL same(t) x", "LATERAL same(t.*) x(id, name)", "id,name"),
+        ("SELECT t.id, x.x FROM item t, tags(t) x", "tags(t.*) x(x)", "id,x"),
+        (
+            "SELECT t.id, x.name FROM item t, LATERAL jsonb_populate_record(t, '{\"id\": 9}'::jsonb) x",
+            "LATERAL jsonb_populate_record(t.*, '{\"id\": 9}'::jsonb) x(id, name)",
+            "id,name",
+        ),
     ];
     let columns = "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = ";
     for (query, from, names) in cases {
@@ -348,6 +364,29 @@ fn a_whole_row_with_a_star() {
     assert_eq!(rows(&mut c, "SELECT tag.* IS NULL, tag.*::text, tag.* = tag.* FROM tag"), ["f|(,1)|t"]);
     let named = c.prepare("SELECT x.*::text, x.*::record FROM tag x").expect("prepare");
     assert_eq!(named.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["x", "x"]);
+}
+
+/// In an expression stored on a table, and in a trigger's `WHEN`, the whole row has the table's row type.
+#[test]
+fn a_whole_row_in_a_stored_expression_prints_with_its_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE item (id int, name text);
+         CREATE FUNCTION ok(i item) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN i.id > 0; END';
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         ALTER TABLE item ADD CONSTRAINT c1 CHECK (ok(item)), ADD CONSTRAINT c2 CHECK (ROW(item, 1) IS NOT NULL);
+         CREATE INDEX item_ok ON item (ok(item));
+         CREATE TRIGGER t1 BEFORE UPDATE ON item FOR EACH ROW WHEN (ok(NEW)) EXECUTE FUNCTION tf();
+         CREATE TRIGGER t2 BEFORE UPDATE ON item FOR EACH ROW WHEN (ROW(NEW, 1) IS NOT NULL) EXECUTE FUNCTION tf()",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'item'::regclass ORDER BY conname"),
+        ["CHECK (ok(item.*))", "CHECK ((ROW(item.*::item, 1) IS NOT NULL))"]
+    );
+    assert_eq!(rows(&mut c, "SELECT pg_get_indexdef('item_ok'::regclass, 1, false)"), ["ok(item.*)"]);
+    let when = "SELECT substring(pg_get_triggerdef(oid) FROM 'WHEN (.*) EXECUTE') FROM pg_trigger WHERE tgrelid = 'item'::regclass ORDER BY tgname";
+    assert_eq!(rows(&mut c, when), ["(ok(new.*))", "((ROW(new.*::item, 1) IS NOT NULL))"]);
 }
 
 #[test]

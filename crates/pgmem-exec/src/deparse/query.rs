@@ -561,7 +561,6 @@ impl Analyzer<'_> {
         (!visible).then_some(schema)
     }
 
-    /// Columns of a relation named in FROM: a CTE, a table or a view.
     /// The row type of a table or view; `record` for a CTE.
     fn relation_row_type(&self, name: &ir::ObjectName) -> Type {
         let cte = name.0.len() == 1 && self.levels.iter().any(|l| l.ctes.iter().any(|c| c.name == name.base()));
@@ -571,6 +570,7 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Columns of a relation named in FROM: a CTE, a table or a view.
     fn relation_columns(&self, name: &ir::ObjectName) -> Vec<ScopeCol> {
         if name.0.len() == 1
             && let Some(cte) = self.levels.iter().rev().find_map(|l| l.ctes.iter().find(|c| c.name == name.base()))

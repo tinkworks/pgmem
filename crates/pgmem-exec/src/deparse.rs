@@ -60,12 +60,16 @@ pub(crate) fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
     if deep { Err(pgmem_types::stack::depth_error()) } else { r }
 }
 
+fn table_row_type(table: &TableDef) -> Type {
+    Type::Composite(crate::catalog_views::rowtype_oid_of(table.oid))
+}
+
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
     let cols =
         table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
-    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: Type::Record, is_value: false };
+    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: table_row_type(table), is_value: false };
     Analyzer {
         catalog,
         levels: vec![Level { rtes: vec![rte], names: vec![table.name.clone()], ..Level::default() }],
@@ -190,7 +194,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             qualifier: name.to_owned(),
             refname: name.to_owned(),
             cols: cols.clone(),
-            row_type: Type::Record,
+            row_type: table_row_type(table),
             is_value: false,
         };
         let mut a = Analyzer {
