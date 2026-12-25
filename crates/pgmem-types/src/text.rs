@@ -34,7 +34,7 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
         (Value::Json(s), _) => s.clone(),
         (Value::Oid(o), _) => o.to_string(),
         (Value::Tid(block, item), _) => format!("({block},{item})"),
-        (Value::Reg(_, _, name), _) => name.clone(),
+        (Value::Reg(kind, oid, name), _) => crate::context::reg_name(*kind, *oid).unwrap_or_else(|| name.clone()),
         (Value::Enum(t, label), _) => crate::usertype::enum_label(*t, *label)?,
         (Value::Record(t, fields), _) => crate::usertype::format_record(*t, fields)?,
         (Value::Bit(b), _) => b.clone(),
@@ -93,17 +93,11 @@ pub fn decode(s: &str, ty: &Type) -> SqlResult<Value> {
         Type::Oid => parse_oid(s).map(Value::Oid),
         Type::Xid | Type::Cid => parse_oid(s).map(|n| Value::Int8(i64::from(n))),
         Type::Tid => parse_tid(s),
-        // reg* input needs the catalog; the executor resolves names (see pgmem-exec `reg`).
-        Type::Reg(_) => parse_oid(s).map(|o| {
-            Value::Reg(
-                match ty {
-                    Type::Reg(k) => *k,
-                    _ => crate::RegKind::Class,
-                },
-                o,
-                o.to_string(),
-            )
-        }),
+        // reg* input reads the session's catalog; outside a session only an OID means something.
+        Type::Reg(kind) => match crate::context::read_reg(*kind, s) {
+            Some(v) => v,
+            None => parse_oid(s).map(|o| Value::Reg(*kind, o, o.to_string())),
+        },
         Type::Bool => parse_bool(s).map(Value::Bool),
         Type::Int2 => parse_int(s, "smallint").and_then(|n| i16::try_from(n).map_err(|_| out_of_range(s, "smallint"))).map(Value::Int2),
         Type::Int4 => parse_int(s, "integer").and_then(|n| i32::try_from(n).map_err(|_| out_of_range(s, "integer"))).map(Value::Int4),

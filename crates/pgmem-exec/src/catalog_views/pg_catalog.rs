@@ -1076,7 +1076,7 @@ fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: 
             let b = builtin_type(base.base().oid());
             let fname = |i: usize, fallback: &str| b.as_ref().map_or_else(|| fallback.to_owned(), |b| b.field(i).to_owned());
             let default_text =
-                default.as_ref().and_then(|d| crate::deparse::deparse_domain_default(catalog, base, *typmod, d).ok().flatten());
+                default.as_ref().and_then(|d| crate::deparse::deparse_domain_default(catalog, &t.schema, base, *typmod, d).ok().flatten());
             vals.extend([
                 ("typlen", Value::Int2(len)),
                 ("typbyval", boolean(byval)),
@@ -1089,7 +1089,7 @@ fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: 
                 ("typanalyze", regproc(&fname(19, "-"))),
                 ("typalign", ch(align)),
                 ("typstorage", ch(storage)),
-                ("typnotnull", boolean(*not_null)),
+                ("typnotnull", boolean(not_null.is_some())),
                 ("typbasetype", oid(base.oid())),
                 ("typtypmod", Value::Int4(*typmod)),
                 ("typndims", Value::Int4(*ndims)),
@@ -1272,28 +1272,21 @@ impl DomainCon {
     }
 }
 
-/// The constraints of a domain: its NOT NULL (Postgres 17+ records it as
-/// `<domain>_not_null`), then its CHECKs.
+/// The constraints of a domain: its NOT NULL (recorded since Postgres 17), then its CHECKs.
 pub fn domain_constraints(catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::TypeDef) -> Vec<DomainCon> {
     let pgmem_catalog::TypeDefKind::Domain { base, typmod, not_null, checks, .. } = &t.kind else { return Vec::new() };
     let mut out = Vec::new();
-    if *not_null {
-        out.push(DomainCon {
-            oid: domain_not_null_oid(t.oid),
-            name: pgmem_catalog::default_constraint_name(&t.name, &[], "not_null"),
-            contype: 'n',
-            validated: true,
-            check: None,
-        });
+    if let Some(name) = not_null {
+        out.push(DomainCon { oid: domain_not_null_oid(t.oid), name: name.clone(), contype: 'n', validated: true, check: None });
     }
     for c in checks {
-        let check = crate::deparse::deparse_domain_check(catalog, base, *typmod, &c.expr).unwrap_or_default();
+        let check = crate::deparse::deparse_domain_check(catalog, &t.schema, base, *typmod, &c.expr).unwrap_or_default();
         out.push(DomainCon { oid: c.oid, name: c.name.clone(), contype: 'c', validated: c.validated, check: Some(check) });
     }
     out
 }
 
-/// The OID of a domain's NOT NULL constraint (pgmem stores the flag, not a constraint).
+/// The OID of a domain's NOT NULL constraint (pgmem stores its name, not a constraint).
 pub fn domain_not_null_oid(domain: Oid) -> Oid {
     0x7000_0000_u32.wrapping_add(domain)
 }

@@ -219,16 +219,10 @@ impl<'a> Model<'a> {
             column: None,
         }));
         // Postgres disambiguates repeated names (`expr`, `expr1`, ...).
-        let mut seen: Vec<String> = Vec::new();
-        for (i, a) in out.iter_mut().enumerate() {
+        let names = pgmem_catalog::choose_index_column_names(out.iter().map(|a| a.name.clone()));
+        for (i, (a, name)) in out.iter_mut().zip(names).enumerate() {
             a.attnum = i + 1;
-            let base = a.name.clone();
-            let mut n = 0;
-            while seen.contains(&a.name) {
-                n += 1;
-                a.name = format!("{base}{n}");
-            }
-            seen.push(a.name.clone());
+            a.name = name;
         }
         out
     }

@@ -1,9 +1,13 @@
 //! The `reg*` OID alias types: name ↔ OID resolution against the catalog (`regclassin`,
 //! `regtypein`, ... and their output functions).
 
+use crate::bind::ddl::COLLATIONS;
 use crate::funcs::string::quote_ident;
 use pgmem_catalog::{Catalog, PG_CATALOG, PG_CATALOG_NAMESPACE_OID, PUBLIC_NAMESPACE_OID, PathEntry};
+use pgmem_types::context::{RegCatalog, RegNames};
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, code, text};
+use std::any::Any;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Namespaces pgmem knows, with Postgres' fixed OIDs (information_schema's varies per
 /// cluster; any stable value will do).
@@ -16,6 +20,94 @@ const NAMESPACES: &[(&str, u32)] = &[
 
 /// The session user's OID (the bootstrap superuser).
 const BOOTSTRAP_ROLE_OID: u32 = 10;
+
+/// A row of `pg_operator`. pgmem has no user-defined operators.
+struct Operator {
+    oid: u32,
+    name: &'static str,
+    /// The operand types; 0 for the missing left one of a prefix operator.
+    left: u32,
+    right: u32,
+}
+
+/// The built-in operators (recorded from PostgreSQL 18).
+fn operators() -> &'static [Operator] {
+    static ROWS: OnceLock<Vec<Operator>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        let row = |l: &'static str| {
+            let mut f = l.split('\t');
+            let mut next = || f.next().unwrap_or_default();
+            let (oid, name, left, right) = (next(), next(), next(), next());
+            let number = |s: &str| s.parse().unwrap_or(0);
+            Operator { oid: number(oid), name, left: number(left), right: number(right) }
+        };
+        include_str!("catalog_views/pg_operator.tsv").lines().map(row).collect()
+    })
+}
+
+fn operators_named(name: &str) -> impl Iterator<Item = &'static Operator> {
+    operators().iter().filter(move |o| o.name == name)
+}
+
+fn operator_by_oid(oid: u32) -> Option<&'static Operator> {
+    operators().iter().find(|o| o.oid == oid)
+}
+
+/// (OID, name) of the built-in text search configurations or dictionaries (recorded from
+/// PostgreSQL 18).
+fn ts_objects(kind: RegKind) -> impl Iterator<Item = (u32, &'static str)> {
+    let wanted = if kind == RegKind::Config { "config" } else { "dictionary" };
+    include_str!("catalog_views/pg_ts_objects.tsv").lines().filter_map(move |l| {
+        let rest = l.strip_prefix(wanted)?.strip_prefix('\t')?;
+        let (oid, name) = rest.split_once('\t')?;
+        Some((oid.parse().ok()?, name))
+    })
+}
+
+struct SessionCatalog {
+    catalog: Mutex<Arc<Catalog>>,
+    user: String,
+}
+
+impl SessionCatalog {
+    fn catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl RegCatalog for SessionCatalog {
+    fn name(&self, kind: RegKind, oid: u32) -> String {
+        reg_name(kind, oid, &self.catalog(), &self.user)
+    }
+
+    fn read(&self, kind: RegKind, text: &str) -> SqlResult<Value> {
+        to_reg(Value::Text(text.to_owned()), kind, &self.catalog(), &self.user)
+    }
+}
+
+/// The input and output functions of the `reg*` types for a session of `user` reading `catalog`.
+pub fn names(catalog: Arc<Catalog>, user: String) -> RegNames {
+    RegNames(Arc::new(SessionCatalog { catalog: Mutex::new(catalog), user }))
+}
+
+/// Runs `f` with the running statement's [`SessionCatalog`], if it is in a session.
+fn with_session<R>(f: impl FnOnce(&SessionCatalog) -> R) -> Option<R> {
+    let names = pgmem_types::context::reg_names()?;
+    let names: &dyn Any = &*names.0;
+    names.downcast_ref::<SessionCatalog>().map(f)
+}
+
+/// The catalog the `reg*` input and output functions of the running statement read. A
+/// subtransaction that rolls back gives it back to [`refresh_names`].
+pub fn names_catalog() -> Option<Arc<Catalog>> {
+    with_session(SessionCatalog::catalog)
+}
+
+/// Makes the `reg*` input and output functions of the running statement read `catalog`: a
+/// statement in a function body changed it, or its change was undone.
+pub fn refresh_names(catalog: Arc<Catalog>) {
+    with_session(|s| *s.catalog.lock().unwrap_or_else(PoisonError::into_inner) = catalog);
+}
 
 /// Splits a possibly qualified, possibly quoted name (`public."My Table"`) into folded parts.
 pub fn parse_qualified(s: &str) -> SqlResult<Vec<String>> {
@@ -72,7 +164,7 @@ fn namespace_name(oid: u32) -> Option<&'static str> {
 /// The output text of a reg* OID: the object's name, or the number when there is none.
 pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> String {
     if oid == 0 {
-        return "-".to_owned();
+        return if matches!(kind, RegKind::Oper | RegKind::Operator) { "0" } else { "-" }.to_owned();
     }
     let name = match kind {
         RegKind::Class => catalog
@@ -80,11 +172,22 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
             .map(|r| class_display(catalog, &r))
             .or_else(|| catalog.composite_by_relid(oid).map(|t| composite_display(catalog, t)))
             .or_else(|| crate::catalog_views::system_relation_by_oid(oid).map(|d| system_display(catalog, d))),
-        RegKind::Type => Type::from_oid(oid).map(|t| t.name()),
+        // `format_type` also knows the types pgmem has no values of (`anyelement`, `tsvector`).
+        RegKind::Type => Type::from_oid(oid).map(|t| t.name()).or_else(|| crate::funcs::catalog::format_type(oid, -1, catalog)),
         RegKind::Namespace => namespace_name(oid).map(quote_ident).or_else(|| catalog.schema_by_oid(oid).map(|sc| quote_ident(&sc.name))),
         RegKind::Role => role_name(catalog, oid, user),
         RegKind::Proc => proc_name(catalog, oid),
         RegKind::Procedure => procedure_name(catalog, oid),
+        RegKind::Oper => operator_by_oid(oid)
+            .map(|o| if operators_named(o.name).count() == 1 { o.name.to_owned() } else { format!("pg_catalog.{}", o.name) }),
+        RegKind::Operator => operator_by_oid(oid).map(|o| {
+            let ty = |t: u32| {
+                if t == 0 { "NONE".to_owned() } else { crate::funcs::catalog::format_type(t, -1, catalog).unwrap_or_else(|| t.to_string()) }
+            };
+            format!("{}({},{})", o.name, ty(o.left), ty(o.right))
+        }),
+        RegKind::Collation => COLLATIONS.iter().find(|(_, o)| *o == oid).map(|(n, _)| quote_ident(n)),
+        RegKind::Config | RegKind::Dictionary => ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, n)| quote_ident(n)),
     };
     name.unwrap_or_else(|| oid.to_string())
 }
@@ -260,8 +363,84 @@ fn lookup_proc(s: &str, catalog: &Catalog) -> SqlResult<Value> {
     }
 }
 
+/// Whether the built-in object a (possibly qualified) name stands for can be looked up by its
+/// last part: the name has no schema or `pg_catalog` (`DeconstructQualifiedName`).
+fn names_builtin(parts: &[String], written: &str) -> SqlResult<bool> {
+    match parts {
+        [_] => Ok(true),
+        [schema, _] => Ok(schema == PG_CATALOG),
+        [_, _, _] => Err(SqlError::feature_not_supported(format!("cross-database references are not implemented: {written}"))),
+        _ => Err(SqlError::syntax(format!("improper qualified name (too many dotted names): {written}"))),
+    }
+}
+
+/// `regcollationin`, `regconfigin`, `regdictionaryin`: one of the built-in objects by name.
+fn lookup_builtin(s: &str, kind: RegKind) -> SqlResult<Value> {
+    let parts = parse_qualified(s)?;
+    let written = parts.join(".");
+    let name = parts.last().map_or("", String::as_str);
+    let found = names_builtin(&parts, &written)?
+        .then(|| match kind {
+            RegKind::Collation => COLLATIONS.iter().find(|(n, _)| *n == name).map(|(_, oid)| *oid),
+            _ => ts_objects(kind).find(|(_, n)| *n == name).map(|(oid, _)| oid),
+        })
+        .flatten();
+    let oid = found.ok_or_else(|| {
+        let missing = match kind {
+            RegKind::Collation => format!("collation \"{written}\" for encoding \"UTF8\" does not exist"),
+            RegKind::Config => format!("text search configuration \"{written}\" does not exist"),
+            _ => format!("text search dictionary \"{written}\" does not exist"),
+        };
+        SqlError::new(code::UNDEFINED_OBJECT, missing)
+    })?;
+    Ok(Value::Reg(kind, oid, quote_ident(name)))
+}
+
+fn no_operator(s: &str) -> SqlError {
+    SqlError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {s}"))
+}
+
+/// `regoperin`: an operator name that must find exactly one operator.
+fn lookup_oper(s: &str, catalog: &Catalog) -> SqlResult<Value> {
+    let parts = parse_qualified(s)?;
+    let name = parts.last().map_or("", String::as_str);
+    let mut found = names_builtin(&parts, &parts.join("."))?.then(|| operators_named(name)).into_iter().flatten();
+    let Some(op) = found.next() else { return Err(no_operator(s)) };
+    if found.next().is_some() {
+        return Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("more than one operator named {s}")));
+    }
+    Ok(Value::Reg(RegKind::Oper, op.oid, reg_name(RegKind::Oper, op.oid, catalog, "")))
+}
+
+/// `regoperatorin`: `name(left, right)`, `NONE` standing for a prefix operator's left operand.
+fn lookup_operator(s: &str, catalog: &Catalog) -> SqlResult<Value> {
+    let (parts, args) = name_and_args(s, catalog, true)?;
+    let (left, right) = match args.as_slice() {
+        [_] => {
+            return Err(SqlError::new(code::UNDEFINED_PARAMETER, "missing argument")
+                .with_hint("Use NONE to denote the missing argument of a unary operator."));
+        }
+        [l, r] => (*l, *r),
+        _ => return Err(SqlError::new("54023", "too many arguments").with_hint("Provide two argument types for operator.")),
+    };
+    let name = parts.last().map_or("", String::as_str);
+    let op = names_builtin(&parts, &parts.join("."))?
+        .then(|| operators_named(name).find(|o| o.left == left && o.right == right))
+        .flatten()
+        .ok_or_else(|| no_operator(s))?;
+    Ok(Value::Reg(RegKind::Operator, op.oid, reg_name(RegKind::Operator, op.oid, catalog, "")))
+}
+
 /// `regprocedurein`: `name(type, ...)`.
 fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
+    let (parts, args) = name_and_args(s, catalog, false)?;
+    let found = functions_named(&parts, catalog).into_iter().find(|(_, a)| *a == args).ok_or_else(|| no_function(s))?;
+    Ok(Value::Reg(RegKind::Procedure, found.0, reg_name(RegKind::Procedure, found.0, catalog, "")))
+}
+
+/// `parseNameAndArgTypes`: the name and argument type OIDs of `name(type, ...)`; with
+/// `allow_none`, `NONE` is 0.
+fn name_and_args(s: &str, catalog: &Catalog, allow_none: bool) -> SqlResult<(Vec<String>, Vec<u32>)> {
     let text = s.trim();
     let open = text.find('(').ok_or_else(|| SqlError::new(code::INVALID_TEXT_REPRESENTATION, "expected a left parenthesis"))?;
     let close = text
@@ -289,6 +468,10 @@ fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
         pieces.push(&inner[start..]);
         for p in pieces {
             let p = p.trim();
+            if allow_none && p.eq_ignore_ascii_case("none") {
+                args.push(0);
+                continue;
+            }
             // Pseudo-types (`"any"`, `anyelement`, `internal`) by their pg_type name.
             let pseudo = p.trim_matches('"').to_ascii_lowercase();
             let oid = match lookup_type(p, catalog) {
@@ -299,8 +482,25 @@ fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
             args.push(oid);
         }
     }
-    let found = functions_named(&parts, catalog).into_iter().find(|(_, a)| *a == args).ok_or_else(|| no_function(s))?;
-    Ok(Value::Reg(RegKind::Procedure, found.0, reg_name(RegKind::Procedure, found.0, catalog, "")))
+    Ok((parts, args))
+}
+
+/// `generate_function_name`: how a call of the function prints. `args` are the types it is
+/// called with, `user` the function when it is not a built-in one. The name is qualified
+/// unless a call by that name alone, with those types, finds the same function.
+pub fn call_name(catalog: &Catalog, user: Option<&pgmem_catalog::FunctionDef>, name: &str, args: &[Type]) -> String {
+    let types: Vec<u32> = args.iter().map(Type::oid).collect();
+    let Some(f) = user else {
+        let shadowed = !builtin_visible(catalog, name, &types);
+        return if shadowed { format!("{PG_CATALOG}.{}", quote_ident(name)) } else { quote_ident(name) };
+    };
+    let candidates = path_candidates(catalog, &f.name);
+    let found = match candidates.iter().find(|(_, a)| *a == types) {
+        Some((oid, _)) => *oid == f.oid,
+        // A call that converts arguments or leaves some out.
+        None => candidates.iter().any(|(oid, _)| *oid == f.oid),
+    };
+    if found { quote_ident(&f.name) } else { format!("{}.{}", quote_ident(&f.schema), quote_ident(&f.name)) }
 }
 
 /// `regprocout`: the function's name, schema-qualified unless that name alone finds exactly
@@ -396,15 +596,79 @@ fn builtin_visible(catalog: &Catalog, name: &str, args: &[u32]) -> bool {
 /// follows the session's search path, not the one the text was written under: `text`
 /// resolves under `def_path` (the path of the definition, when it is not the session's) and
 /// prints under the session's. `None` when it names nothing (printed as written).
-pub fn const_display(kind: RegKind, text: &str, catalog: &Catalog, user: &str, def_path: Option<&[String]>) -> Option<String> {
-    let resolve = || to_reg(Value::Text(text.to_owned()), kind, catalog, user);
-    let resolved = match def_path {
+pub fn const_display(ty: &Type, text: &str, catalog: &Catalog, user: &str, def_path: Option<&[String]>) -> Option<String> {
+    let resolve = || const_oids(ty, text, catalog, user);
+    let oids = match def_path {
         Some(path) => pgmem_types::context::with_search_path(path, resolve),
         None => resolve(),
-    };
-    match resolved.ok()? {
-        Value::Reg(_, oid, _) => Some(reg_name(kind, oid, catalog, user)),
+    }?;
+    match ty {
+        Type::Reg(kind) => Some(reg_name(*kind, oids.parse().ok()?, catalog, user)),
+        Type::Array(e) => {
+            let Type::Reg(kind) = **e else { return None };
+            let named = to_reg_array(Value::Text(oids), kind, catalog, user).ok()?;
+            text::encode(&named, ty).ok()
+        }
         _ => None,
+    }
+}
+
+/// Converts an array, or the text of one, to an array of a reg* type (`'{a,b}'::regclass[]`).
+pub fn to_reg_array(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResult<Value> {
+    let v = match v {
+        Value::Text(s) => text::decode(&s, &Type::array_of(Type::Text))?,
+        other => other,
+    };
+    let items = |items: Vec<Value>| -> SqlResult<Vec<Value>> {
+        items
+            .into_iter()
+            .map(|i| if matches!(i, Value::Array(_)) { to_reg_array(i, kind, catalog, user) } else { to_reg(i, kind, catalog, user) })
+            .collect()
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Array(a) => Value::Array(items(a)?),
+        Value::BoundedArray(lower, a) => Value::BoundedArray(lower, items(a)?),
+        other => return Err(SqlError::cannot_coerce(&other.natural_type().name(), &Type::array_of(Type::Reg(kind)).name())),
+    })
+}
+
+/// The constant `text` of type `ty` (a `reg*` type or an array of one) with every name replaced
+/// by its OID, which is what Postgres stores: it keeps meaning the same object whatever the
+/// search path is and whatever the object is renamed to. `None` when a name finds nothing.
+pub fn const_oids(ty: &Type, text: &str, catalog: &Catalog, user: &str) -> Option<String> {
+    let v = Value::Text(text.to_owned());
+    match ty {
+        Type::Reg(kind) => match to_reg(v, *kind, catalog, user).ok()? {
+            Value::Reg(_, oid, _) => Some(oid.to_string()),
+            _ => None,
+        },
+        Type::Array(e) => {
+            let Type::Reg(kind) = **e else { return None };
+            let names = to_reg_array(v, kind, catalog, user).ok()?;
+            text::encode(&oids(names), &Type::array_of(Type::Oid)).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether a string constant could name an object as a constant of some `reg*` type.
+pub fn names_object(text: &str, catalog: &Catalog, user: &str) -> bool {
+    use RegKind::{Class, Collation, Config, Dictionary, Namespace, Oper, Operator, Proc, Procedure, Role, Type as TypeName};
+    let kinds = [Class, TypeName, Proc, Procedure, Namespace, Role, Oper, Operator, Collation, Config, Dictionary];
+    kinds.into_iter().any(|k| {
+        let ty = Type::Reg(k);
+        const_oids(&ty, text, catalog, user).is_some()
+            || (text.contains('{') && const_oids(&Type::array_of(ty), text, catalog, user).is_some())
+    })
+}
+
+fn oids(v: Value) -> Value {
+    match v {
+        Value::Reg(_, oid, _) => Value::Oid(oid),
+        Value::Array(a) => Value::Array(a.into_iter().map(oids).collect()),
+        Value::BoundedArray(lower, a) => Value::BoundedArray(lower, a.into_iter().map(oids).collect()),
+        other => other,
     }
 }
 
@@ -424,7 +688,7 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
             if !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(from_oid(text::parse_oid(&s)?));
             }
-            if s.trim() == "-" {
+            if s.trim() == "-" && !matches!(kind, RegKind::Oper | RegKind::Operator) {
                 return Ok(Value::Reg(kind, 0, "-".to_owned()));
             }
             match kind {
@@ -434,6 +698,9 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
                 RegKind::Role => lookup_role(&s, catalog, user),
                 RegKind::Proc => lookup_proc(&s, catalog),
                 RegKind::Procedure => lookup_procedure(&s, catalog),
+                RegKind::Oper => lookup_oper(&s, catalog),
+                RegKind::Operator => lookup_operator(&s, catalog),
+                RegKind::Collation | RegKind::Config | RegKind::Dictionary => lookup_builtin(&s, kind),
             }
         }
         other => Err(SqlError::cannot_coerce(&other.natural_type().name(), &Type::Reg(kind).name())),

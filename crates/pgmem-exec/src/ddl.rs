@@ -1098,14 +1098,16 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             (ObjectType::View, Some(_)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a view"))),
             (ObjectType::Sequence, Some(Relation::Sequence(s))) => {
                 let defaults = crate::deps::defaults_using_sequence(txn.catalog(), s.oid);
-                if !defaults.is_empty() {
+                let views = crate::deps::dependent_views_transitive(txn.catalog(), s.oid);
+                if !defaults.is_empty() || !views.is_empty() {
                     let describe = |(t, slot): &(QualName, usize), cat: &Catalog| {
                         let col = cat.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
                         format!("default value for column {col} of table {}", display_name(cat, t))
                     };
                     if !d.cascade {
-                        let lines: Vec<String> =
+                        let mut lines: Vec<String> =
                             defaults.iter().map(|x| format!("{} depends on sequence {base}", describe(x, txn.catalog()))).collect();
+                        lines.extend(views.iter().map(|v| format!("view {} depends on sequence {base}", v.name)));
                         return Err(dependents_error("sequence", &base, lines.join("\n")));
                     }
                     for x in &defaults {
@@ -1120,6 +1122,7 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
                             txn.catalog_mut().replace_table(&x.0, def);
                         }
                     }
+                    drop_views_cascade(txn, &views, &mut notices);
                 }
                 txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
             }
@@ -1180,7 +1183,13 @@ fn drop_table(
 ) -> SqlResult<()> {
     let base = t.name.clone();
     let referencing = referencing_fks(txn.catalog(), t);
-    let views = crate::deps::dependent_views_transitive(txn.catalog(), t.oid);
+    let mut views = crate::deps::dependent_views_transitive(txn.catalog(), t.oid);
+    let mut view_lines: Vec<String> = views.iter().map(|v| format!("view {} depends on table {base}", v.name)).collect();
+    let owned: Vec<_> = txn.catalog().owned_sequences(t).cloned().collect();
+    for (v, line) in crate::deps::owned_sequence_views(txn.catalog(), &owned, &views) {
+        views.push(v);
+        view_lines.push(line);
+    }
     // Inheritance children go with their parent (CASCADE), unless dropped here too.
     let children = crate::inherit::dependents(txn.catalog(), t);
     let blocking: Vec<&(Arc<TableDef>, String)> = children.iter().filter(|(c, _)| !named.contains(&c.qualified())).collect();
@@ -1190,7 +1199,7 @@ fn drop_table(
         lines.extend(
             blocking.iter().map(|(c, parent)| format!("table {} depends on table {parent}", display_name(txn.catalog(), &c.qualified()))),
         );
-        lines.extend(views.iter().map(|v| format!("view {} depends on table {base}", v.name)));
+        lines.extend(view_lines);
         for (child, con) in &referencing {
             lines.push(format!("constraint {con} on table {} depends on table {base}", display_name(txn.catalog(), child)));
         }
@@ -1256,7 +1265,7 @@ fn drop_rowtype_users(
 }
 
 /// DROP ... CASCADE of the views depending on the dropped object.
-fn drop_views_cascade(txn: &mut Txn, views: &[Arc<pgmem_catalog::ViewDef>], notices: &mut Vec<Notice>) {
+pub(crate) fn drop_views_cascade(txn: &mut Txn, views: &[Arc<pgmem_catalog::ViewDef>], notices: &mut Vec<Notice>) {
     for v in views {
         notices.push(Notice { severity: "NOTICE", code: "00000", message: format!("drop cascades to view {}", v.name) });
         txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));

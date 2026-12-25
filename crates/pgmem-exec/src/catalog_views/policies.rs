@@ -21,7 +21,8 @@ fn policies<'a>(ctx: &'a EvalCtx<'a>) -> Vec<(PolicyDef, &'a pgmem_catalog::Tabl
         .policies()
         .filter_map(|p| {
             let t = tables.iter().find(|t| t.oid == p.table)?;
-            let text = |e: &Option<pgmem_ir::Expr>| e.as_ref().and_then(|e| crate::deparse::deparse_predicate(catalog, t, e).ok());
+            let text =
+                |e: &Option<pgmem_ir::Expr>| e.as_ref().and_then(|e| crate::deparse::deparse_policy(catalog, t, e, &p.search_path).ok());
             Some(((**p).clone(), *t, text(&p.using), text(&p.with_check)))
         })
         .collect()

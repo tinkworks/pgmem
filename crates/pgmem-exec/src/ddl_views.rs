@@ -104,8 +104,13 @@ fn create_from_query(
     crate::ownership::check_column_types(binder.catalog, env, &bound.columns)?;
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
-    let matview = matview
-        .then(|| Box::new(MatView { query: query.clone(), search_path: binder.catalog.resolved_search_path(), populated: with_data }));
+    let matview = if matview {
+        let mut query = query.clone();
+        let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
+        Some(Box::new(MatView { query, constants, search_path: binder.catalog.resolved_search_path(), populated: with_data }))
+    } else {
+        None
+    };
     let has_toast_relation = columns.iter().any(crate::reloptions::column_needs_toast);
     let def = TableDef {
         oid,
