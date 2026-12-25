@@ -300,7 +300,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             crate::typeddl::drop_types(d, txn, env, state)
         }
         Statement::Drop(d) => drop_objects(d, txn, env, state),
-        Statement::Truncate(t) => truncate(t, txn, binder),
+        Statement::Truncate(t) => truncate(t, txn, env, state),
         Statement::SetSchema { object_type, name, if_exists, schema } => set_schema(*object_type, name, *if_exists, schema, txn),
         other => Err(SqlError::feature_not_supported(format!("statement {other:?} is not supported by pgmem"))),
     }
@@ -345,7 +345,7 @@ pub(crate) fn alter_table_action(
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::EnableTrigger { name, mode } = action {
-        crate::triggers::set_enabled(&table, name.as_deref(), *mode, txn)?;
+        crate::triggers::set_enabled(&table, name.as_deref(), *mode, recurse, txn)?;
         return Ok(current.clone());
     }
     // Generated columns reading a dropped column: an error, or dropped too with CASCADE.
@@ -1219,35 +1219,59 @@ fn drop_views_cascade(txn: &mut Txn, views: &[Arc<pgmem_catalog::ViewDef>], noti
     }
 }
 
-fn truncate(t: &ir::Truncate, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
-    let _ = binder;
-    let mut names: Vec<QualName> = Vec::new();
+/// Adds `table` to `out`, and with `recurse` the partitions and inheritance children below it,
+/// level by level (`find_all_inheritors`).
+fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out: &mut Vec<Arc<TableDef>>) {
+    let mut tree = vec![Arc::clone(table)];
+    let mut i = 0;
+    while recurse && i < tree.len() {
+        tree.extend(catalog.partitions(tree[i].oid).into_iter().map(|(p, _)| p));
+        i += 1;
+    }
+    if recurse {
+        tree.extend(catalog.inherit_descendants(table.oid));
+    }
+    for t in tree {
+        if !out.iter().any(|o| o.oid == t.oid) {
+            out.push(t);
+        }
+    }
+}
+
+/// TRUNCATE (`ExecuteTruncate`): the BEFORE triggers of every table, the truncation, then their
+/// AFTER triggers.
+fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let mut tables: Vec<Arc<TableDef>> = Vec::new();
     for (i, n) in t.tables.iter().enumerate() {
         let table = txn.catalog().lookup_table(n)?;
-        // An inheritance parent is truncated with its children (unless ONLY).
-        if !t.only.get(i).copied().unwrap_or(false) {
-            names.extend(txn.catalog().inherit_descendants(table.oid).iter().map(|c| c.qualified()));
+        let only = t.only.get(i).copied().unwrap_or(false);
+        if only && txn.catalog().is_partitioned(table.oid) {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
+                .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
         }
-        // A partitioned table is truncated through its partitions.
-        for p in txn.catalog().partition_descendants(table.oid) {
-            names.push(p.qualified());
-        }
-        names.push(table.qualified());
+        truncate_targets(txn.catalog(), &table, !only, &mut tables);
     }
     // Tables referencing a truncated table must be truncated too (CASCADE adds them).
     let mut i = 0;
-    while i < names.len() {
-        let target = names[i].clone();
-        let referencing: Vec<QualName> = txn
-            .catalog()
+    while i < tables.len() {
+        let target = Arc::clone(&tables[i]);
+        // A foreign key to a partitioned table references its partitions too.
+        let catalog = txn.catalog();
+        let ancestors = catalog.partition_ancestors(target.oid);
+        let referenced: Vec<QualName> = std::iter::once(target.qualified())
+            .chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified())))
+            .collect();
+        let referencing: Vec<Arc<TableDef>> = catalog
             .tables()
             .filter(|o| {
-                o.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == target))
+                o.constraints
+                    .iter()
+                    .any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table)))
             })
-            .map(|o| o.qualified())
+            .cloned()
             .collect();
         for r in referencing {
-            if names.contains(&r) {
+            if tables.iter().any(|t| t.oid == r.oid) {
                 continue;
             }
             if !t.cascade {
@@ -1255,20 +1279,26 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, binder: &Binder) -> SqlResult<Query
                     .with_detail(format!("Table \"{}\" references \"{}\".", r.name, target.name))
                     .with_hint(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", r.name)));
             }
-            names.push(r);
+            state.notices.borrow_mut().push(Notice {
+                severity: "NOTICE",
+                code: "00000",
+                message: format!("truncate cascades to table \"{}\"", r.name),
+            });
+            tables.push(r);
         }
         i += 1;
     }
-    for name in &names {
-        let def = txn.catalog().table_q(name).cloned().ok_or_else(|| SqlError::undefined_table(&name.name))?;
+    crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::Before, txn, env, state)?;
+    for def in &tables {
         txn.truncate(def.oid);
         if t.restart_identity {
-            let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(&def).map(|s| (**s).clone()).collect();
+            let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(def).map(|s| (**s).clone()).collect();
             for s in seqs {
                 txn.reset_sequence(&s);
             }
         }
     }
+    crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::After, txn, env, state)?;
     Ok(tag("TRUNCATE TABLE"))
 }
 
