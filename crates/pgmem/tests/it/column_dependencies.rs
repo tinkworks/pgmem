@@ -229,6 +229,62 @@ fn a_star_leaves_out_columns_added_later() {
     );
 }
 
+// The `*` of a view stands for the columns of its creation, whichever table gained one since.
+#[test]
+fn a_star_is_fixed_when_the_view_is_created() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int, x int);
+         CREATE TABLE b (id2 int, z int);
+         CREATE TABLE n (id int, y int);
+         CREATE VIEW base AS SELECT 1 AS one;
+         CREATE VIEW two AS SELECT * FROM a, b;
+         CREATE MATERIALIZED VIEW m_two AS SELECT * FROM a, b;
+         CREATE MATERIALIZED VIEW m_then AS SELECT *, 1 AS one FROM a;
+         CREATE MATERIALIZED VIEW m_sub AS SELECT q.id FROM (SELECT * FROM a) q;
+         CREATE MATERIALIZED VIEW m_cte AS WITH q AS (SELECT * FROM a) SELECT q.id FROM q;
+         CREATE MATERIALIZED VIEW m_union AS SELECT * FROM a UNION ALL SELECT * FROM b;
+         CREATE MATERIALIZED VIEW m_exists AS SELECT 1 AS one WHERE EXISTS (SELECT * FROM a);
+         CREATE MATERIALIZED VIEW m_natural AS SELECT a.x FROM a NATURAL JOIN n;
+         CREATE MATERIALIZED VIEW m_name AS SELECT z FROM a, b;
+         CREATE VIEW over_view AS SELECT * FROM base, b;
+         ALTER TABLE a ADD COLUMN later int, ADD COLUMN y int, ADD COLUMN z int;
+         CREATE OR REPLACE VIEW base AS SELECT 1 AS one, 2 AS two;",
+    )
+    .expect("setup");
+    let columns = "SELECT d.refobjid::regclass::text, a.attname::text FROM pg_depend d
+         JOIN pg_rewrite r ON r.oid = d.objid JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+         WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjsubid > 0 AND r.ev_class = 'two'::regclass ORDER BY 1, 2";
+    let shown: Vec<String> = texts(&mut c, columns).into_iter().map(|r| r.into_iter().flatten().collect::<Vec<_>>().join(".")).collect();
+    assert_eq!(shown, ["a.id", "a.x", "b.id2", "b.z"]);
+
+    let e = expect_code(c.batch_execute("ALTER TABLE b DROP COLUMN z"), "2BP01");
+    let detail = e.as_db_error().and_then(|e| e.detail()).unwrap_or_default().to_owned();
+    let mut found: Vec<&str> = detail.lines().filter_map(|l| l.split(" depends on ").next()?.rsplit(' ').next()).collect();
+    found.sort_unstable();
+    assert_eq!(found, ["m_name", "m_two", "m_union", "over_view", "two"]);
+    expect_code(c.batch_execute("ALTER TABLE b ALTER COLUMN z TYPE text"), "0A000");
+
+    c.batch_execute("ALTER TABLE a DROP COLUMN later, DROP COLUMN y, DROP COLUMN z").expect("no view reads the new columns");
+    c.batch_execute("ALTER TABLE b DROP COLUMN z CASCADE").expect("drops the views");
+    assert_eq!(count(&mut c, "pg_class WHERE relname IN ('m_name', 'm_two', 'm_union', 'over_view', 'two')"), "0");
+    assert_eq!(count(&mut c, "pg_class WHERE relname IN ('m_then', 'm_sub', 'm_cte', 'm_exists', 'm_natural')"), "5");
+}
+
+// CREATE OR REPLACE VIEW expands the `*` again.
+#[test]
+fn a_replaced_view_reads_the_columns_added_since() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int);
+         CREATE VIEW v AS SELECT * FROM a;
+         ALTER TABLE a ADD COLUMN later int;
+         CREATE OR REPLACE VIEW v AS SELECT * FROM a;",
+    )
+    .expect("setup");
+    expect_code(c.batch_execute("ALTER TABLE a DROP COLUMN later"), "2BP01");
+}
+
 #[test]
 fn every_way_a_view_reads_a_column() {
     let (db, mut c) = setup();

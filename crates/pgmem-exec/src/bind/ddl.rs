@@ -938,7 +938,8 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
-    let def = ViewDef { oid: 0, schema, name, columns, query: (*cv.query).clone(), search_path, check_option, reloptions };
+    let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
+    let def = ViewDef { oid: 0, schema, name, columns, query: (*cv.query).clone(), search_path, columns_seen, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }

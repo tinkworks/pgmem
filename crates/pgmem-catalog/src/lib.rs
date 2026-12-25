@@ -410,6 +410,9 @@ pub struct ViewDef {
     /// The effective search path when the view was created: its names resolve against it,
     /// as Postgres binds a view's relations at creation.
     pub search_path: Vec<String>,
+    /// How many columns (dropped ones included) each relation it reads had when the view was
+    /// created: a `*` stands for no column added since.
+    pub columns_seen: Vec<(Oid, usize)>,
     /// `WITH CHECK OPTION`: rows written through the view must stay visible in it.
     pub check_option: bool,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
@@ -421,6 +424,8 @@ pub struct ViewDef {
 pub struct MatView {
     pub query: pgmem_ir::Query,
     pub search_path: Vec<String>,
+    /// As in [`ViewDef`].
+    pub columns_seen: Vec<(Oid, usize)>,
     pub populated: bool,
 }
 
