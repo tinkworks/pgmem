@@ -316,6 +316,69 @@ fn stale_constants_in_stored_expressions_do_not_fail_other_statements() {
     assert!(texts(&mut c, "SELECT x::text FROM v").is_empty());
 }
 
+// A stored function body or trigger condition is not analyzed again for the privilege check of
+// a role that is no superuser: columns and functions are checked, stale constants are not.
+#[test]
+fn stale_constants_in_stored_expressions_do_not_affect_privilege_checks() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "BEGIN;
+         CREATE ROLE stale_reader; CREATE SCHEMA a; CREATE SEQUENCE a.s;
+         CREATE TABLE t (x bigint, y int); INSERT INTO t VALUES (1, 1);
+         GRANT SELECT (x) ON t TO stale_reader;
+         CREATE TABLE w (x int); GRANT INSERT ON w TO stale_reader;
+         CREATE FUNCTION g() RETURNS bigint LANGUAGE sql RETURN 1;
+         CREATE FUNCTION column_only() RETURNS bigint LANGUAGE sql
+           BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN x ELSE nextval('a.s') END FROM t; END;
+         CREATE FUNCTION other_column() RETURNS bigint LANGUAGE sql
+           BEGIN ATOMIC SELECT CASE WHEN y > 0 THEN y ELSE nextval('a.s') END FROM t; END;
+         CREATE FUNCTION calls_g(x bigint) RETURNS bigint LANGUAGE sql
+           RETURN CASE WHEN x > 0 THEN g() ELSE nextval('a.s') END;
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+         CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW
+           WHEN (CASE WHEN NEW.x > 0 THEN g() ELSE nextval('a.s') END > 0) EXECUTE FUNCTION tf();
+         REVOKE EXECUTE ON FUNCTION g() FROM PUBLIC;
+         ALTER SCHEMA a RENAME TO b;
+         SET LOCAL ROLE stale_reader",
+    )
+    .expect("setup");
+    assert_eq!(texts(&mut c, "SELECT column_only()::text"), [[Some("1".to_owned())]]);
+    for (sql, denied) in [
+        ("SELECT other_column()", "permission denied for table t"),
+        ("SELECT calls_g(1)", "permission denied for function g"),
+        ("INSERT INTO w VALUES (1)", "permission denied for function g"),
+    ] {
+        c.batch_execute("SAVEPOINT s").expect("savepoint");
+        let e = expect_code(c.batch_execute(sql), "42501");
+        assert_eq!(message(&e), denied, "{sql}");
+        c.batch_execute("ROLLBACK TO s").expect("rollback");
+    }
+    c.batch_execute("ROLLBACK").expect("rollback");
+}
+
+// The statements of a stored body that are bound in parts: a write through a view with an
+// INSTEAD OF trigger, and the RETURNING list of an INSERT into a partitioned table.
+#[test]
+fn stale_constants_in_stored_writes_do_not_fail_them() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SEQUENCE a.s;
+         CREATE TABLE t (x bigint); CREATE VIEW v AS SELECT x FROM t;
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (NEW.x); RETURN NEW; END $$;
+         CREATE TRIGGER tr INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION tf();
+         CREATE TABLE p (x bigint) PARTITION BY RANGE (x); CREATE TABLE p1 PARTITION OF p DEFAULT;
+         CREATE FUNCTION through_view(n bigint) RETURNS void LANGUAGE sql
+           BEGIN ATOMIC INSERT INTO v SELECT CASE WHEN n > 0 THEN n ELSE nextval('a.s') END; END;
+         CREATE FUNCTION into_partition(n bigint) RETURNS bigint LANGUAGE sql
+           BEGIN ATOMIC INSERT INTO p VALUES (n) RETURNING CASE WHEN x > 0 THEN x ELSE nextval('a.s') END; END;
+         ALTER SCHEMA a RENAME TO b;
+         SELECT through_view(1)",
+    )
+    .expect("write through the view");
+    assert_eq!(texts(&mut c, "SELECT x::text FROM t"), [[Some("1".to_owned())]]);
+    assert_eq!(texts(&mut c, "SELECT into_partition(2)::text"), [[Some("2".to_owned())]]);
+}
+
 // A function body written as a string is analyzed when it runs, constants included.
 #[test]
 fn a_string_body_must_name_a_relation_when_it_runs() {

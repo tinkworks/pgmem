@@ -1230,11 +1230,13 @@ struct ColumnCheck {
 /// Superusers skip the checks. Without the table-level privilege, column privileges decide:
 /// the statement is bound (not run) to find the columns it reads, inserts and updates, and
 /// each needs the privilege (a statement that reads no column needs it on some column).
+/// `stored`: `stmt` was analyzed when it was stored (see `Binder::with_stored_rules`).
 pub(crate) fn check_statement(
     stmt: &ir::Statement,
     catalog: &Catalog,
     env: &SessionEnv,
     param_types: &[pgmem_types::Type],
+    stored: bool,
 ) -> SqlResult<()> {
     crate::ownership::check_ddl(stmt, catalog, env)?;
     let role = current_role(env);
@@ -1255,7 +1257,7 @@ pub(crate) fn check_statement(
             }
         }
     }
-    let binder = crate::bind::Binder::new(catalog, param_types);
+    let binder = crate::bind::Binder::new(catalog, param_types).with_stored_rules(stored);
     binder.record_column_use();
     let bound = bind_for_columns(stmt, &binder, trigger_view.as_deref());
     if columns.is_empty() {

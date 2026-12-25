@@ -713,8 +713,10 @@ fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Exp
 
 /// INSERT / UPDATE / DELETE on a view with an INSTEAD OF trigger: the trigger runs for each
 /// row instead (Some(result)); None when the statement has no such target.
+/// `stored`: `stmt` was analyzed when it was stored (see `Binder::with_stored_rules`).
 pub(crate) fn instead_of(
     stmt: &ir::Statement,
+    stored: bool,
     txn: &mut Txn,
     params: &[Value],
     env: &crate::session::SessionEnv,
@@ -734,7 +736,7 @@ pub(crate) fn instead_of(
     let table = view_table(txn, &view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
-    let binder = crate::bind::Binder::new(&catalog, &[]);
+    let binder = crate::bind::Binder::new(&catalog, &[]).with_stored_rules(stored);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));

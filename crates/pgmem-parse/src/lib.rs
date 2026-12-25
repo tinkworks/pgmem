@@ -2516,15 +2516,24 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             Statement::Unlisten { channel: (channel.quote_style.is_some() || channel.value != "*").then(|| ident(&channel)) }
         }
         S::NOTIFY { channel, payload } => Statement::Notify { channel: ident(&channel), payload },
-        S::Explain { statement, analyze, options, format, .. } => {
-            let mut explain = pgmem_ir::Explain { statement: lower_statement(*statement)?, analyze, format: pgmem_ir::ExplainFormat::Text };
+        S::Explain { statement, analyze, verbose, options, format, .. } => {
+            let mut explain = pgmem_ir::Explain {
+                statement: lower_statement(*statement)?,
+                analyze,
+                verbose,
+                costs: true,
+                format: pgmem_ir::ExplainFormat::Text,
+            };
             if let Some(f) = format {
                 explain.format = explain_format(&f.to_string());
             }
             for o in options.unwrap_or_default() {
                 let arg = o.arg.as_ref().map(set_value).unwrap_or_default();
-                match ident(&o.name).as_str() {
-                    "analyze" => explain.analyze = !matches!(arg.to_ascii_lowercase().as_str(), "false" | "off" | "0"),
+                let name = ident(&o.name);
+                match name.as_str() {
+                    "analyze" => explain.analyze = option_bool(&name, &arg)?,
+                    "verbose" => explain.verbose = option_bool(&name, &arg)?,
+                    "costs" => explain.costs = option_bool(&name, &arg)?,
                     "format" => explain.format = explain_format(&arg),
                     _ => {}
                 }
@@ -2643,6 +2652,15 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             return Err(unsupported(&format!("statement {head}")));
         }
     })
+}
+
+/// The value of a boolean option (`defGetBoolean`); without one it is on.
+fn option_bool(name: &str, arg: &str) -> SqlResult<bool> {
+    match arg.to_ascii_lowercase().as_str() {
+        "" | "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => Err(SqlError::syntax(format!("{name} requires a Boolean value"))),
+    }
 }
 
 fn explain_format(f: &str) -> pgmem_ir::ExplainFormat {

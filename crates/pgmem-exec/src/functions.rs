@@ -869,7 +869,7 @@ impl Exec<'_, '_> {
                 let catalog = txn.catalog().clone();
                 // Statements in a function body are checked for the current user: the
                 // caller, or the owner of a SECURITY DEFINER function.
-                crate::roles::check_statement(stmt, &catalog, env, types)?;
+                crate::roles::check_statement(stmt, &catalog, env, types, stored)?;
                 txn.begin_statement();
                 // Statements in a function body run in the transaction's current type
                 // registry (DDL earlier in the body may have added types or enum labels).
@@ -904,7 +904,7 @@ impl Exec<'_, '_> {
 fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx, stored: bool) -> SqlResult<QueryResult> {
     let ir::Statement::Query(q) = stmt else { return Err(SqlError::internal("not a query")) };
     let catalog = c.txn.catalog().clone();
-    crate::roles::check_statement(stmt, &catalog, c.env, types)?;
+    crate::roles::check_statement(stmt, &catalog, c.env, types, stored)?;
     let binder = Binder::new(&catalog, types).with_stored_rules(stored);
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
     let top = Level::new(Scope::default());

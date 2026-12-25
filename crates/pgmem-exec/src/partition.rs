@@ -231,7 +231,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], types: &[Type], which: &
 }
 
 /// Compares two range bound tuples (`partition_rbound_cmp`, without the lower/upper tie-break).
-fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+pub(crate) fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
     let rank = |d: &RangeDatum| match d {
         RangeDatum::MinValue => 0,
         RangeDatum::Value(_) => 1,
@@ -1153,7 +1153,8 @@ fn param_type(ty: &Type) -> Type {
 }
 
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
-/// statement's ON CONFLICT and RETURNING.
+/// statement's ON CONFLICT and RETURNING. `stored`: that statement was analyzed when it was
+/// stored (see `Binder::with_stored_rules`).
 #[allow(clippy::too_many_arguments)]
 fn insert_into(
     leaf: &TableDef,
@@ -1161,6 +1162,7 @@ fn insert_into(
     alias: &str,
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
+    stored: bool,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
@@ -1190,7 +1192,7 @@ fn insert_into(
         returning,
     };
     let catalog = Arc::new(txn.catalog().clone());
-    let b = Binder::new(&catalog, &types);
+    let b = Binder::new(&catalog, &types).with_stored_rules(stored);
     top_ctx(|ctx| crate::statement::exec_statement(&Statement::Insert(Box::new(ins)), &b, ctx, txn, &params, env, state))
 }
 
@@ -1270,7 +1272,9 @@ pub(crate) fn exec_insert(
         let mut results = Vec::new();
         for (leaf, rows) in groups {
             let on_conflict = i.on_conflict.clone();
-            let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
+            let r = routed(state, leaf.oid, || {
+                insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), binder.binds_stored_rules(), txn, env, state)
+            })?;
             results.push(r);
         }
         Ok(results)
@@ -1499,7 +1503,7 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
         }
     };
     storing(true);
-    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, txn, env, state));
+    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, false, txn, env, state));
     storing(false);
     let r = r?;
     triggers::place_after_rows(state, events, m.stayed);
