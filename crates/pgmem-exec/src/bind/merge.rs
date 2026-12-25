@@ -31,6 +31,8 @@ pub struct MergeClausePlan {
 #[derive(Clone, Debug)]
 pub struct MergePlan {
     pub rules: RowRules,
+    /// `ONLY`: the target's inheritance children are not merged into.
+    pub only: bool,
     pub source: Rel,
     pub source_width: usize,
     pub on: Expr,
@@ -43,6 +45,9 @@ pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan
     let table = lookup_table(b, &m.table)?;
     b.rls_unsupported(&table, "MERGE")?;
     b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    if !m.only {
+        b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    }
     let qualifier = m.alias.clone().unwrap_or_else(|| table.name.clone());
     let rules = b.bind_row_rules(&table)?;
     let tscope = target_scope(&table, &qualifier);
@@ -115,5 +120,5 @@ pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
     let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, &table)?;
-    Ok(MergePlan { rules, source, source_width, on, clauses, returning, returning_cols })
+    Ok(MergePlan { rules, only: m.only, source, source_width, on, clauses, returning, returning_cols })
 }

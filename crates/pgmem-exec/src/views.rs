@@ -52,6 +52,8 @@ const AGGREGATES: &[&str] = &[
 pub struct Updatable {
     /// The base table, schema-qualified.
     pub base: ir::ObjectName,
+    /// The view reads `ONLY` the base table: writes leave out its inheritance children too.
+    pub only: bool,
     /// The WHERE clauses of this view and the views below it, with the FROM qualifier each is
     /// written against.
     pub filters: Vec<(ir::Expr, String)>,
@@ -184,17 +186,17 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
         return Ok(Err(reason));
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
-    let [ir::TableRef::Table { name, alias, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
+    let [ir::TableRef::Table { name, alias, only }] = sel.from.as_slice() else { return Ok(Err("")) };
     let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
-    let (base, below_columns, mut filters, mut checks): (ir::ObjectName, Vec<(String, Option<String>)>, _, _) = match rel {
+    let (base, only, below_columns, mut filters, mut checks): (ir::ObjectName, _, Vec<(String, Option<String>)>, _, _) = match rel {
         Some(Relation::Table(t)) => {
             let cols = t.live_columns().map(|(_, c)| (c.name.clone(), Some(c.name.clone()))).collect();
-            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), cols, Vec::new(), Vec::new())
+            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new(), Vec::new())
         }
         Some(Relation::View(inner)) => match resolve_below(catalog, &inner, cascaded_here)? {
-            Ok(u) => (u.base, u.columns, u.filters, u.checks),
+            Ok(u) => (u.base, u.only, u.columns, u.filters, u.checks),
             Err(reason) => return Ok(Err(reason)),
         },
         _ => return Ok(Err("Views that do not select from a single table or view are not automatically updatable.")),
@@ -224,7 +226,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             checks.insert(0, (v.name.clone(), w.clone(), qualifier.clone()));
         }
     }
-    Ok(Ok(Updatable { base, filters, checks, columns }))
+    Ok(Ok(Updatable { base, only, filters, checks, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search

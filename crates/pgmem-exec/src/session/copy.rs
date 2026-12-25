@@ -232,7 +232,8 @@ impl Session {
             (Some(t), _) => {
                 let cols = columns(t, &c.columns)?;
                 let list: Vec<String> = cols.iter().map(|(n, _)| quote_ident(n)).collect();
-                let sql = format!("SELECT {} FROM {}.{}", list.join(", "), quote_ident(&t.schema), quote_ident(&t.name));
+                // The table's own rows, not its inheritance children's.
+                let sql = format!("SELECT {} FROM ONLY {}.{}", list.join(", "), quote_ident(&t.schema), quote_ident(&t.name));
                 pgmem_parse::parse_one(&sql)?
             }
             (None, Some(q)) => {

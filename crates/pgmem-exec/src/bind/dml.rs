@@ -172,6 +172,14 @@ fn view_target(b: &Binder, name: &ir::ObjectName, verb: &str) -> SqlResult<Optio
 }
 
 impl ViewTarget {
+    /// Writes to `child` alone, one of the base table's inheritance tree, when given.
+    fn write_to(&mut self, child: Option<&ir::ObjectName>) {
+        if let Some(child) = child {
+            self.u.base = child.clone();
+            self.u.only = true;
+        }
+    }
+
     /// Binds `f` (the statement on the base table) with the target's column uses noted on the
     /// view's columns.
     fn bind_through<T>(&self, b: &Binder, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
@@ -804,9 +812,16 @@ fn bind_field_assignment(
 }
 
 pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<UpdatePlan> {
-    if let Some(vt) = view_target(b, &upd.table, "update")? {
+    bind_update_on(b, upd, outer, None)
+}
+
+/// [`bind_update`] of `child` alone, for an UPDATE of its inheritance parent or of a view of it.
+pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<UpdatePlan> {
+    if let Some(mut vt) = view_target(b, &upd.table, "update")? {
+        vt.write_to(child);
         let mut base = upd.clone();
         base.table = vt.u.base.clone();
+        base.only = vt.u.only;
         base.alias = Some(upd.alias.clone().unwrap_or_else(|| vt.view.clone()));
         for a in &mut base.assignments {
             for target in &mut a.columns {
@@ -820,6 +835,10 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
         plan.filter = and_filters(plan.filter.take(), filters);
         plan.view_checks.extend(vt.bind_predicates(b, &plan.rules.table, true)?);
         return Ok(plan);
+    }
+    if let Some(child) = child {
+        let upd = ir::Update { table: child.clone(), only: true, ..upd.clone() };
+        return bind_update_on(b, &upd, outer, None);
     }
     let table = lookup_table(b, &upd.table)?;
     // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
@@ -860,14 +879,25 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
 }
 
 pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<DeletePlan> {
-    if let Some(vt) = view_target(b, &del.table, "delete")? {
+    bind_delete_on(b, del, outer, None)
+}
+
+/// [`bind_delete`] from `child` alone, for a DELETE from its inheritance parent or a view of it.
+pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<DeletePlan> {
+    if let Some(mut vt) = view_target(b, &del.table, "delete")? {
+        vt.write_to(child);
         let mut base = del.clone();
         base.table = vt.u.base.clone();
+        base.only = vt.u.only;
         base.alias = Some(del.alias.clone().unwrap_or_else(|| vt.view.clone()));
         let mut plan = vt.bind_through(b, || bind_delete(b, &base, outer))?;
         let filters = vt.bind_predicates(b, &plan.table, false)?;
         plan.filter = and_filters(plan.filter.take(), filters);
         return Ok(plan);
+    }
+    if let Some(child) = child {
+        let del = ir::Delete { table: child.clone(), only: true, ..del.clone() };
+        return bind_delete_on(b, &del, outer, None);
     }
     let table = lookup_table(b, &del.table)?;
     let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());

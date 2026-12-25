@@ -66,6 +66,9 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         // and from one via its input function only when asked explicitly.
         (_, Text | Varchar | Bpchar | Name) => Assignment,
         (Text | Varchar | Bpchar | Name, _) => Explicit,
+        // A child table's row is a row of its parent, but not so arrays of them.
+        (Composite(a), Composite(b)) if pgmem_types::usertype::inherits_from(*a, *b) => Implicit,
+        (Array(a), Array(b)) if matches!((&**a, &**b), (Composite(_), Composite(_))) => return None,
         (Array(a), Array(b)) => cast_context(a, b)?,
         (Int2Vector, Array(b)) => cast_context(&Int2, b)?,
         (OidVector, Array(b)) => cast_context(&Oid, b)?,
@@ -317,6 +320,12 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
                     })
                     .collect::<SqlResult<Vec<_>>>()?,
             )
+        }
+        // `ConvertRowtypeExpr`: the parent's columns, by name.
+        (V::Record(from, items), Type::Composite(oid)) if pgmem_types::usertype::inherits_from(from, *oid) => {
+            let own = crate::usertypes::composite_fields(from);
+            let value = |name: &str| own.iter().position(|f| f.name == name).and_then(|i| items.get(i).cloned()).unwrap_or(V::Null);
+            V::Record(*oid, crate::usertypes::composite_fields(*oid).iter().map(|f| value(&f.name)).collect())
         }
         (V::Record(_, items), Type::Composite(oid)) => {
             let fields = crate::usertypes::composite_fields(*oid);

@@ -8,6 +8,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
+  - `MERGE INTO parent` matches, updates and deletes the children's rows, under each child's constraints, generated columns and row triggers. It saw only the parent's own rows, so it inserted rows a child already had. `MERGE INTO ONLY` leaves the children out.
+  - `UPDATE` and `DELETE` through an updatable view of a parent reach its children, unless the view reads `FROM ONLY`.
+  - `UPDATE parent SET column = DEFAULT` uses the parent's default for the children's rows too, also on partitioned tables.
+  - `COPY parent TO` writes only the parent's own rows.
+  - `WHERE CURRENT OF` works with a cursor over a parent or a partitioned table.
+  - A child's row converts to its parent's row type (`child::parent`, function arguments, assignment).
+  - `ALTER COLUMN ... SET EXPRESSION` and `DROP EXPRESSION` reach children and partitions; `DROP EXPRESSION` with `ONLY` (0A000) or on an inherited column (42P16) fails. `ALTER TABLE ONLY ... SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION` keep to the parent.
+  - `INHERITS`, `ALTER TABLE ... INHERIT` and `ATTACH PARTITION` check that generated columns agree, and `ADD COLUMN` that a merged column's collation does. `ADD COLUMN IF NOT EXISTS` of an existing column sends its NOTICE and no longer counts as inherited once more.
+  - The DETAIL of a child row that fails a constraint shows the columns of the table the statement names.
 - `lock_timeout` starts again when a wait for a row or a unique key moves on to another transaction, as in PostgreSQL (#478). An `UPDATE` that waited for two transactions one after the other, each for less than the limit, failed with `55P03`. A session behind others that wait for the same version of a row has one limit until it is first in line, or until that version is replaced: then it waits for the new version, with a new limit.
 - Sessions that wait for the same version of a row get it in the order they came, as in PostgreSQL (#478); any of them could take it when it was freed.
 - When a transaction commits an `UPDATE` or `DELETE` of a row, every session that waits for the old version goes on at once, as in PostgreSQL (#478): to the new version at `READ COMMITTED`, and to `40001` at the stricter levels. The second one waited until the first one's transaction ended. An `UPDATE`, `DELETE` or `SELECT ... FOR UPDATE` that waited also keeps its lock on the new version when the row no longer matches its `WHERE`, and `NOWAIT` and `SKIP LOCKED` at `REPEATABLE READ` fail with `40001` on a replaced row that others had waited for.
