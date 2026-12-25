@@ -927,6 +927,9 @@ impl Binder<'_> {
                 }
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
             }
+            if let [c] = cols.as_mut_slice() {
+                c.whole_item = true;
+            }
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let srf = crate::plan::Srf { name: "user function", f: crate::functions::call_set };
             return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
@@ -936,17 +939,23 @@ impl Binder<'_> {
             let (e, t) = self.bind_expr(&ir::Expr::Function(Box::new(call.clone())), &fctx)?;
             let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
             let outs = self.out_columns(&e);
-            let named = !outs.is_empty();
             let fields = match (&t, outs.len()) {
                 (Type::Composite(oid), _) if !pgmem_types::usertype::is_blessed(*oid) => {
                     crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty, f.typmod)).collect()
                 }
-                (_, 2..) => outs.clone(),
+                (_, 2..) => {
+                    let name = |i: usize, n: &Option<String>| n.clone().unwrap_or_else(|| format!("column{}", i + 1));
+                    outs.iter().enumerate().map(|(i, (n, ty))| (name(i, n), ty.clone(), -1)).collect()
+                }
                 _ => Vec::new(),
             };
+            // One OUT parameter names the column, unless it has no name itself.
+            let out_name = outs.into_iter().next().and_then(|(n, _)| n);
+            let named = out_name.is_some();
+            // With ordinality, or several OUT parameters, the whole item is a record.
+            let composite = (!ordinality && !fields.is_empty() && t != Type::Record).then(|| t.clone());
             let mut cols: Vec<ScopeCol> = if fields.is_empty() {
-                let column = outs.into_iter().next().map_or_else(|| name.to_owned(), |(n, ..)| n);
-                vec![ScopeCol::new(Some(alias_name.clone()), column, t)]
+                vec![ScopeCol::new(Some(alias_name.clone()), out_name.unwrap_or_else(|| name.to_owned()), t)]
             } else {
                 let col = |(n, ty, typmod): &(String, Type, i32)| {
                     let mut c = ScopeCol::new(Some(alias_name.clone()), n.clone(), ty.clone());
@@ -962,6 +971,7 @@ impl Binder<'_> {
             {
                 cols[0].name = a.name.clone();
             }
+            cols[0].whole_item = !ordinality && fields.is_empty();
             let mut row = vec![e];
             if ordinality {
                 cols.push(ScopeCol::new(Some(alias_name), "ordinality", Type::Int8));
@@ -975,6 +985,10 @@ impl Binder<'_> {
                 let mut exprs: Vec<Expr> = (0..fields.len()).map(|idx| Expr::Field { expr: Box::new(Expr::Col(0)), idx }).collect();
                 if ordinality {
                     exprs.push(Expr::Col(1));
+                }
+                if let Some(t) = composite {
+                    exprs.push(Expr::Col(0));
+                    cols.push(ScopeCol::whole_item(cols[0].qualifier.clone().unwrap_or_default(), t));
                 }
                 rel = Rel::Project { input: Box::new(rel), exprs };
             }
@@ -993,6 +1007,7 @@ impl Binder<'_> {
             [(_, Type::Composite(oid))] if !pgmem_types::usertype::is_blessed(*oid) => crate::usertypes::composite_fields(*oid),
             _ => Vec::new(),
         };
+        let composite = out_cols.first().filter(|_| !ordinality && !fields.is_empty()).map(|(_, t)| t.clone());
         let mut cols: Vec<ScopeCol> = if fields.is_empty() {
             out_cols.into_iter().map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t)).collect()
         } else {
@@ -1007,6 +1022,8 @@ impl Binder<'_> {
         };
         if ordinality {
             cols.push(ScopeCol::new(Some(alias_name.clone()), "ordinality", Type::Int8));
+        } else if let [c] = cols.as_mut_slice() {
+            c.whole_item = fields.is_empty();
         }
         if let Some(a) = alias {
             // For single-column functions the alias also names the column.
@@ -1022,13 +1039,17 @@ impl Binder<'_> {
             if ordinality {
                 exprs.push(Expr::Col(1));
             }
+            if let Some(t) = composite {
+                exprs.push(Expr::Col(0));
+                cols.push(ScopeCol::whole_item(alias_name, t));
+            }
             rel = Rel::Project { input: Box::new(rel), exprs };
         }
         Ok((rel, Scope::from_cols(cols), correlated))
     }
 
-    /// The OUT parameters (name, type, typmod) of the user function `e` calls.
-    fn out_columns(&self, e: &Expr) -> Vec<(String, Type, i32)> {
+    /// The OUT parameters (name, type) of the user function `e` calls.
+    fn out_columns(&self, e: &Expr) -> Vec<(Option<String>, Type)> {
         let Expr::Call { func, args } = e else { return Vec::new() };
         let def = match args.first() {
             Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
@@ -1037,9 +1058,8 @@ impl Binder<'_> {
         let Some(def) = def else { return Vec::new() };
         def.args
             .iter()
-            .enumerate()
-            .filter(|(_, a)| matches!(a.mode, pgmem_catalog::ArgMode::Out | pgmem_catalog::ArgMode::InOut))
-            .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone(), -1))
+            .filter(|a| matches!(a.mode, pgmem_catalog::ArgMode::Out | pgmem_catalog::ArgMode::InOut))
+            .map(|a| (a.name.clone(), a.ty.clone()))
             .collect()
     }
 

@@ -50,9 +50,17 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// The column holds the value of its whole FROM item, a function: its only column, or for
+    /// a composite result an extra `dropped` one next to the fields.
+    pub whole_item: bool,
 }
 
 impl ScopeCol {
+    /// The unaddressable column with the composite result of the function item `qualifier`.
+    pub fn whole_item(qualifier: String, ty: Type) -> ScopeCol {
+        ScopeCol { dropped: true, whole_item: true, ..ScopeCol::new(Some(qualifier), "", ty) }
+    }
+
     pub fn new(qualifier: Option<String>, name: impl Into<String>, ty: Type) -> ScopeCol {
         ScopeCol {
             qualifier,
@@ -66,6 +74,7 @@ impl ScopeCol {
             system: false,
             perm: None,
             generated: None,
+            whole_item: false,
         }
     }
 }

@@ -857,11 +857,15 @@ impl Binder<'_> {
     }
 
     /// The row of FROM item `name` as one composite value: the table's row type when the item
-    /// is a table, `record` otherwise.
+    /// is a table, the function's value when it is one with a scalar or named composite result (as
+    /// `makeWholeRowVar` does), `record` otherwise.
     fn whole_row(&self, name: &str, depth: usize, ctx: &Ctx) -> SqlResult<Bound> {
         let n = ctx.levels.len();
         let level = ctx.levels[n - 1 - depth];
         ctx.note_outer_reference(depth);
+        if let Some(i) = level.scope.cols.iter().position(|c| c.whole_item && c.qualifier.as_deref() == Some(name)) {
+            return Ok((self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone()));
+        }
         let positions = level.scope.qualified_star(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
         for c in &cols {

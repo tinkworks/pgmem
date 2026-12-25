@@ -642,7 +642,11 @@ impl Session {
 
     /// Analyzes a statement without running it: parameter types and result columns.
     pub fn describe(&self, stmt: &Statement, declared: &[Type]) -> SqlResult<Description> {
-        let d = self.describe_lenient(stmt, declared)?;
+        self.describe_in(&self.next_catalog().0, stmt, declared)
+    }
+
+    fn describe_in(&self, catalog: &pgmem_catalog::Catalog, stmt: &Statement, declared: &[Type]) -> SqlResult<Description> {
+        let d = self.describe_lenient(catalog, stmt, declared)?;
         if let Some(i) = d.param_types.iter().position(|t| *t == Type::Unknown) {
             return Err(SqlError::new(code::INDETERMINATE_DATATYPE, format!("could not determine data type of parameter ${}", i + 1)));
         }
@@ -650,10 +654,9 @@ impl Session {
     }
 
     /// [`Session::describe`], leaving parameters of undetermined type `unknown`.
-    fn describe_lenient(&self, stmt: &Statement, declared: &[Type]) -> SqlResult<Description> {
+    fn describe_lenient(&self, catalog: &pgmem_catalog::Catalog, stmt: &Statement, declared: &[Type]) -> SqlResult<Description> {
         let _ctx = pgmem_types::context::enter(self.format_context());
-        let catalog = self.catalog_snapshot();
-        let binder = Binder::new(&catalog, declared);
+        let binder = Binder::new(catalog, declared);
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         let columns = match stmt {

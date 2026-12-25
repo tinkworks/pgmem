@@ -136,8 +136,8 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let outs: Vec<(String, Type)> = args
         .iter()
+        .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
         .enumerate()
-        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
         .map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone()))
         .collect();
     let ret = match (&cf.returns, cf.procedure) {

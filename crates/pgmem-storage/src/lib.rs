@@ -1059,9 +1059,14 @@ impl Txn {
         }
     }
 
-    /// The committed catalog this transaction reads; `None` once it has a catalog of its own.
-    pub fn shared_catalog(&self) -> Option<&Arc<Catalog>> {
-        if self.catalog.is_some() { None } else { Some(&self.base.catalog) }
+    /// The committed catalog the next statement will read ([`Txn::begin_statement`]): at READ
+    /// COMMITTED the newest one. `None` once the transaction has a catalog of its own.
+    pub fn next_shared_catalog(&self) -> Option<Arc<Catalog>> {
+        if self.catalog.is_some() {
+            return None;
+        }
+        let refreshes = self.cursor_read.is_none() && (!self.started || self.isolation == Isolation::ReadCommitted);
+        Some(if refreshes { Arc::clone(&self.db.current().catalog) } else { Arc::clone(&self.base.catalog) })
     }
 
     /// A mutable catalog for DDL. The first call copies the visible catalog.

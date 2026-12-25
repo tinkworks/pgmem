@@ -138,6 +138,91 @@ fn out_parameters_are_columns_in_from() {
     assert_eq!(s.columns().len(), 1);
 }
 
+/// The alias of a function in FROM is the function's value: `makeWholeRowVar`.
+#[test]
+fn an_alias_of_a_function_is_its_value() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE ct AS (p int, q text);
+         CREATE FUNCTION one(a int, OUT b int) LANGUAGE sql AS 'SELECT a';
+         CREATE FUNCTION io(INOUT b int) LANGUAGE sql AS 'SELECT b';
+         CREATE FUNCTION d1() RETURNS ct LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(1, 'x')::ct; END $$",
+    )
+    .expect("setup");
+    // A scalar, whatever its column is called.
+    assert_eq!(rows(&mut c, "SELECT r + 1, r, r.b, pg_typeof(r) FROM one(1) r"), ["2|1|1|integer"]);
+    assert_eq!(rows(&mut c, "SELECT sum(r) FROM one(4) r WHERE r = 4"), ["4"]);
+    assert_eq!(rows(&mut c, "SELECT x + r, (SELECT r * 2) FROM (VALUES (1), (2)) v(x), one(x) r"), ["2|2", "4|4"]);
+    assert_eq!(rows(&mut c, "SELECT io, r FROM io(3), one(5) r(z)"), ["3|5"]);
+    assert_eq!(rows(&mut c, "SELECT g, pg_typeof(g) FROM generate_series(1, 2) g(x)"), ["1|integer", "2|integer"]);
+    // A named composite type, also from an array's elements.
+    assert_eq!(rows(&mut c, "SELECT (x).p, x, pg_typeof(x), x.q FROM d1() x"), ["1|(1,x)|ct|x"]);
+    assert_eq!(rows(&mut c, "SELECT (d1).q FROM d1()"), ["x"]);
+    assert_eq!(rows(&mut c, "SELECT (u).q, pg_typeof(u) FROM unnest(ARRAY[ROW(1, 'k')::ct]) u"), ["k|ct"]);
+    assert_eq!(rows(&mut c, "SELECT * FROM d1() x JOIN d1() y USING (p) WHERE x = y"), ["1|x|x"]);
+    let s = c.prepare("SELECT (x).* FROM d1() x").expect("star");
+    assert_eq!(s.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), ["p", "q"]);
+    // The side an outer join has no row for is null, not a row of nulls.
+    assert_eq!(rows(&mut c, "SELECT r, x, x IS NULL FROM one(1) r LEFT JOIN d1() x ON false"), ["1|NULL|t"]);
+    // With ordinality it is a record.
+    assert_eq!(rows(&mut c, "SELECT r, pg_typeof(r) FROM one(1) WITH ORDINALITY r"), ["(1,1)|record"]);
+    assert_eq!(rows(&mut c, "SELECT x, pg_typeof(x) FROM d1() WITH ORDINALITY x"), ["(1,x,1)|record"]);
+}
+
+#[test]
+fn unnamed_out_parameters() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION u1(OUT int) LANGUAGE sql AS 'SELECT 1';
+         CREATE FUNCTION u2(a int, OUT int, OUT text) LANGUAGE sql AS $$ SELECT a, 't'::text $$;
+         CREATE FUNCTION u3(a int, OUT int, OUT text) RETURNS SETOF record LANGUAGE sql AS $$ SELECT a, 't'::text $$;
+         CREATE FUNCTION u4(a int, OUT x int, OUT text) LANGUAGE sql AS $$ SELECT a, 't'::text $$",
+    )
+    .expect("setup");
+    // One takes the alias or the function's name; several are numbered among themselves.
+    assert_eq!(rows(&mut c, "SELECT z.z, z + 1 FROM u1() z"), ["1|2"]);
+    for (from, names) in [
+        ("u1()", &["u1"][..]),
+        ("u1() z", &["z"]),
+        ("u2(1)", &["column1", "column2"]),
+        ("u3(1)", &["column1", "column2"]),
+        ("u4(1)", &["x", "column2"]),
+    ] {
+        let s = c.prepare(&format!("SELECT * FROM {from}")).expect(from);
+        assert_eq!(s.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), names, "{from}");
+    }
+}
+
+/// At READ COMMITTED a statement in a block sees what others committed since the last one.
+#[test]
+fn a_prepared_statement_in_a_block_meets_another_sessions_ddl() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE r1 (id int); INSERT INTO r1 VALUES (1); PREPARE p AS SELECT * FROM r1").expect("setup");
+    let mut other = db.connect();
+    let star = c.prepare("SELECT * FROM r1").expect("star");
+    let changed = |r: Result<u64, postgres::Error>| {
+        assert_eq!(message(&expect_code(r, "0A000")), "cached plan must not change result type");
+    };
+
+    c.batch_execute("BEGIN; SELECT 1").expect("begin");
+    other.batch_execute("ALTER TABLE r1 ADD COLUMN x int").expect("add");
+    changed(c.execute(&star, &[]));
+    c.batch_execute("ROLLBACK; BEGIN; SELECT 1").expect("begin again");
+    other.batch_execute("ALTER TABLE r1 ADD COLUMN y int").expect("add another");
+    changed(c.batch_execute("EXECUTE p").map(|()| 0));
+    c.batch_execute("ROLLBACK; BEGIN; SELECT 1").expect("and again");
+    // Prepared in the block, it has the columns it will return.
+    other.batch_execute("ALTER TABLE r1 DROP COLUMN y").expect("drop");
+    let now = c.prepare("SELECT * FROM r1").expect("prepare in the block");
+    assert_eq!(now.columns().len(), 2);
+    assert_eq!(c.query(&now, &[]).expect("run").len(), 1);
+    // The query's lock on the table ends with the block.
+    c.batch_execute("ROLLBACK; BEGIN; SELECT 1").expect("last block");
+    other.batch_execute("ALTER TABLE r1 DROP COLUMN x").expect("drop");
+    assert_eq!(c.query(&star, &[]).expect("as before").len(), 1);
+    c.batch_execute("ROLLBACK").expect("rollback");
+}
+
 #[test]
 fn a_prepared_statement_keeps_its_result_columns() {
     let (db, mut c) = setup();
