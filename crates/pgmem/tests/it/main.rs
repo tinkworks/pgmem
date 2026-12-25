@@ -127,6 +127,7 @@ mod object_ddl;
 mod on_conflict;
 mod on_conflict_triggers;
 mod partition_pruning_oracle;
+mod partition_triggers;
 mod partitioning;
 mod pg_depend;
 mod pg_sleep;
