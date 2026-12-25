@@ -287,3 +287,36 @@ SELECT v FROM ht WHERE k = ANY (ARRAY[date '2021-01-01'])
 SELECT v FROM ht WHERE k IN (date '2021-01-01', date '2020-01-01')
 SELECT v FROM ht WHERE k = '2021-01-01'::date::timestamp
 SELECT v FROM ht WHERE k = $1::date | 2021-01-01
+-- Two constants for one key: PostgreSQL restricts it by the first one only, and folds `c1 = c2`
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = '2021-01-01 12:00+00'
+SELECT v FROM kz WHERE k = '2021-01-01 12:00+00' AND k = timestamp '2021-01-01 12:00'
+SELECT v FROM kz WHERE k = date '2021-01-01' AND k = '2021-01-01 00:00+00'
+SELECT v FROM kz WHERE k = '2021-01-01 00:00+00' AND k = date '2021-01-01'
+SELECT v FROM kz WHERE '2021-01-01 12:00'::timestamp = k AND k IN ('2021-01-01 12:00+00')
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = timestamp '2021-01-01 13:00'
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = date '2021-01-01'
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = '2021-01-01 13:00+00'
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = '2021-01-01 12:00+00' AND k < '2022-01-01 00:00+00'
+SELECT v FROM kz WHERE k = timestamp '2021-01-01' + interval '12 hours' AND k = '2021-01-01 12:00+00'
+SELECT v FROM kz WHERE k = '2021-01-01 12:00+00'::text::timestamptz AND k = '2021-01-01 12:00+00'
+SELECT v FROM kz WHERE k = $1 AND k = timestamp '2021-01-01 12:00' | 2021-01-01 12:00+00
+SELECT v FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = $1 | 2021-01-01 12:00+00
+UPDATE kz SET v = 3 WHERE k = timestamp '2021-01-01 12:00' AND k = '2021-01-01 12:00+00' RETURNING v
+UPDATE kz SET v = 3 WHERE k = '2021-01-01 12:00+00' AND k = timestamp '2021-01-01 12:00' RETURNING v
+DELETE FROM kz WHERE k = timestamp '2021-01-01 12:00' AND k = '2021-01-01 12:00+00' RETURNING v
+SELECT v FROM ks WHERE k = timestamptz '2021-01-01 12:00+00' AND k = '2021-01-01 12:00'
+SELECT v FROM ks WHERE k = '2021-01-01 12:00' AND k = timestamptz '2021-01-01 12:00+00'
+SELECT v FROM ks WHERE k = date '2020-01-01' AND k = '2020-01-01'
+SELECT v FROM ks WHERE k = date '2020-01-01' AND k = '2021-01-01 12:00'
+SELECT v FROM ks WHERE k = '2021-01-01 12:00' AND k = date '2021-01-01'
+SELECT v FROM ht WHERE k = date '2021-01-01' AND k = '2021-01-01'
+SELECT v FROM ht WHERE k = '2021-01-01' AND k = date '2021-01-01'
+SELECT v FROM ht WHERE k = date '2021-01-01' AND k = '2020-01-01'
+SELECT v FROM ht WHERE k = timestamptz '2021-01-01 00:00+00' AND k = '2021-01-01'
+DELETE FROM ht WHERE k = date '2021-01-01' AND k = '2021-01-01' RETURNING v
+SELECT v FROM kt WHERE k = timestamptz '2021-01-01 00:00+00' AND k = '2021-01-01'
+SELECT v FROM kt WHERE k = '2021-01-01' AND k = timestamptz '2021-01-01 00:00+00'
+SELECT v FROM kt WHERE k = timestamp '2021-01-01' AND k = '2021-01-01'
+SELECT v FROM kt WHERE k = date '2021-01-01' AND k = date '2020-01-01'
+SELECT v FROM kt WHERE k = '2021-01-01'::text::date AND k = '2021-01-01'
+SELECT kz.v FROM kz JOIN ks ON ks.v = kz.v WHERE kz.k = timestamp '2021-01-01 12:00' AND kz.k = '2021-01-01 12:00+00' AND ks.k = '2021-01-01 12:00'

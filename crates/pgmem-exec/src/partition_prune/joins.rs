@@ -113,8 +113,9 @@ struct Class {
 
 struct Planner<'a> {
     columns: Columns<'a>,
-    /// The values bound for this execution (empty: none, or a generic plan).
-    params: &'a [Value],
+    /// The constant folding, with the values bound for this execution (empty: none, or a
+    /// generic plan).
+    fold: super::steps::Fold<'a>,
     leaves: Vec<Leaf>,
     domains: usize,
     pushed: Vec<Pushed>,
@@ -389,6 +390,25 @@ fn same_family(a: &Type, b: &Type) -> bool {
     a == b || (fam(a) != 0 && fam(a) == fam(b))
 }
 
+/// What the constants of a class of dates or times do to its members ([`Planner::times`]).
+#[derive(Default)]
+struct Times<'k> {
+    /// The one constant that restricts them, when the others must not prune in its place.
+    only: Option<&'k Expr>,
+    /// Two constants differ, so the class holds for no row.
+    differ: bool,
+}
+
+/// Whether the planner folds `a = b` to false for two dates or times. The comparison of a
+/// timestamptz with the other two depends on the time zone, so it is not folded.
+fn times_differ(a: &Value, b: &Value) -> bool {
+    let as_type = |ty: &Type| super::value_as(ty, a.clone()).zip(super::value_as(ty, b.clone()));
+    [Type::Date, Type::Timestamp, Type::Timestamptz]
+        .iter()
+        .find_map(as_type)
+        .is_some_and(|(a, b)| super::steps::cmp(&a, &b) != std::cmp::Ordering::Equal)
+}
+
 impl<'a> Planner<'a> {
     fn build(&mut self, t: &ir::TableRef) -> Option<Node> {
         Some(match t {
@@ -411,7 +431,7 @@ impl<'a> Planner<'a> {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(&qual(e, self.params), false, &mut on);
+                    conjuncts(&qual(e, self.fold.params), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -590,7 +610,7 @@ impl<'a> Planner<'a> {
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
             Expr::IsNull { expr, negated: true } if top => out.extend(self.nonnullable(scope, expr, false)),
             Expr::AnyAll { left, all: true, right, .. } => {
-                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a, self.params)) {
+                if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a, self.fold.params)) {
                     out.extend(self.nonnullable(scope, left, false));
                 }
             }
@@ -883,10 +903,73 @@ impl<'a> Planner<'a> {
         if k.consts.len() < 2 || !types.all(|t| t.as_ref() == Some(&ty)) {
             return false;
         }
-        let Some(values) = k.consts.iter().map(|c| super::typed_constant(&ty, c, self.params)).collect::<Option<Vec<Value>>>() else {
+        let Some(values) = k.consts.iter().map(|c| super::typed_constant(&ty, c, self.fold.params)).collect::<Option<Vec<Value>>>() else {
             return false;
         };
         values.windows(2).any(|w| super::steps::cmp(&w[0], &w[1]) != std::cmp::Ordering::Equal)
+    }
+
+    /// The constants of class `k` when its members are dates or times, whose `=` across types is
+    /// not always one the planner prunes by. It restricts the members by one constant only, the
+    /// first that folds, and folds `c1 = c2` for the others when that operator is immutable
+    /// (`generate_base_implied_equalities_const`).
+    fn times<'k>(&self, k: &'k Class) -> Times<'k> {
+        let mut out = Times::default();
+        let Some(ty) = k.members.first().and_then(|m| self.member_type(m)) else { return out };
+        if k.consts.len() < 2 || !matches!(ty, Type::Date | Type::Timestamp | Type::Timestamptz) {
+            return out;
+        }
+        // An error is raised when the conditions are folded, so they all stay.
+        if k.consts.iter().any(|c| self.fold.scalar(c).is_err()) {
+            return out;
+        }
+        let mut first: Option<Value> = None;
+        for c in &k.consts {
+            let value = match c {
+                // Read as the member's type.
+                Expr::Literal(Literal::String(_)) => super::constant_as(&ty, c),
+                c => self.fold.scalar(c).ok().flatten(),
+            };
+            match (&first, value) {
+                (Some(first), Some(v)) => out.differ |= times_differ(first, &v),
+                (Some(_), None) => {}
+                (None, Some(v)) => {
+                    // A constant of the members' type prunes as the ones equal to it do, and
+                    // so does a timestamp for a date key, by its `date = timestamp`, which
+                    // `steps` does not compare itself. One of another type may not: a date
+                    // prunes no hash level of a timestamp key.
+                    let as_member = match v {
+                        Value::Date(_) => ty == Type::Date,
+                        Value::Timestamp(_) => ty != Type::Timestamptz,
+                        Value::Timestamptz(_) => ty == Type::Timestamptz,
+                        _ => true,
+                    };
+                    if !as_member {
+                        out.only = Some(c);
+                    }
+                    first = Some(v);
+                }
+                // A parameter without a value, or a stable cast, is no `Const` to the planner,
+                // which takes the next one. Another expression may be one, of any type: the
+                // members are not pruned. A date key keeps its other constants.
+                (None, None) if ty == Type::Date || self.not_folded(c) => {}
+                (None, None) => {
+                    out.only = Some(c);
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the planner leaves `c`, which [`super::steps::Fold::scalar`] does not take, unfolded:
+    /// a parameter without a value, or a cast that depends on settings of an operand it does take.
+    fn not_folded(&self, c: &Expr) -> bool {
+        match c {
+            Expr::Param(_) => true,
+            Expr::Cast { expr, .. } => self.not_folded(expr) || matches!(self.fold.scalar(expr), Ok(Some(_))),
+            _ => false,
+        }
     }
 
     /// Each table's conditions: those of its domain, and `column = constant` of its classes.
@@ -903,8 +986,14 @@ impl<'a> Planner<'a> {
                 // Two constants: PostgreSQL adds `c1 = c2` with the class's operator, which
                 // restricts the table when the query reads it alone. Each constant then
                 // restricts the members as the column's type (`steps` coerces it to the key's
-                // type and compares it so: `k = '1' AND k = '01'` on an int key is `k = 1`).
-                let consts: Vec<&Expr> = if single { k.consts.iter().collect() } else { vec![&c] };
+                // type and compares it so: `k = '1' AND k = '01'` on an int key is `k = 1`),
+                // unless the first is a date or time the key is not pruned by (`times`).
+                let times = if single { self.times(k) } else { Times::default() };
+                let consts: Vec<&Expr> = match times.only {
+                    Some(c) => vec![c],
+                    None if single => k.consts.iter().collect(),
+                    None => vec![&c],
+                };
                 for m in &k.members {
                     if let Member::Col(l, _) = m
                         && *l == i
@@ -914,7 +1003,7 @@ impl<'a> Planner<'a> {
                         }
                     }
                 }
-                if single && self.constants_differ(k) {
+                if single && (times.differ || self.constants_differ(k)) {
                     quals.push(Expr::Literal(Literal::Bool(false)));
                 }
             }
@@ -933,11 +1022,11 @@ pub(super) fn for_from(
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
     columns: Columns,
-    params: &[Value],
+    fold: super::steps::Fold<'_>,
 ) -> Vec<PruneHint> {
     let mut p = Planner {
         columns,
-        params,
+        fold,
         leaves: Vec::new(),
         domains: 1,
         pushed: Vec::new(),
@@ -956,7 +1045,7 @@ pub(super) fn for_from(
     let single = p.leaves.len() == 1;
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(&qual(w, params), false, &mut where_);
+        conjuncts(&qual(w, fold.params), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();
