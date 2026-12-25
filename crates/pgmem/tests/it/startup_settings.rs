@@ -168,7 +168,7 @@ const GROUP: &str = "startup_t_group";
 /// A role `ROLE` is not a member of.
 const OTHER: &str = "startup_t_other";
 
-/// The WARNINGs of a new connection as `user`, with (current_user, the role setting).
+/// The warnings a new connection gets as `user`, with (current_user, the role setting).
 fn connect_notices(db: &TestDb, user: &str) -> (Vec<(String, String)>, Vec<String>, Client) {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = std::sync::Arc::clone(&seen);
