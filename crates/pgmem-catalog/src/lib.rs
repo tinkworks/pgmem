@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod arraynames;
+mod collations;
+mod event_triggers;
 mod extmembers;
 mod inherit;
 mod merge;
@@ -21,6 +23,8 @@ mod partitions;
 mod policies;
 mod roles;
 pub use arraynames::default_array_name;
+pub use collations::CollationDef;
+pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
@@ -67,8 +71,8 @@ pub struct ColumnDef {
     /// Value rows created before this column was added read back as (Postgres'
     /// `attmissingval`): NULL, or the ADD COLUMN ... DEFAULT constant.
     pub missing: Value,
-    /// `COLLATE name` when not the type's default collation.
-    pub collation: Option<String>,
+    /// The collation's OID when `COLLATE` names another than the type's default.
+    pub collation: Option<Oid>,
     /// `SET STATISTICS n` (`attstattarget`); None is the default (NULL in Postgres 17+).
     pub stattarget: Option<i16>,
     /// `SET STORAGE` (`attstorage`); None is the type's default.
@@ -220,7 +224,7 @@ pub struct IndexKeyOptions {
     pub collation: u32,
     /// The name `pg_get_indexdef` prints: set only when the key's `COLLATE` differs from the
     /// collation of the column or expression it applies to.
-    pub shown_collation: Option<String>,
+    pub shown_collation: bool,
 }
 
 impl IndexKeyOptions {
@@ -526,6 +530,8 @@ pub enum FuncReturn {
     SetOf(Type),
     /// `RETURNS TABLE (...)`, or OUT parameters of a set-returning function.
     Table(Vec<(String, Type)>),
+    /// `RETURNS event_trigger`.
+    EventTrigger,
     /// A procedure.
     None,
 }
@@ -862,6 +868,10 @@ pub struct Catalog {
     statistics: BTreeMap<Oid, Arc<StatisticsDef>>,
     /// User-defined casts by OID.
     casts: BTreeMap<Oid, Arc<CastDef>>,
+    /// Collations made by CREATE COLLATION, by OID.
+    collations: BTreeMap<Oid, Arc<CollationDef>>,
+    /// Event triggers by OID.
+    event_triggers: BTreeMap<Oid, Arc<EventTriggerDef>>,
     /// Roles created with CREATE ROLE (the session user and predefined roles are implicit).
     roles: BTreeMap<String, Arc<RoleDef>>,
     /// (role, member, admin option).
@@ -946,6 +956,8 @@ impl Catalog {
             triggers: BTreeMap::new(),
             statistics: BTreeMap::new(),
             casts: BTreeMap::new(),
+            collations: BTreeMap::new(),
+            event_triggers: BTreeMap::new(),
             roles: BTreeMap::new(),
             members: Vec::new(),
             grants: Vec::new(),
@@ -1072,6 +1084,11 @@ impl Catalog {
         for s in self.statistics.values_mut() {
             if s.schema == old {
                 Arc::make_mut(s).schema = new.to_owned();
+            }
+        }
+        for c in self.collations.values_mut() {
+            if c.schema == old {
+                Arc::make_mut(c).schema = new.to_owned();
             }
         }
         // Foreign keys name their referenced table by schema.
@@ -1530,6 +1547,7 @@ impl Catalog {
 
     pub fn drop_function(&mut self, oid: Oid) -> Option<Arc<FunctionDef>> {
         self.triggers.retain(|_, t| t.function != oid);
+        self.drop_event_triggers_of(oid);
         self.casts.retain(|_, c| c.function != Some(oid));
         self.grants.retain(|g| g.object != GrantObject::Function(oid));
         self.owners.remove(&oid);
