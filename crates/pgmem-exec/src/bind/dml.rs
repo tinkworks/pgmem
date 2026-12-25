@@ -66,6 +66,7 @@ pub struct OnConflictPlan {
 pub struct DoUpdatePlan {
     pub assignments: Vec<(usize, Option<Expr>)>,
     pub filter: Option<Expr>,
+    pub policies: super::rls::UpsertPolicies,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +98,8 @@ pub struct UpdatePlan {
     pub view_checks: Vec<(String, Expr)>,
     /// Row-level security checks of new rows.
     pub rls_checks: Vec<crate::rls::RlsCheck>,
+    /// The statement reads the target's columns.
+    pub reads: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -510,9 +513,16 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
                     )
                 })
         }
-        ir::ConflictTarget::Constraint(name) => rules.uniques.iter().find(|u| &u.name == name).cloned().map(Some).ok_or_else(|| {
-            SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{}\" does not exist", table.name))
-        }),
+        ir::ConflictTarget::Constraint(name) => {
+            let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
+                SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{name}\" for table \"{}\" does not exist", table.name))
+            })?;
+            // Naming the constraint reads its columns, as listing them does.
+            for c in &arbiter.columns {
+                b.note_target_use(table.oid, i16::try_from(c + 1).unwrap_or(i16::MAX), 'r');
+            }
+            Ok(Some(arbiter))
+        }
     }
 }
 
@@ -626,13 +636,13 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         }
     };
     let row_scope = b.target_cols(physical_scope(&table, &qualifier));
-    let ((on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
+    let ((mut on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope)?;
         let returning_level = Level::new(b.target_cols(target_scope(&table, &qualifier)));
         Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), &table)?))
     })?;
-    if on_conflict.as_ref().is_some_and(|oc| oc.update.is_some()) {
-        b.rls_unsupported(&table, "INSERT ... ON CONFLICT DO UPDATE")?;
+    if let Some(up) = on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
+        up.policies = b.rls_upsert(&table, reads)?;
     }
     let rls = b.rls_target(&table, 'a', reads)?;
     Ok(InsertPlan {
@@ -688,7 +698,7 @@ fn bind_on_conflict(
                     let uctx = Ctx::new(&combined);
                     let assigns = bind_assignments(b, table, assignments, &uctx)?;
                     let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx)).transpose()?;
-                    Some(DoUpdatePlan { assignments: assigns, filter })
+                    Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
                 }
             };
             Some(OnConflictPlan { arbiter, update })
@@ -875,7 +885,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     })?;
     let rls = b.rls_target(&table, 'w', reads)?;
     let filter = super::rls::and_first(rls.quals, filter);
-    Ok(UpdatePlan { rules, assignments, from, filter, returning, returning_cols, view_checks: Vec::new(), rls_checks: rls.checks })
+    Ok(UpdatePlan { rules, assignments, from, filter, returning, returning_cols, view_checks: Vec::new(), rls_checks: rls.checks, reads })
 }
 
 pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<DeletePlan> {

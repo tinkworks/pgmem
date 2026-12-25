@@ -1,0 +1,702 @@
+# Privileges on the tables and functions that only policies use.
+
+statement ok
+CREATE ROLE conf_rlsp_a
+
+statement ok
+CREATE ROLE conf_rlsp_o
+
+# A role needs the privileges for what the policies applied to it read and call
+statement ok
+CREATE TABLE sec (uid int, x int)
+
+statement ok
+INSERT INTO sec VALUES (1,1)
+
+statement ok
+CREATE TABLE t (id int)
+
+statement ok
+INSERT INTO t VALUES (1),(2)
+
+statement ok
+GRANT ALL ON t TO PUBLIC
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY p ON t USING (id IN (SELECT uid FROM sec))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec
+SELECT * FROM t ORDER BY 1
+
+statement error 42501 permission denied for table sec
+SELECT 1 FROM t WHERE false
+
+statement error 42501 permission denied for table sec
+INSERT INTO t VALUES (1)
+
+statement error 42501 permission denied for table sec
+UPDATE t SET id = 1
+
+statement error 42501 permission denied for table sec
+DELETE FROM t
+
+statement error 42501 permission denied for table sec
+MERGE INTO t USING (VALUES (1)) s(a) ON t.id=s.a WHEN MATCHED THEN DO NOTHING
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (x) ON sec TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec
+SELECT * FROM t ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (uid) ON sec TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM t ORDER BY 1
+----
+id:int4
+1
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (3)
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE ALL ON sec FROM conf_rlsp_a
+
+statement ok
+CREATE VIEW v AS SELECT * FROM t ORDER BY 1
+
+statement ok
+GRANT ALL ON v TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM v ORDER BY 1
+----
+id:int4
+1
+1
+2
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER VIEW v OWNER TO conf_rlsp_o
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec
+SELECT * FROM v ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT ON sec TO conf_rlsp_o
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM v ORDER BY 1
+----
+id:int4
+1
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE VIEW sv AS SELECT uid FROM sec
+
+statement ok
+GRANT SELECT ON sv TO conf_rlsp_a
+
+statement ok
+ALTER POLICY p ON t USING (id IN (SELECT uid FROM sv))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM t ORDER BY 1
+----
+id:int4
+1
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE ALL ON sv FROM conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for view sv
+SELECT * FROM t ORDER BY 1
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION fx(int) RETURNS bool LANGUAGE sql AS 'SELECT true'
+
+statement ok
+REVOKE ALL ON FUNCTION fx FROM PUBLIC
+
+statement ok
+ALTER POLICY p ON t USING (fx(id))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for function fx
+SELECT * FROM t ORDER BY 1
+
+statement error 42501 permission denied for function fx
+INSERT INTO t VALUES (1)
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE SCHEMA hid
+
+statement ok
+CREATE TABLE hid.z (a int)
+
+statement ok
+GRANT SELECT ON hid.z TO conf_rlsp_a
+
+statement ok
+INSERT INTO hid.z VALUES (1)
+
+statement ok
+ALTER POLICY p ON t USING (id IN (SELECT a FROM hid.z))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM t ORDER BY 1
+----
+id:int4
+1
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION rd() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'
+
+statement ok
+CREATE FUNCTION rdp() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM t); END'
+
+statement ok
+REVOKE ALL ON hid.z FROM conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table z
+SELECT rd()
+
+statement error 42501 permission denied for table z
+SELECT rdp()
+
+statement ok
+PREPARE q AS SELECT * FROM t ORDER BY 1
+
+statement error 42501 permission denied for table z
+EXECUTE q
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP VIEW sv
+
+statement ok
+DROP TABLE sec
+
+statement ok
+DROP SCHEMA hid CASCADE
+
+statement ok
+DROP FUNCTION fx, rd, rdp
+
+# In views, the owner of the view does; errors in the order PostgreSQL finds them
+statement ok
+CREATE TABLE sec (uid int)
+
+statement ok
+INSERT INTO sec VALUES (1)
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int)
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,2)
+
+statement ok
+GRANT ALL ON t TO PUBLIC
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY p ON t USING (id IN (SELECT uid FROM sec))
+
+statement ok
+CREATE VIEW v AS SELECT * FROM t
+
+statement ok
+ALTER VIEW v OWNER TO conf_rlsp_o
+
+statement ok
+GRANT ALL ON v TO conf_rlsp_a
+
+statement error 42501 permission denied for table sec
+SELECT * FROM v
+
+statement error 42501 permission denied for table sec
+UPDATE v SET v = 3
+
+statement error 42501 permission denied for table sec
+INSERT INTO v VALUES (3,3)
+
+statement error 42501 permission denied for table sec
+DELETE FROM v
+
+statement ok
+CREATE VIEW iv WITH (security_invoker) AS SELECT * FROM t
+
+statement ok
+GRANT ALL ON iv TO PUBLIC
+
+query
+SELECT * FROM iv ORDER BY 1
+----
+id:int4 | v:int4
+1 | 1
+2 | 2
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec
+SELECT * FROM iv
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT ON sec TO conf_rlsp_o
+
+query
+SELECT * FROM v
+----
+id:int4 | v:int4
+1 | 1
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM v
+----
+id:int4 | v:int4
+1 | 1
+
+statement error 42501 permission denied for table sec
+SELECT * FROM t
+
+statement ok
+UPDATE v SET v = 4
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO v VALUES (3,3)
+
+query
+INSERT INTO v VALUES (1,5) ON CONFLICT (id) DO UPDATE SET v = 6 RETURNING *
+----
+id:int4 | v:int4
+1 | 6
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE TABLE sec2 (id int)
+
+statement ok
+ALTER TABLE sec ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY q ON sec USING (uid IN (SELECT id FROM sec2))
+
+statement ok
+GRANT SELECT ON sec TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec2
+SELECT * FROM t
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT ON sec2 TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM t
+----
+id:int4 | v:int4
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION sd() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM t'
+
+statement ok
+ALTER FUNCTION sd() OWNER TO conf_rlsp_o
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table sec2
+SELECT sd()
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION chk(int) RETURNS bool LANGUAGE sql SECURITY DEFINER AS 'SELECT $1 IN (SELECT uid FROM sec)'
+
+statement ok
+REVOKE SELECT ON sec FROM conf_rlsp_a
+
+statement ok
+ALTER POLICY p ON t USING (chk(id))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM t
+----
+id:int4 | v:int4
+1 | 6
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE POLICY r ON sec2 USING (id IN (SELECT id FROM t))
+
+statement ok
+ALTER TABLE sec2 ENABLE ROW LEVEL SECURITY
+
+statement ok
+ALTER POLICY p ON t USING (id IN (SELECT id FROM sec2))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42P17 infinite recursion detected in policy for relation "t"
+SELECT * FROM t
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP POLICY r ON sec2
+
+statement ok
+ALTER TABLE sec2 DISABLE ROW LEVEL SECURITY
+
+statement ok
+REVOKE ALL ON t FROM PUBLIC
+
+statement ok
+GRANT UPDATE (v) ON t TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement ok
+UPDATE t SET v = 9
+
+statement error 42501 permission denied for table t
+UPDATE t SET v = 9 WHERE id = 1
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT INSERT ON t TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table t
+INSERT INTO t VALUES (1,2) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1,2) ON CONFLICT DO NOTHING
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT (id) ON t TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1,2) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE t CASCADE
+
+statement ok
+DROP TABLE sec CASCADE
+
+statement ok
+DROP TABLE sec2
+
+statement ok
+DROP FUNCTION sd, chk
+
+# The statement's own relations come first, then WITH CHECK before USING
+statement ok
+CREATE TABLE a (id int)
+
+statement ok
+CREATE TABLE z (id int)
+
+statement ok
+CREATE TABLE z2 (id int)
+
+statement ok
+CREATE TABLE b (id int)
+
+statement ok
+CREATE TABLE t(id int)
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY p ON t USING (id IN (SELECT id FROM z)) WITH CHECK (id IN (SELECT id FROM z2))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table t
+SELECT * FROM t
+
+statement error 42501 permission denied for table a
+SELECT * FROM a, t
+
+statement error 42501 permission denied for table t
+SELECT * FROM t, a
+
+statement error 42501 permission denied for table t
+INSERT INTO t VALUES (1)
+
+statement error 42501 permission denied for table t
+INSERT INTO t SELECT * FROM a
+
+statement error 42501 permission denied for table t
+UPDATE t SET id=1
+
+statement error 42501 permission denied for table t
+DELETE FROM t
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT ALL ON t TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table a
+SELECT * FROM a, t
+
+statement error 42501 permission denied for table a
+SELECT * FROM t, a
+
+statement error 42501 permission denied for table a
+SELECT * FROM t WHERE id IN (SELECT id FROM a)
+
+statement error 42501 permission denied for table a
+SELECT (SELECT count(*) FROM a) FROM t
+
+statement error 42501 permission denied for table a
+WITH x AS MATERIALIZED (SELECT * FROM t) SELECT * FROM a, x
+
+statement error 42501 permission denied for table a
+WITH x AS MATERIALIZED (SELECT * FROM a) SELECT * FROM t, x
+
+statement error 42501 permission denied for table z2
+INSERT INTO t VALUES (1)
+
+statement error 42501 permission denied for table a
+INSERT INTO t SELECT * FROM a
+
+statement error 42501 permission denied for table z2
+UPDATE t SET id=1
+
+statement error 42501 permission denied for table a
+UPDATE t SET id=1 FROM a
+
+statement error 42501 permission denied for table a
+UPDATE a SET id=1 FROM t
+
+statement error 42501 permission denied for table a
+INSERT INTO a SELECT * FROM t
+
+statement error 42501 permission denied for table z
+DELETE FROM t
+
+statement error 42501 permission denied for table a
+DELETE FROM a USING t
+
+statement error 42501 permission denied for table a
+MERGE INTO t USING a ON a.id=t.id WHEN MATCHED THEN DELETE
+
+statement error 42501 permission denied for table a
+MERGE INTO a USING t ON a.id=t.id WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON t USING (EXISTS (SELECT 1 FROM z WHERE z.id=t.id))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table a
+SELECT * FROM a, t
+
+statement error 42501 permission denied for table a
+SELECT * FROM t, a
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY p ON t USING (id = (SELECT max(id) FROM z))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table a
+SELECT * FROM a, t
+
+statement error 42501 permission denied for table a
+SELECT * FROM t, a
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT SELECT ON z TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table z2
+INSERT INTO t VALUES (1)
+
+statement error 42501 permission denied for table z2
+UPDATE t SET id=1
+
+statement ok
+DELETE FROM t
+
+statement error 42501 permission denied for table a
+INSERT INTO t SELECT * FROM a
+
+statement ok
+RESET ROLE
+
+statement error 42883 function nosuch(integer) does not exist
+ALTER POLICY p ON t USING (nosuch(id))
+
+statement ok
+CREATE POLICY q ON t FOR SELECT USING (id IN (SELECT id FROM b))
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for table b
+SELECT * FROM t
+
+statement error 42501 permission denied for table z2
+UPDATE t SET id=1
+
+statement error 42501 permission denied for table z2
+UPDATE t SET id=1 WHERE id=1
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE t,a,z,z2,b
+
+statement ok
+DROP ROLE conf_rlsp_a, conf_rlsp_o

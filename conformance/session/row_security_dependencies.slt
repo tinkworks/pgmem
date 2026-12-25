@@ -1,0 +1,708 @@
+# What row-level security policies depend on: pg_depend, DROP, and renames of the tables, columns,
+# views and functions their expressions use.
+
+# pg_depend, DROP FUNCTION and renames of what policies use
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'
+
+statement ok
+CREATE FUNCTION f(text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 <> '''''
+
+statement ok
+CREATE FUNCTION s2.g() RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE TABLE lk (uid int, who text)
+
+statement ok
+CREATE TABLE t (id int, who text)
+
+statement ok
+CREATE POLICY p1 ON t USING (f(id))
+
+statement ok
+CREATE POLICY p2 ON t WITH CHECK (EXISTS (SELECT 1 FROM lk WHERE lk.uid = t.id AND f(lk.uid) AND s2.g() = 1))
+
+statement ok
+CREATE POLICY p3 ON t USING (id IN (SELECT uid FROM lk l WHERE l.who = t.who))
+
+statement ok
+CREATE POLICY p4 ON t USING (t.id = 4)
+
+statement ok
+DROP FUNCTION f(text)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement error 2BP01 cannot drop function s2.g() because other objects depend on it
+DROP FUNCTION s2.g()
+
+statement error 2BP01 cannot drop schema s2 because other objects depend on it
+DROP SCHEMA s2
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f(id) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM lk\n  WHERE ((lk.uid = t.id) AND f(lk.uid) AND (s2.g() = 1))))
+p3 | (id IN ( SELECT l.uid\n   FROM lk l\n  WHERE (l.who = t.who))) | NULL
+p4 | (id = 4) | NULL
+
+query
+SELECT p.polname, d.refclassid::regclass, d.refobjid::regprocedure, d.deptype FROM pg_depend d JOIN pg_policy p ON p.oid=d.objid WHERE d.classid='pg_policy'::regclass AND d.refclassid='pg_proc'::regclass ORDER BY 1,3::text
+----
+polname:name | refclassid:regclass | refobjid:regprocedure | deptype:char
+p1 | pg_proc | f(integer) | n
+p2 | pg_proc | f(integer) | n
+p2 | pg_proc | s2.g() | n
+
+query
+SELECT p.polname, d.refclassid::regclass, d.refobjid::regclass, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_policy p ON p.oid=d.objid WHERE d.classid='pg_policy'::regclass AND d.refclassid='pg_class'::regclass ORDER BY 1,3,4,5
+----
+polname:name | refclassid:regclass | refobjid:regclass | refobjsubid:int4 | deptype:char
+p1 | pg_class | t | 0 | a
+p1 | pg_class | t | 1 | n
+p2 | pg_class | lk | 1 | n
+p2 | pg_class | t | 0 | a
+p2 | pg_class | t | 1 | n
+p3 | pg_class | lk | 1 | n
+p3 | pg_class | lk | 2 | n
+p3 | pg_class | t | 0 | a
+p3 | pg_class | t | 1 | n
+p3 | pg_class | t | 2 | n
+p4 | pg_class | t | 0 | a
+p4 | pg_class | t | 1 | n
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO f9
+
+statement ok
+ALTER FUNCTION s2.g() SET SCHEMA public
+
+statement ok
+ALTER TABLE lk RENAME TO lookup
+
+statement ok
+ALTER TABLE lookup RENAME COLUMN uid TO user_id
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f9(id) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM lookup\n  WHERE ((lookup.user_id = t.id) AND f9(lookup.user_id) AND (g() = 1))))
+p3 | (id IN ( SELECT l.user_id AS uid\n   FROM lookup l\n  WHERE (l.who = t.who))) | NULL
+p4 | (id = 4) | NULL
+
+statement ok
+ALTER TABLE t RENAME COLUMN id TO tid
+
+statement ok
+ALTER TABLE t RENAME COLUMN who TO whom
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f9(tid) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM lookup\n  WHERE ((lookup.user_id = t.tid) AND f9(lookup.user_id) AND (g() = 1))))
+p3 | (tid IN ( SELECT l.user_id AS uid\n   FROM lookup l\n  WHERE (l.who = t.whom))) | NULL
+p4 | (tid = 4) | NULL
+
+statement ok
+ALTER TABLE t RENAME TO tt
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f9(tid) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM lookup\n  WHERE ((lookup.user_id = tt.tid) AND f9(lookup.user_id) AND (g() = 1))))
+p3 | (tid IN ( SELECT l.user_id AS uid\n   FROM lookup l\n  WHERE (l.who = tt.whom))) | NULL
+p4 | (tid = 4) | NULL
+
+statement ok
+ALTER TABLE lookup SET SCHEMA s2
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f9(tid) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM s2.lookup\n  WHERE ((lookup.user_id = tt.tid) AND f9(lookup.user_id) AND (g() = 1))))
+p3 | (tid IN ( SELECT l.user_id AS uid\n   FROM s2.lookup l\n  WHERE (l.who = tt.whom))) | NULL
+p4 | (tid = 4) | NULL
+
+statement ok
+ALTER TABLE s2.lookup RENAME COLUMN who TO w2
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+p1 | f9(tid) | NULL
+p2 | NULL | (EXISTS ( SELECT 1\n   FROM s2.lookup\n  WHERE ((lookup.user_id = tt.tid) AND f9(lookup.user_id) AND (g() = 1))))
+p3 | (tid IN ( SELECT l.user_id AS uid\n   FROM s2.lookup l\n  WHERE (l.w2 = tt.whom))) | NULL
+p4 | (tid = 4) | NULL
+
+statement ok
+CREATE ROLE conf_rlsd_a
+
+statement ok
+GRANT ALL ON tt, s2.lookup TO PUBLIC
+
+statement ok
+GRANT USAGE ON SCHEMA s2 TO PUBLIC
+
+statement ok
+INSERT INTO tt VALUES (4,'x'),(5,'y'),(0,'z')
+
+statement ok
+INSERT INTO s2.lookup VALUES (4,'x'),(5,'y')
+
+statement ok
+ALTER TABLE tt ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsd_a
+
+query
+SELECT * FROM tt ORDER BY 1
+----
+tid:int4 | whom:text
+4 | x
+5 | y
+
+statement ok
+INSERT INTO tt VALUES (5,'n')
+
+statement error 42501 new row violates row-level security policy for table "tt"
+INSERT INTO tt VALUES (0,'n')
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT false'
+
+statement ok
+SET ROLE conf_rlsd_a
+
+query
+SELECT * FROM tt ORDER BY 1
+----
+tid:int4 | whom:text
+4 | x
+5 | y
+5 | n
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE OR REPLACE FUNCTION f9(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 4'
+
+statement ok
+SET ROLE conf_rlsd_a
+
+query
+SELECT * FROM tt ORDER BY 1
+----
+tid:int4 | whom:text
+4 | x
+5 | y
+5 | n
+
+statement ok
+RESET ROLE
+
+statement error 2BP01 cannot drop column w2 of table s2.lookup because other objects depend on it
+ALTER TABLE s2.lookup DROP COLUMN w2
+
+statement ok
+ALTER TABLE s2.lookup DROP COLUMN user_id CASCADE
+
+query
+SELECT policyname FROM pg_policies ORDER BY 1
+----
+policyname:name
+p1
+p4
+
+statement ok
+DROP FUNCTION f9(int) CASCADE
+
+query
+SELECT policyname FROM pg_policies ORDER BY 1
+----
+policyname:name
+p4
+
+statement ok
+DROP TABLE tt
+
+statement ok
+DROP TABLE s2.lookup
+
+statement ok
+DROP SCHEMA s2 CASCADE
+
+statement ok
+DROP FUNCTION g(), f(int)
+
+statement ok
+DROP ROLE conf_rlsd_a
+
+# names keep their meaning through renames that would capture them, in every kind of subquery
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE SCHEMA s3
+
+statement ok
+CREATE FUNCTION s2.f(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0'
+
+statement ok
+CREATE FUNCTION s2.f(text) RETURNS bool LANGUAGE sql AS 'SELECT true'
+
+statement ok
+CREATE FUNCTION s2.srf(int) RETURNS TABLE(a int, b int) LANGUAGE sql AS 'SELECT $1, 2'
+
+statement ok
+CREATE FUNCTION public.vf(VARIADIC int[]) RETURNS bool LANGUAGE sql AS 'SELECT true'
+
+statement ok
+CREATE TABLE s2.lk (uid int, who text)
+
+statement ok
+CREATE TABLE s2.other (x int, note text)
+
+statement ok
+CREATE VIEW s2.vw AS SELECT x AS vid FROM s2.other
+
+statement ok
+CREATE TABLE t (id int, who text, n int)
+
+statement ok
+SET search_path = s2, public
+
+statement ok
+CREATE POLICY a1 ON t USING (f(id) AND f(who) AND vf(1, id))
+
+statement ok
+CREATE POLICY a2 ON t USING (EXISTS (SELECT * FROM lk WHERE uid = id))
+
+statement ok
+CREATE POLICY a5 ON t USING (id = ANY (SELECT max(uid) FROM lk GROUP BY who HAVING count(*) > 0))
+
+statement ok
+CREATE POLICY a6 ON t USING (id IN (WITH c AS (SELECT uid u2, who FROM lk) SELECT u2 FROM c JOIN other ON x = u2 WHERE c.who = t.who))
+
+statement ok
+CREATE POLICY a7 ON t USING (id IN (SELECT q.uid FROM (SELECT uid, who FROM lk) q WHERE q.who = t.who))
+
+statement ok
+CREATE POLICY a8 ON t USING ((SELECT count(*) FROM lk a LEFT JOIN other b ON a.uid = b.x AND b.note IS NOT NULL) > n)
+
+statement ok
+CREATE POLICY b2 ON t USING (EXISTS (SELECT 1 FROM s2.lk WHERE s2.lk.uid = public.t.id UNION ALL SELECT 2 FROM other o(z, note) WHERE z = id AND note = 'q'))
+
+statement ok
+CREATE POLICY b3 ON t USING (EXISTS (SELECT 1 FROM pg_class WHERE relname = who))
+
+statement ok
+CREATE POLICY b4 ON t USING (id IN (SELECT row_number() OVER (PARTITION BY who ORDER BY uid) FROM lk))
+
+statement ok
+RESET search_path
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+a1 | (s2.f(id) AND s2.f(who) AND vf(VARIADIC ARRAY[1, id])) | NULL
+a2 | (EXISTS ( SELECT lk.uid,\n    lk.who\n   FROM s2.lk\n  WHERE (lk.uid = t.id))) | NULL
+a5 | (id IN ( SELECT max(lk.uid) AS max\n   FROM s2.lk\n  GROUP BY lk.who\n HAVING (count(*) > 0))) | NULL
+a6 | (id IN ( WITH c AS (\n         SELECT lk.uid AS u2,\n            lk.who\n           FROM s2.lk\n        )\n SELECT c.u2\n   FROM (c\n     JOIN s2.other ON ((other.x = c.u2)))\n  WHERE (c.who = t.who))) | NULL
+a7 | (id IN ( SELECT q.uid\n   FROM ( SELECT lk.uid,\n            lk.who\n           FROM s2.lk) q\n  WHERE (q.who = t.who))) | NULL
+a8 | (( SELECT count(*) AS count\n   FROM (s2.lk a\n     LEFT JOIN s2.other b ON (((a.uid = b.x) AND (b.note IS NOT NULL))))) > n) | NULL
+b2 | (EXISTS ( SELECT 1\n   FROM s2.lk\n  WHERE (lk.uid = t.id)\nUNION ALL\n SELECT 2\n   FROM s2.other o(z, note)\n  WHERE ((o.z = t.id) AND (o.note = 'q'::text)))) | NULL
+b3 | (EXISTS ( SELECT 1\n   FROM pg_class\n  WHERE (pg_class.relname = t.who))) | NULL
+b4 | (id IN ( SELECT row_number() OVER (PARTITION BY lk.who ORDER BY lk.uid) AS row_number\n   FROM s2.lk)) | NULL
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype FROM pg_depend WHERE classid = 'pg_policy'::regclass ORDER BY 1, 2
+----
+o:text | r:text | deptype:char
+policy a1 on table t | column id of table t | n
+policy a1 on table t | column who of table t | n
+policy a1 on table t | function s2.f(integer) | n
+policy a1 on table t | function s2.f(text) | n
+policy a1 on table t | function vf(integer[]) | n
+policy a1 on table t | table t | a
+policy a2 on table t | column id of table t | n
+policy a2 on table t | column uid of table s2.lk | n
+policy a2 on table t | column who of table s2.lk | n
+policy a2 on table t | table t | a
+policy a5 on table t | column id of table t | n
+policy a5 on table t | column uid of table s2.lk | n
+policy a5 on table t | column who of table s2.lk | n
+policy a5 on table t | table t | a
+policy a6 on table t | column id of table t | n
+policy a6 on table t | column uid of table s2.lk | n
+policy a6 on table t | column who of table s2.lk | n
+policy a6 on table t | column who of table t | n
+policy a6 on table t | column x of table s2.other | n
+policy a6 on table t | table t | a
+policy a7 on table t | column id of table t | n
+policy a7 on table t | column uid of table s2.lk | n
+policy a7 on table t | column who of table s2.lk | n
+policy a7 on table t | column who of table t | n
+policy a7 on table t | table t | a
+policy a8 on table t | column n of table t | n
+policy a8 on table t | column note of table s2.other | n
+policy a8 on table t | column uid of table s2.lk | n
+policy a8 on table t | column x of table s2.other | n
+policy a8 on table t | table t | a
+policy b2 on table t | column id of table t | n
+policy b2 on table t | column note of table s2.other | n
+policy b2 on table t | column uid of table s2.lk | n
+policy b2 on table t | column x of table s2.other | n
+policy b2 on table t | table t | a
+policy b3 on table t | column who of table t | n
+policy b3 on table t | table t | a
+policy b4 on table t | column id of table t | n
+policy b4 on table t | column uid of table s2.lk | n
+policy b4 on table t | column who of table s2.lk | n
+policy b4 on table t | table t | a
+
+query
+SELECT i.* FROM pg_policy p, pg_identify_object('pg_policy'::regclass, p.oid, 0) i ORDER BY identity LIMIT 2
+----
+type:text | schema:text | name:text | identity:text
+policy | NULL | NULL | a1 on public.t
+policy | NULL | NULL | a2 on public.t
+
+query
+SELECT a.* FROM pg_policy p, pg_identify_object_as_address('pg_policy'::regclass, p.oid, 0) a ORDER BY object_names LIMIT 2
+----
+type:text | object_names:_text | object_args:_text
+policy | {public,t,a1} | {}
+policy | {public,t,a2} | {}
+
+statement ok
+ALTER TABLE s2.lk RENAME uid TO id
+
+statement ok
+ALTER TABLE s2.lk ADD COLUMN n int
+
+statement ok
+ALTER TABLE s2.other RENAME note TO txt
+
+statement ok
+ALTER TABLE t RENAME who TO uid
+
+statement ok
+ALTER FUNCTION s2.f(int) RENAME TO f2
+
+statement ok
+ALTER FUNCTION s2.f2(int) SET SCHEMA public
+
+statement ok
+ALTER TABLE s2.lk RENAME TO lk2
+
+statement ok
+ALTER TABLE s2.lk2 SET SCHEMA s3
+
+statement ok
+ALTER TABLE t RENAME TO tt
+
+statement ok
+CREATE TABLE s2.lk (uid int, who text)
+
+query
+SELECT policyname, qual, with_check FROM pg_policies ORDER BY 1
+----
+policyname:name | qual:text | with_check:text
+a1 | (f2(id) AND s2.f(uid) AND vf(VARIADIC ARRAY[1, id])) | NULL
+a2 | (EXISTS ( SELECT lk2.id AS uid,\n    lk2.who\n   FROM s3.lk2\n  WHERE (lk2.id = tt.id))) | NULL
+a5 | (id IN ( SELECT max(lk2.id) AS max\n   FROM s3.lk2\n  GROUP BY lk2.who\n HAVING (count(*) > 0))) | NULL
+a6 | (id IN ( WITH c AS (\n         SELECT lk2.id AS u2,\n            lk2.who\n           FROM s3.lk2\n        )\n SELECT c.u2\n   FROM (c\n     JOIN s2.other ON ((other.x = c.u2)))\n  WHERE (c.who = tt.uid))) | NULL
+a7 | (id IN ( SELECT q.uid\n   FROM ( SELECT lk2.id AS uid,\n            lk2.who\n           FROM s3.lk2) q\n  WHERE (q.who = tt.uid))) | NULL
+a8 | (( SELECT count(*) AS count\n   FROM (s3.lk2 a\n     LEFT JOIN s2.other b ON (((a.id = b.x) AND (b.txt IS NOT NULL))))) > n) | NULL
+b2 | (EXISTS ( SELECT 1\n   FROM s3.lk2\n  WHERE (lk2.id = tt.id)\nUNION ALL\n SELECT 2\n   FROM s2.other o(z, note)\n  WHERE ((o.z = tt.id) AND (o.note = 'q'::text)))) | NULL
+b3 | (EXISTS ( SELECT 1\n   FROM pg_class\n  WHERE (pg_class.relname = tt.uid))) | NULL
+b4 | (id IN ( SELECT row_number() OVER (PARTITION BY lk2.who ORDER BY lk2.id) AS row_number\n   FROM s3.lk2)) | NULL
+
+statement ok
+SET search_path = s3, s2, public
+
+query
+SELECT policyname, qual FROM pg_policies ORDER BY 1 LIMIT 2
+----
+policyname:name | qual:text
+a1 | (f2(id) AND f(uid) AND vf(VARIADIC ARRAY[1, id]))
+a2 | (EXISTS ( SELECT lk2.id AS uid,\n    lk2.who\n   FROM lk2\n  WHERE (lk2.id = tt.id)))
+
+statement ok
+RESET search_path
+
+statement ok
+ALTER SCHEMA s3 RENAME TO s4
+
+query
+SELECT policyname, qual FROM pg_policies ORDER BY 1 LIMIT 2
+----
+policyname:name | qual:text
+a1 | (f2(id) AND s2.f(uid) AND vf(VARIADIC ARRAY[1, id]))
+a2 | (EXISTS ( SELECT lk2.id AS uid,\n    lk2.who\n   FROM s4.lk2\n  WHERE (lk2.id = tt.id)))
+
+statement ok
+CREATE ROLE conf_rlsd_b
+
+statement ok
+CREATE ROLE conf_rlsd_c
+
+statement ok
+GRANT USAGE ON SCHEMA s2, s4 TO conf_rlsd_b
+
+statement ok
+GRANT SELECT ON ALL TABLES IN SCHEMA s2, s4, public TO conf_rlsd_b
+
+statement ok
+INSERT INTO tt VALUES (1,'x',1),(2,'y',2)
+
+statement ok
+INSERT INTO s4.lk2 VALUES (1,'x'),(2,'q')
+
+statement ok
+ALTER TABLE tt ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT * FROM tt ORDER BY id
+----
+id:int4 | uid:text | n:int4
+1 | x | 1
+2 | y | 2
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY a1 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a5 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY b3 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY b4 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a6 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a7 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a8 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY b2 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a2 ON tt TO conf_rlsd_b
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT id FROM tt ORDER BY 1
+----
+id:int4
+1
+2
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY a2 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a6 ON tt TO conf_rlsd_b
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT id FROM tt ORDER BY 1
+----
+id:int4
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY a6 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a7 ON tt TO conf_rlsd_b
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT id FROM tt ORDER BY 1
+----
+id:int4
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY a7 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY a8 ON tt TO conf_rlsd_b
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT id FROM tt ORDER BY 1
+----
+id:int4
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY a8 ON tt TO conf_rlsd_c
+
+statement ok
+ALTER POLICY b2 ON tt TO conf_rlsd_b
+
+statement ok
+SET ROLE conf_rlsd_b
+
+query
+SELECT id FROM tt ORDER BY 1
+----
+id:int4
+1
+2
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER POLICY b2 ON tt TO conf_rlsd_c
+
+statement error 0A000 cannot alter type of a column used in a policy definition
+ALTER TABLE tt ALTER COLUMN uid TYPE varchar
+
+statement error 2BP01 cannot drop column uid of table tt because other objects depend on it
+ALTER TABLE tt DROP COLUMN uid
+
+statement error 2BP01 cannot drop schema s4 because other objects depend on it
+DROP SCHEMA s4
+
+statement ok
+DROP SCHEMA s4 CASCADE
+
+query
+SELECT policyname FROM pg_policies ORDER BY 1
+----
+policyname:name
+a1
+b3
+
+statement ok
+DROP SCHEMA s2 CASCADE
+
+query
+SELECT policyname FROM pg_policies ORDER BY 1
+----
+policyname:name
+b3
+
+statement ok
+DROP FUNCTION f2(int), vf(int[])
+
+statement error 42883 function f2(integer) does not exist
+DROP FUNCTION f2(int), vf(int[]) CASCADE
+
+statement ok
+DROP TABLE tt
+
+statement ok
+DROP OWNED BY conf_rlsd_b
+
+statement ok
+DROP ROLE conf_rlsd_b, conf_rlsd_c
+
+# renamed views, whole functions
+statement ok
+CREATE TABLE t (id int)
+
+statement ok
+CREATE VIEW vw AS SELECT 1 AS vid
+
+statement ok
+CREATE POLICY p ON t USING (id IN (SELECT vid FROM vw))
+
+statement ok
+ALTER VIEW vw RENAME TO vw3
+
+query
+SELECT qual FROM pg_policies
+----
+qual:text
+(id IN ( SELECT vw3.vid\n   FROM vw3))
+
+statement error 2BP01 cannot drop view vw3 because other objects depend on it
+DROP VIEW vw3
+
+statement ok
+DROP VIEW vw3 CASCADE
+
+query
+SELECT count(*) FROM pg_policies
+----
+count:int8
+0
+
+statement ok
+CREATE FUNCTION h(int) RETURNS bool LANGUAGE sql AS 'SELECT true'
+
+statement ok
+CREATE POLICY p1 ON t USING (true)
+
+statement ok
+ALTER POLICY p1 ON t USING (h(id))
+
+statement error 2BP01 cannot drop function h(integer) because other objects depend on it
+DROP FUNCTION h(int)
+
+statement ok
+ALTER POLICY p1 ON t USING (true)
+
+statement ok
+DROP FUNCTION h(int)
+
+statement ok
+DROP TABLE t

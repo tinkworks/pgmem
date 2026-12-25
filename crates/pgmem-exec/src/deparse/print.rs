@@ -264,7 +264,12 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
-            Node::Func { name, args, syntax, variadic, .. } => self.func(name, args, *syntax, *variadic),
+            Node::Func { schema, name, args, syntax, variadic, .. } => {
+                if let Some(schema) = schema {
+                    self.push(&format!("{}.", quote_ident(schema)));
+                }
+                self.func(name, args, *syntax, *variadic);
+            }
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
                     self.expr(arg, false);

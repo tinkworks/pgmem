@@ -6,9 +6,11 @@ use super::parse::{Block, Decl, Query, Raise, Stmt};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::session::Notice;
+use pgmem_ir as ir;
 use pgmem_parse::token_sql;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{SqlError, SqlResult, Type, Value, code, usertype};
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 /// A variable: a scalar, or a row (record / `%ROWTYPE` / NEW / OLD) with named fields.
@@ -22,16 +24,46 @@ pub struct Var {
     pub not_null: bool,
     /// Row variables: field names and types (empty until a record is assigned).
     pub fields: Option<Vec<(String, Type)>>,
+    /// Row variables: the table row type the fields are of (None: `record`).
+    pub row_type: Option<u32>,
 }
 
 impl Var {
     pub fn scalar(name: &str, ty: Type, value: Value) -> Var {
-        Var { name: name.to_owned(), ty, typmod: -1, value, constant: false, not_null: false, fields: None }
+        Var { name: name.to_owned(), ty, typmod: -1, value, constant: false, not_null: false, fields: None, row_type: None }
     }
 
     pub fn row(name: &str, fields: Vec<(String, Type)>, values: Option<Row>) -> Var {
         let value = values.map_or(Value::Null, |v| Value::Record(pgmem_types::usertype::RECORD_OID, v));
-        Var { name: name.to_owned(), ty: Type::Record, typmod: -1, value, constant: false, not_null: false, fields: Some(fields) }
+        Var {
+            name: name.to_owned(),
+            ty: Type::Record,
+            typmod: -1,
+            value,
+            constant: false,
+            not_null: false,
+            fields: Some(fields),
+            row_type: None,
+        }
+    }
+
+    /// A row variable as one value (`to_jsonb(NEW)`): of its table's row type, or a `record`
+    /// that keeps its field names. NULL while the variable holds no row, as NEW does in a
+    /// DELETE trigger.
+    fn whole_row(&self) -> (Type, Value) {
+        let (ty, oid) = match self.row_type {
+            Some(oid) => (Type::Composite(oid), oid),
+            None => {
+                let fields = self.fields.iter().flatten().map(|(name, ty)| usertype::Field {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    typmod: -1,
+                    collation: None,
+                });
+                (Type::Record, usertype::bless(fields.collect()))
+            }
+        };
+        (ty, self.row_values().map_or(Value::Null, |v| Value::Record(oid, v.clone())))
     }
 
     fn row_values(&self) -> Option<&Vec<Value>> {
@@ -61,6 +93,53 @@ pub struct Interp<'x, 'b, 'a> {
     /// The exception a handler is running for (SQLSTATE / SQLERRM, re-raise).
     current_error: Vec<SqlError>,
     savepoints: usize,
+}
+
+/// Whether the word after `before` (the tokens up to it) names or aliases a relation (`FROM r`,
+/// `JOIN r`, `t AS r`, `t r`) rather than standing for a value: a row variable of that name is
+/// left alone there.
+fn names_relation(before: &[&Token]) -> bool {
+    let keyword = |t: &Token| if let Token::Word(w) = t { Some(w.keyword) } else { None };
+    match before {
+        [.., distinct, from] if keyword(from) == Some(Keyword::FROM) && keyword(distinct) == Some(Keyword::DISTINCT) => false,
+        [.., Token::Word(w)] => {
+            w.quote_style.is_some()
+                || matches!(
+                    w.keyword,
+                    Keyword::NoKeyword
+                        | Keyword::FROM
+                        | Keyword::JOIN
+                        | Keyword::AS
+                        | Keyword::INTO
+                        | Keyword::UPDATE
+                        | Keyword::ONLY
+                        | Keyword::TABLE
+                )
+        }
+        [.., Token::RParen] => true,
+        _ => false,
+    }
+}
+
+/// Whether `r.*` between `before` and `after` stands for the row's fields, one by one
+/// (`SELECT r.*`, `VALUES (r.*)`), rather than for the row (`f(r.*)`, `r.* IS NULL`).
+fn expands_to_fields(before: &[&Token], after: Option<&Token>) -> bool {
+    let keyword = |t: &Token| if let Token::Word(w) = t { Some(w.keyword) } else { None };
+    let listed = match before {
+        [.., call, Token::LParen] => !matches!(call, Token::Word(_)) || matches!(keyword(call), Some(Keyword::VALUES | Keyword::ROW)),
+        [.., last] => **last == Token::Comma || keyword(last) == Some(Keyword::SELECT),
+        [] => false,
+    };
+    listed
+        && match after {
+            None | Some(Token::Comma | Token::RParen | Token::SemiColon) => true,
+            Some(t) => matches!(keyword(t), Some(Keyword::FROM | Keyword::WHERE | Keyword::ON | Keyword::RETURNING)),
+        }
+}
+
+fn is_call(text: &str) -> bool {
+    text.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("call"))
+        && !text.trim_start()[4..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 fn tokens(text: &str) -> SqlResult<Vec<Token>> {
@@ -125,6 +204,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
             let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
             let next = |o: usize| sig.get(k + o).map(|&j| &toks[j]);
+            let before = || sig[..k].iter().rev().take(2).rev().map(|&j| &toks[j]).collect::<Vec<_>>();
             match &toks[i] {
                 Token::Placeholder(p) if p.starts_with('$') => {
                     let n: usize = p[1..].parse().unwrap_or(0);
@@ -140,6 +220,21 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 Token::Word(w) if !prev_dot && next(1) != Some(&Token::LParen) => {
                     let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
                     match self.var(&name) {
+                        // `row.*`.
+                        Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) && next(2) == Some(&Token::Mul) => {
+                            if expands_to_fields(&before(), next(3)) {
+                                let mut list = Vec::new();
+                                for (pos, (field, ty)) in v.fields.iter().flatten().enumerate() {
+                                    let value = v.row_values().and_then(|vals| vals.get(pos).cloned()).unwrap_or(Value::Null);
+                                    list.push(param(format!("{name}.{field}"), ty.clone(), value, &mut types, &mut values));
+                                }
+                                out.push_str(&list.join(", "));
+                            } else {
+                                let (ty, value) = v.whole_row();
+                                out.push_str(&param(name, ty, value, &mut types, &mut values));
+                            }
+                            skip_until = sig[k + 2] + 1;
+                        }
                         // `row.field`.
                         Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) => {
                             let Some(Token::Word(f)) = next(2) else {
@@ -147,6 +242,13 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                                 continue;
                             };
                             let field = if f.quote_style.is_some() { f.value.clone() } else { f.value.to_lowercase() };
+                            if v.row_values().is_none() && v.row_type.is_none() {
+                                return Err(SqlError::new(
+                                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                    format!("record \"{}\" is not assigned yet", v.name),
+                                )
+                                .with_detail("The tuple structure of a not-yet-assigned record is indeterminate."));
+                            }
                             let fields = v.fields.clone().unwrap_or_default();
                             let Some(pos) = fields.iter().position(|(n, _)| *n == field) else {
                                 return Err(SqlError::new(
@@ -154,23 +256,19 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                                     format!("record \"{}\" has no field \"{field}\"", v.name),
                                 ));
                             };
-                            let value = match v.row_values() {
-                                Some(vals) => vals.get(pos).cloned().unwrap_or(Value::Null),
-                                None if v.name == "new" || v.name == "old" => Value::Null,
-                                None => {
-                                    return Err(SqlError::new(
-                                        code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                                        format!("record \"{}\" is not assigned yet", v.name),
-                                    )
-                                    .with_detail("The tuple structure of a not-yet-assigned record is indeterminate."));
-                                }
-                            };
+                            // A variable of a row type that holds no row has NULL fields.
+                            let value = v.row_values().and_then(|vals| vals.get(pos).cloned()).unwrap_or(Value::Null);
                             let s = param(format!("{name}.{field}"), fields[pos].1.clone(), value, &mut types, &mut values);
                             out.push_str(&s);
                             skip_until = sig[k + 2] + 1;
                         }
                         Some(v) if v.fields.is_none() => {
                             let s = param(name, v.ty.clone(), v.value.clone(), &mut types, &mut values);
+                            out.push_str(&s);
+                        }
+                        Some(v) if !names_relation(&before()) => {
+                            let (ty, value) = v.whole_row();
+                            let s = param(name, ty, value, &mut types, &mut values);
                             out.push_str(&s);
                         }
                         _ => out.push_str(&token_sql(&toks[i])),
@@ -193,6 +291,38 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         let r = self.exec.statement(&stmt, &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
+    }
+
+    /// CALL: the procedure's output arguments are assigned to the variables passed for them.
+    fn call(&mut self, text: &str) -> SqlResult<()> {
+        let ir::Statement::Call { name, args } = parse_one(text)? else { return self.run_sql(text).map(drop) };
+        let (sql, types, _) = self.substitute(text)?;
+        let ir::Statement::Call { args: passed, .. } = parse_one(&sql)? else { return self.run_sql(text).map(drop) };
+        let outputs = {
+            let catalog = self.exec.txn().catalog();
+            crate::functions::call_outputs(&name, &passed, &crate::bind::Binder::new(catalog, &types))?
+        };
+        let mut targets = Vec::with_capacity(outputs.len());
+        for o in &outputs {
+            let target = match args.get(o.position) {
+                Some(ir::Expr::Column(parts)) => Some(parts.join(".")),
+                Some(ir::Expr::Param(n)) => Some(format!("${n}")),
+                _ => None,
+            };
+            let root = target.as_ref().and_then(|t| self.var(t.split('.').next().unwrap_or(t)));
+            let Some(target) = target.filter(|_| root.is_some_and(|v| !v.constant)) else {
+                return Err(SqlError::syntax(format!(
+                    "procedure parameter \"{}\" is an output parameter but corresponding argument is not writable",
+                    o.name
+                )));
+            };
+            targets.push(target);
+        }
+        let r = self.run_sql(text)?;
+        for (t, v) in targets.iter().zip(r.rows.into_iter().next().unwrap_or_default()) {
+            self.assign(t, v)?;
+        }
+        Ok(())
     }
 
     /// Evaluates an expression: its value and type.
@@ -244,7 +374,15 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             None if v.fields.is_some() => {
                 // A whole row: a record value.
                 match value {
-                    Value::Record(_, vals) => v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vals),
+                    Value::Record(oid, vals) => {
+                        // A record takes the shape of the row; a variable of a row type keeps its own.
+                        if v.row_type.is_none()
+                            && let Some(ty) = usertype::lookup(oid)
+                        {
+                            v.fields = Some(ty.fields().iter().map(|f| (f.name.clone(), f.ty.clone())).collect());
+                        }
+                        v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vals);
+                    }
                     Value::Null => v.value = Value::Null,
                     _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
                 }
@@ -271,8 +409,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             && self.vars[i].fields.is_some()
         {
             let v = &mut self.vars[i];
-            if v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record {
+            if (v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record) && v.fields.as_deref() != Some(cols) {
                 v.fields = Some(cols.to_vec());
+                v.row_type = None;
             }
             v.value = row.map_or(Value::Null, |r| Value::Record(pgmem_types::usertype::RECORD_OID, r));
             return Ok(());
@@ -300,7 +439,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         } else if let Some(table) = lower.strip_suffix("%rowtype") {
             let t = self.exec.txn().catalog().lookup_table(&ir_name(table))?;
             let fields = t.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
-            Var::row(&d.name, fields, None)
+            let row_type = Some(crate::catalog_views::rowtype_oid_of(t.oid));
+            Var { row_type, ..Var::row(&d.name, fields, None) }
         } else if let Some(src) = lower.strip_suffix("%type") {
             let (ty, typmod) = self.type_of_reference(src)?;
             Var { typmod, ..Var::scalar(&d.name, ty, Value::Null) }
@@ -614,6 +754,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let r = self.run_sql(&format!("SELECT {q}"))?;
                 self.set_found(!r.rows.is_empty());
             }
+            Stmt::Sql { text, into: None } if is_call(text) => self.call(text)?,
             Stmt::Sql { text, into } => {
                 let r = self.run_sql(text)?;
                 match into {

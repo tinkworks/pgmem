@@ -277,12 +277,11 @@ pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &st
         let Some(table) = catalog.table_by_oid(p.table) else { continue };
         let mut def = (**p).clone();
         let level = Level::new(physical_scope(table, &table.name));
-        for e in def.using.iter_mut().chain(&mut def.with_check) {
-            r.apply(e, |b, e| {
-                with_search_path(&p.search_path, || {
-                    let ctx = Ctx::new(&level).with_clause(Clause::Policy);
-                    b.with_pins(p.relations.clone(), || b.bind_predicate(e, "POLICY", &ctx)).map(|_| ())
-                })
+        for x in def.exprs_mut() {
+            let stored = x.clone();
+            r.apply(&mut x.expr, |b, e| {
+                let ctx = Ctx::new(&level).with_clause(Clause::Policy);
+                stored.in_context(|| b.bind_predicate(e, "POLICY", &ctx)).map(|_| ())
             });
         }
         if def != **p {

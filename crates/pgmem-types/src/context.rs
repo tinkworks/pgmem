@@ -76,6 +76,17 @@ pub struct Context {
     /// `bytea_output = escape` (the default is hex).
     pub bytea_escape: bool,
     pub search_path: SearchPath,
+    /// While a stored expression is analyzed: what some of its names stand for.
+    pub pins: Option<Arc<Pins>>,
+}
+
+/// The relations and functions the names in a stored expression stand for, by OID, as resolved
+/// when it was stored: they are found whatever they are called now. A function name can stand
+/// for several overloads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pins {
+    pub relations: Vec<(Vec<String>, u32)>,
+    pub functions: Vec<(Vec<String>, u32)>,
 }
 
 /// The session's `search_path` setting, as the catalog resolves names with it.
@@ -149,6 +160,7 @@ impl Default for Context {
             types: Arc::default(),
             bytea_escape: false,
             search_path: SearchPath::default(),
+            pins: None,
         }
     }
 }
@@ -189,12 +201,40 @@ pub fn search_path() -> SearchPath {
 }
 
 /// Runs `f` with the search path replaced by `entries` (resolving a stored view's names as
-/// at its creation).
+/// at its creation). Names pinned outside it are not pinned in it.
 pub fn with_search_path<R>(entries: &[String], f: impl FnOnce() -> R) -> R {
+    with_names(entries, None, f)
+}
+
+/// Runs `f`, which analyzes a stored expression, with the search path it was stored with and
+/// the objects its names stand for.
+pub fn with_pins<R>(entries: &[String], pins: &Arc<Pins>, f: impl FnOnce() -> R) -> R {
+    with_names(entries, Some(Arc::clone(pins)), f)
+}
+
+fn with_names<R>(entries: &[String], pins: Option<Arc<Pins>>, f: impl FnOnce() -> R) -> R {
     let mut ctx = current();
     ctx.search_path.entries = entries.to_vec();
+    ctx.pins = pins;
     let _g = enter(ctx);
     f()
+}
+
+/// The relation the stored expression being analyzed calls `name`.
+pub fn pinned_relation(name: &[String]) -> Option<u32> {
+    CURRENT.with(|c| {
+        let c = c.borrow();
+        let pins = c.as_ref()?.pins.as_ref()?;
+        pins.relations.iter().find(|(n, _)| n == name).map(|(_, oid)| *oid)
+    })
+}
+
+/// The functions the stored expression being analyzed calls `name` (none: not pinned).
+pub fn pinned_functions(name: &[String]) -> Vec<u32> {
+    CURRENT.with(|c| match c.borrow().as_ref().and_then(|ctx| ctx.pins.as_ref()) {
+        Some(pins) => pins.functions.iter().filter(|(n, _)| n == name).map(|(_, oid)| *oid).collect(),
+        None => Vec::new(),
+    })
 }
 
 /// Whether `bytea_output` is `escape` on this thread.

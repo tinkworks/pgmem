@@ -69,6 +69,8 @@ pub struct MovedRow {
     /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
     /// scan order, moved or not).
     pub pos: usize,
+    /// The UPDATE reads its target's columns: SELECT policies check the row too.
+    pub reads: bool,
 }
 
 impl StatementState {
@@ -228,7 +230,10 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
         Expr::IsNull { expr, negated } => {
             let v = eval(expr, row, ctx)?;
             // For row values Postgres checks every field; arrays and scalars are NULL or not.
-            Value::Bool(v.is_null() != *negated)
+            Value::Bool(match &v {
+                Value::Record(_, fields) => fields.iter().all(|f| f.is_null() != *negated),
+                v => v.is_null() != *negated,
+            })
         }
         Expr::IsDistinct { left, right, negated } => {
             let l = eval(left, row, ctx)?;

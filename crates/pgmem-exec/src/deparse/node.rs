@@ -104,6 +104,8 @@ pub(super) enum Node {
         ty: Type,
     },
     Func {
+        /// Set when the name prints qualified.
+        schema: Option<String>,
         name: String,
         args: Vec<Node>,
         ty: Type,
@@ -432,6 +434,7 @@ impl Analyzer<'_> {
                     Some(esc) => {
                         let esc = self.expr(esc);
                         Node::Func {
+                            schema: None,
                             name: "like_escape".into(),
                             args: vec![implicit(p, &Type::Text), implicit(esc, &Type::Text)],
                             ty: Type::Text,
@@ -449,7 +452,14 @@ impl Analyzer<'_> {
                 if let Some(esc) = escape {
                     args.push(implicit(self.expr(esc), &Type::Text));
                 }
-                let p = Node::Func { name: "similar_to_escape".into(), args, ty: Type::Text, syntax: Syntax::Call, variadic: false };
+                let p = Node::Func {
+                    schema: None,
+                    name: "similar_to_escape".into(),
+                    args,
+                    ty: Type::Text,
+                    syntax: Syntax::Call,
+                    variadic: false,
+                };
                 make_op(if *negated { "!~" } else { "~" }, l, p)
             }
             ir::Expr::Case { operand, whens, else_result } => self.case(operand.as_deref(), whens, else_result.as_deref()),
@@ -496,7 +506,7 @@ impl Analyzer<'_> {
                     _ => (Type::Timestamptz, Type::Timestamp),
                 };
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
-                Node::Func { name: "timezone".into(), args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
+                Node::Func { schema: None, name: "timezone".into(), args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
@@ -737,7 +747,24 @@ impl Analyzer<'_> {
         let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
         let types: Vec<Type> = args.iter().map(Node::ty).collect();
         if let Some(call) = self.user_call(f, &types) {
-            return user_function(name, args, &call, f.variadic);
+            // A pinned name (a policy's) prints as what the function is called now, qualified
+            // unless the reader's search path finds it.
+            let schema = match &self.display_path {
+                Some(path) if !pgmem_types::context::pinned_functions(&f.name.0).is_empty() => {
+                    let visible = pgmem_types::context::with_search_path(path, || {
+                        self.catalog.function_visible(&call.def, &crate::catalog_views::builtin_function_exists)
+                    });
+                    Some((!visible).then(|| call.def.schema.clone()))
+                }
+                _ => None,
+            };
+            return match schema {
+                Some(schema) => {
+                    let name = call.def.name.clone();
+                    user_function(&name, schema, args, &call, f.variadic)
+                }
+                None => user_function(name, None, args, &call, f.variadic),
+            };
         }
         let (targets, ret) = function_signature(name, &types);
         let args: Vec<Node> =
@@ -750,7 +777,7 @@ impl Analyzer<'_> {
             ("overlay", 3 | 4) => Syntax::Overlay,
             _ => Syntax::Call,
         };
-        Node::Func { name: name.to_owned(), args, ty: ret, syntax, variadic: f.variadic }
+        Node::Func { schema: None, name: name.to_owned(), args, ty: ret, syntax, variadic: f.variadic }
     }
 
     /// The user function a call resolves to; a builtin of that name and signature comes first.
@@ -822,7 +849,7 @@ impl Analyzer<'_> {
 
 /// A call of a user function: its arguments converted to the parameters' types, the ones a
 /// VARIADIC parameter collects as `VARIADIC ARRAY[...]`.
-fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall, variadic: bool) -> Node {
+fn user_function(name: &str, schema: Option<String>, args: Vec<Node>, call: &crate::functions::UserCall, variadic: bool) -> Node {
     let mut args: Vec<Node> = args.into_iter().zip(&call.targets).map(|(a, t)| implicit(a, t)).collect();
     if let Some(from) = call.variadic_from {
         let elems = args.split_off(from);
@@ -832,7 +859,8 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
         pgmem_catalog::FuncReturn::Scalar(t) | pgmem_catalog::FuncReturn::SetOf(t) => t.clone(),
         _ => Type::Record,
     };
-    Node::Func { name: name.to_owned(), args, ty, syntax: Syntax::Call, variadic: variadic || call.variadic_from.is_some() }
+    let variadic = variadic || call.variadic_from.is_some();
+    Node::Func { schema, name: name.to_owned(), args, ty, syntax: Syntax::Call, variadic }
 }
 
 /// Argument coercion targets and result type of a plain function call.

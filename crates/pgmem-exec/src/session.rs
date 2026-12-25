@@ -600,6 +600,7 @@ impl Session {
         let bytea_escape = self.settings.get("bytea_output").is_some_and(|v| v.eq_ignore_ascii_case("escape"));
         let search_path = self.search_path_context();
         Context {
+            pins: None,
             zone,
             date_order,
             date_style,
@@ -666,6 +667,7 @@ impl Session {
             Statement::Show { name } => Some(vec![OutCol::new(setting_display_name(&show_key(name)), Type::Text)]),
             Statement::Execute { name, .. } => self.prepared.get(name).and_then(|p| p.columns.clone()),
             Statement::Fetch { name, is_move: false, .. } => Some(self.cursor_columns(name)?),
+            Statement::Call { name, args } => crate::functions::call_columns(name, args, &binder)?,
             Statement::Explain(e) => {
                 Some(vec![OutCol::new("QUERY PLAN", if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text })])
             }

@@ -1328,7 +1328,7 @@ impl Binder<'_> {
             }
             return Ok(None);
         };
-        self.note_function(call.def.oid);
+        self.note_function(&f.name, call.def.oid);
         let mut args = vec![Expr::Const(Value::Oid(call.def.oid))];
         for ((e, et), target) in bound.into_iter().zip(&call.targets) {
             args.push(coerce(self, e, &et, target, CoercionContext::Implicit)?);
@@ -1341,7 +1341,7 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.bind_expr(d, &dctx)?;
+            let (e, t) = self.quietly(|| self.bind_expr(d, &dctx))?;
             args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
         }
         Ok(Some((call.def, args)))

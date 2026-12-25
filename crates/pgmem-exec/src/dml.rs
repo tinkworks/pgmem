@@ -846,7 +846,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
             }
             apply_generated(&plan.rules, &mut row, &ctx)?;
-            crate::rls::check_new_row(&plan.rls_checks, &row, &ctx)?;
+            crate::rls::check_row(&plan.rls_checks, &row, &ctx)?;
             // ON CONFLICT: look for a row (existing or inserted by this statement) clashing on
             // the arbiter index (or, for bare DO NOTHING, on any unique index).
             if let Some(oc) = &plan.on_conflict {
@@ -891,6 +891,9 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                     "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
                                 ));
                             }
+                            // Before the WHERE, as in Postgres: the statement fails even when
+                            // the condition would leave the row alone.
+                            crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
                             let mut combined = existing_row.clone();
                             combined.extend(row.iter().cloned());
                             if let Some(f) = filter
@@ -929,6 +932,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                 }
                             }
                             apply_generated(&plan.rules, &mut new_row, &ctx)?;
+                            crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
                             check_not_null(&table, &new_row)?;
                             check_checks(&plan.rules, &new_row, &ctx)?;
                             inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
@@ -1132,16 +1136,15 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 if !moving {
                     return Err(crate::partition::constraint_error(&table, &new_row));
                 }
-                // A moved row is checked like the UPDATE's other new rows.
-                crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
+                // Its policies are checked where it is stored, after the BEFORE triggers there.
                 let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
                 let pos = returning_rows.len();
                 if let Some(moved) = state.moved_rows.borrow_mut().as_mut() {
-                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from, pos });
+                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from, pos, reads: plan.reads });
                 }
                 continue;
             }
-            crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
+            crate::rls::check_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
             check_checks(&plan.rules, &new_row, &ctx)?;
             check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;

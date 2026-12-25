@@ -88,6 +88,17 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
+/// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
+/// names its relations and functions have now.
+pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        a.display_path = Some(pgmem_types::context::search_path().entries);
+        let n = e.in_context(|| a.boolean(&e.expr));
+        Ok(expr_text(catalog, &n))
+    })
+}
+
 /// The range-table name standing for a domain constraint's `VALUE`.
 const DOMAIN_VALUE_REF: &str = "\0domain value";
 

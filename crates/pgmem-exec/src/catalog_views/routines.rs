@@ -33,6 +33,7 @@ fn ret_type_oid(f: &FunctionDef) -> u32 {
         FuncReturn::Scalar(Type::Unknown) => TRIGGER_TYPE_OID,
         FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => t.oid(),
         FuncReturn::Table(_) => Type::Record.oid(),
+        FuncReturn::None if f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)) => Type::Record.oid(),
         FuncReturn::None => Type::Void.oid(),
     }
 }

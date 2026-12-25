@@ -1136,6 +1136,17 @@ fn param_type(ty: &Type) -> Type {
     }
 }
 
+/// Whose policies check the rows a partition stores: those of the partitioned table the
+/// statement names, not the partition's own.
+#[derive(Clone, Copy)]
+struct LeafPolicies<'a> {
+    /// The statement's binder.
+    binder: &'a Binder<'a>,
+    root: &'a TableDef,
+    /// For rows an UPDATE moves: whether it reads its target.
+    moved: Option<bool>,
+}
+
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
 /// statement's ON CONFLICT and RETURNING.
 #[allow(clippy::too_many_arguments)]
@@ -1145,6 +1156,7 @@ fn insert_into(
     alias: &str,
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
+    policies: LeafPolicies,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
@@ -1175,7 +1187,13 @@ fn insert_into(
     };
     let catalog = Arc::new(txn.catalog().clone());
     let b = Binder::new(&catalog, &types);
-    top_ctx(|ctx| crate::statement::exec_statement(&Statement::Insert(Box::new(ins)), &b, ctx, txn, &params, env, state))
+    b.inherit_rls(policies.binder);
+    if let Some(reads) = policies.moved {
+        b.storing_moved_rows(reads);
+    }
+    b.with_policy_root(policies.root, || {
+        top_ctx(|ctx| crate::statement::exec_statement(&Statement::Insert(Box::new(ins)), &b, ctx, txn, &params, env, state))
+    })
 }
 
 pub(crate) fn combine(results: Vec<QueryResult>, verb: &str, columns: Vec<crate::plan::OutCol>) -> QueryResult {
@@ -1207,9 +1225,6 @@ pub(crate) fn exec_insert(
     stripped.on_conflict = None;
     let plan = crate::bind::bind_insert(binder, &stripped, ctx)?;
     let full = if i.returning.is_empty() { None } else { Some(crate::bind::bind_insert(binder, i, ctx)?) };
-    if matches!(&i.on_conflict, Some(ir::OnConflict { action: ir::ConflictAction::Update { .. }, .. })) {
-        binder.rls_unsupported(root, "INSERT ... ON CONFLICT DO UPDATE")?;
-    }
     let columns = full.as_ref().map_or_else(Vec::new, |p| p.returning_cols.clone());
     // The columns ON CONFLICT DO UPDATE sets: it fires the UPDATE triggers too.
     let set_columns: Option<Vec<String>> = match &i.on_conflict {
@@ -1223,14 +1238,6 @@ pub(crate) fn exec_insert(
         crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, set_columns.as_deref(), env, state)?;
     }
     let rows = crate::dml::insert_preview(&plan, txn, params, env, state)?;
-    {
-        // The partitioned table's policies check the rows (the partitions' own do not apply).
-        let checks = full.as_ref().map_or(&plan.rls_checks, |p| &p.rls_checks);
-        let ectx = EvalCtx::new(txn, params, env, state);
-        for row in &rows {
-            crate::rls::check_new_row(checks, row, &ectx)?;
-        }
-    }
     let catalog = Arc::new(txn.catalog().clone());
     let b = Binder::new(&catalog, &[]);
     let mut groups: Vec<(Arc<TableDef>, Vec<Row>)> = Vec::new();
@@ -1248,7 +1255,9 @@ pub(crate) fn exec_insert(
     let mut results = Vec::new();
     for (leaf, rows) in groups {
         let on_conflict = i.on_conflict.clone();
-        let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
+        // The policies check each row where it is stored, after that partition's BEFORE triggers.
+        let policies = LeafPolicies { binder, root, moved: None };
+        let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, txn, env, state))?;
         results.push(r);
     }
     if set_columns.is_some() {
@@ -1314,7 +1323,7 @@ pub(crate) fn exec_update(
         let r = r.and_then(|mut r| {
             if owner {
                 let moved = state.moved_rows.borrow_mut().as_mut().map(|m| std::mem::take(&mut m.rows)).unwrap_or_default();
-                let (moved, mut placed) = move_rows(moved, root, &alias, &returning, txn, params, env, state)?;
+                let (moved, mut placed) = move_rows(moved, root, &alias, &returning, binder, txn, params, env, state)?;
                 let count = r.tag.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) + moved;
                 r.tag = format!("UPDATE {count}");
                 if !returning.is_empty() {
@@ -1360,6 +1369,7 @@ fn move_rows(
     root: &TableDef,
     alias: &str,
     returning: &[crate::plan::Expr],
+    binder: &Binder,
     txn: &mut Txn,
     params: &[Value],
     env: &SessionEnv,
@@ -1407,7 +1417,9 @@ fn move_rows(
                 .map(|n| ir::SelectItem::Expr { expr: ir::Expr::Column(vec![n.to_owned()]), alias: None })
                 .collect()
         };
-        let r = routed(state, target.oid, || insert_into(&target, vec![target_row], alias, None, inserted_cols, txn, env, state))?;
+        let policies = LeafPolicies { binder, root, moved: Some(m.reads) };
+        let r =
+            routed(state, target.oid, || insert_into(&target, vec![target_row], alias, None, inserted_cols, policies, txn, env, state))?;
         if returning.is_empty() {
             continue;
         }
