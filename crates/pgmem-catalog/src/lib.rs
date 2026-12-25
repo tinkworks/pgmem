@@ -23,7 +23,7 @@ mod roles;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
-pub use policies::PolicyDef;
+pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
 
 pub type Oid = u32;
@@ -1212,8 +1212,16 @@ impl Catalog {
         }
     }
 
+    /// The relation a name in the stored expression being analyzed is pinned to.
+    pub fn pinned_relation(&self, name: &pgmem_ir::ObjectName) -> Option<Relation> {
+        self.relation_by_oid(pgmem_types::context::pinned_relation(&name.0)?)
+    }
+
     /// Looks up a relation by possibly qualified name through the search path.
     pub fn lookup_relation(&self, name: &pgmem_ir::ObjectName) -> SqlResult<Option<Relation>> {
+        if let Some(rel) = self.pinned_relation(name) {
+            return Ok(Some(rel));
+        }
         self.resolve(name, |schema, n| self.relation(schema, n))
     }
 
@@ -1458,6 +1466,10 @@ impl Catalog {
     /// Functions named `name` (schema-qualified, or the first schema on the search path that
     /// has any).
     pub fn find_functions(&self, name: &pgmem_ir::ObjectName) -> Vec<Arc<FunctionDef>> {
+        let pinned = pgmem_types::context::pinned_functions(&name.0);
+        if !pinned.is_empty() {
+            return pinned.iter().filter_map(|oid| self.functions.get(oid).cloned()).collect();
+        }
         let base = name.base();
         let in_schema =
             |s: &str| -> Vec<Arc<FunctionDef>> { self.functions.values().filter(|f| f.schema == s && f.name == base).cloned().collect() };

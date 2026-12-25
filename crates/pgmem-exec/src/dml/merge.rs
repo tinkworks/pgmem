@@ -27,6 +27,7 @@ use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::functions::Exec;
 use crate::partition::{constraint_error, remap, route};
 use crate::plan::{Expr, Row};
+use crate::rls::check_row;
 use crate::run::run;
 use crate::session::SessionEnv;
 use crate::triggers::{self, Event};
@@ -295,7 +296,7 @@ impl<'a> Merger<'a, '_> {
 
     /// The inheritance child's row `own` with the columns the UPDATE sets taken from `new` (the
     /// target's layout), after the child's BEFORE triggers, generated columns and constraints;
-    /// `None` when a trigger skipped it.
+    /// `None` when a trigger skipped it. The target's policies check it.
     fn updated_child_row(&self, rules: &RowRules, own: &Row, new: &Row, assignments: &[(usize, Option<Expr>)]) -> SqlResult<Option<Row>> {
         let mut row = own.clone();
         for (slot, _) in assignments {
@@ -305,6 +306,9 @@ impl<'a> Merger<'a, '_> {
         }
         let Some(mut row) = self.before_own_row(&rules.table, Event::Update, Some(row), Some(own))? else { return Ok(None) };
         apply_generated(rules, &mut row, self.ctx)?;
+        if !self.plan.policies.updated.is_empty() {
+            check_row(&self.plan.policies.updated, &remap(&row, &rules.table, &self.plan.rules.table), self.ctx)?;
+        }
         check_not_null(&rules.table, &row)?;
         check_checks(rules, &row, self.ctx)?;
         Ok(Some(row))
@@ -318,6 +322,7 @@ impl<'a> Merger<'a, '_> {
         apply_generated(&self.plan.rules, &mut new_row, self.ctx)?;
         let to = self.place(&new_row)?;
         if to == leaf {
+            check_row(&self.plan.policies.updated, &new_row, self.ctx)?;
             return Ok(Some((to, new_row)));
         }
         if self.before_row(leaf, Event::Delete, None, Some(old))?.is_none() {
@@ -325,6 +330,7 @@ impl<'a> Merger<'a, '_> {
         }
         let Some(mut new_row) = self.before_row(to, Event::Insert, Some(new_row), None)? else { return Ok(None) };
         apply_generated(&self.plan.rules, &mut new_row, self.ctx)?;
+        check_row(&self.plan.policies.updated, &new_row, self.ctx)?;
         self.place_in(to, &new_row)?;
         Ok(Some((to, new_row)))
     }
@@ -336,6 +342,12 @@ impl<'a> Merger<'a, '_> {
         let (leaf, id, target) = (t.leaf, t.id, &t.row);
         let child = t.own.as_ref().zip(self.children.get(&leaf));
         let in_leaf = |r: &Row| leaf_row(self.ctx.txn, &self.plan.rules.table, leaf, r);
+        // The action's USING policies: an error when the row does not pass, not a skipped row.
+        match &clause.action {
+            MergeActionPlan::Update(_) => check_row(&self.plan.policies.update_target, target, self.ctx)?,
+            MergeActionPlan::Delete => check_row(&self.plan.policies.delete_target, target, self.ctx)?,
+            MergeActionPlan::DoNothing | MergeActionPlan::Insert { .. } => {}
+        }
         match &clause.action {
             MergeActionPlan::DoNothing | MergeActionPlan::Insert { .. } => return Ok(()),
             MergeActionPlan::Update(_) | MergeActionPlan::Delete if self.touched.contains(&(leaf, id)) => {
@@ -426,6 +438,7 @@ impl<'a> Merger<'a, '_> {
         let leaf = self.route(&row)?;
         let Some(mut row) = self.before_row(leaf, Event::Insert, Some(row), None)? else { return Ok(()) };
         apply_generated(&self.plan.rules, &mut row, self.ctx)?;
+        check_row(&self.plan.policies.inserted, &row, self.ctx)?;
         self.place_in(leaf, &row)?;
         check_not_null(&table, &row)?;
         check_checks(&self.plan.rules, &row, self.ctx)?;
@@ -506,13 +519,23 @@ fn plan_effects(m: &mut Merger) -> SqlResult<()> {
     for child in &children {
         m.children.insert(child.oid, Binder::new(catalog, &[]).bind_row_rules(child)?);
     }
-    let targets = target_rows(ctx.txn, &plan.rules.table, &children);
-    let mut matched = vec![false; targets.len()];
+    let mut targets = target_rows(ctx.txn, &plan.rules.table, &children);
     let with_system = |t: &Target| {
         let mut combined = t.row.clone();
         combined.extend(system_values(t.leaf, Some(t.id), 0));
         combined
     };
+    // Rows the SELECT policies hide are neither matched nor "not matched by source".
+    if let Some(quals) = &plan.policies.quals {
+        let mut seen = Vec::with_capacity(targets.len());
+        for t in targets {
+            if eval_pred(quals, &with_system(&t), ctx)? {
+                seen.push(t);
+            }
+        }
+        targets = seen;
+    }
+    let mut matched = vec![false; targets.len()];
     for s in &sources {
         let mut any = false;
         for (i, t) in targets.iter().enumerate() {

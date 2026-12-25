@@ -618,6 +618,7 @@ impl Session {
             None => Arc::clone(&self.db.current().catalog),
         };
         Context {
+            pins: None,
             zone,
             date_order,
             date_style,
@@ -688,6 +689,7 @@ impl Session {
             Statement::Show { name } => Some(vec![OutCol::new(setting_display_name(&show_key(name)), Type::Text)]),
             Statement::Execute { name, .. } => self.prepared.get(name).and_then(|p| p.columns.clone()),
             Statement::Fetch { name, is_move: false, .. } => Some(self.cursor_columns(name)?),
+            Statement::Call { name, args } => crate::functions::call_columns(name, args, &binder)?,
             Statement::Explain(e) => {
                 // The parameters are those of the statement it explains.
                 *binder.params.borrow_mut() = self.describe_lenient(catalog, &e.statement, declared)?.param_types;

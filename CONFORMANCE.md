@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **7121 / 7121 records (100.0%)**.
+pgmem passes **8083 / 8083 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,9 +15,9 @@ pgmem passes **7121 / 7121 records (100.0%)**.
 | constraints | 331 | 331 | 100.0% |
 | ddl | 1907 | 1907 | 100.0% |
 | dml | 428 | 428 | 100.0% |
-| functions | 580 | 580 | 100.0% |
+| functions | 794 | 794 | 100.0% |
 | queries | 667 | 667 | 100.0% |
-| session | 1077 | 1077 | 100.0% |
+| session | 1825 | 1825 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
 | types | 798 | 798 | 100.0% |
@@ -102,6 +102,7 @@ pgmem passes **7121 / 7121 records (100.0%)**.
 | dml/update.slt | 48 | 48 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
 | functions/arrays.slt | 49 | 49 | 100.0% |
+| functions/call_output.slt | 31 | 31 | 100.0% |
 | functions/conditional_misc.slt | 49 | 49 | 100.0% |
 | functions/datetime.slt | 99 | 99 | 100.0% |
 | functions/function_attributes.slt | 34 | 34 | 100.0% |
@@ -109,6 +110,7 @@ pgmem passes **7121 / 7121 records (100.0%)**.
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
 | functions/json.slt | 85 | 85 | 100.0% |
 | functions/math.slt | 61 | 61 | 100.0% |
+| functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
@@ -140,6 +142,9 @@ pgmem passes **7121 / 7121 records (100.0%)**.
 | session/role_settings_values.slt | 139 | 139 | 100.0% |
 | session/roles.slt | 46 | 46 | 100.0% |
 | session/row_security.slt | 197 | 197 | 100.0% |
+| session/row_security_dependencies.slt | 278 | 278 | 100.0% |
+| session/row_security_privileges.slt | 249 | 249 | 100.0% |
+| session/row_security_upsert_merge.slt | 221 | 221 | 100.0% |
 | session/schema_create.slt | 28 | 28 | 100.0% |
 | session/set_show.slt | 133 | 133 | 100.0% |
 | session/utility.slt | 48 | 48 | 100.0% |

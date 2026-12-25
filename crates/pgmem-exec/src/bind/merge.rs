@@ -4,6 +4,7 @@
 use super::dml::{RowRules, bind_assignments, lookup_table, target_scope};
 use super::{Binder, Clause, Ctx, Level, Scope, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel};
+use pgmem_catalog::TableDef;
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, code};
 
@@ -39,18 +40,26 @@ pub struct MergePlan {
     pub clauses: Vec<MergeClausePlan>,
     pub returning: Vec<Expr>,
     pub returning_cols: Vec<OutCol>,
+    /// Row-level security of the target.
+    pub policies: super::rls::MergePolicies,
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
     let table = lookup_table(b, &m.table)?;
-    b.rls_unsupported(&table, "MERGE")?;
-    b.lock_table_and_indexes(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+    let (mut plan, reads) = b.tracking_target_reads(table.oid, || bind_actions(b, m, &table, outer))?;
+    plan.policies = b.rls_merge(&table, reads, !m.returning.is_empty())?;
+    Ok(plan)
+}
+
+/// The plan without the target's policies.
+fn bind_actions(b: &Binder, m: &ir::Merge, table: &std::sync::Arc<TableDef>, outer: &Ctx) -> SqlResult<MergePlan> {
+    b.lock_table_and_indexes(table, crate::lock_levels::ROW_EXCLUSIVE)?;
     if !m.only {
-        b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
+        b.lock_inherit_children(table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
     let qualifier = m.alias.clone().unwrap_or_else(|| table.name.clone());
-    let rules = b.bind_row_rules(&table)?;
-    let tscope = target_scope(&table, &qualifier);
+    let rules = b.bind_row_rules(table)?;
+    let tscope = target_scope(table, &qualifier);
     let width = tscope.width();
     let empty = Level::new(Scope::default());
     let (source, sscope) = b.bind_from(std::slice::from_ref(&m.source), &outer.from_item(&[&empty]))?;
@@ -68,7 +77,7 @@ pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan
         let action = match &c.action {
             ir::MergeAction::Delete => MergeActionPlan::Delete,
             ir::MergeAction::DoNothing => MergeActionPlan::DoNothing,
-            ir::MergeAction::Update(assignments) => MergeActionPlan::Update(bind_assignments(b, &table, assignments, &ctx)?),
+            ir::MergeAction::Update(assignments) => MergeActionPlan::Update(bind_assignments(b, table, assignments, &ctx)?),
             ir::MergeAction::Insert { columns, values, overriding_system_value } => {
                 let slots: Vec<usize> = if columns.is_empty() {
                     // Without a column list, the values fill the leading columns.
@@ -119,6 +128,16 @@ pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan
         };
         clauses.push(MergeClausePlan { kind: c.kind, condition, action });
     }
-    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, &table)?;
-    Ok(MergePlan { rules, only: m.only, source, source_width, on, clauses, returning, returning_cols })
+    let (returning, returning_cols) = b.bind_returning(&m.returning, &ctx, table)?;
+    Ok(MergePlan {
+        rules,
+        only: m.only,
+        source,
+        source_width,
+        on,
+        clauses,
+        returning,
+        returning_cols,
+        policies: super::rls::MergePolicies::default(),
+    })
 }
