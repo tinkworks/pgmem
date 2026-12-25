@@ -29,6 +29,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
 - `CREATE TABLE (LIKE ...)` copies the columns' collations.
+- `pg_partitioned_table.partcollation` holds the key's collation, and `pg_get_partkeydef` prints a key's `COLLATE` as PostgreSQL does. `pg_depend` lists what a trigger's `WHEN` condition and a partition key expression use.
 - `pg_get_viewdef(view, true)` and psql's `\d` print `COLLATE` without the parentheses PostgreSQL leaves out in pretty mode.
 - A foreign key between columns of different collations, one of them nondeterministic, fails with 42P21.
 - `CREATE TABLE t (a trigger)` fails with 42P16 `column "a" has pseudo-type trigger` instead of 42704.

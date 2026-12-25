@@ -615,3 +615,36 @@ fn event_trigger_errors_carry_details_and_hints() {
     c.batch_execute(&format!("RESET ROLE; DROP FUNCTION evt() CASCADE; DROP ROLE {role}")).expect("cleanup");
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_event_trigger"), [["0"]]);
 }
+
+/// Only what stays behind is listed: not what goes with the schema's tables, nor what another
+/// dropped schema holds.
+#[test]
+fn dropping_schemas_lists_only_outside_users_of_a_collation() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         CREATE SCHEMA s2;
+         CREATE COLLATION s.ci (provider = icu, locale = 'und', deterministic = false);
+         CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END';
+         CREATE TABLE s.t (y text);
+         ALTER TABLE s.t ALTER y SET DEFAULT lower('X' COLLATE s.ci);
+         CREATE TRIGGER tz BEFORE INSERT ON s.t FOR EACH ROW WHEN (new.y COLLATE s.ci > 'a') EXECUTE FUNCTION tf();
+         CREATE TABLE o (q text COLLATE s.ci)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s"), "2BP01");
+    assert_eq!(
+        detail_and_hint(&e).0,
+        Some("collation s.ci depends on schema s\ncolumn q of table o depends on collation s.ci\ntable s.t depends on schema s")
+    );
+    c.batch_execute("CREATE TABLE s2.t (z text COLLATE s.ci); CREATE DOMAIN s2.d AS text CHECK (value COLLATE s.ci > 'a')").expect("s2");
+    let e = expect_code(c.batch_execute("DROP SCHEMA s, s2"), "2BP01");
+    let detail = detail_and_hint(&e).0.unwrap_or_default();
+    assert!(detail.contains("column q of table o depends on collation s.ci"), "{detail}");
+    assert!(!detail.contains("s2.t depends on collation") && !detail.contains("d_check"), "{detail}");
+    c.batch_execute("DROP SCHEMA s, s2 CASCADE").expect("cascade");
+    assert_eq!(
+        rows(&mut c, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'o'::regclass AND attnum > 0 AND NOT attisdropped"),
+        [["0"]]
+    );
+}

@@ -257,11 +257,8 @@ fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 .iter()
                 .map(|ty| Value::Oid(default_opclass(method, ty)))
                 .collect();
-            let collations: Vec<Value> = crate::partition::key_types(&binder, t, key)
-                .unwrap_or_default()
-                .iter()
-                .map(|ty| Value::Oid(if ty.base().is_string() { model::DEFAULT_COLLATION_OID } else { 0 }))
-                .collect();
+            let collations: Vec<Value> =
+                key.parts.iter().map(|p| oid(crate::partition::part_collation(&binder, t, p).unwrap_or_default())).collect();
             rows.push(s.row(vec![
                 ("partrelid", oid(t.oid)),
                 ("partstrat", ch(key.strategy.code())),

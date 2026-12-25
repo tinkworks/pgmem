@@ -588,16 +588,29 @@ pub(crate) fn drop_collations(
 /// Drops the collation and `users`, the objects that depend on it, without a notice.
 pub(crate) fn drop_with_users(oid: Oid, users: &[Dependent], txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
+    // Attribute numbers are looked up first: dropping an attribute moves the later ones down.
+    let attributes: Vec<Option<(QualName, String)>> = users.iter().map(|u| attribute(txn.catalog(), u)).collect();
     // What depends on an object is listed after it.
-    for user in users.iter().rev() {
-        drop_user(user, txn, env, state)?;
+    for (user, attribute) in users.iter().zip(&attributes).rev() {
+        match attribute {
+            Some((ty, field)) => crate::typeddl::drop_attribute(txn, ty, field),
+            None => drop_user(user, txn, env, state)?,
+        }
     }
     state.notices.borrow_mut().truncate(notices);
     txn.catalog_mut().drop_collation(oid);
     Ok(())
 }
 
-/// Drops one object that uses a collation; one that is already gone is left alone.
+/// The composite type and name of the attribute `user` is, if it is one.
+fn attribute(cat: &Catalog, user: &Dependent) -> Option<(QualName, String)> {
+    let ty = cat.composite_by_relid(user.oid).filter(|_| user.class == views::CLASS_CLASS_OID)?;
+    let TypeDefKind::Composite { fields, .. } = &ty.kind else { return None };
+    let field = fields.get(usize::try_from(user.sub).ok()?.checked_sub(1)?)?;
+    Some((QualName::new(&ty.schema, &ty.name), field.name.clone()))
+}
+
+/// Drops one object that uses a collation, other than an [`attribute`]; one that is already gone is left alone.
 fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let slot = usize::try_from(user.sub).ok().and_then(|n| n.checked_sub(1));
     match user.class {
@@ -618,15 +631,6 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
                 let names = vec![ir::ObjectName(vec![rel.schema().to_owned(), rel.name().to_owned()])];
                 let drop = ir::Drop { object_type, names, if_exists: true, cascade: true, concurrently: false, arrays: Vec::new() };
                 crate::ddl::drop_objects(&drop, txn, env, state)?;
-            }
-            (None, Some(slot)) => {
-                let owner = txn.catalog().composite_by_relid(user.oid).cloned();
-                if let Some(t) = owner
-                    && let TypeDefKind::Composite { fields, .. } = &t.kind
-                    && let Some(field) = fields.get(slot).map(|f| f.name.clone())
-                {
-                    crate::typeddl::drop_attribute(txn, &QualName::new(&t.schema, &t.name), &field);
-                }
             }
             _ => {}
         },
@@ -651,6 +655,10 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         }
         crate::rls::POLICY_CLASS_OID => {
             txn.catalog_mut().drop_policy(user.oid);
+        }
+        views::TRIGGER_CLASS_OID => {
+            txn.catalog_mut().drop_comments(user.oid);
+            txn.catalog_mut().drop_trigger(user.oid);
         }
         crate::statistics::STATISTIC_EXT_CLASS_OID => {
             txn.catalog_mut().drop_statistics(user.oid);

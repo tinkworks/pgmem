@@ -574,3 +574,92 @@ SELECT pg_collation_is_visible(1)
 ----
 pg_collation_is_visible:bool
 NULL
+
+statement ok
+CREATE COLLATION multi (provider = icu, locale = 'und', deterministic = false)
+
+statement ok
+CREATE TYPE several AS (f1 text COLLATE multi, f2 text COLLATE multi, g int, f3 text COLLATE multi, h int)
+
+statement ok
+CREATE TABLE stored (c several)
+
+statement ok
+INSERT INTO stored VALUES (ROW('a', 'b', 7, 'c', 8))
+
+statement ok
+CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'
+
+statement ok
+CREATE FUNCTION accepts(text) RETURNS bool LANGUAGE sql AS 'SELECT true'
+
+statement ok
+CREATE TABLE watched (a text, b text, c int)
+
+statement ok
+CREATE TRIGGER tr BEFORE UPDATE OF c ON watched FOR EACH ROW WHEN (NEW.a COLLATE multi <> OLD.b AND accepts(NEW.b)) EXECUTE FUNCTION noop()
+
+statement ok
+CREATE TABLE p1 (a text, b int) PARTITION BY LIST ((lower(a COLLATE multi)))
+
+statement ok
+CREATE TABLE p2 (a text COLLATE multi, b int) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE p3 (a text, b int) PARTITION BY LIST (a COLLATE multi)
+
+query
+SELECT partrelid::regclass, partcollation[0]::regcollation, pg_get_partkeydef(partrelid) FROM pg_partitioned_table ORDER BY partrelid
+----
+partrelid:regclass | partcollation:regcollation | pg_get_partkeydef:text
+p1 | multi | LIST (lower((a COLLATE multi)))
+p2 | multi | LIST (a)
+p3 | multi | LIST (a COLLATE multi)
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS target, deptype FROM pg_depend WHERE objid IN ('p1'::regclass, 'p2'::regclass, 'p3'::regclass) OR classid = 'pg_trigger'::regclass AND objid = (SELECT oid FROM pg_trigger WHERE tgname = 'tr') ORDER BY 1, 2, 3
+----
+object:text | target:text | deptype:char
+column a of table p1 | table p1 | i
+column a of table p2 | collation multi | n
+column a of table p2 | table p2 | i
+column a of table p3 | table p3 | i
+table p1 | collation multi | n
+table p1 | collation multi | n
+table p1 | schema public | n
+table p2 | collation multi | n
+table p2 | schema public | n
+table p3 | collation multi | n
+table p3 | schema public | n
+trigger tr on table watched | collation multi | n
+trigger tr on table watched | column a of table watched | n
+trigger tr on table watched | column b of table watched | n
+trigger tr on table watched | column c of table watched | n
+trigger tr on table watched | function accepts(text) | n
+trigger tr on table watched | function noop() | n
+trigger tr on table watched | table watched | a
+
+statement error 2BP01 cannot drop collation multi because other objects depend on it
+DROP COLLATION multi
+
+statement ok
+DROP COLLATION multi CASCADE
+
+query
+SELECT c FROM stored
+----
+c:several
+(7,8)
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'several'::regclass AND NOT attisdropped ORDER BY attnum
+----
+attname:name
+g
+h
+
+query
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgname = 'tr'), to_regclass('p1'), to_regclass('p2'), to_regclass('p3'), to_regclass('watched')
+----
+count:int8 | to_regclass:regclass | to_regclass:regclass | to_regclass:regclass | to_regclass:regclass
+0 | NULL | NULL | NULL | watched

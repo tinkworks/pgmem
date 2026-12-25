@@ -476,6 +476,23 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     })
 }
 
+/// What the `WHEN` condition of a trigger on relation `rel` references (through `NEW` and `OLD`).
+fn trigger_when_refs(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Refs {
+    let Some(relation) = catalog.relation_by_oid(rel) else { return Refs::default() };
+    let cols: Vec<(String, i32)> = match &relation {
+        Relation::Table(t) => t.live_columns().map(|(i, c)| (c.name.clone(), attnum(i))).collect(),
+        Relation::View(v) => v.columns.iter().enumerate().map(|(i, c)| (c.clone(), attnum(i))).collect(),
+        _ => Vec::new(),
+    };
+    let row = |alias: &str| Item { alias: alias.to_owned(), rel: Some(rel), cols: cols.clone() };
+    let path = [relation.schema().to_owned(), "public".to_owned()];
+    pgmem_types::context::with_search_path(&path, || {
+        let mut a = Analyzer::new(catalog);
+        a.expr(when, &[vec![row("new"), row("old")]]);
+        a.refs
+    })
+}
+
 /// What a policy's expression references. The functions are those it was analyzed with.
 fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> Refs {
     e.in_context(|| {
@@ -621,10 +638,19 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             d.add(me, Addr(CLASS_CLASS_OID, *parent, 0), 'n');
         }
         if let Some(key) = catalog.partition_key(t.oid) {
+            let binder = crate::bind::Binder::new(catalog, &[]);
             for part in &key.parts {
+                d.collation(me, crate::partition::part_collation(&binder, t, part).unwrap_or_default());
                 let cols: Vec<i32> = match part {
                     PartitionKeyPart::Column(i) => vec![attnum(*i)],
-                    PartitionKeyPart::Expr(e) => table_expr_refs(catalog, t, &[e]).cols.iter().map(|(_, a)| *a).collect(),
+                    PartitionKeyPart::Expr(e) => {
+                        // `key COLLATE name` is a key with a collation, recorded above.
+                        let key = if let ir::Expr::Collate { expr, .. } = e { expr } else { e };
+                        let mut refs = table_expr_refs(catalog, t, &[key]);
+                        let cols = std::mem::take(&mut refs.cols);
+                        d.add_refs(me, &refs, Some(t.oid), 'n', 'n');
+                        cols.iter().map(|(_, a)| *a).collect()
+                    }
                 };
                 for a in cols {
                     d.add(Addr(CLASS_CLASS_OID, t.oid, a), me, 'i');
@@ -821,6 +847,9 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                     d.add(me, Addr(CLASS_CLASS_OID, t.oid, attnum(i)), 'n');
                 }
             }
+        }
+        if let Some(when) = &tr.when {
+            d.add_refs(me, &trigger_when_refs(catalog, tr.table, when), None, 'n', 'n');
         }
     }
     for t in catalog.event_triggers() {

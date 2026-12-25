@@ -2023,7 +2023,7 @@ pub fn column_collation_oid(ty: &Type, own: Option<u32>) -> u32 {
 /// (`exprCollation`): one a `COLLATE` inside the expression gives, else that of the column it is,
 /// or of the first column with a collation that an expression reads; 0 for a type without
 /// collations.
-fn key_collation(cat: &Catalog, table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
+pub(crate) fn key_collation(cat: &Catalog, table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
     if !collatable(ty) {
         return 0;
     }
