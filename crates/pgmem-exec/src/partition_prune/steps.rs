@@ -570,25 +570,35 @@ impl Fold<'_> {
     }
 
     /// The values `ARRAY[items]` compares key column `col` with. The array has one type, which
-    /// its untyped literals are read as: beside a date, `'2024-01-01 13:00'` is a date, also
-    /// for a timestamp key.
+    /// its untyped literals are read as and which picks the operator: beside a date, also
+    /// `NULL::date`, `'2024-01-01 13:00'` is a date, whatever the type of the key.
     pub(super) fn elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
-        let ty = if col.ty.base() == Type::Timestamp { self.time_type(items)? } else { Some(col.ty.base()) };
+        let key = col.ty.base();
+        if !matches!(key, Type::Date | Type::Timestamp | Type::Timestamptz) {
+            return items.iter().map(|e| self.operand(col, e)).collect();
+        }
+        let ty = self.time_type(items)?;
+        // The operators between timestamptz and the other two depend on the time zone, so the
+        // planner prunes by none of the elements, NULL ones included.
+        if ty.as_ref().is_some_and(|ty| (*ty == Type::Timestamptz) != (key == Type::Timestamptz)) {
+            return Ok(items.iter().map(|_| Operand::Unknown).collect());
+        }
         items
             .iter()
             .map(|e| match (e, &ty) {
-                (Expr::Literal(Literal::String(_)), None) => Ok(Operand::Unknown),
-                (Expr::Literal(Literal::String(_)), Some(Type::Date)) => {
-                    Ok(super::constant_as(&Type::Date, e).map_or(Operand::Unknown, |v| Self::typed(col, v)))
+                (Expr::Literal(Literal::String(_)), Some(ty)) => {
+                    Ok(super::constant_as(ty, e).map_or(Operand::Unknown, |v| Self::typed(col, v)))
                 }
+                (Expr::Literal(Literal::String(_)), None) => Ok(Operand::Unknown),
                 _ => self.operand(col, e),
             })
             .collect()
     }
 
-    /// The type of `ARRAY[items]` when it is a date or a timestamp (`select_common_type`): a
-    /// timestamp when an element is one. Untyped literals do not count. None when it is another
-    /// type or an element does not tell (a parameter bound to NULL).
+    /// The type of `ARRAY[items]` when it is a date or time one (`select_common_type`):
+    /// timestamptz when an element is one, else timestamp, else date. Untyped literals do not
+    /// count. None when it is another type or an element does not tell (a parameter bound to
+    /// NULL).
     pub(super) fn time_type(&self, items: &[Expr]) -> SqlResult<Option<Type>> {
         let mut common = None;
         for e in items {
@@ -600,14 +610,16 @@ impl Fold<'_> {
                 e => match self.scalar(e)? {
                     Some(Value::Date(_)) => Some(Type::Date),
                     Some(Value::Timestamp(_)) => Some(Type::Timestamp),
+                    Some(Value::Timestamptz(_)) => Some(Type::Timestamptz),
                     _ => None,
                 },
             };
-            match ty {
-                Some(Type::Timestamp) => common = Some(Type::Timestamp),
-                Some(Type::Date) => common = common.or(Some(Type::Date)),
+            common = match (ty, common) {
+                (Some(Type::Timestamptz), _) | (Some(Type::Date | Type::Timestamp), Some(Type::Timestamptz)) => Some(Type::Timestamptz),
+                (Some(Type::Timestamp), _) | (Some(Type::Date), Some(Type::Timestamp)) => Some(Type::Timestamp),
+                (Some(Type::Date), _) => Some(Type::Date),
                 _ => return Ok(None),
-            }
+            };
         }
         Ok(common)
     }
