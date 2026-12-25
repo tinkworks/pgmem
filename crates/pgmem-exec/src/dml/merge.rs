@@ -263,8 +263,8 @@ impl<'a> Merger<'a, '_> {
         Ok(out)
     }
 
-    /// The new row `row` of the target as the statement sees it, WHERE or not, after the CHECK
-    /// OPTIONs of the views it is written through.
+    /// The new row `row` of the target as the statement sees it, WHERE or not. It must
+    /// pass the CHECK OPTION of each view it is written through.
     fn written(&self, row: &Row, system: &[Value]) -> SqlResult<Row> {
         let Some(view) = &self.plan.view else { return Ok(row.clone()) };
         let mut below = row.clone();
