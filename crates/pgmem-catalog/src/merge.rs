@@ -344,6 +344,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         policies: b_policies,
         row_security: b_row_security,
         index_parents: b_index_parents,
+        constraint_parents: b_constraint_parents,
         array_names: b_array_names,
         members: b_members,
         grants: b_grants,
@@ -372,6 +373,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         policies: c_policies,
         row_security: c_row_security,
         index_parents: c_index_parents,
+        constraint_parents: c_constraint_parents,
         array_names: c_array_names,
         members: c_members,
         grants: c_grants,
@@ -397,6 +399,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         && unchanged(b_policies, c_policies)
         && unchanged(b_row_security, c_row_security)
         && unchanged(b_index_parents, c_index_parents)
+        && unchanged(b_constraint_parents, c_constraint_parents)
         && b_members == c_members
         && b_default_privileges == c_default_privileges
         && b_inheritance == c_inheritance;
@@ -482,6 +485,7 @@ impl Catalog {
             policies: b_policies,
             row_security: b_row_security,
             index_parents: b_index_parents,
+            constraint_parents: b_constraint_parents,
             array_names: b_array_names,
             members: b_members,
             grants: b_grants,
@@ -510,6 +514,7 @@ impl Catalog {
             policies: o_policies,
             row_security: o_row_security,
             index_parents: o_index_parents,
+            constraint_parents: o_constraint_parents,
             array_names: o_array_names,
             members: o_members,
             grants: o_grants,
@@ -538,6 +543,7 @@ impl Catalog {
             policies: c_policies,
             row_security: c_row_security,
             index_parents: c_index_parents,
+            constraint_parents: c_constraint_parents,
             array_names: c_array_names,
             members: _,
             grants: c_grants,
@@ -605,6 +611,9 @@ impl Catalog {
             return None;
         }
         if !map(b_index_parents, o_index_parents, c_index_parents, &mut out.index_parents) {
+            return None;
+        }
+        if !map(b_constraint_parents, o_constraint_parents, c_constraint_parents, &mut out.constraint_parents) {
             return None;
         }
         if !map(b_array_names, o_array_names, c_array_names, &mut out.array_names) {

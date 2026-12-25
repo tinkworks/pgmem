@@ -872,6 +872,9 @@ pub struct Catalog {
     row_security: BTreeMap<Oid, (bool, bool)>,
     /// Partition indexes' parent indexes (`pg_inherits` of indexes), by child index OID.
     index_parents: BTreeMap<Oid, Oid>,
+    /// Partitions' foreign keys: the parent's foreign key each was cloned from or attached to
+    /// (`pg_constraint.conparentid`), by constraint OID.
+    constraint_parents: BTreeMap<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
     array_names: BTreeMap<Oid, String>,
     /// The next OID to hand out, shared by every copy of the catalog (transactions' working
@@ -931,6 +934,7 @@ impl Catalog {
             policies: BTreeMap::new(),
             row_security: BTreeMap::new(),
             index_parents: BTreeMap::new(),
+            constraint_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         };
@@ -1663,7 +1667,11 @@ impl Catalog {
         if old.schema == def.schema && old.name != def.name {
             self.rename_array_type(def.oid, &def.schema, &def.name);
         }
-        self.tables.remove(old);
+        if let Some(before) = self.tables.remove(old) {
+            for c in before.constraints.iter().filter(|c| def.constraints.iter().all(|n| n.oid != c.oid)) {
+                self.constraint_parents.remove(&c.oid);
+            }
+        }
         self.tables.insert(def.qualified(), Arc::new(def));
     }
 
@@ -1675,6 +1683,9 @@ impl Catalog {
         self.drop_inheritance(&dropped);
         for idx in &dropped.indexes {
             self.forget_index(idx.oid);
+        }
+        for c in &dropped.constraints {
+            self.constraint_parents.remove(&c.oid);
         }
         self.triggers.retain(|_, t| t.table != dropped.oid);
         self.drop_table_policies(dropped.oid);

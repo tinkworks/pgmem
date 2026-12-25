@@ -15,7 +15,8 @@ pub(crate) fn on_index(cat: &Catalog, index: Oid) -> Vec<Fk> {
     let mut out: Vec<(Oid, Fk)> = cat
         .tables()
         .flat_map(|o| {
-            o.constraints.iter().filter_map(|c| match &c.kind {
+            // A partition's copy goes with its parent's.
+            o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
                 ConstraintKind::ForeignKey { ref_index, .. } if *ref_index == index => Some((c.oid, (o.qualified(), c.name.clone()))),
                 _ => None,
             })

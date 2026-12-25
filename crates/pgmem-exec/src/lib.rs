@@ -35,6 +35,7 @@ pub mod lock_levels;
 pub mod opclass;
 mod ownership;
 pub mod partition;
+mod partition_fk;
 mod partition_index;
 mod partition_prune;
 pub mod plan;
