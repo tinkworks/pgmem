@@ -21,7 +21,7 @@ mod sublink;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
 pub use select::BoundQuery;
-pub(crate) use select::{dml_not_top_level, rename_columns, select_contains_window};
+pub(crate) use select::{dml_not_top_level, rename_columns};
 
 use crate::plan::{Expr, WinCall};
 use pgmem_catalog::{Catalog, Oid};
@@ -53,6 +53,8 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// On the side of an outer join that may have no row: every column is NULL then.
+    pub nullable: bool,
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
@@ -77,6 +79,7 @@ impl ScopeCol {
             system: false,
             perm: None,
             generated: None,
+            nullable: false,
             whole_item: false,
         }
     }
@@ -138,7 +141,7 @@ impl Scope {
 #[derive(Clone, Debug)]
 pub struct CteBinding {
     pub name: String,
-    pub id: usize,
+    pub id: crate::plan::BindId,
     pub columns: Vec<(String, Type)>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
@@ -175,6 +178,16 @@ pub enum Clause {
     WindowArg,
     /// An aggregate's arguments.
     AggArg,
+    /// A value UPDATE (or MERGE, or ON CONFLICT DO UPDATE) sets.
+    UpdateSet,
+    /// The condition of a MERGE's WHEN clause.
+    MergeWhen,
+    Limit,
+    Offset,
+    /// An index key.
+    IndexKey,
+    /// A partial index's WHERE.
+    IndexPredicate,
     Other,
 }
 
@@ -184,7 +197,7 @@ impl Clause {
     }
 
     fn window_allowed(self) -> bool {
-        matches!(self, Clause::SelectList | Clause::OrderBy | Clause::AggArg)
+        matches!(self, Clause::SelectList | Clause::OrderBy)
     }
 
     fn name(self) -> &'static str {
@@ -204,6 +217,12 @@ impl Clause {
             Clause::ExecuteParam => "EXECUTE parameters",
             Clause::CallArg => "CALL arguments",
             Clause::Filter => "FILTER",
+            Clause::UpdateSet => "UPDATE",
+            Clause::MergeWhen => "MERGE WHEN conditions",
+            Clause::Limit => "LIMIT",
+            Clause::Offset => "OFFSET",
+            Clause::IndexKey => "index expressions",
+            Clause::IndexPredicate => "index predicates",
             Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
@@ -215,8 +234,8 @@ pub struct Level {
     /// Set when an expression at this level (or deeper) referenced an enclosing level.
     /// Shared between a query's placeholder level and its real FROM-scope level.
     pub correlated: Rc<Cell<bool>>,
-    /// Set when a subquery of this level holds one of its aggregates (`(SELECT sum(t.x))`),
-    /// which makes the level a grouped query.
+    /// Set when a subquery of this level holds one of its aggregates (`(SELECT sum(t.x))`), or
+    /// the level has a GROUPING(), which makes it a grouped query.
     pub sublink_aggs: Cell<bool>,
     /// The clause of this level the subquery being bound sits in (set by [`Ctx::nested`]): it
     /// decides whether an aggregate of this level is allowed there. None for a level that
@@ -359,6 +378,9 @@ pub struct Binder<'a> {
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
     next_id: Cell<usize>,
+    /// The names used by the subquery being bound, and those nested in it (see
+    /// [`Binder::hashing_names`]).
+    names: RefCell<std::hash::DefaultHasher>,
     /// Takes the relation locks parse analysis takes in Postgres (set for executed statements).
     locker: Option<pgmem_storage::Locker>,
     /// While a FROM clause under FOR UPDATE / SHARE binds: the tables it locks (empty: all),
@@ -422,6 +444,7 @@ impl<'a> Binder<'a> {
             catalog,
             params: RefCell::new(declared.to_vec()),
             next_id: Cell::new(1),
+            names: RefCell::default(),
             column_use: RefCell::new(None),
             quiet: Cell::new(0),
             target_view: RefCell::new(None),
@@ -657,10 +680,24 @@ impl<'a> Binder<'a> {
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
     }
 
-    pub fn fresh_id(&self) -> usize {
+    pub fn fresh_id(&self) -> crate::plan::BindId {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        id
+        crate::plan::BindId(id)
+    }
+
+    /// Notes a name the query being bound uses.
+    pub(crate) fn hash_name(&self, name: &(impl std::hash::Hash + ?Sized)) {
+        name.hash(&mut *self.names.borrow_mut());
+    }
+
+    /// Runs `f`, which binds a subquery, and returns a hash of the names the subquery uses.
+    pub(crate) fn hashing_names<T>(&self, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<(T, u64)> {
+        let outer = self.names.take();
+        let bound = f();
+        let names = std::hash::Hasher::finish(&self.names.replace(outer));
+        self.hash_name(&names);
+        Ok((bound?, names))
     }
 
     /// Final parameter types. Parameters whose type could not be inferred are an error, as
@@ -868,15 +905,24 @@ pub(crate) fn about(e: SqlError, codes: &[&str], subject: impl FnOnce() -> pgmem
 pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
     match pgmem_types::node_key(node) {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
-        None => e,
+        None => at_subquery(e, node),
     }
+}
+
+/// `e` about `node`, too long for a [`pgmem_types::node_key`], when it is a subquery.
+fn at_subquery(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
+    use pgmem_ir::Expr as E;
+    if matches!(node, E::Subquery(_) | E::Exists { .. } | E::ArraySubquery(_)) {
+        return e.about(pgmem_types::ErrorRef::Subquery(format!("{node:?}")));
+    }
+    e
 }
 
 /// `e` about the expression `node` as the clause `clause` of the statement holds it.
 pub(crate) fn at_expr_in_clause(e: SqlError, clause: &'static str, node: &pgmem_ir::Expr) -> SqlError {
     match pgmem_types::node_key(node) {
         Some(key) => e.about(pgmem_types::ErrorRef::InClause(clause, Box::new(pgmem_types::ErrorRef::Expr(key)))),
-        None => e,
+        None => at_subquery(e, node),
     }
 }
 
@@ -921,6 +967,9 @@ pub(crate) fn agg_misuse(clause: Clause, what: &str) -> SqlError {
 pub(crate) fn window_misuse(clause: Clause) -> SqlError {
     if clause == Clause::WindowArg {
         return SqlError::new(code::WINDOWING_ERROR, "window function calls cannot be nested");
+    }
+    if clause == Clause::AggArg {
+        return SqlError::new(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls");
     }
     SqlError::new(code::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name()))
 }

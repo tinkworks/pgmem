@@ -242,7 +242,7 @@ impl Binder<'_> {
             out.push(coerce_inner(self, item, &ty, &f.ty, f.typmod, context, explicit)?);
         }
         let types = fields.iter().map(|f| f.ty.clone()).collect();
-        Ok(Expr::Row { fields: out, types, type_oid: oid })
+        Ok(Expr::Row { fields: out, types, type_oid: oid, whole: None })
     }
 }
 
@@ -651,38 +651,8 @@ impl Binder<'_> {
                 Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
             }
             ir::Expr::InList { expr, list, negated } => self.bind_in_list(expr, list, *negated, ctx),
-            ir::Expr::InSubquery { expr, query, negated } => {
-                if let ir::Expr::Row(items) = &**expr {
-                    return self.bind_row_in_subquery(items, query, *negated, ctx);
-                }
-                let (probe, pt) = self.bind_expr(expr, ctx)?;
-                let (plan, ct, correlated) = self.bind_subquery_column(query, ctx).map_err(|e| {
-                    if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
-                })?;
-                let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
-                let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
-                let plan = cast_plan_column(plan, &ct, &t);
-                let sub = Expr::Subquery {
-                    id: self.fresh_id(),
-                    plan: Box::new(plan),
-                    kind: SubqueryKind::Quantified { probe: Box::new(probe), cmp: EQ, all: false },
-                    correlated,
-                };
-                Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
-            }
-            ir::Expr::Exists { query, negated } => {
-                let (plan, correlated) = self.bind_subquery_plan(query, ctx)?;
-                let plan = super::sublink::simplify_exists(plan);
-                let sub = Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind: SubqueryKind::Exists, correlated };
-                Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
-            }
-            ir::Expr::Subquery(query) => {
-                let (plan, t, correlated) = self.bind_subquery_column(query, ctx)?;
-                Ok((Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind: SubqueryKind::Scalar, correlated }, t))
-            }
-            ir::Expr::ArraySubquery(query) => {
-                let (plan, t, correlated) = self.bind_subquery_column(query, ctx)?;
-                Ok((Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind: SubqueryKind::Array, correlated }, Type::array_of(t)))
+            ir::Expr::InSubquery { .. } | ir::Expr::Exists { .. } | ir::Expr::Subquery(_) | ir::Expr::ArraySubquery(_) => {
+                self.bind_sublink(e, ctx)
             }
             ir::Expr::AnyAll { left, op, right, all } => self.bind_any_all(left, op, right, *all, ctx),
             ir::Expr::Like { expr, pattern, escape, negated, case_insensitive } => {
@@ -735,7 +705,7 @@ impl Binder<'_> {
             ir::Expr::Row(items) => {
                 let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
-                Ok((Expr::Row { fields, types, type_oid: RECORD_OID }, Type::Record))
+                Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
             }
             ir::Expr::FieldAccess { expr, field } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
@@ -931,12 +901,16 @@ impl Binder<'_> {
         }
         let fields = positions.iter().map(|&i| self.column_expr(&level.scope, i, depth)).collect::<SqlResult<Vec<_>>>()?;
         let types = cols.iter().map(|c| c.ty.clone()).collect();
+        // Only a table's row says whether an outer join found one.
+        let system = level.scope.cols.iter().position(|c| c.nullable && c.system && c.qualifier.as_deref() == Some(name));
+        let present = system.map(|i| self.column_expr(&level.scope, i, depth)).transpose()?;
+        let whole = Some(Box::new(crate::plan::WholeRow { item: name.to_owned(), present }));
         let table = cols.first().map(|c| c.table_oid).filter(|&t| t != 0 && cols.iter().all(|c| c.table_oid == t));
         let table = table.and_then(|t| self.catalog.table_by_oid(t)).filter(|t| t.live_columns().count() == cols.len());
         Ok(match table.map(|t| t.oid).or_else(|| self.whole_view(&cols)) {
             Some(relation) => {
                 let oid = crate::catalog_views::rowtype_oid_of(relation);
-                (Expr::Row { fields, types, type_oid: oid }, Type::Composite(oid))
+                (Expr::Row { fields, types, type_oid: oid, whole }, Type::Composite(oid))
             }
             None => {
                 // A subquery's or function's row keeps its column names (a blessed record).
@@ -948,7 +922,7 @@ impl Binder<'_> {
                     ndims: 0,
                 });
                 let oid = pgmem_types::usertype::bless(named.collect());
-                (Expr::Row { fields, types, type_oid: oid }, Type::Record)
+                (Expr::Row { fields, types, type_oid: oid, whole }, Type::Record)
             }
         })
     }
@@ -1086,13 +1060,14 @@ impl Binder<'_> {
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
-                let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
+                let Sublink { plan, ty: ct, correlated, names } = self.bind_subquery_column(q, ctx)?;
                 let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
                 let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &t);
                 Ok((
                     Expr::Subquery {
                         id: self.fresh_id(),
+                        names,
                         plan: Box::new(plan),
                         kind: SubqueryKind::Quantified { probe: Box::new(l), cmp, all },
                         correlated,
@@ -1253,12 +1228,7 @@ impl Binder<'_> {
             }
         };
         if name == "grouping" && f.name.0.len() == 1 {
-            // Resolved against the GROUP BY when the query is aggregated.
-            if matches!(ctx.clause, Clause::Where | Clause::GroupBy | Clause::JoinOn) {
-                return Err(SqlError::new(code::GROUPING_ERROR, format!("grouping operations are not allowed in {}", ctx.clause.name())));
-            }
-            let args = f.args.iter().map(|a| Ok(self.bind_expr(a, ctx)?.0)).collect::<SqlResult<Vec<_>>>()?;
-            return Ok((Expr::Grouping { args, col: usize::MAX, values: Vec::new() }, Type::Int4));
+            return self.bind_grouping(f, ctx);
         }
         if f.over.is_none() && !f.within_group.is_empty() {
             let hyp = match name {
@@ -1495,18 +1465,35 @@ impl Binder<'_> {
         Ok((Expr::Call { func, args }, ret))
     }
 
+    /// `GROUPING(args)`, which belongs to a query level as an aggregate does (see [`agg_home`])
+    /// and makes it a grouped query. Resolved against that level's GROUP BY.
+    fn bind_grouping(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
+        let inner = ctx.with_clause(if ctx.clause.agg_allowed() { Clause::AggArg } else { ctx.clause });
+        let args = f.args.iter().map(|a| Ok(self.bind_expr(a, &inner)?.0)).collect::<SqlResult<Vec<_>>>()?;
+        let up = agg_home(super::sublink::grouping_level(&args), ctx, "grouping operations", f)?;
+        ctx.levels[ctx.levels.len() - 1 - up].sublink_aggs.set(true);
+        let args = super::sublink::rebase_exprs(args, up)?;
+        let at = |a: &ir::Expr| match (super::call_ref(f), super::expr_ref(a)?) {
+            (Some(call), arg) => Some(ErrorRef::Within(Box::new(call), Box::new(arg))),
+            (None, arg) => Some(arg),
+        };
+        let at = f.args.iter().map(at).collect();
+        Ok((Expr::Grouping { args, levels_up: up, at, col: usize::MAX, values: Vec::new() }, Type::Int4))
+    }
+
     fn bind_agg_args(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Vec<Bound>> {
         // A window aggregate's arguments may hold the query's aggregates (`sum(sum(x)) OVER ()`).
         let window = ctx.clause == Clause::WindowArg;
-        let inner = ctx.with_clause(if window { Clause::WindowArg } else { Clause::AggArg });
+        // In a clause without aggregates, one in the arguments is reported for the clause.
+        let inner = ctx.with_clause(match ctx.clause {
+            c if window || !c.agg_allowed() => c,
+            _ => Clause::AggArg,
+        });
         let mut out = Vec::new();
         for a in &f.args {
             let b = self.bind_expr(a, &inner)?;
             if !window && contains_agg(&b.0) {
                 return Err(SqlError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"));
-            }
-            if !window && super::select_contains_window(&b.0) {
-                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"));
             }
             out.push(b);
         }
@@ -1655,12 +1642,12 @@ impl Binder<'_> {
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let ty = if matches!(kind, AggKind::HypRank | AggKind::HypDenseRank) { Type::Int8 } else { Type::Float8 };
         let call = AggCall { kind, args, distinct: false, filter, order_by, arg_ty: Type::Unknown, ty: ty.clone(), levels_up: 0 };
-        place_agg(call, ctx, false, f)
+        place_agg(call, ctx, f)
     }
 
     fn bind_aggregate(&self, name: &str, kind: AggKind, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
         let call = self.make_agg(name, kind, f, ctx)?;
-        place_agg(call, ctx, true, f)
+        place_agg(call, ctx, f)
     }
 
     fn bind_window_call(&self, name: &str, kind: WinKind, agg: Option<AggKind>, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1779,23 +1766,65 @@ impl Binder<'_> {
         Ok(Frame { units, start, end, exclude: fr.exclude, range_offsets, range_key: range_key.map(|(k, _)| k) })
     }
 
-    /// Binds a subquery and returns its plan and whether it references enclosing rows.
+    /// A subquery expression other than `op ANY / ALL`. (Apart from [`Binder::bind_expr`], whose
+    /// stack frame limits how deep an expression can be.)
+    fn bind_sublink(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
+        match e {
+            ir::Expr::InSubquery { expr, query, negated } => {
+                if let ir::Expr::Row(items) = &**expr {
+                    return self.bind_row_in_subquery(items, query, *negated, ctx);
+                }
+                let (probe, pt) = self.bind_expr(expr, ctx)?;
+                let Sublink { plan, ty: ct, correlated, names } = self.bind_subquery_column(query, ctx).map_err(|e| {
+                    if e.message == "subquery must return only one column" { SqlError::syntax("subquery has too many columns") } else { e }
+                })?;
+                let t = funcs::comparison_type(&pt, &ct).ok_or_else(|| funcs::no_operator("=", Some(&pt), &ct))?;
+                let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
+                let plan = cast_plan_column(plan, &ct, &t);
+                let sub = Expr::Subquery {
+                    id: self.fresh_id(),
+                    names,
+                    plan: Box::new(plan),
+                    kind: SubqueryKind::Quantified { probe: Box::new(probe), cmp: EQ, all: false },
+                    correlated,
+                };
+                Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
+            }
+            ir::Expr::Exists { query, negated } => {
+                let (bound, correlated, names) = self.bind_nested(query, ctx)?;
+                let (plan, written) = super::sublink::simplify_exists(bound.rel);
+                let kind = SubqueryKind::Exists { written: written.map(std::sync::Arc::new) };
+                let sub = Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated };
+                Ok((if *negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
+            }
+            ir::Expr::Subquery(query) => {
+                let Sublink { plan, ty, correlated, names } = self.bind_subquery_column(query, ctx)?;
+                Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind: SubqueryKind::Scalar, correlated }, ty))
+            }
+            ir::Expr::ArraySubquery(query) => {
+                let Sublink { plan, ty, correlated, names } = self.bind_subquery_column(query, ctx)?;
+                let kind = SubqueryKind::Array;
+                Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, Type::array_of(ty)))
+            }
+            _ => Err(SqlError::internal("not a subquery expression")),
+        }
+    }
+
     /// A subquery yielding one row as a record (`SET (a, b) = (SELECT ...)`), with its column types.
     pub fn bind_row_subquery(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<(Expr, Vec<Type>)> {
-        let level = Level::new(super::Scope::default());
-        let nested = ctx.nested(&level);
-        let bound = self.bind_query(q, &nested)?;
+        let (bound, correlated, names) = self.bind_nested(q, ctx)?;
         let types = bound.columns.iter().map(|c| c.ty.clone()).collect();
-        let e =
-            Expr::Subquery { id: self.fresh_id(), plan: Box::new(bound.rel), kind: SubqueryKind::Row, correlated: level.correlated.get() };
+        let e = Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(bound.rel), kind: SubqueryKind::Row, correlated };
         Ok((e, types))
     }
 
-    pub fn bind_subquery_plan(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<(crate::plan::Rel, bool)> {
+    /// Binds a subquery expression's query: with it, whether it references enclosing rows and
+    /// the hash of the names it uses.
+    fn bind_nested(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<(super::select::BoundQuery, bool, u64)> {
         let level = Level::new(super::Scope::default());
         let nested = ctx.nested(&level);
-        let bound = self.bind_query(q, &nested)?;
-        Ok((bound.rel, level.correlated.get()))
+        let (bound, names) = self.hashing_names(|| self.bind_query(q, &nested))?;
+        Ok((bound, level.correlated.get(), names))
     }
 
     /// `x op ANY/ALL (...)` for a boolean operator other than a comparison (`~~`, `~`, `@>`...):
@@ -1829,13 +1858,13 @@ impl Binder<'_> {
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp: res.func, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
-                let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
+                let Sublink { plan, ty: ct, correlated, names } = self.bind_subquery_column(q, ctx)?;
                 let res = funcs::resolve_binary(op, &lt, &ct)?;
                 check(&res)?;
                 let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Implicit)?;
                 let plan = cast_plan_column(plan, &ct, &res.args[1]);
                 let kind = SubqueryKind::Quantified { probe: Box::new(l), cmp: res.func, all };
-                Ok((Expr::Subquery { id: self.fresh_id(), plan: Box::new(plan), kind, correlated }, Type::Bool))
+                Ok((Expr::Subquery { id: self.fresh_id(), names, plan: Box::new(plan), kind, correlated }, Type::Bool))
             }
         }
     }
@@ -1924,18 +1953,7 @@ impl Binder<'_> {
         ctx: &Ctx,
     ) -> SqlResult<Bound> {
         if ctx.clause != Clause::SelectList {
-            let what = match ctx.clause {
-                Clause::Where => "WHERE",
-                Clause::JoinOn => "JOIN conditions",
-                Clause::GroupBy => "GROUP BY",
-                Clause::Having => "HAVING",
-                Clause::Values => "VALUES",
-                Clause::Check => "check constraints",
-                Clause::Default => "DEFAULT expressions",
-                Clause::OrderBy => "ORDER BY",
-                Clause::Returning => "RETURNING",
-                _ => "this context",
-            };
+            let what = ctx.clause.name();
             return Err(SqlError::feature_not_supported(format!("set-returning functions are not allowed in {what}")));
         }
         let args = bound
@@ -1971,9 +1989,7 @@ impl Binder<'_> {
 
     /// `(a, b) IN (SELECT x, y ...)`: compares row values against the subquery's rows.
     fn bind_row_in_subquery(&self, items: &[ir::Expr], q: &ir::Query, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
-        let level = Level::new(super::Scope::default());
-        let nested = ctx.nested(&level);
-        let bound = self.bind_query(q, &nested)?;
+        let (bound, correlated, names) = self.bind_nested(q, ctx)?;
         match bound.columns.len().cmp(&items.len()) {
             std::cmp::Ordering::Greater => return Err(SqlError::syntax("subquery has too many columns")),
             std::cmp::Ordering::Less => return Err(SqlError::syntax("subquery has too few columns")),
@@ -1995,25 +2011,24 @@ impl Binder<'_> {
         }
         let plan = crate::plan::Rel::Project {
             input: Box::new(bound.rel),
-            exprs: vec![Expr::Row { fields: cols, types: types.clone(), type_oid: RECORD_OID }],
+            exprs: vec![Expr::Row { fields: cols, types: types.clone(), type_oid: RECORD_OID, whole: None }],
         };
         let sub = Expr::Subquery {
             id: self.fresh_id(),
+            names,
             plan: Box::new(plan),
             kind: SubqueryKind::Quantified {
-                probe: Box::new(Expr::Row { fields: probe, types, type_oid: RECORD_OID }),
+                probe: Box::new(Expr::Row { fields: probe, types, type_oid: RECORD_OID, whole: None }),
                 cmp: EQ,
                 all: false,
             },
-            correlated: level.correlated.get(),
+            correlated,
         };
         Ok((if negated { Expr::Not(Box::new(sub)) } else { sub }, Type::Bool))
     }
 
-    fn bind_subquery_column(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<(crate::plan::Rel, Type, bool)> {
-        let level = Level::new(super::Scope::default());
-        let nested = ctx.nested(&level);
-        let bound = self.bind_query(q, &nested)?;
+    fn bind_subquery_column(&self, q: &ir::Query, ctx: &Ctx) -> SqlResult<Sublink> {
+        let (bound, correlated, names) = self.bind_nested(q, ctx)?;
         if bound.columns.len() != 1 {
             return Err(SqlError::syntax(if bound.columns.len() > 1 {
                 "subquery must return only one column"
@@ -2021,8 +2036,17 @@ impl Binder<'_> {
                 "subquery has too few columns"
             }));
         }
-        Ok((bound.rel, bound.columns[0].ty.clone(), level.correlated.get()))
+        Ok(Sublink { ty: bound.columns[0].ty.clone(), plan: bound.rel, correlated, names })
     }
+}
+
+/// A bound one-column subquery.
+struct Sublink {
+    plan: crate::plan::Rel,
+    ty: Type,
+    correlated: bool,
+    /// See [`Expr::Subquery`].
+    names: u64,
 }
 
 /// The columns of the record a builtin set-returning function in the select list returns
@@ -2132,44 +2156,46 @@ fn resolve_window_spec(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlR
     })
 }
 
-/// Assigns a bound aggregate call to its query level (Postgres' `check_agglevels_and_constraints`):
-/// the current one, or the enclosing level its arguments all reference, where the clause the
-/// subquery sits in must allow aggregates. `nested_message`: an aggregate inside another (or in
-/// an unnamed context) reports nesting.
-fn place_agg(call: AggCall, ctx: &Ctx, nested_message: bool, f: &ir::FunctionCall) -> SqlResult<Bound> {
+/// Assigns a bound aggregate call to its query level (see [`agg_home`]).
+fn place_agg(call: AggCall, ctx: &Ctx, f: &ir::FunctionCall) -> SqlResult<Bound> {
     let ty = call.ty.clone();
+    let up = agg_home(super::sublink::agg_level(&call), ctx, "aggregate functions", f)?;
+    if up == 0 {
+        return Ok((Expr::AggCall(Box::new(call)), ty));
+    }
+    let mut call = super::sublink::rebase_agg(call, up)?;
+    call.levels_up = up;
+    ctx.levels[ctx.levels.len() - 1 - up].sublink_aggs.set(true);
+    Ok((Expr::AggCall(Box::new(call)), ty))
+}
+
+/// How many levels out the aggregate or GROUPING() call `f`, whose arguments all reference the
+/// level `up` levels out, belongs (Postgres' `check_agglevels_and_constraints`): the current
+/// one, or that enclosing one, where the clause the subquery sits in must allow aggregates.
+/// `what` names the kind of call.
+fn agg_home(up: usize, ctx: &Ctx, what: &str, f: &ir::FunctionCall) -> SqlResult<usize> {
     let n = ctx.levels.len();
-    let up = super::sublink::agg_level(&call);
     let misuse = |clause: Clause| {
-        if nested_message && matches!(clause, Clause::Other | Clause::AggArg) {
+        if matches!(clause, Clause::Other | Clause::AggArg) {
+            // Inside another aggregate (or in an unnamed context).
             SqlError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested")
         } else {
             // Postgres points at the call, where the clause it is not allowed in is the
             // one the message names.
-            agg_misuse(clause, "aggregate functions")
-                .about(ErrorRef::InClause(clause.name(), Box::new(ErrorRef::Function(f.name.0.join(".")))))
+            let call = super::call_ref(f).unwrap_or_else(|| ErrorRef::Function(f.name.0.join(".")));
+            agg_misuse(clause, what).about(ErrorRef::InClause(clause.name(), Box::new(call)))
         }
     };
     if up == 0 || up >= n {
-        if !ctx.clause.agg_allowed() {
-            return Err(misuse(ctx.clause));
-        }
-        return Ok((Expr::AggCall(Box::new(call)), ty));
+        return if ctx.clause.agg_allowed() { Ok(0) } else { Err(misuse(ctx.clause)) };
     }
-    let target = ctx.levels[n - 1 - up];
-    match target.sublink_clause.get() {
-        Some(c) if c.agg_allowed() => {}
-        Some(c) => return Err(misuse(c)),
+    match ctx.levels[n - 1 - up].sublink_clause.get() {
+        Some(c) if c.agg_allowed() => Ok(up),
+        Some(c) => Err(misuse(c)),
         // A function in FROM referencing an earlier FROM item: that query level's own clause.
-        None if up == 1 && ctx.clause == Clause::FromFunction => return Err(misuse(ctx.clause)),
-        None => {
-            return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FROM clause of their own query level"));
-        }
+        None if up == 1 && ctx.clause == Clause::FromFunction => Err(misuse(ctx.clause)),
+        None => Err(SqlError::new(code::GROUPING_ERROR, format!("{what} are not allowed in FROM clause of their own query level"))),
     }
-    let mut call = super::sublink::rebase_agg(call, up)?;
-    call.levels_up = up;
-    target.sublink_aggs.set(true);
-    Ok((Expr::AggCall(Box::new(call)), ty))
 }
 
 pub fn contains_agg(e: &Expr) -> bool {
@@ -2208,7 +2234,7 @@ fn flatten(e: Expr) -> Expr {
 }
 
 /// The name of a user function call's [`crate::plan::Func`]: its first argument is the function's OID.
-pub(super) const USER_FUNCTION: &str = "user function";
+pub(crate) const USER_FUNCTION: &str = "user function";
 
 /// The arguments of a function call without the parameters declared as `void`, which Postgres
 /// ignores there: JDBC sends one for each OUT parameter of a call.

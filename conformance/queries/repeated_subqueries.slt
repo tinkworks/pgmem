@@ -1,0 +1,163 @@
+# Two copies of a subquery are the same expression to DISTINCT, ORDER BY and GROUP BY; what
+# tells them apart is their meaning, aliases and output names (#296).
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int, w int)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3), (4, NULL, 4)
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2)
+
+query
+SELECT DISTINCT ON ((SELECT a FROM u WHERE a = t.id)) id FROM t ORDER BY (SELECT a FROM u WHERE a = t.id), id
+----
+id:int4
+1
+2
+3
+
+query
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT a FROM u WHERE a = t.id)
+----
+a:int4
+1
+2
+NULL
+
+query
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT u.a FROM u WHERE u.a = id)
+----
+a:int4
+1
+2
+NULL
+
+query
+SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE a = t.id) FROM t ORDER BY EXISTS (SELECT 1 FROM u WHERE a = t.id)
+----
+exists:bool
+f
+t
+
+query
+SELECT DISTINCT id IN (SELECT a FROM u) AS c FROM t ORDER BY id IN (SELECT a FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT id > ALL (SELECT a FROM u) AS c FROM t ORDER BY id > ALL (SELECT a FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT (id, id) IN (SELECT a, b FROM u) AS c FROM t ORDER BY (id, id) IN (SELECT a, b FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT array(SELECT a FROM u ORDER BY a) FROM t ORDER BY array(SELECT a FROM u ORDER BY a)
+----
+array:_int4
+{1,2}
+
+query
+SELECT DISTINCT (SELECT (SELECT t.id)) FROM t ORDER BY (SELECT (SELECT t.id))
+----
+id:int4
+1
+2
+3
+4
+
+# A WITH inside each copy.
+query
+SELECT DISTINCT (WITH c AS (SELECT a FROM u WHERE a = t.id) SELECT a FROM c) FROM t ORDER BY (WITH c AS (SELECT a FROM u WHERE a = t.id) SELECT a FROM c)
+----
+a:int4
+1
+2
+NULL
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS a) SELECT x.a FROM c x) FROM t ORDER BY (WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS a) SELECT x.a FROM d x)
+
+# Grouping by a subquery.
+query
+SELECT (SELECT a FROM u WHERE a = t.v / 10) AS x, count(*) FROM t GROUP BY (SELECT a FROM u WHERE a = t.v / 10) ORDER BY 1
+----
+x:int4 | count:int8
+1 | 2
+2 | 1
+NULL | 1
+
+query
+SELECT (SELECT a FROM u WHERE a = t.v / 10) + 1 AS x, count(*) FROM t GROUP BY (SELECT a FROM u WHERE a = t.v / 10) ORDER BY (SELECT a FROM u WHERE a = t.v / 10)
+----
+x:int4 | count:int8
+2 | 2
+3 | 1
+NULL | 1
+
+# Different subqueries.
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON ((SELECT a FROM u WHERE a = t.id)) id FROM t ORDER BY (SELECT a FROM u WHERE a = t.id + 0), id
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (SELECT x.a FROM u x WHERE x.a = t.id) FROM t ORDER BY (SELECT y.a FROM u y WHERE y.a = t.id)
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT a AS z FROM u WHERE a = t.id)
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE a = t.id) FROM t ORDER BY EXISTS (SELECT 2 FROM u WHERE a = t.id)
+
+# DISTINCT ON and the leading ORDER BY keys.
+query
+SELECT DISTINCT ON (a, a) a FROM u ORDER BY a, b
+----
+a:int4
+1
+2
+
+query
+SELECT DISTINCT ON (b, a) a FROM u ORDER BY a, b
+----
+a:int4
+1
+2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a, b) a FROM u ORDER BY a, a + b, b
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a) a FROM u ORDER BY b, a
+
+# Each copy still runs on its own.
+statement ok
+CREATE SEQUENCE s
+
+query
+SELECT sum((SELECT nextval('s') WHERE t.id > 0)) < sum((SELECT nextval('s') WHERE t.id > 0)) AS separate FROM t
+----
+separate:bool
+t
+
+query
+SELECT (SELECT -nextval('s') WHERE t.id > 0) = (SELECT -nextval('s') WHERE t.id > 0) AS same FROM t
+----
+same:bool
+f
+f
+f
+f

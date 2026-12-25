@@ -34,8 +34,8 @@ pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
             if !limit_by.is_empty() {
                 return Err(unsupported("LIMIT BY"));
             }
-            limit = l.map(lower_limit).transpose()?.flatten();
-            offset = o.map(|o| lower_expr(o.value)).transpose()?;
+            limit = l.map(|l| in_clause("LIMIT", || lower_limit(l))).transpose()?.flatten();
+            offset = o.map(|o| in_clause("OFFSET", || lower_expr(o.value))).transpose()?;
         }
         Some(sq::LimitClause::OffsetCommaLimit { .. }) => return Err(SqlError::syntax("LIMIT #,# syntax is not supported")),
     }
@@ -307,13 +307,16 @@ fn lower_select_item(item: sq::SelectItem) -> SqlResult<SelectItem> {
             expr => SelectItem::Expr { expr, alias: None },
         },
         sq::SelectItem::ExprWithAlias { expr, alias } => SelectItem::Expr { expr: lower_expr(expr)?, alias: Some(ident(&alias)) },
-        sq::SelectItem::Wildcard(_) => SelectItem::Wildcard,
+        sq::SelectItem::Wildcard(w) => {
+            crate::note_ref(pgmem_types::ErrorRef::Ungrouped("*".into()), w.wildcard_token.0.span.start);
+            SelectItem::Wildcard
+        }
         sq::SelectItem::QualifiedWildcard(sq::SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
             let name = object_name(&n)?;
             if crate::collecting()
                 && let Some(at) = crate::name_start(&n)
             {
-                crate::note_ref(pgmem_types::ErrorRef::Column(format!("{name}.*")), at);
+                crate::note_column(&[name.to_string(), "*".into()], at);
             }
             SelectItem::QualifiedWildcard(name)
         }

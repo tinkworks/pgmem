@@ -1015,10 +1015,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             }
             e => {
                 let level = Level::new(physical_scope(&table, &table.name));
-                let (bound, ty) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Other))?;
-                if super::expr::contains_agg(&bound) {
-                    return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
-                }
+                let (bound, ty) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::IndexKey))?;
                 bound_keys.push(bound);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
@@ -1063,11 +1060,8 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     }
     if let Some(p) = &ci.predicate {
         let level = Level::new(physical_scope(&table, &table.name));
-        let ctx = Ctx::new(&level).with_clause(Clause::Where);
+        let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        if super::expr::contains_agg(&bound) {
-            return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
-        }
         if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable_user(b, &bound) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
@@ -2075,7 +2069,7 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::IndexKey))?;
                 ty
             };
             let inherent = key_collation(def, &key_ty, key);

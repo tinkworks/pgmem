@@ -20,6 +20,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
+  - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.
+  - `EXISTS` and `LIMIT` stop at the last row they need, so volatile functions no longer run for the rows after it, errors in those rows are not raised, and `FOR UPDATE` in an `EXISTS` locks one row.
+  - A whole-row reference that is not grouped is reported as `"t.*"`, also when every column is grouped. `count(t.*)`, and any other use of a table's row, is NULL where an outer join has no row for the table; it was a row of NULLs, so `count(t.*)` counted it.
+  - `GROUPING()` belongs to the query its arguments reference. Outside a grouped query it fails with `42803`; it returned 0.
+  - Aggregate, window and set-returning functions in `UPDATE ... SET`, `ON CONFLICT DO UPDATE`, `MERGE ... WHEN`, `LIMIT`, `OFFSET` and index definitions are refused with PostgreSQL's message, which names the clause.
+  - More `42803` and `42P10` errors carry a position: whole rows, `*`, `GROUPING()` arguments, `DISTINCT` and `DISTINCT ON`.
+  - `SELECT DISTINCT ON (a, a) ... ORDER BY a, b` is accepted.
 - `MERGE` and DML on partitions follow PostgreSQL more closely (#224):
   - `MERGE` works on views: automatically updatable ones, with their `WHERE`, renamed and computed columns, `CHECK OPTION`, privileges and policies, and ones with `INSTEAD OF` triggers for every action. It failed with "cannot modify view".
   - `MERGE ... RETURNING *` lists the source's columns before the target's.
