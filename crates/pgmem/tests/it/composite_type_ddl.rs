@@ -403,3 +403,60 @@ fn comments_on_domain_constraints() {
     let e = expect_code(c.simple_query("COMMENT ON CONSTRAINT dc ON t IS 'x'"), "42704");
     assert_eq!(message(&e), "constraint \"dc\" for table \"t\" does not exist");
 }
+
+#[test]
+fn dependents_through_other_types_and_casts_are_listed() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); CREATE TYPE n AS (inner_p p, k int); CREATE DOMAIN dp AS p; \
+         CREATE TABLE t (arr p[], dm dp, nn n, CONSTRAINT a CHECK ((arr[1]).x > 0), CONSTRAINT d CHECK ((dm).x > 1), \
+           CONSTRAINT i CHECK (((nn).inner_p).x > 2)); \
+         CREATE VIEW v AS SELECT (NULL::p).x; CREATE VIEW w AS SELECT x FROM v; CREATE VIEW whole AS SELECT NULL::p[] AS ps",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p DROP ATTRIBUTE x"), "2BP01");
+    let on = "column x of composite type p";
+    assert_eq!(
+        detail(&e),
+        format!(
+            "constraint a on table t depends on {on}\nconstraint d on table t depends on {on}\nconstraint i on table t depends on {on}\n\
+             view v depends on {on}\nview w depends on view v"
+        )
+    );
+    let e = expect_code(c.simple_query("DROP TYPE p"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "column arr of table t depends on type p[]\nview whole depends on type p[]\ncolumn inner_p of composite type n depends on type p\n\
+         constraint i on table t depends on column inner_p of composite type n\ntype dp depends on type p\n\
+         column dm of table t depends on type dp\nview v depends on type p\nview w depends on view v"
+    );
+    c.batch_execute("DROP TYPE p CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped"), ["nn"]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('v', 'w', 'whole')"), ["0"]);
+}
+
+#[test]
+fn a_type_change_names_its_typed_tables() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE p AS (x int); CREATE TABLE a OF p; CREATE TABLE b OF p; CREATE VIEW v AS SELECT x FROM a").expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p ADD ATTRIBUTE y int"), "2BP01");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use ALTER ... CASCADE to alter the typed tables too."));
+    let e = expect_code(c.simple_query("DROP TYPE p"), "2BP01");
+    assert_eq!(detail(&e), "table a depends on type p\nview v depends on table a\ntable b depends on type p");
+    let e = expect_code(c.simple_query("CREATE TABLE c OF a"), "42809");
+    assert_eq!(detail(&e), "A typed table must use a stand-alone composite type created with CREATE TYPE.");
+    c.batch_execute("DROP TYPE p CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b', 'v')"), ["0"]);
+}
+
+#[test]
+fn a_composite_type_cannot_be_opened_as_a_relation() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TYPE p AS (x int)").expect("setup");
+    let e = expect_code(c.simple_query("SELECT * FROM p"), "42809");
+    assert_eq!(message(&e), "cannot open relation \"p\"");
+    assert_eq!(detail(&e), "This operation is not supported for composite types.");
+    assert_eq!(e.as_db_error().and_then(|d| d.position().cloned()), Some(postgres::error::ErrorPosition::Original(15)));
+    let e = expect_code(c.simple_query("ALTER TABLE p ADD COLUMN y int"), "42809");
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use ALTER TYPE instead."));
+}

@@ -1,0 +1,103 @@
+# DROP ATTRIBUTE leaves its number taken (attisdropped), as DROP COLUMN does.
+
+statement ok
+CREATE TYPE q AS (a int, b text, d int)
+
+statement ok
+COMMENT ON COLUMN q.b IS 'about b'
+
+statement ok
+COMMENT ON COLUMN q.d IS 'about d'
+
+statement ok
+CREATE TABLE holds (v q)
+
+statement ok
+INSERT INTO holds VALUES (ROW(1, 'x', 2))
+
+statement ok
+ALTER TYPE q DROP ATTRIBUTE b
+
+query
+SELECT attname, attnum, attisdropped, atttypid::regtype, attlen, attalign FROM pg_attribute WHERE attrelid = 'q'::regclass ORDER BY attnum
+----
+attname:name | attnum:int2 | attisdropped:bool | atttypid:regtype | attlen:int2 | attalign:char
+a | 1 | f | integer | 4 | i
+........pg.dropped.2........ | 2 | t | - | -1 | i
+d | 3 | f | integer | 4 | i
+
+query
+SELECT relnatts FROM pg_class WHERE oid = 'q'::regclass
+----
+relnatts:int2
+3
+
+query
+SELECT objsubid, description FROM pg_description WHERE objoid = 'q'::regclass ORDER BY 1
+----
+objsubid:int4 | description:text
+3 | about d
+
+statement ok
+ALTER TYPE q ADD ATTRIBUTE e text
+
+statement ok
+COMMENT ON COLUMN q.e IS 'about e'
+
+query
+SELECT attname, attnum, attisdropped FROM pg_attribute WHERE attrelid = 'q'::regclass ORDER BY attnum
+----
+attname:name | attnum:int2 | attisdropped:bool
+a | 1 | f
+........pg.dropped.2........ | 2 | t
+d | 3 | f
+e | 4 | f
+
+query
+SELECT col_description('q'::regclass, 3), col_description('q'::regclass, 4)
+----
+col_description:text | col_description:text
+about d | about e
+
+query
+SELECT v, (v).d, (v).e FROM holds
+----
+v:q | d:int4 | e:text
+(1,2,) | 2 | NULL
+
+query
+SELECT (ROW(1, 2, 'z')::q).e
+----
+e:text
+z
+
+statement ok
+ALTER TYPE q DROP ATTRIBUTE a, DROP ATTRIBUTE d
+
+query
+SELECT attname, attnum FROM pg_attribute WHERE attrelid = 'q'::regclass AND NOT attisdropped
+----
+attname:name | attnum:int2
+e | 4
+
+query
+SELECT pg_describe_object('pg_class'::regclass, 'q'::regclass, 4), pg_describe_object('pg_class'::regclass, 'q'::regclass, 1)
+----
+pg_describe_object:text | pg_describe_object:text
+column e of composite type q | column ........pg.dropped.1........ of composite type q
+
+statement ok
+CREATE TYPE gone AS (z int)
+
+statement ok
+CREATE TYPE outer_type AS (a gone, k int)
+
+statement ok
+DROP TYPE gone CASCADE
+
+query
+SELECT attname, attnum FROM pg_attribute WHERE attrelid = 'outer_type'::regclass ORDER BY attnum
+----
+attname:name | attnum:int2
+........pg.dropped.1........ | 1
+k | 2

@@ -719,9 +719,9 @@ impl Binder<'_> {
     fn bind_table_ref(&self, item: &ir::TableRef, ctx: &Ctx, left: &Scope) -> SqlResult<(Rel, Scope, bool)> {
         match item {
             ir::TableRef::Table { name, alias, only } => {
-                let (rel, scope) = self
-                    .bind_relation(name, alias.as_ref(), *only, ctx)
-                    .map_err(|e| super::about(e, &[code::UNDEFINED_TABLE], || pgmem_types::ErrorRef::Relation(name.0.join("."))))?;
+                let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
+                    super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || pgmem_types::ErrorRef::Relation(name.0.join(".")))
+                })?;
                 Ok((rel, scope, false))
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
@@ -1328,7 +1328,7 @@ impl Binder<'_> {
                 Ok((Rel::Values { rows: vec![row] }, Scope::from_cols(cols)))
             }
             Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", name.base()))),
-            None => Err(SqlError::undefined_table(&name.to_string())),
+            None => Err(self.catalog.missing_relation(name)),
         }
     }
 

@@ -1,0 +1,143 @@
+# What reads an attribute, or names a type, depends on it.
+
+statement ok
+CREATE TYPE p AS (x int, y text)
+
+statement ok
+CREATE TYPE n AS (inner_p p, k int)
+
+statement ok
+CREATE DOMAIN dp AS p
+
+statement ok
+CREATE TABLE arrays (a p[], CHECK ((a[1]).x > 0))
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement ok
+DROP TABLE arrays
+
+statement ok
+CREATE TABLE domains (d dp, CHECK ((d).x > 0))
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement ok
+DROP TABLE domains
+
+statement ok
+CREATE TABLE nested (c n, CHECK (((c).inner_p).x > 0))
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement error 2BP01 cannot drop column inner_p of composite type n because other objects depend on it
+ALTER TYPE n DROP ATTRIBUTE inner_p
+
+statement ok
+ALTER TYPE n DROP ATTRIBUTE k
+
+statement ok
+DROP TABLE nested
+
+statement ok
+CREATE VIEW cast_field AS SELECT (NULL::p).x
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE y
+
+statement ok
+DROP VIEW cast_field
+
+statement ok
+CREATE VIEW whole AS SELECT NULL::p AS z
+
+statement ok
+CREATE VIEW reader AS SELECT z FROM whole
+
+# A view that only names the type does not keep its attributes.
+statement ok
+ALTER TYPE p ALTER ATTRIBUTE x TYPE bigint
+
+statement error 2BP01 cannot drop type p because other objects depend on it
+DROP TYPE p
+
+statement ok
+DROP TYPE p CASCADE
+
+query
+SELECT relname FROM pg_class WHERE relname IN ('whole', 'reader', 'dp', 'n', 'p')
+----
+relname:name
+n
+
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE VIEW moods AS SELECT 'a'::mood AS m, '{a}'::mood[] AS ms
+
+statement error 2BP01 cannot drop type mood because other objects depend on it
+DROP TYPE mood
+
+statement ok
+CREATE TABLE u (a int)
+
+statement ok
+CREATE VIEW row_of AS SELECT NULL::u AS r
+
+statement error 2BP01 cannot drop table u because other objects depend on it
+DROP TABLE u
+
+statement ok
+DROP TABLE u CASCADE
+
+statement ok
+DROP TYPE mood CASCADE
+
+query
+SELECT count(*) FROM pg_class WHERE relkind = 'v' AND relnamespace = 'public'::regnamespace
+----
+count:int8
+0
+
+statement ok
+CREATE TYPE c AS (x int, y int)
+
+statement ok
+CREATE TABLE t (c c, n int)
+
+statement ok
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'begin return new; end'
+
+statement ok
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN ((new.c).x > 0) EXECUTE FUNCTION tf()
+
+statement ok
+CREATE POLICY po ON t USING ((c).x > 1)
+
+statement ok
+CREATE STATISTICS st ON ((c).x), n FROM t
+
+statement ok
+CREATE TABLE parted (c c) PARTITION BY RANGE (((c).x))
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT (c).x FROM t
+
+statement error 2BP01 cannot drop column x of composite type c because other objects depend on it
+ALTER TYPE c DROP ATTRIBUTE x
+
+statement ok
+ALTER TYPE c DROP ATTRIBUTE x CASCADE
+
+query
+SELECT (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_policy), (SELECT count(*) FROM pg_statistic_ext), to_regclass('parted'), to_regclass('mv'), to_regclass('t')
+----
+count:int8 | count:int8 | count:int8 | to_regclass:regclass | to_regclass:regclass | to_regclass:regclass
+0 | 0 | 0 | NULL | NULL | t

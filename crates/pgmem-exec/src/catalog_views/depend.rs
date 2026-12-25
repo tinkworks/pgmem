@@ -753,6 +753,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
         }
+        if let Some(ty) = t.of_type {
+            d.add(me, Addr(TYPE_CLASS_OID, ty, 0), 'n');
+        }
         for parent in catalog.inherit_parents(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, *parent, 0), 'n');
         }
@@ -852,9 +855,9 @@ fn type_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&ty.schema));
         d.add(Addr(TYPE_CLASS_OID, ty.array_oid, 0), me, 'i');
         match &ty.kind {
-            TypeDefKind::Composite { fields, relid } => {
+            TypeDefKind::Composite { relid, .. } => {
                 d.add(Addr(CLASS_CLASS_OID, *relid, 0), me, 'i');
-                for (i, f) in fields.iter().enumerate() {
+                for (i, (f, _)) in ty.kind.attributes().into_iter().enumerate().filter(|(_, (_, dropped))| !dropped) {
                     d.column_type(*relid, attnum(i), type_oid(catalog, &f.ty));
                 }
             }
@@ -1066,7 +1069,7 @@ fn rel_info(catalog: &Catalog, o: Oid) -> Option<Rel> {
         });
     }
     for t in catalog.types() {
-        if let TypeDefKind::Composite { fields, relid } = &t.kind
+        if let TypeDefKind::Composite { relid, .. } = &t.kind
             && *relid == o
         {
             return Some(Rel {
@@ -1074,7 +1077,7 @@ fn rel_info(catalog: &Catalog, o: Oid) -> Option<Rel> {
                 name: t.name.clone(),
                 kind: "composite type",
                 visible: catalog.type_visible(&t.schema, &t.name),
-                columns: fields.iter().map(|f| f.name.clone()).collect(),
+                columns: t.kind.attributes().into_iter().map(|(f, _)| f.name.clone()).collect(),
             });
         }
     }

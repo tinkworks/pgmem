@@ -411,6 +411,9 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// When recording: the composite type each `(expr).field` outside views is read from, by
+    /// the address of the field's name.
+    pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
 }
@@ -435,6 +438,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            field_reads: RefCell::new(None),
             constant_types: None,
             locker: None,
             row_share: RefCell::new(None),
@@ -870,6 +874,11 @@ pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
         None => e,
     }
+}
+
+/// `e` about the row constructor `node` when it does not fit a composite type.
+pub(crate) fn at_uncastable(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
+    if e.code == code::CANNOT_COERCE && matches!(node, pgmem_ir::Expr::Row(_)) { at_expr(e, node) } else { e }
 }
 
 /// `e` about the expression `node` as the clause `clause` of the statement holds it.

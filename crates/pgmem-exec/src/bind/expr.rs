@@ -197,7 +197,13 @@ impl Binder<'_> {
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
-        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit)?;
+        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit).map_err(|mut e| {
+            // A row that does not fit the composite type under the domain does not fit the domain.
+            if *from == Type::Record && e.message == SqlError::cannot_coerce("record", &base.name()).message {
+                e.message = SqlError::cannot_coerce("record", &Type::Domain(oid).name()).message;
+            }
+            e
+        })?;
         let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
@@ -218,11 +224,15 @@ impl Binder<'_> {
     fn coerce_record(&self, e: Expr, oid: u32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
         let fields = crate::usertypes::composite_fields(oid);
         let target = Type::Composite(oid);
+        let cannot = || SqlError::cannot_coerce("record", &target.name());
+        // The columns of a record that a subquery computes are not known.
+        if matches!(e, Expr::Col(_)) {
+            return Err(cannot());
+        }
         let Expr::Row { fields: items, types, .. } = e else {
             // A record computed at run time is converted when the statement runs.
             return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false });
         };
-        let cannot = || SqlError::cannot_coerce("record", &target.name());
         if items.len() < fields.len() {
             return Err(cannot().with_detail("Input has too few columns."));
         }
@@ -739,6 +749,9 @@ impl Binder<'_> {
             }
             ir::Expr::FieldAccess { expr, field } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
+                if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), t.base()) {
+                    reads.insert(std::ptr::from_ref(field) as usize, oid);
+                }
                 select_field(e, &t, field)
             }
             ir::Expr::Collate { expr, .. } => self.bind_expr(expr, ctx),

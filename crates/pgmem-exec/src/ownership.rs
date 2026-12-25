@@ -343,7 +343,7 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             if let Some((parent, _)) = &ct.options.partition_of {
                 ck.relation_named(parent, Label::Kind, |_| true)?;
             }
-            ct.columns.iter().try_for_each(|c| ck.type_privilege(&c.ty))
+            ct.options.of_type.iter().chain(ct.columns.iter().map(|c| &c.ty)).try_for_each(|ty| ck.type_privilege(ty))
         }
         Statement::AlterTable(at) => check_alter_table(&ck, at),
         // CREATE CAST checks ownership after resolving types and rejecting pseudo-types, in
@@ -417,7 +417,13 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             }
             Ok(())
         }
-        Statement::AlterType(at) => ck.require_type(&at.name).map(drop),
+        Statement::AlterType(at) => {
+            // `RENAME ATTRIBUTE` renames the column of a table too.
+            if let (ir::AlterTypeAction::RenameAttribute { .. }, Some(rel)) = (&at.action, ck.relation(&at.name)?) {
+                return ck.require_relation(&rel, Label::Kind);
+            }
+            ck.require_type(&at.name).map(drop)
+        }
         Statement::AlterDomain(ad) => ck.require_type(&ad.name).map(drop),
         Statement::AlterSchema { name, rename_to, .. } => {
             ck.require_schema(name)?;

@@ -62,6 +62,10 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot define statistics for relation \"{}\"", other.name()))
                 .with_detail(format!("This operation is not supported for {what}.")));
         }
+        None if binder.catalog.find_composite_relation(rel_name)?.is_some() => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot define statistics for relation \"{}\"", rel_name.base()))
+                .with_detail("This operation is not supported for composite types."));
+        }
         None => return Err(SqlError::undefined_table(&rel_name.to_string())),
     };
     // Names, in statement order, for a generated object name.

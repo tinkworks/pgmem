@@ -187,6 +187,13 @@ pub(super) enum Node {
         slice: bool,
         ty: Type,
     },
+    /// `(composite).field` (`FieldSelect`).
+    Field {
+        arg: Box<Node>,
+        field: String,
+        ty: Type,
+        typmod: i32,
+    },
     Collate {
         arg: Box<Node>,
         collation: String,
@@ -215,6 +222,7 @@ impl Node {
             | Node::SubLink { ty, .. }
             | Node::SqlValue { ty, .. }
             | Node::Subscript { ty, .. }
+            | Node::Field { ty, .. }
             | Node::Raw { ty, .. } => ty.clone(),
             Node::Agg(a) => a.ty.clone(),
             Node::Collate { arg, .. } => arg.ty(),
@@ -231,7 +239,7 @@ impl Node {
 
     pub fn typmod(&self) -> i32 {
         match self {
-            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } => *typmod,
+            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
             _ => -1,
         }
     }
@@ -250,6 +258,7 @@ impl Node {
             | Node::Not(arg)
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
+            | Node::Field { arg, .. }
             | Node::Collate { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
@@ -510,6 +519,7 @@ impl Analyzer<'_> {
                 }
             }
             ir::Expr::Row(items) => Node::Row(items.iter().map(|i| self.expr(i)).collect()),
+            ir::Expr::FieldAccess { expr, field } => self.field(expr, field),
             ir::Expr::Collate { expr, collation } => Node::Collate { arg: Box::new(self.expr(expr)), collation: collation.clone() },
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
@@ -566,6 +576,28 @@ impl Analyzer<'_> {
             };
         }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
+    }
+
+    /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
+    fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
+        let arg = self.expr(expr);
+        if let (Node::Var { name, .. }, ir::Expr::Column(parts)) = (&arg, expr)
+            && name == super::WHOLE_ROW
+            && let Some(item) = parts.iter().rfind(|p| *p != "*")
+        {
+            return self.column(&[item.clone(), field.to_owned()]);
+        }
+        let of = |f: &pgmem_types::usertype::Field| (f.ty.clone(), f.typmod);
+        let (ty, typmod) = match (&arg, arg.ty().base()) {
+            (Node::Row(items), _) => {
+                let n = field.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+                n.and_then(|n| items.get(n)).map(|n| (n.ty(), n.typmod()))
+            }
+            (_, Type::Composite(oid)) => crate::usertypes::composite_fields(oid).iter().find(|f| f.name == field).map(of),
+            _ => None,
+        }
+        .unwrap_or((Type::Unknown, -1));
+        Node::Field { arg: Box::new(arg), field: field.to_owned(), ty, typmod }
     }
 
     fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
@@ -723,7 +755,12 @@ impl Analyzer<'_> {
         // `ROW(...)::type` converts each field.
         if let (Node::Row(items), Type::Composite(oid)) = (&inner, &t) {
             let fields = crate::usertypes::composite_fields(*oid);
-            let field = |(i, n): (usize, &Node)| fields.get(i).map_or_else(|| n.clone(), |f| coerce(n.clone(), &f.ty, f.typmod, true));
+            let added = |i: usize| matches!(expr, ir::Expr::Row(items) if items.get(i).is_some_and(crate::fielddeps::is_added_field));
+            let field = |(i, n): (usize, &Node)| match fields.get(i) {
+                Some(f) if added(i) => Node::Raw { text: "NULL".into(), ty: f.ty.clone() },
+                Some(f) => coerce(n.clone(), &f.ty, f.typmod, true),
+                None => n.clone(),
+            };
             let row = Node::Row(items.iter().enumerate().map(field).collect());
             return Node::Coerce { arg: Box::new(row), ty: t, typmod, implicit: false };
         }

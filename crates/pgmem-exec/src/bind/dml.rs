@@ -268,7 +268,7 @@ pub(crate) fn lookup_table(b: &Binder, name: &ir::ObjectName) -> SqlResult<Arc<T
         Some(pgmem_catalog::Relation::View(_)) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify view \"{base}\""))
             .with_detail("Views that do not select from a single table or view are not automatically updatable.")),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify {} \"{base}\"", other.kind_name()))),
-        None => Err(SqlError::undefined_table(&name.to_string()).about(pgmem_types::ErrorRef::Relation(name.0.join(".")))),
+        None => Err(b.catalog.missing_relation(name).about(pgmem_types::ErrorRef::Relation(name.0.join(".")))),
     }
 }
 
@@ -640,7 +640,8 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
                         continue;
                     }
                     let (x, t) = b.bind_expr(e, &vctx)?;
-                    bound.push(Some(coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name)?));
+                    let cast = coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name);
+                    bound.push(Some(cast.map_err(|err| super::at_uncastable(err, e))?));
                 }
                 out.push(bound);
             }
@@ -822,7 +823,8 @@ fn bind_one_assignment(
     }
     if steps.is_empty() {
         let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::Other))?;
-        out.push((slot, Some(coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)));
+        let cast = coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name);
+        out.push((slot, Some(cast.map_err(|err| super::at_uncastable(err, value))?)));
         return Ok(());
     }
     // `SET c.a = x, c.b = y`: each changes what the ones before it made.

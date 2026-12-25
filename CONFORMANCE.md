@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **8661 / 8661 records (100.0%)**.
+pgmem passes **8884 / 8884 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2158 | 2158 | 100.0% |
+| ddl | 2381 | 2381 | 100.0% |
 | dml | 580 | 580 | 100.0% |
 | functions | 794 | 794 | 100.0% |
 | queries | 667 | 667 | 100.0% |
@@ -62,6 +62,10 @@ pgmem passes **8661 / 8661 records (100.0%)**.
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
 | ddl/casts.slt | 39 | 39 | 100.0% |
 | ddl/cluster.slt | 36 | 36 | 100.0% |
+| ddl/composite_dependents.slt | 44 | 44 | 100.0% |
+| ddl/composite_dropped_attributes.slt | 22 | 22 | 100.0% |
+| ddl/composite_field_deparse.slt | 51 | 51 | 100.0% |
+| ddl/composite_relations.slt | 51 | 51 | 100.0% |
 | ddl/composite_type_attributes.slt | 75 | 75 | 100.0% |
 | ddl/concurrent_index.slt | 94 | 94 | 100.0% |
 | ddl/create_table.slt | 40 | 40 | 100.0% |
@@ -96,6 +100,7 @@ pgmem passes **8661 / 8661 records (100.0%)**.
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
+| ddl/typed_tables.slt | 55 | 55 | 100.0% |
 | ddl/view_row_types.slt | 50 | 50 | 100.0% |
 | ddl/views.slt | 33 | 33 | 100.0% |
 | dml/delete.slt | 32 | 32 | 100.0% |

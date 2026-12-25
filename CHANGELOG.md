@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Typed tables (#302): `CREATE TABLE ... OF type`, with column options and constraints, and `ALTER TABLE ... [NOT] OF`. `ALTER TYPE ... ATTRIBUTE ... CASCADE` changes the typed tables too, and is refused without `CASCADE`. `pg_class.reloftype`, `pg_depend` and `information_schema.tables` show the type.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
@@ -20,6 +21,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Composite types follow PostgreSQL more closely (#302):
+  - `(value).field` prints in constraint, index, trigger, policy, statistics and view definitions. It was left out: `CHECK ((c).x > 0)` read `CHECK ( > 0)`.
+  - `ALTER TYPE ... RENAME ATTRIBUTE` changes every stored expression that reads the attribute, views and reads through arrays, domains and nested composites included, and a view keeps its column names. Such a view failed after the rename.
+  - `ALTER TYPE ... DROP ATTRIBUTE` finds the same readers, and also triggers, policies, statistics, materialized views and partition keys. It refuses the drop or, with `CASCADE`, takes them along.
+  - `DROP TYPE` and `DROP TABLE` are refused while a view names the type or the table's row type, as in `NULL::p`. The view stayed behind, broken.
+  - A dropped attribute keeps its number: `pg_attribute` has it with `attisdropped`, and the attributes after it are not renumbered.
+  - `(value).*` in a view stands for the fields the type had when the view was created. A view with `ROW(...)::p` still works after an attribute is added or dropped.
+  - `ALTER TYPE t RENAME ATTRIBUTE` renames the column of a table, and `ALTER TABLE p RENAME COLUMN` the attribute of a composite type.
+  - Using a composite type as a table fails with `cannot open relation "p"` or the error PostgreSQL has for the statement, not with `relation "p" does not exist`. `CREATE TABLE (LIKE p)` copies its attributes.
+  - A row that does not fit a domain over a composite type names the domain in the error. `INSERT ... SELECT ROW(...)` into a composite column is refused.
 - The system catalogs describe the built-in objects as PostgreSQL 18 does (#292):
   - `pg_proc` lists the built-in functions, with their arguments, defaults and attributes. It had only the user's. `pg_get_function_arguments`, `pg_get_function_identity_arguments` and `pg_get_function_result` answer for them.
   - `pg_attribute` has the columns of the system tables and views, and `information_schema.parameters` has all of its own. There and in `information_schema.routines`, an array of a user type is in that type's schema, and a parameter of a domain type is `USER-DEFINED`.

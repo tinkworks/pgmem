@@ -541,6 +541,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 t.columns.len(),
                 vec![
                     ("reltype", oid(rowtype_oid(t.oid))),
+                    ("reloftype", oid(t.of_type.unwrap_or(0))),
                     ("relam", oid(if partitioned { 0 } else { 2 })),
                     ("relfilenode", oid(if partitioned { 0 } else { t.oid })),
                     ("reltoastrelid", oid(toast)),
@@ -608,11 +609,12 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
         ));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+        if let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             && want(*relid)
         {
+            let natts = t.kind.attributes().len();
             let extra = vec![("reltype", oid(t.oid)), temp_persistence(&t.schema)];
-            rows.push(class_row(&s, *relid, &t.name, m.namespace(&t.schema), 'c', fields.len(), extra));
+            rows.push(class_row(&s, *relid, &t.name, m.namespace(&t.schema), 'c', natts, extra));
         }
     }
     for (t, idx) in m.indexes().into_iter().filter(|(_, idx)| want(idx.oid)) {
@@ -779,10 +781,10 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
         rows.extend(Model::sequence_atts(seq).iter().map(|a| att_row(&s, seq.oid, a)));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+        if let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             && want(*relid)
         {
-            for (i, f) in fields.iter().enumerate() {
+            for (i, (f, dropped)) in t.kind.attributes().into_iter().enumerate() {
                 let a = Att {
                     attnum: i + 1,
                     name: f.name.clone(),
@@ -790,7 +792,7 @@ fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     typmod: f.typmod,
                     ndims: f.ndims,
                     not_null: false,
-                    dropped: false,
+                    dropped,
                     column: None,
                 };
                 rows.push(att_row_collated(&s, *relid, &a, f.collation.as_deref()));

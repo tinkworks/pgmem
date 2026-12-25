@@ -109,7 +109,7 @@ fn resolve_parents(catalog: &Catalog, ct: &ir::CreateTable) -> SqlResult<Vec<Arc
                     format!("inherited relation \"{}\" is not a table or foreign table", r.name()),
                 ));
             }
-            None => return Err(SqlError::undefined_table(&name.to_string())),
+            None => return Err(catalog.missing_relation(name)),
         };
         let wrong = |what: &str| SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot inherit from {what} \"{}\"", t.name));
         if catalog.is_partitioned(t.oid) {
@@ -636,6 +636,10 @@ pub(crate) fn alter(
         }
         A::NoInherit(parent) => {
             remove_parent(txn, &table, parent)?;
+            return Ok(current.clone());
+        }
+        A::OfType(ty) => {
+            crate::typed_tables::alter_of(txn, &table, ty.as_ref())?;
             return Ok(current.clone());
         }
         _ => {}

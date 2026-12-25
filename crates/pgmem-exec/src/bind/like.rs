@@ -78,6 +78,7 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
                 constraints: Vec::new(),
                 indexes: Vec::new(),
                 matview: None,
+                of_type: None,
                 unlogged: false,
                 replident: 'd',
                 reloptions: Vec::new(),
@@ -88,8 +89,27 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
         }
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" is invalid in LIKE clause", other.name()))
             .with_detail(format!("This operation is not supported for {}.", relation_kind(&other)))),
-        None => Err(SqlError::undefined_table(&name.to_string())),
+        None => match b.catalog.find_composite_relation(name)? {
+            Some(t) => Ok(composite_source(&t)),
+            None => Err(SqlError::undefined_table(&name.to_string())),
+        },
     }
+}
+
+/// A composite type as a LIKE source: its attributes.
+fn composite_source(t: &pgmem_catalog::TypeDef) -> TableDef {
+    let mut def = TableDef::empty(&t.schema, &t.name);
+    if let pgmem_catalog::TypeDefKind::Composite { fields, relid, .. } = &t.kind {
+        def.oid = *relid;
+        let column = |f: &pgmem_types::usertype::Field| ColumnDef {
+            typmod: f.typmod,
+            collation: f.collation.clone(),
+            ndims: f.ndims,
+            ..ColumnDef::new(f.name.clone(), f.ty.clone())
+        };
+        def.columns = fields.iter().map(column).collect();
+    }
+    def
 }
 
 fn relation_kind(r: &Relation) -> &'static str {

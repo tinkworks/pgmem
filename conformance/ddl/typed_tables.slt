@@ -1,0 +1,204 @@
+# Typed tables: CREATE TABLE ... OF type and ALTER TABLE ... [NOT] OF.
+
+statement ok
+CREATE TYPE pt AS (id int, name text COLLATE "C")
+
+statement ok
+CREATE TABLE plain OF pt
+
+statement ok
+CREATE TABLE IF NOT EXISTS plain OF pt
+
+statement ok
+CREATE TABLE opts OF pt (id PRIMARY KEY, name WITH OPTIONS DEFAULT 'x' NOT NULL, CONSTRAINT positive CHECK (id > 0))
+
+statement ok
+INSERT INTO opts VALUES (1) RETURNING *
+
+statement error 23514 new row for relation "opts" violates check constraint "positive"
+INSERT INTO opts VALUES (0)
+
+statement error 23505 duplicate key value violates unique constraint "opts_pkey"
+INSERT INTO opts VALUES (1)
+
+query
+SELECT relname, reloftype::regtype FROM pg_class WHERE relname IN ('plain', 'opts', 'opts_pkey') ORDER BY relname
+----
+relname:name | reloftype:regtype
+opts | pt
+opts_pkey | -
+plain | pt
+
+query
+SELECT table_name, is_typed, user_defined_type_schema, user_defined_type_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1
+----
+table_name:name | is_typed:varchar | user_defined_type_schema:name | user_defined_type_name:name
+opts | YES | public | pt
+plain | YES | public | pt
+
+query
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attislocal, co.collname FROM pg_attribute a LEFT JOIN pg_collation co ON co.oid = a.attcollation WHERE a.attrelid = 'opts'::regclass AND a.attnum > 0 ORDER BY a.attnum
+----
+attname:name | format_type:text | attnotnull:bool | attislocal:bool | collname:name
+id | integer | t | t | NULL
+name | text | t | t | C
+
+query
+SELECT refobjid::regtype, deptype FROM pg_depend WHERE objid = 'plain'::regclass AND refclassid = 'pg_type'::regclass
+----
+refobjid:regtype | deptype:char
+pt | n
+
+statement error 42809 cannot add column to typed table
+ALTER TABLE plain ADD COLUMN z int
+
+statement error 42809 cannot drop column from typed table
+ALTER TABLE plain DROP COLUMN id
+
+statement error 42809 cannot rename column of typed table
+ALTER TABLE plain RENAME COLUMN id TO z
+
+statement error 42809 cannot alter column type of typed table
+ALTER TABLE plain ALTER COLUMN id TYPE text
+
+statement ok
+ALTER TABLE plain ALTER COLUMN id SET DEFAULT 5
+
+statement error 2BP01 cannot alter type "pt" because it is the type of a typed table
+ALTER TYPE pt ADD ATTRIBUTE z int
+
+statement error 2BP01 cannot alter type "pt" because it is the type of a typed table
+ALTER TYPE pt RENAME ATTRIBUTE name TO title
+
+statement error 2BP01 cannot alter type "pt" because it is the type of a typed table
+ALTER TYPE pt DROP ATTRIBUTE name
+
+statement error 2BP01 cannot alter type "pt" because it is the type of a typed table
+ALTER TYPE pt ALTER ATTRIBUTE name TYPE varchar(5)
+
+statement ok
+ALTER TYPE pt ADD ATTRIBUTE z int CASCADE
+
+statement ok
+ALTER TYPE pt RENAME ATTRIBUTE z TO w CASCADE
+
+statement ok
+ALTER TYPE pt ALTER ATTRIBUTE w TYPE bigint CASCADE
+
+query
+SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('plain'::regclass, 'opts'::regclass) AND attnum > 0 ORDER BY 1, attnum
+----
+attrelid:regclass | attname:name | format_type:text
+plain | id | integer
+plain | name | text
+plain | w | bigint
+opts | id | integer
+opts | name | text
+opts | w | bigint
+
+query
+SELECT * FROM opts
+----
+id:int4 | name:text | w:int8
+1 | x | NULL
+
+statement ok
+ALTER TYPE pt DROP ATTRIBUTE w CASCADE
+
+query
+SELECT * FROM opts
+----
+id:int4 | name:text
+1 | x
+
+statement error 2BP01 cannot drop type pt because other objects depend on it
+DROP TYPE pt
+
+statement error 42704 type "nosuch" does not exist
+CREATE TABLE e OF nosuch
+
+statement error 42809 type integer is not a composite type
+CREATE TABLE e OF int4
+
+statement error 42809 type plain is the row type of another table
+CREATE TABLE e OF plain
+
+statement error 42703 column "nope" does not exist
+CREATE TABLE e OF pt (nope PRIMARY KEY)
+
+statement error 42701 column "id" specified more than once
+CREATE TABLE e OF pt (id PRIMARY KEY, id NOT NULL)
+
+statement ok
+CREATE TABLE parent (a int)
+
+statement error 42809 cannot change inheritance of typed table
+ALTER TABLE plain INHERIT parent
+
+statement ok
+ALTER TABLE plain NOT OF
+
+statement error 42809 "plain" is not a typed table
+ALTER TABLE plain NOT OF
+
+statement ok
+ALTER TABLE plain OF pt
+
+statement ok
+CREATE TABLE short (id int)
+
+statement error 42804 table is missing column "name"
+ALTER TABLE short OF pt
+
+statement ok
+CREATE TABLE other_type (id int, name varchar(5))
+
+statement error 42804 table "other_type" has different type for column "name"
+ALTER TABLE other_type OF pt
+
+statement ok
+CREATE TABLE other_name (idx int, name text COLLATE "C")
+
+statement error 42804 table has column "idx" where type requires "id"
+ALTER TABLE other_name OF pt
+
+statement ok
+CREATE TABLE extra (id int, name text COLLATE "C", e int)
+
+statement error 42804 table has extra column "e"
+ALTER TABLE extra OF pt
+
+statement ok
+CREATE TABLE child () INHERITS (parent)
+
+statement error 42809 typed tables cannot inherit
+ALTER TABLE child OF pt
+
+statement ok
+CREATE TABLE parted OF pt PARTITION BY LIST (id)
+
+statement ok
+CREATE TABLE parted_1 PARTITION OF parted FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE loose OF pt
+
+statement error 42809 cannot attach a typed table as partition
+ALTER TABLE parted ATTACH PARTITION loose FOR VALUES IN (2)
+
+statement ok
+CREATE TEMP TABLE tmp OF pt ON COMMIT DROP
+
+statement ok
+DROP TYPE pt CASCADE
+
+query
+SELECT relname FROM pg_class WHERE relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace ORDER BY relname
+----
+relname:name
+child
+extra
+other_name
+other_type
+parent
+short

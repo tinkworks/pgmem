@@ -16,6 +16,18 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     let tag = crate::reloptions::alter_tag(at.object);
     let name = at.name.base();
     let Some(rel) = txn.catalog().lookup_relation(&at.name)? else {
+        if let Some(t) = txn.catalog().find_composite_relation(&at.name)? {
+            // Only its columns can be renamed so.
+            if let [A::RenameColumn { old, new }] = at.actions.as_slice() {
+                let renamed = crate::typeattrs::rename_attribute(&at.name, old, new, false, txn, env, state)?;
+                return Ok(QueryResult { tag: tag.to_owned(), ..renamed });
+            }
+            if matches!(at.object, ObjectType::View | ObjectType::MaterializedView) {
+                let what = if at.object == ObjectType::View { "view" } else { "materialized view" };
+                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a {what}")));
+            }
+            return Err(is_composite(&t.name));
+        }
         if !at.if_exists {
             return Err(SqlError::undefined_table(&at.name.to_string()));
         }
@@ -38,7 +50,8 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     }
     match &rel {
         Relation::Table(t) => {
-            alter_columns(at, t.qualified(), txn, env, state)?;
+            at.actions.iter().try_for_each(|a| crate::typed_tables::check_alter(t, a))?;
+            alter_columns(&at.actions, at.only, t.qualified(), txn, env, state)?;
         }
         _ => {
             let mut actions: Vec<&A> = at.actions.iter().collect();
@@ -64,6 +77,11 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
         }
     }
     Ok(QueryResult { tag: tag.to_owned(), ..Default::default() })
+}
+
+/// ALTER TABLE of the composite type `name`.
+pub(crate) fn is_composite(name: &str) -> SqlError {
+    SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is a composite type")).with_hint("Use ALTER TYPE instead.")
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,6 +191,8 @@ fn action_name(action: &A) -> &'static str {
         },
         A::Inherit(_) => "INHERIT",
         A::NoInherit(_) => "NO INHERIT",
+        A::OfType(Some(_)) => "OF",
+        A::OfType(None) => "NOT OF",
         A::ReplicaIdentity { .. } => "REPLICA IDENTITY",
         A::RowSecurity(true) => "ENABLE ROW SECURITY",
         A::RowSecurity(false) => "DISABLE ROW SECURITY",
@@ -185,9 +205,16 @@ fn action_name(action: &A) -> &'static str {
 }
 
 /// Runs the actions on table `current` pass by pass, then checks the existing rows.
-fn alter_columns(at: &ir::AlterTable, mut current: QualName, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+pub(crate) fn alter_columns(
+    actions: &[A],
+    only: bool,
+    mut current: QualName,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
     let mut passes: [Vec<Cow<A>>; PASSES] = Default::default();
-    for action in &at.actions {
+    for action in actions {
         passes[pass(action)].push(Cow::Borrowed(action));
     }
     *state.row_checks.borrow_mut() = Some(RowChecks::default());
@@ -209,10 +236,10 @@ fn alter_columns(at: &ir::AlterTable, mut current: QualName, txn: &mut Txn, env:
             passes[INLINE_REFERENCES].extend(foreign_keys.into_iter().map(Cow::Owned));
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
-            for column in new_key_columns(txn, &current, &action, at.only) {
-                current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
+            for column in new_key_columns(txn, &current, &action, only) {
+                current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, only, env, state)?;
             }
-            current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
+            current = crate::inherit::alter(txn, &current, &action, only, env, state)?;
             if let Some(owned) = owned {
                 crate::ddl_sequences::drop_orphaned(txn, &owned);
             }

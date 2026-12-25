@@ -1,0 +1,218 @@
+//! Every expression and query the catalog stores, with how each binds where it is used: what a
+//! change to a type rewrites in them ([`changes`], [`store`]).
+
+use crate::bind::dml::physical_scope;
+use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use pgmem_catalog::{
+    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, StatisticsDef, TableDef, TriggerDef,
+    TypeDef, TypeDefKind, ViewDef,
+};
+use pgmem_ir::{Expr, Leaf, Query};
+use pgmem_storage::Txn;
+use pgmem_types::context::with_search_path;
+use pgmem_types::{SqlResult, Type};
+use std::sync::Arc;
+
+/// A stored expression or query.
+pub(crate) trait Stored: Clone {
+    fn leaves(&mut self, f: &mut dyn FnMut(Leaf));
+}
+
+impl Stored for Expr {
+    fn leaves(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.walk_leaves_mut(f);
+    }
+}
+
+impl Stored for Query {
+    fn leaves(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.walk_leaves_mut(f);
+    }
+}
+
+pub(crate) trait Rewriter {
+    /// Rewrites `stored`; `bind` binds it where it is used.
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>);
+}
+
+/// An object some of whose expressions a [`Rewriter`] changed: as it was and as it is now.
+pub(crate) enum Change {
+    Table(Arc<TableDef>, TableDef),
+    /// The partition key of a table.
+    PartitionKey(Arc<TableDef>, PartitionKey),
+    View(Arc<ViewDef>, ViewDef),
+    Type(Arc<TypeDef>, TypeDef),
+    Function(FunctionDef),
+    Policy(PolicyDef),
+    Statistics(StatisticsDef),
+    Trigger(TriggerDef),
+}
+
+struct Visitor<'a, R> {
+    rewriter: &'a R,
+}
+
+impl<R: Rewriter> Visitor<'_, R> {
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        self.rewriter.apply(stored, bind);
+    }
+
+    /// An expression over the columns of `table`, converted to `target` when that is given.
+    fn over_table(&self, e: &mut Expr, table: &TableDef, target: Option<(&Type, i32)>) {
+        self.over_scope(e, physical_scope(table, &table.name), target);
+    }
+
+    fn over_scope(&self, e: &mut Expr, scope: Scope, target: Option<(&Type, i32)>) {
+        let level = Level::new(scope);
+        self.apply(e, |b, e| {
+            let (bound, t) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Check))?;
+            if let Some((ty, typmod)) = target {
+                bind::coerce_assignment(b, bound, &t, ty, typmod, "")?;
+            }
+            Ok(())
+        });
+    }
+
+    fn query(&self, q: &mut Query, search_path: &[String]) {
+        let top = Level::new(Scope::default());
+        self.apply(q, |b, q| with_search_path(search_path, || b.bind_query(q, &Ctx::new(&top)).map(|_| ())));
+    }
+
+    fn table(&self, table: &TableDef) -> TableDef {
+        let mut def = table.clone();
+        for c in def.columns.iter_mut().filter(|c| !c.dropped) {
+            let target = Some((&c.ty, c.typmod));
+            if let Some(e) = &mut c.default {
+                self.over_scope(e, Scope::default(), target);
+            }
+            if let Some(e) = &mut c.generated {
+                self.over_table(e, table, target);
+            }
+        }
+        for con in &mut def.constraints {
+            match &mut con.kind {
+                ConstraintKind::Check { expr } => self.over_table(expr, table, None),
+                ConstraintKind::Exclude { elements, predicate, .. } => {
+                    elements.iter_mut().map(|(e, _)| e).chain(predicate).for_each(|e| self.over_table(e, table, None));
+                }
+                _ => {}
+            }
+        }
+        for i in &mut def.indexes {
+            i.exprs.iter_mut().chain(&mut i.predicate).for_each(|e| self.over_table(e, table, None));
+        }
+        if let Some(mv) = &mut def.matview {
+            let path = mv.search_path.clone();
+            self.query(&mut mv.query, &path);
+        }
+        def
+    }
+}
+
+/// What `rewriter` makes of the expressions `catalog` stores.
+pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Change> {
+    let r = Visitor { rewriter };
+    let mut out = Vec::new();
+    for t in catalog.tables() {
+        let def = r.table(t);
+        if def != **t {
+            out.push(Change::Table(Arc::clone(t), def));
+        }
+        if let Some(old) = catalog.partition_key(t.oid) {
+            let mut key = old.clone();
+            for part in &mut key.parts {
+                if let PartitionKeyPart::Expr(e) = part {
+                    r.over_table(e, t, None);
+                }
+            }
+            if key != *old {
+                out.push(Change::PartitionKey(Arc::clone(t), key));
+            }
+        }
+    }
+    for v in catalog.views() {
+        let mut def = (**v).clone();
+        r.query(&mut def.query, &v.search_path);
+        if def != **v {
+            out.push(Change::View(Arc::clone(v), def));
+        }
+    }
+    for t in catalog.types() {
+        let mut def = (**t).clone();
+        if let TypeDefKind::Domain { base, typmod, default, checks, .. } = &mut def.kind {
+            if let Some(e) = default {
+                r.over_scope(e, Scope::default(), Some((base, *typmod)));
+            }
+            for c in checks {
+                r.apply(&mut c.expr, |b, e| b.bind_domain_check(e, base).map(|_| ()));
+            }
+        }
+        if def != **t {
+            out.push(Change::Type(Arc::clone(t), def));
+        }
+    }
+    for f in catalog.functions() {
+        let mut def = (**f).clone();
+        for a in &mut def.args {
+            if let Some(e) = &mut a.default {
+                r.over_scope(e, Scope::default(), Some((&a.ty, -1)));
+            }
+        }
+        if def != **f {
+            out.push(Change::Function(def));
+        }
+    }
+    for p in catalog.policies() {
+        let Some(table) = catalog.table_by_oid(p.table) else { continue };
+        let mut def = (**p).clone();
+        let level = Level::new(physical_scope(table, &table.name));
+        for x in def.exprs_mut() {
+            let stored = x.clone();
+            r.apply(&mut x.expr, |b, e| {
+                let ctx = Ctx::new(&level).with_clause(Clause::Policy);
+                stored.in_context(|| b.bind_predicate(e, "POLICY", &ctx)).map(|_| ())
+            });
+        }
+        if def != **p {
+            out.push(Change::Policy(def));
+        }
+    }
+    for s in catalog.statistics() {
+        let Some(table) = catalog.table_by_oid(s.table) else { continue };
+        let mut def = (**s).clone();
+        def.exprs.iter_mut().for_each(|e| r.over_table(e, table, None));
+        if def != **s {
+            out.push(Change::Statistics(def));
+        }
+    }
+    for t in catalog.triggers() {
+        let Some(table) = catalog.table_by_oid(t.table) else { continue };
+        let mut def = (**t).clone();
+        if let Some(e) = &mut def.when {
+            let mut scope = physical_scope(table, "new");
+            scope.cols.extend(physical_scope(table, "old").cols);
+            r.over_scope(e, scope, None);
+        }
+        if def != **t {
+            out.push(Change::Trigger(def));
+        }
+    }
+    out
+}
+
+/// Puts the changed objects in the catalog.
+pub(crate) fn store(txn: &mut Txn, changes: Vec<Change>) {
+    let catalog = txn.catalog_mut();
+    for change in changes {
+        match change {
+            Change::Table(old, new) => catalog.replace_table(&old.qualified(), new),
+            Change::PartitionKey(table, key) => catalog.set_partition_key(table.oid, Some(key)),
+            Change::View(old, new) => catalog.replace_view(&QualName::new(&old.schema, &old.name), new),
+            Change::Type(old, new) => catalog.replace_type(&QualName::new(&old.schema, &old.name), new),
+            Change::Function(def) => catalog.put_function(def),
+            Change::Policy(def) => catalog.put_policy(def),
+            Change::Statistics(def) => catalog.put_statistics(def),
+            Change::Trigger(def) => catalog.put_trigger(def),
+        }
+    }
+}
