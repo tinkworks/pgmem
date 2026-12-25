@@ -231,7 +231,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], types: &[Type], which: &
 }
 
 /// Compares two range bound tuples (`partition_rbound_cmp`, without the lower/upper tie-break).
-fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+pub(crate) fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
     let rank = |d: &RangeDatum| match d {
         RangeDatum::MinValue => 0,
         RangeDatum::Value(_) => 1,

@@ -677,6 +677,8 @@ impl Session {
             Statement::Fetch { name, is_move: false, .. } => Some(self.cursor_columns(name)?),
             Statement::Call { name, args } => crate::functions::call_columns(name, args, &binder)?,
             Statement::Explain(e) => {
+                // The parameters are those of the statement it explains.
+                *binder.params.borrow_mut() = self.describe_lenient(catalog, &e.statement, declared)?.param_types;
                 Some(vec![OutCol::new("QUERY PLAN", if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text })])
             }
             _ => None,

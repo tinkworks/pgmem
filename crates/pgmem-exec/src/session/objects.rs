@@ -5,6 +5,7 @@ use super::{QueryResult, Session, SessionEnv, TxStatus};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, cast_context};
 use crate::eval::{EvalCtx, StatementState};
+use crate::explain::{Plan, Show};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
 use pgmem_catalog::ConstraintKind;
@@ -277,9 +278,9 @@ impl Session {
         plans.0 = plans.0.saturating_add(1);
     }
 
-    /// SQL `EXECUTE name (args)`: the arguments are coerced to the parameter types by
-    /// assignment rules, then the statement runs with them.
-    pub(super) fn execute_prepared(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<QueryResult> {
+    /// The prepared statement an EXECUTE names and the values of its arguments, with the plan
+    /// chosen for them.
+    fn prepared_with(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<(Arc<PreparedStatement>, Vec<Value>)> {
         let p = self.prepared.get(name).cloned().ok_or_else(|| no_prepared(name))?;
         if args.len() != p.param_types.len() {
             return Err(SqlError::syntax(format!("wrong number of parameters for prepared statement \"{name}\"")).with_detail(format!(
@@ -291,6 +292,13 @@ impl Session {
         let values = self.eval_args(args, &p.param_types)?;
         self.revalidate(&p)?;
         self.choose_plan(&p, &values);
+        Ok((p, values))
+    }
+
+    /// SQL `EXECUTE name (args)`: the arguments are coerced to the parameter types by
+    /// assignment rules, then the statement runs with them.
+    pub(super) fn execute_prepared(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<QueryResult> {
+        let (p, values) = self.prepared_with(name, args)?;
         let r = self.run_in_txn(&p.stmt, &p.param_types, &values);
         self.generic_plan = false;
         let mut r = r?;
@@ -814,9 +822,10 @@ impl Session {
         txn.catalog_mut().drop_schema(&temp);
     }
 
-    /// EXPLAIN: the statement is analyzed (and run, with ANALYZE); pgmem has no planner, so
-    /// the plan is a single node.
+    /// EXPLAIN: the statement is analyzed (and run, with ANALYZE) and its plan shown, where
+    /// it is known (`explain`).
     pub(super) fn explain(&mut self, e: &ir::Explain, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        let mut plan = None;
         let rows = if e.analyze {
             let r = self.run_in_txn(&e.statement, param_types, params)?;
             Some(r.rows.len())
@@ -825,17 +834,45 @@ impl Session {
             if let Some(txn) = self.txn.as_mut() {
                 txn.begin_statement();
             }
-            match &e.statement {
-                Statement::Execute { name, .. } => {
-                    self.prepared.get(name).ok_or_else(|| no_prepared(name))?;
+            plan = match &e.statement {
+                Statement::Execute { name, args } => {
+                    let (p, values) = self.prepared_with(name, args)?;
+                    // Only the plan is made: what runs next is not a generic plan because of it.
+                    self.generic_plan = false;
+                    self.plan_of(&p.stmt, &p.param_types, &values, true)?
                 }
-                other => {
-                    self.describe_lenient(&self.next_catalog().0, other, param_types)?;
+                stmt => {
+                    let types = self.describe_lenient(&self.next_catalog().0, stmt, param_types)?.param_types;
+                    self.plan_of(stmt, &types, params, false)?
                 }
-            }
+            };
             None
         };
-        Ok(explain_result(e.format, rows))
+        let plan = plan.filter(|_| !e.verbose).unwrap_or_else(Plan::unknown);
+        let ty = if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text };
+        let value = |s: String| if ty == Type::Json { Value::Json(s) } else { Value::Text(s) };
+        let lines = plan.render(e.format, Show { costs: e.costs, rows });
+        Ok(QueryResult {
+            columns: vec![OutCol::new("QUERY PLAN", ty.clone())],
+            returns_rows: true,
+            tag: "EXPLAIN".into(),
+            rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
+            ..Default::default()
+        })
+    }
+
+    /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.
+    fn plan_of(&self, stmt: &Statement, types: &[Type], values: &[Value], prepared: bool) -> SqlResult<Option<Plan>> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let env = self.env();
+        let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
+        let cx = crate::explain::Context {
+            types,
+            values,
+            generic: prepared && is("plan_cache_mode", "force_generic_plan"),
+            pruning: !is("enable_partition_pruning", "off"),
+        };
+        crate::deparse::guarded(|| Plan::of(&self.next_catalog().0, stmt, &cx))
     }
 
     pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
@@ -908,45 +945,6 @@ impl Session {
         self.db.notifications().remove(self.backend_pid);
         self.db.advisory_release(self.backend_pid, false);
         self.db.advisory_release(self.backend_pid, true);
-    }
-}
-
-/// The single-node plan EXPLAIN reports, in the requested format.
-fn explain_result(format: ir::ExplainFormat, analyzed_rows: Option<usize>) -> QueryResult {
-    use ir::ExplainFormat as F;
-    let actual = analyzed_rows.map(|n| n.to_string());
-    let (ty, lines): (Type, Vec<String>) = match format {
-        F::Text => {
-            let mut lines = vec![match &actual {
-                Some(n) => format!("Result  (cost=0.00..0.01 rows=1 width=0) (actual time=0.000..0.000 rows={n} loops=1)"),
-                None => "Result  (cost=0.00..0.01 rows=1 width=0)".to_owned(),
-            }];
-            if actual.is_some() {
-                lines.push("Planning Time: 0.000 ms".to_owned());
-                lines.push("Execution Time: 0.000 ms".to_owned());
-            }
-            (Type::Text, lines)
-        }
-        F::Json => {
-            let extra = actual.as_ref().map_or_else(String::new, |n| format!(",\n      \"Actual Rows\": {n},\n      \"Actual Loops\": 1"));
-            let plan = format!(
-                "[\n  {{\n    \"Plan\": {{\n      \"Node Type\": \"Result\",\n      \"Startup Cost\": 0.00,\n      \"Total Cost\": 0.01,\n      \"Plan Rows\": 1,\n      \"Plan Width\": 0{extra}\n    }}\n  }}\n]"
-            );
-            (Type::Json, vec![plan])
-        }
-        F::Yaml => {
-            let extra = actual.as_ref().map_or_else(String::new, |n| format!("\n    Actual Rows: {n}\n    Actual Loops: 1"));
-            (Type::Text, vec![format!("- Plan: \n    Node Type: \"Result\"\n    Startup Cost: 0.00\n    Total Cost: 0.01\n    Plan Rows: 1\n    Plan Width: 0{extra}")])
-        }
-        F::Xml => (Type::Text, vec!["<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n    <Plan>\n      <Node-Type>Result</Node-Type>\n    </Plan>\n  </Query>\n</explain>".to_owned()]),
-    };
-    let value = |s: String| if ty == Type::Json { Value::Json(s) } else { Value::Text(s) };
-    QueryResult {
-        columns: vec![OutCol::new("QUERY PLAN", ty.clone())],
-        returns_rows: true,
-        tag: "EXPLAIN".into(),
-        rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
-        ..Default::default()
     }
 }
 
