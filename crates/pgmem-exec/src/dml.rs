@@ -909,7 +909,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                 };
                             }
                             // Locks the row it updates, waiting for a concurrent holder.
-                            let mode = update_lock_mode(&plan.rules, &existing_row, &new_row);
+                            let mode = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
                             ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
                             if let Some(on_update) = on_update.as_ref().filter(|t| !t.before_row.is_empty()) {
                                 let mut exec = Exec::Read(&ctx);
@@ -923,7 +923,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                     return Err(modified_by_trigger());
                                 }
                                 // A trigger may have changed the key.
-                                let changed = update_lock_mode(&plan.rules, &existing_row, &new_row);
+                                let changed = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
                                 if changed > mode {
                                     ctx.txn.lock_conflicting_row(table.oid, id, changed)?;
                                 }
@@ -1212,6 +1212,17 @@ fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec
 fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
     let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
     if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
+}
+
+/// `update_lock_mode` for a new row whose generated columns are not computed yet: a unique key
+/// may be one. A BEFORE trigger may still change what they are computed from, so an expression
+/// that fails here is no error yet; the row then gets the stronger lock.
+fn upsert_lock_mode(rules: &RowRules, old: &Row, new: &Row, ctx: &EvalCtx) -> RowLockMode {
+    let mut computed = new.clone();
+    match apply_generated(rules, &mut computed, ctx) {
+        Ok(()) => update_lock_mode(rules, old, &computed),
+        Err(_) => RowLockMode::Update,
+    }
 }
 
 pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {

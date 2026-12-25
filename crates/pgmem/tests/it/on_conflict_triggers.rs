@@ -2,6 +2,7 @@
 //! updates, and the statement-level UPDATE triggers even when it updates none (PostgreSQL's
 //! documentation, "Overview of Trigger Behavior").
 
+use crate::row_lock_waits::{ints, spawn};
 use crate::support::{TestDb, setup, texts};
 use postgres::Client;
 
@@ -219,4 +220,60 @@ fn do_update_through_a_partitioned_table() {
         fired(&mut c, "INSERT INTO t VALUES (11, 'l') ON CONFLICT (id) DO NOTHING"),
         ["bis: BEFORE INSERT STATEMENT", "bir: BEFORE INSERT l", "ais: AFTER INSERT STATEMENT"]
     );
+}
+
+/// Parent `p`, whose unique key `g` is generated from `a`, with the row (1, 1, 2), and child `c`.
+fn generated_key() -> (TestDb, Client) {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 2) STORED UNIQUE);
+         CREATE TABLE c (g int REFERENCES p (g));
+         INSERT INTO p (id, a) VALUES (1, 1)",
+    )
+    .expect("schema");
+    (db, c)
+}
+
+/// Runs `upsert`, which changes the generated key, while another transaction holds a child row
+/// of the old key: it waits for that transaction, then fails on the foreign key.
+#[track_caller]
+fn waits_for_the_child_row(db: &TestDb, child: &mut Client, upsert: &'static str) {
+    child.batch_execute("BEGIN; INSERT INTO c VALUES (2)").expect("child");
+    let w = spawn(db.connect(), upsert);
+    w.assert_waiting(db);
+    child.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Err("23503".to_owned()));
+    w.join();
+    assert_eq!(ints(child, "SELECT p.g FROM p JOIN c USING (g)"), [2]);
+}
+
+#[test]
+fn do_update_of_a_generated_key_waits_for_a_foreign_key_check() {
+    let (db, mut c) = generated_key();
+    waits_for_the_child_row(&db, &mut c, "INSERT INTO p (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id");
+}
+
+#[test]
+fn a_trigger_that_changes_a_generated_key_waits_for_a_foreign_key_check() {
+    let (db, mut c) = generated_key();
+    c.batch_execute(
+        "CREATE FUNCTION five() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 5; RETURN NEW; END $$;
+         CREATE TRIGGER five BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION five()",
+    )
+    .expect("trigger");
+    waits_for_the_child_row(&db, &mut c, "INSERT INTO p (id, a) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET a = p.a RETURNING id");
+}
+
+/// The generated columns are computed from the row the BEFORE triggers return, not before them.
+#[test]
+fn a_trigger_can_mend_a_row_its_generated_column_fails_on() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (10 / a) STORED UNIQUE);
+         INSERT INTO q (id, a) VALUES (1, 1);
+         CREATE FUNCTION five() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 5; RETURN NEW; END $$;
+         CREATE TRIGGER five BEFORE UPDATE ON q FOR EACH ROW EXECUTE FUNCTION five()",
+    )
+    .expect("schema");
+    assert_eq!(ints(&mut c, "INSERT INTO q (id, a) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 0 RETURNING g"), [2]);
 }
