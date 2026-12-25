@@ -547,15 +547,35 @@ pub(crate) fn drop_users(
     for s in sequences {
         drop_member(&s, true, txn, env, state)?;
     }
+    // A type goes with the columns that use it: a domain whose default calls a member function,
+    // a type over a member. A multirange type goes with its range type.
+    let types: Vec<Oid> = txn
+        .catalog()
+        .types()
+        .filter(|t| users.types.contains(&t.oid) && !matches!(t.kind, TypeDefKind::Multirange { .. }))
+        .map(|t| t.oid)
+        .filter(|o| members.iter().all(|m| m.oid != *o))
+        .collect();
+    crate::typeddl::drop_together(txn, types, &mut Vec::new(), env, state)?;
     drop_callers(users, name, members, txn);
     Ok(())
 }
 
-/// Removes the defaults, constraints, indexes and functions among `users` that are still there:
+/// Removes the defaults, constraints, indexes, triggers, policies, statistics objects and
+/// functions among `users` that are still there:
 /// their expressions call a function that goes. Inherited and partition copies are users
 /// themselves, so each is removed on its own.
 fn drop_callers(users: &ExtensionUsers, extension: &str, members: &[ExtMember], txn: &mut Txn) {
+    for oid in &users.triggers {
+        crate::triggers::drop_with_clones(txn, *oid);
+    }
     let cat = txn.catalog_mut();
+    for oid in &users.policies {
+        cat.drop_policy(*oid);
+    }
+    for oid in &users.statistics {
+        cat.drop_statistics(*oid);
+    }
     let tables: Vec<_> = cat.tables().cloned().collect();
     for t in tables {
         let defaults = || users.defaults.iter().filter(|(table, _)| *table == t.oid).map(|(_, slot)| *slot);

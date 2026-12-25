@@ -502,6 +502,60 @@ fn an_extension_dropped_by_a_cascade_takes_what_calls_its_functions() {
     }
 }
 
+/// So do exclusion constraints, domains, partitioned tables, triggers, policies and statistics
+/// objects whose expressions call one.
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_every_kind_of_caller() {
+    for drop in ["DROP SCHEMA ext CASCADE", "DROP EXTENSION hstore CASCADE"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(
+            "CREATE SCHEMA ext; CREATE EXTENSION hstore SCHEMA ext; CREATE SCHEMA app;
+             CREATE FUNCTION app.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+             CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+             CREATE DOMAIN app.dd AS int DEFAULT app.g(1); CREATE DOMAIN app.dd2 AS app.dd; CREATE DOMAIN app.plain AS int DEFAULT 5;
+             CREATE TABLE app.x (k int, CONSTRAINT x_ex EXCLUDE USING btree (app.g(k) WITH =));
+             CREATE TABLE app.xw (k int, CONSTRAINT xw_ex EXCLUDE USING btree (k WITH =) WHERE (app.g(k) > 0));
+             CREATE TABLE app.y (k int, d app.dd, e app.dd2, a app.dd[], p app.plain);
+             CREATE TABLE app.z (k int) PARTITION BY LIST (app.g(k)); CREATE TABLE app.z1 PARTITION OF app.z DEFAULT;
+             CREATE TABLE app.w (k int); CREATE TABLE app.wp (k int) PARTITION BY LIST (k); CREATE TABLE app.wp1 PARTITION OF app.wp DEFAULT;
+             CREATE TRIGGER w_when BEFORE INSERT ON app.w FOR EACH ROW WHEN (app.g(NEW.k) > 0) EXECUTE FUNCTION app.tf();
+             CREATE TRIGGER w_plain BEFORE INSERT ON app.w FOR EACH ROW WHEN (NEW.k > 0) EXECUTE FUNCTION app.tf();
+             CREATE TRIGGER wp_when BEFORE INSERT ON app.wp FOR EACH ROW WHEN (app.g(NEW.k) > 0) EXECUTE FUNCTION app.tf();
+             CREATE TABLE app.r (k int); ALTER TABLE app.r ENABLE ROW LEVEL SECURITY; ALTER TABLE app.r FORCE ROW LEVEL SECURITY;
+             CREATE POLICY r_using ON app.r USING (app.g(k) > 0); CREATE POLICY r_check ON app.r FOR INSERT WITH CHECK (app.g(k) > 0);
+             CREATE POLICY r_sub ON app.r USING (EXISTS (SELECT app.g(1))); CREATE POLICY r_plain ON app.r USING (true);
+             CREATE STATISTICS app.st ON app.g(k), (k + 1) FROM app.w; CREATE STATISTICS app.st_plain ON (k + 1), (k + 2) FROM app.w;
+             DROP ROLE IF EXISTS ext_caller; CREATE ROLE ext_caller; GRANT USAGE ON SCHEMA app TO ext_caller; GRANT ALL ON app.r TO ext_caller;
+             ALTER EXTENSION hstore ADD FUNCTION app.g(int)",
+        )
+        .expect("setup");
+        c.batch_execute(drop).expect(drop);
+        c.batch_execute(
+            "INSERT INTO app.x VALUES (1), (1); INSERT INTO app.xw VALUES (1), (1); INSERT INTO app.y (k) VALUES (1);
+             INSERT INTO app.w VALUES (1); INSERT INTO app.wp VALUES (1);
+             SET ROLE ext_caller; INSERT INTO app.r VALUES (1); SELECT * FROM app.r; RESET ROLE",
+        )
+        .expect(drop);
+        assert_eq!(rows(&mut c, "SELECT * FROM app.y"), [["1", "5"]], "{drop}");
+        assert_eq!(
+            rows(&mut c, "SELECT relname FROM pg_class WHERE relnamespace = 'app'::regnamespace ORDER BY relname COLLATE \"C\""),
+            [["r"], ["w"], ["wp"], ["wp1"], ["x"], ["xw"], ["y"]],
+            "{drop}"
+        );
+        let left = [
+            ("SELECT tgname FROM pg_trigger", "w_plain"),
+            ("SELECT polname FROM pg_policy", "r_plain"),
+            ("SELECT stxname FROM pg_statistic_ext", "st_plain"),
+            ("SELECT typname FROM pg_type WHERE typtype = 'd' AND typnamespace = 'app'::regnamespace", "plain"),
+        ];
+        for (query, name) in left {
+            assert_eq!(rows(&mut c, query), [[name]], "{drop}: {query}");
+        }
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_constraint WHERE connamespace = 'app'::regnamespace"), [["0"]], "{drop}");
+        c.batch_execute("DROP SCHEMA app CASCADE; DROP ROLE ext_caller").expect("clean up");
+    }
+}
+
 /// DROP COLUMN takes the copies of the children and partitions that inherited it, and so the
 /// extension whose member reads one of those.
 #[test]

@@ -3,8 +3,12 @@
 //! `findDependentObjects` walks `pg_depend`, and reported as `reportDependentObjects` does.
 
 use super::depend::{Addr, EXTENSION_CLASS_OID, PLPGSQL_EXTENSION_OID, TYPE_CLASS_OID, dependencies, describe_object};
-use super::model::{ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID, attrdef_oid};
+use super::model::{
+    ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TRIGGER_CLASS_OID, attrdef_oid,
+};
+use crate::rls::POLICY_CLASS_OID;
 use crate::session::SessionEnv;
+use crate::statistics::STATISTIC_EXT_CLASS_OID;
 use pgmem_catalog::{Catalog, ExtMemberClass, Oid};
 
 /// An object a statement drops.
@@ -206,6 +210,10 @@ pub(crate) struct ExtensionUsers {
     /// Constraints of tables and domains.
     pub constraints: Vec<Oid>,
     pub functions: Vec<Oid>,
+    pub types: Vec<Oid>,
+    pub triggers: Vec<Oid>,
+    pub policies: Vec<Oid>,
+    pub statistics: Vec<Oid>,
     /// The objects the cascade notice reports.
     pub reported: Vec<String>,
 }
@@ -228,8 +236,17 @@ pub(crate) fn extension_users(catalog: &Catalog, env: &SessionEnv, ext: Oid) -> 
         .flat_map(|t| t.live_columns().map(|(slot, _)| (t.oid, slot)))
         .filter(|(table, slot)| attrdefs.contains(&attrdef_oid(*table, slot + 1)))
         .collect();
-    let (constraints, functions) = (of_class(CONSTRAINT_CLASS_OID), of_class(PROC_CLASS_OID));
-    ExtensionUsers { relations, defaults, constraints, functions, reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect() }
+    ExtensionUsers {
+        relations,
+        defaults,
+        constraints: of_class(CONSTRAINT_CLASS_OID),
+        functions: of_class(PROC_CLASS_OID),
+        types: of_class(TYPE_CLASS_OID),
+        triggers: of_class(TRIGGER_CLASS_OID),
+        policies: of_class(POLICY_CLASS_OID),
+        statistics: of_class(STATISTIC_EXT_CLASS_OID),
+        reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect(),
+    }
 }
 
 /// What dropping `targets` takes along, when that includes an extension they do not name.
