@@ -83,7 +83,7 @@ and what comes next. Updated with every PR.
   ROLLBACK TO); LISTEN / UNLISTEN / NOTIFY and `pg_notify` (sent at commit, folded within a
   transaction, `pg_listening_channels`); DISCARD ALL / PLANS / SEQUENCES / TEMP; EXPLAIN
   [ANALYZE] (any format; ANALYZE runs the statement); VACUUM / ANALYZE / REINDEX / CLUSTER /
-  CHECKPOINT / LOCK with their existence and transaction-block checks.
+  CHECKPOINT / LOCK with their existence and transaction-block checks (CLUSTER marks the index).
 - **Types**: bool, int2/4/8, float4/8, numeric (arbitrary precision, Postgres scale rules),
   text, varchar(n), char(n) (blank-padded, trailing spaces insignificant), name, "char", bytea,
   uuid, date, time, timetz, timestamp, timestamptz, interval, json (input text kept as written;

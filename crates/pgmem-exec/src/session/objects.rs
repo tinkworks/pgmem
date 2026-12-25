@@ -794,7 +794,12 @@ impl Session {
         Ok(explain_result(e.format, rows))
     }
 
-    /// VACUUM / ANALYZE / CLUSTER / REINDEX: checked, otherwise no effect.
+    pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        crate::cluster::refused_in_block(&self.catalog_snapshot(), table, index)
+    }
+
+    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, otherwise no effect.
     pub(super) fn maintenance(&mut self, tag_name: &str, tables: &[ir::ObjectName], in_block_ok: bool) -> SqlResult<QueryResult> {
         if !in_block_ok && self.in_block() {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));

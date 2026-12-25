@@ -8,11 +8,20 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
+  - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
+  - `ALTER MATERIALIZED VIEW` takes `SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION`, `CLUSTER ON` and `SET WITHOUT CLUSTER`. `SET STATISTICS DEFAULT` is accepted.
+  - `CREATE TABLE (LIKE ... INCLUDING STATISTICS)` and `INCLUDING ALL` copy extended statistics objects, with their comments under `INCLUDING COMMENTS`.
 - User-defined range types (#116): `CREATE TYPE floatrange AS RANGE (subtype = float8, subtype_diff = float8mi)` with `subtype_opclass`, `collation` and `multirange_type_name`. It creates the multirange type, the constructor functions (`floatrange(a, b [, '[]'])`, `floatmultirange(VARIADIC floatrange[])`) and the cast between the two, with their `pg_type`, `pg_range`, `pg_proc`, `pg_cast` and `pg_depend` rows, so drivers find the subtype. All range operators, functions, aggregates, `EXCLUDE` constraints, and text and binary I/O work on them. `ALTER TYPE` renames, moves and changes the owner as in PostgreSQL (the constructors keep their names), and `DROP TYPE` takes the multirange type and constructors along. A `canonical` function is refused with PostgreSQL's error for a missing shell type, as pgmem has no shell types.
 - Calls of `VARIADIC` SQL and PL/pgSQL functions and procedures: `f(1, 2)` and `CALL p(1, 2)` collect their last arguments into the array, and `f(VARIADIC array)` passes any array expression. They failed with `42883`. `pg_proc.provariadic` holds the element type.
 
 ### Fixed
 
+- `CLUSTER table [USING index]` marks the index (`pg_index.indisclustered`), those of the partitions for a partitioned table, and fails as in PostgreSQL for a missing or unsuitable index, a table never clustered, another kind of relation, or without the `MAINTAIN` privilege; it only checked that the table exists (#195). Partitions the role has no `MAINTAIN` on are skipped with a warning. The rows keep their order. `CLUSTER ON` refuses an index whose access method cannot cluster.
+- `SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, `CLUSTER ON`, `SET [UN]LOGGED`, identity and `ALTER CONSTRAINT` actions work next to any other action of an `ALTER TABLE`; that was a syntax error (#195). The actions run in PostgreSQL's order, not the one written: drops, type changes, new columns, constraints, then the rest.
+- `ALTER TABLE` checks the existing rows once all actions have run, as PostgreSQL does (#195): duplicate keys are reported first, then NOT NULL and CHECK row by row, then foreign keys. A new column's `REFERENCES` can name a key added in the same statement, and its `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES` are checked against the rows its default fills in.
+- An `ALTER TABLE` action that does not apply to a view, materialized view, sequence or index fails with 42809 `ALTER action ... cannot be performed on relation "..."` (#195). `ADD COLUMN`, `DROP COLUMN` and others changed a materialized view.
+- `pg_attribute` names and types the plain columns of an index that also has expressions; they were `expr` of type `text`. The warning for a statistics target above 10000 has SQLSTATE 22023.
 - `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
 - `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):
