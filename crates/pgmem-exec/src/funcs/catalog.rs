@@ -75,6 +75,17 @@ pub fn record_fields(name: &str) -> Option<Vec<(&'static str, Type)>> {
     }
 }
 
+/// The functions of an object address (classid, objid, objsubid): `pg_describe_object`, and
+/// `pg_identify_object` / `pg_identify_object_as_address`, which return [`record_fields`].
+fn address_function(name: &str) -> SqlResult<Option<Resolved>> {
+    let (f, ret) = match name {
+        "pg_describe_object" => (strict("pg_describe_object", crate::catalog_views::describe_object_fn), Type::Text),
+        "pg_identify_object" => (strict("pg_identify_object", crate::catalog_views::identify_object_fn), Type::Record),
+        _ => (strict("pg_identify_object_as_address", crate::catalog_views::identify_object_as_address_fn), Type::Record),
+    };
+    resolved(f, vec![Type::Oid, Type::Oid, Type::Int4], ret)
+}
+
 /// `pg_get_function_*` / `pg_get_functiondef` / `pg_get_triggerdef`.
 fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Oid, Text};
@@ -782,17 +793,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     }
     match name {
         "format_type" if n == 2 => resolved(lenient("format_type", format_type_fn), vec![Oid, Int4], Text),
-        "pg_describe_object" if n == 3 => {
-            resolved(strict("pg_describe_object", crate::catalog_views::describe_object_fn), vec![Oid, Oid, Int4], Text)
-        }
-        "pg_identify_object" if n == 3 => {
-            resolved(strict("pg_identify_object", crate::catalog_views::identify_object_fn), vec![Oid, Oid, Int4], Type::Record)
-        }
-        "pg_identify_object_as_address" if n == 3 => resolved(
-            strict("pg_identify_object_as_address", crate::catalog_views::identify_object_as_address_fn),
-            vec![Oid, Oid, Int4],
-            Type::Record,
-        ),
+        "pg_describe_object" | "pg_identify_object" | "pg_identify_object_as_address" if n == 3 => address_function(name),
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
