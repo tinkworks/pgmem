@@ -85,10 +85,11 @@ impl Walk {
             return true;
         }
         let here = |a: Addr| same_object(a, object) && (object.2 == 0 || a.2 == object.2);
+        // A column of a partition key is owned by its table.
         let owners: Vec<Addr> = self
             .edges
             .iter()
-            .filter(|(from, to, ty)| here(*from) && !same_object(*to, object) && matches!(ty, 'i' | 'e'))
+            .filter(|(from, to, ty)| here(*from) && (object.2 != 0 || !same_object(*to, object)) && matches!(ty, 'i' | 'e'))
             .map(|(_, to, _)| *to)
             .collect();
         for owner in owners {
@@ -153,7 +154,9 @@ fn edges(m: &Model) -> Vec<(Addr, Addr, char)> {
                 for (slot, c) in t.live_columns() {
                     let used = if c.ty == *ty { element } else { array };
                     if c.ty == *ty || c.ty.element() == Some(ty) {
-                        edges.push((column(t.oid, slot), used, 'n'));
+                        // A materialized view goes as a whole: its query uses the type.
+                        let user = if t.matview.is_some() { object(ExtMemberClass::Relation, t.oid) } else { column(t.oid, slot) };
+                        edges.push((user, used, 'n'));
                     }
                 }
             }
@@ -176,10 +179,49 @@ fn column(rel: Oid, slot: usize) -> Addr {
     Addr(CLASS_CLASS_OID, rel, i32::try_from(slot + 1).unwrap_or(0))
 }
 
+impl Walk {
+    fn new(m: &Model) -> Self {
+        Self { edges: edges(m), stack: Vec::new(), found: Vec::new(), provided: provided_types(m.catalog) }
+    }
+
+    fn describe(&self, m: &Model, a: Addr) -> String {
+        match self.provided.iter().find(|(p, _)| *p == a) {
+            Some((_, name)) => name.clone(),
+            None => describe_object(m, a.0, a.1, a.2).unwrap_or_default(),
+        }
+    }
+
+    /// What `reportDependentObjects` lists, in its order.
+    fn reported(&self) -> impl Iterator<Item = &Found> {
+        self.found.iter().rev().filter(|f| f.flags & (ORIGINAL | SUBOBJECT | SILENT) == 0)
+    }
+}
+
+/// What dropping an extension takes along.
+pub(crate) struct ExtensionUsers {
+    /// Relations, or one column of them (by position, from 0), dependents first.
+    pub relations: Vec<(Oid, Option<usize>)>,
+    /// The objects the cascade notice reports.
+    pub reported: Vec<String>,
+}
+
+pub(crate) fn extension_users(catalog: &Catalog, env: &SessionEnv, ext: Oid) -> ExtensionUsers {
+    let m = Model::new(catalog, env);
+    let mut walk = Walk::new(&m);
+    walk.visit(Addr(EXTENSION_CLASS_OID, ext, 0), ORIGINAL, 0);
+    let relations = walk
+        .found
+        .iter()
+        .filter(|f| f.addr.0 == CLASS_CLASS_OID && f.flags & SUBOBJECT == 0)
+        .map(|f| (f.addr.1, usize::try_from(f.addr.2).ok().and_then(|a| a.checked_sub(1))))
+        .collect();
+    ExtensionUsers { relations, reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect() }
+}
+
 /// What dropping `targets` takes along, when that includes an extension they do not name.
 pub(crate) fn extensions_reached(catalog: &Catalog, env: &SessionEnv, targets: &[DropTarget]) -> Option<DropPlan> {
     let m = Model::new(catalog, env);
-    let mut walk = Walk { edges: edges(&m), stack: Vec::new(), found: Vec::new(), provided: provided_types(catalog) };
+    let mut walk = Walk::new(&m);
     let targets: Vec<Addr> = targets
         .iter()
         .map(|t| match *t {
@@ -193,10 +235,7 @@ pub(crate) fn extensions_reached(catalog: &Catalog, env: &SessionEnv, targets: &
             return None;
         }
     }
-    let describe = |a: Addr| match walk.provided.iter().find(|(p, _)| *p == a) {
-        Some((_, name)) => name.clone(),
-        None => describe_object(&m, a.0, a.1, a.2).unwrap_or_default(),
-    };
+    let describe = |a: Addr| walk.describe(&m, a);
     let reached = |f: &&Found| f.addr.0 == EXTENSION_CLASS_OID && f.flags & ORIGINAL == 0;
     let extensions: Vec<String> = walk
         .found
@@ -207,13 +246,7 @@ pub(crate) fn extensions_reached(catalog: &Catalog, env: &SessionEnv, targets: &
     if extensions.is_empty() {
         return None;
     }
-    let dependents = walk
-        .found
-        .iter()
-        .rev()
-        .filter(|f| f.flags & (ORIGINAL | SUBOBJECT | SILENT) == 0)
-        .map(|f| (describe(f.addr), f.dependee.map(describe).unwrap_or_default()))
-        .collect();
+    let dependents = walk.reported().map(|f| (describe(f.addr), f.dependee.map(describe).unwrap_or_default())).collect();
     let target = if let [t] = targets[..] { Some(describe(t)) } else { None };
     Some(DropPlan { target, dependents, extensions })
 }

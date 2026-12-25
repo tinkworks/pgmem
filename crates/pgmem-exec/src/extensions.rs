@@ -83,14 +83,14 @@ pub(crate) fn drop_extension(
         let types = extension_types(name);
         let mut users = Vec::new();
         for t in txn.catalog().tables() {
-            for (slot, c) in t.live_columns() {
+            for (_, c) in t.live_columns() {
                 if types.contains(&c.ty) || c.ty.element().is_some_and(|e| types.contains(e)) {
-                    users.push((t.qualified(), slot, c.name.clone(), t.name.clone(), c.ty.name()));
+                    users.push((c.name.clone(), t.name.clone(), c.ty.name()));
                 }
             }
         }
         if !users.is_empty() && !cascade {
-            let lines: Vec<String> = users.iter().map(|(_, _, c, t, ty)| format!("column {c} of table {t} depends on type {ty}")).collect();
+            let lines: Vec<String> = users.iter().map(|(c, t, ty)| format!("column {c} of table {t} depends on type {ty}")).collect();
             return Err(SqlError::new(
                 code::DEPENDENT_OBJECTS_STILL_EXIST,
                 format!("cannot drop extension {name} because other objects depend on it"),
@@ -100,20 +100,20 @@ pub(crate) fn drop_extension(
         }
         // Everything that goes with the extension is reported by one notice.
         let mut cascaded: Vec<String> = Vec::new();
-        for (table, slot, column, tname, _) in users {
-            if let Some(def) = txn.catalog().table_q(&table).cloned() {
-                let mut def = (*def).clone();
-                let col = &mut def.columns[slot];
-                col.dropped = true;
-                col.name = format!("........pg.dropped.{}........", slot + 1);
-                col.not_null = false;
-                col.default = None;
-                txn.catalog_mut().replace_table(&table, def);
-                cascaded.push(format!("column {column} of table {tname}"));
-            }
-        }
         if let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) {
-            crate::ext_alter::drop_members(oid, cascade, txn, env, state)?;
+            let users = cascade.then(|| crate::catalog_views::dropwalk::extension_users(txn.catalog(), env, oid));
+            let members = txn.catalog().members_of_extension(oid);
+            // No longer members, so dropping what they depend on does not come back here.
+            txn.catalog_mut().clear_extension_members(oid);
+            let reported = state.notices.borrow().len();
+            if let Some(users) = users {
+                crate::ext_alter::drop_users(&users.relations, &members, txn, env, state)?;
+                cascaded = users.reported;
+            }
+            crate::ext_alter::drop_members(members, cascade, txn, env, state)?;
+            if cascade {
+                state.notices.borrow_mut().truncate(reported);
+            }
         }
         // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
         // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
@@ -128,7 +128,12 @@ pub(crate) fn drop_extension(
         }
         let mut dropped = Vec::new();
         deps.drop(txn, &mut dropped, env, state)?;
-        cascaded.extend(dropped.iter().map(|n| n.message.trim_start_matches("drop cascades to ").to_owned()));
+        for n in &dropped {
+            let what = n.message.trim_start_matches("drop cascades to ");
+            if !cascaded.iter().any(|c| c == what) {
+                cascaded.push(what.to_owned());
+            }
+        }
         for f in marked {
             let cat = txn.catalog_mut();
             cat.drop_comments(f.oid);

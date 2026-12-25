@@ -403,15 +403,19 @@ fn forget_cascades(notices: &mut Vec<Notice>, from: usize) {
 pub(crate) fn drop_column_extensions(
     table: &QualName,
     action: &ir::AlterTableAction,
+    only: bool,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<Option<Notice>> {
     let ir::AlterTableAction::DropColumn { name, cascade, .. } = action else { return Ok(None) };
-    let Some(target) = txn.catalog().table_q(table).and_then(|t| Some(DropTarget::Column(t.oid, t.column_index(name)?))) else {
-        return Ok(None);
-    };
-    drop_reached(&[target], *cascade, txn, env, state)
+    let cat = txn.catalog();
+    let Some((t, slot)) = cat.table_q(table).and_then(|t| Some((t, t.column_index(name)?))) else { return Ok(None) };
+    // The children's columns go in the same deletion, before the parent's.
+    let mut columns = if only { Vec::new() } else { crate::inherit::child_columns_dropped(cat, t.oid, name) };
+    columns.push((t.oid, slot));
+    let targets: Vec<DropTarget> = columns.into_iter().map(|(rel, slot)| DropTarget::Column(rel, slot)).collect();
+    drop_reached(&targets, *cascade, txn, env, state)
 }
 
 /// Replaces the cascade reports made since `marks` (of `notices` and the statement's) by `notice`.
@@ -511,10 +515,48 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
     }
 }
 
+/// `DROP EXTENSION ... CASCADE`: drops the relations and columns that use the extension (see
+/// `dropwalk::extension_users`), each with what reads it. Its `members` are left to [`drop_members`].
+pub(crate) fn drop_users(
+    users: &[(Oid, Option<usize>)],
+    members: &[ExtMember],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let mut sequences = Vec::new();
+    for &(oid, column) in users {
+        if members.iter().any(|m| m.oid == oid) {
+            continue;
+        }
+        let relation = ExtMember { ext: 0, class: ExtMemberClass::Relation, oid };
+        match (txn.catalog().relation_by_oid(oid), column) {
+            (Some(Relation::Table(t)), Some(slot)) => {
+                let Some(c) = t.columns.get(slot).filter(|c| !c.dropped) else { continue };
+                let action = ir::AlterTableAction::DropColumn { name: c.name.clone(), if_exists: true, cascade: true };
+                crate::ddl::alter_table_action(txn, &t.qualified(), &action, true, env, state)?;
+            }
+            (Some(Relation::Table(_) | Relation::View(_)), None) => drop_member(&relation, true, txn, env, state)?,
+            (Some(Relation::Sequence(_)), _) => sequences.push(relation),
+            // An index goes with its column or table.
+            _ => {}
+        }
+    }
+    // Those still there were owned by a dropped column.
+    for s in sequences {
+        drop_member(&s, true, txn, env, state)?;
+    }
+    Ok(())
+}
+
 /// DROP EXTENSION removes the extension's member objects with it.
-pub(crate) fn drop_members(ext: Oid, cascade: bool, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    let members = txn.catalog().members_of_extension(ext);
-    txn.catalog_mut().clear_extension_members(ext);
+pub(crate) fn drop_members(
+    members: Vec<ExtMember>,
+    cascade: bool,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
     // Views before tables, then sequences, routines, types and schemas.
     let order = |m: &ExtMember| -> u8 {
         match (m.class, txn.catalog().relation_by_oid(m.oid)) {

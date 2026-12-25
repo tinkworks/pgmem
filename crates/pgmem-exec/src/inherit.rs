@@ -13,6 +13,7 @@ use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, Inherited, O
 use pgmem_ir::{self as ir, AlterTableAction as A};
 use pgmem_storage::{RowId, Txn};
 use pgmem_types::{SqlError, SqlResult, Value, code};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// What CREATE TABLE ... INHERITS records besides the table itself.
@@ -1060,6 +1061,27 @@ fn add_column(txn: &mut Txn, s: &Step, column: &ir::ColumnDef, env: &SessionEnv,
         }
     }
     Ok(())
+}
+
+/// The columns of children and partitions that [`drop_column`] drops with column `name` of
+/// `table`, by position: each child's after its own children's.
+pub(crate) fn child_columns_dropped(cat: &Catalog, table: Oid, name: &str) -> Vec<(Oid, usize)> {
+    fn visit(cat: &Catalog, table: Oid, name: &str, parents: &mut BTreeMap<Oid, i16>, out: &mut Vec<(Oid, usize)>) {
+        let partitions = cat.partitions(table).into_iter().map(|(t, _)| t.oid);
+        for child in cat.inherit_children(table).into_iter().chain(partitions) {
+            let Some(slot) = cat.table_by_oid(child).and_then(|t| t.column_index(name)) else { continue };
+            let inh = cat.column_inheritance(child, slot);
+            let left = parents.entry(child).or_insert(inh.count);
+            *left -= 1;
+            if *left == 0 && !inh.local {
+                visit(cat, child, name, parents, out);
+                out.push((child, slot));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(cat, table, name, &mut BTreeMap::new(), &mut out);
+    out
 }
 
 /// Drops a child's copy of a dropped parent column when it inherited only that copy (Postgres'

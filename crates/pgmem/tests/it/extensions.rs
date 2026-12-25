@@ -420,3 +420,77 @@ fn create_extension_refuses_versions_it_cannot_install() {
     c.batch_execute("CREATE EXTENSION citext VERSION '1.6'").expect("a shipped version");
     assert_eq!(rows(&mut c, "SELECT version FROM pg_available_extension_versions WHERE name = 'citext' AND installed"), [["1.6"]]);
 }
+
+/// The columns of an extension's types go with their constraints, indexes, generated columns and
+/// the views over them, so the tables stay usable.
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_what_uses_its_columns() {
+    for drop in ["DROP SCHEMA ext CASCADE", "DROP EXTENSION citext CASCADE"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(
+            "CREATE SCHEMA ext; CREATE EXTENSION citext SCHEMA ext; SET search_path = public, ext;
+             CREATE TABLE u (k int, email citext CHECK (email <> ''), g text GENERATED ALWAYS AS (email::text) STORED);
+             CREATE INDEX u_email ON u (email); CREATE VIEW v AS SELECT email FROM u; CREATE VIEW w AS SELECT * FROM v;
+             CREATE MATERIALIZED VIEW mv AS SELECT k, email FROM u;
+             CREATE TABLE f (a citext PRIMARY KEY, z int); CREATE TABLE r (a citext REFERENCES f, z int);
+             CREATE TABLE p (a citext, id serial) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN ('x');
+             CREATE VIEW pv AS SELECT id FROM p",
+        )
+        .expect("setup");
+        c.batch_execute(drop).expect(drop);
+        c.batch_execute("INSERT INTO u (k) VALUES (1); INSERT INTO f (z) VALUES (1); INSERT INTO r (z) VALUES (2)").expect(drop);
+        assert_eq!(
+            rows(&mut c, "SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY relname COLLATE \"C\""),
+            [["f"], ["r"], ["u"]],
+            "{drop}"
+        );
+        assert_eq!(
+            rows(
+                &mut c,
+                "SELECT attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid IN ('f'::regclass, 'r'::regclass, 'u'::regclass)
+                 AND attnum > 0 AND NOT attisdropped ORDER BY 1"
+            ),
+            [["f", "z"], ["r", "z"], ["u", "k"]],
+            "{drop}"
+        );
+        assert_eq!(
+            rows(&mut c, "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('f'::regclass, 'r'::regclass, 'u'::regclass)"),
+            [["0"]]
+        );
+    }
+}
+
+/// DROP COLUMN takes the copies of the children and partitions that inherited it, and so the
+/// extension whose member reads one of those.
+#[test]
+fn dropping_a_parents_column_reaches_members_over_its_children() {
+    let cases = [
+        ("CREATE TABLE t (a int, b int); CREATE TABLE c () INHERITS (t)", true),
+        (
+            "CREATE TABLE t (a int, b int); CREATE TABLE c1 () INHERITS (t); CREATE TABLE c2 () INHERITS (t); CREATE TABLE c () INHERITS (c1, c2)",
+            true,
+        ),
+        ("CREATE TABLE t (a int, b int) PARTITION BY LIST (b); CREATE TABLE c PARTITION OF t FOR VALUES IN (1)", true),
+        // Its own definition of the column stays.
+        ("CREATE TABLE t (a int, b int); CREATE TABLE c (a int) INHERITS (t)", false),
+    ];
+    for (tables, reached) in cases {
+        let (_db, mut c) = setup();
+        c.batch_execute(&format!("CREATE EXTENSION hstore; {tables}; CREATE VIEW v AS SELECT a FROM c; ALTER EXTENSION hstore ADD VIEW v"))
+            .expect(tables);
+        if reached {
+            assert_eq!(
+                refused(&mut c, "ALTER TABLE t DROP COLUMN a"),
+                (
+                    "cannot drop desired object(s) because other objects depend on them".to_owned(),
+                    "extension hstore depends on column a of table c".to_owned()
+                ),
+                "{tables}"
+            );
+        }
+        c.batch_execute("ALTER TABLE t DROP COLUMN a CASCADE").expect(tables);
+        let left = if reached { "0" } else { "1" };
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"), [[left]], "{tables}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'v'"), [[left]], "{tables}");
+    }
+}
