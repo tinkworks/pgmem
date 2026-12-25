@@ -425,7 +425,8 @@ impl<'a> Multi<'a> {
         }
         Ok(match e {
             Expr::Binary { op, left, right } => {
-                let Some(op) = Op::parse(op) else { return Ok(Synth::Expr((e, neg))) };
+                // Another operator (`~`, `@>`) is in no partition operator class.
+                let Some(op) = Op::parse(op) else { return Ok(Synth::Nothing) };
                 let op = if neg { op.negated() } else { op };
                 let (i, other, op) = match (self.key_of(left), self.key_of(right)) {
                     (Some(i), _) => (i, right, op),

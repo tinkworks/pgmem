@@ -473,6 +473,9 @@ pub enum ExplainFormat {
 pub struct Explain {
     pub statement: Statement,
     pub analyze: bool,
+    pub verbose: bool,
+    /// `COSTS`, on by default.
+    pub costs: bool,
     pub format: ExplainFormat,
 }
 
