@@ -491,67 +491,81 @@ pub(crate) fn alter_table_action(
             if let Some(change) = change {
                 crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change);
             }
-            let updated = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("table vanished"))?;
-            let new_indexes: Vec<pgmem_catalog::Oid> =
-                updated.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect();
-            crate::partition::primary_key_not_nulls(txn, &table, &updated, action, recurse, env, state)?;
-            // Most actions on a partitioned table apply to its partitions too; foreign keys
-            // and key constraints even with ONLY.
-            if recurse || crate::partition::recurses_only(&table, action) {
-                let partitions: Vec<(pgmem_catalog::Oid, QualName, Arc<TableDef>, Vec<pgmem_catalog::Oid>)> = txn
-                    .catalog()
-                    .partitions(oid)
-                    .into_iter()
-                    .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
-                    .collect();
-                // From ADD CONSTRAINT, or an ADD COLUMN with REFERENCES.
-                let is_new = |c: &&pgmem_catalog::Constraint| table.constraints.iter().all(|o| o.oid != c.oid);
-                let new_fks: Vec<_> =
-                    updated.constraints.iter().filter(is_new).filter(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. })).collect();
-                let add_constraint = matches!(action, ir::AlterTableAction::AddConstraint(_));
-                for (part, p, part_def, before) in partitions {
-                    if add_constraint && let [con] = new_fks[..] {
-                        crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
-                        continue;
-                    }
-                    if add_constraint && crate::partition_index::adopt_new_index(txn.catalog_mut(), &updated, &new_indexes, part) {
-                        continue;
-                    }
-                    let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), &table, &part_def, action) else {
-                        continue;
-                    };
-                    alter_table_action(txn, &p, &child_action, true, env, state)?;
-                    for con in &new_fks {
-                        crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
-                    }
-                    if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action)
-                    {
-                        let name = txn.catalog().table_by_oid(oid).and_then(|t| {
-                            let col = t.column(column)?;
-                            Some(crate::inherit::not_null_name(t, col))
-                        });
-                        if let Some(name) = name {
-                            crate::partition::adopt_inherited_not_null_name(txn, part, column, &name)?;
-                        }
-                    }
-                    crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
-                }
-                if let ir::AlterTableAction::AddColumn { column, .. } = action {
-                    crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
-                }
-            }
-            // A partitioned table's new index is valid once every partition has one: not with ONLY.
-            if txn.catalog().is_partitioned(oid) {
-                for index in new_indexes {
-                    crate::partition_index::revalidate(txn.catalog_mut(), index);
-                }
-            }
+            alter_partitions(txn, &table, oid, action, recurse, env, state)?;
             for index in gone {
                 txn.catalog_mut().forget_index(index);
             }
             Ok(new_name)
         }
     }
+}
+
+/// Applies an ALTER TABLE action done on table `oid` (`table` before it) to its partitions, and
+/// links what they got to the parent's.
+fn alter_partitions(
+    txn: &mut Txn,
+    table: &TableDef,
+    oid: pgmem_catalog::Oid,
+    action: &ir::AlterTableAction,
+    recurse: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let updated = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("table vanished"))?;
+    let new_indexes: Vec<pgmem_catalog::Oid> =
+        updated.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect();
+    crate::partition::primary_key_not_nulls(txn, table, &updated, action, recurse, env, state)?;
+    // Most actions on a partitioned table apply to its partitions too; foreign keys
+    // and key constraints even with ONLY.
+    if recurse || crate::partition::recurses_only(table, action) {
+        let partitions: Vec<(pgmem_catalog::Oid, QualName, Arc<TableDef>, Vec<pgmem_catalog::Oid>)> = txn
+            .catalog()
+            .partitions(oid)
+            .into_iter()
+            .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
+            .collect();
+        // From ADD CONSTRAINT, or an ADD COLUMN with REFERENCES.
+        let is_new = |c: &&pgmem_catalog::Constraint| table.constraints.iter().all(|o| o.oid != c.oid);
+        let new_fks: Vec<_> =
+            updated.constraints.iter().filter(is_new).filter(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. })).collect();
+        let add_constraint = matches!(action, ir::AlterTableAction::AddConstraint(_));
+        for (part, p, part_def, before) in partitions {
+            if add_constraint && let [con] = new_fks[..] {
+                crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+                continue;
+            }
+            if add_constraint && crate::partition_index::adopt_new_index(txn.catalog_mut(), &updated, &new_indexes, part) {
+                continue;
+            }
+            let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), table, &part_def, action) else {
+                continue;
+            };
+            alter_table_action(txn, &p, &child_action, true, env, state)?;
+            for con in &new_fks {
+                crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+            }
+            if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action) {
+                let name = txn.catalog().table_by_oid(oid).and_then(|t| {
+                    let col = t.column(column)?;
+                    Some(crate::inherit::not_null_name(t, col))
+                });
+                if let Some(name) = name {
+                    crate::partition::adopt_inherited_not_null_name(txn, part, column, &name)?;
+                }
+            }
+            crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
+        }
+        if let ir::AlterTableAction::AddColumn { column, .. } = action {
+            crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
+        }
+    }
+    // A partitioned table's new index is valid once every partition has one: not with ONLY.
+    if txn.catalog().is_partitioned(oid) {
+        for index in new_indexes {
+            crate::partition_index::revalidate(txn.catalog_mut(), index);
+        }
+    }
+    Ok(())
 }
 
 /// ALTER INDEX [IF EXISTS] name RENAME TO new_name (a constraint's index renames the
