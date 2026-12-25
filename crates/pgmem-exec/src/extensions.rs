@@ -107,7 +107,7 @@ pub(crate) fn drop_extension(
             txn.catalog_mut().clear_extension_members(oid);
             let reported = state.notices.borrow().len();
             if let Some(users) = users {
-                crate::ext_alter::drop_users(&users.relations, &members, txn, env, state)?;
+                crate::ext_alter::drop_users(&users, name, &members, txn, env, state)?;
                 cascaded = users.reported;
             }
             crate::ext_alter::drop_members(members, cascade, txn, env, state)?;

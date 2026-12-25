@@ -460,6 +460,48 @@ fn an_extension_dropped_by_a_cascade_takes_what_uses_its_columns() {
     }
 }
 
+/// What calls a member function goes with the extension, so the tables stay usable.
+#[test]
+fn an_extension_dropped_by_a_cascade_takes_what_calls_its_functions() {
+    for drop in ["DROP SCHEMA ext CASCADE", "DROP EXTENSION hstore CASCADE"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(
+            "CREATE SCHEMA ext; CREATE EXTENSION hstore SCHEMA ext; CREATE SCHEMA app;
+             CREATE FUNCTION app.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+             CREATE FUNCTION app.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+             CREATE FUNCTION app.h(a int DEFAULT app.f()) RETURNS int LANGUAGE sql AS 'SELECT $1';
+             CREATE DOMAIN app.d AS int CHECK (app.g(VALUE) > 0);
+             CREATE TABLE app.u (k int, a int DEFAULT app.f(), b int CHECK (app.g(b) > 0), h int DEFAULT app.h(), n int DEFAULT 7,
+                                 g int GENERATED ALWAYS AS (app.g(k)) STORED, d app.d, CHECK (k > 0));
+             CREATE INDEX u_expr ON app.u (app.g(k)); CREATE INDEX u_pred ON app.u (k) WHERE app.g(k) > 0; CREATE INDEX u_plain ON app.u (k);
+             CREATE TABLE app.p (a int CHECK (app.g(a) > 0), b int DEFAULT app.f()); CREATE TABLE app.c () INHERITS (app.p);
+             CREATE TABLE app.q (a int CHECK (app.g(a) > 0)) PARTITION BY LIST (a); CREATE TABLE app.q1 PARTITION OF app.q DEFAULT;
+             CREATE INDEX q_expr ON app.q (app.g(a)); CREATE VIEW app.v AS SELECT app.f() AS x;
+             ALTER EXTENSION hstore ADD FUNCTION app.f(); ALTER EXTENSION hstore ADD FUNCTION app.g(int)",
+        )
+        .expect("setup");
+        c.batch_execute(drop).expect(drop);
+        c.batch_execute(
+            "INSERT INTO app.u (k, a, b, d) VALUES (1, 2, -1, -1); INSERT INTO app.p (a) VALUES (-1); INSERT INTO app.c (a) VALUES (-1);
+             INSERT INTO app.q VALUES (-1)",
+        )
+        .expect(drop);
+        assert_eq!(rows(&mut c, "SELECT k, a, b, h IS NULL, n, d FROM app.u"), [["1", "2", "-1", "t", "7", "-1"]], "{drop}");
+        assert_eq!(
+            rows(&mut c, "SELECT relname FROM pg_class WHERE relnamespace = 'app'::regnamespace ORDER BY relname COLLATE \"C\""),
+            [["c"], ["p"], ["q"], ["q1"], ["u"], ["u_plain"]],
+            "{drop}"
+        );
+        assert_eq!(
+            rows(&mut c, "SELECT count(*) FROM pg_attrdef WHERE adrelid IN ('app.u'::regclass, 'app.p'::regclass)"),
+            [["1"]],
+            "{drop}"
+        );
+        assert_eq!(rows(&mut c, "SELECT conname FROM pg_constraint WHERE connamespace = 'app'::regnamespace"), [["u_k_check"]], "{drop}");
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE pronamespace = 'app'::regnamespace"), [["0"]], "{drop}");
+    }
+}
+
 /// DROP COLUMN takes the copies of the children and partitions that inherited it, and so the
 /// extension whose member reads one of those.
 #[test]

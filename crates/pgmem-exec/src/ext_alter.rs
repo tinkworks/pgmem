@@ -2,7 +2,7 @@
 //! keep members from being dropped without their extension.
 
 use crate::bind::Binder;
-use crate::catalog_views::dropwalk::DropTarget;
+use crate::catalog_views::dropwalk::{DropTarget, ExtensionUsers};
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
 
@@ -515,17 +515,18 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
     }
 }
 
-/// `DROP EXTENSION ... CASCADE`: drops the relations and columns that use the extension (see
-/// `dropwalk::extension_users`), each with what reads it. Its `members` are left to [`drop_members`].
+/// `DROP EXTENSION ... CASCADE`: drops what uses the extension `name` (see
+/// `dropwalk::extension_users`). Its `members` are left to [`drop_members`].
 pub(crate) fn drop_users(
-    users: &[(Oid, Option<usize>)],
+    users: &ExtensionUsers,
+    name: &str,
     members: &[ExtMember],
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
     let mut sequences = Vec::new();
-    for &(oid, column) in users {
+    for &(oid, column) in &users.relations {
         if members.iter().any(|m| m.oid == oid) {
             continue;
         }
@@ -538,7 +539,7 @@ pub(crate) fn drop_users(
             }
             (Some(Relation::Table(_) | Relation::View(_)), None) => drop_member(&relation, true, txn, env, state)?,
             (Some(Relation::Sequence(_)), _) => sequences.push(relation),
-            // An index goes with its column or table.
+            // An index goes with its column or table, or below.
             _ => {}
         }
     }
@@ -546,7 +547,67 @@ pub(crate) fn drop_users(
     for s in sequences {
         drop_member(&s, true, txn, env, state)?;
     }
+    drop_callers(users, name, members, txn);
     Ok(())
+}
+
+/// Removes the defaults, constraints, indexes and functions among `users` that are still there:
+/// their expressions call a function that goes. Inherited and partition copies are users
+/// themselves, so each is removed on its own.
+fn drop_callers(users: &ExtensionUsers, extension: &str, members: &[ExtMember], txn: &mut Txn) {
+    let cat = txn.catalog_mut();
+    let tables: Vec<_> = cat.tables().cloned().collect();
+    for t in tables {
+        let defaults = || users.defaults.iter().filter(|(table, _)| *table == t.oid).map(|(_, slot)| *slot);
+        let constraints: Vec<Oid> = t.constraints.iter().map(|c| c.oid).filter(|o| users.constraints.contains(o)).collect();
+        let indexes: Vec<Oid> = t.indexes.iter().map(|i| i.oid).filter(|o| users.relations.contains(&(*o, None))).collect();
+        if defaults().next().is_none() && constraints.is_empty() && indexes.is_empty() {
+            continue;
+        }
+        let mut def = (*t).clone();
+        for slot in defaults() {
+            if let Some(c) = def.columns.get_mut(slot) {
+                c.default = None;
+            }
+        }
+        def.constraints.retain(|c| !constraints.contains(&c.oid));
+        def.indexes.retain(|i| !indexes.contains(&i.oid));
+        cat.replace_table(&t.qualified(), def);
+        for oid in constraints {
+            cat.set_constraint_inheritance(oid, pgmem_catalog::Inherited::default());
+            cat.drop_comments(oid);
+        }
+        for oid in indexes {
+            cat.forget_index(oid);
+            cat.drop_comments(oid);
+        }
+    }
+    let domains: Vec<_> = cat.types().cloned().collect();
+    for d in domains {
+        let mut def = (*d).clone();
+        let TypeDefKind::Domain { checks, .. } = &mut def.kind else { continue };
+        let gone: Vec<Oid> = checks.iter().map(|c| c.oid).filter(|o| users.constraints.contains(o)).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        checks.retain(|c| !gone.contains(&c.oid));
+        cat.replace_type(&QualName::new(&d.schema, &d.name), def);
+        for oid in gone {
+            cat.drop_comments(oid);
+        }
+    }
+    // A range type's constructors go with the type, and functions marked DEPENDS ON EXTENSION
+    // with the extension.
+    let functions: Vec<Oid> = cat
+        .functions()
+        .filter(|f| users.functions.contains(&f.oid) && !f.extensions.iter().any(|e| e == extension))
+        .map(|f| f.oid)
+        .filter(|o| cat.range_constructor(*o).is_none() && members.iter().all(|m| m.oid != *o))
+        .collect();
+    for oid in functions {
+        cat.drop_comments(oid);
+        cat.drop_function(oid);
+    }
 }
 
 /// DROP EXTENSION removes the extension's member objects with it.
@@ -591,6 +652,12 @@ fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, st
             (kind, ir::ObjectName(vec![rel.schema().to_owned(), rel.name().to_owned()]))
         }
         ExtMemberClass::Function => {
+            // What the dependency walk does not find: range types over the function, and defaults
+            // that reach it through the search path.
+            if cascade && let Some(f) = cat.function_by_oid(m.oid).cloned() {
+                let deps = crate::functions::FunctionDependents::of(cat, &f);
+                deps.drop(txn, &mut Vec::new(), env, state)?;
+            }
             txn.catalog_mut().drop_comments(m.oid);
             txn.catalog_mut().drop_function(m.oid);
             return Ok(());

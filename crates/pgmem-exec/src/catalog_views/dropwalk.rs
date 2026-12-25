@@ -3,7 +3,7 @@
 //! `findDependentObjects` walks `pg_depend`, and reported as `reportDependentObjects` does.
 
 use super::depend::{Addr, EXTENSION_CLASS_OID, PLPGSQL_EXTENSION_OID, TYPE_CLASS_OID, dependencies, describe_object};
-use super::model::{CLASS_CLASS_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID};
+use super::model::{ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID, attrdef_oid};
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, ExtMemberClass, Oid};
 
@@ -201,6 +201,11 @@ impl Walk {
 pub(crate) struct ExtensionUsers {
     /// Relations, or one column of them (by position, from 0), dependents first.
     pub relations: Vec<(Oid, Option<usize>)>,
+    /// Column defaults: the table and the column's position (from 0).
+    pub defaults: Vec<(Oid, usize)>,
+    /// Constraints of tables and domains.
+    pub constraints: Vec<Oid>,
+    pub functions: Vec<Oid>,
     /// The objects the cascade notice reports.
     pub reported: Vec<String>,
 }
@@ -215,7 +220,16 @@ pub(crate) fn extension_users(catalog: &Catalog, env: &SessionEnv, ext: Oid) -> 
         .filter(|f| f.addr.0 == CLASS_CLASS_OID && f.flags & SUBOBJECT == 0)
         .map(|f| (f.addr.1, usize::try_from(f.addr.2).ok().and_then(|a| a.checked_sub(1))))
         .collect();
-    ExtensionUsers { relations, reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect() }
+    let of_class = |class: Oid| -> Vec<Oid> { walk.found.iter().filter(|f| f.addr.0 == class).map(|f| f.addr.1).collect() };
+    let attrdefs = of_class(ATTRDEF_CLASS_OID);
+    let defaults = m
+        .tables()
+        .into_iter()
+        .flat_map(|t| t.live_columns().map(|(slot, _)| (t.oid, slot)))
+        .filter(|(table, slot)| attrdefs.contains(&attrdef_oid(*table, slot + 1)))
+        .collect();
+    let (constraints, functions) = (of_class(CONSTRAINT_CLASS_OID), of_class(PROC_CLASS_OID));
+    ExtensionUsers { relations, defaults, constraints, functions, reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect() }
 }
 
 /// What dropping `targets` takes along, when that includes an extension they do not name.
