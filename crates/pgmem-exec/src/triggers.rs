@@ -673,25 +673,14 @@ fn instead_of_triggers(
     event: Event,
     env: &crate::session::SessionEnv,
 ) -> Vec<(Arc<TriggerDef>, Arc<FunctionDef>)> {
-    let pseudo = view_table(txn, view);
+    let pseudo = view_table(view);
     load(txn, &pseudo, event, TriggerTiming::InsteadOf, true, None, env)
 }
 
-/// A view as a table definition (its columns typed by its query), for trigger calls.
-fn view_table(txn: &Txn, view: &pgmem_catalog::ViewDef) -> TableDef {
-    let catalog = txn.catalog().clone();
-    let binder = crate::bind::Binder::new(&catalog, &[]);
-    let top = crate::bind::Level::new(crate::bind::Scope::default());
-    let types: Vec<Type> = pgmem_types::context::with_search_path(&view.search_path, || {
-        binder.bind_query(&view.query, &crate::bind::Ctx::new(&top)).map(|b| b.columns.into_iter().map(|c| c.ty).collect())
-    })
-    .unwrap_or_default();
-    let columns = view
-        .columns
-        .iter()
-        .zip(types.into_iter().chain(std::iter::repeat(Type::Text)))
-        .map(|(n, t)| pgmem_catalog::ColumnDef::new(n.clone(), t))
-        .collect();
+/// A view as a table definition, for trigger calls.
+fn view_table(view: &pgmem_catalog::ViewDef) -> TableDef {
+    let columns =
+        view.columns.iter().zip(&view.column_types).map(|(n, (t, _))| pgmem_catalog::ColumnDef::new(n.clone(), t.clone())).collect();
     TableDef {
         oid: view.oid,
         schema: view.schema.clone(),
@@ -740,7 +729,7 @@ pub(crate) fn instead_of(
     if trigs.is_empty() {
         return Ok(None);
     }
-    let table = view_table(txn, &view);
+    let table = view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
     let binder = crate::bind::Binder::new(&catalog, &[]);

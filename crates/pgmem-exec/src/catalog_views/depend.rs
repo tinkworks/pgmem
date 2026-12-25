@@ -830,8 +830,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&v.schema));
         d.rowtype(v.oid);
         d.rule(catalog, v.oid, query_refs(catalog, &v.query, &v.search_path, &v.columns_seen), &v.constants);
-        let atts = pgmem_types::context::with_search_path(&v.search_path, || m.view_atts(v));
-        for a in atts {
+        for a in m.view_atts(v) {
             d.column_type(v.oid, attnum(a.attnum - 1), type_oid(catalog, &a.ty));
         }
     }

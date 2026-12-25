@@ -302,6 +302,7 @@ pub fn bind_create_table(
             let (ty, typmod) = resolve_type_name(catalog, &c.ty)?;
             let mut col = ColumnDef::new(c.name.clone(), ty);
             col.typmod = typmod;
+            col.ndims = c.ty.attndims();
             col
         };
         let mut saw_null = false;
@@ -963,10 +964,13 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
+    let column_type = |c: &crate::plan::OutCol| (if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() }, c.typmod);
+    let column_types = bound.columns.iter().map(column_type).collect();
     let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
-    let def = ViewDef { oid: 0, schema, name, columns, query, constants, search_path, columns_seen, check_option, reloptions };
+    let def =
+        ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }
@@ -1579,6 +1583,7 @@ pub fn bind_alter_table(
             convert_column_default(b, &mut def.columns[slot], &t)?;
             def.columns[slot].ty = t;
             def.columns[slot].typmod = typmod;
+            def.columns[slot].ndims = ty.attndims();
             def.columns[slot].collation = collation;
             // The column takes the new type's storage and compression defaults.
             def.columns[slot].storage = None;

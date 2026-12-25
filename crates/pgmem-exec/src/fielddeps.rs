@@ -36,6 +36,17 @@ impl FieldUser {
         }
     }
 
+    /// The DETAIL lines for the object, which depends on `on`: a view's own dependents follow it,
+    /// except those in `seen`, which gets the ones listed here.
+    pub(crate) fn lines(&self, cat: &Catalog, on: &str, seen: &mut Vec<Oid>) -> Vec<String> {
+        match self {
+            FieldUser::View { oid, .. } => {
+                crate::readers::lines(cat, &crate::readers::unseen(crate::readers::of_view(cat, *oid, on), seen), &[])
+            }
+            _ => vec![format!("{} depends on {on}", self.describe())],
+        }
+    }
+
     /// Creation order, the order the dependencies were recorded in.
     fn order(&self) -> Oid {
         match self {
@@ -109,22 +120,26 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
 }
 
 /// Drops one of the objects `users` found (`DROP ... CASCADE` of it); returns the descriptions
-/// of the further objects that went with it.
+/// of what went: the object and its own dependents.
 pub(crate) fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
-    let mut also = Vec::new();
+    let mut dropped = Vec::new();
+    if !matches!(user, FieldUser::View { .. }) {
+        dropped.push(user.describe());
+    }
     match user {
         FieldUser::Check { table, name, .. } => {
             let action = ir::AlterTableAction::DropConstraint { name, if_exists: true, cascade: true };
             crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
         }
         FieldUser::Generated { table, column, .. } => {
-            also.extend(crate::column_drop::cascade(txn, &table, &column, &[])?);
+            dropped.extend(crate::column_drop::cascade(txn, &table, &column, &[], &[], env, state)?);
             let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
             crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
         }
         FieldUser::Index { table, name, .. } => {
             let d = ir::Drop {
                 concurrently: false,
+                arrays: Vec::new(),
                 object_type: ir::ObjectType::Index,
                 names: vec![ir::ObjectName(vec![table.schema, name])],
                 if_exists: true,
@@ -132,14 +147,9 @@ pub(crate) fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state:
             };
             crate::ddl::drop_objects(&d, txn, env, state)?;
         }
-        FieldUser::View { view, oid } => {
-            // Views over the view go with it.
-            let others = crate::deps::dependent_views_transitive(txn.catalog(), oid);
-            for v in others {
-                also.push(format!("view {}", v.name));
-                txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));
-            }
-            txn.catalog_mut().drop_view(&view);
+        FieldUser::View { oid, .. } => {
+            let readers = crate::readers::of_view(txn.catalog(), oid, "");
+            crate::readers::drop_all(txn, &readers, &[], &mut dropped, env, state)?;
         }
         FieldUser::DomainCheck { domain, oid, .. } => {
             if let Some(t) = txn.catalog().type_by_name(&domain.schema, &domain.name).cloned() {
@@ -152,7 +162,7 @@ pub(crate) fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state:
             }
         }
     }
-    Ok(also)
+    Ok(dropped)
 }
 
 /// Keeps the expressions reading attribute `from` of composite type `ty` pointing at it

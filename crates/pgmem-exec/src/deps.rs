@@ -1,7 +1,7 @@
 //! What depends on a relation (Postgres' `pg_depend` for the cases pgmem models): views on
 //! the relations they read, column defaults on the sequences they draw from.
 
-use pgmem_catalog::{Catalog, Oid, QualName, SequenceDef, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, Oid, QualName, TableDef, ViewDef};
 use pgmem_ir as ir;
 use std::sync::Arc;
 
@@ -26,38 +26,6 @@ pub fn reading_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
 pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
     let depends = |v: &ViewDef| v.constants.contains(&oid) || view_reads(catalog, v).contains(&oid);
     catalog.views().filter(|v| v.oid != oid && depends(v)).cloned().collect()
-}
-
-/// Every view depending on `oid`, directly or through other views (dependents first in
-/// drop order: the deepest last).
-pub fn dependent_views_transitive(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
-    let mut out: Vec<Arc<ViewDef>> = Vec::new();
-    let mut frontier = vec![oid];
-    while let Some(o) = frontier.pop() {
-        for v in dependent_views(catalog, o) {
-            if !out.iter().any(|x| x.oid == v.oid) {
-                frontier.push(v.oid);
-                out.push(v);
-            }
-        }
-    }
-    out
-}
-
-/// The views depending on the sequences `seqs`, which go with their owner, each with the DETAIL
-/// line that says so; those in `known` are left out.
-pub fn owned_sequence_views(catalog: &Catalog, seqs: &[Arc<SequenceDef>], known: &[Arc<ViewDef>]) -> Vec<(Arc<ViewDef>, String)> {
-    let mut out: Vec<(Arc<ViewDef>, String)> = Vec::new();
-    for s in seqs {
-        for v in dependent_views_transitive(catalog, s.oid) {
-            if !known.iter().chain(out.iter().map(|(v, _)| v)).any(|k| k.oid == v.oid) {
-                let on = crate::ddl::display_name(catalog, &QualName::new(&s.schema, &s.name));
-                let line = format!("view {} depends on sequence {on}", v.name);
-                out.push((v, line));
-            }
-        }
-    }
-    out
 }
 
 /// Views reading the column in `slot` of relation `oid` directly (a `*` reads every

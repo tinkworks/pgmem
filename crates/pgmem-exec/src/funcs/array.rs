@@ -170,13 +170,6 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "string_to_array" if n == 2 || n == 3 => {
             resolved(super::lenient("string_to_array", string_to_array), vec![Type::Text; n], Type::array_of(Type::Text))
         }
-        "__pgmem_array_set" | "__pgmem_array_set_slice" if n >= 4 => {
-            let a = arr_type(&args[0]).ok_or_else(err)?;
-            let v = if name == "__pgmem_array_set" { elem_of(&a) } else { a.clone() };
-            let mut t = vec![a.clone(), v, Type::Text];
-            t.extend(std::iter::repeat_n(Type::Int4, n - 3));
-            resolved(super::lenient("array_set", array_set), t, a)
-        }
         "unnest" | "generate_series" | "generate_subscripts" => Err(SqlError::feature_not_supported(format!(
             "{name}() must be used in FROM (set-returning functions in the select list are not supported by pgmem yet)"
         ))),
@@ -855,35 +848,23 @@ fn unused_err() -> SqlError {
     SqlError::internal("unused")
 }
 
-/// Subscripted assignment (`arr[i] = v`, `arr[lo:hi] = sub`): args are the array, the new
-/// value, the subscript kinds (`i` index / `r` range) and their bounds.
-fn array_set(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let flags: Vec<char> = a[2].as_str().unwrap_or("").chars().collect();
-    let mut bounds = a[3..].iter();
-    let mut subs: Vec<(Option<i64>, Option<i64>, bool)> = Vec::new();
-    for f in &flags {
-        let lo = bounds.next().and_then(Value::as_i64);
-        if *f == 'r' {
-            let hi = bounds.next().and_then(Value::as_i64);
-            subs.push((lo, hi, true));
-        } else {
-            if lo.is_none() {
-                return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null"));
-            }
-            subs.push((lo, None, false));
-        }
-    }
-    let base = match &a[0] {
+/// One subscript of an assignment target: its bounds (the index alone for `[i]`) and whether it
+/// is a range.
+type StoreSubscript = (Option<i64>, Option<i64>, bool);
+
+/// Subscripted assignment (`arr[i] = v`, `arr[lo:hi] = sub`): the new array.
+pub(crate) fn store(old: &Value, subs: &[StoreSubscript], new: Value) -> SqlResult<Value> {
+    let base = match old {
         Value::Null => Vec::new(),
         v => items(v).to_vec(),
     };
     let out_of_range = || SqlError::new(code::ARRAY_SUBSCRIPT_ERROR, "array subscript out of range");
-    if flags.iter().all(|f| *f == 'i') {
-        return Ok(Value::Array(set_element(base, &subs, a[1].clone(), &out_of_range)?));
+    if subs.iter().all(|(_, _, range)| !range) {
+        return Ok(Value::Array(set_element(base, subs, new, &out_of_range)?));
     }
     // Slice assignment: replace the addressed block with the source's elements in order.
-    let source: Vec<Value> = match &a[1] {
-        Value::Null => return Ok(a[0].clone()),
+    let source: Vec<Value> = match &new {
+        Value::Null => return Ok(old.clone()),
         v => flat(v),
     };
     let mut src = source.into_iter();
@@ -893,7 +874,7 @@ fn array_set(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     }
     fn assign(
         items: &mut Vec<Value>,
-        subs: &[(Option<i64>, Option<i64>, bool)],
+        subs: &[StoreSubscript],
         src: &mut std::vec::IntoIter<Value>,
         err: &dyn Fn() -> SqlError,
     ) -> SqlResult<()> {
@@ -926,18 +907,13 @@ fn array_set(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         Ok(())
     }
     let mut out = base;
-    assign(&mut out, &subs, &mut src, &out_of_range)?;
+    assign(&mut out, subs, &mut src, &out_of_range)?;
     Ok(Value::Array(out))
 }
 
 /// `arr[i]...[k] = v`: a one-dimensional array grows to `i` (NULL-padded); a multidimensional
 /// one must already have the element.
-fn set_element(
-    mut items: Vec<Value>,
-    subs: &[(Option<i64>, Option<i64>, bool)],
-    v: Value,
-    err: &dyn Fn() -> SqlError,
-) -> SqlResult<Vec<Value>> {
+fn set_element(mut items: Vec<Value>, subs: &[StoreSubscript], v: Value, err: &dyn Fn() -> SqlError) -> SqlResult<Vec<Value>> {
     let Some(((Some(i), _, _), rest)) = subs.split_first() else { return Err(err()) };
     if *i < 1 {
         return Err(SqlError::feature_not_supported("array lower bounds other than 1 are not supported by pgmem"));

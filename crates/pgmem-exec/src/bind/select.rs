@@ -244,6 +244,42 @@ impl Binder<'_> {
         Ok(self.bind_select_locking(s, order_by, &[], None, ctx)?.0)
     }
 
+    /// The GROUP BY keys of a query with these select-list expressions and output columns, and `scope`
+    /// from its FROM.
+    fn bind_group_by(&self, group_by: &[ir::Expr], exprs: &[Expr], columns: &[OutCol], scope: &Scope, sctx: &Ctx) -> SqlResult<Vec<Expr>> {
+        let gctx = sctx.with_clause(Clause::GroupBy);
+        let mut group = Vec::new();
+        for g in group_by {
+            let e = match ordinal(g) {
+                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
+                Some(n) => {
+                    return Err(super::at_expr_in_clause(
+                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
+                        "GROUP BY",
+                        g,
+                    ));
+                }
+                // A bare name that isn't an input column names an output column, before the columns of outer queries.
+                None if let Some(i) = bare_name(g)
+                    .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
+                    .and_then(|n| columns.iter().position(|c| c.name == n)) =>
+                {
+                    exprs[i].clone()
+                }
+                None => self.bind_expr(g, &gctx)?.0,
+            };
+            // An enclosing query's aggregate is a constant here.
+            if contains_agg(&e) && !only_outer_aggs(&e) {
+                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
+            }
+            if contains_window(&e) {
+                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
+            }
+            group.push(e);
+        }
+        Ok(group)
+    }
+
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
     /// `(tableoid, ctid)` follow the visible columns (their number is returned).
     fn bind_select_locking(
@@ -369,46 +405,7 @@ impl Binder<'_> {
             }
         }
         // GROUP BY
-        let gctx = sctx.with_clause(Clause::GroupBy);
-        let mut group = Vec::new();
-        for g in &s.group_by {
-            let e = match ordinal(g) {
-                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
-                Some(n) => {
-                    return Err(super::at_expr_in_clause(
-                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
-                        "GROUP BY",
-                        g,
-                    ));
-                }
-                // An output column comes before the columns of outer queries.
-                None if let Some(i) = bare_name(g)
-                    .filter(|n| !level.scope.cols.iter().any(|c| c.name == *n))
-                    .and_then(|n| columns.iter().position(|c| c.name == n)) =>
-                {
-                    exprs[i].clone()
-                }
-                None => match self.bind_expr(g, &gctx) {
-                    Ok((e, _)) => e,
-                    // A bare name that isn't an input column may name an output column.
-                    Err(err) if err.code == code::UNDEFINED_COLUMN => {
-                        match bare_name(g).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(i) => exprs[i].clone(),
-                            None => return Err(err),
-                        }
-                    }
-                    Err(err) => return Err(err),
-                },
-            };
-            // An enclosing query's aggregate is a constant here.
-            if contains_agg(&e) && !only_outer_aggs(&e) {
-                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
-            }
-            if contains_window(&e) {
-                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
-            }
-            group.push(e);
-        }
+        let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
         let having = s.having.as_ref().map(|h| self.bind_predicate(h, "HAVING", &sctx.with_clause(Clause::Having))).transpose()?;
         // ORDER BY (bound against the input scope, or naming output columns).
@@ -1154,7 +1151,7 @@ impl Binder<'_> {
                 let mut fields = Vec::new();
                 for (n, t) in defs.columns.iter().zip(&defs.column_types) {
                     let (ty, typmod) = super::resolve_type_name(self.catalog, t)?;
-                    fields.push(pgmem_types::usertype::Field { name: n.clone(), ty, typmod, collation: None });
+                    fields.push(pgmem_types::usertype::Field { name: n.clone(), ty, typmod, collation: None, ndims: 0 });
                 }
                 if kind == RecordFn::JsonTable {
                     // (ctx, path, vars, spec, on_error) + the descriptor.
@@ -1815,9 +1812,11 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             Expr::Row { fields: fields.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, types, type_oid }
         }
         Expr::Field { expr, idx } => Expr::Field { expr: b(expr, f)?, idx },
-        Expr::FieldStore { expr, idx, value, type_oid, width } => {
-            Expr::FieldStore { expr: b(expr, f)?, idx, value: b(value, f)?, type_oid, width }
-        }
+        Expr::Store { expr, steps, value } => Expr::Store {
+            expr: b(expr, f)?,
+            steps: steps.into_iter().map(|s| s.try_map(f)).collect::<SqlResult<_>>()?,
+            value: b(value, f)?,
+        },
         Expr::CoerceToDomain(mut d) => {
             d.expr = f(d.expr)?;
             Expr::CoerceToDomain(d)

@@ -22,12 +22,10 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
     let existing = txn.catalog().view(&def.schema, &def.name).cloned();
     match existing {
         Some(old) if cv.or_replace => {
-            let old_types = view_column_types(binder, &old)?;
-            let new_bound = bind_query_types(binder, &cv.query)?;
             if def.columns.len() < old.columns.len() {
                 return Err(SqlError::new(code::INVALID_TABLE_DEFINITION, "cannot drop columns from view"));
             }
-            for (i, (old_name, old_ty)) in old.columns.iter().zip(&old_types).enumerate() {
+            for (i, (old_name, (old_ty, _))) in old.columns.iter().zip(&old.column_types).enumerate() {
                 if def.columns[i] != *old_name {
                     return Err(SqlError::new(
                         code::INVALID_TABLE_DEFINITION,
@@ -35,7 +33,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
                     )
                     .with_hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead."));
                 }
-                if let Some(new_ty) = new_bound.get(i)
+                if let Some((new_ty, _)) = def.column_types.get(i)
                     && new_ty != old_ty
                 {
                     return Err(SqlError::new(
@@ -45,20 +43,20 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
                 }
             }
             def.oid = old.oid;
+            let row_type = crate::catalog_views::rowtype_oid_of(def.oid);
+            let added = def.column_types.iter().skip(old.columns.len());
+            if added.clone().any(|(ty, _)| crate::rowtype_deps::contains_rowtype(txn.catalog(), ty, row_type)) {
+                return Err(crate::rowtype_deps::self_member(&def.name));
+            }
+            // Stored values of the view's row type get a NULL for each new column.
+            for _ in added {
+                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append);
+            }
         }
         _ => def.oid = txn.catalog_mut().alloc_oid(),
     }
     txn.catalog_mut().create_view(def, cv.or_replace)?;
     Ok(tag("CREATE VIEW"))
-}
-
-fn bind_query_types(binder: &Binder, q: &ir::Query) -> SqlResult<Vec<pgmem_types::Type>> {
-    let top = Level::new(Scope::default());
-    Ok(binder.bind_query(q, &Ctx::new(&top))?.columns.into_iter().map(|c| c.ty).collect())
-}
-
-fn view_column_types(binder: &Binder, v: &pgmem_catalog::ViewDef) -> SqlResult<Vec<pgmem_types::Type>> {
-    pgmem_types::context::with_search_path(&v.search_path, || bind_query_types(binder, &v.query))
 }
 
 /// The columns a CREATE TABLE AS / materialized view gets from its query: named by `names`
@@ -273,6 +271,7 @@ pub(crate) fn rename_view(
             def.name = new_name.to_owned();
             crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_view(&QualName::new(&v.schema, &v.name), def);
+            crate::typeddl::rewrite_type_refs(txn, &v.schema, &v.name, &v.schema, new_name);
             Ok(tag(what))
         }
         Some(Relation::Table(t)) if materialized && t.matview.is_some() => {

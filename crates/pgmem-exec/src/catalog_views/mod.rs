@@ -16,6 +16,7 @@ mod model;
 mod pg_catalog;
 mod policies;
 pub mod routines;
+mod rowtypes;
 
 use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
@@ -35,6 +36,7 @@ pub use pg_catalog::{
     type_storage,
 };
 pub(crate) use pg_catalog::{index_collations, index_opclasses};
+pub use rowtypes::system_row_types;
 
 pub struct VirtualTable {
     pub columns: Vec<(String, Type)>,

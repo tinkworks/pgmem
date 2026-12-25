@@ -20,6 +20,7 @@ mod merge;
 mod partitions;
 mod policies;
 mod roles;
+pub use arraynames::default_array_name;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
@@ -74,6 +75,9 @@ pub struct ColumnDef {
     pub storage: Option<char>,
     /// `SET COMPRESSION` (`attcompression`: `p`glz or `l`z4); None is the default (empty).
     pub compression: Option<char>,
+    /// The array dimensions the column was declared with (`attndims`): 2 for `int[][]`, 0 for
+    /// `_int4` and for a column that got its type from elsewhere (a parent, a query, LIKE).
+    pub ndims: i16,
 }
 
 impl ColumnDef {
@@ -96,6 +100,7 @@ impl ColumnDef {
             stattarget: None,
             storage: None,
             compression: None,
+            ndims: 0,
         }
     }
 }
@@ -406,6 +411,9 @@ pub struct ViewDef {
     pub name: String,
     /// Output column names (from the column list or the query's select list).
     pub columns: Vec<String>,
+    /// The type and typmod of each output column, fixed when the view is created (they are
+    /// the fields of its row type).
+    pub column_types: Vec<(Type, i32)>,
     /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
     pub query: pgmem_ir::Query,
     /// The user objects those constants name: the view depends on them.

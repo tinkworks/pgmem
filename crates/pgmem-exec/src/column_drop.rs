@@ -3,8 +3,10 @@
 //! inheritance children and partitions lose with it, and CASCADE drops the dependents too. One
 //! error or notice covers the whole drop.
 
+use crate::catalog_views::rowtype_oid_of;
 use crate::ddl::{cascade_notice, dependents_error, display_name, drop_fk};
-use crate::session::Notice;
+use crate::eval::StatementState;
+use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, Constraint, ConstraintKind, Oid, PartitionKeyPart, QualName, TableDef};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
@@ -23,43 +25,113 @@ pub(crate) fn prepare(
     name: &str,
     recurse: bool,
     cascade: bool,
-    notices: &mut Vec<Notice>,
+    env: &SessionEnv,
+    state: &StatementState,
 ) -> SqlResult<()> {
-    let mut dropped = Dropped { cat: txn.catalog(), checked: true, recurse, parents: HashMap::new(), columns: Vec::new() };
+    let cat = txn.catalog();
+    let mut dropped = Dropped { cat, checked: true, recurse, parents: HashMap::new(), columns: Vec::new() };
     dropped.add(table.oid, name)?;
     let columns = dropped.columns;
-    let found = Walk::run(txn.catalog(), &columns);
-    let cat = txn.catalog();
-    let reported: Vec<&Target> = found.iter().rev().filter(|t| t.reported(cat, &columns, &found)).collect();
-    if !cascade && !reported.is_empty() {
-        let lines: Vec<String> = reported.iter().map(|t| format!("{} depends on {}", t.node.describe(cat), t.on)).collect();
-        return Err(match columns.as_slice() {
-            [_] => dependents_error("column", &format!("{name} of table {}", display_name(cat, &table.qualified())), lines.join("\n")),
-            _ => SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop desired object(s) because other objects depend on them")
-                .with_detail(lines.join("\n"))
-                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."),
-        });
+    let found = Walk::run(cat, &columns, &[]);
+    if !cascade {
+        let lines = found_lines(cat, &found, &columns, &[]);
+        return match columns.as_slice() {
+            _ if lines.is_empty() => Ok(()),
+            [_] => Err(dependents_error("column", &format!("{name} of table {}", display_name(cat, &table.qualified())), lines.join("\n"))),
+            _ => Err(SqlError::new(
+                code::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop desired object(s) because other objects depend on them",
+            )
+            .with_detail(lines.join("\n"))
+            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")),
+        };
     }
-    let members: Vec<String> = reported.iter().map(|t| t.node.describe(cat)).collect();
+    let members = drop_found(txn, &found, &columns, &[], env, state)?;
     if !members.is_empty() {
-        notices.push(cascade_notice(&members));
+        state.notices.borrow_mut().push(cascade_notice(&members));
     }
-    found.iter().for_each(|t| t.node.drop(txn));
     Ok(())
 }
 
 /// Before the CASCADE of another DROP takes column `name` of `table`: drops what depends on it and
-/// returns the descriptions. `going` are the columns the same DROP takes anyway.
-pub(crate) fn cascade(txn: &mut Txn, table: &QualName, name: &str, going: &[Column]) -> SqlResult<Vec<String>> {
-    let Some(oid) = txn.catalog().table_q(table).map(|t| t.oid) else { return Ok(Vec::new()) };
-    let mut dropped = Dropped { cat: txn.catalog(), checked: false, recurse: true, parents: HashMap::new(), columns: Vec::new() };
-    dropped.add(oid, name)?;
-    let mut columns = dropped.columns;
-    let found = Walk::run(txn.catalog(), &columns);
-    columns.extend(going);
+/// returns the descriptions. `going` are the columns the same DROP takes anyway, `dropping` the
+/// relations and types it names.
+pub(crate) fn cascade(
+    txn: &mut Txn,
+    table: &QualName,
+    name: &str,
+    going: &[Column],
+    dropping: &[QualName],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
     let cat = txn.catalog();
-    let members = found.iter().rev().filter(|t| t.reported(cat, &columns, &found)).map(|t| t.node.describe(cat)).collect();
-    found.iter().for_each(|t| t.node.drop(txn));
+    let Some(oid) = cat.table_q(table).map(|t| t.oid) else { return Ok(Vec::new()) };
+    let (found, columns) = of_column(cat, oid, name, going, dropping);
+    drop_found(txn, &found, &columns, dropping, env, state)
+}
+
+/// The DETAIL lines for what [`cascade`] would drop, and the views among it.
+pub(crate) fn lines(cat: &Catalog, table: Oid, name: &str, going: &[Column], dropping: &[QualName]) -> (Vec<String>, Vec<QualName>) {
+    let (found, columns) = of_column(cat, table, name, going, dropping);
+    (found_lines(cat, &found, &columns, dropping), listed(cat, &found, &[]))
+}
+
+/// What depends on column `name` of `table` and its children's copies, and the columns that go.
+fn of_column(cat: &Catalog, table: Oid, name: &str, going: &[Column], dropping: &[QualName]) -> (Vec<Target>, Vec<Column>) {
+    let mut dropped = Dropped { cat, checked: false, recurse: true, parents: HashMap::new(), columns: Vec::new() };
+    // Unchecked, it refuses nothing.
+    let _ = dropped.add(table, name);
+    let mut columns = dropped.columns;
+    let found = Walk::run(cat, &columns, dropping);
+    columns.extend(going);
+    (found, columns)
+}
+
+/// `dropping` and the views in `found`: the users of a row type that are part of these are not
+/// listed on their own.
+fn listed(cat: &Catalog, found: &[Target], dropping: &[QualName]) -> Vec<QualName> {
+    dropping.iter().cloned().chain(found.iter().filter_map(|t| t.node.view(cat))).collect()
+}
+
+/// The DETAIL lines for `found`, each view followed by the users of its row type.
+fn found_lines(cat: &Catalog, found: &[Target], columns: &[Column], dropping: &[QualName]) -> Vec<String> {
+    let listed = listed(cat, found, dropping);
+    let mut lines = Vec::new();
+    for t in found.iter().rev().filter(|t| t.reported(cat, columns, found)) {
+        lines.push(format!("{} depends on {}", t.node.describe(cat), t.on));
+        if let (Node::View(oid) | Node::MatView(oid), Some(name)) = (t.node, t.node.view(cat)) {
+            lines.extend(crate::rowtype_deps::drop_lines(cat, oid, &name.name, &listed));
+        }
+    }
+    lines
+}
+
+/// Drops `found` and the users of the views' row types; returns the descriptions.
+fn drop_found(
+    txn: &mut Txn,
+    found: &[Target],
+    columns: &[Column],
+    dropping: &[QualName],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
+    let cat = txn.catalog();
+    let listed = listed(cat, found, dropping);
+    let shown: Vec<(Node, Option<String>)> =
+        found.iter().rev().map(|t| (t.node, t.reported(cat, columns, found).then(|| t.node.describe(cat)))).collect();
+    let mut members = Vec::new();
+    for (node, description) in shown {
+        // The users of a row type may have taken it along.
+        if !node.exists(txn.catalog()) {
+            continue;
+        }
+        members.extend(description);
+        node.drop(txn);
+        if let Node::View(oid) | Node::MatView(oid) = node {
+            crate::typeddl::drop_dependents(txn, rowtype_oid_of(oid), &listed, &mut members, env, state)?;
+        }
+    }
     Ok(members)
 }
 
@@ -152,13 +224,16 @@ struct Target {
 struct Walk<'a> {
     cat: &'a Catalog,
     columns: &'a [Column],
+    /// Relations the same statement drops itself.
+    dropping: &'a [QualName],
     found: Vec<Target>,
 }
 
 impl Walk<'_> {
-    /// Everything depending on `columns`, each object after its own dependents.
-    fn run(cat: &Catalog, columns: &[Column]) -> Vec<Target> {
-        let mut walk = Walk { cat, columns, found: Vec::new() };
+    /// Everything depending on `columns` that is not part of `dropping`, each object after its own
+    /// dependents.
+    fn run(cat: &Catalog, columns: &[Column], dropping: &[QualName]) -> Vec<Target> {
+        let mut walk = Walk { cat, columns, dropping, found: Vec::new() };
         for c in columns {
             walk.dependents(Node::Column(*c));
         }
@@ -170,7 +245,10 @@ impl Walk<'_> {
         let mut direct = node.dependents(self.cat);
         direct.sort_by_key(|n| std::cmp::Reverse(n.order()));
         for n in direct {
-            if matches!(n, Node::Column(c) if self.columns.contains(&c)) || self.found.iter().any(|t| t.node == n) {
+            if matches!(n, Node::Column(c) if self.columns.contains(&c))
+                || self.found.iter().any(|t| t.node == n)
+                || n.relation(self.cat).is_some_and(|r| self.dropping.contains(&r))
+            {
                 continue;
             }
             self.dependents(n);
@@ -233,6 +311,40 @@ impl Node {
         }
     }
 
+    /// The view or materialized view it is.
+    fn view(self, cat: &Catalog) -> Option<QualName> {
+        match self {
+            Node::View(oid) => cat.views().find(|v| v.oid == oid).map(|v| QualName::new(&v.schema, &v.name)),
+            Node::MatView(oid) => cat.table_by_oid(oid).map(|t| t.qualified()),
+            _ => None,
+        }
+    }
+
+    /// The relation it is or belongs to.
+    fn relation(self, cat: &Catalog) -> Option<QualName> {
+        let table = match self {
+            Node::View(_) | Node::MatView(_) => return self.view(cat),
+            Node::Column((table, _)) | Node::Default((table, _)) | Node::ForeignKey { table, .. } => table,
+            Node::Policy(oid) => cat.policies().find(|p| p.oid == oid)?.table,
+            Node::Trigger(oid) => cat.triggers().find(|t| t.oid == oid)?.table,
+            Node::Sequence(_) | Node::Index(_) => return None,
+        };
+        cat.table_by_oid(table).map(|t| t.qualified())
+    }
+
+    fn exists(self, cat: &Catalog) -> bool {
+        let column = |(table, slot): Column| cat.table_by_oid(table).and_then(|t| t.columns.get(slot)).filter(|c| !c.dropped);
+        match self {
+            Node::Column(c) => column(c).is_some(),
+            Node::Default(c) => column(c).is_some_and(|c| c.default.is_some()),
+            Node::Sequence(_) | Node::Index(_) => true,
+            Node::View(_) | Node::MatView(_) => self.view(cat).is_some(),
+            Node::Policy(oid) => cat.policies().any(|p| p.oid == oid),
+            Node::Trigger(oid) => cat.triggers().any(|t| t.oid == oid),
+            Node::ForeignKey { table, oid } => foreign_key(cat, table, oid).is_some(),
+        }
+    }
+
     /// The object as DROP names it.
     fn describe(self, cat: &Catalog) -> String {
         let shown = |q: Option<QualName>| q.map(|q| display_name(cat, &q)).unwrap_or_default();
@@ -248,7 +360,7 @@ impl Node {
                 format!("sequence {}", shown(cat.sequences().find(|s| s.oid == oid).map(|s| QualName::new(&s.schema, &s.name))))
             }
             Node::Index(oid) => format!("index {}", shown(cat.index_by_oid(oid).map(|(t, i)| QualName::new(&t.schema, &i.name)))),
-            Node::View(oid) => format!("view {}", shown(cat.views().find(|v| v.oid == oid).map(|v| QualName::new(&v.schema, &v.name)))),
+            Node::View(_) => format!("view {}", shown(self.view(cat))),
             Node::MatView(oid) => format!("materialized view {}", table(oid)),
             Node::Policy(oid) => {
                 cat.policies().find(|p| p.oid == oid).map(|p| format!("policy {} on table {}", p.name, table(p.table))).unwrap_or_default()
@@ -303,13 +415,12 @@ impl Node {
                 }
             }
             Node::View(oid) => {
-                let view = txn.catalog().views().find(|v| v.oid == oid).map(|v| QualName::new(&v.schema, &v.name));
-                if let Some(name) = view {
+                if let Some(name) = Node::View(oid).view(txn.catalog()) {
                     txn.catalog_mut().drop_view(&name);
                 }
             }
             Node::MatView(oid) => {
-                if let Some(name) = txn.catalog().table_by_oid(oid).map(|t| t.qualified()) {
+                if let Some(name) = Node::MatView(oid).view(txn.catalog()) {
                     txn.catalog_mut().drop_table(&name);
                 }
             }
