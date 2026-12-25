@@ -113,12 +113,139 @@ fn names_relation(before: &[&Token]) -> bool {
                         | Keyword::INTO
                         | Keyword::UPDATE
                         | Keyword::ONLY
+                        | Keyword::OF
                         | Keyword::TABLE
                 )
         }
         [.., Token::RParen] => true,
         _ => false,
     }
+}
+
+/// What a word of a statement stands for, where that is not up to the variables in scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Anything: a variable, if there is one of that name.
+    Value,
+    /// Always a name: a column of an `INSERT` list, a `SET` target, a `USING` column, a `WITH`
+    /// query, a column alias.
+    Name,
+    /// A column of `ON CONFLICT (...)`, which Postgres resolves like a column in an expression.
+    Inferred,
+}
+
+/// The [`Position`] of each of `toks` (a statement without its whitespace).
+fn positions(toks: &[&Token]) -> Vec<Position> {
+    let keyword = |k: usize| if let Some(Token::Word(w)) = toks.get(k) { Some(w.keyword) } else { None };
+    let is = |k: usize, t: &Token| toks.get(k).is_some_and(|x| *x == t);
+    let word = |k: usize| matches!(toks.get(k), Some(Token::Word(_)));
+    let subquery = |open: usize| {
+        is(open + 1, &Token::LParen)
+            || matches!(keyword(open + 1), Some(Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE))
+    };
+    // The end of the parentheses opened at `open`, and the first word of each of its elements.
+    let elements = |open: usize| {
+        let (mut depth, mut first) = (0usize, Vec::new());
+        for k in open..toks.len() {
+            match toks[k] {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return (k, first);
+            }
+            if depth == 1 && (k == open || is(k, &Token::Comma)) && word(k + 1) {
+                first.push(k + 1);
+            }
+        }
+        (toks.len(), first)
+    };
+    // Whether the query of a WITH query starts after `AS` at `k`.
+    let with_query = |k: usize| {
+        let mut k = k + 1;
+        while matches!(keyword(k), Some(Keyword::NOT | Keyword::MATERIALIZED)) {
+            k += 1;
+        }
+        is(k, &Token::LParen)
+            && (subquery(k) || matches!(keyword(k + 1), Some(Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE)))
+    };
+    let mut out = vec![Position::Value; toks.len()];
+    let mut depth = 0usize;
+    // The depth of the SET clause the walk is in, and whether a target comes next.
+    let mut set: Option<usize> = None;
+    let mut target = false;
+    for k in 0..toks.len() {
+        let mut names: Vec<usize> = Vec::new();
+        match toks[k] {
+            Token::LParen | Token::LBracket => {
+                if std::mem::take(&mut target) {
+                    names = elements(k).1;
+                }
+                depth += 1;
+            }
+            Token::RParen | Token::RBracket => {
+                depth = depth.saturating_sub(1);
+                set = set.filter(|d| *d <= depth);
+            }
+            Token::Comma => target = set == Some(depth),
+            Token::Word(w) => {
+                if std::mem::take(&mut target) {
+                    names.push(k);
+                }
+                match w.keyword {
+                    Keyword::CASE => depth += 1,
+                    Keyword::END => depth = depth.saturating_sub(1),
+                    Keyword::SET => (set, target) = (Some(depth), true),
+                    Keyword::FROM if k > 0 && keyword(k - 1) == Some(Keyword::DISTINCT) => {}
+                    Keyword::FROM | Keyword::WHERE | Keyword::RETURNING | Keyword::WHEN if set == Some(depth) => set = None,
+                    Keyword::INSERT => {
+                        // `INSERT INTO a.b AS c (...)`, or MERGE's `INSERT (...)`.
+                        let mut open = k + 1;
+                        if keyword(open) == Some(Keyword::INTO) {
+                            open += 2;
+                            while is(open, &Token::Period) {
+                                open += 2;
+                            }
+                            if keyword(open) == Some(Keyword::AS) {
+                                open += 2;
+                            }
+                        }
+                        if is(open, &Token::LParen) && !subquery(open) {
+                            names = elements(open).1;
+                        }
+                    }
+                    Keyword::CONFLICT if is(k + 1, &Token::LParen) => {
+                        for e in elements(k + 1).1 {
+                            if !is(e + 1, &Token::LParen) && !is(e + 1, &Token::Period) {
+                                out[e] = Position::Inferred;
+                            }
+                        }
+                    }
+                    Keyword::USING if is(k + 1, &Token::LParen) => {
+                        let (end, columns) = elements(k + 1);
+                        if (k + 2..end).all(|i| word(i) || is(i, &Token::Comma)) && !subquery(k + 1) {
+                            names = columns;
+                        }
+                    }
+                    // `AS t(a, b)`.
+                    Keyword::AS if word(k + 1) && is(k + 2, &Token::LParen) => names = elements(k + 2).1,
+                    // `WITH q AS (...)`, `WITH q(a, b) AS (...)`.
+                    _ if keyword(k + 1) == Some(Keyword::AS) && with_query(k + 1) => names.push(k),
+                    _ if is(k + 1, &Token::LParen) => {
+                        let (end, columns) = elements(k + 1);
+                        if keyword(end + 1) == Some(Keyword::AS) && with_query(end + 1) {
+                            names = columns;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        names.into_iter().for_each(|n| out[n] = Position::Name);
+    }
+    out
 }
 
 /// Whether `r.*` between `before` and `after` stands for the row's fields, one by one
@@ -176,6 +303,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     fn substitute(&self, text: &str) -> SqlResult<(String, Vec<Type>, Vec<Value>)> {
         let toks = tokens(text)?;
         let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
+        let positions = positions(&sig.iter().map(|&i| &toks[i]).collect::<Vec<_>>());
         let mut out = String::new();
         let mut types: Vec<Type> = Vec::new();
         let mut values: Vec<Value> = Vec::new();
@@ -220,6 +348,11 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 Token::Word(w) if !prev_dot && next(1) != Some(&Token::LParen) => {
                     let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
                     match self.var(&name) {
+                        Some(_) if positions[k] == Position::Name => out.push_str(&token_sql(&toks[i])),
+                        Some(_) if positions[k] == Position::Inferred => {
+                            return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{name}\" is ambiguous"))
+                                .with_detail("It could refer to either a PL/pgSQL variable or a table column."));
+                        }
                         // `row.*`.
                         Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) && next(2) == Some(&Token::Mul) => {
                             if expands_to_fields(&before(), next(3)) {

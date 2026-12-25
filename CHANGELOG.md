@@ -20,11 +20,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Row-level security follow-ups (#243):
   - `INSERT ... ON CONFLICT DO UPDATE` and `MERGE` work on tables with active policies; they were refused with 0A000. A conflicting row that the `UPDATE` or `SELECT` policies hide is an error (`new row violates row-level security policy (USING expression) ...`). `MERGE` sees the rows the `SELECT` policies show, and updating or deleting one the action's policies hide is an error (`target row violates ...`).
   - A row stored in a partition is checked after that partition's `BEFORE` triggers, also when an `UPDATE` moves it there. `RETURNING` and `ON CONFLICT` subqueries of an `INSERT` into a partitioned table apply policies too.
-  - The role a policy applies to (inside a view, its owner) needs the privileges for the tables and functions only the policy names.
+  - The role a policy applies to (inside a view, its owner) needs the privileges for the tables only the policy names; `EXECUTE` on its functions is checked for the current user.
   - Policies block `DROP FUNCTION` of a function they call, and dropping or changing the type of a column of another table they read; `CASCADE` drops them, with the notice, and `DROP SCHEMA` lists them. `pg_depend`, `pg_describe_object` and `pg_identify_object` know them.
   - Policy expressions follow renamed columns, tables, views and functions everywhere, subqueries included, and `pg_policies` shows the new names. Names added later no longer change what a policy means.
 - `ON CONFLICT ON CONSTRAINT` needs `SELECT` on the constraint's columns, as listing the columns does.
 - PL/pgSQL reads row variables as a whole (#243): `to_jsonb(NEW)`, `RETURN COALESCE(NEW, OLD)`, `OLD.* IS DISTINCT FROM NEW.*`, `VALUES (NEW.*)`. `NEW` is NULL in a `DELETE` trigger and `OLD` in an `INSERT` trigger. They failed with `column "new" does not exist`.
+- A PL/pgSQL variable no longer replaces a column of the same name in an `INSERT` column list, a `SET` target, `USING (...)`, or a `WITH` query's or alias's column list; it was a syntax error. In `ON CONFLICT (...)` it is 42702 `column reference "..." is ambiguous`, as in PostgreSQL (#243).
 - `CALL` returns a row with the `OUT` and `INOUT` arguments, takes an argument for each `OUT` parameter and accepts `$n` parameters (#243). In PL/pgSQL it assigns them to the variables passed.
 - `row IS NULL` and `row IS NOT NULL` look at every field of the row; `IS NOT NULL` was true for a row with a NULL field.
 - `DROP FUNCTION ... CASCADE` and `DROP COLUMN ... CASCADE` report everything that goes along in one notice.

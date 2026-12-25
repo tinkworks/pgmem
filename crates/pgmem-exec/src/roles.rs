@@ -1081,8 +1081,8 @@ pub(crate) fn check_statement(
         bound?;
         column_checks(catalog, env, &role, &columns, &binder.column_use())?;
     }
-    // What the policies use, as the role they apply to: relations first, then functions, after
-    // the statement's own.
+    // What the policies use, after the statement's own: relations as the role they apply to
+    // (inside a view, its owner), functions as the current role, whoever owns the view.
     let policies = binder.policy_uses();
     for p in &policies {
         p.expr.in_context(|| {
@@ -1093,10 +1093,8 @@ pub(crate) fn check_statement(
     }
     if !superuser {
         check_function_use(&binder, catalog, env)?;
-    }
-    for p in &policies {
-        for def in p.functions.iter().filter_map(|oid| catalog.function_by_oid(*oid)) {
-            if !has_privilege(catalog, env, &p.role, &GrantObject::Function(def.oid), 'X') {
+        for def in policies.iter().flat_map(|p| &p.functions).filter_map(|oid| catalog.function_by_oid(*oid)) {
+            if !has_privilege(catalog, env, &role, &GrantObject::Function(def.oid), 'X') {
                 return Err(permission_denied("function", &def.name));
             }
         }

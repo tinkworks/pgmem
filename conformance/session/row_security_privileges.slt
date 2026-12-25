@@ -700,3 +700,100 @@ DROP TABLE t,a,z,z2,b
 
 statement ok
 DROP ROLE conf_rlsp_a, conf_rlsp_o
+
+# inside a view the owner needs the privileges for the tables, the current role EXECUTE on the functions
+statement ok
+CREATE ROLE conf_rlsp_a
+
+statement ok
+CREATE ROLE conf_rlsp_o
+
+statement ok
+CREATE TABLE t (id int)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+GRANT SELECT ON t TO conf_rlsp_o
+
+statement ok
+CREATE FUNCTION fx(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN true; END'
+
+statement ok
+REVOKE EXECUTE ON FUNCTION fx FROM PUBLIC
+
+statement ok
+CREATE POLICY p ON t USING (fx(id))
+
+statement ok
+CREATE VIEW vw AS SELECT * FROM t
+
+statement ok
+ALTER VIEW vw OWNER TO conf_rlsp_o
+
+statement ok
+GRANT SELECT ON vw TO conf_rlsp_a
+
+query
+SELECT * FROM vw
+----
+id:int4
+1
+
+statement ok
+GRANT EXECUTE ON FUNCTION fx TO conf_rlsp_a
+
+statement ok
+SET ROLE conf_rlsp_a
+
+query
+SELECT * FROM vw
+----
+id:int4
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+REVOKE EXECUTE ON FUNCTION fx FROM conf_rlsp_a
+
+statement ok
+GRANT EXECUTE ON FUNCTION fx TO conf_rlsp_o
+
+statement ok
+SET ROLE conf_rlsp_a
+
+statement error 42501 permission denied for function fx
+SELECT * FROM vw
+
+statement ok
+RESET ROLE
+
+statement ok
+SET ROLE conf_rlsp_o
+
+query
+SELECT * FROM vw
+----
+id:int4
+1
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP VIEW vw
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP FUNCTION fx
+
+statement ok
+DROP ROLE conf_rlsp_a, conf_rlsp_o

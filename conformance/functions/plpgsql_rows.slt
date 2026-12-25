@@ -142,3 +142,189 @@ DROP TABLE t, cp, lg
 
 statement ok
 DROP FUNCTION f
+
+# a word that can only be a column or query name is left alone, whatever variables there are
+statement ok
+CREATE TABLE wa (old int, new int, r int)
+
+statement ok
+CREATE TABLE cu (new int UNIQUE, r int)
+
+statement ok
+CREATE TABLE src (id int)
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER a AFTER INSERT ON src FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa(old, new) VALUES (1, NEW.id); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa AS w (old, new) SELECT 2, NEW.id; UPDATE wa SET new = NEW.id + 1; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+2 | 43 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa VALUES (1, 2, 3); UPDATE wa SET r = CASE WHEN NEW.id IS DISTINCT FROM 1 THEN (ARRAY[5, NEW.id])[2] END, new = NEW.id, old = NEW.id - 1; UPDATE wa SET (r, new) = (NEW.id + 1, 8) WHERE NEW.id = 42; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+41 | 8 | 43
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 6 AS a INTO r; INSERT INTO wa(old, r) VALUES (1, r.a); UPDATE wa SET r = r.a + 1; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | NULL | 7
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN MERGE INTO wa USING (SELECT NEW.id AS i) s ON wa.old = s.i WHEN MATCHED THEN UPDATE SET new = 77 WHEN NOT MATCHED THEN INSERT (old, new) VALUES (s.i, NEW.id); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+42 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT ON CONSTRAINT cu_new_key DO UPDATE SET new = NEW.id, r = 5; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa VALUES (1, 42); INSERT INTO wa SELECT 7, wa.new FROM wa JOIN cu USING (new); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | 42 | NULL
+7 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa(old, new, r) WITH new AS (SELECT 3 AS q), w(old, r) AS (SELECT 4, 5) SELECT w.old, q, w.r FROM new, w; INSERT INTO wa(old, new) SELECT x.old, x.new FROM (VALUES (5, 6)) AS x(old, new); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+4 | 3 | 5
+5 | 6 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r int := 9; BEGIN PERFORM 1 FROM wa new FOR UPDATE OF new; INSERT INTO wa(r) VALUES (r); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+NULL | NULL | 9
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa SELECT x.old, NEW.id FROM json_to_record(json_build_object('old', NEW.id)) AS x(old int); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+42 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+# a column of ON CONFLICT (...) is resolved like one in an expression
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT (new) DO NOTHING; RETURN NULL; END $$
+
+statement error 42702 column reference "new" is ambiguous
+INSERT INTO src VALUES (42)
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT (r) DO NOTHING; RETURN NULL; END $$
+
+statement error 42702 column reference "r" is ambiguous
+INSERT INTO src VALUES (42)
+
+statement ok
+DROP TABLE wa, cu, src
+
+statement ok
+DROP FUNCTION f

@@ -61,7 +61,7 @@ pub struct RlsCheck {
 }
 
 /// A policy expression a statement applies, and what it uses: the role it applies to needs the
-/// privileges for that, as for what the statement itself uses.
+/// privileges for the relations, and the current role EXECUTE on the functions.
 #[derive(Clone, Debug)]
 pub(crate) struct PolicyUse {
     pub role: String,
