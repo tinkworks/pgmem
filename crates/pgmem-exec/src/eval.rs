@@ -60,6 +60,8 @@ pub struct Moves {
     pub horizon: pgmem_storage::RowId,
     /// The partitioned table the UPDATE names: moved rows are routed from it.
     pub root: Arc<TableDef>,
+    /// Whose policies check the moved rows (None: nobody's).
+    pub rls: Option<crate::rls::RlsUser>,
     /// The name RETURNING knows it by.
     pub alias: Rc<str>,
     /// The UPDATE's RETURNING list, bound over `root`.
@@ -94,6 +96,8 @@ pub struct MovedRow {
     /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
     /// scan order, moved or not).
     pub pos: usize,
+    /// The UPDATE reads its target's columns: SELECT policies check the row too.
+    pub reads: bool,
     /// How many rows scanned before it stay in the partition.
     pub stayed: usize,
 }
