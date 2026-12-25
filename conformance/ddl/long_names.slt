@@ -160,3 +160,29 @@ SELECT stxname FROM pg_statistic_ext
 stxname:name
 ssssssssssssssssssssssssssssssssssssssssssssssssssssss_a_b_stat
 sssssssssssssssssssssssssssssssssssssssssssssssssssss_a_b_stat1
+
+# The columns of an index: a repeated name is cut to make room for its number.
+statement ok
+CREATE TABLE ix (a int, ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc int, dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd int, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeéé" int)
+
+statement ok
+CREATE INDEX ON ix (ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc, ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc)
+
+statement ok
+CREATE INDEX ON ix (dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd, dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd, dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd)
+
+statement ok
+CREATE INDEX ON ix (a, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeéé") INCLUDE ("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeéé")
+
+query
+SELECT c.relname, a.attnum, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relkind = 'i' AND c.relname LIKE 'ix\_%' ORDER BY 1, 2
+----
+relname:name | attnum:int2 | attname:name
+ix_a_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_idx | 1 | a
+ix_a_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_idx | 2 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeéé
+ix_a_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_idx | 3 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeé1
+ix_cccccccccccccccccccccccccccccccccccccccccccccccccccccccc_idx | 1 | ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+ix_cccccccccccccccccccccccccccccccccccccccccccccccccccccccc_idx | 2 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc1
+ix_dddddddddddddddddddddddddddddddddddddddddddddddddddddddd_idx | 1 | dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+ix_dddddddddddddddddddddddddddddddddddddddddddddddddddddddd_idx | 2 | dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd1
+ix_dddddddddddddddddddddddddddddddddddddddddddddddddddddddd_idx | 3 | dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd2
