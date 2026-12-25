@@ -1304,8 +1304,8 @@ impl Txn {
         // Before the state is locked: a session that holds the row locks reads the state.
         let mut replaced = lineage::Replaced::new();
         for (oid, ch) in self.changes.iter().filter(|(_, ch)| !ch.truncated && !ch.inserted.is_empty()) {
-            let kept = db.locks.kept_keys(self.id, *oid, ch.deleted.iter().copied());
-            replaced.extend(kept.into_iter().filter(|(_, new)| ch.inserted.contains_key(new)).map(|(old, new)| ((*oid, old), new)));
+            let kept = db.locks.kept_keys(self.id, *oid, ch.deleted.iter().copied(), |id| ch.inserted.contains_key(&id));
+            replaced.extend(kept.into_iter().map(|(old, new)| ((*oid, old), new)));
         }
         // Apply in place when no snapshot shares the committed state (the usual case), so a
         // commit costs O(its changes), not O(the database).
@@ -1412,13 +1412,14 @@ impl Txn {
     ///
     /// FOR KEY SHARE only keeps the row's key, so updates that didn't change it are not in its
     /// way, also when they are committed: version `id` is locked, by a lock on the latest one
-    /// (Postgres' `heap_lock_updated_tuple` locks them all).
+    /// (Postgres' `heap_lock_updated_tuple` locks them all). That waits only for a conflicting lock,
+    /// so such a request doesn't count as one that follows the row.
     fn lock_version(&self, table: Oid, id: RowId, mode: locks::RowLockMode, wait: LockWait, follow: bool) -> SqlResult<Locked> {
         let mut at = id;
         // `at` is the same row with the same key.
         let mut kept = true;
         loop {
-            let req = locks::RowRequest { owner: self.id, pid: self.pid, row: (table, at), mode, follows: at != id };
+            let req = locks::RowRequest { owner: self.id, pid: self.pid, row: (table, at), mode, follows: !kept };
             // Not self_modified(): it takes a version newer than the snapshot for this transaction's own.
             let is_current = || self.row_is_current(table, at);
             match self.db.locks.acquire_row(&req, wait, &self.wait, &self.db.waits, is_current)? {

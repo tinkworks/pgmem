@@ -764,7 +764,15 @@ impl LockTable {
     /// Of the row versions `ids`, those `owner` replaced without changing their keys, with the
     /// last version it made. As in Postgres (`HEAP_KEYS_UPDATED`) the lock it held says so: an
     /// UPDATE that changes a key takes FOR UPDATE, and after that lock any UPDATE counts as one.
-    pub fn kept_keys(&self, owner: u64, table: Oid, ids: impl Iterator<Item = RowId>) -> Vec<(RowId, RowId)> {
+    /// `remains` says which versions the transaction leaves behind: an update of one of those was
+    /// undone (ROLLBACK TO), though `replaced` still has it.
+    pub fn kept_keys(
+        &self,
+        owner: u64,
+        table: Oid,
+        ids: impl Iterator<Item = RowId>,
+        remains: impl Fn(RowId) -> bool,
+    ) -> Vec<(RowId, RowId)> {
         let st = guard(&self.rows);
         let next = |at: RowId| {
             let new = st.replaced.get(&(table, at)).filter(|(updater, _)| *updater == owner).map(|(_, new)| *new)?;
@@ -773,7 +781,8 @@ impl LockTable {
         };
         let kept = |id: RowId| {
             let (mut last, mut kept) = next(id)?;
-            while let Some((new, same_key)) = next(last) {
+            while !remains(last) {
+                let (new, same_key) = next(last)?;
                 (last, kept) = (new, kept && same_key);
             }
             kept.then_some((id, last))

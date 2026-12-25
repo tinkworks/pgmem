@@ -1153,3 +1153,66 @@ fn key_share_waits_for_a_key_change_after_a_committed_update() {
         w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
     }
 }
+
+/// The latest version is reached through a committed update, and an open one replaces it in turn:
+/// neither changes the key, so nothing is in the way (`heap_lock_updated_tuple`).
+#[test]
+fn key_share_does_not_wait_for_a_second_open_update_that_keeps_the_key() {
+    for lock in ["FOR KEY SHARE", "FOR KEY SHARE NOWAIT", "FOR KEY SHARE SKIP LOCKED"] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = '5s'; SELECT count(*) FROM item")
+            .expect("snapshot");
+        a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+        a.batch_execute("BEGIN; UPDATE item SET n = 11 WHERE id = 1").expect("open update");
+        assert_eq!(ints(&mut b, &format!("SELECT n FROM item WHERE id = 1 {lock}")), [1], "{lock}");
+        a.batch_execute("COMMIT").expect("COMMIT");
+        // The lock is on the version that was not committed yet, too.
+        let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+        w.assert_waiting(&db);
+        b.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome(), Ok(vec![11]), "{lock}");
+        w.join();
+    }
+}
+
+/// The same at READ COMMITTED: the statement's snapshot is from before both updates, because it
+/// waited at another row.
+#[test]
+fn a_key_share_scan_that_waited_does_not_wait_for_an_open_update_that_keeps_the_key() {
+    let (db, mut x) = setup();
+    item_table(&mut x);
+    x.batch_execute("BEGIN; SELECT 1 FROM item WHERE id = 1 FOR UPDATE").expect("X");
+    let mut b = db.connect();
+    b.batch_execute("SET lock_timeout = '5s'").expect("SET");
+    let w = spawn(b, "SELECT n FROM item FOR KEY SHARE");
+    w.assert_waiting(&db);
+    let mut c = db.connect();
+    c.batch_execute("UPDATE item SET n = 21 WHERE id = 2").expect("update");
+    c.batch_execute("BEGIN; UPDATE item SET n = 22 WHERE id = 2").expect("open update");
+    x.batch_execute("COMMIT").expect("COMMIT");
+    assert_eq!(w.outcome(), Ok(vec![1, 2]));
+    w.join();
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
+/// ROLLBACK TO undoes an update of a version the transaction made: the one before it is the
+/// latest, whether or not the undone one changed the key.
+#[test]
+fn key_share_locks_a_row_whose_later_update_was_rolled_back_to_a_savepoint() {
+    for undone in ["UPDATE item SET n = 11 WHERE id = 1", "UPDATE item SET id = 3 WHERE id = 1", "DELETE FROM item WHERE id = 1"] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+        a.batch_execute(&format!("BEGIN; UPDATE item SET n = 10 WHERE id = 1; SAVEPOINT s; {undone}; ROLLBACK TO s; COMMIT"))
+            .expect(undone);
+        assert_eq!(ints(&mut b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE"), [1], "{undone}");
+        let w = spawn(db.connect(), "DELETE FROM item WHERE id = 1 RETURNING n");
+        w.assert_waiting(&db);
+        b.batch_execute("COMMIT").expect("COMMIT");
+        assert_eq!(w.outcome(), Ok(vec![10]), "{undone}");
+        w.join();
+    }
+}
