@@ -21,6 +21,8 @@ pub mod numeric;
 pub mod range;
 pub mod stack;
 pub mod text;
+pub mod tsquery;
+pub mod tsvector;
 pub mod usertype;
 mod value;
 pub mod zone;
@@ -58,6 +60,9 @@ pub enum Type {
     Jsonb,
     /// `jsonpath`: an SQL/JSON path expression, kept in its canonical text form.
     JsonPath,
+    /// `tsvector` and `tsquery`: a searchable document and a full-text search query.
+    TsVector,
+    TsQuery,
     /// `aclitem`: an entry of an access control list, kept in its canonical text form.
     AclItem,
     /// `character varying`: text with an optional length limit (the typmod).
@@ -187,6 +192,8 @@ impl Type {
             Type::Uuid => 2950,
             Type::Jsonb => 3802,
             Type::JsonPath => 4072,
+            Type::TsVector => 3614,
+            Type::TsQuery => 3615,
             Type::AclItem => 1033,
             Type::Varchar => 1043,
             Type::Bpchar => 1042,
@@ -241,6 +248,8 @@ impl Type {
                 Type::Uuid => 2951,
                 Type::Jsonb => 3807,
                 Type::JsonPath => 4073,
+                Type::TsVector => 3643,
+                Type::TsQuery => 3645,
                 Type::AclItem => 1034,
                 Type::Varchar => 1015,
                 Type::Bpchar => 1014,
@@ -324,6 +333,8 @@ impl Type {
             2950 => Some(Type::Uuid),
             3802 => Some(Type::Jsonb),
             4072 => Some(Type::JsonPath),
+            3614 => Some(Type::TsVector),
+            3615 => Some(Type::TsQuery),
             1033 => Some(Type::AclItem),
             705 => Some(Type::Unknown),
             usertype::RECORD_OID => Some(Type::Record),
@@ -390,6 +401,8 @@ impl Type {
             2951 => Type::Uuid,
             3807 => Type::Jsonb,
             4073 => Type::JsonPath,
+            3643 => Type::TsVector,
+            3645 => Type::TsQuery,
             1034 => Type::AclItem,
             usertype::RECORD_ARRAY_OID => Type::Record,
             1561 => Type::Bit,
@@ -430,6 +443,8 @@ impl Type {
             | Type::Bytea
             | Type::Jsonb
             | Type::JsonPath
+            | Type::TsVector
+            | Type::TsQuery
             | Type::Array(_)
             | Type::Range(_)
             | Type::Multirange(_)
@@ -473,6 +488,8 @@ impl Type {
             Type::Interval => "interval",
             Type::Jsonb => "jsonb",
             Type::JsonPath => "jsonpath",
+            Type::TsVector => "tsvector",
+            Type::TsQuery => "tsquery",
             Type::AclItem => "aclitem",
             Type::Varchar => "character varying",
             Type::Bpchar => "character",
@@ -524,6 +541,8 @@ impl Type {
             Type::Interval => "interval".into(),
             Type::Jsonb => "jsonb".into(),
             Type::JsonPath => "jsonpath".into(),
+            Type::TsVector => "tsvector".into(),
+            Type::TsQuery => "tsquery".into(),
             Type::AclItem => "aclitem".into(),
             Type::Varchar => "varchar".into(),
             Type::Bpchar => "bpchar".into(),
@@ -621,6 +640,8 @@ impl Type {
             "interval" => Type::Interval,
             "jsonb" => Type::Jsonb,
             "jsonpath" => Type::JsonPath,
+            "tsvector" => Type::TsVector,
+            "tsquery" => Type::TsQuery,
             "aclitem" => Type::AclItem,
             "unknown" => Type::Unknown,
             "bit" => Type::Bit,
@@ -700,6 +721,7 @@ impl Type {
             Type::MacAddr | Type::MacAddr8 => 'U',
             Type::Domain(_) => self.base().category(),
             Type::Bytea | Type::Uuid | Type::Jsonb | Type::JsonPath | Type::AclItem | Type::Tid | Type::Xid | Type::Cid => 'U',
+            Type::TsVector | Type::TsQuery => 'U',
         }
     }
 }
@@ -775,6 +797,10 @@ mod tests {
             Type::Timestamptz,
             Type::Interval,
             Type::Jsonb,
+            Type::TsVector,
+            Type::TsQuery,
+            Type::array_of(Type::TsVector),
+            Type::array_of(Type::TsQuery),
             Type::Varchar,
             Type::Bpchar,
             Type::Name,
