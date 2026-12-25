@@ -672,6 +672,15 @@ pub(crate) fn alter(
             return Ok(current.clone());
         }
     }
+    if matches!(action, A::AddColumn { .. }) && txn.catalog().partition_of(table.oid).is_some() {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot add column to a partition"));
+    }
+    if let A::AlterConstraint { name, .. } = action {
+        crate::partition_fk::check_alter(txn.catalog(), &table, name)?;
+        if only && !txn.catalog().partitions(table.oid).is_empty() {
+            return Err(table_def_error("constraint must be altered in child tables too").with_hint("Do not specify the ONLY keyword."));
+        }
+    }
     if let A::AddColumn { column, .. } = action
         && !only
         && column.constraints.iter().any(|c| matches!(c.kind, ir::ColumnConstraintKind::Identity { .. }))
@@ -685,11 +694,29 @@ pub(crate) fn alter(
         // Skipped with its NOTICE, for the children too.
         return crate::ddl::alter_table_action(txn, current, action, false, env, state);
     }
+    if only
+        && let A::AddConstraint(ir::TableConstraint { kind: ir::TableConstraintKind::ForeignKey { references, .. }, .. }) = action
+        && txn.catalog().is_partitioned(table.oid)
+    {
+        let target = txn.catalog().lookup_table(&references.table)?;
+        return Err(SqlError::new(
+            code::WRONG_OBJECT_TYPE,
+            format!("cannot use ONLY for foreign key on partitioned table \"{}\" referencing relation \"{}\"", table.name, target.name),
+        ));
+    }
     let has_children = !txn.catalog().inherit_children(table.oid).is_empty() || !txn.catalog().partitions(table.oid).is_empty();
     if only && has_children && matches!(action, A::DropExpression { .. }) {
         return Err(SqlError::feature_not_supported("ALTER TABLE / DROP EXPRESSION must be applied to child tables too"));
     }
     check_inherited(txn.catalog(), &table, action)?;
+    if let A::DropColumn { name, .. } = action
+        && only
+        && table.column_index(name).is_some()
+        && !txn.catalog().partitions(table.oid).is_empty()
+    {
+        return Err(table_def_error("cannot drop column from only the partitioned table when partitions exist")
+            .with_hint("Do not specify the ONLY keyword."));
+    }
     if only {
         if let A::ValidateConstraint { name } = action {
             if validate_only_needs_children(txn.catalog(), &table, name) {
@@ -705,10 +732,19 @@ pub(crate) fn alter(
                 let b = Binder::new(&snapshot, &[]);
                 crate::bind::bind_alter_table(&b, &table, action, false, state)?;
             }
-            check_only(action)?;
+            // Only CHECK and NOT NULL constraints have the same name on the children.
+            if !matches!(action, A::RenameConstraint { old, .. } if !renames_children(txn.catalog(), &table, old)) {
+                check_only(action)?;
+            }
         }
     }
     alter_tree(txn, current, action, !only, env, state)
+}
+
+/// Whether renaming constraint `name` renames its copies on the children too.
+fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
+    inheritable_checks(catalog, table).any(|c| c.name == name)
+        || table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && not_null_name(table, c) == name)
 }
 
 /// Whether `ALTER TABLE ONLY ... VALIDATE CONSTRAINT` would skip inherited CHECK or NOT NULL
@@ -793,7 +829,9 @@ fn check_inherited(catalog: &Catalog, table: &TableDef, action: &A) -> SqlResult
     match action {
         A::DropColumn { name, .. } if inherited_col(name) => Err(table_def_error(format!("cannot drop inherited column \"{name}\""))),
         A::RenameColumn { old, .. } if inherited_col(old) => Err(table_def_error(format!("cannot rename inherited column \"{old}\""))),
-        A::AlterType { column, .. } if inherited_col(column) => Err(table_def_error(format!("cannot alter inherited column \"{column}\""))),
+        A::AlterType { column, .. } if inherited_col(column) => {
+            Err(table_def_error(format!("cannot alter inherited column \"{column}\"")).about(pgmem_types::ErrorRef::Target(column.clone())))
+        }
         A::DropExpression { column, .. } if inherited_col(column) => {
             Err(table_def_error("cannot drop generation expression from inherited column"))
         }
@@ -1298,10 +1336,23 @@ fn check_compatible(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> S
         }
         check_generated_match(c, p)?;
     }
-    for pc in inheritable_checks(catalog, parent) {
+    check_inheritable_checks(catalog, child, parent)
+}
+
+/// `MergeConstraintsIntoExisting`: the child must already have the parent's inheritable CHECK
+/// constraints, with the same names and expressions.
+pub(crate) fn check_inheritable_checks(catalog: &Catalog, child: &TableDef, parent: &TableDef) -> SqlResult<()> {
+    let same = |c: &Constraint, pc: &Constraint| {
+        let text = |t: &TableDef, c: &Constraint| check_expr(c).and_then(|e| crate::deparse::deparse_predicate(catalog, t, e).ok());
+        check_expr(c) == check_expr(pc) || text(child, c).is_some_and(|x| text(parent, pc) == Some(x))
+    };
+    // The first one missing by name is reported, as PostgreSQL reads them through that index.
+    let mut checks: Vec<&Constraint> = inheritable_checks(catalog, parent).collect();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    for pc in checks {
         match child.constraints.iter().find(|c| c.name == pc.name) {
             None => return Err(mismatch(format!("child table is missing constraint \"{}\"", pc.name))),
-            Some(c) if check_expr(c) != check_expr(pc) => {
+            Some(c) if !same(c, pc) => {
                 return Err(mismatch(format!(
                     "child table \"{}\" has different definition for check constraint \"{}\"",
                     child.name, pc.name

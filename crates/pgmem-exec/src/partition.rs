@@ -657,17 +657,19 @@ fn partition_index_name(catalog: &Catalog, parent: &TableDef, table: &TableDef, 
 /// Copies the parent's indexes (and their key constraints) to a partition whose slots map
 /// `slot_of(parent slot)`, except those an existing index of the partition can stand for.
 /// Returns (partition index name, parent index OID) for each index to attach.
-fn clone_indexes(
+/// `only`: the parent indexes to consider (all if None).
+pub(crate) fn clone_indexes(
     catalog: &Catalog,
     parent: &TableDef,
     part: &mut TableDef,
+    only: Option<&[pgmem_catalog::Oid]>,
     slot_of: &dyn Fn(usize) -> Option<usize>,
 ) -> Vec<(String, pgmem_catalog::Oid)> {
     let mut taken: Vec<String> = part.indexes.iter().map(|i| i.name.clone()).collect();
     taken.push(part.name.clone());
     let mut links = Vec::new();
     let plan: Vec<(IndexDef, Option<pgmem_catalog::Oid>)> =
-        crate::partition_index::plan_partition_indexes(catalog, parent, part).into_iter().map(|(i, f)| (i.clone(), f)).collect();
+        crate::partition_index::plan_partition_indexes(catalog, parent, part, only).into_iter().map(|(i, f)| (i.clone(), f)).collect();
     for (idx, existing) in plan {
         if let Some(found) = existing.and_then(|o: pgmem_catalog::Oid| part.indexes.iter().find(|i| i.oid == o)) {
             links.push((found.name.clone(), idx.oid));
@@ -675,7 +677,13 @@ fn clone_indexes(
         }
         let Some(columns) = idx.columns.iter().map(|c| slot_of(*c)).collect::<Option<Vec<usize>>>() else { continue };
         let Some(include) = idx.include.iter().map(|c| slot_of(*c)).collect::<Option<Vec<usize>>>() else { continue };
-        let name = partition_index_name(catalog, parent, part, &IndexDef { columns: columns.clone(), ..idx.clone() }, &taken);
+        let name = partition_index_name(
+            catalog,
+            parent,
+            part,
+            &IndexDef { columns: columns.clone(), include: include.clone(), ..idx.clone() },
+            &taken,
+        );
         taken.push(name.clone());
         links.push((name.clone(), idx.oid));
         let constraint = parent.constraints.iter().find(|c| c.name == idx.name).cloned();
@@ -834,7 +842,7 @@ pub(crate) fn create_partition(
     if !table.has_toast_relation {
         table.toast_reloptions.clear();
     }
-    let index_links = clone_indexes(&catalog, &parent, &mut table, &slot_of);
+    let index_links = clone_indexes(&catalog, &parent, &mut table, None, &slot_of);
     let sub_key = ct.options.partition_by.as_ref().map(|p| bind_key(&b, &table, p)).transpose()?;
     let cat = txn.catalog_mut();
     crate::ddl::assign_oids(cat, &mut table);
@@ -848,6 +856,7 @@ pub(crate) fn create_partition(
     crate::partition_index::link_by_name(cat, oid, &index_links);
     txn.created_table(oid);
     let created = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("partition vanished"))?;
+    crate::partition_fk::link_copies(txn.catalog_mut(), &parent, &created);
     crate::triggers::clone_to_partition(txn, parent.oid, &created)?;
     let qualified = created.qualified();
     for con in column_constraints.iter().chain(&ct.constraints) {
@@ -1002,6 +1011,7 @@ pub(crate) fn attach(
             .with_detail(format!("\"{}\" is already a child of \"{}\".", parent.name, part.name)));
     }
     check_attach_columns(&parent, &part)?;
+    crate::inherit::check_inheritable_checks(&catalog, &part, &parent)?;
     let b = Binder::new(&catalog, &[]);
     let bound = {
         let ectx = EvalCtx::new(txn, &[], env, state);
@@ -1027,7 +1037,6 @@ pub(crate) fn attach(
     }
     let mut def = (*part).clone();
     let slot_of = |s: usize| def_slot(&parent, &part, s);
-    let index_links = clone_indexes(&catalog, &parent, &mut def, &slot_of);
     // The partition takes the parent's identity columns, drawing from the same sequence; its
     // own partitions, if it has any, do not (Postgres' MergeAttributesIntoExisting).
     for (slot, p) in parent.live_columns().filter(|(_, p)| p.identity.is_some()) {
@@ -1037,13 +1046,12 @@ pub(crate) fn attach(
         }
     }
     let cat = txn.catalog_mut();
-    crate::ddl::assign_oids(cat, &mut def);
     let q = def.qualified();
     cat.replace_table(&q, def);
     cat.set_partition_of(part.oid, Some(PartitionOf { parent: parent.oid, bound }));
-    crate::partition_index::link_by_name(cat, part.oid, &index_links);
+    crate::partition_index::ensure_indexes(txn, parent.oid, part.oid, None, env, state)?;
     crate::triggers::clone_to_partition(txn, parent.oid, &part)?;
-    Ok(())
+    crate::partition_fk::attach(txn, &parent, part.oid, env, state)
 }
 
 fn def_slot(parent: &TableDef, part: &TableDef, slot: usize) -> Option<usize> {
@@ -1109,6 +1117,7 @@ pub(crate) fn detach(parent_name: &pgmem_catalog::QualName, partition: &ir::Obje
         crate::ddl_sequences::remove_identity(txn, part.oid, &c.name)?;
     }
     crate::partition_index::detach_indexes(txn.catalog_mut(), &part);
+    crate::partition_fk::detach(txn.catalog_mut(), &part);
     crate::triggers::drop_partition_clones(txn, part.oid);
     Ok(())
 }
@@ -1529,9 +1538,23 @@ pub(crate) fn recurses(
     action: &ir::AlterTableAction,
 ) -> Option<ir::AlterTableAction> {
     use ir::AlterTableAction as A;
+    // The names the parent's new CHECK constraints got: a partition's copy has the same.
+    let mut new_checks = catalog
+        .table_by_oid(parent.oid)
+        .map(|t| {
+            let new = |c: &&pgmem_catalog::Constraint| matches!(c.kind, ConstraintKind::Check { .. }) && !parent.has_constraint(&c.name);
+            t.constraints.iter().filter(new).map(|c| c.name.clone()).collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter();
     Some(match action {
         A::AddColumn { if_not_exists, column } => {
             let mut column = column.clone();
+            // The parent's foreign key is copied once the column exists (`partition_fk`).
+            column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::References(_)));
+            for con in column.constraints.iter_mut().filter(|c| matches!(c.kind, ir::ColumnConstraintKind::Check(_))) {
+                con.name = new_checks.next();
+            }
             // A serial or identity column's sequence is the parent's.
             if let Some(added) = catalog.table_by_oid(parent.oid).and_then(|t| t.column(&column.name)) {
                 share_sequence(&mut column, added);
@@ -1587,6 +1610,19 @@ pub(crate) fn recurses(
             catalog.set_not_null_inheritance(child.oid, slot, Inherited::default());
             A::DropNotNull { column: column.clone() }
         }
+        A::RenameConstraint { old, .. } => {
+            // CHECK and NOT NULL constraints have one name in the whole tree; the others have
+            // their own on each partition.
+            let check = parent.constraints.iter().any(|c| c.name == *old && matches!(c.kind, ConstraintKind::Check { .. }));
+            if !check && parent.has_constraint(old) {
+                return None;
+            }
+            action.clone()
+        }
+        A::AlterConstraint { name, timing } => {
+            let con = parent.constraints.iter().find(|c| c.name == *name)?;
+            A::AlterConstraint { name: catalog.partition_constraint_name(parent, con, child)?, timing: *timing }
+        }
         // Each partition names its own copy of a key constraint.
         A::AddConstraint(c) => {
             if let ir::TableConstraintKind::NotNull(column) = &c.kind
@@ -1622,6 +1658,9 @@ pub(crate) fn recurses(
                 && pcol.not_null
             {
                 c.name = Some(crate::inherit::not_null_name(updated, pcol));
+            }
+            if matches!(c.kind, ir::TableConstraintKind::Check(_)) {
+                c.name = new_checks.next().or(c.name);
             }
             if matches!(c.kind, ir::TableConstraintKind::PrimaryKey(_) | ir::TableConstraintKind::Unique { .. }) {
                 c.name = None;
@@ -1669,6 +1708,41 @@ pub(crate) fn recurses(
         }
         _ => return None,
     })
+}
+
+/// The NOT NULL constraints `ADD PRIMARY KEY` on partitioned table `after` (`before` the action)
+/// implies for its partitions. A partition's own constraint is now inherited as well, another
+/// partition gets the parent's; with `ONLY` (not `recurse`) it must have one already.
+pub(crate) fn primary_key_not_nulls(
+    txn: &mut Txn,
+    before: &TableDef,
+    after: &TableDef,
+    action: &ir::AlterTableAction,
+    recurse: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let ir::AlterTableAction::AddConstraint(ir::TableConstraint { kind: ir::TableConstraintKind::PrimaryKey(columns), .. }) = action else {
+        return Ok(());
+    };
+    let parts: Vec<Arc<TableDef>> = txn.catalog().partitions(after.oid).into_iter().map(|(t, _)| t).collect();
+    for column in columns.iter().filter(|c| before.column(c).is_some_and(|c| !c.not_null)) {
+        let Some(pcol) = after.column(column) else { continue };
+        let name = crate::inherit::not_null_name(after, pcol);
+        for part in &parts {
+            let Some(slot) = part.column_index(column) else { continue };
+            if part.columns[slot].not_null {
+                txn.catalog_mut().set_not_null_inheritance_explicit(part.oid, slot, Inherited { count: 1, local: true });
+            } else if recurse {
+                let set = ir::AlterTableAction::SetNotNull { column: column.clone() };
+                crate::ddl::alter_table_action(txn, &part.qualified(), &set, true, env, state)?;
+                adopt_inherited_not_null_name(txn, part.oid, column, &name)?;
+            } else {
+                return Err(SqlError::internal(format!("column \"{column}\" of table \"{}\" is not marked NOT NULL", part.name)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Gives `partition` and its inherited-only NOT NULL copies of `column` the parent's

@@ -13,6 +13,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Indexes and constraints of partitioned tables follow PostgreSQL (#205):
+  - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.
+  - `pg_constraint.conparentid` links the primary key, unique and foreign key constraints of partitions to their parent's, `pg_depend` has the `P` and `S` rows of partitions' indexes and constraints, and `pg_class.relhassubclass` is set for partitioned indexes.
+  - `ALTER TABLE ONLY ... ADD PRIMARY KEY` or `UNIQUE` leaves the index invalid until an index of every partition is attached. `ONLY` is refused for foreign keys, `DROP COLUMN` and `ALTER CONSTRAINT`, as in PostgreSQL.
+  - `ALTER INDEX ... ATTACH PARTITION` refuses an index with another access method, `INCLUDE` list, collation or operator family, and accepts another sort order. `ATTACH PARTITION` and `CREATE INDEX` pick a partition's existing index by the same rules.
+  - `ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` uses a partition's own matching constraint instead of failing or adding a second one.
+  - `RENAME CONSTRAINT` of a `CHECK` or `NOT NULL` constraint renames the partitions' copies, `ALTER CONSTRAINT` and `SET CONSTRAINTS` reach their foreign keys, and copies of unnamed constraints have the parent's name.
+  - `ADD COLUMN` on a partition fails with `42809`, and `cannot alter inherited column` has a position.
+  - Errors and notices about a referenced table name the partitioned table's foreign key, not each partition's copy, and a foreign key to a table without a usable primary key fails with `42704`.
 - `pg_get_expr`, `pg_get_viewdef` and the like print the arguments of user functions converted to the parameters' types (`f((1)::double precision)`), as PostgreSQL does, and `pg_type.typowner` is the owner of an enum, domain, composite or range type instead of always the superuser.
 - `DROP TYPE`, `DROP DOMAIN` and `ALTER TYPE ... ADD VALUE` errors name a type outside the search path with its schema (`cannot drop type app.mood because other objects depend on it`), as PostgreSQL does.
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):

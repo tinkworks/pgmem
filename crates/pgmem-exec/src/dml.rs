@@ -495,7 +495,9 @@ fn referential_actions_from(
                 continue;
             }
             let action = if is_delete { *on_delete } else { *on_update };
-            let (rel, con_name) = (leaf.name.as_str(), crate::partition::fk_clone_name(txn.catalog(), table, leaf, &child, &con.name));
+            // The violation names the foreign key as declared, not a referencing partition's copy.
+            let (owner, declared) = crate::partition_fk::root(txn.catalog(), &child, con);
+            let (rel, con_name) = (leaf.name.as_str(), crate::partition::fk_clone_name(txn.catalog(), table, leaf, &owner, &declared));
             // Keys that disappeared from the parent.
             let gone: Vec<Vec<Value>> = removed
                 .iter()
@@ -567,11 +569,11 @@ fn referential_actions_from(
                         "23001",
                         format!(
                             "update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
-                            rel, con_name, child.name
+                            rel, con_name, owner.name
                         ),
                     )
-                    .with_detail(format!("Key ({})=({}) is referenced from table \"{}\".", names.join(", "), vals.join(", "), child.name))
-                    .with_table(&child.name)
+                    .with_detail(format!("Key ({})=({}) is referenced from table \"{}\".", names.join(", "), vals.join(", "), owner.name))
+                    .with_table(&owner.name)
                     .with_constraint(&con_name));
                 }
                 FkAction::NoAction => {
@@ -582,11 +584,11 @@ fn referential_actions_from(
                         code::FOREIGN_KEY_VIOLATION,
                         format!(
                             "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                            rel, con_name, child.name
+                            rel, con_name, owner.name
                         ),
                     )
-                    .with_detail(still_referenced(table, ref_columns, &names, &vals, &child.name))
-                    .with_table(&child.name)
+                    .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name))
+                    .with_table(&owner.name)
                     .with_constraint(&con_name));
                 }
                 FkAction::Cascade if is_delete => {
@@ -681,10 +683,10 @@ fn referential_actions_from(
                                 code::FOREIGN_KEY_VIOLATION,
                                 format!(
                                     "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                                    rel, con_name, child.name
+                                    rel, con_name, owner.name
                                 ),
                             )
-                            .with_detail(still_referenced(table, ref_columns, &names, &vals, &child.name)));
+                            .with_detail(still_referenced(table, ref_columns, &names, &vals, &owner.name)));
                         }
                     }
                     referential_actions(txn, &child, &old_versions, &new_versions, false, depth + 1, ck)?;

@@ -1,0 +1,1194 @@
+# Indexes and constraints of partitioned tables and their partitions (#205).
+
+# ALTER TABLE ONLY ... ADD PRIMARY KEY / UNIQUE: the partitions get none, so the index is invalid until one is attached for each.
+
+statement ok
+CREATE TABLE p (a int NOT NULL, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (10) TO (15)
+
+statement ok
+ALTER TABLE ONLY p ADD PRIMARY KEY (a)
+
+statement ok
+ALTER TABLE ONLY p ADD CONSTRAINT u UNIQUE (a, b)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+p | u | u | t | 0 | t | NULL | NULL
+p1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p2 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p21 | p_a_not_null | n | f | 1 | t | NULL | NULL
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+p_pkey | p | f | NULL | f | I | f
+u | p | f | NULL | f | I | f
+
+statement error 42704 there is no primary key for referenced table "p"
+CREATE TABLE f (x int REFERENCES p)
+
+statement error 42830 there is no unique constraint matching given keys for referenced table "p"
+CREATE TABLE f (x int REFERENCES p (a))
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO p VALUES (1, 1) ON CONFLICT (a) DO NOTHING
+
+statement ok
+ALTER TABLE p1 ADD CONSTRAINT p1k PRIMARY KEY (a)
+
+statement ok
+ALTER INDEX p_pkey ATTACH PARTITION p1k
+
+statement ok
+ALTER TABLE ONLY p2 ADD CONSTRAINT p2k PRIMARY KEY (a)
+
+statement ok
+ALTER INDEX p_pkey ATTACH PARTITION p2k
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+p1k | p1 | t | p_pkey | t | i | f
+p2k | p2 | f | p_pkey | t | I | f
+p_pkey | p | f | NULL | f | I | t
+u | p | f | NULL | f | I | f
+
+statement ok
+ALTER TABLE p21 ADD CONSTRAINT p21k PRIMARY KEY (a)
+
+statement ok
+ALTER INDEX p2k ATTACH PARTITION p21k
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+p | u | u | t | 0 | t | NULL | NULL
+p1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p1 | p1k | p | f | 1 | t | p | p_pkey
+p2 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p2 | p2k | p | f | 1 | t | p | p_pkey
+p21 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p21 | p21k | p | f | 1 | t | p2 | p2k
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+p1k | p1 | t | p_pkey | t | i | f
+p21k | p21 | t | p2k | t | i | f
+p2k | p2 | t | p_pkey | t | I | t
+p_pkey | p | t | NULL | f | I | t
+u | p | f | NULL | f | I | f
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS depends_on, deptype
+FROM pg_depend WHERE deptype IN ('P', 'S') AND classid IN ('pg_class'::regclass, 'pg_constraint'::regclass) ORDER BY 1, 2, 3
+----
+object:text | depends_on:text | deptype:char
+constraint p1k on table p1 | constraint p_pkey on table p | P
+constraint p1k on table p1 | table p1 | S
+constraint p21k on table p21 | constraint p2k on table p2 | P
+constraint p21k on table p21 | table p21 | S
+constraint p2k on table p2 | constraint p_pkey on table p | P
+constraint p2k on table p2 | table p2 | S
+index p1k | index p_pkey | P
+index p1k | table p1 | S
+index p21k | index p2k | P
+index p21k | table p21 | S
+index p2k | index p_pkey | P
+index p2k | table p2 | S
+
+statement error 42P16 cannot drop inherited constraint "p1k" of relation "p1"
+ALTER TABLE p1 DROP CONSTRAINT p1k
+
+statement ok
+ALTER TABLE p DROP CONSTRAINT p_pkey
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | u | u | t | 0 | t | NULL | NULL
+p1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p2 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p21 | p_a_not_null | n | f | 1 | t | NULL | NULL
+
+statement ok
+DROP TABLE IF EXISTS p CASCADE
+
+statement ok
+CREATE TABLE q (a int, b int) PARTITION BY RANGE (a)
+
+statement ok
+ALTER TABLE ONLY q ADD CONSTRAINT q_empty UNIQUE (a)
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+q_empty | q | t | NULL | f | I | f
+
+statement ok
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)
+
+statement error XX000 column "a" of table "q1" is not marked NOT NULL
+ALTER TABLE ONLY q ADD PRIMARY KEY (a)
+
+statement ok
+ALTER TABLE q1 ALTER a SET NOT NULL
+
+statement ok
+ALTER TABLE ONLY q ADD PRIMARY KEY (a)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+q | q_a_not_null | n | t | 0 | t | NULL | NULL
+q | q_pkey | p | t | 0 | t | NULL | NULL
+q | q_empty | u | t | 0 | t | NULL | NULL
+q1 | q1_a_not_null | n | t | 1 | t | NULL | NULL
+q1 | q1_a_key | u | f | 1 | t | q | q_empty
+
+statement error 42809 cannot use ONLY for foreign key on partitioned table "q" referencing relation "q"
+ALTER TABLE ONLY q ADD FOREIGN KEY (a) REFERENCES q (a)
+
+statement error 42P16 cannot drop column from only the partitioned table when partitions exist
+ALTER TABLE ONLY q DROP COLUMN b
+
+statement ok
+DROP TABLE IF EXISTS q CASCADE
+
+# Attaching an index compares access method, INCLUDE columns, collation and operator family, not the sort order.
+
+statement ok
+CREATE TABLE p (a int, b int, c text, v varchar) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE INDEX pi ON ONLY p (a) INCLUDE (b)
+
+statement ok
+CREATE INDEX pj ON ONLY p (a)
+
+statement ok
+CREATE INDEX pc ON ONLY p (c)
+
+statement ok
+CREATE INDEX pv ON ONLY p (v)
+
+statement ok
+CREATE INDEX x1 ON p1 (a)
+
+statement ok
+CREATE INDEX x2 ON p1 (a) INCLUDE (c)
+
+statement ok
+CREATE INDEX x3 ON p1 (a, b)
+
+statement ok
+CREATE INDEX x4 ON p1 (a) INCLUDE (b)
+
+statement ok
+CREATE INDEX x5 ON p1 USING hash (a)
+
+statement ok
+CREATE INDEX x6 ON p1 (a DESC)
+
+statement ok
+CREATE INDEX y1 ON p1 (c COLLATE "C")
+
+statement ok
+CREATE INDEX y2 ON p1 (c text_pattern_ops)
+
+statement ok
+CREATE INDEX y3 ON p1 (v varchar_ops)
+
+statement error 42P17 cannot attach index "x1" as a partition of index "pi"
+ALTER INDEX pi ATTACH PARTITION x1
+
+statement error 42P17 cannot attach index "x2" as a partition of index "pi"
+ALTER INDEX pi ATTACH PARTITION x2
+
+statement error 42P17 cannot attach index "x3" as a partition of index "pi"
+ALTER INDEX pi ATTACH PARTITION x3
+
+statement error 42P17 cannot attach index "x5" as a partition of index "pj"
+ALTER INDEX pj ATTACH PARTITION x5
+
+statement error 42P17 cannot attach index "x2" as a partition of index "pj"
+ALTER INDEX pj ATTACH PARTITION x2
+
+statement ok
+ALTER INDEX pj ATTACH PARTITION x6
+
+statement error 42P17 cannot attach index "y1" as a partition of index "pc"
+ALTER INDEX pc ATTACH PARTITION y1
+
+statement error 42P17 cannot attach index "y2" as a partition of index "pc"
+ALTER INDEX pc ATTACH PARTITION y2
+
+statement ok
+ALTER INDEX pv ATTACH PARTITION y3
+
+statement ok
+CREATE INDEX ph ON p USING hash (a)
+
+statement ok
+CREATE INDEX ph2 ON p (a) INCLUDE (c)
+
+statement ok
+CREATE INDEX ph3 ON p (c text_pattern_ops)
+
+statement ok
+ALTER INDEX pi ATTACH PARTITION x4
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+pc | p | f | NULL | f | I | f
+ph | p | t | NULL | f | I | t
+ph2 | p | t | NULL | f | I | t
+ph3 | p | t | NULL | f | I | t
+pi | p | t | NULL | f | I | t
+pj | p | t | NULL | f | I | t
+pv | p | t | NULL | f | I | t
+x1 | p1 | t | NULL | f | i | f
+x2 | p1 | t | ph2 | t | i | f
+x3 | p1 | t | NULL | f | i | f
+x4 | p1 | t | pi | t | i | f
+x5 | p1 | t | ph | t | i | f
+x6 | p1 | t | pj | t | i | f
+y1 | p1 | t | NULL | f | i | f
+y2 | p1 | t | ph3 | t | i | f
+y3 | p1 | t | pv | t | i | f
+
+statement ok
+CREATE TABLE z (v varchar, c text, b int, a int)
+
+statement ok
+CREATE INDEX z1 ON z (a)
+
+statement ok
+CREATE INDEX z2 ON z (a) INCLUDE (b)
+
+statement ok
+CREATE INDEX z3 ON z USING hash (a)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION z FOR VALUES FROM (10) TO (20)
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+pc | p | f | NULL | f | I | t
+ph | p | t | NULL | f | I | t
+ph2 | p | t | NULL | f | I | t
+ph3 | p | t | NULL | f | I | t
+pi | p | t | NULL | f | I | t
+pj | p | t | NULL | f | I | t
+pv | p | t | NULL | f | I | t
+x1 | p1 | t | NULL | f | i | f
+x2 | p1 | t | ph2 | t | i | f
+x3 | p1 | t | NULL | f | i | f
+x4 | p1 | t | pi | t | i | f
+x5 | p1 | t | ph | t | i | f
+x6 | p1 | t | pj | t | i | f
+y1 | p1 | t | NULL | f | i | f
+y2 | p1 | t | ph3 | t | i | f
+y3 | p1 | t | pv | t | i | f
+z1 | z | t | pj | t | i | f
+z2 | z | t | pi | t | i | f
+z3 | z | t | ph | t | i | f
+z_a_c_idx | z | t | ph2 | t | i | f
+z_c_idx | z | t | pc | t | i | f
+z_c_idx1 | z | t | ph3 | t | i | f
+z_v_idx | z | t | pv | t | i | f
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS depends_on, deptype
+FROM pg_depend WHERE deptype IN ('P', 'S') AND classid IN ('pg_class'::regclass, 'pg_constraint'::regclass) ORDER BY 1, 2, 3
+----
+object:text | depends_on:text | deptype:char
+index x2 | index ph2 | P
+index x2 | table p1 | S
+index x4 | index pi | P
+index x4 | table p1 | S
+index x5 | index ph | P
+index x5 | table p1 | S
+index x6 | index pj | P
+index x6 | table p1 | S
+index y2 | index ph3 | P
+index y2 | table p1 | S
+index y3 | index pv | P
+index y3 | table p1 | S
+index z1 | index pj | P
+index z1 | table z | S
+index z2 | index pi | P
+index z2 | table z | S
+index z3 | index ph | P
+index z3 | table z | S
+index z_a_c_idx | index ph2 | P
+index z_a_c_idx | table z | S
+index z_c_idx | index pc | P
+index z_c_idx | table z | S
+index z_c_idx1 | index ph3 | P
+index z_c_idx1 | table z | S
+index z_v_idx | index pv | P
+index z_v_idx | table z | S
+
+statement ok
+ALTER TABLE p DETACH PARTITION z
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+pc | p | f | NULL | f | I | t
+ph | p | t | NULL | f | I | t
+ph2 | p | t | NULL | f | I | t
+ph3 | p | t | NULL | f | I | t
+pi | p | t | NULL | f | I | t
+pj | p | t | NULL | f | I | t
+pv | p | t | NULL | f | I | t
+x1 | p1 | t | NULL | f | i | f
+x2 | p1 | t | ph2 | t | i | f
+x3 | p1 | t | NULL | f | i | f
+x4 | p1 | t | pi | t | i | f
+x5 | p1 | t | ph | t | i | f
+x6 | p1 | t | pj | t | i | f
+y1 | p1 | t | NULL | f | i | f
+y2 | p1 | t | ph3 | t | i | f
+y3 | p1 | t | pv | t | i | f
+z1 | z | t | NULL | f | i | f
+z2 | z | t | NULL | f | i | f
+z3 | z | t | NULL | f | i | f
+z_a_c_idx | z | t | NULL | f | i | f
+z_c_idx | z | t | NULL | f | i | f
+z_c_idx1 | z | t | NULL | f | i | f
+z_v_idx | z | t | NULL | f | i | f
+
+statement ok
+DROP TABLE IF EXISTS p, z CASCADE
+
+# ATTACH PARTITION of a partitioned table: indexes, key constraints and foreign keys reach its partitions.
+
+statement ok
+CREATE TABLE ref (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE ref2 (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE p (a int NOT NULL, b int CONSTRAINT bfk REFERENCES ref, c int, PRIMARY KEY (a)) PARTITION BY RANGE (a)
+
+statement ok
+CREATE INDEX pb ON p (b)
+
+statement ok
+ALTER TABLE p ADD CONSTRAINT cfk FOREIGN KEY (c) REFERENCES ref2 ON DELETE CASCADE
+
+statement ok
+CREATE TABLE s (a int NOT NULL, b int, c int, CONSTRAINT mine FOREIGN KEY (c) REFERENCES ref2 ON DELETE CASCADE) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE s1 PARTITION OF s FOR VALUES FROM (0) TO (5)
+
+statement ok
+CREATE TABLE s2 (c int, b int, a int NOT NULL) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE s21 PARTITION OF s2 FOR VALUES FROM (5) TO (7)
+
+statement ok
+CREATE INDEX s21b ON s21 (b)
+
+statement ok
+ALTER TABLE s ATTACH PARTITION s2 FOR VALUES FROM (5) TO (10)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION s FOR VALUES FROM (0) TO (10)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | bfk | f | t | 0 | t | NULL | NULL
+p | cfk | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+ref2 | ref2_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_pkey | p | t | 0 | t | NULL | NULL
+s | bfk | f | f | 1 | t | p | bfk
+s | mine | f | f | 1 | t | p | cfk
+s | s_a_not_null | n | f | 1 | t | NULL | NULL
+s | s_pkey | p | f | 1 | t | p | p_pkey
+s1 | bfk | f | f | 1 | t | s | bfk
+s1 | mine | f | f | 1 | t | s | mine
+s1 | s_a_not_null | n | f | 1 | t | NULL | NULL
+s1 | s1_pkey | p | f | 1 | t | s | s_pkey
+s2 | bfk | f | f | 1 | t | s | bfk
+s2 | mine | f | f | 1 | t | s | mine
+s2 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s2 | s2_pkey | p | f | 1 | t | s | s_pkey
+s21 | bfk | f | f | 1 | t | s2 | bfk
+s21 | mine | f | f | 1 | t | s2 | mine
+s21 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s21 | s21_pkey | p | f | 1 | t | s2 | s2_pkey
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+p_pkey | p | t | NULL | f | I | t
+pb | p | t | NULL | f | I | t
+ref2_pkey | ref2 | t | NULL | f | i | f
+ref_pkey | ref | t | NULL | f | i | f
+s1_b_idx | s1 | t | s_b_idx | t | i | f
+s1_pkey | s1 | t | s_pkey | t | i | f
+s21_pkey | s21 | t | s2_pkey | t | i | f
+s21b | s21 | t | s2_b_idx | t | i | f
+s2_b_idx | s2 | t | s_b_idx | t | I | t
+s2_pkey | s2 | t | s_pkey | t | I | t
+s_b_idx | s | t | pb | t | I | t
+s_pkey | s | t | p_pkey | t | I | t
+
+query
+SELECT pg_describe_object(classid, objid, objsubid) AS object, pg_describe_object(refclassid, refobjid, refobjsubid) AS depends_on, deptype
+FROM pg_depend WHERE deptype IN ('P', 'S') AND classid IN ('pg_class'::regclass, 'pg_constraint'::regclass) ORDER BY 1, 2, 3
+----
+object:text | depends_on:text | deptype:char
+constraint bfk on table s | constraint bfk on table p | P
+constraint bfk on table s | table s | S
+constraint bfk on table s1 | constraint bfk on table s | P
+constraint bfk on table s1 | table s1 | S
+constraint bfk on table s2 | constraint bfk on table s | P
+constraint bfk on table s2 | table s2 | S
+constraint bfk on table s21 | constraint bfk on table s2 | P
+constraint bfk on table s21 | table s21 | S
+constraint mine on table s | constraint cfk on table p | P
+constraint mine on table s | table s | S
+constraint mine on table s1 | constraint mine on table s | P
+constraint mine on table s1 | table s1 | S
+constraint mine on table s2 | constraint mine on table s | P
+constraint mine on table s2 | table s2 | S
+constraint mine on table s21 | constraint mine on table s2 | P
+constraint mine on table s21 | table s21 | S
+constraint s1_pkey on table s1 | constraint s_pkey on table s | P
+constraint s1_pkey on table s1 | table s1 | S
+constraint s21_pkey on table s21 | constraint s2_pkey on table s2 | P
+constraint s21_pkey on table s21 | table s21 | S
+constraint s2_pkey on table s2 | constraint s_pkey on table s | P
+constraint s2_pkey on table s2 | table s2 | S
+constraint s_pkey on table s | constraint p_pkey on table p | P
+constraint s_pkey on table s | table s | S
+index s1_b_idx | index s_b_idx | P
+index s1_b_idx | table s1 | S
+index s1_pkey | index s_pkey | P
+index s1_pkey | table s1 | S
+index s21_pkey | index s2_pkey | P
+index s21_pkey | table s21 | S
+index s21b | index s2_b_idx | P
+index s21b | table s21 | S
+index s2_b_idx | index s_b_idx | P
+index s2_b_idx | table s2 | S
+index s2_pkey | index s_pkey | P
+index s2_pkey | table s2 | S
+index s_b_idx | index pb | P
+index s_b_idx | table s | S
+index s_pkey | index p_pkey | P
+index s_pkey | table s | S
+
+statement error 23503 insert or update on table "s1" violates foreign key constraint "bfk"
+INSERT INTO p VALUES (1, 99, NULL)
+
+statement error 23503 insert or update on table "s21" violates foreign key constraint "mine"
+INSERT INTO p VALUES (6, NULL, 99)
+
+statement ok
+CREATE TABLE s22 PARTITION OF s2 FOR VALUES FROM (7) TO (10)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | bfk | f | t | 0 | t | NULL | NULL
+p | cfk | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+ref2 | ref2_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_pkey | p | t | 0 | t | NULL | NULL
+s | bfk | f | f | 1 | t | p | bfk
+s | mine | f | f | 1 | t | p | cfk
+s | s_a_not_null | n | f | 1 | t | NULL | NULL
+s | s_pkey | p | f | 1 | t | p | p_pkey
+s1 | bfk | f | f | 1 | t | s | bfk
+s1 | mine | f | f | 1 | t | s | mine
+s1 | s_a_not_null | n | f | 1 | t | NULL | NULL
+s1 | s1_pkey | p | f | 1 | t | s | s_pkey
+s2 | bfk | f | f | 1 | t | s | bfk
+s2 | mine | f | f | 1 | t | s | mine
+s2 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s2 | s2_pkey | p | f | 1 | t | s | s_pkey
+s21 | bfk | f | f | 1 | t | s2 | bfk
+s21 | mine | f | f | 1 | t | s2 | mine
+s21 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s21 | s21_pkey | p | f | 1 | t | s2 | s2_pkey
+s22 | bfk | f | f | 1 | t | s2 | bfk
+s22 | mine | f | f | 1 | t | s2 | mine
+s22 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s22 | s22_pkey | p | f | 1 | t | s2 | s2_pkey
+
+statement error 42P16 cannot drop inherited constraint "bfk" of relation "s1"
+ALTER TABLE s1 DROP CONSTRAINT bfk
+
+statement error 42P16 cannot drop inherited constraint "mine" of relation "s"
+ALTER TABLE s DROP CONSTRAINT mine
+
+statement ok
+ALTER TABLE p DETACH PARTITION s
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | bfk | f | t | 0 | t | NULL | NULL
+p | cfk | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+ref2 | ref2_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_pkey | p | t | 0 | t | NULL | NULL
+s | bfk | f | t | 0 | t | NULL | NULL
+s | mine | f | t | 0 | t | NULL | NULL
+s | s_a_not_null | n | t | 0 | t | NULL | NULL
+s | s_pkey | p | t | 0 | t | NULL | NULL
+s1 | bfk | f | f | 1 | t | s | bfk
+s1 | mine | f | f | 1 | t | s | mine
+s1 | s_a_not_null | n | f | 1 | t | NULL | NULL
+s1 | s1_pkey | p | f | 1 | t | s | s_pkey
+s2 | bfk | f | f | 1 | t | s | bfk
+s2 | mine | f | f | 1 | t | s | mine
+s2 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s2 | s2_pkey | p | f | 1 | t | s | s_pkey
+s21 | bfk | f | f | 1 | t | s2 | bfk
+s21 | mine | f | f | 1 | t | s2 | mine
+s21 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s21 | s21_pkey | p | f | 1 | t | s2 | s2_pkey
+s22 | bfk | f | f | 1 | t | s2 | bfk
+s22 | mine | f | f | 1 | t | s2 | mine
+s22 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s22 | s22_pkey | p | f | 1 | t | s2 | s2_pkey
+
+statement error 23503 insert or update on table "s1" violates foreign key constraint "bfk"
+INSERT INTO s VALUES (1, 99, NULL)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION s FOR VALUES FROM (0) TO (10)
+
+statement ok
+ALTER TABLE p DROP CONSTRAINT cfk
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | bfk | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+ref2 | ref2_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_pkey | p | t | 0 | t | NULL | NULL
+s | bfk | f | f | 1 | t | p | bfk
+s | s_a_not_null | n | f | 1 | t | NULL | NULL
+s | s_pkey | p | f | 1 | t | p | p_pkey
+s1 | bfk | f | f | 1 | t | s | bfk
+s1 | s_a_not_null | n | f | 1 | t | NULL | NULL
+s1 | s1_pkey | p | f | 1 | t | s | s_pkey
+s2 | bfk | f | f | 1 | t | s | bfk
+s2 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s2 | s2_pkey | p | f | 1 | t | s | s_pkey
+s21 | bfk | f | f | 1 | t | s2 | bfk
+s21 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s21 | s21_pkey | p | f | 1 | t | s2 | s2_pkey
+s22 | bfk | f | f | 1 | t | s2 | bfk
+s22 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s22 | s22_pkey | p | f | 1 | t | s2 | s2_pkey
+
+statement error 2BP01 cannot drop constraint ref_pkey on table ref because other objects depend on it
+ALTER TABLE ref DROP CONSTRAINT ref_pkey
+
+statement ok
+ALTER TABLE ref DROP CONSTRAINT ref_pkey CASCADE
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_id_not_null | n | t | 0 | t | NULL | NULL
+ref2 | ref2_pkey | p | t | 0 | t | NULL | NULL
+s | s_a_not_null | n | f | 1 | t | NULL | NULL
+s | s_pkey | p | f | 1 | t | p | p_pkey
+s1 | s_a_not_null | n | f | 1 | t | NULL | NULL
+s1 | s1_pkey | p | f | 1 | t | s | s_pkey
+s2 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s2 | s2_pkey | p | f | 1 | t | s | s_pkey
+s21 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s21 | s21_pkey | p | f | 1 | t | s2 | s2_pkey
+s22 | s2_a_not_null | n | f | 1 | t | NULL | NULL
+s22 | s22_pkey | p | f | 1 | t | s2 | s2_pkey
+
+statement ok
+DROP TABLE IF EXISTS p, ref, ref2 CASCADE
+
+# ATTACH PARTITION checks the rows, adopts a matching foreign key and names the copies.
+
+statement ok
+CREATE TABLE ref (id int PRIMARY KEY)
+
+statement ok
+CREATE TABLE p (a int, b int CONSTRAINT bfk REFERENCES ref) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE t (a int, b int CONSTRAINT bfk CHECK (b > 0))
+
+statement ok
+INSERT INTO t VALUES (1, 5)
+
+statement error 23503 insert or update on table "t" violates foreign key constraint "bfk_1"
+ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (10)
+
+statement ok
+INSERT INTO ref VALUES (5)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (10)
+
+statement error 23503 update or delete on table "ref" violates foreign key constraint "bfk" on table "p"
+DELETE FROM ref
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+INSERT INTO u VALUES (11, 7)
+
+statement ok
+ALTER TABLE u ADD CONSTRAINT nv FOREIGN KEY (b) REFERENCES ref NOT VALID
+
+statement error 23503 insert or update on table "u" violates foreign key constraint "nv"
+ALTER TABLE p ATTACH PARTITION u FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO ref VALUES (7)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION u FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE w (a int, b int CONSTRAINT dd REFERENCES ref DEFERRABLE)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION w FOR VALUES FROM (20) TO (30)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | bfk | f | t | 0 | t | NULL | NULL
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+t | bfk | c | t | 0 | t | NULL | NULL
+t | bfk_1 | f | f | 1 | t | p | bfk
+u | nv | f | f | 1 | t | p | bfk
+w | bfk | f | f | 1 | t | p | bfk
+w | dd | f | t | 0 | t | NULL | NULL
+
+statement ok
+ALTER TABLE u RENAME CONSTRAINT nv TO nw
+
+statement ok
+ALTER TABLE p RENAME CONSTRAINT bfk TO bfk2
+
+statement error 55000 cannot alter constraint "nw" on relation "u"
+ALTER TABLE u ALTER CONSTRAINT nw DEFERRABLE
+
+statement error 42P16 constraint must be altered in child tables too
+ALTER TABLE ONLY p ALTER CONSTRAINT bfk2 DEFERRABLE
+
+statement ok
+ALTER TABLE p ALTER CONSTRAINT bfk2 DEFERRABLE
+
+query
+SELECT conrelid::regclass, conname, condeferrable FROM pg_constraint WHERE contype = 'f' ORDER BY conrelid::regclass::text, conname
+----
+conrelid:regclass | conname:name | condeferrable:bool
+p | bfk2 | t
+t | bfk_1 | t
+u | nw | t
+w | bfk | t
+w | dd | t
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS bfk2 DEFERRED
+
+statement ok
+INSERT INTO p VALUES (12, 8)
+
+statement ok
+INSERT INTO ref VALUES (8)
+
+statement ok
+COMMIT
+
+statement error 2BP01 cannot drop table ref because other objects depend on it
+DROP TABLE ref
+
+statement ok
+DROP TABLE ref CASCADE
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+t | bfk | c | t | 0 | t | NULL | NULL
+
+statement ok
+DROP TABLE IF EXISTS p CASCADE
+
+statement ok
+CREATE TABLE p (a int PRIMARY KEY, b int CONSTRAINT self REFERENCES p) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 (a int NOT NULL, b int)
+
+statement ok
+INSERT INTO p1 VALUES (1, 1), (2, 99)
+
+statement error 23503 insert or update on table "p1" violates foreign key constraint "self"
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)
+
+statement ok
+UPDATE p1 SET b = 1
+
+statement ok
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)
+
+statement error 23503 update or delete on table "p1" violates foreign key constraint "self_1" on table "p"
+DELETE FROM p WHERE a = 1
+
+statement ok
+DROP TABLE IF EXISTS p CASCADE
+
+statement ok
+CREATE TABLE p (a int, b int, CONSTRAINT ck CHECK (b > 0), UNIQUE (a)) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE t (a int, b int)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (1, 2)
+
+statement error 42804 child table is missing constraint "ck"
+ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (10)
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT ck CHECK (b > -1)
+
+statement error 42804 child table "t" has different definition for check constraint "ck"
+ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (10)
+
+statement ok
+ALTER TABLE t DROP CONSTRAINT ck
+
+statement ok
+ALTER TABLE t ADD CONSTRAINT ck CHECK ((b > 0))
+
+statement error 23505 could not create unique index "t_a_key"
+ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE s (a int, b int, CONSTRAINT ck CHECK (b > 0)) PARTITION BY LIST (b)
+
+statement error 0A000 unique constraint on partitioned table must include all partitioning columns
+ALTER TABLE p ATTACH PARTITION s FOR VALUES FROM (10) TO (20)
+
+statement ok
+DROP TABLE IF EXISTS p, s, t CASCADE
+
+# ADD CONSTRAINT adopts what a partition already has.
+
+statement ok
+CREATE TABLE ref (id int PRIMARY KEY)
+
+statement ok
+INSERT INTO ref VALUES (1)
+
+statement ok
+CREATE TABLE p (a int, b int, c int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (10) TO (20)
+
+statement ok
+ALTER TABLE p1 ADD CONSTRAINT mine FOREIGN KEY (b) REFERENCES ref
+
+statement ok
+ALTER TABLE p21 ADD CONSTRAINT p_b_fkey CHECK (b > 0)
+
+statement ok
+ALTER TABLE p1 ADD CONSTRAINT p1u UNIQUE (a, c)
+
+statement ok
+ALTER TABLE p1 ADD PRIMARY KEY (a)
+
+statement ok
+ALTER TABLE p ADD FOREIGN KEY (b) REFERENCES ref
+
+statement ok
+ALTER TABLE p ADD UNIQUE (a, c)
+
+statement ok
+ALTER TABLE p ADD PRIMARY KEY (a)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_b_fkey1 | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+p | p_a_c_key | u | t | 0 | t | NULL | NULL
+p1 | mine | f | f | 1 | t | p | p_b_fkey1
+p1 | p1_a_not_null | n | t | 1 | t | NULL | NULL
+p1 | p1_pkey | p | f | 1 | t | p | p_pkey
+p1 | p1u | u | f | 1 | t | p | p_a_c_key
+p2 | p_b_fkey1 | f | f | 1 | t | p | p_b_fkey1
+p2 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p2 | p2_pkey | p | f | 1 | t | p | p_pkey
+p2 | p2_a_c_key | u | f | 1 | t | p | p_a_c_key
+p21 | p_b_fkey | c | t | 0 | t | NULL | NULL
+p21 | p_b_fkey1 | f | f | 1 | t | p2 | p_b_fkey1
+p21 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p21 | p21_pkey | p | f | 1 | t | p2 | p2_pkey
+p21 | p21_a_c_key | u | f | 1 | t | p2 | p2_a_c_key
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+
+query
+SELECT i.indexrelid::regclass AS index, i.indrelid::regclass AS rel, i.indisvalid, h.inhparent::regclass AS parent, c.relispartition, c.relkind, c.relhassubclass
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid
+WHERE c.relnamespace = current_schema()::regnamespace ORDER BY i.indexrelid::regclass::text
+----
+index:regclass | rel:regclass | indisvalid:bool | parent:regclass | relispartition:bool | relkind:char | relhassubclass:bool
+p1_pkey | p1 | t | p_pkey | t | i | f
+p1u | p1 | t | p_a_c_key | t | i | f
+p21_a_c_key | p21 | t | p2_a_c_key | t | i | f
+p21_pkey | p21 | t | p2_pkey | t | i | f
+p2_a_c_key | p2 | t | p_a_c_key | t | I | t
+p2_pkey | p2 | t | p_pkey | t | I | t
+p_a_c_key | p | t | NULL | f | I | t
+p_pkey | p | t | NULL | f | I | t
+ref_pkey | ref | t | NULL | f | i | f
+
+statement ok
+INSERT INTO p VALUES (1), (11)
+
+statement error 23503 insert or update on table "p1" violates foreign key constraint "p_bad_fkey"
+ALTER TABLE p ADD COLUMN bad int DEFAULT 9 REFERENCES ref
+
+statement ok
+ALTER TABLE p ADD COLUMN r int DEFAULT 1 REFERENCES ref ON DELETE CASCADE, ADD COLUMN k int CHECK (k > 0)
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_k_check | c | t | 0 | t | NULL | NULL
+p | p_b_fkey1 | f | t | 0 | t | NULL | NULL
+p | p_r_fkey | f | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_pkey | p | t | 0 | t | NULL | NULL
+p | p_a_c_key | u | t | 0 | t | NULL | NULL
+p1 | p_k_check | c | f | 1 | t | NULL | NULL
+p1 | mine | f | f | 1 | t | p | p_b_fkey1
+p1 | p_r_fkey | f | f | 1 | t | p | p_r_fkey
+p1 | p1_a_not_null | n | t | 1 | t | NULL | NULL
+p1 | p1_pkey | p | f | 1 | t | p | p_pkey
+p1 | p1u | u | f | 1 | t | p | p_a_c_key
+p2 | p_k_check | c | f | 1 | t | NULL | NULL
+p2 | p_b_fkey1 | f | f | 1 | t | p | p_b_fkey1
+p2 | p_r_fkey | f | f | 1 | t | p | p_r_fkey
+p2 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p2 | p2_pkey | p | f | 1 | t | p | p_pkey
+p2 | p2_a_c_key | u | f | 1 | t | p | p_a_c_key
+p21 | p_b_fkey | c | t | 0 | t | NULL | NULL
+p21 | p_k_check | c | f | 1 | t | NULL | NULL
+p21 | p_b_fkey1 | f | f | 1 | t | p2 | p_b_fkey1
+p21 | p_r_fkey | f | f | 1 | t | p2 | p_r_fkey
+p21 | p_a_not_null | n | f | 1 | t | NULL | NULL
+p21 | p21_pkey | p | f | 1 | t | p2 | p2_pkey
+p21 | p21_a_c_key | u | f | 1 | t | p2 | p2_a_c_key
+ref | ref_id_not_null | n | t | 0 | t | NULL | NULL
+ref | ref_pkey | p | t | 0 | t | NULL | NULL
+
+statement ok
+DELETE FROM ref
+
+query
+SELECT * FROM p
+----
+a:int4 | b:int4 | c:int4 | r:int4 | k:int4
+
+statement ok
+DROP TABLE IF EXISTS p, ref CASCADE
+
+# RENAME CONSTRAINT and columns of partitions.
+
+statement ok
+CREATE TABLE p (a int NOT NULL, x int, b int CONSTRAINT bp CHECK (b > 0), CONSTRAINT keyy UNIQUE (a)) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE d PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE d1 PARTITION OF d FOR VALUES FROM (10) TO (20)
+
+statement ok
+ALTER TABLE p ADD COLUMN z int NOT NULL
+
+statement ok
+ALTER TABLE p ALTER x SET NOT NULL
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+c | bp | c | f | 1 | t | NULL | NULL
+c | p_a_not_null | n | f | 1 | t | NULL | NULL
+c | p_x_not_null | n | f | 1 | t | NULL | NULL
+c | p_z_not_null | n | f | 1 | t | NULL | NULL
+c | c_a_key | u | f | 1 | t | p | keyy
+d | bp | c | f | 1 | t | NULL | NULL
+d | p_a_not_null | n | f | 1 | t | NULL | NULL
+d | p_x_not_null | n | f | 1 | t | NULL | NULL
+d | p_z_not_null | n | f | 1 | t | NULL | NULL
+d | d_a_key | u | f | 1 | t | p | keyy
+d1 | bp | c | f | 1 | t | NULL | NULL
+d1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+d1 | p_x_not_null | n | f | 1 | t | NULL | NULL
+d1 | p_z_not_null | n | f | 1 | t | NULL | NULL
+d1 | d1_a_key | u | f | 1 | t | d | d_a_key
+p | bp | c | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_x_not_null | n | t | 0 | t | NULL | NULL
+p | p_z_not_null | n | t | 0 | t | NULL | NULL
+p | keyy | u | t | 0 | t | NULL | NULL
+
+statement error 42P16 inherited constraint "bp" must be renamed in child tables too
+ALTER TABLE ONLY p RENAME CONSTRAINT bp TO nope
+
+statement error 42P16 inherited constraint "p_z_not_null" must be renamed in child tables too
+ALTER TABLE ONLY p RENAME CONSTRAINT p_z_not_null TO nope
+
+statement error 42P16 cannot rename inherited constraint "bp"
+ALTER TABLE c RENAME CONSTRAINT bp TO nope
+
+statement ok
+ALTER TABLE p RENAME CONSTRAINT bp TO bq
+
+statement ok
+ALTER TABLE p RENAME CONSTRAINT p_z_not_null TO zn
+
+statement ok
+ALTER TABLE ONLY p RENAME CONSTRAINT keyy TO kk
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+c | bq | c | f | 1 | t | NULL | NULL
+c | p_a_not_null | n | f | 1 | t | NULL | NULL
+c | p_x_not_null | n | f | 1 | t | NULL | NULL
+c | zn | n | f | 1 | t | NULL | NULL
+c | c_a_key | u | f | 1 | t | p | kk
+d | bq | c | f | 1 | t | NULL | NULL
+d | p_a_not_null | n | f | 1 | t | NULL | NULL
+d | p_x_not_null | n | f | 1 | t | NULL | NULL
+d | zn | n | f | 1 | t | NULL | NULL
+d | d_a_key | u | f | 1 | t | p | kk
+d1 | bq | c | f | 1 | t | NULL | NULL
+d1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+d1 | p_x_not_null | n | f | 1 | t | NULL | NULL
+d1 | zn | n | f | 1 | t | NULL | NULL
+d1 | d1_a_key | u | f | 1 | t | d | d_a_key
+p | bq | c | t | 0 | t | NULL | NULL
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_x_not_null | n | t | 0 | t | NULL | NULL
+p | zn | n | t | 0 | t | NULL | NULL
+p | kk | u | t | 0 | t | NULL | NULL
+
+statement ok
+ALTER TABLE c ADD CONSTRAINT taken CHECK (a < 100)
+
+statement error 42710 constraint "taken" for relation "c" already exists
+ALTER TABLE p RENAME CONSTRAINT bq TO taken
+
+statement ok
+ALTER TABLE p DROP CONSTRAINT bq
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+c | taken | c | t | 0 | t | NULL | NULL
+c | p_a_not_null | n | f | 1 | t | NULL | NULL
+c | p_x_not_null | n | f | 1 | t | NULL | NULL
+c | zn | n | f | 1 | t | NULL | NULL
+c | c_a_key | u | f | 1 | t | p | kk
+d | p_a_not_null | n | f | 1 | t | NULL | NULL
+d | p_x_not_null | n | f | 1 | t | NULL | NULL
+d | zn | n | f | 1 | t | NULL | NULL
+d | d_a_key | u | f | 1 | t | p | kk
+d1 | p_a_not_null | n | f | 1 | t | NULL | NULL
+d1 | p_x_not_null | n | f | 1 | t | NULL | NULL
+d1 | zn | n | f | 1 | t | NULL | NULL
+d1 | d1_a_key | u | f | 1 | t | d | d_a_key
+p | p_a_not_null | n | t | 0 | t | NULL | NULL
+p | p_x_not_null | n | t | 0 | t | NULL | NULL
+p | zn | n | t | 0 | t | NULL | NULL
+p | kk | u | t | 0 | t | NULL | NULL
+
+statement error 42809 cannot add column to a partition
+ALTER TABLE c ADD COLUMN q int
+
+statement error 42809 cannot add column to a partition
+ALTER TABLE d ADD COLUMN q int
+
+statement error 42809 cannot add column to a partition
+ALTER TABLE c ADD COLUMN IF NOT EXISTS x int
+
+statement error 42P16 cannot alter inherited column "x"
+ALTER TABLE c ALTER x TYPE bigint
+
+statement ok
+DROP TABLE IF EXISTS p CASCADE
+
+statement ok
+CREATE TABLE p (a int, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE p1 (a int, b int CONSTRAINT own NOT NULL)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)
+
+statement ok
+ALTER TABLE p ALTER b SET NOT NULL
+
+statement error 42704 constraint "p_b_not_null" for table "p1" does not exist
+ALTER TABLE p RENAME CONSTRAINT p_b_not_null TO n2
+
+query
+SELECT c.conrelid::regclass AS rel, c.conname, c.contype, c.conislocal, c.coninhcount, c.convalidated, p.conrelid::regclass AS parent_rel, p.conname AS parent_con
+FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid
+WHERE c.connamespace = current_schema()::regnamespace ORDER BY c.conrelid::regclass::text, c.contype, c.conname
+----
+rel:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2 | convalidated:bool | parent_rel:regclass | parent_con:name
+p | p_b_not_null | n | t | 0 | t | NULL | NULL
+p1 | own | n | t | 1 | t | NULL | NULL
+
+statement ok
+DROP TABLE IF EXISTS p CASCADE

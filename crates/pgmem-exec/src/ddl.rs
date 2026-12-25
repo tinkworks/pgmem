@@ -491,6 +491,10 @@ pub(crate) fn alter_table_action(
             if let Some(change) = change {
                 crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change);
             }
+            let updated = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("table vanished"))?;
+            let new_indexes: Vec<pgmem_catalog::Oid> =
+                updated.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect();
+            crate::partition::primary_key_not_nulls(txn, &table, &updated, action, recurse, env, state)?;
             // Most actions on a partitioned table apply to its partitions too; foreign keys
             // and key constraints even with ONLY.
             if recurse || crate::partition::recurses_only(&table, action) {
@@ -500,16 +504,26 @@ pub(crate) fn alter_table_action(
                     .into_iter()
                     .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
                     .collect();
-                let new_indexes: Vec<pgmem_catalog::Oid> = txn
-                    .catalog()
-                    .table_by_oid(oid)
-                    .map(|t| t.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect())
-                    .unwrap_or_default();
+                // From ADD CONSTRAINT, or an ADD COLUMN with REFERENCES.
+                let is_new = |c: &&pgmem_catalog::Constraint| table.constraints.iter().all(|o| o.oid != c.oid);
+                let new_fks: Vec<_> =
+                    updated.constraints.iter().filter(is_new).filter(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. })).collect();
+                let add_constraint = matches!(action, ir::AlterTableAction::AddConstraint(_));
                 for (part, p, part_def, before) in partitions {
+                    if add_constraint && let [con] = new_fks[..] {
+                        crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+                        continue;
+                    }
+                    if add_constraint && crate::partition_index::adopt_new_index(txn.catalog_mut(), &updated, &new_indexes, part) {
+                        continue;
+                    }
                     let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), &table, &part_def, action) else {
                         continue;
                     };
                     alter_table_action(txn, &p, &child_action, true, env, state)?;
+                    for con in &new_fks {
+                        crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+                    }
                     if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action)
                     {
                         let name = txn.catalog().table_by_oid(oid).and_then(|t| {
@@ -524,6 +538,12 @@ pub(crate) fn alter_table_action(
                 }
                 if let ir::AlterTableAction::AddColumn { column, .. } = action {
                     crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
+                }
+            }
+            // A partitioned table's new index is valid once every partition has one: not with ONLY.
+            if txn.catalog().is_partitioned(oid) {
+                for index in new_indexes {
+                    crate::partition_index::revalidate(txn.catalog_mut(), index);
                 }
             }
             for index in gone {
@@ -1269,13 +1289,14 @@ pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
     if crate::reg::relation_visible(cat, &q.schema, &q.name) { q.name.clone() } else { q.to_string() }
 }
 
-/// Foreign keys in other tables that reference `t`: (table, constraint name).
+/// Foreign keys in other tables that reference `t`: (table, constraint name). Partitions' copies
+/// are left out: they go with their parent's.
 fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
     let target = t.qualified();
     cat.tables()
         .filter(|o| o.qualified() != target)
         .flat_map(|o| {
-            o.constraints.iter().filter_map(|c| match &c.kind {
+            o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
                 ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == target => Some((o.qualified(), c.name.clone())),
                 _ => None,
             })
@@ -1283,8 +1304,16 @@ fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
         .collect()
 }
 
+/// Drops a foreign key and its copies on the table's partitions.
 pub(crate) fn drop_fk(txn: &mut Txn, child: &QualName, con: &str) {
     if let Some(ct) = txn.catalog().table_q(child).cloned() {
+        if let Some(c) = ct.constraints.iter().find(|c| c.name == con) {
+            for (part, copy) in crate::partition_fk::copies(txn.catalog(), ct.oid, c.oid) {
+                let mut def = (*part).clone();
+                def.constraints.retain(|x| x.oid != copy.oid);
+                txn.catalog_mut().replace_table(&part.qualified(), def);
+            }
+        }
         let mut def = (*ct).clone();
         def.constraints.retain(|c| c.name != con);
         txn.catalog_mut().replace_table(child, def);
@@ -1665,7 +1694,12 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
         txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
     };
     let ref_table = &ref_table.name;
-    let parents = rows(&parent);
+    let parents = if txn.catalog().is_partitioned(parent.oid) {
+        let leaves = txn.catalog().partition_leaves(parent.oid);
+        leaves.iter().flat_map(|l| rows(l).into_iter().map(|(id, r)| (id, crate::partition::remap(&r, l, &parent)))).collect()
+    } else {
+        rows(&parent)
+    };
     for (id, row) in rows(def) {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {

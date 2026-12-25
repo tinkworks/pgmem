@@ -532,6 +532,7 @@ pub(crate) fn lower_alter_table(at: sq::AlterTable) -> SqlResult<AlterTable> {
                 actions.push(AlterTableAction::RenameTable { new: n.base().to_owned() });
             }
             O::AlterColumn { column_name, op } => {
+                let column_at = column_name.span.start;
                 let column = ident(&column_name);
                 actions.push(match op {
                     sq::AlterColumnOperation::SetNotNull => AlterTableAction::SetNotNull { column },
@@ -541,6 +542,7 @@ pub(crate) fn lower_alter_table(at: sq::AlterTable) -> SqlResult<AlterTable> {
                     }
                     sq::AlterColumnOperation::DropDefault => AlterTableAction::DropDefault { column },
                     sq::AlterColumnOperation::SetDataType { data_type, using, .. } => {
+                        crate::note_ref(pgmem_types::ErrorRef::Target(column.clone()), column_at);
                         let collation = crate::take_alter_type_collation();
                         AlterTableAction::AlterType {
                             column,

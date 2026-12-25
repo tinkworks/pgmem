@@ -32,6 +32,7 @@ pub(crate) enum Utility {
     AlterConstraint {
         table: sqlparser::ast::ObjectName,
         if_exists: bool,
+        only: bool,
         name: sqlparser::ast::Ident,
         timing: pgmem_ir::ConstraintTiming,
     },
@@ -146,10 +147,10 @@ pub(crate) fn lower(u: Utility) -> SqlResult<Statement> {
         Utility::RenameIndex { name, new_name, if_exists } => {
             Statement::RenameIndex { name: object_name(&name)?, new_name: crate::ident(&new_name), if_exists }
         }
-        Utility::AlterConstraint { table, if_exists, name, timing } => Statement::AlterTable(Box::new(pgmem_ir::AlterTable {
+        Utility::AlterConstraint { table, if_exists, only, name, timing } => Statement::AlterTable(Box::new(pgmem_ir::AlterTable {
             name: object_name(&table)?,
             if_exists,
-            only: false,
+            only,
             actions: vec![pgmem_ir::AlterTableAction::AlterConstraint { name: crate::ident(&name), timing }],
         })),
     })
@@ -539,7 +540,7 @@ fn alter_constraint_ahead(p: &Parser) -> bool {
 /// `... name ALTER CONSTRAINT cname [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]`.
 fn alter_constraint(p: &mut Parser) -> Result<Utility, ParserError> {
     let if_exists = eat_word(p, "IF") && eat_word(p, "EXISTS");
-    let _ = eat_word(p, "ONLY");
+    let only = eat_word(p, "ONLY");
     let table = p.parse_object_name(false)?;
     let _ = eat_word(p, "ALTER") && eat_word(p, "CONSTRAINT");
     let name = p.parse_identifier()?;
@@ -561,7 +562,7 @@ fn alter_constraint(p: &mut Parser) -> Result<Utility, ParserError> {
             break;
         }
     }
-    Ok(Utility::AlterConstraint { table, if_exists, name, timing })
+    Ok(Utility::AlterConstraint { table, if_exists, only, name, timing })
 }
 
 /// `ALTER SEQUENCE [IF EXISTS] name {options | RENAME TO new}` (after ALTER SEQUENCE).
