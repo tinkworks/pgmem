@@ -143,6 +143,63 @@ SELECT DISTINCT ON (a, b) a FROM u ORDER BY a, a + b, b
 statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
 SELECT DISTINCT ON (a) a FROM u ORDER BY b, a
 
+# A DISTINCT ON or ORDER BY item that names an output column is that column, also when an
+# equal one precedes it; a repeated sort key adds nothing.
+query
+SELECT DISTINCT ON (y) a AS x, a AS y FROM u ORDER BY y
+----
+x:int4 | y:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 2
+----
+a:int4 | a:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (y) a AS x, a AS y, count(*) FROM u GROUP BY a ORDER BY y, count(*)
+----
+x:int4 | y:int4 | count:int8
+1 | 1 | 1
+2 | 2 | 1
+
+query
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 2, 1
+----
+a:int4 | a:int4
+1 | 1
+2 | 2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 1, 2
+
+query
+SELECT DISTINCT ON (a) a, b FROM u ORDER BY a, b, a
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (a) a, b FROM u ORDER BY a, b, a DESC
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (a, b) a, b FROM u ORDER BY a, a, b, a + b, b
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a, b) a, b FROM u ORDER BY a, a + b, a, b
+
 # Each copy still runs on its own.
 statement ok
 CREATE SEQUENCE s
@@ -197,3 +254,22 @@ SELECT nextval('copies')
 ----
 nextval:int8
 8
+
+# An aggregate over one, repeated in ORDER BY or DISTINCT ON, is computed once.
+query
+SELECT DISTINCT sum((SELECT nextval('copies'))) FROM t ORDER BY sum((SELECT nextval('copies')))
+----
+sum:numeric
+36
+
+query
+SELECT DISTINCT ON (sum((SELECT nextval('copies')))) sum((SELECT nextval('copies'))) FROM t ORDER BY sum((SELECT nextval('copies')))
+----
+sum:numeric
+40
+
+query
+SELECT nextval('copies')
+----
+nextval:int8
+11

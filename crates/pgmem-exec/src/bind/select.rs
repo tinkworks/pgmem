@@ -300,19 +300,21 @@ impl Binder<'_> {
 
     /// The DISTINCT ON expressions of a query with these select-list expressions and output columns;
     /// `octx` is the context its ORDER BY is bound in.
-    fn bind_distinct_on(&self, distinct: &ir::Distinct, exprs: &[Expr], columns: &[OutCol], octx: &Ctx) -> SqlResult<Option<Vec<Expr>>> {
+    fn bind_distinct_on(&self, distinct: &ir::Distinct, exprs: &[Expr], columns: &[OutCol], octx: &Ctx) -> SqlResult<Option<Vec<OnKey>>> {
         let ir::Distinct::On(items) = distinct else {
             return Ok(None);
         };
         let mut on = Vec::new();
         for i in items {
-            on.push(match ordinal(i) {
-                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
-                _ => match bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                    Some(p) => exprs[p].clone(),
-                    None => self.bind_expr(i, octx)?.0,
-                },
-            });
+            let output = match ordinal(i) {
+                Some(n) if n >= 1 && n <= exprs.len() => Some(n - 1),
+                _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
+            };
+            let expr = match output {
+                Some(p) => exprs[p].clone(),
+                None => self.bind_expr(i, octx)?.0,
+            };
+            on.push(OnKey { expr, output });
         }
         Ok(Some(on))
     }
@@ -486,7 +488,8 @@ impl Binder<'_> {
             };
             order_keys.push(OrderKey { expr, output, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc), written: &o.expr });
         }
-        let distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
+        let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
+        share_repeats(&exprs, &mut order_keys, distinct_on.as_deref_mut());
 
         // Aggregation.
         let mut all_aggs: Vec<AggCall> = Vec::new();
@@ -497,7 +500,7 @@ impl Binder<'_> {
             collect(h);
         }
         if let Some(d) = &distinct_on {
-            d.iter().for_each(&mut collect);
+            d.iter().for_each(|k| collect(&k.expr));
         }
         // An aggregate of this level inside a subquery (`(SELECT sum(t.x))`) groups it too.
         let grouped = !group.is_empty() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
@@ -510,15 +513,17 @@ impl Binder<'_> {
             let mut grouping = Grouping { group: group.clone(), aggs: all_aggs, scope: &level.scope, pk_tables: pk_groups, sets };
             if level.sublink_aggs.get() {
                 // The arguments of GROUPING() are checked before any ungrouped column.
-                for e in exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).chain(&having).chain(distinct_on.iter().flatten()) {
+                let on = distinct_on.iter().flatten().map(|k| &k.expr);
+                for e in exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).chain(&having).chain(on) {
                     grouping.check_groupings(e)?;
                 }
             }
             exprs = exprs.into_iter().map(|e| grouping.rewrite(e)).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(|e| grouping.rewrite(e))).collect::<SqlResult<Vec<_>>>()?;
             let having = having.map(|h| grouping.rewrite(h)).transpose()?;
-            let distinct_rw =
-                distinct_on.clone().map(|d| d.into_iter().map(|e| grouping.rewrite(e)).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            let distinct_rw = distinct_on
+                .map(|d| d.into_iter().map(|k| k.try_map(|e| grouping.rewrite(e))).collect::<SqlResult<Vec<_>>>())
+                .transpose()?;
             rel = Rel::Aggregate {
                 input: Box::new(rel),
                 group: grouping.group.clone(),
@@ -548,7 +553,7 @@ impl Binder<'_> {
             exprs = exprs.into_iter().map(&fix).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()?;
             let having = having.map(&fix).transpose()?;
-            let distinct_rw = distinct_rw.map(|d| d.into_iter().map(&fix).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            let distinct_rw = distinct_rw.map(|d| d.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             if let Some(h) = having {
                 rel = Rel::Filter { input: Box::new(rel), pred: h };
             }
@@ -579,7 +584,7 @@ impl Binder<'_> {
         mut exprs: Vec<Expr>,
         columns: Vec<OutCol>,
         mut order_keys: Vec<OrderKey>,
-        mut distinct_on: Option<Vec<Expr>>,
+        mut distinct_on: Option<Vec<OnKey>>,
         distinct: &ir::Distinct,
         input_width: usize,
         lock_junk: Vec<Expr>,
@@ -587,7 +592,6 @@ impl Binder<'_> {
         if !lock_junk.is_empty() && exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).any(|e| matches!(e, Expr::WindowCall(_))) {
             return Err(SqlError::feature_not_supported("FOR UPDATE is not allowed with window functions"));
         }
-        share_repeats(&exprs, &mut order_keys, distinct_on.as_deref_mut());
         // Window functions over the (possibly aggregated) input.
         let mut wins: Vec<WinCall> = Vec::new();
         exprs.iter().for_each(|e| collect_windows(e, &mut wins));
@@ -605,7 +609,7 @@ impl Binder<'_> {
             };
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
-            distinct_on = distinct_on.map(|d| d.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             rel = Rel::Window { input: Box::new(rel), calls: wins.clone() };
         }
         // Set-returning functions in the select list, innermost first: each level is a
@@ -633,7 +637,7 @@ impl Binder<'_> {
             };
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
-            distinct_on = distinct_on.map(|d| d.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             width += calls.len();
             let srfs = calls
                 .into_iter()
@@ -668,8 +672,8 @@ impl Binder<'_> {
         let distinct_cols = distinct_on.map(|items| {
             items
                 .into_iter()
-                .map(|e| {
-                    let pos = match exprs.iter().position(|x| *x == e) {
+                .map(|OnKey { expr: e, output }| {
+                    let pos = match output.or_else(|| exprs.iter().position(|x| *x == e)) {
                         Some(p) => p,
                         None => {
                             exprs.push(e);
@@ -681,21 +685,7 @@ impl Binder<'_> {
                 .collect::<Vec<_>>()
         });
         if let Some(on) = &distinct_cols {
-            // DISTINCT ON keys must lead the ORDER BY (`transformDistinctOnClause`): once it has
-            // another key, neither a later one nor its absence can account for a DISTINCT ON key.
-            let first_other = keys.iter().position(|k| !on.contains(&k.expr)).unwrap_or(keys.len());
-            let (lead, rest) = keys.split_at(first_other);
-            let late = |d: &Expr| rest.iter().any(|k| k.expr == *d) || lead.iter().all(|k| k.expr != *d);
-            if !rest.is_empty()
-                && let Some(i) = on.iter().position(late)
-            {
-                let e =
-                    SqlError::new(code::INVALID_COLUMN_REFERENCE, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
-                return Err(match distinct {
-                    ir::Distinct::On(items) => super::at_expr(e, &items[i]),
-                    _ => e,
-                });
-            }
+            check_distinct_on(&keys, on, distinct)?;
         }
         // Locked tables' row identities stay after the visible columns (for LockRows).
         let lock_cols: Vec<usize> = lock_junk
@@ -1435,11 +1425,46 @@ impl OrderKey<'_> {
     }
 }
 
+/// A DISTINCT ON item, bound.
+struct OnKey {
+    expr: Expr,
+    /// The output column it names, as in [`OrderKey`].
+    output: Option<usize>,
+}
+
+impl OnKey {
+    fn try_map(self, f: impl FnOnce(Expr) -> SqlResult<Expr>) -> SqlResult<Self> {
+        Ok(OnKey { expr: f(self.expr)?, ..self })
+    }
+}
+
+/// DISTINCT ON keys must lead the ORDER BY (`transformDistinctOnClause`): once it has another
+/// key, neither a later one nor its absence can account for a DISTINCT ON key. `keys` and `on`
+/// are projected columns; a sort key repeated later in the list adds nothing.
+fn check_distinct_on(keys: &[SortKey], on: &[Expr], distinct: &ir::Distinct) -> SqlResult<()> {
+    let lead = keys.iter().position(|k| !on.contains(&k.expr)).unwrap_or(keys.len());
+    let (lead, rest) = keys.split_at(lead);
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let missing = |d: &Expr| lead.iter().all(|k| k.expr != *d);
+    // Postgres reports the first misplaced sort key, then the first item that is not one.
+    let late = rest.iter().filter(|k| missing(&k.expr)).find_map(|k| on.iter().position(|d| *d == k.expr));
+    let Some(i) = late.or_else(|| on.iter().position(missing)) else {
+        return Ok(());
+    };
+    let e = SqlError::new(code::INVALID_COLUMN_REFERENCE, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+    Err(match distinct {
+        ir::Distinct::On(items) => super::at_expr(e, &items[i]),
+        _ => e,
+    })
+}
+
 /// Makes an `ORDER BY` or `DISTINCT ON` expression that repeats a select-list one, or each
 /// other, that very expression: Postgres computes them once, volatile subqueries included.
-fn share_repeats(exprs: &[Expr], order_keys: &mut [OrderKey], distinct_on: Option<&mut [Expr]>) {
+fn share_repeats(exprs: &[Expr], order_keys: &mut [OrderKey], distinct_on: Option<&mut [OnKey]>) {
     let mut known: Vec<Expr> = exprs.to_vec();
-    for e in order_keys.iter_mut().map(|k| &mut k.expr).chain(distinct_on.into_iter().flatten()) {
+    for e in order_keys.iter_mut().map(|k| &mut k.expr).chain(distinct_on.into_iter().flatten().map(|k| &mut k.expr)) {
         match known.iter().find(|x| *x == e) {
             Some(x) => *e = x.clone(),
             None => known.push(e.clone()),

@@ -227,6 +227,8 @@ fn distinct_errors_point_at_the_order_by_or_distinct_on_expression() {
         "SELECT DISTINCT a FROM pt ORDER BY ^b",
         "SELECT DISTINCT a + 1 FROM pt ORDER BY ^a",
         "SELECT DISTINCT ON (^a) a FROM pt ORDER BY b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a + 1, b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a, a + 1, a",
         "SELECT DISTINCT (SELECT 1 FROM pu WHERE pt.a = 1 LIMIT 1) FROM pt ORDER BY ^(SELECT 2 FROM pu WHERE pt.a = 1 LIMIT 1)",
     ] {
         marked(&mut c, sql, "42P10");
