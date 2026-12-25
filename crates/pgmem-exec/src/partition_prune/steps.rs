@@ -342,7 +342,7 @@ impl<'a> Level<'a> {
                 // `NOT (k op ANY (a))` is `k negator ALL (a)`.
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let operands = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) => self.fold.elements(self.col, items)?,
                     // An unknown-typed literal takes the array type of the key.
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
@@ -569,6 +569,49 @@ impl Fold<'_> {
         })
     }
 
+    /// The values `ARRAY[items]` compares key column `col` with. The array has one type, which
+    /// its untyped literals are read as: beside a date, `'2024-01-01 13:00'` is a date, also
+    /// for a timestamp key.
+    pub(super) fn elements(&self, col: &ColumnDef, items: &[Expr]) -> SqlResult<Vec<Operand>> {
+        let ty = if col.ty.base() == Type::Timestamp { self.time_type(items)? } else { Some(col.ty.base()) };
+        items
+            .iter()
+            .map(|e| match (e, &ty) {
+                (Expr::Literal(Literal::String(_)), None) => Ok(Operand::Unknown),
+                (Expr::Literal(Literal::String(_)), Some(Type::Date)) => {
+                    Ok(super::constant_as(&Type::Date, e).map_or(Operand::Unknown, |v| Self::typed(col, v)))
+                }
+                _ => self.operand(col, e),
+            })
+            .collect()
+    }
+
+    /// The type of `ARRAY[items]` when it is a date or a timestamp (`select_common_type`): a
+    /// timestamp when an element is one. Untyped literals do not count. None when it is another
+    /// type or an element does not tell (a parameter bound to NULL).
+    pub(super) fn time_type(&self, items: &[Expr]) -> SqlResult<Option<Type>> {
+        let mut common = None;
+        for e in items {
+            let ty = match e {
+                Expr::Literal(Literal::String(_) | Literal::Null) => continue,
+                Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => {
+                    crate::bind::resolve_type_name(self.catalog, ty).ok().map(|(t, _)| t.base())
+                }
+                e => match self.scalar(e)? {
+                    Some(Value::Date(_)) => Some(Type::Date),
+                    Some(Value::Timestamp(_)) => Some(Type::Timestamp),
+                    _ => None,
+                },
+            };
+            match ty {
+                Some(Type::Timestamp) => common = Some(Type::Timestamp),
+                Some(Type::Date) => common = common.or(Some(Type::Date)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(common)
+    }
+
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
         if v.is_null() {
             return Operand::Null;
@@ -634,6 +677,18 @@ impl Fold<'_> {
             return Ok(None);
         }
         if v.is_null() { Ok(Some(Value::Null)) } else { crate::cast::cast_value(v, &target, typmod).map(Some) }
+    }
+
+    /// Whether `expr::ty`, which [`Fold::scalar`] does not take, is a cast of a value it takes that
+    /// depends on settings. A cast to another type may be one the planner folds.
+    pub(super) fn stable_cast(&self, expr: &Expr, ty: &pgmem_ir::TypeName) -> bool {
+        let Ok((target, _)) = crate::bind::resolve_type_name(self.catalog, ty) else { return false };
+        let base = match &target {
+            Type::Array(t) => &**t,
+            t => t,
+        };
+        matches!(base, Type::Text | Type::Varchar | Type::Date | Type::Timestamp | Type::Timestamptz)
+            && matches!(self.scalar(expr), Ok(Some(_)))
     }
 }
 

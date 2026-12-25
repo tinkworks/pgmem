@@ -469,7 +469,7 @@ impl<'a> Multi<'a> {
                     return Ok(Synth::Nothing);
                 }
                 let operands: Vec<Operand> = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) => self.fold.elements(col, items)?,
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
                         flatten(&pgmem_types::text::parse_array(s, &col.ty.base())?, &mut flat);
@@ -518,7 +518,7 @@ impl<'a> Multi<'a> {
         if !matches!(self.info, Info::Hash(_)) || self.keys[i].ty.base() != Type::Timestamp {
             return Ok(false);
         }
-        let mut dates = false;
+        let mut dates = self.fold.time_type(with)? == Some(Type::Date);
         for e in with {
             match self.fold.scalar(e)? {
                 Some(Value::Timestamp(_)) => return Ok(false),

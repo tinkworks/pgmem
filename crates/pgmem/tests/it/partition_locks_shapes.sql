@@ -320,3 +320,37 @@ SELECT v FROM kt WHERE k = timestamp '2021-01-01' AND k = '2021-01-01'
 SELECT v FROM kt WHERE k = date '2021-01-01' AND k = date '2020-01-01'
 SELECT v FROM kt WHERE k = '2021-01-01'::text::date AND k = '2021-01-01'
 SELECT kz.v FROM kz JOIN ks ON ks.v = kz.v WHERE kz.k = timestamp '2021-01-01 12:00' AND kz.k = '2021-01-01 12:00+00' AND ks.k = '2021-01-01 12:00'
+-- An array has one type: an untyped literal beside a date is a date, also for a timestamp key
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01'])
+SELECT v FROM rs WHERE k = ANY (ARRAY[date '2024-02-01', '2024-01-01 13:00'])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', NULL::date])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', NULL, '2024-02-01'::date])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', timestamp '2024-02-01'])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01', timestamp '2024-02-02'])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01']::timestamp[])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', '2024-02-01']::date[])
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', timestamptz '2024-02-01 00:00+00'])
+SELECT v FROM rs WHERE k IN ('2024-01-01 13:00', date '2024-02-01')
+SELECT v FROM rs WHERE k >= ALL (ARRAY['2024-01-01 13:00', date '2023-02-01'])
+SELECT v FROM rs WHERE NOT (k < ANY (ARRAY['2024-01-01 13:00', date '2023-02-01']))
+SELECT v FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', $1::date]) | 2024-02-01
+UPDATE rs SET v = 9 WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01']) RETURNING v
+DELETE FROM rs WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01']) RETURNING v
+SELECT v FROM rm WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01'])
+SELECT v FROM rm WHERE k = ANY (ARRAY['2024-01-01 13:00', timestamp '2024-02-01'])
+DELETE FROM rm WHERE k = ANY (ARRAY['2024-01-01 13:00', date '2024-02-01']) RETURNING v
+SELECT v FROM ht WHERE k = ANY (ARRAY['2021-01-01 12:00', date '2020-01-01'])
+SELECT v FROM ht WHERE k = ANY (ARRAY['2021-01-01', NULL::date])
+SELECT v FROM ht WHERE k = ANY (ARRAY['2021-01-01 12:00', timestamp '2020-01-01'])
+-- In a join too, a stable cast is passed over for a constant after it
+SELECT kt.v FROM kt JOIN p ON p.k = kt.v WHERE kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01'
+SELECT kt.v FROM kt JOIN p ON p.k = kt.v WHERE kt.k = '2021-01-01' AND kt.k = '2021-01-01'::text::date
+SELECT kt.v FROM kt JOIN p ON p.k = kt.v WHERE kt.k = '2021-01-01'::text::date AND kt.k = $1 | 2021-01-01
+SELECT kt.v FROM kt JOIN p ON p.k = kt.v WHERE kt.k = $1::date AND kt.k = '2020-01-01' | 2021-01-01
+SELECT kt.v FROM kt JOIN p ON p.k = kt.v WHERE kt.k = '2021-01-01'::text::date
+SELECT ks.v FROM ks JOIN p ON p.k = ks.v WHERE ks.k = '2020-01-01'::text::timestamp AND ks.k = '2020-01-01'
+SELECT kz.v FROM kz JOIN p ON p.k = kz.v WHERE kz.k = '2021-01-01 12:00'::timestamp::timestamptz AND kz.k = '2021-01-01 12:00+00'
+SELECT s.v FROM s JOIN p ON p.k = s.v WHERE s.k = '2021-01-01'::date::text AND s.k = 'a'
+SELECT p.k, kt.v FROM p LEFT JOIN kt ON kt.v = p.k AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01'
+UPDATE kt SET v = 3 FROM p WHERE p.k = kt.v AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01' RETURNING kt.v
+DELETE FROM kt USING p WHERE p.k = kt.v AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01' RETURNING kt.v

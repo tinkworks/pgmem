@@ -849,10 +849,13 @@ impl<'a> Planner<'a> {
     }
 
     /// The first constant of the class holding `m` in domain `d`, preferring a literal to a
-    /// parameter as `generate_base_implied_equalities_const` does.
+    /// parameter or a stable cast as `generate_base_implied_equalities_const` does.
     fn constant_of(&self, d: usize, m: &Member) -> Option<Expr> {
         let k = self.classes.iter().find(|k| k.domain == d && k.members.contains(m))?;
-        k.consts.iter().find(|c| !matches!(c, Expr::Param(_))).or_else(|| k.consts.first()).cloned()
+        let param = |c: &&Expr| matches!(c, Expr::Param(_));
+        let unfolded = |c: &Expr| self.not_folded(c) && matches!(self.fold.scalar(c), Ok(None));
+        let literal = k.consts.iter().find(|c| !param(c) && !unfolded(c));
+        literal.or_else(|| k.consts.iter().find(param)).or_else(|| k.consts.first()).cloned()
     }
 
     fn member_domain(&self, m: &Member) -> usize {
@@ -963,11 +966,11 @@ impl<'a> Planner<'a> {
     }
 
     /// Whether the planner leaves `c`, which [`super::steps::Fold::scalar`] does not take, unfolded:
-    /// a parameter without a value, or a cast that depends on settings of an operand it does take.
+    /// a parameter without a value, or a cast of one, or a cast that depends on settings.
     fn not_folded(&self, c: &Expr) -> bool {
         match c {
             Expr::Param(_) => true,
-            Expr::Cast { expr, .. } => self.not_folded(expr) || matches!(self.fold.scalar(expr), Ok(Some(_))),
+            Expr::Cast { expr, ty } => self.not_folded(expr) || self.fold.stable_cast(expr, ty),
             _ => false,
         }
     }

@@ -315,6 +315,11 @@ impl<'r> Gen<'r> {
                 let n = self.rng.below(4);
                 let items: Vec<String> = (0..n).map(|_| self.value(kind, false)).collect();
                 let quant = if self.rng.chance(30) { "ALL" } else { "ANY" };
+                // Without a cast the elements give the array its type, and its untyped literals theirs.
+                if n > 0 && matches!(kind, Kind::Timestamp | Kind::Timestamptz) && self.rng.chance(60) {
+                    let of = ["date", "date", "timestamp", "timestamptz"][self.rng.below(4)];
+                    return format!("{col} {op} {quant} (ARRAY[{}, {of} '2024-{:02}-01'])", items.join(", "), 1 + self.rng.below(8));
+                }
                 format!("{col} {op} {quant} (ARRAY[{}]::{}[])", items.join(", "), Self::type_name(kind))
             }
             4 => {
@@ -920,7 +925,8 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
 /// list tables over numeric (`kn`), date (`kt`), timestamp (`ks`) and a domain over int (`km`),
-/// `ht` hashed over timestamp, `kz` by range over timestamptz, and `sp` by list with a sub-partition by range.
+/// `ht` hashed over timestamp, `rs` by range over timestamp, `rm` by range of that and an int,
+/// `kz` by range over timestamptz, and `sp` by list with a sub-partition by range.
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -981,6 +987,16 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE ht1 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
         CREATE TABLE ht2 PARTITION OF ht FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
         INSERT INTO ht VALUES ('2020-01-01', 1), ('2021-01-01', 2), ('2021-01-01 12:00', 3), (NULL, 0); \
+        CREATE TABLE rs (k timestamp, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE rs1 PARTITION OF rs FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00'); \
+        CREATE TABLE rs2 PARTITION OF rs FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-02-01'); \
+        CREATE TABLE rs3 PARTITION OF rs FOR VALUES FROM ('2024-02-01') TO ('2024-03-01'); \
+        INSERT INTO rs VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2), ('2024-02-01', 3); \
+        CREATE TABLE rm (k timestamp, v int) PARTITION BY RANGE (k, v); \
+        CREATE TABLE rm1 PARTITION OF rm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-01-01 12:00', 0); \
+        CREATE TABLE rm2 PARTITION OF rm FOR VALUES FROM ('2024-01-01 12:00', 0) TO ('2024-02-01', 0); \
+        CREATE TABLE rm3 PARTITION OF rm FOR VALUES FROM ('2024-02-01', 0) TO ('2024-03-01', 0); \
+        INSERT INTO rm VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2), ('2024-02-01', 3); \
         CREATE TABLE kz (k timestamptz, v int) PARTITION BY RANGE (k); \
         CREATE TABLE kz1 PARTITION OF kz FOR VALUES FROM (MINVALUE) TO ('2021-01-01 00:00+00'); \
         CREATE TABLE kz2 PARTITION OF kz FOR VALUES FROM ('2021-01-01 00:00+00') TO ('2022-01-01 00:00+00'); \
@@ -1040,6 +1056,12 @@ const SHAPES: Fixture = Fixture {
         ("ht0", "ht"),
         ("ht1", "ht"),
         ("ht2", "ht"),
+        ("rs1", "rs"),
+        ("rs2", "rs"),
+        ("rs3", "rs"),
+        ("rm1", "rm"),
+        ("rm2", "rm"),
+        ("rm3", "rm"),
         ("kz1", "kz"),
         ("kz2", "kz"),
         ("kzd", "kz"),

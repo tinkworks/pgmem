@@ -893,3 +893,27 @@ EXPLAIN (COSTS OFF) SELECT * FROM ht WHERE at = timestamp '2021-01-01'
 QUERY PLAN:text
 Seq Scan on ht0 ht
   Filter: (at = '2021-01-01 00:00:00'::timestamp without time zone)
+
+# An untyped literal beside a date in an array is a date
+statement ok
+CREATE TABLE hd (at timestamp) PARTITION BY RANGE (at)
+
+statement ok
+CREATE TABLE hd1 PARTITION OF hd FOR VALUES FROM ('2024-01-01') TO ('2024-01-01 12:00')
+
+statement ok
+CREATE TABLE hd2 PARTITION OF hd FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-02-01')
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM hd WHERE at = ANY (ARRAY['2024-01-01 13:00', date '2024-03-01'])
+----
+QUERY PLAN:text
+Seq Scan on hd1 hd
+  Filter: (at = ANY ('{2024-01-01,2024-03-01}'::date[]))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM hd WHERE at = ANY (ARRAY['2024-01-01 13:00', timestamp '2024-03-01'])
+----
+QUERY PLAN:text
+Seq Scan on hd2 hd
+  Filter: (at = ANY ('{"2024-01-01 13:00:00","2024-03-01 00:00:00"}'::timestamp without time zone[]))
