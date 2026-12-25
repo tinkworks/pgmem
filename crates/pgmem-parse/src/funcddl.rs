@@ -105,13 +105,13 @@ fn set_value(p: &mut Parser) -> Result<String, ParserError> {
             Token::Number(n, _) => n,
             other => return p.expected("a numeric constant", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
         };
-        return Ok(if neg { format!("-{n}") } else { n });
+        return Ok(crate::set_number(&n, neg));
     }
     match p.next_token().token {
         Token::Word(w) => Ok(if w.quote_style.is_some() { w.value } else { w.value.to_lowercase() }),
         Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => Ok(s),
         Token::DollarQuotedString(d) => Ok(d.value),
-        Token::Number(n, _) => Ok(n),
+        Token::Number(n, _) => Ok(crate::set_number(&n, false)),
         other => p.expected("a value", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
     }
 }
