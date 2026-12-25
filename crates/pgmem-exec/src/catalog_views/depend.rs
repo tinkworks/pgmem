@@ -10,6 +10,7 @@ use super::model::{
     TRIGGER_CLASS_OID, attrdef_oid, rowtype_array_oid, rowtype_oid, rowtype_relid,
 };
 use super::{Spec, ch, name, oid, snapshot, txt};
+use crate::bind::{Binder, FunctionItems, Scope, ScopeCol, function_item_key, output_name};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
@@ -20,6 +21,7 @@ use pgmem_catalog::{
 };
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type, Value};
+use std::cell::OnceCell;
 
 pub const TYPE_CLASS_OID: Oid = 1247;
 pub const REWRITE_CLASS_OID: Oid = 2618;
@@ -113,6 +115,9 @@ struct Analyzer<'a> {
     ctes: Vec<(String, Vec<String>)>,
     /// The columns each relation had when the view was created ([`columns_seen`]).
     seen: &'a [(Oid, usize)],
+    /// The query analyzed, when it is a whole one, and the columns of its function items.
+    root: Option<&'a ir::Query>,
+    function_items: OnceCell<FunctionItems>,
 }
 
 fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
@@ -121,7 +126,7 @@ fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
 
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a Catalog) -> Analyzer<'a> {
-        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[] }
+        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[], root: None, function_items: OnceCell::new() }
     }
 
     fn query(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
@@ -129,7 +134,8 @@ impl<'a> Analyzer<'a> {
         if let Some(w) = &q.with {
             for c in &w.ctes {
                 if w.recursive {
-                    self.ctes.push((c.name.clone(), c.columns.clone()));
+                    let cols = if c.columns.is_empty() { self.seed_names(&c.query, outer) } else { c.columns.clone() };
+                    self.ctes.push((c.name.clone(), cols));
                 }
                 let names = self.query(&c.query, outer);
                 let cols = if c.columns.is_empty() { names } else { c.columns.clone() };
@@ -144,6 +150,21 @@ impl<'a> Analyzer<'a> {
             self.expr(e, outer);
         }
         self.ctes.truncate(depth);
+        names
+    }
+
+    /// The columns of recursive CTE `q` as its recursive term sees them: those of the first term.
+    fn seed_names(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
+        let mut first = &q.body;
+        while let ir::SetExpr::SetOp { left, .. } = first {
+            first = left;
+        }
+        let mut seed = ir::Query::from_body(first.clone());
+        seed.with.clone_from(&q.with);
+        // What it references is recorded when the whole CTE is analyzed.
+        let refs = std::mem::take(&mut self.refs);
+        let names = self.query(&seed, outer);
+        self.refs = refs;
         names
     }
 
@@ -276,15 +297,12 @@ impl<'a> Analyzer<'a> {
                 rename(&mut cols, alias.as_ref());
                 items.push(Item { alias: alias.as_ref().map_or_else(String::new, |a| a.name.clone()), rel: None, cols });
             }
-            ir::TableRef::Function { call, alias, .. } => {
+            ir::TableRef::Function { call, alias, with_ordinality, .. } => {
                 let mut levels = outer.to_vec();
                 levels.push(items.clone());
                 self.expr(&ir::Expr::Function(Box::new(call.clone())), &levels);
                 let alias_name = alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
-                let cols = match alias {
-                    Some(a) if !a.columns.is_empty() => a.columns.iter().map(|c| ItemColumn::new(c, None)).collect(),
-                    _ => vec![ItemColumn::new(&alias_name, None)],
-                };
+                let cols = self.function_columns(call, alias.as_ref(), *with_ordinality, &levels);
                 items.push(Item { alias: alias_name, rel: None, cols });
             }
             ir::TableRef::Join { left, right, constraint, alias, .. } => {
@@ -332,10 +350,45 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// The output columns of a function item, as the binder has them. `levels` ends with the items
+    /// before it.
+    fn function_columns(
+        &self,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+        levels: &[Vec<Item>],
+    ) -> Vec<ItemColumn> {
+        let binder = || Binder::new(self.catalog, &[]);
+        let items = self.function_items.get_or_init(|| self.root.map(|q| binder().function_items(q)).unwrap_or_default());
+        let bound = items.get(&function_item_key(call)).cloned().or_else(|| {
+            // Not reached when the whole query was bound: only the scopes known here.
+            let mut scopes: Vec<Scope> = levels.iter().map(|items| self.binder_scope(items)).collect();
+            let left = scopes.pop().unwrap_or_default();
+            binder().function_item_columns(call, alias, ordinality, scopes, &left).ok()
+        });
+        let cols = bound.unwrap_or_else(|| crate::functions::declared_columns(self.catalog, call, alias, ordinality));
+        cols.iter().filter(|c| !c.dropped).map(|c| ItemColumn::new(&c.name, None)).collect()
+    }
+
+    /// `items` for the binder. Only the columns of tables have a known type.
+    fn binder_scope(&self, items: &[Item]) -> Scope {
+        let ty = |c: &ItemColumn| {
+            let (rel, attnum) = c.source?;
+            let slot = usize::try_from(attnum).ok()?.checked_sub(1)?;
+            Some(self.catalog.table_by_oid(rel)?.columns.get(slot)?.ty.clone())
+        };
+        let cols = items.iter().flat_map(|i| i.cols.iter().map(move |c| (i, c))).map(|(i, c)| {
+            let mut col = ScopeCol::new(Some(i.alias.clone()), c.name.clone(), ty(c).unwrap_or(Type::Unknown));
+            col.hidden_unqualified = c.merged;
+            col
+        });
+        Scope::from_cols(cols.collect())
+    }
+
     fn expr(&mut self, e: &ir::Expr, levels: &[Vec<Item>]) {
         let mut columns: Vec<Vec<String>> = Vec::new();
         let mut fields: Vec<(Vec<String>, String)> = Vec::new();
-        let mut queries: Vec<ir::Query> = Vec::new();
         let mut calls: Vec<ir::FunctionCall> = Vec::new();
         let mut casts: Vec<(ir::TypeName, Option<String>)> = Vec::new();
         e.walk(&mut |x| match x {
@@ -345,9 +398,6 @@ impl<'a> Analyzer<'a> {
                     fields.push((parts.clone(), field.clone()));
                 }
             }
-            ir::Expr::Subquery(q) | ir::Expr::ArraySubquery(q) => queries.push((**q).clone()),
-            ir::Expr::Exists { query, .. } | ir::Expr::InSubquery { query, .. } => queries.push((**query).clone()),
-            ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(q), .. } => queries.push((**q).clone()),
             ir::Expr::Function(call) => calls.push((**call).clone()),
             ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), string_literal(expr).map(str::to_owned))),
             ir::Expr::TypedString { ty, value } => casts.push((ty.clone(), Some(value.clone()))),
@@ -365,9 +415,17 @@ impl<'a> Analyzer<'a> {
                 push(&mut self.refs.cols, column);
             }
         }
-        for q in &queries {
-            self.query(q, levels);
-        }
+        // Not copied first: function items are known by their address.
+        e.walk(&mut |x| match x {
+            ir::Expr::Subquery(q)
+            | ir::Expr::ArraySubquery(q)
+            | ir::Expr::Exists { query: q, .. }
+            | ir::Expr::InSubquery { query: q, .. }
+            | ir::Expr::AnyAll { right: ir::AnyAllRight::Subquery(q), .. } => {
+                self.query(q, levels);
+            }
+            _ => {}
+        });
         for (ty, literal) in &casts {
             self.cast(ty, literal.as_deref());
         }
@@ -482,19 +540,6 @@ fn string_literal(e: &ir::Expr) -> Option<&str> {
     }
 }
 
-/// The column a select-list expression is named after (`?column?` when none).
-fn output_name(e: &ir::Expr) -> String {
-    match e {
-        ir::Expr::Column(parts) => parts.iter().rfind(|p| p.as_str() != "*").cloned().unwrap_or_default(),
-        ir::Expr::Function(f) => f.name.base().to_owned(),
-        ir::Expr::Cast { expr, ty } => match expr.as_ref() {
-            ir::Expr::Column(_) | ir::Expr::Function(_) => output_name(expr),
-            _ => ty.name.clone(),
-        },
-        _ => "?column?".to_owned(),
-    }
-}
-
 fn find_column(items: &[Item], column: &str) -> Option<(Oid, i32)> {
     items.iter().find_map(|i| i.cols.iter().find(|c| c.name == column).and_then(|c| c.source))
 }
@@ -504,6 +549,7 @@ fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String], seen: &[
     pgmem_types::context::with_search_path(search_path, || {
         let mut a = Analyzer::new(catalog);
         a.seen = seen;
+        a.root = Some(q);
         a.query(q, &[]);
         a.refs
     })

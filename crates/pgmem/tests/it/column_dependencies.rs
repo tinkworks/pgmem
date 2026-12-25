@@ -198,6 +198,50 @@ fn same_column_name_in_two_joined_tables() {
     assert_eq!(texts(&mut c, "SELECT id::text, name FROM m"), [[Some("1".to_owned()), Some("c".to_owned())]]);
 }
 
+// An unqualified name in a subquery is the column of its own FROM item, whatever kind of item it
+// is, before it is one of the outer table.
+#[test]
+fn a_subquerys_output_columns_hide_the_outer_tables() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE pair AS (l int, r int);
+         CREATE FUNCTION two(OUT f1 int, OUT f2 int) LANGUAGE sql AS 'SELECT 1, 2';
+         CREATE TABLE o (id int, tags jsonb, pairs pair[], key text, value text, ordinality int, l int, f2 int, renamed int, n int, \"coalesce\" text);
+         INSERT INTO o VALUES (1, '[\"a\", \"b\"]', '{\"(3,4)\"}');
+         CREATE MATERIALIZED VIEW m AS
+           SELECT id, (SELECT string_agg(value, ',') FROM jsonb_array_elements_text(o.tags)) AS t FROM o;
+         CREATE VIEW v AS SELECT id, (SELECT string_agg(value, ',') FROM jsonb_array_elements_text(o.tags)) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_each AS SELECT id, (SELECT max(key || value) FROM jsonb_each_text(o.tags -> 5)) FROM o;
+         CREATE MATERIALIZED VIEW m_nested AS
+           SELECT id, coalesce((SELECT max(q.w) FROM (SELECT value AS w FROM jsonb_array_elements_text(o.tags)) q), '') AS t FROM o;
+         CREATE MATERIALIZED VIEW m_ordinality AS
+           SELECT id, (SELECT max(ordinality) FROM jsonb_array_elements_text(o.tags) WITH ORDINALITY) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_alias AS SELECT id, (SELECT max(renamed) FROM generate_series(1, 2) AS g (renamed)) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_unnest AS SELECT id, (SELECT max(l) FROM unnest(o.pairs)) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_out AS SELECT id, (SELECT f2 FROM two()) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_recursive AS
+           SELECT id, (WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT max(n) FROM r) AS t FROM o;
+         CREATE MATERIALIZED VIEW m_expression AS
+           SELECT id, (SELECT \"coalesce\" FROM (SELECT coalesce(NULL, 'z')) q) AS t FROM o;
+         ALTER TABLE o DROP COLUMN key, DROP COLUMN value, DROP COLUMN ordinality, DROP COLUMN l, DROP COLUMN f2,
+           DROP COLUMN renamed, DROP COLUMN n, DROP COLUMN \"coalesce\";",
+    )
+    .expect("no view reads these columns of o");
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT m.t, v.t, m_nested.t, m_ordinality.t::text, m_alias.t::text, m_unnest.t::text, m_out.t::text, m_recursive.t::text,
+               m_expression.t
+             FROM m, v, m_nested, m_ordinality, m_alias, m_unnest, m_out, m_recursive, m_expression"
+        ),
+        [[some("a,b"), some("a,b"), some("b"), some("2"), some("2"), some("3"), some("2"), some("3"), some("z")]]
+    );
+    // The function's argument is still a column of the table.
+    let e = expect_code(c.batch_execute("ALTER TABLE o DROP COLUMN pairs"), "2BP01");
+    assert_eq!(e.as_db_error().expect("db error").detail(), Some("materialized view m_unnest depends on column pairs of table o"));
+}
+
 #[test]
 fn a_star_leaves_out_columns_added_later() {
     let (db, mut c) = setup();
