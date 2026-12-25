@@ -1,4 +1,4 @@
-//! `pg_class` rows made by OID (#427): every query of a schema tool's inspection, and every
+//! `pg_class` (and `pg_attribute`, `pg_proc`) rows made by OID (#427): every query of a schema tool's inspection, and every
 //! lookup by OID of every relation, gives the same answer with and without them; and the catalog
 //! rows made for those queries grow with the schema, not with its square. The rows every catalog
 //! relation makes are counted.
@@ -135,6 +135,22 @@ fn rows_by_oid_are_the_relations_rows() {
         "SELECT c.relname, (SELECT count(*) FROM pg_class c2 WHERE c2.oid = c.oid) FROM pg_class c WHERE c.relnamespace = 'app'::regnamespace ORDER BY 1",
     ] {
         same(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // `pg_attribute` by relation and `pg_proc` by OID, builtin rows and the user's.
+    ok(&mut s, "CREATE FUNCTION app.f(int4) RETURNS int4 LANGUAGE sql AS 'SELECT $1'");
+    for rel in
+        ["app.a", "app.v", "app.mv", "app.s", "app.b_w_lower", "app.pair", "app.p1", "scratch", "pg_class", "information_schema.tables"]
+    {
+        let sql = format!("SELECT * FROM pg_attribute WHERE attrelid = '{rel}'::regclass");
+        let (out, made) = measured(&mut s, &sql, false);
+        assert_eq!(same(&mut s, &sql), out, "{rel}");
+        assert!(out.is_ok_and(|r| !r.is_empty() && r.len() == made), "{rel}: {made} rows made");
+    }
+    // 13276: information_schema._pg_truetypid.
+    for f in ["'app.f(int4)'::regprocedure", "'pg_catalog.lower(text)'::regprocedure", "13276::oid"] {
+        let sql = format!("SELECT * FROM pg_proc WHERE oid = {f}");
+        assert_eq!(same(&mut s, &sql).map(|r| r.len()), Ok(1), "{f}");
+        assert_eq!(measured(&mut s, &sql, false).1, 1, "{f}");
     }
     // A lookup made for each row of the enclosing query reads the relation, made once.
     let whole = measured(&mut s, "SELECT relname FROM pg_class", false).1;

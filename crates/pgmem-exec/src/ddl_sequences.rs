@@ -64,11 +64,21 @@ pub(crate) fn alter_sequence(
         Some(None) => def.owned_by = None,
         None => {}
     }
-    if let Some(at) = restart {
-        txn.restart_sequence(&def, Some(at));
-    }
+    alter_state(txn, &seq, options, restart);
     txn.catalog_mut().replace_sequence(&old, def);
     Ok(tag("ALTER SEQUENCE"))
+}
+
+/// What ALTER SEQUENCE `options` do to the state of `seq` (its definition before them):
+/// `AlterSequence` rewrites it for any option but OWNED BY, and only START keeps `log_cnt`.
+fn alter_state(txn: &mut Txn, seq: &SequenceDef, options: &ir::SequenceOptions, restart: Option<i64>) {
+    let ir::SequenceOptions { data_type, start, increment, min, max, cycle, cache, restart: _, owned_by: _ } = options;
+    let relog = data_type.is_some() || increment.is_some() || min.is_some() || max.is_some() || cycle.is_some() || cache.is_some();
+    if restart.is_some() {
+        txn.restart_sequence(seq, restart);
+    } else if relog || start.is_some() {
+        txn.alter_sequence(seq, relog);
+    }
 }
 
 /// The sequence behind identity column `column` of `table`.
@@ -212,9 +222,7 @@ pub(crate) fn alter_identity(
                     crate::sequences::check_restart(&new, txn.database().sequence_state(&seq).0)?;
                 }
                 check_whole_tree(txn, table, recurse, "change identity column")?;
-                if let Some(at) = restart {
-                    txn.restart_sequence(&new, Some(at));
-                }
+                alter_state(txn, &seq, options, restart);
                 txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), new);
             }
             check_whole_tree(txn, table, recurse, "change identity column")?;
@@ -262,6 +270,7 @@ pub(crate) fn retype_identity(txn: &mut Txn, table: &TableDef, column: &str) -> 
     }
     let mut new = (*seq).clone();
     crate::sequences::retype(&mut new, col.ty.clone(), txn.database().sequence_state(&seq).0)?;
+    txn.alter_sequence(&seq, true);
     txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), new);
     Ok(())
 }
