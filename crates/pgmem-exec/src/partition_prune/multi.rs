@@ -446,7 +446,8 @@ impl<'a> Multi<'a> {
                 let Some(i) = self.key_of(expr) else { return Ok(Synth::Nothing) };
                 let not_in = *negated != neg;
                 // `k IN (x)` is `k = x`; a longer list is cast to the type it shares with the key.
-                if list.len() == 1 && self.no_hash_operator(i, list)? {
+                let no_operator = if list.len() == 1 { self.no_hash_operator(i, list)? } else { self.date_as_timestamp(i, list)? };
+                if no_operator {
                     return Ok(Synth::Nothing);
                 }
                 let operands = self.fold.list(self.keys[i], list)?;
@@ -465,7 +466,7 @@ impl<'a> Multi<'a> {
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let col = self.keys[i];
                 let elements = if let Expr::Array(items) = &**array { items.as_slice() } else { std::slice::from_ref(&**array) };
-                if self.no_hash_operator(i, elements)? {
+                if self.no_hash_operator(i, elements)? || self.date_as_timestamp(i, elements)? {
                     return Ok(Synth::Nothing);
                 }
                 let operands: Vec<Operand> = match &**array {
@@ -509,6 +510,14 @@ impl<'a> Multi<'a> {
             Expr::And(..) | Expr::Or(..) | Expr::Not(..) => Synth::Expr((e, neg)),
             _ => Synth::Nothing,
         })
+    }
+
+    /// Whether hash key `i`, a date, is compared with the elements of a list or an array as
+    /// timestamps, whose `=` with a date prunes no hash level either.
+    fn date_as_timestamp(&self, i: usize, items: &[Expr]) -> SqlResult<bool> {
+        Ok(matches!(self.info, Info::Hash(_))
+            && self.keys[i].ty.base() == Type::Date
+            && self.fold.time_type(items)? == Some(Type::Timestamp))
     }
 
     /// Whether hash key `i`, a timestamp, is compared with a date (`with`: the value, or the
