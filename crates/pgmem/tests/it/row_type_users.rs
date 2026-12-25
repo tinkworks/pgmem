@@ -213,3 +213,80 @@ fn policies_on_children_go_with_them_unreported() {
         &["table c", "column x of table u", "table g", "view v"],
     );
 }
+
+#[test]
+fn dependents_are_listed_after_everything_they_depend_on() {
+    let views = "CREATE TABLE m (a int, z int); CREATE VIEW mv1 AS SELECT a FROM m; CREATE VIEW mv2 AS SELECT a FROM m; \
+                 CREATE VIEW mv3 AS SELECT * FROM mv1 UNION SELECT * FROM mv2";
+    let all = ["view mv1", "view mv2", "view mv3"];
+    assert_cascade(
+        views,
+        "DROP TABLE m",
+        &["view mv1 depends on table m", "view mv2 depends on table m", "view mv3 depends on view mv2"],
+        &all,
+    );
+    assert_cascade(
+        views,
+        "ALTER TABLE m DROP COLUMN a",
+        &["view mv1 depends on column a of table m", "view mv2 depends on column a of table m", "view mv3 depends on view mv2"],
+        &all,
+    );
+    assert_cascade(
+        "CREATE VIEW r AS SELECT 1 AS a; CREATE VIEW mv1 AS SELECT a FROM r; CREATE VIEW mv2 AS SELECT a FROM r; \
+         CREATE VIEW mv3 AS SELECT mv1.a FROM mv1, mv2",
+        "DROP VIEW r",
+        &["view mv1 depends on view r", "view mv2 depends on view r", "view mv3 depends on view mv2"],
+        &all,
+    );
+    assert_cascade(
+        "CREATE TYPE c AS (f int, g int); CREATE TABLE t (x c); CREATE VIEW mv1 AS SELECT (x).f FROM t; \
+         CREATE VIEW mv2 AS SELECT (x).f FROM t; CREATE VIEW mv3 AS SELECT mv1.f FROM mv1, mv2",
+        "ALTER TYPE c DROP ATTRIBUTE f",
+        &[
+            "view mv1 depends on column f of composite type c",
+            "view mv2 depends on column f of composite type c",
+            "view mv3 depends on view mv2",
+        ],
+        &all,
+    );
+    // The sequence a column owns is not reported, but what reads it is.
+    assert_cascade(
+        "CREATE TABLE t (id serial, a int); CREATE VIEW mv1 AS SELECT a FROM t; \
+         CREATE VIEW mv2 AS SELECT nextval('t_id_seq'::regclass) AS n; CREATE VIEW mv3 AS SELECT mv1.a FROM mv1, mv2",
+        "DROP TABLE t",
+        &["view mv2 depends on sequence t_id_seq", "view mv1 depends on table t", "view mv3 depends on view mv1"],
+        &["view mv2", "view mv1", "view mv3"],
+    );
+}
+
+#[test]
+fn a_schema_lists_each_outside_user_once() {
+    assert_cascade(
+        "CREATE SCHEMA app; CREATE TABLE app.t1 (a int); CREATE TABLE app.t2 (a int); \
+         CREATE FUNCTION app.f(int) RETURNS bool LANGUAGE sql AS 'SELECT true'; CREATE TABLE o (x int); \
+         CREATE POLICY p1 ON o USING (EXISTS (SELECT 1 FROM app.t1) AND EXISTS (SELECT 1 FROM app.t2)); \
+         CREATE POLICY p2 ON o USING (app.f(x)); CREATE VIEW v AS SELECT t1.a FROM app.t1, app.t2; \
+         CREATE POLICY inside ON app.t1 USING (app.f(a))",
+        "DROP SCHEMA app",
+        &[
+            "table app.t1 depends on schema app",
+            "table app.t2 depends on schema app",
+            "policy p1 on table o depends on table app.t2",
+            "view v depends on table app.t2",
+            "function app.f(integer) depends on schema app",
+            "policy p2 on table o depends on function app.f(integer)",
+        ],
+        &["table app.t1", "table app.t2", "policy p1 on table o", "view v", "function app.f(integer)", "policy p2 on table o"],
+    );
+}
+
+#[test]
+fn dropping_a_column_reports_policies_and_views_together() {
+    assert_cascade(
+        "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM t; CREATE POLICY p ON t USING (a > 0); \
+         CREATE VIEW v2 AS SELECT a FROM v",
+        "ALTER TABLE t DROP COLUMN a",
+        &["view v depends on column a of table t", "view v2 depends on view v", "policy p on table t depends on column a of table t"],
+        &["view v", "view v2", "policy p on table t"],
+    );
+}

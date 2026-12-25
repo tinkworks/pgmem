@@ -267,6 +267,7 @@ pub(crate) fn rename_view(
             }
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
+            crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_view(&QualName::new(&v.schema, &v.name), def);
             crate::typeddl::rewrite_type_refs(txn, &v.schema, &v.name, &v.schema, new_name);
             Ok(tag(what))
@@ -278,6 +279,7 @@ pub(crate) fn rename_view(
             let old = t.qualified();
             let mut def = (*t).clone();
             def.name = new_name.to_owned();
+            crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_table(&old, def);
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, new_name);
             Ok(tag(what))

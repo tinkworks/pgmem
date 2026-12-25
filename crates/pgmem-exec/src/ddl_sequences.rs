@@ -307,11 +307,9 @@ pub(crate) fn drop_orphaned(
             }
         }
     }
-    let mut readers = Vec::new();
-    for s in &gone {
-        let on = format!("sequence {}", crate::ddl::display_name(txn.catalog(), &QualName::new(&s.schema, &s.name)));
-        crate::readers::collect(txn.catalog(), s.oid, &on, &[], &mut readers);
-    }
+    let shown = |s: &SequenceDef| crate::ddl::display_name(txn.catalog(), &QualName::new(&s.schema, &s.name));
+    let roots: Vec<_> = gone.iter().map(|s| (s.oid, format!("sequence {}", shown(s)))).collect();
+    let readers = crate::readers::of_relations(txn.catalog(), &roots, &[]);
     lines.extend(crate::readers::lines(txn.catalog(), &readers, &[]));
     if !lines.is_empty() && !cascade {
         let what = format!("{column} of table {}", crate::ddl::display_name(txn.catalog(), table));

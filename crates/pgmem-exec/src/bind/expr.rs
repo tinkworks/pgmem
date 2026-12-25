@@ -1030,7 +1030,11 @@ impl Binder<'_> {
         let common = match types.as_slice() {
             // One item is a plain comparison.
             [probe, item] if matches!(probe.base(), Type::Reg(_)) => funcs::comparison_type(probe, item).ok_or(()),
-            _ => common_of(&types, "IN").map_err(|_| ()),
+            _ => common_of(&types, "IN").or_else(|_| {
+                // Rows of different types are each compared with the probe, as records.
+                let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
+                if types.iter().all(row) { Ok(Type::Record) } else { Err(()) }
+            }),
         };
         let t = common.map_err(|()| {
             funcs::no_operator(
@@ -1355,6 +1359,10 @@ impl Binder<'_> {
             "nullif" => {
                 let [(a, at), (b, bt)] = <[Bound; 2]>::try_from(bound).map_err(|_| funcs::no_function(name, &[]))?;
                 let t = funcs::comparison_type(&at, &bt).ok_or_else(|| funcs::no_operator("=", Some(&at), &bt))?;
+                if t == Type::Record {
+                    // The result keeps the first row's own type.
+                    return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
+                }
                 let t = if t == Type::Unknown { Type::Text } else { t };
                 let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
                 let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
@@ -1447,7 +1455,7 @@ impl Binder<'_> {
             }
             return Ok(None);
         };
-        self.note_function(call.def.oid);
+        self.note_function(&f.name, call.def.oid);
         let mut args = vec![Expr::Const(Value::Oid(call.def.oid))];
         for ((e, et), target) in bound.into_iter().zip(&call.targets) {
             args.push(coerce(self, e, &et, target, CoercionContext::Implicit)?);
@@ -1460,7 +1468,7 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.bind_expr(d, &dctx)?;
+            let (e, t) = self.quietly(|| self.bind_expr(d, &dctx))?;
             args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
         }
         Ok(Some((call.def, args)))

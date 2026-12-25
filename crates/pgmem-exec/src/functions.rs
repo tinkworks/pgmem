@@ -496,6 +496,8 @@ pub(crate) struct FunctionDependents {
     triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
     /// Casts using the function (`cast from a to b`); `drop_function` removes them.
     casts: Vec<String>,
+    /// Row-level security policies whose expressions call it.
+    policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
     /// Range types whose `subtype_diff` it is.
     types: Vec<Arc<pgmem_catalog::TypeDef>>,
 }
@@ -519,6 +521,8 @@ impl FunctionDependents {
         let casts: Vec<String> =
             catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
         lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
+        let policies = catalog.policies_calling(f.oid);
+        lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
         let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
         let mut types: Vec<_> = catalog.types().filter(|t| uses(t)).cloned().collect();
         types.sort_by_key(|t| t.oid);
@@ -526,7 +530,7 @@ impl FunctionDependents {
             lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
             crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
         }
-        FunctionDependents { lines, defaults, triggers, casts, types }
+        FunctionDependents { lines, defaults, triggers, casts, policies, types }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -539,6 +543,7 @@ impl FunctionDependents {
         self.defaults.extend(other.defaults);
         self.triggers.extend(other.triggers);
         self.casts.extend(other.casts);
+        self.policies.extend(other.policies);
         self.types.extend(other.types);
     }
 
@@ -549,40 +554,39 @@ impl FunctionDependents {
             .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
     }
 
-    /// DROP ... CASCADE: the defaults are removed and the triggers dropped, each reported; casts
-    /// are reported here and removed with the function. Range types go with what depends on them.
-    pub(crate) fn drop(
-        self,
-        txn: &mut Txn,
-        notices: &mut Vec<crate::session::Notice>,
-        env: &SessionEnv,
-        state: &StatementState,
-    ) -> SqlResult<()> {
-        let notice = |message: String| crate::session::Notice { severity: "NOTICE", code: "00000", message };
+    /// DROP ... CASCADE: the defaults are removed, the triggers and policies dropped; casts are
+    /// removed with the function. Range types go with what depends on them. Returns what went,
+    /// for the notice.
+    pub(crate) fn drop(self, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
+        let mut dropped = Vec::new();
         for (t, slot) in self.defaults {
             if let Some(def) = txn.catalog().table_q(&t).cloned() {
                 let mut def = (*def).clone();
-                notices.push(notice(format!("drop cascades to default value for column {} of table {}", def.columns[slot].name, t.name)));
+                dropped.push(format!("default value for column {} of table {}", def.columns[slot].name, t.name));
                 def.columns[slot].default = None;
                 txn.catalog_mut().replace_table(&t, def);
             }
         }
         for t in self.triggers {
             let table = txn.catalog().relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
-            notices.push(notice(format!("drop cascades to trigger {} on table {table}", t.name)));
+            dropped.push(format!("trigger {} on table {table}", t.name));
             let cat = txn.catalog_mut();
             cat.drop_comments(t.oid);
             cat.drop_trigger(t.oid);
         }
-        for c in self.casts {
-            notices.push(notice(format!("drop cascades to {c}")));
+        dropped.extend(self.casts);
+        for p in self.policies {
+            // A policy that calls several of the functions is listed once.
+            if txn.catalog().policy_by_oid(p.oid).is_some() {
+                dropped.push(crate::rls::describe(txn.catalog(), &p));
+                txn.catalog_mut().drop_policy(p.oid);
+            }
         }
         for t in self.types {
-            let mut dropped = vec![format!("type {}", t.as_type().name())];
+            dropped.push(format!("type {}", t.as_type().name()));
             crate::typeddl::drop_one(txn, &t, true, &[], &mut dropped, env, state)?;
-            notices.push(crate::ddl::cascade_notice(&dropped));
         }
-        Ok(())
+        Ok(dropped)
     }
 }
 
@@ -602,6 +606,7 @@ pub(crate) fn drop_function(
         ir::RoutineKind::Function => "function",
     };
     let mut notices = Vec::new();
+    let mut dropped = Vec::new();
     for (name, types) in items {
         let catalog = txn.catalog().clone();
         let Some(f) = find_for_drop(&catalog, name, types.as_deref(), kind)? else {
@@ -637,10 +642,13 @@ pub(crate) fn drop_function(
             let sig = qualified_signature(&catalog, &f);
             return Err(deps.error(&format!("function {sig}")));
         }
-        deps.drop(txn, &mut notices, env, state)?;
+        dropped.extend(deps.drop(txn, env, state)?);
         let cat = txn.catalog_mut();
         cat.drop_comments(f.oid);
         cat.drop_function(f.oid);
+    }
+    if !dropped.is_empty() {
+        notices.push(crate::ddl::cascade_notice(&dropped));
     }
     let what = match kind {
         ir::RoutineKind::Procedure => "DROP PROCEDURE",
@@ -1013,7 +1021,8 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
             let types: Vec<Type> = cols.iter().map(|(_, t)| t.clone()).collect();
             rows.into_iter().map(|r| coerce_row(r, &types)).collect::<SqlResult<_>>()?
         }
-        FuncReturn::None => Vec::new(),
+        // A procedure's output arguments, as its CALL returns them.
+        FuncReturn::None => rows,
     })
 }
 
@@ -1041,51 +1050,120 @@ pub fn call_set(a: &[Value], ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     run_function(&def, &a[1..], &mut exec)
 }
 
-/// CALL name(args).
-pub(crate) fn call(
-    name: &ir::ObjectName,
-    args: &[ir::Expr],
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<QueryResult> {
-    let catalog = txn.catalog().clone();
-    let binder = Binder::new(&catalog, &[]);
-    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
+/// An OUT or INOUT argument of a CALL: its position among the arguments, and the column of the
+/// result row it is returned in.
+pub(crate) struct CallOutput {
+    pub position: usize,
+    pub name: String,
+    pub ty: Type,
+}
+
+/// A CALL's procedure, the values passed to it as bound expressions, and its output arguments.
+struct ResolvedCall {
+    call: UserCall,
+    passed: Vec<Expr>,
+    outputs: Vec<CallOutput>,
+}
+
+fn resolve_call(name: &ir::ObjectName, args: &[ir::Expr], binder: &Binder) -> SqlResult<ResolvedCall> {
     let top = Level::new(Scope::default());
-    let ctx = Ctx::new(&top);
-    let arg_ctx = ctx.with_clause(crate::bind::Clause::CallArg);
-    let bound = args.iter().map(|a| binder.bind_expr(a, &arg_ctx)).collect::<SqlResult<Vec<_>>>()?;
+    let ctx = Ctx::new(&top).with_clause(crate::bind::Clause::CallArg);
+    let bound = args.iter().map(|a| binder.bind_expr(a, &ctx)).collect::<SqlResult<Vec<_>>>()?;
     let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-    let cands = catalog.find_functions(name);
-    let Some(call) = resolve(name.base(), &cands, &types, true, false)? else {
+    // CALL passes an argument for each OUT parameter too; only its type matters.
+    let cands: Vec<Arc<FunctionDef>> = binder
+        .catalog
+        .find_functions(name)
+        .into_iter()
+        .map(|f| {
+            if f.args.iter().all(|a| a.mode.is_input()) {
+                return f;
+            }
+            let mut f = (*f).clone();
+            f.args.iter_mut().filter(|a| a.mode == ArgMode::Out).for_each(|a| a.mode = ArgMode::InOut);
+            Arc::new(f)
+        })
+        .collect();
+    let Some(mut call) = resolve(name.base(), &cands, &types, true, false)? else {
         return Err(SqlError::undefined_function(format!("procedure {} does not exist", signature(&name.to_string(), &types)))
             .with_hint("No procedure matches the given name and argument types. You might need to add explicit type casts."));
     };
-    crate::roles::check_execute(&catalog, env, &call.def)?;
+    if let Some(def) = binder.catalog.function_by_oid(call.def.oid) {
+        call.def = Arc::clone(def);
+    }
+    // Converting a `$n` of unknown type gives it the parameter's.
+    let passed = bound
+        .into_iter()
+        .zip(&call.targets)
+        .map(|((e, t), target)| crate::bind::coerce(binder, e, &t, target, CoercionContext::Implicit))
+        .collect::<SqlResult<Vec<_>>>()?;
+    let outputs = call
+        .def
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a.mode, ArgMode::Out | ArgMode::InOut))
+        .enumerate()
+        .map(|(n, (position, a))| CallOutput {
+            position,
+            name: a.name.clone().unwrap_or_else(|| format!("column{}", n + 1)),
+            ty: a.ty.clone(),
+        })
+        .collect();
+    Ok(ResolvedCall { call, passed, outputs })
+}
+
+/// The output arguments of `CALL name(args)`.
+pub(crate) fn call_outputs(name: &ir::ObjectName, args: &[ir::Expr], binder: &Binder) -> SqlResult<Vec<CallOutput>> {
+    Ok(resolve_call(name, args, binder)?.outputs)
+}
+
+/// The columns of `CALL name(args)`: its output arguments (None: it returns no row).
+pub(crate) fn call_columns(name: &ir::ObjectName, args: &[ir::Expr], binder: &Binder) -> SqlResult<Option<Vec<crate::plan::OutCol>>> {
+    let outputs = call_outputs(name, args, binder)?;
+    Ok((!outputs.is_empty()).then(|| outputs.iter().map(|o| crate::plan::OutCol::new(&o.name, o.ty.clone())).collect()))
+}
+
+/// CALL name(args): one row with the output arguments, if the procedure has any.
+pub(crate) fn call(
+    name: &ir::ObjectName,
+    args: &[ir::Expr],
+    binder: &Binder,
+    txn: &mut Txn,
+    params: &[Value],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
+    let ResolvedCall { call, mut passed, outputs } = resolve_call(name, args, binder)?;
+    crate::roles::check_execute(binder.catalog, env, &call.def)?;
+    // `args` line up with every parameter, `values` with the input ones.
+    let mode = |i: usize| call.def.args.get(i).map_or(ArgMode::Variadic, |a| a.mode);
     let mut values = Vec::with_capacity(call.targets.len());
     {
-        let ectx = EvalCtx::new(txn, &[], env, state);
-        let mut passed = bound
-            .into_iter()
-            .zip(&call.targets)
-            .map(|((e, t), target)| crate::bind::coerce(&binder, e, &t, target, CoercionContext::Implicit))
-            .collect::<SqlResult<Vec<_>>>()?;
+        let ectx = EvalCtx::new(txn, params, env, state);
         call.collect_variadic(&mut passed, 0);
-        for e in &passed {
+        let given = passed.len();
+        for (_, e) in passed.iter().enumerate().filter(|(i, _)| mode(*i).is_input()) {
             values.push(crate::eval::eval(e, &[], &ectx)?);
         }
         // Defaults of omitted arguments.
-        for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(values.len()) {
+        let top = Level::new(Scope::default());
+        for a in call.def.args.iter().skip(given).filter(|a| a.mode.is_input()) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("missing argument"))?;
-            let (e, t) = binder.bind_expr(d, &ctx)?;
-            let e = crate::bind::coerce(&binder, e, &t, &a.ty, CoercionContext::Assignment)?;
+            let (e, t) = binder.bind_expr(d, &Ctx::new(&top))?;
+            let e = crate::bind::coerce(binder, e, &t, &a.ty, CoercionContext::Assignment)?;
             values.push(crate::eval::eval(&e, &[], &ectx)?);
         }
     }
     let mut exec = Exec::Write { txn, env, state };
-    run_function(&call.def, &values, &mut exec)?;
-    Ok(tag("CALL"))
+    let rows = run_function(&call.def, &values, &mut exec)?;
+    if outputs.is_empty() {
+        return Ok(tag("CALL"));
+    }
+    let row = rows.into_iter().next().ok_or_else(|| SqlError::internal("procedure returned null record"))?;
+    let row = row.into_iter().zip(&outputs).map(|(v, o)| crate::cast::cast_value(v, &o.ty, -1)).collect::<SqlResult<Row>>()?;
+    let columns = outputs.iter().map(|o| crate::plan::OutCol::new(&o.name, o.ty.clone())).collect();
+    Ok(QueryResult { tag: "CALL".into(), columns, returns_rows: true, rows: vec![row], ..Default::default() })
 }
 
 /// DO [LANGUAGE plpgsql] body.

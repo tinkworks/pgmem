@@ -258,7 +258,6 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::DropFunction { items, if_exists, cascade, kind } => {
             crate::functions::drop_function(items, *if_exists, *cascade, *kind, txn, env, state)
         }
-        Statement::Call { name, args } => crate::functions::call(name, args, txn, env, state),
         Statement::Do { language, body } => crate::functions::do_block(language, body, txn, env, state),
         Statement::CreateStatistics(cs) => crate::statistics::create_statistics(cs, txn, binder, env),
         Statement::AlterStatistics { name, if_exists, action } => crate::statistics::alter_statistics(name, *if_exists, action, txn, env),
@@ -363,26 +362,6 @@ pub(crate) fn alter_table_action(
             let drop = ir::AlterTableAction::DropColumn { name: u, if_exists: true, cascade: true };
             alter_table_action(txn, current, &drop, recurse, env, state)?;
         }
-        let policies = crate::rls::column_dependents(txn.catalog(), &table, name);
-        let triggers = crate::triggers::column_dependents(txn.catalog(), &table, name);
-        if (!policies.is_empty() || !triggers.is_empty()) && !cascade {
-            let t = &table.name;
-            let mut lines: Vec<String> =
-                policies.iter().map(|p| format!("policy {} on table {t} depends on column {name} of table {t}", p.name)).collect();
-            lines.extend(triggers.iter().map(|tr| format!("trigger {} on table {t} depends on column {name} of table {t}", tr.name)));
-            return Err(dependents_error("column", &format!("{name} of table {t}"), lines.join("\n")));
-        }
-        for p in policies {
-            txn.catalog_mut().drop_policy(p.oid);
-        }
-        for tr in triggers {
-            state.notices.borrow_mut().push(crate::session::Notice {
-                severity: "NOTICE",
-                code: "00000",
-                message: format!("drop cascades to trigger {} on table {}", tr.name, table.name),
-            });
-            txn.catalog_mut().drop_trigger(tr.oid);
-        }
         crate::fk_deps::drop_column(txn, &table, name, *cascade, &mut state.notices.borrow_mut())?;
     }
     // Foreign keys use the unique index of a primary key or unique constraint.
@@ -434,7 +413,7 @@ pub(crate) fn alter_table_action(
             let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
-                crate::rls::rename_table(txn.catalog_mut(), def.oid, &old.name, &def.name);
+                crate::rls::rename_relation(txn.catalog_mut(), def.oid, &def.name);
             }
             let new_name = def.qualified();
             if let Some(key) = txn.catalog().partition_key(def.oid).cloned() {
@@ -590,7 +569,8 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
     Ok(tag("ALTER INDEX"))
 }
 
-/// Views reading a column block DROP COLUMN (CASCADE drops them) and ALTER COLUMN TYPE.
+/// Views, policies and triggers using a column block DROP COLUMN (CASCADE drops them) and
+/// ALTER COLUMN TYPE.
 fn column_view_dependencies(
     txn: &mut Txn,
     table: &TableDef,
@@ -600,23 +580,35 @@ fn column_view_dependencies(
 ) -> SqlResult<()> {
     match action {
         ir::AlterTableAction::DropColumn { name, cascade, .. } if let Some(slot) = table.column_index(name) => {
-            let views = crate::deps::views_using_column(txn.catalog(), table.oid, name);
+            let readers = crate::readers::of_column(txn.catalog(), table, name, &[]);
+            let triggers = crate::triggers::column_dependents(txn.catalog(), table, name);
             // The column's privileges go with it.
             let column = pgmem_catalog::GrantObject::Column(table.oid, i16::try_from(slot + 1).unwrap_or(i16::MAX));
-            if views.is_empty() {
+            if readers.is_empty() && triggers.is_empty() {
                 txn.catalog_mut().drop_grants(|g| g.object == column);
                 return Ok(());
             }
-            let readers = crate::readers::of_column(txn.catalog(), table, name, &[]);
             if !cascade {
-                let lines = crate::readers::lines(txn.catalog(), &readers, &[]);
-                return Err(dependents_error("column", &format!("{name} of table {}", table.name), lines.join("\n")));
+                let shown = format!("{name} of table {}", display_name(txn.catalog(), &table.qualified()));
+                let mut lines = crate::readers::lines(txn.catalog(), &readers, &[]);
+                lines.extend(triggers.iter().map(|t| format!("trigger {} on table {} depends on column {shown}", t.name, table.name)));
+                return Err(dependents_error("column", &shown, lines.join("\n")));
             }
             let mut dropped = Vec::new();
             crate::readers::drop_all(txn, &readers, &[], &mut dropped, env, state)?;
+            for t in triggers {
+                dropped.push(format!("trigger {} on table {}", t.name, table.name));
+                txn.catalog_mut().drop_trigger(t.oid);
+            }
             state.notices.borrow_mut().push(cascade_notice(&dropped));
             txn.catalog_mut().drop_grants(|g| g.object == column);
             Ok(())
+        }
+        ir::AlterTableAction::AlterType { column, .. }
+            if let Some(p) = crate::rls::column_dependents(txn.catalog(), table, column).first() =>
+        {
+            Err(SqlError::feature_not_supported("cannot alter type of a column used in a policy definition")
+                .with_detail(format!("{} depends on column \"{column}\"", crate::rls::describe(txn.catalog(), p))))
         }
         ir::AlterTableAction::AlterType { column, .. } => match crate::deps::views_using_column(txn.catalog(), table.oid, column).first() {
             Some(v) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
@@ -1424,17 +1416,20 @@ pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
 }
 
 /// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
-/// depends on it outside of `dropping`.
+/// depends on it outside of `dropping`. What depends on several is with the last of them.
 pub(crate) fn schema_lines(cat: &Catalog, schema: &str, dropping: &[QualName]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (oid, member) in schema_members(cat, schema) {
-        lines.push(format!("{member} depends on schema {schema}"));
-        lines.extend(crate::readers::user_lines(cat, oid, dropping));
+    let mut seen = Vec::new();
+    let mut groups = Vec::new();
+    for (oid, member) in schema_members(cat, schema).into_iter().rev() {
+        let mut lines = vec![format!("{member} depends on schema {schema}")];
+        lines.extend(crate::readers::more_user_lines(cat, oid, dropping, &mut seen));
+        groups.push(lines);
     }
-    lines
+    groups.into_iter().rev().flatten().collect()
 }
 
-/// Drops the objects in `schema` and what depends on them; returns what the notice lists.
+/// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
+/// order of [`schema_lines`].
 pub(crate) fn drop_schema_cascade(
     txn: &mut Txn,
     schema: &str,
@@ -1442,13 +1437,14 @@ pub(crate) fn drop_schema_cascade(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<Vec<String>> {
-    let mut dropped = Vec::new();
-    for (oid, member) in schema_members(txn.catalog(), schema) {
-        dropped.push(member);
+    let mut groups = Vec::new();
+    for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
+        let mut dropped = vec![member];
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
+        groups.push(dropped);
     }
     drop_schema_contents(txn, schema);
-    Ok(dropped)
+    Ok(groups.into_iter().rev().flatten().collect())
 }
 
 pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {

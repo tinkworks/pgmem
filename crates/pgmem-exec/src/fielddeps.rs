@@ -36,10 +36,13 @@ impl FieldUser {
         }
     }
 
-    /// The DETAIL lines for the object, which depends on `on`: a view's own dependents follow it.
-    pub(crate) fn lines(&self, cat: &Catalog, on: &str) -> Vec<String> {
+    /// The DETAIL lines for the object, which depends on `on`: a view's own dependents follow it,
+    /// except those in `seen`, which gets the ones listed here.
+    pub(crate) fn lines(&self, cat: &Catalog, on: &str, seen: &mut Vec<Oid>) -> Vec<String> {
         match self {
-            FieldUser::View { oid, .. } => crate::readers::lines(cat, &crate::readers::of_view(cat, *oid, on), &[]),
+            FieldUser::View { oid, .. } => {
+                crate::readers::lines(cat, &crate::readers::unseen(crate::readers::of_view(cat, *oid, on), seen), &[])
+            }
             _ => vec![format!("{} depends on {on}", self.describe())],
         }
     }

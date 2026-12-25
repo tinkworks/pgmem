@@ -1,0 +1,613 @@
+# EXPLAIN (COSTS OFF) of statements on one table: which partitions the plan keeps, their names and
+# conditions. pgmem shows a plan only where PostgreSQL's does not depend on costs (#142).
+
+statement ok
+CREATE TABLE pt (id int, v text) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE pt3 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+
+statement ok
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE s (k int, r text, n int NOT NULL) PARTITION BY LIST (r)
+
+statement ok
+CREATE TABLE sd PARTITION OF s DEFAULT
+
+statement ok
+CREATE TABLE sb PARTITION OF s FOR VALUES IN ('c', 'b')
+
+statement ok
+CREATE TABLE sa PARTITION OF s FOR VALUES IN ('a') PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE sa2 PARTITION OF sa FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE sa1 PARTITION OF sa FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE h (a int, b int, t text) PARTITION BY HASH (a, b)
+
+statement ok
+CREATE TABLE h1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 1)
+
+statement ok
+CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0)
+
+statement ok
+CREATE TABLE "Odd" (id int) PARTITION BY LIST (id)
+
+statement ok
+CREATE TABLE "Odd 1" PARTITION OF "Odd" FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE empty_root (id int) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE nn (id int, v text) PARTITION BY RANGE (id)
+
+statement ok
+CREATE TABLE nn1 PARTITION OF nn (v NOT NULL) FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE nn2 PARTITION OF nn FOR VALUES FROM (10) TO (20)
+
+statement ok
+CREATE TABLE plain (id int, v text, b bool)
+
+# One partition is scanned under the table's name; several under an Append, in bound order
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+  ->  Seq Scan on pt2 pt_2
+  ->  Seq Scan on pt3 pt_3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt x WHERE x.id < 15 AND v = 'q'
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 x_1
+        Filter: ((id < 15) AND (v = 'q'::text))
+  ->  Seq Scan on pt2 x_2
+        Filter: ((id < 15) AND (v = 'q'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id IN (1, 25)
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: (id = ANY ('{1,25}'::integer[]))
+  ->  Seq Scan on pt3 pt_2
+        Filter: (id = ANY ('{1,25}'::integer[]))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id BETWEEN 5 AND 12
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: ((id >= 5) AND (id <= 12))
+  ->  Seq Scan on pt2 pt_2
+        Filter: ((id >= 5) AND (id <= 12))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE NOT (id > 5)
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: (id <= 5)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 OR id = 25
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: ((id = 1) OR (id = 25))
+  ->  Seq Scan on pt3 pt_2
+        Filter: ((id = 1) OR (id = 25))
+
+query
+EXPLAIN (COSTS OFF) SELECT v, id + 1 FROM pt WHERE id = 1 + 11
+----
+QUERY PLAN:text
+Seq Scan on pt2 pt
+  Filter: (id = 12)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM "Odd" WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on "Odd 1" "Odd"
+  Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt1 WHERE id = 100
+----
+QUERY PLAN:text
+Seq Scan on pt1
+  Filter: (id = 100)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain p WHERE id = 1
+----
+QUERY PLAN:text
+Seq Scan on plain p
+  Filter: (id = 1)
+
+# Nothing left to scan
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 100
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id IS NULL
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = NULL
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1 AND id = 2
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE v > 'b' AND v < 'a'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE false
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM ONLY pt
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM empty_root
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+# Conditions that contradict each other leave out a partition, not a plain table
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h WHERE a = b AND a < b
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE n BETWEEN 20 AND 15
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE v LIKE 'a%' AND NOT v LIKE 'a%'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE v > 'b' AND v < 'a'
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: ((v > 'b'::text) AND (v < 'a'::text))
+
+# Sub-partitions, default and hash partitions
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on sa1 s_1
+  ->  Seq Scan on sa2 s_2
+  ->  Seq Scan on sb s_3
+  ->  Seq Scan on sd s_4
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE r = 'a'
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on sa1 s_1
+        Filter: (r = 'a'::text)
+  ->  Seq Scan on sa2 s_2
+        Filter: (r = 'a'::text)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE r = 'a' AND k = 5
+----
+QUERY PLAN:text
+Seq Scan on sa1 s
+  Filter: ((r = 'a'::text) AND (k = 5))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE r = 'zz'
+----
+QUERY PLAN:text
+Seq Scan on sd s
+  Filter: (r = 'zz'::text)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE k = 5
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on sa1 s_1
+        Filter: (k = 5)
+  ->  Seq Scan on sb s_2
+        Filter: (k = 5)
+  ->  Seq Scan on sd s_3
+        Filter: (k = 5)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on h0 h_1
+  ->  Seq Scan on h1 h_2
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h WHERE a = 1 AND b = 2
+----
+QUERY PLAN:text
+Seq Scan on h1 h
+  Filter: ((a = 1) AND (b = 2))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h WHERE a = 1
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on h0 h_1
+        Filter: (a = 1)
+  ->  Seq Scan on h1 h_2
+        Filter: (a = 1)
+
+# The order and form of the conditions
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE v = 'a' AND v LIKE 'a%' AND id < 5
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: ((v ~~ 'a%'::text) AND (id < 5) AND (v = 'a'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE (v = 'a' OR v = 'b') AND id = 1
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: ((id = 1) AND ((v = 'a'::text) OR (v = 'b'::text)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE (id = 1 AND v = 'a') OR (id = 1 AND v = 'b')
+----
+QUERY PLAN:text
+Seq Scan on pt1 pt
+  Filter: ((id = 1) AND ((v = 'a'::text) OR (v = 'b'::text)))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE 1 = id AND id = 1
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE b = false AND v IS NOT NULL
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: ((NOT b) AND (v IS NOT NULL))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE id IN (1, 2, 3) AND id + 1 > 2 AND lower(v) = 'a' AND id < 7
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: ((id < 7) AND (id = ANY ('{1,2,3}'::integer[])) AND ((id + 1) > 2) AND (lower(v) = 'a'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE id > -1 AND id = 3000000000
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: ((id > '-1'::integer) AND (id = '3000000000'::bigint))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM plain WHERE v IS DISTINCT FROM 'a' AND NOT (id = 1 AND v = 'b')
+----
+QUERY PLAN:text
+Seq Scan on plain
+  Filter: ((v IS DISTINCT FROM 'a'::text) AND ((id <> 1) OR (v <> 'b'::text)))
+
+# NOT NULL columns decide IS [NOT] NULL, for each partition
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nn WHERE v IS NULL
+----
+QUERY PLAN:text
+Seq Scan on nn2 nn
+  Filter: (v IS NULL)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM nn WHERE v IS NOT NULL
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on nn1 nn_1
+  ->  Seq Scan on nn2 nn_2
+        Filter: (v IS NOT NULL)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM s WHERE n IS NULL
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+# UPDATE and DELETE
+query
+EXPLAIN (COSTS OFF) UPDATE pt SET v = 'x' WHERE id = 1
+----
+QUERY PLAN:text
+Update on pt
+  Update on pt1 pt_1
+  ->  Seq Scan on pt1 pt_1
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) UPDATE pt q SET v = 'x' WHERE id < 15
+----
+QUERY PLAN:text
+Update on pt q
+  Update on pt1 q_1
+  Update on pt2 q_2
+  ->  Append
+        ->  Seq Scan on pt1 q_1
+              Filter: (id < 15)
+        ->  Seq Scan on pt2 q_2
+              Filter: (id < 15)
+
+query
+EXPLAIN (COSTS OFF) UPDATE pt SET v = 'x' WHERE id = 100
+----
+QUERY PLAN:text
+Update on pt
+  ->  Result
+        One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM pt WHERE id > 15
+----
+QUERY PLAN:text
+Delete on pt
+  Delete on pt2 pt_1
+  Delete on pt3 pt_2
+  ->  Append
+        ->  Seq Scan on pt2 pt_1
+              Filter: (id > 15)
+        ->  Seq Scan on pt3 pt_2
+              Filter: (id > 15)
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM s
+----
+QUERY PLAN:text
+Delete on s
+  Delete on sa1 s_1
+  Delete on sa2 s_2
+  Delete on sb s_3
+  Delete on sd s_4
+  ->  Append
+        ->  Seq Scan on sa1 s_1
+        ->  Seq Scan on sa2 s_2
+        ->  Seq Scan on sb s_3
+        ->  Seq Scan on sd s_4
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM plain q WHERE id = 1
+----
+QUERY PLAN:text
+Delete on plain q
+  ->  Seq Scan on plain q
+        Filter: (id = 1)
+
+# enable_partition_pruning
+statement ok
+SET enable_partition_pruning = off
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: (id = 1)
+  ->  Seq Scan on pt2 pt_2
+        Filter: (id = 1)
+  ->  Seq Scan on pt3 pt_3
+        Filter: (id = 1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 100
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on pt1 pt_1
+        Filter: (id = 100)
+  ->  Seq Scan on pt2 pt_2
+        Filter: (id = 100)
+  ->  Seq Scan on pt3 pt_3
+        Filter: (id = 100)
+
+query
+EXPLAIN (COSTS OFF) DELETE FROM pt WHERE id = 1
+----
+QUERY PLAN:text
+Delete on pt
+  Delete on pt1 pt_1
+  Delete on pt2 pt_2
+  Delete on pt3 pt_3
+  ->  Append
+        ->  Seq Scan on pt1 pt_1
+              Filter: (id = 1)
+        ->  Seq Scan on pt2 pt_2
+              Filter: (id = 1)
+        ->  Seq Scan on pt3 pt_3
+              Filter: (id = 1)
+
+statement ok
+RESET enable_partition_pruning
+
+# Prepared statements: a custom plan has the values, a generic one leaves partitions out when it starts
+statement ok
+PREPARE p(int) AS SELECT * FROM pt WHERE id = $1
+
+statement ok
+PREPARE d(int) AS DELETE FROM pt WHERE id > $1
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p(12)
+----
+QUERY PLAN:text
+Seq Scan on pt2 pt
+  Filter: (id = 12)
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p(NULL)
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) EXECUTE d(12)
+----
+QUERY PLAN:text
+Delete on pt
+  Delete on pt2 pt_1
+  Delete on pt3 pt_2
+  ->  Append
+        ->  Seq Scan on pt2 pt_1
+              Filter: (id > 12)
+        ->  Seq Scan on pt3 pt_2
+              Filter: (id > 12)
+
+statement error 42601 wrong number of parameters for prepared statement "p"
+EXPLAIN EXECUTE p(1, 2)
+
+statement ok
+SET plan_cache_mode = force_generic_plan
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p(12)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on pt2 pt_1
+        Filter: (id = $1)
+
+query
+EXPLAIN (COSTS OFF) EXECUTE p(100)
+----
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+
+query
+EXPLAIN (COSTS OFF) EXECUTE d(12)
+----
+QUERY PLAN:text
+Delete on pt
+  Delete on pt2 pt_1
+  Delete on pt3 pt_2
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on pt2 pt_1
+              Filter: (id > $1)
+        ->  Seq Scan on pt3 pt_2
+              Filter: (id > $1)
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM pt WHERE id = 12
+----
+QUERY PLAN:text
+Seq Scan on pt2 pt
+  Filter: (id = 12)
+
+statement ok
+RESET plan_cache_mode
+
+# Options
+query
+EXPLAIN (COSTS FALSE) SELECT 1
+----
+QUERY PLAN:text
+Result
+
+statement error 42601 costs requires a Boolean value
+EXPLAIN (COSTS maybe) SELECT 1
+
+# An operator that is no comparison, on a table with several key columns
+query
+SELECT * FROM h WHERE t ~ 'a'
+----
+a:int4 | b:int4 | t:text
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM h WHERE a < 5 AND NOT t ~* 'a'
+----
+QUERY PLAN:text
+Append
+  ->  Seq Scan on h0 h_1
+        Filter: ((a < 5) AND (t !~* 'a'::text))
+  ->  Seq Scan on h1 h_2
+        Filter: ((a < 5) AND (t !~* 'a'::text))

@@ -270,9 +270,8 @@ and what comes next. Updated with every PR.
   supported (no triggers yet).
 - Extension functions and types are available whether or not the extension is installed;
   their OIDs are fixed rather than assigned at CREATE EXTENSION.
-- The session user is always a superuser (no login authentication). Column-level privileges,
-  row-level security and privileges on views' underlying tables (checked as the view owner) are
-  not modelled.
+- The session user is always a superuser (no login authentication). Privileges on views'
+  underlying tables (checked as the view owner) are not modelled.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
@@ -293,8 +292,8 @@ and what comes next. Updated with every PR.
   array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
   database collation does; column collations are recorded and reported but do not change
   comparison, and CREATE TABLE AS does not carry them over.
-- Partitioning: triggers on a partitioned table are not cloned to its partitions, partition
-  pruning is not modelled (every partition is scanned; EXPLAIN shows no Append), rows moved by
+- Partitioning: triggers on a partitioned table are not cloned to its partitions, every
+  partition is scanned (pruning decides the locks and what EXPLAIN shows), rows moved by
   an UPDATE are re-inserted without their RETURNING seeing other FROM tables, and a partition
   created with PARTITION OF keeps the parent's dropped-column slots. UPDATE and
   DELETE through a view of a partitioned table reach no rows.
@@ -308,8 +307,9 @@ and what comes next. Updated with every PR.
   wait, pgmem proceeds and a write-write conflict surfaces at COMMIT (40001). Only explicit
   LOCK TABLE takes table locks. Advisory locks do block.
 - Cursors are materialized at DECLARE (volatile functions run then, not at FETCH); no
-  `FOR UPDATE` cursors or `WHERE CURRENT OF`. EXPLAIN reports a single `Result` node: pgmem
-  has no planner.
+  `FOR UPDATE` cursors or `WHERE CURRENT OF`. EXPLAIN shows the plan of a statement on
+  one table, with its partitions pruned, where it does not depend on costs, and a single `Result`
+  node otherwise: pgmem has no planner.
 
 ## Next
 

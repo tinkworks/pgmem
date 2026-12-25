@@ -190,3 +190,39 @@ y
 
 statement ok
 DROP ROLE row_type_cascade
+
+# A view over two dropped views goes with them, whichever is reached first
+statement ok
+CREATE TABLE m (a int, z int)
+
+statement ok
+CREATE VIEW mv1 AS SELECT a FROM m
+
+statement ok
+CREATE VIEW mv2 AS SELECT a FROM m
+
+statement ok
+CREATE VIEW mv3 AS SELECT * FROM mv1 UNION SELECT * FROM mv2
+
+statement error 2BP01 cannot drop table m because other objects depend on it
+DROP TABLE m
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP VIEW mv1, mv2
+
+statement ok
+DROP VIEW mv1 CASCADE
+
+query
+SELECT viewname FROM pg_views WHERE viewname LIKE 'mv_' ORDER BY 1
+----
+viewname:name
+mv2
+
+statement ok
+DROP TABLE m CASCADE
+
+query
+SELECT viewname FROM pg_views WHERE viewname LIKE 'mv_' ORDER BY 1
+----
+viewname:name

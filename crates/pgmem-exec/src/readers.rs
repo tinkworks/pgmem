@@ -1,13 +1,15 @@
 //! What goes with an object when it is dropped: the users of a type or of a relation's row type,
 //! inheritance children, and the views and row-level security policies that read a relation,
 //! with what depends on those in turn. `DROP` lists them in the order Postgres does
-//! (`findDependentObjects`): by OID, each followed by its own dependents.
+//! (`findDependentObjects`): it visits the dependents from the newest (highest OID) to the oldest,
+//! adds each after its own dependents, and reports the list backwards. So each is listed after
+//! everything it depends on, with the last of those that lists it.
 
 use crate::catalog_views::rowtype_oid_of;
 use crate::ddl::display_name;
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, Oid, PolicyDef, QualName, Relation, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, SequenceDef, TableDef, ViewDef};
 use pgmem_storage::Txn;
 use pgmem_types::SqlResult;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ pub(crate) enum Reader {
     Policy(Arc<PolicyDef>),
     /// An inheritance child.
     Child(Arc<TableDef>),
+    /// A sequence a column owns. It goes with its table unreported, but its readers are listed.
+    Sequence(Arc<SequenceDef>),
 }
 
 impl Reader {
@@ -25,25 +29,25 @@ impl Reader {
             Reader::View(v) => v.oid,
             Reader::Policy(p) => p.oid,
             Reader::Child(t) => t.oid,
+            Reader::Sequence(s) => s.oid,
         }
     }
 
     fn describe(&self, cat: &Catalog) -> String {
         match self {
             Reader::View(v) => format!("view {}", display_name(cat, &QualName::new(&v.schema, &v.name))),
-            Reader::Policy(p) => {
-                let table = cat.table_by_oid(p.table).map_or_else(|| "?".to_owned(), |t| display_name(cat, &t.qualified()));
-                format!("policy {} on table {table}", p.name)
-            }
+            Reader::Policy(p) => crate::rls::describe(cat, p),
             Reader::Child(t) => format!("table {}", display_name(cat, &t.qualified())),
+            Reader::Sequence(s) => format!("sequence {}", display_name(cat, &QualName::new(&s.schema, &s.name))),
         }
     }
 
-    /// The name of a view or child table.
+    /// The name of a view, child table or sequence.
     fn relation(&self) -> Option<QualName> {
         match self {
             Reader::View(v) => Some(QualName::new(&v.schema, &v.name)),
             Reader::Child(t) => Some(t.qualified()),
+            Reader::Sequence(s) => Some(QualName::new(&s.schema, &s.name)),
             Reader::Policy(_) => None,
         }
     }
@@ -54,6 +58,7 @@ impl Reader {
             Reader::View(v) => cat.views().any(|x| x.oid == v.oid),
             Reader::Policy(p) => cat.policies().any(|x| x.oid == p.oid),
             Reader::Child(t) => cat.table_by_oid(t.oid).is_some(),
+            Reader::Sequence(s) => cat.sequence(&s.schema, &s.name).is_some(),
         }
     }
 }
@@ -64,15 +69,10 @@ pub(crate) type Readers = Vec<(Reader, String)>;
 /// The readers of `rel` (described as `on`), directly or through others. Those in `dropping`
 /// (relations and types dropped by the same statement) and the policies on them are left out.
 fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -> Readers {
-    let mut out = Vec::new();
-    collect(cat, rel.oid(), on, dropping, &mut out);
+    let mut out = of_relations(cat, &[(rel.oid(), on.to_owned())], dropping);
     let mut gone = Vec::new();
     if let Relation::Table(t) = rel {
-        // The sequences its columns own go with it, and so do its partitions.
-        for s in cat.owned_sequences(t) {
-            let on = format!("sequence {}", display_name(cat, &QualName::new(&s.schema, &s.name)));
-            collect(cat, s.oid, &on, dropping, &mut out);
-        }
+        // Its partitions go with it.
         gone.extend(cat.partition_descendants(t.oid).iter().map(|p| p.oid));
     }
     // A policy on a table that goes too is part of it.
@@ -81,34 +81,57 @@ fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -
     out
 }
 
-/// The views reading column `column` of table `table`, with their own readers.
+/// The views and policies reading column `column` of table `table`, with their own readers.
 pub(crate) fn of_column(cat: &Catalog, table: &TableDef, column: &str, dropping: &[QualName]) -> Readers {
     let on = format!("column {column} of table {}", display_name(cat, &table.qualified()));
+    let views = crate::deps::views_using_column(cat, table.oid, column).into_iter().map(Reader::View);
+    let policies = crate::rls::column_dependents(cat, table, column).into_iter().map(Reader::Policy);
     let mut out = Vec::new();
-    let mut views = crate::deps::views_using_column(cat, table.oid, column);
-    views.sort_by_key(|v| v.oid);
-    add(cat, views.into_iter().map(Reader::View).collect(), &on, dropping, &mut out);
-    out
+    add(cat, views.chain(policies).collect(), &on, dropping, &mut out);
+    reported(out)
 }
 
 /// View `oid`, which reads `on`, with its own readers.
 pub(crate) fn of_view(cat: &Catalog, oid: Oid, on: &str) -> Readers {
     let mut out = Vec::new();
     add(cat, cat.views().filter(|v| v.oid == oid).cloned().map(Reader::View).collect(), on, &[], &mut out);
-    out
+    reported(out)
 }
 
-/// Adds the readers of relation `oid` that `out` does not have yet.
-pub(crate) fn collect(cat: &Catalog, oid: Oid, on: &str, dropping: &[QualName], out: &mut Readers) {
+/// The readers of the relations `roots`, each an OID and its description.
+pub(crate) fn of_relations(cat: &Catalog, roots: &[(Oid, String)], dropping: &[QualName]) -> Readers {
+    let mut out = Vec::new();
+    for (oid, on) in roots.iter().rev() {
+        collect(cat, *oid, on, dropping, &mut out);
+    }
+    reported(out)
+}
+
+/// The readers [`add`] found, in the order they are reported.
+fn reported(mut found: Readers) -> Readers {
+    found.retain(|(r, _)| !matches!(r, Reader::Sequence(_)));
+    found.reverse();
+    found
+}
+
+/// `readers` without those in `seen`, which gets the rest.
+pub(crate) fn unseen(mut readers: Readers, seen: &mut Vec<Oid>) -> Readers {
+    readers.retain(|(r, _)| !seen.contains(&r.oid()));
+    seen.extend(readers.iter().map(|(r, _)| r.oid()));
+    readers
+}
+
+/// Adds the readers of relation `oid` that `out` does not have yet, last reported first.
+fn collect(cat: &Catalog, oid: Oid, on: &str, dropping: &[QualName], out: &mut Readers) {
     let views = crate::deps::dependent_views(cat, oid).into_iter().map(Reader::View);
     let policies = cat.policies_reading(oid).into_iter().map(Reader::Policy);
     let children = cat.inherit_children(oid).into_iter().filter_map(|c| cat.table_by_oid(c).cloned()).map(Reader::Child);
-    let mut direct: Vec<Reader> = views.chain(policies).chain(children).collect();
-    direct.sort_by_key(Reader::oid);
-    add(cat, direct, on, dropping, out);
+    let sequences = cat.table_by_oid(oid).into_iter().flat_map(|t| cat.owned_sequences(t)).cloned().map(Reader::Sequence);
+    add(cat, views.chain(policies).chain(children).chain(sequences).collect(), on, dropping, out);
 }
 
-fn add(cat: &Catalog, direct: Vec<Reader>, on: &str, dropping: &[QualName], out: &mut Readers) {
+fn add(cat: &Catalog, mut direct: Vec<Reader>, on: &str, dropping: &[QualName], out: &mut Readers) {
+    direct.sort_by_key(|r| std::cmp::Reverse(r.oid()));
     for r in direct {
         let name = match &r {
             Reader::Policy(p) => cat.table_by_oid(p.table).map(|t| t.qualified()),
@@ -117,11 +140,10 @@ fn add(cat: &Catalog, direct: Vec<Reader>, on: &str, dropping: &[QualName], out:
         if name.is_some_and(|n| dropping.contains(&n)) || out.iter().any(|(seen, _)| seen.oid() == r.oid()) {
             continue;
         }
-        let below = r.relation().map(|_| (r.oid(), r.describe(cat)));
-        out.push((r, on.to_owned()));
-        if let Some((oid, shown)) = below {
-            collect(cat, oid, &shown, dropping, out);
+        if r.relation().is_some() {
+            collect(cat, r.oid(), &r.describe(cat), dropping, out);
         }
+        out.push((r, on.to_owned()));
     }
 }
 
@@ -166,6 +188,7 @@ pub(crate) fn drop_all(
                 txn.catalog_mut().drop_policy(p.oid);
                 continue;
             }
+            Reader::Sequence(_) => continue,
         }
         crate::typeddl::drop_dependents(txn, rowtype_oid_of(r.oid()), dropping, dropped, env, state)?;
     }
@@ -181,16 +204,31 @@ fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     format!("{kind} {}", display_name(cat, &QualName::new(rel.schema(), rel.name())))
 }
 
-/// The DETAIL lines for what depends on the relation or type `oid`, those in `dropping` aside.
+/// The policies calling function `f`, those on tables in `dropping` aside.
+fn of_function(cat: &Catalog, f: &FunctionDef, dropping: &[QualName]) -> Readers {
+    let on = format!("function {}", crate::functions::qualified_signature(cat, f));
+    let stays = |p: &PolicyDef| cat.table_by_oid(p.table).is_some_and(|t| !dropping.contains(&t.qualified()));
+    cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(|p| (Reader::Policy(p), on.clone())).collect()
+}
+
+/// The DETAIL lines for what depends on the relation, type or function `oid`, those in `dropping`
+/// aside.
 pub(crate) fn user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName]) -> Vec<String> {
+    more_user_lines(cat, oid, dropping, &mut Vec::new())
+}
+
+/// [`user_lines`] without the readers in `seen`, which gets those listed here.
+pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], seen: &mut Vec<Oid>) -> Vec<String> {
     if let Some(rel) = cat.relation_by_oid(oid) {
-        let readers = of_relation(cat, &rel, &describe_relation(cat, &rel), dropping);
-        // A child's columns go with the child.
-        let children = readers.iter().filter_map(|(r, _)| if let Reader::Child(t) = r { Some(t.qualified()) } else { None });
-        let going: Vec<QualName> = dropping.iter().cloned().chain(children).collect();
+        let readers = unseen(of_relation(cat, &rel, &describe_relation(cat, &rel), dropping), seen);
+        // A child's columns go with the child, and each reader is listed once, below.
+        let going: Vec<QualName> = dropping.iter().cloned().chain(readers.iter().filter_map(|(r, _)| r.relation())).collect();
         let mut out = crate::rowtype_deps::drop_lines(cat, oid, rel.name(), &going);
         out.extend(lines(cat, &readers, dropping));
         return out;
+    }
+    if let Some(f) = cat.function_by_oid(oid) {
+        return lines(cat, &unseen(of_function(cat, f, dropping), seen), dropping);
     }
     let mut out = Vec::new();
     if let Some(t) = cat.type_by_oid(oid).filter(|t| t.oid == oid) {
@@ -208,6 +246,10 @@ pub(crate) fn drop_users(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
+    if let Some(f) = txn.catalog().function_by_oid(oid) {
+        let readers = of_function(txn.catalog(), f, dropping);
+        return drop_all(txn, &readers, dropping, dropped, env, state);
+    }
     let Some(rel) = txn.catalog().relation_by_oid(oid) else {
         return crate::typeddl::drop_dependents(txn, oid, dropping, dropped, env, state);
     };

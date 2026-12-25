@@ -15,8 +15,10 @@ use std::cell::OnceCell;
 
 mod node;
 pub(crate) mod pg;
+pub(crate) mod plan_filter;
 mod print;
 mod query;
+mod refute;
 #[cfg(test)]
 mod tests;
 
@@ -83,6 +85,7 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
         function_path: function_path(&table.schema),
         root: None,
         function_items: OnceCell::new(),
+        param_types: Vec::new(),
     }
 }
 
@@ -107,12 +110,15 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
-/// A policy's USING or WITH CHECK expression, written under `search_path`.
-pub fn deparse_policy(catalog: &Catalog, table: &TableDef, e: &ir::Expr, search_path: &[String]) -> SqlResult<String> {
+/// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
+/// names its relations and functions have now.
+pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {
     guarded(|| {
         let mut a = table_analyzer(catalog, table);
-        a.function_path = Some(search_path.to_vec());
-        let n = a.boolean(e);
+        a.display_path = Some(pgmem_types::context::search_path().entries);
+        // The expression's own path and pins find its functions.
+        a.function_path = None;
+        let n = e.in_context(|| a.boolean(&e.expr));
         Ok(expr_text(catalog, &n))
     })
 }
@@ -136,6 +142,7 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
             function_path: function_path(schema),
             root: None,
             function_items: OnceCell::new(),
+            param_types: Vec::new(),
         };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
@@ -215,6 +222,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             function_path: function_path(&table.schema),
             root: None,
             function_items: OnceCell::new(),
+            param_types: Vec::new(),
         };
         let n = a.boolean(e);
         let mut p = Printer::new(true, catalog, None);
@@ -419,8 +427,15 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
 fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
         let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a =
-            Analyzer { catalog, levels: Vec::new(), display_path, function_path: None, root: Some(query), function_items: OnceCell::new() };
+        let mut a = Analyzer {
+            catalog,
+            levels: Vec::new(),
+            display_path,
+            function_path: None,
+            root: Some(query),
+            function_items: OnceCell::new(),
+            param_types: Vec::new(),
+        };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);

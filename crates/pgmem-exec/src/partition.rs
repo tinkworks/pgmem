@@ -231,7 +231,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], types: &[Type], which: &
 }
 
 /// Compares two range bound tuples (`partition_rbound_cmp`, without the lower/upper tie-break).
-fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+pub(crate) fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
     let rank = |d: &RangeDatum| match d {
         RangeDatum::MinValue => 0,
         RangeDatum::Value(_) => 1,
@@ -1153,6 +1153,16 @@ fn param_type(ty: &Type) -> Type {
     }
 }
 
+/// Whose policies check the rows a partition stores: those of the partitioned table the
+/// statement names, not the partition's own.
+struct LeafPolicies<'a> {
+    /// Whose policies the statement is subject to (None: nobody's).
+    user: Option<crate::rls::RlsUser>,
+    root: &'a TableDef,
+    /// For rows an UPDATE moves: whether it reads its target.
+    moved: Option<bool>,
+}
+
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
 /// statement's ON CONFLICT and RETURNING.
 #[allow(clippy::too_many_arguments)]
@@ -1162,6 +1172,7 @@ fn insert_into(
     alias: &str,
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
+    policies: LeafPolicies,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
@@ -1192,7 +1203,15 @@ fn insert_into(
     };
     let catalog = Arc::new(txn.catalog().clone());
     let b = Binder::new(&catalog, &types);
-    top_ctx(|ctx| crate::statement::exec_statement(&Statement::Insert(Box::new(ins)), &b, ctx, txn, &params, env, state))
+    if let Some(user) = policies.user {
+        b.set_rls(user);
+    }
+    if let Some(reads) = policies.moved {
+        b.storing_moved_rows(reads);
+    }
+    b.with_policy_root(policies.root, || {
+        top_ctx(|ctx| crate::statement::exec_statement(&Statement::Insert(Box::new(ins)), &b, ctx, txn, &params, env, state))
+    })
 }
 
 /// The row count of a statement's command tag.
@@ -1229,9 +1248,6 @@ pub(crate) fn exec_insert(
     stripped.on_conflict = None;
     let plan = crate::bind::bind_insert(binder, &stripped, ctx)?;
     let full = if i.returning.is_empty() { None } else { Some(crate::bind::bind_insert(binder, i, ctx)?) };
-    if matches!(&i.on_conflict, Some(ir::OnConflict { action: ir::ConflictAction::Update { .. }, .. })) {
-        binder.rls_unsupported(root, "INSERT ... ON CONFLICT DO UPDATE")?;
-    }
     let columns = full.as_ref().map_or_else(Vec::new, |p| p.returning_cols.clone());
     // The columns ON CONFLICT DO UPDATE sets: it fires the UPDATE triggers too.
     let set_columns: Option<Vec<String>> = match &i.on_conflict {
@@ -1245,14 +1261,6 @@ pub(crate) fn exec_insert(
         crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, set_columns.as_deref(), env, state)?;
     }
     let rows = crate::dml::insert_preview(&plan, txn, params, env, state)?;
-    {
-        // The partitioned table's policies check the rows (the partitions' own do not apply).
-        let checks = full.as_ref().map_or(&plan.rls_checks, |p| &p.rls_checks);
-        let ectx = EvalCtx::new(txn, params, env, state);
-        for row in &rows {
-            crate::rls::check_new_row(checks, row, &ectx)?;
-        }
-    }
     let catalog = Arc::new(txn.catalog().clone());
     let b = Binder::new(&catalog, &[]);
     let mut groups: Vec<(Arc<TableDef>, Vec<Row>)> = Vec::new();
@@ -1271,7 +1279,10 @@ pub(crate) fn exec_insert(
         let mut results = Vec::new();
         for (leaf, rows) in groups {
             let on_conflict = i.on_conflict.clone();
-            let r = routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), txn, env, state))?;
+            // The policies check each row where it is stored, after that partition's BEFORE triggers.
+            let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
+            let r =
+                routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, txn, env, state))?;
             results.push(r);
         }
         Ok(results)
@@ -1313,6 +1324,7 @@ pub(crate) fn exec_update(
         *state.moved_rows.borrow_mut() = Some(Moves {
             horizon,
             root: Arc::new(root.clone()),
+            rls: binder.rls_user(),
             alias: alias.as_str().into(),
             returning: returning.into(),
             at_once: false,
@@ -1448,8 +1460,8 @@ fn finish_moves(txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &State
 /// Moves a row an UPDATE of a partitioned table takes out of a partition: deletes it (its BEFORE
 /// DELETE triggers already fired), then inserts it into the partition it now belongs to.
 fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
-    let Some((root, alias, returning)) =
-        state.moved_rows.borrow().as_ref().map(|s| (Arc::clone(&s.root), Rc::clone(&s.alias), Rc::clone(&s.returning)))
+    let Some((root, user, alias, returning)) =
+        state.moved_rows.borrow().as_ref().map(|s| (Arc::clone(&s.root), s.rls.clone(), Rc::clone(&s.alias), Rc::clone(&s.returning)))
     else {
         return Ok(());
     };
@@ -1499,8 +1511,9 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
             s.storing = on;
         }
     };
+    let policies = LeafPolicies { user, root, moved: Some(m.reads) };
     storing(true);
-    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, txn, env, state));
+    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, txn, env, state));
     storing(false);
     let r = r?;
     triggers::place_after_rows(state, events, m.stayed);

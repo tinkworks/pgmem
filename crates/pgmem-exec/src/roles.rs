@@ -1052,13 +1052,18 @@ pub(crate) fn drop_owned(
             .filter_map(|o| catalog.type_by_oid(o).filter(|t| t.oid == o))
             .map(|t| pgmem_catalog::QualName::new(&t.schema, &t.name)),
     );
-    let mut blockers = Vec::new();
-    let mut cascaded = Vec::new();
-    for rel in &relations {
+    // What to report, by the OID of the owned object it depends on; what depends on several
+    // goes with the last.
+    let mut blockers: Vec<(Oid, Vec<String>)> = Vec::new();
+    let mut cascaded: Vec<(Oid, Vec<String>)> = Vec::new();
+    let mut seen = Vec::new();
+    for oid in relations.iter().rev().map(Relation::oid) {
         if cascade {
-            crate::readers::drop_users(txn, rel.oid(), &dropping, &mut cascaded, env, state)?;
+            let mut lines = Vec::new();
+            crate::readers::drop_users(txn, oid, &dropping, &mut lines, env, state)?;
+            cascaded.push((oid, lines));
         } else {
-            blockers.extend(crate::readers::user_lines(&catalog, rel.oid(), &dropping));
+            blockers.push((oid, crate::readers::more_user_lines(&catalog, oid, &dropping, &mut seen)));
         }
     }
     for r in &roles {
@@ -1089,20 +1094,29 @@ pub(crate) fn drop_owned(
     }
     // Types and schemas go together: one that another owned object uses is no obstacle.
     let types: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.types().any(|t| t.oid == *o)).collect();
+    let first_type = types.iter().min().copied().unwrap_or_default();
     if !cascade {
-        blockers.extend(crate::typeddl::outside_dependents(txn.catalog(), &types));
+        blockers.push((first_type, crate::typeddl::outside_dependents(txn.catalog(), &types)));
     }
-    if blockers.is_empty() {
-        crate::typeddl::drop_together(txn, types.clone(), &mut cascaded, env, state)?;
+    if blockers.iter().all(|(_, lines)| lines.is_empty()) {
+        let mut lines = Vec::new();
+        crate::typeddl::drop_together(txn, types.clone(), &mut lines, env, state)?;
+        cascaded.push((first_type, lines));
         for schema in &schemas {
+            let oid = catalog.schema(schema).map_or(0, |s| s.oid);
             if cascade {
-                cascaded.extend(crate::ddl::drop_schema_cascade(txn, schema, &dropping, env, state)?);
+                cascaded.push((oid, crate::ddl::drop_schema_cascade(txn, schema, &dropping, env, state)?));
             } else {
-                blockers.extend(crate::ddl::schema_lines(txn.catalog(), schema, &dropping));
+                blockers.push((oid, crate::ddl::schema_lines(txn.catalog(), schema, &dropping)));
             }
             txn.catalog_mut().drop_schema(schema);
         }
     }
+    let in_order = |mut groups: Vec<(Oid, Vec<String>)>| -> Vec<String> {
+        groups.sort_by_key(|(oid, _)| *oid);
+        groups.into_iter().flat_map(|(_, lines)| lines).collect()
+    };
+    let (blockers, cascaded) = (in_order(blockers), in_order(cascaded));
     if !blockers.is_empty() {
         // The error names the object only when there is no other to drop.
         let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
@@ -1258,50 +1272,91 @@ pub(crate) fn check_statement(
 ) -> SqlResult<()> {
     crate::ownership::check_ddl(stmt, catalog, env)?;
     let role = current_role(env);
-    if is_superuser(catalog, env, &role) {
+    let superuser = is_superuser(catalog, env, &role);
+    // A superuser may use everything, but a view it reads can apply its owner's policies.
+    if superuser && catalog.policies().next().is_none() {
         return Ok(());
     }
-    let uses = with_invoker_uses(catalog, crate::privilege_uses::statement_uses(stmt));
+    let uses = if superuser { Vec::new() } else { crate::privilege_uses::statement_uses(stmt) };
     // A view target written by INSTEAD OF triggers (or not automatically updatable) is not
     // bound onto a base table: its columns come from the statement's column names.
     let trigger_view = target_view_columns(stmt, catalog);
+    let columns = relation_checks(catalog, env, &role, uses)?;
+    let binder = crate::bind::Binder::new(catalog, param_types);
+    binder.record_column_use();
+    binder.set_rls(crate::rls::RlsUser::from_env(catalog, env));
+    let bound = bind_for_columns(stmt, &binder, trigger_view.as_deref());
+    if columns.is_empty() {
+        // Policies and EXECUTE remain to check; a statement that does not bind reports that
+        // when it runs.
+        if bound.is_err() {
+            return Ok(());
+        }
+    } else {
+        // A statement that fails to bind reports that, as Postgres reports parse-analysis errors
+        // before permission errors.
+        bound?;
+        column_checks(catalog, env, &role, &columns, &binder.column_use())?;
+    }
+    // What the policies use, after the statement's own: relations as the role they apply to
+    // (inside a view, its owner), functions as the current role, whoever owns the view.
+    let policies = binder.policy_uses();
+    for p in &policies {
+        p.expr.in_context(|| {
+            let query = ir::Statement::Query(Box::new(crate::rls::query_of(&p.expr.expr)));
+            let columns = relation_checks(catalog, env, &p.role, crate::privilege_uses::statement_uses(&query))?;
+            column_checks(catalog, env, &p.role, &columns, &p.columns)
+        })?;
+    }
+    if !superuser {
+        check_function_use(&binder, catalog, env)?;
+        for def in policies.iter().flat_map(|p| &p.functions).filter_map(|oid| catalog.function_by_oid(*oid)) {
+            if !has_privilege(catalog, env, &role, &GrantObject::Function(def.oid), 'X') {
+                return Err(permission_denied("function", &def.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks what `uses` need of `role` on whole relations; returns what is left to check on the
+/// columns used.
+fn relation_checks(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    role: &str,
+    uses: Vec<(ir::ObjectName, crate::privilege_uses::Need)>,
+) -> SqlResult<Vec<ColumnCheck>> {
     let mut columns: Vec<ColumnCheck> = Vec::new();
-    for (name, need) in &uses {
+    for (name, need) in &with_invoker_uses(catalog, uses) {
         let Ok(Some(rel)) = catalog.find_relation(name) else { continue };
-        if let Some(c) = relation_check(catalog, env, &role, &rel, *need)? {
+        if let Some(c) = relation_check(catalog, env, role, &rel, *need)? {
             match columns.iter_mut().find(|x| x.rel == c.rel && x.privilege == c.privilege) {
                 Some(x) => x.only_if_used &= c.only_if_used,
                 None => columns.push(c),
             }
         }
     }
-    let binder = crate::bind::Binder::new(catalog, param_types);
-    binder.record_column_use();
-    let bound = bind_for_columns(stmt, &binder, trigger_view.as_deref());
-    if columns.is_empty() {
-        // Only EXECUTE remains to check; a statement that does not bind reports that when it
-        // runs.
-        return if bound.is_ok() { check_function_use(&binder, catalog, env) } else { Ok(()) };
-    }
-    // A statement that fails to bind reports that, as Postgres reports parse-analysis errors
-    // before permission errors.
-    bound?;
-    let used = binder.column_use();
-    for c in &columns {
+    Ok(columns)
+}
+
+/// Checks that `role` holds each privilege of `columns` on the columns `used` with it.
+fn column_checks(catalog: &Catalog, env: &SessionEnv, role: &str, columns: &[ColumnCheck], used: &[(Oid, i16, char)]) -> SqlResult<()> {
+    for c in columns {
         let mut cols: Vec<i16> = used.iter().filter(|(rel, _, p)| *rel == c.rel && *p == c.privilege).map(|(_, a, _)| *a).collect();
         cols.sort_unstable();
         cols.dedup();
         let granted = if cols.is_empty() {
-            c.only_if_used || has_any_column_privilege(catalog, env, &role, c.rel, c.privilege)
+            c.only_if_used || has_any_column_privilege(catalog, env, role, c.rel, c.privilege)
         } else {
             // System columns (attnum < 0) have no column grants here: table-level only.
-            cols.iter().all(|&a| a > 0 && column_granted(catalog, &role, c.rel, a, c.privilege))
+            cols.iter().all(|&a| a > 0 && column_granted(catalog, role, c.rel, a, c.privilege))
         };
         if !granted {
             return Err(permission_denied(c.kind, &c.name));
         }
     }
-    check_function_use(&binder, catalog, env)
+    Ok(())
 }
 
 /// `uses` plus, after each read of a `security_invoker` view, the reads of the relations its
