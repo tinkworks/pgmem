@@ -1,34 +1,43 @@
 //! `CLUSTER table [USING index]`. pgmem keeps rows in insertion order whatever the indexes, so
 //! only the index a table is clustered on is recorded (`indisclustered`).
 
-use crate::session::QueryResult;
-use pgmem_catalog::{Catalog, IndexDef, Relation, TableDef};
+use crate::roles::{current_role, has_privilege};
+use crate::session::{Notice, QueryResult, SessionEnv};
+use pgmem_catalog::{Catalog, GrantObject, IndexDef, Relation, TableDef};
 use pgmem_ir::ObjectName;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub(crate) fn cluster(table: &ObjectName, index: Option<&str>, txn: &mut Txn) -> SqlResult<QueryResult> {
+pub(crate) fn cluster(table: &ObjectName, index: Option<&str>, txn: &mut Txn, env: &SessionEnv) -> SqlResult<QueryResult> {
     let (table, index) = target(txn.catalog(), table, index)?;
     let pos = find_index(txn.catalog(), &table, &index)?;
     check_clusterable(&table.indexes[pos])?;
+    let mut notices = Vec::new();
     if txn.catalog().is_partitioned(table.oid) {
-        // The partitions are clustered on their part of the index; a partitioned index itself
-        // is never marked.
-        let mut pending = txn.catalog().index_children(table.indexes[pos].oid);
-        while let Some(oid) = pending.pop() {
+        // The partitions are clustered on their part of the index, level by level; a partitioned
+        // index itself is never marked. MAINTAIN on the parent doesn't cover its partitions.
+        let role = current_role(env);
+        let mut pending = VecDeque::from(txn.catalog().index_children(table.indexes[pos].oid));
+        while let Some(oid) = pending.pop_front() {
             pending.extend(txn.catalog().index_children(oid));
-            if let Some(Relation::Index { table, .. }) = txn.catalog().relation_by_oid(oid)
-                && let Some(t) = txn.catalog().table_q(&table).cloned()
-                && !txn.catalog().is_partitioned(t.oid)
-            {
+            let Some(Relation::Index { table, .. }) = txn.catalog().relation_by_oid(oid) else { continue };
+            let Some(t) = txn.catalog().table_q(&table).cloned() else { continue };
+            if txn.catalog().is_partitioned(t.oid) {
+                continue;
+            }
+            if has_privilege(txn.catalog(), env, &role, &GrantObject::Relation(t.oid), 'm') {
                 mark(txn, &t, oid);
+            } else {
+                let message = format!("permission denied to cluster \"{}\", skipping it", t.name);
+                notices.push(Notice { severity: "WARNING", code: code::WARNING, message });
             }
         }
     } else {
         mark(txn, &table, table.indexes[pos].oid);
     }
-    Ok(QueryResult { tag: "CLUSTER".into(), ..Default::default() })
+    Ok(QueryResult { tag: "CLUSTER".into(), notices, ..Default::default() })
 }
 
 /// CLUSTER of a partitioned table commits per partition, so a transaction block refuses it

@@ -94,6 +94,35 @@ fn cluster_needs_maintain() {
         .expect("with MAINTAIN");
 }
 
+/// MAINTAIN on a partitioned table doesn't cover its partitions: those the role may not cluster
+/// are skipped with a warning, level by level.
+#[test]
+fn cluster_skips_partitions_without_maintain() {
+    let (db, mut c) = setup();
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query(
+        "CREATE ROLE atc_part;
+         CREATE TABLE h (a int) PARTITION BY RANGE (a);
+         CREATE TABLE h3 PARTITION OF h FOR VALUES FROM (20) TO (30);
+         CREATE TABLE h2 PARTITION OF h FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a);
+         CREATE TABLE h21 PARTITION OF h2 FOR VALUES FROM (10) TO (15);
+         CREATE TABLE h1 PARTITION OF h FOR VALUES FROM (0) TO (10);
+         CREATE INDEX hi ON h (a);
+         GRANT MAINTAIN ON h, h1 TO atc_part",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let set = raw.query("SET ROLE atc_part");
+    assert!(set.errors.is_empty(), "{:?}", set.errors);
+    let r = raw.query("CLUSTER h USING hi");
+    // A role is global on a server, so it goes before anything can fail.
+    let cleanup = raw.query("RESET ROLE; DROP OWNED BY atc_part; DROP ROLE atc_part");
+    assert!(cleanup.errors.is_empty(), "{:?}", cleanup.errors);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.notices, ["permission denied to cluster \"h3\", skipping it", "permission denied to cluster \"h21\", skipping it"]);
+    let clustered = texts(&mut c, "SELECT indexrelid::regclass::text FROM pg_index WHERE indisclustered ORDER BY 1");
+    assert_eq!(clustered, vec![vec![Some("h1_a_idx".to_owned())]]);
+}
+
 #[test]
 fn cluster_and_index_statistics_lock_what_postgres_locks() {
     let (_db, mut c) = setup();

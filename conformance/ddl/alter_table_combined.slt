@@ -299,3 +299,66 @@ ALTER MATERIALIZED VIEW m SET WITHOUT CLUSTER
 
 statement error 42703 column "nope" of relation "m" does not exist
 ALTER MATERIALIZED VIEW m ALTER COLUMN nope SET STATISTICS 6
+
+# Rows that break several constraints: the index builds report first, then NOT NULL, CHECK and
+# foreign keys, whatever the order written.
+
+statement ok
+CREATE TABLE ck (a int, b int); INSERT INTO ck VALUES (NULL, -1); CREATE TABLE dup (a int, b int); INSERT INTO dup VALUES (1, NULL), (1, NULL); CREATE TABLE ref (a int PRIMARY KEY); CREATE TABLE fk (a int); INSERT INTO fk VALUES (-5)
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ALTER a SET NOT NULL, ADD CHECK (b > 0)
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ADD CHECK (b > 0), ALTER a SET NOT NULL
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ADD CHECK (b > 0), ADD CONSTRAINT nn NOT NULL a
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ADD PRIMARY KEY (a), ADD CHECK (b > 0)
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ADD CHECK (b > 0), ADD PRIMARY KEY (a)
+
+statement error 23502 column "a" of relation "ck" contains null values
+ALTER TABLE ck ADD FOREIGN KEY (b) REFERENCES ref, ALTER a SET NOT NULL
+
+statement error 23505 could not create unique index "dup_a_key"
+ALTER TABLE dup ADD UNIQUE (a), ADD CHECK (a > 5)
+
+statement error 23505 could not create unique index "dup_a_key"
+ALTER TABLE dup ADD CHECK (a > 5), ADD UNIQUE (a)
+
+statement error 23505 could not create unique index "dup_a_key"
+ALTER TABLE dup ADD UNIQUE (a), ALTER b SET NOT NULL
+
+statement error 23505 could not create unique index "dup_a_key"
+ALTER TABLE dup ALTER b SET NOT NULL, ADD UNIQUE (a)
+
+statement error 23505 could not create unique index "dup_pkey"
+ALTER TABLE dup ADD PRIMARY KEY (a), ALTER b SET NOT NULL
+
+statement error 23514 check constraint "fk_a_check" of relation "fk" is violated by some row
+ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES ref, ADD CHECK (a > 0)
+
+statement error 23514 check constraint "fk_a_check" of relation "fk" is violated by some row
+ALTER TABLE fk ADD CHECK (a > 0), ADD FOREIGN KEY (a) REFERENCES ref
+
+# With rows that satisfy them, the constraints are all added.
+
+statement ok
+CREATE TABLE okc (a int, b int); INSERT INTO okc VALUES (1, 1); INSERT INTO ref VALUES (1)
+
+statement ok
+ALTER TABLE okc ADD FOREIGN KEY (b) REFERENCES ref, ADD CHECK (b > 0), ADD PRIMARY KEY (a), ADD CONSTRAINT nn NOT NULL a, ALTER b SET NOT NULL
+
+query
+SELECT conname::text, contype::text FROM pg_constraint WHERE conrelid = 'okc'::regclass ORDER BY 1
+----
+conname:text | contype:text
+nn | n
+okc_b_check | c
+okc_b_fkey | f
+okc_b_not_null | n
+okc_pkey | p

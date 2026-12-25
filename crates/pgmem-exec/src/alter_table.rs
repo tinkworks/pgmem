@@ -194,6 +194,11 @@ fn action_name(action: &A) -> &'static str {
 
 /// The pass an action runs in (`AlterTablePass`): whatever their order in the statement, drops
 /// come first, then type changes, new columns, constraints, and the attribute actions last.
+///
+/// PostgreSQL builds indexes while it runs the actions, scans the rows for NOT NULL and then CHECK
+/// once all have run, and checks foreign keys after that. pgmem checks the rows in each action, so
+/// the constraints are ordered by when PostgreSQL would report the rows that break them. A NOT NULL
+/// constraint still comes before a primary key, which would otherwise add its own.
 fn pass(action: &A) -> u8 {
     match action {
         A::DropColumn { .. }
@@ -206,13 +211,14 @@ fn pass(action: &A) -> u8 {
         A::AddColumn { .. } => 2,
         A::SetExpression { .. } => 3,
         A::AddConstraint(c) => match c.kind {
-            K::Check(_) | K::NotNull(_) => 4,
-            K::ForeignKey { .. } => 7,
-            _ => 6,
+            K::NotNull(_) => 4,
+            K::Check(_) => 7,
+            K::ForeignKey { .. } => 8,
+            _ => 5,
         },
-        A::SetNotNull { .. } => 5,
-        A::SetDefault { .. } | A::AddIdentity { .. } => 7,
-        _ => 8,
+        A::SetNotNull { .. } => 6,
+        A::SetDefault { .. } | A::AddIdentity { .. } => 9,
+        _ => 10,
     }
 }
 

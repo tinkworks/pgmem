@@ -287,7 +287,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::Reindex(r) => crate::reindex::reindex(r, txn, env, state),
         Statement::AttachIndexPartition { index, partition } => crate::partition_index::attach_index(index, partition, txn),
         Statement::AlterTable(at) => crate::alter_table::alter_table(at, txn, env, state),
-        Statement::Cluster { table, index } => crate::cluster::cluster(table, index.as_deref(), txn),
+        Statement::Cluster { table, index } => crate::cluster::cluster(table, index.as_deref(), txn, env),
         Statement::CreateType(ct) => crate::typeddl::create_type(ct, txn, binder),
         Statement::CreateDomain(cd) => crate::typeddl::create_domain(cd, txn, binder),
         Statement::AlterType(at) => crate::typeddl::alter_type(at, txn, binder, env, state),
