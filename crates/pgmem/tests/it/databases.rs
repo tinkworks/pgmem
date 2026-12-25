@@ -231,3 +231,54 @@ fn database_owner_changes_do_not_disturb_open_ddl() {
     }
     admin.batch_execute(&format!("DROP ROLE {owner}")).expect("drop role");
 }
+
+/// The same for DDL that drops objects or changes grants and roles, whichever session commits first.
+#[test]
+fn database_owner_changes_do_not_disturb_open_drops() {
+    let db = TestDb::new();
+    let mut admin = db.connect();
+    let mut creator = db.connect();
+    let [owner, other, member, target] = ["db_owner", "other", "member", "owned"].map(name);
+    let database: String = admin.query_one("SELECT current_database()::text", &[]).expect("database").get(0);
+    admin.batch_execute(&format!("CREATE ROLE {owner} CREATEDB; CREATE ROLE {member}")).expect("roles");
+    let statements = [
+        "DROP TABLE t".to_owned(),
+        "DROP VIEW v".to_owned(),
+        "DROP FUNCTION f()".to_owned(),
+        "DROP INDEX i".to_owned(),
+        format!("DROP ROLE {other}"),
+        format!("GRANT {other} TO {member}"),
+        format!("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {member}"),
+        format!("GRANT CONNECT ON DATABASE {database} TO {member}"),
+    ];
+    for sql in &statements {
+        admin
+            .batch_execute(&format!(
+                "CREATE TABLE t (i int); CREATE TABLE kept (i int); CREATE INDEX i ON kept (i); CREATE VIEW v AS SELECT 1 AS a;
+                 CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE ROLE {other}"
+            ))
+            .expect("setup");
+        creator.batch_execute(&format!("SET ROLE {owner}")).expect("set role");
+        admin.batch_execute(&format!("BEGIN; {sql}")).expect(sql);
+        creator.batch_execute(&format!("CREATE DATABASE {target}")).expect("create database");
+        admin.batch_execute("COMMIT").expect(sql);
+        assert_eq!(owner_of(&mut admin, &target), owner, "{sql}");
+        // It took effect.
+        if sql.starts_with("DROP") {
+            assert!(admin.batch_execute(sql).is_err(), "{sql}");
+        }
+        // The other way round: the owner changes in the transaction that commits last.
+        admin.batch_execute(&format!("ALTER DATABASE {target} OWNER TO CURRENT_USER")).expect("take");
+        creator.batch_execute(&format!("RESET ROLE; BEGIN; ALTER DATABASE {target} OWNER TO {owner}")).expect("give");
+        admin.batch_execute("DROP TABLE kept").expect("drop table");
+        creator.batch_execute("COMMIT").expect("commit the owner");
+        assert_eq!(owner_of(&mut admin, &target), owner, "{sql}");
+        creator.batch_execute(&format!("DROP DATABASE {target}")).expect("drop database");
+        admin
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS t; DROP VIEW IF EXISTS v; DROP FUNCTION IF EXISTS f(); DROP ROLE IF EXISTS {other}"
+            ))
+            .expect("cleanup");
+    }
+    admin.batch_execute(&format!("DROP OWNED BY {member}; DROP ROLE {member}; DROP ROLE {owner}")).expect("drop roles");
+}

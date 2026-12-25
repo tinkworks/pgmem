@@ -18,7 +18,10 @@
 //!
 //! Theirs may also have changed the owners of databases, which `CREATE` / `DROP DATABASE` and
 //! `ALTER DATABASE ... OWNER TO` record: no object of ours refers to one. They merge per database,
-//! unless ours changed the grants on the session's database, whose grantor is its owner.
+//! unless ours changed the grants on the session's database while theirs changed its owner, who is
+//! their grantor. When the owners are all that one side changed, whichever it is, the other side's
+//! changes are kept whatever they are (drops, role members, ...), unless they removed, renamed or
+//! replaced a role that became an owner ([`merge_database_owners`]).
 //!
 //! An added table qualifies only if it is closed: every column type is a built-in type (no enum,
 //! domain, composite or row type, `reg*`, extension type, or array or range of those); defaults,
@@ -29,7 +32,7 @@
 //! an inheritance child or a materialized view and has no non-default operator class, collation
 //! or storage reference. Added sequences must not be owned by an existing table.
 //!
-//! The merge itself also requires that neither side dropped anything (but a database's owner), no object was changed by
+//! Any other merge also requires that neither side dropped anything (but a database's owner), no object was changed by
 //! both, ours did not change role members or default privileges (they decide how theirs' new
 //! objects would have been created), and that after the merge every name is still unique in its
 //! namespace (relations with indexes, types with row and array types, functions by signature,
@@ -489,12 +492,56 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     owners_ok && array_names_ok && grants_ok
 }
 
+/// Whether `side` differs from the base in nothing but the owners of databases. Every other field
+/// is compared by [`only_closed_additions`], whose additions all belong to a new schema, table or
+/// sequence.
+fn only_database_owners(base: &Catalog, side: &Catalog) -> bool {
+    base.schemas.len() == side.schemas.len()
+        && base.tables.len() == side.tables.len()
+        && base.sequences.len() == side.sequences.len()
+        && only_closed_additions(base, side)
+}
+
+/// Whether one side changed the grants on the session's database and the other its owner, whom
+/// such a grant names as the grantor. `is_current` tells the name of the session's database.
+fn database_grants_conflict(base: &Catalog, owners: &Catalog, granted: &Catalog, is_current: &dyn Fn(&str) -> bool) -> bool {
+    let on_database = |c: &Catalog| -> Vec<Grant> { c.grants.iter().filter(|g| g.object == GrantObject::Database).cloned().collect() };
+    changed_owners(base, owners).any(|(database, _)| is_current(database)) && on_database(base) != on_database(granted)
+}
+
+/// The databases whose owner `side` changed, with the new one.
+fn changed_owners<'a>(base: &'a Catalog, side: &'a Catalog) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    let databases: BTreeSet<&str> = base.database_owners.keys().chain(side.database_owners.keys()).map(String::as_str).collect();
+    databases.into_iter().map(|d| (d, side.database_owner(d))).filter(|(d, owner)| base.database_owner(d) != *owner)
+}
+
+/// Merges `owners`, which changed nothing but the owners of databases, with `rest`, which may have
+/// changed anything.
+fn merge_database_owners(base: &Catalog, owners: &Catalog, rest: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
+    // A role the base does not have is the bootstrap superuser or a predefined one.
+    let role_is_gone = |name: &str| base.role(name).is_some_and(|before| rest.role(name).is_none_or(|now| now.oid != before.oid));
+    if changed_owners(base, owners).any(|(_, owner)| owner.is_some_and(role_is_gone))
+        || database_grants_conflict(base, owners, rest, is_current)
+    {
+        return None;
+    }
+    let mut out = rest.clone();
+    database_owners(&base.database_owners, &owners.database_owners, &rest.database_owners, &mut out.database_owners).then_some(out)
+}
+
 impl Catalog {
-    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided
-    /// `cur` only added closed tables and sequences to the base or changed the owners of databases
-    /// (see the module comment); `None` otherwise. OIDs come from a counter the catalogs share, so the new objects of both
-    /// sides never collide.
-    pub fn rebase(&self, base: &Catalog, cur: &Catalog) -> Option<Catalog> {
+    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided one of
+    /// the two only changed the owners of databases, or `cur` only did that and added closed tables
+    /// and sequences (see the module comment); `None` otherwise. `is_current` tells whether a name
+    /// is that of the database the catalogs belong to. OIDs come from a counter the catalogs share,
+    /// so the new objects of both sides never collide.
+    pub fn rebase(&self, base: &Catalog, cur: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
+        if only_database_owners(base, cur) {
+            return merge_database_owners(base, cur, self, is_current);
+        }
+        if only_database_owners(base, self) {
+            return merge_database_owners(base, self, cur, is_current);
+        }
         if !only_closed_additions(base, cur) {
             return None;
         }
@@ -627,10 +674,8 @@ impl Catalog {
         if !database_owners(b_database_owners, o_database_owners, c_database_owners, &mut out.database_owners) {
             return None;
         }
-        // A grant on the session's database names its owner as the grantor. (An owner's role cannot
-        // be gone: ours dropped or renamed none, see above.)
-        let on_database = |l: &[Grant]| -> Vec<Grant> { l.iter().filter(|g| g.object == GrantObject::Database).cloned().collect() };
-        if b_database_owners != c_database_owners && on_database(b_grants) != on_database(o_grants) {
+        // (An owner's role cannot be gone: ours dropped or renamed none, see above.)
+        if database_grants_conflict(base, cur, self, is_current) {
             return None;
         }
         if !map(b_owners, o_owners, c_owners, &mut out.owners) {
@@ -753,6 +798,11 @@ mod tests {
         c
     }
 
+    /// `ours` rebased onto `theirs` in a session of the database `kept`.
+    fn rebase(ours: &Catalog, base: &Catalog, theirs: &Catalog) -> Option<Catalog> {
+        ours.rebase(base, theirs, &|name| name == "kept")
+    }
+
     #[test]
     fn database_owners_merge_per_database() {
         let base = with_roles();
@@ -761,27 +811,59 @@ mod tests {
             c.set_database_owner("new", Some("b"));
         });
         let ours = changed(&base, |c| c.set_database_owner("kept", Some("b")));
-        let merged = ours.rebase(&base, &theirs).expect("different databases");
+        let merged = rebase(&ours, &base, &theirs).expect("different databases");
         assert_eq!(["kept", "dropped", "new"].map(|d| merged.database_owner(d)), [Some("b"), None, Some("b")]);
         let ours = changed(&base, |c| c.set_database_owner("dropped", Some("b")));
-        assert!(ours.rebase(&base, &theirs).is_none(), "both changed the owner of one database");
+        assert!(rebase(&ours, &base, &theirs).is_none(), "both changed the owner of one database");
+    }
+
+    /// Whichever side commits first, changes that merge with nothing else do with new owners.
+    #[test]
+    fn any_change_merges_with_new_owners() {
+        let base = changed(&with_roles(), |c| {
+            let oid = c.alloc_oid();
+            c.put_role(RoleDef::new(oid, "unrelated"));
+        });
+        let owners = changed(&base, |c| c.set_database_owner("new", Some("b")));
+        let other = changed(&base, |c| {
+            c.drop_role("unrelated");
+            c.add_member("a", "b", false);
+        });
+        for (ours, theirs) in [(&owners, &other), (&other, &owners)] {
+            let merged = rebase(ours, &base, theirs).expect("merges");
+            assert_eq!(merged.database_owner("new"), Some("b"));
+            assert!(merged.role("unrelated").is_none());
+            assert_eq!(merged.memberships().len(), 1);
+        }
+        assert!(rebase(&other, &base, &other).is_none(), "neither side changed only owners");
     }
 
     #[test]
     fn a_role_made_owner_meanwhile_cannot_go() {
         let base = with_roles();
-        let theirs = changed(&base, |c| c.set_database_owner("new", Some("b")));
-        let ours = changed(&base, |c| {
+        let owners = changed(&base, |c| c.set_database_owner("new", Some("b")));
+        let dropped = changed(&base, |c| {
             c.drop_role("b");
         });
-        assert!(ours.rebase(&base, &theirs).is_none());
+        let renamed = changed(&base, |c| c.rename_role("b", "c"));
+        let replaced = changed(&dropped, |c| {
+            let oid = c.alloc_oid();
+            c.put_role(RoleDef::new(oid, "b"));
+        });
+        for gone in [dropped, renamed, replaced] {
+            assert!(rebase(&gone, &base, &owners).is_none());
+            assert!(rebase(&owners, &base, &gone).is_none());
+        }
     }
 
     #[test]
-    fn grants_on_the_database_conflict_with_a_new_owner() {
+    fn grants_on_the_database_conflict_with_its_new_owner_only() {
         let base = with_roles();
-        let theirs = changed(&base, |c| c.set_database_owner("new", Some("b")));
-        let ours = changed(&base, |c| c.grant(GrantObject::Database, "b", "a", &['c'], false));
-        assert!(ours.rebase(&base, &theirs).is_none());
+        let granted = changed(&base, |c| c.grant(GrantObject::Database, "b", "a", &['c'], false));
+        for (database, merges) in [("new", true), ("kept", false)] {
+            let owners = changed(&base, |c| c.set_database_owner(database, Some("b")));
+            assert_eq!(rebase(&granted, &base, &owners).is_some(), merges, "{database}");
+            assert_eq!(rebase(&owners, &base, &granted).is_some(), merges, "{database}");
+        }
     }
 }
