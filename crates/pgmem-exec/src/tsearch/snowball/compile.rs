@@ -108,7 +108,7 @@ pub struct Case {
 pub struct Program {
     pub routines: Vec<Command>,
     pub groupings: Vec<BTreeSet<char>>,
-    pub amongs: Vec<Among>,
+    pub among_tables: Vec<Among>,
     pub integers: usize,
     pub booleans: usize,
     pub strings: usize,
@@ -560,8 +560,8 @@ impl Compiler {
             "true" => C::Signal(true),
             "false" => C::Signal(false),
             "substring" => {
-                self.program.amongs.push(Among::default());
-                let among = self.program.amongs.len() - 1;
+                self.program.among_tables.push(Among::default());
+                let among = self.program.among_tables.len() - 1;
                 if self.substring.replace(among).is_some() {
                     return Err("substring without among".to_owned());
                 }
@@ -576,8 +576,8 @@ impl Compiler {
         // Without a `substring` before it, it looks for its strings itself.
         let before = self.substring.take();
         let index = before.unwrap_or_else(|| {
-            self.program.amongs.push(Among::default());
-            self.program.amongs.len() - 1
+            self.program.among_tables.push(Among::default());
+            self.program.among_tables.len() - 1
         });
         let mut among = Among::default();
         let mut waiting: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
@@ -608,7 +608,7 @@ impl Compiler {
         among.cases.extend(waiting.into_iter().map(|(s, condition)| (s, Case { action: None, condition })));
         let lengths: BTreeSet<usize> = among.cases.keys().map(Vec::len).collect();
         among.lengths = lengths.into_iter().rev().collect();
-        self.program.amongs[index] = among;
+        self.program.among_tables[index] = among;
         let run = Command::Among(index);
         Ok(if before.is_some() { run } else { Command::Seq(vec![Command::Substring(index), run]) })
     }

@@ -21,8 +21,8 @@ struct Machine<'p> {
     start: usize,
     limit: usize,
     /// The slice: `[` and `]`.
-    bra: usize,
-    ket: usize,
+    slice_start: usize,
+    slice_end: usize,
     backward: bool,
     integers: Vec<i64>,
     booleans: Vec<bool>,
@@ -39,13 +39,13 @@ pub fn stem(program: &Program, word: &str) -> SqlResult<String> {
         cursor: 0,
         start: 0,
         limit: word.len(),
-        bra: 0,
-        ket: 0,
+        slice_start: 0,
+        slice_end: 0,
         backward: false,
         integers: vec![0; program.integers],
         booleans: vec![false; program.booleans],
         strings: vec![Vec::new(); program.strings],
-        found: vec![None; program.amongs.len()],
+        found: vec![None; program.among_tables.len()],
     };
     if let Err(Stop::Error(e)) = m.call(program.entry) {
         return Err(e);
@@ -159,7 +159,11 @@ impl<'p> Machine<'p> {
     }
 
     fn slice(&self) -> Result<std::ops::Range<usize>, Stop> {
-        if self.bra > self.ket || self.ket > self.limit { Err(Stop::BadSlice) } else { Ok(self.bra..self.ket) }
+        if self.slice_start > self.slice_end || self.slice_end > self.limit {
+            Err(Stop::BadSlice)
+        } else {
+            Ok(self.slice_start..self.slice_end)
+        }
     }
 
     fn slice_from(&mut self, s: &[u8]) -> Signal {
@@ -208,7 +212,7 @@ impl<'p> Machine<'p> {
 
     /// Finds the longest string of an `among` whose condition holds.
     fn find(&mut self, index: usize) -> Signal {
-        let among = &self.program.amongs[index];
+        let among = &self.program.among_tables[index];
         let from = self.cursor;
         for len in &among.lengths {
             self.cursor = from;
@@ -227,6 +231,7 @@ impl<'p> Machine<'p> {
         Ok(false)
     }
 
+    /// Runs a command: one that runs others here, the rest in [`Machine::step`].
     fn run(&mut self, c: &'p Command) -> Signal {
         use Command as C;
         match c {
@@ -258,48 +263,9 @@ impl<'p> Machine<'p> {
                 }
                 return Ok(false);
             }
-            C::Not(c) => {
-                let mark = self.mark();
-                if self.run(c)? {
-                    return Ok(false);
-                }
-                self.back_to(mark);
-            }
-            C::Try(c) => {
-                let mark = self.mark();
-                if !self.run(c)? {
-                    self.back_to(mark);
-                }
-            }
-            C::Test(c) => {
-                let mark = self.mark();
-                if !self.run(c)? {
-                    return Ok(false);
-                }
-                self.back_to(mark);
-            }
-            C::Do(c) => {
-                let mark = self.mark();
-                self.run(c)?;
-                self.back_to(mark);
-            }
-            C::Fail(c) => {
-                self.run(c)?;
-                return Ok(false);
-            }
-            C::Goto(inner) | C::GoPast(inner) => loop {
-                let mark = self.mark();
-                let found = self.run(inner)?;
-                if !found || matches!(c, C::Goto(_)) {
-                    self.back_to(mark);
-                }
-                if found {
-                    break;
-                }
-                if !self.next() {
-                    return Ok(false);
-                }
-            },
+            C::Not(inner) | C::Try(inner) | C::Test(inner) | C::Do(inner) | C::Fail(inner) => return self.guard(c, inner),
+            C::Goto(inner) => return self.go(inner, false),
+            C::GoPast(inner) => return self.go(inner, true),
             C::Repeat(c) => {
                 self.repeat(c)?;
             }
@@ -324,6 +290,59 @@ impl<'p> Machine<'p> {
                 self.cursor = self.start;
             }
             C::SetLimit(to, c) => return self.set_limit(to, c),
+            C::Call(routine) => return self.call(*routine),
+            C::Substring(among) => return self.find(*among),
+            C::Among(index) => {
+                let among = &self.program.among_tables[*index];
+                let action = self.found[*index];
+                if let Some(starter) = &among.starter
+                    && !self.run(starter)?
+                {
+                    return Ok(false);
+                }
+                return action.map_or(Ok(true), |a| self.run(&among.actions[a]));
+            }
+            _ => return self.step(c),
+        }
+        Ok(true)
+    }
+
+    /// Runs the command inside a `not`, `try`, `test`, `do` or `fail`.
+    fn guard(&mut self, c: &Command, inner: &'p Command) -> Signal {
+        let mark = self.mark();
+        let signal = self.run(inner)?;
+        // Whether the cursor goes back, and the signal.
+        let (back, signal) = match c {
+            Command::Not(_) => (!signal, !signal),
+            Command::Try(_) => (!signal, true),
+            Command::Test(_) => (signal, signal),
+            Command::Do(_) => (true, true),
+            _ => (false, false),
+        };
+        if back {
+            self.back_to(mark);
+        }
+        Ok(signal)
+    }
+
+    /// Moves to where a command succeeds, or past what it matches there.
+    fn go(&mut self, c: &'p Command, past: bool) -> Signal {
+        loop {
+            let mark = self.mark();
+            let found = self.run(c)?;
+            if !(found && past) {
+                self.back_to(mark);
+            }
+            if found || !self.next() {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Runs a command that tests something or moves the cursor.
+    fn step(&mut self, c: &Command) -> Signal {
+        use Command as C;
+        match c {
             C::Hop(n) => {
                 let n = self.integer(n);
                 for _ in 0..n {
@@ -342,41 +361,18 @@ impl<'p> Machine<'p> {
             C::SetMark(v) => self.integers[*v] = int(self.cursor),
             C::ToLimit => self.cursor = if self.backward { self.start } else { self.limit },
             C::AtLimit => return Ok(self.at_limit()),
-            C::LeftSlice if self.backward => self.ket = self.cursor,
-            C::RightSlice if !self.backward => self.ket = self.cursor,
-            C::LeftSlice | C::RightSlice => self.bra = self.cursor,
-            C::Delete => return self.slice_from(&[]),
-            C::SliceFrom(s) => {
-                let s = self.text(s);
-                return self.slice_from(&s);
-            }
-            C::SliceTo(v) => self.strings[*v] = self.word[self.slice()?].to_vec(),
-            C::AssignTo(v) => self.strings[*v] = self.word[..self.limit].to_vec(),
-            C::Insert(s, before) => {
-                let (s, at) = (self.text(s), self.cursor);
-                self.replace(at, at, &s);
-                for mark in [&mut self.bra, &mut self.ket] {
-                    *mark += if at <= *mark { s.len() } else { 0 };
-                }
-                if *before == self.backward {
-                    self.cursor = at;
-                }
-            }
             C::Match(Str::Literal(s)) => return Ok(self.matches(s)),
             C::Match(s) => {
                 let s = self.text(s);
                 return Ok(self.matches(&s));
             }
-            C::Call(routine) => return self.call(*routine),
             C::Bool(v) => return Ok(self.booleans[*v]),
-            C::SetBool(v, to) => self.booleans[*v] = *to,
             C::Grouping(g, outside) => {
                 let program = self.program;
                 let found = self.char().filter(|(c, _)| program.groupings[*g].contains(c) != *outside);
                 self.cursor = found.map_or(self.cursor, |(_, after)| after);
                 return Ok(found.is_some());
             }
-            C::Set(v, op, e) => self.integers[*v] = math(self.integers[*v], *op, self.integer(e)),
             C::Compare(l, relation, r) => {
                 let (l, r) = (self.integer(l), self.integer(r));
                 return Ok(match relation {
@@ -388,18 +384,39 @@ impl<'p> Machine<'p> {
                     Relation::Ge => l >= r,
                 });
             }
-            C::Substring(among) => return self.find(*among),
-            C::Among(index) => {
-                let among = &self.program.amongs[*index];
-                let action = self.found[*index];
-                if let Some(starter) = &among.starter
-                    && !self.run(starter)?
-                {
-                    return Ok(false);
-                }
-                return action.map_or(Ok(true), |a| self.run(&among.actions[a]));
-            }
             C::Signal(s) => return Ok(*s),
+            _ => return self.change(c),
+        }
+        Ok(true)
+    }
+
+    /// Runs a command that changes the word or a variable.
+    fn change(&mut self, c: &Command) -> Signal {
+        use Command as C;
+        match c {
+            C::LeftSlice if self.backward => self.slice_end = self.cursor,
+            C::RightSlice if !self.backward => self.slice_end = self.cursor,
+            C::LeftSlice | C::RightSlice => self.slice_start = self.cursor,
+            C::Delete => return self.slice_from(&[]),
+            C::SliceFrom(s) => {
+                let s = self.text(s);
+                return self.slice_from(&s);
+            }
+            C::SliceTo(v) => self.strings[*v] = self.word[self.slice()?].to_vec(),
+            C::AssignTo(v) => self.strings[*v] = self.word[..self.limit].to_vec(),
+            C::Insert(s, before) => {
+                let (s, at) = (self.text(s), self.cursor);
+                self.replace(at, at, &s);
+                for mark in [&mut self.slice_start, &mut self.slice_end] {
+                    *mark += if at <= *mark { s.len() } else { 0 };
+                }
+                if *before == self.backward {
+                    self.cursor = at;
+                }
+            }
+            C::SetBool(v, to) => self.booleans[*v] = *to,
+            C::Set(v, op, e) => self.integers[*v] = math(self.integers[*v], *op, self.integer(e)),
+            _ => return Err(Stop::Error(SqlError::internal("unexpected Snowball command"))),
         }
         Ok(true)
     }

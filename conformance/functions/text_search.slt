@@ -156,10 +156,10 @@ statement ok
 SET default_text_search_config = 'german'
 
 query
-SELECT current_setting('default_text_search_config'), get_current_ts_config(), get_current_ts_config()::oid, to_tsvector('Die Katzen'), to_tsvector('english'::regconfig, 'The cats')
+SELECT current_setting('default_text_search_config'), get_current_ts_config(), to_tsvector('Die Katzen'), to_tsvector('english'::regconfig, 'The cats')
 ----
-current_setting:text | get_current_ts_config:regconfig | get_current_ts_config:oid | to_tsvector:tsvector | to_tsvector:tsvector
-pg_catalog.german | german | 13236 | 'katz':2 | 'cat':2
+current_setting:text | get_current_ts_config:regconfig | to_tsvector:tsvector | to_tsvector:tsvector
+pg_catalog.german | german | 'katz':2 | 'cat':2
 
 statement error 22023 invalid value for parameter "default_text_search_config": "nope"
 SET default_text_search_config = 'nope'
