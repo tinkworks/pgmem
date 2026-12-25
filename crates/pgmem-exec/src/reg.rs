@@ -64,6 +64,16 @@ fn ts_objects(kind: RegKind) -> impl Iterator<Item = (u32, &'static str)> {
     })
 }
 
+/// The name of a built-in text search configuration or dictionary.
+pub fn text_search_name(kind: RegKind, oid: u32) -> Option<&'static str> {
+    ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, name)| name)
+}
+
+/// The text search configuration or dictionary a (possibly qualified) name stands for.
+pub fn text_search_object(name: &str, kind: RegKind) -> SqlResult<Value> {
+    lookup_builtin(name, kind)
+}
+
 struct SessionCatalog {
     catalog: Mutex<Arc<Catalog>>,
     user: String,

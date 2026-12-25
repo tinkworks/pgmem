@@ -165,6 +165,8 @@ fn builtin_type(ty: &Type) -> bool {
         | Type::Interval
         | Type::Jsonb
         | Type::JsonPath
+        | Type::TsVector
+        | Type::TsQuery
         | Type::Varchar
         | Type::Bpchar
         | Type::Name

@@ -906,7 +906,7 @@ impl Binder<'_> {
             let names = crate::funcs::array::EXPAND_ARRAY_COLUMNS.iter().map(|n| (*n).to_owned());
             (names.zip(outs).collect(), targets, crate::funcs::array::expand_array)
         } else if let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)? {
-            let names: Vec<String> = match crate::funcs::array::srf_column_names(name) {
+            let names: Vec<String> = match crate::funcs::array::srf_column_names(crate::funcs::array::srf_record_name(name, &types)) {
                 Some(cols) => cols.iter().map(|c| (*c).to_owned()).collect(),
                 None if outs.len() == 1 => vec![name.to_owned()],
                 None => (0..outs.len()).map(|_| name.to_owned()).collect(),

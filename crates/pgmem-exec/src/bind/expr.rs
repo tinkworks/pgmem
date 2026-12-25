@@ -472,7 +472,7 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
                 t => t,
             };
             // No min/max over these (ranges have btree ordering but no aggregate).
-            if matches!(t, Type::Jsonb | Type::Bool | Type::Range(_) | Type::Multirange(_)) {
+            if matches!(t, Type::Jsonb | Type::Bool | Type::Range(_) | Type::Multirange(_) | Type::TsVector | Type::TsQuery) {
                 return Err(err());
             }
             (vec![t.clone()], t)
@@ -1945,7 +1945,7 @@ impl Binder<'_> {
             .collect::<SqlResult<Vec<_>>>()?;
         let ty = if outs.len() == 1 { outs[0].clone() } else { Type::Record };
         let cols = outs.len();
-        Ok((Expr::SrfCall { srf: crate::plan::Srf { name: funcs::array::srf_record_name(name), f }, args, cols }, ty))
+        Ok((Expr::SrfCall { srf: crate::plan::Srf { name: funcs::array::srf_record_name(name, &targets), f }, args, cols }, ty))
     }
 
     /// `information_schema._pg_expandarray(anyarray)` in the select list: a record (x, n) for

@@ -526,13 +526,15 @@ fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     non_immutable
 }
 
-/// Resolved user functions must be IMMUTABLE. PostgreSQL checks after inlining simple SQL functions;
+/// Resolved user functions must be IMMUTABLE, and so must the builtin ones that only some
+/// arguments make so: `to_tsvector(text)` reads a setting. PostgreSQL checks after inlining simple SQL functions;
 /// pgmem does not inline here, so it rejects inlinable STABLE SQL functions PostgreSQL accepts.
-fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> bool {
+fn bound_expr_calls_non_immutable(b: &Binder, expr: &crate::plan::Expr) -> bool {
     let call_scalar: crate::plan::ScalarFn = crate::functions::call_scalar;
     let mut non_immutable = false;
     expr.walk(&mut |e| {
         let crate::plan::Expr::Call { func, args } = e else { return };
+        non_immutable |= crate::funcs::tsearch::uses_default_config(func);
         if func.name != "user function" || !std::ptr::fn_addr_eq(func.f, call_scalar) {
             return;
         }
@@ -564,7 +566,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable_user(b, &bound) {
+    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable(b, &bound) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -1036,7 +1038,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
         }
     }
-    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable_user(b, key)) {
+    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable(b, key)) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
     }
     let include = ci
@@ -1062,7 +1064,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         if super::expr::contains_agg(&bound) {
             return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
         }
-        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable_user(b, &bound) {
+        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable(b, &bound) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }

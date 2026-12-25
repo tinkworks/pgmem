@@ -575,6 +575,7 @@ impl Analyzer<'_> {
             ir::UnaryOp::BitNot => "~",
             ir::UnaryOp::SquareRoot => "|/",
             ir::UnaryOp::CubeRoot => "||/",
+            ir::UnaryOp::QueryNot => "!!",
             ir::UnaryOp::Abs => "@",
         };
         // The grammar folds a minus sign into a numeric literal (`doNegate`).

@@ -159,6 +159,8 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("client_encoding", "UTF8"),
         ("client_min_messages", "notice"),
         ("datestyle", "ISO, MDY"),
+        // What initdb writes for an English locale, as in the postgres Docker image.
+        ("default_text_search_config", "pg_catalog.english"),
         ("default_transaction_isolation", "read committed"),
         ("default_transaction_read_only", "off"),
         ("extra_float_digits", "1"),

@@ -189,13 +189,16 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
         "pg_identify_object_as_address" => Some(&["type", "object_names", "object_args"]),
         "aclexplode" => Some(&["grantor", "grantee", "privilege_type", "is_grantable"]),
         "pg_get_keywords" => Some(&["word", "catcode", "barelabel", "catdesc", "baredesc"]),
-        _ => None,
+        _ => super::tsearch::srf_column_names(name),
     }
 }
 
 /// The name a select-list call keeps so that fields can be taken from its record: the
 /// function's when [`srf_column_names`] has it.
-pub fn srf_record_name(name: &str) -> &'static str {
+pub fn srf_record_name(name: &str, args: &[Type]) -> &'static str {
+    if name == "unnest" && args == [Type::TsVector] {
+        return super::tsearch::UNNEST;
+    }
     const NAMED: &[&str] = &[
         "aclexplode",
         "pg_get_keywords",
@@ -203,6 +206,8 @@ pub fn srf_record_name(name: &str) -> &'static str {
         "pg_identify_object_as_address",
         "pg_partition_ancestors",
         "pg_partition_tree",
+        "ts_parse",
+        "ts_token_type",
     ];
     NAMED.iter().find(|n| **n == name).copied().unwrap_or("srf")
 }
@@ -210,6 +215,9 @@ pub fn srf_record_name(name: &str) -> &'static str {
 /// Resolves a set-returning function in FROM: output column types and implementation, plus
 /// the argument coercion targets.
 pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>> {
+    if let Some(found) = super::tsearch::resolve_srf(name, args)? {
+        return Ok(Some(found));
+    }
     match name {
         // unnest(anymultirange): its ranges in order.
         "unnest" if let [m @ Type::Multirange(o)] = args => {

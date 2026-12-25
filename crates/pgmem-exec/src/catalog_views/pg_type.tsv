@@ -71,6 +71,10 @@
 2287	_record	-1	f	p	P	f	2249	0	array_in	array_out	array_recv	array_send	-	-	d	x	0	array_subscript_handler	array_typanalyze
 2950	uuid	16	f	b	U	f	0	2951	uuid_in	uuid_out	uuid_recv	uuid_send	-	-	c	p	0	-	-
 2951	_uuid	-1	f	b	A	f	2950	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
+3614	tsvector	-1	f	b	U	f	0	3643	tsvectorin	tsvectorout	tsvectorrecv	tsvectorsend	-	-	i	x	0	-	ts_typanalyze
+3615	tsquery	-1	f	b	U	f	0	3645	tsqueryin	tsqueryout	tsqueryrecv	tsquerysend	-	-	i	p	0	-	-
+3643	_tsvector	-1	f	b	A	f	3614	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
+3645	_tsquery	-1	f	b	A	f	3615	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
 3734	regconfig	4	t	b	N	f	0	3735	regconfigin	regconfigout	regconfigrecv	regconfigsend	-	-	i	p	0	-	-
 3735	_regconfig	-1	f	b	A	f	3734	0	array_in	array_out	array_recv	array_send	-	-	i	x	0	array_subscript_handler	array_typanalyze
 3769	regdictionary	4	t	b	N	f	0	3770	regdictionaryin	regdictionaryout	regdictionaryrecv	regdictionarysend	-	-	i	p	0	-	-

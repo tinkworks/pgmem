@@ -3,7 +3,7 @@
 //! `SHOW` / `current_setting` print (`_ShowOption`, with units), and the context rules that
 //! keep server-level parameters from changing.
 
-use pgmem_types::{SqlError, SqlResult, code};
+use pgmem_types::{RegKind, SqlError, SqlResult, Type, code};
 use std::sync::LazyLock;
 
 /// One `pg_settings` row's metadata.
@@ -214,6 +214,11 @@ pub fn normalize(def: &Def, raw: &str, current: Option<&str>) -> SqlResult<Strin
                 .ok_or_else(|| invalid_value(def, raw).with_hint(format!("Available values: {}.", def.enumvals.join(", "))))
         }
         _ if def.name == "DateStyle" => datestyle(def, raw, current),
+        // Stored qualified, so that it does not depend on the search path.
+        _ if def.name == "default_text_search_config" => crate::reg::text_search_object(raw, RegKind::Config)
+            .and_then(|v| pgmem_types::text::encode(&v, &Type::Reg(RegKind::Config)))
+            .map(|name| format!("pg_catalog.{name}"))
+            .map_err(|_| invalid_value(def, raw)),
         _ => Ok(raw.to_owned()),
     }
 }

@@ -8,6 +8,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- Full-text search (#160): the types `tsvector` and `tsquery` with their array types, in text and binary format, usable in columns, `GIN` and `GiST` indexes, generated columns, constraints and views.
+  - `to_tsvector` (also of `json` and `jsonb`), `json_to_tsvector`, `jsonb_to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`, with PostgreSQL 18's parser and its 30 built-in configurations: `simple`, and stemmers for 29 languages with their stop words.
+  - The operators `@@`, `||`, `&&`, `!!`, `<->`, `@>` and `<@`, and `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_rank`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_lexize`, `ts_parse`, `ts_token_type`, `tsquery_phrase`, `tsvector_to_array`, `array_to_tsvector`, `unnest(tsvector)` and `get_current_ts_config`.
+  - `default_text_search_config` is `pg_catalog.english`, as `initdb` sets it for an English locale (it was `pg_catalog.simple`), and must name a configuration.
+  - Not there yet: `ts_headline`, `ts_rewrite`, `ts_stat`, `ts_debug`, `tsvector_update_trigger`, the `pg_ts_*` catalogs and `CREATE TEXT SEARCH ...`.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
