@@ -408,7 +408,7 @@ fn string_literal(e: &ir::Expr) -> Option<&str> {
 /// The column a select-list expression is named after (`?column?` when none).
 fn output_name(e: &ir::Expr) -> String {
     match e {
-        ir::Expr::Column(parts) => parts.last().cloned().unwrap_or_default(),
+        ir::Expr::Column(parts) => parts.iter().rfind(|p| p.as_str() != "*").cloned().unwrap_or_default(),
         ir::Expr::Function(f) => f.name.base().to_owned(),
         ir::Expr::Cast { expr, ty } => match expr.as_ref() {
             ir::Expr::Column(_) | ir::Expr::Function(_) => output_name(expr),

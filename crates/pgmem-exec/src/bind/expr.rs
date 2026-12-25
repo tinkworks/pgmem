@@ -1,6 +1,6 @@
 //! Expression binding.
 
-use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_type_name, window_misuse};
+use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
@@ -142,7 +142,7 @@ fn apply_user_cast(e: Expr, cast: &pgmem_catalog::CastDef, to: &Type, typmod: i3
             if n > 2 {
                 args.push(Expr::Const(Value::Bool(context == CoercionContext::Explicit)));
             }
-            Expr::Call { func: funcs::lenient("user function", crate::functions::call_scalar), args }
+            Expr::Call { func: funcs::lenient(USER_FUNCTION, crate::functions::call_scalar), args }
         }
         None if cast.method == 'i' => {
             let text = Expr::Cast { expr: Box::new(e), to: Type::Text, typmod: -1, explicit: true, total: false };
@@ -220,7 +220,8 @@ pub fn output_name(e: &ir::Expr) -> String {
 /// a CASE, another cast) is named after its target type (strength 1).
 fn figure_colname(e: &ir::Expr) -> Option<(String, u8)> {
     match e {
-        ir::Expr::Column(parts) => parts.last().filter(|p| p.as_str() != "*").map(|p| (p.clone(), 2)),
+        // `t.*` as a value is named after `t`.
+        ir::Expr::Column(parts) => parts.iter().rfind(|p| p.as_str() != "*").map(|p| (p.clone(), 2)),
         // SQL/JSON constructs bound as internal functions keep their SQL names.
         ir::Expr::Function(f) if f.name.base() == "__pgmem_is_json" => None,
         ir::Expr::Function(f) if f.name.base().starts_with("__pgmem_json_") => {
@@ -742,8 +743,11 @@ impl Binder<'_> {
             [_, q, n] => (Some(q.as_str()), n.as_str()),
             _ => return Err(SqlError::syntax(format!("improper qualified name (too many dotted names): {}", parts.join(".")))),
         };
-        if name == "*" {
-            return Err(SqlError::syntax("row expansion via \"*\" is not supported here"));
+        // `t.*` as a value: the whole row of `t`.
+        if let (Some(q), "*") = (qualifier, name)
+            && let Some(depth) = ctx.levels.iter().rev().position(|l| l.scope.has_qualifier(q))
+        {
+            return self.whole_row(q, depth, ctx);
         }
         let mut qualifier_seen = false;
         for (depth, level) in ctx.levels.iter().rev().enumerate() {
@@ -860,11 +864,15 @@ impl Binder<'_> {
     }
 
     /// The row of FROM item `name` as one composite value: the table's row type when the item
-    /// is a table, `record` otherwise.
+    /// is a table, the function's value when it is one with a scalar or named composite result (as
+    /// `makeWholeRowVar` does), `record` otherwise.
     fn whole_row(&self, name: &str, depth: usize, ctx: &Ctx) -> SqlResult<Bound> {
         let n = ctx.levels.len();
         let level = ctx.levels[n - 1 - depth];
         ctx.note_outer_reference(depth);
+        if let Some(i) = level.scope.cols.iter().position(|c| c.whole_item && c.qualifier.as_deref() == Some(name)) {
+            return Ok((self.column_expr(&level.scope, i, depth)?, level.scope.cols[i].ty.clone()));
+        }
         let positions = level.scope.qualified_star(name);
         let cols: Vec<&super::ScopeCol> = positions.iter().map(|&i| &level.scope.cols[i]).collect();
         for c in &cols {
@@ -1104,7 +1112,7 @@ impl Binder<'_> {
     }
 
     fn bind_cast(&self, expr: &ir::Expr, ty: &ir::TypeName, ctx: &Ctx) -> SqlResult<Bound> {
-        let (t, typmod) = resolve_type_name(self.catalog, ty)?;
+        let (t, typmod) = resolve_cast_type(self.catalog, ty)?;
         if let ir::Expr::Array(items) = expr
             && items.is_empty()
             && matches!(t, Type::Array(_))
@@ -1138,9 +1146,13 @@ impl Binder<'_> {
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
+            [s, n] if s == "information_schema" && n == funcs::array::EXPAND_ARRAY => {
+                let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                return self.bind_expand_array(f, bound, ctx);
+            }
             // Another schema: only user functions live there.
             _ => {
-                let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
+                let bound = without_void_params(f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?);
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
                 return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
             }
@@ -1274,6 +1286,7 @@ impl Binder<'_> {
         {
             return self.bind_enum_function(name, *oid, bound);
         }
+        let bound = without_void_params(bound);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
             return self.bind_srf_call(name, outs, targets, f, bound, ctx);
@@ -1310,7 +1323,7 @@ impl Binder<'_> {
             pgmem_catalog::FuncReturn::Scalar(t) => t.clone(),
             _ => Type::Record,
         };
-        let func = funcs::lenient("user function", crate::functions::call_scalar);
+        let func = funcs::lenient(USER_FUNCTION, crate::functions::call_scalar);
         Ok(Some((Expr::Call { func, args }, ret)))
     }
 
@@ -1831,6 +1844,26 @@ impl Binder<'_> {
         Ok((Expr::SrfCall { srf: crate::plan::Srf { name: "srf", f }, args, cols }, ty))
     }
 
+    /// `information_schema._pg_expandarray(anyarray)` in the select list: a record (x, n) for
+    /// each element. JDBC reads the columns of keys and indexes with it.
+    fn bind_expand_array(&self, f: &ir::FunctionCall, mut bound: Vec<Bound>, ctx: &Ctx) -> SqlResult<Bound> {
+        let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
+        let Some((outs, mut targets)) = funcs::array::expand_array_types(&types) else {
+            return Err(funcs::no_function(&f.name.to_string(), &types));
+        };
+        let fields = funcs::array::EXPAND_ARRAY_COLUMNS.iter().zip(outs).map(|(n, ty)| pgmem_types::usertype::Field {
+            name: (*n).to_owned(),
+            ty,
+            typmod: -1,
+            collation: None,
+        });
+        let oid = pgmem_types::usertype::bless(fields.collect());
+        // The record's type goes along as a second argument.
+        bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
+        targets.push(Type::Oid);
+        self.bind_srf_call(&f.name.to_string(), vec![Type::Composite(oid)], targets, funcs::array::expand_array_records, bound, ctx)
+    }
+
     /// `(a, b) IN (SELECT x, y ...)`: compares row values against the subquery's rows.
     fn bind_row_in_subquery(&self, items: &[ir::Expr], q: &ir::Query, negated: bool, ctx: &Ctx) -> SqlResult<Bound> {
         let level = Level::new(super::Scope::default());
@@ -1892,10 +1925,14 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
     match t {
         Type::Composite(oid) => {
             let fields = crate::usertypes::composite_fields(*oid);
-            let idx = fields
-                .iter()
-                .position(|f| f.name == field)
-                .ok_or_else(|| SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{field}\" not found in data type {}", t.name())))?;
+            let idx = fields.iter().position(|f| f.name == field).ok_or_else(|| {
+                let message = if pgmem_types::usertype::is_blessed(*oid) {
+                    format!("could not identify column \"{field}\" in record data type")
+                } else {
+                    format!("column \"{field}\" not found in data type {}", t.name())
+                };
+                SqlError::new(code::UNDEFINED_COLUMN, message)
+            })?;
             let ty = fields[idx].ty.clone();
             Ok((field_of(e, idx), ty))
         }
@@ -2047,6 +2084,16 @@ fn flatten(e: Expr) -> Expr {
         Expr::Or(items) => Expr::Or(items.into_iter().flat_map(|i| if let Expr::Or(inner) = i { inner } else { vec![i] }).collect()),
         other => other,
     }
+}
+
+/// The name of a user function call's [`crate::plan::Func`]: its first argument is the function's OID.
+pub(super) const USER_FUNCTION: &str = "user function";
+
+/// The arguments of a function call without the parameters declared as `void`, which Postgres
+/// ignores there: JDBC sends one for each OUT parameter of a call.
+pub(super) fn without_void_params(mut bound: Vec<Bound>) -> Vec<Bound> {
+    bound.retain(|(e, t)| !(matches!(e, Expr::Param(_)) && *t == Type::Void));
+    bound
 }
 
 /// The set-returning functions usable in the select list: (output column types, argument

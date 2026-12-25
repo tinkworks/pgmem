@@ -2,7 +2,7 @@
 //! session installs for each statement: user types plus the row types of tables.
 
 use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of};
-use pgmem_catalog::{Catalog, TypeDef, TypeDefKind};
+use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind};
 use pgmem_types::usertype::{Field, Registry, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::collections::HashSet;
@@ -12,19 +12,7 @@ use std::sync::Arc;
 /// enum labels the running transaction may not use yet.
 pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Arc<Registry> {
     let user = catalog.types().map(|t| Arc::new(t.user_type()));
-    let rows = catalog.tables().map(|t| {
-        let fields = t
-            .live_columns()
-            .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone() })
-            .collect();
-        Arc::new(UserType {
-            oid: rowtype_oid_of(t.oid),
-            array_oid: rowtype_array_oid_of(t.oid),
-            name: t.name.clone(),
-            schema: t.schema.clone(),
-            kind: UserKind::Composite { fields, relid: t.oid },
-        })
-    });
+    let rows = catalog.tables().map(|t| Arc::new(row_type(t)));
     let parents = catalog
         .tables()
         .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
@@ -33,6 +21,21 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
     Arc::new(
         Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()).with_row_parents(parents),
     )
+}
+
+/// The composite row type of `t`.
+pub(crate) fn row_type(t: &TableDef) -> UserType {
+    let fields = t
+        .live_columns()
+        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone() })
+        .collect();
+    UserType {
+        oid: rowtype_oid_of(t.oid),
+        array_oid: rowtype_array_oid_of(t.oid),
+        name: t.name.clone(),
+        schema: t.schema.clone(),
+        kind: UserKind::Composite { fields, relid: t.oid },
+    }
 }
 
 /// A user type (or a table's row type) by possibly qualified name, through the search path.
