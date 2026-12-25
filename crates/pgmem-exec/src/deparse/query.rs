@@ -410,33 +410,12 @@ impl Analyzer<'_> {
             let left = scopes.pop().unwrap_or_default();
             binder().function_item_columns(call, alias, ordinality, scopes, &left).ok()
         });
-        let cols = bound.unwrap_or_else(|| self.declared_columns(call, alias, ordinality));
+        let cols = bound.unwrap_or_else(|| crate::functions::declared_columns(self.catalog, call, alias, ordinality));
         let whole = cols.iter().find(|c| c.whole_item);
         let (row_type, is_value) = whole.map_or((Type::Record, false), |c| (c.ty.clone(), !c.dropped));
         let cols =
             cols.into_iter().filter(|c| !c.dropped).map(|c| ScopeCol { name: c.name, ty: c.ty, typmod: c.typmod, hidden: false }).collect();
         (cols, row_type, is_value)
-    }
-
-    /// The columns of a function item by the declaration of the function, for a call that cannot
-    /// be bound here.
-    fn declared_columns(&self, call: &ir::FunctionCall, alias: Option<&ir::TableAlias>, ordinality: bool) -> Vec<crate::bind::ScopeCol> {
-        let item = alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
-        let candidates = self.catalog.find_functions(&call.name);
-        let def = candidates.iter().find(|f| f.input_types().len() == call.args.len()).or_else(|| candidates.first());
-        let mut cols: Vec<(String, Type)> = def.map(|f| crate::functions::item_columns(f)).unwrap_or_default();
-        match cols.as_mut_slice() {
-            [] => cols.push((item.clone(), Type::Unknown)),
-            [(name, _)] if def.is_some_and(|f| *name == f.name) => name.clone_from(&item),
-            _ => {}
-        }
-        if ordinality {
-            cols.push(("ordinality".into(), Type::Int8));
-        }
-        for (col, name) in cols.iter_mut().zip(alias.iter().flat_map(|a| &a.columns)) {
-            col.0.clone_from(name);
-        }
-        cols.into_iter().map(|(name, ty)| crate::bind::ScopeCol::new(Some(item.clone()), name, ty)).collect()
     }
 
     fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {

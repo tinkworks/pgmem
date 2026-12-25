@@ -755,6 +755,32 @@ pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     }
 }
 
+/// The columns of a function item by the declaration of the function, for a call that cannot
+/// be bound here.
+pub(crate) fn declared_columns(
+    catalog: &Catalog,
+    call: &ir::FunctionCall,
+    alias: Option<&ir::TableAlias>,
+    ordinality: bool,
+) -> Vec<crate::bind::ScopeCol> {
+    let item = alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone());
+    let candidates = catalog.find_functions(&call.name);
+    let def = candidates.iter().find(|f| f.input_types().len() == call.args.len()).or_else(|| candidates.first());
+    let mut cols: Vec<(String, Type)> = def.map(|f| item_columns(f)).unwrap_or_default();
+    match cols.as_mut_slice() {
+        [] => cols.push((item.clone(), Type::Unknown)),
+        [(name, _)] if def.is_some_and(|f| *name == f.name) => name.clone_from(&item),
+        _ => {}
+    }
+    if ordinality {
+        cols.push(("ordinality".into(), Type::Int8));
+    }
+    for (col, name) in cols.iter_mut().zip(alias.iter().flat_map(|a| &a.columns)) {
+        col.0.clone_from(name);
+    }
+    cols.into_iter().map(|(name, ty)| crate::bind::ScopeCol::new(Some(item.clone()), name, ty)).collect()
+}
+
 /// The columns a set-returning (or table) function yields.
 pub fn result_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     match &def.ret {
