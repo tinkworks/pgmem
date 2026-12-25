@@ -143,7 +143,7 @@ pub fn physical_scope(table: &TableDef, qualifier: &str) -> Scope {
             sc.table_oid = table.oid;
             sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
             sc.typmod = c.typmod;
-            sc.collation = super::ddl::own_collation(c.collation.as_deref());
+            sc.collation = c.collation;
             sc.perm = Some((table.oid, sc.attnum));
             if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 sc.generated.clone_from(&c.generated);

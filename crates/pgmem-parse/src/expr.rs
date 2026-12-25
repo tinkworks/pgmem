@@ -271,7 +271,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             }
             Expr::Function(Box::new(FunctionCall::new("overlay", args)))
         }
-        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)?.to_string() },
+        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)? },
         E::TypedString(ts) => {
             let ty = lower_type(&ts.data_type)?;
             match string_value(&ts.value.value) {

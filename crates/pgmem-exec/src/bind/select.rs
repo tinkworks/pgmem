@@ -1017,7 +1017,7 @@ impl Binder<'_> {
                 .map(|f| {
                     let mut c = ScopeCol::new(Some(alias_name.clone()), f.name.clone(), f.ty.clone());
                     c.typmod = f.typmod;
-                    c.collation = super::ddl::own_collation(f.collation.as_deref());
+                    c.collation = f.collation;
                     c
                 })
                 .collect()
@@ -1237,7 +1237,7 @@ impl Binder<'_> {
             .map(|f| {
                 let mut c = ScopeCol::new(Some(qualifier.clone()), f.name.clone(), f.ty.clone());
                 c.typmod = f.typmod;
-                c.collation = super::ddl::own_collation(f.collation.as_deref());
+                c.collation = f.collation;
                 c
             })
             .collect();
@@ -1303,7 +1303,7 @@ impl Binder<'_> {
                     sc.table_oid = def.oid;
                     sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
                     sc.typmod = c.typmod;
-                    sc.collation = super::ddl::own_collation(c.collation.as_deref());
+                    sc.collation = c.collation;
                     sc.perm = Some((def.oid, sc.attnum));
                     if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                         sc.generated.clone_from(&c.generated);
