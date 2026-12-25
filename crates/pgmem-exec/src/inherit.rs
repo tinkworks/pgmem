@@ -557,21 +557,24 @@ pub(crate) fn exec_update(
     let set_columns: Vec<String> =
         u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| target.base_column(c.first()?).map(str::to_owned))).collect();
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, Some(&set_columns), env, state)?;
-    let mut results = Vec::new();
-    for t in targets(txn, root) {
-        let mut tu = u.clone();
-        tu.alias = Some(alias.clone());
-        tu.returning = returning_for(&u.returning, root, &alias);
-        root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
-        // The rows of every table below the parent take the parent's policies.
-        results.push(binder.with_policy_root(root, || {
-            routed(state, t.oid, || {
-                let plan = crate::bind::dml::bind_update_on(binder, &tu, ctx, Some(&crate::partition::leaf_name(&t)))?;
-                let r = crate::dml::exec_update(&plan, txn, params, env, state)?;
-                Ok(crate::statement::dml_result(format!("UPDATE {}", r.count), plan.returning_cols, r))
-            })
-        })?);
-    }
+    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for t in targets(txn, root) {
+            let mut tu = u.clone();
+            tu.alias = Some(alias.clone());
+            tu.returning = returning_for(&u.returning, root, &alias);
+            root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
+            // The rows of every table below the parent take the parent's policies.
+            results.push(binder.with_policy_root(root, || {
+                routed(state, t.oid, || {
+                    let plan = crate::bind::dml::bind_update_on(binder, &tu, ctx, Some(&crate::partition::leaf_name(&t)))?;
+                    let r = crate::dml::exec_update(&plan, txn, params, env, state)?;
+                    Ok(crate::statement::dml_result(format!("UPDATE {}", r.count), plan.returning_cols, r))
+                })
+            })?);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::After, Some(&set_columns), env, state)?;
     Ok(crate::partition::combine(results, "UPDATE", columns))
 }
@@ -593,20 +596,23 @@ pub(crate) fn exec_delete(
     let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
     let alias = d.alias.clone().unwrap_or_else(|| target.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
-    let mut results = Vec::new();
-    for t in targets(txn, root) {
-        let mut td = d.clone();
-        td.alias = Some(alias.clone());
-        td.returning = returning_for(&d.returning, root, &alias);
-        // The rows of every table below the parent take the parent's policies.
-        results.push(binder.with_policy_root(root, || {
-            routed(state, t.oid, || {
-                let plan = crate::bind::dml::bind_delete_on(binder, &td, ctx, Some(&crate::partition::leaf_name(&t)))?;
-                let r = crate::dml::exec_delete(&plan, txn, params, env, state)?;
-                Ok(crate::statement::dml_result(format!("DELETE {}", r.count), plan.returning_cols, r))
-            })
-        })?);
-    }
+    let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {
+        let mut results = Vec::new();
+        for t in targets(txn, root) {
+            let mut td = d.clone();
+            td.alias = Some(alias.clone());
+            td.returning = returning_for(&d.returning, root, &alias);
+            // The rows of every table below the parent take the parent's policies.
+            results.push(binder.with_policy_root(root, || {
+                routed(state, t.oid, || {
+                    let plan = crate::bind::dml::bind_delete_on(binder, &td, ctx, Some(&crate::partition::leaf_name(&t)))?;
+                    let r = crate::dml::exec_delete(&plan, txn, params, env, state)?;
+                    Ok(crate::statement::dml_result(format!("DELETE {}", r.count), plan.returning_cols, r))
+                })
+            })?);
+        }
+        Ok(results)
+    })?;
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::After, None, env, state)?;
     Ok(crate::partition::combine(results, "DELETE", columns))
 }
