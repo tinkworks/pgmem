@@ -214,3 +214,30 @@ SELECT count(*) FROM pg_indexes WHERE tablename = 'copy'
 ----
 count:int8
 10
+
+statement ok
+CREATE TABLE lang_doc (lang text, langs text[], config regconfig, id oid, body text)
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc USING gin (to_tsvector(lang::regconfig, body))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc USING gin (to_tsvector(get_current_ts_config(), body))
+
+statement error 42P17 generation expression is not immutable
+ALTER TABLE lang_doc ADD t tsvector GENERATED ALWAYS AS (to_tsvector(lang::regconfig, body)) STORED
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+CREATE INDEX ON lang_doc (body) WHERE lang::regconfig = config
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc ((lang::regclass))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc ((langs::regtype[]))
+
+statement ok
+CREATE INDEX ON lang_doc USING gin (to_tsvector(config, body))
+
+statement ok
+CREATE INDEX ON lang_doc USING gin (to_tsvector(id::regconfig, body))

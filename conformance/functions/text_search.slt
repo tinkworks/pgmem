@@ -184,3 +184,48 @@ SELECT to_tsvector('english'::text, 'x')
 
 statement error 42883 function to_tsvector(numeric, unknown) does not exist
 SELECT to_tsvector(1.5, 'x')
+
+statement ok
+CREATE FUNCTION strip(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT btrim(t)'
+
+query
+SELECT strip('  a b  ') AS a, strip(NULL) AS b, strip('b a'::tsvector) AS c, pg_catalog.strip('b a') AS d
+----
+a:text | b:text | c:tsvector | d:tsvector
+a b | NULL | 'a' 'b' | 'a' 'b'
+
+statement ok
+CREATE FUNCTION ts_delete(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a || b'
+
+query
+SELECT ts_delete('a', 'b') AS a, ts_delete('a', 'b'::text) AS b, ts_delete('a'::tsvector, 'b') AS c
+----
+a:text | b:text | c:tsvector
+ab | ab | 'a'
+
+statement ok
+CREATE FUNCTION tsquery_phrase(a text, b int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a'
+
+query
+SELECT tsquery_phrase('a', 1) AS a, tsquery_phrase('a', 'b'::tsquery) AS b
+----
+a:text | b:tsquery
+a | 'a' <-> 'b'
+
+statement ok
+CREATE FUNCTION to_tsvector(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a || b'
+
+query
+SELECT to_tsvector('english', 'b') AS a, to_tsvector('english'::regconfig, 'b') AS b, to_tsvector('b') AS c
+----
+a:text | b:tsvector | c:tsvector
+englishb | 'b':1 | 'b':1
+
+statement ok
+CREATE VIEW stripped AS SELECT strip(' x ') AS a, strip('a'::tsvector) AS b
+
+query
+SELECT pg_get_viewdef('stripped')
+----
+pg_get_viewdef:text
+ SELECT strip(' x '::text) AS a,\n    strip('''a'''::tsvector) AS b;

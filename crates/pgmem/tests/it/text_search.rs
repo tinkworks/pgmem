@@ -79,18 +79,48 @@ fn indexed_and_generated_documents() {
 #[test]
 fn the_default_configuration_is_not_immutable() {
     let (_db, mut c) = setup();
-    c.batch_execute("CREATE TABLE doc (body text)").expect("table");
+    c.batch_execute("CREATE TABLE doc (lang text, config regconfig, body text)").expect("table");
     for (sql, text) in [
         ("CREATE INDEX ON doc USING gin (to_tsvector(body))", "functions in index expression must be marked IMMUTABLE"),
         ("CREATE INDEX ON doc (body) WHERE body @@ 'x'", "functions in index predicate must be marked IMMUTABLE"),
         ("ALTER TABLE doc ADD t tsvector GENERATED ALWAYS AS (to_tsvector(body)) STORED", "generation expression is not immutable"),
+        ("CREATE INDEX ON doc USING gin (to_tsvector(lang::regconfig, body))", "functions in index expression must be marked IMMUTABLE"),
+        (
+            "CREATE INDEX ON doc USING gin (to_tsvector(get_current_ts_config(), body))",
+            "functions in index expression must be marked IMMUTABLE",
+        ),
+        ("CREATE INDEX ON doc (body) WHERE lang::regconfig = config", "functions in index predicate must be marked IMMUTABLE"),
+        (
+            "ALTER TABLE doc ADD t tsvector GENERATED ALWAYS AS (to_tsvector(lang::regconfig, body)) STORED",
+            "generation expression is not immutable",
+        ),
     ] {
         assert_eq!(message(&expect_code(c.batch_execute(sql), "42P17")), text);
     }
+    c.batch_execute("CREATE INDEX ON doc USING gin (to_tsvector(config, body))").expect("a regconfig column");
     c.batch_execute("SET default_text_search_config = 'simple'").expect("set");
     assert_eq!(rows(&mut c, "SELECT to_tsvector('The Cats'), 'cats' @@ 'cat'"), [["'cats':2 'the':1", "f"]]);
     c.batch_execute("SET default_text_search_config = 'english'").expect("set");
     assert_eq!(rows(&mut c, "SELECT to_tsvector('The Cats'), 'cats' @@ 'cat'"), [["'cat':2", "t"]]);
+}
+
+/// An untyped argument prefers a user function that takes a string over a builtin that does not.
+#[test]
+fn user_functions_named_like_builtins() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION strip(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT btrim(t)';
+         CREATE FUNCTION ts_delete(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT a || b'",
+    )
+    .expect("functions");
+    assert_eq!(rows(&mut c, "SELECT strip('  a b  '), strip('b a'::tsvector), pg_catalog.strip('b a')"), [["a b", "'a' 'b'", "'a' 'b'"]]);
+    assert_eq!(rows(&mut c, "SELECT ts_delete('a', 'b'), ts_delete('a'::tsvector, 'b')"), [["ab", "'a'"]]);
+    let stmt = c.prepare("SELECT strip($1)").expect("prepare");
+    assert_eq!((stmt.params(), stmt.columns()[0].type_()), (&[Type::TEXT][..], &Type::TEXT));
+    assert_eq!(c.query_one(&stmt, &[&" x "]).expect("query").get::<_, &str>(0), "x");
+    c.batch_execute("CREATE TABLE t (a text DEFAULT strip(' x '))").expect("table");
+    assert_eq!(rows(&mut c, "INSERT INTO t DEFAULT VALUES RETURNING a"), [["x"]]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass"), [["strip(' x '::text)"]]);
 }
 
 #[test]

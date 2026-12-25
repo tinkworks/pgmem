@@ -740,6 +740,26 @@ pub fn resolve(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], procedure
     }
 }
 
+/// Whether a user function comes before the text search builtin a call also fits. Postgres
+/// compares the two when an argument is `unknown`: the one with more exact matches wins, then the
+/// one that takes a string for the unknown arguments (func_select_candidate).
+pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Type], variadic: bool) -> bool {
+    if cands.is_empty() || !types.contains(&Type::Unknown) {
+        return false;
+    }
+    let Ok(Some(builtin)) = crate::funcs::tsearch::resolve(name, types) else { return false };
+    let Ok(Some(user)) = resolve(name, cands, types, false, variadic) else { return false };
+    let exact = |targets: &[Type]| types.iter().zip(targets).filter(|(t, target)| t == target).count();
+    match exact(&user.targets).cmp(&exact(&builtin.args)) {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+    let string = |t: &Type| t.category() == 'S';
+    let mut unknown = types.iter().zip(user.targets.iter().zip(&builtin.args)).filter(|(t, _)| **t == Type::Unknown).map(|(_, p)| p);
+    unknown.clone().any(|(u, b)| string(u) && !string(b)) && unknown.all(|(u, b)| string(u) || !string(b))
+}
+
 /// The columns of `def` as a FROM item, by its declaration.
 pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();

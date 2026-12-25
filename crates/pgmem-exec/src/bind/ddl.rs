@@ -513,7 +513,30 @@ const NOT_IMMUTABLE: &[&str] = &[
     "inet_server_port",
     "inet_client_addr",
     "inet_client_port",
+    "get_current_ts_config",
 ];
+
+/// Whether an expression, bound in `ctx` as `bound`, is not immutable.
+fn is_not_immutable(b: &Binder, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
+    expr_calls_non_immutable_builtin(expr) || bound_expr_calls_non_immutable(b, bound) || casts_text_to_reg(b, expr, ctx)
+}
+
+/// Whether an expression casts text to a `reg*` type, which looks the name up when it runs. A
+/// constant is looked up once, and an OID needs no lookup.
+fn casts_text_to_reg(b: &Binder, expr: &ir::Expr, ctx: &Ctx) -> bool {
+    let element = |t: Type| t.element().cloned().unwrap_or(t);
+    let mut found = false;
+    expr.walk(&mut |e| {
+        let ir::Expr::Cast { expr: inner, ty } = e else { return };
+        let to_reg = super::resolve_cast_type(b.catalog, ty).is_ok_and(|(t, _)| matches!(element(t.base()), Type::Reg(_)));
+        if found || !to_reg {
+            return;
+        }
+        let Ok((value, from)) = b.quietly(|| b.bind_expr(inner, ctx)) else { return };
+        found = !matches!(value, crate::plan::Expr::Const(_)) && element(from.base()).category() == 'S';
+    });
+    found
+}
 
 fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     let mut non_immutable = false;
@@ -566,7 +589,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable(b, &bound) {
+    if is_not_immutable(b, g, &bound, &ctx) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -997,7 +1020,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     let mut key_types = Vec::new();
     let mut key_options = Vec::new();
     let mut keys = Vec::new();
-    let mut bound_keys = Vec::new();
+    let mut immutable = true;
     for key in &ci.columns {
         // `key COLLATE name` is not part of the key: it sets the index's collation for it.
         let (inner, explicit) = split_collate(&key.expr);
@@ -1011,11 +1034,12 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             }
             e => {
                 let level = Level::new(physical_scope(&table, &table.name));
-                let (bound, ty) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let ctx = Ctx::new(&level).with_clause(Clause::Other);
+                let (bound, ty) = b.bind_expr(e, &ctx)?;
                 if super::expr::contains_agg(&bound) {
                     return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
                 }
-                bound_keys.push(bound);
+                immutable &= !is_not_immutable(b, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
@@ -1033,12 +1057,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         key_options.push(IndexKeyOptions { desc: key.desc, nulls_first: key.nulls_first.unwrap_or(key.desc), collation, shown_collation });
         key_types.push(ty);
     }
-    for key in &keys {
-        if !matches!(key, ir::Expr::Column(parts) if parts.len() == 1) && expr_calls_non_immutable_builtin(key) {
-            return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
-        }
-    }
-    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable(b, key)) {
+    if !immutable {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
     }
     let include = ci
@@ -1064,7 +1083,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         if super::expr::contains_agg(&bound) {
             return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
         }
-        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable(b, &bound) {
+        if is_not_immutable(b, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }

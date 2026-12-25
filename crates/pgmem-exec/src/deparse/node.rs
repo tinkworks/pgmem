@@ -800,7 +800,8 @@ impl Analyzer<'_> {
         Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
     }
 
-    /// The user function a call resolves to; a builtin of that name and signature comes first.
+    /// The user function a call resolves to; a builtin of that name and signature comes first,
+    /// except where Postgres prefers the user's.
     fn user_call(&self, f: &ir::FunctionCall, types: &[Type]) -> Option<crate::functions::UserCall> {
         let name = f.name.base();
         let mut candidates = self.catalog.find_functions(&f.name);
@@ -816,6 +817,7 @@ impl Analyzer<'_> {
         let other_schema = matches!(f.name.0.as_slice(), [.., s, _] if s != "pg_catalog" && s != "information_schema");
         if candidates.is_empty()
             || !other_schema
+                && !crate::functions::precedes_text_search(name, &candidates, types, f.variadic)
                 && (pg::known_function(name, types).is_some() || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_))))
         {
             return None;
