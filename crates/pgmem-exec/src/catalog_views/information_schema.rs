@@ -245,7 +245,10 @@ fn domain_constraints(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn type_schema(t: &Type) -> String {
     match t {
         Type::Array(e) => type_schema(e),
-        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => pgmem_types::usertype::schema_of(*o).unwrap_or_else(|| "public".to_owned()),
+        Type::Range(o) | Type::Multirange(o) if pgmem_types::range::entry(*o).is_some() => "pg_catalog".to_owned(),
+        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => {
+            pgmem_types::usertype::schema_of(*o).unwrap_or_else(|| "public".to_owned())
+        }
         _ => "pg_catalog".to_owned(),
     }
 }
@@ -308,9 +311,18 @@ fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn data_type_name(ty: &Type) -> String {
     match ty {
         Type::Array(_) => "ARRAY".to_owned(),
-        Type::Enum(_) | Type::Composite(_) => "USER-DEFINED".to_owned(),
+        t if user_defined(t) => "USER-DEFINED".to_owned(),
         Type::Domain(_) => ty.base().name(),
         other => other.name(),
+    }
+}
+
+/// Whether `information_schema` calls the type `USER-DEFINED`.
+fn user_defined(t: &Type) -> bool {
+    match t {
+        Type::Enum(_) | Type::Composite(_) => true,
+        Type::Range(o) | Type::Multirange(o) => pgmem_types::range::entry(*o).is_none(),
+        _ => false,
     }
 }
 
@@ -324,7 +336,7 @@ fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, V
         out.extend([("domain_catalog", catalog.clone()), ("domain_schema", name(&type_schema(ty))), ("domain_name", name(&ty.typname()))]);
         return out;
     }
-    let user = |t: &Type| matches!(t, Type::Enum(_) | Type::Composite(_));
+    let user = user_defined;
     let data_type = match ty {
         Type::Array(_) => "ARRAY".to_owned(),
         t if user(t) => "USER-DEFINED".to_owned(),

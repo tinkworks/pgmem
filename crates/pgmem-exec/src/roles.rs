@@ -989,6 +989,13 @@ pub(crate) fn alter_owner(
             let t = catalog
                 .lookup_type(name)?
                 .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", name.base())))?;
+            if let pgmem_catalog::TypeDefKind::Multirange { range, .. } = &t.kind {
+                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot alter multirange type {}", t.as_type().name()))
+                    .with_hint(format!(
+                        "You can alter type {}, which will alter the multirange type as well.",
+                        pgmem_types::Type::Range(*range).name()
+                    )));
+            }
             (t.oid, if object == ir::OwnedObject::Type { "ALTER TYPE" } else { "ALTER DOMAIN" })
         }
         ir::OwnedObject::Database => {

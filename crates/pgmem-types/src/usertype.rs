@@ -1,4 +1,4 @@
-//! User-defined types: enums, domains and composite types (including table row types).
+//! User-defined types: enums, domains, ranges and composite types (including table row types).
 //!
 //! [`Type`] and [`Value`] identify a user type by OID only, so they stay small and their
 //! identity survives `ALTER TYPE`. The definitions live in a [`Registry`] built from the
@@ -45,6 +45,10 @@ pub enum UserKind {
     /// `relid` is the table a row type belongs to, or the `pg_class` entry (relkind `c`) of a
     /// `CREATE TYPE ... AS (...)` type.
     Composite { fields: Vec<Field>, relid: u32 },
+    /// `CREATE TYPE ... AS RANGE`; `multirange` is the OID of its multirange type.
+    Range { subtype: Type, multirange: u32 },
+    /// The multirange type of the range type `range`.
+    Multirange { subtype: Type, range: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +83,8 @@ impl UserType {
             UserKind::Enum { .. } => Type::Enum(self.oid),
             UserKind::Domain { .. } => Type::Domain(self.oid),
             UserKind::Composite { .. } => Type::Composite(self.oid),
+            UserKind::Range { .. } => Type::Range(self.oid),
+            UserKind::Multirange { .. } => Type::Multirange(self.oid),
         }
     }
 }

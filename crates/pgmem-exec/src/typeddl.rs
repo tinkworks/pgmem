@@ -1,4 +1,4 @@
-//! CREATE / ALTER / DROP for enum, composite and domain types (Postgres' `typecmds.c` and
+//! CREATE / ALTER / DROP for enum, composite, range and domain types (Postgres' `typecmds.c` and
 //! `pg_enum.c`), with the dependency checks of `DROP TYPE` (`dependency.c`).
 
 use crate::bind::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
@@ -11,7 +11,7 @@ use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 
-fn tag(t: &str) -> QueryResult {
+pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
 }
 
@@ -23,14 +23,24 @@ fn not_found(name: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_OBJECT, format!("type \"{name}\" does not exist"))
 }
 
+/// A type as `format_type_be` prints it (qualified unless visible); `name` for one the
+/// statement's type registry does not have.
+fn display(oid: Oid, name: &str) -> String {
+    pgmem_types::usertype::lookup(oid).map_or_else(|| name.to_owned(), |_| pgmem_types::usertype::type_name(oid))
+}
+
 /// The longest enum label (NAMEDATALEN - 1 bytes).
 const MAX_LABEL: usize = 63;
 
 pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
+    if let ir::CreateTypeKind::Range(attributes) = &ct.kind {
+        return crate::rangeddl::create_range(&ct.name, attributes, txn, binder);
+    }
     let schema = binder.catalog.creation_schema(&ct.name)?;
     let name = ct.name.base().to_owned();
     let cat = txn.catalog_mut();
     let kind = match &ct.kind {
+        ir::CreateTypeKind::Range(_) => unreachable!("handled above"),
         ir::CreateTypeKind::Enum(labels) => {
             for l in labels {
                 if l.len() > MAX_LABEL {
@@ -155,7 +165,7 @@ fn domain_base_type(cat: &Catalog, t: &ir::TypeName) -> SqlResult<(Type, i32)> {
 
 /// `typcollation` of a new domain: its `COLLATE` if given (checked as a column's), else the
 /// base type's (a base domain's own `typcollation`).
-fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir::ObjectName>) -> SqlResult<u32> {
+pub(crate) fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir::ObjectName>) -> SqlResult<u32> {
     if let Some(c) = collation {
         let c = crate::bind::ddl::resolve_column_collation(cat, base, c)?;
         return Ok(crate::bind::ddl::collation_oid(c.as_deref()));
@@ -200,7 +210,7 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     let mut out = Vec::new();
     for t in cat.tables() {
         for (i, c) in t.live_columns() {
-            if c.ty == Type::Domain(oid) || c.ty == Type::Enum(oid) || c.ty == Type::Composite(oid) {
+            if !matches!(c.ty, Type::Array(_)) && type_mentions(&c.ty, oid) {
                 out.push((t.qualified(), i));
             }
         }
@@ -466,7 +476,8 @@ pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &Sess
     }
     let name = def.name.clone();
     let mut notices = Vec::new();
-    let not_enum = || SqlError::new(code::WRONG_OBJECT_TYPE, format!("{name} is not an enum"));
+    let shown = display(def.oid, &name);
+    let not_enum = || SqlError::new(code::WRONG_OBJECT_TYPE, format!("{shown} is not an enum"));
     let mut added = None;
     let mut renamed = None;
     let cat = txn.catalog_mut();
@@ -704,8 +715,8 @@ pub(crate) enum Dependent {
     /// The default of a column of another type, which names the type (`'a'::mood` in a column
     /// that has since become text).
     Default { table: QualName, table_oid: Oid, slot: usize, column: String },
-    /// A domain over the type.
-    Domain { name: QualName, oid: Oid },
+    /// A domain or range type over the type.
+    Type { name: QualName, oid: Oid },
     /// An attribute of a composite type.
     Attribute { ty: QualName, oid: Oid, field: String },
     /// A user-defined cast from or to the type.
@@ -717,7 +728,7 @@ impl Dependent {
         match self {
             Dependent::Column { table, column, .. } => format!("column {column} of table {}", table.name),
             Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
-            Dependent::Domain { name, .. } => format!("type {}", name.name),
+            Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
             Dependent::Cast { label, .. } => label.clone(),
         }
@@ -727,15 +738,58 @@ impl Dependent {
     fn order(&self) -> (Oid, usize) {
         match self {
             Dependent::Column { table_oid, slot, .. } | Dependent::Default { table_oid, slot, .. } => (*table_oid, *slot),
-            Dependent::Domain { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } => (*oid, 0),
+            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } => (*oid, 0),
         }
     }
 }
 
-/// The objects that depend on type `oid`: those reached through its array type first, then
-/// the direct ones, each in creation order (`findDependentObjects`' order). The flag is set for
-/// the ones that use the array type.
-pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
+/// How a [`Dependent`] depends on a type.
+#[derive(Clone, Debug)]
+pub(crate) enum Via {
+    Direct,
+    /// Through the type's array type.
+    Array,
+    /// Through an object that goes with the type (a range's multirange type or constructor
+    /// functions), described as DETAIL lines do (`type floatmultirange`).
+    Member(String),
+}
+
+/// The objects that depend on type `oid`: those reached through its array type first, then (for
+/// a range) through its multirange type and constructor functions, then the direct ones, each in
+/// creation order (`findDependentObjects`' order).
+pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
+    let mut out = own_dependents(cat, oid);
+    let Some(TypeDefKind::Range { multirange, .. }) = cat.type_by_oid(oid).filter(|t| t.oid == oid).map(|t| &t.kind) else {
+        return out;
+    };
+    let direct = out.split_off(out.iter().position(|(_, v)| matches!(v, Via::Direct)).unwrap_or(out.len()));
+    let multi = cat.type_by_oid(*multirange).map(|t| display(t.oid, &t.name)).unwrap_or_default();
+    for (d, v) in own_dependents(cat, *multirange) {
+        let member = if matches!(v, Via::Array) { format!("type {multi}[]") } else { format!("type {multi}") };
+        out.push((d, Via::Member(member)));
+    }
+    let mut called = Vec::new();
+    for f in cat.range_functions(oid) {
+        for (table, slot) in crate::deps::defaults_using_function(cat, f) {
+            let Some(def) = cat.table_q(&table) else { continue };
+            let known = |(d, _): &(Dependent, Via)| {
+                matches!(d, Dependent::Column { table_oid, slot: s, .. } | Dependent::Default { table_oid, slot: s, .. }
+                    if *table_oid == def.oid && *s == slot)
+            };
+            if !out.iter().chain(&direct).chain(&called).any(known) {
+                let column = def.columns[slot].name.clone();
+                let d = Dependent::Default { table_oid: def.oid, table, slot, column };
+                called.push((d, Via::Member(format!("function {}", crate::functions::qualified_signature(cat, f)))));
+            }
+        }
+    }
+    out.extend(called);
+    out.extend(direct);
+    out
+}
+
+/// [`dependents`] on the type itself and its array type.
+fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     let mut via_array = Vec::new();
     let mut direct = Vec::new();
     let mentions = |t: &Type| -> Option<bool> {
@@ -749,7 +803,7 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
         for (slot, c) in t.live_columns() {
             if let Some(arr) = mentions(&c.ty) {
                 let d = Dependent::Column { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
-                if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+                if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
             } else if let Some(mut e) = c.default.clone() {
                 let mut found = None;
                 e.walk_types_mut(&mut |ty| {
@@ -761,30 +815,32 @@ pub(crate) fn dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, bool)> {
                 });
                 if let Some(arr) = found {
                     let d = Dependent::Default { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
-                    if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+                    if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
                 }
             }
         }
     }
     for t in cat.types() {
         match &t.kind {
-            TypeDefKind::Domain { base, .. } if let Some(arr) = mentions(base) => {
-                let d = Dependent::Domain { name: QualName::new(&t.schema, &t.name), oid: t.oid };
-                if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+            TypeDefKind::Domain { base, .. } | TypeDefKind::Range { subtype: base, .. } if let Some(arr) = mentions(base) => {
+                let d = Dependent::Type { name: QualName::new(&t.schema, &t.name), oid: t.oid };
+                if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
             }
             TypeDefKind::Composite { fields, .. } => {
                 for f in fields {
                     if let Some(arr) = mentions(&f.ty) {
                         let d = Dependent::Attribute { ty: QualName::new(&t.schema, &t.name), oid: t.oid, field: f.name.clone() };
-                        if arr { via_array.push((d, true)) } else { direct.push((d, false)) }
+                        if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
                     }
                 }
             }
             _ => {}
         }
     }
-    for c in cat.casts().filter(|c| type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) {
-        direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, false));
+    // A range's cast to its multirange goes with the types.
+    let own_cast = |c: &pgmem_catalog::CastDef| c.function.and_then(|f| cat.range_constructor(f)).is_some();
+    for c in cat.casts().filter(|c| (type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) && !own_cast(c)) {
+        direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, Via::Direct));
     }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
@@ -822,7 +878,11 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
             return Err(not_found(&base));
         };
         if domain_only && !matches!(def.kind, TypeDefKind::Domain { .. }) {
-            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is not a domain")));
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a domain")));
+        }
+        if let TypeDefKind::Multirange { range, .. } = &def.kind {
+            let owner = format!("type {}", Type::Range(*range).name());
+            return Err(crate::rangeddl::required(&format!("type {}", def.as_type().name()), &owner));
         }
         let mut dropped = Vec::new();
         drop_one(txn, &def, d.cascade, &mut dropped, env, state)?;
@@ -833,7 +893,7 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
     Ok(QueryResult { tag: tag_name.into(), notices, ..Default::default() })
 }
 
-fn drop_one(
+pub(crate) fn drop_one(
     txn: &mut Txn,
     def: &TypeDef,
     cascade: bool,
@@ -842,9 +902,10 @@ fn drop_one(
     state: &StatementState,
 ) -> SqlResult<()> {
     if !cascade && !dependents(txn.catalog(), def.oid).is_empty() {
+        let name = display(def.oid, &def.name);
         let mut lines = Vec::new();
-        dependent_lines(txn.catalog(), def.oid, &def.name, &[], &mut lines);
-        return Err(crate::ddl::dependents_error("type", &def.name, lines.join("\n")));
+        dependent_lines(txn.catalog(), def.oid, &name, &[], &mut lines);
+        return Err(crate::ddl::dependents_error("type", &name, lines.join("\n")));
     }
     drop_dependents(txn, def.oid, &[], dropped, env, state)?;
     // The comments on the type, a composite's relation and its attributes, a domain's constraints.
@@ -854,7 +915,11 @@ fn drop_one(
         TypeDefKind::Domain { .. } => {
             commented.extend(crate::catalog_views::domain_constraints(txn.catalog(), def).iter().map(|c| c.oid));
         }
-        TypeDefKind::Enum { .. } => {}
+        TypeDefKind::Range { multirange, .. } => {
+            commented.push(*multirange);
+            commented.extend(txn.catalog().range_functions(def.oid).map(|f| f.oid));
+        }
+        TypeDefKind::Multirange { .. } | TypeDefKind::Enum { .. } => {}
     }
     txn.catalog_mut().drop_type(&QualName::new(&def.schema, &def.name));
     for oid in commented {
@@ -864,23 +929,27 @@ fn drop_one(
 }
 
 /// The DETAIL lines of `DROP` refused because of the objects depending on type `oid` (named
-/// `name`): depth first through domains over it, as `reportDependentObjects` lists them.
+/// `name`): depth first through types over it, as `reportDependentObjects` lists them.
 /// Columns of the tables in `dropping` (dropped by the same statement) are left out.
 pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], out: &mut Vec<String>) {
-    for (dep, via_array) in dependents(cat, oid) {
+    for (dep, via) in dependents(cat, oid) {
         if matches!(&dep, Dependent::Column { table, .. } if dropping.contains(table)) {
             continue;
         }
-        let target = if via_array { format!("{name}[]") } else { name.to_owned() };
-        out.push(format!("{} depends on type {target}", dep.describe()));
-        if let Dependent::Domain { name: domain, oid } = &dep {
-            dependent_lines(cat, *oid, &domain.name, dropping, out);
+        let target = match via {
+            Via::Direct => format!("type {name}"),
+            Via::Array => format!("type {name}[]"),
+            Via::Member(m) => m,
+        };
+        out.push(format!("{} depends on {target}", dep.describe()));
+        if let Dependent::Type { name: over, oid } = &dep {
+            dependent_lines(cat, *oid, &display(*oid, &over.name), dropping, out);
         }
     }
 }
 
 /// `DROP ... CASCADE` of the objects depending on type `oid`: columns and attributes using it
-/// are dropped (those of tables in `dropping` aside), domains over it go with their own
+/// are dropped (those of tables in `dropping` aside), types over it go with their own
 /// dependents. `dropped` collects their descriptions for the cascade notice.
 pub(crate) fn drop_dependents(
     txn: &mut Txn,
@@ -903,7 +972,7 @@ pub(crate) fn drop_dependents(
             Dependent::Default { table, column, .. } => {
                 alter_table_action(txn, &table, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
             }
-            Dependent::Domain { name, .. } => {
+            Dependent::Type { name, .. } => {
                 if let Some(inner) = txn.catalog().type_by_name(&name.schema, &name.name).cloned() {
                     drop_one(txn, &inner, true, dropped, env, state)?;
                 }
