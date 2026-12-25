@@ -444,11 +444,14 @@ pub(crate) fn lower_sequence_options(opts: &[sq::SequenceOptions]) -> SqlResult<
     Ok(out)
 }
 
-/// `ENABLE / DISABLE TRIGGER {name | ALL | USER}`.
-fn trigger_toggle(name: &sq::Ident, mode: char) -> AlterTableAction {
+/// `ENABLE / DISABLE TRIGGER {name | ALL | USER}`; `ENABLE REPLICA / ALWAYS` takes a name only.
+fn trigger_toggle(name: &sq::Ident, mode: char) -> SqlResult<AlterTableAction> {
     let n = ident(name);
     let all = name.quote_style.is_none() && (n == "all" || n == "user");
-    AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode }
+    if all && matches!(mode, 'R' | 'A') {
+        return Err(SqlError::syntax(format!("syntax error at or near \"{}\"", name.value)));
+    }
+    Ok(AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode })
 }
 
 /// `PARTITION BY RANGE (a, (expr))` arrives as the function call `RANGE(a, (expr))`.
@@ -587,10 +590,10 @@ pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut V
                 options: options.iter().map(|n| rel_option(&sq::SqlOption::Ident(n.clone()))).collect::<SqlResult<Vec<_>>>()?,
             });
         }
-        O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')),
-        O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')),
-        O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')),
-        O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')),
+        O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')?),
+        O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')?),
+        O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')?),
+        O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')?),
         O::OwnerTo { new_owner } => actions.push(AlterTableAction::OwnerTo(match new_owner {
             sq::Owner::Ident(i) => ident(&i),
             sq::Owner::CurrentRole => "current_role".to_owned(),

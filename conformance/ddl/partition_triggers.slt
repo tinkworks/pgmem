@@ -1,0 +1,779 @@
+# Triggers on partitioned tables and TRUNCATE triggers (#198): the order triggers fire in when an
+# UPDATE moves rows, BEFORE triggers that change the partition key, TRUNCATE, ONLY, tgattr.
+
+statement ok
+CREATE TABLE lg (n serial, m text)
+
+statement ok
+CREATE FUNCTION l() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE s text := ''; BEGIN IF TG_LEVEL = 'ROW' AND TG_OP <> 'INSERT' THEN s := s || ' old=' || concat(OLD.id, OLD.v); END IF; IF TG_LEVEL = 'ROW' AND TG_OP <> 'DELETE' THEN s := s || ' new=' || concat(NEW.id, NEW.v); END IF; INSERT INTO lg (m) VALUES (concat_ws(' ', TG_NAME, TG_WHEN, TG_LEVEL, TG_OP, TG_TABLE_NAME) || s); IF TG_LEVEL = 'STATEMENT' THEN RETURN NULL; END IF; IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$
+
+statement ok
+CREATE TABLE p (id int, v text, x int) PARTITION BY LIST (id); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 (x int, dead int, id int, v text); ALTER TABLE p2 DROP COLUMN dead; ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2); CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3, 4) PARTITION BY LIST (id); CREATE TABLE p31 PARTITION OF p3 FOR VALUES IN (3)
+
+statement ok
+CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON p FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER a AFTER INSERT OR UPDATE OR DELETE ON p FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER bs BEFORE INSERT OR UPDATE OR DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION l(); CREATE TRIGGER zs AFTER INSERT OR UPDATE OR DELETE ON p FOR EACH STATEMENT EXECUTE FUNCTION l()
+
+# AFTER ROW triggers fire once every partition is done.
+statement ok
+INSERT INTO p VALUES (1, 'a', 0), (1, 'b', 0), (2, 'c', 0), (3, 'd', 0)
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT INSERT p
+b BEFORE ROW INSERT p1 new=1a
+b BEFORE ROW INSERT p1 new=1b
+b BEFORE ROW INSERT p2 new=2c
+b BEFORE ROW INSERT p31 new=3d
+a AFTER ROW INSERT p1 new=1a
+a AFTER ROW INSERT p1 new=1b
+a AFTER ROW INSERT p2 new=2c
+a AFTER ROW INSERT p31 new=3d
+zs AFTER STATEMENT INSERT p
+
+statement ok
+TRUNCATE lg
+
+# A moved row fires DELETE on the partition it leaves and INSERT on the one it enters.
+query
+UPDATE p SET id = id + 1 WHERE id < 3 RETURNING *
+----
+id:int4 | v:text | x:int4
+2 | a | 0
+2 | b | 0
+3 | c | 0
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT UPDATE p
+b BEFORE ROW UPDATE p1 old=1a new=2a
+b BEFORE ROW DELETE p1 old=1a
+b BEFORE ROW INSERT p2 new=2a
+b BEFORE ROW UPDATE p1 old=1b new=2b
+b BEFORE ROW DELETE p1 old=1b
+b BEFORE ROW INSERT p2 new=2b
+b BEFORE ROW UPDATE p2 old=2c new=3c
+b BEFORE ROW DELETE p2 old=2c
+b BEFORE ROW INSERT p31 new=3c
+a AFTER ROW DELETE p1 old=1a
+a AFTER ROW INSERT p2 new=2a
+a AFTER ROW DELETE p1 old=1b
+a AFTER ROW INSERT p2 new=2b
+a AFTER ROW DELETE p2 old=2c
+a AFTER ROW INSERT p31 new=3c
+zs AFTER STATEMENT UPDATE p
+
+statement ok
+TRUNCATE lg
+
+query
+SELECT tableoid::regclass::text AS part, * FROM p ORDER BY 1, 2, 3
+----
+part:text | id:int4 | v:text | x:int4
+p2 | 2 | a | 0
+p2 | 2 | b | 0
+p31 | 3 | c | 0
+p31 | 3 | d | 0
+
+# Moved and staying rows keep their scan order.
+statement ok
+INSERT INTO p VALUES (1, 'x', 0), (1, 'y', 0), (1, 'z', 0)
+
+statement ok
+TRUNCATE lg
+
+query
+UPDATE p SET id = CASE v WHEN 'y' THEN 2 ELSE id END WHERE v IN ('x', 'y', 'z') RETURNING id, v
+----
+id:int4 | v:text
+1 | x
+2 | y
+1 | z
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT UPDATE p
+b BEFORE ROW UPDATE p1 old=1x new=1x
+b BEFORE ROW UPDATE p1 old=1y new=2y
+b BEFORE ROW DELETE p1 old=1y
+b BEFORE ROW INSERT p2 new=2y
+b BEFORE ROW UPDATE p1 old=1z new=1z
+a AFTER ROW UPDATE p1 old=1x new=1x
+a AFTER ROW DELETE p1 old=1y
+a AFTER ROW INSERT p2 new=2y
+a AFTER ROW UPDATE p1 old=1z new=1z
+zs AFTER STATEMENT UPDATE p
+
+statement ok
+TRUNCATE lg
+
+statement ok
+MERGE INTO p USING (VALUES ('x')) s (k) ON p.v = s.k WHEN MATCHED THEN UPDATE SET id = 2
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT UPDATE p
+b BEFORE ROW UPDATE p1 old=1x new=2x
+b BEFORE ROW DELETE p1 old=1x
+b BEFORE ROW INSERT p2 new=2x
+a AFTER ROW DELETE p1 old=1x
+a AFTER ROW INSERT p2 new=2x
+zs AFTER STATEMENT UPDATE p
+
+statement ok
+TRUNCATE lg
+
+statement ok
+DELETE FROM p WHERE v IN ('x', 'y', 'z')
+
+statement ok
+TRUNCATE lg
+
+statement ok
+CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+
+# A BEFORE DELETE trigger that returns NULL keeps the row where it is.
+statement ok
+CREATE TRIGGER c BEFORE DELETE ON p2 FOR EACH ROW EXECUTE FUNCTION skip()
+
+query
+UPDATE p SET id = 1 WHERE id = 2 RETURNING *
+----
+id:int4 | v:text | x:int4
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT UPDATE p
+b BEFORE ROW UPDATE p2 old=2a new=1a
+b BEFORE ROW DELETE p2 old=2a
+b BEFORE ROW UPDATE p2 old=2b new=1b
+b BEFORE ROW DELETE p2 old=2b
+zs AFTER STATEMENT UPDATE p
+
+statement ok
+TRUNCATE lg
+
+query
+SELECT tableoid::regclass::text AS part, * FROM p ORDER BY 1, 2, 3
+----
+part:text | id:int4 | v:text | x:int4
+p2 | 2 | a | 0
+p2 | 2 | b | 0
+p31 | 3 | c | 0
+p31 | 3 | d | 0
+
+# A BEFORE INSERT trigger that returns NULL loses it: deleted, not inserted, not counted.
+statement ok
+DROP TRIGGER c ON p2; CREATE TRIGGER c BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION skip()
+
+query
+UPDATE p SET id = 1 WHERE id = 2 RETURNING *
+----
+id:int4 | v:text | x:int4
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+bs BEFORE STATEMENT UPDATE p
+b BEFORE ROW UPDATE p2 old=2a new=1a
+b BEFORE ROW DELETE p2 old=2a
+b BEFORE ROW INSERT p1 new=1a
+b BEFORE ROW UPDATE p2 old=2b new=1b
+b BEFORE ROW DELETE p2 old=2b
+b BEFORE ROW INSERT p1 new=1b
+a AFTER ROW DELETE p2 old=2a
+a AFTER ROW DELETE p2 old=2b
+zs AFTER STATEMENT UPDATE p
+
+statement ok
+TRUNCATE lg
+
+query
+SELECT tableoid::regclass::text AS part, * FROM p ORDER BY 1, 2, 3
+----
+part:text | id:int4 | v:text | x:int4
+p31 | 3 | c | 0
+p31 | 3 | d | 0
+
+statement ok
+DROP TABLE p
+
+# A cloned BEFORE INSERT trigger may not move the row to another partition; a BEFORE UPDATE one may.
+statement ok
+CREATE FUNCTION k() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 1; RETURN NEW; END $$
+
+statement ok
+CREATE TABLE q (id int, v text) PARTITION BY LIST (id); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1, 10); CREATE TABLE q2 PARTITION OF q FOR VALUES IN (2, 11); CREATE TABLE q3 PARTITION OF q FOR VALUES IN (3) PARTITION BY LIST (id); CREATE TABLE q31 PARTITION OF q3 FOR VALUES IN (3)
+
+statement ok
+CREATE TRIGGER k BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION k()
+
+statement error 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+INSERT INTO q VALUES (1, 'a')
+
+statement error 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+INSERT INTO q1 VALUES (1, 'a')
+
+statement error 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+INSERT INTO q3 VALUES (3, 'a')
+
+statement error 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+MERGE INTO q USING (VALUES (1)) s (i) ON q.id = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i, 'm')
+
+statement ok
+DROP TRIGGER k ON q; INSERT INTO q VALUES (1, 'a'); CREATE TRIGGER k BEFORE UPDATE ON q FOR EACH ROW EXECUTE FUNCTION k()
+
+statement ok
+UPDATE q SET v = 'z'
+
+query
+SELECT tableoid::regclass::text AS part, * FROM q
+----
+part:text | id:int4 | v:text
+q2 | 2 | z
+
+# A trigger of the partition's own fails the partition constraint.
+statement ok
+DROP TRIGGER k ON q; CREATE TRIGGER k BEFORE INSERT ON q1 FOR EACH ROW EXECUTE FUNCTION k()
+
+statement error 23514 new row for relation "q1" violates partition constraint
+INSERT INTO q VALUES (1, 'a')
+
+# TRUNCATE fires the BEFORE triggers of every table it reaches, truncates, then fires the AFTER ones.
+statement ok
+CREATE TABLE r (id int PRIMARY KEY, v text) PARTITION BY LIST (id); CREATE TABLE r1 PARTITION OF r FOR VALUES IN (1) PARTITION BY LIST (id); CREATE TABLE r2 PARTITION OF r FOR VALUES IN (2); CREATE TABLE r11 PARTITION OF r1 FOR VALUES IN (1); CREATE TABLE s (id int PRIMARY KEY, r int REFERENCES r); CREATE TABLE par (id int); CREATE TABLE chi () INHERITS (par)
+
+statement ok
+DO $$ DECLARE t text; BEGIN FOREACH t IN ARRAY ARRAY['r', 'r1', 'r2', 'r11', 's', 'par', 'chi'] LOOP EXECUTE format('CREATE TRIGGER b BEFORE TRUNCATE ON %I EXECUTE FUNCTION l()', t); EXECUTE format('CREATE TRIGGER a AFTER TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION l()', t); END LOOP; END $$
+
+statement error 0A000 cannot truncate a table referenced in a foreign key constraint
+TRUNCATE r
+
+statement error 0A000 cannot truncate a table referenced in a foreign key constraint
+TRUNCATE r2
+
+statement error 42809 cannot truncate only a partitioned table
+TRUNCATE ONLY r
+
+statement ok
+TRUNCATE r CASCADE
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE r
+b BEFORE STATEMENT TRUNCATE r1
+b BEFORE STATEMENT TRUNCATE r2
+b BEFORE STATEMENT TRUNCATE r11
+b BEFORE STATEMENT TRUNCATE s
+a AFTER STATEMENT TRUNCATE r
+a AFTER STATEMENT TRUNCATE r1
+a AFTER STATEMENT TRUNCATE r2
+a AFTER STATEMENT TRUNCATE r11
+a AFTER STATEMENT TRUNCATE s
+
+statement ok
+TRUNCATE lg
+
+statement ok
+TRUNCATE s, r
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE s
+b BEFORE STATEMENT TRUNCATE r
+b BEFORE STATEMENT TRUNCATE r1
+b BEFORE STATEMENT TRUNCATE r2
+b BEFORE STATEMENT TRUNCATE r11
+a AFTER STATEMENT TRUNCATE s
+a AFTER STATEMENT TRUNCATE r
+a AFTER STATEMENT TRUNCATE r1
+a AFTER STATEMENT TRUNCATE r2
+a AFTER STATEMENT TRUNCATE r11
+
+statement ok
+TRUNCATE lg
+
+statement ok
+TRUNCATE r2 CASCADE
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE r2
+b BEFORE STATEMENT TRUNCATE s
+a AFTER STATEMENT TRUNCATE r2
+a AFTER STATEMENT TRUNCATE s
+
+statement ok
+TRUNCATE lg
+
+statement ok
+TRUNCATE par
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE par
+b BEFORE STATEMENT TRUNCATE chi
+a AFTER STATEMENT TRUNCATE par
+a AFTER STATEMENT TRUNCATE chi
+
+statement ok
+TRUNCATE lg
+
+statement ok
+TRUNCATE ONLY par
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE par
+a AFTER STATEMENT TRUNCATE par
+
+statement ok
+TRUNCATE lg
+
+statement ok
+TRUNCATE chi, par
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE chi
+b BEFORE STATEMENT TRUNCATE par
+a AFTER STATEMENT TRUNCATE chi
+a AFTER STATEMENT TRUNCATE par
+
+statement ok
+TRUNCATE lg
+
+statement ok
+ALTER TABLE par DISABLE TRIGGER b; TRUNCATE par
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE STATEMENT TRUNCATE chi
+a AFTER STATEMENT TRUNCATE par
+a AFTER STATEMENT TRUNCATE chi
+
+statement ok
+TRUNCATE lg
+
+statement ok
+CREATE FUNCTION cnt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (m) SELECT TG_WHEN || ' ' || count(*) FROM par; RETURN NULL; END $$; CREATE TRIGGER c1 BEFORE TRUNCATE ON par EXECUTE FUNCTION cnt(); CREATE TRIGGER c2 AFTER TRUNCATE ON par EXECUTE FUNCTION cnt(); INSERT INTO par VALUES (1), (2)
+
+statement ok
+TRUNCATE par
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+BEFORE 2
+b BEFORE STATEMENT TRUNCATE chi
+a AFTER STATEMENT TRUNCATE par
+AFTER 0
+a AFTER STATEMENT TRUNCATE chi
+
+statement ok
+TRUNCATE lg
+
+# An error in a BEFORE TRUNCATE trigger leaves the rows.
+statement ok
+CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no % of %', TG_OP, TG_TABLE_NAME; END $$; CREATE TRIGGER no BEFORE TRUNCATE ON chi EXECUTE FUNCTION no(); INSERT INTO par VALUES (1)
+
+statement error P0001 no TRUNCATE of chi
+TRUNCATE par
+
+query
+SELECT count(*) FROM par
+----
+count:int8
+1
+
+# Statement triggers check WHEN; pg_trigger_depth() counts the running triggers.
+statement ok
+CREATE TABLE w (id int, v text); CREATE TRIGGER w1 BEFORE TRUNCATE ON w WHEN (true) EXECUTE FUNCTION l(); CREATE TRIGGER w2 BEFORE TRUNCATE ON w WHEN (false) EXECUTE FUNCTION l(); CREATE TRIGGER w3 AFTER INSERT ON w FOR EACH STATEMENT WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION l(); CREATE TRIGGER w4 AFTER INSERT ON w FOR EACH STATEMENT WHEN (pg_trigger_depth() = 1) EXECUTE FUNCTION l()
+
+statement ok
+CREATE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (m) VALUES ('depth ' || pg_trigger_depth()); IF pg_trigger_depth() = 1 THEN INSERT INTO w VALUES (2, 'n'); END IF; RETURN NULL; END $$; CREATE TRIGGER x AFTER INSERT ON w FOR EACH ROW EXECUTE FUNCTION again()
+
+statement ok
+TRUNCATE w
+
+statement ok
+INSERT INTO w VALUES (1, 'a')
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+w1 BEFORE STATEMENT TRUNCATE w
+depth 1
+depth 2
+w4 AFTER STATEMENT INSERT w
+w3 AFTER STATEMENT INSERT w
+
+statement ok
+TRUNCATE lg
+
+query
+SELECT pg_trigger_depth()
+----
+pg_trigger_depth:int4
+0
+
+# ALTER TABLE ONLY ... ENABLE / DISABLE TRIGGER leaves the partitions' clones alone.
+statement ok
+CREATE TABLE e (id int, v text) PARTITION BY LIST (id); CREATE TABLE e1 PARTITION OF e FOR VALUES IN (1) PARTITION BY LIST (id); CREATE TABLE e11 PARTITION OF e1 FOR VALUES IN (1); CREATE TRIGGER t AFTER INSERT ON e FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER own AFTER INSERT ON e11 FOR EACH ROW EXECUTE FUNCTION l(); CREATE VIEW st AS SELECT string_agg(concat(tgrelid::regclass, '.', tgname, '=', tgenabled), ' ' ORDER BY tgrelid::regclass::text, tgname) AS st FROM pg_trigger WHERE tgrelid IN ('e'::regclass, 'e1'::regclass, 'e11'::regclass)
+
+statement ok
+ALTER TABLE ONLY e DISABLE TRIGGER t
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=D e1.t=O e11.own=O e11.t=O
+
+statement ok
+ALTER TABLE e DISABLE TRIGGER t
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=D e1.t=D e11.own=O e11.t=D
+
+statement ok
+ALTER TABLE ONLY e ENABLE ALWAYS TRIGGER t
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=A e1.t=D e11.own=O e11.t=D
+
+statement ok
+ALTER TABLE ONLY e1 ENABLE TRIGGER ALL
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=A e1.t=O e11.own=O e11.t=D
+
+statement ok
+ALTER TABLE e ENABLE TRIGGER USER
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=O e1.t=O e11.own=O e11.t=O
+
+statement ok
+ALTER TABLE ONLY e DISABLE TRIGGER USER
+
+query
+SELECT * FROM st
+----
+st:text
+e.t=D e1.t=O e11.own=O e11.t=O
+
+statement error 42601 syntax error at or near "ALL"
+ALTER TABLE e ENABLE REPLICA TRIGGER ALL
+
+statement error 42704 trigger "nope" for table "e" does not exist
+ALTER TABLE ONLY e ENABLE TRIGGER nope
+
+# pg_get_triggerdef deparses WHEN and quotes UPDATE OF columns; tgattr is an int2vector.
+statement ok
+CREATE TABLE d (id int, v text, "Q c" int); CREATE TRIGGER d1 BEFORE INSERT ON d FOR EACH ROW WHEN (new.id>0) EXECUTE FUNCTION l(); CREATE TRIGGER d2 BEFORE UPDATE OF v, "Q c" ON d FOR EACH ROW WHEN (NEW.v='x' and OLD."Q c" in (1,2)) EXECUTE FUNCTION l('a')
+
+query
+SELECT tgname, pg_get_triggerdef(oid), tgattr, tgattr::text AS txt, tgattr::int2[]::text AS arr FROM pg_trigger WHERE tgrelid = 'd'::regclass ORDER BY 1
+----
+tgname:name | pg_get_triggerdef:text | tgattr:int2vector | txt:text | arr:text
+d1 | CREATE TRIGGER d1 BEFORE INSERT ON public.d FOR EACH ROW WHEN ((new.id > 0)) EXECUTE FUNCTION l() | (empty) | (empty) | {}
+d2 | CREATE TRIGGER d2 BEFORE UPDATE OF v, "Q c" ON public.d FOR EACH ROW WHEN (((new.v = 'x'::text) AND (old."Q c" = ANY (ARRAY[1, 2])))) EXECUTE FUNCTION l('a') | 2 3 | 2 3 | [0:1]={2,3}
+
+query
+SELECT trigger_name, action_condition FROM information_schema.triggers WHERE event_object_table = 'd' ORDER BY 1
+----
+trigger_name:name | action_condition:varchar
+d1 | (new.id > 0)
+d2 | ((new.v = 'x'::text) AND (old."Q c" = ANY (ARRAY[1, 2])))
+
+# PostgreSQL has no cast from int2[] to int2vector.
+statement error 42846 cannot cast type smallint[] to int2vector
+SELECT '{1,2}'::int2[]::int2vector
+
+# A row trigger sees the rows the same UPDATE moved before, in the partition they left and the one
+# they entered.
+statement ok
+CREATE TABLE m (id int, pos int, v text) PARTITION BY LIST (id); CREATE TABLE m1 PARTITION OF m FOR VALUES IN (1); CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2); CREATE UNIQUE INDEX ON m2 (pos); INSERT INTO m VALUES (1, 1, 'a'), (1, 2, 'b'), (1, 3, 'c'), (1, 4, 'd')
+
+statement ok
+CREATE FUNCTION next_pos() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := concat(NEW.v, ' m1=', (SELECT count(*) FROM m1), ' m2=', (SELECT count(*) FROM m2)); NEW.pos := (SELECT coalesce(max(pos), 0) + 1 FROM m2); RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON m2 FOR EACH ROW EXECUTE FUNCTION next_pos()
+
+query
+UPDATE m SET id = 2 WHERE pos <> 3 RETURNING *
+----
+id:int4 | pos:int4 | v:text
+2 | 1 | a m1=3 m2=0
+2 | 2 | b m1=2 m2=1
+2 | 3 | d m1=1 m2=2
+
+query
+SELECT tableoid::regclass::text AS part, * FROM m ORDER BY v
+----
+part:text | id:int4 | pos:int4 | v:text
+m2 | 2 | 1 | a m1=3 m2=0
+m2 | 2 | 2 | b m1=2 m2=1
+m1 | 1 | 3 | c
+m2 | 2 | 3 | d m1=1 m2=2
+
+statement ok
+DROP TRIGGER t ON m2; TRUNCATE m; INSERT INTO m VALUES (1, 1, 'a'), (1, 2, 'b'), (1, 3, 'c'); CREATE FUNCTION counts() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (m) VALUES (concat(OLD.v, ' m1=', (SELECT count(*) FROM m1), ' m2=', (SELECT count(*) FROM m2))); RETURN OLD; END $$; CREATE TRIGGER t BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION counts(); TRUNCATE lg
+
+statement ok
+UPDATE m SET id = 2
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+a m1=3 m2=0
+b m1=2 m2=1
+c m1=1 m2=2
+
+# A BEFORE DELETE trigger may not change or delete the row that moves, nor one that moves later.
+statement ok
+DROP TRIGGER t ON m1; TRUNCATE m; INSERT INTO m VALUES (1, 1, 'a'), (1, 2, 'b'); CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_NAME = 'removes' THEN DELETE FROM m1 WHERE pos = OLD.pos AND pg_trigger_depth() = 1; ELSE UPDATE m1 SET v = 'x' WHERE pos = OLD.pos + CASE TG_NAME WHEN 'next' THEN 1 ELSE 0 END; END IF; IF TG_NAME = 'keeps' THEN RETURN NULL; END IF; RETURN OLD; END $$; CREATE TRIGGER changes BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
+
+statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
+UPDATE m SET id = 2
+
+statement ok
+DROP TRIGGER changes ON m1; CREATE TRIGGER removes BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
+
+statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
+UPDATE m SET id = 2
+
+statement ok
+DROP TRIGGER removes ON m1; CREATE TRIGGER next BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE m SET id = 2
+
+query
+SELECT tableoid::regclass::text AS part, * FROM m ORDER BY pos
+----
+part:text | id:int4 | pos:int4 | v:text
+m1 | 1 | 1 | a
+m1 | 1 | 2 | b
+
+statement ok
+DROP TRIGGER next ON m1; CREATE TRIGGER keeps BEFORE DELETE ON m1 FOR EACH ROW EXECUTE FUNCTION touch()
+
+statement ok
+UPDATE m SET id = 2
+
+query
+SELECT tableoid::regclass::text AS part, * FROM m ORDER BY pos
+----
+part:text | id:int4 | pos:int4 | v:text
+m1 | 1 | 1 | x
+m1 | 1 | 2 | x
+
+# Nor may a BEFORE INSERT trigger, even one that skips its row.
+statement ok
+DROP TRIGGER keeps ON m1; CREATE FUNCTION touch_next() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE m1 SET v = 'y' WHERE pos = NEW.pos + 1; RETURN NULL; END $$; CREATE TRIGGER t BEFORE INSERT ON m2 FOR EACH ROW EXECUTE FUNCTION touch_next()
+
+statement error 27000 tuple to be deleted was already modified by an operation triggered by the current command
+UPDATE m SET id = 2
+
+# Nor does a trigger miss the rows that stay in the partition: it changes the new version of one scanned before the row that moves.
+statement ok
+CREATE TABLE stay (id int, k int, n int) PARTITION BY LIST (id); CREATE TABLE stay1 PARTITION OF stay FOR VALUES IN (1); CREATE TABLE stay2 PARTITION OF stay FOR VALUES IN (2); CREATE UNIQUE INDEX ON stay1 (k); INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0); CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE stay1 SET n = n + 1 WHERE k = 1; IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION bump(); CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$
+
+query
+UPDATE stay SET n = n + 10, id = k RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 10
+2 | 2 | 10
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 11
+stay2 | 2 | 2 | 10
+
+# One that it changes before the UPDATE reaches it is an error.
+statement ok
+TRUNCATE stay; INSERT INTO stay VALUES (1, 2, 0), (1, 1, 0)
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+statement ok
+CREATE TRIGGER u BEFORE UPDATE ON stay1 FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION same()
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 0
+stay1 | 1 | 2 | 0
+
+# The same for a BEFORE DELETE trigger.
+statement ok
+DROP TRIGGER u ON stay1; DROP TRIGGER t ON stay2; CREATE TRIGGER t BEFORE DELETE ON stay1 FOR EACH ROW EXECUTE FUNCTION bump()
+
+statement error 27000 tuple to be updated was already modified by an operation triggered by the current command
+UPDATE stay SET n = n + 10, id = k
+
+statement ok
+TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0)
+
+statement ok
+UPDATE stay SET n = n + 10, id = k
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 11
+stay2 | 2 | 2 | 10
+
+# A trigger reads the new version of the rows before the one that moves, the old one of those after it.
+statement ok
+DROP TRIGGER t ON stay1; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 1), (1, 2, 2), (1, 3, 4), (1, 4, 8); CREATE FUNCTION total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := (SELECT sum(n) FROM stay1); RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION total()
+
+query
+UPDATE stay SET n = n + 100, id = CASE WHEN k IN (2, 4) THEN 2 ELSE 1 END RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 101
+2 | 2 | 113
+1 | 3 | 104
+2 | 4 | 205
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | 1 | 101
+stay2 | 2 | 2 | 113
+stay1 | 1 | 3 | 104
+stay2 | 2 | 4 | 205
+
+# A trigger may delete a row that stayed; it still counts as updated.
+statement ok
+DROP TRIGGER t ON stay2; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0); CREATE FUNCTION removes_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM stay1 WHERE k = 1; RETURN NEW; END $$; CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION removes_first()
+
+query
+UPDATE stay SET n = n + 10, id = k RETURNING *
+----
+id:int4 | k:int4 | n:int4
+1 | 1 | 10
+2 | 2 | 10
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay2 | 2 | 2 | 10
+
+# Unique keys of the rows that stay are checked row by row, those of a deferrable constraint at the end.
+statement ok
+DROP TRIGGER t ON stay2; TRUNCATE stay; INSERT INTO stay VALUES (1, 1, 0), (1, 2, 0), (1, 9, 0); CREATE TRIGGER t BEFORE INSERT ON stay2 FOR EACH ROW EXECUTE FUNCTION same()
+
+statement error 23505 duplicate key value violates unique constraint "stay1_k_idx"
+UPDATE stay SET k = 3 - k, id = CASE k WHEN 9 THEN 2 ELSE 1 END
+
+statement ok
+UPDATE stay SET k = CASE k WHEN 9 THEN 9 ELSE k - 1 END, id = CASE k WHEN 9 THEN 2 ELSE 1 END
+
+statement ok
+DROP INDEX stay1_k_idx; ALTER TABLE stay1 ADD CONSTRAINT stay1_k UNIQUE (k) DEFERRABLE; INSERT INTO stay VALUES (1, 8, 0)
+
+statement ok
+UPDATE stay SET k = 1 - k, id = CASE k WHEN 8 THEN 2 ELSE 1 END
+
+statement error 23505 duplicate key value violates unique constraint "stay1_k"
+UPDATE stay SET k = 5 WHERE id = 1
+
+query
+SELECT tableoid::regclass::text AS part, * FROM stay ORDER BY k
+----
+part:text | id:int4 | k:int4 | n:int4
+stay1 | 1 | -8 | 0
+stay2 | 2 | -7 | 0
+stay1 | 1 | 0 | 0
+stay1 | 1 | 1 | 0
+
+# A moved row's foreign key may reference a row that the UPDATE moves or changes after it.
+statement ok
+CREATE TABLE f (id int, k int, pid int, par int, PRIMARY KEY (id, k), FOREIGN KEY (pid, par) REFERENCES f (id, k)) PARTITION BY LIST (id); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2); INSERT INTO f VALUES (1, 1), (1, 2), (1, 3); CREATE TRIGGER t BEFORE INSERT ON f2 FOR EACH ROW EXECUTE FUNCTION same()
+
+query
+UPDATE f SET id = CASE k WHEN 3 THEN 1 ELSE 2 END, k = k + 10, pid = CASE k WHEN 1 THEN 2 WHEN 2 THEN 1 END, par = CASE k WHEN 1 THEN 12 WHEN 2 THEN 13 END RETURNING *
+----
+id:int4 | k:int4 | pid:int4 | par:int4
+2 | 11 | 2 | 12
+2 | 12 | 1 | 13
+1 | 13 | NULL | NULL
+
+statement error 23503 insert or update on table "f2" violates foreign key constraint "f_pid_par_fkey"
+UPDATE f SET id = 2, pid = 2, par = 99 WHERE k = 13
+
+# INSERT ... ON CONFLICT DO UPDATE over several partitions: AFTER ROW triggers of both events wait for every partition.
+statement ok
+CREATE TABLE uc (id int PRIMARY KEY, v text) PARTITION BY LIST (id); CREATE TABLE uc1 PARTITION OF uc FOR VALUES IN (1, 2); CREATE TABLE uc3 PARTITION OF uc FOR VALUES IN (3, 4); INSERT INTO uc VALUES (1, 'a'), (3, 'c'); CREATE TRIGGER b BEFORE INSERT OR UPDATE ON uc FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER a AFTER INSERT OR UPDATE ON uc FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER s AFTER INSERT OR UPDATE ON uc FOR EACH STATEMENT EXECUTE FUNCTION l(); TRUNCATE lg
+
+statement ok
+INSERT INTO uc VALUES (2, 'n'), (1, 'n'), (4, 'n'), (3, 'n') ON CONFLICT (id) DO UPDATE SET v = uc.v || excluded.v
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE ROW INSERT uc1 new=2n
+b BEFORE ROW INSERT uc1 new=1n
+b BEFORE ROW UPDATE uc1 old=1a new=1an
+b BEFORE ROW INSERT uc3 new=4n
+b BEFORE ROW INSERT uc3 new=3n
+b BEFORE ROW UPDATE uc3 old=3c new=3cn
+a AFTER ROW INSERT uc1 new=2n
+a AFTER ROW UPDATE uc1 old=1a new=1an
+a AFTER ROW INSERT uc3 new=4n
+a AFTER ROW UPDATE uc3 old=3c new=3cn
+s AFTER STATEMENT UPDATE uc
+s AFTER STATEMENT INSERT uc
