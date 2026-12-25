@@ -96,15 +96,12 @@ pub(crate) fn alter_attributes(
             Action::Drop { .. } => None,
         });
     }
-    // A type change would have to rewrite the values stored in other tables' columns, which
-    // Postgres does not do for composite types.
+    // A type change would have to rewrite the values stored in other tables' columns and in stored
+    // expressions, which Postgres does not do for composite types.
     if actions.iter().any(|a| matches!(a, Action::AlterType { .. }))
-        && let Some((table, column)) = crate::rowtype_deps::first_user(binder.catalog, def.oid)
+        && let Some(user) = crate::rowtype_deps::first_user(binder.catalog, def.oid)
     {
-        return Err(SqlError::new(
-            code::FEATURE_NOT_SUPPORTED,
-            format!("cannot alter type \"{ty_name}\" because column \"{table}.{column}\" uses it"),
-        ));
+        return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type \"{ty_name}\" because {user} uses it")));
     }
 
     for a in actions {

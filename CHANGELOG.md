@@ -27,6 +27,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER TYPE ... RENAME ATTRIBUTE` changes every stored expression that reads the attribute, views and reads through arrays, domains and nested composites included, and a view keeps its column names. Such a view failed after the rename.
   - `ALTER TYPE ... DROP ATTRIBUTE` finds the same readers, and also triggers, policies, statistics, materialized views and partition keys. It refuses the drop or, with `CASCADE`, takes them along.
   - `DROP TYPE` and `DROP TABLE` are refused while a view names the type or the table's row type, as in `NULL::p`. The view stayed behind, broken.
+  - Changing the type of an attribute, or of a column of a table whose row type is used, is refused while a view or a column default names the type, as PostgreSQL 18.7 does: `cannot alter type "p" because rule _RETURN on view v uses it`.
   - A dropped attribute keeps its number: `pg_attribute` has it with `attisdropped`, and the attributes after it are not renumbered.
   - `(value).*` in a view stands for the fields the type had when the view was created. A view with `ROW(...)::p` still works after an attribute is added or dropped.
   - `ALTER TYPE t RENAME ATTRIBUTE` renames the column of a table, and `ALTER TABLE p RENAME COLUMN` the attribute of a composite type.

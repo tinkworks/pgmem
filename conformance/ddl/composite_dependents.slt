@@ -60,9 +60,15 @@ CREATE VIEW whole AS SELECT NULL::p AS z
 statement ok
 CREATE VIEW reader AS SELECT z FROM whole
 
-# A view that only names the type does not keep its attributes.
-statement ok
+# A view that only names the type keeps the types of its attributes.
+statement error 0A000 cannot alter type "p" because rule _RETURN on view whole uses it
 ALTER TYPE p ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE p ADD ATTRIBUTE w int
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE w
 
 statement error 2BP01 cannot drop type p because other objects depend on it
 DROP TYPE p
@@ -141,3 +147,82 @@ SELECT (SELECT count(*) FROM pg_trigger), (SELECT count(*) FROM pg_policy), (SEL
 ----
 count:int8 | count:int8 | count:int8 | to_regclass:regclass | to_regclass:regclass | to_regclass:regclass
 0 | 0 | 0 | NULL | NULL | t
+
+# What names a type refuses a change to the type of its attributes.
+statement ok
+CREATE TYPE held AS (x int, y text)
+
+statement ok
+CREATE TYPE holder AS (i held)
+
+statement ok
+CREATE SCHEMA other
+
+statement ok
+CREATE VIEW other.v AS SELECT (NULL::held).x AS z
+
+statement error 0A000 cannot alter type "held" because rule _RETURN on view other.v uses it
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+DROP VIEW other.v
+
+statement ok
+CREATE VIEW v AS SELECT NULL::holder AS z
+
+statement error 0A000 cannot alter type "held" because rule _RETURN on view v uses it
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+DROP VIEW v
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT (NULL::held).x AS z
+
+statement error 0A000 cannot alter type "held" because rule _RETURN on materialized view mv uses it
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+DROP MATERIALIZED VIEW mv
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT NULL::held AS z
+
+statement error 0A000 cannot alter type "held" because column "mv.z" uses it
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+DROP MATERIALIZED VIEW mv
+
+statement ok
+CREATE TABLE d (a int DEFAULT (NULL::held).x)
+
+statement error 0A000 cannot alter type "held" because default value for column a of table d uses it
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+DROP TABLE d
+
+statement ok
+ALTER TYPE held ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+CREATE TABLE rows (a int)
+
+statement ok
+CREATE VIEW v AS SELECT NULL::rows AS r
+
+statement error 0A000 cannot alter table "rows" because rule _RETURN on view v uses its row type
+ALTER TABLE rows ALTER a TYPE bigint
+
+statement error 0A000 cannot alter table "rows" because rule _RETURN on view v uses its row type
+ALTER TABLE rows ADD b int DEFAULT 3
+
+statement ok
+ALTER TABLE rows ADD c int
+
+statement ok
+DROP VIEW v
+
+statement ok
+ALTER TABLE rows ALTER a TYPE bigint
