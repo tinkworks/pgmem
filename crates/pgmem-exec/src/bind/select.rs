@@ -1,9 +1,11 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
+use super::collate::Collation;
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
+use crate::collation::{self, Linguistic};
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
@@ -232,13 +234,17 @@ impl Binder<'_> {
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
     fn order_by_outputs(&self, b: BoundQuery, order_by: &[ir::OrderByExpr], set_op: bool, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let scope = Scope::from_cols(b.columns.iter().map(|c| ScopeCol::new(None, c.name.clone(), c.ty.clone())).collect());
+        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(None, c.name.clone(), c.ty.clone()) };
+        let scope = Scope::from_cols(b.columns.iter().map(column).collect());
         let level = Level::sharing(scope, ctx.current());
         let octx = ctx.nested_same_level(&level).with_clause(Clause::OrderBy);
         let mut keys = Vec::new();
         for o in order_by {
             let expr = match ordinal(&o.expr) {
-                Some(n) if n >= 1 && n <= b.columns.len() => Expr::Col(n - 1),
+                Some(n) if n >= 1 && n <= b.columns.len() => {
+                    let c = &b.columns[n - 1];
+                    collation::keyed(Expr::Col(n - 1), Linguistic::of(collate::of_out_col(c), &c.ty))
+                }
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
                         SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")),
@@ -251,7 +257,7 @@ impl Binder<'_> {
                         .with_detail("Only result column names can be used, not expressions or functions.")
                         .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."));
                 }
-                None => self.bind_expr(&o.expr, &octx)?.0,
+                None => self.bind_sort_expr(&o.expr, &octx)?,
             };
             keys.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
         }
@@ -432,6 +438,7 @@ impl Binder<'_> {
         // ORDER BY (bound against the input scope, or naming output columns).
         let octx = sctx.with_clause(Clause::OrderBy);
         let mut order_exprs: Vec<(Expr, bool, bool)> = Vec::new();
+        let mut order_types: Vec<(Type, Collation)> = Vec::new();
         for o in order_by {
             let e = match ordinal(&o.expr) {
                 Some(n) if n >= 1 && n <= exprs.len() => OrderTarget::Output(n - 1),
@@ -453,13 +460,17 @@ impl Binder<'_> {
                         ));
                     }
                     Some(matches) if !matches.is_empty() => OrderTarget::Output(matches[0]),
-                    _ => OrderTarget::Expr(self.bind_expr(&o.expr, &octx)?.0),
+                    _ => {
+                        let ((e, t), collation) = self.bind_with_collation(&o.expr, &octx)?;
+                        OrderTarget::Expr(e, t, collation)
+                    }
                 },
             };
-            let e = match e {
-                OrderTarget::Output(i) => exprs[i].clone(),
-                OrderTarget::Expr(e) => e,
+            let (e, t, collation) = match e {
+                OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i])),
+                OrderTarget::Expr(e, t, collation) => (e, t, collation),
             };
+            order_types.push((t, collation));
             order_exprs.push((e, o.desc, o.nulls_first.unwrap_or(o.desc)));
         }
         // DISTINCT ON expressions.
@@ -543,6 +554,7 @@ impl Binder<'_> {
                     exprs,
                     columns,
                     order_exprs,
+                    &order_types,
                     distinct_rw,
                     &s.distinct,
                     set_col + usize::from(grouping.sets.is_some()),
@@ -553,7 +565,7 @@ impl Binder<'_> {
         }
         let width = level.scope.width();
         let targets = lock_junk.len() / 2;
-        Ok((self.finish_select(rel, exprs, columns, order_exprs, distinct_on, &s.distinct, width, lock_junk)?, targets))
+        Ok((self.finish_select(rel, exprs, columns, order_exprs, &order_types, distinct_on, &s.distinct, width, lock_junk)?, targets))
     }
 
     /// Window functions, projection, ORDER BY, DISTINCT and junk-column removal.
@@ -564,6 +576,7 @@ impl Binder<'_> {
         mut exprs: Vec<Expr>,
         columns: Vec<OutCol>,
         mut order_exprs: Vec<(Expr, bool, bool)>,
+        order_types: &[(Type, Collation)],
         mut distinct_on: Option<Vec<Expr>>,
         distinct: &ir::Distinct,
         input_width: usize,
@@ -630,8 +643,13 @@ impl Binder<'_> {
         let is_distinct = !matches!(distinct, ir::Distinct::All);
         // Sort keys refer to projected columns; expressions not in the list become junk.
         let mut keys = Vec::new();
-        for (e, desc, nulls_first) in order_exprs {
-            let pos = match exprs.iter().position(|x| *x == e) {
+        for ((e, desc, nulls_first), (_, collation)) in order_exprs.into_iter().zip(order_types) {
+            // `a` and `a COLLATE "x"` are bound alike, but they are not the same expression.
+            let same_collation = |i: usize| match (collation, columns.get(i)) {
+                (Collation::Explicit(oid), Some(c)) => collate::of_out_col(c).of_output() == Some(*oid),
+                _ => true,
+            };
+            let pos = match exprs.iter().enumerate().position(|(i, x)| *x == e && same_collation(i)) {
                 Some(p) => p,
                 None => {
                     if is_distinct && distinct_on.is_none() {
@@ -681,6 +699,11 @@ impl Binder<'_> {
             })
             .collect();
         rel = Rel::Project { input: Box::new(rel), exprs: exprs.clone() };
+        for (k, (t, collation)) in keys.iter_mut().zip(order_types) {
+            if let Some(order) = Linguistic::of(*collation, t) {
+                k.expr = order.wrap(k.expr.clone());
+            }
+        }
         if !keys.is_empty() {
             rel = Rel::Sort { input: Box::new(rel), keys };
         }
@@ -1384,7 +1407,7 @@ impl Binder<'_> {
 
 enum OrderTarget {
     Output(usize),
-    Expr(Expr),
+    Expr(Expr, Type, Collation),
 }
 
 /// The composite result (column 0) of a function item as the item's whole row: a row of NULLs

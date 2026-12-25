@@ -3,6 +3,7 @@
 use super::collate::Collation;
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
+use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
 use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
 use pgmem_ir as ir;
@@ -559,7 +560,7 @@ impl Binder<'_> {
     }
 
     /// [`Self::bind_expr`] with the collation the expression has.
-    pub(super) fn bind_with_collation(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Collation)> {
+    pub(crate) fn bind_with_collation(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Collation)> {
         let bound = self.bind_expr(e, ctx)?;
         Ok((bound, self.last_collation.get()))
     }
@@ -983,19 +984,26 @@ impl Binder<'_> {
         if let (ir::Expr::Row(l), ir::Expr::Row(r)) = (left, right) {
             return self.bind_row_compare(op, l, r, ctx);
         }
-        let (l, lt) = self.bind_expr(left, ctx)?;
-        let (r, rt) = self.bind_expr(right, ctx)?;
-        self.apply_binary(op, l, lt, r, rt).map_err(|err| match pgmem_types::node_key(&(op, left, right)) {
+        let ((l, lt), lc) = self.bind_with_collation(left, ctx)?;
+        let ((r, rt), rc) = self.bind_with_collation(right, ctx)?;
+        self.apply_collated(op, (l, lt), (r, rt), lc.merge(rc)).map_err(|err| match pgmem_types::node_key(&(op, left, right)) {
             Some(key) => err.about(ErrorRef::Keyed(Box::new(ErrorRef::Operator(op.to_owned())), key)),
             None => err,
         })
     }
 
     pub fn apply_binary(&self, op: &str, l: Expr, lt: Type, r: Expr, rt: Type) -> SqlResult<Bound> {
+        self.apply_collated(op, (l, lt), (r, rt), Collation::None)
+    }
+
+    /// `l op r`, where `collation` is what the operands' collations merge to.
+    fn apply_collated(&self, op: &str, (l, lt): Bound, (r, rt): Bound, collation: Collation) -> SqlResult<Bound> {
         let res = resolve_binary(op, &lt, &rt).map_err(|e| e.about(ErrorRef::Operator(op.to_owned())))?;
         let l = coerce(self, l, &lt, &res.args[0], CoercionContext::Explicit)?;
         let r = coerce(self, r, &rt, &res.args[1], CoercionContext::Explicit)?;
-        Ok((fold(Expr::Call { func: res.func, args: vec![l, r] }), res.ret))
+        let order = Linguistic::of(collation, &res.args[0]).filter(|_| orders(op));
+        let args = vec![collation::keyed(l, order), collation::keyed(r, order)];
+        Ok((fold(Expr::Call { func: res.func, args }), res.ret))
     }
 
     fn bind_row_compare(&self, op: &str, l: &[ir::Expr], r: &[ir::Expr], ctx: &Ctx) -> SqlResult<Bound> {
@@ -1070,10 +1078,10 @@ impl Binder<'_> {
 
     fn bind_any_all(&self, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
         let Some(cmp) = comparison(op) else { return self.bind_any_all_operator(left, op, right, all, ctx) };
-        let (l, lt) = self.bind_expr(left, ctx)?;
+        let ((l, lt), lc) = self.bind_with_collation(left, ctx)?;
         match right {
             ir::AnyAllRight::Array(arr) => {
-                let (a, at) = self.bind_expr(arr, ctx)?;
+                let ((a, at), ac) = self.bind_with_collation(arr, ctx)?;
                 // `x = ANY(int2vector)` treats the vector as its element array.
                 let (a, at) = match at {
                     Type::Int2Vector | Type::OidVector => {
@@ -1100,15 +1108,20 @@ impl Binder<'_> {
                 };
                 let t = funcs::comparison_type(&lt, &elem).ok_or_else(|| funcs::no_operator(op, Some(&lt), &elem))?;
                 let cmp = funcs::comparison_for(op, &t).unwrap_or(cmp);
-                let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
-                let a = coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?;
+                let order = Linguistic::of(lc.merge(ac), &t).filter(|_| orders(op));
+                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
+                let a = collation::keyed(coerce(self, a, &at, &Type::array_of(t), CoercionContext::Implicit)?, order);
                 Ok((Expr::AnyAll { left: Box::new(l), array: Box::new(a), cmp, all }, Type::Bool))
             }
             ir::AnyAllRight::Subquery(q) => {
                 let (plan, ct, correlated) = self.bind_subquery_column(q, ctx)?;
                 let t = funcs::comparison_type(&lt, &ct).ok_or_else(|| funcs::no_operator(op, Some(&lt), &ct))?;
-                let l = coerce(self, l, &lt, &t, CoercionContext::Implicit)?;
-                let plan = cast_plan_column(plan, &ct, &t);
+                let order = Linguistic::of(lc.merge(self.collation.get()), &t).filter(|_| orders(op));
+                let l = collation::keyed(coerce(self, l, &lt, &t, CoercionContext::Implicit)?, order);
+                let mut plan = cast_plan_column(plan, &ct, &t);
+                if let Some(order) = order {
+                    plan = crate::plan::Rel::Project { input: Box::new(plan), exprs: vec![order.wrap(Expr::Col(0))] };
+                }
                 Ok((
                     Expr::Subquery {
                         id: self.fresh_id(),
@@ -1370,6 +1383,16 @@ impl Binder<'_> {
                     bound.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
                 let e = match name {
                     "coalesce" => Expr::Coalesce(args),
+                    _ if let Some(order) = Linguistic::of(self.collation.get(), &t) => {
+                        // Each argument is followed by the key it is compared by.
+                        let args = args.into_iter().flat_map(|a| [a.clone(), order.wrap(a)]).collect();
+                        let func = if name == "greatest" {
+                            funcs::lenient("greatest", funcs::misc::greatest_by_key)
+                        } else {
+                            funcs::lenient("least", funcs::misc::least_by_key)
+                        };
+                        Expr::Call { func, args }
+                    }
                     "greatest" => Expr::MinMax { args, greatest: true },
                     _ => Expr::MinMax { args, greatest: false },
                 };
@@ -1431,6 +1454,13 @@ impl Binder<'_> {
             .zip(&res.args)
             .map(|((e, et), target)| coerce(self, e, &et, target, CoercionContext::Explicit))
             .collect::<SqlResult<Vec<_>>>()?;
+        if name == "array_sort"
+            && let Some(order) = Linguistic::of(self.collation.get(), &res.ret)
+        {
+            let key = order.wrap(args[0].clone());
+            args.insert(1, key);
+            return Ok((Expr::Call { func: funcs::strict("array_sort", funcs::array::array_sort_by_key), args }, res.ret));
+        }
         if let Some(fields) = funcs::catalog::record_fields(res.func.name) {
             let oid = pgmem_types::usertype::bless(fields.into_iter().map(|(n, ty)| record_field(n, ty)).collect());
             args.push(Expr::Const(Value::Oid(oid)));
@@ -1553,6 +1583,7 @@ impl Binder<'_> {
             ));
         }
         let bound = self.bind_agg_args(f, ctx)?;
+        let collation = self.collation.get();
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
         let expected_args = match kind {
             AggKind::CountStar => 0,
@@ -1579,19 +1610,24 @@ impl Binder<'_> {
             return Err(funcs::no_function(name, &types));
         }
         let (targets, ret) = aggregate_types(kind, name, &types)?;
-        let args = bound
+        let mut args = bound
             .into_iter()
             .zip(&targets)
             .map(|((e, et), t)| coerce(self, e, &et, t, CoercionContext::Implicit))
             .collect::<SqlResult<Vec<_>>>()?;
+        if matches!(kind, AggKind::Min | AggKind::Max)
+            && let Some(order) = Linguistic::of(collation, &targets[0])
+        {
+            args.push(order.wrap(args[0].clone()));
+        }
         let inner = ctx.with_clause(Clause::Other);
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let order_by = f
             .order_by
             .iter()
             .map(|o| {
-                let (e, _) = self.apart(|| self.bind_expr(&o.expr, &inner))?;
-                Ok(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) })
+                let expr = self.apart(|| self.bind_sort_expr(&o.expr, &inner))?;
+                Ok(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) })
             })
             .collect::<SqlResult<Vec<_>>>()?;
         Ok(AggCall {
@@ -1604,6 +1640,12 @@ impl Binder<'_> {
             ty: ret,
             levels_up: 0,
         })
+    }
+
+    /// An expression to sort by, as a value in the order of its collation.
+    pub(super) fn bind_sort_expr(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Expr> {
+        let ((e, t), collation) = self.bind_with_collation(e, ctx)?;
+        Ok(collation::keyed(e, Linguistic::of(collation, &t)))
     }
 
     /// `percentile_cont(fraction) WITHIN GROUP (ORDER BY x)` and friends: the sorted input
@@ -1620,6 +1662,7 @@ impl Binder<'_> {
         let inner = ctx.with_clause(Clause::Other);
         let direct = f.args.iter().map(|a| self.bind_expr(a, &inner)).collect::<SqlResult<Vec<_>>>()?;
         let sorted = f.within_group.iter().map(|o| self.bind_expr(&o.expr, &inner)).collect::<SqlResult<Vec<_>>>()?;
+        let collation = self.last_collation.get();
         let mut types: Vec<Type> = direct.iter().map(|(_, t)| t.clone()).collect();
         types.extend(sorted.iter().map(|(_, t)| t.clone()));
         let err = || funcs::no_function(name, &types);
@@ -1654,31 +1697,34 @@ impl Binder<'_> {
         }
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let o = &f.within_group[0];
-        let order_by = vec![SortKey { expr: args[0].clone(), desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }];
+        let key = collation::keyed(args[0].clone(), Linguistic::of(collation, &sort_target));
+        let order_by = vec![SortKey { expr: key, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }];
         Ok(AggCall { kind, args, distinct: false, filter, order_by, arg_ty: sort_target, ty, levels_up: 0 })
     }
 
     /// `rank(args) WITHIN GROUP (ORDER BY cols)` and the other hypothetical-set aggregates.
     fn bind_hypothetical(&self, name: &str, kind: AggKind, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
         let inner = ctx.with_clause(Clause::Other);
-        let direct = f.args.iter().map(|a| self.bind_expr(a, &inner)).collect::<SqlResult<Vec<_>>>()?;
-        let sorted = f.within_group.iter().map(|o| self.bind_expr(&o.expr, &inner)).collect::<SqlResult<Vec<_>>>()?;
+        let direct = f.args.iter().map(|a| self.bind_with_collation(a, &inner)).collect::<SqlResult<Vec<_>>>()?;
+        let sorted = f.within_group.iter().map(|o| self.bind_with_collation(&o.expr, &inner)).collect::<SqlResult<Vec<_>>>()?;
         if direct.len() != sorted.len() {
-            let types: Vec<Type> = direct.iter().chain(&sorted).map(|(_, t)| t.clone()).collect();
+            let types: Vec<Type> = direct.iter().chain(&sorted).map(|((_, t), _)| t.clone()).collect();
             return Err(funcs::no_function(name, &types));
         }
         let mut args = Vec::new();
         let mut order_by = Vec::new();
         let mut targets = Vec::new();
-        for ((d, dt), ((e, et), o)) in direct.iter().zip(sorted.into_iter().zip(&f.within_group)) {
+        for (((d, dt), dc), (((e, et), ec), o)) in direct.iter().zip(sorted.into_iter().zip(&f.within_group)) {
             let t = common_of(&[dt.clone(), et.clone()], "WITHIN GROUP")?;
-            let e = coerce(self, e, &et, &t, CoercionContext::Implicit)?;
+            // The arguments are only compared, with each other and by the sort.
+            let order = Linguistic::of(dc.merge(ec), &t);
+            let e = collation::keyed(coerce(self, e, &et, &t, CoercionContext::Implicit)?, order);
             order_by.push(SortKey { expr: e.clone(), desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
             args.push(e);
-            targets.push((d.clone(), dt.clone(), t));
+            targets.push((d.clone(), dt.clone(), t, order));
         }
-        for (d, dt, t) in targets {
-            args.push(coerce(self, d, &dt, &t, CoercionContext::Implicit)?);
+        for (d, dt, t, order) in targets {
+            args.push(collation::keyed(coerce(self, d, &dt, &t, CoercionContext::Implicit)?, order));
         }
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let ty = if matches!(kind, AggKind::HypRank | AggKind::HypDenseRank) { Type::Int8 } else { Type::Float8 };
@@ -1742,7 +1788,7 @@ impl Binder<'_> {
             .iter()
             .map(|o| {
                 Ok(SortKey {
-                    expr: self.apart(|| self.bind_expr(&o.expr, &inner))?.0,
+                    expr: self.apart(|| self.bind_sort_expr(&o.expr, &inner))?,
                     desc: o.desc,
                     nulls_first: o.nulls_first.unwrap_or(o.desc),
                 })
@@ -2142,6 +2188,11 @@ fn field_of(e: Expr, idx: usize) -> Expr {
 }
 
 /// Wraps a single-column plan in a cast when its column type differs from `to`.
+/// Whether the operator orders its operands (`=` and `<>` do not depend on a collation).
+fn orders(op: &str) -> bool {
+    matches!(op, "<" | "<=" | ">" | ">=")
+}
+
 fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::plan::Rel {
     if from == to {
         return plan;

@@ -36,6 +36,9 @@ blowfish = { version = "0.10", default-features = false, features = ["bcrypt"] }
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 postgres = { version = "0.19", default-features = false, features = ["with-jiff-1", "with-serde_json-1", "with-uuid-1"] }
+# Text order under COLLATE: only pgmem-exec's `collation.rs` uses these.
+icu_collator = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "2.4", default-features = false }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-fat"] }
 
 [workspace.lints.rust]

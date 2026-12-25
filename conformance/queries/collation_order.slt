@@ -1,0 +1,697 @@
+# Text compares and sorts by its linguistic collation (#298).
+
+statement ok
+CREATE TABLE co (id int PRIMARY KEY, s text, u text COLLATE unicode, c text COLLATE "C", b char(4), n int)
+
+statement ok
+INSERT INTO co SELECT i, w, w, w, w, i % 2 FROM unnest(ARRAY['b', 'B', 'a', 'A', 'é', 'e', 'f', 'a b', 'ab', NULL]) WITH ORDINALITY AS x (w, i)
+
+# ORDER BY
+
+query
+SELECT s FROM co ORDER BY s
+----
+s:text
+A
+B
+a
+a b
+ab
+b
+e
+f
+é
+NULL
+
+query
+SELECT s FROM co ORDER BY s COLLATE unicode
+----
+s:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT s FROM co ORDER BY s COLLATE unicode DESC NULLS LAST
+----
+s:text
+f
+é
+e
+B
+b
+ab
+a b
+A
+a
+NULL
+
+query
+SELECT s FROM co WHERE s ~ '^[a-zA-Z]$' ORDER BY s COLLATE "en_US"
+----
+s:text
+a
+A
+b
+B
+e
+f
+
+query
+SELECT s FROM co ORDER BY s COLLATE "en-x-icu"
+----
+s:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT w FROM (VALUES ('z'), ('ö'), ('o'), ('p')) v (w) ORDER BY w COLLATE "de-x-icu"
+----
+w:text
+o
+ö
+p
+z
+
+query
+SELECT w FROM (VALUES ('z'), ('ö'), ('o'), ('p')) v (w) ORDER BY w COLLATE "sv-x-icu"
+----
+w:text
+o
+p
+z
+ö
+
+query
+SELECT u FROM co ORDER BY u
+----
+u:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT u FROM co ORDER BY 1 LIMIT 3
+----
+u:text
+a
+A
+a b
+
+query
+SELECT u AS x FROM co ORDER BY x
+----
+x:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT u FROM co ORDER BY u COLLATE "C"
+----
+u:text
+A
+B
+a
+a b
+ab
+b
+e
+f
+é
+NULL
+
+query
+SELECT c FROM co ORDER BY c
+----
+c:text
+A
+B
+a
+a b
+ab
+b
+e
+f
+é
+NULL
+
+query
+SELECT b FROM co ORDER BY b COLLATE unicode, id
+----
+b:bpchar
+a   
+A   
+a b 
+ab  
+b   
+B   
+e   
+é   
+f   
+NULL
+
+query
+SELECT u || 'x' AS k FROM co ORDER BY u || 'x'
+----
+k:text
+a bx
+abx
+ax
+Ax
+bx
+Bx
+ex
+éx
+fx
+NULL
+
+query
+SELECT s COLLATE unicode AS k FROM co ORDER BY k
+----
+k:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT id FROM co ORDER BY n, u
+----
+id:int4
+4
+8
+2
+6
+10
+3
+9
+1
+5
+7
+
+query
+SELECT u FROM co UNION SELECT 'Aa' ORDER BY 1
+----
+u:text
+a
+A
+a b
+Aa
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT u FROM co UNION ALL SELECT 'Aa' ORDER BY u
+----
+u:text
+a
+A
+a b
+Aa
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT w FROM (SELECT u AS w FROM co) q ORDER BY w
+----
+w:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+WITH q AS (SELECT u AS w FROM co) SELECT w FROM q ORDER BY w
+----
+w:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT ARRAY[s, 'x'] AS k FROM co WHERE s IS NOT NULL ORDER BY ARRAY[s, 'x'] COLLATE unicode
+----
+k:_text
+{a,x}
+{A,x}
+{"a b",x}
+{ab,x}
+{b,x}
+{B,x}
+{e,x}
+{é,x}
+{f,x}
+
+# DISTINCT and GROUP BY
+
+query
+SELECT DISTINCT u FROM co ORDER BY u
+----
+u:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+query
+SELECT DISTINCT s COLLATE unicode AS k FROM co ORDER BY s COLLATE unicode
+----
+k:text
+a
+A
+a b
+ab
+b
+B
+e
+é
+f
+NULL
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT s FROM co ORDER BY s COLLATE unicode
+
+query
+SELECT DISTINCT ON (u) u, id FROM co ORDER BY u, id
+----
+u:text | id:int4
+a | 3
+A | 4
+a b | 8
+ab | 9
+b | 1
+B | 2
+e | 6
+é | 5
+f | 7
+NULL | 10
+
+query
+SELECT u, count(*) FROM co GROUP BY u ORDER BY u
+----
+u:text | count:int8
+a | 1
+A | 1
+a b | 1
+ab | 1
+b | 1
+B | 1
+e | 1
+é | 1
+f | 1
+NULL | 1
+
+query
+SELECT u FROM co GROUP BY u ORDER BY max(u) DESC NULLS LAST
+----
+u:text
+f
+é
+e
+B
+b
+ab
+a b
+A
+a
+NULL
+
+query
+SELECT s FROM co ORDER BY s COLLATE unicode FETCH FIRST 3 ROWS WITH TIES
+----
+s:text
+a
+A
+a b
+
+# Comparison operators
+
+query
+SELECT 'a' < 'B' AS plain, 'a' < 'B' COLLATE unicode AS uni, 'a' COLLATE unicode < 'B' AS uni2, 'a' COLLATE "C" < 'B' AS c, 'a' < 'B' COLLATE "en_US" AS en
+----
+plain:bool | uni:bool | uni2:bool | c:bool | en:bool
+f | t | t | f | t
+
+query
+SELECT 'a' = 'A' COLLATE unicode AS eq, 'a' <> 'A' COLLATE unicode AS ne, 'a' <= 'A' COLLATE unicode AS le, 'a' >= 'A' COLLATE unicode AS ge, 'a' > 'A' COLLATE unicode AS gt
+----
+eq:bool | ne:bool | le:bool | ge:bool | gt:bool
+f | t | t | f | f
+
+query
+SELECT u FROM co WHERE u < 'b' ORDER BY id
+----
+u:text
+a
+A
+a b
+ab
+
+query
+SELECT c FROM co WHERE c < 'b' ORDER BY id
+----
+c:text
+B
+a
+A
+a b
+ab
+
+query
+SELECT u FROM co WHERE u BETWEEN 'a' AND 'b' ORDER BY id
+----
+u:text
+b
+a
+A
+a b
+ab
+
+query
+SELECT u FROM co WHERE u BETWEEN SYMMETRIC 'b' AND 'a' ORDER BY id
+----
+u:text
+b
+a
+A
+a b
+ab
+
+query
+SELECT u FROM co WHERE u NOT BETWEEN 'a' AND 'b' ORDER BY id
+----
+u:text
+B
+é
+e
+f
+
+query
+SELECT u FROM co WHERE (n, u) < (1, 'b') ORDER BY id
+----
+u:text
+B
+a
+A
+e
+a b
+ab
+NULL
+
+query
+SELECT b FROM co WHERE b COLLATE unicode <= 'a ' ORDER BY id
+----
+b:bpchar
+a   
+
+query
+SELECT 'B' > ALL (ARRAY['a', 'b'] COLLATE unicode) AS a, 'B' > ANY (ARRAY['a', 'c'] COLLATE unicode) AS b, 'B' > ANY (ARRAY['a', NULL]) AS c, 'B' COLLATE unicode > ANY (ARRAY['c', NULL]) AS d
+----
+a:bool | b:bool | c:bool | d:bool
+t | t | NULL | NULL
+
+query
+SELECT 'B' > ALL (SELECT u FROM co WHERE u IN ('a', 'b')) AS a, 'B' > ANY (SELECT u FROM co WHERE u = 'a') AS b, 'B' > ANY (SELECT s FROM co WHERE s = 'a') AS c
+----
+a:bool | b:bool | c:bool
+t | t | f
+
+query
+SELECT ARRAY['a', 'c'] < ARRAY['B'] COLLATE unicode AS a, ARRAY['a', 'c'] < ARRAY['B'] AS b
+----
+a:bool | b:bool
+t | f
+
+query
+SELECT x.u, y.u FROM co x JOIN co y ON x.u < y.u AND y.u <= 'ab' ORDER BY x.u, y.u
+----
+u:text | u:text
+a | A
+a | a b
+a | ab
+A | a b
+A | ab
+a b | ab
+
+query
+SELECT CASE WHEN 'a' < u THEN 'after' ELSE 'not after' END AS k, u FROM co ORDER BY id
+----
+k:text | u:text
+after | b
+after | B
+not after | a
+after | A
+after | é
+after | e
+after | f
+after | a b
+after | ab
+not after | NULL
+
+# Functions and aggregates
+
+query
+SELECT greatest('a', 'B') AS g, greatest('a', 'B' COLLATE unicode) AS gu, least('a', NULL, 'B') AS l, least('a' COLLATE unicode, NULL, 'B') AS lu, greatest(NULL, NULL COLLATE unicode) AS z
+----
+g:text | gu:text | l:text | lu:text | z:text
+a | B | B | a | NULL
+
+query
+SELECT min(s), max(s), min(u), max(u), min(c), max(c), min(s COLLATE unicode) AS m FROM co
+----
+min:text | max:text | min:text | max:text | min:text | max:text | m:text
+A | é | a | f | A | é | a
+
+query
+SELECT n, min(u), max(u) FROM co GROUP BY n ORDER BY n
+----
+n:int4 | min:text | max:text
+0 | A | e
+1 | a | f
+
+query
+SELECT string_agg(s, ',' ORDER BY s) AS a, string_agg(s, ',' ORDER BY s COLLATE unicode) AS b, array_agg(u ORDER BY u DESC) AS c FROM co
+----
+a:text | b:text | c:_text
+A,B,a,a b,ab,b,e,f,é | a,A,a b,ab,b,B,e,é,f | {NULL,f,é,e,B,b,ab,"a b",A,a}
+
+query
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY s) AS a, percentile_disc(0.5) WITHIN GROUP (ORDER BY u) AS b FROM co
+----
+a:text | b:text
+ab | b
+
+query
+SELECT rank('b') WITHIN GROUP (ORDER BY s) AS a, rank('b') WITHIN GROUP (ORDER BY u) AS b, cume_dist('b') WITHIN GROUP (ORDER BY u) AS c FROM co
+----
+a:int8 | b:int8 | c:float8
+6 | 5 | 0.5454545454545454
+
+query
+SELECT array_sort(ARRAY['b', 'A', 'a', NULL, 'B']) AS a, array_sort(ARRAY['b', 'A', 'a', NULL, 'B'] COLLATE unicode) AS b, array_sort(ARRAY['b', 'A', 'a', NULL, 'B'] COLLATE unicode, true) AS c, array_sort(ARRAY['b', NULL, 'B'] COLLATE unicode, true, false) AS d
+----
+a:_text | b:_text | c:_text | d:_text
+{A,B,a,b,NULL} | {a,A,b,B,NULL} | {NULL,B,b,A,a} | {B,b,NULL}
+
+# Window functions
+
+query
+SELECT u, rank() OVER (ORDER BY u) AS r, lag(u) OVER (ORDER BY u) AS l, max(u) OVER (ORDER BY id) AS m FROM co ORDER BY id
+----
+u:text | r:int8 | l:text | m:text
+b | 5 | ab | b
+B | 6 | b | B
+a | 1 | NULL | B
+A | 2 | a | B
+é | 8 | e | é
+e | 7 | B | é
+f | 9 | é | f
+a b | 3 | A | f
+ab | 4 | a b | f
+NULL | 10 | f | f
+
+query
+SELECT s, row_number() OVER w AS r, first_value(s) OVER w AS f FROM co WINDOW w AS (PARTITION BY n ORDER BY s COLLATE unicode) ORDER BY id
+----
+s:text | r:int8 | f:text
+b | 3 | a
+B | 3 | A
+a | 1 | a
+A | 1 | A
+é | 4 | a
+e | 4 | A
+f | 5 | a
+a b | 2 | A
+ab | 2 | a
+NULL | 5 | A
+
+# Constraints, domains, views and functions
+
+statement ok
+CREATE TABLE co_check (s text COLLATE unicode CHECK (s < 'c'))
+
+statement ok
+INSERT INTO co_check VALUES ('B'), ('b')
+
+statement error 23514 new row for relation "co_check" violates check constraint "co_check_s_check"
+INSERT INTO co_check VALUES ('D')
+
+statement ok
+CREATE DOMAIN co_dom AS text COLLATE unicode
+
+query
+SELECT w::co_dom AS k FROM (VALUES ('b'), ('A'), ('a'), ('B')) v (w) ORDER BY w::co_dom
+----
+k:text
+a
+A
+b
+B
+
+statement ok
+CREATE VIEW co_view AS SELECT s FROM co WHERE s < 'b' COLLATE unicode
+
+query
+SELECT s FROM co_view ORDER BY s
+----
+s:text
+A
+a
+a b
+ab
+
+statement ok
+CREATE TYPE co_type AS (t text COLLATE unicode)
+
+query
+SELECT (ROW(w)::co_type).t AS k FROM (VALUES ('b'), ('A'), ('a'), ('B')) v (w) ORDER BY (ROW(w)::co_type).t
+----
+k:text
+a
+A
+b
+B
+
+# Uniqueness stays exact
+
+statement ok
+CREATE UNIQUE INDEX ON co (u)
+
+statement ok
+INSERT INTO co (id, u) VALUES (20, 'E')
+
+statement error 23505 duplicate key value violates unique constraint "co_u_idx"
+INSERT INTO co (id, u) VALUES (21, 'E')
+
+query
+SELECT id FROM co WHERE u = 'E'
+----
+id:int4
+20
+
+# Range partitions
+
+statement ok
+CREATE TABLE co_part (k text COLLATE unicode) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE co_part_1 PARTITION OF co_part FOR VALUES FROM ('a') TO ('B')
+
+statement ok
+CREATE TABLE co_part_2 PARTITION OF co_part FOR VALUES FROM ('B') TO ('z')
+
+statement error 42P17 partition "co_part_3" would overlap partition "co_part_1"
+CREATE TABLE co_part_3 PARTITION OF co_part FOR VALUES FROM ('A') TO ('b')
+
+statement error 42P17 empty range bound specified for partition "co_part_4"
+CREATE TABLE co_part_4 PARTITION OF co_part FOR VALUES FROM ('Zb') TO ('za')
+
+statement ok
+INSERT INTO co_part VALUES ('a'), ('A'), ('b'), ('B'), ('c'), ('Y')
+
+query
+SELECT tableoid::regclass AS t, k FROM co_part ORDER BY k
+----
+t:regclass | k:text
+co_part_1 | a
+co_part_1 | A
+co_part_1 | b
+co_part_2 | B
+co_part_2 | c
+co_part_2 | Y
+
+query
+SELECT k FROM co_part WHERE k < 'B' ORDER BY k
+----
+k:text
+a
+A
+b
+
+statement error 23514 no partition of relation "co_part" found for row
+INSERT INTO co_part VALUES ('Zb')

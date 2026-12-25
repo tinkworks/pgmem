@@ -3,8 +3,10 @@
 //! DML on partitioned tables, which runs on their partitions (a partitioned table stores no
 //! rows itself).
 
+use crate::bind::collate::Collation;
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::CoercionContext;
+use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, MovedRow, Moves, StatementState, eval};
 use crate::plan::Row;
 use crate::session::{QueryResult, SessionEnv};
@@ -90,6 +92,60 @@ pub(crate) fn key_types(b: &Binder, table: &TableDef, key: &PartitionKey) -> Sql
             PartitionKeyPart::Expr(e) => bind_key_expr(b, table, e).map(|(_, t)| t),
         })
         .collect()
+}
+
+/// The linguistic collation of each part of a partition key (`partcollation`), which its bounds
+/// are ordered by.
+pub(crate) struct KeyOrder(Vec<Option<Linguistic>>);
+
+impl KeyOrder {
+    pub(crate) fn of(b: &Binder, table: &TableDef, key: &PartitionKey) -> SqlResult<KeyOrder> {
+        if key.strategy == PartitionStrategy::Hash {
+            return Ok(KeyOrder(Vec::new()));
+        }
+        let part = |p: &PartitionKeyPart| {
+            let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
+            Ok(match p {
+                PartitionKeyPart::Column(slot) => {
+                    let c = &level.scope.cols[*slot];
+                    Linguistic::of(Collation::of_column(c.collation, &c.ty), &c.ty)
+                }
+                PartitionKeyPart::Expr(e) => {
+                    let ((_, ty), collation) = b.bind_with_collation(e, &Ctx::new(&level))?;
+                    Linguistic::of(collation, &ty)
+                }
+            })
+        };
+        Ok(KeyOrder(key.parts.iter().map(part).collect::<SqlResult<_>>()?))
+    }
+
+    /// The value of key part `i` as it compares.
+    pub(crate) fn value(&self, i: usize, v: &Value) -> Value {
+        self.0.get(i).copied().flatten().map_or_else(|| v.clone(), |c| c.key(v))
+    }
+
+    fn side(&self, bound: &[RangeDatum]) -> Vec<RangeDatum> {
+        let datum = |(i, d): (usize, &RangeDatum)| match d {
+            RangeDatum::Value(v) => RangeDatum::Value(self.value(i, v)),
+            other => other.clone(),
+        };
+        bound.iter().enumerate().map(datum).collect()
+    }
+
+    pub(crate) fn cmp_bounds(&self, a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+        if self.0.iter().all(Option::is_none) { cmp_bounds(a, b) } else { cmp_bounds(&self.side(a), &self.side(b)) }
+    }
+
+    /// Whether a non-default bound accepts key values.
+    fn accepts(&self, bound: &PartitionBound, values: &[Value]) -> bool {
+        match bound {
+            PartitionBound::Range { from, to } if self.0.iter().any(Option::is_some) => {
+                let bound = PartitionBound::Range { from: self.side(from), to: self.side(to) };
+                accepts(&bound, &values.iter().enumerate().map(|(i, v)| self.value(i, v)).collect::<Vec<_>>())
+            }
+            bound => accepts(bound, values),
+        }
+    }
 }
 
 /// The partition key values of a row of `table` (its physical layout).
@@ -231,7 +287,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], types: &[Type], which: &
 }
 
 /// Compares two range bound tuples (`partition_rbound_cmp`, without the lower/upper tie-break).
-pub(crate) fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
     let rank = |d: &RangeDatum| match d {
         RangeDatum::MinValue => 0,
         RangeDatum::Value(_) => 1,
@@ -303,7 +359,7 @@ pub(crate) fn bind_bound(
             }
             let from = range_side(b, from, &types, "FROM", ectx)?;
             let to = range_side(b, to, &types, "TO", ectx)?;
-            if cmp_bounds(&from, &to) != Ordering::Less {
+            if KeyOrder::of(b, parent, key)?.cmp_bounds(&from, &to) != Ordering::Less {
                 let side = |ds: &[RangeDatum]| ds.iter().enumerate().map(|(i, d)| datum_text(d, &types[i])).collect::<Vec<_>>().join(", ");
                 return Err(bad_definition(format!("empty range bound specified for partition \"{name}\"")).with_detail(format!(
                     "Specified lower bound ({}) is greater than or equal to upper bound ({}).",
@@ -339,7 +395,15 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Rejects a bound that overlaps a sibling's (`check_new_partition_bound`).
-pub(crate) fn check_overlap(catalog: &Catalog, parent: &TableDef, bound: &PartitionBound, name: &str) -> SqlResult<()> {
+pub(crate) fn check_overlap(
+    b: &Binder,
+    catalog: &Catalog,
+    parent: &TableDef,
+    key: &PartitionKey,
+    bound: &PartitionBound,
+    name: &str,
+) -> SqlResult<()> {
+    let order = KeyOrder::of(b, parent, key)?;
     let overlap = |other: &str| bad_definition(format!("partition \"{name}\" would overlap partition \"{other}\""));
     for (sibling, of) in catalog.partitions(parent.oid) {
         match (bound, &of.bound) {
@@ -350,7 +414,7 @@ pub(crate) fn check_overlap(catalog: &Catalog, parent: &TableDef, bound: &Partit
                 return Err(overlap(&sibling.name));
             }
             (PartitionBound::Range { from, to }, PartitionBound::Range { from: of_from, to: of_to })
-                if cmp_bounds(from, of_to) == Ordering::Less && cmp_bounds(of_from, to) == Ordering::Less =>
+                if order.cmp_bounds(from, of_to) == Ordering::Less && order.cmp_bounds(of_from, to) == Ordering::Less =>
             {
                 return Err(overlap(&sibling.name));
             }
@@ -508,8 +572,9 @@ fn choose_partition(catalog: &Catalog, b: &Binder, parent: &TableDef, row: &Row,
         return Err(SqlError::internal("routing into a table that is not partitioned"));
     };
     let values = key_values(b, parent, key, row, ectx)?;
+    let order = KeyOrder::of(b, parent, key)?;
     let parts = catalog.partitions(parent.oid);
-    if let Some((t, _)) = parts.iter().find(|(_, of)| accepts(&of.bound, &values)) {
+    if let Some((t, _)) = parts.iter().find(|(_, of)| order.accepts(&of.bound, &values)) {
         return Ok(Arc::clone(t));
     }
     if let Some((t, _)) = parts.iter().find(|(_, of)| of.bound == PartitionBound::Default) {
@@ -541,11 +606,12 @@ pub(crate) fn satisfies_constraint(catalog: &Catalog, table: &TableDef, row: &Ro
         let Some(key) = catalog.partition_key(parent.oid) else { return Ok(true) };
         let prow = remap(&row, &table, parent);
         let values = key_values(&b, parent, key, &prow, ectx)?;
+        let order = KeyOrder::of(&b, parent, key)?;
         let ok = match &of.bound {
             PartitionBound::Default => {
-                !catalog.partitions(parent.oid).iter().any(|(t, o)| t.oid != table.oid && accepts(&o.bound, &values))
+                !catalog.partitions(parent.oid).iter().any(|(t, o)| t.oid != table.oid && order.accepts(&o.bound, &values))
             }
-            bound => accepts(bound, &values),
+            bound => order.accepts(bound, &values),
         };
         if !ok {
             return Ok(false);
@@ -611,9 +677,10 @@ fn check_default_rows(txn: &Txn, parent: &TableDef, bound: &PartitionBound, ectx
     };
     let Some(key) = catalog.partition_key(parent.oid) else { return Ok(()) };
     let b = Binder::new(catalog, &[]);
+    let order = KeyOrder::of(&b, parent, key)?;
     for row in table_rows(txn, &default) {
         let values = key_values(&b, parent, key, &remap(&row, &default, parent), ectx)?;
-        if accepts(bound, &values) {
+        if order.accepts(bound, &values) {
             return Err(SqlError::new(
                 code::CHECK_VIOLATION,
                 format!("updated partition constraint for default partition \"{}\" would be violated by some row", default.name),
@@ -734,7 +801,7 @@ pub(crate) fn create_partition(
     let bound = {
         let ectx = EvalCtx::new(txn, &[], env, state);
         let bound = bind_bound(&b, &parent, &key, spec, &name, &ectx)?;
-        check_overlap(&catalog, &parent, &bound, &name)?;
+        check_overlap(&b, &catalog, &parent, &key, &bound, &name)?;
         check_default_rows(txn, &parent, &bound, &ectx)?;
         bound
     };
@@ -1022,7 +1089,7 @@ pub(crate) fn attach(
     let bound = {
         let ectx = EvalCtx::new(txn, &[], env, state);
         let bound = bind_bound(&b, &parent, &key, spec, &part.name, &ectx)?;
-        check_overlap(&catalog, &parent, &bound, &part.name)?;
+        check_overlap(&b, &catalog, &parent, &key, &bound, &part.name)?;
         check_default_rows(txn, &parent, &bound, &ectx)?;
         bound
     };

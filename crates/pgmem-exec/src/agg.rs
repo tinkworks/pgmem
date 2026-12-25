@@ -25,7 +25,8 @@ pub enum Accumulator {
         sum: Interval,
         n: i64,
     },
-    MinMax(Option<Value>),
+    /// The best value and what it is compared by (the second argument when there is one).
+    MinMax(Option<(Value, Value)>),
     Bool(Option<bool>),
     StringAgg(Option<String>),
     Values(Vec<Value>),
@@ -116,15 +117,16 @@ impl Accumulator {
             }
             Accumulator::MinMax(best) => {
                 if !first.is_null() {
+                    let key = args.get(1).cloned().unwrap_or_else(|| first.clone());
                     let replace = match best {
                         None => true,
-                        Some(b) => {
-                            let o = compare_values(&first, b)?;
+                        Some((_, b)) => {
+                            let o = compare_values(&key, b)?;
                             if call.kind == AggKind::Max { o.is_gt() } else { o.is_lt() }
                         }
                     };
                     if replace {
-                        *best = Some(first);
+                        *best = Some((first, key));
                     }
                 }
             }
@@ -240,7 +242,7 @@ impl Accumulator {
                 #[allow(clippy::cast_precision_loss)]
                 if call.kind == AggKind::Avg { Value::Interval(sum.mul_f64(1.0 / *n as f64)?) } else { Value::Interval(*sum) }
             }
-            Accumulator::MinMax(v) => v.clone().unwrap_or(Value::Null),
+            Accumulator::MinMax(v) => v.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Accumulator::Bool(v) => v.map_or(Value::Null, Value::Bool),
             Accumulator::StringAgg(v) => v.clone().map_or(Value::Null, Value::Text),
             Accumulator::Values(items) => {

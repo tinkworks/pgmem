@@ -716,3 +716,28 @@ fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
     }
     Ok(Value::Text(String::new()))
 }
+
+/// GREATEST of (value, comparison key) pairs, ignoring NULLs.
+pub(crate) fn greatest_by_key(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_by_key(args, std::cmp::Ordering::Greater)
+}
+
+/// LEAST of (value, comparison key) pairs, ignoring NULLs.
+pub(crate) fn least_by_key(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_by_key(args, std::cmp::Ordering::Less)
+}
+
+fn best_by_key(args: &[Value], wanted: std::cmp::Ordering) -> SqlResult<Value> {
+    let mut best: Option<(&Value, &Value)> = None;
+    for [v, key] in args.as_chunks::<2>().0 {
+        let better = match best {
+            _ if v.is_null() => false,
+            None => true,
+            Some((_, b)) => pgmem_types::compare_values(key, b)? == wanted,
+        };
+        if better {
+            best = Some((v, key));
+        }
+    }
+    Ok(best.map_or(Value::Null, |(v, _)| v.clone()))
+}

@@ -1,6 +1,5 @@
 //! Which collation an expression has (Postgres' `parse_collate.c`): derived from its parts while
-//! it is bound, for `COLLATION FOR`. Comparison does not use it: text compares bytewise, as in a
-//! database with the `C.UTF-8` locale.
+//! it is bound, for `COLLATION FOR` and for comparison and sorting (`crate::collation`).
 
 use super::ddl::{COLLATIONS, DEFAULT_COLLATION, collatable, column_collation_oid, own_collation};
 use super::{Binder, ScopeCol, feature};
@@ -8,9 +7,6 @@ use crate::plan::{Expr, Func, OutCol};
 use pgmem_catalog::Oid;
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value};
-
-/// A `COLLATE` name pgmem accepts but does not list (`"en_US"`, `"de-x-icu"`).
-const UNLISTED: Oid = Oid::MAX;
 
 /// `CollateStrength` with its collation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,7 +81,9 @@ impl Binder<'_> {
         match e {
             ir::Expr::Collate { collation, .. } => {
                 let name = collation.strip_prefix("pg_catalog.").unwrap_or(collation);
-                Collation::Explicit(COLLATIONS.iter().find(|(n, _)| *n == name).map_or(UNLISTED, |(_, oid)| *oid))
+                Collation::Explicit(
+                    COLLATIONS.iter().find(|(n, _)| *n == name).map_or_else(|| crate::collation::unlisted_oid(name), |(_, oid)| *oid),
+                )
             }
             // A Var, a SubLink or a FieldSelect: the children do not count.
             ir::Expr::Column(_) | ir::Expr::Subquery(_) | ir::Expr::ArraySubquery(_) | ir::Expr::FieldAccess { .. } => {
@@ -139,7 +137,7 @@ impl Binder<'_> {
         let supported = *ty == Type::Unknown || type_collation(ty) != 0;
         let name = match self.collation.get() {
             _ if !supported => Value::Text(ty.name()),
-            Collation::Explicit(UNLISTED) | Collation::Implicit(UNLISTED) => {
+            Collation::Explicit(oid) | Collation::Implicit(oid) if crate::collation::is_unlisted(oid) => {
                 return Err(feature("COLLATION FOR a collation that is not in pg_collation"));
             }
             Collation::Implicit(oid) | Collation::Explicit(oid) => Value::Text(crate::reg::collation_display(oid)),

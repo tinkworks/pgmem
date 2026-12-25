@@ -8,7 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
-- `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist; like the others, they do not change how text compares.
+- `COLLATE` changes how text compares and sorts (#298): with `unicode`, an ICU locale (`"de-x-icu"`) or a libc one (`"en_US"`), `a, A, b, B` is the order of `ORDER BY`, `<` and `BETWEEN`, `ANY` / `ALL`, `min` / `max`, `greatest` / `least`, `array_sort`, ordered and ordered-set aggregates, window functions and range partition bounds. The collation comes from the clause, the column or the domain. Without one, text still compares bytewise, as in a `C.UTF-8` database. ICU collations sort as in PostgreSQL; libc ones may place strings with several punctuation characters differently.
+- `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
@@ -21,6 +22,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `SELECT DISTINCT a ... ORDER BY a COLLATE "x"` fails with `42P10`, as in PostgreSQL, unless the select list has the same `COLLATE` (#298).
 - Type modifiers and defaults (#298):
   - The type modifier of an array applies to its elements: `'{1.234}'` stored in a `numeric(10,2)[]` column or domain becomes `{1.23}`, and a string too long for `varchar(3)[]` fails with `22001`. `json_populate_record` and `json_to_record` refuse such a string for a plain `varchar(3)` too, instead of cutting it. Casts, `ALTER COLUMN TYPE`, element assignment and `json_populate_record` follow it too. `pg_attribute.atttypmod` and `format_type` show the modifier; it was -1.
   - `format_type` prints the length of `bit(n)` and `bit varying(n)`, and deparsed casts keep the precision of date and time types.

@@ -290,11 +290,15 @@ and what comes next. Updated with every PR.
 - Functions that build arrays from bounded ones (`||`,
   slices, element assignment) return lower bound 1. Unicode
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an
-  array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
-  database collation does; column collations are recorded and reported but do not change
-  comparison (so `COLLATE unicode` or `"en_US"` does not sort `a, A, b, B`, and conflicting
-  collations are no error), and CREATE TABLE AS does not carry them over. `pg_collation` lists
-  the collations built into PostgreSQL, not those of the machine's libc and ICU locales.
+  array known when the statement is bound.
+- Collations: text compares bytewise, which is what the corpus' `C.UTF-8` database collation does,
+  unless the expression has a linguistic collation (`unicode`, `"de-x-icu"`, `"en_US"`;
+  `pgmem-exec/src/collation.rs`). libc names use ICU's data with glibc's treatment of punctuation:
+  strings with several punctuation characters may sort differently. Composite and range values
+  compare their text bytewise, `upper` / `lower` ignore the collation, conflicting
+  collations are no error (the comparison is bytewise), and CREATE TABLE AS does not carry
+  collations over. `pg_collation` lists the collations built into PostgreSQL, not those of the
+  machine's libc and ICU locales, so a column cannot be declared with one of these.
 - Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
   modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every
@@ -322,6 +326,6 @@ Hill-climb, ordered by conformance records recovered per unit of work and by wha
 clients. Each item names the corpus area it moves (see CONFORMANCE.md for per-file rates).
 
 1. Known gaps above, by what real test suites hit first: BEFORE row triggers that write,
-   select-list user SRFs, collation-aware comparison, error CONTEXT and
+   select-list user SRFs, error CONTEXT and
    position fields (psql's `LINE n:` markers).
 2. What the pgjdbc suite leaves out: `CALL` with parameters and `INOUT` results, and `refcursor`.

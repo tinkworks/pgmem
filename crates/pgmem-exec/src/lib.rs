@@ -9,6 +9,7 @@ pub mod bind;
 pub mod cast;
 pub mod catalog_views;
 mod cluster;
+mod collation;
 mod column_drop;
 pub mod copy;
 pub mod ddl;

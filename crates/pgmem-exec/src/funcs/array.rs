@@ -613,11 +613,20 @@ fn array_reverse(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// `array_sort(a [, descending [, nulls_first]])` (Postgres 18), on the first dimension.
 fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let desc = a.get(1).and_then(Value::as_bool) == Some(true);
-    let nulls_first = a.get(2).and_then(Value::as_bool).unwrap_or(desc);
-    let mut v = items(&a[0]).to_vec();
+    sort_items(items(&a[0]).iter().map(|v| (v.clone(), v.clone())).collect(), &a[1..])
+}
+
+/// `array_sort` whose second argument holds what each element is compared by.
+pub(crate) fn array_sort_by_key(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    sort_items(items(&a[0]).iter().cloned().zip(items(&a[1]).iter().cloned()).collect(), &a[2..])
+}
+
+/// Sorts elements paired with their keys; `flags` are `descending` and `nulls_first`.
+fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Value> {
+    let desc = flags.first().and_then(Value::as_bool) == Some(true);
+    let nulls_first = flags.get(1).and_then(Value::as_bool).unwrap_or(desc);
     let mut err = None;
-    v.sort_by(|x, y| match (x.is_null(), y.is_null()) {
+    v.sort_by(|(_, x), (_, y)| match (x.is_null(), y.is_null()) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => {
             if nulls_first {
@@ -644,7 +653,7 @@ fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if let Some(e) = err {
         return Err(e);
     }
-    Ok(Value::Array(v))
+    Ok(Value::Array(v.into_iter().map(|(v, _)| v).collect()))
 }
 
 fn same(x: &Value, y: &Value) -> bool {
