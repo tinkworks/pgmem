@@ -129,6 +129,7 @@ fn privilege_arity(name: &str, n: usize) -> bool {
         | "has_sequence_privilege"
         | "has_function_privilege"
         | "has_type_privilege"
+        | "has_parameter_privilege"
         | "pg_has_role" => n == 2 || n == 3,
         "has_column_privilege" => n == 3 || n == 4,
         "has_any_column_privilege" => n == 2 || n == 3,
@@ -144,6 +145,7 @@ fn privilege_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> 
         "has_schema_privilege" => strict("has_schema_privilege", |a, c| privilege_check(a, c, PrivKind::Schema)),
         "has_function_privilege" => strict("has_function_privilege", |a, c| privilege_check(a, c, PrivKind::Function)),
         "has_type_privilege" => strict("has_type_privilege", |a, c| privilege_check(a, c, PrivKind::Type)),
+        "has_parameter_privilege" => strict("has_parameter_privilege", |a, c| privilege_check(a, c, PrivKind::Parameter)),
         "has_column_privilege" => strict("has_column_privilege", |a, c| column_privilege_check(a, c, false)),
         "has_any_column_privilege" => strict("has_any_column_privilege", |a, c| column_privilege_check(a, c, true)),
         _ => strict("pg_has_role", |a, c| privilege_check(a, c, PrivKind::Role)),
@@ -235,6 +237,7 @@ enum PrivKind {
     Role,
     Function,
     Type,
+    Parameter,
 }
 
 /// A role argument: a name, or an OID of the session user / a created role.
@@ -311,6 +314,7 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
             };
             (pgmem_catalog::GrantObject::Function(oid), "execute")
         }
+        PrivKind::Parameter => (pgmem_catalog::GrantObject::Parameter(text_arg(object).to_lowercase()), "set,alter system"),
         PrivKind::Type => {
             // A type by name (42704 when there is none) or OID (NULL when unknown); an array
             // type has its element type's privileges.
@@ -358,7 +362,7 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
     };
     let mut held = false;
     for (i, w) in words.iter().enumerate() {
-        if !valid.split(' ').any(|v| v == w) {
+        if !valid.split(if kind == PrivKind::Parameter { ',' } else { ' ' }).any(|v| v == w) {
             return Err(unrecognized(i));
         }
         let letter = match w.as_str() {
@@ -372,6 +376,8 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
             "maintain" => 'm',
             "usage" => 'U',
             "execute" => 'X',
+            "set" => 's',
+            "alter system" => 'A',
             _ => 'C',
         };
         held |= crate::roles::has_privilege(cat, ctx.env, &user, &object, letter);

@@ -508,6 +508,9 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let raw = a[1].as_str().map(str::to_owned);
     let local = a[2].as_bool().unwrap_or(false);
     let current = ctx.state.setting(ctx.env, &name);
+    if let Some(def) = crate::settings::lookup(&name) {
+        crate::roles::check_set_parameter(ctx.txn.catalog(), ctx.env, def)?;
+    }
     let stored = match raw {
         Some(raw) => crate::session::validate_setting(&name, &raw, current.as_deref())?,
         // A NULL value resets the parameter.

@@ -142,7 +142,11 @@ fn privileges(p: &mut Parser) -> Result<Privileges, ParserError> {
             Token::Word(w) => w.value.to_lowercase(),
             other => return p.expected("a privilege", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
         };
-        out.push(if w == "temp" { "temporary".to_owned() } else { w });
+        out.push(match w.as_str() {
+            "temp" => "temporary".to_owned(),
+            "alter" if eat(p, "SYSTEM") => "alter system".to_owned(),
+            _ => w,
+        });
         columns.push(column_list(p)?);
         if !p.consume_token(&Token::Comma) {
             break;
@@ -241,12 +245,10 @@ fn target(p: &mut Parser) -> Result<(GrantTarget, FunctionRefs), ParserError> {
         }
         return Ok((GrantTarget::Functions(Vec::new()), fns));
     }
-    if word_at(p, 0, "LANGUAGE")
-        || word_at(p, 0, "FOREIGN")
-        || word_at(p, 0, "LARGE")
-        || word_at(p, 0, "TABLESPACE")
-        || word_at(p, 0, "PARAMETER")
-    {
+    if eat(p, "PARAMETER") {
+        return Ok((GrantTarget::Parameters(lower(name_list(p)?)?.into_iter().map(|n| n.0.join(".")).collect()), Vec::new()));
+    }
+    if word_at(p, 0, "LANGUAGE") || word_at(p, 0, "FOREIGN") || word_at(p, 0, "LARGE") || word_at(p, 0, "TABLESPACE") {
         while !matches!(p.peek_token().token, Token::EOF | Token::SemiColon) && !word_at(p, 0, "TO") && !word_at(p, 0, "FROM") {
             p.next_token();
         }
@@ -359,6 +361,24 @@ fn config_action(p: &mut Parser) -> Result<ConfigAction, ParserError> {
     }
     if !word_at(p, 0, "SET") {
         return p.expected("SET or RESET", p.peek_token());
+    }
+    let from_current = p.maybe_parse(|p| {
+        p.next_token();
+        let name = p.parse_object_name(false)?;
+        expect(p, "FROM")?;
+        expect(p, "CURRENT")?;
+        Ok(name)
+    })?;
+    if let Some(name) = from_current {
+        let name = crate::object_name(&name).map_err(|e| ParserError::ParserError(e.message))?;
+        return Ok(ConfigAction::FromCurrent(name.0.join(".")));
+    }
+    // sqlparser reads `SET role TO x` as SET ROLE of a role named "to".
+    if word_at(p, 1, "ROLE") && word_at(p, 2, "TO") {
+        for _ in 0..3 {
+            p.next_token();
+        }
+        return Ok(ConfigAction::Set { name: "role".into(), value: vec![role_name(p)?] });
     }
     match p.parse_statement()? {
         sqlparser::ast::Statement::Set(set) => match crate::lower_set(set).map_err(|e| ParserError::ParserError(e.message))? {

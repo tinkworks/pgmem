@@ -42,6 +42,19 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Deparsed function calls are qualified by visibility: `app.f(1)`, or `f(1)` when `app` is on the path. A call to a schema's own `lower(text)` no longer deparses as the built-in one.
   - Comparisons of `reg*` values are `oid` comparisons and deparse as such: `((r)::oid = ('t'::regclass)::oid)`. An untyped literal compared with one is an `oid`, so `r = 'name'` fails with `22P02` as in PostgreSQL; write `r = 'name'::regclass`. `max`, `min` and `nullif` of them return `oid`.
   - Names are accepted as `reg*` input in `COPY`, bound parameters, arrays (`'{a,b}'::regclass[]`) and PL/pgSQL assignments, and a constant that names nothing fails even if no row needs it. `reg*` types of different kinds no longer convert to each other.
+- Role and database settings follow PostgreSQL more closely (#284):
+  - A `role` stored by `ALTER ROLE` or `ALTER DATABASE ... SET`, or given at startup, applies when a session starts, and `RESET ROLE` and `DISCARD ALL` restore it. `RESET ALL` leaves the role alone.
+  - A stored setting that cannot apply, such as a role that no longer exists, sends a WARNING. It was skipped silently.
+  - `ALTER ROLE / DATABASE ... SET name FROM CURRENT` works.
+  - Several values for a parameter that takes one fail with `22023` (`SET work_mem takes only one argument`), also in `CREATE FUNCTION ... SET`.
+  - `ALTER ROLE / DATABASE ... SET` and functions keep a boolean's spelling and the case of a quoted custom name. `SET x.y = true` stores `true`, not `on`.
+  - `search_path` is checked as a list of identifiers wherever it is set, and `SET search_path` quotes the names that need it: `SET search_path = ''` shows as `""`.
+  - `options` takes the other `postgres` switches (`-S 2048`, `-e`, `-f s`, `-d 2`, ...), with PostgreSQL's error for those a session cannot set.
+  - The startup parameters `TimeZone` and `client_encoding` are applied. They were ignored, so a session of a driver that sends its own zone, such as pgjdbc, now runs in that zone. `client_encoding` can be `UTF8` or `SQL_ASCII`; a startup value pgmem cannot convert to leaves `UTF8`, with a WARNING.
+  - Superuser-only parameters are refused to other roles (`42501`) in `SET`, `RESET`, `set_config`, startup options, `ALTER ROLE ... SET` and functions. `GRANT SET ON PARAMETER`, which was accepted and ignored, lifts that; `pg_parameter_acl` and `has_parameter_privilege` show it.
+  - `ALTER ROLE / DATABASE ... SET` and `RESET` check that the current role may change the settings.
+  - Storing a custom parameter for a role, database or function needs a superuser or `GRANT SET ON PARAMETER`. Plain `SET` stays open to everyone.
+  - `ALTER DATABASE ... OWNER TO` records the owner (`pg_database.datdba`), who may then change the database's settings. `REASSIGN OWNED` and `DROP ROLE` take it into account.
 - Row types and the statements around them follow PostgreSQL (#286):
   - A view's row type, or a system view's, can be the type of a column, domain, attribute or cast. `DROP VIEW` refuses while something uses it and `CASCADE` drops the users, `CREATE OR REPLACE VIEW` extends stored values, and a view read as a whole row (`SELECT v FROM v`) has the view's type instead of `record`.
   - Rows of different tables, views and composite types can be compared (`a = b`, `<`, `IN`, `IS DISTINCT FROM`, `nullif`). Rows of two different tables failed with `42883`.
