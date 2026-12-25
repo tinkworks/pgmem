@@ -1912,6 +1912,21 @@ pub enum CreateTypeKind {
     Enum(Vec<String>),
     /// `AS (field type [COLLATE collation], ...)`.
     Composite(Vec<(String, TypeName, Option<ObjectName>)>),
+    /// `AS RANGE (name = value, ...)`: the attributes as written, in order.
+    Range(Vec<(String, RangeAttribute)>),
+}
+
+/// The value of an attribute of `CREATE TYPE ... AS RANGE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeAttribute {
+    /// `subtype = type`.
+    Type(TypeName),
+    /// An operator class, collation, function or type name.
+    Name(ObjectName),
+    /// A number, which names nothing.
+    Number,
+    /// The attribute has no value.
+    Missing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2674,6 +2689,13 @@ fn create_type_walk_leaves_mut(ct: &mut CreateType, f: &mut dyn FnMut(Leaf)) {
     if let CreateTypeKind::Composite(fields) = &mut ct.kind {
         for (_, ty, _) in fields {
             f(Leaf::Type(ty));
+        }
+    }
+    if let CreateTypeKind::Range(attributes) = &mut ct.kind {
+        for (_, a) in attributes {
+            if let RangeAttribute::Type(ty) = a {
+                f(Leaf::Type(ty));
+            }
         }
     }
 }

@@ -1,7 +1,10 @@
 //! Range and multirange types (Postgres' `rangetypes.c` / `multirangetypes.c`): the six
-//! builtin ranges over int4, int8, numeric, date, timestamp and timestamptz. Discrete ranges
-//! (int4, int8, date) are canonicalized to `[lower, upper)`.
+//! builtin ranges over int4, int8, numeric, date, timestamp and timestamptz, and the ones
+//! `CREATE TYPE ... AS RANGE` adds. The builtin discrete ranges (int4, int8, date) are
+//! canonicalized to `[lower, upper)`; a user-defined range has no canonical function, whatever
+//! its subtype.
 
+use crate::usertype::{self, UserKind};
 use crate::{SqlError, SqlResult, Type, Value, code, compare_values};
 use std::cmp::Ordering;
 
@@ -13,13 +16,13 @@ pub struct Range {
     pub upper: Option<Value>,
     pub lower_inc: bool,
     pub upper_inc: bool,
-    /// The subtype (`int4` for `int4range`).
-    pub sub: Type,
+    /// The range type's OID (`int4range`'s): two range types may share a subtype.
+    pub ty: u32,
 }
 
 impl Range {
-    pub fn empty(sub: &Type) -> Range {
-        Range { empty: true, lower: None, upper: None, lower_inc: false, upper_inc: false, sub: sub.clone() }
+    pub fn empty(ty: u32) -> Range {
+        Range { empty: true, lower: None, upper: None, lower_inc: false, upper_inc: false, ty }
     }
 }
 
@@ -34,12 +37,56 @@ pub const RANGES: &[(Type, u32, u32, u32, u32, &str, &str)] = &[
     (Type::Int8, 3926, 4536, 3927, 6157, "int8range", "int8multirange"),
 ];
 
-pub fn entry(subtype: &Type) -> Option<&'static (Type, u32, u32, u32, u32, &'static str, &'static str)> {
-    RANGES.iter().find(|e| e.0 == *subtype)
+pub const INT4RANGE: u32 = 3904;
+pub const NUMRANGE: u32 = 3906;
+pub const TSRANGE: u32 = 3908;
+pub const TSTZRANGE: u32 = 3910;
+pub const DATERANGE: u32 = 3912;
+pub const INT8RANGE: u32 = 3926;
+
+type Entry = (Type, u32, u32, u32, u32, &'static str, &'static str);
+
+/// The builtin entry whose range or multirange type has OID `oid`.
+pub fn entry(oid: u32) -> Option<&'static Entry> {
+    RANGES.iter().find(|e| e.1 == oid || e.2 == oid)
 }
 
-fn is_discrete(subtype: &Type) -> bool {
-    matches!(subtype, Type::Int4 | Type::Int8 | Type::Date)
+/// The subtype of a range or multirange type (`int4` for `int4range` and `int4multirange`).
+pub fn subtype(oid: u32) -> Type {
+    if let Some(e) = entry(oid) {
+        return e.0.clone();
+    }
+    match usertype::lookup(oid).map(|t| t.kind.clone()) {
+        Some(UserKind::Range { subtype, .. } | UserKind::Multirange { subtype, .. }) => subtype,
+        _ => Type::Unknown,
+    }
+}
+
+/// The multirange type of range type `range`.
+pub fn multirange_of(range: u32) -> u32 {
+    if let Some(e) = entry(range) {
+        return e.2;
+    }
+    match usertype::lookup(range).map(|t| t.kind.clone()) {
+        Some(UserKind::Range { multirange, .. }) => multirange,
+        _ => 0,
+    }
+}
+
+/// The range type of multirange type `multirange`.
+pub fn range_of(multirange: u32) -> u32 {
+    if let Some(e) = entry(multirange) {
+        return e.1;
+    }
+    match usertype::lookup(multirange).map(|t| t.kind.clone()) {
+        Some(UserKind::Multirange { range, .. }) => range,
+        _ => 0,
+    }
+}
+
+/// Whether the range type has a canonical function.
+fn is_discrete(range: u32) -> bool {
+    matches!(range, INT4RANGE | INT8RANGE | DATERANGE)
 }
 
 /// The next value of a discrete subtype (`canonical` adds one).
@@ -60,7 +107,7 @@ fn steps(v: &Value) -> bool {
 
 /// Builds a range as `make_range` does: checks the bounds' order, canonicalizes discrete
 /// ranges and collapses empty ones.
-pub fn make(subtype: &Type, lower: Option<Value>, upper: Option<Value>, lower_inc: bool, upper_inc: bool) -> SqlResult<Range> {
+pub fn make(ty: u32, lower: Option<Value>, upper: Option<Value>, lower_inc: bool, upper_inc: bool) -> SqlResult<Range> {
     let lower = lower.filter(|v| !v.is_null());
     let upper = upper.filter(|v| !v.is_null());
     let (mut lower_inc, mut upper_inc) = (lower_inc && lower.is_some(), upper_inc && upper.is_some());
@@ -69,12 +116,12 @@ pub fn make(subtype: &Type, lower: Option<Value>, upper: Option<Value>, lower_in
             Ordering::Greater => {
                 return Err(SqlError::new(code::DATA_EXCEPTION, "range lower bound must be less than or equal to range upper bound"));
             }
-            Ordering::Equal if !(lower_inc && upper_inc) => return Ok(Range::empty(subtype)),
+            Ordering::Equal if !(lower_inc && upper_inc) => return Ok(Range::empty(ty)),
             _ => {}
         }
     }
     let (mut lower, mut upper) = (lower, upper);
-    if is_discrete(subtype) {
+    if is_discrete(ty) {
         if let Some(l) = &lower
             && !lower_inc
             && steps(l)
@@ -96,10 +143,10 @@ pub fn make(subtype: &Type, lower: Option<Value>, upper: Option<Value>, lower_in
                 Ordering::Greater => true,
             }
         {
-            return Ok(Range::empty(subtype));
+            return Ok(Range::empty(ty));
         }
     }
-    Ok(Range { empty: false, lower, upper, lower_inc, upper_inc, sub: subtype.clone() })
+    Ok(Range { empty: false, lower, upper, lower_inc, upper_inc, ty })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -139,10 +186,10 @@ fn parse_bound(chars: &[char], i: &mut usize) -> (Option<String>, bool) {
 }
 
 /// `range_in`: `empty`, or `[lower,upper)` with either side omitted for infinity.
-pub fn parse(s: &str, subtype: &Type, decode: &dyn Fn(&str) -> SqlResult<Value>) -> SqlResult<Range> {
+pub fn parse(s: &str, ty: u32, decode: &dyn Fn(&str) -> SqlResult<Value>) -> SqlResult<Range> {
     let t = s.trim();
     if t.eq_ignore_ascii_case("empty") {
-        return Ok(Range::empty(subtype));
+        return Ok(Range::empty(ty));
     }
     let chars: Vec<char> = t.chars().collect();
     let lower_inc = match chars.first() {
@@ -174,7 +221,7 @@ pub fn parse(s: &str, subtype: &Type, decode: &dyn Fn(&str) -> SqlResult<Value>)
     }
     let lower = lower.map(|b| decode(&b)).transpose()?;
     let upper = upper.map(|b| decode(&b)).transpose()?;
-    make(subtype, lower, upper, lower_inc, upper_inc)
+    make(ty, lower, upper, lower_inc, upper_inc)
 }
 
 /// Quotes a bound's text when `range_out` would (`range_bound_escape`).
@@ -213,7 +260,8 @@ pub fn format(r: &Range, encode: &dyn Fn(&Value) -> SqlResult<String>) -> SqlRes
 }
 
 /// `multirange_in`: `{range, range, ...}`.
-pub fn parse_multi(s: &str, subtype: &Type, decode: &dyn Fn(&str) -> SqlResult<Value>) -> SqlResult<Vec<Range>> {
+/// `ty` is the range type.
+pub fn parse_multi(s: &str, ty: u32, decode: &dyn Fn(&str) -> SqlResult<Value>) -> SqlResult<Vec<Range>> {
     let bad = |d: &str| {
         SqlError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed multirange literal: \"{s}\"")).with_detail(d.to_owned())
     };
@@ -248,7 +296,7 @@ pub fn parse_multi(s: &str, subtype: &Type, decode: &dyn Fn(&str) -> SqlResult<V
             i += 1;
         }
         let piece: String = chars[start..i.min(chars.len())].iter().collect();
-        ranges.push(parse(&piece, subtype, decode)?);
+        ranges.push(parse(&piece, ty, decode)?);
     }
     normalize(ranges)
 }
@@ -414,31 +462,17 @@ pub fn union(a: &Range, b: &Range, strict: bool) -> SqlResult<Range> {
     }
     let l = min_lower(a, b)?;
     let u = max_upper(a, b)?;
-    Ok(Range {
-        empty: false,
-        lower: l.lower.clone(),
-        lower_inc: l.lower_inc,
-        upper: u.upper.clone(),
-        upper_inc: u.upper_inc,
-        sub: a.sub.clone(),
-    })
+    Ok(Range { empty: false, lower: l.lower.clone(), lower_inc: l.lower_inc, upper: u.upper.clone(), upper_inc: u.upper_inc, ty: a.ty })
 }
 
 /// `*`.
 pub fn intersect(a: &Range, b: &Range) -> SqlResult<Range> {
     if !overlaps(a, b)? {
-        return Ok(Range::empty(&a.sub));
+        return Ok(Range::empty(a.ty));
     }
     let l = if cmp_bounds(lower_of(a), lower_of(b))? == Ordering::Greater { a } else { b };
     let u = if cmp_bounds(upper_of(a), upper_of(b))? == Ordering::Less { a } else { b };
-    Ok(Range {
-        empty: false,
-        lower: l.lower.clone(),
-        lower_inc: l.lower_inc,
-        upper: u.upper.clone(),
-        upper_inc: u.upper_inc,
-        sub: a.sub.clone(),
-    })
+    Ok(Range { empty: false, lower: l.lower.clone(), lower_inc: l.lower_inc, upper: u.upper.clone(), upper_inc: u.upper_inc, ty: a.ty })
 }
 
 /// `-` (`range_minus`).
@@ -452,7 +486,7 @@ pub fn minus(a: &Range, b: &Range) -> SqlResult<Range> {
         return Err(SqlError::new(code::DATA_EXCEPTION, "result of range difference would not be contiguous"));
     }
     if cmp_l1l2 != Ordering::Less && cmp_u1u2 != Ordering::Greater {
-        return Ok(Range::empty(&a.sub));
+        return Ok(Range::empty(a.ty));
     }
     if cmp_l1l2 == Ordering::Less {
         // a's left part, up to b's lower bound.
@@ -462,17 +496,10 @@ pub fn minus(a: &Range, b: &Range) -> SqlResult<Range> {
             lower_inc: a.lower_inc,
             upper: b.lower.clone(),
             upper_inc: !b.lower_inc,
-            sub: a.sub.clone(),
+            ty: a.ty,
         });
     }
-    Ok(Range {
-        empty: false,
-        lower: b.upper.clone(),
-        lower_inc: !b.upper_inc,
-        upper: a.upper.clone(),
-        upper_inc: a.upper_inc,
-        sub: a.sub.clone(),
-    })
+    Ok(Range { empty: false, lower: b.upper.clone(), lower_inc: !b.upper_inc, upper: a.upper.clone(), upper_inc: a.upper_inc, ty: a.ty })
 }
 
 /// A multirange's canonical form: sorted, empty ranges dropped, overlapping or touching
@@ -503,11 +530,11 @@ pub fn normalize(mut ranges: Vec<Range>) -> SqlResult<Vec<Range>> {
 }
 
 /// Re-canonicalizes a range computed from canonical inputs (bounds flipped by `-`).
-pub fn canonical(subtype: &Type, r: Range) -> SqlResult<Range> {
+pub fn canonical(r: Range) -> SqlResult<Range> {
     if r.empty {
         return Ok(r);
     }
-    make(subtype, r.lower, r.upper, r.lower_inc, r.upper_inc)
+    make(r.ty, r.lower, r.upper, r.lower_inc, r.upper_inc)
 }
 
 /// The range value inside `v`.
@@ -530,11 +557,11 @@ fn minus_pieces(a: &Range, b: &Range) -> SqlResult<Vec<Range>> {
     let mut out = Vec::new();
     if cmp_bounds(lower_of(a), lower_of(b))? == Ordering::Less {
         let left = Range { upper: b.lower.clone(), upper_inc: !b.lower_inc, ..a.clone() };
-        out.push(canonical(&a.sub, left)?);
+        out.push(canonical(left)?);
     }
     if cmp_bounds(upper_of(a), upper_of(b))? == Ordering::Greater {
         let right = Range { lower: b.upper.clone(), lower_inc: !b.upper_inc, ..a.clone() };
-        out.push(canonical(&a.sub, right)?);
+        out.push(canonical(right)?);
     }
     Ok(out)
 }
@@ -572,11 +599,12 @@ pub fn multi_minus(a: &[Range], b: &[Range]) -> SqlResult<Vec<Range>> {
     normalize(out)
 }
 
-/// The smallest range containing every range of a multirange (empty for an empty one).
-pub fn hull(rs: &[Range], sub: &Type) -> SqlResult<Range> {
+/// The smallest range (of type `ty`) containing every range of a multirange (empty for an
+/// empty one).
+pub fn hull(rs: &[Range], ty: u32) -> SqlResult<Range> {
     match (rs.first(), rs.last()) {
         (Some(f), Some(l)) => union(f, l, false),
-        _ => Ok(Range::empty(sub)),
+        _ => Ok(Range::empty(ty)),
     }
 }
 
