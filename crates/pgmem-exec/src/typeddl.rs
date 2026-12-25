@@ -25,7 +25,7 @@ fn not_found(name: &str) -> SqlError {
 
 /// A type as `format_type_be` prints it (qualified unless visible); `name` for one the
 /// statement's type registry does not have.
-fn display(oid: Oid, name: &str) -> String {
+pub(crate) fn display(oid: Oid, name: &str) -> String {
     pgmem_types::usertype::lookup(oid).map_or_else(|| name.to_owned(), |_| pgmem_types::usertype::type_name(oid))
 }
 
@@ -61,7 +61,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                     Some(c) => crate::bind::ddl::resolve_column_collation(binder.catalog, &ty, c)?,
                     None => None,
                 };
-                fields.push(Field { name: n.clone(), ty, typmod, collation });
+                fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
             }
             TypeDefKind::Composite { fields, relid: 0 }
         }
@@ -216,7 +216,7 @@ fn user_type(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<TypeDef> {
     if let Some(t) = cat.lookup_type(name)? {
         return Ok((*t).clone());
     }
-    if matches!(cat.lookup_relation(name)?, Some(Relation::Table(_))) {
+    if matches!(cat.lookup_relation(name)?, Some(Relation::Table(_) | Relation::View(_))) {
         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{base} is a table's row type")).with_hint("Use ALTER TABLE instead."));
     }
     Err(not_found(base))
@@ -869,34 +869,74 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     via_array
 }
 
+/// What a relation with a row type is called in messages about it.
+fn row_type_owner(r: &Relation) -> Option<&'static str> {
+    match r {
+        Relation::Table(t) if t.matview.is_some() => Some("materialized view"),
+        Relation::Table(_) => Some("table"),
+        Relation::View(_) => Some("view"),
+        Relation::Sequence(_) | Relation::Index { .. } => None,
+    }
+}
+
+/// Objects with lower OIDs are part of the system itself (`FirstUnpinnedObjectId`); later ones
+/// were made by initdb's scripts.
+const FIRST_UNPINNED_OID: Oid = 12_000;
+
+/// Why `DROP TYPE name` (or `name[]`, with `array`) cannot drop a type that is no `pg_type`
+/// entry of its own making: a builtin type, a relation's row type, or an array type, which goes
+/// with its element type. `None` when there is no such type.
+fn undroppable(cat: &Catalog, name: &ir::ObjectName, array: bool, domain_only: bool) -> SqlResult<Option<SqlError>> {
+    let builtin = || matches!(name.schema(), None | Some("pg_catalog")).then(|| Type::from_sql_name(name.base())).flatten();
+    let Some(ty) = crate::usertypes::lookup_type(cat, name)?.or_else(builtin) else { return Ok(None) };
+    if domain_only {
+        let brackets = if array { "[]" } else { "" };
+        return Ok(Some(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}{brackets}\" is not a domain"))));
+    }
+    let ty = if array && !matches!(ty, Type::Array(_)) { Type::array_of(ty) } else { ty };
+    let element = if let Type::Array(e) = &ty { e.as_ref() } else { &ty };
+    if element.oid() < FIRST_UNPINNED_OID {
+        return Ok(Some(SqlError::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot drop type {} because it is required by the database system", ty.name()),
+        )));
+    }
+    let shown = format!("type {}", ty.name());
+    if *element != ty {
+        return Ok(Some(crate::rangeddl::required(&shown, &format!("type {}", element.name()))));
+    }
+    if ty.oid() < pgmem_catalog::FIRST_USER_OID {
+        // initdb's scripts make views, but for information_schema's `sql_*` tables.
+        let kind = if name.base().starts_with("sql_") { "table" } else { "view" };
+        return Ok(Some(crate::rangeddl::required(&shown, &format!("{kind} {}", ty.name()))));
+    }
+    let relation = cat.lookup_relation(name)?;
+    Ok(relation.as_ref().and_then(row_type_owner).map(|kind| crate::rangeddl::required(&shown, &format!("{kind} {}", ty.name()))))
+}
+
 pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let domain_only = d.object_type == ir::ObjectType::Domain;
     let tag_name = if domain_only { "DROP DOMAIN" } else { "DROP TYPE" };
     let mut notices = Vec::new();
-    for name in &d.names {
-        let base = name.base().to_owned();
-        let Some(def) = txn.catalog().lookup_type(name)? else {
-            if !domain_only && matches!(txn.catalog().lookup_relation(name)?, Some(Relation::Table(_))) {
-                return Err(SqlError::new(
-                    code::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop type {base} because table {base} requires it"),
-                )
-                .with_hint(format!("You can drop table {base} instead.")));
-            }
-            // An array type goes with its element type.
-            if !domain_only && let Some(Type::Array(elem)) = crate::usertypes::lookup_type(txn.catalog(), name)? {
-                let elem = elem.name();
-                return Err(SqlError::new(
-                    code::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop type {elem}[] because type {elem} requires it"),
-                )
-                .with_hint(format!("You can drop type {elem} instead.")));
-            }
-            if d.if_exists {
-                notices.push(notice("00000", format!("type \"{base}\" does not exist, skipping")));
+    for (i, name) in d.names.iter().enumerate() {
+        let array = d.arrays.get(i).copied().unwrap_or(false);
+        let found = match txn.catalog().lookup_type(name) {
+            Err(e) if d.if_exists && e.code == code::INVALID_SCHEMA_NAME => {
+                notices.push(notice("00000", format!("{}, skipping", e.message)));
                 continue;
             }
-            return Err(not_found(&base));
+            found => found?.filter(|_| !array),
+        };
+        let Some(def) = found else {
+            if let Some(e) = undroppable(txn.catalog(), name, array, domain_only)? {
+                return Err(e);
+            }
+            let shown = format!("{}{}", name.base(), if array { "[]" } else { "" });
+            if d.if_exists {
+                notices.push(notice("00000", format!("type \"{shown}\" does not exist, skipping")));
+                continue;
+            }
+            return Err(not_found(&shown));
         };
         if domain_only && !matches!(def.kind, TypeDefKind::Domain { .. }) {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a domain")));
@@ -906,7 +946,7 @@ pub fn drop_types(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state: &Stateme
             return Err(crate::rangeddl::required(&format!("type {}", def.as_type().name()), &owner));
         }
         let mut dropped = Vec::new();
-        drop_one(txn, &def, d.cascade, &mut dropped, env, state)?;
+        drop_one(txn, &def, d.cascade, &[], &mut dropped, env, state)?;
         if !dropped.is_empty() {
             notices.push(crate::ddl::cascade_notice(&dropped));
         }
@@ -918,6 +958,7 @@ pub(crate) fn drop_one(
     txn: &mut Txn,
     def: &TypeDef,
     cascade: bool,
+    dropping: &[QualName],
     dropped: &mut Vec<String>,
     env: &SessionEnv,
     state: &StatementState,
@@ -928,7 +969,7 @@ pub(crate) fn drop_one(
         dependent_lines(txn.catalog(), def.oid, &name, &[], &mut lines);
         return Err(crate::ddl::dependents_error("type", &name, lines.join("\n")));
     }
-    drop_dependents(txn, def.oid, &[], dropped, env, state)?;
+    drop_dependents(txn, def.oid, dropping, dropped, env, state)?;
     // The comments on the type, a composite's relation and its attributes, a domain's constraints.
     let mut commented = vec![def.oid];
     match &def.kind {
@@ -947,6 +988,17 @@ pub(crate) fn drop_one(
         txn.catalog_mut().drop_comments(oid);
     }
     Ok(())
+}
+
+/// Whether `dep` is one of the relations and types in `dropping`, or a part of one.
+fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
+    match dep {
+        Dependent::Column { table: name, .. }
+        | Dependent::Default { table: name, .. }
+        | Dependent::Type { name, .. }
+        | Dependent::Attribute { ty: name, .. } => dropping.contains(name),
+        Dependent::Cast { .. } => false,
+    }
 }
 
 /// Whether `dep` is one of `types`, or a part of one.
@@ -980,7 +1032,7 @@ pub(crate) fn drop_together(
         // A dependent's cascade may have taken it already.
         if let Some(def) = txn.catalog().type_by_oid(oid).cloned() {
             let mut lines = Vec::new();
-            drop_one(txn, &def, true, &mut lines, env, state)?;
+            drop_one(txn, &def, true, &[], &mut lines, env, state)?;
             if let Some((_, group)) = groups.iter_mut().find(|(o, _)| *o == oid) {
                 *group = lines;
             }
@@ -993,7 +1045,7 @@ pub(crate) fn drop_together(
 
 /// The DETAIL lines of `DROP` refused because of the objects depending on type `oid` (named
 /// `name`): depth first through types over it, as `reportDependentObjects` lists them.
-/// Columns and defaults of the tables in `dropping` (dropped by the same statement) are left out.
+/// The relations and types in `dropping` (dropped by the same statement) are left out.
 pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], out: &mut Vec<String>) {
     dependent_lines_outside(cat, oid, name, dropping, &[], out);
 }
@@ -1001,9 +1053,7 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 /// [`dependent_lines`] without the types in `types` and their parts.
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
     for (dep, via) in dependents(cat, oid) {
-        if is_part_of(&dep, types)
-            || matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if dropping.contains(table))
-        {
+        if is_part_of(&dep, types) || is_dropped(&dep, dropping) {
             continue;
         }
         let target = match via {
@@ -1015,11 +1065,16 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         if let Dependent::Type { name: over, oid } = &dep {
             dependent_lines_outside(cat, *oid, &display(*oid, &over.name), dropping, types, out);
         }
+        if let Dependent::Column { table_oid, column, .. } = &dep
+            && let Some(t) = cat.table_by_oid(*table_oid)
+        {
+            out.extend(crate::readers::lines(cat, &crate::readers::of_column(cat, t, column, dropping), dropping));
+        }
     }
 }
 
 /// `DROP ... CASCADE` of the objects depending on type `oid`: columns and attributes using it
-/// are dropped (those of tables in `dropping` aside), types over it go with their own
+/// are dropped (those of relations and types in `dropping` aside), types over it go with their own
 /// dependents. `dropped` collects their descriptions for the cascade notice.
 pub(crate) fn drop_dependents(
     txn: &mut Txn,
@@ -1030,12 +1085,16 @@ pub(crate) fn drop_dependents(
     state: &StatementState,
 ) -> SqlResult<()> {
     for (dep, _) in dependents(txn.catalog(), oid) {
-        if matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if dropping.contains(table)) {
+        if is_dropped(&dep, dropping) {
             continue;
         }
         dropped.push(dep.describe());
         match dep {
             Dependent::Column { table, column, .. } => {
+                // An earlier dependent's cascade may have taken it already.
+                let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
+                let readers = crate::readers::of_column(txn.catalog(), &def, &column, dropping);
+                crate::readers::drop_all(txn, &readers, dropping, dropped, env, state)?;
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 alter_table_action(txn, &table, &action, true, env, state)?;
             }
@@ -1044,7 +1103,7 @@ pub(crate) fn drop_dependents(
             }
             Dependent::Type { name, .. } => {
                 if let Some(inner) = txn.catalog().type_by_name(&name.schema, &name.name).cloned() {
-                    drop_one(txn, &inner, true, dropped, env, state)?;
+                    drop_one(txn, &inner, true, dropping, dropped, env, state)?;
                 }
             }
             Dependent::Cast { oid, .. } => {

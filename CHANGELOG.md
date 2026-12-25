@@ -28,6 +28,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Deparsed function calls are qualified by visibility: `app.f(1)`, or `f(1)` when `app` is on the path. A call to a schema's own `lower(text)` no longer deparses as the built-in one.
   - Comparisons of `reg*` values are `oid` comparisons and deparse as such: `((r)::oid = ('t'::regclass)::oid)`. An untyped literal compared with one is an `oid`, so `r = 'name'` fails with `22P02` as in PostgreSQL; write `r = 'name'::regclass`. `max`, `min` and `nullif` of them return `oid`.
   - Names are accepted as `reg*` input in `COPY`, bound parameters, arrays (`'{a,b}'::regclass[]`) and PL/pgSQL assignments, and a constant that names nothing fails even if no row needs it. `reg*` types of different kinds no longer convert to each other.
+- Row types and the statements around them follow PostgreSQL (#286):
+  - A view's row type, or a system view's, can be the type of a column, domain, attribute or cast. `DROP VIEW` refuses while something uses it and `CASCADE` drops the users, `CREATE OR REPLACE VIEW` extends stored values, and a view read as a whole row (`SELECT v FROM v`) has the view's type instead of `record`.
+  - Rows of different tables, views and composite types can be compared (`a = b`, `<`, `IN`, `IS DISTINCT FROM`, `nullif`). Rows of two different tables failed with `42883`.
+  - `DROP VIEW a, b` works when `b` reads `a`, and `DROP MATERIALIZED VIEW` refuses while a view reads it.
+  - `ALTER ... SET SCHEMA` fails with `42710` when the type's name or its array type's name is taken in the target schema.
+  - `UPDATE ... SET a[1].x = v`, `SET c.f[2] = v` and `SET c.f.g = v` work, also in `ON CONFLICT`, `MERGE` and PL/pgSQL, and one statement can assign several parts of a column. Assigning to a subscript no longer needs `SELECT` on the column.
+  - `DROP TYPE` and `DROP DOMAIN` take array types (`DROP TYPE a[]`), and builtin types are refused with `2BP01` instead of reported missing.
+  - `pg_attribute.attndims` is the number of dimensions the column was declared with: 2 for `int[][]`, 0 for `_int4` and in views, `LIKE`, `INHERITS` and partitions. It was always 1.
+  - `ARRAY[...]::t[]` casts each item on its own, so errors have the position of the item.
+  - Every `CASCADE` that takes a view or table along (`DROP SCHEMA`, `SEQUENCE`, `TYPE`, `OWNED`, `DROP COLUMN`, `DROP ATTRIBUTE`) also drops the views, policies, columns and domains that use it, and lists them with row-level security policies in one notice, in PostgreSQL's order. Without `CASCADE` they are in the DETAIL.
+  - `pg_type` has the row type and array type of every system catalog and view, and `pg_class.reltype` points to them. The OIDs of system views are PostgreSQL 18's.
 - Indexes and constraints of partitioned tables follow PostgreSQL (#205):
   - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.
   - `pg_constraint.conparentid` links the primary key, unique and foreign key constraints of partitions to their parent's, `pg_depend` has the `P` and `S` rows of partitions' indexes and constraints, and `pg_class.relhassubclass` is set for partitioned indexes.

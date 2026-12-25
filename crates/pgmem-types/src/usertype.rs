@@ -32,6 +32,8 @@ pub struct Field {
     pub typmod: i32,
     /// `COLLATE name` when not the type's default collation (`attcollation`).
     pub collation: Option<String>,
+    /// The array dimensions the attribute was declared with (`attndims`).
+    pub ndims: i16,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,12 +159,21 @@ impl Registry {
     }
 }
 
+/// The row types of the system relations, the same for every statement: kept apart so a
+/// statement's registry is not built with them.
+static SYSTEM: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+
+/// Sets the types every statement can use besides its registry's (once; later calls do nothing).
+pub fn init_system_types(types: &[Arc<UserType>]) {
+    SYSTEM.get_or_init(|| Registry::new(types.iter().cloned()));
+}
+
 /// Looks a user type up in the current context's registry (or among blessed record shapes).
 pub fn lookup(oid: u32) -> Option<Arc<UserType>> {
     if is_blessed(oid) {
         return blessed(oid);
     }
-    crate::context::with_types(|r| r.get(oid).cloned())
+    crate::context::with_types(|r| r.get(oid).cloned()).or_else(|| SYSTEM.get()?.get(oid).cloned())
 }
 
 /// Whether the table of row type `child` inherits, directly or not, from that of row type
@@ -234,7 +245,10 @@ pub fn type_visible(t: &UserType) -> bool {
     crate::context::with_types(|reg| {
         for s in &schemas {
             if s == "pg_catalog" {
-                if crate::Type::from_sql_name(&t.name).is_some() {
+                if t.schema == *s {
+                    return true;
+                }
+                if crate::Type::from_sql_name(&t.name).is_some() || system_type_named(s, &t.name) {
                     return false;
                 }
                 continue;
@@ -245,6 +259,11 @@ pub fn type_visible(t: &UserType) -> bool {
         }
         false
     })
+}
+
+/// Whether a system relation `schema.name` has a row type.
+fn system_type_named(schema: &str, name: &str) -> bool {
+    name.starts_with("pg_") && SYSTEM.get().is_some_and(|r| r.types.values().any(|t| t.schema == schema && t.name == name))
 }
 
 /// A user type's `pg_type.typname`.
@@ -266,13 +285,14 @@ pub fn array_oid(oid: u32) -> u32 {
 
 /// A user type or a user type's array type, by OID (for Parse parameter OIDs).
 pub fn type_for_oid(oid: u32) -> Option<Type> {
-    crate::context::with_types(|r| {
+    let find = |r: &Registry| {
         if let Some(t) = r.get(oid) {
             return Some(t.as_type());
         }
         let elem = r.array_element(oid)?;
         r.get(elem).map(|t| Type::array_of(t.as_type()))
-    })
+    };
+    crate::context::with_types(find).or_else(|| find(SYSTEM.get()?))
 }
 
 /// A domain's base type and typmod, following domains over domains.
@@ -480,8 +500,8 @@ mod tests {
             schema: "public".into(),
             kind: UserKind::Composite {
                 fields: vec![
-                    Field { name: "street".into(), ty: Type::Text, typmod: -1, collation: None },
-                    Field { name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None },
+                    Field { name: "street".into(), ty: Type::Text, typmod: -1, collation: None, ndims: 0 },
+                    Field { name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None, ndims: 0 },
                 ],
                 relid: 0,
             },

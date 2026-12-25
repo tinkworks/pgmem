@@ -1,18 +1,19 @@
 //! The bridge between catalog type definitions and the I/O-level [`Registry`] that the
-//! session installs for each statement: user types plus the row types of tables.
+//! session installs for each statement: user types plus the row types of tables and views.
 
 use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of};
-use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind};
+use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind, ViewDef};
 use pgmem_types::usertype::{Field, Registry, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// The user types visible in `catalog`, including every table's composite row type, with the
-/// enum labels the running transaction may not use yet.
+/// The user types visible in `catalog`, including every table's and view's composite row type,
+/// with the enum labels the running transaction may not use yet.
 pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Arc<Registry> {
+    pgmem_types::usertype::init_system_types(crate::catalog_views::system_row_types());
     let user = catalog.types().map(|t| Arc::new(t.user_type()));
-    let rows = catalog.tables().map(|t| Arc::new(row_type(t)));
+    let rows = catalog.tables().map(|t| Arc::new(row_type(t))).chain(catalog.views().map(|v| Arc::new(view_row_type(v))));
     let parents = catalog
         .tables()
         .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
@@ -27,7 +28,7 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
 pub(crate) fn row_type(t: &TableDef) -> UserType {
     let fields = t
         .live_columns()
-        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone() })
+        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone(), ndims: c.ndims })
         .collect();
     UserType {
         oid: rowtype_oid_of(t.oid),
@@ -38,7 +39,24 @@ pub(crate) fn row_type(t: &TableDef) -> UserType {
     }
 }
 
-/// A user type (or a table's row type) by possibly qualified name, through the search path.
+/// The composite row type of view `v`.
+fn view_row_type(v: &ViewDef) -> UserType {
+    let fields = v
+        .columns
+        .iter()
+        .zip(&v.column_types)
+        .map(|(name, (ty, typmod))| Field { name: name.clone(), ty: ty.clone(), typmod: *typmod, collation: None, ndims: 0 })
+        .collect();
+    UserType {
+        oid: rowtype_oid_of(v.oid),
+        array_oid: rowtype_array_oid_of(v.oid),
+        name: v.name.clone(),
+        schema: v.schema.clone(),
+        kind: UserKind::Composite { fields, relid: v.oid },
+    }
+}
+
+/// A user type (or a relation's row type) by possibly qualified name, through the search path.
 pub fn lookup_type(catalog: &Catalog, name: &pgmem_ir::ObjectName) -> SqlResult<Option<Type>> {
     catalog.resolve(name, |schema, n| type_in(catalog, schema, n))
 }
@@ -50,11 +68,19 @@ fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
     if let Some(t) = catalog.table(schema, name) {
         return Some(Type::Composite(rowtype_oid_of(t.oid)));
     }
-    // The array type of a user type or table row type, by its pg_type name (`_name`).
+    if let Some(v) = catalog.view(schema, name) {
+        return Some(Type::Composite(rowtype_oid_of(v.oid)));
+    }
+    if pgmem_catalog::is_system_schema(schema) {
+        let find = |name: &str| crate::catalog_views::system_row_types().iter().find(|t| t.schema == schema && t.name == name);
+        let element = || find(name.strip_prefix('_')?);
+        return find(name).map(|t| t.as_type()).or_else(|| element().map(|t| Type::array_of(t.as_type())));
+    }
+    // The array type of a user type or row type, by its pg_type name (`_name`).
     let owner = catalog.array_type_owner(schema, name)?;
-    let elem = match catalog.table_by_oid(owner) {
-        Some(t) => Type::Composite(rowtype_oid_of(t.oid)),
-        None => catalog.type_by_oid(owner)?.as_type(),
+    let elem = match catalog.type_by_oid(owner) {
+        Some(t) => t.as_type(),
+        None => Type::Composite(rowtype_oid_of(owner)),
     };
     Some(Type::array_of(elem))
 }
@@ -105,7 +131,7 @@ pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::Typ
     crate::bind::resolve_type_name(catalog, &name).is_ok_and(|(t, _)| t == *ty).then_some(name)
 }
 
-/// The schema owning a user type or a table's row type (through arrays).
+/// The schema owning a user type or a relation's row type (through arrays).
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
         Type::Array(elem) => user_type_schema(catalog, elem),
@@ -116,7 +142,8 @@ fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
             if let Some(def) = catalog.type_by_oid(*oid) {
                 return Some(def.schema.clone());
             }
-            catalog.tables().find(|t| rowtype_oid_of(t.oid) == *oid).map(|t| t.schema.clone())
+            let table = catalog.tables().find(|t| rowtype_oid_of(t.oid) == *oid).map(|t| &t.schema);
+            table.or_else(|| catalog.views().find(|v| rowtype_oid_of(v.oid) == *oid).map(|v| &v.schema)).cloned()
         }
         _ => None,
     }
