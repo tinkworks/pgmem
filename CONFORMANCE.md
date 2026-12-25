@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **8326 / 8326 records (100.0%)**.
+pgmem passes **8525 / 8525 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -17,7 +17,7 @@ pgmem passes **8326 / 8326 records (100.0%)**.
 | dml | 580 | 580 | 100.0% |
 | functions | 794 | 794 | 100.0% |
 | queries | 667 | 667 | 100.0% |
-| session | 1686 | 1686 | 100.0% |
+| session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
 | types | 845 | 845 | 100.0% |
@@ -141,12 +141,14 @@ pgmem passes **8326 / 8326 records (100.0%)**.
 | session/config_functions.slt | 45 | 45 | 100.0% |
 | session/connection_info.slt | 6 | 6 | 100.0% |
 | session/dml_privileges.slt | 53 | 53 | 100.0% |
+| session/enum_booleans.slt | 60 | 60 | 100.0% |
 | session/extensions.slt | 46 | 46 | 100.0% |
 | session/listen_notify.slt | 24 | 24 | 100.0% |
 | session/ownership.slt | 66 | 66 | 100.0% |
 | session/prepare_cursor.slt | 77 | 77 | 100.0% |
 | session/primary_key_children.slt | 26 | 26 | 100.0% |
 | session/role_database_settings.slt | 51 | 51 | 100.0% |
+| session/role_settings_values.slt | 139 | 139 | 100.0% |
 | session/roles.slt | 46 | 46 | 100.0% |
 | session/row_security.slt | 197 | 197 | 100.0% |
 | session/row_security_dependencies.slt | 278 | 278 | 100.0% |
