@@ -114,6 +114,14 @@ impl Registry {
         r
     }
 
+    /// Adds a type, for a statement that uses it before the catalog has it.
+    #[must_use]
+    pub fn with_type(mut self, t: UserType) -> Registry {
+        self.arrays.insert(t.array_oid, t.oid);
+        self.types.insert(t.oid, Arc::new(t));
+        self
+    }
+
     /// Marks these enum label OIDs as added by the running transaction and not yet usable.
     #[must_use]
     pub fn with_uncommitted_enum_values(mut self, labels: impl IntoIterator<Item = u32>) -> Registry {

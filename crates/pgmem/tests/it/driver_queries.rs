@@ -319,6 +319,9 @@ fn a_view_over_a_function_prints_its_columns() {
         ("SELECT count(q.s) AS n FROM (SELECT s FROM (SELECT 1 AS a, 2 AS b) s) q", "SELECT s.*::record AS s", "n"),
         ("WITH c AS (SELECT 1 AS a) SELECT count(q.c) AS n FROM (SELECT c FROM c) q", "SELECT c.*::record AS c", "n"),
         ("SELECT count(q.f) AS n FROM (SELECT f FROM two(1) f) q", "SELECT f.*::record AS f", "n"),
+        // Pretty mode prints no parentheses around these operators.
+        ("SELECT t || 'x'::text AS k FROM item t", "SELECT (t.* || 'x'::text) AS k", "k"),
+        ("SELECT length(t || 'x'::text) AS k FROM item t", "SELECT length((t.* || 'x'::text)) AS k", "k"),
         // The whole row as the argument of a function in FROM.
         ("SELECT t.id, x.x FROM item t, LATERAL tags(t) x", "LATERAL tags(t.*) x(x)", "id,x"),
         (
@@ -339,11 +342,14 @@ fn a_view_over_a_function_prints_its_columns() {
         c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
         let def = rows(&mut c, "SELECT pg_get_viewdef('v')").remove(0);
         assert!(def.contains(from), "{query}: {def}");
-        c.batch_execute(&format!("CREATE VIEW again AS {def}")).unwrap_or_else(|e| panic!("{query}: {def}: {e:?}"));
         assert_eq!(rows(&mut c, &format!("{columns}'v'::regclass")), [names], "{query}");
-        assert_eq!(rows(&mut c, &format!("{columns}'again'::regclass")), [names], "{def}");
-        assert_eq!(rows(&mut c, "SELECT * FROM v"), rows(&mut c, "SELECT * FROM again"), "{def}");
-        c.batch_execute("DROP VIEW v, again").expect("drop");
+        for def in [def, rows(&mut c, "SELECT pg_get_viewdef('v', true)").remove(0)] {
+            c.batch_execute(&format!("CREATE VIEW again AS {def}")).unwrap_or_else(|e| panic!("{query}: {def}: {e:?}"));
+            assert_eq!(rows(&mut c, &format!("{columns}'again'::regclass")), [names], "{def}");
+            assert_eq!(rows(&mut c, "SELECT * FROM v"), rows(&mut c, "SELECT * FROM again"), "{def}");
+            c.batch_execute("DROP VIEW again").expect("drop");
+        }
+        c.batch_execute("DROP VIEW v").expect("drop");
     }
 }
 
@@ -387,6 +393,41 @@ fn a_whole_row_in_a_stored_expression_prints_with_its_type() {
     assert_eq!(rows(&mut c, "SELECT pg_get_indexdef('item_ok'::regclass, 1, false)"), ["ok(item.*)"]);
     let when = "SELECT substring(pg_get_triggerdef(oid) FROM 'WHEN (.*) EXECUTE') FROM pg_trigger WHERE tgrelid = 'item'::regclass ORDER BY tgname";
     assert_eq!(rows(&mut c, when), ["(ok(new.*))", "((ROW(new.*::item, 1) IS NOT NULL))"]);
+}
+
+/// The expressions of a CREATE TABLE can name the row type of the table it makes; its columns cannot.
+#[test]
+fn a_new_table_knows_its_row_type() {
+    let (_db, mut c) = setup();
+    let printed = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid = 'z'::regclass";
+    c.batch_execute("CREATE TABLE z (id int, name text, CHECK (ROW(z, 1) IS NOT NULL))").expect("create");
+    let def = rows(&mut c, printed);
+    assert_eq!(def, ["CHECK ((ROW(z.*::z, 1) IS NOT NULL))"]);
+    c.batch_execute(&format!("DROP TABLE z; CREATE TABLE z (id int, name text, {})", def[0])).expect("create from the printed CHECK");
+    assert_eq!(rows(&mut c, printed), def);
+    c.batch_execute("INSERT INTO z VALUES (1, 'a'); DROP TABLE z").expect("insert");
+
+    c.batch_execute(
+        "CREATE TABLE z (id int CHECK ((z::z).id > 0), d int DEFAULT ('(1,7,)'::z).d, g bool GENERATED ALWAYS AS (NULL::z IS NULL) STORED);
+         INSERT INTO z (id) VALUES (1)",
+    )
+    .expect("column constraints");
+    assert_eq!(rows(&mut c, "SELECT * FROM z"), ["1|7|t"]);
+    expect_code(c.batch_execute("INSERT INTO z (id) VALUES (0)"), "23514");
+    expect_code(c.batch_execute("CREATE TABLE y (id int, inner_row y)"), "42704");
+
+    // Another table of that name, further down the search path or ahead of the new one.
+    c.batch_execute(
+        "CREATE SCHEMA s;
+         SET search_path = s, public;
+         CREATE TABLE z (n int, CHECK (ROW(z.*::z, 1) IS NOT NULL));
+         RESET search_path;
+         INSERT INTO s.z VALUES (1);
+         DROP TABLE z;
+         SET search_path = s, public",
+    )
+    .expect("the new table's type, not public.z's");
+    expect_code(c.batch_execute("CREATE TABLE public.z (id int, name text, CHECK (z::z IS NOT NULL))"), "42846");
 }
 
 #[test]

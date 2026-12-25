@@ -153,20 +153,7 @@ pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) 
 /// print it: the expression coerced to the domain's ultimate base type, deparsed under the
 /// current search path.
 pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, default: &ir::Expr) -> SqlResult<Option<String>> {
-    let empty = TableDef {
-        oid: 0,
-        schema: String::new(),
-        name: String::new(),
-        columns: vec![],
-        constraints: vec![],
-        indexes: vec![],
-        matview: None,
-        unlogged: false,
-        replident: 'd',
-        reloptions: Vec::new(),
-        toast_reloptions: Vec::new(),
-        has_toast_relation: false,
-    };
+    let empty = TableDef::empty("", "");
     let mut col = ColumnDef::new("value", base.base());
     col.typmod = typmod;
     col.default = Some(default.clone());
