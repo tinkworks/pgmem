@@ -1121,15 +1121,26 @@ impl Txn {
         self.base.tables.get(&table).and_then(|d| d.rows.get(&id).cloned())
     }
 
+    /// The id of a row that [`Txn::insert_as`] or [`Txn::update_as`] stores later, for a statement
+    /// that shows the row (its `ctid`) before it stores it.
+    pub fn reserve_row_id(&self) -> RowId {
+        self.db.alloc_row_id()
+    }
+
     pub fn insert(&mut self, table: Oid, row: Row) -> RowId {
+        let id = self.db.alloc_row_id();
+        self.insert_as(table, id, row);
+        id
+    }
+
+    /// [`Txn::insert`] with an id from [`Txn::reserve_row_id`].
+    pub fn insert_as(&mut self, table: Oid, id: RowId, row: Row) {
         self.settle();
         self.writes.insert(table);
-        let id = self.db.alloc_row_id();
         self.changes.entry(table).or_default().insert(id, row);
         if let Some(log) = &mut self.stmt_undo {
             log.push(Undo::Inserted(table, id));
         }
-        id
     }
 
     pub fn delete(&mut self, table: Oid, id: RowId) {
@@ -1152,10 +1163,16 @@ impl Txn {
 
     /// Replaces a row; the new version gets a fresh row id (moves to the end of the heap).
     pub fn update(&mut self, table: Oid, id: RowId, row: Row) -> RowId {
-        self.delete(table, id);
-        let new = self.insert(table, row);
-        self.db.locks.carry_row_locks(self.id, table, id, new);
+        let new = self.db.alloc_row_id();
+        self.update_as(table, id, new, row);
         new
+    }
+
+    /// [`Txn::update`] whose new version gets id `new`, from [`Txn::reserve_row_id`].
+    pub fn update_as(&mut self, table: Oid, id: RowId, new: RowId, row: Row) {
+        self.delete(table, id);
+        self.insert_as(table, new, row);
+        self.db.locks.carry_row_locks(self.id, table, id, new);
     }
 
     /// Rewrites every visible row of a table in place, keeping row ids (used by ALTER TABLE

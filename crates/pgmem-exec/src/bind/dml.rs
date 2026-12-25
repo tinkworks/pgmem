@@ -80,6 +80,9 @@ pub struct InsertPlan {
     pub on_conflict: Option<OnConflictPlan>,
     pub returning: Vec<Expr>,
     pub returning_cols: Vec<OutCol>,
+    /// The partitioned table the statement names, when it runs on this partition for it:
+    /// RETURNING reads the rows in that one's layout.
+    pub returning_root: Option<Arc<TableDef>>,
     /// WITH CHECK OPTION of the view written through: (view name, predicate over the row).
     pub view_checks: Vec<(String, Expr)>,
     /// Row-level security checks of new rows.
@@ -95,6 +98,9 @@ pub struct UpdatePlan {
     pub filter: Option<Expr>,
     pub returning: Vec<Expr>,
     pub returning_cols: Vec<OutCol>,
+    /// The partitioned table the statement names, when it runs on this partition for it:
+    /// RETURNING reads the rows in that one's layout.
+    pub returning_root: Option<Arc<TableDef>>,
     pub view_checks: Vec<(String, Expr)>,
     /// Row-level security checks of new rows.
     pub rls_checks: Vec<crate::rls::RlsCheck>,
@@ -109,6 +115,9 @@ pub struct DeletePlan {
     pub filter: Option<Expr>,
     pub returning: Vec<Expr>,
     pub returning_cols: Vec<OutCol>,
+    /// The partitioned table the statement names, when it runs on this partition for it:
+    /// RETURNING reads the rows in that one's layout.
+    pub returning_root: Option<Arc<TableDef>>,
 }
 
 /// [`physical_scope`] followed by the system columns: the row UPDATE / DELETE filters and
@@ -387,13 +396,14 @@ impl Binder<'_> {
         }
         let current = &ctx.current().scope;
         let mut cols = current.cols.clone();
+        let is_view = matches!(self.catalog.relation_by_oid(table.oid), Some(pgmem_catalog::Relation::View(_)));
         for alias in [&aliases.0, &aliases.1] {
-            cols.extend(self.target_cols(physical_scope(table, alias)).cols.into_iter().chain(super::system_scope_cols(alias)).map(
-                |mut c| {
-                    c.hidden_unqualified = true;
-                    c
-                },
-            ));
+            let system: Vec<ScopeCol> =
+                if is_view { super::merge_view::hidden_system_cols(alias).collect() } else { super::system_scope_cols(alias) };
+            cols.extend(self.target_cols(physical_scope(table, alias)).cols.into_iter().chain(system).map(|mut c| {
+                c.hidden_unqualified = true;
+                c
+            }));
         }
         let level = Level::new(Scope { cols, star: current.star.clone() });
         let rctx = ctx.nested_same_level(&level).with_clause(Clause::Returning);
@@ -460,6 +470,27 @@ impl Binder<'_> {
         }
         Ok((exprs, cols))
     }
+}
+
+/// RETURNING of an UPDATE or DELETE on `table`, whose scope with FROM / USING is `level`: over the
+/// partitioned table `root` instead when the statement names that one.
+fn bind_target_returning(
+    b: &Binder,
+    items: &[ir::SelectItem],
+    level: &Level,
+    ctx: &Ctx,
+    table: &TableDef,
+    root: Option<&Arc<TableDef>>,
+    qualifier: &str,
+) -> SqlResult<(Vec<Expr>, Vec<OutCol>)> {
+    let Some(root) = root else { return b.bind_returning(items, ctx, table) };
+    let own = table.columns.len() + super::SYSTEM_COLUMNS.len();
+    let mut scope = b.target_cols(target_scope(root, qualifier));
+    let width = scope.width();
+    scope.star.extend(level.scope.star.iter().filter(|i| **i >= own).map(|i| i - own + width));
+    scope.cols.extend(level.scope.cols[own..].iter().cloned());
+    let level = Level::sharing(scope, level);
+    b.bind_returning(items, &ctx.nested_same_level(&level), root)
 }
 
 /// Finds the unique index matching an ON CONFLICT column list (order-insensitive), as
@@ -636,10 +667,12 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         }
     };
     let row_scope = b.target_cols(physical_scope(&table, &qualifier));
+    let returning_root = b.returning_root(&table);
     let ((mut on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope)?;
-        let returning_level = Level::new(b.target_cols(target_scope(&table, &qualifier)));
-        Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), &table)?))
+        let shown = returning_root.as_ref().unwrap_or(&table);
+        let returning_level = Level::new(b.target_cols(target_scope(shown, &qualifier)));
+        Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), shown)?))
     })?;
     if let Some(up) = on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
         up.policies = b.rls_upsert(&table, reads)?;
@@ -654,6 +687,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         on_conflict,
         returning,
         returning_cols,
+        returning_root,
         view_checks: Vec::new(),
         rls_checks: rls.checks,
     })
@@ -968,14 +1002,26 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     };
     let level = Level::new(scope);
     let ctx = outer.from_item(&[&level]);
+    let returning_root = b.returning_root(&table);
     let ((assignments, filter, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let assignments = bind_assignments(b, &table, &upd.assignments, &ctx)?;
         let filter = upd.selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &ctx.with_clause(Clause::Where))).transpose()?;
-        Ok((assignments, filter, b.bind_returning(&upd.returning, &ctx, &table)?))
+        Ok((assignments, filter, bind_target_returning(b, &upd.returning, &level, &ctx, &table, returning_root.as_ref(), &qualifier)?))
     })?;
     let rls = b.rls_target(&table, 'w', reads)?;
     let filter = super::rls::and_first(rls.quals, filter);
-    Ok(UpdatePlan { rules, assignments, from, filter, returning, returning_cols, view_checks: Vec::new(), rls_checks: rls.checks, reads })
+    Ok(UpdatePlan {
+        rules,
+        assignments,
+        from,
+        filter,
+        returning,
+        returning_cols,
+        returning_root,
+        view_checks: Vec::new(),
+        rls_checks: rls.checks,
+        reads,
+    })
 }
 
 pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<DeletePlan> {
@@ -1030,10 +1076,11 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
     };
     let level = Level::new(scope);
     let ctx = outer.from_item(&[&level]);
+    let returning_root = b.returning_root(&table);
     let ((filter, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let filter = del.selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &ctx.with_clause(Clause::Where))).transpose()?;
-        Ok((filter, b.bind_returning(&del.returning, &ctx, &table)?))
+        Ok((filter, bind_target_returning(b, &del.returning, &level, &ctx, &table, returning_root.as_ref(), &qualifier)?))
     })?;
     let filter = super::rls::and_first(b.rls_target(&table, 'd', reads)?.quals, filter);
-    Ok(DeletePlan { table, using, filter, returning, returning_cols })
+    Ok(DeletePlan { table, using, filter, returning, returning_cols, returning_root })
 }

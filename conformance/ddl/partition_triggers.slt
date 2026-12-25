@@ -777,3 +777,59 @@ a AFTER ROW INSERT uc3 new=4n
 a AFTER ROW UPDATE uc3 old=3c new=3cn
 s AFTER STATEMENT UPDATE uc
 s AFTER STATEMENT INSERT uc
+
+# A statement on the partitioned table fires its own statement triggers once; a row that moves is a DELETE and an INSERT, with its old version in RETURNING
+statement ok
+CREATE TABLE mt (id int, k int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE mt1 PARTITION OF mt FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE mt2 (k int, id int); ALTER TABLE mt ATTACH PARTITION mt2 FOR VALUES IN (2)
+
+statement ok
+CREATE TABLE mtlog (n serial, m text)
+
+statement ok
+CREATE FUNCTION mtf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO mtlog (m) VALUES (concat_ws(' ', tg_when, tg_level, tg_op, tg_table_name)); IF tg_level = 'ROW' THEN INSERT INTO mtlog (m) VALUES (coalesce(OLD::text, '-') || ' ' || coalesce(NEW::text, '-')); END IF; RETURN coalesce(NEW, OLD); END $$
+
+statement ok
+CREATE TRIGGER s1 BEFORE UPDATE ON mt FOR EACH STATEMENT EXECUTE FUNCTION mtf(); CREATE TRIGGER s2 AFTER UPDATE ON mt FOR EACH STATEMENT EXECUTE FUNCTION mtf()
+
+statement ok
+CREATE TRIGGER leaf AFTER UPDATE ON mt1 FOR EACH STATEMENT EXECUTE FUNCTION mtf()
+
+statement ok
+CREATE TRIGGER r1 BEFORE INSERT OR UPDATE OR DELETE ON mt FOR EACH ROW EXECUTE FUNCTION mtf(); CREATE TRIGGER r2 AFTER INSERT OR UPDATE OR DELETE ON mt FOR EACH ROW EXECUTE FUNCTION mtf()
+
+statement ok
+INSERT INTO mt VALUES (1, 1), (2, 2); TRUNCATE mtlog RESTART IDENTITY
+
+query
+UPDATE mt SET k = 2 RETURNING *, old.*, old.tableoid::regclass::text
+----
+id:int4 | k:int4 | id:int4 | k:int4 | tableoid:text
+1 | 2 | 1 | 1 | mt1
+2 | 2 | 2 | 2 | mt2
+
+query
+SELECT m FROM mtlog ORDER BY n
+----
+m:text
+BEFORE STATEMENT UPDATE mt
+BEFORE ROW UPDATE mt1
+(1,1) (1,2)
+BEFORE ROW DELETE mt1
+(1,1) -
+BEFORE ROW INSERT mt2
+- (2,1)
+BEFORE ROW UPDATE mt2
+(2,2) (2,2)
+AFTER ROW DELETE mt1
+(1,1) -
+AFTER ROW INSERT mt2
+- (2,1)
+AFTER ROW UPDATE mt2
+(2,2) (2,2)
+AFTER STATEMENT UPDATE mt
