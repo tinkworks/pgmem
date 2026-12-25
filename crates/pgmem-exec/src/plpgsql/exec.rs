@@ -146,8 +146,8 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
     // The end of the parentheses opened at `open`, and the first word of each of its elements.
     let elements = |open: usize| {
         let (mut depth, mut first) = (0usize, Vec::new());
-        for k in open..toks.len() {
-            match toks[k] {
+        for (k, tok) in toks.iter().enumerate().skip(open) {
+            match tok {
                 Token::LParen | Token::LBracket => depth += 1,
                 Token::RParen | Token::RBracket => depth -= 1,
                 _ => {}
@@ -175,9 +175,9 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
     // The depth of the SET clause the walk is in, and whether a target comes next.
     let mut set: Option<usize> = None;
     let mut target = false;
-    for k in 0..toks.len() {
+    for (k, tok) in toks.iter().enumerate() {
         let mut names: Vec<usize> = Vec::new();
-        match toks[k] {
+        match tok {
             Token::LParen | Token::LBracket => {
                 if std::mem::take(&mut target) {
                     names = elements(k).1;
