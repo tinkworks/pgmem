@@ -170,8 +170,8 @@ impl Session {
             return Ok(());
         }
         let after = self.describe_lenient(&catalog, &p.stmt, &p.param_types)?.columns.unwrap_or_default();
-        let same =
-            before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.typmod == b.typmod);
+        let same = before.len() == after.len()
+            && before.iter().zip(&after).all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty) && a.typmod == b.typmod);
         if !same {
             return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "cached plan must not change result type"));
         }
@@ -951,4 +951,14 @@ fn keeps_generic_plan(stmt: &Statement) -> bool {
     let Statement::Query(q) = stmt else { return false };
     let ir::SetExpr::Select(s) = &q.body else { return false };
     q.limit.is_some() && q.order_by.is_empty() && s.from.len() == 1 && matches!(s.from[0], ir::TableRef::Table { .. })
+}
+
+/// Whether a client is told the same type for both: every anonymous record is `record`.
+fn same_type(a: &Type, b: &Type) -> bool {
+    let record = |t: &Type| match t {
+        Type::Record => true,
+        Type::Composite(oid) => pgmem_types::usertype::is_blessed(*oid),
+        _ => false,
+    };
+    a == b || record(a) && record(b)
 }

@@ -12,6 +12,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `pg_type_is_visible` and `pg_function_is_visible` follow the search path; they were always true.
 - A prepared statement whose result columns have changed fails with 0A000 `cached plan must not change result type`, as in PostgreSQL; drivers look for it to prepare the statement again. It ran and returned columns the client did not expect. In a `READ COMMITTED` block, DDL another session committed since the last statement counts too, and a statement prepared then has the new columns.
 - The alias of a function in `FROM` is the function's value, as in PostgreSQL, whatever its column is called: `SELECT r + 1 FROM f() r(x)` for a scalar, `SELECT (r).a FROM f() r` for a composite type. Unnamed `OUT` parameters are called `column1`, `column2` by their place among the output parameters.
+- `pg_get_viewdef` prints all the columns of a function in `FROM` (`FROM json_each(...) json_each(key, value)`) and the type of a cast row (`ROW(1, 'a'::text)::pair`), so its text makes the same view again. It printed one column, named after the alias.
 - A function in `FROM` with several `OUT` parameters or a composite result gives a column for each, `WITH ORDINALITY` works on every function there, and parameters declared `void` are left out of a call's arguments, as JDBC's `{call f(?, ?)}` needs.
 - A cancel request ends `pg_sleep` with 57014 (JDBC's `setQueryTimeout`).
 - Table inheritance follows PostgreSQL where it still left the children out or treated them wrongly (#141):

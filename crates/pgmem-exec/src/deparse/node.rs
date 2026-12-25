@@ -331,6 +331,8 @@ pub(super) struct Rte {
     /// The name printed (made unique across enclosing levels, like `set_rtable_names`).
     pub refname: String,
     pub cols: Vec<ScopeCol>,
+    /// A function with one column, whose value the item's name stands for as well.
+    pub is_value: bool,
 }
 
 /// A CTE visible by name.
@@ -527,6 +529,12 @@ impl Analyzer<'_> {
                 }
             }
         }
+        if qualifier.is_none()
+            && let Some(rte) = self.levels.iter().rev().find_map(|l| l.rtes.iter().find(|r| r.qualifier == name))
+            && let ([c], true) = (rte.cols.as_slice(), rte.is_value)
+        {
+            return Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod };
+        }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
     }
 
@@ -682,6 +690,16 @@ impl Analyzer<'_> {
             return Node::Array { elems, ty: t.clone() };
         }
         let inner = self.expr(expr);
+        // `ROW(...)::type`: untyped constants get the type of their field.
+        if let (Node::Row(items), Type::Composite(oid)) = (&inner, &t) {
+            let fields = crate::usertypes::composite_fields(*oid);
+            let field = |(i, n): (usize, &Node)| match fields.get(i) {
+                Some(f) if matches!(n, Node::Const { ty: Type::Unknown, .. }) => implicit(n.clone(), &f.ty),
+                _ => n.clone(),
+            };
+            let row = Node::Row(items.iter().enumerate().map(field).collect());
+            return Node::Coerce { arg: Box::new(row), ty: t, typmod, implicit: false };
+        }
         coerce(inner, &t, typmod, true)
     }
 

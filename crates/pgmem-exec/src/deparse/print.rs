@@ -408,6 +408,8 @@ impl<'a> Printer<'a> {
                 let s = self.const_text(cty, -1, value.as_deref(), -1);
                 self.push(&s);
             }
+            // A row and its type are one node in Postgres.
+            Node::Row(_) => self.expr(arg, false),
             _ => {
                 self.open();
                 self.paren(arg, false, node, true);
@@ -473,6 +475,9 @@ impl<'a> Printer<'a> {
                 self.push(")");
             }
             _ => {
+                if name == crate::funcs::array::EXPAND_ARRAY {
+                    self.push("information_schema.");
+                }
                 self.push(&format!("{}(", quote_ident(name)));
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {

@@ -351,8 +351,41 @@ impl Analyzer<'_> {
         let level = self.level();
         let idx = level.rtes.len();
         let star = (0..cols.len()).map(|c| (idx, c)).collect();
-        level.rtes.push(Rte { qualifier, refname, cols });
+        level.rtes.push(Rte { qualifier, refname, cols, is_value: false });
         (idx, star)
+    }
+
+    /// The columns of a function item, and whether its name stands for its value: as the binder
+    /// has them. A call it cannot bind on its own (one that reads a CTE) counts as one column.
+    fn function_columns(
+        &self,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+        node: &Node,
+    ) -> (Vec<ScopeCol>, bool) {
+        let mut scopes: Vec<crate::bind::Scope> = self.levels.iter().map(binder_scope).collect();
+        let left = scopes.pop().unwrap_or_default();
+        let binder = crate::bind::Binder::new(self.catalog, &[]);
+        if let Ok(cols) = binder.function_item_columns(call, alias, ordinality, scopes, &left) {
+            let is_value = matches!(cols.as_slice(), [c] if c.whole_item);
+            let cols = cols.into_iter().map(|c| ScopeCol { name: c.name, ty: c.ty, typmod: c.typmod, hidden: false }).collect();
+            return (cols, is_value);
+        }
+        let ty = match node.ty() {
+            // A set-returning function over an array yields its elements.
+            Type::Array(e) if call.name.base() == "unnest" => *e,
+            t => t,
+        };
+        let mut names = alias.map(|a| a.columns.clone()).unwrap_or_default();
+        if names.is_empty() {
+            names.push(alias.map_or_else(|| call.name.base().to_owned(), |a| a.name.clone()));
+        }
+        let mut cols: Vec<ScopeCol> = names.into_iter().map(|name| ScopeCol { name, ty: ty.clone(), typmod: -1, hidden: false }).collect();
+        if ordinality {
+            cols.push(ScopeCol { name: "ordinality".into(), ty: Type::Int8, typmod: -1, hidden: false });
+        }
+        (cols, false)
     }
 
     fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {
@@ -389,23 +422,11 @@ impl Analyzer<'_> {
             ir::TableRef::Function { call, alias, lateral, with_ordinality } => {
                 let refname = names.pop_front().unwrap_or_default();
                 let node = self.function(call);
-                let ty = match node.ty() {
-                    // A set-returning function over an array yields its elements.
-                    Type::Array(e) if call.name.base() == "unnest" => *e,
-                    t => t,
-                };
-                let mut colnames = alias.as_ref().map(|a| a.columns.clone()).unwrap_or_default();
-                if colnames.is_empty() {
-                    colnames.push(alias.as_ref().map_or_else(|| call.name.base().to_owned(), |a| a.name.clone()));
-                }
-                let mut cols: Vec<ScopeCol> =
-                    colnames.iter().map(|n| ScopeCol { name: n.clone(), ty: ty.clone(), typmod: -1, hidden: false }).collect();
-                if *with_ordinality {
-                    cols.push(ScopeCol { name: "ordinality".into(), ty: Type::Int8, typmod: -1, hidden: false });
-                    colnames.push("ordinality".into());
-                }
+                let (cols, is_value) = self.function_columns(call, alias.as_ref(), *with_ordinality, &node);
+                let colnames = cols.iter().map(|c| c.name.clone()).collect();
                 let qualifier = alias.as_ref().map_or_else(|| refname.clone(), |a| a.name.clone());
-                let (_, star) = self.push_rte(qualifier, refname.clone(), cols);
+                let (rte, star) = self.push_rte(qualifier, refname.clone(), cols);
+                self.level().rtes[rte].is_value = is_value;
                 let item = FromItem::Func { call: node, refname, colnames, lateral: *lateral, ordinality: *with_ordinality };
                 Built { item, star, rtes: 1 }
             }
@@ -644,6 +665,20 @@ impl Analyzer<'_> {
         }
         self.expr(e)
     }
+}
+
+/// The columns of a query level as the binder's scope.
+fn binder_scope(level: &Level) -> crate::bind::Scope {
+    let cols = level.rtes.iter().flat_map(|r| {
+        r.cols.iter().map(|c| {
+            let mut col = crate::bind::ScopeCol::new(Some(r.qualifier.clone()), c.name.clone(), c.ty.clone());
+            col.typmod = c.typmod;
+            col.hidden_unqualified = c.hidden;
+            col.whole_item = r.is_value;
+            col
+        })
+    });
+    crate::bind::Scope::from_cols(cols.collect())
 }
 
 fn rename(cols: &mut [ScopeCol], aliases: &[String]) {

@@ -63,7 +63,7 @@ pub(crate) fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
     let cols =
         table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
-    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols };
+    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, is_value: false };
     Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![table.name.clone()], ..Level::default() }], display_path: None }
 }
 
@@ -96,7 +96,7 @@ const DOMAIN_VALUE_REF: &str = "\0domain value";
 pub fn deparse_domain_check(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
         let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
-        let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols };
+        let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, is_value: false };
         let mut a = Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }], display_path: None };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
@@ -169,7 +169,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             .live_columns()
             .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
             .collect();
-        let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone() };
+        let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone(), is_value: false };
         let mut a = Analyzer {
             catalog,
             levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],

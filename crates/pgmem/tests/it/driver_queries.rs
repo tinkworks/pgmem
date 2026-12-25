@@ -258,6 +258,83 @@ fn a_prepared_statement_keeps_its_result_columns() {
     expect_code(c.execute(&star, &[]), "42P01");
 }
 
+/// `pg_get_viewdef` prints every column of a function in `FROM`, so that its text makes the same view.
+#[test]
+fn a_view_over_a_function_prints_its_columns() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE pair AS (p int, q text);
+         CREATE FUNCTION one(a int, OUT b int) LANGUAGE sql AS 'SELECT a';
+         CREATE FUNCTION two(a int, OUT b int, OUT c text) LANGUAGE sql AS $$ SELECT a, 'x'::text $$;
+         CREATE FUNCTION unnamed(OUT int, OUT text) LANGUAGE sql AS $$ SELECT 1, 'z'::text $$;
+         CREATE FUNCTION typed() RETURNS pair LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(1, 'x')::pair; END $$;
+         CREATE FUNCTION tab(a int) RETURNS TABLE (x int, y text) LANGUAGE sql AS $$ SELECT a, 't'::text $$;
+         CREATE FUNCTION plain(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+    )
+    .expect("setup");
+    // The query, the FROM clause it prints, and the columns of the view.
+    let cases = [
+        ("SELECT * FROM two(1)", "two(1) two(b, c)", "b,c"),
+        ("SELECT * FROM two(1) WITH ORDINALITY", "two(1) WITH ORDINALITY two(b, c, ordinality)", "b,c,ordinality"),
+        ("SELECT * FROM two(1) z(m)", "two(1) z(m, c)", "m,c"),
+        ("SELECT z.c, z.b FROM two(1) z", "two(1) z(b, c)", "c,b"),
+        ("SELECT r + 1 AS k, r.b FROM one(1) r", "one(1) r(b)", "k,b"),
+        ("SELECT sum(r) AS s FROM one(1) r", "one(1) r(b)", "s"),
+        ("SELECT * FROM one(1) WITH ORDINALITY", "one(1) WITH ORDINALITY one(b, ordinality)", "b,ordinality"),
+        ("SELECT * FROM unnamed()", "unnamed() unnamed(column1, column2)", "column1,column2"),
+        ("SELECT * FROM typed()", "typed() typed(p, q)", "p,q"),
+        ("SELECT * FROM tab(1)", "tab(1) tab(x, y)", "x,y"),
+        ("SELECT * FROM tab(1) WITH ORDINALITY z(a, b, c)", "tab(1) WITH ORDINALITY z(a, b, c)", "a,b,c"),
+        ("SELECT * FROM plain(1) z", "plain(1) z(z)", "z"),
+        ("SELECT g + 1 AS h FROM generate_series(1, 2) g(x)", "generate_series(1, 2) g(x)", "h"),
+        ("SELECT * FROM unnest(ARRAY[ROW(1, 'k')::pair])", "unnest(ARRAY[ROW(1, 'k'::text)::pair]) unnest(p, q)", "p,q"),
+        (
+            "SELECT * FROM information_schema._pg_expandarray(ARRAY[3, 4])",
+            "information_schema._pg_expandarray(ARRAY[3, 4]) _pg_expandarray(x, n)",
+            "x,n",
+        ),
+        ("SELECT t.a, z.* FROM (VALUES (1)) t(a) LEFT JOIN LATERAL two(t.a) z ON true", "LATERAL two(t.a) z(b, c) ON (true))", "a,b,c"),
+    ];
+    let columns = "SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = ";
+    for (query, from, names) in cases {
+        c.batch_execute(&format!("CREATE VIEW v AS {query}")).expect(query);
+        let def = rows(&mut c, "SELECT pg_get_viewdef('v')").remove(0);
+        assert!(def.contains(from), "{query}: {def}");
+        c.batch_execute(&format!("CREATE VIEW again AS {def}")).unwrap_or_else(|e| panic!("{query}: {def}: {e:?}"));
+        assert_eq!(rows(&mut c, &format!("{columns}'v'::regclass")), [names], "{query}");
+        assert_eq!(rows(&mut c, &format!("{columns}'again'::regclass")), [names], "{def}");
+        assert_eq!(rows(&mut c, "SELECT * FROM v"), rows(&mut c, "SELECT * FROM again"), "{def}");
+        c.batch_execute("DROP VIEW v, again").expect("drop");
+    }
+}
+
+/// A function's NULL composite is a row of NULLs as the item's whole row; the empty side of an
+/// outer join has none.
+#[test]
+fn a_null_composite_from_a_function_is_a_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE pair AS (p int, q text);
+         CREATE FUNCTION nothing() RETURNS pair LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+    )
+    .expect("setup");
+    let array = "unnest(ARRAY[ROW(1, 'k')::pair, NULL]) u";
+    assert_eq!(rows(&mut c, &format!("SELECT count(u) FROM {array}")), ["2"]);
+    let whole = "SELECT u, to_json(u), u IS DISTINCT FROM NULL";
+    assert_eq!(rows(&mut c, &format!("{whole} FROM {array} WHERE p IS NULL")), [r#"(,)|{"p":null,"q":null}|t"#]);
+    assert_eq!(rows(&mut c, &format!("{whole} FROM nothing() u")), [r#"(,)|{"p":null,"q":null}|t"#]);
+    assert_eq!(rows(&mut c, &format!("{whole} FROM (VALUES (1)) t LEFT JOIN {array} ON false")), ["NULL|NULL|f"]);
+}
+
+#[test]
+fn anonymous_records_are_one_type_to_a_prepared_statement() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE ra (a int[]); INSERT INTO ra VALUES ('{7}')").expect("setup");
+    c.batch_execute("PREPARE p AS SELECT information_schema._pg_expandarray(a) FROM ra").expect("PREPARE");
+    c.batch_execute("ALTER TABLE ra ALTER a TYPE bigint[]").expect("alter");
+    assert_eq!(rows(&mut c, "EXECUTE p"), ["(7,1)"]);
+}
+
 #[test]
 fn a_cancel_request_ends_pg_sleep() {
     let (_db, mut c) = setup();

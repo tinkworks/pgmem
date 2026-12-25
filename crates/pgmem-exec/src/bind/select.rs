@@ -983,7 +983,7 @@ impl Binder<'_> {
                 exprs.push(Expr::Col(1));
             }
             if let Some(t) = composite {
-                exprs.push(Expr::Col(0));
+                exprs.push(row_or_nulls(&t, fields.len()));
                 cols.push(ScopeCol::whole_item(alias_name, t));
             }
             rel = Rel::Project { input: Box::new(rel), exprs };
@@ -1052,12 +1052,29 @@ impl Binder<'_> {
                 exprs.push(Expr::Col(1));
             }
             if let Some(t) = composite {
-                exprs.push(Expr::Col(0));
+                exprs.push(row_or_nulls(&t, fields.len()));
                 cols.push(ScopeCol::whole_item(cols[0].qualifier.clone().unwrap_or_default(), t));
             }
             rel = Rel::Project { input: Box::new(rel), exprs };
         }
         Ok((rel, Scope::from_cols(cols)))
+    }
+
+    /// The columns the function item `call` has in a FROM clause: what the binder makes of it, for
+    /// the printer of view definitions. `outer` holds the scopes of the enclosing queries,
+    /// outermost first, and `left` the items before it.
+    pub(crate) fn function_item_columns(
+        &self,
+        call: &ir::FunctionCall,
+        alias: Option<&ir::TableAlias>,
+        ordinality: bool,
+        outer: Vec<Scope>,
+        left: &Scope,
+    ) -> SqlResult<Vec<ScopeCol>> {
+        let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
+        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
+        let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
+        Ok(scope.cols.into_iter().filter(|c| !c.dropped).collect())
     }
 
     /// The OUT parameters (name, type) of the user function `e` calls.
@@ -1331,6 +1348,13 @@ impl Binder<'_> {
 enum OrderTarget {
     Output(usize),
     Expr(Expr),
+}
+
+/// The composite result (column 0) of a function item as the item's whole row: a row of NULLs
+/// where the function gave NULL, as in Postgres, which forms it from the item's columns.
+fn row_or_nulls(t: &Type, width: usize) -> Expr {
+    let Type::Composite(oid) = t else { return Expr::Col(0) };
+    Expr::Coalesce(vec![Expr::Col(0), Expr::Const(Value::Record(*oid, vec![Value::Null; width]))])
 }
 
 fn ordinal(e: &ir::Expr) -> Option<usize> {
