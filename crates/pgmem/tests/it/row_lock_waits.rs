@@ -1136,21 +1136,28 @@ fn key_share_fails_at_repeatable_read_when_the_key_did_not_stay() {
     }
 }
 
+/// NOWAIT and SKIP LOCKED are for the version the statement read; at a later one they wait too.
 #[test]
 fn key_share_waits_for_a_key_change_after_a_committed_update() {
-    let (db, mut a) = setup();
-    item_table(&mut a);
-    for (end, want) in [("ROLLBACK", Ok(vec![1])), ("COMMIT", Err("40001".to_owned()))] {
-        let mut b = db.connect();
-        a.batch_execute("UPDATE item SET n = 1 WHERE id = 1").expect("reset");
-        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
-        a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
-        a.batch_execute("BEGIN; UPDATE item SET id = 3 WHERE id = 1").expect("key change");
-        let w = spawn(b, "SELECT n FROM item WHERE id = 1 FOR KEY SHARE");
-        w.assert_waiting(&db);
-        a.batch_execute(end).expect(end);
-        assert_eq!(w.outcome(), want, "{end}");
-        w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+    for sql in [
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE",
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE NOWAIT",
+        "SELECT n FROM item WHERE id = 1 FOR KEY SHARE SKIP LOCKED",
+    ] {
+        let (db, mut a) = setup();
+        item_table(&mut a);
+        for (end, want) in [("ROLLBACK", Ok(vec![1])), ("COMMIT", Err("40001".to_owned()))] {
+            let mut b = db.connect();
+            a.batch_execute("UPDATE item SET n = 1 WHERE id = 1").expect("reset");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM item").expect("snapshot");
+            a.batch_execute("UPDATE item SET n = 10 WHERE id = 1").expect("update");
+            a.batch_execute("BEGIN; UPDATE item SET id = 3 WHERE id = 1").expect("key change");
+            let w = spawn(b, sql);
+            w.assert_waiting(&db);
+            a.batch_execute(end).expect(end);
+            assert_eq!(w.outcome(), want, "{sql}: {end}");
+            w.join().batch_execute("ROLLBACK").expect("ROLLBACK");
+        }
     }
 }
 
