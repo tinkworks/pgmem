@@ -22,7 +22,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - The system catalogs describe the built-in objects as PostgreSQL 18 does (#292):
   - `pg_proc` lists the built-in functions, with their arguments, defaults and attributes. It had only the user's. `pg_get_function_arguments`, `pg_get_function_identity_arguments` and `pg_get_function_result` answer for them.
-  - `pg_attribute` has the columns of the system tables and views, and `information_schema.parameters` has all of its own.
+  - `pg_attribute` has the columns of the system tables and views, and `information_schema.parameters` has all of its own. There and in `information_schema.routines`, an array of a user type is in that type's schema, and a parameter of a domain type is `USER-DEFINED`.
   - `pg_type` has every built-in type, among them the pseudo-types, `box`, `tsvector` and `pg_lsn`, and the domains of `information_schema`.
   - `pg_depend` records that a cast depends on its source type, target type and function.
   - `pg_identify_object` and `pg_identify_object_as_address` return one record, so `(pg_identify_object(...)).type` works, also in `WHERE` and in aggregates. They were set-returning functions. An aggregate is identified as `aggregate`.

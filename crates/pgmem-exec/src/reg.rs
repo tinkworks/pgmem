@@ -472,12 +472,16 @@ fn name_and_args(s: &str, catalog: &Catalog, allow_none: bool) -> SqlResult<(Vec
                 args.push(0);
                 continue;
             }
-            // Pseudo-types (`"any"`, `anyelement`, `internal`) by their pg_type name.
+            // Pseudo-types (`"any"`, `anyelement`, `internal`) by their pg_type name. The types of
+            // information_schema, which print qualified, have no bare name.
             let pseudo = p.trim_matches('"').to_ascii_lowercase();
             let oid = match lookup_type(p, catalog) {
                 Ok(Value::Reg(_, oid, _)) => oid,
                 Ok(_) => 0,
-                Err(e) => crate::catalog_views::builtin_type_name(|_, n| n == pseudo).map(|(oid, _, _)| oid).ok_or(e)?,
+                Err(e) => crate::catalog_views::builtin_type_name(|_, n| n == pseudo)
+                    .filter(|(_, _, formatted)| !formatted.starts_with("information_schema."))
+                    .map(|(oid, _, _)| oid)
+                    .ok_or(e)?,
             };
             args.push(oid);
         }

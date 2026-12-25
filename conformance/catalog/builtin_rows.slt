@@ -281,3 +281,34 @@ ordinal_position:int4 | parameter_mode:varchar | parameter_name:name | data_type
 1 | IN | a | integer | t | pg_catalog | int4 | 1 | NULL | NULL
 2 | IN | b | ARRAY | t | pg_catalog | _text | 2 | NULL | NULL
 3 | OUT | c | numeric | t | pg_catalog | numeric | 3 | NULL | NULL
+
+# The domains of information_schema are not found by a bare name.
+statement error 42704 type "cardinal_number" does not exist
+SELECT 'lower(cardinal_number)'::regprocedure
+
+statement error 42704 type "cardinal_number" does not exist
+SELECT '=(cardinal_number,int4)'::regoperator
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE DOMAIN small AS int
+
+statement ok
+CREATE FUNCTION params_g(a mood[], b text[], c mood, d small) RETURNS mood[] LANGUAGE sql AS 'SELECT $1'
+
+query
+SELECT ordinal_position, data_type, udt_schema, udt_name FROM information_schema.parameters WHERE specific_name LIKE 'params_g%' ORDER BY 1
+----
+ordinal_position:int4 | data_type:varchar | udt_schema:name | udt_name:name
+1 | ARRAY | public | _mood
+2 | ARRAY | pg_catalog | _text
+3 | USER-DEFINED | public | mood
+4 | USER-DEFINED | public | small
+
+query
+SELECT data_type, type_udt_schema, type_udt_name FROM information_schema.routines WHERE routine_name = 'params_g'
+----
+data_type:varchar | type_udt_schema:name | type_udt_name:name
+ARRAY | public | _mood

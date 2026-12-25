@@ -386,6 +386,14 @@ pub(super) fn owner_oid(ctx: &EvalCtx, catalog: &Catalog, object: u32) -> u32 {
     catalog.role(&owner).map(|r| r.oid).or_else(|| super::pg_catalog::predefined_role(&owner)).unwrap_or(super::model::SUPERUSER_OID)
 }
 
+/// `data_type` of a parameter or result: a domain is `USER-DEFINED`, not its base type.
+fn data_type(t: &Type) -> String {
+    match t {
+        Type::Domain(_) => "USER-DEFINED".to_owned(),
+        _ => super::information_schema::data_type_name(t),
+    }
+}
+
 /// `information_schema.routines`: the routines the current user owns (through membership)
 /// or may execute; the definition only to the owner.
 pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -408,15 +416,7 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 FuncReturn::Scalar(Type::Unknown) => Some((txt("trigger"), "pg_catalog".to_owned(), "trigger".to_owned())),
                 FuncReturn::Table(_) => Some((txt("record"), "pg_catalog".to_owned(), "record".to_owned())),
                 FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => {
-                    let data_type = match t {
-                        Type::Domain(_) => "USER-DEFINED".to_owned(),
-                        _ => super::information_schema::data_type_name(t),
-                    };
-                    let schema = match t {
-                        Type::Array(_) => "pg_catalog".to_owned(),
-                        _ => super::information_schema::type_schema(t),
-                    };
-                    Some((txt(data_type), schema, t.typname()))
+                    Some((txt(data_type(t)), super::information_schema::type_schema(t), t.typname()))
                 }
             };
             let catalog = super::information_schema::catalog_name(ctx);
@@ -458,10 +458,6 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     for f in m.catalog.functions() {
         let specific = format!("{}_{}", f.name, f.oid);
         for (i, (mode, ty, arg_name)) in all_args(f).into_iter().enumerate() {
-            let udt_schema = match ty {
-                Type::Array(_) => "pg_catalog".to_owned(),
-                _ => super::information_schema::type_schema(ty),
-            };
             out.push(s.row(vec![
                 ("specific_catalog", super::information_schema::catalog_name(ctx)),
                 ("specific_schema", name(&f.schema)),
@@ -478,9 +474,9 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("is_result", txt("NO")),
                 ("as_locator", txt("NO")),
                 ("parameter_name", if arg_name.is_empty() { Value::Null } else { name(arg_name) }),
-                ("data_type", txt(super::information_schema::data_type_name(ty))),
+                ("data_type", txt(data_type(ty))),
                 ("udt_catalog", super::information_schema::catalog_name(ctx)),
-                ("udt_schema", name(&udt_schema)),
+                ("udt_schema", name(&super::information_schema::type_schema(ty))),
                 ("udt_name", name(&ty.typname())),
                 ("dtd_identifier", name(&(i + 1).to_string())),
             ]));
