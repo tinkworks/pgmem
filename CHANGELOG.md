@@ -28,6 +28,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Aggregate, window and set-returning functions in `UPDATE ... SET`, `ON CONFLICT DO UPDATE`, `MERGE ... WHEN`, `LIMIT`, `OFFSET` and index definitions are refused with PostgreSQL's message, which names the clause.
   - More `42803` and `42P10` errors carry a position: whole rows, `*`, `GROUPING()` arguments, `DISTINCT` and `DISTINCT ON`.
   - `SELECT DISTINCT ON (a, a) ... ORDER BY a, b` is accepted.
+- The system catalogs describe the built-in objects as PostgreSQL 18 does (#292):
+  - `pg_proc` lists the built-in functions, with their arguments, defaults and attributes. It had only the user's. `pg_get_function_arguments`, `pg_get_function_identity_arguments` and `pg_get_function_result` answer for them.
+  - `pg_attribute` has the columns of the system tables and views, and `information_schema.parameters` has all of its own. There and in `information_schema.routines`, an array of a user type is in that type's schema, and a parameter of a domain type is `USER-DEFINED`.
+  - `pg_type` has every built-in type, among them the pseudo-types, `box`, `tsvector` and `pg_lsn`, and the domains of `information_schema`.
+  - `pg_depend` records that a cast depends on its source type, target type and function.
+  - `pg_identify_object` and `pg_identify_object_as_address` return one record, so `(pg_identify_object(...)).type` works, also in `WHERE` and in aggregates. They were set-returning functions. An aggregate is identified as `aggregate`.
+- Sequences keep their state as PostgreSQL does (#292): `ALTER SEQUENCE ... START n` on a sequence that was never used no longer changes the next value, a rolled back `ALTER SEQUENCE` takes back the values drawn after it, and `log_cnt` is counted. It was always 0.
 - `MERGE` and DML on partitions follow PostgreSQL more closely (#224):
   - `MERGE` works on views: automatically updatable ones, with their `WHERE`, renamed and computed columns, `CHECK OPTION`, privileges and policies, and ones with `INSTEAD OF` triggers for every action. It failed with "cannot modify view".
   - `MERGE ... RETURNING *` lists the source's columns before the target's.

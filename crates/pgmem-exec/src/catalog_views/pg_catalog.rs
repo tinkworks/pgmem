@@ -23,7 +23,7 @@ const PG_CLASS: &str = "oid:oid, relname:name, relnamespace:oid, reltype:oid=0, 
     relchecks:int2=0, relhasrules:bool=f, relhastriggers:bool=f, relhassubclass:bool=f, relrowsecurity:bool=f, \
     relforcerowsecurity:bool=f, relispopulated:bool=t, relreplident:\"char\"=n, relispartition:bool=f, relrewrite:oid=0, \
     relfrozenxid:xid=0, relminmxid:xid=0, relacl:aclitem[], reloptions:text[], relpartbound:pg_node_tree";
-const PG_ATTRIBUTE: &str = "attrelid:oid, attname:name, atttypid:oid, attlen:int2, attnum:int2, atttypmod:int4=-1, attndims:int2=0, \
+pub(super) const PG_ATTRIBUTE: &str = "attrelid:oid, attname:name, atttypid:oid, attlen:int2, attnum:int2, atttypmod:int4=-1, attndims:int2=0, \
     attbyval:bool, attalign:\"char\", attstorage:\"char\", attcompression:\"char\"=~, attnotnull:bool=f, atthasdef:bool=f, \
     atthasmissing:bool=f, attidentity:\"char\"=~, attgenerated:\"char\"=~, attisdropped:bool=f, attislocal:bool=t, \
     attinhcount:int2=0, attcollation:oid=0, attstattarget:int2, attacl:aclitem[], attoptions:text[], attfdwoptions:text[], \
@@ -134,7 +134,7 @@ macro_rules! live {
 pub static DEFS: &[Def] = &[
     def!("pg_namespace", 2615, 'r', PG_NAMESPACE, pg_namespace),
     def!("pg_class", 1259, 'r', PG_CLASS, pg_class, keyed: pg_class_keyed),
-    def!("pg_attribute", 1249, 'r', PG_ATTRIBUTE, pg_attribute),
+    def!("pg_attribute", 1249, 'r', PG_ATTRIBUTE, pg_attribute, keyed: pg_attribute_keyed),
     def!("pg_type", 1247, 'r', PG_TYPE, pg_type),
     def!("pg_index", 2610, 'r', PG_INDEX, pg_index),
     def!("pg_constraint", 2606, 'r', PG_CONSTRAINT, pg_constraint),
@@ -147,7 +147,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_tablespace", 1213, 'r', PG_TABLESPACE, pg_tablespace),
     def!("pg_language", 2612, 'r', PG_LANGUAGE, pg_language),
     def!("pg_extension", 3079, 'r', PG_EXTENSION, pg_extension),
-    def!("pg_proc", 1255, 'r', PG_PROC, super::routines::pg_proc),
+    def!("pg_proc", 1255, 'r', PG_PROC, super::routines::pg_proc, keyed: super::routines::pg_proc_keyed),
     def!("pg_enum", 3501, 'r', PG_ENUM, pg_enum),
     def!("pg_depend", 2608, 'r', PG_DEPEND, super::depend::pg_depend),
     def!("pg_rewrite", 2618, 'r', super::depend::PG_REWRITE, super::depend::pg_rewrite),
@@ -372,7 +372,8 @@ fn empty(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(Vec::new())
 }
 
-/// Builtin type facts recorded from Postgres 18 (`pg_type.tsv`).
+/// Builtin type facts recorded from Postgres 18 (`pg_type.tsv`, by `scripts/record-catalog.sh`):
+/// `pg_catalog`'s types and the domains of `information_schema`, without the row types.
 pub struct BuiltinType<'a> {
     pub fields: Vec<&'a str>,
 }
@@ -436,7 +437,7 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
     }
 }
 
-fn regproc(name: &str) -> Value {
+pub(super) fn regproc(name: &str) -> Value {
     Value::Reg(RegKind::Proc, super::builtin_proc_oid(name).unwrap_or(0), name.to_owned())
 }
 
@@ -710,7 +711,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) 
 }
 
 /// The system columns every table has (`ctid`, `xmin`, ...), with Postgres' attributes.
-fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
+pub(super) fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
     [("tableoid", -6, 26, 4, true, 'i'), ("cmax", -5, 29, 4, true, 'i'), ("xmax", -4, 28, 4, true, 'i')]
         .into_iter()
         .chain([("cmin", -3, 29, 4, true, 'i'), ("xmin", -2, 28, 4, true, 'i'), ("ctid", -1, 27, 6, false, 's')])
@@ -731,9 +732,20 @@ fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
 }
 
 fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    Ok(attribute_rows(ctx, |_| true))
+}
+
+/// The columns of the relations `oids`: a schema tool reads them one relation at a time, and the
+/// system relations alone have thousands.
+fn pg_attribute_keyed(ctx: &EvalCtx, oids: &[u32]) -> SqlResult<Vec<Row>> {
+    Ok(attribute_rows(ctx, |o| oids.contains(&o)))
+}
+
+/// The rows of `pg_attribute` whose relation `want` accepts, in the order of the whole relation.
+fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_ATTRIBUTE);
-    let mut rows = Vec::new();
+    let mut rows = super::builtin::attribute_rows(&want);
     // Column privileges (`attacl`) of table and view columns.
     let attacl = s.columns().iter().position(|(n, _)| n == "attacl");
     let with_acl = |relid: u32, a: &Att| {
@@ -748,7 +760,7 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let stattarget = s.columns().iter().position(|(n, _)| n == "attstattarget");
     let local = s.columns().iter().position(|(n, _)| n == "attislocal");
     let inhcount = s.columns().iter().position(|(n, _)| n == "attinhcount");
-    for t in m.tables() {
+    for t in m.tables().into_iter().filter(|t| want(t.oid)) {
         rows.extend(system_att_rows(&s, t.oid));
         rows.extend(Model::table_atts(t).iter().map(|a| {
             let mut row = with_acl(t.oid, a);
@@ -760,14 +772,16 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             row
         }));
     }
-    for v in m.views() {
+    for v in m.views().into_iter().filter(|v| want(v.oid)) {
         rows.extend(m.view_atts(v).iter().map(|a| with_acl(v.oid, a)));
     }
-    for seq in m.sequences() {
+    for seq in m.sequences().into_iter().filter(|seq| want(seq.oid)) {
         rows.extend(Model::sequence_atts(seq).iter().map(|a| att_row(&s, seq.oid, a)));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind {
+        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+            && want(*relid)
+        {
             for (i, f) in fields.iter().enumerate() {
                 let a = Att {
                     attnum: i + 1,
@@ -783,7 +797,7 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             }
         }
     }
-    for (t, idx) in m.indexes() {
+    for (t, idx) in m.indexes().into_iter().filter(|(_, idx)| want(idx.oid)) {
         rows.extend(Model::index_atts(t, idx).iter().map(|a| {
             let mut row = att_row(&s, idx.oid, a);
             if let (Some(i), Some(Some(target))) = (stattarget, idx.stattargets.get(a.attnum - 1)) {
@@ -792,12 +806,13 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             row
         }));
     }
-    Ok(rows)
+    rows
 }
 
 fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_TYPE);
+    let default = |b: &BuiltinType| if b.field(24).is_empty() { Value::Null } else { txt(b.field(24)) };
     let mut rows: Vec<Row> = builtin_types()
         .iter()
         .map(|b| {
@@ -811,7 +826,12 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("typtype", ch(b.field(4).chars().next().unwrap_or('b'))),
                 ("typcategory", ch(b.field(5).chars().next().unwrap_or('U'))),
                 ("typispreferred", boolean(b.field(6) == "t")),
-                ("typdelim", ch(',')),
+                ("typdelim", ch(b.field(20).chars().next().unwrap_or(','))),
+                ("typnamespace", oid(super::builtin::namespace(b.field(21)))),
+                ("typbasetype", o(22)),
+                ("typtypmod", Value::Int4(b.field(23).parse().unwrap_or(-1))),
+                ("typdefaultbin", default(b)),
+                ("typdefault", default(b)),
                 ("typelem", o(7)),
                 ("typarray", o(8)),
                 ("typinput", regproc(&f(9))),
@@ -887,7 +907,6 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     for t in m.catalog.types() {
         rows.extend(user_type_rows(&s, ctx, m.catalog, t));
     }
-    rows.extend(range_type_rows(&s));
     rows.extend(extension_type_rows(&s, &m));
     set_type_owners(ctx, &m, &s, &mut rows);
     Ok(rows)
@@ -948,21 +967,6 @@ fn varlena_type_row(
         ("typalign", ch(align)),
         ("typstorage", ch('x')),
     ])
-}
-
-/// The builtin range and multirange types and their arrays.
-fn range_type_rows(s: &Spec) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (sub, r, m, ra, ma, rname, mname) in pgmem_types::range::RANGES {
-        // A range is aligned like its subtype, at least int ('i').
-        let align = if matches!(sub, Type::Int8 | Type::Timestamp | Type::Timestamptz) { 'd' } else { 'i' };
-        let ns = PG_CATALOG_NAMESPACE_OID;
-        rows.push(varlena_type_row(s, *r, rname, ns, 'r', 'R', 0, *ra, "range", align));
-        rows.push(varlena_type_row(s, *m, mname, ns, 'm', 'R', 0, *ma, "multirange", align));
-        rows.push(varlena_type_row(s, *ra, &format!("_{rname}"), ns, 'b', 'A', *r, 0, "array", align));
-        rows.push(varlena_type_row(s, *ma, &format!("_{mname}"), ns, 'b', 'A', *m, 0, "array", align));
-    }
-    rows
 }
 
 /// citext / hstore, once their extension is installed (in its schema).
@@ -1606,12 +1610,17 @@ fn pg_tablespace(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_language(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(rows_of(PG_LANGUAGE, |s| {
-        [(12, "internal", false, false), (13, "c", false, false), (14, "sql", false, true), (13_562, "plpgsql", true, true)]
-            .into_iter()
-            .map(|(o, n, pl, trusted)| {
-                s.row(vec![("oid", oid(o)), ("lanname", name(n)), ("lanispl", boolean(pl)), ("lanpltrusted", boolean(trusted))])
-            })
-            .collect()
+        [
+            (12, "internal", false, false),
+            (13, "c", false, false),
+            (14, "sql", false, true),
+            (super::depend::PLPGSQL_LANGUAGE_OID, "plpgsql", true, true),
+        ]
+        .into_iter()
+        .map(|(o, n, pl, trusted)| {
+            s.row(vec![("oid", oid(o)), ("lanname", name(n)), ("lanispl", boolean(pl)), ("lanpltrusted", boolean(trusted))])
+        })
+        .collect()
     }))
 }
 

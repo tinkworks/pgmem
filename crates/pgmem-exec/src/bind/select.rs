@@ -1124,6 +1124,9 @@ impl Binder<'_> {
     /// The OUT parameters (name, type) of the user function `e` calls.
     fn out_columns(&self, e: &Expr) -> Vec<(Option<String>, Type)> {
         let Expr::Call { func, args } = e else { return Vec::new() };
+        if let Some(fields) = crate::funcs::catalog::record_fields(func.name) {
+            return fields.into_iter().map(|(n, t)| (Some(n.to_owned()), t)).collect();
+        }
         let def = match args.first() {
             Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
             _ => None,
@@ -1338,7 +1341,7 @@ impl Binder<'_> {
                 };
                 let row = vec![
                     field("last_value", crate::funcs::misc::sequence_last_value),
-                    Expr::Const(Value::Int8(0)),
+                    field("log_cnt", crate::funcs::misc::sequence_log_count),
                     field("is_called", crate::funcs::misc::sequence_is_called),
                 ];
                 let mut cols = cols;

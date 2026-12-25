@@ -36,7 +36,7 @@ pub const PG_CATALOG: &str = "pg_catalog";
 pub const PG_CATALOG_NAMESPACE_OID: Oid = 11;
 pub const INFORMATION_SCHEMA: &str = "information_schema";
 /// `pg_namespace.oid` of information_schema in a fresh PostgreSQL 18 cluster.
-pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_336;
+pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_273;
 pub const PG_TOAST_NAMESPACE_OID: Oid = 99;
 /// First OID handed to user objects (Postgres' `FirstNormalObjectId`).
 pub const FIRST_USER_OID: Oid = 16384;
