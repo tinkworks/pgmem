@@ -75,7 +75,9 @@ and what comes next. Updated with every PR.
   formats and error handling print what they print on PostgreSQL; tokio-postgres (typed and
   binary parameters, pipelining, portals, savepoints, COPY, notifications, error fields); sqlx
   (pools and statement cache, `FromRow`, enum types resolved through pg_type, json, arrays,
-  transactions, PgListener, COPY); pgx (`examples/`).
+  transactions, PgListener, COPY); pgx (`examples/`); node-postgres; psycopg 3; pgjdbc
+  (server-side statements from `prepareThreshold`, text and binary transfer, `DatabaseMetaData`,
+  batches, generated keys, `CallableStatement` on functions, `CopyManager`, query timeouts).
 - **Session statements**: PREPARE / EXECUTE (assignment coercion of arguments) / DEALLOCATE,
   sharing one namespace with protocol statements, and `pg_prepared_statements`; cursors
   (DECLARE [BINARY] [NO] SCROLL [WITH HOLD], FETCH / MOVE in every direction with Postgres'
@@ -195,7 +197,7 @@ and what comes next. Updated with every PR.
   GROUP, memberships (`IN ROLE`, `GRANT role TO`, REVOKE) with `pg_has_role`; GRANT / REVOKE
   (ALL or listed privileges, WITH GRANT OPTION, GRANT OPTION FOR) on tables, sequences, schemas,
   functions, types, `ALL TABLES / SEQUENCES / FUNCTIONS IN SCHEMA`, PUBLIC; `ALTER DEFAULT
-  PRIVILEGES`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
+  PRIVILEGES` (applied to new tables, sequences, functions, types and schemas); `aclitem`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
   AUTHORIZATION with `current_user`; privileges enforced for non-superusers (42501) on SELECT /
   INSERT / UPDATE / DELETE / TRUNCATE; `has_table_privilege`, `has_schema_privilege`,
   `has_sequence_privilege`; DROP ROLE dependency errors (2BP01); `pg_roles`, `pg_authid`,
@@ -274,7 +276,9 @@ and what comes next. Updated with every PR.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
-  inside procedures, no event triggers, no cursors in PL/pgSQL; errors carry no CONTEXT field.
+  inside procedures, no event triggers, no cursors in PL/pgSQL (nor the type `refcursor`);
+  `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
+  carry no CONTEXT field.
 - `pg_proc` has no rows for builtin functions (regproc / regprocedure resolve them from recorded
   data).
 - COPY: errors carry no CONTEXT line; PROGRAM is not supported; FREEZE always fails (55000);
@@ -315,4 +319,4 @@ clients. Each item names the corpus area it moves (see CONFORMANCE.md for per-fi
 1. Known gaps above, by what real test suites hit first: BEFORE row triggers that write,
    select-list user SRFs, collation-aware comparison, error CONTEXT and
    position fields (psql's `LINE n:` markers).
-2. More clients in the matrix: JDBC (pgjdbc), node-postgres, psycopg.
+2. What the pgjdbc suite leaves out: `CALL` with parameters and `INOUT` results, and `refcursor`.

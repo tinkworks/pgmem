@@ -11,6 +11,8 @@
 //! of ruleutils (`print`) in its `PRETTYFLAG_INDENT` mode, which every one of those
 //! functions uses: full parenthesization, line breaks and indentation for CASE and queries.
 
+use std::cell::OnceCell;
+
 mod node;
 pub(crate) mod pg;
 mod print;
@@ -21,7 +23,7 @@ mod tests;
 use node::{Analyzer, Level, Node, Rte, ScopeCol, coerce};
 use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, IndexDef, TableDef, ViewDef};
 use pgmem_ir as ir;
-use pgmem_types::SqlResult;
+use pgmem_types::{SqlResult, Type};
 pub use print::with_pretty;
 use print::{Printer, expr_text, looks_like_function};
 
@@ -58,13 +60,23 @@ pub(crate) fn guarded<T>(f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
     if deep { Err(pgmem_types::stack::depth_error()) } else { r }
 }
 
+fn table_row_type(table: &TableDef) -> Type {
+    Type::Composite(crate::catalog_views::rowtype_oid_of(table.oid))
+}
+
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).
 fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
     let cols =
         table.live_columns().map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false }).collect();
-    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols };
-    Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![table.name.clone()], ..Level::default() }], display_path: None }
+    let rte = Rte { qualifier: table.name.clone(), refname: table.name.clone(), cols, row_type: table_row_type(table), is_value: false };
+    Analyzer {
+        catalog,
+        levels: vec![Level { rtes: vec![rte], names: vec![table.name.clone()], ..Level::default() }],
+        display_path: None,
+        root: None,
+        function_items: OnceCell::new(),
+    }
 }
 
 /// An expression stored on `table` (an index expression or predicate, a CHECK expression),
@@ -91,13 +103,22 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
 /// The range-table name standing for a domain constraint's `VALUE`.
 const DOMAIN_VALUE_REF: &str = "\0domain value";
 
+/// The column name of a whole-row reference (`t.*` as a value).
+const WHOLE_ROW: &str = "\0*";
+
 /// A domain CHECK expression as `pg_get_constraintdef` prints it inside `CHECK (...)`:
 /// `(VALUE > 0)`.
 pub fn deparse_domain_check(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, e: &ir::Expr) -> SqlResult<String> {
     guarded(|| {
         let cols = vec![ScopeCol { name: "value".into(), ty: base.clone(), typmod, hidden: false }];
-        let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols };
-        let mut a = Analyzer { catalog, levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }], display_path: None };
+        let rte = Rte { qualifier: String::new(), refname: DOMAIN_VALUE_REF.into(), cols, row_type: Type::Record, is_value: false };
+        let mut a = Analyzer {
+            catalog,
+            levels: vec![Level { rtes: vec![rte], names: vec![], ..Level::default() }],
+            display_path: None,
+            root: None,
+            function_items: OnceCell::new(),
+        };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
     })
@@ -132,20 +153,7 @@ pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) 
 /// print it: the expression coerced to the domain's ultimate base type, deparsed under the
 /// current search path.
 pub fn deparse_domain_default(catalog: &Catalog, base: &pgmem_types::Type, typmod: i32, default: &ir::Expr) -> SqlResult<Option<String>> {
-    let empty = TableDef {
-        oid: 0,
-        schema: String::new(),
-        name: String::new(),
-        columns: vec![],
-        constraints: vec![],
-        indexes: vec![],
-        matview: None,
-        unlogged: false,
-        replident: 'd',
-        reloptions: Vec::new(),
-        toast_reloptions: Vec::new(),
-        has_toast_relation: false,
-    };
+    let empty = TableDef::empty("", "");
     let mut col = ColumnDef::new("value", base.base());
     col.typmod = typmod;
     col.default = Some(default.clone());
@@ -169,11 +177,19 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             .live_columns()
             .map(|(_, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, hidden: false })
             .collect();
-        let rte = |name: &str| Rte { qualifier: name.to_owned(), refname: name.to_owned(), cols: cols.clone() };
+        let rte = |name: &str| Rte {
+            qualifier: name.to_owned(),
+            refname: name.to_owned(),
+            cols: cols.clone(),
+            row_type: table_row_type(table),
+            is_value: false,
+        };
         let mut a = Analyzer {
             catalog,
             levels: vec![Level { rtes: vec![rte("new"), rte("old")], names: vec!["new".to_owned(), "old".to_owned()], ..Level::default() }],
             display_path: None,
+            root: None,
+            function_items: OnceCell::new(),
         };
         let n = a.boolean(e);
         let mut p = Printer::new(true, catalog, None);
@@ -375,10 +391,10 @@ pub fn deparse_matview(catalog: &Catalog, table: &TableDef) -> Option<SqlResult<
     Some(deparse_view_query(catalog, &mv.query, &columns, &mv.search_path))
 }
 
-fn deparse_view_query(catalog: &Catalog, query: &ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
+fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &[String], search_path: &[String]) -> SqlResult<String> {
     guarded(|| {
         let display_path = Some(pgmem_types::context::search_path().entries);
-        let mut a = Analyzer { catalog, levels: Vec::new(), display_path };
+        let mut a = Analyzer { catalog, levels: Vec::new(), display_path, root: Some(query), function_items: OnceCell::new() };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
