@@ -761,6 +761,35 @@ impl LockTable {
         st.replaced.insert((table, old), (owner, new));
     }
 
+    /// Of the row versions `ids`, those `owner` replaced without changing their keys, with the
+    /// last version it made. As in Postgres (`HEAP_KEYS_UPDATED`) the lock it held says so: an
+    /// UPDATE that changes a key takes FOR UPDATE, and after that lock any UPDATE counts as one.
+    /// `remains` says which versions the transaction leaves behind: an update of one of those was
+    /// undone (ROLLBACK TO), though `replaced` still has it.
+    pub fn kept_keys(
+        &self,
+        owner: u64,
+        table: Oid,
+        ids: impl Iterator<Item = RowId>,
+        remains: impl Fn(RowId) -> bool,
+    ) -> Vec<(RowId, RowId)> {
+        let st = guard(&self.rows);
+        let next = |at: RowId| {
+            let new = st.replaced.get(&(table, at)).filter(|(updater, _)| *updater == owner).map(|(_, new)| *new)?;
+            let mine = st.rows.get(&(table, at)).into_iter().flatten().filter(|h| h.owner == owner).map(|h| h.mode).max();
+            Some((new, mine.is_some_and(|mode| mode < RowLockMode::Update)))
+        };
+        let kept = |id: RowId| {
+            let (mut last, mut kept) = next(id)?;
+            while !remains(last) {
+                let (new, same_key) = next(last)?;
+                (last, kept) = (new, kept && same_key);
+            }
+            kept.then_some((id, last))
+        };
+        ids.filter_map(kept).collect()
+    }
+
     /// Releases what `owner` claimed (ROLLBACK TO, a statement undone).
     pub fn release_claims(&self, owner: u64, claims: &[Claim], graph: &WaitGraph) {
         if claims.is_empty() {
