@@ -475,6 +475,9 @@ pub enum FuncReturn {
     None,
 }
 
+/// The language of the constructor functions of range types (users cannot create functions in it).
+pub const INTERNAL_LANGUAGE: &str = "internal";
+
 /// A user function or procedure (`pg_proc`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionDef {
@@ -484,7 +487,7 @@ pub struct FunctionDef {
     pub procedure: bool,
     pub args: Vec<FuncArg>,
     pub ret: FuncReturn,
-    /// `sql` or `plpgsql`.
+    /// `sql` or `plpgsql`, or `internal` for the constructors of a range type.
     pub language: String,
     /// The function body as written (`prosrc`).
     pub body: String,
@@ -617,6 +620,28 @@ pub enum TypeDefKind {
         /// `typndims`: the `[]` dimensions declared on the base type (0 for a non-array).
         ndims: i32,
     },
+    /// `AS RANGE`. Its constructor functions and the cast to its multirange type are ordinary
+    /// [`FunctionDef`]s (language `internal`) and a [`CastDef`], created and dropped with it.
+    Range {
+        subtype: Type,
+        /// The btree operator class of the subtype (`rngsubopc`).
+        opclass: Oid,
+        /// `rngcollation` (0 for a subtype without collations).
+        collation: u32,
+        subdiff: Option<SubtypeDiff>,
+        /// The multirange type's OID.
+        multirange: Oid,
+    },
+    /// The multirange type created with range type `range`.
+    Multirange { subtype: Type, range: Oid },
+}
+
+/// A range type's `subtype_diff` function (`rngsubdiff`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubtypeDiff {
+    /// A builtin function, by name.
+    Builtin(String),
+    User(Oid),
 }
 
 /// A user-defined type (`CREATE TYPE`, `CREATE DOMAIN`).
@@ -638,6 +663,8 @@ impl TypeDef {
             TypeDefKind::Domain { base, typmod, not_null, collation, .. } => {
                 UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: *not_null, collation: *collation }
             }
+            TypeDefKind::Range { subtype, multirange, .. } => UserKind::Range { subtype: subtype.clone(), multirange: *multirange },
+            TypeDefKind::Multirange { subtype, range } => UserKind::Multirange { subtype: subtype.clone(), range: *range },
         };
         UserType { oid: self.oid, array_oid: self.array_oid, name: self.name.clone(), schema: self.schema.clone(), kind }
     }
@@ -647,15 +674,19 @@ impl TypeDef {
             TypeDefKind::Enum { .. } => Type::Enum(self.oid),
             TypeDefKind::Composite { .. } => Type::Composite(self.oid),
             TypeDefKind::Domain { .. } => Type::Domain(self.oid),
+            TypeDefKind::Range { .. } => Type::Range(self.oid),
+            TypeDefKind::Multirange { .. } => Type::Multirange(self.oid),
         }
     }
 
-    /// `typtype`: e(num), c(omposite), d(omain).
+    /// `typtype`: e(num), c(omposite), d(omain), r(ange), m(ultirange).
     pub fn typtype(&self) -> char {
         match self.kind {
             TypeDefKind::Enum { .. } => 'e',
             TypeDefKind::Composite { .. } => 'c',
             TypeDefKind::Domain { .. } => 'd',
+            TypeDefKind::Range { .. } => 'r',
+            TypeDefKind::Multirange { .. } => 'm',
         }
     }
 
@@ -670,7 +701,7 @@ impl TypeDef {
 /// True if `ty` is, or is an array of, the user type `oid`.
 pub fn type_mentions(ty: &Type, oid: Oid) -> bool {
     match ty {
-        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => *o == oid,
+        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => *o == oid,
         Type::Array(e) => type_mentions(e, oid),
         _ => false,
     }
@@ -1464,12 +1495,37 @@ impl Catalog {
         self.casts.remove(&oid)
     }
 
-    /// Types share `pg_type`'s namespace with the row types of tables and views.
-    fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+    /// The constructor functions of range type `range` and of its multirange type.
+    pub fn range_functions(&self, range: Oid) -> impl Iterator<Item = &Arc<FunctionDef>> {
+        let multirange = match self.type_by_oid(range).map(|t| &t.kind) {
+            Some(TypeDefKind::Range { multirange, .. }) => *multirange,
+            _ => 0,
+        };
+        self.functions.values().filter(move |f| {
+            f.language == INTERNAL_LANGUAGE
+                && matches!(&f.ret, FuncReturn::Scalar(Type::Range(o)) if *o == range)
+                    | matches!(&f.ret, FuncReturn::Scalar(Type::Multirange(o)) if *o == multirange)
+        })
+    }
+
+    /// The range or multirange type that function `function` is a constructor of.
+    pub fn range_constructor(&self, function: Oid) -> Option<Type> {
+        let f = self.functions.get(&function).filter(|f| f.language == INTERNAL_LANGUAGE)?;
+        match &f.ret {
+            FuncReturn::Scalar(t @ (Type::Range(_) | Type::Multirange(_))) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a type of that name exists, one that `create_type` would not move out of the way
+    /// (an array type). Types share `pg_type`'s namespace with the row types of tables and views.
+    pub fn type_exists(&self, schema: &str, name: &str) -> bool {
         let key = QualName::new(schema, name);
-        // An array type of that name is renamed out of the way (by `create_type`).
-        let taken = self.types.contains_key(&key) || self.tables.contains_key(&key) || self.views.contains_key(&key);
-        if taken {
+        self.types.contains_key(&key) || self.tables.contains_key(&key) || self.views.contains_key(&key)
+    }
+
+    fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+        if self.type_exists(schema, name) {
             return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists")));
         }
         Ok(())
@@ -1492,7 +1548,28 @@ impl Catalog {
         self.types.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
     }
 
+    /// Drops a type. A range type and its multirange type go together, with their constructor
+    /// functions.
     pub fn drop_type(&mut self, name: &QualName) -> Option<Arc<TypeDef>> {
+        let key_of = |t: &Arc<TypeDef>| QualName::new(&t.schema, &t.name);
+        let partner = match &self.types.get(name)?.kind {
+            TypeDefKind::Range { multirange: other, .. } | TypeDefKind::Multirange { range: other, .. } => {
+                self.type_by_oid(*other).map(|t| (key_of(t), t.oid))
+            }
+            _ => None,
+        };
+        if let Some((key, other)) = partner {
+            let range = self.types.get(name).filter(|t| matches!(t.kind, TypeDefKind::Range { .. })).map_or(other, |t| t.oid);
+            let functions: Vec<Oid> = self.range_functions(range).map(|f| f.oid).collect();
+            for f in functions {
+                self.drop_function(f);
+            }
+            self.forget_type(&key);
+        }
+        self.forget_type(name)
+    }
+
+    fn forget_type(&mut self, name: &QualName) -> Option<Arc<TypeDef>> {
         let dropped = self.types.remove(name)?;
         self.array_names.remove(&dropped.oid);
         self.casts.retain(|_, c| !type_mentions(&c.source, dropped.oid) && !type_mentions(&c.target, dropped.oid));

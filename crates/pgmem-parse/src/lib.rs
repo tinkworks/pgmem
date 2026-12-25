@@ -2402,7 +2402,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
                         })
                         .collect::<SqlResult<Vec<_>>>()?,
                 ),
-                // `CREATE TYPE name` (a shell type) and range / base types.
+                // `CREATE TYPE name` (a shell type) and base types; range types are parsed in typeddl.
                 _ => return Err(unsupported("this form of CREATE TYPE")),
             };
             Statement::CreateType(Box::new(pgmem_ir::CreateType { name: object_name(&name)?, kind }))

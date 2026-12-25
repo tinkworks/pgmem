@@ -106,10 +106,11 @@ pub enum Type {
     CiText,
     /// The `hstore` extension's key/value map.
     HStore,
-    /// A builtin range type over its subtype (`int4range`, `tstzrange`, ...).
-    Range(Box<Type>),
-    /// A builtin multirange type over its range's subtype (`int4multirange`, ...).
-    Multirange(Box<Type>),
+    /// A range type by OID: builtin (`int4range`, `tstzrange`, ...) or `CREATE TYPE ... AS
+    /// RANGE`. See [`range::subtype`].
+    Range(u32),
+    /// A multirange type by its own OID (`int4multirange`, ...).
+    Multirange(u32),
 }
 
 /// OIDs pgmem gives the extension types (Postgres assigns them at CREATE EXTENSION); each
@@ -187,7 +188,7 @@ impl Type {
             Type::Void => 2278,
             Type::Int2Vector => 22,
             Type::OidVector => 30,
-            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => *o,
+            Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => *o,
             Type::Record => usertype::RECORD_OID,
             Type::Bit => 1560,
             Type::VarBit => 1562,
@@ -198,8 +199,6 @@ impl Type {
             Type::MacAddr8 => 774,
             Type::CiText => CITEXT_OID,
             Type::HStore => HSTORE_OID,
-            Type::Range(s) => range::entry(s).map_or(0, |e| e.1),
-            Type::Multirange(s) => range::entry(s).map_or(0, |e| e.2),
             Type::Array(elem) => match elem.as_ref() {
                 Type::Bool => 1000,
                 Type::Bytea => 1001,
@@ -245,8 +244,8 @@ impl Type {
                 Type::MacAddr8 => 775,
                 Type::CiText => CITEXT_OID + 1,
                 Type::HStore => HSTORE_OID + 1,
-                Type::Range(s) => range::entry(s).map_or(0, |e| e.3),
-                Type::Multirange(s) => range::entry(s).map_or(0, |e| e.4),
+                Type::Range(o) => range::entry(*o).map_or_else(|| usertype::array_oid(*o), |e| e.3),
+                Type::Multirange(o) => range::entry(*o).map_or_else(|| usertype::array_oid(*o), |e| e.4),
                 _ => 0,
             },
         }
@@ -307,11 +306,11 @@ impl Type {
         if let Some(t) = scalar(oid) {
             return Some(t);
         }
-        for (sub, r, m, ra, ma, _, _) in range::RANGES {
+        for (_, r, m, ra, ma, _, _) in range::RANGES {
             let t = if oid == *r || oid == *ra {
-                Type::Range(Box::new(sub.clone()))
+                Type::Range(*r)
             } else if oid == *m || oid == *ma {
-                Type::Multirange(Box::new(sub.clone()))
+                Type::Multirange(*m)
             } else {
                 continue;
             };
@@ -404,7 +403,10 @@ impl Type {
         match self {
             Type::Array(elem) => format!("{}[]", elem.name()),
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::type_name(*o),
-            Type::Range(_) | Type::Multirange(_) => self.typname(),
+            Type::Range(o) | Type::Multirange(o) => match range::entry(*o) {
+                Some(_) => self.typname(),
+                None => usertype::type_name(*o),
+            },
             other => other.scalar_name().to_owned(),
         }
     }
@@ -505,8 +507,8 @@ impl Type {
             Type::CiText => "citext".into(),
             Type::HStore => "hstore".into(),
             Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => usertype::raw_type_name(*o),
-            Type::Range(s) => range::entry(s).map_or("anyrange", |e| e.5).into(),
-            Type::Multirange(s) => range::entry(s).map_or("anymultirange", |e| e.6).into(),
+            Type::Range(o) => range::entry(*o).map_or_else(|| usertype::raw_type_name(*o), |e| e.5.into()),
+            Type::Multirange(o) => range::entry(*o).map_or_else(|| usertype::raw_type_name(*o), |e| e.6.into()),
         }
     }
 
@@ -583,8 +585,7 @@ impl Type {
             other if other.starts_with('_') && other.len() > 1 => return Type::from_sql_name(&other[1..]).map(Type::array_of),
             other => {
                 let e = range::RANGES.iter().find(|e| e.5 == other || e.6 == other)?;
-                let sub = Box::new(e.0.clone());
-                if e.5 == other { Type::Range(sub) } else { Type::Multirange(sub) }
+                if e.5 == other { Type::Range(e.1) } else { Type::Multirange(e.2) }
             }
         };
         Some(t)

@@ -736,6 +736,9 @@ impl Analyzer<'_> {
     fn plain_function(&mut self, name: &str, f: &ir::FunctionCall) -> Node {
         let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
         let types: Vec<Type> = args.iter().map(Node::ty).collect();
+        if let Some(call) = self.user_call(f, &types) {
+            return user_function(name, args, &call, f.variadic);
+        }
         let (targets, ret) = function_signature(name, &types);
         let args: Vec<Node> =
             args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
@@ -748,6 +751,19 @@ impl Analyzer<'_> {
             _ => Syntax::Call,
         };
         Node::Func { name: name.to_owned(), args, ty: ret, syntax, variadic: f.variadic }
+    }
+
+    /// The user function a call resolves to; a builtin of that name and signature comes first.
+    fn user_call(&self, f: &ir::FunctionCall, types: &[Type]) -> Option<crate::functions::UserCall> {
+        let name = f.name.base();
+        let candidates = self.catalog.find_functions(&f.name);
+        if candidates.is_empty()
+            || pg::known_function(name, types).is_some()
+            || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_)))
+        {
+            return None;
+        }
+        crate::functions::resolve(name, &candidates, types, false, f.variadic).ok().flatten()
     }
 
     fn aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Node {
@@ -802,6 +818,21 @@ impl Analyzer<'_> {
         let n = self.expr(e);
         if units == ir::FrameUnits::Range { n } else { implicit(n, &Type::Int8) }
     }
+}
+
+/// A call of a user function: its arguments converted to the parameters' types, the ones a
+/// VARIADIC parameter collects as `VARIADIC ARRAY[...]`.
+fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall, variadic: bool) -> Node {
+    let mut args: Vec<Node> = args.into_iter().zip(&call.targets).map(|(a, t)| implicit(a, t)).collect();
+    if let Some(from) = call.variadic_from {
+        let elems = args.split_off(from);
+        args.push(Node::Array { ty: Type::array_of(call.targets[from].clone()), elems });
+    }
+    let ty = match &call.def.ret {
+        pgmem_catalog::FuncReturn::Scalar(t) | pgmem_catalog::FuncReturn::SetOf(t) => t.clone(),
+        _ => Type::Record,
+    };
+    Node::Func { name: name.to_owned(), args, ty, syntax: Syntax::Call, variadic: variadic || call.variadic_from.is_some() }
 }
 
 /// Argument coercion targets and result type of a plain function call.

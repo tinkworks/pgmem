@@ -106,7 +106,9 @@ pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::Typ
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
         Type::Array(elem) => user_type_schema(catalog, elem),
-        Type::Enum(oid) | Type::Domain(oid) => catalog.type_by_oid(*oid).map(|t| t.schema.clone()),
+        Type::Enum(oid) | Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => {
+            catalog.type_by_oid(*oid).map(|t| t.schema.clone())
+        }
         Type::Composite(oid) => {
             if let Some(def) = catalog.type_by_oid(*oid) {
                 return Some(def.schema.clone());

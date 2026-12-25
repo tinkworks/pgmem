@@ -185,6 +185,7 @@ mod unique;
 mod update;
 mod update_from;
 mod user_functions;
+mod user_range_types;
 mod user_types;
 mod uuid;
 mod view;

@@ -126,7 +126,7 @@ pub(crate) fn drop_extension(
             return Err(deps.error(&format!("extension {name}")));
         }
         let mut dropped = Vec::new();
-        deps.drop(txn, &mut dropped);
+        deps.drop(txn, &mut dropped, env, state)?;
         cascaded.extend(dropped.iter().map(|n| n.message.trim_start_matches("drop cascades to ").to_owned()));
         for f in marked {
             let cat = txn.catalog_mut();

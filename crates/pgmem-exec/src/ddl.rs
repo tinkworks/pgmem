@@ -252,7 +252,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             crate::functions::alter_function(name, types.as_deref(), *kind, actions, txn, env)
         }
         Statement::DropFunction { items, if_exists, cascade, kind } => {
-            crate::functions::drop_function(items, *if_exists, *cascade, *kind, txn)
+            crate::functions::drop_function(items, *if_exists, *cascade, *kind, txn, env, state)
         }
         Statement::Call { name, args } => crate::functions::call(name, args, txn, env, state),
         Statement::Do { language, body } => crate::functions::do_block(language, body, txn, env, state),
@@ -1315,9 +1315,16 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     let qual = |name: &str| if on_path { name.to_owned() } else { format!("{schema}.{name}") };
     // Postgres labels domains (and enums, composites) "type".
     for t in cat.types().filter(|t| t.schema == schema) {
+        // A multirange type goes with its range type, which is what is listed.
+        if let pgmem_catalog::TypeDefKind::Multirange { range, .. } = &t.kind {
+            if cat.type_by_oid(*range).is_some_and(|r| r.schema != schema) {
+                found.push((*range, format!("type {}", pgmem_types::Type::Range(*range).name())));
+            }
+            continue;
+        }
         found.push((t.oid, format!("type {}", qual(&t.name))));
     }
-    for f in cat.functions().filter(|f| f.schema == schema) {
+    for f in cat.functions().filter(|f| f.schema == schema && cat.range_constructor(f.oid).is_none()) {
         let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
         found.push((f.oid, format!("function {}({args})", qual(&f.name))));
     }

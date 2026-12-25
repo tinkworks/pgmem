@@ -377,7 +377,11 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
             return (len, byval, align, storage, pgmem_types::usertype::domain_collation(*o).unwrap_or(collation));
         }
         Type::Composite(_) | Type::Record => return (-1, false, 'd', 'x', 0),
-        Type::Array(e) if matches!(**e, Type::Enum(_) | Type::Domain(_) | Type::Composite(_) | Type::Record) => {
+        Type::Range(o) | Type::Multirange(o) if pgmem_types::range::entry(*o).is_none() => {
+            let align = if type_storage(&pgmem_types::range::subtype(*o)).2 == 'd' { 'd' } else { 'i' };
+            return (-1, false, align, 'x', 0);
+        }
+        Type::Array(e) if builtin_type(e.oid()).is_none() => {
             let align = if type_storage(e).2 == 'd' { 'd' } else { 'i' };
             return (-1, false, align, 'x', 0);
         }
@@ -816,7 +820,7 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         ]));
     }
     for t in m.catalog.types() {
-        rows.extend(user_type_rows(&s, m.catalog, t));
+        rows.extend(user_type_rows(&s, ctx, m.catalog, t));
     }
     rows.extend(range_type_rows(&s));
     rows.extend(extension_type_rows(&s, &m));
@@ -896,14 +900,36 @@ fn extension_type_rows(s: &Spec, m: &Model) -> Vec<Row> {
     rows
 }
 
-fn pg_range(_: &EvalCtx) -> SqlResult<Vec<Row>> {
+/// The `pg_range` row of a user-defined range type.
+fn user_range_row(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::TypeDef) -> Option<Row> {
+    let pgmem_catalog::TypeDefKind::Range { subtype, opclass, collation, subdiff, multirange } = &t.kind else { return None };
+    let subdiff = match subdiff {
+        None => regproc("-"),
+        Some(pgmem_catalog::SubtypeDiff::Builtin(f)) => regproc(f),
+        Some(pgmem_catalog::SubtypeDiff::User(f)) => {
+            let shown = catalog.function_by_oid(*f).map_or_else(|| f.to_string(), |f| crate::functions::visible_name(catalog, f));
+            Value::Reg(RegKind::Proc, *f, shown)
+        }
+    };
+    Some(s.row(vec![
+        ("rngtypid", oid(t.oid)),
+        ("rngsubtype", oid(subtype.oid())),
+        ("rngmultitypid", oid(*multirange)),
+        ("rngcollation", oid(*collation)),
+        ("rngsubopc", oid(*opclass)),
+        ("rngcanonical", regproc("-")),
+        ("rngsubdiff", subdiff),
+    ]))
+}
+
+fn pg_range(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
     Ok(rows_of(PG_RANGE, |s| {
         pgmem_types::range::RANGES
             .iter()
             .map(|(sub, r, m, _, _, rname, _)| {
                 let discrete = matches!(sub, Type::Int4 | Type::Int8 | Type::Date);
-                let canonical =
-                    if discrete { format!("{}_canonical", Type::Range(Box::new(sub.clone())).typname()) } else { "-".to_owned() };
+                let canonical = if discrete { format!("{rname}_canonical") } else { "-".to_owned() };
                 s.row(vec![
                     ("rngtypid", oid(*r)),
                     ("rngsubtype", oid(sub.oid())),
@@ -914,16 +940,18 @@ fn pg_range(_: &EvalCtx) -> SqlResult<Vec<Row>> {
                     ("rngsubdiff", regproc(&format!("{rname}_subdiff"))),
                 ])
             })
+            .chain(m.catalog.types().filter_map(|t| user_range_row(s, m.catalog, t)))
             .collect()
     }))
 }
 
 /// The `pg_type` rows of a user type and of its array type, as `TypeCreate` fills them.
-fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::TypeDef) -> Vec<Row> {
+fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::TypeDef) -> Vec<Row> {
     use pgmem_catalog::TypeDefKind;
     let common = |vals: &mut Vec<(&'static str, Value)>| {
         vals.extend([
             ("typnamespace", oid(catalog.namespace_oid(&t.schema).unwrap_or(PUBLIC_NAMESPACE_OID))),
+            ("typowner", oid(super::routines::owner_oid(ctx, catalog, t.oid))),
             ("typdelim", ch(',')),
             ("typmodin", regproc("-")),
             ("typmodout", regproc("-")),
@@ -969,6 +997,25 @@ fn user_type_rows(s: &Spec, catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog:
                 ("typstorage", ch('x')),
             ]);
             'd'
+        }
+        TypeDefKind::Range { subtype, .. } | TypeDefKind::Multirange { subtype, .. } => {
+            let io = if t.typtype() == 'r' { "range" } else { "multirange" };
+            // Aligned like the subtype, at least int.
+            let align = if type_storage(subtype).2 == 'd' { 'd' } else { 'i' };
+            vals.extend([
+                ("typlen", Value::Int2(-1)),
+                ("typbyval", boolean(false)),
+                ("typcategory", ch('R')),
+                ("typinput", regproc(&format!("{io}_in"))),
+                ("typoutput", regproc(&format!("{io}_out"))),
+                ("typreceive", regproc(&format!("{io}_recv"))),
+                ("typsend", regproc(&format!("{io}_send"))),
+                ("typsubscript", regproc("-")),
+                ("typanalyze", regproc(&format!("{io}_typanalyze"))),
+                ("typalign", ch(align)),
+                ("typstorage", ch('x')),
+            ]);
+            align
         }
         TypeDefKind::Domain { base, typmod, not_null, default, typdefault, ndims, .. } => {
             let (len, byval, align, storage, _) = type_storage(base);
