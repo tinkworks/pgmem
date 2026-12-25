@@ -44,8 +44,8 @@ pub(crate) struct Inheritance {
     no_inherit: BTreeSet<Oid>,
 }
 
-/// Whether the parent's constraint `p` is the foreign key the partition's `c` was cloned from:
-/// the same columns (by name), referenced table and columns, and actions.
+/// Whether the partition's `c` can stand for the parent's foreign key `p`: the same columns (by
+/// name), referenced table and columns, actions and deferrability.
 fn same_foreign_key(parent: &TableDef, p: &Constraint, child: &TableDef, c: &Constraint) -> bool {
     let (
         ConstraintKind::ForeignKey { columns: pc, ref_table: pt, ref_columns: pr, on_delete: pd, on_update: pu, match_full: pm, .. },
@@ -55,7 +55,13 @@ fn same_foreign_key(parent: &TableDef, p: &Constraint, child: &TableDef, c: &Con
         return false;
     };
     let names = |t: &TableDef, cols: &[usize]| cols.iter().map(|i| t.columns.get(*i).map(|c| c.name.clone())).collect::<Vec<_>>();
-    pt == ct && pr == cr && pd == cd && pu == cu && pm == cm && names(parent, pc) == names(child, cc)
+    (p.deferrable, p.initially_deferred) == (c.deferrable, c.initially_deferred)
+        && pt == ct
+        && pr == cr
+        && pd == cd
+        && pu == cu
+        && pm == cm
+        && names(parent, pc) == names(child, cc)
 }
 
 fn set<K: Ord>(map: &mut BTreeMap<K, Inherited>, key: K, v: Inherited) {
@@ -119,7 +125,16 @@ impl Catalog {
         table == ancestor || self.inherit_parents(table).iter().any(|p| self.inherits_from(*p, ancestor))
     }
 
-    /// `pg_class.relhassubclass` for regular inheritance.
+    /// Records that a relation has a child, for `pg_class.relhassubclass`.
+    pub(crate) fn set_had_children(&mut self, parent: Oid) {
+        self.inheritance.had_children.insert(parent);
+    }
+
+    pub(crate) fn forget_had_children(&mut self, relation: Oid) {
+        self.inheritance.had_children.remove(&relation);
+    }
+
+    /// `pg_class.relhassubclass` for regular inheritance and for partitioned indexes.
     pub fn had_inherit_children(&self, table: Oid) -> bool {
         self.inheritance.had_children.contains(&table)
     }
@@ -189,8 +204,7 @@ impl Catalog {
             ConstraintKind::Check { .. } => {
                 parent.constraints.iter().any(|p| p.name == con.name && matches!(p.kind, ConstraintKind::Check { .. }))
             }
-            // A foreign key keeps its parent link through a rename, so match by definition.
-            ConstraintKind::ForeignKey { .. } => parent.constraints.iter().any(|p| same_foreign_key(parent, p, child, con)),
+            ConstraintKind::ForeignKey { .. } => self.foreign_key_parent(con.oid).is_some(),
             ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } | ConstraintKind::Exclude { .. } => {
                 child.indexes.iter().find(|i| i.name == con.name).is_some_and(|i| self.index_parent(i.oid).is_some())
             }
@@ -199,9 +213,8 @@ impl Catalog {
     }
 
     /// The name of `parent_con`'s inherited copy on partition `child`, if `child` is a direct
-    /// partition of `parent` that still has one. A foreign key may have been renamed on the
-    /// partition, so it matches by definition; key constraints match through their attached
-    /// child index.
+    /// partition of `parent` that still has one. A foreign key matches through its parent link and
+    /// a key constraint through its attached index: either may have another name there.
     pub fn partition_constraint_name(&self, parent: &TableDef, parent_con: &Constraint, child: &TableDef) -> Option<String> {
         if self.partition_of(child.oid).is_none_or(|of| of.parent != parent.oid) {
             return None;
@@ -210,10 +223,7 @@ impl Catalog {
             ConstraintKind::Check { .. } => {
                 child.constraints.iter().find(|c| c.name == parent_con.name && matches!(c.kind, ConstraintKind::Check { .. }))
             }
-            ConstraintKind::ForeignKey { .. } => child
-                .constraints
-                .iter()
-                .find(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }) && same_foreign_key(parent, parent_con, child, c)),
+            ConstraintKind::ForeignKey { .. } => child.constraints.iter().find(|c| self.foreign_key_parent(c.oid) == Some(parent_con.oid)),
             ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } | ConstraintKind::Exclude { .. } => {
                 let parent_idx = parent.indexes.iter().find(|i| i.name == parent_con.name)?.oid;
                 let child_idx = child.indexes.iter().find(|i| self.index_parent(i.oid) == Some(parent_idx))?;
@@ -221,6 +231,12 @@ impl Catalog {
             }
         }?;
         Some(con.name.clone())
+    }
+
+    /// The foreign key of partition `child` that can stand for `parent_con` of `parent`
+    /// (`tryAttachPartitionForeignKey`): the same definition, and not the copy of another one.
+    pub fn attachable_foreign_key<'a>(&self, parent: &TableDef, parent_con: &Constraint, child: &'a TableDef) -> Option<&'a Constraint> {
+        child.constraints.iter().find(|c| self.foreign_key_parent(c.oid).is_none() && same_foreign_key(parent, parent_con, child, c))
     }
 
     pub fn set_constraint_inheritance(&mut self, constraint: Oid, v: Inherited) {

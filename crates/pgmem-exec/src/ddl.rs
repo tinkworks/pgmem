@@ -299,7 +299,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             crate::typeddl::drop_types(d, txn, env, state)
         }
         Statement::Drop(d) => drop_objects(d, txn, env, state),
-        Statement::Truncate(t) => truncate(t, txn, binder),
+        Statement::Truncate(t) => truncate(t, txn, env, state),
         Statement::SetSchema { object_type, name, if_exists, schema } => set_schema(*object_type, name, *if_exists, schema, txn),
         other => Err(SqlError::feature_not_supported(format!("statement {other:?} is not supported by pgmem"))),
     }
@@ -344,7 +344,7 @@ pub(crate) fn alter_table_action(
         return Ok(current.clone());
     }
     if let ir::AlterTableAction::EnableTrigger { name, mode } = action {
-        crate::triggers::set_enabled(&table, name.as_deref(), *mode, txn)?;
+        crate::triggers::set_enabled(&table, name.as_deref(), *mode, recurse, txn)?;
         return Ok(current.clone());
     }
     // Generated columns reading a dropped column: an error, or dropped too with CASCADE.
@@ -478,47 +478,88 @@ pub(crate) fn alter_table_action(
             if let Some(change) = change {
                 crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change);
             }
-            // Most actions on a partitioned table apply to its partitions too; foreign keys
-            // and key constraints even with ONLY.
-            if recurse || crate::partition::recurses_only(&table, action) {
-                let partitions: Vec<(pgmem_catalog::Oid, QualName, Arc<TableDef>, Vec<pgmem_catalog::Oid>)> = txn
-                    .catalog()
-                    .partitions(oid)
-                    .into_iter()
-                    .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
-                    .collect();
-                let new_indexes: Vec<pgmem_catalog::Oid> = txn
-                    .catalog()
-                    .table_by_oid(oid)
-                    .map(|t| t.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect())
-                    .unwrap_or_default();
-                for (part, p, part_def, before) in partitions {
-                    let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), &table, &part_def, action) else {
-                        continue;
-                    };
-                    alter_table_action(txn, &p, &child_action, true, env, state)?;
-                    if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action)
-                    {
-                        let name = txn.catalog().table_by_oid(oid).and_then(|t| {
-                            let col = t.column(column)?;
-                            Some(crate::inherit::not_null_name(t, col))
-                        });
-                        if let Some(name) = name {
-                            crate::partition::adopt_inherited_not_null_name(txn, part, column, &name)?;
-                        }
-                    }
-                    crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
-                }
-                if let ir::AlterTableAction::AddColumn { column, .. } = action {
-                    crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
-                }
-            }
+            alter_partitions(txn, &table, oid, action, recurse, env, state)?;
             for index in gone {
                 txn.catalog_mut().forget_index(index);
             }
             Ok(new_name)
         }
     }
+}
+
+/// Applies an ALTER TABLE action done on table `oid` (`table` before it) to its partitions, and
+/// links what they got to the parent's.
+fn alter_partitions(
+    txn: &mut Txn,
+    table: &TableDef,
+    oid: pgmem_catalog::Oid,
+    action: &ir::AlterTableAction,
+    recurse: bool,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let updated = txn.catalog().table_by_oid(oid).cloned().ok_or_else(|| SqlError::internal("table vanished"))?;
+    let new_indexes: Vec<pgmem_catalog::Oid> =
+        updated.indexes.iter().filter(|i| table.indexes.iter().all(|o| o.oid != i.oid)).map(|i| i.oid).collect();
+    crate::partition::primary_key_not_nulls(txn, table, &updated, action, recurse, env, state)?;
+    // Most actions on a partitioned table apply to its partitions too; foreign keys
+    // and key constraints even with ONLY.
+    if recurse || crate::partition::recurses_only(table, action) {
+        let partitions: Vec<(pgmem_catalog::Oid, QualName, Arc<TableDef>, Vec<pgmem_catalog::Oid>)> = txn
+            .catalog()
+            .partitions(oid)
+            .into_iter()
+            .map(|(t, _)| (t.oid, t.qualified(), Arc::clone(&t), t.indexes.iter().map(|i| i.oid).collect()))
+            .collect();
+        // From ADD CONSTRAINT, or an ADD COLUMN with REFERENCES.
+        let is_new = |c: &&pgmem_catalog::Constraint| table.constraints.iter().all(|o| o.oid != c.oid);
+        let new_fks: Vec<_> =
+            updated.constraints.iter().filter(is_new).filter(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. })).collect();
+        let add_constraint = matches!(action, ir::AlterTableAction::AddConstraint(_));
+        for (part, p, part_def, before) in partitions {
+            if add_constraint && let [con] = new_fks[..] {
+                crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+                continue;
+            }
+            // An exclusion constraint (WITHOUT OVERLAPS keys too), copied as ATTACH PARTITION does.
+            if add_constraint
+                && updated.indexes.iter().any(|i| new_indexes.contains(&i.oid) && crate::partition_index::exclusion(&updated, i).is_some())
+            {
+                crate::partition_index::ensure_indexes(txn, oid, part, Some(&new_indexes), env, state)?;
+                continue;
+            }
+            if add_constraint && crate::partition_index::adopt_new_index(txn.catalog_mut(), &updated, &new_indexes, part) {
+                continue;
+            }
+            let Some(child_action) = crate::partition::recurses(txn.catalog_mut(), table, &part_def, action) else {
+                continue;
+            };
+            alter_table_action(txn, &p, &child_action, true, env, state)?;
+            for con in &new_fks {
+                crate::partition_fk::inherit(txn, &updated, con, part, con.validated, env, state)?;
+            }
+            if let (ir::AlterTableAction::SetNotNull { column }, ir::AlterTableAction::SetNotNull { .. }) = (action, &child_action) {
+                let name = txn.catalog().table_by_oid(oid).and_then(|t| {
+                    let col = t.column(column)?;
+                    Some(crate::inherit::not_null_name(t, col))
+                });
+                if let Some(name) = name {
+                    crate::partition::adopt_inherited_not_null_name(txn, part, column, &name)?;
+                }
+            }
+            crate::partition_index::link_new_indexes(txn.catalog_mut(), oid, &new_indexes, part, &before);
+        }
+        if let ir::AlterTableAction::AddColumn { column, .. } = action {
+            crate::ddl_sequences::share_new_identity(txn, oid, &column.name);
+        }
+    }
+    // A partitioned table's new index is valid once every partition has one: not with ONLY.
+    if txn.catalog().is_partitioned(oid) {
+        for index in new_indexes {
+            crate::partition_index::revalidate(txn.catalog_mut(), index);
+        }
+    }
+    Ok(())
 }
 
 /// ALTER INDEX [IF EXISTS] name RENAME TO new_name (a constraint's index renames the
@@ -1226,35 +1267,59 @@ fn drop_views_cascade(txn: &mut Txn, views: &[Arc<pgmem_catalog::ViewDef>], noti
     }
 }
 
-fn truncate(t: &ir::Truncate, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
-    let _ = binder;
-    let mut names: Vec<QualName> = Vec::new();
+/// Adds `table` to `out`, and with `recurse` the partitions and inheritance children below it,
+/// level by level (`find_all_inheritors`).
+fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out: &mut Vec<Arc<TableDef>>) {
+    let mut tree = vec![Arc::clone(table)];
+    let mut i = 0;
+    while recurse && i < tree.len() {
+        tree.extend(catalog.partitions(tree[i].oid).into_iter().map(|(p, _)| p));
+        i += 1;
+    }
+    if recurse {
+        tree.extend(catalog.inherit_descendants(table.oid));
+    }
+    for t in tree {
+        if !out.iter().any(|o| o.oid == t.oid) {
+            out.push(t);
+        }
+    }
+}
+
+/// TRUNCATE (`ExecuteTruncate`): the BEFORE triggers of every table, the truncation, then their
+/// AFTER triggers.
+fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let mut tables: Vec<Arc<TableDef>> = Vec::new();
     for (i, n) in t.tables.iter().enumerate() {
         let table = txn.catalog().lookup_table(n)?;
-        // An inheritance parent is truncated with its children (unless ONLY).
-        if !t.only.get(i).copied().unwrap_or(false) {
-            names.extend(txn.catalog().inherit_descendants(table.oid).iter().map(|c| c.qualified()));
+        let only = t.only.get(i).copied().unwrap_or(false);
+        if only && txn.catalog().is_partitioned(table.oid) {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
+                .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
         }
-        // A partitioned table is truncated through its partitions.
-        for p in txn.catalog().partition_descendants(table.oid) {
-            names.push(p.qualified());
-        }
-        names.push(table.qualified());
+        truncate_targets(txn.catalog(), &table, !only, &mut tables);
     }
     // Tables referencing a truncated table must be truncated too (CASCADE adds them).
     let mut i = 0;
-    while i < names.len() {
-        let target = names[i].clone();
-        let referencing: Vec<QualName> = txn
-            .catalog()
+    while i < tables.len() {
+        let target = Arc::clone(&tables[i]);
+        // A foreign key to a partitioned table references its partitions too.
+        let catalog = txn.catalog();
+        let ancestors = catalog.partition_ancestors(target.oid);
+        let referenced: Vec<QualName> = std::iter::once(target.qualified())
+            .chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified())))
+            .collect();
+        let referencing: Vec<Arc<TableDef>> = catalog
             .tables()
             .filter(|o| {
-                o.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == target))
+                o.constraints
+                    .iter()
+                    .any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table)))
             })
-            .map(|o| o.qualified())
+            .cloned()
             .collect();
         for r in referencing {
-            if names.contains(&r) {
+            if tables.iter().any(|t| t.oid == r.oid) {
                 continue;
             }
             if !t.cascade {
@@ -1262,20 +1327,26 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, binder: &Binder) -> SqlResult<Query
                     .with_detail(format!("Table \"{}\" references \"{}\".", r.name, target.name))
                     .with_hint(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", r.name)));
             }
-            names.push(r);
+            state.notices.borrow_mut().push(Notice {
+                severity: "NOTICE",
+                code: "00000",
+                message: format!("truncate cascades to table \"{}\"", r.name),
+            });
+            tables.push(r);
         }
         i += 1;
     }
-    for name in &names {
-        let def = txn.catalog().table_q(name).cloned().ok_or_else(|| SqlError::undefined_table(&name.name))?;
+    crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::Before, txn, env, state)?;
+    for def in &tables {
         txn.truncate(def.oid);
         if t.restart_identity {
-            let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(&def).map(|s| (**s).clone()).collect();
+            let seqs: Vec<pgmem_catalog::SequenceDef> = txn.catalog().owned_sequences(def).map(|s| (**s).clone()).collect();
             for s in seqs {
                 txn.reset_sequence(&s);
             }
         }
     }
+    crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::After, txn, env, state)?;
     Ok(tag("TRUNCATE TABLE"))
 }
 
@@ -1284,13 +1355,14 @@ pub(crate) fn display_name(cat: &Catalog, q: &QualName) -> String {
     if crate::reg::relation_visible(cat, &q.schema, &q.name) { q.name.clone() } else { q.to_string() }
 }
 
-/// Foreign keys in other tables that reference `t`: (table, constraint name).
+/// Foreign keys in other tables that reference `t`: (table, constraint name). Partitions' copies
+/// are left out: they go with their parent's.
 fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
     let target = t.qualified();
     cat.tables()
         .filter(|o| o.qualified() != target)
         .flat_map(|o| {
-            o.constraints.iter().filter_map(|c| match &c.kind {
+            o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
                 ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == target => Some((o.qualified(), c.name.clone())),
                 _ => None,
             })
@@ -1298,8 +1370,16 @@ fn referencing_fks(cat: &Catalog, t: &TableDef) -> Vec<(QualName, String)> {
         .collect()
 }
 
+/// Drops a foreign key and its copies on the table's partitions.
 pub(crate) fn drop_fk(txn: &mut Txn, child: &QualName, con: &str) {
     if let Some(ct) = txn.catalog().table_q(child).cloned() {
+        if let Some(c) = ct.constraints.iter().find(|c| c.name == con) {
+            for (part, copy) in crate::partition_fk::copies(txn.catalog(), ct.oid, c.oid) {
+                let mut def = (*part).clone();
+                def.constraints.retain(|x| x.oid != copy.oid);
+                txn.catalog_mut().replace_table(&part.qualified(), def);
+            }
+        }
         let mut def = (*ct).clone();
         def.constraints.retain(|c| c.name != con);
         txn.catalog_mut().replace_table(child, def);
@@ -1639,7 +1719,12 @@ pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constrai
         txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
     };
     let ref_table = &ref_table.name;
-    let parents = rows(&parent);
+    let parents = if txn.catalog().is_partitioned(parent.oid) {
+        let leaves = txn.catalog().partition_leaves(parent.oid);
+        leaves.iter().flat_map(|l| rows(l).into_iter().map(|(id, r)| (id, crate::partition::remap(&r, l, &parent)))).collect()
+    } else {
+        rows(&parent)
+    };
     for (id, row) in rows(def) {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {

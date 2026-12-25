@@ -444,11 +444,14 @@ pub(crate) fn lower_sequence_options(opts: &[sq::SequenceOptions]) -> SqlResult<
     Ok(out)
 }
 
-/// `ENABLE / DISABLE TRIGGER {name | ALL | USER}`.
-fn trigger_toggle(name: &sq::Ident, mode: char) -> AlterTableAction {
+/// `ENABLE / DISABLE TRIGGER {name | ALL | USER}`; `ENABLE REPLICA / ALWAYS` takes a name only.
+fn trigger_toggle(name: &sq::Ident, mode: char) -> SqlResult<AlterTableAction> {
     let n = ident(name);
     let all = name.quote_style.is_none() && (n == "all" || n == "user");
-    AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode }
+    if all && matches!(mode, 'R' | 'A') {
+        return Err(SqlError::syntax(format!("syntax error at or near \"{}\"", name.value)));
+    }
+    Ok(AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode })
 }
 
 /// `PARTITION BY RANGE (a, (expr))` arrives as the function call `RANGE(a, (expr))`.
@@ -539,6 +542,7 @@ pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut V
             actions.push(AlterTableAction::RenameTable { new: n.base().to_owned() });
         }
         O::AlterColumn { column_name, op } => {
+            let column_at = column_name.span.start;
             let column = ident(&column_name);
             actions.push(match op {
                 sq::AlterColumnOperation::SetNotNull => AlterTableAction::SetNotNull { column },
@@ -548,6 +552,7 @@ pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut V
                 }
                 sq::AlterColumnOperation::DropDefault => AlterTableAction::DropDefault { column },
                 sq::AlterColumnOperation::SetDataType { data_type, using, .. } => {
+                    crate::note_ref(pgmem_types::ErrorRef::Target(column.clone()), column_at);
                     let collation = crate::take_alter_type_collation();
                     AlterTableAction::AlterType {
                         column,
@@ -587,10 +592,10 @@ pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut V
                 options: options.iter().map(|n| rel_option(&sq::SqlOption::Ident(n.clone()))).collect::<SqlResult<Vec<_>>>()?,
             });
         }
-        O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')),
-        O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')),
-        O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')),
-        O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')),
+        O::EnableTrigger { name } => actions.push(trigger_toggle(&name, 'O')?),
+        O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')?),
+        O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')?),
+        O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')?),
         O::OwnerTo { new_owner } => actions.push(AlterTableAction::OwnerTo(match new_owner {
             sq::Owner::Ident(i) => ident(&i),
             sq::Owner::CurrentRole => "current_role".to_owned(),

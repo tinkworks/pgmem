@@ -297,10 +297,9 @@ impl Binder<'_> {
         })
     }
 
-    /// Takes the row-level security state of `other`: whose policies apply, for a statement run
-    /// on its behalf with a binder of its own.
-    pub(crate) fn inherit_rls(&self, other: &Binder) {
-        self.rls.replace(other.rls.borrow().clone());
+    /// Whose policies apply, for a statement run on this one's behalf with a binder of its own.
+    pub(crate) fn rls_user(&self) -> Option<RlsUser> {
+        self.rls.borrow().clone()
     }
 
     /// Each INSERT bound from now on stores rows an UPDATE moves between partitions: the UPDATE

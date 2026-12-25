@@ -821,16 +821,17 @@ impl Exec<'_, '_> {
     }
 
     /// Runs one statement with `params` ($1, $2, ... of `types`). It caches its own CTEs and
-    /// subqueries, and collects its own partition row movement: the calling statement's are
+    /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let state = self.state();
-        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take());
+        let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
         let result = self.statement_inner(stmt, types, params);
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
         *state.moved_rows.borrow_mut() = saved.2;
+        *state.after_rows.borrow_mut() = saved.3;
         result
     }
 

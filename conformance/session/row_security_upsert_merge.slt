@@ -660,5 +660,102 @@ id:int4 | v:int4
 statement ok
 DROP TABLE par CASCADE
 
+# A moved row is checked in its new partition also when DELETE and INSERT triggers fire for it
+statement ok
+CREATE TABLE mv (id int, k text, v int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE mva PARTITION OF mv FOR VALUES IN ('a')
+
+statement ok
+CREATE TABLE mvb PARTITION OF mv FOR VALUES IN ('b')
+
+statement ok
+CREATE TABLE mvlog (n serial, note text)
+
+statement ok
+GRANT ALL ON mv, mvlog, mvlog_n_seq TO PUBLIC
+
+statement ok
+CREATE FUNCTION mvt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO mvlog (note) VALUES (concat_ws(' ', TG_TABLE_NAME, TG_WHEN, TG_OP, to_jsonb(COALESCE(NEW, OLD))));
+ IF TG_WHEN = 'BEFORE' AND TG_OP = 'INSERT' THEN NEW.v := NEW.v + 100; END IF; RETURN COALESCE(NEW, OLD); END $$
+
+statement ok
+INSERT INTO mv VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 3)
+
+statement ok
+CREATE TRIGGER bd BEFORE DELETE ON mva FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE TRIGGER bi BEFORE INSERT ON mvb FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE TRIGGER ad AFTER DELETE ON mv FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE POLICY see ON mv FOR SELECT USING (v <> 150)
+
+statement ok
+CREATE POLICY upd ON mv FOR UPDATE USING (true) WITH CHECK (v > 100 OR k = 'a')
+
+statement ok
+ALTER TABLE mv ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+query
+UPDATE mv SET k = 'b' WHERE id = 1 RETURNING *
+----
+id:int4 | k:text | v:int4
+1 | b | 101
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = -1 WHERE id = 2
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = 50 WHERE id = 2
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = 50
+
+query
+UPDATE mv SET k = 'b' WHERE k = 'a' RETURNING *
+----
+id:int4 | k:text | v:int4
+2 | b | 102
+
+statement error 42501 new row violates row-level security policy for table "mv"
+INSERT INTO mv VALUES (4, 'b', 4)
+
+statement ok
+RESET ROLE
+
+query
+SELECT note FROM mvlog ORDER BY n
+----
+note:text
+mva BEFORE DELETE {"k": "a", "v": 1, "id": 1}
+mvb BEFORE INSERT {"k": "b", "v": 1, "id": 1}
+mva AFTER DELETE {"k": "a", "v": 1, "id": 1}
+mva BEFORE DELETE {"k": "a", "v": 2, "id": 2}
+mvb BEFORE INSERT {"k": "b", "v": 2, "id": 2}
+mva AFTER DELETE {"k": "a", "v": 2, "id": 2}
+
+query
+SELECT tableoid::regclass, * FROM mv ORDER BY id
+----
+tableoid:regclass | id:int4 | k:text | v:int4
+mvb | 1 | b | 101
+mvb | 2 | b | 102
+mvb | 3 | b | 3
+
+statement ok
+DROP TABLE mv, mvlog
+
+statement ok
+DROP FUNCTION mvt
+
 statement ok
 DROP ROLE conf_rlsm_a, conf_rlsm_b

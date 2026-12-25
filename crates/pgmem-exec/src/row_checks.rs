@@ -29,6 +29,17 @@ struct TableChecks {
     foreign_keys: Vec<String>,
 }
 
+/// Queues the check of `def`'s rows against its constraint `name`; outside ALTER TABLE, where there
+/// is no queue, runs it at once.
+pub(crate) fn check_constraint(txn: &Txn, def: &TableDef, name: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    if let Some(queue) = state.row_checks.borrow_mut().as_mut() {
+        return queue.constraint(def, name);
+    }
+    let mut checks = RowChecks::default();
+    checks.constraint(def, name)?;
+    checks.finish(txn, env, state)
+}
+
 impl RowChecks {
     fn table(&mut self, table: Oid) -> &mut TableChecks {
         let at = self.0.iter().position(|t| t.table == table).unwrap_or_else(|| {

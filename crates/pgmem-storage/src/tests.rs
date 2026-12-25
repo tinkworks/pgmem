@@ -569,6 +569,31 @@ fn a_self_modified_row_is_skipped_not_restarted() {
     assert!(!lock(committed).expect("own delete"));
 }
 
+/// #198: a statement's own changes made while it reads can be undone, unless a function wrote too.
+#[test]
+fn a_statement_side_can_be_undone() {
+    let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
+    let t = oids[0];
+    let mut a = db.begin(Isolation::ReadCommitted);
+    a.begin_statement();
+    let id = a.scan(t)[0].0;
+    let change = |txn: &mut Txn| {
+        txn.delete(t, id);
+        txn.insert(t, row(2));
+        Ok(())
+    };
+    a.begin_restartable();
+    a.with_statement_side(change).expect("side");
+    a.settle();
+    assert_ne!(a.scan(t)[0].0, id);
+    assert!(a.undo_statement());
+    assert_eq!(a.scan(t).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
+    a.begin_restartable();
+    a.with_side(change).expect("side");
+    a.settle();
+    assert!(!a.undo_statement());
+}
+
 /// A transaction that fails instead of waiting.
 fn impatient(db: &std::sync::Arc<Database>) -> Txn {
     let mut txn = db.begin(Isolation::ReadCommitted);
