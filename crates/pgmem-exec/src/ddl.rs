@@ -225,7 +225,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
         Statement::CreateView(cv) if cv.materialized => crate::ddl_views::create_matview(cv, txn, binder, env, state),
-        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder),
+        Statement::CreateView(cv) => crate::ddl_views::create_view(cv, txn, binder, env),
         Statement::RefreshMatview { name, concurrently, with_data } => {
             crate::ddl_views::refresh_matview(name, *concurrently, *with_data, txn, env, state)
         }
@@ -251,7 +251,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::AlterDefaultPrivileges { roles, schemas, kind, grant } => {
             crate::roles::alter_default_privileges(roles, schemas, *kind, grant, txn, env)
         }
-        Statement::DropOwned { roles, .. } => crate::roles::drop_owned(roles, txn, env),
+        Statement::DropOwned { roles, cascade } => crate::roles::drop_owned(roles, *cascade, txn, env, state),
         Statement::ReassignOwned { roles, to } => crate::roles::reassign_owned(roles, to, txn, env),
         Statement::AlterOwner { object, name, owner } => crate::roles::alter_owner(*object, name, owner, txn, env),
         Statement::CreateFunction(cf) => crate::functions::create_function(cf, txn, env),
@@ -1327,7 +1327,7 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
 
 /// The objects in a schema, as `DROP SCHEMA ... CASCADE` reports them ("table app.items"), in
 /// creation (OID) order. Postgres names procedures "function" here too.
-fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
+pub(crate) fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     let mut found: Vec<(pgmem_catalog::Oid, String)> = Vec::new();
     // Partitions are dropped with their parent, so they are not listed.
     for t in cat.tables().filter(|t| t.schema == schema && cat.partition_of(t.oid).is_none()) {
@@ -1362,7 +1362,7 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     found.into_iter().map(|(_, m)| m).collect()
 }
 
-fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
+pub(crate) fn drop_schemas(d: &ir::Drop, txn: &mut Txn) -> SqlResult<QueryResult> {
     let mut notices = Vec::new();
     for name in &d.names {
         let schema = name.base().to_owned();

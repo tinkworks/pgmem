@@ -207,8 +207,11 @@ fn target(p: &mut Parser) -> Result<(GrantTarget, FunctionRefs), ParserError> {
     if eat(p, "SEQUENCE") {
         return Ok((GrantTarget::Sequences(lower(name_list(p)?)?), Vec::new()));
     }
-    if eat(p, "TYPE") || eat(p, "DOMAIN") {
+    if eat(p, "TYPE") {
         return Ok((GrantTarget::Types(lower(name_list(p)?)?), Vec::new()));
+    }
+    if eat(p, "DOMAIN") {
+        return Ok((GrantTarget::Domains(lower(name_list(p)?)?), Vec::new()));
     }
     if eat(p, "FUNCTION") || eat(p, "PROCEDURE") || eat(p, "ROUTINE") {
         let mut fns = Vec::new();

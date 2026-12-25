@@ -206,6 +206,10 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             let v = eval(expr, row, ctx)?;
             match to {
                 pgmem_types::Type::Reg(kind) => crate::reg::to_reg(v, *kind, ctx.txn.catalog(), &ctx.env.user)?,
+                pgmem_types::Type::AclItem => crate::acl::with_roles(crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?, ctx)?,
+                pgmem_types::Type::Array(e) if **e == pgmem_types::Type::AclItem => {
+                    crate::acl::with_roles(crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?, ctx)?
+                }
                 _ => crate::cast::cast_value_ctx(v, to, *typmod, *explicit)?,
             }
         }

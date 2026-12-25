@@ -18,6 +18,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Default privileges, ownership and ACLs of functions, types and schemas follow PostgreSQL (#201):
+  - `ALTER DEFAULT PRIVILEGES` for functions, routines, types and schemas applies to the objects created afterwards. It was only stored. Privileges the owner revoked from itself are applied too, for every kind of object, and an owner without a privilege is refused.
+  - `pg_type.typacl` / `typowner` and `pg_namespace.nspacl` / `nspowner` show the real ACL and owner. An ACL that `REVOKE` emptied is `{}`, not NULL. The `public` schema has the ACL `initdb` gives it; one created again after `DROP SCHEMA public` does not.
+  - `USAGE` on types is enforced where an object is created with the type (42501 `permission denied for type t`). `REVOKE ... ON TYPE ... FROM PUBLIC` takes effect, and `GRANT ... ON TYPE` accepts row types and builtin types, and refuses array types (0LP01). `GRANT ... ON DOMAIN` refuses other types (42809). `has_type_privilege` exists.
+  - `OWNER TO` and `REASSIGN OWNED` rewrite the ACL for the new owner, and a table's sequences follow its owner. `REASSIGN OWNED`, `DROP OWNED` and the DETAIL of `DROP ROLE` cover types and schemas.
+  - A superuser's `GRANT` on another role's object is recorded as made by the owner.
+  - An object belongs to the role that created it in every session. A role that logged in itself counted as the owner of everything the superuser had made; it now needs a grant, as in PostgreSQL. This includes objects made in a `DO` block or function, and sequences `ALTER TABLE` makes.
+  - The elements of `CREATE SCHEMA ... AUTHORIZATION role` are created by that role, and find names on the search path after the new schema.
+  - `DROP OWNED` and `REASSIGN OWNED` refuse the superuser's and predefined roles (2BP01).
+  - `DROP OWNED` drops a role's types and schemas together, so types that use each other do not block it, and its error lists everything that does.
+  - `pg_get_userbyid` knows created and predefined roles; psql's `\dt` showed `unknown (OID=...)` as their tables' owner.
+- The `aclitem` type exists: `relacl` and the other ACL columns are `aclitem[]` instead of `text[]`, with its input, `=`, `@>`, `aclexplode`, `acldefault`, `makeaclitem`, `aclcontains` and `pg_get_acl` (#201). As in PostgreSQL it has no binary format, so a driver that asks for binary results needs a cast to text.
 - pgjdbc's `DatabaseMetaData` works (#144), so Hibernate, Flyway and jOOQ can read a schema: `information_schema._pg_expandarray`, `OPERATOR(pg_catalog.=) ANY (...)`, `pg_type` rows for `inet`, `cidr`, `bit`, `varbit`, `record` and `trigger`, and the columns of `RETURNS TABLE` in `pg_proc` and `information_schema.parameters`. `getExportedKeys` used memory until the server was killed: a condition with an array subscript (`a.attnum = con.conkey[i]`) kept the ones after it from narrowing the join.
 - `pg_type_is_visible` and `pg_function_is_visible` follow the search path; they were always true.
 - A prepared statement whose result columns have changed fails with 0A000 `cached plan must not change result type`, as in PostgreSQL; drivers look for it to prepare the statement again. It ran and returned columns the client did not expect. In a `READ COMMITTED` block, DDL another session committed since the last statement counts too, and a statement prepared then has the new columns.

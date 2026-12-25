@@ -833,7 +833,7 @@ pub struct Catalog {
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
     db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
-    /// Object owners other than the bootstrap superuser, by OID.
+    /// The owners of created objects, by OID.
     owners: BTreeMap<Oid, String>,
     /// Installed extensions (plpgsql is implicit).
     extensions: BTreeMap<String, ExtensionDef>,
@@ -870,6 +870,9 @@ impl Default for Catalog {
 /// `pg_class.oid` of `pg_namespace` (`pg_description.classoid` of schema comments).
 const NAMESPACE_CLASS_OID: Oid = 2615;
 
+/// The predefined role that owns the public schema.
+const PUBLIC_SCHEMA_OWNER: &str = "pg_database_owner";
+
 /// Schemas the catalog knows without them being created: their objects are virtual.
 pub fn is_system_schema(name: &str) -> bool {
     name == PG_CATALOG || name == INFORMATION_SCHEMA
@@ -880,11 +883,11 @@ impl Catalog {
         let mut schemas = BTreeMap::new();
         schemas.insert(
             PUBLIC_SCHEMA.to_owned(),
-            SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: "pg_database_owner".to_owned() },
+            SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: PUBLIC_SCHEMA_OWNER.to_owned() },
         );
         // initdb comments the public schema (pg_description, classoid pg_namespace).
         let comments = BTreeMap::from([((NAMESPACE_CLASS_OID, PUBLIC_NAMESPACE_OID, 0), "standard public schema".to_owned())]);
-        Catalog {
+        let mut catalog = Catalog {
             schemas,
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -911,7 +914,13 @@ impl Catalog {
             index_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
-        }
+        };
+        // initdb lets everyone use the public schema.
+        let entry =
+            |grantee: &str, p: &str| DefaultItem { grantee: grantee.to_owned(), privileges: p.chars().collect(), grantable: vec![] };
+        let public = vec![entry(PUBLIC_SCHEMA_OWNER, "UC"), entry("", "U")];
+        catalog.set_acl(&GrantObject::Schema(PUBLIC_SCHEMA.to_owned()), PUBLIC_SCHEMA_OWNER, public);
+        catalog
     }
 
     pub fn alloc_oid(&self) -> Oid {
@@ -967,6 +976,8 @@ impl Catalog {
 
     /// Removes a schema (its objects must already be gone).
     pub fn drop_schema(&mut self, name: &str) -> Option<SchemaDef> {
+        self.grants.retain(|g| !matches!(&g.object, GrantObject::Schema(s) if s == name));
+        self.default_privileges.retain(|d| d.schema.as_deref() != Some(name));
         self.schemas.remove(name)
     }
 
@@ -978,6 +989,16 @@ impl Catalog {
         let mut def = self.schemas.remove(old).ok_or_else(|| undefined_schema(old))?;
         def.name = new.to_owned();
         self.schemas.insert(new.to_owned(), def);
+        for g in &mut self.grants {
+            if matches!(&g.object, GrantObject::Schema(s) if s == old) {
+                g.object = GrantObject::Schema(new.to_owned());
+            }
+        }
+        for d in &mut self.default_privileges {
+            if d.schema.as_deref() == Some(old) {
+                d.schema = Some(new.to_owned());
+            }
+        }
         fn moved<T: Clone>(map: &mut BTreeMap<QualName, Arc<T>>, old: &str, new: &str, set: impl Fn(&mut T)) {
             let keys: Vec<QualName> = map.keys().filter(|k| k.schema == old).cloned().collect();
             for k in keys {
@@ -1590,6 +1611,8 @@ impl Catalog {
     fn forget_type(&mut self, name: &QualName) -> Option<Arc<TypeDef>> {
         let dropped = self.types.remove(name)?;
         self.array_names.remove(&dropped.oid);
+        self.grants.retain(|g| g.object != GrantObject::Type(dropped.oid));
+        self.owners.remove(&dropped.oid);
         self.casts.retain(|_, c| !type_mentions(&c.source, dropped.oid) && !type_mentions(&c.target, dropped.oid));
         Some(dropped)
     }
