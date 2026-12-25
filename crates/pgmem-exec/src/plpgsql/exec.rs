@@ -161,7 +161,8 @@ enum Position {
     /// Anything: a variable, if there is one of that name.
     Value,
     /// Always a name: a relation or alias of a `FROM` list, a column of an `INSERT` list, a `SET`
-    /// target, a `USING` column, a `WITH` query, an alias, any word of a utility statement.
+    /// target, a `USING` column, a `WITH` query, a window, an alias, the name of a named argument,
+    /// any word of a utility statement.
     Name,
     /// A whole `ORDER BY` or `GROUP BY` element, which can name an output column: no row variable.
     Sorted,
@@ -223,7 +224,19 @@ impl Level {
 fn utility_prefix(toks: &[&Token]) -> usize {
     let keyword = |k: usize| if let Some(Token::Word(w)) = toks.get(k) { Some(w.keyword) } else { None };
     match keyword(0) {
-        Some(Keyword::ALTER | Keyword::DROP | Keyword::TRUNCATE) => toks.len(),
+        None
+        | Some(
+            Keyword::SELECT
+            | Keyword::VALUES
+            | Keyword::TABLE
+            | Keyword::WITH
+            | Keyword::INSERT
+            | Keyword::UPDATE
+            | Keyword::DELETE
+            | Keyword::MERGE
+            | Keyword::CALL
+            | Keyword::EXPLAIN,
+        ) => 0,
         Some(Keyword::CREATE) => {
             let kind = (1..toks.len()).find(|&k| {
                 !matches!(keyword(k), Some(Keyword::GLOBAL | Keyword::LOCAL | Keyword::TEMP | Keyword::TEMPORARY | Keyword::UNLOGGED))
@@ -242,7 +255,7 @@ fn utility_prefix(toks: &[&Token]) -> usize {
             }
             toks.len()
         }
-        _ => 0,
+        Some(_) => toks.len(),
     }
 }
 
@@ -254,6 +267,12 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
     let subquery = |open: usize| {
         is(open + 1, &Token::LParen)
             || matches!(keyword(open + 1), Some(Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE))
+    };
+    // Whether the parentheses at `open` hold a query or a data-modifying statement, not a list of
+    // columns (whose first may be named `update`).
+    let holds_statement = |open: usize| {
+        let modifies = matches!(keyword(open + 1), Some(Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE));
+        (subquery(open) || modifies) && !is(open + 2, &Token::Comma) && !is(open + 2, &Token::RParen)
     };
     // The end of the parentheses opened at `open`, and the first word of each of its elements.
     let elements = |open: usize| {
@@ -279,8 +298,7 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
         while matches!(keyword(k), Some(Keyword::NOT | Keyword::MATERIALIZED)) {
             k += 1;
         }
-        is(k, &Token::LParen)
-            && (subquery(k) || matches!(keyword(k + 1), Some(Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE)))
+        is(k, &Token::LParen) && holds_statement(k)
     };
     let mut out = vec![Position::Value; toks.len()];
     let utility = utility_prefix(toks);
@@ -307,13 +325,16 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
                     names = elements(k).1;
                 }
                 let listed = level.from && !level.on;
-                // `FROM s t(a, b)`: the columns of an alias, not the arguments of a function.
+                // `FROM s t(a, b)`: the columns of an alias, not the arguments of a function or a
+                // subquery (`x FROM (SELECT 1, v)`).
                 if listed
+                    && !starts_item(k)
+                    && !holds_statement(k)
                     && k > 1
                     && word(k - 1)
                     && !starts_item(k - 1)
                     && (is(k - 2, &Token::RParen) || (word(k - 2) && keyword(k - 2) != Some(Keyword::TABLESAMPLE)))
-                    && !matches!(previous, Some(Keyword::USING | Keyword::REPEATABLE))
+                    && previous != Some(Keyword::REPEATABLE)
                 {
                     names.extend(elements(k).1);
                 }
@@ -338,7 +359,10 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
                     names.push(k);
                 } else if level.by && (previous == Some(Keyword::BY) || is(k - 1, &Token::Comma)) && ends_element(k + 1) {
                     out[k] = Position::Sorted;
-                } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1])) {
+                } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1]))
+                    // `f(a => 1)`.
+                    || matches!(toks.get(k + 1), Some(Token::RArrow | Token::Assignment))
+                {
                     names.push(k);
                 }
                 levels[depth - 1].enter(w.keyword, previous);
@@ -378,7 +402,13 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
                         }
                     }
                     // `AS t(a, b)`.
-                    Keyword::AS if word(k + 1) && is(k + 2, &Token::LParen) => names = elements(k + 2).1,
+                    Keyword::AS if word(k + 1) && is(k + 2, &Token::LParen) && !holds_statement(k + 2) => names = elements(k + 2).1,
+                    // `OVER w`, `OVER (w ORDER BY a)`.
+                    Keyword::OVER => names.push(if is(k + 1, &Token::LParen) { k + 2 } else { k + 1 }),
+                    // `WINDOW w AS (...), w2 AS (w ORDER BY a)`.
+                    _ if keyword(k + 1) == Some(Keyword::AS) && is(k + 2, &Token::LParen) && !holds_statement(k + 2) => {
+                        names.extend([k, k + 3]);
+                    }
                     // `WITH q AS (...)`, `WITH q(a, b) AS (...)`.
                     _ if keyword(k + 1) == Some(Keyword::AS) && with_query(k + 1) => names.push(k),
                     _ if is(k + 1, &Token::LParen) => {
@@ -392,7 +422,7 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
             }
             _ => {}
         }
-        names.into_iter().for_each(|n| out[n] = Position::Name);
+        names.into_iter().filter(|n| *n < toks.len()).for_each(|n| out[n] = Position::Name);
     }
     out
 }
