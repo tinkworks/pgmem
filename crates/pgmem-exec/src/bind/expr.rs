@@ -1426,11 +1426,16 @@ impl Binder<'_> {
         {
             *s = self.constant_text(s, &Type::Reg(RegKind::Class)).to_owned();
         }
-        let args = bound
+        let mut args = bound
             .into_iter()
             .zip(&res.args)
             .map(|((e, et), target)| coerce(self, e, &et, target, CoercionContext::Explicit))
             .collect::<SqlResult<Vec<_>>>()?;
+        if let Some(fields) = funcs::catalog::record_fields(res.func.name) {
+            let oid = pgmem_types::usertype::bless(fields.into_iter().map(|(n, ty)| record_field(n, ty)).collect());
+            args.push(Expr::Const(Value::Oid(oid)));
+            return Ok((Expr::Call { func: res.func, args }, Type::Composite(oid)));
+        }
         Ok((Expr::Call { func: res.func, args }, res.ret))
     }
 
@@ -1985,13 +1990,7 @@ impl Binder<'_> {
         let Some((outs, mut targets)) = funcs::array::expand_array_types(&types) else {
             return Err(funcs::no_function(&f.name.to_string(), &types));
         };
-        let fields = funcs::array::EXPAND_ARRAY_COLUMNS.iter().zip(outs).map(|(n, ty)| pgmem_types::usertype::Field {
-            name: (*n).to_owned(),
-            ty,
-            typmod: -1,
-            collation: None,
-            ndims: 0,
-        });
+        let fields = funcs::array::EXPAND_ARRAY_COLUMNS.iter().zip(outs).map(|(n, ty)| record_field(n, ty));
         let oid = pgmem_types::usertype::bless(fields.collect());
         // The record's type goes along as a second argument.
         bound.push((Expr::Const(Value::Oid(oid)), Type::Oid));
@@ -2055,6 +2054,11 @@ impl Binder<'_> {
         self.collation.set(Collation::of_column(column.collation, &column.ty));
         Ok((bound.rel, column.ty.clone(), level.correlated.get()))
     }
+}
+
+/// A field of the record type of a builtin function's result.
+fn record_field(name: &str, ty: Type) -> pgmem_types::usertype::Field {
+    pgmem_types::usertype::Field { name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
 }
 
 /// The columns of the record a builtin set-returning function in the select list returns

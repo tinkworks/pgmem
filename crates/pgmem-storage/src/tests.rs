@@ -376,6 +376,41 @@ fn sequences_are_not_transactional() {
     assert_eq!(db.nextval(&seq).ok(), Some(10));
 }
 
+#[test]
+fn log_cnt_counts_down_from_32() {
+    let db = Database::new();
+    let mut seq = SequenceDef {
+        schema: "public".into(),
+        oid: 1,
+        name: "s".into(),
+        start: 1,
+        increment: 1,
+        min: 1,
+        max: i64::MAX,
+        cycle: false,
+        data_type: pgmem_types::Type::Int8,
+        cache: 1,
+        owned_by: None,
+    };
+    let draw = |seq: &SequenceDef, n: usize| -> Vec<i64> {
+        (0..n)
+            .map(|_| {
+                db.nextval(seq).expect("nextval");
+                db.sequence_log_count(seq)
+            })
+            .collect()
+    };
+    // As PostgreSQL 18 shows them when no checkpoint comes between.
+    assert_eq!(db.sequence_log_count(&seq), 0);
+    assert_eq!(draw(&seq, 3), [32, 31, 30]);
+    assert_eq!(draw(&seq, 31).split_off(29), [0, 32]);
+    db.setval(&seq, 10, true).expect("setval");
+    assert_eq!(db.sequence_log_count(&seq), 0);
+    // Never more than the values left before the limit, where a cycle starts over.
+    (seq.oid, seq.max, seq.cycle) = (2, 3, true);
+    assert_eq!(draw(&seq, 4), [2, 1, 0, 2]);
+}
+
 /// `items` with a unique index on `id` (index lookups and the commit-time recheck, #218).
 fn db_with_unique_id() -> (Arc<Database>, Oid) {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
