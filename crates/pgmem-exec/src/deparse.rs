@@ -25,7 +25,7 @@ use pgmem_types::SqlResult;
 pub use print::with_pretty;
 use print::{Printer, expr_text, looks_like_function};
 
-pub use pg::{format_type, quote_ident};
+pub use pg::{format_type, format_type_catalog, quote_ident};
 
 /// An analyzer whose only scope is `table` (unqualified column references, like
 /// `deparse_context_for(relname, relid)`).

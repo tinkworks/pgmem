@@ -521,6 +521,16 @@ impl Type {
         matches!(self, Type::Domain(_))
     }
 
+    /// True for the types an extension provides (citext, hstore), arrays included: their
+    /// names resolve through the catalog, not as pg_catalog builtins.
+    pub fn is_extension_type(&self) -> bool {
+        match self {
+            Type::CiText | Type::HStore => true,
+            Type::Array(elem) => elem.is_extension_type(),
+            _ => false,
+        }
+    }
+
     /// True for named composite types and `record`.
     pub fn is_composite(&self) -> bool {
         matches!(self, Type::Composite(_) | Type::Record)

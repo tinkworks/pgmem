@@ -1104,11 +1104,26 @@ impl Binder<'_> {
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
-            // Another schema: only user functions live there.
+            // Another schema: user functions and extension member functions live there.
             _ => {
                 let bound = f.args.iter().map(|a| self.bind_expr(a, ctx)).collect::<SqlResult<Vec<_>>>()?;
                 let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-                return self.bind_user_call(f, bound, ctx)?.ok_or_else(|| funcs::no_function(&f.name.to_string(), &types));
+                if let Some(b) = self.bind_user_call(f, bound.clone(), ctx)? {
+                    return Ok(b);
+                }
+                let schema = self.catalog.resolve_schema_name(&f.name.0[f.name.0.len() - 2]);
+                let base = f.name.base();
+                if crate::ext_register::is_extension_builtin(base)
+                    && let Some(r) = resolve_function(base, &types)?
+                    && let Some(def) = self
+                        .catalog
+                        .ext_functions()
+                        .find(|g| g.schema == schema && g.name == base && g.arg_oids == r.args.iter().map(Type::oid).collect::<Vec<_>>())
+                {
+                    self.note_function(def.oid);
+                    return self.finish_builtin_call(r, bound);
+                }
+                return Err(funcs::no_function(&f.name.to_string(), &types));
             }
         };
         if name == "grouping" && f.name.0.len() == 1 {
@@ -1219,7 +1234,8 @@ impl Binder<'_> {
             "pg_typeof" if bound.len() == 1 => {
                 // Keep the argument in the tree (it may hold an aggregate) but return its type.
                 let (arg, t) = bound.into_iter().next().unwrap_or((Expr::null(), Type::Unknown));
-                let v = Value::Reg(pgmem_types::RegKind::Type, t.oid(), t.name());
+                let name = crate::funcs::catalog::format_type(t.oid(), -1, self.catalog).unwrap_or_else(|| t.name());
+                let v = Value::Reg(pgmem_types::RegKind::Type, t.oid(), name);
                 let func = funcs::lenient("pg_typeof", |a, _| Ok(a[1].clone()));
                 return Ok((Expr::Call { func, args: vec![arg, Expr::Const(v)] }, Type::Reg(pgmem_types::RegKind::Type)));
             }
@@ -1234,13 +1250,26 @@ impl Binder<'_> {
         if let Some((outs, targets, f)) = select_list_srf(name, &types)? {
             return self.bind_srf_call(name, outs, targets, f, bound, ctx);
         }
-        let res = match resolve_function(name, &types) {
+        let builtin = resolve_function(name, &types);
+        let gated = match &builtin {
+            Ok(Some(r)) if crate::ext_register::is_extension_builtin(name) => {
+                let oids: Vec<u32> = r.args.iter().map(Type::oid).collect();
+                let qualified = ir::ObjectName(vec![name.to_owned()]);
+                crate::ext_register::resolve(self.catalog, &qualified, &oids).is_some()
+            }
+            _ => true,
+        };
+        let res = match if gated { builtin } else { Ok(None) } {
             Ok(Some(r)) => r,
             builtin => match self.bind_user_call(f, bound.clone(), ctx)? {
                 Some(b) => return Ok(b),
                 None => builtin?.ok_or_else(|| funcs::no_function(name, &types))?,
             },
         };
+        self.finish_builtin_call(res, bound)
+    }
+
+    fn finish_builtin_call(&self, res: funcs::Resolved, bound: Vec<Bound>) -> SqlResult<Bound> {
         let args = bound
             .into_iter()
             .zip(&res.args)

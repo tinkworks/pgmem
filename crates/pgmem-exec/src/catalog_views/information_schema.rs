@@ -154,8 +154,8 @@ fn element_types(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut rows = Vec::new();
     for (schema, object, kind, n, ty) in objects {
         let Type::Array(elem) = &ty else { continue };
-        let user = !matches!(type_schema(elem).as_str(), "pg_catalog");
-        let data_type = if user {
+        let type_schema_name = type_schema(m.catalog, elem);
+        let data_type = if type_schema_name != "pg_catalog" {
             "USER-DEFINED".to_owned()
         } else {
             crate::funcs::catalog::format_type(elem.oid(), -1, m.catalog).unwrap_or_else(|| elem.name())
@@ -168,7 +168,7 @@ fn element_types(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ("collection_type_identifier", name(&n.to_string())),
             ("data_type", txt(data_type)),
             ("udt_catalog", cat.clone()),
-            ("udt_schema", name(&type_schema(elem))),
+            ("udt_schema", name(&type_schema_name)),
             ("udt_name", name(&elem.typname())),
             ("dtd_identifier", name(&format!("a{n}"))),
         ]));
@@ -186,14 +186,18 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         // A domain over a domain is USER-DEFINED (its immediate base is a user type).
         let mut vals = match base {
             Type::Domain(_) => {
-                vec![("data_type", txt("USER-DEFINED")), ("udt_schema", name(&type_schema(base))), ("udt_name", name(&base.typname()))]
+                vec![
+                    ("data_type", txt("USER-DEFINED")),
+                    ("udt_schema", name(&type_schema(m.catalog, base))),
+                    ("udt_name", name(&base.typname())),
+                ]
             }
-            _ => type_columns(base, *typmod, &cat),
+            _ => type_columns(m.catalog, base, *typmod, &cat),
         };
         // The view tests the domain's own typelem (always 0), so an array base is named by
         // `format_type(typbasetype, NULL)` (`numeric[]`), not `ARRAY`.
         if let Type::Array(elem) = base {
-            let data_type = if type_schema(elem) == "pg_catalog" {
+            let data_type = if type_schema(m.catalog, elem) == "pg_catalog" {
                 crate::funcs::catalog::format_type(base.oid(), -1, m.catalog).unwrap_or_else(|| base.name())
             } else {
                 "USER-DEFINED".to_owned()
@@ -242,10 +246,11 @@ fn domain_constraints(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 }
 
 /// The schema of a user type (or of an array's element type).
-pub(super) fn type_schema(t: &Type) -> String {
+pub(super) fn type_schema(catalog: &pgmem_catalog::Catalog, t: &Type) -> String {
     match t {
-        Type::Array(e) => type_schema(e),
+        Type::Array(e) => type_schema(catalog, e),
         Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => pgmem_types::usertype::schema_of(*o).unwrap_or_else(|| "public".to_owned()),
+        Type::CiText | Type::HStore => catalog.ext_type_by_oid(t.oid()).map_or_else(|| "pg_catalog".to_owned(), |d| d.schema.clone()),
         _ => "pg_catalog".to_owned(),
     }
 }
@@ -305,35 +310,42 @@ fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// The information_schema type columns of a column type: data_type, character lengths,
 /// `information_schema`'s data_type text: the type's name, `ARRAY`, or `USER-DEFINED`.
-pub(super) fn data_type_name(ty: &Type) -> String {
+pub(super) fn data_type_name(catalog: &pgmem_catalog::Catalog, ty: &Type) -> String {
     match ty {
         Type::Array(_) => "ARRAY".to_owned(),
         Type::Enum(_) | Type::Composite(_) => "USER-DEFINED".to_owned(),
         Type::Domain(_) => ty.base().name(),
+        Type::CiText | Type::HStore if type_schema(catalog, ty) != "pg_catalog" => "USER-DEFINED".to_owned(),
         other => other.name(),
     }
 }
 
 /// numeric precision/radix/scale and datetime precision.
-fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, Value)> {
+fn type_columns(cat: &pgmem_catalog::Catalog, ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, Value)> {
     // A domain column is described by its base type (with the domain's typmod) and names the
     // domain in the domain_* columns.
     if let Type::Domain(oid) = ty {
         let (base, dmod) = pgmem_types::usertype::domain_base(*oid).unwrap_or((Type::Unknown, -1));
-        let mut out = type_columns(&base, if typmod >= 0 { typmod } else { dmod }, catalog);
-        out.extend([("domain_catalog", catalog.clone()), ("domain_schema", name(&type_schema(ty))), ("domain_name", name(&ty.typname()))]);
+        let mut out = type_columns(cat, &base, if typmod >= 0 { typmod } else { dmod }, catalog);
+        out.extend([
+            ("domain_catalog", catalog.clone()),
+            ("domain_schema", name(&type_schema(cat, ty))),
+            ("domain_name", name(&ty.typname())),
+        ]);
         return out;
     }
     let user = |t: &Type| matches!(t, Type::Enum(_) | Type::Composite(_));
     let data_type = match ty {
         Type::Array(_) => "ARRAY".to_owned(),
         t if user(t) => "USER-DEFINED".to_owned(),
+        Type::CiText | Type::HStore if type_schema(cat, ty) != "pg_catalog" => "USER-DEFINED".to_owned(),
         other => other.name(),
     };
     let elem_user = matches!(ty, Type::Array(e) if user(e) || e.is_domain());
     let schema = match ty {
-        t if user(t) => type_schema(t),
-        Type::Array(e) if elem_user => type_schema(e),
+        t if user(t) => type_schema(cat, t),
+        Type::Array(e) if elem_user => type_schema(cat, e),
+        Type::CiText | Type::HStore => type_schema(cat, ty),
         _ => "pg_catalog".to_owned(),
     };
     let mut out = vec![("data_type", txt(data_type)), ("udt_schema", name(&schema)), ("udt_name", name(&ty.typname()))];
@@ -390,7 +402,7 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
         ("dtd_identifier", name(&a.attnum.to_string())),
         ("is_updatable", yes_no(updatable)),
     ];
-    vals.extend(type_columns(&a.ty, a.typmod, &catalog_name(ctx)));
+    vals.extend(type_columns(m.catalog, &a.ty, a.typmod, &catalog_name(ctx)));
     // attcollation: the column's COLLATE, else its type's (a domain's own collation).
     let own = a.column.and_then(|c| c.collation.as_deref());
     if let Some(coll) = crate::bind::ddl::collation_name(crate::bind::ddl::column_collation_oid(&a.ty, own)) {

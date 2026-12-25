@@ -33,6 +33,22 @@ pub fn format_type(t: &Type, typmod: i32) -> String {
     }
 }
 
+/// `format_type_with_typemod` with extension member names resolved against the current
+/// search path (Postgres' `format_type_be`): a type from an installed extension prints
+/// schema-qualified unless the search path finds it.
+pub fn format_type_catalog(catalog: &pgmem_catalog::Catalog, t: &Type, typmod: i32) -> String {
+    match t {
+        Type::Array(elem) if matches!(**elem, Type::CiText | Type::HStore) => {
+            format!("{}[]", format_type_catalog(catalog, elem, typmod))
+        }
+        Type::CiText | Type::HStore => match catalog.ext_type_by_oid(t.oid()) {
+            Some(def) => crate::ext_register::type_display(catalog, def, false),
+            None => format_type(t, typmod),
+        },
+        other => format_type(other, typmod),
+    }
+}
+
 fn int_rank(t: &Type) -> u8 {
     match t {
         Type::Int2 => 1,

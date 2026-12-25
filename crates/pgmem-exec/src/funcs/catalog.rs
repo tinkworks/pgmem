@@ -29,6 +29,16 @@ pub fn format_type(type_oid: u32, typmod: i32, catalog: &pgmem_catalog::Catalog)
         // Other builtin types (pseudo-types such as "any" or anyelement, tsvector, ...).
         return crate::catalog_views::builtin_type_name(|o, _| o == type_oid).map(|(_, _, f)| f.to_owned());
     };
+    fn is_ext(t: &Type) -> bool {
+        match t {
+            Type::CiText | Type::HStore => true,
+            Type::Array(e) => is_ext(e),
+            _ => false,
+        }
+    }
+    if is_ext(&ty) {
+        return Some(crate::deparse::pg::format_type_catalog(catalog, &ty, typmod));
+    }
     let (elem, array) = match &ty {
         Type::Array(e) => ((**e).clone(), "[]"),
         other => (other.clone(), ""),
@@ -347,11 +357,51 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
     use crate::catalog_views::routines::{function_arguments, function_result};
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let cat = ctx.txn.catalog();
+    if let Some(f) = cat.ext_function_by_oid(o) {
+        let arg = |oid: u32| format_type(oid, -1, cat).unwrap_or_else(|| oid.to_string());
+        let args: Vec<String> = f.arg_oids.iter().map(|o| arg(*o)).collect();
+        return Ok(match what {
+            FnText::Arguments | FnText::Identity => Value::Text(args.join(", ")),
+            FnText::Result => {
+                let ret = arg(f.ret_oid);
+                Value::Text(if f.returns_set { format!("SETOF {ret}") } else { ret })
+            }
+            FnText::Definition => {
+                let mut s =
+                    format!("CREATE OR REPLACE FUNCTION {}.{}({})\n", quote_ident(&f.schema), quote_ident(&f.name), args.join(", "));
+                s.push_str(&format!(" RETURNS {}{}\n", if f.returns_set { "SETOF " } else { "" }, arg(f.ret_oid)));
+                s.push_str(&format!(" LANGUAGE {}\n", f.language));
+                let mut attrs = String::new();
+                match f.volatility {
+                    'i' => attrs.push_str(" IMMUTABLE"),
+                    's' => attrs.push_str(" STABLE"),
+                    _ => {}
+                }
+                match f.parallel {
+                    's' => attrs.push_str(" PARALLEL SAFE"),
+                    'r' => attrs.push_str(" PARALLEL RESTRICTED"),
+                    _ => {}
+                }
+                if f.strict {
+                    attrs.push_str(" STRICT");
+                }
+                if !attrs.is_empty() {
+                    s.push_str(&attrs);
+                    s.push('\n');
+                }
+                match &f.bin {
+                    Some(bin) => s.push_str(&format!("AS '{bin}', '{}'", f.src)),
+                    None => s.push_str(&format!("AS '{}'", f.src)),
+                }
+                Value::Text(s)
+            }
+        });
+    }
     let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
     Ok(match what {
         FnText::Arguments => Value::Text(function_arguments(cat, f, true)),
         FnText::Identity => Value::Text(function_arguments(cat, f, false)),
-        FnText::Result => function_result(f).map_or(Value::Null, Value::Text),
+        FnText::Result => function_result(cat, f).map_or(Value::Null, Value::Text),
         FnText::Definition => {
             let kind = if f.procedure { "PROCEDURE" } else { "FUNCTION" };
             let mut s = format!(
@@ -360,7 +410,7 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
                 quote_ident(&f.name),
                 function_arguments(cat, f, true)
             );
-            if let Some(r) = function_result(f) {
+            if let Some(r) = function_result(cat, f) {
                 s.push_str(&format!(" RETURNS {r}\n"));
             }
             s.push_str(&format!(" LANGUAGE {}\n", f.language));

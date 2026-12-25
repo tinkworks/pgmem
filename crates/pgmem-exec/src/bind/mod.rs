@@ -660,7 +660,7 @@ pub fn resolve_type_name(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult
 
 fn resolve_type_name_inner(catalog: &Catalog, t: &pgmem_ir::TypeName) -> SqlResult<(Type, i32)> {
     let builtin = match t.schema.as_deref() {
-        None | Some("pg_catalog") => Type::from_sql_name(&t.name),
+        None | Some("pg_catalog") => Type::from_sql_name(&t.name).filter(|ty| !ty.is_extension_type()),
         Some(_) => None,
     };
     let base = match builtin {

@@ -40,6 +40,10 @@ fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
     if let Some(t) = catalog.table(schema, name) {
         return Some(Type::Composite(rowtype_oid_of(t.oid)));
     }
+    if let Some(t) = catalog.ext_type_by_name(schema, name) {
+        let base = t.ty.clone();
+        return Some(if name == t.name { base } else { Type::array_of(base) });
+    }
     // The array type of a user type or table row type, by its pg_type name (`_name`).
     let owner = catalog.array_type_owner(schema, name)?;
     let elem = match catalog.table_by_oid(owner) {
@@ -81,6 +85,7 @@ fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
         Type::Array(elem) => user_type_schema(catalog, elem),
+        Type::CiText | Type::HStore => catalog.ext_type_by_oid(ty.oid()).map(|t| t.schema.clone()),
         Type::Enum(oid) | Type::Domain(oid) => catalog.type_by_oid(*oid).map(|t| t.schema.clone()),
         Type::Composite(oid) => {
             if let Some(def) = catalog.type_by_oid(*oid) {

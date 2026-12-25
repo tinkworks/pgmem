@@ -841,16 +841,71 @@ fn range_type_rows(s: &Spec) -> Vec<Row> {
     rows
 }
 
+/// `regproc` by name in the installed extension functions (or pg_catalog builtins).
+fn regproc_cat(catalog: &pgmem_catalog::Catalog, name: &str) -> Value {
+    if let Some(p) = super::builtin_procs().iter().find(|p| p.name == name) {
+        return Value::Reg(RegKind::Proc, p.oid, name.to_owned());
+    }
+    let oid = catalog.ext_functions().find(|f| f.name == name).map_or(0, |f| f.oid);
+    Value::Reg(RegKind::Proc, oid, name.to_owned())
+}
+
 /// citext / hstore, once their extension is installed (in its schema).
 fn extension_type_rows(s: &Spec, m: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (ext, o, typname, category) in
-        [("citext", pgmem_types::CITEXT_OID, "citext", 'S'), ("hstore", pgmem_types::HSTORE_OID, "hstore", 'U')]
-    {
-        let Some(e) = m.catalog.extension(ext) else { continue };
-        let ns = m.namespace(&e.schema);
-        rows.push(varlena_type_row(s, o, typname, ns, 'b', category, 0, o + 1, typname, 'i'));
-        rows.push(varlena_type_row(s, o + 1, &format!("_{typname}"), ns, 'b', 'A', o, 0, "array", 'i'));
+    for t in m.catalog.ext_types() {
+        let ns = m.namespace(&t.schema);
+        let (input, output, receive, send, subscript, collation) = match t.ty {
+            Type::CiText => ("citextin", "citextout", "citextrecv", "citextsend", "-", 100),
+            Type::HStore => ("hstore_in", "hstore_out", "hstore_recv", "hstore_send", "hstore_subscript_handler", 0),
+            _ => continue,
+        };
+        let category = if matches!(t.ty, Type::CiText) { 'S' } else { 'U' };
+        rows.push(s.row(vec![
+            ("oid", oid(t.oid)),
+            ("typname", name(&t.name)),
+            ("typnamespace", oid(ns)),
+            ("typlen", Value::Int2(-1)),
+            ("typbyval", boolean(false)),
+            ("typtype", ch('b')),
+            ("typcategory", ch(category)),
+            ("typdelim", ch(',')),
+            ("typarray", oid(t.array_oid)),
+            ("typinput", regproc_cat(m.catalog, input)),
+            ("typoutput", regproc_cat(m.catalog, output)),
+            ("typreceive", regproc_cat(m.catalog, receive)),
+            ("typsend", regproc_cat(m.catalog, send)),
+            ("typmodin", regproc("-")),
+            ("typmodout", regproc("-")),
+            ("typsubscript", regproc_cat(m.catalog, subscript)),
+            ("typanalyze", regproc("-")),
+            ("typalign", ch('i')),
+            ("typstorage", ch('x')),
+            ("typcollation", oid(collation)),
+        ]));
+        let array_name = format!("_{}", t.name);
+        rows.push(s.row(vec![
+            ("oid", oid(t.array_oid)),
+            ("typname", name(&array_name)),
+            ("typnamespace", oid(ns)),
+            ("typlen", Value::Int2(-1)),
+            ("typbyval", boolean(false)),
+            ("typtype", ch('b')),
+            ("typcategory", ch('A')),
+            ("typdelim", ch(',')),
+            ("typelem", oid(t.oid)),
+            ("typinput", regproc("array_in")),
+            ("typoutput", regproc("array_out")),
+            ("typreceive", regproc("array_recv")),
+            ("typsend", regproc("array_send")),
+            ("typmodin", regproc("-")),
+            ("typmodout", regproc("-")),
+            ("typsubscript", regproc("array_subscript_handler")),
+            ("typanalyze", regproc("array_typanalyze")),
+            ("typalign", ch('i')),
+            ("typstorage", ch('x')),
+            ("typcollation", oid(collation)),
+        ]));
     }
     rows
 }
@@ -1094,32 +1149,34 @@ fn pg_statistic_ext(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 /// `pg_cast`: the builtin casts recorded from Postgres 18 and the ones `CREATE CAST` made.
 fn pg_cast(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let s = Spec::parse(PG_CAST);
+    let ext_casts: Vec<_> = ctx.txn.catalog().ext_casts().collect();
+    // A cast an extension script created replaces any builtin cast between the same types.
+    let replaced = |source: u32, target: u32| ext_casts.iter().any(|c| c.source.oid() == source && c.target.oid() == target);
+    let cast_row = |o: u32, source: u32, target: u32, function: u32, context: char, method: char| {
+        s.row(vec![
+            ("oid", oid(o)),
+            ("castsource", oid(source)),
+            ("casttarget", oid(target)),
+            ("castfunc", oid(function)),
+            ("castcontext", ch(context)),
+            ("castmethod", ch(method)),
+        ])
+    };
     let mut rows: Vec<Row> = PG_CAST_DATA
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|l| {
+        .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
             let c = |i: usize| f.get(i).and_then(|v| v.chars().next()).unwrap_or('e');
-            s.row(vec![
-                ("oid", oid(n(0))),
-                ("castsource", oid(n(1))),
-                ("casttarget", oid(n(2))),
-                ("castfunc", oid(n(3))),
-                ("castcontext", ch(c(4))),
-                ("castmethod", ch(c(5))),
-            ])
+            (!replaced(n(1), n(2))).then(|| cast_row(n(0), n(1), n(2), n(3), c(4), c(5)))
         })
         .collect();
     for c in ctx.txn.catalog().casts() {
-        rows.push(s.row(vec![
-            ("oid", oid(c.oid)),
-            ("castsource", oid(c.source.oid())),
-            ("casttarget", oid(c.target.oid())),
-            ("castfunc", oid(c.function.unwrap_or(0))),
-            ("castcontext", ch(c.context)),
-            ("castmethod", ch(c.method)),
-        ]));
+        rows.push(cast_row(c.oid, c.source.oid(), c.target.oid(), c.function.unwrap_or(0), c.context, c.method));
+    }
+    for c in ext_casts {
+        rows.push(cast_row(c.oid, c.source.oid(), c.target.oid(), c.function.unwrap_or(0), c.context, c.method));
     }
     Ok(rows)
 }

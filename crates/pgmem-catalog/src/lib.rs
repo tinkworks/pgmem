@@ -13,11 +13,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod arraynames;
+mod extbuiltins;
 mod extmembers;
 mod inherit;
 mod partitions;
 mod policies;
 mod roles;
+pub use extbuiltins::{ExtCastDef, ExtFunctionDef, ExtTypeDef};
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
@@ -785,6 +787,10 @@ pub struct Catalog {
     extensions: BTreeMap<String, ExtensionDef>,
     /// Objects attached to an extension (`ALTER EXTENSION ... ADD`), by object OID.
     ext_members: BTreeMap<Oid, ExtMember>,
+    /// Built-in extension types, functions and casts installed by CREATE EXTENSION.
+    ext_types: BTreeMap<Oid, ExtTypeDef>,
+    ext_functions: BTreeMap<Oid, ExtFunctionDef>,
+    ext_casts: BTreeMap<Oid, ExtCastDef>,
     /// `COMMENT ON` text by (classoid, objoid, objsubid), as in `pg_description`.
     comments: BTreeMap<(Oid, Oid, i32), String>,
     /// Partition keys of partitioned tables, by table OID.
@@ -845,6 +851,9 @@ impl Catalog {
             owners: BTreeMap::new(),
             extensions: BTreeMap::new(),
             ext_members: BTreeMap::new(),
+            ext_types: BTreeMap::new(),
+            ext_functions: BTreeMap::new(),
+            ext_casts: BTreeMap::new(),
             comments,
             partition_keys: BTreeMap::new(),
             partition_bounds: BTreeMap::new(),
@@ -943,6 +952,7 @@ impl Catalog {
                 Arc::make_mut(s).schema = new.to_owned();
             }
         }
+        self.rename_schema_ext_builtins(old, new);
         // Foreign keys name their referenced table by schema.
         for t in self.tables.values_mut() {
             if t.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if ref_table.schema == old)) {

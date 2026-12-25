@@ -80,7 +80,20 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
             .map(|r| class_display(catalog, &r))
             .or_else(|| catalog.composite_by_relid(oid).map(|t| composite_display(catalog, t)))
             .or_else(|| crate::catalog_views::system_relation_by_oid(oid).map(|d| system_display(catalog, d))),
-        RegKind::Type => Type::from_oid(oid).map(|t| t.name()),
+        RegKind::Type => match Type::from_oid(oid) {
+            Some(t)
+                if matches!(t, Type::CiText | Type::HStore)
+                    || matches!(&t, Type::Array(e) if matches!(**e, Type::CiText | Type::HStore)) =>
+            {
+                if catalog.ext_type_by_oid(oid).is_none() {
+                    None
+                } else {
+                    crate::funcs::catalog::format_type(oid, -1, catalog).or_else(|| Some(t.name()))
+                }
+            }
+            Some(t) => Some(crate::funcs::catalog::format_type(oid, -1, catalog).unwrap_or_else(|| t.name())),
+            None => None,
+        },
         RegKind::Namespace => namespace_name(oid).map(quote_ident).or_else(|| catalog.schema_by_oid(oid).map(|sc| quote_ident(&sc.name))),
         RegKind::Role => role_name(catalog, oid, user),
         RegKind::Proc => proc_name(catalog, oid),
@@ -157,33 +170,37 @@ fn system_display(catalog: &Catalog, d: &crate::catalog_views::Def) -> String {
 /// `character varying(10)`, `text[]`, `pg_catalog.int8`).
 fn lookup_type(s: &str, catalog: &Catalog) -> SqlResult<Value> {
     let missing = || SqlError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", s.trim()));
-    let mut name = s.trim().to_ascii_lowercase();
+    let mut written = s.trim().to_owned();
     let mut dims = 0;
-    while let Some(base) = name.strip_suffix("[]") {
-        name = base.trim_end().to_owned();
+    while let Some(base) = written.strip_suffix("[]") {
+        written = base.trim_end().to_owned();
         dims += 1;
     }
+    let parts = parse_qualified(&written)?;
+    let (schema, base) = match parts.as_slice() {
+        [n] => (None, n.as_str()),
+        [sc, n] => (Some(sc.as_str()), n.as_str()),
+        _ => return Err(missing()),
+    };
+    let mut name = base.to_ascii_lowercase();
     if let Some(open) = name.find('(') {
         let close = name.rfind(')').ok_or_else(missing)?;
         name = format!("{}{}", name[..open].trim_end(), &name[close + 1..]);
     }
-    let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    let mut ty = match Type::from_sql_name(name) {
+    let builtin = match schema {
+        None | Some("pg_catalog") => Type::from_sql_name(&name).filter(|t| !t.is_extension_type()),
+        _ => None,
+    };
+    let mut ty = match builtin {
         Some(t) => t,
-        // A user type: the name as written (quoted names keep their case), optionally public.
-        None => {
-            let mut written = s.trim();
-            while let Some(base) = written.strip_suffix("[]") {
-                written = base.trim_end();
-            }
-            let parts = parse_qualified(written)?;
-            crate::usertypes::lookup_type(catalog, &pgmem_ir::ObjectName(parts))?.ok_or_else(missing)?
-        }
+        // An extension type or a user type: resolve through the catalog and search path.
+        None => crate::usertypes::lookup_type(catalog, &pgmem_ir::ObjectName(parts))?.ok_or_else(missing)?,
     };
     for _ in 0..dims {
         ty = Type::array_of(ty);
     }
-    Ok(Value::Reg(RegKind::Type, ty.oid(), ty.name()))
+    let display = crate::funcs::catalog::format_type(ty.oid(), -1, catalog).unwrap_or_else(|| ty.name());
+    Ok(Value::Reg(RegKind::Type, ty.oid(), display))
 }
 
 fn lookup_namespace(s: &str, catalog: &Catalog) -> SqlResult<Value> {
@@ -243,6 +260,7 @@ fn functions_named(parts: &[String], catalog: &Catalog) -> Vec<(u32, Vec<u32>)> 
     if let Some(n) = builtin {
         out.extend(crate::catalog_views::builtin_procs().iter().filter(|p| p.name == n).map(|p| (p.oid, p.args.clone())));
     }
+    out.extend(catalog.find_ext_functions(&pgmem_ir::ObjectName(parts.to_vec())).iter().map(|f| (f.oid, f.arg_oids.clone())));
     out
 }
 
@@ -308,7 +326,10 @@ fn lookup_procedure(s: &str, catalog: &Catalog) -> SqlResult<Value> {
 fn proc_name(catalog: &Catalog, oid: u32) -> Option<String> {
     let (schema, name) = match catalog.function_by_oid(oid) {
         Some(f) => (f.schema.clone(), f.name.clone()),
-        None => (PG_CATALOG.to_owned(), crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?.name.to_owned()),
+        None => match catalog.ext_function_by_oid(oid) {
+            Some(f) => (f.schema.clone(), f.name.clone()),
+            None => (PG_CATALOG.to_owned(), crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?.name.to_owned()),
+        },
     };
     let unique = matches!(path_candidates(catalog, &name).as_slice(), [(only, _)] if *only == oid);
     Some(if unique { quote_ident(&name) } else { format!("{}.{}", quote_ident(&schema), quote_ident(&name)) })
@@ -329,6 +350,7 @@ fn path_candidates(catalog: &Catalog, name: &str) -> Vec<(u32, Vec<u32>)> {
                 .functions()
                 .filter(|f| f.schema == s && f.name == name)
                 .map(|f| (f.oid, f.input_types().iter().map(Type::oid).collect()))
+                .chain(catalog.ext_functions().filter(|f| f.schema == s && f.name == name).map(|f| (f.oid, f.arg_oids.clone())))
                 .collect(),
         };
         for c in found {
@@ -350,10 +372,19 @@ fn procedure_name(catalog: &Catalog, oid: u32) -> Option<String> {
             (name, f.input_types().iter().map(Type::oid).collect::<Vec<_>>())
         }
         None => {
-            let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
-            let name =
-                if builtin_visible(catalog, p.name, &p.args) { quote_ident(p.name) } else { format!("pg_catalog.{}", quote_ident(p.name)) };
-            (name, p.args.clone())
+            if let Some(f) = catalog.ext_function_by_oid(oid) {
+                let visible = crate::ext_register::function_visible(catalog, f);
+                let name = if visible { quote_ident(&f.name) } else { format!("{}.{}", quote_ident(&f.schema), quote_ident(&f.name)) };
+                (name, f.arg_oids.clone())
+            } else {
+                let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
+                let name = if builtin_visible(catalog, p.name, &p.args) {
+                    quote_ident(p.name)
+                } else {
+                    format!("pg_catalog.{}", quote_ident(p.name))
+                };
+                (name, p.args.clone())
+            }
         }
     };
     let types: Vec<String> =

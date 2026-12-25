@@ -36,9 +36,20 @@ impl Catalog {
         self.ext_members.remove(&oid)
     }
 
-    /// The extension `oid` belongs to, if any.
+    /// The extension `oid` belongs to, if any: attached members, or the built-in extension
+    /// types, functions and casts.
     pub fn extension_of(&self, oid: Oid) -> Option<Oid> {
-        self.ext_members.get(&oid).map(|m| m.ext)
+        if let Some(m) = self.ext_members.get(&oid) {
+            return Some(m.ext);
+        }
+        let name = self
+            .ext_types
+            .values()
+            .find(|t| t.oid == oid || t.array_oid == oid)
+            .map(|t| &t.extension)
+            .or_else(|| self.ext_functions.get(&oid).map(|f| &f.extension))
+            .or_else(|| self.ext_casts.get(&oid).map(|c| &c.extension))?;
+        self.extensions.get(name).map(|e| e.oid)
     }
 
     /// Every member whose object still exists, by OID (what `pg_depend` lists with deptype

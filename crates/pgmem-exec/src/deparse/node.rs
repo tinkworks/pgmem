@@ -105,6 +105,8 @@ pub(super) enum Node {
     },
     Func {
         name: String,
+        /// Extension schema to qualify the name with when the search path does not find it.
+        schema: Option<String>,
         args: Vec<Node>,
         ty: Type,
         syntax: Syntax,
@@ -430,6 +432,7 @@ impl Analyzer<'_> {
                         let esc = self.expr(esc);
                         Node::Func {
                             name: "like_escape".into(),
+                            schema: None,
                             args: vec![implicit(p, &Type::Text), implicit(esc, &Type::Text)],
                             ty: Type::Text,
                             syntax: Syntax::Call,
@@ -446,7 +449,14 @@ impl Analyzer<'_> {
                 if let Some(esc) = escape {
                     args.push(implicit(self.expr(esc), &Type::Text));
                 }
-                let p = Node::Func { name: "similar_to_escape".into(), args, ty: Type::Text, syntax: Syntax::Call, variadic: false };
+                let p = Node::Func {
+                    name: "similar_to_escape".into(),
+                    schema: None,
+                    args,
+                    ty: Type::Text,
+                    syntax: Syntax::Call,
+                    variadic: false,
+                };
                 make_op(if *negated { "!~" } else { "~" }, l, p)
             }
             ir::Expr::Case { operand, whens, else_result } => self.case(operand.as_deref(), whens, else_result.as_deref()),
@@ -493,7 +503,7 @@ impl Analyzer<'_> {
                     _ => (Type::Timestamptz, Type::Timestamp),
                 };
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
-                Node::Func { name: "timezone".into(), args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
+                Node::Func { name: "timezone".into(), schema: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
@@ -744,7 +754,9 @@ impl Analyzer<'_> {
             ("overlay", 3 | 4) => Syntax::Overlay,
             _ => Syntax::Call,
         };
-        Node::Func { name: name.to_owned(), args, ty: ret, syntax, variadic: f.variadic }
+        let arg_oids: Vec<u32> = targets.iter().map(Type::oid).collect();
+        let schema = crate::ext_register::deparse_schema(self.catalog, name, &arg_oids);
+        Node::Func { name: name.to_owned(), schema, args, ty: ret, syntax, variadic: f.variadic }
     }
 
     fn aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Node {

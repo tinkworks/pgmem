@@ -3,7 +3,7 @@
 //! and `pg_get_viewdef` use (indentation and line breaks on, minimal parentheses off).
 
 use super::node::{AggCall, Bound, Frame, Node, Sort, SubLinkKind, Syntax, WinSpec};
-use super::pg::{format_type, quote_ident, quote_literal};
+use super::pg::{format_type_catalog, quote_ident, quote_literal};
 use super::query::{Body, DistinctKind, FromItem, Query, Select, SetTree, Target};
 use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
@@ -121,8 +121,8 @@ pub(super) fn expr_text(catalog: &Catalog, n: &Node) -> String {
 
 /// `get_const_expr`. `showtype` -1: never label; 0: label unless the literal reads back as
 /// the right type; 1: always label.
-fn const_text(ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
-    let label = |s: String| format!("{s}::{}", format_type(ty, typmod));
+fn const_text(catalog: &Catalog, ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
+    let label = |s: String| format!("{s}::{}", format_type_catalog(catalog, ty, typmod));
     let Some(v) = value else {
         return if showtype >= 0 { label("NULL".into()) } else { "NULL".into() };
     };
@@ -162,10 +162,10 @@ impl<'a> Printer<'a> {
         if let (Type::Reg(kind), Some(v)) = (ty, value) {
             let user = pgmem_types::context::search_path().user;
             if let Some(name) = crate::reg::const_display(*kind, v, self.catalog, &user, self.def_path) {
-                return const_text(ty, typmod, Some(&name), showtype);
+                return const_text(self.catalog, ty, typmod, Some(&name), showtype);
             }
         }
-        const_text(ty, typmod, value, showtype)
+        const_text(self.catalog, ty, typmod, value, showtype)
     }
 
     /// `get_rule_expr_paren`: in pretty mode, parentheses unless the argument is simple.
@@ -252,6 +252,8 @@ impl<'a> Printer<'a> {
             Node::Param { n, .. } => self.push(&format!("${n}")),
             Node::Op { op, left, right, .. } => {
                 self.open();
+                let ltype = left.as_ref().map(|l| l.ty());
+                let op = super::super::ext_register::deparse_operator(self.catalog, op, ltype.as_ref(), &right.ty());
                 if let Some(l) = left {
                     self.paren(l, true, n, true);
                     self.push(&format!(" {op} "));
@@ -261,7 +263,7 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
-            Node::Func { name, args, syntax, variadic, .. } => self.func(name, args, *syntax, *variadic),
+            Node::Func { name, schema, args, syntax, variadic, .. } => self.func(name, schema.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
                     self.expr(arg, false);
@@ -317,7 +319,7 @@ impl<'a> Printer<'a> {
                 self.push(&format!(" {op} {} (", if *any { "ANY" } else { "ALL" }));
                 self.paren(right, true, n, false);
                 if let Node::SubLink { kind: SubLinkKind::Expr, ty, .. } = right.as_ref() {
-                    self.push(&format!("::{}", format_type(ty, -1)));
+                    self.push(&format!("::{}", format_type_catalog(self.catalog, ty, -1)));
                 }
                 self.push(")");
                 self.close();
@@ -345,7 +347,7 @@ impl<'a> Printer<'a> {
                 self.list(elems, true);
                 self.push("]");
                 if elems.is_empty() {
-                    self.push(&format!("::{}", format_type(ty, -1)));
+                    self.push(&format!("::{}", format_type_catalog(self.catalog, ty, -1)));
                 }
             }
             _ => self.expr3(n),
@@ -411,10 +413,10 @@ impl<'a> Printer<'a> {
                 self.close();
             }
         }
-        self.push(&format!("::{}", format_type(ty, typmod)));
+        self.push(&format!("::{}", format_type_catalog(self.catalog, ty, typmod)));
     }
 
-    fn func(&mut self, name: &str, args: &[Node], syntax: Syntax, variadic: bool) {
+    fn func(&mut self, name: &str, schema: Option<&str>, args: &[Node], syntax: Syntax, variadic: bool) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
                 self.push(&format!("EXTRACT({} FROM ", quote_ident(field)));
@@ -470,7 +472,11 @@ impl<'a> Printer<'a> {
                 self.push(")");
             }
             _ => {
-                self.push(&format!("{}(", quote_ident(name)));
+                if let Some(schema) = schema {
+                    self.push(&format!("{}.{}(", quote_ident(schema), quote_ident(name)));
+                } else {
+                    self.push(&format!("{}(", quote_ident(name)));
+                }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.push(", ");

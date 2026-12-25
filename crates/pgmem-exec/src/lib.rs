@@ -17,6 +17,7 @@ mod detail_privileges;
 pub mod dml;
 pub mod eval;
 mod ext_alter;
+mod ext_register;
 mod extensions;
 mod fielddeps;
 mod fk_deps;

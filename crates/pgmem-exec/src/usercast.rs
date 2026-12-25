@@ -165,6 +165,18 @@ pub(crate) fn drop_cast(source: &ir::TypeName, target: &ir::TypeName, if_exists:
             txn.catalog_mut().drop_cast(c.oid);
             Ok(QueryResult { tag: "DROP CAST".into(), ..Default::default() })
         }
+        None if let Some(oid) = cat.ext_cast_oid(&s, &t) => {
+            let ext = cat.ext_cast_by_oid(oid).map(|c| c.extension.clone()).unwrap_or_default();
+            Err(SqlError::new(
+                code::DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop cast from {} to {} because extension {ext} requires it",
+                    crate::catalog_views::type_name_text(&cat, &s, false),
+                    crate::catalog_views::type_name_text(&cat, &t, false)
+                ),
+            )
+            .with_hint(format!("You can drop extension {ext} instead.")))
+        }
         None if crate::catalog_views::builtin_cast_exists(s.oid(), t.oid()) => Err(SqlError::new(
             code::DEPENDENT_OBJECTS_STILL_EXIST,
             format!("cannot drop cast from {} to {} because it is required by the database system", s.name(), t.name()),

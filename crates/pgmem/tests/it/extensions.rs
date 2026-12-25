@@ -315,3 +315,253 @@ fn alter_extension_members() {
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname IN ('f1', 'p1')"), [["0"]]);
     assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_namespace WHERE nspname = 's2'"), [["0"]]);
 }
+
+#[test]
+fn create_extension_with_schema_relocates_members() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext").expect("create");
+    assert_eq!(extension_row(&mut c, "citext"), [["1.8", "ext", "true"]]);
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT t.typname, t.typnamespace::regnamespace::text FROM pg_type t WHERE t.typname IN ('citext', '_citext') ORDER BY 1"
+        ),
+        [["_citext", "ext"], ["citext", "ext"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT 'x'::ext.citext::text"), [["x"]]);
+    c.batch_execute("SET search_path = public").expect("path");
+    let e = expect_code(c.batch_execute("SELECT 'x'::citext"), "42704");
+    assert_eq!(message(&e), "type \"citext\" does not exist");
+    c.batch_execute("SET search_path = ext, public").expect("path");
+    assert_eq!(rows(&mut c, "SELECT 'x'::citext::text"), [["x"]]);
+    // Without SCHEMA, the first explicit schema in search_path is the target.
+    c.batch_execute("RESET search_path; CREATE SCHEMA first; SET search_path = first, public; CREATE EXTENSION hstore").expect("hstore");
+    assert_eq!(extension_row(&mut c, "hstore"), [["1.8", "first", "true"]]);
+    assert_eq!(rows(&mut c, "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'hstore'"), [["first"]]);
+    // ALTER EXTENSION SET SCHEMA moves the built-in members too.
+    c.batch_execute("RESET search_path").expect("path");
+    // hstore's members are in a schema off the path: moving citext is blocked by them only
+    // if they belong to citext, so this succeeds.
+    c.batch_execute("ALTER EXTENSION citext SET SCHEMA public").expect("relocate");
+    assert_eq!(extension_row(&mut c, "citext"), [["1.8", "public", "true"]]);
+    assert_eq!(rows(&mut c, "SELECT t.typnamespace::regnamespace::text FROM pg_type t WHERE t.typname = 'citext'"), [["public"]]);
+    assert_eq!(rows(&mut c, "SELECT 'x'::citext::text"), [["x"]]);
+    let e = expect_code(c.batch_execute("SELECT 'x'::ext.citext"), "42704");
+    assert_eq!(message(&e), "type \"ext.citext\" does not exist");
+    // DROP EXTENSION removes the member rows from pg_type and pg_proc.
+    c.batch_execute("DROP EXTENSION citext").expect("drop");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typname IN ('citext', '_citext')"), [["0"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname = 'citextin'"), [["0"]]);
+}
+
+#[test]
+fn extension_members_in_pg_catalog_and_depend() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE EXTENSION citext; CREATE EXTENSION pgcrypto").expect("extensions");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT t.typnamespace::regnamespace::text, t.typinput::regproc::text, t.typoutput::regproc::text,
+                    t.typreceive::regproc::text, t.typsend::regproc::text
+             FROM pg_type t WHERE t.typname = 'citext'"
+        ),
+        [["public", "citextin", "citextout", "citextrecv", "citextsend"]]
+    );
+    // Types carry deptype 'e' rows referencing their extension.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT pg_describe_object(d.classid, d.objid, d.objsubid), d.deptype
+             FROM pg_depend d
+             WHERE d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass
+               AND d.refobjid IN (SELECT oid FROM pg_extension WHERE extname IN ('citext', 'pgcrypto'))
+               AND d.classid = 'pg_type'::regclass
+             ORDER BY 1"
+        ),
+        [["type citext", "e"], ["type citext[]", "e"]]
+    );
+    // pgcrypto's implemented functions appear in pg_proc with their schema and signature.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT p.proname, p.pronamespace::regnamespace::text, pg_get_function_identity_arguments(p.oid),
+                    p.prorettype::regtype::text, p.provolatile, p.proisstrict, p.proparallel
+             FROM pg_proc p
+             WHERE p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+               AND p.proname IN ('digest', 'hmac', 'crypt', 'gen_salt', 'gen_random_bytes')
+             ORDER BY p.proname, 3"
+        ),
+        [
+            ["crypt", "public", "text, text", "text", "i", "t", "s"],
+            ["digest", "public", "bytea, text", "bytea", "i", "t", "s"],
+            ["digest", "public", "text, text", "bytea", "i", "t", "s"],
+            ["gen_random_bytes", "public", "integer", "bytea", "v", "t", "s"],
+            ["gen_salt", "public", "text", "text", "v", "t", "s"],
+            ["gen_salt", "public", "text, integer", "text", "v", "t", "s"],
+            ["hmac", "public", "bytea, bytea, text", "bytea", "i", "t", "s"],
+            ["hmac", "public", "text, text, text", "bytea", "i", "t", "s"],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT p.proname, pg_get_function_identity_arguments(p.oid)
+             FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+             WHERE d.deptype = 'e' AND d.classid = 'pg_proc'::regclass
+               AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+               AND p.proname = 'digest'
+             ORDER BY 2"
+        ),
+        [["digest", "bytea, text"], ["digest", "text, text"]]
+    );
+    // Extension casts are in pg_cast (inet: pgmem has no inet pg_type row yet).
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT s.typname, t.typname, c.castcontext, c.castmethod
+             FROM pg_cast c JOIN pg_type s ON s.oid = c.castsource JOIN pg_type t ON t.oid = c.casttarget
+             WHERE (s.typname = 'citext' OR t.typname = 'citext') AND s.typname <> 'inet'
+             ORDER BY 1, 2, 3, 4"
+        ),
+        [
+            ["bool", "citext", "a", "f"],
+            ["bpchar", "citext", "a", "f"],
+            ["citext", "bpchar", "a", "b"],
+            ["citext", "text", "i", "b"],
+            ["citext", "varchar", "i", "b"],
+            ["text", "citext", "a", "b"],
+            ["varchar", "citext", "a", "b"],
+        ]
+    );
+    // ALTER EXTENSION ADD / DROP keeps the membership pg_depend row in sync.
+    c.batch_execute("CREATE TABLE m (a int); ALTER EXTENSION citext ADD TABLE m").expect("add");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+             WHERE e.extname = 'citext' AND d.deptype = 'e' AND d.classid = 'pg_class'::regclass AND d.objid = 'm'::regclass"
+        ),
+        [["1"]]
+    );
+    c.batch_execute("ALTER EXTENSION citext DROP TABLE m").expect("drop member");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+             WHERE e.extname = 'citext' AND d.deptype = 'e' AND d.classid = 'pg_class'::regclass AND d.objid = 'm'::regclass"
+        ),
+        [["0"]]
+    );
+    // DROP EXTENSION takes the member functions out of pg_proc.
+    c.batch_execute("DROP EXTENSION pgcrypto").expect("drop pgcrypto");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname IN ('digest', 'hmac')"), [["0"]]);
+}
+
+#[test]
+fn deparse_extension_member_names_follow_search_path() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext; CREATE EXTENSION pgcrypto;
+         CREATE TABLE users (email citext, token bytea DEFAULT digest('x', 'sha256'));
+         CREATE TABLE checked (c citext CHECK (c <> ''));
+         CREATE TABLE casted (v citext DEFAULT 'x'::citext)",
+    )
+    .expect("setup");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.users'::regclass"),
+        [["digest('x'::text, 'sha256'::text)"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'users' ORDER BY ordinal_position"
+        ),
+        [["email", "USER-DEFINED", "public", "citext"], ["token", "bytea", "pg_catalog", "bytea"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.users'::regclass AND attname = 'email'"
+        ),
+        [["citext"]]
+    );
+    c.batch_execute("SET search_path = pg_catalog").expect("path");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.users'::regclass"),
+        [["public.digest('x'::text, 'sha256'::text)"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.users'::regclass AND attname = 'email'"
+        ),
+        [["public.citext"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT pg_typeof('x'::public.citext)::text"), [["public.citext"]]);
+    assert_eq!(
+        rows(&mut c, "SELECT encode(public.digest('x', 'sha256'), 'hex')"),
+        [["2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"]]
+    );
+    let e = expect_code(c.batch_execute("SELECT digest('x', 'sha256')"), "42883");
+    assert_eq!(message(&e), "function digest(unknown, unknown) does not exist");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.checked'::regclass AND contype = 'c'"),
+        [["CHECK ((c OPERATOR(public.<>) ''::public.citext))"]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.casted'::regclass"),
+        [["'x'::public.citext"]]
+    );
+    // A member installed in a schema off the path prints qualified, and bare once on the path.
+    c.batch_execute("RESET search_path; CREATE SCHEMA ext; CREATE EXTENSION hstore WITH SCHEMA ext").expect("ext");
+    c.batch_execute("CREATE TABLE things (h ext.hstore DEFAULT ext.hstore('k', 'v'))").expect("table");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.things'::regclass"),
+        [["ext.hstore('k'::text, 'v'::text)"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.things'::regclass AND attname = 'h'"
+        ),
+        [["ext.hstore"]]
+    );
+    c.batch_execute("SET search_path = ext, public").expect("path");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.things'::regclass"),
+        [["hstore('k'::text, 'v'::text)"]]
+    );
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.things'::regclass AND attname = 'h'"
+        ),
+        [["hstore"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT 'a=>1'::hstore -> 'a'"), [["1"]]);
+}
+
+#[test]
+fn dropping_extension_members_and_their_schema_is_refused() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE EXTENSION citext; CREATE SCHEMA ext; CREATE EXTENSION hstore WITH SCHEMA ext").expect("setup");
+    for (sql, msg) in [
+        ("DROP TYPE citext", "cannot drop type citext because extension citext requires it"),
+        ("DROP FUNCTION citext_eq(citext, citext)", "cannot drop function citext_eq(citext,citext) because extension citext requires it"),
+        ("DROP CAST (citext AS text)", "cannot drop cast from citext to text because extension citext requires it"),
+    ] {
+        let e = expect_code(c.batch_execute(sql), "2BP01");
+        assert_eq!(message(&e), msg, "{sql}");
+        assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("You can drop extension citext instead."), "{sql}");
+    }
+    let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
+    assert_eq!(message(&e), "cannot drop schema ext because other objects depend on it");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("extension hstore depends on schema ext"));
+    assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use DROP ... CASCADE to drop the dependent objects too."));
+    // CASCADE drops the extension with the schema.
+    c.batch_execute("DROP SCHEMA ext CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"), [["citext"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_type WHERE typname IN ('hstore', '_hstore')"), [["0"]]);
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_proc WHERE proname = 'hstore_in'"), [["0"]]);
+}

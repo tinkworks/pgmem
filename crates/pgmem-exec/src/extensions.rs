@@ -53,7 +53,9 @@ pub(crate) fn create_extension(
     };
     let oid = txn.catalog_mut().alloc_oid();
     let version = version.map_or_else(|| default_version.to_owned(), str::to_owned);
+    let schema_for_members = schema.clone();
     txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version });
+    crate::ext_register::register(name, &schema_for_members, txn);
     Ok(QueryResult { tag: "CREATE EXTENSION".into(), ..Default::default() })
 }
 
@@ -113,6 +115,7 @@ pub(crate) fn drop_extension(
         }
         if let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) {
             crate::ext_alter::drop_members(oid, cascade, txn, env, state)?;
+            txn.catalog_mut().clear_extension_builtins(name);
         }
         // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
         // depends on them (column defaults, triggers, casts) needs CASCADE. Members were

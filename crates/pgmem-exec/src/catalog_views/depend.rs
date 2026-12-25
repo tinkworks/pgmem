@@ -3,7 +3,8 @@
 //!
 //! Dependencies are derived from the catalog the way Postgres 18 records them when the objects
 //! are created: references to pinned (builtin) objects are not recorded. pgmem models no toast
-//! tables, no internal RI triggers and no extension membership, so their rows are missing.
+//! tables and no internal RI triggers, so their rows are missing; extension members get `e`
+//! rows referencing their extension.
 
 use super::model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
@@ -366,20 +367,29 @@ impl<'a> Analyzer<'a> {
         }
         let n = call.args.len();
         let candidates = self.catalog.find_functions(&call.name);
-        let Some(f) = candidates.iter().find(|f| {
+        if let Some(f) = candidates.iter().find(|f| {
             let inputs = input_args(f);
             let required = inputs.iter().filter(|a| a.default.is_none()).count();
             (required..=inputs.len()).contains(&n) || inputs.last().is_some_and(|a| a.mode == ArgMode::Variadic)
-        }) else {
+        }) {
+            push(&mut self.refs.funcs, f.oid);
+            // An untyped string argument becomes a constant of the parameter's type.
+            for (arg, param) in call.args.iter().zip(input_args(f)) {
+                if matches!(arg, ir::Expr::Literal(ir::Literal::String(_))) {
+                    let o = type_oid(self.catalog, &param.ty);
+                    if user_type(o) {
+                        push(&mut self.refs.types, o);
+                    }
+                }
+            }
             return;
-        };
-        push(&mut self.refs.funcs, f.oid);
-        // An untyped string argument becomes a constant of the parameter's type.
-        for (arg, param) in call.args.iter().zip(input_args(f)) {
-            if matches!(arg, ir::Expr::Literal(ir::Literal::String(_))) {
-                let o = type_oid(self.catalog, &param.ty);
-                if user_type(o) {
-                    push(&mut self.refs.types, o);
+        }
+        let ext = self.catalog.find_ext_functions(&call.name);
+        if let Some(f) = ext.iter().find(|f| f.arg_oids.len() == n) {
+            push(&mut self.refs.funcs, f.oid);
+            for (arg, o) in call.args.iter().zip(&f.arg_oids) {
+                if matches!(arg, ir::Expr::Literal(ir::Literal::String(_))) && user_type(*o) {
+                    push(&mut self.refs.types, *o);
                 }
             }
         }
@@ -729,11 +739,75 @@ fn routine_deps(m: &Model, d: &mut Deps) {
     }
 }
 
+fn extension_deps(m: &Model, d: &mut Deps) {
+    let catalog = m.catalog;
+    for e in catalog.extensions() {
+        let ext_addr = Addr(EXTENSION_CLASS_OID, e.oid, 0);
+        for t in catalog.ext_types().filter(|t| t.extension == e.name) {
+            let base = Addr(TYPE_CLASS_OID, t.oid, 0);
+            let arr = Addr(TYPE_CLASS_OID, t.array_oid, 0);
+            d.add(base, ext_addr, 'e');
+            d.add(arr, ext_addr, 'e');
+            d.namespace(base, m.namespace(&t.schema));
+            d.add(arr, base, 'i');
+            let io: &[&str] = match t.ty {
+                Type::CiText => &["citextin", "citextout", "citextrecv", "citextsend"],
+                Type::HStore => &["hstore_in", "hstore_out", "hstore_recv", "hstore_send", "hstore_subscript_handler"],
+                _ => &[],
+            };
+            for name in io {
+                if let Some(f) = catalog.ext_functions().find(|f| f.schema == t.schema && f.name == *name) {
+                    d.add(base, Addr(PROC_CLASS_OID, f.oid, 0), 'n');
+                }
+            }
+        }
+        for f in catalog.ext_functions().filter(|f| f.extension == e.name) {
+            let me = Addr(PROC_CLASS_OID, f.oid, 0);
+            d.add(me, ext_addr, 'e');
+            d.namespace(me, m.namespace(&f.schema));
+            let mut types: Vec<Oid> = f.arg_oids.clone();
+            types.push(f.ret_oid);
+            let mut seen: Vec<Oid> = Vec::new();
+            for t in types.into_iter().filter(|o| user_type(*o)) {
+                if !seen.contains(&t) {
+                    seen.push(t);
+                    d.add(me, Addr(TYPE_CLASS_OID, t, 0), 'n');
+                }
+            }
+        }
+        for c in catalog.ext_casts().filter(|c| c.extension == e.name) {
+            let me = Addr(CAST_CLASS_OID, c.oid, 0);
+            d.add(me, ext_addr, 'e');
+            let mut seen: Vec<Oid> = Vec::new();
+            for t in [&c.source, &c.target] {
+                let o = t.oid();
+                if user_type(o) && !seen.contains(&o) {
+                    seen.push(o);
+                    d.add(me, Addr(TYPE_CLASS_OID, o, 0), 'n');
+                }
+            }
+            if let Some(f) = c.function {
+                d.add(me, Addr(PROC_CLASS_OID, f, 0), 'n');
+            }
+        }
+    }
+    for member in catalog.extension_members() {
+        let class = match member.class {
+            pgmem_catalog::ExtMemberClass::Relation => CLASS_CLASS_OID,
+            pgmem_catalog::ExtMemberClass::Function => PROC_CLASS_OID,
+            pgmem_catalog::ExtMemberClass::Type => TYPE_CLASS_OID,
+            pgmem_catalog::ExtMemberClass::Schema => NAMESPACE_CLASS_OID,
+        };
+        d.add(Addr(class, member.oid, 0), Addr(EXTENSION_CLASS_OID, member.ext, 0), 'e');
+    }
+}
+
 fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
     let mut d = Deps(Vec::new());
     relation_deps(m, &mut d);
     type_deps(m, &mut d);
     routine_deps(m, &mut d);
+    extension_deps(m, &mut d);
     d.0
 }
 
@@ -916,6 +990,18 @@ fn type_info(catalog: &Catalog, o: Oid) -> Option<TypeInfo> {
             TypeInfo { schema: r.schema, typname: r.name, short, full }
         });
     }
+    if let Some(t) = catalog.ext_type_by_oid(o) {
+        let array = o == t.array_oid;
+        let visible = catalog.any_type_visible(&t.schema, &t.name);
+        let base = if visible { quote_ident(&t.name) } else { qualified(&t.schema, &t.name) };
+        let full = qualified(&t.schema, &t.name);
+        let typname = t.typname(o);
+        return Some(if array {
+            TypeInfo { schema: t.schema.clone(), typname, short: format!("{base}[]"), full: format!("{full}[]") }
+        } else {
+            TypeInfo { schema: t.schema.clone(), typname, short: base, full }
+        });
+    }
     let (typname, formatted) = builtin_type_names(catalog, o)?;
     let full = builtin_qualified(&typname, &formatted);
     Some(TypeInfo { schema: "pg_catalog".to_owned(), typname, short: formatted, full })
@@ -980,6 +1066,15 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
             visible: m.catalog.function_visible(f, &super::builtin_function_exists),
             args,
             procedure: f.procedure,
+        });
+    }
+    if let Some(f) = m.catalog.ext_function_by_oid(o) {
+        return Some(ProcInfo {
+            schema: f.schema.clone(),
+            name: f.name.clone(),
+            visible: crate::ext_register::function_visible(m.catalog, f),
+            args: f.arg_oids.clone(),
+            procedure: false,
         });
     }
     let p = super::builtin_procs().iter().find(|p| p.oid == o)?;
@@ -1052,6 +1147,9 @@ fn rule_info(m: &Model, o: Oid) -> Option<Oid> {
 /// A cast's (source, target) type OIDs, builtin or `CREATE CAST`.
 fn cast_info(m: &Model, o: Oid) -> Option<(Oid, Oid)> {
     if let Some(c) = m.catalog.casts().find(|c| c.oid == o) {
+        return Some((type_oid(m.catalog, &c.source), type_oid(m.catalog, &c.target)));
+    }
+    if let Some(c) = m.catalog.ext_cast_by_oid(o) {
         return Some((type_oid(m.catalog, &c.source), type_oid(m.catalog, &c.target)));
     }
     super::pg_catalog::builtin_cast_by_oid(o)

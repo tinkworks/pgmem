@@ -1328,11 +1328,24 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<String> {
     }
     let on_path = cat.resolved_search_path().iter().any(|p| p == schema);
     let qual = |name: &str| if on_path { name.to_owned() } else { format!("{schema}.{name}") };
+    // Extensions in the schema depend on it; their members are not listed separately.
+    let extensions: Vec<&pgmem_catalog::ExtensionDef> = cat.extensions().filter(|e| e.schema == schema).collect();
+    for e in &extensions {
+        found.push((e.oid, format!("extension {}", e.name)));
+    }
+    let owned = |ext: &str| extensions.iter().any(|e| e.name == ext);
     // Postgres labels domains (and enums, composites) "type".
     for t in cat.types().filter(|t| t.schema == schema) {
         found.push((t.oid, format!("type {}", qual(&t.name))));
     }
     for f in cat.functions().filter(|f| f.schema == schema) {
+        let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
+        found.push((f.oid, format!("function {}({args})", qual(&f.name))));
+    }
+    for t in cat.ext_types().filter(|t| t.schema == schema && !owned(&t.extension)) {
+        found.push((t.oid, format!("type {}", qual(&t.name))));
+    }
+    for f in cat.ext_functions().filter(|f| f.schema == schema && !owned(&f.extension)) {
         let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
         found.push((f.oid, format!("function {}({args})", qual(&f.name))));
     }
@@ -1417,6 +1430,12 @@ pub(crate) fn drop_schema_contents(txn: &mut Txn, schema: &str) {
     let types: Vec<QualName> = cat.types().filter(|t| t.schema == schema).map(|t| QualName::new(&t.schema, &t.name)).collect();
     for t in types {
         cat.drop_type(&t);
+    }
+    let extensions: Vec<(String, u32)> = cat.extensions().filter(|e| e.schema == schema).map(|e| (e.name.clone(), e.oid)).collect();
+    for (name, oid) in extensions {
+        cat.clear_extension_members(oid);
+        cat.clear_extension_builtins(&name);
+        cat.drop_extension(&name);
     }
     let funcs: Vec<pgmem_catalog::Oid> = cat.functions().filter(|f| f.schema == schema).map(|f| f.oid).collect();
     for oid in funcs {

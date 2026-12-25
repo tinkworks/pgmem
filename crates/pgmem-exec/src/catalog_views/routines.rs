@@ -3,7 +3,6 @@
 //! `pg_get_function_arguments` / `pg_get_function_result` / `pg_get_triggerdef` text.
 
 use super::{Spec, boolean, ch, int2, int4, name, oid, snapshot, txt};
-use crate::deparse::pg::format_type;
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{ArgMode, Catalog, FuncReturn, FunctionDef, TriggerDef, TriggerTiming};
@@ -27,10 +26,10 @@ fn ret_type_oid(f: &FunctionDef) -> u32 {
     }
 }
 
-fn type_text(t: &Type) -> String {
+fn type_text(catalog: &Catalog, t: &Type) -> String {
     match t {
         Type::Unknown => "trigger".to_owned(),
-        other => format_type(other, -1),
+        other => crate::deparse::pg::format_type_catalog(catalog, other, -1),
     }
 }
 
@@ -52,7 +51,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
                 s.push_str(&crate::funcs::string::quote_ident(n));
                 s.push(' ');
             }
-            s.push_str(&type_text(&a.ty));
+            s.push_str(&type_text(catalog, &a.ty));
             if with_defaults && let Some(d) = &a.default {
                 let text = crate::deparse::deparse_domain_check(catalog, &a.ty, -1, d).unwrap_or_default();
                 s.push_str(&format!(" DEFAULT {text}"));
@@ -64,14 +63,14 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
-pub fn function_result(f: &FunctionDef) -> Option<String> {
+pub fn function_result(catalog: &Catalog, f: &FunctionDef) -> Option<String> {
     Some(match &f.ret {
         FuncReturn::None => return None,
-        FuncReturn::Scalar(t) => type_text(t),
-        FuncReturn::SetOf(t) => format!("SETOF {}", type_text(t)),
+        FuncReturn::Scalar(t) => type_text(catalog, t),
+        FuncReturn::SetOf(t) => format!("SETOF {}", type_text(catalog, t)),
         FuncReturn::Table(cols) => {
             let cols: Vec<String> =
-                cols.iter().map(|(n, t)| format!("{} {}", crate::funcs::string::quote_ident(n), type_text(t))).collect();
+                cols.iter().map(|(n, t)| format!("{} {}", crate::funcs::string::quote_ident(n), type_text(catalog, t))).collect();
             format!("TABLE({})", cols.join(", "))
         }
     })
@@ -81,10 +80,19 @@ fn oid_array(oids: impl Iterator<Item = u32>) -> Value {
     Value::Array(oids.map(Value::Oid).collect())
 }
 
+fn ext_lang_oid(language: &str) -> u32 {
+    match language {
+        "c" => 13,
+        "internal" => 12,
+        _ => SQL_OID,
+    }
+}
+
 pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(super::pg_catalog::PG_PROC);
-    Ok(m.catalog
+    let mut rows: Vec<Row> = m
+        .catalog
         .functions()
         .map(|f| {
             let inputs: Vec<&pgmem_catalog::FuncArg> = f.args.iter().filter(|a| a.mode.is_input()).collect();
@@ -140,7 +148,34 @@ pub(super) fn pg_proc(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("prosrc", txt(f.body.clone())),
             ])
         })
-        .collect())
+        .collect();
+    for f in m.catalog.ext_functions() {
+        rows.push(s.row(vec![
+            ("oid", oid(f.oid)),
+            ("proname", name(&f.name)),
+            ("pronamespace", oid(m.namespace(&f.schema))),
+            ("proowner", oid(super::model::SUPERUSER_OID)),
+            ("prolang", oid(ext_lang_oid(&f.language))),
+            ("procost", Value::Float4(f.cost as f32)),
+            ("prorows", Value::Float4(f.rows as f32)),
+            ("provariadic", oid(0)),
+            ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
+            ("prokind", ch('f')),
+            ("prosecdef", boolean(false)),
+            ("proleakproof", boolean(false)),
+            ("proisstrict", boolean(f.strict)),
+            ("proretset", boolean(f.returns_set)),
+            ("provolatile", ch(f.volatility)),
+            ("proparallel", ch(f.parallel)),
+            ("pronargs", int2(f.arg_oids.len())),
+            ("pronargdefaults", int2(0)),
+            ("prorettype", oid(f.ret_oid)),
+            ("proargtypes", Value::Array(f.arg_oids.iter().map(|o| Value::Oid(*o)).collect())),
+            ("prosrc", txt(f.src.clone())),
+            ("probin", f.bin.clone().map_or(Value::Null, txt)),
+        ]));
+    }
+    Ok(rows)
 }
 
 /// `pg_trigger.tgtype` bits.
@@ -307,11 +342,11 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => {
                     let data_type = match t {
                         Type::Domain(_) => "USER-DEFINED".to_owned(),
-                        _ => super::information_schema::data_type_name(t),
+                        _ => super::information_schema::data_type_name(m.catalog, t),
                     };
                     let schema = match t {
                         Type::Array(_) => "pg_catalog".to_owned(),
-                        _ => super::information_schema::type_schema(t),
+                        _ => super::information_schema::type_schema(m.catalog, t),
                     };
                     Some((txt(data_type), schema, t.typname()))
                 }
@@ -371,7 +406,7 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("is_result", txt("NO")),
                 ("as_locator", txt("NO")),
                 ("parameter_name", a.name.as_deref().map_or(Value::Null, name)),
-                ("data_type", txt(super::information_schema::data_type_name(&a.ty))),
+                ("data_type", txt(super::information_schema::data_type_name(m.catalog, &a.ty))),
                 ("udt_name", name(&a.ty.typname())),
             ]));
         }

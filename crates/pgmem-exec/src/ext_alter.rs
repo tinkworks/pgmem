@@ -136,6 +136,7 @@ fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) 
         def.schema = target.to_owned();
         txn.catalog_mut().put_extension(def);
     }
+    txn.catalog_mut().move_extension_builtins(name, target);
     Ok(done())
 }
 
@@ -191,8 +192,14 @@ fn describe(cat: &Catalog, m: &ExtMember) -> String {
             Some(r) => format!("{} {}", r.kind_name(), crate::ddl::display_name(cat, &QualName::new(r.schema(), r.name()))),
             None => String::new(),
         },
-        ExtMemberClass::Function => cat.function_by_oid(m.oid).map(|f| describe_function(cat, f)).unwrap_or_default(),
-        ExtMemberClass::Type => cat.type_by_oid(m.oid).map(|t| format!("type {}", qualified(cat, &t.schema, &t.name))).unwrap_or_default(),
+        ExtMemberClass::Function => match cat.function_by_oid(m.oid) {
+            Some(f) => describe_function(cat, f),
+            None => cat.ext_function_by_oid(m.oid).map(|f| describe_ext_function(cat, f)).unwrap_or_default(),
+        },
+        ExtMemberClass::Type => match cat.type_by_oid(m.oid) {
+            Some(t) => format!("type {}", qualified(cat, &t.schema, &t.name)),
+            None => cat.ext_type_by_oid(m.oid).map(|t| format!("type {}", ext_type_name(cat, t))).unwrap_or_default(),
+        },
         ExtMemberClass::Schema => cat.schema_by_oid(m.oid).map(|s| format!("schema {}", s.name)).unwrap_or_default(),
     }
 }
@@ -200,6 +207,22 @@ fn describe(cat: &Catalog, m: &ExtMember) -> String {
 fn describe_function(cat: &Catalog, f: &pgmem_catalog::FunctionDef) -> String {
     let types: Vec<String> = f.input_types().iter().map(pgmem_types::Type::name).collect();
     format!("function {}({})", qualified(cat, &f.schema, &f.name), types.join(","))
+}
+
+/// A type's name as `format_type` prints it (extension members included).
+fn ext_type_name(cat: &Catalog, t: &pgmem_catalog::ExtTypeDef) -> String {
+    crate::deparse::pg::format_type_catalog(cat, &t.ty, -1)
+}
+
+fn describe_ext_function(cat: &Catalog, f: &pgmem_catalog::ExtFunctionDef) -> String {
+    let name = if crate::ext_register::function_visible(cat, f) {
+        crate::funcs::string::quote_ident(&f.name)
+    } else {
+        format!("{}.{}", crate::funcs::string::quote_ident(&f.schema), crate::funcs::string::quote_ident(&f.name))
+    };
+    let types: Vec<String> =
+        f.arg_oids.iter().map(|o| crate::funcs::catalog::format_type(*o, -1, cat).unwrap_or_else(|| o.to_string())).collect();
+    format!("function {}({})", name, types.join(","))
 }
 
 /// The object a member clause names: its class, OID and description.
@@ -278,8 +301,10 @@ pub(crate) fn check_member_drop(stmt: &ir::Statement, cat: &Catalog) -> SqlResul
         ir::Statement::Drop(d) => d.names.iter().filter_map(|n| dropped_object(cat, d.object_type, n)).collect(),
         ir::Statement::DropFunction { items, .. } => items
             .iter()
-            .filter_map(|(n, ts)| crate::functions::find_routine(cat, n, ts.as_deref()).ok())
-            .map(|f| ExtMember { ext: 0, class: ExtMemberClass::Function, oid: f.oid })
+            .filter_map(|(n, ts)| match crate::functions::find_routine(cat, n, ts.as_deref()) {
+                Ok(f) => Some(ExtMember { ext: 0, class: ExtMemberClass::Function, oid: f.oid }),
+                Err(_) => dropped_ext_function(cat, n, ts.as_deref()),
+            })
             .collect(),
         _ => return Ok(()),
     };
@@ -310,13 +335,28 @@ fn dropped_object(cat: &Catalog, kind: ObjectType, name: &ir::ObjectName) -> Opt
             };
             matches_kind.then(|| ExtMember { ext: 0, class: ExtMemberClass::Relation, oid: rel.oid() })
         }
-        ObjectType::Type | ObjectType::Domain => {
+        ObjectType::Type => {
+            if let Some(t) = cat.lookup_type(name).ok().flatten() {
+                return member(ExtMemberClass::Type, t.oid);
+            }
+            let t = cat.resolve(name, |schema, n| cat.ext_type_by_name(schema, n)).ok()??;
+            member(ExtMemberClass::Type, t.oid)
+        }
+        ObjectType::Domain => {
             let t = cat.lookup_type(name).ok()??;
             member(ExtMemberClass::Type, t.oid)
         }
         ObjectType::Schema => member(ExtMemberClass::Schema, cat.schema(name.base())?.oid),
         _ => None,
     }
+}
+
+/// The built-in extension function `DROP FUNCTION name(types)` would remove.
+fn dropped_ext_function(cat: &Catalog, name: &ir::ObjectName, types: Option<&[ir::TypeName]>) -> Option<ExtMember> {
+    let oids: Vec<Oid> =
+        types?.iter().map(|t| crate::bind::resolve_type_name(cat, t).ok().map(|(ty, _)| ty.oid())).collect::<Option<_>>()?;
+    let f = cat.find_ext_functions(name).into_iter().find(|f| f.arg_oids == oids)?;
+    Some(ExtMember { ext: 0, class: ExtMemberClass::Function, oid: f.oid })
 }
 
 /// DROP EXTENSION removes the extension's member objects with it.
