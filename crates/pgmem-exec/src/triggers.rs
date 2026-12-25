@@ -414,6 +414,13 @@ fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResu
     result.map_err(SqlError::without_position)
 }
 
+/// Whether the trigger's WHEN condition, if it has one, lets it fire.
+fn when_holds(t: &TriggerDef, table: &TableDef, call: &TriggerCall, exec: &mut Exec) -> SqlResult<bool> {
+    let Some(cond) = &t.when else { return Ok(true) };
+    let sql = crate::deparse::deparse_trigger_when(exec.txn().catalog(), table, cond)?;
+    crate::plpgsql::eval_when(&sql, call, exec)
+}
+
 /// Fires row-level triggers on one row. For BEFORE (and INSTEAD OF) triggers the result is
 /// the row to use (None: the operation is skipped for this row); AFTER triggers' results
 /// are ignored. Rows are physical (dropped column slots included).
@@ -442,11 +449,8 @@ pub(crate) fn fire_row(
             old: old_live.clone(),
             args: &t.args,
         };
-        if let Some(cond) = &t.when {
-            let sql = crate::deparse::deparse_trigger_when(exec.txn().catalog(), table, cond)?;
-            if !crate::plpgsql::eval_when(&sql, &call, exec)? {
-                continue;
-            }
+        if !when_holds(t, table, &call, exec)? {
+            continue;
         }
         let result = call_trigger(f, &call, exec)?;
         if t.timing == TriggerTiming::After {
@@ -643,11 +647,8 @@ pub(crate) fn fire_statement(
             old: None,
             args: &t.args,
         };
-        if let Some(cond) = &t.when {
-            let sql = crate::deparse::deparse_trigger_when(exec.txn().catalog(), table, cond)?;
-            if !crate::plpgsql::eval_when(&sql, &call, exec)? {
-                continue;
-            }
+        if !when_holds(t, table, &call, exec)? {
+            continue;
         }
         call_trigger(f, &call, exec)?;
     }

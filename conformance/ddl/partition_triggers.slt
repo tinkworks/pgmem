@@ -628,3 +628,27 @@ id:int4 | k:int4 | pid:int4 | par:int4
 
 statement error 23503 insert or update on table "f2" violates foreign key constraint "f_pid_par_fkey"
 UPDATE f SET id = 2, pid = 2, par = 99 WHERE k = 13
+
+# INSERT ... ON CONFLICT DO UPDATE over several partitions: AFTER ROW triggers of both events wait for every partition.
+statement ok
+CREATE TABLE uc (id int PRIMARY KEY, v text) PARTITION BY LIST (id); CREATE TABLE uc1 PARTITION OF uc FOR VALUES IN (1, 2); CREATE TABLE uc3 PARTITION OF uc FOR VALUES IN (3, 4); INSERT INTO uc VALUES (1, 'a'), (3, 'c'); CREATE TRIGGER b BEFORE INSERT OR UPDATE ON uc FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER a AFTER INSERT OR UPDATE ON uc FOR EACH ROW EXECUTE FUNCTION l(); CREATE TRIGGER s AFTER INSERT OR UPDATE ON uc FOR EACH STATEMENT EXECUTE FUNCTION l(); TRUNCATE lg
+
+statement ok
+INSERT INTO uc VALUES (2, 'n'), (1, 'n'), (4, 'n'), (3, 'n') ON CONFLICT (id) DO UPDATE SET v = uc.v || excluded.v
+
+query
+SELECT m FROM lg ORDER BY n
+----
+m:text
+b BEFORE ROW INSERT uc1 new=2n
+b BEFORE ROW INSERT uc1 new=1n
+b BEFORE ROW UPDATE uc1 old=1a new=1an
+b BEFORE ROW INSERT uc3 new=4n
+b BEFORE ROW INSERT uc3 new=3n
+b BEFORE ROW UPDATE uc3 old=3c new=3cn
+a AFTER ROW INSERT uc1 new=2n
+a AFTER ROW UPDATE uc1 old=1a new=1an
+a AFTER ROW INSERT uc3 new=4n
+a AFTER ROW UPDATE uc3 old=3c new=3cn
+s AFTER STATEMENT UPDATE uc
+s AFTER STATEMENT INSERT uc

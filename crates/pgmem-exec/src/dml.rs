@@ -71,6 +71,11 @@ impl Triggers {
         triggers::fire_statement(list, table, event, &mut exec)
     }
 }
+
+/// Whether this transaction, or a function the statement called, changed or deleted row `id`.
+fn self_modified(table: &TableDef, id: RowId, ctx: &EvalCtx) -> bool {
+    ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id)
+}
 mod merge;
 
 pub(crate) use exclusion::validate as validate_exclusion;
@@ -799,9 +804,20 @@ pub(crate) fn insert_preview(
 pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
+    let routed = state.routed_leaf.get();
     let trig = Triggers::load(txn, &table, Event::Insert, None, env, state);
+    // ON CONFLICT DO UPDATE fires the UPDATE triggers too: the row-level ones for the rows it
+    // updates, the statement-level ones even when there are none.
+    let on_update = plan.on_conflict.as_ref().and_then(|oc| oc.update.as_ref()).map(|up| {
+        let set_columns: Vec<String> = up.assignments.iter().map(|(slot, _)| table.columns[*slot].name.clone()).collect();
+        state.routed_leaf.set(routed);
+        Triggers::load(txn, &table, Event::Update, Some(&set_columns), env, state)
+    });
     let is_partition = txn.catalog().partition_of(table.oid).is_some();
     trig.statement(TriggerTiming::Before, &table, Event::Insert, txn, env, state)?;
+    if let Some(on_update) = &on_update {
+        on_update.statement(TriggerTiming::Before, &table, Event::Update, txn, env, state)?;
+    }
     // Phase 1: compute rows (reads only).
     enum Effect {
         Insert(Row),
@@ -888,12 +904,29 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                     },
                                 };
                             }
+                            // Locks the row it updates, waiting for a concurrent holder.
+                            let mode = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
+                            ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
+                            if let Some(on_update) = on_update.as_ref().filter(|t| !t.before_row.is_empty()) {
+                                let mut exec = Exec::Read(&ctx);
+                                let was_self_modified = self_modified(&table, id, &ctx);
+                                let fired = &on_update.before_row;
+                                match triggers::fire_row(fired, &table, Event::Update, Some(new_row), Some(&existing_row), &mut exec)? {
+                                    Some(r) => new_row = r,
+                                    None => continue,
+                                }
+                                if !was_self_modified && self_modified(&table, id, &ctx) {
+                                    return Err(modified_by_trigger("updated"));
+                                }
+                                // A trigger may have changed the key.
+                                let changed = upsert_lock_mode(&plan.rules, &existing_row, &new_row, &ctx);
+                                if changed > mode {
+                                    ctx.txn.lock_conflicting_row(table.oid, id, changed)?;
+                                }
+                            }
                             apply_generated(&plan.rules, &mut new_row, &ctx)?;
                             check_not_null(&table, &new_row)?;
                             check_checks(&plan.rules, &new_row, &ctx)?;
-                            // Locks the row it updates, waiting for a concurrent holder.
-                            let mode = update_lock_mode(&plan.rules, &existing_row, &new_row);
-                            ctx.txn.lock_conflicting_row(table.oid, id, mode)?;
                             inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
                             updated.insert(id, new_row.clone());
                             if !plan.returning.is_empty() {
@@ -942,19 +975,21 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
     }
     // Phase 2: apply.
     let mut count = 0u64;
-    let mut changed_rows: Vec<Row> = Vec::new();
+    // The rows as AFTER ROW triggers see them, in the order they were written: the version an
+    // updated row had, and the new one.
+    let mut changed_rows: Vec<(Option<Row>, Row)> = Vec::new();
     let mut inserted_rows: Vec<Row> = Vec::new();
     let mut old_versions: Vec<Row> = Vec::new();
     let mut updated_new: Vec<Row> = Vec::new();
     for e in effects {
         match e {
             Effect::Insert(row) => {
-                changed_rows.push(row.clone());
+                changed_rows.push((None, row.clone()));
                 inserted_rows.push(row.clone());
                 txn.insert(table.oid, row);
             }
             Effect::Update(id, old, new) => {
-                changed_rows.push(new.clone());
+                changed_rows.push((Some(old.clone()), new.clone()));
                 updated_new.push(new.clone());
                 old_versions.push(old);
                 txn.update(table.oid, id, new);
@@ -969,8 +1004,19 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
         check_foreign_keys(&table, &written, txn, None, ck)?;
     }
     referential_actions(txn, &table, &old_versions, &updated_new, false, 0, ck)?;
-    let after = changed_rows.iter().map(|new| (Some(new), None));
-    triggers::after_rows(&trig.after_row, &table, Event::Insert, after, trig.routed, txn, env, state)?;
+    for (old, new) in &changed_rows {
+        let (fired, event) = match old {
+            Some(_) => (on_update.as_ref(), Event::Update),
+            None => (Some(&trig), Event::Insert),
+        };
+        if let Some(fired) = fired {
+            let row = std::iter::once((Some(new), old.as_ref()));
+            triggers::after_rows(&fired.after_row, &table, event, row, fired.routed, txn, env, state)?;
+        }
+    }
+    if let Some(on_update) = &on_update {
+        on_update.statement(TriggerTiming::After, &table, Event::Update, txn, env, state)?;
+    }
     trig.statement(TriggerTiming::After, &table, Event::Insert, txn, env, state)?;
     Ok(DmlResult { count, rows: returning_rows })
 }
@@ -1057,7 +1103,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
         let width = table.columns.len();
         let mut before_delete: Option<TriggerList> = None;
         for (id, old, combined) in targets {
-            let was_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
+            let was_self_modified = self_modified(&table, id, &ctx);
             let mut new_row = old.clone();
             for (slot, e) in &plan.assignments {
                 new_row[*slot] = match e {
@@ -1075,8 +1121,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                     None => continue,
                 }
             }
-            let is_self_modified = ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
-            if !was_self_modified && is_self_modified {
+            if !was_self_modified && self_modified(&table, id, &ctx) {
                 return Err(modified_by_trigger("updated"));
             }
             apply_generated(&plan.rules, &mut new_row, &ctx)?;
@@ -1090,7 +1135,7 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
                 // It is deleted here, with this partition's DELETE triggers, and inserted there, with
                 // that one's INSERT triggers.
-                let modified = || ctx.txn.self_modified(table.oid, id) || ctx.txn.side_self_modified(table.oid, id);
+                let modified = || self_modified(&table, id, &ctx);
                 let before_delete = before_delete
                     .get_or_insert_with(|| triggers::load(ctx.txn, &table, Event::Delete, TriggerTiming::Before, true, None, env));
                 if !before_delete.is_empty() {
@@ -1188,6 +1233,17 @@ fn skip_self_modified<T>(targets: Vec<T>, keep: &[bool], returning: &mut Vec<Vec
 fn update_lock_mode(rules: &RowRules, old: &Row, new: &Row) -> RowLockMode {
     let key_changed = rules.uniques.iter().any(|u| u.columns.iter().any(|c| old.get(*c) != new.get(*c)));
     if key_changed { RowLockMode::Update } else { RowLockMode::NoKeyUpdate }
+}
+
+/// `update_lock_mode` for a new row whose generated columns are not computed yet: a unique key
+/// may be one. A BEFORE trigger may still change what they are computed from, so an expression
+/// that fails here is no error yet; the row then gets the stronger lock.
+fn upsert_lock_mode(rules: &RowRules, old: &Row, new: &Row, ctx: &EvalCtx) -> RowLockMode {
+    let mut computed = new.clone();
+    match apply_generated(rules, &mut computed, ctx) {
+        Ok(()) => update_lock_mode(rules, old, &computed),
+        Err(_) => RowLockMode::Update,
+    }
 }
 
 pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
