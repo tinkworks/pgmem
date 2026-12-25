@@ -379,6 +379,9 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// While binding a table's stored rules: a `regclass` constant whose relation is gone fails
+    /// when it is evaluated (see [`Binder::check_regclass_constant`]).
+    stored_rules: Cell<bool>,
     /// While analyzing CREATE TABLE: the sequences its columns will own, which its expressions
     /// can already name.
     pub(crate) new_sequences: RefCell<Vec<pgmem_catalog::QualName>>,
@@ -403,6 +406,7 @@ impl<'a> Binder<'a> {
             rel_pins: RefCell::new(Vec::new()),
             function_use: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            stored_rules: Cell::new(false),
             new_sequences: RefCell::new(Vec::new()),
             constant_types: None,
             locker: None,
@@ -612,9 +616,21 @@ impl<'a> Binder<'a> {
         r
     }
 
+    /// Runs `f`, which binds expressions already stored with a table, without
+    /// [`Binder::check_regclass_constant`]: they were checked when they were stored.
+    pub(crate) fn binding_stored_rules<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.stored_rules.replace(true);
+        let r = f();
+        self.stored_rules.set(before);
+        r
+    }
+
     /// Checks that the relation a `regclass` constant names exists: Postgres resolves the constant
     /// when the statement is analyzed, also when the expression is only stored.
     pub(crate) fn check_regclass_constant(&self, text: &str) -> SqlResult<()> {
+        if self.stored_rules.get() {
+            return Ok(());
+        }
         let Err(e) = crate::reg::to_reg(Value::Text(text.to_owned()), RegKind::Class, self.catalog, "") else {
             return Ok(());
         };

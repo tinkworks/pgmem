@@ -265,7 +265,7 @@ impl Binder<'_> {
     /// unique indexes.
     pub fn bind_row_rules(&self, table: &Arc<TableDef>) -> SqlResult<RowRules> {
         // Defaults, generated columns and constraints read no privileges of the role.
-        self.quietly(|| self.bind_row_rules_inner(table))
+        self.quietly(|| self.binding_stored_rules(|| self.bind_row_rules_inner(table)))
     }
 
     fn bind_row_rules_inner(&self, table: &Arc<TableDef>) -> SqlResult<RowRules> {

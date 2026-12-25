@@ -189,3 +189,44 @@ fn drop_column_if_exists_notice() {
         ["column \"nope\" of relation \"p\" does not exist, skipping"]
     );
 }
+
+// A statement binds every default of its table. One that names a sequence or table that was
+// dropped or moved with its schema or owner must not fail the statements that don't use it.
+#[test]
+fn stale_defaults_do_not_fail_statements_that_skip_them() {
+    let (_db, mut c) = setup();
+    for (relation, default) in [
+        ("SEQUENCE a.s", "int DEFAULT nextval('a.s')"),
+        ("SEQUENCE a.s", "regclass DEFAULT 'a.s'::regclass"),
+        ("TABLE a.s ()", "regclass DEFAULT 'a.s'"),
+    ] {
+        for change in
+            ["DROP SCHEMA a CASCADE", "ALTER SCHEMA a RENAME TO b", "ALTER TABLE a.s SET SCHEMA b", "DROP OWNED BY seq_owner CASCADE"]
+        {
+            let kind = relation.split(' ').next().expect("kind");
+            let sql = format!(
+                "BEGIN;
+                 CREATE ROLE seq_owner; CREATE SCHEMA a; CREATE {relation}; ALTER {kind} a.s OWNER TO seq_owner;
+                 CREATE TABLE parent (k int PRIMARY KEY);
+                 CREATE TABLE t (id {default}, x int, k int DEFAULT 7 REFERENCES parent ON DELETE SET DEFAULT);
+                 INSERT INTO parent VALUES (1), (7); INSERT INTO t VALUES (1, 1, 1);
+                 {schema_b}
+                 {change};
+                 UPDATE t SET x = 2;
+                 INSERT INTO t VALUES (2, 2, 1);
+                 MERGE INTO t USING (VALUES (2), (3)) v(x) ON t.x = v.x
+                   WHEN MATCHED THEN UPDATE SET x = 5 WHEN NOT MATCHED THEN INSERT VALUES (3, v.x, 1);
+                 DELETE FROM parent WHERE k = 1;
+                 ALTER TABLE t ADD CONSTRAINT x_id UNIQUE (id)",
+                schema_b = if change.ends_with("SET SCHEMA b") { "CREATE SCHEMA b;" } else { "" },
+            );
+            c.batch_execute(&sql).unwrap_or_else(|e| panic!("{change}, {default}: {e:?}"));
+            assert_eq!(
+                texts(&mut c, "SELECT x::text, k::text FROM t ORDER BY x"),
+                [["3", "7"], ["5", "7"], ["5", "7"]].map(|r| r.map(|v| Some(v.to_owned())).to_vec()),
+                "{change}, {default}"
+            );
+            c.batch_execute("ROLLBACK").expect("rollback");
+        }
+    }
+}
