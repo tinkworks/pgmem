@@ -80,10 +80,12 @@ pub(crate) fn alter_attributes(
     // Parse analysis and the prepare phase (all before anything changes): the types and
     // collations resolve and the attributes to retype exist.
     let mut resolved: Vec<Option<Resolved>> = Vec::with_capacity(actions.len());
-    let typed = |cascade: &bool| crate::typed_tables::check_cascade(binder.catalog, def.oid, &ty_name, *cascade);
+    let typed = |action: &Action, cascade: bool| {
+        crate::typed_tables::check_cascade(binder.catalog, env, (def.oid, &ty_name), &table_action(action), cascade)
+    };
     for a in actions {
         if let Action::Add { cascade, .. } | Action::Drop { cascade, .. } = a {
-            typed(cascade)?;
+            typed(a, *cascade)?;
         }
         resolved.push(match a {
             Action::Add { ty, collation, .. } => Some(attribute_type(binder.catalog, &def, ty, collation.as_ref())?),
@@ -106,7 +108,7 @@ pub(crate) fn alter_attributes(
 
     for a in actions {
         if let Action::AlterType { cascade, .. } = a {
-            typed(cascade)?;
+            typed(a, *cascade)?;
         }
     }
 
@@ -239,7 +241,7 @@ pub(crate) fn rename_attribute(
         return Ok(QueryResult { tag: tag(), ..crate::alter_table::alter_table(&at, txn, env, state)? });
     }
     let mut def = composite(txn.catalog(), name)?;
-    crate::typed_tables::check_cascade(txn.catalog(), def.oid, &def.name, cascade)?;
+    crate::typed_tables::check_cascade(txn.catalog(), env, (def.oid, &def.name), &rename, cascade)?;
     let mut fields = fields_of(&def).to_vec();
     let Some(i) = fields.iter().position(|f| f.name == from) else {
         return Err(SqlError::undefined_column(&format!("\"{from}\"")));

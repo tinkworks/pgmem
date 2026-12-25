@@ -665,15 +665,7 @@ impl Binder<'_> {
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
-                let ge = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: low.clone() };
-                let le = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: high.clone() };
-                let mut combined = ir::Expr::And(Box::new(ge), Box::new(le));
-                if *symmetric {
-                    let ge2 = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: high.clone() };
-                    let le2 = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: low.clone() };
-                    combined = ir::Expr::Or(Box::new(combined), Box::new(ir::Expr::And(Box::new(ge2), Box::new(le2))));
-                }
-                let (b, _) = self.bind_expr(&combined, ctx)?;
+                let b = self.bind_between(expr, low, high, *symmetric, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
             }
             ir::Expr::InList { expr, list, negated } => self.bind_in_list(expr, list, *negated, ctx),
@@ -990,6 +982,18 @@ impl Binder<'_> {
         let (oid, _) = cols.first()?.perm?;
         let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
         self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
+    }
+
+    /// `expr BETWEEN low AND high` as the comparisons it stands for. The operands are bound where
+    /// they are, not on copies: `field_reads` knows a field by its address.
+    fn bind_between(&self, expr: &ir::Expr, low: &ir::Expr, high: &ir::Expr, symmetric: bool, ctx: &Ctx) -> SqlResult<Expr> {
+        let within = |low: &ir::Expr, high: &ir::Expr| {
+            let (ge, _) = self.apart(|| self.bind_binary(">=", expr, low, ctx))?;
+            let (le, _) = self.apart(|| self.bind_binary("<=", expr, high, ctx))?;
+            Ok::<_, SqlError>(flatten(Expr::And(vec![ge, le])))
+        };
+        let between = within(low, high)?;
+        if symmetric { Ok(flatten(Expr::Or(vec![between, within(high, low)?]))) } else { Ok(between) }
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1716,7 +1720,7 @@ impl Binder<'_> {
         if !ctx.clause.window_allowed() {
             return Err(window_misuse(ctx.clause));
         }
-        let spec = resolve_window_spec(over, &ctx.windows)?;
+        let spec = resolve_window_spec(over, ctx.windows)?;
         let inner = ctx.with_clause(Clause::WindowArg);
         let agg_call = match agg {
             Some(k) => Some(self.make_agg(name, k, f, &inner)?),
@@ -1766,13 +1770,32 @@ impl Binder<'_> {
                 })
             })
             .collect::<SqlResult<Vec<_>>>()?;
-        let frame = match &spec.frame {
+        let frame = match spec.frame {
             None => Frame::default_frame(),
-            Some(fr) => self.bind_frame(fr, &spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
+            Some(fr) => self.bind_frame(fr, spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
         };
         let call = WinCall { kind, args, partition_by, order_by, frame, ty: ty.clone(), agg: agg_call };
         ctx.current().windows.borrow_mut().push(call.clone());
         Ok((Expr::WindowCall(Box::new(call)), ty))
+    }
+
+    /// Notes the fields the named windows `ctx` has read, while [`Self::field_reads`] collects them:
+    /// a window no call uses is not bound otherwise.
+    pub(super) fn note_window_reads(&self, ctx: &Ctx) {
+        if self.field_reads.borrow().is_none() {
+            return;
+        }
+        let ctx = ctx.with_clause(Clause::WindowArg);
+        for ir::NamedWindow { spec, .. } in ctx.windows {
+            let frame = spec.frame.iter().flat_map(|f| [&f.start, &f.end]).filter_map(|b| match b {
+                ir::FrameBound::Preceding(e) | ir::FrameBound::Following(e) => Some(&**e),
+                _ => None,
+            });
+            for e in spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).chain(frame) {
+                // What does not bind is reported where the window is used.
+                let _ = self.apart(|| self.bind_expr(e, &ctx));
+            }
+        }
     }
 
     /// A window frame. ROWS / GROUPS offsets are counts; a RANGE offset becomes the bound
@@ -2170,19 +2193,26 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     }
 }
 
+/// The parts of an OVER spec, where the query has them: `field_reads` knows a field by its address.
+struct WindowParts<'s> {
+    partition_by: &'s [ir::Expr],
+    order_by: &'s [ir::OrderByExpr],
+    frame: Option<&'s ir::WindowFrame>,
+}
+
 /// Merges a named window into an OVER spec (`OVER (w ORDER BY x)`).
-fn resolve_window_spec(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlResult<ir::WindowSpec> {
-    let Some(base) = &spec.base else { return Ok(spec.clone()) };
+fn resolve_window_spec<'s>(spec: &'s ir::WindowSpec, named: &'s [ir::NamedWindow]) -> SqlResult<WindowParts<'s>> {
+    let own = WindowParts { partition_by: &spec.partition_by, order_by: &spec.order_by, frame: spec.frame.as_ref() };
+    let Some(base) = &spec.base else { return Ok(own) };
     let parent = named
         .iter()
         .find(|w| &w.name == base)
         .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("window \"{base}\" does not exist")))?;
     let parent = resolve_window_spec(&parent.spec, named)?;
-    Ok(ir::WindowSpec {
-        base: None,
-        partition_by: if spec.partition_by.is_empty() { parent.partition_by } else { spec.partition_by.clone() },
-        order_by: if spec.order_by.is_empty() { parent.order_by } else { spec.order_by.clone() },
-        frame: spec.frame.clone().or(parent.frame),
+    Ok(WindowParts {
+        partition_by: if own.partition_by.is_empty() { parent.partition_by } else { own.partition_by },
+        order_by: if own.order_by.is_empty() { parent.order_by } else { own.order_by },
+        frame: own.frame.or(parent.frame),
     })
 }
 

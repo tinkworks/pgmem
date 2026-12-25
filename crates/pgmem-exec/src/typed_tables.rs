@@ -107,10 +107,13 @@ pub(crate) fn of(catalog: &Catalog, oid: Oid) -> Vec<Arc<TableDef>> {
     tables
 }
 
-/// Without CASCADE, a type with typed tables keeps its attributes (`find_typed_table_dependencies`).
-pub(crate) fn check_cascade(catalog: &Catalog, oid: Oid, name: &str, cascade: bool) -> SqlResult<()> {
-    if cascade || of(catalog, oid).is_empty() {
-        return Ok(());
+/// Before `action` is done to composite type `oid`, named `name`, and its typed tables: without
+/// CASCADE a type that has any keeps its attributes (`find_typed_table_dependencies`), with it the
+/// current role has to own them.
+pub(crate) fn check_cascade(catalog: &Catalog, env: &SessionEnv, (oid, name): (Oid, &str), action: &A, cascade: bool) -> SqlResult<()> {
+    let tables = of(catalog, oid);
+    if cascade || tables.is_empty() {
+        return crate::ownership::check_typed_tables(catalog, env, &tables, action);
     }
     let message = format!("cannot alter type \"{name}\" because it is the type of a typed table");
     Err(SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, message).with_hint("Use ALTER ... CASCADE to alter the typed tables too."))

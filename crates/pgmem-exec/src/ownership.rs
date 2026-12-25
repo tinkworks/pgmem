@@ -201,6 +201,15 @@ impl Checker<'_> {
         Ok(Some(t.oid))
     }
 
+    /// Ownership of the composite type `name` names, for what alters it as a relation: Postgres
+    /// calls it a table then.
+    fn require_composite(&self, name: &ir::ObjectName) -> SqlResult<()> {
+        match self.catalog.find_composite_relation(name) {
+            Ok(Some(t)) if !self.owns(&self.owner(t.oid)) => Err(not_owner("table", &t.name)),
+            _ => Ok(()),
+        }
+    }
+
     fn require_schema(&self, schema: &str) -> SqlResult<()> {
         match self.schema_owner(schema) {
             Some(o) if !self.owns(&o) => Err(not_owner("schema", schema)),
@@ -418,9 +427,13 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             Ok(())
         }
         Statement::AlterType(at) => {
-            // `RENAME ATTRIBUTE` renames the column of a table too.
-            if let (ir::AlterTypeAction::RenameAttribute { .. }, Some(rel)) = (&at.action, ck.relation(&at.name)?) {
-                return ck.require_relation(&rel, Label::Kind);
+            if let ir::AlterTypeAction::RenameAttribute { .. } | ir::AlterTypeAction::Attributes(_) = &at.action {
+                // `RENAME ATTRIBUTE` renames the column of a table too.
+                if let (ir::AlterTypeAction::RenameAttribute { .. }, Some(rel)) = (&at.action, ck.relation(&at.name)?) {
+                    return ck.require_relation(&rel, Label::Kind);
+                }
+                ck.usage(&at.name)?;
+                ck.require_composite(&at.name)?;
             }
             ck.require_type(&at.name).map(drop)
         }
@@ -583,7 +596,7 @@ pub(crate) fn check_replace_function(catalog: &Catalog, env: &SessionEnv, old: &
 }
 
 fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
-    let Some(rel) = ck.relation(&at.name)? else { return Ok(()) };
+    let Some(rel) = ck.relation(&at.name)? else { return ck.require_composite(&at.name) };
     for a in &at.actions {
         if let ir::AlterTableAction::OwnerTo(new) = a {
             return ck.owner_to(&ck.relation_owner(&rel), new, Some(rel.schema()), not_owner(relation_kind(&rel), rel.name()));
@@ -713,6 +726,28 @@ fn check_owned_children(ck: &Checker, parent: Oid, action: &ir::AlterTableAction
         }
         ck.require_relation(&Relation::Table(std::sync::Arc::clone(child)), Label::Kind)?;
         check_owned_children(ck, oid, action)?;
+    }
+    Ok(())
+}
+
+/// `ALTER TYPE ... CASCADE` does `action` to `tables`, the typed tables of the type: each has to be
+/// the current role's, with the children the action reaches (`ATTypedTableRecursion`).
+pub(crate) fn check_typed_tables(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    tables: &[std::sync::Arc<TableDef>],
+    action: &ir::AlterTableAction,
+) -> SqlResult<()> {
+    let role = current_role(env);
+    if is_superuser(catalog, env, &role) {
+        return Ok(());
+    }
+    let ck = Checker { catalog, env, role };
+    for t in tables {
+        ck.require_relation(&Relation::Table(std::sync::Arc::clone(t)), Label::Kind)?;
+        if alter_reaches_children(catalog, t, action) {
+            check_owned_children(&ck, t.oid, action)?;
+        }
     }
     Ok(())
 }

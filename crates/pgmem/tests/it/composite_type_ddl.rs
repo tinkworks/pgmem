@@ -460,3 +460,21 @@ fn a_composite_type_cannot_be_opened_as_a_relation() {
     let e = expect_code(c.simple_query("ALTER TABLE p ADD COLUMN y int"), "42809");
     assert_eq!(e.as_db_error().and_then(|d| d.hint()), Some("Use ALTER TYPE instead."));
 }
+
+#[test]
+fn a_table_partitioned_by_an_attribute_is_listed_without_its_parts() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y text); \
+         CREATE TABLE part (c p, g int GENERATED ALWAYS AS ((c).x) STORED, CONSTRAINT own CHECK ((c).x > 0)); \
+         CREATE TABLE t (c p, g int GENERATED ALWAYS AS ((c).x) STORED) PARTITION BY RANGE (((c).x)); \
+         CREATE INDEX ti ON t (((c).x)); ALTER TABLE t ATTACH PARTITION part FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE u (c p, CONSTRAINT k CHECK ((c).x BETWEEN 1 AND 10))",
+    )
+    .expect("setup");
+    let e = expect_code(c.simple_query("ALTER TYPE p DROP ATTRIBUTE x"), "2BP01");
+    let on = "column x of composite type p";
+    assert_eq!(detail(&e), format!("table t depends on {on}\nconstraint k on table u depends on {on}"));
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'part', 'ti')"), ["0"]);
+}

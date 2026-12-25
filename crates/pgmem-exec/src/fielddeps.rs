@@ -60,6 +60,19 @@ impl FieldUser {
         lines
     }
 
+    /// The table the object is part of.
+    fn table(&self, cat: &Catalog) -> Option<Oid> {
+        match self {
+            FieldUser::Check { table, .. } | FieldUser::Index { table, .. } => cat.table_q(table).map(|t| t.oid),
+            FieldUser::Generated { table_oid, .. } => Some(*table_oid),
+            FieldUser::Object(Node::Default((table, _))) => Some(*table),
+            FieldUser::Object(Node::Policy(oid)) => cat.policies().find(|p| p.oid == *oid).map(|p| p.table),
+            FieldUser::Object(Node::Trigger(oid)) => cat.triggers().find(|t| t.oid == *oid).map(|t| t.table),
+            FieldUser::Statistics { oid, .. } => cat.statistics().find(|s| s.oid == *oid).map(|s| s.table),
+            FieldUser::Object(_) | FieldUser::Partitioned { .. } | FieldUser::DomainCheck { .. } => None,
+        }
+    }
+
     /// Creation order, the order the dependencies were recorded in.
     fn order(&self) -> Oid {
         match self {
@@ -164,8 +177,31 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
             Change::Function(_) => {}
         }
     }
+    drop_parts_of_going(cat, &mut out);
     out.sort_by_key(FieldUser::order);
     out
+}
+
+/// Leaves out what goes with a table that is itself in `users` (partitioned by the attribute): its
+/// partitions and their parts, which Postgres does not report either.
+fn drop_parts_of_going(cat: &Catalog, users: &mut Vec<FieldUser>) {
+    let mut going: Vec<Oid> =
+        users.iter().filter_map(|u| if let FieldUser::Partitioned { oid, .. } = u { Some(*oid) } else { None }).collect();
+    let mut partitions = Vec::new();
+    let mut n = 0;
+    while let Some(parent) = going.get(n).copied() {
+        n += 1;
+        for (t, _) in cat.partitions(parent) {
+            partitions.push(t.oid);
+            if !going.contains(&t.oid) {
+                going.push(t.oid);
+            }
+        }
+    }
+    users.retain(|u| match u {
+        FieldUser::Partitioned { oid, .. } => !partitions.contains(oid),
+        _ => u.table(cat).is_none_or(|t| !going.contains(&t)),
+    });
 }
 
 /// The parts of a table that differ between `old` and `new`.

@@ -341,7 +341,8 @@ impl Binder<'_> {
         }
         let level = Level::sharing(scope, ctx.current());
         let mut sctx = ctx.nested_same_level(&level);
-        sctx.windows = s.windows.clone();
+        sctx.windows = &s.windows;
+        self.note_window_reads(&sctx);
         // WHERE
         if let Some(w) = &s.selection {
             let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
@@ -1124,7 +1125,7 @@ impl Binder<'_> {
         left: &Scope,
     ) -> SqlResult<Vec<ScopeCol>> {
         let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
-        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
+        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: &[], hidden: Vec::new() };
         let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
         Ok(scope.cols)
     }

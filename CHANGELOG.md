@@ -36,6 +36,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A dropped attribute keeps its number: `pg_attribute` has it with `attisdropped`, and the attributes after it are not renumbered.
   - `(value).*` in a view stands for the fields the type had when the view was created. A view with `ROW(...)::p` still works after an attribute is added or dropped.
   - `ALTER TYPE t RENAME ATTRIBUTE` renames the column of a table, and `ALTER TABLE p RENAME COLUMN` the attribute of a composite type.
+  - `ALTER TYPE ... ATTRIBUTE` and `ALTER TABLE p RENAME COLUMN` need the owner of the type (`must be owner of table p`, in PostgreSQL's words), and with `CASCADE` the owner of each typed table.
   - Using a composite type as a table fails with `cannot open relation "p"` or the error PostgreSQL has for the statement, not with `relation "p" does not exist`. `CREATE TABLE (LIKE p)` copies its attributes.
   - A row that does not fit a domain over a composite type names the domain in the error. `INSERT ... SELECT ROW(...)` into a composite column is refused.
 - An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
