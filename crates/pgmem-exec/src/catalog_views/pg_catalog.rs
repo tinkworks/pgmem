@@ -1073,7 +1073,7 @@ fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: 
             let b = builtin_type(base.base().oid());
             let fname = |i: usize, fallback: &str| b.as_ref().map_or_else(|| fallback.to_owned(), |b| b.field(i).to_owned());
             let default_text =
-                default.as_ref().and_then(|d| crate::deparse::deparse_domain_default(catalog, base, *typmod, d).ok().flatten());
+                default.as_ref().and_then(|d| crate::deparse::deparse_domain_default(catalog, &t.schema, base, *typmod, d).ok().flatten());
             vals.extend([
                 ("typlen", Value::Int2(len)),
                 ("typbyval", boolean(byval)),
@@ -1284,7 +1284,7 @@ pub fn domain_constraints(catalog: &pgmem_catalog::Catalog, t: &pgmem_catalog::T
         });
     }
     for c in checks {
-        let check = crate::deparse::deparse_domain_check(catalog, base, *typmod, &c.expr).unwrap_or_default();
+        let check = crate::deparse::deparse_domain_check(catalog, &t.schema, base, *typmod, &c.expr).unwrap_or_default();
         out.push(DomainCon { oid: c.oid, name: c.name.clone(), contype: 'c', validated: c.validated, check: Some(check) });
     }
     out

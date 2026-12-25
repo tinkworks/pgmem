@@ -297,3 +297,173 @@ fn regnamespace_and_regrole_print_bare_names() {
         );
     }
 }
+
+#[test]
+fn stored_reg_values_print_the_name_the_object_has_when_read() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; CREATE TABLE t (id int); CREATE TABLE app.t (id int); CREATE TYPE app.mood AS ENUM ('a');
+         CREATE FUNCTION app.f(int) RETURNS int LANGUAGE sql AS 'select $1';
+         CREATE TABLE s (r regclass, rs regclass[], y regtype, p regproc, pp regprocedure, n regnamespace);
+         INSERT INTO s VALUES ('app.t', ARRAY['app.t'::regclass, 't'], 'app.mood', 'app.f', 'app.f(int)', 'app')",
+    )
+    .expect("setup");
+    let all = "SELECT r, rs, y, p, pp, n FROM public.s";
+    let row = |v: [&str; 6]| v.map(|s| Some(s.to_owned())).to_vec();
+    assert_eq!(texts(&mut c, all)[0], row(["app.t", "{app.t,t}", "app.mood", "app.f", "app.f(integer)", "app"]));
+    c.batch_execute("SET search_path = app, public").expect("set");
+    assert_eq!(texts(&mut c, all)[0], row(["t", "{t,public.t}", "mood", "f", "f(integer)", "app"]));
+    // However the value becomes text.
+    assert_eq!(
+        texts(
+            &mut c,
+            "SELECT r::text, row(r, rs)::text, to_json(r)::text, format('%s', r), r || '!', string_agg(r::text, ',') FROM s GROUP BY r, rs"
+        )[0],
+        row(["t", "(t,\"{t,public.t}\")", "\"t\"", "t", "t!", "t"])
+    );
+    // Renames show, and a dropped object leaves its number.
+    c.batch_execute(
+        "SET search_path = public; ALTER TABLE app.t RENAME TO t9; ALTER FUNCTION app.f(int) RENAME TO f9; ALTER SCHEMA app RENAME TO app9",
+    )
+    .expect("rename");
+    assert_eq!(texts(&mut c, all)[0], row(["app9.t9", "{app9.t9,t}", "app9.mood", "app9.f9", "app9.f9(integer)", "app9"]));
+    c.batch_execute("DROP TABLE app9.t9").expect("drop");
+    assert_eq!(one(&mut c, "SELECT r::text = r::oid::text FROM s"), "t");
+    // Inside a function that changes the catalog.
+    c.batch_execute(
+        "CREATE FUNCTION mk() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r regclass; BEGIN
+           CREATE TABLE fresh (a int); r := 'fresh'; ALTER TABLE fresh RENAME TO stale; RETURN r::text; END $$",
+    )
+    .expect("function");
+    assert_eq!(one(&mut c, "SELECT mk()"), "stale");
+}
+
+#[test]
+fn views_keep_the_objects_their_reg_constants_named_when_created() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; CREATE SCHEMA later; CREATE TABLE u (id int); CREATE TABLE app.u (id int); CREATE TABLE t (id int, r regclass);
+         CREATE SEQUENCE sq; CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION shown(regclass) RETURNS text LANGUAGE sql AS 'select $1::text';
+         SET search_path = later, app, public;
+         CREATE VIEW public.v AS SELECT 'u'::regclass AS a, regclass 'u' AS b, '{u,t}'::regclass[] AS c, ARRAY['u']::regclass[] AS d,
+             'f'::regproc AS e, 'app'::regnamespace AS g, shown('u') AS h, 'u' AS i;
+         CREATE VIEW public.w AS SELECT id FROM t WHERE r = 'u'::regclass;
+         CREATE VIEW public.x AS SELECT 'u'::regclass AS a UNION ALL SELECT 'f(int)'::regprocedure::oid::regclass UNION ALL SELECT 't';
+         CREATE VIEW public.n AS SELECT nextval('sq') AS n;
+         CREATE MATERIALIZED VIEW public.m AS SELECT 'u'::regclass AS a;
+         CREATE TABLE later.u (id int); INSERT INTO t VALUES (1, 'app.u'), (2, 'later.u')",
+    )
+    .expect("setup");
+    c.batch_execute("SET search_path = public").expect("set");
+    let row = |v: &[&str]| v.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>();
+    assert_eq!(texts(&mut c, "SELECT * FROM v")[0], row(&["app.u", "app.u", "{app.u,t}", "{app.u}", "f", "app", "app.u", "u"]));
+    assert_eq!(column(&mut c, "SELECT id FROM w"), ["1"]);
+    c.batch_execute("ALTER TABLE app.u RENAME TO u2; ALTER FUNCTION f(int) RENAME TO f2; ALTER SEQUENCE sq RENAME TO sq2").expect("rename");
+    assert_eq!(texts(&mut c, "SELECT * FROM v")[0], row(&["app.u2", "app.u2", "{app.u2,t}", "{app.u2}", "f2", "app", "app.u2", "u"]));
+    assert_eq!(one(&mut c, "SELECT n FROM n"), "1");
+    assert_eq!(
+        one(&mut c, "SELECT pg_get_viewdef('v'::regclass)"),
+        " SELECT 'app.u2'::regclass AS a,\n    'app.u2'::regclass AS b,\n    '{app.u2,t}'::regclass[] AS c,\n    \
+         ARRAY['app.u2'::regclass] AS d,\n    'f2'::regproc AS e,\n    'app'::regnamespace AS g,\n    \
+         shown('app.u2'::regclass) AS h,\n    'u'::text AS i;"
+    );
+    assert_eq!(one(&mut c, "SELECT pg_get_viewdef('n'::regclass)"), " SELECT nextval('sq2'::regclass) AS n;");
+    assert!(one(&mut c, "SELECT pg_get_viewdef('x'::regclass)").ends_with("UNION ALL\n SELECT 't'::regclass AS a;"));
+    c.batch_execute("REFRESH MATERIALIZED VIEW m").expect("refresh");
+    assert_eq!(one(&mut c, "SELECT a FROM m"), "app.u2");
+    // The views depend on what they name.
+    let refused = |c: &mut Client, sql: &str| c.batch_execute(sql).expect_err(sql).code().map(|s| s.code().to_owned());
+    assert_eq!(refused(&mut c, "DROP TABLE app.u2").as_deref(), Some("2BP01"));
+    assert_eq!(refused(&mut c, "DROP SEQUENCE sq2").as_deref(), Some("2BP01"));
+    assert_eq!(
+        one(
+            &mut c,
+            "SELECT count(*) FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid WHERE r.ev_class = 'w'::regclass AND d.refobjid = 'app.u2'::regclass"
+        ),
+        "1"
+    );
+    c.batch_execute("DROP SEQUENCE sq2 CASCADE").expect("cascade");
+    assert_eq!(one(&mut c, "SELECT to_regclass('n') IS NULL"), "t");
+    // A constant that names nothing fails when the view is made; role names are refused.
+    assert_eq!(refused(&mut c, "CREATE VIEW bad AS SELECT 'nope'::regclass").as_deref(), Some("42P01"));
+    assert_eq!(refused(&mut c, "CREATE VIEW bad AS SELECT 'pg_monitor'::regrole").as_deref(), Some("0A000"));
+}
+
+#[test]
+fn stored_regclass_constants_of_tables_follow_renames() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int); CREATE TABLE d (x regclass DEFAULT 't', y regclass DEFAULT 't'::regclass);
+         CREATE TABLE k (r regclass, CONSTRAINT k_r CHECK (r <> 't'::regclass)); ALTER TABLE t RENAME TO t2; INSERT INTO d DEFAULT VALUES",
+    )
+    .expect("setup");
+    assert_eq!(texts(&mut c, "SELECT * FROM d")[0], ["t2", "t2"].map(|s| Some(s.to_owned())));
+    assert_eq!(defaults(&mut c, "d"), ["'t2'::regclass", "'t2'::regclass"]);
+    assert_eq!(
+        one(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'k_r'"),
+        "CHECK (((r)::oid <> ('t2'::regclass)::oid))"
+    );
+    let e = c.batch_execute("INSERT INTO k VALUES ('t2')").expect_err("check");
+    assert_eq!(e.code().map(postgres::error::SqlState::code), Some("23514"));
+    c.batch_execute("INSERT INTO k VALUES ('d')").expect("other relation");
+}
+
+#[test]
+fn deparsed_function_calls_are_qualified_by_visibility() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app;
+         CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION app.f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1 + 1';
+         CREATE FUNCTION app.lower(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION app.ov(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION ov(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION app.va(VARIADIC int[]) RETURNS int IMMUTABLE LANGUAGE sql AS 'select 1';
+         CREATE FUNCTION app.srf(int) RETURNS SETOF int LANGUAGE sql AS 'select $1';
+         CREATE TABLE t (a int DEFAULT f(1), b int DEFAULT app.f(1), c text DEFAULT lower('X'), CONSTRAINT ck CHECK (app.f(a) > 0));
+         CREATE INDEX i ON t (f(a), (app.f(a) + 1));
+         CREATE POLICY p ON t USING (app.f(a) > 0);
+         CREATE VIEW v AS SELECT f(a) AS a, app.f(a) AS b, lower(c) AS c, app.lower(c) AS d, app.ov(1) AS e, ov('a') AS g, app.va(1, 2) AS h, now() AS i
+           FROM t, app.srf(1) s(x)",
+    )
+    .expect("setup");
+    let mut shown = |path: &str| {
+        c.batch_execute(&format!("SET search_path = {path}")).expect("set");
+        let mut out = defaults(&mut c, "public.t");
+        out.push(one(&mut c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck'"));
+        out.push(one(&mut c, "SELECT pg_get_indexdef('public.i'::regclass)"));
+        out.push(one(&mut c, "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy"));
+        out.push(one(&mut c, "SELECT pg_get_viewdef('public.v'::regclass)"));
+        out
+    };
+    assert_eq!(
+        shown("public"),
+        [
+            "f(1)",
+            "app.f(1)",
+            "lower('X'::text)",
+            "CHECK ((app.f(a) > 0))",
+            "CREATE INDEX i ON public.t USING btree (f(a), ((app.f(a) + 1)))",
+            "(app.f(a) > 0)",
+            " SELECT f(t.a) AS a,\n    app.f(t.a) AS b,\n    lower(t.c) AS c,\n    app.lower(t.c) AS d,\n    app.ov(1) AS e,\n    ov('a'::text) AS g,\n    \
+             app.va(VARIADIC ARRAY[1, 2]) AS h,\n    now() AS i\n   FROM t,\n    app.srf(1) s(x);",
+        ]
+    );
+    // app.f hides public.f, and app.lower the built-in one; both ov are visible.
+    assert_eq!(
+        shown("app, pg_catalog, public"),
+        [
+            "public.f(1)",
+            "f(1)",
+            "pg_catalog.lower('X'::text)",
+            "CHECK ((f(a) > 0))",
+            "CREATE INDEX i ON public.t USING btree (public.f(a), ((f(a) + 1)))",
+            "(f(a) > 0)",
+            " SELECT public.f(t.a) AS a,\n    f(t.a) AS b,\n    pg_catalog.lower(t.c) AS c,\n    lower(t.c) AS d,\n    ov(1) AS e,\n    ov('a'::text) AS g,\n    \
+             va(VARIADIC ARRAY[1, 2]) AS h,\n    now() AS i\n   FROM t,\n    srf(1) s(x);",
+        ]
+    );
+    let off = shown("pg_catalog");
+    assert_eq!(off[..4], ["public.f(1)", "app.f(1)", "lower('X'::text)", "CHECK ((app.f(a) > 0))"]);
+}

@@ -138,6 +138,7 @@ mod query_fidelity;
 mod query_statements;
 mod range_types;
 mod recursive_cte;
+mod reg_types;
 mod reg_visibility;
 mod regex;
 mod regexp_funcs;

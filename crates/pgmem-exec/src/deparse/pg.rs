@@ -58,10 +58,18 @@ fn text_like(t: &Type) -> Type {
     }
 }
 
+/// Whether `t` is a `reg*` type or an array of one, whose constants are stored as OIDs.
+pub fn is_reg(t: &Type) -> bool {
+    matches!(t.element().unwrap_or(t), Type::Reg(_))
+}
+
 /// Argument types of the comparison operator Postgres picks for `l op r` (both known).
 fn comparison_args(l: &Type, r: &Type) -> (Type, Type) {
     let same = |t: Type| (t.clone(), t);
+    let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_));
     match (l, r) {
+        // The reg* types have no comparison operators: `(r)::oid = (1)::oid`.
+        _ if (oid(l) && (oid(r) || r.is_integer())) || (oid(r) && l.is_integer()) => same(Type::Oid),
         _ if l == r => same(text_like(l)),
         _ if l.is_integer() && r.is_integer() => (l.clone(), r.clone()),
         _ if l.is_float() && r.is_float() => (l.clone(), r.clone()),
@@ -198,6 +206,7 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
         ("+" | "-", Type::Date | Type::Timestamp | Type::Timestamptz | Type::Time | Type::TimeTz) => Type::Interval,
         ("||", t) if !matches!(t, Type::Array(_) | Type::Jsonb) => Type::Text,
         ("~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" | "^@", _) => Type::Text,
+        (_, Type::Reg(_)) => Type::Oid,
         (_, t) => t.clone(),
     }
 }
@@ -319,6 +328,7 @@ pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
             // There is no min/max for varchar or name: they go through text.
             let t = match first {
                 Varchar | Name | Char | Unknown => Text,
+                Reg(_) => Oid,
                 ref t => t.clone(),
             };
             (vec![t.clone()], t)

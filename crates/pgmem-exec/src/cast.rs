@@ -1,7 +1,7 @@
 //! Casts and coercion rules (`pg_cast`).
 
 use pgmem_types::datetime::{DATE_INFINITY, DATE_NEG_INFINITY, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY};
-use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code, text, zone};
+use pgmem_types::{Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text, zone};
 
 pub fn date_to_micros(d: i32) -> i64 {
     match d {
@@ -58,6 +58,14 @@ pub fn cast_context(from: &Type, to: &Type) -> Option<CoercionContext> {
         (Char, Varchar | Bpchar) | (Text | Varchar | Bpchar, Char) => Assignment,
         (Char, Int4) | (Int4, Char) => Explicit,
         (Json, Jsonb) | (Jsonb, Json) => Assignment,
+        // Of the reg* types, only two that name the same kind of object convert to each other.
+        (Reg(a), Reg(b)) => match (a, b) {
+            (RegKind::Proc, RegKind::Procedure)
+            | (RegKind::Procedure, RegKind::Proc)
+            | (RegKind::Oper, RegKind::Operator)
+            | (RegKind::Operator, RegKind::Oper) => Implicit,
+            _ => return None,
+        },
         // OIDs: integers and oid convert to the reg* aliases implicitly, and back by
         // assignment; text and varchar name a relation implicitly (`'t'::regclass`).
         (Int2 | Int4 | Int8 | Oid | Reg(_), Oid | Reg(_)) => Implicit,

@@ -38,10 +38,10 @@ pub fn nextval_default(schema: &str, seq: &str) -> ir::Expr {
     ir::Expr::Function(Box::new(nextval_call(schema, seq)))
 }
 
-/// A stored default with its `regclass` constants (`'seq'::regclass`, the sequence argument of
-/// `nextval` / `currval` / `setval`) resolved to schema-qualified names. Postgres resolves them
-/// when the default is stored and keeps the OID; the name written here must keep finding the
-/// same relation whatever the search path is later, and prints per the path in force then.
+/// A stored expression with its `regclass` constants resolved as Postgres does when it stores
+/// one: to the relation's OID (`'16384'::regclass`), which prints as the name it has when read.
+/// The sequence argument of `nextval` / `currval` / `setval` becomes a schema-qualified name
+/// instead, by which the sequence's defaults are found when it is renamed or dropped.
 ///
 /// `column` is the type the default is coerced to: a bare string literal read as a `regclass`
 /// column's value is one of those constants too.
@@ -52,20 +52,35 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, e: &mu
             *s = format!("{}.{}", quote(rel.schema()), quote(rel.name()));
         }
     };
+    let store = |s: &mut String| {
+        if let Some(oid) = crate::reg::const_oids(&Type::Reg(RegKind::Class), s, catalog, "") {
+            *s = oid;
+        }
+    };
     let is_regclass = |ty: &ir::TypeName| ty.array_dims == 0 && ty.name == "regclass";
     if let (Type::Reg(RegKind::Class), ir::Expr::Literal(ir::Literal::String(s))) = (column, &mut *e) {
-        qualify(s);
+        store(s);
     }
     e.walk_mut(&mut |x| match x {
         ir::Expr::Cast { expr, ty } if is_regclass(ty) => {
             if let ir::Expr::Literal(ir::Literal::String(s)) = expr.as_mut() {
-                qualify(s);
+                store(s);
             }
         }
-        ir::Expr::TypedString { ty, value } if is_regclass(ty) => qualify(value),
+        ir::Expr::TypedString { ty, value } if is_regclass(ty) => store(value),
         ir::Expr::Function(f) if matches!(f.name.base(), "nextval" | "currval" | "setval") => {
-            if let Some(ir::Expr::Literal(ir::Literal::String(s))) = f.args.first_mut() {
-                qualify(s);
+            let Some(arg) = f.args.first_mut() else { return };
+            let name = match arg {
+                ir::Expr::Literal(ir::Literal::String(s)) | ir::Expr::TypedString { value: s, .. } => Some(s.clone()),
+                ir::Expr::Cast { expr, ty } if is_regclass(ty) => match expr.as_ref() {
+                    ir::Expr::Literal(ir::Literal::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mut s) = name {
+                qualify(&mut s);
+                *arg = ir::Expr::Literal(ir::Literal::String(s));
             }
         }
         _ => {}
@@ -797,10 +812,12 @@ pub fn add_constraint(
             };
             let name = cname.unwrap_or_else(|| choose_name(catalog, &schema, &used, &tname, &only, "check"));
             taken.push(name.clone());
+            let mut expr = e.clone();
+            qualify_regclass_literals(catalog, &Type::Bool, &mut expr);
             table.constraints.push(Constraint {
                 oid: 0,
                 name,
-                kind: ConstraintKind::Check { expr: e.clone() },
+                kind: ConstraintKind::Check { expr },
                 deferrable: false,
                 initially_deferred: false,
                 validated: !timing.not_valid,
@@ -934,7 +951,9 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     }
     let reloptions = crate::reloptions::create(crate::reloptions::Target::View, &opts)?;
     let check_option = reloptions.iter().any(|o| o.starts_with("check_option="));
-    let def = ViewDef { oid: 0, schema, name, columns, query: (*cv.query).clone(), search_path, check_option, reloptions };
+    let mut query = (*cv.query).clone();
+    let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
+    let def = ViewDef { oid: 0, schema, name, columns, query, constants, search_path, check_option, reloptions };
     if check_option {
         crate::views::check_option_allowed(b.catalog, &def)?;
     }

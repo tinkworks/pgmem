@@ -63,6 +63,49 @@ pub(super) enum SetTree {
     Op { op: ir::SetOperator, all: bool, left: Box<SetTree>, right: Box<SetTree> },
 }
 
+/// `transformSetOperationTree`: a select-list item that is just a string literal takes the type
+/// its column has in the other operands (`SELECT 't'::regclass UNION SELECT 'u'`).
+fn type_literal_columns(tree: &mut SetTree, body: &ir::SetExpr) {
+    fn leaves<'a>(tree: &'a mut SetTree, body: &'a ir::SetExpr, out: &mut Vec<(&'a mut Query, &'a ir::SetExpr)>) {
+        match (tree, body) {
+            (SetTree::Op { left, right, .. }, ir::SetExpr::SetOp { left: l, right: r, .. }) => {
+                leaves(left, l, out);
+                leaves(right, r, out);
+            }
+            (SetTree::Leaf(q), body) => out.push((q, body)),
+            _ => {}
+        }
+    }
+    let is_literal = |body: &ir::SetExpr, i: usize| match body {
+        ir::SetExpr::Select(s) => {
+            s.projection.iter().all(|p| matches!(p, ir::SelectItem::Expr { .. }))
+                && matches!(s.projection.get(i), Some(ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_)), .. }))
+        }
+        _ => false,
+    };
+    let mut all = Vec::new();
+    leaves(tree, body, &mut all);
+    for i in 0..all.first().map_or(0, |(q, _)| q.columns.len()) {
+        let types: Vec<Type> =
+            all.iter().filter(|(_, b)| !is_literal(b, i)).filter_map(|(q, _)| q.columns.get(i).map(|c| c.ty.clone())).collect();
+        if types.is_empty() {
+            continue;
+        }
+        let ty = super::pg::common_type(&types);
+        for (q, _) in all.iter_mut().filter(|(_, b)| is_literal(b, i)) {
+            if let Body::Select(s) = &mut q.body
+                && let Some(Target { expr, .. }) = s.targets.get_mut(i)
+                && let Node::Const { value: Some(v), .. } = expr
+            {
+                *expr = coerce(Node::Const { ty: Type::Unknown, typmod: -1, value: Some(std::mem::take(v)) }, &ty, -1, false);
+                if let Some(c) = q.columns.get_mut(i) {
+                    c.ty = ty.clone();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum DistinctKind {
     None,
@@ -279,7 +322,8 @@ impl Analyzer<'_> {
     }
 
     fn setop_query(&mut self, body: &ir::SetExpr, q: &ir::Query) -> Query {
-        let tree = self.set_tree(body);
+        let mut tree = self.set_tree(body);
+        type_literal_columns(&mut tree, body);
         let mut first = &tree;
         while let SetTree::Op { left, .. } = first {
             first = left;

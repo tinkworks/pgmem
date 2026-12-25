@@ -387,7 +387,10 @@ pub struct ViewDef {
     pub name: String,
     /// Output column names (from the column list or the query's select list).
     pub columns: Vec<String>,
+    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
     pub query: pgmem_ir::Query,
+    /// The user objects those constants name: the view depends on them.
+    pub constants: Vec<Oid>,
     /// The effective search path when the view was created: its names resolve against it,
     /// as Postgres binds a view's relations at creation.
     pub search_path: Vec<String>,
@@ -401,6 +404,8 @@ pub struct ViewDef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatView {
     pub query: pgmem_ir::Query,
+    /// As [`ViewDef::constants`].
+    pub constants: Vec<Oid>,
     pub search_path: Vec<String>,
     pub populated: bool,
 }

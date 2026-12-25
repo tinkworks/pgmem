@@ -216,8 +216,11 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 // Different string types meet at text, their preferred type (citext too).
                 _ if l.is_string() && r.is_string() => Some(Type::Text),
                 (Type::CiText, t) | (t, Type::CiText) if t.is_string() => Some(Type::Text),
-                (Type::Oid | Type::Reg(_), Type::Oid | Type::Reg(_)) => Some(Type::Oid),
-                (Type::Oid | Type::Reg(_), t) | (t, Type::Oid | Type::Reg(_)) if t.is_integer() => Some(Type::Oid),
+                // oid and each reg* type convert to the other implicitly, so the first stays. Two
+                // reg* types do not, unless they name the same kind of object.
+                (Type::Oid, Type::Reg(_)) | (Type::Reg(_), Type::Oid) => Some(l.clone()),
+                (Type::Reg(_), Type::Reg(_)) => can_coerce(l, r, CoercionContext::Implicit).then(|| l.clone()),
+                (o @ (Type::Oid | Type::Reg(_)), t) | (t, o @ (Type::Oid | Type::Reg(_))) if t.is_integer() => Some(o.clone()),
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
                 // A row constructor meets a named composite at the composite.
@@ -227,6 +230,18 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
             }
         }
     }
+}
+
+/// The type the operands of a comparison operator are compared as. A `reg*` type has no
+/// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
+/// (`r = 'name'` fails, `r = 'name'::regclass` does not).
+pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
+    let (lb, rb) = (l.base(), r.base());
+    let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_) | Type::Unknown) || t.is_integer();
+    if (matches!(lb, Type::Reg(_)) || matches!(rb, Type::Reg(_))) && oid(&lb) && oid(&rb) {
+        return Some(Type::Oid);
+    }
+    common_type(l, r)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -496,7 +511,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if matches!(op, "=" | "<>" | "!=") && matches!((l, r), (Xid | Cid, Int4 | Int2) | (Int4 | Int2, Xid | Cid)) {
             return res(func, l.clone(), r.clone(), Bool);
         }
-        if let Some(t) = common_type(l, r)
+        if let Some(t) = comparison_type(l, r)
             && comparable(&t, op)
         {
             let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
