@@ -3,7 +3,7 @@
 //! enclosing level bound inside a subquery, and the outer references of a grouped query's
 //! subqueries, which must read the grouped row.
 
-use crate::plan::{AggCall, CtePlan, Expr, FrameBound, Rel, SortKey, SubqueryKind, WinCall};
+use crate::plan::{AggCall, CtePlan, Expr, FrameBound, Func, Rel, SortKey, SubqueryKind, WinCall};
 use pgmem_types::SqlResult;
 
 /// Called on each node with its subquery nesting depth (0 for the expression itself, 1 inside
@@ -191,14 +191,40 @@ fn subqueries(visit: impl FnOnce(&mut Visit) -> SqlResult<()>) -> (Vec<usize>, b
     let _ = visit(&mut |e, k| {
         match e {
             Expr::Subquery { id, .. } => ids.push(id.0),
-            Expr::Call { func, .. } if k > 0 => {
-                volatile |= func.name == super::expr::USER_FUNCTION || crate::catalog_views::builtin_function_volatile(func.name);
-            }
+            Expr::Call { func, .. } if k > 0 => volatile |= is_volatile(func),
             _ => {}
         }
         Ok(None)
     });
     (ids, volatile)
+}
+
+fn is_volatile(func: &Func) -> bool {
+    func.name == super::expr::USER_FUNCTION || crate::catalog_views::builtin_function_volatile(func.name)
+}
+
+/// Whether `e` calls a volatile function itself, not in a subquery.
+pub(crate) fn calls_volatile(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x, Expr::Call { func, .. } if is_volatile(func)));
+    found
+}
+
+/// Whether `e` can differ between the input rows of its query: it, or a subquery of it, reads
+/// one of their columns, or it calls a volatile function itself. A bare column of an enclosing
+/// query counts too: Postgres treats it as any other column, but not an expression over it.
+pub(crate) fn varies_by_row(e: &Expr) -> bool {
+    let mut found = calls_volatile(e) || matches!(e, Expr::Outer { .. });
+    // The visitor never fails.
+    let _ = rewrite_expr(e.clone(), 0, &mut |x, k| {
+        found |= match x {
+            Expr::Col(_) => k == 0,
+            Expr::Outer { depth, .. } => k > 0 && *depth == k,
+            _ => false,
+        };
+        Ok(None)
+    });
+    found
 }
 
 /// Rebases an aggregate's arguments onto the level `up` levels out, which it belongs to.

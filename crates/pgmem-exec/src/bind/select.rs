@@ -262,14 +262,21 @@ impl Binder<'_> {
         Ok(self.bind_select_locking(s, order_by, &[], None, ctx)?.0)
     }
 
-    /// The GROUP BY keys of a query with these select-list expressions and output columns, and `scope`
-    /// from its FROM.
-    fn bind_group_by(&self, group_by: &[ir::Expr], exprs: &[Expr], columns: &[OutCol], scope: &Scope, sctx: &Ctx) -> SqlResult<Vec<Expr>> {
+    /// The GROUP BY items of a query with these select-list expressions and output columns, and `scope`
+    /// from its FROM: each with the output column it names, by name or number.
+    fn bind_group_by(
+        &self,
+        group_by: &[ir::Expr],
+        exprs: &[Expr],
+        columns: &[OutCol],
+        scope: &Scope,
+        sctx: &Ctx,
+    ) -> SqlResult<Vec<(Expr, Option<usize>)>> {
         let gctx = sctx.with_clause(Clause::GroupBy);
         let mut group = Vec::new();
         for g in group_by {
-            let e = match ordinal(g) {
-                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
+            let (e, output) = match ordinal(g) {
+                Some(n) if n >= 1 && n <= exprs.len() => (exprs[n - 1].clone(), Some(n - 1)),
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
                         SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
@@ -282,9 +289,9 @@ impl Binder<'_> {
                     .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
                     .and_then(|n| columns.iter().position(|c| c.name == n)) =>
                 {
-                    exprs[i].clone()
+                    (exprs[i].clone(), Some(i))
                 }
-                None => self.bind_expr(g, &gctx)?.0,
+                None => (self.bind_expr(g, &gctx)?.0, None),
             };
             // An enclosing query's aggregate is a constant here.
             if contains_agg(&e) && !only_outer_aggs(&e) {
@@ -293,7 +300,7 @@ impl Binder<'_> {
             if contains_window(&e) {
                 return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
             }
-            group.push(e);
+            group.push((e, output));
         }
         Ok(group)
     }
@@ -508,9 +515,17 @@ impl Binder<'_> {
             return Err(lock_misuse(l, "aggregate functions"));
         }
         if grouped {
-            let sets = s.grouping_sets.clone();
-            let pk_groups = if sets.is_some() { Vec::new() } else { functional_dependencies(&group, &level.scope, self.catalog) };
-            let mut grouping = Grouping { group: group.clone(), aggs: all_aggs, scope: &level.scope, pk_tables: pk_groups, sets };
+            let keys = GroupKeys::new(group, &exprs, s.grouping_sets.clone());
+            let pk_tables = if keys.sets.is_some() { Vec::new() } else { functional_dependencies(&keys.exprs, &level.scope, self.catalog) };
+            let mut grouping = Grouping {
+                group: keys.exprs,
+                list: exprs.clone(),
+                own: keys.own,
+                aggs: all_aggs,
+                scope: &level.scope,
+                pk_tables,
+                sets: keys.sets,
+            };
             if level.sublink_aggs.get() {
                 // The arguments of GROUPING() are checked before any ungrouped column.
                 let on = distinct_on.iter().flatten().map(|k| &k.expr);
@@ -518,11 +533,11 @@ impl Binder<'_> {
                     grouping.check_groupings(e)?;
                 }
             }
-            exprs = exprs.into_iter().map(|e| grouping.rewrite(e)).collect::<SqlResult<Vec<_>>>()?;
-            order_keys = order_keys.into_iter().map(|k| k.try_map(|e| grouping.rewrite(e))).collect::<SqlResult<Vec<_>>>()?;
+            exprs = exprs.into_iter().enumerate().map(|(i, e)| grouping.rewrite_output(i, e)).collect::<SqlResult<Vec<_>>>()?;
+            order_keys = order_keys.into_iter().map(|k| k.try_map(|e| grouping.rewrite_item(e))).collect::<SqlResult<Vec<_>>>()?;
             let having = having.map(|h| grouping.rewrite(h)).transpose()?;
             let distinct_rw = distinct_on
-                .map(|d| d.into_iter().map(|k| k.try_map(|e| grouping.rewrite(e))).collect::<SqlResult<Vec<_>>>())
+                .map(|d| d.into_iter().map(|k| k.try_map(|e| grouping.rewrite_item(e))).collect::<SqlResult<Vec<_>>>())
                 .transpose()?;
             rel = Rel::Aggregate {
                 input: Box::new(rel),
@@ -1462,11 +1477,16 @@ fn check_distinct_on(keys: &[SortKey], on: &[Expr], distinct: &ir::Distinct) -> 
 
 /// Makes an `ORDER BY` or `DISTINCT ON` expression that repeats a select-list one, or each
 /// other, that very expression: Postgres computes them once, volatile subqueries included.
+/// One that names no output column is the first equal one.
 fn share_repeats(exprs: &[Expr], order_keys: &mut [OrderKey], distinct_on: Option<&mut [OnKey]>) {
     let mut known: Vec<Expr> = exprs.to_vec();
-    for e in order_keys.iter_mut().map(|k| &mut k.expr).chain(distinct_on.into_iter().flatten().map(|k| &mut k.expr)) {
-        match known.iter().find(|x| *x == e) {
-            Some(x) => *e = x.clone(),
+    let order = order_keys.iter_mut().map(|k| (&mut k.expr, &mut k.output));
+    for (e, output) in order.chain(distinct_on.into_iter().flatten().map(|k| (&mut k.expr, &mut k.output))) {
+        match known.iter().position(|x| x == e) {
+            Some(i) => {
+                *e = known[i].clone();
+                *output = output.or((i < exprs.len()).then_some(i));
+            }
             None => known.push(e.clone()),
         }
     }
@@ -1723,9 +1743,67 @@ const AGG_MARK: usize = usize::MAX / 2;
 /// Likewise the grouping-set index column, read by a subquery's GROUPING().
 const SET_MARK: usize = usize::MAX - 1;
 
+/// The keys of a grouped query. As in Postgres, a GROUP BY item is an entry of the target list:
+/// the output column it names, else the first equal one, else one of its own.
+struct GroupKeys {
+    exprs: Vec<Expr>,
+    /// For each output column, the key that is that column.
+    own: Vec<Option<usize>>,
+    sets: Option<Vec<Vec<usize>>>,
+}
+
+impl GroupKeys {
+    /// `items` are the GROUP BY items with the output column each names, `list` the select list,
+    /// and `sets` holds positions in `items`.
+    fn new(items: Vec<(Expr, Option<usize>)>, list: &[Expr], sets: Option<Vec<Vec<usize>>>) -> Self {
+        let mut keys = GroupKeys { exprs: Vec::new(), own: vec![None; list.len()], sets: None };
+        // Keys that are no output column.
+        let mut unlisted: Vec<usize> = Vec::new();
+        let mut key_of = Vec::with_capacity(items.len());
+        let one_set = sets.as_ref().is_none_or(|s| s.len() == 1);
+        for (e, named) in items {
+            let output = named.or_else(|| list.iter().position(|x| *x == e));
+            let equal = keys.exprs.iter().position(|x| *x == e);
+            let known = match output {
+                Some(i) => keys.own[i],
+                None => unlisted.iter().copied().find(|&k| keys.exprs[k] == e),
+            };
+            // With one grouping set, equal keys are one unless each calls a volatile function.
+            let known = known.or_else(|| equal.filter(|_| one_set && !super::sublink::calls_volatile(&e)));
+            let key = known.unwrap_or_else(|| {
+                // Equal keys share their subqueries, which run once.
+                let e = equal.map_or(e, |k| keys.exprs[k].clone());
+                keys.exprs.push(e);
+                keys.exprs.len() - 1
+            });
+            match output {
+                Some(i) => keys.own[i] = Some(key),
+                None => unlisted.push(key),
+            }
+            key_of.push(key);
+        }
+        keys.sets = sets.map(|sets| {
+            let distinct = |set: Vec<usize>| {
+                let mut out: Vec<usize> = Vec::with_capacity(set.len());
+                for k in set.into_iter().map(|i| key_of[i]) {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+                out
+            };
+            sets.into_iter().map(distinct).collect()
+        });
+        keys
+    }
+}
+
 /// Rewrites grouped-query expressions to reference the Aggregate's output.
 struct Grouping<'s> {
     group: Vec<Expr>,
+    /// The select list as written, and the key that is each of its columns ([`GroupKeys::own`]).
+    list: Vec<Expr>,
+    own: Vec<Option<usize>>,
     aggs: Vec<AggCall>,
     scope: &'s Scope,
     pk_tables: Vec<pgmem_catalog::Oid>,
@@ -1733,8 +1811,40 @@ struct Grouping<'s> {
 }
 
 impl Grouping<'_> {
+    /// Output column `i`, whose expression is `e`: its own key when it is one. (An equal column
+    /// can be another key, which other grouping sets hold.)
+    fn rewrite_output(&mut self, i: usize, e: Expr) -> SqlResult<Expr> {
+        match self.own[i] {
+            Some(k) => Ok(Expr::Col(k)),
+            None => self.rewrite(e),
+        }
+    }
+
+    /// An item of ORDER BY, DISTINCT ON or a window's clauses: the first equal output column or,
+    /// if there is none, the key equal to it.
+    fn rewrite_item(&mut self, e: Expr) -> SqlResult<Expr> {
+        if let Some(i) = self.list.iter().position(|x| *x == e) {
+            return self.rewrite_output(i, e);
+        }
+        match self.equal_key(&e) {
+            Some(k) => Ok(Expr::Col(k)),
+            None => self.rewrite(e),
+        }
+    }
+
+    /// The key equal to `e`: of several, the first in the select list.
+    fn equal_key(&self, e: &Expr) -> Option<usize> {
+        let mut listed = self.own.iter().flatten().copied();
+        listed.find(|&k| self.group[k] == *e).or_else(|| self.group.iter().position(|g| g == e))
+    }
+
     fn rewrite(&mut self, e: Expr) -> SqlResult<Expr> {
-        if let Some(i) = self.group.iter().position(|g| *g == e) {
+        if let Some(i) = self.equal_key(&e) {
+            // What depends on no input row is computed again, so it is not NULL in the grouping
+            // sets without the key. (The key's copy, to share its subqueries.)
+            if self.sets.is_some() && !super::sublink::varies_by_row(&e) {
+                return Ok(self.group[i].clone());
+            }
             return Ok(Expr::Col(i));
         }
         match e {
@@ -1770,9 +1880,9 @@ impl Grouping<'_> {
             }
             Expr::WindowCall(mut w) => {
                 w.args = w.args.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
-                w.partition_by = w.partition_by.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
+                w.partition_by = w.partition_by.into_iter().map(|a| self.rewrite_item(a)).collect::<SqlResult<Vec<_>>>()?;
                 w.order_by =
-                    w.order_by.into_iter().map(|k| Ok(SortKey { expr: self.rewrite(k.expr)?, ..k })).collect::<SqlResult<Vec<_>>>()?;
+                    w.order_by.into_iter().map(|k| Ok(SortKey { expr: self.rewrite_item(k.expr)?, ..k })).collect::<SqlResult<Vec<_>>>()?;
                 if let Some(agg) = w.agg.take() {
                     let mut agg = agg;
                     agg.args = agg.args.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
@@ -1833,7 +1943,7 @@ impl Grouping<'_> {
     /// The group-key position of input column `i`: a GROUP BY key, or a column functionally
     /// dependent on a grouped primary key (carried as an extra key).
     fn key_column(&mut self, i: usize) -> Option<usize> {
-        if let Some(p) = self.group.iter().position(|g| *g == Expr::Col(i)) {
+        if let Some(p) = self.equal_key(&Expr::Col(i)) {
             return Some(p);
         }
         if self.depends_on_key(i) {
@@ -1916,7 +2026,7 @@ impl Grouping<'_> {
             Expr::Row { whole: Some(w), fields, .. } if fields.iter().any(|f| matches!(f, Expr::Outer { depth, .. } if *depth == k)) => {
                 // The row as this query's own expressions write it, which may be a group key.
                 let own = super::sublink::rebase_exprs(vec![e.clone()], k)?;
-                if let Some(p) = self.group.iter().position(|g| own.contains(g)) {
+                if let Some(p) = own.iter().find_map(|e| self.equal_key(e)) {
                     return Ok(Some(Expr::Outer { depth: k, idx: p }));
                 }
                 if self.ungrouped_row(fields, k) {
