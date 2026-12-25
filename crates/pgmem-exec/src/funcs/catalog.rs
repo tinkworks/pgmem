@@ -772,6 +772,24 @@ fn reg_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     resolved(strict(fname, to_reg_fn(kind)), vec![Type::Text], Type::Reg(kind))
 }
 
+/// Collations and encodings.
+fn collation_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
+    use Type::{Bool, Int4, Oid, Text};
+    match name {
+        "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
+        "pg_collation_actual_version" if n == 1 => {
+            resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
+        }
+        "getdatabaseencoding" if n == 0 => {
+            resolved(strict("getdatabaseencoding", |_, _| Ok(Value::Text("UTF8".to_owned()))), vec![], Type::Name)
+        }
+        "pg_char_to_encoding" if n == 1 => {
+            resolved(strict("pg_char_to_encoding", |a, _| Ok(Value::Int4(encoding_number(text_arg(&a[0]))))), vec![Type::Name], Int4)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Int4, Oid, Text};
     let n = args.len();
@@ -780,6 +798,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         return Ok(Some(r));
     }
     if let Some(r) = reg_function(name, n)? {
+        return Ok(Some(r));
+    }
+    if let Some(r) = collation_function(name, n)? {
         return Ok(Some(r));
     }
     match name {
@@ -814,10 +835,6 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_table_is_visible" | "row_security_active" if n == 1 => table_or_rls_fn(name),
         "acldefault" | "makeaclitem" | "aclcontains" | "pg_get_acl" => crate::acl::function(name, n),
         "pg_type_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", type_is_visible), vec![Oid], Bool),
-        "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
-        "pg_collation_actual_version" if n == 1 => {
-            resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
-        }
         "pg_function_is_visible" if n == 1 => resolved(strict("pg_function_is_visible", function_is_visible), vec![Oid], Bool),
         _ if privilege_arity(name, n) => privilege_function(name, args),
         "has_table_privilege"
@@ -838,12 +855,6 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("pg_relation_size", relation_size_fn), vec![Type::Reg(RegKind::Class)], Type::Int8)
         }
         "pg_is_in_recovery" if n == 0 => resolved(lenient("pg_is_in_recovery", always_false), vec![], Bool),
-        "getdatabaseencoding" if n == 0 => {
-            resolved(strict("getdatabaseencoding", |_, _| Ok(Value::Text("UTF8".to_owned()))), vec![], Type::Name)
-        }
-        "pg_char_to_encoding" if n == 1 => {
-            resolved(strict("pg_char_to_encoding", |a, _| Ok(Value::Int4(encoding_number(text_arg(&a[0]))))), vec![Type::Name], Int4)
-        }
         "pg_encoding_to_char" if n == 1 => resolved(
             strict("pg_encoding_to_char", |a, _| Ok(Value::Text(if a[0].as_i64() == Some(6) { "UTF8" } else { "" }.to_owned()))),
             vec![Int4],
