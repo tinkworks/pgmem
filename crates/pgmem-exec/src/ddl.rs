@@ -4,12 +4,13 @@ use crate::bind::ddl::{AlterOutcome, CreateTablePlan, Validation};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::cast_value_ctx;
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
+use crate::row_checks::RowChecks;
 use crate::rowtype_deps::FieldChange;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ConstraintKind, QualName, Relation, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, QualName, Relation, TableDef};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::Txn;
-use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, text};
+use pgmem_types::{GroupKey, SqlError, SqlResult, Type, Value, code, text};
 use std::sync::Arc;
 
 /// `pg_type`'s OID, the `classoid` of comments on types.
@@ -185,7 +186,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateTable(ct) if ct.as_query.is_some() => crate::ddl_views::create_table_as(ct, txn, binder, env, state),
         Statement::CreateTable(ct) if ct.options.partition_of.is_some() => crate::partition::create_partition(ct, txn, binder, env, state),
         Statement::CreateTable(ct) => {
-            let Some(CreateTablePlan { mut table, sequences, comments, inherit }) = bind::bind_create_table(binder, ct, state, true)?
+            let Some(CreateTablePlan { mut table, sequences, comments, statistics, inherit }) =
+                bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
                 return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
@@ -210,6 +212,9 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
             cat.create_table(table)?;
             cat.set_partition_key(oid, key);
             crate::inherit::apply_plan(cat, oid, inherit);
+            for (def, comment) in &statistics {
+                crate::statistics::clone_onto(def, comment.as_deref(), oid, txn, binder, env)?;
+            }
             txn.created_table(oid);
             Ok(QueryResult { tag: "CREATE TABLE".into(), ..Default::default() })
         }
@@ -282,30 +287,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateIndex(ci) => crate::partition_index::create_index(ci, txn, binder, env, state),
         Statement::Reindex(r) => crate::reindex::reindex(r, txn, env, state),
         Statement::AttachIndexPartition { index, partition } => crate::partition_index::attach_index(index, partition, txn),
-        Statement::AlterTable(at) => {
-            let name = at.name.base().to_owned();
-            let current = match txn.catalog().lookup_relation(&at.name)? {
-                Some(Relation::Table(t)) => t.qualified(),
-                Some(r) => {
-                    return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a table (it is a {})", r.kind_name())));
-                }
-                None if at.if_exists => return Ok(notice("ALTER TABLE", format!("relation \"{name}\" does not exist, skipping"))),
-                None => return Err(SqlError::undefined_table(&at.name.to_string())),
-            };
-            let mut current = current;
-            let mut notices = Vec::new();
-            for action in &at.actions {
-                // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
-                let owned =
-                    matches!(action, ir::AlterTableAction::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
-                let table = current.clone();
-                current = crate::inherit::alter(txn, &current, action, at.only, env, state)?;
-                if let (Some(owned), ir::AlterTableAction::DropColumn { name, cascade, .. }) = (owned, action) {
-                    crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, &mut notices)?;
-                }
-            }
-            Ok(QueryResult { tag: "ALTER TABLE".into(), notices, ..Default::default() })
-        }
+        Statement::AlterTable(at) => crate::alter_table::alter_table(at, txn, env, state),
+        Statement::Cluster { table, index } => crate::cluster::cluster(table, index.as_deref(), txn, env),
         Statement::CreateType(ct) => crate::typeddl::create_type(ct, txn, binder),
         Statement::CreateDomain(cd) => crate::typeddl::create_domain(cd, txn, binder),
         Statement::AlterType(at) => crate::typeddl::alter_type(at, txn, binder, env, state),
@@ -421,10 +404,9 @@ pub(crate) fn alter_table_action(
         }
         _ => {}
     }
-    let has_rows = !txn.scan(table.oid).is_empty();
     let snapshot = txn.catalog().clone();
     let b = Binder::new(&snapshot, &[]);
-    match bind::bind_alter_table(&b, &table, action, has_rows, state)? {
+    match bind::bind_alter_table(&b, &table, action, state)? {
         AlterOutcome::Nothing => Ok(current.clone()),
         AlterOutcome::Replace { def, rename_from, sequences, validate } => {
             if retype {
@@ -446,7 +428,7 @@ pub(crate) fn alter_table_action(
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
                 crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
-            apply_validation(txn, &table, &def, validate, &snapshot, env, state)?;
+            let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
                 crate::rls::rename_table(txn.catalog_mut(), def.oid, &old.name, &def.name);
@@ -479,6 +461,7 @@ pub(crate) fn alter_table_action(
             }
             let table_rename = rename_from.as_ref().map(|old| (old.clone(), def.name.clone()));
             txn.catalog_mut().replace_table(rename_from.as_ref().unwrap_or(current), def);
+            checks.finish(txn, env, state)?;
             if let Some((old, new_name)) = table_rename {
                 crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, &new_name);
             }
@@ -697,7 +680,26 @@ fn scan_index_keys(
     Ok(())
 }
 
-fn apply_validation(
+/// Whether PostgreSQL rewrites the table for a converted or added column (`slot` of `old`, now
+/// `column`): not for a stable default, a virtual column, or a longer or unlimited string type.
+fn rewrites_table(catalog: &Catalog, old: &TableDef, column: &ColumnDef, slot: usize, using: bool) -> bool {
+    if column.generated.is_some() {
+        return column.generated_kind == ir::GeneratedKind::Stored;
+    }
+    let Some(before) = old.columns.get(slot) else {
+        return column.default.as_ref().is_some_and(|d| bind::ddl::expr_is_volatile(catalog, d));
+    };
+    let string = |t: &Type| matches!(t, Type::Text | Type::Varchar);
+    let relabels = before.ty == column.ty || (string(&before.ty) && string(&column.ty));
+    let widens = column.typmod == -1
+        || column.typmod == before.typmod
+        || (before.ty == Type::Varchar && column.ty == Type::Varchar && before.typmod != -1 && before.typmod < column.typmod);
+    using || !relabels || !widens
+}
+
+/// Converts the column an action rewrites and queues its checks on existing rows. Outside ALTER
+/// TABLE (a new partition's constraints) there is no queue: they are returned, to run at once.
+fn queue_checks(
     txn: &mut Txn,
     old: &TableDef,
     def: &TableDef,
@@ -705,41 +707,44 @@ fn apply_validation(
     snapshot: &Catalog,
     env: &SessionEnv,
     state: &StatementState,
+) -> SqlResult<RowChecks> {
+    let queue = state.row_checks.borrow_mut().take();
+    let deferred = queue.is_some();
+    let mut checks = queue.unwrap_or_default();
+    let adds_column = def.columns.len() > old.columns.len();
+    apply_validation(txn, old, def, validate, &mut checks, snapshot, env, state)?;
+    if adds_column {
+        for con in def.constraints.iter().filter(|c| !old.has_constraint(&c.name)) {
+            checks.constraint(def, &con.name)?;
+        }
+    }
+    if deferred {
+        *state.row_checks.borrow_mut() = Some(checks);
+        return Ok(RowChecks::default());
+    }
+    Ok(checks)
+}
+
+/// Converts the column an ALTER TABLE action rewrites; the checks on existing rows are queued in
+/// `checks`.
+#[allow(clippy::too_many_arguments)]
+fn apply_validation(
+    txn: &mut Txn,
+    old: &TableDef,
+    def: &TableDef,
+    validate: Validation,
+    checks: &mut RowChecks,
+    snapshot: &Catalog,
+    env: &SessionEnv,
+    state: &StatementState,
 ) -> SqlResult<()> {
     match validate {
         Validation::None => Ok(()),
         Validation::NotNull(slot) => {
-            if def.columns[slot].generated.is_some() && def.columns[slot].generated_kind == pgmem_ir::GeneratedKind::Virtual {
-                let mut cat = snapshot.clone();
-                cat.replace_table(&def.qualified(), def.clone());
-                let b = Binder::new(&cat, &[]);
-                let rules_def = Arc::new(def.clone());
-                let rules = b.bind_row_rules(&rules_def)?;
-                if let Some(g) = &rules.generated[slot] {
-                    let ctx = EvalCtx::new(txn, &[], env, state);
-                    for (_, mut row) in padded_rows(txn, def) {
-                        while row.len() < def.columns.len() {
-                            row.push(Value::Null);
-                        }
-                        if eval(g, &row, &ctx)?.is_null() {
-                            return Err(SqlError::new(
-                                code::NOT_NULL_VIOLATION,
-                                format!("column \"{}\" of relation \"{}\" contains null values", def.columns[slot].name, def.name),
-                            ));
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            if padded_rows(txn, def).iter().any(|(_, r)| r[slot].is_null()) {
-                return Err(SqlError::new(
-                    code::NOT_NULL_VIOLATION,
-                    format!("column \"{}\" of relation \"{}\" contains null values", def.columns[slot].name, def.name),
-                ));
-            }
+            checks.not_null(def.oid, slot);
             Ok(())
         }
-        Validation::Constraint(name) => validate_constraint(txn, def, &name, snapshot, env, state),
+        Validation::Constraint(name) => checks.constraint(def, &name),
         Validation::ConvertColumn { slot, using } => {
             let column = def.columns[slot].clone();
             // Compute new values with an immutable view, then rewrite.
@@ -747,6 +752,12 @@ fn apply_validation(
             catalog.replace_table(&old.qualified(), old.clone());
             let b = Binder::new(&catalog, &[]);
             let new_slot = slot >= old.columns.len();
+            if column.not_null && column.not_null_validated {
+                checks.not_null(def.oid, slot);
+            }
+            if rewrites_table(snapshot, old, &column, slot, using.is_some()) {
+                checks.rewritten(def.oid);
+            }
             let (using_expr, default_expr, generated_expr) = {
                 let level = Level::new(bind::dml::physical_scope(old, &old.name));
                 let ctx = Ctx::new(&level);
@@ -802,12 +813,6 @@ fn apply_validation(
                             }
                         })?
                     };
-                    if column.not_null && v.is_null() {
-                        return Err(SqlError::new(
-                            code::NOT_NULL_VIOLATION,
-                            format!("column \"{}\" of relation \"{}\" contains null values", column.name, def.name),
-                        ));
-                    }
                     if let Some(check) = &domain_check {
                         eval(check, std::slice::from_ref(&v), &ctx)?;
                     }
@@ -1576,75 +1581,6 @@ fn retarget_nextval(def: &mut TableDef, seq: &QualName, schema: &str) {
 
 #[allow(dead_code)]
 fn unused(_: Scope) {}
-
-/// Checks every row of `def` against its constraint `name` (ALTER TABLE ADD / VALIDATE
-/// CONSTRAINT).
-pub(crate) fn validate_constraint(
-    txn: &mut Txn,
-    def: &TableDef,
-    name: &str,
-    snapshot: &Catalog,
-    env: &SessionEnv,
-    state: &StatementState,
-) -> SqlResult<()> {
-    let con = def.constraints.iter().find(|c| c.name == name).cloned().ok_or_else(|| SqlError::internal("constraint vanished"))?;
-    match &con.kind {
-        ConstraintKind::Check { expr } => {
-            let mut catalog = snapshot.clone();
-            catalog.replace_table(&def.qualified(), def.clone());
-            let b = Binder::new(&catalog, &[]);
-            let level = Level::new(bind::dml::physical_scope(def, &def.name));
-            let pred = b.bind_predicate(expr, "CHECK", &Ctx::new(&level))?;
-            let ctx = EvalCtx::new(txn, &[], env, state);
-            for (_, row) in padded_rows(txn, def) {
-                if matches!(eval(&pred, &row, &ctx)?, Value::Bool(false)) {
-                    return Err(SqlError::new(
-                        code::CHECK_VIOLATION,
-                        format!("check constraint \"{name}\" of relation \"{}\" is violated by some row", def.name),
-                    ));
-                }
-            }
-            Ok(())
-        }
-        ConstraintKind::PrimaryKey { columns } | ConstraintKind::Unique { columns, .. } => {
-            if matches!(con.kind, ConstraintKind::PrimaryKey { .. }) {
-                for (_, row) in padded_rows(txn, def) {
-                    if let Some(c) = columns.iter().find(|c| row[**c].is_null()) {
-                        return Err(SqlError::new(
-                            code::NOT_NULL_VIOLATION,
-                            format!("column \"{}\" of relation \"{}\" contains null values", def.columns[*c].name, def.name),
-                        ));
-                    }
-                }
-            }
-            validate_unique(txn, def, name, env, state)
-        }
-        ConstraintKind::Exclude { temporal, .. } => {
-            if *temporal == Some(true) {
-                for (_, row) in padded_rows(txn, def) {
-                    if let Some(c) = def.indexes.iter().find(|i| i.name == name).and_then(|i| i.columns.iter().find(|c| row[**c].is_null()))
-                    {
-                        return Err(SqlError::new(
-                            code::NOT_NULL_VIOLATION,
-                            format!("column \"{}\" of relation \"{}\" contains null values", def.columns[*c].name, def.name),
-                        ));
-                    }
-                }
-            }
-            let mut catalog = snapshot.clone();
-            catalog.replace_table(&def.qualified(), def.clone());
-            let b = Binder::new(&catalog, &[]);
-            let rules = b.bind_row_rules(&Arc::new(def.clone()))?;
-            let rows = padded_rows(txn, def);
-            let ctx = EvalCtx::new(txn, &[], env, state);
-            crate::dml::validate_exclusion(&rules, name, &rows, &ctx)
-        }
-        ConstraintKind::ForeignKey { .. } => match fk_orphan(txn, def, &con)? {
-            Some((_, violation)) => Err(violation),
-            None => Ok(()),
-        },
-    }
-}
 
 /// The first row of `def` that references no parent row by foreign key `con`, with its error.
 /// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited

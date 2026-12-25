@@ -207,7 +207,13 @@ pub enum Statement {
     Explain(Box<Explain>),
     /// `REINDEX [(options)] {INDEX | TABLE | SCHEMA | DATABASE | SYSTEM} [CONCURRENTLY] [name]`.
     Reindex(Box<Reindex>),
-    /// `VACUUM` / `ANALYZE` / `CLUSTER` naming tables (checked to exist).
+    /// `CLUSTER table [USING index]`.
+    Cluster {
+        table: ObjectName,
+        /// None: the index the table was last clustered on.
+        index: Option<String>,
+    },
+    /// `VACUUM` / `ANALYZE` naming tables (checked to exist), and `CLUSTER` without one.
     /// `in_block_ok` is false for the commands that refuse to run inside a transaction block.
     Maintenance {
         tag: String,
@@ -1270,6 +1276,7 @@ pub struct LikeClause {
     pub comments: bool,
     pub storage: bool,
     pub compression: bool,
+    pub statistics: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1753,11 +1760,22 @@ pub struct SequenceOptions {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlterTable {
+    /// The kind of relation the statement names: `ALTER {TABLE | INDEX | VIEW |
+    /// MATERIALIZED VIEW}` share these actions.
+    pub object: ObjectType,
     pub name: ObjectName,
     pub if_exists: bool,
     /// `ALTER TABLE ONLY t`: the actions do not recurse to inheritance children.
     pub only: bool,
     pub actions: Vec<AlterTableAction>,
+}
+
+/// The column of `ALTER COLUMN ... SET STATISTICS`: only an index's may be given by number.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatisticsColumn {
+    Name(String),
+    /// 1 to 32767.
+    Number(i16),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1873,9 +1891,9 @@ pub enum AlterTableAction {
         name: String,
         timing: ConstraintTiming,
     },
-    /// `ALTER COLUMN c SET STATISTICS n`.
+    /// `ALTER COLUMN {c | number} SET STATISTICS {n | DEFAULT}` (-1 is the default).
     SetStatistics {
-        column: String,
+        column: StatisticsColumn,
         target: i64,
     },
     /// `ALTER COLUMN c SET STORAGE {PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT}` (the name

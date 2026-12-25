@@ -4,9 +4,11 @@
 
 pub mod acl;
 mod agg;
+mod alter_table;
 pub mod bind;
 pub mod cast;
 pub mod catalog_views;
+mod cluster;
 pub mod copy;
 pub mod ddl;
 mod ddl_attrs;
@@ -44,6 +46,7 @@ mod reindex;
 mod reloptions;
 pub mod rls;
 pub mod roles;
+mod row_checks;
 mod rowtype_deps;
 pub mod run;
 pub mod sequences;

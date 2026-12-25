@@ -780,6 +780,9 @@ impl Session {
             {
                 Some(Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{command} cannot run inside a transaction block"))))
             }
+            Statement::Cluster { table, index } if self.in_block() && self.cluster_refused_in_block(table, index.as_deref()) => {
+                Some(Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, "CLUSTER cannot run inside a transaction block")))
+            }
             Statement::Lock { tables, mode, nowait } => Some(self.lock_tables(tables, *mode, *nowait)),
             Statement::SetConstraints { names, deferred } => Some(self.set_constraints(names, *deferred)),
             Statement::Discard(k) if *k != ir::DiscardKind::Temp && *k != ir::DiscardKind::All => Some(self.discard(*k)),
@@ -1814,7 +1817,7 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
         Statement::DropStatistics { .. } => "DROP STATISTICS",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
-        Statement::AlterTable(_) => "ALTER TABLE",
+        Statement::AlterTable(at) => crate::reloptions::alter_tag(at.object),
         Statement::CreateType(_) => "CREATE TYPE",
         Statement::CreateDomain(_) => "CREATE DOMAIN",
         Statement::AlterType(_) => "ALTER TYPE",

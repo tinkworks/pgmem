@@ -407,6 +407,16 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             }
             Ok(())
         }
+        Statement::Cluster { table, .. } => {
+            let Some(rel) = ck.relation(table)? else { return Ok(()) };
+            if !matches!(rel, Relation::Table(_)) {
+                return Err(crate::cluster::not_a_table(&rel));
+            }
+            if !has_privilege(catalog, env, &ck.role, &GrantObject::Relation(rel.oid()), 'm') {
+                return Err(denied(relation_kind(&rel), rel.name()));
+            }
+            Ok(())
+        }
         Statement::AlterType(at) => ck.require_type(&at.name).map(drop),
         Statement::AlterDomain(ad) => ck.require_type(&ad.name).map(drop),
         Statement::AlterSchema { name, rename_to, .. } => {
@@ -611,7 +621,7 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
                     // on the parent before checking ownership of the children it recurses into.
                     let b = crate::bind::Binder::new(ck.catalog, &[]);
                     let state = crate::eval::StatementState::default();
-                    crate::bind::bind_alter_table(&b, table, action, false, &state)?;
+                    crate::bind::bind_alter_table(&b, table, action, &state)?;
                 }
                 check_owned_children(ck, table.oid, action)?;
             }
