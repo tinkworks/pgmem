@@ -1201,6 +1201,35 @@ pub(crate) fn drop_owned(
     let roles: Vec<String> = roles.iter().map(|r| resolve_role(&catalog, env, r)).collect::<SqlResult<_>>()?;
     for r in &roles {
         refuse_pinned(&catalog, r, "drop")?;
+    }
+    let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
+    // What the owned relations take along, everything the statement drops itself aside.
+    let mut relations: Vec<Relation> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter_map(|o| catalog.relation_by_oid(o)).collect();
+    relations.sort_by_key(Relation::oid);
+    let mut dropping: Vec<pgmem_catalog::QualName> = schemas.iter().flat_map(|s| crate::ddl::schema_names(&catalog, s)).collect();
+    dropping.extend(relations.iter().map(|r| pgmem_catalog::QualName::new(r.schema(), r.name())));
+    dropping.extend(
+        roles
+            .iter()
+            .flat_map(|r| catalog.owned_by(r))
+            .filter_map(|o| catalog.type_by_oid(o).filter(|t| t.oid == o))
+            .map(|t| pgmem_catalog::QualName::new(&t.schema, &t.name)),
+    );
+    // What to report, by the OID of the owned object it depends on; what depends on several
+    // goes with the last.
+    let mut blockers: Vec<(Oid, Vec<String>)> = Vec::new();
+    let mut cascaded: Vec<(Oid, Vec<String>)> = Vec::new();
+    let mut seen = Vec::new();
+    for oid in relations.iter().rev().map(Relation::oid) {
+        if cascade {
+            let mut lines = Vec::new();
+            crate::readers::drop_users(txn, oid, &dropping, &mut lines, env, state)?;
+            cascaded.push((oid, lines));
+        } else {
+            blockers.push((oid, crate::readers::more_user_lines(&catalog, oid, &dropping, &mut seen)));
+        }
+    }
+    for r in &roles {
         let cat = txn.catalog_mut();
         cat.revoke_all_from(r);
         drop_default_parameter_acls(cat);
@@ -1229,42 +1258,36 @@ pub(crate) fn drop_owned(
     }
     // Types and schemas go together: one that another owned object uses is no obstacle.
     let types: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.types().any(|t| t.oid == *o)).collect();
-    let schemas: Vec<&str> = catalog.schemas().filter(|s| roles.contains(&s.owner)).map(|s| s.name.as_str()).collect();
-    let mut blockers = Vec::new();
-    let mut cascaded = Vec::new();
+    let first_type = types.iter().min().copied().unwrap_or_default();
     if !cascade {
-        blockers = crate::typeddl::outside_dependents(txn.catalog(), &types);
+        blockers.push((first_type, crate::typeddl::outside_dependents(txn.catalog(), &types)));
     }
-    if blockers.is_empty() {
-        crate::typeddl::drop_together(txn, types.clone(), &mut cascaded, env, state)?;
+    if blockers.iter().all(|(_, lines)| lines.is_empty()) {
+        let mut lines = Vec::new();
+        crate::typeddl::drop_together(txn, types.clone(), &mut lines, env, state)?;
+        cascaded.push((first_type, lines));
         for schema in &schemas {
-            let members = crate::ddl::schema_members(txn.catalog(), schema);
-            let policies = crate::ddl::policies_using(txn.catalog(), schema, &members);
-            for (i, (_, m)) in members.into_iter().enumerate() {
-                let users = policies.iter().filter(|(n, _)| *n == i).map(|(_, p)| crate::rls::describe(txn.catalog(), p));
-                if cascade {
-                    cascaded.push(m);
-                    cascaded.extend(users);
-                } else {
-                    blockers.push(format!("{m} depends on schema {schema}"));
-                    blockers.extend(users.map(|p| format!("{p} depends on {m}")));
-                }
-            }
+            let oid = catalog.schema(schema).map_or(0, |s| s.oid);
             if cascade {
-                for (_, p) in &policies {
-                    txn.catalog_mut().drop_policy(p.oid);
-                }
-                crate::ddl::drop_schema_contents(txn, schema);
+                cascaded.push((oid, crate::ddl::drop_schema_cascade(txn, schema, &dropping, env, state)?));
+            } else {
+                blockers.push((oid, crate::ddl::schema_lines(txn.catalog(), schema, &dropping)));
             }
             txn.catalog_mut().drop_schema(schema);
         }
     }
+    let in_order = |mut groups: Vec<(Oid, Vec<String>)>| -> Vec<String> {
+        groups.sort_by_key(|(oid, _)| *oid);
+        groups.into_iter().flat_map(|(_, lines)| lines).collect()
+    };
+    let (blockers, cascaded) = (in_order(blockers), in_order(cascaded));
     if !blockers.is_empty() {
         // The error names the object only when there is no other to drop.
         let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
             + schemas.len()
             + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
         let (what, name) = match (types.first(), schemas.first()) {
+            _ if let Some(r) = relations.first() => (r.kind_name(), r.name().to_owned()),
             (Some(t), _) => ("type", pgmem_types::Type::from_oid(*t).map(|t| t.name()).unwrap_or_default()),
             (None, s) => ("schema", s.copied().unwrap_or_default().to_owned()),
         };

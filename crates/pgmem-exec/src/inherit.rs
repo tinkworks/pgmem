@@ -153,7 +153,7 @@ fn add_parent_column(
 ) -> SqlResult<()> {
     let inheritable_nn = pc.not_null && !pc.not_null_no_inherit;
     let Some(e) = inh.iter_mut().find(|e| e.col.name == pc.name) else {
-        let mut col = pc.clone();
+        let mut col = ColumnDef { ndims: 0, ..pc.clone() };
         if col.identity.take().is_some() {
             col.default = None;
         }
@@ -614,34 +614,6 @@ pub(crate) fn exec_delete(
     })?;
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::After, None, env, state)?;
     Ok(crate::partition::combine(results, "DELETE", columns))
-}
-
-// ---------------------------------------------------------------------------------------------
-// DROP TABLE
-
-/// The tables that must go with `table` (its inheritance descendants), each with the parent it
-/// depends on, for DROP's dependency report.
-pub(crate) fn dependents(catalog: &Catalog, table: &TableDef) -> Vec<(Arc<TableDef>, String)> {
-    let mut seen = vec![table.oid];
-    let mut out: Vec<(Arc<TableDef>, String)> = Vec::new();
-    let mut i = 0;
-    let mut queue = vec![table.oid];
-    while i < queue.len() {
-        let parent = queue[i];
-        let pname = catalog.table_by_oid(parent).map(|t| t.name.clone()).unwrap_or_default();
-        for c in catalog.inherit_children(parent) {
-            if seen.contains(&c) {
-                continue;
-            }
-            seen.push(c);
-            queue.push(c);
-            if let Some(t) = catalog.table_by_oid(c) {
-                out.push((Arc::clone(t), pname.clone()));
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -445,30 +445,6 @@ pub(crate) fn describe(catalog: &Catalog, p: &PolicyDef) -> String {
     format!("policy {} on table {table}", p.name)
 }
 
-/// DROP of relation `oid` (named `what` `name`): the policies reading it block the drop, or
-/// go with it under CASCADE.
-pub(crate) fn drop_dependents(txn: &mut Txn, oid: Oid, what: &str, name: &str, cascade: bool, notices: &mut Vec<Notice>) -> SqlResult<()> {
-    let policies = txn.catalog().policies_reading(oid);
-    if policies.is_empty() {
-        return Ok(());
-    }
-    if !cascade {
-        let lines: Vec<String> = policies.iter().map(|p| format!("{} depends on {what} {name}", describe(txn.catalog(), p))).collect();
-        return Err(SqlError::new(
-            code::DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop {what} {name} because other objects depend on it"),
-        )
-        .with_detail(lines.join("\n"))
-        .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
-    }
-    for p in policies {
-        let message = format!("drop cascades to {}", describe(txn.catalog(), &p));
-        notices.push(Notice { severity: "NOTICE", code: "00000", message });
-        txn.catalog_mut().drop_policy(p.oid);
-    }
-    Ok(())
-}
-
 /// The policies reading `column` of `table`, theirs or another table's (what ALTER TABLE DROP
 /// COLUMN takes along).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<PolicyDef>> {

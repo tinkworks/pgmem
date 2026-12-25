@@ -44,6 +44,7 @@ mod policy_refs;
 pub mod portal;
 mod privilege_uses;
 mod rangeddl;
+mod readers;
 pub mod reg;
 mod reindex;
 mod reloptions;

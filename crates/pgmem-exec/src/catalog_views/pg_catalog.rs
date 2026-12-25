@@ -165,20 +165,20 @@ pub static DEFS: &[Def] = &[
     def!("pg_trigger", 2620, 'r', PG_TRIGGER, super::routines::pg_trigger),
     def!("pg_range", 3541, 'r', PG_RANGE, pg_range),
     def!("pg_sequence", 2224, 'r', PG_SEQUENCE, pg_sequence),
-    def!("pg_roles", 12_001, 'v', PG_ROLES, pg_roles),
-    def!("pg_user", 12_002, 'v', PG_USER, pg_user),
-    def!("pg_tables", 12_003, 'v', PG_TABLES, pg_tables),
-    def!("pg_views", 12_004, 'v', PG_VIEWS, pg_views),
-    def!("pg_matviews", 12_005, 'v', PG_MATVIEWS, pg_matviews),
-    def!("pg_indexes", 12_006, 'v', PG_INDEXES, pg_indexes),
-    live!("pg_sequences", 12_007, 'v', PG_SEQUENCES, pg_sequences),
-    live!("pg_settings", 12_008, 'v', PG_SETTINGS, pg_settings),
-    def!("pg_available_extensions", 12_009, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
-    live!("pg_prepared_statements", 12_010, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
-    live!("pg_cursors", 12_011, 'v', PG_CURSORS, pg_cursors),
-    live!("pg_locks", 12_012, 'v', PG_LOCKS, pg_locks),
-    live!("pg_stat_activity", 12_013, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
-    def!("pg_policies", 12_014, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
+    def!("pg_roles", 12_000, 'v', PG_ROLES, pg_roles),
+    def!("pg_user", 12_014, 'v', PG_USER, pg_user),
+    def!("pg_tables", 12_033, 'v', PG_TABLES, pg_tables),
+    def!("pg_views", 12_028, 'v', PG_VIEWS, pg_views),
+    def!("pg_matviews", 12_038, 'v', PG_MATVIEWS, pg_matviews),
+    def!("pg_indexes", 12_043, 'v', PG_INDEXES, pg_indexes),
+    live!("pg_sequences", 12_048, 'v', PG_SEQUENCES, pg_sequences),
+    live!("pg_settings", 12_104, 'v', PG_SETTINGS, pg_settings),
+    def!("pg_available_extensions", 12_081, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
+    live!("pg_prepared_statements", 12_095, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
+    live!("pg_cursors", 12_077, 'v', PG_CURSORS, pg_cursors),
+    live!("pg_locks", 12_073, 'v', PG_LOCKS, pg_locks),
+    live!("pg_stat_activity", 12_226, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    def!("pg_policies", 12_018, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
 
 fn pg_inherits(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -637,7 +637,10 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     for d in super::defs().filter(|d| want(d.oid)) {
         let ns = if d.schema == "pg_catalog" { PG_CATALOG_NAMESPACE_OID } else { INFORMATION_SCHEMA_NAMESPACE_OID };
         let natts = Spec::parse(d.spec).columns().len();
-        let extra = if d.kind == 'r' { vec![("relam", oid(2)), ("relfilenode", oid(d.oid))] } else { vec![] };
+        let mut extra = vec![("reltype", oid(super::rowtypes::row_type_of(d)))];
+        if d.kind == 'r' {
+            extra.extend([("relam", oid(2)), ("relfilenode", oid(d.oid))]);
+        }
         rows.push(class_row(&s, d.oid, d.name, ns, d.kind, natts, extra));
     }
     // Owners other than the session user.
@@ -687,7 +690,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) 
         ("attlen", Value::Int2(len)),
         ("attnum", int2(a.attnum)),
         ("atttypmod", Value::Int4(a.typmod)),
-        ("attndims", int2(usize::from(matches!(a.ty, Type::Array(_))))),
+        ("attndims", Value::Int2(a.ndims)),
         ("attbyval", boolean(byval)),
         ("attalign", ch(align)),
         ("attstorage", ch(column.and_then(|c| c.storage).unwrap_or(storage))),
@@ -771,6 +774,7 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     name: f.name.clone(),
                     ty: f.ty.clone(),
                     typmod: f.typmod,
+                    ndims: f.ndims,
                     not_null: false,
                     dropped: false,
                     column: None,
@@ -825,15 +829,19 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         })
         .collect();
     // Every table and view has a composite row type of the same name.
-    let rels: Vec<(u32, &str, &str)> = m
+    let user = m
         .tables()
         .into_iter()
         .map(|t| (t.oid, t.name.as_str(), t.schema.as_str()))
         .chain(m.views().into_iter().map(|v| (v.oid, v.name.as_str(), v.schema.as_str())))
-        .collect();
-    for (relid, relname, schema) in rels {
+        .map(|(o, name, schema)| (o, name, schema, rowtype_oid(o), super::model::rowtype_array_oid(o), m.catalog.array_type_name(o, name)));
+    let system = super::system_row_types().iter().map(|t| {
+        let relid = if let pgmem_types::usertype::UserKind::Composite { relid, .. } = &t.kind { *relid } else { 0 };
+        (relid, t.name.as_str(), t.schema.as_str(), t.oid, t.array_oid, pgmem_catalog::default_array_name(&t.name))
+    });
+    for (relid, relname, schema, row_type, array_type, array_name) in system.chain(user) {
         rows.push(s.row(vec![
-            ("oid", oid(rowtype_oid(relid))),
+            ("oid", oid(row_type)),
             ("typname", name(relname)),
             ("typnamespace", oid(m.namespace(schema))),
             ("typlen", Value::Int2(-1)),
@@ -842,7 +850,7 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ("typcategory", ch('C')),
             ("typdelim", ch(',')),
             ("typrelid", oid(relid)),
-            ("typarray", oid(super::model::rowtype_array_oid(relid))),
+            ("typarray", oid(array_type)),
             ("typinput", regproc("record_in")),
             ("typoutput", regproc("record_out")),
             ("typreceive", regproc("record_recv")),
@@ -856,14 +864,14 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         ]));
         // ... and its array type.
         rows.push(s.row(vec![
-            ("oid", oid(super::model::rowtype_array_oid(relid))),
-            ("typname", name(&m.catalog.array_type_name(relid, relname))),
+            ("oid", oid(array_type)),
+            ("typname", name(&array_name)),
             ("typnamespace", oid(m.namespace(schema))),
             ("typlen", Value::Int2(-1)),
             ("typbyval", boolean(false)),
             ("typcategory", ch('A')),
             ("typdelim", ch(',')),
-            ("typelem", oid(rowtype_oid(relid))),
+            ("typelem", oid(row_type)),
             ("typinput", regproc("array_in")),
             ("typoutput", regproc("array_out")),
             ("typreceive", regproc("array_recv")),

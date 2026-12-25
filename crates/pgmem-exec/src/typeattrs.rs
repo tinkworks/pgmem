@@ -51,6 +51,7 @@ struct Resolved {
     ty: Type,
     typmod: i32,
     collation: Option<String>,
+    ndims: i16,
 }
 
 /// Resolves the type and `COLLATE` of an attribute being added or retyped; a composite type
@@ -59,12 +60,9 @@ fn attribute_type(cat: &Catalog, def: &TypeDef, ty: &ir::TypeName, collation: Op
     let (t, typmod) = resolve_type_name(cat, ty)?;
     let collation = collation.map(|c| crate::bind::ddl::resolve_column_collation(cat, &t, c)).transpose()?.flatten();
     if crate::rowtype_deps::contains_rowtype(cat, &t, def.oid) {
-        return Err(SqlError::new(
-            code::INVALID_TABLE_DEFINITION,
-            format!("composite type {} cannot be made a member of itself", def.name),
-        ));
+        return Err(crate::rowtype_deps::self_member(&def.name));
     }
-    Ok(Resolved { ty: t, typmod, collation })
+    Ok(Resolved { ty: t, typmod, collation, ndims: ty.attndims() })
 }
 
 pub(crate) fn alter_attributes(
@@ -120,7 +118,7 @@ pub(crate) fn alter_attributes(
             return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type of column \"{attr}\" twice")));
         }
         retyped.push(attr);
-        *f = Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone() };
+        *f = Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone(), ndims: r.ndims };
         put_fields(txn, &mut def, fields);
     }
     for (a, r) in actions.iter().zip(&resolved) {
@@ -130,7 +128,7 @@ pub(crate) fn alter_attributes(
         if fields.iter().any(|f| f.name == *attr) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{attr}\" of relation \"{ty_name}\" already exists")));
         }
-        fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone() });
+        fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation.clone(), ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
         crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Append);
@@ -171,15 +169,15 @@ fn drop_attribute(
     let users = fielddeps::users(txn.catalog(), def.oid, attr);
     if !users.is_empty() {
         if !cascade {
-            let lines: Vec<String> =
-                users.iter().map(|u| format!("{} depends on column {attr} of composite type {ty_name}", u.describe())).collect();
+            let on = format!("column {attr} of composite type {ty_name}");
+            let mut seen = Vec::new();
+            let groups: Vec<_> = users.iter().rev().map(|u| u.lines(txn.catalog(), &on, &mut seen)).collect();
+            let lines: Vec<String> = groups.into_iter().rev().flatten().collect();
             return Err(crate::ddl::dependents_error("column", &format!("{attr} of composite type {ty_name}"), lines.join("\n")));
         }
-        let mut described = Vec::new();
-        for u in users {
-            described.push(u.describe());
-            described.extend(fielddeps::drop_user(txn, u, env, state)?);
-        }
+        // What reads several of the users is listed with the last of them.
+        let groups = users.into_iter().rev().map(|u| fielddeps::drop_user(txn, u, env, state)).collect::<SqlResult<Vec<_>>>()?;
+        let described: Vec<String> = groups.into_iter().rev().flatten().collect();
         notices.push(crate::ddl::cascade_notice(&described));
     }
     let mut def = composite(txn.catalog(), name)?;

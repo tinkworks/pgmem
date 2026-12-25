@@ -1,0 +1,72 @@
+# DROP TYPE and DROP DOMAIN take type names, array types included (#286)
+statement ok
+CREATE TYPE pt AS (x int)
+
+statement ok
+CREATE TABLE t (a int)
+
+statement ok
+CREATE DOMAIN dm AS int
+
+statement error 2BP01 cannot drop type pt[] because type pt requires it
+DROP TYPE pt[]
+
+statement error 2BP01 cannot drop type pt[] because type pt requires it
+DROP TYPE IF EXISTS pt[]
+
+statement error 2BP01 cannot drop type pt[] because type pt requires it
+DROP TYPE pt[] CASCADE
+
+statement error 2BP01 cannot drop type pt[] because type pt requires it
+DROP TYPE _pt
+
+statement error 2BP01 cannot drop type t[] because type t requires it
+DROP TYPE t[]
+
+statement error 2BP01 cannot drop type t because table t requires it
+DROP TYPE t
+
+statement error 2BP01 cannot drop type dm[] because type dm requires it
+DROP TYPE dm[]
+
+statement error 42704 type "nope[]" does not exist
+DROP TYPE nope[]
+
+statement error 42704 type "nope[]" does not exist
+DROP TYPE nope[3]
+
+statement error 42704 type "nope[]" does not exist
+DROP TYPE nope[][]
+
+statement error 42704 type "nope[]" does not exist
+DROP TYPE nope ARRAY
+
+statement ok
+DROP TYPE IF EXISTS nope[]
+
+statement ok
+DROP TYPE IF EXISTS nosuch.a[]
+
+statement error 3F000 schema "nosuch" does not exist
+DROP TYPE nosuch.a[]
+
+statement error 42809 "pt[]" is not a domain
+DROP DOMAIN pt[]
+
+statement error 42704 type "nope[]" does not exist
+DROP DOMAIN nope[]
+
+statement ok
+DROP DOMAIN IF EXISTS nope[]
+
+statement error 2BP01 cannot drop type integer[] because it is required by the database system
+DROP TYPE int[]
+
+statement error 2BP01 cannot drop type integer because it is required by the database system
+DROP TYPE integer
+
+statement error 2BP01 cannot drop type text because it is required by the database system
+DROP TYPE pg_catalog.text
+
+statement ok
+DROP TYPE pt, dm

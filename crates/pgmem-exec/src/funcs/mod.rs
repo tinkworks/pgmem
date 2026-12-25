@@ -234,12 +234,16 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
 
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
 /// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
-/// (`r = 'name'` fails, `r = 'name'::regclass` does not).
+/// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types are
+/// compared as records, though they have no common type.
 pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
     let (lb, rb) = (l.base(), r.base());
     let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_) | Type::Unknown) || t.is_integer();
     if (matches!(lb, Type::Reg(_)) || matches!(rb, Type::Reg(_))) && oid(&lb) && oid(&rb) {
         return Some(Type::Oid);
+    }
+    if lb != rb && matches!((&lb, &rb), (Type::Composite(_), Type::Composite(_))) {
+        return Some(Type::Record);
     }
     common_type(l, r)
 }
