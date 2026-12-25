@@ -145,6 +145,7 @@ mod reloptions;
 mod returning_order;
 mod returning_star;
 mod roles_privileges;
+mod row_lock_matrix;
 mod row_lock_waits;
 mod row_security;
 mod row_types;

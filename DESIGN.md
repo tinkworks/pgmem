@@ -351,6 +351,12 @@ at COMMIT with `40001` instead of waiting.
   while its statement waits keeps its session and locks until the wait ends, as Postgres does
   with `client_connection_check_interval = 0`.
   An error releases the locks taken since the latest savepoint (all without one) at once.
+- FOR KEY SHARE keeps only the row's key, so it doesn't conflict with an update that keeps it, before or after that one
+  commits: the version the statement read is locked and returned, at every isolation level, with a lock on the latest version
+  too (Postgres' `heap_lock_updated_tuple`). When that one's key is being changed, it waits, with NOWAIT and SKIP LOCKED too. Every
+  committed state points to the versions the next commit replaced (`lineage.rs`), so a snapshot finds
+  the latest version of a row it shows, and the list lives only as long as a snapshot from before it.
+  An update counts as one of the key when its transaction held FOR UPDATE on the row, as in Postgres.
 - After waiting, REPEATABLE READ and SERIALIZABLE fail with `40001` if the holder committed a
   change to the row. READ COMMITTED reruns the statement instead: its row changes are undone
   (a per-statement undo log; its locks are kept) and it runs again on a fresh snapshot. This
