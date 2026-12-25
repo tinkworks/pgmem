@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **9040 / 9040 records (100.0%)**.
+pgmem passes **9185 / 9185 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2409 | 2409 | 100.0% |
+| ddl | 2462 | 2462 | 100.0% |
 | dml | 580 | 580 | 100.0% |
-| functions | 834 | 834 | 100.0% |
+| functions | 875 | 875 | 100.0% |
 | queries | 667 | 667 | 100.0% |
 | session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 933 | 933 | 100.0% |
+| types | 984 | 984 | 100.0% |
 
 ## By file
 
@@ -98,6 +98,7 @@ pgmem passes **9040 / 9040 records (100.0%)**.
 | ddl/set_schema_type_names.slt | 26 | 26 | 100.0% |
 | ddl/statistics.slt | 50 | 50 | 100.0% |
 | ddl/temp_schema.slt | 4 | 4 | 100.0% |
+| ddl/text_search.slt | 53 | 53 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
 | ddl/typed_tables.slt | 55 | 55 | 100.0% |
@@ -131,6 +132,7 @@ pgmem passes **9040 / 9040 records (100.0%)**.
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
+| functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregates.slt | 53 | 53 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
@@ -196,5 +198,6 @@ pgmem passes **9040 / 9040 records (100.0%)**.
 | types/ranges.slt | 98 | 98 | 100.0% |
 | types/row_type_arrays.slt | 26 | 26 | 100.0% |
 | types/text.slt | 29 | 29 | 100.0% |
+| types/text_search.slt | 51 | 51 | 100.0% |
 | types/user_ranges.slt | 149 | 149 | 100.0% |
 | types/uuid.slt | 18 | 18 | 100.0% |

@@ -609,6 +609,7 @@ impl Analyzer<'_> {
             ir::UnaryOp::BitNot => "~",
             ir::UnaryOp::SquareRoot => "|/",
             ir::UnaryOp::CubeRoot => "||/",
+            ir::UnaryOp::QueryNot => "!!",
             ir::UnaryOp::Abs => "@",
         };
         // The grammar folds a minus sign into a numeric literal (`doNegate`).
@@ -840,7 +841,8 @@ impl Analyzer<'_> {
         Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
     }
 
-    /// The user function a call resolves to; a builtin of that name and signature comes first.
+    /// The user function a call resolves to; a builtin of that name and signature comes first,
+    /// except where Postgres prefers the user's.
     fn user_call(&self, f: &ir::FunctionCall, types: &[Type]) -> Option<crate::functions::UserCall> {
         let name = f.name.base();
         let mut candidates = self.catalog.find_functions(&f.name);
@@ -856,7 +858,10 @@ impl Analyzer<'_> {
         let other_schema = matches!(f.name.0.as_slice(), [.., s, _] if s != "pg_catalog" && s != "information_schema");
         if candidates.is_empty()
             || !other_schema
-                && (pg::known_function(name, types).is_some() || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_))))
+                && !crate::functions::precedes_text_search(name, &candidates, types, f.variadic)
+                && (pg::known_function(name, types).is_some()
+                    || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_)))
+                    || crate::funcs::tsearch::resolve_srf(name, types).is_some())
         {
             return None;
         }
@@ -937,6 +942,9 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
     if let Some(sig) = pg::known_function(name, types) {
         return sig;
+    }
+    if let Some((_, targets, _)) = crate::funcs::tsearch::resolve_srf(name, types) {
+        return (targets, Type::Record);
     }
     if let Ok(Some(r)) = crate::funcs::resolve_function(name, types)
         && r.args.len() == types.len()

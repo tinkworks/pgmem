@@ -964,6 +964,8 @@ pub enum UnaryOp {
     /// `|/` square root, `||/` cube root, `@` absolute value.
     SquareRoot,
     CubeRoot,
+    /// `!!`: the negation of a `tsquery`.
+    QueryNot,
     Abs,
 }
 
@@ -976,6 +978,7 @@ impl UnaryOp {
             UnaryOp::BitNot => "~",
             UnaryOp::SquareRoot => "|/",
             UnaryOp::CubeRoot => "||/",
+            UnaryOp::QueryNot => "!!",
             UnaryOp::Abs => "@",
         }
     }

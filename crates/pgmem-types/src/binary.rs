@@ -96,6 +96,14 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<Vec<u8>> {
         Type::AclItem => {
             return Err(SqlError::undefined_function("no binary output function available for type aclitem"));
         }
+        Type::TsVector => match v {
+            Value::TsVector(v) => v.to_binary(),
+            _ => return Err(mismatch()),
+        },
+        Type::TsQuery => match v {
+            Value::TsQuery(q) => q.to_binary(),
+            _ => return Err(mismatch()),
+        },
         Type::JsonPath => {
             let mut out = vec![1u8];
             out.extend_from_slice(crate::text::encode(v, ty)?.as_bytes());
@@ -383,6 +391,8 @@ pub fn decode(b: &[u8], ty: &Type) -> SqlResult<Value> {
             Value::Jsonb(Jsonb::parse(text)?)
         }
         Type::AclItem => return Err(SqlError::undefined_function("no binary input function available for type aclitem")),
+        Type::TsVector => Value::TsVector(crate::tsvector::TsVector::from_binary(b)?),
+        Type::TsQuery => Value::TsQuery(crate::tsquery::TsQuery::from_binary(b)?),
         Type::JsonPath => {
             let (version, rest) = b.split_first().ok_or_else(|| bad(ty, "empty"))?;
             if *version != 1 {

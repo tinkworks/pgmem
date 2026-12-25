@@ -208,6 +208,9 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// Argument and result types of the binary operator Postgres resolves `l op r` to. Unknown
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
+        return types;
+    }
     let (l, r) = match (l, r) {
         (Type::Unknown, Type::Unknown) => (Type::Text, Type::Text),
         (Type::Unknown, t) => (unknown_peer(op, t, false), t.clone()),
@@ -246,6 +249,7 @@ pub fn resolve_unary(op: &str, t: &Type) -> (Type, Type) {
     let t = if *t == Type::Unknown { Type::Numeric } else { t.clone() };
     match op {
         "|/" | "||/" => (Type::Float8, Type::Float8),
+        "!!" => (Type::TsQuery, Type::TsQuery),
         _ => (t.clone(), t),
     }
 }

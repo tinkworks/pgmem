@@ -61,6 +61,7 @@ mod statement;
 pub mod statistics;
 mod stored_exprs;
 mod triggers;
+mod tsearch;
 mod typeattrs;
 mod typed_tables;
 pub mod typeddl;

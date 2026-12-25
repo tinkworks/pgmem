@@ -1,0 +1,243 @@
+# Text search in schemas: expression indexes, generated columns, constraints, views.
+
+statement ok
+CREATE TABLE doc (id int PRIMARY KEY, title text, body text, meta jsonb)
+
+statement ok
+CREATE INDEX ON doc USING gin (to_tsvector('english', body))
+
+statement ok
+CREATE INDEX doc_both ON doc USING gin (to_tsvector('simple'::regconfig, title || ' ' || body))
+
+statement ok
+CREATE INDEX doc_meta ON doc USING gin (to_tsvector('english', meta))
+
+statement ok
+CREATE INDEX doc_gist ON doc USING gist (to_tsvector('english', coalesce(title, '')))
+
+statement ok
+CREATE INDEX doc_bt ON doc (to_tsvector('english', body))
+
+statement ok
+CREATE INDEX doc_ops ON doc USING gin (to_tsvector('english', body) tsvector_ops) WITH (fastupdate = off)
+
+statement ok
+CREATE INDEX doc_part ON doc (id) WHERE to_tsvector('english', body) @@ to_tsquery('english', 'cat & dog')
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX doc_bad ON doc USING gin (to_tsvector(body))
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+CREATE INDEX doc_bad ON doc (id) WHERE body @@ to_tsquery('english', 'x')
+
+statement error 42704 data type text has no default operator class for access method "gin"
+CREATE INDEX doc_bad ON doc USING gin (body)
+
+statement error 42704 data type tsvector has no default operator class for access method "hash"
+CREATE INDEX doc_bad ON doc USING hash (to_tsvector('english', body))
+
+statement ok
+ALTER TABLE doc ADD COLUMN tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(body, ''))) STORED
+
+statement ok
+ALTER TABLE doc ADD COLUMN ranked tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(title, '')), 'A') || setweight(to_tsvector('english', coalesce(body, '')), 'B')) STORED
+
+statement error 42P17 generation expression is not immutable
+ALTER TABLE doc ADD COLUMN bad tsvector GENERATED ALWAYS AS (to_tsvector(body)) STORED
+
+statement ok
+ALTER TABLE doc ADD COLUMN q tsquery DEFAULT 'a & b'
+
+statement ok
+ALTER TABLE doc ADD COLUMN q2 tsquery DEFAULT to_tsquery('english', 'cats')
+
+statement ok
+ALTER TABLE doc ADD COLUMN many tsvector[]
+
+statement ok
+CREATE INDEX doc_tsv ON doc USING gin (tsv)
+
+statement ok
+CREATE INDEX doc_q ON doc USING gist (q)
+
+statement error 42704 data type tsquery has no default operator class for access method "gin"
+CREATE INDEX doc_bad ON doc USING gin (q)
+
+statement ok
+ALTER TABLE doc ADD CONSTRAINT no_zzz CHECK (tsv @@ '!zzz'::tsquery AND length(tsv) < 100)
+
+query
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'doc' ORDER BY indexname COLLATE "C"
+----
+indexname:name | indexdef:text
+doc_both | CREATE INDEX doc_both ON public.doc USING gin (to_tsvector('simple'::regconfig, ((title || ' '::text) || body)))
+doc_bt | CREATE INDEX doc_bt ON public.doc USING btree (to_tsvector('english'::regconfig, body))
+doc_gist | CREATE INDEX doc_gist ON public.doc USING gist (to_tsvector('english'::regconfig, COALESCE(title, ''::text)))
+doc_meta | CREATE INDEX doc_meta ON public.doc USING gin (to_tsvector('english'::regconfig, meta))
+doc_ops | CREATE INDEX doc_ops ON public.doc USING gin (to_tsvector('english'::regconfig, body)) WITH (fastupdate=off)
+doc_part | CREATE INDEX doc_part ON public.doc USING btree (id) WHERE (to_tsvector('english'::regconfig, body) @@ to_tsquery('english'::regconfig, 'cat & dog'::text))
+doc_pkey | CREATE UNIQUE INDEX doc_pkey ON public.doc USING btree (id)
+doc_q | CREATE INDEX doc_q ON public.doc USING gist (q)
+doc_to_tsvector_idx | CREATE INDEX doc_to_tsvector_idx ON public.doc USING gin (to_tsvector('english'::regconfig, body))
+doc_tsv | CREATE INDEX doc_tsv ON public.doc USING gin (tsv)
+
+query
+SELECT column_name, data_type, udt_name, column_default, is_generated, generation_expression FROM information_schema.columns WHERE table_name = 'doc' ORDER BY ordinal_position
+----
+column_name:name | data_type:varchar | udt_name:name | column_default:varchar | is_generated:varchar | generation_expression:varchar
+id | integer | int4 | NULL | NEVER | NULL
+title | text | text | NULL | NEVER | NULL
+body | text | text | NULL | NEVER | NULL
+meta | jsonb | jsonb | NULL | NEVER | NULL
+tsv | tsvector | tsvector | NULL | ALWAYS | to_tsvector('english'::regconfig, ((COALESCE(title, ''::text) || ' '::text) || COALESCE(body, ''::text)))
+ranked | tsvector | tsvector | NULL | ALWAYS | (setweight(to_tsvector('english'::regconfig, COALESCE(title, ''::text)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, COALESCE(body, ''::text)), 'B'::"char"))
+q | tsquery | tsquery | '''a'' & ''b'''::tsquery | NEVER | NULL
+q2 | tsquery | tsquery | to_tsquery('english'::regconfig, 'cats'::text) | NEVER | NULL
+many | ARRAY | _tsvector | NULL | NEVER | NULL
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'doc'::regclass AND contype = 'c'
+----
+conname:name | pg_get_constraintdef:text
+no_zzz | CHECK (((tsv @@ '!''zzz'''::tsquery) AND (length(tsv) < 100)))
+
+query
+SELECT attname, format_type(atttypid, atttypmod), attlen, attalign, attstorage FROM pg_attribute WHERE attrelid = 'doc'::regclass AND attnum > 4 ORDER BY attnum
+----
+attname:name | format_type:text | attlen:int2 | attalign:char | attstorage:char
+tsv | tsvector | -1 | i | x
+ranked | tsvector | -1 | i | x
+q | tsquery | -1 | i | p
+q2 | tsquery | -1 | i | p
+many | tsvector[] | -1 | i | x
+
+statement ok
+INSERT INTO doc (id, title, body, meta) VALUES (1, 'Cats and Dogs', 'The quick brown fox jumps over the lazy dogs', '{"a": "running cats"}'), (2, 'Second', NULL, NULL), (3, NULL, 'cat dog cat', NULL)
+
+query
+SELECT id, tsv, ranked, q, q2 FROM doc ORDER BY id
+----
+id:int4 | tsv:tsvector | ranked:tsvector | q:tsquery | q2:tsquery
+1 | 'brown':6 'cat':1 'dog':3,12 'fox':7 'jump':8 'lazi':11 'quick':5 | 'brown':6B 'cat':1A 'dog':3A,12B 'fox':7B 'jump':8B 'lazi':11B 'quick':5B | 'a' & 'b' | 'cat'
+2 | 'second':1 | 'second':1A | 'a' & 'b' | 'cat'
+3 | 'cat':1,3 'dog':2 | 'cat':1B,3B 'dog':2B | 'a' & 'b' | 'cat'
+
+query
+SELECT id, ts_rank(ranked, x) FROM doc, to_tsquery('english', 'cat | dog') x WHERE ranked @@ x ORDER BY 2 DESC, 1
+----
+id:int4 | ts_rank:float4
+1 | 0.6383234
+3 | 0.2735672
+
+query
+SELECT id FROM doc WHERE to_tsvector('english', body) @@ to_tsquery('english', 'jumping & dog')
+----
+id:int4
+1
+
+query
+SELECT id FROM doc WHERE tsv @@ websearch_to_tsquery('english', '"quick brown" -cow')
+----
+id:int4
+1
+
+statement error 23514 new row for relation "doc" violates check constraint "no_zzz"
+INSERT INTO doc (id, title) VALUES (9, 'zzz')
+
+query
+UPDATE doc SET body = 'birds' WHERE id = 1 RETURNING tsv
+----
+tsv:tsvector
+'bird':4 'cat':1 'dog':3
+
+statement ok
+PREPARE find(tsquery) AS SELECT id FROM doc WHERE tsv @@ $1 ORDER BY 1
+
+query
+EXECUTE find('bird | cat')
+----
+id:int4
+1
+3
+
+statement ok
+CREATE VIEW dv AS SELECT id, to_tsvector('english', body) AS a, to_tsvector(body) AS b, body @@ 'x' AS c, body @@ to_tsquery('x') AS d, tsv || ranked AS e, !!q AS f, q && q2 AS g, q || q2 AS h, q <-> q2 AS i, q @> q2 AS k, ts_rank(tsv, q) AS l, ts_rank_cd('{0.1,0.2,0.3,0.4}', tsv, q, 2) AS m, setweight(tsv, 'A') AS n, tsv @@ 'foo' AS o, 'english'::regconfig AS r, 'x:1A y'::tsvector AS s FROM doc WHERE tsv @@ plainto_tsquery('simple', 'cat')
+
+query
+SELECT pg_get_viewdef('dv'::regclass)
+----
+pg_get_viewdef:text
+ SELECT id,\n    to_tsvector('english'::regconfig, body) AS a,\n    to_tsvector(body) AS b,\n    (body @@ 'x'::text) AS c,\n    (body @@ to_tsquery('x'::text)) AS d,\n    (tsv || ranked) AS e,\n    (!! q) AS f,\n    (q && q2) AS g,\n    (q || q2) AS h,\n    (q <-> q2) AS i,\n    (q @> q2) AS k,\n    ts_rank(tsv, q) AS l,\n    ts_rank_cd('{0.1,0.2,0.3,0.4}'::real[], tsv, q, 2) AS m,\n    setweight(tsv, 'A'::"char") AS n,\n    (tsv @@ '''foo'''::tsquery) AS o,\n    'english'::regconfig AS r,\n    '''x'':1A ''y'''::tsvector AS s\n   FROM doc\n  WHERE (tsv @@ plainto_tsquery('simple'::regconfig, 'cat'::text));
+
+query
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'dv' ORDER BY ordinal_position
+----
+column_name:name | data_type:varchar
+id | integer
+a | tsvector
+b | tsvector
+c | boolean
+d | boolean
+e | tsvector
+f | tsquery
+g | tsquery
+h | tsquery
+i | tsquery
+k | boolean
+l | real
+m | real
+n | tsvector
+o | boolean
+r | regconfig
+s | tsvector
+
+statement ok
+CREATE TABLE pk (v tsvector PRIMARY KEY)
+
+statement error 23505 duplicate key value violates unique constraint "pk_pkey"
+INSERT INTO pk VALUES ('a b'), ('b a')
+
+statement ok
+CREATE FUNCTION words(tsvector) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT length($1)'
+
+query
+SELECT words('a b')
+----
+words:int4
+2
+
+statement ok
+CREATE TABLE copy (LIKE doc INCLUDING ALL)
+
+query
+SELECT count(*) FROM pg_indexes WHERE tablename = 'copy'
+----
+count:int8
+10
+
+statement ok
+CREATE TABLE lang_doc (lang text, langs text[], config regconfig, id oid, body text)
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc USING gin (to_tsvector(lang::regconfig, body))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc USING gin (to_tsvector(get_current_ts_config(), body))
+
+statement error 42P17 generation expression is not immutable
+ALTER TABLE lang_doc ADD t tsvector GENERATED ALWAYS AS (to_tsvector(lang::regconfig, body)) STORED
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+CREATE INDEX ON lang_doc (body) WHERE lang::regconfig = config
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc ((lang::regclass))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+CREATE INDEX ON lang_doc ((langs::regtype[]))
+
+statement ok
+CREATE INDEX ON lang_doc USING gin (to_tsvector(config, body))
+
+statement ok
+CREATE INDEX ON lang_doc USING gin (to_tsvector(id::regconfig, body))
