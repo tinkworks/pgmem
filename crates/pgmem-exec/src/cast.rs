@@ -138,8 +138,23 @@ pub fn cast_value_ctx(v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlRe
         let bits: String = (0..width).rev().map(|i| if i < 64 && (n >> i) & 1 == 1 { '1' } else { '0' }).collect();
         return Ok(Value::Bit(bits));
     }
-    let out = convert(v.unbounded(), to)?;
-    apply_typmod(out, to, typmod, explicit)
+    // `ArrayCoerceExpr`: every element is converted, with the array's typmod. Inner dimensions
+    // are nested arrays of the same type.
+    let out = match (v.unbounded(), to) {
+        (Value::Array(items), Type::Array(elem)) => {
+            let element = |i| {
+                let inner = matches!(i, Value::Array(_)) && !matches!(**elem, Type::Array(_));
+                cast_value_ctx(i, if inner { to } else { elem }, typmod, explicit)
+            };
+            return Ok(Value::Array(items.into_iter().map(element).collect::<SqlResult<_>>()?));
+        }
+        (v, _) => convert(v, to)?,
+    };
+    match (out, to) {
+        // An array read from text.
+        (v @ (Value::Array(_) | Value::BoundedArray(..)), Type::Array(_)) if typmod >= 0 => cast_value_ctx(v, to, typmod, explicit),
+        (v, _) => apply_typmod(v, to, typmod, explicit),
+    }
 }
 
 fn int_out_of_range(to: &Type) -> SqlError {
@@ -314,21 +329,6 @@ fn convert(v: Value, to: &Type) -> SqlResult<Value> {
         (V::Time(t), Type::Interval) => V::Interval(pgmem_types::Interval::from_micros(t)),
         (V::Interval(iv), Type::Time) => V::Time(iv.micros.rem_euclid(USECS_PER_DAY)),
         (V::Jsonb(j), t) => jsonb_to_scalar(&j, t)?,
-        (V::Array(items), Type::Array(elem)) => {
-            // Inner dimensions are nested arrays of the same type.
-            V::Array(
-                items
-                    .into_iter()
-                    .map(|i| {
-                        if matches!(i, V::Array(_)) && !matches!(**elem, Type::Array(_)) {
-                            cast_value(i, to, -1)
-                        } else {
-                            cast_value(i, elem, -1)
-                        }
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?,
-            )
-        }
         // `ConvertRowtypeExpr`: the parent's columns, by name.
         (V::Record(from, items), Type::Composite(oid)) if pgmem_types::usertype::inherits_from(from, *oid) => {
             let own = crate::usertypes::composite_fields(from);

@@ -185,8 +185,6 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "pg_partition_tree" => Some(&["relid", "parentrelid", "isleaf", "level"]),
         "pg_partition_ancestors" => Some(&["relid"]),
-        "pg_identify_object" => Some(&["type", "schema", "name", "identity"]),
-        "pg_identify_object_as_address" => Some(&["type", "object_names", "object_args"]),
         "aclexplode" => Some(&["grantor", "grantee", "privilege_type", "is_grantable"]),
         "pg_get_keywords" => Some(&["word", "catcode", "barelabel", "catdesc", "baredesc"]),
         _ => super::tsearch::srf_column_names(name),
@@ -199,16 +197,7 @@ pub fn srf_record_name(name: &str, args: &[Type]) -> &'static str {
     if name == "unnest" && args == [Type::TsVector] {
         return super::tsearch::UNNEST;
     }
-    const NAMED: &[&str] = &[
-        "aclexplode",
-        "pg_get_keywords",
-        "pg_identify_object",
-        "pg_identify_object_as_address",
-        "pg_partition_ancestors",
-        "pg_partition_tree",
-        "ts_parse",
-        "ts_token_type",
-    ];
+    const NAMED: &[&str] = &["aclexplode", "pg_get_keywords", "pg_partition_ancestors", "pg_partition_tree", "ts_parse", "ts_token_type"];
     NAMED.iter().find(|n| **n == name).copied().unwrap_or("srf")
 }
 
@@ -304,14 +293,6 @@ pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>
         "pg_partition_tree" if args.len() == 1 => {
             let reg = Type::Reg(pgmem_types::RegKind::Class);
             Ok(Some((vec![reg.clone(), reg.clone(), Type::Bool, Type::Int4], vec![reg], crate::partition::tree_srf)))
-        }
-        "pg_identify_object" if args.len() == 3 => {
-            Ok(Some((vec![Type::Text; 4], vec![Type::Oid, Type::Oid, Type::Int4], crate::catalog_views::identify_object_srf)))
-        }
-        "pg_identify_object_as_address" if args.len() == 3 => {
-            let names = Type::array_of(Type::Text);
-            let outs = vec![Type::Text, names.clone(), names];
-            Ok(Some((outs, vec![Type::Oid, Type::Oid, Type::Int4], crate::catalog_views::identify_object_as_address_srf)))
         }
         "string_to_table" if args.len() == 2 || args.len() == 3 => {
             Ok(Some((vec![Type::Text], vec![Type::Text; args.len()], string_to_table)))

@@ -1,0 +1,223 @@
+# COLLATION FOR (expr) and the rules that derive an expression's collation (#298).
+
+statement ok
+CREATE TABLE cf (a text COLLATE "C", b text COLLATE "POSIX", c text, n name, i int)
+
+statement ok
+INSERT INTO cf VALUES ('a', 'b', 'c', 'n', 1)
+
+# Constants
+query
+SELECT COLLATION FOR ('a') AS u, COLLATION FOR ('a'::text) AS t, COLLATION FOR ('a'::text COLLATE "C") AS c, COLLATION FOR ('a'::name) AS n, COLLATION FOR (NULL) AS z, COLLATION FOR (ARRAY['a']) AS a
+----
+u:text | t:text | c:text | n:text | z:text | a:text
+NULL | "default" | "C" | "C" | NULL | "default"
+
+query
+SELECT COLLATION FOR ('a' COLLATE "C"), pg_collation_for('a' COLLATE "POSIX")
+----
+pg_collation_for:text | pg_collation_for:text
+"C" | "POSIX"
+
+query
+SELECT COLLATION FOR ('a' COLLATE unicode) AS a, COLLATION FOR ('a' COLLATE pg_unicode_fast) AS b, COLLATION FOR ('a' COLLATE pg_catalog."C") AS c, COLLATION FOR ('a' COLLATE "default") AS d
+----
+a:text | b:text | c:text | d:text
+unicode | pg_unicode_fast | "C" | "default"
+
+statement error 42804 collations are not supported by type integer
+SELECT COLLATION FOR (1)
+
+statement error 42703 column "nosuch" does not exist
+SELECT COLLATION FOR (nosuch) FROM cf
+
+# The error comes when the function runs
+query
+SELECT COLLATION FOR (i) AS k FROM cf WHERE false
+----
+k:text
+
+# Columns; a non-default collation beats the default one, two of them conflict
+query
+SELECT COLLATION FOR (a) AS a, COLLATION FOR (b) AS b, COLLATION FOR (c) AS c, COLLATION FOR (n) AS n FROM cf
+----
+a:text | b:text | c:text | n:text
+"C" | "POSIX" | "default" | "C"
+
+query
+SELECT COLLATION FOR (a || c) AS ac, COLLATION FOR (a || b) AS ab, COLLATION FOR (a || (b COLLATE "C")) AS abc, COLLATION FOR (c || i) AS ci, COLLATION FOR (upper(b)) AS ub, COLLATION FOR (n::text) AS nt FROM cf
+----
+ac:text | ab:text | abc:text | ci:text | ub:text | nt:text
+"C" | NULL | "C" | "default" | "POSIX" | "C"
+
+query
+SELECT COLLATION FOR (coalesce(NULL, b)) AS a, COLLATION FOR (nullif(a, c)) AS b, COLLATION FOR (greatest(c, b)) AS c, COLLATION FOR (length(a)::text) AS d, COLLATION FOR (a::varchar(3)) AS e, COLLATION FOR (ARRAY[a]) AS f FROM cf
+----
+a:text | b:text | c:text | d:text | e:text | f:text
+"POSIX" | "C" | "POSIX" | "default" | "C" | "C"
+
+# A CASE's operand and an aggregate's ORDER BY do not count
+query
+SELECT COLLATION FOR (CASE a WHEN 'z' THEN c ELSE c END) AS cs, COLLATION FOR (CASE WHEN a = 'z' THEN b ELSE c END) AS cw, COLLATION FOR (string_agg(c, ',' ORDER BY a)) AS ag, COLLATION FOR (max(b)) AS mx FROM cf GROUP BY a, b, c
+----
+cs:text | cw:text | ag:text | mx:text
+"default" | "POSIX" | "default" | "POSIX"
+
+query
+SELECT COLLATION FOR (max(c) OVER (PARTITION BY a ORDER BY b)) AS w FROM cf
+----
+w:text
+"default"
+
+# Queries
+query
+SELECT COLLATION FOR (x) AS x, COLLATION FOR (y) AS y FROM (SELECT a AS x, a || b AS y FROM cf) s
+----
+x:text | y:text
+"C" | NULL
+
+query
+SELECT COLLATION FOR (x) FROM (SELECT a AS x FROM cf UNION ALL SELECT c FROM cf) s
+----
+pg_collation_for:text
+"C"
+"C"
+
+query
+SELECT COLLATION FOR (x) FROM (SELECT a AS x FROM cf UNION ALL SELECT b FROM cf) s
+----
+pg_collation_for:text
+NULL
+NULL
+
+query
+SELECT COLLATION FOR (column1) FROM (VALUES ('a' COLLATE "C"), ('b')) v
+----
+pg_collation_for:text
+"C"
+"C"
+
+query
+WITH q (x) AS (SELECT b FROM cf) SELECT COLLATION FOR (x) FROM q
+----
+pg_collation_for:text
+"POSIX"
+
+query
+WITH RECURSIVE r (x) AS (SELECT a FROM cf UNION ALL SELECT x || 'z' FROM r WHERE length(x) < 2) SELECT COLLATION FOR (x) FROM r
+----
+pg_collation_for:text
+"C"
+"C"
+
+query
+SELECT COLLATION FOR ((SELECT b FROM cf)) AS s, COLLATION FOR (ARRAY(SELECT b FROM cf)) AS a
+----
+s:text | a:text
+"POSIX" | "POSIX"
+
+query
+SELECT COLLATION FOR (a) FROM cf JOIN cf c2 USING (a)
+----
+pg_collation_for:text
+"C"
+
+query
+WITH d AS (INSERT INTO cf (a, b) VALUES ('q', 'r') RETURNING b) SELECT COLLATION FOR (b) FROM d
+----
+pg_collation_for:text
+"POSIX"
+
+query
+SELECT COLLATION FOR (relname) AS n, COLLATION FOR (reloptions) AS o, COLLATION FOR (relacl::text) AS a FROM pg_class LIMIT 1
+----
+n:text | o:text | a:text
+"C" | "C" | "default"
+
+# Domains and composite types
+statement ok
+CREATE DOMAIN cfd AS text COLLATE "C"
+
+query
+SELECT COLLATION FOR ('a'::cfd) AS a, COLLATION FOR ('a'::cfd::text) AS b, COLLATION FOR ('a'::cfd || 'b') AS c, COLLATION FOR (('a' COLLATE "POSIX")::cfd) AS d, COLLATION FOR (ARRAY['a']::cfd[]) AS e
+----
+a:text | b:text | c:text | d:text | e:text
+"C" | "C" | "C" | "POSIX" | "C"
+
+statement ok
+CREATE TYPE cft AS (x text COLLATE "C", y text)
+
+query
+SELECT COLLATION FOR ((ROW('a', 'b')::cft).x) AS x, COLLATION FOR ((ROW('a' COLLATE "POSIX", 'b' COLLATE "POSIX")::cft).y) AS y
+----
+x:text | y:text
+"C" | "default"
+
+statement ok
+CREATE TABLE cfa (a cfd[])
+
+query
+SELECT attcollation::regcollation FROM pg_attribute WHERE attrelid = 'cfa'::regclass AND attnum > 0
+----
+attcollation:regcollation
+"C"
+
+# Views
+statement ok
+CREATE VIEW cfv AS SELECT COLLATION FOR (a) AS x, COLLATION FOR (c || 'x') AS z, pg_collation_for(b) AS w, a FROM cf
+
+query
+SELECT pg_get_viewdef('cfv'::regclass)
+----
+pg_get_viewdef:text
+ SELECT COLLATION FOR (a) AS x,\n    COLLATION FOR ((c || 'x'::text)) AS z,\n    pg_collation_for(b) AS w,\n    a\n   FROM cf;
+
+query
+SELECT x, z, w, COLLATION FOR (a) FROM cfv LIMIT 1
+----
+x:text | z:text | w:text | pg_collation_for:text
+"C" | "default" | "POSIX" | "C"
+
+statement ok
+CREATE VIEW cfw AS SELECT COLLATION FOR (i) FROM cf
+
+statement error 42804 collations are not supported by type integer
+SELECT * FROM cfw
+
+# The collations every PostgreSQL 18 database has
+query
+SELECT oid, collname, collprovider, collencoding, collcollate, collctype, colllocale, collisdeterministic, collversion IS NULL AS unversioned FROM pg_collation WHERE oid < 1000 OR oid = 6411 ORDER BY oid
+----
+oid:oid | collname:name | collprovider:char | collencoding:int4 | collcollate:text | collctype:text | colllocale:text | collisdeterministic:bool | unversioned:bool
+100 | default | d | -1 | NULL | NULL | NULL | t | t
+811 | pg_c_utf8 | b | 6 | NULL | NULL | C.UTF-8 | t | f
+950 | C | c | -1 | C | C | NULL | t | t
+951 | POSIX | c | -1 | POSIX | POSIX | NULL | t | t
+962 | ucs_basic | b | 6 | NULL | NULL | C | t | f
+963 | unicode | i | -1 | NULL | NULL | und | t | f
+6411 | pg_unicode_fast | b | 6 | NULL | NULL | PG_UNICODE_FAST | t | f
+
+statement ok
+CREATE TABLE cfu (a text COLLATE unicode, b text COLLATE pg_unicode_fast)
+
+statement ok
+CREATE INDEX cfu_i ON cfu (a COLLATE pg_unicode_fast, b)
+
+query
+SELECT attname, attcollation, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'cfu'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attcollation:oid | attcollation:regcollation
+a | 963 | unicode
+b | 6411 | pg_unicode_fast
+
+query
+SELECT pg_get_indexdef('cfu_i'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX cfu_i ON public.cfu USING btree (a COLLATE pg_unicode_fast, b)
+
+query
+SELECT 'unicode'::regcollation, 6411::regcollation
+----
+regcollation:regcollation | regcollation:regcollation
+unicode | pg_unicode_fast

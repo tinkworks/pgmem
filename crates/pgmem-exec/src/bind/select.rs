@@ -1,7 +1,7 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
 use super::expr::{common_of, contains_agg, contains_window, output_name};
-use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol};
+use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
@@ -105,7 +105,8 @@ impl Binder<'_> {
             rename_columns(&mut columns, &cte.columns, &cte.name)?;
             let step_level = Level::new(Scope::default());
             let mut inner_ctx = ctx.from_item(&[&step_level]);
-            let binding = CteBinding { name: cte.name.clone(), id, columns: columns.clone(), no_returning: false };
+            let collations = base.columns.iter().map(|c| c.collation).collect();
+            let binding = CteBinding { name: cte.name.clone(), id, columns: columns.clone(), collations, no_returning: false };
             inner_ctx.ctes.push(binding.clone());
             let step = self.bind_set_expr(right, &inner_ctx)?;
             if has_aggregate(&step.rel) {
@@ -145,7 +146,9 @@ impl Binder<'_> {
         let bound = self.bind_query(&cte.query, &ctx.from_item(&[&level]))?;
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
-        Ok((CtePlan { id, plan: bound.rel, recursive: None }, CteBinding { name: cte.name.clone(), id, columns, no_returning: false }))
+        let collations = bound.columns.iter().map(|c| c.collation).collect();
+        let binding = CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: false };
+        Ok((CtePlan { id, plan: bound.rel, recursive: None }, binding))
     }
 
     /// Binds a set-expression operand (SELECT, VALUES, nested set op, parenthesized query).
@@ -173,7 +176,11 @@ impl Binder<'_> {
                 }
                 let lrel = coerce_columns(self, l.rel, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let rrel = coerce_columns(self, r.rel, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
-                let columns = l.columns.iter().zip(&types).map(|(c, t)| OutCol::new(c.name.clone(), t.clone())).collect();
+                let column = |((l, r), t): ((&OutCol, &OutCol), &Type)| OutCol {
+                    collation: collate::common([collate::of_out_col(l), collate::of_out_col(r)]),
+                    ..OutCol::new(l.name.clone(), t.clone())
+                };
+                let columns = l.columns.iter().zip(&r.columns).zip(&types).map(column).collect();
                 let kind = match op {
                     ir::SetOperator::Union => SetOpKind::Union,
                     ir::SetOperator::Intersect => SetOpKind::Intersect,
@@ -188,11 +195,18 @@ impl Binder<'_> {
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
+        let mut collations = vec![collate::Collation::None; width];
         for row in rows {
             if row.len() != width {
                 return Err(SqlError::syntax("VALUES lists must all be the same length"));
             }
-            bound_rows.push(row.iter().map(|e| self.bind_expr(e, &vctx)).collect::<SqlResult<Vec<_>>>()?);
+            let mut bound = Vec::with_capacity(width);
+            for (e, merged) in row.iter().zip(&mut collations) {
+                let (value, collation) = self.bind_with_collation(e, &vctx)?;
+                *merged = merged.merge(collation);
+                bound.push(value);
+            }
+            bound_rows.push(bound);
         }
         let mut types = Vec::with_capacity(width);
         for col in 0..width {
@@ -208,7 +222,11 @@ impl Binder<'_> {
                     .collect::<SqlResult<Vec<_>>>()
             })
             .collect::<SqlResult<Vec<_>>>()?;
-        let columns = types.iter().enumerate().map(|(i, t)| OutCol::new(format!("column{}", i + 1), t.clone())).collect();
+        let column = |(i, (t, c)): (usize, (&Type, &collate::Collation))| OutCol {
+            collation: c.of_output(),
+            ..OutCol::new(format!("column{}", i + 1), t.clone())
+        };
+        let columns = types.iter().zip(&collations).enumerate().map(column).collect();
         Ok(BoundQuery { rel: Rel::Values { rows: out_rows }, columns })
     }
 
@@ -349,6 +367,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
@@ -368,6 +387,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
@@ -384,7 +404,7 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
-                    let (e, t) = self.bind_expr(expr, &list_ctx)?;
+                    let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation).
                     let (e, t) = if t == Type::Unknown && ctx.clause != Clause::SetOperand {
@@ -393,6 +413,7 @@ impl Binder<'_> {
                         (e, t)
                     };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
+                    col.collation = collation.of_output();
                     if let Expr::Col(i) = &e {
                         let c = &level.scope.cols[*i];
                         col.table_oid = c.table_oid;
@@ -736,8 +757,9 @@ impl Binder<'_> {
                         .map_err(|e| sibling_reference(e, left))?
                 };
                 let alias_name = alias.as_ref().map(|a| a.name.clone());
-                let mut cols: Vec<ScopeCol> =
-                    bound.columns.iter().map(|c| ScopeCol::new(alias_name.clone(), c.name.clone(), c.ty.clone())).collect();
+                let column =
+                    |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(alias_name.clone(), c.name.clone(), c.ty.clone()) };
+                let mut cols: Vec<ScopeCol> = bound.columns.iter().map(column).collect();
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                 }
@@ -767,6 +789,7 @@ impl Binder<'_> {
                                 let c = &scope.cols[i];
                                 let mut n = ScopeCol::new(Some(a.name.clone()), c.name.clone(), c.ty.clone());
                                 n.typmod = c.typmod;
+                                n.collation = c.collation;
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
                                 n.perm = c.perm;
@@ -878,6 +901,7 @@ impl Binder<'_> {
                 if lt == rt {
                     col.typmod = src.typmod;
                 }
+                col.collation = src.collation;
                 scope.cols.push(col);
                 star.push(exprs.len() - 1);
             }
@@ -975,6 +999,7 @@ impl Binder<'_> {
                 .map(|f| {
                     let mut c = ScopeCol::new(Some(alias_name.clone()), f.name.clone(), f.ty.clone());
                     c.typmod = f.typmod;
+                    c.collation = super::ddl::own_collation(f.collation.as_deref());
                     c
                 })
                 .collect()
@@ -1104,6 +1129,9 @@ impl Binder<'_> {
     /// The OUT parameters (name, type) of the user function `e` calls.
     fn out_columns(&self, e: &Expr) -> Vec<(Option<String>, Type)> {
         let Expr::Call { func, args } = e else { return Vec::new() };
+        if let Some(fields) = crate::funcs::catalog::record_fields(func.name) {
+            return fields.into_iter().map(|(n, t)| (Some(n.to_owned()), t)).collect();
+        }
         let def = match args.first() {
             Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
             _ => None,
@@ -1191,6 +1219,7 @@ impl Binder<'_> {
             .map(|f| {
                 let mut c = ScopeCol::new(Some(qualifier.clone()), f.name.clone(), f.ty.clone());
                 c.typmod = f.typmod;
+                c.collation = super::ddl::own_collation(f.collation.as_deref());
                 c
             })
             .collect();
@@ -1217,8 +1246,11 @@ impl Binder<'_> {
             if cte.no_returning {
                 return Err(SqlError::feature_not_supported(format!("WITH query \"{}\" does not have a RETURNING clause", cte.name)));
             }
-            let mut cols: Vec<ScopeCol> =
-                cte.columns.iter().map(|(n, t)| ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone())).collect();
+            let column = |((n, t), &collation): (&(String, Type), &Option<pgmem_catalog::Oid>)| ScopeCol {
+                collation,
+                ..ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone())
+            };
+            let mut cols: Vec<ScopeCol> = cte.columns.iter().zip(&cte.collations).map(column).collect();
             if let Some(a) = alias {
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
             }
@@ -1252,6 +1284,7 @@ impl Binder<'_> {
                     sc.table_oid = def.oid;
                     sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
                     sc.typmod = c.typmod;
+                    sc.collation = super::ddl::own_collation(c.collation.as_deref());
                     sc.perm = Some((def.oid, sc.attnum));
                     if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                         sc.generated.clone_from(&c.generated);
@@ -1295,6 +1328,7 @@ impl Binder<'_> {
                     .map(|(i, (c, n))| {
                         let mut sc = ScopeCol::new(Some(qualifier.clone()), n.clone(), c.ty.clone());
                         sc.perm = Some((view.oid, i16::try_from(i + 1).unwrap_or(i16::MAX)));
+                        sc.collation = c.collation;
                         sc
                     })
                     .collect();
@@ -1317,7 +1351,7 @@ impl Binder<'_> {
                 };
                 let row = vec![
                     field("last_value", crate::funcs::misc::sequence_last_value),
-                    Expr::Const(Value::Int8(0)),
+                    field("log_cnt", crate::funcs::misc::sequence_log_count),
                     field("is_called", crate::funcs::misc::sequence_is_called),
                 ];
                 let mut cols = cols;
@@ -1336,7 +1370,13 @@ impl Binder<'_> {
         if let Some(def) = crate::catalog_views::system_relation(Some(schema), name) {
             self.lock(def.oid, self.read_lock_mode(qualifier))?;
         }
-        let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(|(n, t)| ScopeCol::new(Some(qualifier.to_owned()), n, t)).collect();
+        // The text columns of the catalog tables are declared COLLATE "C".
+        let stored = crate::catalog_views::system_relation(Some(schema), name).is_some_and(|d| d.kind == 'r');
+        let column = |(n, t): (String, Type)| ScopeCol {
+            collation: (stored && super::ddl::collatable(&t)).then_some(super::ddl::C_COLLATION),
+            ..ScopeCol::new(Some(qualifier.to_owned()), n, t)
+        };
+        let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(column).collect();
         if let Some(a) = alias {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }
