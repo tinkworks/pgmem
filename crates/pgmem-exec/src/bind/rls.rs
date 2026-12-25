@@ -6,8 +6,8 @@
 
 use super::{Binder, Clause, Ctx, Level, Scope, ScopeCol};
 use crate::plan::{Expr, Rel};
-use crate::rls::{RlsCheck, RlsUser};
-use pgmem_catalog::{Oid, PolicyDef, TableDef};
+use crate::rls::{CheckKind, RlsCheck, RlsUser};
+use pgmem_catalog::{Oid, PolicyDef, PolicyExpr, TableDef};
 use pgmem_types::{SqlError, SqlResult, Value, code};
 use std::sync::Arc;
 
@@ -17,6 +17,26 @@ use std::sync::Arc;
 pub struct TargetPolicies {
     pub quals: Option<Expr>,
     pub checks: Vec<RlsCheck>,
+}
+
+/// The policies of ON CONFLICT DO UPDATE.
+#[derive(Clone, Debug, Default)]
+pub struct UpsertPolicies {
+    /// Checks on the conflicting row.
+    pub existing: Vec<RlsCheck>,
+    /// Checks on its new version.
+    pub updated: Vec<RlsCheck>,
+}
+
+/// The policies of a MERGE's target, by action.
+#[derive(Clone, Debug, Default)]
+pub struct MergePolicies {
+    /// Which of the target's rows the statement sees.
+    pub quals: Option<Expr>,
+    pub update_target: Vec<RlsCheck>,
+    pub updated: Vec<RlsCheck>,
+    pub delete_target: Vec<RlsCheck>,
+    pub inserted: Vec<RlsCheck>,
 }
 
 fn false_const() -> Expr {
@@ -63,24 +83,11 @@ impl Binder<'_> {
         Ok(crate::rls::enabled_for(self.catalog, &user, table, false)?.then_some(user.role))
     }
 
-    /// Runs `f` with relation names in `pins` bound to the pinned relations.
-    pub(crate) fn with_pins<T>(&self, pins: Vec<(pgmem_ir::ObjectName, Oid)>, f: impl FnOnce() -> T) -> T {
-        let previous = self.rel_pins.replace(pins);
-        let r = f();
-        *self.rel_pins.borrow_mut() = previous;
-        r
-    }
-
-    /// The relation a pinned name binds to.
-    pub(crate) fn pinned(&self, name: &pgmem_ir::ObjectName) -> Option<pgmem_catalog::Relation> {
-        let oid = self.rel_pins.borrow().iter().find(|(n, _)| n == name).map(|(_, o)| *o)?;
-        self.catalog.relation_by_oid(oid)
-    }
-
     /// Binds policy expressions of `table` over `scope` (the table's own name qualifies its
-    /// columns), detecting policies that read their own table. Each binds with its policy's
-    /// creation search_path and relations, as Postgres' stored parse trees do.
-    fn bind_policy_exprs(&self, table: &TableDef, scope: &Scope, exprs: &[(&PolicyDef, &pgmem_ir::Expr)]) -> SqlResult<Vec<Expr>> {
+    /// columns), detecting policies that read their own table. Each binds with the names its
+    /// expression was stored with, as Postgres' stored parse trees do. `check`: they check
+    /// rows rather than filter them.
+    fn bind_policy_exprs(&self, table: &TableDef, scope: &Scope, exprs: &[&PolicyExpr], check: bool) -> SqlResult<Vec<Expr>> {
         if self.rls_expanding.borrow().contains(&table.oid) {
             return Err(SqlError::new(
                 code::INVALID_OBJECT_DEFINITION,
@@ -90,48 +97,76 @@ impl Binder<'_> {
         self.rls_expanding.borrow_mut().push(table.oid);
         let level = Level::new(scope.clone());
         let ctx = Ctx::new(&level).with_clause(Clause::Policy);
-        let bind = |(p, e): &(&PolicyDef, &pgmem_ir::Expr)| {
-            pgmem_types::context::with_search_path(&p.search_path, || {
-                self.with_pins(p.relations.clone(), || self.bind_predicate(e, "POLICY", &ctx))
-            })
-        };
-        let r = self.quietly(|| self.binding_stored_rules(|| exprs.iter().map(bind).collect::<SqlResult<Vec<_>>>()));
+        let bind = |e: &&PolicyExpr| self.recording_policy(e, check, || e.in_context(|| self.bind_predicate(&e.expr, "POLICY", &ctx)));
+        let r = self.binding_stored_rules(|| exprs.iter().map(bind).collect::<SqlResult<Vec<_>>>());
         self.rls_expanding.borrow_mut().pop();
         r
+    }
+
+    /// Runs `f`, which binds policy expression `e`, noting what it uses apart from what the
+    /// statement does.
+    fn recording_policy<T>(&self, e: &PolicyExpr, check: bool, f: impl FnOnce() -> T) -> T {
+        if self.column_use.borrow().is_none() {
+            return f();
+        }
+        let columns = self.column_use.replace(Some(Vec::new()));
+        let functions = self.function_use.take();
+        let quiet = self.quiet.replace(0);
+        let r = f();
+        self.quiet.set(quiet);
+        let columns = self.column_use.replace(columns).unwrap_or_default();
+        let functions = self.function_use.replace(functions);
+        let role = self.rls.borrow().as_ref().map(|u| u.role.clone()).unwrap_or_default();
+        self.policy_uses.borrow_mut().push(crate::rls::PolicyUse { role, check, expr: e.clone(), columns, functions });
+        r
+    }
+
+    /// The policy expressions bound since column uses are recorded, those checking rows first.
+    pub(crate) fn policy_uses(&self) -> Vec<crate::rls::PolicyUse> {
+        let mut uses = self.policy_uses.borrow().clone();
+        uses.sort_by_key(|u| !u.check);
+        uses
     }
 
     /// `add_security_quals`: restrictive USING quals ANDed, then the permissive ones ORed
     /// (FALSE without a permissive USING).
     fn security_quals(&self, table: &TableDef, scope: &Scope, cmd: char, role: &str) -> SqlResult<Vec<Expr>> {
         let (permissive, restrictive) = crate::rls::applicable(self.catalog, table.oid, cmd, role);
-        let perm: Vec<(&PolicyDef, &pgmem_ir::Expr)> = permissive.iter().filter_map(|p| p.using.as_ref().map(|e| (&**p, e))).collect();
+        let perm: Vec<&PolicyExpr> = permissive.iter().filter_map(|p| p.using.as_ref()).collect();
         if perm.is_empty() {
             return Ok(vec![false_const()]);
         }
-        let restr: Vec<(&PolicyDef, &pgmem_ir::Expr)> = restrictive.iter().filter_map(|p| p.using.as_ref().map(|e| (&**p, e))).collect();
-        let mut out = self.bind_policy_exprs(table, scope, &restr)?;
-        out.push(or_all(self.bind_policy_exprs(table, scope, &perm)?));
+        let restr: Vec<&PolicyExpr> = restrictive.iter().filter_map(|p| p.using.as_ref()).collect();
+        let mut out = self.bind_policy_exprs(table, scope, &restr, false)?;
+        out.push(or_all(self.bind_policy_exprs(table, scope, &perm, false)?));
         Ok(out)
     }
 
     /// `add_with_check_options`: one check ORing the permissive policies' WITH CHECK (or
     /// USING), then one per restrictive policy; a FALSE check without permissive ones.
-    /// `using_only`: the USING expressions (SELECT policies checked on new rows).
+    /// `using_only`: the USING expressions (SELECT policies checked on new rows, and the
+    /// policies the stored row of an upsert or MERGE must pass).
     /// The checks bind over `row`'s physical row (a partition of `table` for a statement run
     /// on the partitions of partitioned `table`).
-    fn with_checks(&self, table: &TableDef, row: &TableDef, cmd: char, role: &str, using_only: bool) -> SqlResult<Vec<RlsCheck>> {
+    fn with_checks(
+        &self,
+        (table, row): (&TableDef, &TableDef),
+        cmd: char,
+        role: &str,
+        using_only: bool,
+        kind: CheckKind,
+    ) -> SqlResult<Vec<RlsCheck>> {
         let (permissive, restrictive) = crate::rls::applicable(self.catalog, table.oid, cmd, role);
         let scope = super::dml::physical_scope(row, &table.name);
-        let check = |policy: Option<String>, pred: Expr| RlsCheck { policy, table: table.name.clone(), pred };
-        let perm: Vec<(&PolicyDef, &pgmem_ir::Expr)> =
-            permissive.iter().filter_map(|p| wco_qual(p, using_only).map(|e| (&**p, e))).collect();
+        let check = |policy: Option<String>, pred: Expr| RlsCheck { kind, policy, table: table.name.clone(), pred };
+        let perm: Vec<&PolicyExpr> = permissive.iter().filter_map(|p| wco_qual(p, using_only)).collect();
         if perm.is_empty() {
             return Ok(vec![check(None, false_const())]);
         }
-        let mut out = vec![check(None, or_all(self.bind_policy_exprs(table, &scope, &perm)?))];
+        let mut out = vec![check(None, or_all(self.bind_policy_exprs(table, &scope, &perm, true)?))];
         for p in &restrictive {
             if let Some(e) = wco_qual(p, using_only) {
-                let mut bound = self.bind_policy_exprs(table, &scope, &[(&**p, e)])?;
+                let mut bound = self.bind_policy_exprs(table, &scope, &[e], true)?;
                 out.push(check(Some(p.name.clone()), bound.remove(0)));
             }
         }
@@ -191,9 +226,17 @@ impl Binder<'_> {
     /// While the statement runs on the partitions of a partitioned table, a partition takes
     /// that table's policies.
     pub(crate) fn rls_target(&self, target: &TableDef, cmd: char, reads: bool) -> SqlResult<TargetPolicies> {
+        let (cmd, reads) = match self.rls_moved.get() {
+            Some(update_reads) if cmd == 'a' => ('m', update_reads),
+            _ => (cmd, reads),
+        };
         let root = self.rls_root.borrow().clone();
         let table = root.as_deref().filter(|r| r.oid != target.oid).unwrap_or(target);
         let Some(role) = self.rls_enabled(table)? else { return Ok(TargetPolicies::default()) };
+        if cmd == 'm' {
+            // Stored by an UPDATE, the row passes the UPDATE policies.
+            return Ok(TargetPolicies { quals: None, checks: self.updated_row_checks((table, target), &role, reads)? });
+        }
         let mut out = TargetPolicies::default();
         if cmd != 'a' {
             let scope = super::dml::target_scope(target, &table.name);
@@ -205,12 +248,64 @@ impl Binder<'_> {
             out.quals = Some(and_all(quals));
         }
         if cmd != 'd' {
-            out.checks = self.with_checks(table, target, cmd, &role, false)?;
-            if reads {
-                out.checks.extend(self.with_checks(table, target, 'r', &role, true)?);
-            }
+            out.checks = self.written_row_checks((table, target), cmd, &role, reads)?;
         }
         Ok(out)
+    }
+
+    /// The checks on a row written by command `cmd`: its policies' WITH CHECK and, when the
+    /// statement reads the target, the SELECT policies.
+    fn written_row_checks(&self, tables: (&TableDef, &TableDef), cmd: char, role: &str, reads: bool) -> SqlResult<Vec<RlsCheck>> {
+        let mut out = self.with_checks(tables, cmd, role, false, CheckKind::NewRow)?;
+        if reads {
+            out.extend(self.with_checks(tables, 'r', role, true, CheckKind::NewRow)?);
+        }
+        Ok(out)
+    }
+
+    fn updated_row_checks(&self, tables: (&TableDef, &TableDef), role: &str, reads: bool) -> SqlResult<Vec<RlsCheck>> {
+        self.written_row_checks(tables, 'w', role, reads)
+    }
+
+    /// The policies of ON CONFLICT DO UPDATE on `target`: what the conflicting row must pass
+    /// (it is an error, not a skipped row, when it does not) and what its new version must.
+    pub(crate) fn rls_upsert(&self, target: &TableDef, reads: bool) -> SqlResult<UpsertPolicies> {
+        let root = self.rls_root.borrow().clone();
+        let table = root.as_deref().filter(|r| r.oid != target.oid).unwrap_or(target);
+        let Some(role) = self.rls_enabled(table)? else { return Ok(UpsertPolicies::default()) };
+        let tables = (table, target);
+        let mut existing = self.with_checks(tables, 'w', &role, true, CheckKind::Conflict)?;
+        if reads {
+            existing.extend(self.with_checks(tables, 'r', &role, true, CheckKind::Conflict)?);
+        }
+        Ok(UpsertPolicies { existing, updated: self.updated_row_checks(tables, &role, reads)? })
+    }
+
+    /// The policies of MERGE into `target`. There are none for MERGE itself: SELECT policies
+    /// filter the target's rows, and each action checks the policies of its command.
+    /// `returning`: the statement has a RETURNING list.
+    pub(crate) fn rls_merge(&self, target: &TableDef, reads: bool, returning: bool) -> SqlResult<MergePolicies> {
+        let Some(role) = self.rls_enabled(target)? else { return Ok(MergePolicies::default()) };
+        let tables = (target, target);
+        let scope = super::dml::target_scope(target, &target.name);
+        Ok(MergePolicies {
+            quals: if reads { Some(and_all(self.security_quals(target, &scope, 'r', &role)?)) } else { None },
+            update_target: self.with_checks(tables, 'w', &role, true, CheckKind::MergeTarget)?,
+            updated: self.updated_row_checks(tables, &role, reads)?,
+            delete_target: self.with_checks(tables, 'd', &role, true, CheckKind::MergeTarget)?,
+            inserted: self.written_row_checks(tables, 'a', &role, reads && returning)?,
+        })
+    }
+
+    /// Whose policies apply, for a statement run on this one's behalf with a binder of its own.
+    pub(crate) fn rls_user(&self) -> Option<RlsUser> {
+        self.rls.borrow().clone()
+    }
+
+    /// Each INSERT bound from now on stores rows an UPDATE moves between partitions: the UPDATE
+    /// policies check them (`reads`: with the SELECT ones).
+    pub(crate) fn storing_moved_rows(&self, reads: bool) {
+        self.rls_moved.set(Some(reads));
     }
 
     /// Runs `f` (a statement on partitioned `root` running on one of its partitions) with
@@ -220,18 +315,6 @@ impl Binder<'_> {
         let r = f();
         *self.rls_root.borrow_mut() = previous;
         r
-    }
-
-    /// Fails for statement kinds pgmem does not apply policies to yet, on tables they would
-    /// apply to.
-    pub(crate) fn rls_unsupported(&self, table: &TableDef, what: &str) -> SqlResult<()> {
-        if self.rls_enabled(table)?.is_some() {
-            return Err(SqlError::feature_not_supported(format!(
-                "{what} on table \"{}\" with row-level security is not supported by pgmem",
-                table.name
-            )));
-        }
-        Ok(())
     }
 
     /// Runs `f` and reports whether it read columns of DML target `table` (Postgres'
@@ -250,7 +333,7 @@ impl Binder<'_> {
 }
 
 /// `QUAL_FOR_WCO`: a policy's WITH CHECK, else its USING (`using_only`: always USING).
-fn wco_qual(p: &PolicyDef, using_only: bool) -> Option<&pgmem_ir::Expr> {
+fn wco_qual(p: &PolicyDef, using_only: bool) -> Option<&PolicyExpr> {
     if using_only { p.using.as_ref() } else { p.with_check.as_ref().or(p.using.as_ref()) }
 }
 

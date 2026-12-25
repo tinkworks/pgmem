@@ -844,7 +844,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
             }
             apply_generated(&plan.rules, &mut row, &ctx)?;
-            crate::rls::check_new_row(&plan.rls_checks, &row, &ctx)?;
+            crate::rls::check_row(&plan.rls_checks, &row, &ctx)?;
             // ON CONFLICT: look for a row (existing or inserted by this statement) clashing on
             // the arbiter index (or, for bare DO NOTHING, on any unique index).
             if let Some(oc) = &plan.on_conflict {
@@ -889,6 +889,9 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                     "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
                                 ));
                             }
+                            // Before the WHERE, as in Postgres: the statement fails even when
+                            // the condition would leave the row alone.
+                            crate::rls::check_row(&up.policies.existing, &existing_row, &ctx)?;
                             let mut combined = existing_row.clone();
                             combined.extend(row.iter().cloned());
                             if let Some(f) = filter
@@ -927,6 +930,7 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                 }
                             }
                             apply_generated(&plan.rules, &mut new_row, &ctx)?;
+                            crate::rls::check_row(&up.policies.updated, &new_row, &ctx)?;
                             check_not_null(&table, &new_row)?;
                             check_checks(&plan.rules, &new_row, &ctx)?;
                             inserter.add(Some((id, &existing_row)), &new_row, &ctx)?;
@@ -1140,10 +1144,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 if !moving {
                     return Err(crate::partition::constraint_error(&table, &new_row));
                 }
-                // A moved row is checked like the UPDATE's other new rows.
-                crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
                 // It is deleted here, with this partition's DELETE triggers, and inserted there, with
-                // that one's INSERT triggers.
+                // that one's INSERT triggers. Its policies are checked there, after the BEFORE ones.
                 let modified = || self_modified(&table, id, &ctx);
                 let before_delete = before_delete
                     .get_or_insert_with(|| triggers::load(ctx.txn, &table, Event::Delete, TriggerTiming::Before, true, None, env));
@@ -1160,11 +1162,12 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 }
                 let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
                 let (pos, stayed) = (returning_rows.len(), changes.len());
-                let moved = crate::eval::MovedRow { leaf: Arc::clone(&table), id, old, new: new_row, from, pos, stayed };
+                let reads = plan.reads;
+                let moved = crate::eval::MovedRow { leaf: Arc::clone(&table), id, old, new: new_row, from, pos, reads, stayed };
                 crate::partition::move_or_queue(moved, &ctx)?;
                 continue;
             }
-            crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
+            crate::rls::check_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
             check_checks(&plan.rules, &new_row, &ctx)?;
             check_view_options(&table, &plan.view_checks, &new_row, &ctx)?;

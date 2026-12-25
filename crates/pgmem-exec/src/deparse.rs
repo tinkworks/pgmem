@@ -110,12 +110,15 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
-/// A policy's USING or WITH CHECK expression, written under `search_path`.
-pub fn deparse_policy(catalog: &Catalog, table: &TableDef, e: &ir::Expr, search_path: &[String]) -> SqlResult<String> {
+/// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
+/// names its relations and functions have now.
+pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {
     guarded(|| {
         let mut a = table_analyzer(catalog, table);
-        a.function_path = Some(search_path.to_vec());
-        let n = a.boolean(e);
+        a.display_path = Some(pgmem_types::context::search_path().entries);
+        // The expression's own path and pins find its functions.
+        a.function_path = None;
+        let n = e.in_context(|| a.boolean(&e.expr));
         Ok(expr_text(catalog, &n))
     })
 }

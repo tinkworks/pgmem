@@ -379,6 +379,31 @@ fn stale_constants_in_stored_writes_do_not_fail_them() {
     assert_eq!(texts(&mut c, "SELECT into_partition(2)::text"), [[Some("2".to_owned())]]);
 }
 
+/// The same in policies and in the defaults of omitted arguments.
+#[test]
+fn stale_constants_in_policies_and_argument_defaults_do_not_fail_statements() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "BEGIN;
+         CREATE ROLE stale_policy_user; CREATE SCHEMA a; CREATE SEQUENCE a.s;
+         CREATE TABLE t (x bigint, r regclass);
+         CREATE POLICY p ON t USING (x > 0 OR r = 'a.s'::regclass) WITH CHECK (x > 0 OR r = 'a.s'::regclass);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         GRANT SELECT, INSERT ON t TO stale_policy_user;
+         CREATE FUNCTION f(x bigint DEFAULT CASE WHEN true THEN 5 ELSE nextval('a.s') END) RETURNS bigint LANGUAGE sql RETURN x;
+         CREATE PROCEDURE pr(x bigint DEFAULT CASE WHEN true THEN 5 ELSE nextval('a.s') END) LANGUAGE sql
+           AS $$ INSERT INTO t VALUES (x) $$;
+         ALTER SCHEMA a RENAME TO b;
+         SET LOCAL ROLE stale_policy_user;
+         INSERT INTO t VALUES (1);
+         CALL pr()",
+    )
+    .expect("statements over stale constants");
+    assert_eq!(texts(&mut c, "SELECT f()::text"), [[Some("5".to_owned())]]);
+    assert_eq!(texts(&mut c, "SELECT x::text FROM t ORDER BY x"), [[Some("1".to_owned())], [Some("5".to_owned())]]);
+    c.batch_execute("ROLLBACK").expect("rollback");
+}
+
 // A function body written as a string is analyzed when it runs, constants included.
 #[test]
 fn a_string_body_must_name_a_relation_when_it_runs() {

@@ -1224,7 +1224,7 @@ impl Binder<'_> {
             User(Relation),
         }
         // A policy's subqueries read the relations resolved when it was created.
-        let found = if let Some(r) = self.pinned(name) {
+        let found = if let Some(r) = self.catalog.pinned_relation(name) {
             Some(Found::User(r))
         } else {
             self.catalog
@@ -1295,9 +1295,7 @@ impl Binder<'_> {
                 let run = || {
                     self.as_view_owner(&view, || {
                         pgmem_types::context::with_search_path(&view.search_path, || {
-                            self.with_pins(Vec::new(), || {
-                                self.locking_into(&qualifier, || self.binding_stored_rules(|| self.bind_query(&view.query, &vctx)))
-                            })
+                            self.locking_into(&qualifier, || self.binding_stored_rules(|| self.bind_query(&view.query, &vctx)))
                         })
                     })
                 };

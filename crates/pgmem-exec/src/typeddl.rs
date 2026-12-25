@@ -309,7 +309,7 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
     }
     for p in snapshot.policies() {
         let mut def = (**p).clone();
-        if replace(&mut def.search_path) {
+        if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
             txn.catalog_mut().put_policy(def);
         }
     }
@@ -424,11 +424,8 @@ fn rewrite_function_type_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef,
 
 fn rewrite_policy_type_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
     let mut def = policy.clone();
-    if let Some(e) = &mut def.using {
-        visit_expr_types(e, f);
-    }
-    if let Some(e) = &mut def.with_check {
-        visit_expr_types(e, f);
+    for e in def.exprs_mut() {
+        visit_expr_types(&mut e.expr, f);
     }
     if def != *policy {
         txn.catalog_mut().put_policy(def);

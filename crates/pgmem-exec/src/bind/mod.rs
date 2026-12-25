@@ -383,18 +383,22 @@ pub struct Binder<'a> {
     /// While a statement on a partitioned table runs on its partitions: the partitioned
     /// table, whose policies apply to the partitions as DML targets.
     rls_root: RefCell<Option<std::sync::Arc<pgmem_catalog::TableDef>>>,
+    /// While a partition stores the rows an UPDATE moved there: whether that UPDATE reads its
+    /// target (see [`Binder::storing_moved_rows`]).
+    rls_moved: Cell<Option<bool>>,
     /// While binding the FROM of a SELECT with FOR UPDATE / SHARE: the relations it locks
     /// (empty: all), whose UPDATE policies filter their scans too.
     rls_lock: RefCell<Option<Vec<String>>>,
     /// Set just before binding a FROM subquery or view the locking clause reaches: every
     /// relation in that query's FROM is locked.
     rls_lock_next: Cell<bool>,
-    /// While binding a policy's expressions: the relations they read, as written and as
-    /// resolved when the policy was created.
-    rel_pins: RefCell<Vec<(pgmem_ir::ObjectName, Oid)>>,
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
+    /// The user functions called outside views, with the names they are called by.
+    function_names: RefCell<Vec<(Vec<String>, Oid)>>,
+    /// The policy expressions the bound statements apply, while column uses are recorded.
+    policy_uses: RefCell<Vec<crate::rls::PolicyUse>>,
     /// While binding a column's default or generation expression, which may never run: a
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
@@ -422,10 +426,12 @@ impl<'a> Binder<'a> {
             rls: RefCell::new(None),
             rls_expanding: RefCell::new(Vec::new()),
             rls_root: RefCell::new(None),
+            rls_moved: Cell::new(None),
             rls_lock: RefCell::new(None),
             rls_lock_next: Cell::new(false),
-            rel_pins: RefCell::new(Vec::new()),
             function_use: RefCell::new(Vec::new()),
+            function_names: RefCell::new(Vec::new()),
+            policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
             stored_rules: Cell::new(false),
             new_sequences: RefCell::new(Vec::new()),
@@ -443,7 +449,16 @@ impl<'a> Binder<'a> {
         self.function_use.borrow().clone()
     }
 
-    pub(crate) fn note_function(&self, oid: Oid) {
+    /// The user functions called outside views, with the names they are called by.
+    pub(crate) fn function_names(&self) -> Vec<(Vec<String>, Oid)> {
+        self.function_names.borrow().clone()
+    }
+
+    pub(crate) fn note_function(&self, name: &pgmem_ir::ObjectName, oid: Oid) {
+        let mut names = self.function_names.borrow_mut();
+        if self.quiet.get() == 0 && !names.iter().any(|(n, o)| *n == name.0 && *o == oid) {
+            names.push((name.0.clone(), oid));
+        }
         let mut used = self.function_use.borrow_mut();
         if !used.contains(&oid) {
             used.push(oid);

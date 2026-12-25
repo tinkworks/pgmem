@@ -270,9 +270,8 @@ and what comes next. Updated with every PR.
   supported (no triggers yet).
 - Extension functions and types are available whether or not the extension is installed;
   their OIDs are fixed rather than assigned at CREATE EXTENSION.
-- The session user is always a superuser (no login authentication). Column-level privileges,
-  row-level security and privileges on views' underlying tables (checked as the view owner) are
-  not modelled.
+- The session user is always a superuser (no login authentication). Privileges on views'
+  underlying tables (checked as the view owner) are not modelled.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control

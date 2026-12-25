@@ -231,6 +231,7 @@ pub(crate) fn exec_statement(
             let r = crate::dml::exec_merge(&plan, txn, params, env, state)?;
             dml_result(format!("MERGE {}", r.count), plan.returning_cols, r)
         }
+        Statement::Call { name, args } => crate::functions::call(name, args, binder, txn, params, env, state)?,
         other => crate::ddl::execute_ddl(other, txn, binder, env, state)?,
     })
 }
