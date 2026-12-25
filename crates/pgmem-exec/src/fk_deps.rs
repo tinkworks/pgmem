@@ -18,7 +18,8 @@ fn referencing(cat: &Catalog, table: &TableDef, uses: impl Fn(&TableDef, &[usize
     let mut out: Vec<(Oid, Fk)> = cat
         .tables()
         .flat_map(|o| {
-            o.constraints.iter().filter_map(|c| match &c.kind {
+            // A partition's copy goes with its parent's.
+            o.constraints.iter().filter(|c| cat.foreign_key_parent(c.oid).is_none()).filter_map(|c| match &c.kind {
                 ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. }
                     if *ref_table == target && uses(o, columns, ref_columns) =>
                 {

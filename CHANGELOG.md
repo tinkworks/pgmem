@@ -18,6 +18,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Indexes and constraints of partitioned tables follow PostgreSQL (#205):
+  - `ATTACH PARTITION` gives the partition the parent's foreign keys: it attaches a matching one of its own or copies the parent's, and checks the rows. It also requires the parent's `CHECK` constraints, checks existing rows against the unique indexes it builds, and creates indexes, key constraints and foreign keys on the partitions of an attached partitioned table. They had none, so rows that broke a constraint were accepted.
+  - `pg_constraint.conparentid` links the primary key, unique and foreign key constraints of partitions to their parent's, `pg_depend` has the `P` and `S` rows of partitions' indexes and constraints, and `pg_class.relhassubclass` is set for partitioned indexes.
+  - `ALTER TABLE ONLY ... ADD PRIMARY KEY` or `UNIQUE` leaves the index invalid until an index of every partition is attached. `ONLY` is refused for foreign keys, `DROP COLUMN` and `ALTER CONSTRAINT`, as in PostgreSQL.
+  - `ALTER INDEX ... ATTACH PARTITION` refuses an index with another access method, `INCLUDE` list, collation or operator family, and accepts another sort order. `ATTACH PARTITION` and `CREATE INDEX` pick a partition's existing index by the same rules.
+  - `ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` uses a partition's own matching constraint instead of failing or adding a second one.
+  - `EXCLUDE` constraints and `WITHOUT OVERLAPS` keys of a partitioned table reach every partition: a partition's plain index on the same columns no longer stands in for one, `ATTACH PARTITION` checks the existing rows, and `ADD CONSTRAINT name EXCLUDE` works on a table with partitions.
+  - `RENAME CONSTRAINT` of a `CHECK` or `NOT NULL` constraint renames the partitions' copies, `ALTER CONSTRAINT` and `SET CONSTRAINTS` reach their foreign keys, and copies of unnamed constraints have the parent's name.
+  - `ADD COLUMN` on a partition fails with `42809`, and `cannot alter inherited column` has a position.
+  - Errors and notices about a referenced table name the partitioned table's foreign key, not each partition's copy, and a foreign key to a table without a usable primary key fails with `42704`.
 - Default privileges, ownership and ACLs of functions, types and schemas follow PostgreSQL (#201):
   - `ALTER DEFAULT PRIVILEGES` for functions, routines, types and schemas applies to the objects created afterwards. It was only stored. Privileges the owner revoked from itself are applied too, for every kind of object, and an owner without a privilege is refused.
   - `pg_type.typacl` / `typowner` and `pg_namespace.nspacl` / `nspowner` show the real ACL and owner. An ACL that `REVOKE` emptied is `{}`, not NULL. The `public` schema has the ACL `initdb` gives it; one created again after `DROP SCHEMA public` does not.

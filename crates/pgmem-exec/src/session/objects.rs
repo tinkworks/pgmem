@@ -722,6 +722,9 @@ impl Session {
                         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{}\" is not deferrable", c.name)));
                     }
                     chosen.push((table, c.oid, c.name.clone()));
+                    // A partition's foreign key, maybe of another name, follows its parent's.
+                    let copies = crate::partition_fk::copies(&catalog, table, c.oid);
+                    chosen.extend(copies.into_iter().map(|(t, c)| (t.oid, c.oid, c.name)));
                 }
             }
             for (_, oid, _) in &chosen {

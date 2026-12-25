@@ -34,6 +34,7 @@ pub use pg_catalog::{
     DomainCon, available_extension, builtin_cast_exists, builtin_cast_oid, domain_constraints, predefined_role, predefined_role_name,
     type_storage,
 };
+pub(crate) use pg_catalog::{index_collations, index_opclasses};
 
 pub struct VirtualTable {
     pub columns: Vec<(String, Type)>,
