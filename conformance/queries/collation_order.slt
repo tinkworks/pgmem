@@ -846,6 +846,49 @@ t:regclass | n:int4 | u:text
 co_multi_dom_1 | 1 | b
 co_multi_dom_2 | 1 | W
 
+# An element's COLLATE orders the whole ANY / ALL comparison
+statement ok
+CREATE TABLE co_any (k text, n int) PARTITION BY RANGE (k, n)
+
+statement ok
+CREATE TABLE co_any_1 PARTITION OF co_any FOR VALUES FROM ('A', 0) TO ('a', 0)
+
+statement ok
+CREATE TABLE co_any_2 PARTITION OF co_any FOR VALUES FROM ('a', 0) TO ('z', 0)
+
+statement ok
+INSERT INTO co_any VALUES ('b', 1), ('B', 2), ('x', 3), ('X', 4)
+
+query
+UPDATE co_any SET n = 5 WHERE k < ALL (ARRAY['C', 'd' COLLATE unicode]) AND k > 'a' RETURNING k, n
+----
+k:text | n:int4
+b | 5
+
+query
+DELETE FROM co_any WHERE k < ALL (ARRAY['C', 'd' COLLATE unicode]) AND n = 5 RETURNING k, n
+----
+k:text | n:int4
+b | 5
+
+query
+DELETE FROM co_any WHERE NOT k <= ANY (ARRAY['C', 'd' COLLATE unicode]) AND n = 3 RETURNING k, n
+----
+k:text | n:int4
+x | 3
+
+query
+DELETE FROM co_any WHERE k < ALL (ARRAY['C', upper('d' COLLATE unicode)]) RETURNING k, n
+----
+k:text | n:int4
+B | 2
+
+query
+SELECT tableoid::regclass AS t, k, n FROM co_any
+----
+t:regclass | k:text | n:int4
+co_any_1 | X | 4
+
 # DISTINCT ON compares its expressions with those of ORDER BY, collation included
 
 query
@@ -899,6 +942,88 @@ SELECT DISTINCT ON (s COLLATE "C") s, id FROM co ORDER BY s, id
 
 statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
 SELECT DISTINCT ON (s COLLATE "C") s, id FROM co ORDER BY s COLLATE unicode, id
+
+query
+SELECT DISTINCT ON (s COLLATE "C") s, s COLLATE "C" AS x, id FROM co WHERE id < 5 ORDER BY x, id
+----
+s:text | x:text | id:int4
+A | A | 4
+B | B | 2
+a | a | 3
+b | b | 1
+
+query
+SELECT DISTINCT ON (s COLLATE "C") s, s COLLATE "C" AS x, id FROM co WHERE id < 5 ORDER BY 2, id
+----
+s:text | x:text | id:int4
+A | A | 4
+B | B | 2
+a | a | 3
+b | b | 1
+
+query
+SELECT DISTINCT ON (x) s, s COLLATE "C" AS x, id FROM co WHERE id < 5 ORDER BY s COLLATE "C", id
+----
+s:text | x:text | id:int4
+A | A | 4
+B | B | 2
+a | a | 3
+b | b | 1
+
+query
+SELECT DISTINCT ON (2) s, s COLLATE unicode AS x, id FROM co WHERE id < 5 ORDER BY s COLLATE unicode, id
+----
+s:text | x:text | id:int4
+a | a | 3
+A | A | 4
+b | b | 1
+B | B | 2
+
+query
+SELECT DISTINCT ON (co.s) s COLLATE "C" AS x, s, id FROM co WHERE id < 5 ORDER BY 2, id
+----
+x:text | s:text | id:int4
+A | A | 4
+B | B | 2
+a | a | 3
+b | b | 1
+
+query
+SELECT DISTINCT ON (max(s) COLLATE "C") n, max(s), max(s) COLLATE "C" AS x FROM co WHERE id < 5 GROUP BY n ORDER BY x
+----
+n:int4 | max:text | x:text
+0 | B | B
+1 | b | b
+
+query
+SELECT DISTINCT s COLLATE unicode AS x FROM co WHERE id < 5 ORDER BY x
+----
+x:text
+a
+A
+b
+B
+
+query
+SELECT DISTINCT s COLLATE unicode AS x, s FROM co WHERE id < 5 ORDER BY co.s
+----
+x:text | s:text
+A | A
+B | B
+a | a
+b | b
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (x) s, s COLLATE "C" AS x, id FROM co ORDER BY s, id
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (s) s, s COLLATE "C" AS x, id FROM co ORDER BY 2, id
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (1) s, s AS x, id FROM co ORDER BY x, id
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT s COLLATE "C" AS x FROM co ORDER BY s
 
 # What is compared is evaluated once
 

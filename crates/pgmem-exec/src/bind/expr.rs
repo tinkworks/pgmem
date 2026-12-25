@@ -759,11 +759,7 @@ impl Binder<'_> {
                 self.note_field_collation(&t, field);
                 select_field(e, &t, field)
             }
-            ir::Expr::Collate { expr, collation } => {
-                let bound = self.bind_expr(expr, ctx)?;
-                crate::collation::check_expr(self.catalog, &bound.1, collation)?;
-                Ok(bound)
-            }
+            ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
             ir::Expr::AtTimeZone { expr, zone } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
                 let (z, zt) = self.bind_expr(zone, ctx)?;
@@ -982,6 +978,13 @@ impl Binder<'_> {
         let (oid, _) = cols.first()?.perm?;
         let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
         self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
+    }
+
+    /// Apart from [`Self::bind_node`], whose frame every level of nesting pays for.
+    fn bind_collate(&self, e: &ir::Expr, name: &ir::ObjectName, ctx: &Ctx) -> SqlResult<Bound> {
+        let bound = self.bind_expr(e, ctx)?;
+        collation::check_expr(self.catalog, &bound.1, name)?;
+        Ok(bound)
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {

@@ -465,7 +465,16 @@ impl<'a> Multi<'a> {
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let col = self.keys[i];
                 let operands: Vec<Operand> = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) => {
+                        let operands = items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
+                        // One element's collation orders every comparison, and one that is not
+                        // folded may have another than the key's (`'d' COLLATE unicode`).
+                        let ordered = !matches!(op, Op::Eq | Op::Ne) && crate::bind::ddl::collatable(&col.ty);
+                        if ordered && operands.iter().any(|o| matches!(o, Operand::Unknown)) {
+                            return Ok(Synth::Nothing);
+                        }
+                        operands
+                    }
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
                         flatten(&pgmem_types::text::parse_array(s, &col.ty.base())?, &mut flat);

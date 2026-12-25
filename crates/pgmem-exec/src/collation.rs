@@ -6,12 +6,12 @@
 mod linguistic;
 
 pub(crate) use crate::bind::ddl::DEFAULT_COLLATION;
-pub(crate) use linguistic::{Linguistic, is_unlisted, keyed, unlisted_oid};
 use crate::bind::ddl::{COLLATIONS, collatable, column_collation_oid};
 use crate::catalog_views::{self as views, COLLATION_CLASS_OID, Dependent};
 use crate::deparse::quote_ident;
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
+pub(crate) use linguistic::{Linguistic, is_unlisted, keyed, unlisted_oid};
 use pgmem_catalog::{Catalog, CollationDef, FIRST_USER_OID, Oid, PG_CATALOG, QualName, Relation, TypeDef, TypeDefKind};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
