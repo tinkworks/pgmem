@@ -406,7 +406,10 @@ pub struct ViewDef {
     pub name: String,
     /// Output column names (from the column list or the query's select list).
     pub columns: Vec<String>,
+    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
     pub query: pgmem_ir::Query,
+    /// The user objects those constants name: the view depends on them.
+    pub constants: Vec<Oid>,
     /// The effective search path when the view was created: its names resolve against it,
     /// as Postgres binds a view's relations at creation.
     pub search_path: Vec<String>,
@@ -423,6 +426,8 @@ pub struct ViewDef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatView {
     pub query: pgmem_ir::Query,
+    /// As [`ViewDef::constants`].
+    pub constants: Vec<Oid>,
     pub search_path: Vec<String>,
     /// As in [`ViewDef`].
     pub columns_seen: Vec<(Oid, usize)>,
@@ -649,7 +654,8 @@ pub enum TypeDefKind {
     Domain {
         base: Type,
         typmod: i32,
-        not_null: bool,
+        /// The name of its NOT NULL constraint, if it has one.
+        not_null: Option<String>,
         default: Option<Expr>,
         /// `typdefault`: the default's text as written by the statement that set it (under
         /// that statement's search_path); renames and later search_path changes do not alter
@@ -703,7 +709,7 @@ impl TypeDef {
             TypeDefKind::Enum { labels } => UserKind::Enum { labels: labels.clone() },
             TypeDefKind::Composite { fields, relid } => UserKind::Composite { fields: fields.clone(), relid: *relid },
             TypeDefKind::Domain { base, typmod, not_null, collation, .. } => {
-                UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: *not_null, collation: *collation }
+                UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: not_null.is_some(), collation: *collation }
             }
             TypeDefKind::Range { subtype, multirange, .. } => UserKind::Range { subtype: subtype.clone(), multirange: *multirange },
             TypeDefKind::Multirange { subtype, range } => UserKind::Multirange { subtype: subtype.clone(), range: *range },
@@ -912,8 +918,13 @@ impl Catalog {
             PUBLIC_SCHEMA.to_owned(),
             SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: PUBLIC_SCHEMA_OWNER.to_owned() },
         );
-        // initdb comments the public schema (pg_description, classoid pg_namespace).
-        let comments = BTreeMap::from([((NAMESPACE_CLASS_OID, PUBLIC_NAMESPACE_OID, 0), "standard public schema".to_owned())]);
+        // initdb comments its schemas (pg_description, classoid pg_namespace).
+        let comments = [
+            (PG_CATALOG_NAMESPACE_OID, "system catalog schema"),
+            (PG_TOAST_NAMESPACE_OID, "reserved schema for TOAST tables"),
+            (PUBLIC_NAMESPACE_OID, "standard public schema"),
+        ];
+        let comments = comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
         let mut catalog = Catalog {
             schemas,
             tables: BTreeMap::new(),
@@ -1837,6 +1848,23 @@ pub fn choose_object_name(name1: &str, columns: &[&str], label: &str, mut free: 
     name
 }
 
+/// `ChooseIndexColumnNames`: each repeat of a name gets the first free number (`a`, `a1`), the
+/// name clipped so that both fit an identifier.
+pub fn choose_index_column_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for original in names {
+        let mut name = original.clone();
+        let mut n = 0;
+        while out.contains(&name) {
+            n += 1;
+            let number = n.to_string();
+            name = format!("{}{number}", clip(&original, MAX_IDENTIFIER_LEN - number.len()));
+        }
+        out.push(name);
+    }
+    out
+}
+
 /// The longest prefix of `s` of at most `len` bytes that ends on a character boundary
 /// (`pg_mbcliplen`).
 pub(crate) fn clip(s: &str, len: usize) -> &str {
@@ -1890,6 +1918,17 @@ mod tests {
         assert_eq!(default_constraint_name("users", &["email"], "key"), "users_email_key");
         assert_eq!(default_constraint_name("t", &[], "pkey"), "t_pkey");
         assert_eq!(truncate_identifier("x".repeat(70)).len(), 63);
+    }
+
+    #[test]
+    fn repeated_index_columns_are_numbered_within_an_identifier() {
+        let names = |s: &str, n: usize| choose_index_column_names(std::iter::repeat_n(s.to_owned(), n));
+        assert_eq!(names("a", 3), ["a", "a1", "a2"]);
+        let long = names(&"c".repeat(63), 11);
+        assert_eq!(long[1], format!("{}1", "c".repeat(62)));
+        assert_eq!(long[10], format!("{}10", "c".repeat(61)));
+        // Never inside a character: 59 + 2 + 2 bytes leave room for 62.
+        assert_eq!(names(&format!("{}éé", "e".repeat(59)), 2)[1], format!("{}é1", "e".repeat(59)));
     }
 
     #[test]

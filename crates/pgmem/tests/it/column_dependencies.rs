@@ -361,6 +361,33 @@ fn default_drawing_from_the_columns_sequence() {
     c.batch_execute("INSERT INTO s3 DEFAULT VALUES").expect("no default left");
 }
 
+// A view's `regclass` constant makes it depend on the sequence the column owns.
+#[test]
+fn views_naming_the_columns_sequence() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q1 (a serial, b int);
+         CREATE TABLE q2 (z int DEFAULT nextval('q1_a_seq'));
+         CREATE VIEW qv AS SELECT 'q1_a_seq'::regclass AS s;
+         CREATE VIEW qw AS SELECT s FROM qv;
+         CREATE MATERIALIZED VIEW qm AS SELECT 'q1_a_seq'::regclass AS s;",
+    )
+    .expect("setup");
+    refused_then_cascades(
+        &db,
+        &mut c,
+        "q1 DROP COLUMN a",
+        "cannot drop column a of table q1 because other objects depend on it",
+        &[
+            "default value for column z of table q2 depends on sequence q1_a_seq",
+            "view qv depends on sequence q1_a_seq",
+            "view qw depends on view qv",
+            "materialized view qm depends on sequence q1_a_seq",
+        ],
+    );
+    assert_eq!(count(&mut c, "pg_class WHERE relname IN ('qv', 'qw', 'qm', 'q1_a_seq')"), "0");
+}
+
 // Partitions' copies of a foreign key or trigger go with the original, unreported.
 #[test]
 fn partitions_lose_the_column_too() {

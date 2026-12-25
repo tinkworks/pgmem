@@ -64,7 +64,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
             }
             s.push_str(&type_text(&a.ty));
             if with_defaults && let Some(d) = &a.default {
-                let text = crate::deparse::deparse_domain_check(catalog, &a.ty, -1, d).unwrap_or_default();
+                let text = crate::deparse::deparse_domain_check(catalog, &f.schema, &a.ty, -1, d).unwrap_or_default();
                 s.push_str(&format!(" DEFAULT {text}"));
             }
             s

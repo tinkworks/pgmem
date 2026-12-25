@@ -86,7 +86,7 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
                 out.push(FieldUser::Generated { table: t.qualified(), column: c.name.clone(), table_oid: t.oid });
             }
         }
-        for v in crate::deps::dependent_views(cat, t.oid) {
+        for v in crate::deps::reading_views(cat, t.oid) {
             let refs = crate::views::references(&v.query);
             if refs.fields.iter().any(|(c, f)| columns.contains(&c.as_str()) && (f == field || f == "*"))
                 && !out.iter().any(|u| matches!(u, FieldUser::View { oid, .. } if *oid == v.oid))

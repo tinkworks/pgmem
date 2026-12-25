@@ -367,6 +367,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Exec::Read(c) | Exec::Volatile(c) => c.txn.side_savepoint(&sp)?,
         };
         let vars_mark = self.vars.len();
+        let names = crate::reg::names_catalog();
         let outcome = (|| {
             for d in &b.decls {
                 self.declare(d)?;
@@ -389,6 +390,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                         txn.release(&sp)?;
                     }
                     Exec::Read(c) | Exec::Volatile(c) => c.txn.side_end(&sp, side, true)?,
+                }
+                if let Some(catalog) = names {
+                    crate::reg::refresh_names(catalog);
                 }
                 self.savepoints -= 1;
                 self.vars.truncate(vars_mark);

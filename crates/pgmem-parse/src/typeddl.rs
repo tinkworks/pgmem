@@ -9,14 +9,16 @@
 use crate::expr::{lower_expr, lower_type};
 use crate::{ident, object_name};
 use pgmem_ir::{
-    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType, CreateTypeKind, Drop, ObjectType, RangeAttribute,
-    Statement, TypeAttributeAction,
+    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType, CreateTypeKind, DomainNotNull, Drop, ObjectType,
+    RangeAttribute, Statement, TypeAttributeAction,
 };
 use pgmem_types::SqlResult;
 use sqlparser::ast as sq;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
+
+const REDUNDANT_NOT_NULL: &str = "redundant NOT NULL constraint definition";
 
 /// A statement parsed here, with its sqlparser pieces not yet lowered.
 pub(crate) enum TypeDdl {
@@ -25,11 +27,12 @@ pub(crate) enum TypeDdl {
         ty: sq::DataType,
         default: Option<sq::Expr>,
         collation: Option<sq::ObjectName>,
-        not_null: bool,
+        /// The constraint's name and how many CHECKs come before it.
+        not_null: Option<(Option<sq::Ident>, usize)>,
         checks: Vec<(Option<sq::Ident>, sq::Expr)>,
         /// A constraint marked NO INHERIT on a domain: (is_check, declaration start).
         no_inherit: Option<(bool, sqlparser::tokenizer::Location)>,
-        /// A grammar-level conflict Postgres reports after parsing (42601).
+        /// A grammar-level conflict Postgres reports after parsing: message and position.
         conflict: Option<(&'static str, sqlparser::tokenizer::Location)>,
         /// Where the base type starts.
         ty_at: sqlparser::tokenizer::Location,
@@ -76,7 +79,7 @@ pub(crate) enum DomainAction {
     SetNotNull,
     DropNotNull,
     AddCheck { name: Option<sq::Ident>, expr: sq::Expr, not_valid: bool },
-    AddNotNull,
+    AddNotNull(Option<sq::Ident>),
     BadAddNotNull { message: &'static str, at: sqlparser::tokenizer::Location },
     DropConstraint { name: sq::Ident, if_exists: bool },
     RenameConstraint { from: sq::Ident, to: sq::Ident },
@@ -281,11 +284,11 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     let ty = p.parse_data_type()?;
     let mut default = None;
     let mut collation = None;
-    let mut not_null = false;
+    let mut not_null = None;
     let mut checks = Vec::new();
     let mut no_inherit = None;
     let mut conflict = None;
-    let (mut saw_null, mut saw_not_null) = (false, false);
+    let mut saw_null = false;
     loop {
         let decl_at = p.peek_token().span.start;
         let at = decl_at;
@@ -306,17 +309,18 @@ fn create_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
         let constraint_name = if p.parse_keyword(Keyword::CONSTRAINT) { Some(p.parse_identifier()?) } else { None };
         let at = p.peek_token().span.start;
         if p.parse_keywords(&[Keyword::NOT, Keyword::NULL]) {
-            not_null = true;
-            saw_not_null = true;
             if saw_null {
                 conflict = conflict.or(Some(("conflicting NULL/NOT NULL constraints", at)));
+            } else if not_null.is_some() {
+                conflict = conflict.or(Some((REDUNDANT_NOT_NULL, decl_at)));
             }
+            not_null = Some((constraint_name, checks.len()));
             if p.parse_keywords(&[Keyword::NO, Keyword::INHERIT]) {
                 no_inherit = no_inherit.or(Some((false, decl_at)));
             }
         } else if p.parse_keyword(Keyword::NULL) {
             saw_null = true;
-            if saw_not_null {
+            if not_null.is_some() {
                 conflict = conflict.or(Some(("conflicting NULL/NOT NULL constraints", at)));
             }
         } else if p.parse_keyword(Keyword::CHECK) {
@@ -376,7 +380,7 @@ fn alter_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
             } else if let Some(at) = no_inherit_at {
                 DomainAction::BadAddNotNull { message: "NOT NULL constraints cannot be marked NO INHERIT", at }
             } else {
-                DomainAction::AddNotNull
+                DomainAction::AddNotNull(cname)
             }
         } else {
             p.expect_keyword(Keyword::CHECK)?;
@@ -497,7 +501,9 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
             Statement::CreateType(Box::new(CreateType { name: object_name(&name)?, kind: CreateTypeKind::Range(lowered) }))
         }
         TypeDdl::CreateDomain { conflict: Some((message, at)), .. } => {
-            let e = pgmem_types::SqlError::syntax(message);
+            let code =
+                if message == REDUNDANT_NOT_NULL { pgmem_types::code::INVALID_OBJECT_DEFINITION } else { pgmem_types::code::SYNTAX_ERROR };
+            let e = pgmem_types::SqlError::new(code, message);
             return Err(match crate::position_in_parsed(at) {
                 Some(p) => e.with_position(p),
                 None => e,
@@ -525,7 +531,7 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                 ty,
                 default: default.map(lower_expr).transpose()?,
                 collation: collation.as_ref().map(object_name).transpose()?,
-                not_null,
+                not_null: not_null.map(|(name, after_checks)| DomainNotNull { name: name.as_ref().map(ident), after_checks }),
                 checks: checks
                     .into_iter()
                     .map(|(n, e)| Ok((n.as_ref().map(ident), crate::quietly(crate::QUIET_EXPRS, || lower_expr(e))?)))
@@ -536,7 +542,8 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
             let action = match action {
                 DomainAction::SetDefault(e) => AlterDomainAction::SetDefault(crate::quietly(crate::QUIET_EXPRS, || lower_expr(e))?),
                 DomainAction::DropDefault => AlterDomainAction::DropDefault,
-                DomainAction::SetNotNull | DomainAction::AddNotNull => AlterDomainAction::SetNotNull,
+                DomainAction::SetNotNull => AlterDomainAction::SetNotNull { name: None },
+                DomainAction::AddNotNull(name) => AlterDomainAction::SetNotNull { name: name.as_ref().map(ident) },
                 DomainAction::BadAddNotNull { message, at } => {
                     let e = pgmem_types::SqlError::feature_not_supported(message);
                     return Err(match crate::position_in_parsed(at) {

@@ -269,6 +269,8 @@ impl Node {
             Node::Sequence(oid) => crate::deps::defaults_using_sequence(cat, oid)
                 .into_iter()
                 .filter_map(|(t, slot)| Some(Node::Default((cat.table_q(&t)?.oid, slot))))
+                .chain(crate::deps::dependent_views(cat, oid).iter().map(|v| Node::View(v.oid)))
+                .chain(crate::deps::dependent_matviews(cat, oid, None).into_iter().map(Node::MatView))
                 .collect(),
             Node::Index(oid) => {
                 // A foreign key on a partitioned table uses its partitions' indexes too.
