@@ -161,8 +161,8 @@ enum Position {
     /// Anything: a variable, if there is one of that name.
     Value,
     /// Always a name: a relation or alias of a `FROM` list, a column of an `INSERT` list, a `SET`
-    /// target, a `USING` column, a `WITH` query, a window, an alias, the name of a named argument,
-    /// any word of a utility statement.
+    /// target, a `USING` column, a `WITH` query, a window, an alias, the type of a cast or constant, the name of
+    /// a named argument, any word of a utility statement.
     Name,
     /// A whole `ORDER BY` or `GROUP BY` element, which can name an output column: no row variable.
     Sorted,
@@ -188,7 +188,7 @@ struct Level {
 impl Level {
     /// Moves to the clause that `keyword` (after the keyword `previous`) starts, if it does.
     fn enter(&mut self, keyword: Keyword, previous: Option<Keyword>) {
-        self.query |= matches!(keyword, Keyword::SELECT | Keyword::DELETE);
+        self.query |= matches!(keyword, Keyword::SELECT | Keyword::UPDATE | Keyword::DELETE);
         match keyword {
             Keyword::BY => self.by = true,
             Keyword::FROM if self.query && previous != Some(Keyword::DISTINCT) => {
@@ -360,6 +360,9 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
                 } else if level.by && (previous == Some(Keyword::BY) || is(k - 1, &Token::Comma)) && ends_element(k + 1) {
                     out[k] = Position::Sorted;
                 } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1]))
+                    // `x::t`, `t 'x'`.
+                    || is(k.wrapping_sub(1), &Token::DoubleColon)
+                    || toks.get(k + 1).is_some_and(|t| ends_literal(t))
                     // `f(a => 1)`.
                     || matches!(toks.get(k + 1), Some(Token::RArrow | Token::Assignment))
                 {

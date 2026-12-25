@@ -693,8 +693,71 @@ SELECT nb()
 nb:text
 1 day 04:00:00 2 days 04:00:00
 
+# The type of a cast, named like a variable
 statement ok
-DROP FUNCTION sq, ins, rq, ac, wn, nb
+CREATE FUNCTION ct() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE item item%ROWTYPE; r record; BEGIN
+ SELECT (ROW(41, 42)::item).* INTO item; RETURN NEXT item.id;
+ item := '(43,44)'::item; RETURN NEXT item.id;
+ SELECT coalesce(NULL::item, item) IS NULL AS a, (ROW(1, 2)::public.item).k AS b INTO r; RETURN NEXT r::text;
+ SELECT ROW(1, 2)::text AS a, NULL::item[] AS b, pg_typeof(NULL::item) AS c, pg_typeof(item::item) AS d, ARRAY[item]::item[] IS NULL AS e INTO r; RETURN NEXT r::text;
+ SELECT (item '(5,6)').k AS a, item '(7,8)' IS NULL AS b INTO r; RETURN NEXT r::text;
+ SELECT item::text AS a, (item::item).id AS b, 1::int item INTO r; RETURN NEXT r::text;
+END $$
+
+query
+SELECT * FROM ct()
+----
+ct:text
+41
+43
+(f,2)
+("(1,2)",,item,item,f)
+(6,f)
+("(43,44)",43,1)
+
+statement ok
+CREATE FUNCTION cs() RETURNS text LANGUAGE plpgsql AS $$ DECLARE int8 int := 7; text record; BEGIN
+ RETURN pg_typeof(int8::int8) || ' ' || int8::text || ' ' || CAST(int8 AS int8); END $$
+
+query
+SELECT cs()
+----
+cs:text
+bigint 7 7
+
+# FROM of an UPDATE inside WITH
+statement ok
+TRUNCATE s, item, tt
+
+statement ok
+INSERT INTO s VALUES (1, 2), (2, 3)
+
+statement ok
+INSERT INTO item VALUES (1, 5)
+
+statement ok
+INSERT INTO tt VALUES (1, 6), (2, 7)
+
+statement ok
+CREATE FUNCTION wu() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE item record; v int := 100; r record; BEGIN
+ FOR r IN WITH u AS (UPDATE s SET k = i.id + v FROM item i WHERE i.id = s.id RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS (UPDATE s SET k = s.id - v FROM item WHERE s.id = 1 RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS (UPDATE s SET k = s2.a + v FROM tt s2, item WHERE s2.a = s.id RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS MATERIALIZED (UPDATE s SET k = v FROM tt JOIN item ON tt.a = 1 WHERE s.id = 1 RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM wu()
+----
+wu:text
+(1,101)
+(1,-99)
+(1,101)
+(2,102)
+(1,100)
+
+statement ok
+DROP FUNCTION sq, ins, rq, ac, wn, nb, ct, cs, wu
 
 statement ok
 DROP TABLE s, item, tt
