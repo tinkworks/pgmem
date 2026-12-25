@@ -1982,8 +1982,10 @@ fn is_constant_expr(e: &ir::Expr) -> bool {
 }
 
 /// The collations pgmem knows (Postgres' builtin ones): name and OID.
-const DEFAULT_COLLATION: u32 = 100;
-pub const COLLATIONS: &[(&str, u32)] = &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("pg_c_utf8", 811)];
+pub(crate) const DEFAULT_COLLATION: u32 = 100;
+pub(crate) const C_COLLATION: u32 = 950;
+pub const COLLATIONS: &[(&str, u32)] =
+    &[("default", 100), ("C", 950), ("POSIX", 951), ("ucs_basic", 962), ("pg_c_utf8", 811), ("unicode", 963), ("pg_unicode_fast", 6411)];
 
 fn key_column_missing(name: &str) -> SqlError {
     SqlError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" named in key does not exist"))
@@ -1997,9 +1999,9 @@ pub fn index_name_columns(keys: impl IntoIterator<Item = String>, include: &[Str
 }
 
 /// Whether values of `ty` have a collation (strings, `citext`, and arrays of them).
-fn collatable(ty: &Type) -> bool {
+pub(crate) fn collatable(ty: &Type) -> bool {
     let base = ty.base();
-    let elem = base.element().cloned().unwrap_or(base);
+    let elem = base.element().map_or_else(|| base.clone(), Type::base);
     elem.is_string() || elem == Type::CiText || elem == Type::Name
 }
 
@@ -2007,6 +2009,11 @@ fn collatable(ty: &Type) -> bool {
 pub fn collation_oid(name: Option<&str>) -> u32 {
     let name = name.unwrap_or("default");
     COLLATIONS.iter().find(|(n, _)| *n == name).map_or(DEFAULT_COLLATION, |(_, oid)| *oid)
+}
+
+/// The collation a column or attribute declares, as [`super::ScopeCol::collation`] holds it.
+pub(crate) fn own_collation(name: Option<&str>) -> Option<u32> {
+    name.map(|n| collation_oid(Some(n)))
 }
 
 /// A column's effective collation OID: its own `COLLATE`, else its type's (a domain's

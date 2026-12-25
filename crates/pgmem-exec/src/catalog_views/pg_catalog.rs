@@ -427,8 +427,9 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
         }
         Type::Array(e) if builtin_type(e.oid()).is_none() => {
             let align = if type_storage(e).2 == 'd' { 'd' } else { 'i' };
-            return (-1, false, align, 'x', 0);
+            return (-1, false, align, 'x', type_storage(e).4);
         }
+        Type::CiText => return (-1, false, 'i', 'x', DEFAULT_COLLATION_OID),
         _ => {}
     }
     match builtin_type(t.oid()) {
@@ -1461,6 +1462,8 @@ fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
         (C_COLLATION_OID, "C", 'c', -1, Some("C"), Some("C"), None),
         (951, "POSIX", 'c', -1, Some("POSIX"), Some("POSIX"), None),
         (962, "ucs_basic", 'b', 6, None, None, Some("C")),
+        (963, "unicode", 'i', -1, None, None, Some("und")),
+        (6411, "pg_unicode_fast", 'b', 6, None, None, Some("PG_UNICODE_FAST")),
     ];
     Ok(rows_of(PG_COLLATION, |s| {
         rows.into_iter()
@@ -1474,6 +1477,15 @@ fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
                     ("collcollate", opt(collate)),
                     ("collctype", opt(ctype)),
                     ("colllocale", opt(locale)),
+                    // The ICU version differs between PostgreSQL's builds.
+                    (
+                        "collversion",
+                        opt(match p {
+                            'b' => Some("1"),
+                            'i' => Some("153.121"),
+                            _ => None,
+                        }),
+                    ),
                 ])
             })
             .collect()

@@ -1,0 +1,107 @@
+# A domain's default converts to the base type when it is declared; the type modifier and the
+# constraints apply when it is used (#298).
+
+statement ok
+CREATE DOMAIN df1 AS varchar(3) DEFAULT 'abcdef'
+
+statement ok
+CREATE DOMAIN df2 AS numeric(4,2) DEFAULT 12345
+
+statement ok
+CREATE DOMAIN df3 AS bit(3) DEFAULT '1010'
+
+statement ok
+CREATE DOMAIN df4 AS numeric(4,2)
+
+statement ok
+ALTER DOMAIN df4 SET DEFAULT 12345
+
+statement ok
+ALTER DOMAIN df4 SET DEFAULT 1.23456
+
+query
+SELECT typname, typdefault FROM pg_type WHERE typname IN ('df1', 'df2', 'df4') ORDER BY 1
+----
+typname:name | typdefault:text
+df1 | 'abcdef'::character varying
+df2 | 12345
+df4 | 1.23456
+
+statement ok
+CREATE TABLE dt1 (a df1, b df4, id int)
+
+# The default is not looked at when the column has a value
+statement ok
+INSERT INTO dt1 VALUES ('abc', 1, 1)
+
+statement error 22001 value too long for type character varying(3)
+INSERT INTO dt1 (id) VALUES (2)
+
+statement ok
+ALTER DOMAIN df1 SET DEFAULT 'abc   '
+
+query
+INSERT INTO dt1 (id) VALUES (3) RETURNING '[' || a || ']' AS a, b
+----
+a:text | b:numeric
+[abc] | 1.23
+
+# Interval input applies the modifier itself
+statement ok
+CREATE DOMAIN df5 AS interval(2) DEFAULT '1.23456 sec'
+
+statement ok
+CREATE DOMAIN df6 AS interval(1)
+
+statement ok
+ALTER DOMAIN df6 SET DEFAULT '1.26 sec'
+
+statement ok
+CREATE TABLE dt2 (i interval(2) DEFAULT '1.239 sec', j interval(2)[] DEFAULT '{1.239 sec}', a df6, id int)
+
+query
+SELECT typname, typdefault FROM pg_type WHERE typname IN ('df5', 'df6') ORDER BY 1
+----
+typname:name | typdefault:text
+df5 | '00:00:01.23'::interval(2)
+df6 | '00:00:01.3'::interval(1)
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'dt2'::regclass ORDER BY adnum
+----
+pg_get_expr:text
+'00:00:01.24'::interval(2)
+'{00:00:01.239}'::interval[]
+
+query
+INSERT INTO dt2 (id) VALUES (1) RETURNING *
+----
+i:interval | j:_interval | a:interval | id:int4
+00:00:01.24 | {00:00:01.24} | 00:00:01.3 | 1
+
+statement ok
+CREATE DOMAIN df7 AS numeric(4,1)[]
+
+statement ok
+ALTER DOMAIN df7 SET DEFAULT '{1.25}'
+
+statement ok
+CREATE TABLE dt3 (a df7, id int)
+
+query
+INSERT INTO dt3 (id) VALUES (1) RETURNING a
+----
+a:_numeric
+{1.3}
+
+statement ok
+CREATE DOMAIN df8 AS int
+
+statement error 22P02 invalid input syntax for type integer: "x"
+ALTER DOMAIN df8 SET DEFAULT 'x'
+
+statement error 42804 column "df8" is of type integer but default expression is of type timestamp with time zone
+ALTER DOMAIN df8 SET DEFAULT now()
+
+statement error 42804 column "df9" is of type integer[] but default expression is of type integer
+CREATE DOMAIN df9 AS int[] DEFAULT 5

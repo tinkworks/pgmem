@@ -143,6 +143,7 @@ pub fn physical_scope(table: &TableDef, qualifier: &str) -> Scope {
             sc.table_oid = table.oid;
             sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
             sc.typmod = c.typmod;
+            sc.collation = super::ddl::own_collation(c.collation.as_deref());
             sc.perm = Some((table.oid, sc.attnum));
             if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                 sc.generated.clone_from(&c.generated);
@@ -423,6 +424,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
@@ -442,6 +444,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
@@ -453,9 +456,10 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
-                    let (e, t) = self.bind_expr(expr, &rctx)?;
+                    let ((e, t), collation) = self.bind_with_collation(expr, &rctx)?;
                     let t = if t == Type::Unknown { Type::Text } else { t };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
+                    col.collation = collation.of_output();
                     if let Expr::Col(i) = &e
                         && let Some(c) = scope.cols.get(*i)
                     {
@@ -907,6 +911,10 @@ fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], valu
                 bound.push(StoreStep::Field { idx, type_oid: oid, width: fields.len() });
             }
             TargetStep::Subscripts(subs) => {
+                // Elements of a domain over an array take the domain's typmod.
+                if let Type::Domain(oid) = ty {
+                    typmod = pgmem_types::usertype::domain_base(oid).map_or(-1, |(_, m)| m);
+                }
                 let Type::Array(element) = ty.base() else {
                     return Err(at_target(SqlError::datatype_mismatch(format!(
                         "cannot subscript type {} because it does not support subscripting",

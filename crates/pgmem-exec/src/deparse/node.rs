@@ -20,6 +20,7 @@ pub(super) enum Syntax {
     Substring,
     Trim(&'static str),
     Overlay,
+    CollationFor,
     AtTimeZone,
 }
 
@@ -299,13 +300,14 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
     let from = n.ty();
     let n = match n {
         Node::Const { ty: Type::Unknown, value, .. } => {
-            let value = value.map(|s| normalize_literal(&s, to));
-            let c = Node::Const { ty: to.clone(), typmod: -1, value };
             // Interval input applies the typmod itself; other types get a length coercion.
-            if *to == Type::Interval {
-                return c;
+            if *to == Type::Interval && typmod >= 0 {
+                let read = |s: &str| text::encode(&crate::cast::cast_value(text::decode(s, to)?, to, typmod)?, to);
+                let value = value.map(|s| read(&s).unwrap_or(s));
+                return Node::Const { ty: to.clone(), typmod, value };
             }
-            c
+            let value = value.map(|s| normalize_literal(&s, to));
+            Node::Const { ty: to.clone(), typmod: -1, value }
         }
         Node::Param { n, ty: Type::Unknown } => Node::Param { n, ty: to.clone() },
         other => other,
@@ -831,6 +833,8 @@ impl Analyzer<'_> {
             ("substring", 2 | 3) => Syntax::Substring,
             ("btrim", 1 | 2) => Syntax::Trim("BOTH"),
             ("overlay", 3 | 4) => Syntax::Overlay,
+            // The grammar qualifies the name; a plain call prints as one.
+            ("pg_collation_for", 1) if f.name.schema() == Some("pg_catalog") => Syntax::CollationFor,
             _ => Syntax::Call,
         };
         Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }

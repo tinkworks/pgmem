@@ -1,5 +1,6 @@
 //! Expression binding.
 
+use super::collate::Collation;
 use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_type_name, window_misuse};
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
@@ -559,6 +560,21 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
 
 impl Binder<'_> {
     pub fn bind_expr(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
+        // Every level of nesting passes here: the frame stays small (the result is not taken
+        // apart or copied).
+        let siblings = self.collation.replace(Collation::None);
+        let bound = self.bind_node(e, ctx);
+        self.leave_node(e, bound.as_ref().map_or(&Type::Unknown, |(_, t)| t), siblings);
+        bound
+    }
+
+    /// [`Self::bind_expr`] with the collation the expression has.
+    pub(super) fn bind_with_collation(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<(Bound, Collation)> {
+        let bound = self.bind_expr(e, ctx)?;
+        Ok((bound, self.last_collation.get()))
+    }
+
+    fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         pgmem_types::stack::check()?;
         if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
             let place = match ctx.clause {
@@ -752,6 +768,7 @@ impl Binder<'_> {
                 if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), t.base()) {
                     reads.insert(std::ptr::from_ref(field) as usize, oid);
                 }
+                self.note_field_collation(&t, field);
                 select_field(e, &t, field)
             }
             ir::Expr::Collate { expr, .. } => self.bind_expr(expr, ctx),
@@ -850,7 +867,9 @@ impl Binder<'_> {
                 let t = scope.cols[i].ty.clone();
                 self.note_read(&scope.cols[i]);
                 ctx.note_outer_reference(depth);
-                return Ok((self.column_expr(scope, i, depth)?, t));
+                let e = self.column_expr(scope, i, depth)?;
+                self.note_column_collation(&scope.cols[i]);
+                return Ok((e, t));
             }
         }
         // A bare name that is no column may name a FROM item: a whole-row reference.
@@ -1172,7 +1191,7 @@ impl Binder<'_> {
         let mut results = Vec::with_capacity(whens.len() + 1);
         for (w, t) in whens {
             let cond = match operand {
-                Some(op) => self.bind_binary("=", op, w, ctx)?.0,
+                Some(op) => self.apart(|| self.bind_binary("=", op, w, ctx))?.0,
                 None => self.bind_bool(node, w, "CASE/WHEN", ctx)?,
             };
             conds.push(cond);
@@ -1201,7 +1220,7 @@ impl Binder<'_> {
             return Ok((Expr::Const(Value::Array(Vec::new())), t));
         }
         let (e, et) = match (expr, t.base()) {
-            (ir::Expr::Array(items), Type::Array(element)) => self.bind_array_of(items, &element, ctx)?,
+            (ir::Expr::Array(items), Type::Array(element)) => self.bind_array_of(items, &element, typmod, ctx)?,
             _ => self.bind_expr(expr, ctx)?,
         };
         if et != Type::Unknown
@@ -1217,13 +1236,13 @@ impl Binder<'_> {
 
     /// `ARRAY[items]::element[]`: each item is cast to the element type on its own
     /// (`transformArrayExpr` with a target type), so an error is about the item.
-    fn bind_array_of(&self, items: &[ir::Expr], element: &Type, ctx: &Ctx) -> SqlResult<Bound> {
+    fn bind_array_of(&self, items: &[ir::Expr], element: &Type, typmod: i32, ctx: &Ctx) -> SqlResult<Bound> {
         let array = Type::array_of(element.clone());
         // The nested constructors (`None` marks the other items) are arrays of the same type.
         let bound = items
             .iter()
             .map(|item| match item {
-                ir::Expr::Array(inner) => Ok((self.bind_array_of(inner, element, ctx)?.0, None)),
+                ir::Expr::Array(inner) => Ok((self.bind_array_of(inner, element, typmod, ctx)?.0, None)),
                 _ => self.bind_expr(item, ctx).map(|(e, from)| (e, Some(from))),
             })
             .collect::<SqlResult<Vec<_>>>()?;
@@ -1243,7 +1262,7 @@ impl Binder<'_> {
             {
                 Err(SqlError::cannot_coerce(&from.name(), &to.name()))
             } else {
-                coerce_inner(self, e, &from, to, -1, CoercionContext::Explicit, true)
+                coerce_inner(self, e, &from, to, typmod, CoercionContext::Explicit, true)
             };
             out.push(cast.map_err(|e| super::at_expr(e, culprit))?);
         }
@@ -1380,6 +1399,10 @@ impl Binder<'_> {
                 let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
                 let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
                 return Ok((Expr::NullIf(Box::new(a), Box::new(b)), t));
+            }
+            "pg_collation_for" if bound.len() == 1 => {
+                let (arg, t) = bound.into_iter().next().unwrap_or((Expr::null(), Type::Unknown));
+                return self.bind_collation_for(arg, &t);
             }
             "pg_typeof" if bound.len() == 1 => {
                 // Keep the argument in the tree (it may hold an aggregate) but return its type.
@@ -1580,7 +1603,7 @@ impl Binder<'_> {
             .order_by
             .iter()
             .map(|o| {
-                let (e, _) = self.bind_expr(&o.expr, &inner)?;
+                let (e, _) = self.apart(|| self.bind_expr(&o.expr, &inner))?;
                 Ok(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) })
             })
             .collect::<SqlResult<Vec<_>>>()?;
@@ -1725,11 +1748,18 @@ impl Binder<'_> {
                 (args, ty)
             }
         };
-        let partition_by = spec.partition_by.iter().map(|p| Ok(self.bind_expr(p, &inner)?.0)).collect::<SqlResult<Vec<_>>>()?;
+        let partition_by =
+            self.apart(|| spec.partition_by.iter().map(|p| Ok(self.bind_expr(p, &inner)?.0)).collect::<SqlResult<Vec<_>>>())?;
         let order_by = spec
             .order_by
             .iter()
-            .map(|o| Ok(SortKey { expr: self.bind_expr(&o.expr, &inner)?.0, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }))
+            .map(|o| {
+                Ok(SortKey {
+                    expr: self.apart(|| self.bind_expr(&o.expr, &inner))?.0,
+                    desc: o.desc,
+                    nulls_first: o.nulls_first.unwrap_or(o.desc),
+                })
+            })
             .collect::<SqlResult<Vec<_>>>()?;
         let frame = match &spec.frame {
             None => Frame::default_frame(),
@@ -2033,7 +2063,9 @@ impl Binder<'_> {
                 "subquery has too few columns"
             }));
         }
-        Ok((bound.rel, bound.columns[0].ty.clone(), level.correlated.get()))
+        let column = &bound.columns[0];
+        self.collation.set(Collation::of_column(column.collation, &column.ty));
+        Ok((bound.rel, column.ty.clone(), level.correlated.get()))
     }
 }
 

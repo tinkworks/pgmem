@@ -101,7 +101,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
 pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
     let schema = binder.catalog.creation_schema(&cd.name)?;
     let name = cd.name.base().to_owned();
-    let (base, typmod) = domain_base_type(binder.catalog, &cd.ty)?;
+    let (base, typmod) = resolve_type_name(binder.catalog, &cd.ty)?;
     if matches!(base, Type::Record | Type::Unknown | Type::Void) {
         return Err(SqlError::datatype_mismatch(format!("\"{}\" is not a valid base type for a domain", base.name())));
     }
@@ -112,7 +112,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     })?;
     let (default, typdefault) = match &cd.default {
         Some(d) => {
-            validate_default(binder, d, &base, typmod)?;
+            validate_default(binder, d, &base, &name)?;
             let text = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, d).or_else(too_deep_only)?;
             (Some(d.clone()), text)
         }
@@ -149,17 +149,6 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     let kind = TypeDefKind::Domain { base, typmod, not_null, default, typdefault, checks, collation, ndims };
     cat.create_type(TypeDef { oid, array_oid, schema, name, kind })?;
     Ok(tag("CREATE DOMAIN"))
-}
-
-/// A domain's base type and typmod. An array base keeps its element's typmod
-/// (`numeric(10,2)[]` has typtypmod 655366), as Postgres records it.
-fn domain_base_type(cat: &Catalog, t: &ir::TypeName) -> SqlResult<(Type, i32)> {
-    let (ty, typmod) = resolve_type_name(cat, t)?;
-    if t.array_dims == 0 {
-        return Ok((ty, typmod));
-    }
-    let elem = ir::TypeName { array_dims: 0, ..t.clone() };
-    Ok((ty, resolve_type_name(cat, &elem)?.1))
 }
 
 /// `typcollation` of a new domain: its `COLLATE` if given (checked as a column's), else the
@@ -202,14 +191,19 @@ fn constraint_name(
     }
 }
 
-/// A domain DEFAULT must convert to the base type (it is checked against the domain's
-/// constraints when used).
-fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, typmod: i32) -> SqlResult<()> {
+/// A domain DEFAULT must convert to the base type. The typmod and the domain's constraints
+/// apply when it is used: `varchar(3) DEFAULT 'abcdef'` is accepted.
+fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, domain: &str) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
     let (e, t) = binder.bind_expr(d, &ctx)?;
-    crate::bind::coerce_assignment(binder, e, &t, base, typmod, "default")?;
-    Ok(())
+    match crate::bind::coerce_assignment(binder, e, &t, base, -1, domain) {
+        Err(mut e) if e.code == code::DATATYPE_MISMATCH => {
+            e.message = e.message.replacen(" but expression is ", " but default expression is ", 1);
+            Err(e)
+        }
+        bound => bound.map(|_| ()),
+    }
 }
 
 fn user_type(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<TypeDef> {
@@ -616,7 +610,7 @@ pub fn alter_domain(
     let missing = |c: &str| SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{c}\" of domain \"{name}\" does not exist"));
     match &ad.action {
         ir::AlterDomainAction::SetDefault(e) => {
-            validate_default(binder, e, &base, -1)?;
+            validate_default(binder, e, &base, &def.name)?;
             *default = Some(e.clone());
             *typdefault = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, e).or_else(too_deep_only)?;
         }
