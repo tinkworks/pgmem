@@ -162,7 +162,7 @@ fn trigger_vars(call: &TriggerCall) -> Vec<Var> {
 /// A trigger's WHEN condition, with NEW / OLD bound.
 pub fn eval_when(cond: &str, call: &TriggerCall, exec: &mut Exec) -> SqlResult<bool> {
     let mut it = Interp::new(exec, trigger_vars(call));
-    it.eval_bool(cond)
+    it.eval_stored_bool(cond)
 }
 
 /// Runs a trigger function: the row it returns (None for `RETURN NULL`).

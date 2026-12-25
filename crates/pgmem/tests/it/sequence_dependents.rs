@@ -158,6 +158,10 @@ fn defaults_can_name_the_tables_own_sequences() {
          INSERT INTO t DEFAULT VALUES;
          ALTER TABLE t ADD COLUMN b serial, ADD COLUMN d int DEFAULT nextval('t_b_seq');
          INSERT INTO t DEFAULT VALUES;
+         ALTER TABLE t ADD COLUMN e serial CHECK (e <= currval('t_e_seq')),
+                       ADD COLUMN f int GENERATED ALWAYS AS IDENTITY CHECK (f <= currval('public.t_f_seq') AND e > 0);
+         INSERT INTO t DEFAULT VALUES;
+         CREATE TABLE l (LIKE t INCLUDING IDENTITY, z int DEFAULT nextval('l_g_seq'));
          CREATE TABLE r (id serial, y int DEFAULT nextval('r_id_seq'));
          ALTER SEQUENCE r_id_seq RENAME TO renamed;
          INSERT INTO r DEFAULT VALUES",
@@ -165,8 +169,44 @@ fn defaults_can_name_the_tables_own_sequences() {
     .expect("own sequences");
     assert_eq!(
         texts(&mut c, "SELECT count(*)::text, count(DISTINCT y)::text FROM t"),
-        vec![vec![Some("2".to_owned()), Some("2".to_owned())]]
+        vec![vec![Some("3".to_owned()), Some("3".to_owned())]]
     );
+}
+
+// The same through a parent table, whose children get the column with its CHECK.
+#[test]
+fn an_added_columns_check_names_its_sequence_in_the_children() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int); CREATE TABLE kid () INHERITS (t);
+         INSERT INTO t VALUES (1); INSERT INTO kid VALUES (2);
+         ALTER TABLE t ADD COLUMN b serial CHECK (b <= currval('t_b_seq'));
+         INSERT INTO kid VALUES (3);
+         CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p DEFAULT;
+         ALTER TABLE p ADD COLUMN b serial CHECK (b <= currval('p_b_seq'));
+         INSERT INTO p VALUES (1)",
+    )
+    .expect("added to the children");
+    assert_eq!(texts(&mut c, "SELECT count(DISTINCT b)::text FROM t"), [[Some("3".to_owned())]]);
+}
+
+// A temporary table's sequences are found through the `pg_temp` alias too, also when the table is
+// the session's first; and any table's with the database's name in front.
+#[test]
+fn own_sequences_through_pg_temp_and_the_databases_name() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TEMP TABLE c (id serial, y int DEFAULT nextval('pg_temp.c_id_seq'), z int DEFAULT nextval('c_id_seq'),
+                              CHECK (id <= currval('pg_temp.c_id_seq')));
+         INSERT INTO c DEFAULT VALUES;
+         ALTER TABLE c ADD COLUMN b serial CHECK (b <= currval('pg_temp.c_b_seq'));
+         INSERT INTO c DEFAULT VALUES",
+    )
+    .expect("pg_temp");
+    let db = texts(&mut c, "SELECT quote_ident(current_database())")[0][0].clone().expect("name");
+    c.batch_execute(&format!("CREATE TABLE q (id serial, y int DEFAULT nextval('{db}.public.q_id_seq')); INSERT INTO q DEFAULT VALUES"))
+        .expect("with the database's name");
+    assert_eq!(texts(&mut c, "SELECT count(DISTINCT y)::text FROM c"), [[Some("2".to_owned())]]);
 }
 
 #[test]
@@ -247,8 +287,14 @@ fn stale_constants_in_stored_expressions_do_not_fail_other_statements() {
                          g bool GENERATED ALWAYS AS (x > 0 OR r = 'a.s'::regclass) STORED);
          CREATE INDEX ON t (x) WHERE x > 0 OR r = 'a.s'::regclass;
          CREATE VIEW v AS SELECT x, nextval('a.s') AS n FROM t WHERE x > 1;
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+         CREATE TRIGGER before_row BEFORE INSERT ON t FOR EACH ROW
+           WHEN (NEW.x > 0 OR NEW.r = 'a.s'::regclass) EXECUTE FUNCTION f();
+         CREATE TRIGGER after_row AFTER INSERT OR UPDATE ON t FOR EACH ROW
+           WHEN (NEW.x > 0 OR NEW.r = 'a.s'::regclass) EXECUTE FUNCTION f();
          ALTER SCHEMA a RENAME TO b;
          INSERT INTO t (x) VALUES (1);
+         UPDATE t SET x = 1;
          CREATE TABLE copied (LIKE t INCLUDING ALL);
          CREATE TABLE child () INHERITS (t);
          CREATE TABLE columns (LIKE v);

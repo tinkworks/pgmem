@@ -78,14 +78,12 @@ pub(crate) fn qualify_regclass_literals(catalog: &Catalog, column: &Type, new: &
 
 /// The sequence of `new` that `text` names, as a statement creating them would find it.
 pub(crate) fn new_sequence<'s>(text: &str, catalog: &Catalog, new: &'s [QualName]) -> Option<&'s QualName> {
-    match crate::reg::parse_qualified(text).ok()?.as_slice() {
-        [name] => {
-            let path = catalog.resolved_search_path();
-            new.iter().find(|s| s.name == *name && path.contains(&s.schema))
-        }
-        [schema, name] => new.iter().find(|s| s.name == *name && s.schema == *schema),
-        _ => None,
-    }
+    let name = ir::ObjectName(crate::reg::parse_qualified(text).ok()?);
+    catalog.resolve(&name, |schema, name| new.iter().find(|s| s.name == name && s.schema == schema)).ok()?
+}
+
+fn sequence_names(sequences: &[SequenceDef]) -> Vec<QualName> {
+    sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect()
 }
 
 fn nextval_call(schema: &str, seq: &str) -> ir::FunctionCall {
@@ -385,7 +383,7 @@ pub fn bind_create_table(
         table.columns.push(col);
     }
     // The columns' sequences are created before the table: any of its expressions can name them.
-    let new_sequences: Vec<QualName> = sequences.iter().map(|s| QualName::new(&s.schema, &s.name)).collect();
+    let new_sequences = sequence_names(&sequences);
     for col in &mut table.columns {
         if let Some(e) = &mut col.default {
             qualify_regclass_literals(catalog, &col.ty, &new_sequences, e);
@@ -410,7 +408,18 @@ pub fn bind_create_table(
     if !ct.options.inherits.is_empty() {
         inherit = crate::inherit::merge_columns(b, ct, &mut table, state)?;
     }
+    let declared = sequences.len();
     let likes = super::like::expand(b, ct, &mut table, &mut sequences, &mut taken)?;
+    if sequences.len() > declared {
+        // The sequences of the identity columns LIKE copies.
+        let new_sequences = sequence_names(&sequences);
+        for col in &mut table.columns {
+            if let Some(e) = &mut col.default {
+                qualify_regclass_literals(catalog, &col.ty, &new_sequences, e);
+            }
+        }
+        b.new_sequences.replace(new_sequences);
+    }
     if !ct.options.likes.is_empty() {
         for (i, c) in table.columns.iter().enumerate() {
             if table.columns[..i].iter().any(|x| x.name == c.name) {
@@ -1223,7 +1232,7 @@ fn add_column_action(
         return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" of relation \"{tname}\" already exists", column.name)));
     }
     // Analyze the column through a one-column CREATE TABLE to reuse all the rules (a
-    // generation expression is checked against the whole table afterwards).
+    // generation expression and CHECKs are checked against the whole table afterwards).
     let mut probe_column = column.clone();
     let generated = probe_column.constraints.iter().find_map(|c| match &c.kind {
         ir::ColumnConstraintKind::Generated { expr, kind } => {
@@ -1233,7 +1242,7 @@ fn add_column_action(
         }
         _ => None,
     });
-    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. }));
+    probe_column.constraints.retain(|c| !matches!(c.kind, ir::ColumnConstraintKind::Generated { .. } | ir::ColumnConstraintKind::Check(_)));
     let ct = ir::CreateTable {
         name: ir::ObjectName(vec![table.schema.clone(), format!("{tname}__pgmem_add")]),
         if_not_exists: false,
@@ -1288,6 +1297,8 @@ fn add_column_action(
             **f = nextval_call(&s.schema, &s.name);
         }
     }
+    // The column's CHECKs can name its sequence.
+    b.new_sequences.replace(sequence_names(&sequences));
     // Existing rows read the new column as its default when the default is a constant
     // (Postgres' fast default); volatile defaults force a rewrite. A virtual generated
     // column is evaluated when read, unless NOT NULL must be checked on existing rows.

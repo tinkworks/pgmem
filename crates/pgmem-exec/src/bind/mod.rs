@@ -646,6 +646,13 @@ impl<'a> Binder<'a> {
         r
     }
 
+    /// Whether everything this binder binds is a stored expression (see
+    /// [`Binder::binding_stored_rules`]).
+    pub(crate) fn with_stored_rules(self, stored: bool) -> Self {
+        self.stored_rules.set(stored);
+        self
+    }
+
     /// Checks that the relation a `regclass` constant names exists: Postgres resolves the constant
     /// when the statement is analyzed, also when the expression is only stored.
     pub(crate) fn check_regclass_constant(&self, text: &str) -> SqlResult<()> {

@@ -816,9 +816,21 @@ impl Exec<'_, '_> {
     /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.statement_or_stored(stmt, types, params, false)
+    }
+
+    /// [`Exec::statement`]; `stored` when `stmt` evaluates an expression the catalog stores (a
+    /// trigger's WHEN condition) and not one the function's body supplies.
+    pub(crate) fn statement_or_stored(
+        &mut self,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+        stored: bool,
+    ) -> SqlResult<QueryResult> {
         let state = self.state();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = self.statement_inner(stmt, types, params);
+        let result = self.statement_inner(stmt, types, params, stored);
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
@@ -827,18 +839,18 @@ impl Exec<'_, '_> {
         result
     }
 
-    fn statement_inner(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+    fn statement_inner(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value], stored: bool) -> SqlResult<QueryResult> {
         let plain_query = matches!(stmt, ir::Statement::Query(_)) && crate::statement::leading_with(stmt).is_none();
         match self {
-            Exec::Read(c) if plain_query => read_query(stmt, types, params, c),
+            Exec::Read(c) if plain_query => read_query(stmt, types, params, c, stored),
             Exec::Read(_) => Err(match crate::session::command_name(stmt) {
                 Some(what) => SqlError::feature_not_supported(format!("{what} is not allowed in a non-volatile function")),
                 None => SqlError::feature_not_supported("pgmem runs this statement only in volatile functions"),
             }),
-            Exec::Volatile(c) if plain_query && !c.txn.has_side() => read_query(stmt, types, params, c),
+            Exec::Volatile(c) if plain_query && !c.txn.has_side() => read_query(stmt, types, params, c, stored),
             Exec::Volatile(c) => {
                 let (env, state) = (c.env, c.state);
-                c.txn.with_side(|txn| Exec::Write { txn, env, state }.statement_inner(stmt, types, params))
+                c.txn.with_side(|txn| Exec::Write { txn, env, state }.statement_inner(stmt, types, params, stored))
             }
             Exec::Write { txn, env, state } => {
                 if matches!(stmt, ir::Statement::Transaction(_)) {
@@ -864,7 +876,7 @@ impl Exec<'_, '_> {
                     types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
                     ..pgmem_types::context::current()
                 });
-                let binder = Binder::new(&catalog, types);
+                let binder = Binder::new(&catalog, types).with_stored_rules(stored);
                 binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
                 let top = Level::new(Scope::default());
                 let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
@@ -878,11 +890,11 @@ impl Exec<'_, '_> {
 }
 
 /// Runs a plain query of a function body on the calling statement's transaction.
-fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx) -> SqlResult<QueryResult> {
+fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx, stored: bool) -> SqlResult<QueryResult> {
     let ir::Statement::Query(q) = stmt else { return Err(SqlError::internal("not a query")) };
     let catalog = c.txn.catalog().clone();
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
-    let binder = Binder::new(&catalog, types);
+    let binder = Binder::new(&catalog, types).with_stored_rules(stored);
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
