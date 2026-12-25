@@ -95,31 +95,64 @@ pub struct Interp<'x, 'b, 'a> {
     savepoints: usize,
 }
 
-/// Whether the word after `before` (the tokens up to it) names or aliases a relation (`FROM r`,
-/// `JOIN r`, `t AS r`, `t r`) rather than standing for a value: a row variable of that name is
-/// left alone there.
-fn names_relation(before: &[&Token]) -> bool {
-    let keyword = |t: &Token| if let Token::Word(w) = t { Some(w.keyword) } else { None };
+/// Whether a value can come right after `before`: after an operator, a bracket, a comma or one of
+/// these keywords. After anything else (`1 r`, `r.id r`, `x::int r`, `ADD COLUMN r`) a word is a
+/// name, and a row variable of that name is left alone.
+fn value_follows(before: &[&Token]) -> bool {
     match before {
-        [.., distinct, from] if keyword(from) == Some(Keyword::FROM) && keyword(distinct) == Some(Keyword::DISTINCT) => false,
-        [.., Token::Word(w)] => {
-            w.quote_style.is_some()
-                || matches!(
-                    w.keyword,
-                    Keyword::NoKeyword
-                        | Keyword::FROM
-                        | Keyword::JOIN
-                        | Keyword::AS
-                        | Keyword::INTO
-                        | Keyword::UPDATE
-                        | Keyword::ONLY
-                        | Keyword::OF
-                        | Keyword::TABLE
-                )
-        }
-        [.., Token::RParen] => true,
-        _ => false,
+        [.., Token::Period | Token::DoubleColon, Token::Word(_)] => false,
+        [.., Token::Word(w)] => matches!(
+            w.keyword,
+            Keyword::ALL
+                | Keyword::AND
+                | Keyword::ANY
+                | Keyword::BETWEEN
+                | Keyword::BY
+                | Keyword::CASE
+                | Keyword::DISTINCT
+                | Keyword::ELSE
+                | Keyword::ESCAPE
+                | Keyword::FOR
+                | Keyword::FROM
+                | Keyword::HAVING
+                | Keyword::ILIKE
+                | Keyword::IN
+                | Keyword::LIKE
+                | Keyword::LIMIT
+                | Keyword::NOT
+                | Keyword::OFFSET
+                | Keyword::ON
+                | Keyword::OR
+                | Keyword::RETURNING
+                | Keyword::SELECT
+                | Keyword::SOME
+                | Keyword::SYMMETRIC
+                | Keyword::THEN
+                | Keyword::TO
+                | Keyword::USING
+                | Keyword::VARIADIC
+                | Keyword::WHEN
+                | Keyword::WHERE
+                | Keyword::ZONE
+        ),
+        [.., last] => !ends_literal(last) && !matches!(last, Token::RParen | Token::RBracket | Token::Placeholder(_)),
+        [] => true,
     }
+}
+
+/// Whether `tok` is a constant, after which a word can only be an alias.
+fn ends_literal(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::HexStringLiteral(_)
+    )
 }
 
 /// What a word of a statement stands for, where that is not up to the variables in scope.
@@ -127,11 +160,56 @@ fn names_relation(before: &[&Token]) -> bool {
 enum Position {
     /// Anything: a variable, if there is one of that name.
     Value,
-    /// Always a name: a column of an `INSERT` list, a `SET` target, a `USING` column, a `WITH`
-    /// query, a column alias.
+    /// Always a name: a relation or alias of a `FROM` list, a column of an `INSERT` list, a `SET`
+    /// target, a `USING` column, a `WITH` query, an alias, any word of a utility statement.
     Name,
+    /// A whole `ORDER BY` or `GROUP BY` element, which can name an output column: no row variable.
+    Sorted,
     /// A column of `ON CONFLICT (...)`, which Postgres resolves like a column in an expression.
     Inferred,
+}
+
+/// One level of parentheses (or a `CASE ... END`) of the statement [`positions`] walks.
+#[derive(Clone, Copy, Default)]
+struct Level {
+    case: bool,
+    /// Holds a query or statement, so that `FROM` starts a `FROM` list (not so in
+    /// `extract(year FROM r)`).
+    query: bool,
+    /// In a list of relations: `FROM a, b JOIN c`, `UPDATE a`, `INSERT INTO a`, `FOR UPDATE OF a`.
+    from: bool,
+    /// In the `ON` condition of a join in that list.
+    on: bool,
+    /// In an `ORDER BY` or `GROUP BY` list.
+    by: bool,
+}
+
+/// How many of `toks` belong to a utility statement, where Postgres replaces no variable: all of
+/// them, or those before the query of a `CREATE TABLE ... AS`.
+fn utility_prefix(toks: &[&Token]) -> usize {
+    let keyword = |k: usize| if let Some(Token::Word(w)) = toks.get(k) { Some(w.keyword) } else { None };
+    match keyword(0) {
+        Some(Keyword::ALTER | Keyword::DROP | Keyword::TRUNCATE) => toks.len(),
+        Some(Keyword::CREATE) => {
+            let kind = (1..toks.len()).find(|&k| {
+                !matches!(keyword(k), Some(Keyword::GLOBAL | Keyword::LOCAL | Keyword::TEMP | Keyword::TEMPORARY | Keyword::UNLOGGED))
+            });
+            if kind.and_then(keyword) != Some(Keyword::TABLE) {
+                return toks.len();
+            }
+            let mut depth = 0usize;
+            for (k, tok) in toks.iter().enumerate() {
+                match tok {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && keyword(k) == Some(Keyword::AS) => return k + 1,
+                    _ => {}
+                }
+            }
+            toks.len()
+        }
+        _ => 0,
+    }
 }
 
 /// The [`Position`] of each of `toks` (a statement without its whitespace).
@@ -171,31 +249,96 @@ fn positions(toks: &[&Token]) -> Vec<Position> {
             && (subquery(k) || matches!(keyword(k + 1), Some(Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE)))
     };
     let mut out = vec![Position::Value; toks.len()];
-    let mut depth = 0usize;
+    let utility = utility_prefix(toks);
+    out[..utility].fill(Position::Name);
+    let mut levels = vec![Level { query: true, ..Level::default() }];
     // The depth of the SET clause the walk is in, and whether a target comes next.
     let mut set: Option<usize> = None;
     let mut target = false;
-    for (k, tok) in toks.iter().enumerate() {
+    for (k, tok) in toks.iter().enumerate().skip(utility) {
         let mut names: Vec<usize> = Vec::new();
+        let depth = levels.len();
+        let level = levels[depth - 1];
+        let previous = k.checked_sub(1).and_then(keyword);
+        // Whether an item of the list of relations starts at `k`.
+        let starts_item = |k: usize| {
+            k > 0
+                && (is(k - 1, &Token::Comma)
+                    || is(k - 1, &Token::LParen)
+                    || matches!(keyword(k - 1), Some(Keyword::FROM | Keyword::JOIN | Keyword::LATERAL | Keyword::USING)))
+        };
         match tok {
             Token::LParen | Token::LBracket => {
                 if std::mem::take(&mut target) {
                     names = elements(k).1;
                 }
-                depth += 1;
+                let listed = level.from && !level.on;
+                // `FROM s t(a, b)`: the columns of an alias, not the arguments of a function.
+                if listed
+                    && k > 1
+                    && word(k - 1)
+                    && !starts_item(k - 1)
+                    && (is(k - 2, &Token::RParen) || (word(k - 2) && keyword(k - 2) != Some(Keyword::TABLESAMPLE)))
+                    && !matches!(previous, Some(Keyword::USING | Keyword::REPEATABLE))
+                {
+                    names.extend(elements(k).1);
+                }
+                // `FROM (a JOIN b ON ...)`.
+                levels.push(Level { from: listed && starts_item(k), ..Level::default() });
             }
             Token::RParen | Token::RBracket => {
-                depth = depth.saturating_sub(1);
-                set = set.filter(|d| *d <= depth);
+                while levels.len() > 1 && levels.pop().is_some_and(|l| l.case) {}
+                set = set.filter(|d| *d <= levels.len());
             }
-            Token::Comma => target = set == Some(depth),
+            Token::Comma => {
+                target = set == Some(depth);
+                levels[depth - 1].on = false;
+            }
             Token::Word(w) => {
                 if std::mem::take(&mut target) {
                     names.push(k);
                 }
+                let ends_element =
+                    |k: usize| toks.get(k).is_none_or(|t| matches!(t, Token::Comma | Token::RParen | Token::SemiColon) || word(k));
+                if level.from && !level.on {
+                    names.push(k);
+                } else if level.by && (previous == Some(Keyword::BY) || is(k - 1, &Token::Comma)) && ends_element(k + 1) {
+                    out[k] = Position::Sorted;
+                } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1])) {
+                    names.push(k);
+                }
+                let here = &mut levels[depth - 1];
+                here.query |= matches!(w.keyword, Keyword::SELECT | Keyword::DELETE);
                 match w.keyword {
-                    Keyword::CASE => depth += 1,
-                    Keyword::END => depth = depth.saturating_sub(1),
+                    Keyword::BY => here.by = true,
+                    Keyword::FROM if here.query && previous != Some(Keyword::DISTINCT) => {
+                        (here.from, here.on, here.by) = (true, false, false)
+                    }
+                    Keyword::INTO | Keyword::UPDATE | Keyword::JOIN | Keyword::TABLE => (here.from, here.on) = (true, false),
+                    Keyword::OF if matches!(previous, Some(Keyword::UPDATE | Keyword::SHARE)) => (here.from, here.on) = (true, false),
+                    Keyword::ON => here.on = true,
+                    Keyword::SELECT
+                    | Keyword::SET
+                    | Keyword::VALUES
+                    | Keyword::WHERE
+                    | Keyword::GROUP
+                    | Keyword::HAVING
+                    | Keyword::WINDOW
+                    | Keyword::UNION
+                    | Keyword::INTERSECT
+                    | Keyword::EXCEPT
+                    | Keyword::ORDER
+                    | Keyword::LIMIT
+                    | Keyword::OFFSET
+                    | Keyword::FETCH
+                    | Keyword::FOR
+                    | Keyword::RETURNING
+                    | Keyword::WHEN => (here.from, here.on, here.by) = (false, false, false),
+                    _ => {}
+                }
+                match w.keyword {
+                    Keyword::CASE => levels.push(Level { case: true, ..Level::default() }),
+                    Keyword::END if level.case => drop(levels.pop()),
                     Keyword::SET => (set, target) = (Some(depth), true),
                     Keyword::FROM if k > 0 && keyword(k - 1) == Some(Keyword::DISTINCT) => {}
                     Keyword::FROM | Keyword::WHERE | Keyword::RETURNING | Keyword::WHEN if set == Some(depth) => set = None,
@@ -399,7 +542,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                             let s = param(name, v.ty.clone(), v.value.clone(), &mut types, &mut values);
                             out.push_str(&s);
                         }
-                        Some(v) if !names_relation(&before()) => {
+                        Some(v) if positions[k] != Position::Sorted && value_follows(&before()) => {
                             let (ty, value) = v.whole_row();
                             let s = param(name, ty, value, &mut types, &mut values);
                             out.push_str(&s);

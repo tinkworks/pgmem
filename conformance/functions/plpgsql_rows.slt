@@ -328,3 +328,214 @@ DROP TABLE wa, cu, src
 
 statement ok
 DROP FUNCTION f
+
+# a variable named like a table: every name in a FROM list is a relation or an alias
+statement ok
+CREATE TABLE s (id int, note text)
+
+statement ok
+CREATE TABLE item (id int, k int)
+
+statement ok
+CREATE TABLE res (a int, b int, c text)
+
+statement ok
+INSERT INTO s VALUES (1, 'x'), (2, 'y')
+
+statement ok
+INSERT INTO item VALUES (1, 2)
+
+statement ok
+DO $$ DECLARE item record; BEGIN FOR item IN SELECT s.id, k FROM s, item WHERE s.id = 1 LOOP INSERT INTO res VALUES (item.id, item.k, 'loop'); END LOOP; END $$
+
+statement ok
+DO $$ DECLARE item item%ROWTYPE; BEGIN FOR item IN SELECT s.id, k FROM s, item WHERE s.id = 1 LOOP INSERT INTO res VALUES (item.id, item.k, 'rowtype'); END LOOP; END $$
+
+statement ok
+DO $$ DECLARE item record; BEGIN SELECT i.k INTO item FROM s, item i LIMIT 1; INSERT INTO res VALUES (item.k, NULL, 'alias'); END $$
+
+statement ok
+DO $$ DECLARE item int := 1; BEGIN INSERT INTO res SELECT s.id, k, 'scalar' FROM s, item WHERE s.id = 1; END $$
+
+statement ok
+DO $$ DECLARE item int := 1; n int := 1; BEGIN INSERT INTO res SELECT x.id, k, 'scalar join' FROM s x JOIN item ON x.id = n, s y(item, b) WHERE n = 1 AND y.b = 'x'; END $$
+
+statement ok
+DO $$ DECLARE item record; r record; BEGIN SELECT 7 AS id INTO r; INSERT INTO res SELECT w, k, 'nested' FROM (s CROSS JOIN item) LEFT JOIN (SELECT 1 AS q) z ON z.q = s.id, LATERAL (SELECT r.id AS w) l; END $$
+
+statement ok
+DO $$ DECLARE item int := 2; BEGIN INSERT INTO res SELECT g, item, 'function' FROM s, generate_series(1, item) AS g WHERE s.id = 1; INSERT INTO res SELECT item, g.b, 'columns' FROM unnest(ARRAY[4, item]) WITH ORDINALITY g(a, b); END $$
+
+statement ok
+DO $$ DECLARE d date := '2024-05-06'; n int := 2; BEGIN INSERT INTO res SELECT extract(year FROM d)::int, n, substring('abcdef' FROM n FOR n) || trim(BOTH 'x' FROM 'xqx'); END $$
+
+statement ok
+DO $$ DECLARE item int; n int := 2; BEGIN UPDATE res SET b = n FROM s, item WHERE res.c = 'alias' AND s.id = n; DELETE FROM res USING s, item WHERE res.c = 'loop' AND s.id = n - 1; END $$
+
+statement ok
+DO $$ DECLARE item record; BEGIN PERFORM 1 FROM s, item WHERE s.id = 1 FOR UPDATE OF item; END $$
+
+query
+SELECT * FROM res ORDER BY c, a, b
+----
+a:int4 | b:int4 | c:text
+2 | 2 | alias
+2024 | 2 | bcq
+2 | 1 | columns
+2 | 2 | columns
+1 | 2 | function
+2 | 2 | function
+7 | 2 | nested
+7 | 2 | nested
+1 | 2 | rowtype
+1 | 2 | scalar
+1 | 2 | scalar join
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE item record; BEGIN SELECT i.k INTO item FROM s, item i LIMIT 1; NEW.id := item.k; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER a BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION f()
+
+query
+INSERT INTO s VALUES (50, 'trigger') RETURNING *
+----
+id:int4 | note:text
+2 | trigger
+
+statement ok
+DROP TABLE s, res
+
+statement ok
+DROP FUNCTION f
+
+# an alias is a name after a constant, a column, a cast or AS; ORDER BY and GROUP BY find it
+statement ok
+CREATE TABLE s (id int)
+
+statement ok
+INSERT INTO s VALUES (1), (3), (2)
+
+statement ok
+CREATE FUNCTION al(kind text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE item record; out text := ''; BEGIN
+ IF kind = 'number' THEN SELECT 1 item INTO item; RETURN item.item;
+ ELSIF kind = 'string' THEN SELECT 'a' item INTO item; RETURN item.item;
+ ELSIF kind = 'null' THEN SELECT NULL item, 2 b INTO item; RETURN item.b;
+ ELSIF kind = 'true' THEN SELECT true item INTO item; RETURN item.item;
+ ELSIF kind = 'column' THEN SELECT s.id item INTO item FROM s WHERE id = 3; RETURN item.item;
+ ELSIF kind = 'cast' THEN SELECT id::text item INTO item FROM s WHERE id = 3; RETURN item.item;
+ ELSIF kind = 'case' THEN SELECT CASE WHEN true THEN 5 END item INTO item; RETURN item.item;
+ ELSIF kind = 'order' THEN FOR item IN SELECT id AS item FROM s ORDER BY item DESC LOOP out := out || item.item; END LOOP; RETURN out;
+ ELSIF kind = 'group' THEN FOR item IN SELECT id % 2 AS item, count(*) AS n FROM s GROUP BY item ORDER BY item LOOP out := out || item.item || ':' || item.n || ' '; END LOOP; RETURN out;
+ END IF; END $$
+
+query
+SELECT k, al(k) FROM unnest(ARRAY['number', 'string', 'null', 'true', 'column', 'cast', 'case', 'order', 'group']) k
+----
+k:text | al:text
+number | 1
+string | a
+null | 2
+true | true
+column | 3
+cast | 3
+case | 5
+order | 321
+group | 0:1 1:2 
+
+statement ok
+DROP FUNCTION al
+
+statement ok
+CREATE FUNCTION al() RETURNS int LANGUAGE plpgsql AS $$ DECLARE item int := 4; r record; BEGIN SELECT 1 item, item + 1 AS item2 INTO r; RETURN r.item * 10 + r.item2; END $$
+
+query
+SELECT al()
+----
+al:int4
+15
+
+# no variable is replaced in a utility statement
+statement ok
+DO $$ DECLARE item record; BEGIN TRUNCATE item; END $$
+
+query
+SELECT count(*) FROM item
+----
+count:int8
+0
+
+statement ok
+DO $$ DECLARE item record; BEGIN TRUNCATE s, item; END $$
+
+query
+SELECT count(*) FROM s
+----
+count:int8
+0
+
+statement ok
+DO $$ DECLARE item record; BEGIN ALTER TABLE s ADD COLUMN item int; END $$
+
+query
+SELECT * FROM s
+----
+id:int4 | item:int4
+
+statement ok
+DO $$ DECLARE item record; BEGIN ALTER TABLE s DROP COLUMN item; END $$
+
+query
+SELECT * FROM s
+----
+id:int4
+
+statement ok
+DO $$ DECLARE item int; BEGIN ALTER TABLE s ADD COLUMN item int; ALTER TABLE s RENAME COLUMN item TO id2; ALTER TABLE s RENAME COLUMN id2 TO item; CREATE INDEX ON s (item); END $$
+
+query
+SELECT * FROM s
+----
+id:int4 | item:int4
+
+statement ok
+DO $$ DECLARE item record; BEGIN DROP TABLE IF EXISTS item; END $$
+
+statement error 42P01 relation "item" does not exist
+SELECT * FROM item
+
+statement ok
+DO $$ DECLARE item record; BEGIN CREATE TEMP TABLE IF NOT EXISTS item AS SELECT 5 AS k; END $$
+
+query
+SELECT * FROM item
+----
+k:int4
+5
+
+statement ok
+DO $$ DECLARE item int := 6; BEGIN DROP TABLE item; CREATE TABLE item AS SELECT 6 item, s.id AS k FROM (VALUES (8)) s(id); END $$
+
+query
+SELECT * FROM item
+----
+item:int4 | k:int4
+6 | 8
+
+statement ok
+DO $$ DECLARE item record; BEGIN DROP TABLE item; CREATE TABLE item (item int, k int CHECK (k > 0)); INSERT INTO item VALUES (1, 2); END $$
+
+query
+SELECT * FROM item
+----
+item:int4 | k:int4
+1 | 2
+
+statement error 42703 column "v" does not exist
+DO $$ DECLARE v int := 3; BEGIN CREATE VIEW vw AS SELECT v AS a; END $$
+
+statement ok
+DROP FUNCTION al
+
+statement ok
+DROP TABLE s, item
