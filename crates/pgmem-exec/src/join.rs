@@ -114,6 +114,15 @@ fn pure(e: &Expr, ctx: &EvalCtx) -> Option<Expr> {
         Expr::Not(x) => Expr::Not(one(x)?),
         Expr::IsNull { expr, negated } => Expr::IsNull { expr: one(expr)?, negated: *negated },
         Expr::IsDistinct { left, right, negated } => Expr::IsDistinct { left: one(left)?, right: one(right)?, negated: *negated },
+        // An element or slice out of range is NULL or empty, not an error.
+        Expr::Subscript { expr, subs, slice } => {
+            let bound = |b: &Option<Expr>| b.as_ref().map_or(Some(None), |x| pure(x, ctx).map(Some));
+            let subs = subs
+                .iter()
+                .map(|s| Some(crate::plan::SubscriptPart { lower: bound(&s.lower)?, upper: bound(&s.upper)?, range: s.range }))
+                .collect::<Option<Vec<_>>>()?;
+            Expr::Subscript { expr: one(expr)?, subs, slice: *slice }
+        }
         Expr::InList { probe, list, cmp, negated } if crate::funcs::cannot_fail(cmp) => {
             Expr::InList { probe: one(probe)?, list: all(list)?, cmp: *cmp, negated: *negated }
         }

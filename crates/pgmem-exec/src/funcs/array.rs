@@ -322,6 +322,28 @@ pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>
     }
 }
 
+/// `information_schema._pg_expandarray(anyarray)`: the elements of an array and their places in
+/// it, from 1.
+pub const EXPAND_ARRAY: &str = "_pg_expandarray";
+pub const EXPAND_ARRAY_COLUMNS: [&str; 2] = ["x", "n"];
+
+/// The output column types of [`EXPAND_ARRAY`] and the types its arguments are coerced to.
+pub fn expand_array_types(args: &[Type]) -> Option<(Vec<Type>, Vec<Type>)> {
+    let [t @ (Type::Array(_) | Type::Int2Vector | Type::OidVector)] = args else { return None };
+    Some((vec![elem_of(t), Type::Int4], vec![t.clone()]))
+}
+
+/// [`EXPAND_ARRAY`] in FROM: the columns x and n.
+pub fn expand_array(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
+    Ok(flat(&a[0]).into_iter().zip(1i64..).map(|(x, n)| vec![x, int4(n)]).collect())
+}
+
+/// [`EXPAND_ARRAY`] in the select list: one record of the type `a[1]`.
+pub fn expand_array_records(a: &[Value], c: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let Value::Oid(record) = a[1] else { return Err(SqlError::internal("_pg_expandarray() without a record type")) };
+    Ok(expand_array(a, c)?.into_iter().map(|fields| vec![Value::Record(record, fields)]).collect())
+}
+
 /// `unnest(a [, b ...])`: elements in storage order, the shorter arrays padded with NULLs.
 fn unnest(a: &[Value], _: &EvalCtx) -> SqlResult<Vec<Row>> {
     let cols: Vec<Vec<Value>> = a.iter().map(flat).collect();

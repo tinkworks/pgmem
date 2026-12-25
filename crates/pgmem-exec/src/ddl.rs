@@ -171,6 +171,9 @@ fn comment_target(
 
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut canonical = stmt.clone();
+    if let Statement::CreateTable(ct) = &mut canonical {
+        bind::own_type::canonicalize(ct, binder.catalog);
+    }
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
     let stmt = &canonical;
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
