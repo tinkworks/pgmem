@@ -1076,7 +1076,9 @@ fn independent_changes_both_commit() {
 const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b'); CREATE TYPE comp AS (a int, b int); CREATE SCHEMA sc; \
     CREATE COLLATION co FROM \"C\"; CREATE TABLE t (i int, j text); CREATE TABLE tc (x comp, e en, d dom); \
     CREATE VIEW vw AS SELECT e AS y FROM tc; CREATE TYPE old AS ENUM ('o'); CREATE TYPE cv AS (a varchar(10)); \
-    CREATE TABLE tv (v varchar(10)); CREATE TYPE outr AS (i comp)";
+    CREATE TABLE tv (v varchar(10)); CREATE TYPE outr AS (i comp); \
+    CREATE TABLE u (i int); CREATE SCHEMA s9; CREATE TABLE s9.t (i int); CREATE TYPE s9.comp AS (a int, b int); \
+    CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'";
 
 /// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
 /// says. Both must commit.
@@ -1187,6 +1189,40 @@ fn a_changed_composite_type_or_collation_and_its_new_user_both_commit() {
     }
 }
 
+/// A statement that waited for an `ALTER TYPE` is analyzed with the attributes the type has now.
+#[test]
+fn a_statement_that_waited_for_a_changed_type_sees_its_attributes() {
+    let alter = "ALTER TYPE comp DROP ATTRIBUTE a";
+    for b in ["CREATE INDEX n ON tc (((x).a))", "CREATE POLICY n ON tc USING ((x).a > 0)", "ALTER TABLE tc ADD CHECK ((x).a > 0)"] {
+        let (stmt, _, _db, _c) = race(TYPES, alter, b, "SELECT 1");
+        assert_eq!(stmt, Err("42703".to_owned()), "A `{alter}`, B `{b}`");
+    }
+    let add = "ALTER TYPE comp ADD ATTRIBUTE c int";
+    assert_eq!(after_both(add, "CREATE INDEX n ON tc (((x).c))", "SELECT count(*) FROM pg_class WHERE relname = 'n'"), ["1"]);
+}
+
+/// Something else that has the name of a changed table or type is no use of it.
+#[test]
+fn an_unrelated_object_with_the_name_of_a_changed_one_commits() {
+    for (alter, create) in [
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT t.i FROM u AS t"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE MATERIALIZED VIEW n AS SELECT t.i FROM u AS t"),
+        ("ALTER TABLE t DROP COLUMN j", "CREATE VIEW n AS WITH t AS (SELECT 1 AS i) SELECT i FROM t"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE DOMAIN n AS int CONSTRAINT t CHECK (value > 0)"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT NULL::s9.t AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::s9.comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT comp.i FROM u AS comp"),
+        ("ALTER TYPE s9.comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT tc.i AS a FROM u AS tc"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT en.i FROM u AS en WHERE 'a' <> 'b'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).a FROM tc WHERE e = 'a'"),
+    ] {
+        for (a, b) in [(alter, create), (create, alter)] {
+            assert_eq!(after_both(a, b, "SELECT 1"), ["1"]);
+        }
+    }
+}
+
 /// pgmem only (PostgreSQL's change waits, or follows with the new object): what was made for a type as it
 /// was, and would be wrong for what it is now, is refused in either order.
 #[test]
@@ -1212,6 +1248,8 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW n AS SELECT (x).a FROM tc"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT sum((x).a) FROM tc)"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE e = 'a'"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')"),
@@ -1227,6 +1265,8 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT '(1,2)'::comp AS x"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(ROW(1, 2))::outr AS x"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT COALESCE(x, '(1,2)') AS y FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE MATERIALIZED VIEW n AS SELECT COALESCE(x, ROW(1, 2)) AS y FROM tc WITH NO DATA"),
         ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT ROW(1, 'a')::t AS x"),
         // The name is in a string.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)"),

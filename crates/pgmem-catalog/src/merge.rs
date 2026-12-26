@@ -71,7 +71,7 @@
 use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
 use crate::names::{not_in, unlike};
 use crate::rewrite::Renamed;
-use pgmem_ir::{Expr, FunctionCall, Literal, TypeName};
+use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
 use pgmem_types::Type;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -926,32 +926,24 @@ struct Gone {
 /// Labels, attributes or columns a type or row type no longer has under their name and with their type.
 struct Lost {
     names: Vec<String>,
-    /// The types whose whole values are written otherwise now, as there are other attributes: this one
-    /// and those over it.
-    reshaped: BTreeSet<String>,
-    /// The type and what is built over it: an expression reaches the lost ones through these.
-    through: Touched,
+    /// The type, and the types, relations and functions built over it: an expression reaches the lost
+    /// ones through these.
+    oids: BTreeSet<Oid>,
+    through: BTreeSet<QualName>,
+    /// Whole values of the types are written otherwise now, as there are other attributes.
+    reshaped: bool,
 }
 
 impl Lost {
     fn between(base: &Catalog, side: &Catalog) -> Vec<Lost> {
         use super::TypeDefKind::{Composite, Enum};
         let mut out = Vec::new();
-        // `row_of`: the relation, for a row type.
-        let mut add = |oid: Oid, name: &str, row_of: bool, names: Vec<String>, reshaped: bool| {
+        let mut add = |oid: Oid, names: Vec<String>, reshaped: bool| {
             if !names.is_empty() || reshaped {
-                let mut through = Touched::default();
-                through.oids.insert(oid);
-                if !row_of {
-                    through.names.insert(name.to_owned());
-                }
-                through.built_over(base, BTreeSet::from([oid]));
-                let mut types = BTreeSet::new();
-                if reshaped {
-                    types.clone_from(&through.names);
-                    types.insert(name.to_owned());
-                }
-                out.push(Lost { names, reshaped: types, through });
+                let mut over = Touched::default();
+                over.oids.insert(oid);
+                over.built_over(base, BTreeSet::from([oid]));
+                out.push(Lost { names, through: base.names_of(&over.oids), oids: over.oids, reshaped });
             }
         };
         for (b, _) in replaced(&base.types, &side.types) {
@@ -968,7 +960,7 @@ impl Lost {
                 }
                 _ => continue,
             };
-            add(b.oid, &b.name, false, names, reshaped);
+            add(b.oid, names, reshaped);
         }
         // The relation itself is locked, unlike what stores its rows.
         for (b, _) in replaced(&base.tables, &side.tables) {
@@ -976,24 +968,22 @@ impl Lost {
             let kept = |c: &super::ColumnDef| now.live_columns().any(|(_, n)| n.name == c.name && n.ty == c.ty);
             let names = b.live_columns().filter(|(_, c)| !kept(c)).map(|(_, c)| c.name.clone()).collect();
             let types = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
-            add(super::rowtype_oid(b.oid), &b.name, true, names, types(b) != types(now));
+            add(super::rowtype_oid(b.oid), names, types(b) != types(now));
         }
         out
     }
 
     fn breaks(&self, refs: &Refs) -> bool {
-        // A cast to the type, or to an array of it, or a default without one.
-        let written = |n: &String| [n.clone(), format!("_{n}")].iter().any(|n| refs.exprs.contains(&format!("name: {n:?}")));
-        if !self.reshaped.is_empty()
-            && (self.reshaped.iter().any(written) || self.through.oids.iter().any(|o| mentions(&refs.defaults, &o.to_string())))
-        {
+        let shown = |text: &str| self.oids.iter().any(|o| mentions(text, &o.to_string()));
+        let cast = !self.through.is_disjoint(&refs.casts);
+        // A cast to the type or to an array of it, or a value that gets the type without one.
+        if self.reshaped && (cast || shown(&refs.values)) {
             return true;
         }
         // `(x).*` has no names.
         let named = refs.exprs.contains("FieldStar") || self.names.iter().any(|n| mentions(&refs.exprs, n));
-        named
-            && (self.through.oids.iter().any(|o| mentions(&refs.text, &o.to_string()))
-                || self.through.names.iter().any(|n| mentions(&refs.text, n)))
+        let used = |n: &pgmem_ir::ObjectName| self.through.iter().any(|t| t.name == n.base() && n.schema().is_none_or(|s| s == t.schema));
+        named && (cast || shown(&refs.text) || refs.used.iter().any(used))
     }
 }
 
@@ -1005,8 +995,13 @@ struct Refs {
     /// Those of `text` that hold expressions: all but the types of columns, attributes, arguments and
     /// results.
     exprs: String,
-    /// The types of the columns, arguments and domains with a default.
-    defaults: String,
+    /// The types expressions name, those of array types by their elements'.
+    casts: BTreeSet<QualName>,
+    /// The relations and functions expressions name, as written.
+    used: Vec<pgmem_ir::ObjectName>,
+    /// The types of what may hold a string or `ROW` constant without a cast: columns, arguments and
+    /// domains with a default, and the results of queries with such constants.
+    values: String,
     /// Owners, grants, memberships and settings: they name objects and roles.
     acl: String,
     /// Inheritance and partitioning.
@@ -1136,6 +1131,12 @@ fn mentions(text: &str, word: &str) -> bool {
         s[1..s.len() - 1].to_owned()
     };
     !word.is_empty() && (find(&shown(word)) || (word.contains('"') && find(&shown(&word.replace('"', "\"\"")))))
+}
+
+/// Whether a query or function body has a string or `ROW` constant, which may be a composite value.
+fn has_constants(query: &impl std::fmt::Debug) -> bool {
+    let shown = format!("{query:?}");
+    shown.contains("String(") || shown.contains("Row(")
 }
 
 /// The entries of `side` the base does not have or has otherwise.
@@ -1280,15 +1281,16 @@ macro_rules! note {
 impl Refs {
     fn between(base: &Catalog, side: &Catalog) -> Refs {
         // `text` gets `exprs` at the end.
-        let (mut text, mut exprs, mut defaults) = (String::new(), String::new(), String::new());
+        let (mut text, mut exprs, mut values) = (String::new(), String::new(), String::new());
         let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (_, def) in changed(&base.tables, &side.tables) {
             schemas.insert(def.schema.clone());
             let mut t = anonymous(def);
+            let constants = t.matview.as_ref().is_some_and(|m| has_constants(&m.query));
             for c in &mut t.columns {
                 let ty = std::mem::replace(&mut c.ty, Type::Unknown);
-                if c.default.is_some() || c.generated.is_some() {
-                    note!(defaults, ty);
+                if c.default.is_some() || c.generated.is_some() || constants {
+                    note!(values, ty);
                 }
                 note!(text, ty);
             }
@@ -1300,6 +1302,9 @@ impl Refs {
         }
         for (_, v) in changed(&base.views, &side.views) {
             schemas.insert(v.schema.clone());
+            if has_constants(&v.query) {
+                note!(values, v.column_types);
+            }
             note!(text, v.column_types);
             note!(exprs, v.query, v.constants, v.columns_seen);
         }
@@ -1312,7 +1317,7 @@ impl Refs {
             match &t.kind {
                 super::TypeDefKind::Domain { base, default, checks, .. } => {
                     if default.is_some() {
-                        note!(defaults, base);
+                        note!(values, base);
                     }
                     note!(text, base);
                     note!(exprs, default, checks);
@@ -1324,10 +1329,13 @@ impl Refs {
             schemas.insert(f.schema.clone());
             // Postgres records what a SQL-standard body uses, and nothing for a string.
             for a in f.args.iter().filter(|a| a.default.is_some()) {
-                note!(defaults, a.ty);
+                note!(values, a.ty);
             }
             let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
             let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
+            if f.sql_body.as_ref().is_some_and(has_constants) {
+                note!(values, f.ret);
+            }
             note!(text, args, f.ret);
             note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
         }
@@ -1367,8 +1375,36 @@ impl Refs {
             note!(exprs, k);
         }
         text.push_str(&exprs);
+        let (casts, used) = Refs::named(base, side);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, exprs, defaults, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs { text, exprs, casts, used, values, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+    }
+
+    /// `casts` and `used`.
+    fn named(base: &Catalog, side: &Catalog) -> (BTreeSet<QualName>, Vec<pgmem_ir::ObjectName>) {
+        fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
+            changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+        let mut only = Catalog::new();
+        only.tables = new(&base.tables, &side.tables);
+        only.views = new(&base.views, &side.views);
+        only.types = new(&base.types, &side.types);
+        only.functions = new(&base.functions, &side.functions);
+        only.triggers = new(&base.triggers, &side.triggers);
+        only.statistics = new(&base.statistics, &side.statistics);
+        only.rules = new(&base.rules, &side.rules);
+        only.policies = new(&base.policies, &side.policies);
+        only.partition_keys = new(&base.partition_keys, &side.partition_keys);
+        let (mut casts, mut used) = (BTreeSet::new(), Vec::new());
+        only.rewrite_names(&mut |leaf| match leaf {
+            Leaf::Type(TypeName { schema: Some(schema), name, .. }) => {
+                casts.insert(QualName::new(schema, name));
+                casts.extend(name.strip_prefix('_').map(|element| QualName::new(schema, element)));
+            }
+            Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name) => used.push(name.clone()),
+            _ => {}
+        });
+        (casts, used)
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
@@ -1440,6 +1476,15 @@ impl Refs {
 }
 
 impl Catalog {
+    /// The names of those of `oids` that are types, row types or functions.
+    fn names_of(&self, oids: &BTreeSet<Oid>) -> BTreeSet<QualName> {
+        let types = self.types.values().map(|t| (t.oid, QualName::new(&t.schema, &t.name)));
+        let tables = self.tables.values().map(|t| (super::rowtype_oid(t.oid), t.qualified()));
+        let views = self.views.values().map(|v| (super::rowtype_oid(v.oid), QualName::new(&v.schema, &v.name)));
+        let functions = self.functions.values().map(|f| (f.oid, QualName::new(&f.schema, &f.name)));
+        types.chain(tables).chain(views).chain(functions).filter(|(oid, _)| oids.contains(oid)).map(|(_, name)| name).collect()
+    }
+
     /// The index `oid` and those it is attached to, directly or not.
     fn with_index_parents(&self, oid: Oid) -> impl Iterator<Item = Oid> {
         std::iter::successors(Some(oid), |i| self.index_parent(*i))
