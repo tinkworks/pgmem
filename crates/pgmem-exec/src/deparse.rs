@@ -183,22 +183,8 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
 
 /// The expression coerced to the column's type, as `cookDefault` stores it.
 fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::Expr) -> Node {
-    let mut a = table_analyzer(catalog, table);
-    let n = a.expr(e);
-    if n.ty() == Type::Unknown {
-        return coerce(n, &column.ty, column.typmod, false);
-    }
-    // The conversion to the (base) type, the one to its length and the domain's check are a node
-    // each: pretty mode decides on the parentheses of each.
-    let (base, typmod) = match &column.ty {
-        Type::Domain(oid) if n.ty() != column.ty => pgmem_types::usertype::domain_base(*oid).unwrap_or((column.ty.base(), -1)),
-        ty => (ty.clone(), column.typmod),
-    };
-    // A value stored as the domain's base type isn't relabeled first.
-    let as_is = column.ty.is_domain() && print::cast_method(catalog, &n.ty().base(), &base) == Some('b');
-    let n = if as_is { n } else { coerce(n, &base, -1, false) };
-    let n = if as_is && typmod < 0 { n } else { coerce(n, &base, typmod, false) };
-    coerce(n, &column.ty, -1, false)
+    let n = table_analyzer(catalog, table).expr(e);
+    coerce(n, &column.ty, column.typmod, false)
 }
 
 /// What the text of a `pg_attrdef.adbin` starts with. No expression starts with a brace.

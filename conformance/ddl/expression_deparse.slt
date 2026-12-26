@@ -520,3 +520,57 @@ SELECT pg_typeof(a1), a1 FROM ed_any_power
 ----
 pg_typeof:regtype | a1:float8
 double precision | 8
+
+# AT TIME ZONE keeps the parentheses its operands need: without them the text means something else.
+statement ok
+CREATE TABLE ed_zone (z text, ts timestamp, a timestamp DEFAULT ((now() - interval '1 day') AT TIME ZONE 'UTC'), b timestamp DEFAULT (now() AT TIME ZONE ('UT' || 'C')), c timestamp GENERATED ALWAYS AS (((ts + interval '1 day') AT TIME ZONE 'UTC') AT TIME ZONE ('UT' || 'C')) STORED, CONSTRAINT ed_zone_check CHECK ((ts + interval '1 day') AT TIME ZONE (z || '') > '2020-01-01 00:00:00+00'))
+
+query
+SELECT adnum, pg_get_expr(adbin, adrelid) AS plain, pg_get_expr(adbin, adrelid, true) AS pretty FROM pg_attrdef WHERE adrelid = 'ed_zone'::regclass ORDER BY adnum
+----
+adnum:int2 | plain:text | pretty:text
+3 | ((now() - '1 day'::interval) AT TIME ZONE 'UTC'::text) | ((now() - '1 day'::interval) AT TIME ZONE 'UTC'::text)
+4 | (now() AT TIME ZONE ('UT'::text || 'C'::text)) | (now() AT TIME ZONE ('UT'::text || 'C'::text))
+5 | (((ts + '1 day'::interval) AT TIME ZONE 'UTC'::text) AT TIME ZONE ('UT'::text || 'C'::text)) | (((ts + '1 day'::interval) AT TIME ZONE 'UTC'::text) AT TIME ZONE ('UT'::text || 'C'::text))
+
+query
+SELECT pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 'ed_zone'::regclass AND contype = 'c'
+----
+pg_get_constraintdef:text | pg_get_constraintdef:text
+CHECK ((((ts + '1 day'::interval) AT TIME ZONE (z || ''::text)) > '2020-01-01 00:00:00+00'::timestamp with time zone)) | CHECK (((ts + '1 day'::interval) AT TIME ZONE (z || ''::text)) > '2020-01-01 00:00:00+00'::timestamp with time zone)
+
+# In pretty mode each node of a conversion decides on parentheses: to the type, to the length, the domain's check.
+statement ok
+CREATE DOMAIN ed_big AS bigint
+
+statement ok
+CREATE DOMAIN ed_len AS varchar(4)
+
+statement ok
+CREATE TABLE ed_steps (a int, b bigint, s text, ar int[], c varchar(4) DEFAULT ('x' || 'y')::varchar(4), d varchar DEFAULT ('x' || 'y')::varchar(4), e text DEFAULT ('x' || 'y')::varchar(4), f varchar(7) DEFAULT ('x' || 'y')::varchar(4), g varchar DEFAULT (1 + 2)::varchar(4), h numeric DEFAULT (1 + 2)::numeric(10,2), i numeric DEFAULT (1.5 + 2)::numeric(10,2), j ed_len DEFAULT 'x' || 'y', k ed_len DEFAULT ('x' || 'y')::ed_len, l ed_len DEFAULT 1 + 2, m varchar(4)[] DEFAULT '{1}'::int[] || '{2}'::int[], n timestamp DEFAULT (now() + interval '1 day')::timestamptz(3))
+
+query
+SELECT adnum, pg_get_expr(adbin, adrelid) AS plain, pg_get_expr(adbin, adrelid, true) AS pretty FROM pg_attrdef WHERE adrelid = 'ed_steps'::regclass ORDER BY adnum
+----
+adnum:int2 | plain:text | pretty:text
+5 | (('x'::text || 'y'::text))::character varying(4) | (('x'::text || 'y'::text))::character varying(4)
+6 | (('x'::text || 'y'::text))::character varying(4) | (('x'::text || 'y'::text))::character varying(4)
+7 | (('x'::text || 'y'::text))::character varying(4) | (('x'::text || 'y'::text))::character varying(4)
+8 | (('x'::text || 'y'::text))::character varying(4) | (('x'::text || 'y'::text))::character varying(4)
+9 | ((1 + 2))::character varying(4) | ((1 + 2))::character varying(4)
+10 | ((1 + 2))::numeric(10,2) | (1 + 2)::numeric(10,2)
+11 | ((1.5 + (2)::numeric))::numeric(10,2) | (1.5 + 2::numeric)::numeric(10,2)
+12 | ('x'::text || 'y'::text) | ('x'::text || 'y'::text)
+13 | (('x'::text || 'y'::text))::ed_len | ('x'::text || 'y'::text)::ed_len
+14 | (1 + 2) | ((1 + 2))
+15 | ('{1}'::integer[] || '{2}'::integer[]) | ('{1}'::integer[] || '{2}'::integer[])
+16 | ((now() + '1 day'::interval))::timestamp(3) with time zone | (now() + '1 day'::interval)::timestamp(3) with time zone
+
+statement ok
+CREATE VIEW ed_steps_view AS SELECT ((a + 1)::ed_big)::text a1, ((a + 1)::ed_big)::numeric a2, upper((a > 1)::dtext) a3, ((b + 1)::ed_big)::text a4, ((s || 'x')::ed_len)::text a5, (s || 'x')::ed_len a6, ((s || 'x')::varchar(4))::text a7, (a + 1)::ed_big a8, (ar || ar)::varchar(4)[] a9, ((a + 1)::ed_len)::text b1 FROM ed_steps
+
+query
+SELECT pg_get_viewdef('ed_steps_view'::regclass), pg_get_viewdef('ed_steps_view'::regclass, true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT (((a + 1))::ed_big)::text AS a1,\n    (((a + 1))::ed_big)::numeric AS a2,\n    upper((((a > 1))::dtext)::text) AS a3,\n    (((b + 1))::ed_big)::text AS a4,\n    (((s || 'x'::text))::ed_len)::text AS a5,\n    ((s || 'x'::text))::ed_len AS a6,\n    (((s || 'x'::text))::character varying(4))::text AS a7,\n    ((a + 1))::ed_big AS a8,\n    ((ar || ar))::character varying(4)[] AS a9,\n    (((a + 1))::ed_len)::text AS b1\n   FROM ed_steps; |  SELECT (a + 1)::ed_big::text AS a1,\n    (a + 1)::ed_big::numeric AS a2,\n    upper((a > 1)::dtext::text) AS a3,\n    ((b + 1)::ed_big)::text AS a4,\n    (s || 'x'::text)::ed_len::text AS a5,\n    (s || 'x'::text)::ed_len AS a6,\n    ((s || 'x'::text))::character varying(4)::text AS a7,\n    (a + 1)::ed_big AS a8,\n    (ar || ar)::character varying(4)[] AS a9,\n    ((a + 1))::ed_len::text AS b1\n   FROM ed_steps;

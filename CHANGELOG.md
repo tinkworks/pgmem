@@ -53,7 +53,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `float8 ^ numeric` prints a cast to `double precision` (it printed one to `numeric`, which changes the result's type), and `jsonb || text` no longer prints casts to `jsonb`.
   - `(a, b) = (1, 2)`, `<>`, `IN` and `IS DISTINCT FROM` on rows expand to `AND` / `OR` of their fields.
   - `substring(s, 1, 2)` and `SUBSTRING(s FROM 1 FOR 2)`, `btrim(s)` and `TRIM(s)`, `overlay` likewise, print as they were written; `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` no longer print as `ltrim` and `rtrim`.
-  - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out, and keeps the ones around an operator whose result is converted: `DEFAULT 1 + 2` prints `1 + 2` for an `int` column and `(1 + 2)` for a `bigint` one.
+  - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out, and keeps the ones around an operator whose result is converted: `DEFAULT 1 + 2` prints `1 + 2` for an `int` column and `(1 + 2)` for a `bigint` one. The operands of `AT TIME ZONE` keep the parentheses they need there, also in views, CHECK constraints and index expressions.
   - `width_bucket(numeric, int[])` prints the cast of the thresholds to `numeric[]` (it printed none).
 - Operators bind as in PostgreSQL's grammar (part of #413), which changes results: `- 2 ^ 2` is `4` (it was `-4`) and `~ 1 + 1` is `-3` (it was `-1`), likewise `@`, `|/`, `||/` and `!!`. `a = b = c` and other chained comparisons are a syntax error.
 - `$n` in the `ON CONFLICT` or `RETURNING` of an `INSERT` into a partitioned table is the statement's parameter. It was the nth value of the rows stored in the partition (#387).
