@@ -311,20 +311,29 @@ where Postgres commits both.
   is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
   match), so it prunes neither table, and pgmem takes varchar as text and prunes both
   (#425 makes these locks equal).
-  Postgres also removes useless outer joins and self-joins on unique keys before it expands
-  partitions; pgmem locks every partition there. Both fold immutable built-in functions of
+  Postgres removes a useless outer join before it expands partitions: its nullable side is one table
+  with a unique index on columns the ON condition fixes, and nothing else names that table.
+  `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still
+  runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
+  subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
+  side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
+  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
+  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
   constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
   settings and stay), but pgmem folds no user function, and none in an expression of more than 64
   parts. A comparison prunes only if it is in the operator family and the collation of the key:
   a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
-  `COLLATE`, and equivalence classes keep their collation. `real` and the time types are not
+  `COLLATE`, and equivalence classes keep their collation. Timestamps are not
   pruned. An expression key is pruned like a column where the
   conditions have the expression as the key does, but for casts of a varchar to text
   (`partition_prune::Keys`), unless a function or
   type in it shares its name with a user's: the key is stored by names, which `search_path` could
-  turn into others, so such a level is not pruned (`same_on_every_path`). PostgreSQL also
-  carries a constant from one table's
-  expression to another's (`a.x + 1 = b.y`), where pgmem locks every partition. So a statement that Postgres prunes by those means waits for DDL on a
+  turn into others, so such a level is not pruned (`same_on_every_path`). An immutable
+  expression of one table's columns is a member of equivalence classes like a column
+  (`a.x + 1 = b.y`), so constants pass through it. Not through the equality of a `FULL JOIN` when the expression is
+  not strict: PostgreSQL 18 loses rows there (`a FULL JOIN b ON coalesce(a.x, 1) = b.y WHERE
+  coalesce(coalesce(a.x, 1), b.y) = 1` leaves out a `b` row of `y = 1` without a match), and
+  pgmem returns them. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of

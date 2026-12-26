@@ -73,6 +73,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Immutable built-in functions and operators of constants and parameters: `k = lower($1)`, `k = 7 / 2`, `day = date '2024-12-31' + 1`. A user's function still locks every partition.
   - A key expression written with a cast that does nothing: `lower(name::text)`.
   - An error in such a constant (`1 / 0`) is raised even when no row is read.
+  - Partition keys of type `real`.
+  - A constant carried through an equality with an expression: `a JOIN b ON lower(a.name) = b.name WHERE b.name = 'x'` prunes both tables, also below outer joins.
+  - An outer join that changes nothing (`SELECT p.* FROM p LEFT JOIN u ON u.id = p.id`, with a unique index on `u.id`): no partition of `u` is locked. A query with a subquery outside FROM, a user's function and joins to a subquery still lock more than in PostgreSQL.
+- `real` with integers or numerics in one `IN` list, `ARRAY[...]`, `CASE`, `COALESCE`, `GREATEST`, `VALUES`, `UNION` or `JOIN ... USING` gives `real`, as in PostgreSQL. It gave `double precision`, so `r IN (0.1, 7)` did not find a `real` `0.1`.
+- `CREATE TABLE ... PARTITION OF ... FOR VALUES IN ('a  ')` is refused with `42P17` when another partition of the `character(n)` key has `'a'`.
 - `character(n)` partition keys ignore trailing spaces. With `PARTITION BY LIST (k)` and a partition `FOR VALUES IN ('a')`, a `character(3)` `'a'` failed with `23514` or went to the default partition.
 - An `UPDATE` or `DELETE` on a partitioned table no longer misses rows when a `character` parameter with trailing spaces is cast or compared with a constant (`WHERE k = $1::text`, `$1 = 'a'`): the partition of those rows was left out.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.

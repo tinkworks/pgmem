@@ -238,6 +238,13 @@ pub fn builtin_call_immutable(name: &str, args: &[Type]) -> Option<bool> {
     Some(volatility.all(|v| v == 'i'))
 }
 
+/// Whether pg_catalog has functions `name` of `args` arguments, and all of them are strict
+/// (`proisstrict`).
+pub fn builtin_call_strict(name: &str, args: usize) -> bool {
+    let mut calls = builtin_procs().iter().filter(|p| p.name == name && p.args.len() == args).peekable();
+    calls.peek().is_some() && calls.all(BuiltinProc::is_strict)
+}
+
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
 pub fn builtin_function_volatile(name: &str) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.volatility() == 'v')

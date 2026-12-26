@@ -1,0 +1,175 @@
+# PostgreSQL 18's answers for the expressions statements of partition_pruning_oracle.rs, tab-separated: the
+# statement (` | ` and its parameters), the outcome, the leaf partitions it locked. Recorded by CI's postgres-fidelity job (postgres:18); regenerate with
+# PGMEM_TEST_DSN=... PGMEM_UPDATE_SNAPSHOT=1 cargo nextest run -p pgmem --test it partition_locks_match
+SELECT * FROM rr WHERE k = 1.5	rows 1	rr1
+SELECT * FROM rr WHERE k = 0.1	rows 0	rrd
+SELECT * FROM rr WHERE k = '0.1'	rows 1	rr2
+SELECT * FROM rr WHERE k = 0.1::real	rows 1	rr2
+SELECT * FROM rr WHERE k = 1.5::float8	rows 1	rr1
+SELECT * FROM rr WHERE k = 1	rows 0	rrd
+SELECT * FROM rr WHERE k > 1	rows 2	rr1,rrd
+SELECT * FROM rr WHERE k IN (1.5, 0.1)	rows 2	rr1,rr2
+SELECT * FROM rr WHERE k = ANY ('{1.5}')	rows 1	rr1
+SELECT * FROM rr WHERE k = 1.5::numeric	rows 1	rr1
+SELECT * FROM f8 WHERE k = 0.1::real	rows 0	f81
+SELECT * FROM xl JOIN s ON lower(xl.k) = s.k WHERE s.k = 'a'	rows 2	s1,xl1
+SELECT * FROM xl JOIN s ON lower(xl.k) = s.k WHERE lower(xl.k) = 'a'	rows 2	s1,xl1
+SELECT * FROM i JOIN xr ON xr.a + xr.b = i.k WHERE i.k = 1	rows 1	i1,xr1
+SELECT * FROM i JOIN xr ON xr.a + xr.b = i.k WHERE xr.a + xr.b = 1	rows 1	i1,xr1
+SELECT * FROM p JOIN xr ON xr.a + xr.b = p.k WHERE p.k = 1	rows 2	xr1
+SELECT * FROM p LEFT JOIN xr ON xr.a + xr.b = p.k WHERE p.k = 1	rows 2	xr1
+SELECT * FROM p FULL JOIN xr ON xr.a + xr.b = p.k WHERE coalesce(p.k, xr.a+xr.b) = 1	rows 2	xr1,xrd
+SELECT * FROM p JOIN xr ON xr.a + xr.b = p.k JOIN i ON i.k = xr.a + xr.b WHERE p.k = 1	rows 2	i1,xr1
+SELECT * FROM p JOIN i ON i.k = p.k + 1 WHERE p.k + 1 = 1	rows 0	i1
+SELECT * FROM p JOIN i ON i.k = p.k + p.v WHERE p.k + p.v = 1	rows 0	i1
+SELECT * FROM i JOIN p ON i.k = abs(p.v) JOIN u ON u.k = abs(p.v) WHERE u.k = 1	rows 2	i1,u1
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k	rows 5	-
+SELECT p.v, u.v FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT p.* FROM p LEFT JOIN u USING (k)	rows 5	-
+SELECT k FROM p LEFT JOIN u USING (k)	rows 5	-
+SELECT p.v FROM p LEFT JOIN i ON i.k = p.k	rows 5	i1,id
+SELECT DISTINCT p.v FROM p LEFT JOIN i ON i.k = p.k	rows 4	i1,id
+SELECT p.v FROM p LEFT JOIN w ON w.k = p.k AND w.z = 1	rows 5	-
+SELECT p.v FROM p LEFT JOIN w ON w.k = p.k	rows 7	w1,wd
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE u.v IS NULL	rows 1	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v > 1	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND p.v > 1	rows 5	-
+SELECT count(*) FROM p LEFT JOIN u ON u.k = p.k	rows 1	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k ORDER BY u.v	rows 5	u1,ud
+SELECT p.v FROM u RIGHT JOIN p ON u.k = p.k	rows 5	-
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k WHERE i.k = 1	rows 1	i1
+SELECT p.v FROM p LEFT JOIN (u JOIN w ON w.k = u.k AND w.z = 1) ON u.k = p.k	rows 5	u1,ud,w1,wd
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN w ON w.k = u.k AND w.z = 2	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN i ON i.k = u.k	rows 5	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k FOR SHARE OF p	rows 5	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = 1	rows 5	-
+SELECT a.v FROM u a JOIN u b ON a.k = b.k	rows 3	u1,ud
+SELECT a.v FROM u a JOIN u b ON a.k = b.k WHERE a.k = 1	rows 1	u1
+UPDATE p SET v = 1 FROM i LEFT JOIN u ON u.k = i.k WHERE i.k = p.k	rows 0	i1,id,u1,ud
+UPDATE p SET v = x.v FROM (SELECT i.k, i.v FROM i LEFT JOIN u ON u.k = i.k) x WHERE x.k = p.k	rows 0	i1,id,u1,ud
+UPDATE i SET v = p.v FROM pv p WHERE p.k = i.k	rows 0	i1,id,u1,ud
+DELETE FROM i USING (SELECT p.k FROM p LEFT JOIN u ON u.k = p.k) x WHERE x.k = i.k	rows 0	i1,id,u1,ud
+DELETE FROM i WHERE k IN (SELECT p.k FROM p LEFT JOIN u ON u.k = p.k)	rows 0	i1,id,u1,ud
+UPDATE i SET v = 1 WHERE EXISTS (SELECT 1 FROM p LEFT JOIN u ON u.k = p.k WHERE p.k = i.k)	rows 0	i1,id,u1,ud
+INSERT INTO p SELECT p.k, p.v FROM p LEFT JOIN u ON u.k = p.k	rows 0	-
+MERGE INTO i USING (SELECT p.k FROM p LEFT JOIN u ON u.k = p.k) x ON x.k = i.k WHEN MATCHED THEN DELETE	ERR 21000	-
+SELECT * FROM pv	rows 5	-
+WITH c AS (SELECT p.v FROM p LEFT JOIN u ON u.k = p.k) SELECT * FROM c	rows 5	-
+SELECT p.k FROM p LEFT JOIN u ON u.k = p.k UNION SELECT 1	rows 4	-
+SELECT pt.k FROM pt LEFT JOIN uc ON uc.k = pt.k	rows 2	uc1,ucd
+SELECT pt.k FROM pt LEFT JOIN ut ON ut.k = pt.k	rows 2	-
+SELECT pt.c FROM pt LEFT JOIN ut ON ut.k = pt.c	rows 2	-
+SELECT pt.n FROM pt LEFT JOIN u ON u.k = pt.n	rows 2	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k + 1	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k IN (3)	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = 1.5	rows 5	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k IN (3, 4)	rows 5	ud
+SELECT p.v FROM p LEFT JOIN u ON u.k IS NOT DISTINCT FROM p.k	rows 5	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON true	rows 15	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = u.v	rows 5	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k OR u.k = 1	rows 7	u1,ud
+SELECT p.v FROM p FULL JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE p.k IN (SELECT k FROM i WHERE i.k = u.k)	rows 4	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k JOIN i ON i.k = p.k	rows 4	i1,id
+SELECT u FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT count(u.*) FROM p LEFT JOIN u ON u.k = p.k	rows 1	u1,ud
+SELECT p.v FROM p LEFT JOIN (u LEFT JOIN w ON w.k = u.k AND w.z = 1) ON u.k = p.k	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN w ON w.k = p.k AND w.z = u.v	rows 5	-
+SELECT p.v FROM p LEFT JOIN w ON w.k = p.k AND w.z = p.v	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN i ON i.k = p.k AND u.v = 1	rows 5	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u a ON a.k = p.k LEFT JOIN u b ON b.k = p.v	rows 5	-
+SELECT p.k FROM p LEFT JOIN u ON u.k = p.k GROUP BY p.k HAVING max(u.v) > 1	rows 0	u1,ud
+SELECT p.k, sum(p.v) OVER (PARTITION BY u.v) FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT p.k, sum(p.v) OVER w FROM p LEFT JOIN u ON u.k = p.k WINDOW w AS (ORDER BY u.v)	rows 5	u1,ud
+SELECT 1 FROM p LEFT JOIN u ON u.k = p.k WHERE false	rows 0	-
+SELECT p.v FROM p NATURAL LEFT JOIN u	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE u.k = p.k	rows 4	u1,ud
+SELECT DISTINCT ON (u.v) p.v FROM p LEFT JOIN u ON u.k = p.k	rows 3	u1,ud
+SELECT p.v FROM p LEFT JOIN ONLY u ON u.k = p.k	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN w ON w.z = 1 AND w.k = coalesce(u.k, 1)	rows 5	-
+SELECT 1 FROM (i t0 FULL JOIN p t2 ON t0.k = t2.v) LEFT JOIN ir t3 ON t3.k = t0.k AND t3.v = 0 WHERE coalesce(t0.k, t2.v) = 3 AND t3.v IS NULL	rows 0	id,ir1,ir2
+SELECT 1 FROM (p LEFT JOIN i t0 ON t0.k = p.k AND t0.k = 1) LEFT JOIN ir t3 ON t3.k = t0.k WHERE t3.v IS NULL	rows 3	i1,ir1
+SELECT 1 FROM (p LEFT JOIN xr t0 ON t0.a + t0.b = p.k AND t0.a + t0.b = 1) LEFT JOIN ir t3 ON t3.k = t0.a + t0.b WHERE t3.v IS NULL	rows 3	ir1,xr1
+SELECT t0.v FROM ir t0 WHERE t0.k = 1 AND t0.k = 2	rows 0	-
+SELECT t0.v FROM ir t0, i WHERE t0.k = 1 AND t0.k = 2	rows 0	i1,id,ir1
+SELECT t0.v FROM xl t0 LEFT JOIN u t1 ON t1.k = 2 WHERE lower(t0.k) = 'a' AND lower(t0.k) = 'A'	rows 0	-
+SELECT t0.v FROM ir t0 LEFT JOIN u t1 ON t1.k = 2 WHERE t0.k = 1 AND t0.k = 2	rows 0	-
+SELECT t0.v FROM ir t0 LEFT JOIN u t1 ON t1.k = 2 WHERE t0.k = 1 AND t0.v = 5	rows 0	ir1
+SELECT * FROM vt WHERE upper(k::text) = 'A'	rows 1	vt1
+SELECT * FROM vt WHERE upper(k::text) = 'A' AND v = 1	rows 1	vt1
+SELECT * FROM vt, p WHERE upper(vt.k::text) = 'A'	rows 5	vt1
+SELECT t3.v FROM w LEFT JOIN xl t3 ON t3.v = 1 WHERE lower(t3.k) = 'b'	rows 0	w1,wd,xld
+SELECT t3.v FROM w, xl t3 WHERE lower(t3.k) = 'a'	rows 8	w1,wd,xl1
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k WHERE i.v > NULL	rows 0	-
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k WHERE NULL	rows 0	-
+SELECT i.v FROM i LEFT JOIN p ON p.k = i.k WHERE i.v > NULL	rows 0	i1,id
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k AND false	rows 4	i1,id,u1,ud
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k WHERE i.k = 1 AND i.k = 1	rows 1	i1
+SELECT * FROM rr WHERE k = -1.5	rows 0	rrd
+SELECT * FROM rr WHERE k = $1 | 0.1	rows 1	rr2
+SELECT * FROM rr WHERE k = $1::float8 | 0.1	rows 0	rrd
+SELECT * FROM rr WHERE k = ANY ($1) | {0.1,7}	rows 2	rr2,rrd
+SELECT * FROM rr WHERE k = ANY (ARRAY[0.1, 1.5])	rows 1	rr1,rrd
+SELECT * FROM rr WHERE k = ANY (ARRAY['0.1', 1.5])	rows 1	rr1,rrd
+SELECT * FROM rr WHERE k = ANY (ARRAY[0.1::real])	rows 1	rr2
+SELECT * FROM rr WHERE k = ANY ('{0.1}'::float8[])	rows 0	rrd
+SELECT * FROM rr WHERE k IN (0.1)	rows 0	rrd
+SELECT * FROM rr WHERE k IN ('0.1')	rows 1	rr2
+SELECT * FROM rr WHERE k IN (0.1, 1.5::float8)	rows 1	rr1,rrd
+SELECT * FROM rr WHERE k IN (0.1, 7)	rows 2	rr2,rrd
+SELECT * FROM rr WHERE k NOT IN (0.1, 1.5)	rows 1	rrd
+SELECT * FROM rr WHERE k <> 0.1	rows 3	rr1,rr2,rrd
+SELECT * FROM rr WHERE k <> 0.1::real	rows 2	rr1,rrd
+SELECT * FROM rr WHERE k IS NULL	rows 1	rrd
+SELECT * FROM rr WHERE k = 0.05::real * 2	rows 1	rr2
+SELECT * FROM rr WHERE k BETWEEN 0.1 AND 1	rows 1	rr2,rrd
+SELECT * FROM rs WHERE k < 0.1	rows 1	rs1
+SELECT * FROM rs WHERE k < 0.1::real	rows 1	rs1
+SELECT * FROM rs WHERE k <= 0.1	rows 1	rs1
+SELECT * FROM rs WHERE k >= 1.5	rows 2	rs3
+SELECT * FROM rs WHERE k = 'NaN'	rows 1	rs3
+SELECT * FROM rs WHERE k > 1e300	rows 1	rs3
+UPDATE rr SET v = 5 WHERE k = 0.1::real RETURNING v	rows 1	rr2
+DELETE FROM rr WHERE k = 0.1 RETURNING v	rows 0	rrd
+SELECT * FROM rr JOIN rs ON rr.k = rs.k WHERE rr.k = 1.5	rows 1	rr1,rs3
+SELECT * FROM p JOIN xr ON p.k = xr.a + xr.b WHERE p.k = 1	rows 2	xr1
+SELECT * FROM p FULL JOIN xr ON p.k = xr.a + xr.b WHERE coalesce(p.k, xr.a + xr.b) = 1	rows 2	xr1
+SELECT * FROM xc JOIN i ON i.k = coalesce(xc.a, 1) WHERE i.k = 1	rows 2	i1,xc1
+SELECT * FROM xc LEFT JOIN i ON i.k = coalesce(xc.a, 1) WHERE coalesce(xc.a, 1) = 1	rows 2	i1,xc1
+SELECT * FROM vt JOIN s ON upper(vt.k) = s.k WHERE s.k = 'A'	rows 0	sd,vt1
+SELECT * FROM vt JOIN s ON upper(vt.k::text) = s.k WHERE s.k = 'A'	rows 0	sd,vt1
+SELECT * FROM xl JOIN vt ON lower(xl.k) = lower(vt.k) WHERE lower(vt.k) = 'a'	rows 2	vt1,vtd,xl1
+SELECT * FROM xl JOIN s ON lower(xl.k) = s.k COLLATE "C" WHERE s.k = 'a'	rows 2	s1,xl1,xld
+SELECT * FROM xl JOIN pt ON lower(xl.k) = pt.c WHERE pt.c = 'a'	rows 2	xl1,xld
+SELECT * FROM p JOIN i ON i.k = p.k + 1 AND p.k + 1 = 1	rows 0	i1
+SELECT * FROM p JOIN i ON i.k = p.v + 1 WHERE 1 + p.v = 1	rows 1	i1,id
+SELECT * FROM b JOIN i ON b.k = i.k::bigint WHERE i.k::bigint = 1	rows 1	b1,i1,id
+SELECT * FROM p JOIN i ON i.k = p.k + floor(random())::int WHERE p.k + floor(random())::int = 1	rows 2	i1,id
+SELECT * FROM p, i, xr WHERE i.k = p.k * 2 AND xr.a + xr.b = i.k AND p.k * 2 = 2	rows 2	id,xr1
+UPDATE i SET v = xr.v FROM xr WHERE xr.a + xr.b = i.k AND i.k = 1	rows 0	i1,xr1
+DELETE FROM i USING xl WHERE i.v = xl.v AND lower(xl.k) = 'a'	rows 0	i1,id,xl1
+SELECT xl.v FROM p LEFT JOIN xl ON xl.v = p.v WHERE lower(xl.k) = 'b'	rows 0	xld
+SELECT xl.v FROM p LEFT JOIN xl ON xl.v = p.v WHERE coalesce(xl.k, 'b') = 'b'	rows 3	xl1,xld
+SELECT 1 FROM (xr LEFT JOIN xl ON xr.a = xl.v FULL JOIN u ON xr.a + xr.b = u.v) LEFT JOIN xc ON coalesce(xc.a, 1) = xr.a + xr.b WHERE coalesce(xr.a + xr.b, u.v) = 3	rows 1	u1,ud,xc1,xcd,xl1,xld,xr1
+SELECT 1 FROM s LEFT JOIN u ON u.k = s.v AND u.v = 1 LEFT JOIN xr ON xr.a + xr.b = u.k AND s.v = xr.a WHERE s.v = 3	rows 0	s1,sd,ud,xr1,xrd
+SELECT p.v FROM p LEFT JOIN u ON u.k = $1 | 1	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = abs(-2)	rows 5	-
+SELECT p.v FROM p LEFT JOIN u ON p.k = u.k AND u.k IS NOT NULL	rows 5	-
+SELECT p.k FROM p LEFT JOIN xl ON lower(xl.k) = 'a'	rows 10	xl1
+SELECT p.v FROM p LEFT JOIN h1u ON h1u.k = p.k	rows 5	-
+SELECT p.v FROM p LEFT JOIN px ON px.k = p.k	rows 5	px1,pxd
+SELECT p.v FROM p LEFT JOIN kv ON lower(kv.k) = 'a'	rows 5	kv1,kvd
+SELECT string_agg(p.v::text, ',' ORDER BY u.v) FROM p LEFT JOIN u ON u.k = p.k	rows 1	u1,ud
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY u.v) FROM p LEFT JOIN u ON u.k = p.k	rows 1	u1,ud
+SELECT count(*) FILTER (WHERE u.v = 1) FROM p LEFT JOIN u ON u.k = p.k	rows 1	u1,ud
+SELECT u.ctid IS NULL FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT (u).v FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT x.v FROM (p LEFT JOIN u USING (k)) AS x (k, a, v)	rows 5	u1,ud
+SELECT v FROM (p LEFT JOIN u USING (k)) AS x (k, a, v)	rows 5	u1,ud
+SELECT p.v AS v FROM p LEFT JOIN u ON u.k = p.k ORDER BY 1	rows 5	-
+SELECT * FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT u.* FROM p LEFT JOIN u ON u.k = p.k	rows 5	u1,ud
+SELECT u.k FROM p LEFT JOIN u USING (k)	rows 5	u1,ud
+SELECT i.v FROM i LEFT JOIN u ON u.k = i.k WHERE i.k = 1 AND i.k = 2	rows 0	-
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k FOR UPDATE OF p	rows 5	u1,ud
+SELECT p.v FROM p WHERE p.k IN (SELECT i.k FROM i LEFT JOIN u ON u.k = i.k) FOR SHARE	rows 4	i1,id,u1,ud

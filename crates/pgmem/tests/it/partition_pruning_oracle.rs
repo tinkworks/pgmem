@@ -1235,6 +1235,139 @@ fn partition_locks_match_postgres_on_key_types() {
     differential(&KEYS, &listed_statements(include_str!("partition_locks_keys.sql")));
 }
 
+/// Tables for constants carried through expressions, for joins the planner removes and for `real`
+/// keys: by an expression (`xl`, `xr`, `xc`, `vt`), by a column with a unique index on it (`u`, `w`,
+/// `ut`, `ir`, `h1u`), with one that proves nothing (`uc` deferrable, `px` partial) and with none (`i`,
+/// `s`, `b`, `kv`), by `real` (`rr`, `rs`) and double precision (`f8`), plain ones (`p`, `pt`) and a view (`pv`).
+const EXPRESSIONS: Fixture = Fixture {
+    name: "expressions",
+    setup: "CREATE TABLE rr (k real, v int) PARTITION BY LIST (k); \
+        CREATE TABLE rr1 PARTITION OF rr FOR VALUES IN (1.5); \
+        CREATE TABLE rr2 PARTITION OF rr FOR VALUES IN (0.1); \
+        CREATE TABLE rrd PARTITION OF rr DEFAULT; \
+        CREATE TABLE f8 (k float8, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE f81 PARTITION OF f8 FOR VALUES FROM (MINVALUE) TO (1); \
+        CREATE TABLE f82 PARTITION OF f8 FOR VALUES FROM (1) TO (MAXVALUE); \
+        CREATE TABLE xl (k text, v int) PARTITION BY LIST (lower(k)); \
+        CREATE TABLE xl1 PARTITION OF xl FOR VALUES IN ('a'); \
+        CREATE TABLE xld PARTITION OF xl DEFAULT; \
+        CREATE TABLE s (k text, v int) PARTITION BY LIST (k); \
+        CREATE TABLE s1 PARTITION OF s FOR VALUES IN ('a'); \
+        CREATE TABLE sd PARTITION OF s DEFAULT; \
+        CREATE TABLE xr (a int, b int, v int) PARTITION BY RANGE ((a + b)); \
+        CREATE TABLE xr1 PARTITION OF xr FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE xrd PARTITION OF xr DEFAULT; \
+        CREATE TABLE i (k int, v int) PARTITION BY LIST (k); \
+        CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+        CREATE TABLE id PARTITION OF i DEFAULT; \
+        CREATE TABLE u (k int primary key, v int) PARTITION BY LIST (k); \
+        CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1); \
+        CREATE TABLE ud PARTITION OF u DEFAULT; \
+        CREATE TABLE w (k int, z int, v int, unique (k,z)) PARTITION BY LIST (k); \
+        CREATE TABLE w1 PARTITION OF w FOR VALUES IN (1); \
+        CREATE TABLE wd PARTITION OF w DEFAULT; \
+        CREATE TABLE p (k int, v int); \
+        CREATE TABLE uc (k text, v int, unique (k) deferrable) PARTITION BY LIST (k); \
+        CREATE TABLE uc1 PARTITION OF uc FOR VALUES IN ('a'); \
+        CREATE TABLE ucd PARTITION OF uc DEFAULT; \
+        CREATE TABLE ut (k text primary key, v int) PARTITION BY LIST (k); \
+        CREATE TABLE ut1 PARTITION OF ut FOR VALUES IN ('a'); \
+        CREATE TABLE utd PARTITION OF ut DEFAULT; \
+        CREATE TABLE pt (k text, c text collate \"C\", n numeric); \
+        CREATE VIEW pv AS SELECT p.k, p.v FROM p LEFT JOIN u ON u.k = p.k; \
+        INSERT INTO i VALUES (1,1),(2,1),(3,0),(NULL,2); \
+        INSERT INTO u VALUES (1,1),(2,1),(3,0); \
+        INSERT INTO w VALUES (1,1,1),(1,2,2),(2,1,3),(3,0,1); \
+        INSERT INTO p VALUES (1,1),(2,0),(3,3),(NULL,1),(1,NULL); \
+        INSERT INTO xr VALUES (1,0,1),(1,1,2),(0,NULL,3),(10,2,0),(NULL,1,1),(2,1,1); \
+        INSERT INTO xl VALUES ('A',1),('b',2),(NULL,3),('a',1); \
+        INSERT INTO s VALUES ('a',1),('b',2),(NULL,0); \
+        INSERT INTO ut VALUES ('a',1),('b',2),('c',0); \
+        CREATE TABLE xc (a int, b int, v int) PARTITION BY LIST (coalesce(a, 1)); \
+        CREATE TABLE xc1 PARTITION OF xc FOR VALUES IN (1); \
+        CREATE TABLE xcd PARTITION OF xc DEFAULT; \
+        INSERT INTO xc VALUES (1,1,1),(NULL,1,2),(2,1,1),(3,3,3); \
+        CREATE TABLE vt (k varchar, v int) PARTITION BY LIST (upper(k)); \
+        CREATE TABLE vt1 PARTITION OF vt FOR VALUES IN ('A'); \
+        CREATE TABLE vtd PARTITION OF vt DEFAULT; \
+        INSERT INTO vt VALUES ('a',1),('b',1),(NULL,1); \
+        CREATE TABLE ir (k int unique, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE ir1 PARTITION OF ir FOR VALUES FROM (MINVALUE) TO (2); \
+        CREATE TABLE ir2 PARTITION OF ir FOR VALUES FROM (2) TO (MAXVALUE); \
+        INSERT INTO ir VALUES (1,1),(2,2),(3,0); \
+        CREATE TABLE rs (k real, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE rs1 PARTITION OF rs FOR VALUES FROM (MINVALUE) TO (0.1); \
+        CREATE TABLE rs2 PARTITION OF rs FOR VALUES FROM (0.1) TO (1.5); \
+        CREATE TABLE rs3 PARTITION OF rs FOR VALUES FROM (1.5) TO (MAXVALUE); \
+        INSERT INTO rs VALUES (0, 1), (0.1, 2), (1.5, 3), ('NaN', 4); \
+        INSERT INTO rr VALUES (1.5, 1), (0.1, 2), (7, 3), (NULL, 0); \
+        INSERT INTO pt VALUES ('a', 'a', 1), ('b', 'b', 2); \
+        CREATE TABLE b (k bigint, v int) PARTITION BY LIST (k); \
+        CREATE TABLE b1 PARTITION OF b FOR VALUES IN (1); \
+        CREATE TABLE bd PARTITION OF b DEFAULT; \
+        INSERT INTO b VALUES (1, 1), (2, 2); \
+        CREATE TABLE h1u (k int PRIMARY KEY, v int) PARTITION BY HASH (k); \
+        CREATE TABLE h1u0 PARTITION OF h1u FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+        CREATE TABLE h1u1 PARTITION OF h1u FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+        INSERT INTO h1u VALUES (1, 1), (2, 2), (3, 3); \
+        CREATE TABLE px (k int, v int) PARTITION BY LIST (k); \
+        CREATE TABLE px1 PARTITION OF px FOR VALUES IN (1); \
+        CREATE TABLE pxd PARTITION OF px DEFAULT; \
+        CREATE UNIQUE INDEX ON px (k) WHERE v > 0; \
+        INSERT INTO px VALUES (1, 1), (2, 2); \
+        CREATE TABLE kv (k text, v int) PARTITION BY LIST (k); \
+        CREATE TABLE kv1 PARTITION OF kv FOR VALUES IN ('a'); \
+        CREATE TABLE kvd PARTITION OF kv DEFAULT; \
+        INSERT INTO kv VALUES ('a', 1), ('b', 2)",
+    leaves: &[
+        ("rr1", "rr"),
+        ("rr2", "rr"),
+        ("rrd", "rr"),
+        ("f81", "f8"),
+        ("f82", "f8"),
+        ("xl1", "xl"),
+        ("xld", "xl"),
+        ("s1", "s"),
+        ("sd", "s"),
+        ("xr1", "xr"),
+        ("xrd", "xr"),
+        ("i1", "i"),
+        ("id", "i"),
+        ("u1", "u"),
+        ("ud", "u"),
+        ("w1", "w"),
+        ("wd", "w"),
+        ("uc1", "uc"),
+        ("ucd", "uc"),
+        ("ut1", "ut"),
+        ("utd", "ut"),
+        ("xc1", "xc"),
+        ("xcd", "xc"),
+        ("vt1", "vt"),
+        ("vtd", "vt"),
+        ("ir1", "ir"),
+        ("ir2", "ir"),
+        ("rs1", "rs"),
+        ("rs2", "rs"),
+        ("rs3", "rs"),
+        ("b1", "b"),
+        ("bd", "b"),
+        ("h1u0", "h1u"),
+        ("h1u1", "h1u"),
+        ("px1", "px"),
+        ("pxd", "px"),
+        ("kv1", "kv"),
+        ("kvd", "kv"),
+    ],
+    snapshot: include_str!("partition_locks_expressions.pg18.txt"),
+    path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_expressions.pg18.txt"),
+};
+
+#[test]
+fn partition_locks_match_postgres_on_expressions_and_removed_joins() {
+    differential(&EXPRESSIONS, &listed_statements(include_str!("partition_locks_expressions.sql")));
+}
+
 /// The generated joins' tables: `t` by list with a NULL partition, `u` by range, `s` by list
 /// with sub-partitions, `h` hashed, `m` by range of two columns, `hm` hashed on two, list
 /// tables over bigint, smallint, a domain over int, numeric and int (`b`, `g`, `dm`, `nm`,

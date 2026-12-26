@@ -1378,6 +1378,48 @@ fn pruning_works_for_more_key_types_and_functions_of_constants() {
     bound_waiter(by_other_types, "", "TRUNCATE ch2", "SELECT v FROM ch WHERE k = $1::text", one("a"), true);
 }
 
+fn by_expressions(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE x (a int, b int, v int) PARTITION BY LIST ((a + b)); CREATE TABLE x1 PARTITION OF x FOR VALUES IN (1); \
+         CREATE TABLE x2 PARTITION OF x DEFAULT; INSERT INTO x VALUES (1, 0, 1), (1, 1, 2); \
+         CREATE TABLE u (k int PRIMARY KEY, v int) PARTITION BY LIST (k); CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1); \
+         CREATE TABLE u2 PARTITION OF u DEFAULT; INSERT INTO u VALUES (1, 1), (2, 2); \
+         CREATE TABLE r (k real, v int) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r FOR VALUES IN (0.1); \
+         CREATE TABLE r2 PARTITION OF r DEFAULT; INSERT INTO r VALUES (0.1, 1), (7, 2); \
+         CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1), (2, 2)",
+    )
+    .expect("setup");
+}
+
+/// A constant reaches a key through an equality with an expression of another table, and a table
+/// whose outer join changes nothing is not read (#414).
+#[test]
+fn pruning_carries_constants_through_expressions_and_drops_useless_joins() {
+    for (ddl, query) in [
+        ("TRUNCATE x2", "SELECT x.v FROM p JOIN x ON x.a + x.b = p.k WHERE p.k = 1"),
+        ("TRUNCATE u2", "SELECT u.v FROM x JOIN u ON x.a + x.b = u.k WHERE x.a + x.b = 1"),
+        ("TRUNCATE r2", "SELECT v FROM r WHERE k = 0.1::real"),
+        ("TRUNCATE u", "SELECT p.v FROM p JOIN x ON x.v = p.v"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "INSERT INTO p SELECT p.k, p.v FROM p LEFT JOIN u USING (k)"),
+    ] {
+        run_pair_free(by_expressions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE x2", "SELECT x.v FROM p JOIN x ON x.a + x.b = p.k WHERE p.k = 2"),
+        // `0.1` is a numeric here, which no `real` equals.
+        ("TRUNCATE r2", "SELECT v FROM r WHERE k = 0.1"),
+        // The table itself is locked when the statement is parsed.
+        ("TRUNCATE u", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE u.v IS NULL"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.v = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k FOR SHARE OF p"),
+        ("TRUNCATE u1", "UPDATE p SET v = 0 FROM (SELECT x.v FROM x LEFT JOIN u ON u.k = x.v) y WHERE y.v = p.k"),
+    ] {
+        run_pair_waits(by_expressions, ddl, query);
+    }
+}
+
 /// The functions of a key are those it was created with, whatever they are called on the path of the
 /// statement that reads the table.
 #[test]

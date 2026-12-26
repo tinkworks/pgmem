@@ -406,10 +406,11 @@ pub(crate) fn bind_bound(
             if key.strategy != PartitionStrategy::List {
                 return Err(wrong());
             }
+            let order = KeyOrder::of(b, parent, key)?;
             let mut out: Vec<Value> = Vec::new();
             for e in values {
                 let v = bound_value(b, e, &types[0], ectx)?;
-                if !out.iter().any(|x| same_value(x, &v)) {
+                if !out.iter().any(|x| same_value(&order.value(0, x), &order.value(0, &v))) {
                     out.push(v);
                 }
             }
@@ -472,7 +473,9 @@ pub(crate) fn check_overlap(
             (PartitionBound::Default, PartitionBound::Default) => {
                 return Err(bad_definition(format!("partition \"{name}\" conflicts with existing default partition \"{}\"", sibling.name)));
             }
-            (PartitionBound::List(new), PartitionBound::List(old)) if new.iter().any(|v| old.iter().any(|o| same_value(v, o))) => {
+            (PartitionBound::List(new), PartitionBound::List(old))
+                if new.iter().any(|v| old.iter().any(|o| same_value(&order.value(0, v), &order.value(0, o)))) =>
+            {
                 return Err(overlap(&sibling.name));
             }
             (PartitionBound::Range { from, to }, PartitionBound::Range { from: of_from, to: of_to })
