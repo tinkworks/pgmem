@@ -1,7 +1,7 @@
 //! INSERT / UPDATE / DELETE planning.
 
 use super::expr::output_name;
-use super::{Binder, Clause, Ctx, Level, Scope, ScopeCol, coerce_assignment};
+use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
 use pgmem_ir as ir;
@@ -166,6 +166,22 @@ struct ViewTarget {
 /// delete), or Postgres' error for a view that is not automatically updatable.
 fn view_target(b: &Binder, name: &ir::ObjectName, verb: &str) -> SqlResult<Option<ViewTarget>> {
     let Some(pgmem_catalog::Relation::View(v)) = b.catalog.find_relation(name)? else { return Ok(None) };
+    let as_table = match b.purpose.get() {
+        // What takes the statement over ran before it was bound.
+        Purpose::Run => false,
+        Purpose::Create => {
+            let event = match verb {
+                "insert" => ir::RuleEvent::Insert,
+                "update" => ir::RuleEvent::Update,
+                _ => ir::RuleEvent::Delete,
+            };
+            crate::rules::takes_over(b.catalog, pgmem_catalog::Relation::View(Arc::clone(&v)), event)
+        }
+        Purpose::Read => true,
+    };
+    if as_table {
+        return Ok(None);
+    }
     b.lock(v.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     match crate::views::resolve(b.catalog, &v)? {
         Ok(u) => Ok(Some(ViewTarget { view: v.name.clone(), oid: v.oid, u })),
@@ -262,7 +278,9 @@ fn and_filters(filter: Option<Expr>, extra: Vec<(String, Expr)>) -> Option<Expr>
 pub(crate) fn lookup_table(b: &Binder, name: &ir::ObjectName) -> SqlResult<Arc<TableDef>> {
     let base = name.base();
     match b.catalog.find_relation(name)? {
-        Some(pgmem_catalog::Relation::Table(t)) if t.matview.is_some() => {
+        // One that `view_target` left as the target.
+        Some(pgmem_catalog::Relation::View(v)) if b.purpose.get() != Purpose::Run => Ok(Arc::new(super::merge_view::view_table(&v))),
+        Some(pgmem_catalog::Relation::Table(t)) if t.matview.is_some() && b.purpose.get() == Purpose::Run => {
             Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot change materialized view \"{base}\"")))
         }
         Some(pgmem_catalog::Relation::Table(t)) => Ok(t),
@@ -274,6 +292,15 @@ pub(crate) fn lookup_table(b: &Binder, name: &ir::ObjectName) -> SqlResult<Arc<T
 }
 
 impl Binder<'_> {
+    /// [`target_scope`] of what a statement modifies. A view, which is that itself only in a function
+    /// body being created or read, shows no system columns.
+    fn statement_scope(&self, table: &TableDef, qualifier: &str) -> Scope {
+        if self.purpose.get() != Purpose::Run && matches!(self.catalog.relation_by_oid(table.oid), Some(pgmem_catalog::Relation::View(_))) {
+            return super::merge_view::shown_scope(table, qualifier);
+        }
+        target_scope(table, qualifier)
+    }
+
     /// Binds the expression-valued rules of a table: defaults, generated columns, CHECKs and
     /// unique indexes.
     pub fn bind_row_rules(&self, table: &Arc<TableDef>) -> SqlResult<RowRules> {
@@ -489,7 +516,7 @@ fn bind_target_returning(
 ) -> SqlResult<(Vec<Expr>, Vec<OutCol>)> {
     let Some(root) = root else { return b.bind_returning(items, ctx, table) };
     let own = table.columns.len() + super::SYSTEM_COLUMNS.len();
-    let mut scope = b.target_cols(target_scope(root, qualifier));
+    let mut scope = b.target_cols(b.statement_scope(root, qualifier));
     let width = scope.width();
     scope.star.extend(level.scope.star.iter().filter(|i| **i >= own).map(|i| i - own + width));
     scope.cols.extend(level.scope.cols[own..].iter().cloned());
@@ -541,6 +568,8 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
                 .find(|u| (u.predicate.is_none() || u.predicate == selection) && same_keys(u))
                 .cloned()
                 .map(Some)
+                // The planner looks for the index.
+                .or_else(|| (b.purpose.get() != Purpose::Run).then_some(None))
                 .ok_or_else(|| {
                     SqlError::new(
                         code::INVALID_COLUMN_REFERENCE,
@@ -675,7 +704,7 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
     let ((mut on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope)?;
         let shown = returning_root.as_ref().unwrap_or(&table);
-        let returning_level = Level::new(b.target_cols(target_scope(shown, &qualifier)));
+        let returning_level = Level::new(b.target_cols(b.statement_scope(shown, &qualifier)));
         Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), shown)?))
     })?;
     if let Some(up) = on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
@@ -710,6 +739,7 @@ fn bind_on_conflict(
         Some(oc) => {
             let arbiter = arbiter_for(b, rules, table, &oc.target)?;
             if let Some(a) = &arbiter
+                && b.purpose.get() == Purpose::Run
                 && table.constraints.iter().any(|c| c.name == a.name && c.deferrable)
             {
                 return Err(SqlError::new(
@@ -720,7 +750,7 @@ fn bind_on_conflict(
             let update = match &oc.action {
                 ir::ConflictAction::Nothing => None,
                 ir::ConflictAction::Update { assignments, selection } => {
-                    if arbiter.is_none() {
+                    if matches!(oc.target, ir::ConflictTarget::None) {
                         return Err(SqlError::syntax("ON CONFLICT DO UPDATE requires inference specification or constraint name")
                             .with_hint("For example, ON CONFLICT (column_name)."));
                     }
@@ -842,7 +872,7 @@ fn bind_one_assignment(
 }
 
 /// A step of a SET target below its column, as written.
-enum TargetStep<'a> {
+pub(crate) enum TargetStep<'a> {
     Field(&'a str),
     /// Lower and upper bound of each subscript, and whether it is a range.
     Subscripts(Vec<(Option<&'a ir::Expr>, Option<&'a ir::Expr>, bool)>),
@@ -851,7 +881,7 @@ enum TargetStep<'a> {
 /// The steps of the SET target `target` below its column, and the value stored there: the
 /// parser hands over the part from the first subscript on with the value
 /// ([`ir::STORE_FUNCTION`]).
-fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> SqlResult<(Vec<TargetStep<'a>>, &'a ir::Expr)> {
+pub(crate) fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> SqlResult<(Vec<TargetStep<'a>>, &'a ir::Expr)> {
     let mut steps: Vec<TargetStep> = target.iter().skip(1).map(|f| TargetStep::Field(f)).collect();
     let ir::Expr::Function(f) = value else { return Ok((steps, value)) };
     if f.name.base() != ir::STORE_FUNCTION {
@@ -993,7 +1023,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
     let rules = b.bind_row_rules(&table)?;
-    let target_scope = b.target_cols(target_scope(&table, &qualifier));
+    let target_scope = b.target_cols(b.statement_scope(&table, &qualifier));
     let width = target_scope.width();
     let (from, scope) = if upd.from.is_empty() {
         (None, target_scope)
@@ -1067,7 +1097,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
     if !del.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
     }
-    let target_scope = b.target_cols(target_scope(&table, &qualifier));
+    let target_scope = b.target_cols(b.statement_scope(&table, &qualifier));
     let width = target_scope.width();
     let (using, scope) = if del.using.is_empty() {
         (None, target_scope)

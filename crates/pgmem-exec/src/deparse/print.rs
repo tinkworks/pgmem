@@ -27,6 +27,20 @@ pub(super) struct Printer<'a> {
     /// session's (a view's creation path): `reg*` constants resolve under it and print
     /// under the session's.
     def_path: Option<&'a [String]>,
+    /// `PRETTYFLAG_INDENT`: line breaks and indentation.
+    lines: bool,
+    /// The SQL function whose body is printed.
+    function: Option<FunctionNames<'a>>,
+    /// Whether each query being printed, outermost first, has range-table entries.
+    relations: Vec<bool>,
+}
+
+/// What a function's parameters print as.
+#[derive(Clone)]
+pub(super) struct FunctionNames<'a> {
+    pub name: &'a str,
+    /// `proargnames`: empty when no argument has a name.
+    pub arguments: Vec<&'a str>,
 }
 
 thread_local! {
@@ -81,6 +95,7 @@ fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
         // A hidden implicit coercion prints as its argument; a shown one as `x::type`.
         Node::Coerce { arg, implicit: true, .. } if !showimplicit => is_simple(arg, parent, first, showimplicit),
         Node::Coerce { .. } => true,
+        Node::Field { .. } => !matches!(parent, Node::Field { .. }),
         Node::Op { op, left: Some(_), .. } => match parent {
             Node::Op { op: pop, left: Some(_), .. } => {
                 let (lo, hi) = (low(op), high(op));
@@ -153,7 +168,53 @@ pub(super) fn looks_like_function(n: &Node) -> bool {
 
 impl<'a> Printer<'a> {
     pub fn new(varprefix: bool, catalog: &'a Catalog, def_path: Option<&'a [String]>) -> Printer<'a> {
-        Printer { buf: String::new(), indent: 0, varprefix, pretty: PRETTY.with(std::cell::Cell::get), catalog, def_path }
+        Printer {
+            buf: String::new(),
+            indent: 0,
+            varprefix,
+            pretty: PRETTY.with(std::cell::Cell::get),
+            catalog,
+            def_path,
+            lines: true,
+            function: None,
+            relations: Vec::new(),
+        }
+    }
+
+    /// A printer for the SQL-standard body of `function`, on one line unless `lines`.
+    pub fn for_body(catalog: &'a Catalog, def_path: &'a [String], function: FunctionNames<'a>, lines: bool) -> Printer<'a> {
+        Printer { lines, pretty: false, function: Some(function), ..Printer::new(true, catalog, Some(def_path)) }
+    }
+
+    /// `get_parameter`: a function's parameter prints by name, qualified where a query's columns
+    /// could be meant.
+    fn param(&mut self, n: usize) {
+        let name = self.function.as_ref().and_then(|f| Some((f.name, *f.arguments.get(n.checked_sub(1)?)?)));
+        let Some((function, name)) = name else { return self.push(&format!("${n}")) };
+        if self.relations.contains(&true) {
+            self.push(&format!("{}.", quote_ident(function)));
+        }
+        self.push(&quote_ident(name));
+    }
+
+    /// Starts a query's first clause: one level in, after a space.
+    pub(super) fn start_clause(&mut self) {
+        if self.lines {
+            self.indent += INDENT_STD;
+            self.push(" ");
+        }
+    }
+
+    /// Runs `f` with column references unqualified.
+    pub(super) fn unqualified(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = std::mem::replace(&mut self.varprefix, false);
+        f(self);
+        self.varprefix = saved;
+    }
+
+    pub(super) fn nested_query(&mut self, q: &Query) {
+        let indent = self.indent;
+        self.query_def(q, None, false, indent);
     }
 
     /// `get_const_expr` for the constant `value` of type `ty`: a `reg*` constant prints the
@@ -204,6 +265,9 @@ impl<'a> Printer<'a> {
 
     /// `appendContextKeyword`.
     pub(super) fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        if !self.lines {
+            return self.push(s);
+        }
         self.indent += before;
         self.trim_trailing_spaces();
         self.buf.push('\n');
@@ -274,7 +338,7 @@ impl<'a> Printer<'a> {
                 }
                 self.push(&quote_ident(name));
             }
-            Node::Param { n, .. } => self.push(&format!("${n}")),
+            Node::Param { n, .. } => self.param(*n),
             Node::Op { op, left, right, .. } => {
                 self.open();
                 if let Some(l) = left {
@@ -421,6 +485,13 @@ impl<'a> Printer<'a> {
                 self.push(&format!(" COLLATE {}", crate::collation::display_name(self.catalog, collation)));
                 self.close();
             }
+            Node::Field { arg, name, .. } => {
+                let parens = !matches!(arg.as_ref(), Node::Subscript { .. } | Node::Field { .. });
+                self.push(if parens { "(" } else { "" });
+                self.expr(arg, true);
+                self.push(if parens { ")." } else { "." });
+                self.push(&quote_ident(name));
+            }
             Node::Raw { text, .. } => self.push(text),
             _ => {}
         }
@@ -540,14 +611,18 @@ impl<'a> Printer<'a> {
             self.push(" ");
             self.expr(a, true);
         }
+        let space = if self.lines { "" } else { " " };
         for (w, t) in whens {
+            self.push(space);
             self.keyword("WHEN ", 0, 0, 0);
             self.expr(w, false);
             self.push(" THEN ");
             self.expr(t, true);
         }
+        self.push(space);
         self.keyword("ELSE ", 0, 0, 0);
         self.expr(default, true);
+        self.push(space);
         self.keyword("END", -INDENT_VAR, 0, 0);
     }
 
@@ -743,16 +818,16 @@ impl<'a> Printer<'a> {
         let saved = (self.indent, self.varprefix);
         self.indent = start_indent;
         self.varprefix = q.varprefix;
+        self.relations.push(q.has_relations());
         self.with_clause(q);
         match &q.body {
             Body::Select(s) => self.basic_select(s, result_desc, colnames_visible),
             Body::SetOp(tree) => self.setop(tree, result_desc, colnames_visible),
             Body::Values(rows) => {
-                self.indent += INDENT_STD;
-                self.push(" ");
+                self.start_clause();
                 self.values(rows);
             }
-            Body::Dml(d) => self.dml(d),
+            Body::Dml(d) => self.dml(d, colnames_visible),
         }
         if !q.order_by.is_empty() {
             self.keyword(" ORDER BY ", -INDENT_STD, INDENT_STD, 1);
@@ -763,20 +838,31 @@ impl<'a> Printer<'a> {
             self.expr(o, false);
         }
         if let Some(l) = &q.limit {
-            self.keyword(" LIMIT ", -INDENT_STD, INDENT_STD, 0);
+            self.keyword(if q.with_ties { " FETCH FIRST (" } else { " LIMIT " }, -INDENT_STD, INDENT_STD, 0);
             self.expr(l, false);
+            self.push(if q.with_ties { ") ROWS WITH TIES" } else { "" });
         }
+        for l in &q.locks {
+            let clause = match l.strength {
+                ir::LockStrength::Update => " FOR UPDATE",
+                ir::LockStrength::NoKeyUpdate => " FOR NO KEY UPDATE",
+                ir::LockStrength::Share => " FOR SHARE",
+                ir::LockStrength::KeyShare => " FOR KEY SHARE",
+            };
+            self.keyword(clause, -INDENT_STD, INDENT_STD, 0);
+            self.push(&format!(" OF {}", quote_ident(&l.refname)));
+            if l.nowait {
+                self.push(" NOWAIT");
+            } else if l.skip_locked {
+                self.push(" SKIP LOCKED");
+            }
+        }
+        self.relations.pop();
         (self.indent, self.varprefix) = saved;
     }
 
     pub(super) fn shift(&mut self, by: i32) {
         self.indent += by;
-    }
-
-    /// The query an INSERT stores.
-    pub(super) fn nested_query(&mut self, q: &Query) {
-        let indent = self.indent;
-        self.query_def(q, None, false, indent);
     }
 
     /// `get_values_def`.
@@ -801,8 +887,7 @@ impl<'a> Printer<'a> {
         if q.ctes.is_empty() {
             return;
         }
-        self.indent += INDENT_STD;
-        self.push(" ");
+        self.start_clause();
         for (i, cte) in q.ctes.iter().enumerate() {
             self.push(if i > 0 {
                 ", "
@@ -829,13 +914,16 @@ impl<'a> Printer<'a> {
             self.keyword("", 0, 0, 0);
             self.push(")");
         }
+        if !self.lines {
+            return self.push(" ");
+        }
         self.indent -= INDENT_STD;
         self.keyword("", 0, 0, 0);
     }
 
     fn basic_select(&mut self, s: &Select, result_desc: Option<&[String]>, colnames_visible: bool) {
-        self.indent += INDENT_STD;
-        self.push(" SELECT");
+        self.start_clause();
+        self.push("SELECT");
         match &s.distinct {
             DistinctKind::None => {}
             DistinctKind::All => self.push(" DISTINCT"),
@@ -851,7 +939,7 @@ impl<'a> Printer<'a> {
             }
         }
         self.target_list(&s.targets, result_desc, colnames_visible);
-        self.print_from(" FROM ", &s.from);
+        self.print_from_clause(" FROM ", &s.from);
         if let Some(w) = &s.selection {
             self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
             self.expr(w, false);
@@ -906,7 +994,8 @@ impl<'a> Printer<'a> {
                     p.push(&format!(" AS {}", quote_ident(colname)));
                 }
             });
-            if item.starts_with('\n') {
+            if !self.lines {
+            } else if item.starts_with('\n') {
                 self.trim_trailing_spaces();
             } else if i > 0 {
                 self.keyword("", -INDENT_STD, INDENT_STD, INDENT_VAR);
@@ -916,7 +1005,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_from_clause`, starting with ` FROM ` or ` USING `.
-    pub(super) fn print_from(&mut self, prefix: &str, from: &[FromItem]) {
+    pub(super) fn print_from_clause(&mut self, prefix: &str, from: &[FromItem]) {
         for (i, item) in from.iter().enumerate() {
             if i == 0 {
                 self.keyword(prefix, -INDENT_STD, INDENT_STD, 2);
@@ -1045,6 +1134,8 @@ impl<'a> Printer<'a> {
                 self.setop(left, result_desc, colnames_visible);
                 if need_paren {
                     self.keyword(") ", -sub, 0, 0);
+                } else if !self.lines {
+                    self.push(" ");
                 } else {
                     self.keyword("", -sub, 0, 0);
                 }

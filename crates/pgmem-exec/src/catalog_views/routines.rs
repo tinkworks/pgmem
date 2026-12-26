@@ -238,6 +238,10 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 if named { Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect()) } else { Value::Null },
             ),
             ("prosrc", txt(f.body.clone())),
+            (
+                "prosqlbody",
+                f.sql_body.as_ref().map_or(Value::Null, |b| txt(crate::deparse::deparse_sql_body(m.catalog, f, b).unwrap_or_default())),
+            ),
         ])
     });
     rows.extend(user);

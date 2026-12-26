@@ -131,6 +131,7 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
                     strict("pg_get_function_identity_arguments", |a, c| function_text(a, c, FnText::Identity))
                 }
                 "pg_get_function_result" => strict("pg_get_function_result", |a, c| function_text(a, c, FnText::Result)),
+                "pg_get_function_sqlbody" => strict("pg_get_function_sqlbody", |a, c| function_text(a, c, FnText::SqlBody)),
                 _ => strict("pg_get_functiondef", |a, c| function_text(a, c, FnText::Definition)),
             };
             resolved(f, vec![Oid], Text)
@@ -409,6 +410,7 @@ enum FnText {
     Identity,
     Result,
     Definition,
+    SqlBody,
 }
 
 /// `pg_get_function_arguments` and friends (NULL for unknown OIDs, and for the definition of a
@@ -426,6 +428,7 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
                 return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
             }
             FnText::Definition => Value::Null,
+            FnText::SqlBody => p.sql_body().map_or(Value::Null, Value::Text),
         });
     }
     let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
@@ -495,10 +498,18 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
                 };
                 s.push_str(&format!(" SET {} TO {shown}\n", quote_ident(name)));
             }
-            let dq = if f.procedure { "$procedure$" } else { "$function$" };
-            s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            if let Some(body) = &f.sql_body {
+                s.push_str(&format!("{}\n", crate::deparse::deparse_sql_body(cat, f, body)?));
+            } else {
+                let dq = if f.procedure { "$procedure$" } else { "$function$" };
+                s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            }
             Value::Text(s)
         }
+        FnText::SqlBody => match &f.sql_body {
+            Some(body) => Value::Text(crate::deparse::deparse_sql_body(cat, f, body)?),
+            None => Value::Null,
+        },
     })
 }
 
@@ -890,6 +901,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
         "pg_get_constraintdef" if n == 1 || n == 2 => {

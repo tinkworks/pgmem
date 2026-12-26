@@ -483,16 +483,26 @@ pub(crate) fn column_dependents(cat: &Catalog, rel: Oid, slot: usize) -> Vec<Arc
     cat.rules().filter(|r| reads(r)).cloned().collect()
 }
 
+/// `view_has_instead_trigger`, which does not ask whether the trigger is enabled.
+fn has_instead_trigger(cat: &Catalog, view: Oid, event: RuleEvent) -> bool {
+    cat.table_triggers(view).iter().any(|t| {
+        t.timing == pgmem_catalog::TriggerTiming::InsteadOf
+            && match event {
+                RuleEvent::Insert => t.insert,
+                RuleEvent::Update => t.update.is_some(),
+                _ => t.delete,
+            }
+    })
+}
+
 /// The relation whose rules apply to a statement on `rel`: an updatable view without rules or
 /// INSTEAD OF triggers for the command stands for the relation it reads.
 fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relation {
     while let Relation::View(v) = &rel {
-        let triggered = cat.table_triggers(v.oid).iter().any(|t| match event {
-            RuleEvent::Insert => t.insert,
-            RuleEvent::Update => t.update.is_some(),
-            _ => t.delete,
-        } && t.timing == pgmem_catalog::TriggerTiming::InsteadOf);
-        if triggered || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
+        if has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
+            break;
+        }
+        if crate::views::not_updatable_reason(v).is_some() {
             break;
         }
         let ir::SetExpr::Select(s) = &v.query.body else { break };
@@ -502,6 +512,14 @@ fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relat
         rel = base;
     }
     rel
+}
+
+/// Whether an INSTEAD OF trigger or an unconditional INSTEAD rule takes the `event` on view `rel`, or
+/// on the view it stands for: then that one need not be updatable.
+pub(crate) fn takes_over(cat: &Catalog, rel: Relation, event: RuleEvent) -> bool {
+    let Relation::View(v) = written_relation(cat, rel, event) else { return false };
+    let ruled = |r: &Arc<RuleDef>| r.event == event && r.instead && r.condition.is_none();
+    has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(ruled)
 }
 
 thread_local! {
@@ -599,8 +617,7 @@ pub(crate) fn apply(
         catalog.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
         let table = bind::merge_view::view_table(v);
         catalog.replace_table(&table.qualified(), table);
-        let b = Binder::new(&catalog, &[]);
-        *b.params.borrow_mut() = binder.params.borrow().clone();
+        let b = Binder::new(&catalog, &binder.params.borrow());
         analyze(stmt, &b, ctx)?;
     } else {
         analyze(stmt, binder, ctx)?;
