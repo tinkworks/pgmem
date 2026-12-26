@@ -546,8 +546,21 @@ fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// `pg_get_expr`: pgmem stores the deparsed expression as the node tree, so printing it is the
-/// identity except in pretty mode.
+/// identity except in pretty mode. `pg_attrdef.adbin` also has the number of its column.
 fn get_expr_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    if let Value::Text(tree) = &a[0]
+        && let Some((attnum, text)) = crate::deparse::parse_column_expr_tree(tree)
+    {
+        if a.get(2).and_then(Value::as_bool) == Some(true) {
+            let m = model(ctx);
+            if let Some(t) = oid_arg(&a[1]).and_then(|o| m.catalog.table_by_oid(o))
+                && let Some(pretty) = crate::deparse::pretty_column_expr(m.catalog, t, attnum)?
+            {
+                return Ok(Value::Text(pretty));
+            }
+        }
+        return Ok(Value::Text(text.to_owned()));
+    }
     if let (Value::Text(text), Some(true)) = (&a[0], a.get(2).and_then(Value::as_bool)) {
         let m = model(ctx);
         if let Some(t) = oid_arg(&a[1]).and_then(|o| m.catalog.table_by_oid(o))

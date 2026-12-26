@@ -55,9 +55,23 @@ pub fn with_pretty<T>(on: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `castmethod` of the cast between two types: `f` calls a function, `b` leaves the value as it is.
+pub(super) fn cast_method(catalog: &Catalog, from: &Type, to: &Type) -> Option<char> {
+    match catalog.find_cast(from, to) {
+        Some(cast) => Some(cast.method),
+        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid()),
+    }
+}
+
+/// Whether the conversion is a function call in Postgres, not a relabeling or a conversion through
+/// text. The one from a type to itself applies the length.
+fn calls_function(catalog: &Catalog, from: &Type, to: &Type) -> bool {
+    !to.is_domain() && !matches!(to, Type::Array(_)) && (from == to || cast_method(catalog, &from.base(), to) == Some('f'))
+}
+
 /// `isSimpleNode`: whether `n`, an argument of `parent`, prints unambiguously without
 /// parentheses in pretty mode. `first` tells whether it is the parent operator's left operand.
-fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
+fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
     let low = |op: &str| op == "+" || op == "-";
     let high = |op: &str| op == "*" || op == "/" || op == "%";
     // Function-like parents and lists separate their arguments; casts do not.
@@ -92,9 +106,8 @@ fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
         | Node::Agg(_)
         | Node::Subscript { .. }
         | Node::Case { .. } => true,
-        // A hidden implicit coercion prints as its argument; a shown one as `x::type`.
-        Node::Coerce { arg, implicit: true, .. } if !showimplicit => is_simple(arg, parent, first, showimplicit),
-        Node::Coerce { .. } => true,
+        // Only a conversion that calls a function is simple whatever it converts.
+        Node::Coerce { arg, ty, .. } => calls_function(catalog, &arg.ty(), ty) || is_simple(catalog, arg, n, first),
         Node::Field { .. } => !matches!(parent, Node::Field { .. }),
         Node::Op { op, left: Some(_), .. } => match parent {
             Node::Op { op: pop, left: Some(_), .. } => {
@@ -231,7 +244,7 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr_paren`: in pretty mode, parentheses unless the argument is simple.
     fn paren(&mut self, n: &Node, showimplicit: bool, parent: &Node, first: bool) {
-        let wrap = self.pretty && !is_simple(n, parent, first, showimplicit);
+        let wrap = self.pretty && !is_simple(self.catalog, n, parent, first);
         if wrap {
             self.push("(");
         }
@@ -355,7 +368,13 @@ impl<'a> Printer<'a> {
                 // A row and its type are one node in Postgres, which names the type of an explicit cast only.
                 let row = matches!((arg.as_ref(), ty), (Node::Row(_), Type::Composite(_)));
                 if *implicit && (!showimplicit || row) {
-                    self.paren(arg, false, n, true);
+                    // `CoerceToDomain`, once the value has the base type or is stored as one.
+                    let (from, base) = (arg.ty().base(), ty.base());
+                    if ty.is_domain() && (from == base || cast_method(self.catalog, &from, &base) == Some('b')) {
+                        self.expr(arg, false);
+                    } else {
+                        self.paren(arg, false, n, true);
+                    }
                 } else {
                     self.coercion(arg, ty, *typmod, n);
                 }

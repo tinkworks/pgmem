@@ -1018,7 +1018,11 @@ fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
         && r.args.len() == types.len()
     {
         // The executor's resolver widens unknown to its own choice; polymorphic arguments
-        // (anyarray, anyelement) keep the argument's type.
+        // (anyarray, anyelement) keep the argument's type. `width_bucket` takes `anycompatible`
+        // and `anycompatiblearray`, which the resolver gives their common type.
+        if name == "width_bucket" {
+            return (r.args, r.ret);
+        }
         let args = r
             .args
             .iter()

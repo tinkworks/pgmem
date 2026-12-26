@@ -185,7 +185,48 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
 fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::Expr) -> Node {
     let mut a = table_analyzer(catalog, table);
     let n = a.expr(e);
-    coerce(n, &column.ty, column.typmod, false)
+    if n.ty() == Type::Unknown {
+        return coerce(n, &column.ty, column.typmod, false);
+    }
+    // The conversion to the (base) type, the one to its length and the domain's check are a node
+    // each: pretty mode decides on the parentheses of each.
+    let (base, typmod) = match &column.ty {
+        Type::Domain(oid) if n.ty() != column.ty => pgmem_types::usertype::domain_base(*oid).unwrap_or((column.ty.base(), -1)),
+        ty => (ty.clone(), column.typmod),
+    };
+    // A value stored as the domain's base type isn't relabeled first.
+    let as_is = column.ty.is_domain() && print::cast_method(catalog, &n.ty().base(), &base) == Some('b');
+    let n = if as_is { n } else { coerce(n, &base, -1, false) };
+    let n = if as_is && typmod < 0 { n } else { coerce(n, &base, typmod, false) };
+    coerce(n, &column.ty, -1, false)
+}
+
+/// What the text of a `pg_attrdef.adbin` starts with. No expression starts with a brace.
+const COLUMN_EXPR: &str = "{COLUMNEXPR ";
+
+/// `pg_attrdef.adbin` of column `attnum`, whose expression prints as `text`. It names the column
+/// because the text alone doesn't show the conversion to the column's type, which decides the
+/// parentheses of pretty mode: `1 + 2` for an `int` column, `(1 + 2)` for a `bigint` one.
+pub fn column_expr_tree(attnum: usize, text: &str) -> String {
+    format!("{COLUMN_EXPR}{attnum} {text}}}")
+}
+
+/// The column number and the text of a [`column_expr_tree`].
+pub fn parse_column_expr_tree(tree: &str) -> Option<(usize, &str)> {
+    let (attnum, text) = tree.strip_prefix(COLUMN_EXPR)?.strip_suffix('}')?.split_once(' ')?;
+    Some((attnum.parse().ok()?, text))
+}
+
+/// The default or generation expression of column `attnum` of `table`, as
+/// `pg_get_expr(adbin, adrelid, true)` prints it. `None` if there is none.
+pub fn pretty_column_expr(catalog: &Catalog, table: &TableDef, attnum: usize) -> SqlResult<Option<String>> {
+    let Some((_, column)) = table.live_columns().find(|(i, _)| i + 1 == attnum) else { return Ok(None) };
+    with_pretty(true, || deparse_column_expr(catalog, table, column))
+}
+
+/// The expression `pg_attrdef` lists for a column: its default or its generation expression.
+pub fn deparse_column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
+    if column.generated.is_some() { deparse_generated(catalog, table, column) } else { deparse_default(catalog, table, column) }
 }
 
 /// A column default as `pg_get_expr(adbin, adrelid)` / `information_schema.columns

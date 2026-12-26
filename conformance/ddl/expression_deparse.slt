@@ -243,6 +243,51 @@ adnum:int2 | plain:text | pretty:text
 18 | \nCASE\n    WHEN (1 = 1) THEN 'x'::text\n    ELSE NULL::text\nEND | \nCASE\n    WHEN 1 = 1 THEN 'x'::text\n    ELSE NULL::text\nEND
 19 | (now() + '1 day'::interval) | now() + '1 day'::interval
 
+# Pretty mode keeps the parentheses of an operator under a conversion to the column's type.
+statement ok
+CREATE TABLE ed_conv (k int, d date, a int DEFAULT 1 + 2, b bigint DEFAULT 1 + 2, c numeric DEFAULT 1 + 2, e numeric(10,2) DEFAULT 1 + 2, f float8 DEFAULT 2 * 3, g varchar DEFAULT 'x' || 'y', h varchar(20) DEFAULT 'x' || 'y', i char(5) DEFAULT 'x' || 'y', j varchar(20) DEFAULT 1 + 2, l timestamptz DEFAULT current_date + 1, m date DEFAULT now() + '1 day', n timestamp DEFAULT now() - '1 hour'::interval, o timestamp(3) DEFAULT current_date + 1, p dint DEFAULT 1 + 2, q dvc DEFAULT 'x' || 'y', r dnum DEFAULT 1 + 2, s bigint GENERATED ALWAYS AS (k * 2) STORED, t int GENERATED ALWAYS AS (k * 2) STORED, u timestamp GENERATED ALWAYS AS (d + 1) STORED, v numeric(10,2) DEFAULT 1.5 + 2, w varchar(20) DEFAULT 'x', x dtext DEFAULT 'x' || 'y', y dtext DEFAULT 1 + 2)
+
+query
+SELECT adnum, pg_get_expr(adbin, adrelid) AS plain, pg_get_expr(adbin, adrelid, true) AS pretty FROM pg_attrdef WHERE adrelid = 'ed_conv'::regclass ORDER BY adnum
+----
+adnum:int2 | plain:text | pretty:text
+3 | (1 + 2) | 1 + 2
+4 | (1 + 2) | (1 + 2)
+5 | (1 + 2) | (1 + 2)
+6 | (1 + 2) | (1 + 2)
+7 | (2 * 3) | (2 * 3)
+8 | ('x'::text || 'y'::text) | ('x'::text || 'y'::text)
+9 | ('x'::text || 'y'::text) | (('x'::text || 'y'::text))
+10 | ('x'::text || 'y'::text) | (('x'::text || 'y'::text))
+11 | (1 + 2) | ((1 + 2))
+12 | (CURRENT_DATE + 1) | (CURRENT_DATE + 1)
+13 | (now() + '1 day'::interval) | (now() + '1 day'::interval)
+14 | (now() - '01:00:00'::interval) | (now() - '01:00:00'::interval)
+15 | (CURRENT_DATE + 1) | (CURRENT_DATE + 1)
+16 | (1 + 2) | 1 + 2
+17 | ('x'::text || 'y'::text) | ('x'::text || 'y'::text)
+18 | (1 + 2) | (1 + 2)
+19 | (k * 2) | (k * 2)
+20 | (k * 2) | k * 2
+21 | (d + 1) | (d + 1)
+22 | (1.5 + (2)::numeric) | (1.5 + 2::numeric)
+23 | 'x'::character varying | 'x'::character varying
+24 | ('x'::text || 'y'::text) | 'x'::text || 'y'::text
+25 | (1 + 2) | (1 + 2)
+
+# width_bucket takes one common type for its operand and the thresholds.
+statement ok
+CREATE TABLE ed_wb (n numeric, f float8, i8 bigint, k int, ar int[], da darr, an numeric[])
+
+statement ok
+CREATE VIEW ed_width_bucket AS SELECT width_bucket(n, da) a1, width_bucket(f, da) a2, width_bucket(i8, da) a3, width_bucket(k, da) a4, width_bucket(n, ar) a5, width_bucket(f, ar) a6, width_bucket(i8, ar) a7, width_bucket(k, an) a8, width_bucket(k, ar) a9 FROM ed_wb
+
+query
+SELECT pg_get_viewdef('ed_width_bucket'::regclass), pg_get_viewdef('ed_width_bucket'::regclass, true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT width_bucket(n, (da)::numeric[]) AS a1,\n    width_bucket(f, (da)::double precision[]) AS a2,\n    width_bucket(i8, (da)::bigint[]) AS a3,\n    width_bucket(k, (da)::integer[]) AS a4,\n    width_bucket(n, (ar)::numeric[]) AS a5,\n    width_bucket(f, (ar)::double precision[]) AS a6,\n    width_bucket(i8, (ar)::bigint[]) AS a7,\n    width_bucket((k)::numeric, an) AS a8,\n    width_bucket(k, ar) AS a9\n   FROM ed_wb; |  SELECT width_bucket(n, da::numeric[]) AS a1,\n    width_bucket(f, da::double precision[]) AS a2,\n    width_bucket(i8, da::bigint[]) AS a3,\n    width_bucket(k, da::integer[]) AS a4,\n    width_bucket(n, ar::numeric[]) AS a5,\n    width_bucket(f, ar::double precision[]) AS a6,\n    width_bucket(i8, ar::bigint[]) AS a7,\n    width_bucket(k::numeric, an) AS a8,\n    width_bucket(k, ar) AS a9\n   FROM ed_wb;
+
 query
 SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'u' ORDER BY ordinal_position
 ----
