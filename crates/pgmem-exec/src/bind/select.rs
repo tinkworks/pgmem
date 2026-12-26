@@ -1567,7 +1567,7 @@ fn bare_name(e: &ir::Expr) -> Option<String> {
     }
 }
 
-fn contains_column(e: &Expr) -> bool {
+pub(super) fn contains_column(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         if matches!(x, Expr::Col(_)) {

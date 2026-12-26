@@ -317,7 +317,8 @@ where Postgres commits both.
   runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
   subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
   side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
-  SHARE. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
+  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
+  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
   constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
   settings and stay), but pgmem folds no user function, and none in an expression of more than 64
   parts. A comparison prunes only if it is in the operator family and the collation of the key:

@@ -1060,6 +1060,27 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
+        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::select::contains_column(e)) {
+            return Ok((self.bind_in_items(probe, &pt, items, negated)?, Type::Bool));
+        }
+        // Only the items without a column make an array, of one type, and only several of them. Any other
+        // is compared with the probe by itself (`transformAExprIn`), a `real` with a numeric column as
+        // double precision. Lists without a `real` are bound as one.
+        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::select::contains_column(e));
+        let mut alts = Vec::new();
+        if !constants.is_empty() {
+            alts.push(self.bind_in_items(probe.clone(), &pt, constants, false)?);
+        }
+        for item in columns {
+            alts.push(self.bind_in_items(probe.clone(), &pt, vec![item], false)?);
+        }
+        let e = Expr::Or(alts);
+        Ok((if negated { Expr::Not(Box::new(e)) } else { e }, Type::Bool))
+    }
+
+    /// `probe IN (items)` with the items as one array; a single item is a plain comparison.
+    fn bind_in_items(&self, probe: Expr, pt: &Type, items: Vec<Bound>, negated: bool) -> SqlResult<Expr> {
         let mut types = vec![pt.clone()];
         types.extend(items.iter().map(|(_, t)| t.clone()));
         let common = match types.as_slice() {
@@ -1076,8 +1097,8 @@ impl Binder<'_> {
         let t = common.map_err(|()| {
             funcs::no_operator(
                 "=",
-                Some(&pt),
-                &items.iter().map(|(_, t)| t.clone()).find(|t| common_type(&pt, t).is_none()).unwrap_or(Type::Unknown),
+                Some(pt),
+                &items.iter().map(|(_, t)| t.clone()).find(|t| common_type(pt, t).is_none()).unwrap_or(Type::Unknown),
             )
         })?;
         // The list is an array of the common type, the probe an operand of `= ANY`: a numeric and
@@ -1088,14 +1109,14 @@ impl Binder<'_> {
             _ if elements == Type::Float4 => Type::Float8,
             _ => elements.clone(),
         };
-        let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
+        let probe = coerce(self, probe, pt, &t, CoercionContext::Implicit)?;
         let element = |(e, et)| {
             let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
             coerce(self, e, &elements, &t, CoercionContext::Implicit)
         };
         let list = items.into_iter().map(element).collect::<SqlResult<Vec<_>>>()?;
         let cmp = funcs::comparison_for("=", &t).unwrap_or(EQ);
-        Ok((Expr::InList { probe: Box::new(probe), list, cmp, negated }, Type::Bool))
+        Ok(Expr::InList { probe: Box::new(probe), list, cmp, negated })
     }
 
     fn bind_any_all(&self, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {
