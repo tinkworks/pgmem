@@ -622,6 +622,11 @@ impl<'a> Binder<'a> {
         self.pruning
     }
 
+    /// Whether binding locks the relations read ([`Binder::with_locker`]).
+    pub(crate) fn takes_locks(&self) -> bool {
+        self.locker.is_some()
+    }
+
     /// Locks one relation (no-op without a locker), waiting for a conflicting lock.
     pub fn lock(&self, oid: pgmem_catalog::Oid, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
         match &self.locker {
@@ -642,7 +647,7 @@ impl<'a> Binder<'a> {
         mode: pgmem_storage::locks::TableLockMode,
         hint: Option<&crate::partition_prune::PruneHint>,
     ) -> SqlResult<()> {
-        if self.locker.is_some() {
+        if self.takes_locks() {
             let mut locks = Vec::new();
             let types = self.params.borrow();
             let reachable = hint
@@ -663,7 +668,7 @@ impl<'a> Binder<'a> {
     /// Locks `table`'s inheritance descendants (and their indexes) in `mode`: a statement on
     /// a parent without ONLY reads or writes its children too.
     pub fn lock_inherit_children(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
-        if self.locker.is_some() && !self.unplanned.get() {
+        if self.takes_locks() && !self.unplanned.get() {
             let mut locks = Vec::new();
             crate::lock_levels::inherit_children(self.catalog, table.oid, mode, &mut locks);
             for (oid, m) in locks {

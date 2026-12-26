@@ -1565,6 +1565,30 @@ fn useless_joins_are_dropped_around_subqueries() {
     }
 }
 
+/// Which joins are useless is asked once for each view or subquery, not once more for each one around it:
+/// the time to plan doubled with every level, also with no partitioned table.
+#[test]
+fn nested_views_with_outer_joins_are_planned_in_time() {
+    const LEVELS: usize = 20;
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, x int); INSERT INTO t VALUES (1, 7), (2, 8)").expect("setup");
+    let level = |below: &str| format!("SELECT a.id, b.x FROM {below} a LEFT JOIN t b ON b.id = a.id");
+    let mut subqueries = level("t");
+    c.batch_execute(&format!("CREATE VIEW v1 AS {subqueries}")).expect("v1");
+    for n in 2..=LEVELS {
+        c.batch_execute(&format!("CREATE VIEW v{n} AS {}", level(&format!("v{}", n - 1)))).expect("view");
+        subqueries = level(&format!("({subqueries})"));
+    }
+    let start = std::time::Instant::now();
+    for query in [format!("SELECT x FROM v{LEVELS} ORDER BY id"), format!("{subqueries} ORDER BY id")] {
+        let rows: Vec<i32> = c.query(&query, &[]).expect("query").iter().map(|r| r.get("x")).collect();
+        assert_eq!(rows, [7, 8], "{query}");
+    }
+    // Milliseconds; minutes when it doubles.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "planned in {took:?}");
+}
+
 /// Tables a statement does not name, whose rows it changes or checks.
 #[test]
 fn ddl_locks_the_other_tables_it_works_on() {

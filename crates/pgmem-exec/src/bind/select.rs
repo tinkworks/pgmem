@@ -338,6 +338,11 @@ impl Binder<'_> {
 
     /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
     fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr], ctx: &Ctx) -> Vec<PruneHint> {
+        // Only locks use them. Finding them binds the views and subqueries of the FROM list, without
+        // locks: with hints there too, each level would double the work.
+        if !self.takes_locks() {
+            return Vec::new();
+        }
         let types = self.params.borrow();
         if self.marks_rows() {
             return PruneHint::for_from(&s.from, s.selection.as_ref(), self.fold(&types));
