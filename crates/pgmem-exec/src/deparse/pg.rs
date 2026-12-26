@@ -290,6 +290,8 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("array_length", 2) => Some((vec![first, Int4], Int4)),
         ("cardinality" | "array_ndims", 1) => keep(Int4),
         ("pg_typeof", 1) => keep(Reg(pgmem_types::RegKind::Type)),
+        // `quote_nullable(anyelement)`; strings and unknown literals take the `text` one.
+        ("quote_nullable", 1) if first != Unknown && !first.base().is_string() => keep(Text),
         ("to_jsonb", 1) => keep(Jsonb),
         ("to_json", 1) => keep(Json),
         _ => None,

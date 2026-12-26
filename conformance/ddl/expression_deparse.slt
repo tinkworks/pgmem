@@ -397,3 +397,19 @@ SELECT * FROM ed_typeof
 ----
 a1:regtype | a2:regtype | a3:regtype | a4:regtype | a5:regtype | a6:regtype | a7:regtype | a8:regtype | a9:regtype | b1:text | b2:bool
 record | ed_pair | integer | character varying | dint | darr | integer[] | unknown | numeric | integer | t
+
+# quote_nullable takes a string as text and anything else as it is.
+statement ok
+CREATE VIEW ed_quote_nullable AS SELECT quote_nullable(ROW(a, b)) a1, quote_nullable(ROW(a, s)::ed_pair) a2, quote_nullable(a) a3, quote_nullable(s) a4, quote_nullable(vc) a5, quote_nullable(d) a6, quote_nullable(e) a7, quote_nullable(ar) a8, quote_nullable(ARRAY[a, b]) a9, quote_nullable('x') b1, quote_nullable(NULL) b2, quote_nullable(1.5) b3 FROM t
+
+query
+SELECT pg_get_viewdef('ed_quote_nullable'::regclass)
+----
+pg_get_viewdef:text
+ SELECT quote_nullable(ROW(a, b)) AS a1,\n    quote_nullable(ROW(a, s)::ed_pair) AS a2,\n    quote_nullable(a) AS a3,\n    quote_nullable(s) AS a4,\n    quote_nullable((vc)::text) AS a5,\n    quote_nullable((d)::text) AS a6,\n    quote_nullable(e) AS a7,\n    quote_nullable(ar) AS a8,\n    quote_nullable(ARRAY[a, b]) AS a9,\n    quote_nullable('x'::text) AS b1,\n    quote_nullable(NULL::text) AS b2,\n    quote_nullable(1.5) AS b3\n   FROM t;
+
+query
+SELECT * FROM ed_quote_nullable
+----
+a1:text | a2:text | a3:text | a4:text | a5:text | a6:text | a7:text | a8:text | a9:text | b1:text | b2:text | b3:text
+'(1,2)' | '(1,)' | '1' | NULL | NULL | NULL | NULL | NULL | '{1,2}' | 'x' | NULL | '1.5'
