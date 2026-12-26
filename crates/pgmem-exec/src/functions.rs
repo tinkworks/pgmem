@@ -14,7 +14,7 @@ use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
 use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, SqlBody};
 use pgmem_ir as ir;
-use pgmem_storage::Txn;
+use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1098,13 +1098,22 @@ impl Exec<'_, '_> {
     fn statement_inner(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let plain_query = matches!(stmt, ir::Statement::Query(_)) && crate::statement::leading_with(stmt).is_none();
         match self {
-            Exec::Read(c) if plain_query => read_query(stmt, types, params, c),
+            Exec::Read(c) if plain_query => read_query(stmt, types, params, c, c.txn.locker()),
             Exec::Read(_) => Err(match crate::session::command_name(stmt) {
                 Some(what) => SqlError::feature_not_supported(format!("{what} is not allowed in a non-volatile function")),
                 None => SqlError::feature_not_supported("pgmem runs this statement only in volatile functions"),
             }),
-            Exec::Volatile(c) if plain_query && !c.txn.has_side() => read_query(stmt, types, params, c),
             Exec::Volatile(c) => {
+                if plain_query && !c.txn.has_side() {
+                    match read_query(stmt, types, params, c, c.txn.query_locker()) {
+                        // It met a concurrent change and the calling statement cannot start over: it
+                        // runs on a snapshot of its own, unless it called a function that wrote.
+                        Err(e) if e.code == code::STATEMENT_RESTART && !c.txn.can_restart() && !c.txn.has_side() => {
+                            c.txn.take_lock_restart();
+                        }
+                        result => return result,
+                    }
+                }
                 let (env, state) = (c.env, c.state);
                 c.txn.with_side(|txn| Exec::Write { txn, env, state }.statement_inner(stmt, types, params))
             }
@@ -1121,48 +1130,150 @@ impl Exec<'_, '_> {
                         format!("cannot execute {what} in a read-only transaction"),
                     ));
                 }
-                txn.begin_statement()?;
-                let catalog = txn.catalog().clone();
-                // Statements in a function body are checked for the current user: the
-                // caller, or the owner of a SECURITY DEFINER function.
-                crate::roles::check_statement(stmt, &catalog, env, types)?;
-                // Statements in a function body run in the transaction's current type
-                // registry (DDL earlier in the body may have added types or enum labels).
-                let _ctx = pgmem_types::context::enter(pgmem_types::context::Context {
-                    types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
-                    ..pgmem_types::context::current()
-                });
-                let binder = Binder::new(&catalog, types);
-                binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));
-                let top = Level::new(Scope::default());
-                let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
-                // New objects: their owner and default privileges.
-                crate::roles::record_new_relation(stmt, &catalog, txn, env);
-                crate::session::record_new_owner(stmt, &catalog, txn, env);
-                crate::ddl_claims::claim_changes(&catalog, txn)?;
-                if !matches!(
-                    stmt,
-                    ir::Statement::Query(_)
-                        | ir::Statement::Insert(_)
-                        | ir::Statement::Update(_)
-                        | ir::Statement::Delete(_)
-                        | ir::Statement::Merge(_)
-                ) {
-                    crate::reg::refresh_names(Arc::new(txn.catalog().clone()));
-                }
-                Ok(result)
+                write_statement(stmt, types, params, txn, env, state)
             }
         }
     }
 }
 
+/// Runs a statement of a function body on the writable transaction. At READ COMMITTED one that waited
+/// for a lock, or met a row another transaction changed, is undone and runs again on a new snapshot,
+/// as `Session::run_in_txn` does with the statement that called the function; that one goes on.
+fn write_statement(
+    stmt: &ir::Statement,
+    types: &[Type],
+    params: &[Value],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
+    let max_restarts = crate::session::max_restarts(env.setting("pgmem.max_statement_restarts").as_deref());
+    let mark = StateMark::new(state);
+    let mut restarts = 0;
+    txn.begin_statement()?;
+    let outer = txn.begin_nested();
+    let result = loop {
+        match write_statement_once(stmt, types, params, txn, env, state) {
+            Err(e) if e.code == code::STATEMENT_RESTART => {
+                // Not undone: the calling statement may still be able to start over.
+                if !txn.undo_nested(&outer) {
+                    break Err(e);
+                }
+                mark.restore(state);
+                if !txn.take_lock_restart() {
+                    restarts += 1;
+                }
+                if restarts > max_restarts {
+                    break Err(crate::session::gave_up(Some(max_restarts)));
+                }
+                if let Err(e) = txn.start_over().and_then(|()| txn.begin_statement()) {
+                    break Err(e);
+                }
+            }
+            result => break result,
+        }
+    };
+    txn.end_nested(outer);
+    result
+}
+
+/// What an attempt of a function's statement leaves in the state it shares with the calling statement.
+struct StateMark {
+    notices: usize,
+    settings: usize,
+    notifies: usize,
+    deferred: usize,
+    routed_leaf: Option<pgmem_catalog::Oid>,
+}
+
+impl StateMark {
+    fn new(state: &StatementState) -> StateMark {
+        StateMark {
+            notices: state.notices.borrow().len(),
+            settings: state.settings.borrow().len(),
+            notifies: state.notifies.borrow().len(),
+            deferred: state.deferred.borrow().len(),
+            routed_leaf: state.routed_leaf.get(),
+        }
+    }
+
+    /// Forgets what the attempt did; `Exec::body_statement` set the calling statement's part aside.
+    fn restore(&self, state: &StatementState) {
+        state.notices.borrow_mut().truncate(self.notices);
+        state.settings.borrow_mut().truncate(self.settings);
+        state.notifies.borrow_mut().truncate(self.notifies);
+        state.deferred.borrow_mut().truncate(self.deferred);
+        state.routed_leaf.set(self.routed_leaf);
+        state.ctes.take();
+        state.subqueries.take();
+        state.moved_rows.take();
+        state.after_rows.take();
+    }
+}
+
+fn write_statement_once(
+    stmt: &ir::Statement,
+    types: &[Type],
+    params: &[Value],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
+    let mut catalog = txn.catalog().clone();
+    let ddl = !matches!(
+        stmt,
+        ir::Statement::Query(_) | ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_)
+    );
+    if ddl {
+        catalog.set_names_in_flight(crate::ddl_claims::relations_in_flight(txn, &catalog));
+    }
+    // Statements in a function body are checked for the current user: the
+    // caller, or the owner of a SECURITY DEFINER function.
+    crate::roles::check_statement(stmt, &catalog, env, types)?;
+    // Statements in a function body run in the transaction's current type
+    // registry (DDL earlier in the body may have added types or enum labels).
+    let _ctx = pgmem_types::context::enter(pgmem_types::context::Context {
+        types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
+        ..pgmem_types::context::current()
+    });
+    let mut binder = function_binder(&catalog, types, params, env);
+    // A plain view's query is only analyzed: `lock_before` locks what it reads.
+    if !matches!(stmt, ir::Statement::CreateView(cv) if !cv.materialized) {
+        binder = binder.with_locker(txn.locker());
+    }
+    if ddl {
+        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
+    }
+    let top = Level::new(Scope::default());
+    let result = crate::statement::exec_statement(stmt, &binder, &Ctx::new(&top), txn, params, env, state)?;
+    if ddl {
+        crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
+    }
+    // New objects: their owner and default privileges.
+    crate::roles::record_new_relation(stmt, &catalog, txn, env);
+    crate::session::record_new_owner(stmt, &catalog, txn, env);
+    crate::ddl_claims::claim_changes(&catalog, txn)?;
+    if ddl {
+        crate::reg::refresh_names(Arc::new(txn.catalog().clone()));
+    }
+    Ok(result)
+}
+
+/// A binder for a statement of a function body, planned for the values of its parameters.
+fn function_binder<'a>(catalog: &'a Catalog, types: &[Type], params: &[Value], env: &SessionEnv) -> Binder<'a> {
+    let binder = Binder::new(catalog, types)
+        .with_bound_params(params)
+        .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off"));
+    binder.set_rls(crate::rls::RlsUser::from_env(catalog, env));
+    binder
+}
+
 /// Runs a plain query of a function body on the calling statement's transaction.
-fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx) -> SqlResult<QueryResult> {
+fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx, locker: Locker) -> SqlResult<QueryResult> {
     let ir::Statement::Query(q) = stmt else { return Err(SqlError::internal("not a query")) };
     let catalog = c.txn.catalog().clone();
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
-    let binder = Binder::new(&catalog, types);
-    binder.set_rls(crate::rls::RlsUser::from_env(&catalog, c.env));
+    let binder = function_binder(&catalog, types, params, c.env).with_locker(locker);
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);

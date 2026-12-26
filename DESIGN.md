@@ -147,13 +147,10 @@ rule). So a statement reads the newest catalog, as Postgres' catalog reads do, a
 between it and COMMIT is what the relation locks it took let change. The replay takes each object
 from the side that changed it, and fails with `40001` "concurrent schema change" when both changed
 one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
-something the other's changes mention, or when a name is no longer unique. Rows a transaction wrote
-through a function's statements, which take no relation locks, are refused if the table's columns,
-constraints, triggers, rules, referring foreign keys, partition bounds, domains or composite types
-changed. The other
-order is not noticed: when a function's rows are committed after another transaction's `ALTER TABLE ...
-ADD CHECK` checked the table and before it commits, both commit, and the row breaks the constraint
-(Postgres makes the `ALTER TABLE` wait and fail). A new catalog field does not compile until someone
+something the other's changes mention, or when a name is no longer unique. As a backstop it also fails
+when the transaction wrote rows to a table whose columns, constraints, triggers, rules, referring
+foreign keys, partition bounds, domains or composite types changed: the writers' relation locks keep
+others from changing most of these. A new catalog field does not compile until someone
 decides how it merges.
 
 REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
@@ -396,7 +393,11 @@ where Postgres commits both.
   `nextval` calls of the first run happen again. The rerun also gives up the unique keys the
   undone attempt claimed. A statement whose changes the log cannot undo (DDL, TRUNCATE,
   savepoints, writes made by functions it called) fails with `40001`, as does one rerun more
-  than 1000 times (`pgmem.max_statement_restarts`). A row the statement itself replaced or
+  than 1000 times (`pgmem.max_statement_restarts`). A statement in a function takes the same locks
+  and has an undo log of its own (`Txn::begin_nested`): after a wait only that statement runs again,
+  on a new snapshot, and not the one that called the function. A plain query of a volatile function
+  reruns the calling statement while that one can be undone, and otherwise runs on a snapshot of its
+  own; one of a stable or immutable function that waited for a lock keeps the caller's snapshot then. A row the statement itself replaced or
   deleted is skipped, as Postgres skips a self-modified row (before its BEFORE ROW triggers
   and unique checks); it is never taken for a concurrent change.
 - As in Postgres, a data-modifying WITH query that nothing else in the statement reads runs
