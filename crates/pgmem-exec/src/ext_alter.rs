@@ -236,13 +236,7 @@ fn resolve(cat: &Catalog, member: &ExtensionMember) -> SqlResult<ExtMember> {
         }
         ExtensionMember::Function { name, args, kind } => {
             let f = crate::functions::find_routine(cat, name, args.as_deref())?;
-            let sig = crate::functions::signature(&f.name, &f.input_types());
-            if *kind == ir::RoutineKind::Function && f.procedure {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a function")));
-            }
-            if *kind == ir::RoutineKind::Procedure && !f.procedure {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure")));
-            }
+            crate::functions::check_kind(&f, *kind, name)?;
             Ok(make(ExtMemberClass::Function, f.oid))
         }
     }

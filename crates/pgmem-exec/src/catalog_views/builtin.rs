@@ -60,6 +60,10 @@ impl BuiltinProc {
         self.has('r')
     }
 
+    pub fn is_strict(&self) -> bool {
+        self.has('s')
+    }
+
     pub fn is_aggregate(&self) -> bool {
         self.flag(0) == 'a'
     }

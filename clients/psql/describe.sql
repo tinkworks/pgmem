@@ -47,3 +47,11 @@ CREATE EVENT TRIGGER watch_tables ON ddl_command_end WHEN TAG IN ('CREATE TABLE'
 \df on_ddl
 \dy
 \dy+
+
+CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int, initcond = '0');
+CREATE AGGREGATE pick(float8 ORDER BY v int) (sfunc = int4larger, stype = int, initcond = '0');
+COMMENT ON AGGREGATE total(int) IS 'adds up';
+\da
+\da+ total
+\df total
+\dfa+ pick
