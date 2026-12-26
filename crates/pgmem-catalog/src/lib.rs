@@ -23,6 +23,7 @@ mod merge;
 mod names;
 mod partitions;
 mod policies;
+mod results;
 mod rewrite;
 mod roles;
 mod rules;

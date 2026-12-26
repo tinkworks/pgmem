@@ -13,13 +13,20 @@ pub type Renamed = (QualName, QualName);
 impl Catalog {
     /// Type names, and the default names (`_name`) of their array types, each replaced at most once.
     pub fn rewrite_type_refs(&mut self, renamed: &[Renamed]) {
+        // A type of its own that has the default name of the array type, which then has another.
+        let others: Vec<QualName> = renamed
+            .iter()
+            .map(|(old, _)| QualName::new(&old.schema, &format!("_{}", old.name)))
+            .filter(|n| self.has_type_named(n) && !renamed.iter().any(|(_, new)| new == n))
+            .collect();
         self.rewrite_names(&mut |leaf| {
             let Leaf::Type(ty) = leaf else { return };
             let Some(schema) = ty.schema.as_deref() else { return };
             let of = |name: &str| renamed.iter().find(|(old, _)| old.schema == schema && old.name == name).map(|(_, new)| new);
+            let is_other = |name: &str| others.iter().any(|o| o.schema == schema && o.name == name);
             let (new, name) = if let Some(new) = of(&ty.name) {
                 (new, new.name.clone())
-            } else if let Some(new) = ty.name.strip_prefix('_').and_then(of) {
+            } else if let Some(new) = ty.name.strip_prefix('_').filter(|_| !is_other(&ty.name)).and_then(of) {
                 (new, format!("_{}", new.name))
             } else {
                 return;
@@ -27,6 +34,11 @@ impl Catalog {
             ty.schema = Some(new.schema.clone());
             ty.name = name;
         });
+    }
+
+    /// Whether a type or relation, not an array type, has this name.
+    pub(crate) fn has_type_named(&self, name: &QualName) -> bool {
+        self.types.contains_key(name) || self.tables.contains_key(name) || self.views.contains_key(name)
     }
 
     /// Collations named by `COLLATE`.

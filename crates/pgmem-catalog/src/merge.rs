@@ -23,7 +23,7 @@
 //! - an enum label, attribute or column one side renamed, dropped or gave another type, if an
 //!   expression of the other has its name and uses something built over its type ([`Lost`]). Every
 //!   other change of a domain, enum or composite type reaches its users, who hold its OID. Nor may an
-//!   expression write a whole value of a type that has other attributes now;
+//!   expression write a whole value, other than NULL, of a type that has other attributes now;
 //! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
 //! - a merge in which a name is no longer unique in its namespace.
 //!
@@ -70,6 +70,7 @@
 
 use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
 use crate::names::{not_in, unlike};
+use crate::results::{constant_columns, is_constant, statement_has_constant};
 use crate::rewrite::Renamed;
 use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
 use pgmem_types::Type;
@@ -932,35 +933,44 @@ struct Lost {
     through: BTreeSet<QualName>,
     /// Whole values of the types are written otherwise now, as there are other attributes.
     reshaped: bool,
+    /// An attribute or column was dropped or has another type, which `(x).*` stands for too. A renamed
+    /// one is still there; enum labels and additions do not concern it.
+    dropped: bool,
 }
 
 impl Lost {
     fn between(base: &Catalog, side: &Catalog) -> Vec<Lost> {
         use super::TypeDefKind::{Composite, Enum};
         let mut out = Vec::new();
-        let mut add = |oid: Oid, names: Vec<String>, reshaped: bool| {
+        let mut add = |oid: Oid, names: Vec<String>, reshaped: bool, dropped: bool| {
             if !names.is_empty() || reshaped {
                 let mut over = Touched::default();
                 over.oids.insert(oid);
                 over.built_over(base, BTreeSet::from([oid]));
-                out.push(Lost { names, through: base.names_of(&over.oids), oids: over.oids, reshaped });
+                out.push(Lost { names, through: base.names_of(&over.oids), oids: over.oids, reshaped, dropped });
             }
         };
         for (b, _) in replaced(&base.types, &side.types) {
             let Some(now) = side.type_by_oid(b.oid) else { continue };
-            let (names, reshaped) = match (&b.kind, &now.kind) {
+            let (names, reshaped, dropped) = match (&b.kind, &now.kind) {
                 (Enum { labels: had }, Enum { labels }) => {
                     let kept = |h: &pgmem_types::usertype::EnumLabel| labels.iter().any(|l| l.oid == h.oid && l.label == h.label);
-                    (had.iter().filter(|h| !kept(h)).map(|h| h.label.clone()).collect(), false)
+                    (had.iter().filter(|h| !kept(h)).map(|h| h.label.clone()).collect(), false, false)
                 }
                 (Composite { fields: had, .. }, Composite { fields, .. }) => {
                     let kept = |h: &pgmem_types::usertype::Field| fields.iter().any(|f| f.name == h.name && f.ty == h.ty);
                     let types = |l: &[pgmem_types::usertype::Field]| l.iter().map(|f| f.ty.clone()).collect::<Vec<_>>();
-                    (had.iter().filter(|h| !kept(h)).map(|h| h.name.clone()).collect(), types(had) != types(fields))
+                    // An attribute with a new name in the place of one, and of its type, is taken for that one.
+                    let had_name = |name: &str| had.iter().any(|h| h.name == name);
+                    let renamed = |(i, h): (usize, &pgmem_types::usertype::Field)| {
+                        fields.get(i).is_some_and(|f| f.ty == h.ty && (f.name == h.name || !had_name(&f.name)))
+                    };
+                    let dropped = !had.iter().enumerate().all(renamed);
+                    (had.iter().filter(|h| !kept(h)).map(|h| h.name.clone()).collect(), types(had) != types(fields), dropped)
                 }
                 _ => continue,
             };
-            add(b.oid, names, reshaped);
+            add(b.oid, names, reshaped, dropped);
         }
         // The relation itself is locked, unlike what stores its rows.
         for (b, _) in replaced(&base.tables, &side.tables) {
@@ -968,20 +978,21 @@ impl Lost {
             let kept = |c: &super::ColumnDef| now.live_columns().any(|(_, n)| n.name == c.name && n.ty == c.ty);
             let names = b.live_columns().filter(|(_, c)| !kept(c)).map(|(_, c)| c.name.clone()).collect();
             let types = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
-            add(super::rowtype_oid(b.oid), names, types(b) != types(now));
+            let dropped = b.live_columns().any(|(slot, c)| !now.live_columns().any(|(s, n)| s == slot && n.ty == c.ty));
+            add(super::rowtype_oid(b.oid), names, types(b) != types(now), dropped);
         }
         out
     }
 
     fn breaks(&self, refs: &Refs) -> bool {
         let shown = |text: &str| self.oids.iter().any(|o| mentions(text, &o.to_string()));
-        let cast = !self.through.is_disjoint(&refs.casts);
         // A cast to the type or to an array of it, or a value that gets the type without one.
-        if self.reshaped && (cast || shown(&refs.values)) {
+        if self.reshaped && (!self.through.is_disjoint(&refs.written) || shown(&refs.values)) {
             return true;
         }
+        let cast = !self.through.is_disjoint(&refs.casts);
         // `(x).*` has no names.
-        let named = refs.exprs.contains("FieldStar") || self.names.iter().any(|n| mentions(&refs.exprs, n));
+        let named = (self.dropped && refs.exprs.contains("FieldStar")) || self.names.iter().any(|n| mentions(&refs.exprs, n));
         let used = |n: &pgmem_ir::ObjectName| self.through.iter().any(|t| t.name == n.base() && n.schema().is_none_or(|s| s == t.schema));
         named && (cast || shown(&refs.text) || refs.used.iter().any(used))
     }
@@ -997,10 +1008,12 @@ struct Refs {
     exprs: String,
     /// The types expressions name, those of array types by their elements'.
     casts: BTreeSet<QualName>,
+    /// Those of `casts` that something else than a NULL is cast to.
+    written: BTreeSet<QualName>,
     /// The relations and functions expressions name, as written.
     used: Vec<pgmem_ir::ObjectName>,
-    /// The types of what may hold a string or `ROW` constant without a cast: columns, arguments and
-    /// domains with a default, and the results of queries with such constants.
+    /// The types of what may hold a string or `ROW` constant without a cast ([`crate::results`]): columns,
+    /// arguments and domains with such a default, and results of queries.
     values: String,
     /// Owners, grants, memberships and settings: they name objects and roles.
     acl: String,
@@ -1131,12 +1144,6 @@ fn mentions(text: &str, word: &str) -> bool {
         s[1..s.len() - 1].to_owned()
     };
     !word.is_empty() && (find(&shown(word)) || (word.contains('"') && find(&shown(&word.replace('"', "\"\"")))))
-}
-
-/// Whether a query or function body has a string or `ROW` constant, which may be a composite value.
-fn has_constants(query: &impl std::fmt::Debug) -> bool {
-    let shown = format!("{query:?}");
-    shown.contains("String(") || shown.contains("Row(")
 }
 
 /// The entries of `side` the base does not have or has otherwise.
@@ -1286,10 +1293,11 @@ impl Refs {
         for (_, def) in changed(&base.tables, &side.tables) {
             schemas.insert(def.schema.clone());
             let mut t = anonymous(def);
-            let constants = t.matview.as_ref().is_some_and(|m| has_constants(&m.query));
-            for c in &mut t.columns {
+            let constants = t.matview.as_ref().map(|m| constant_columns(&m.query, t.columns.len())).unwrap_or_default();
+            for (i, c) in t.columns.iter_mut().enumerate() {
                 let ty = std::mem::replace(&mut c.ty, Type::Unknown);
-                if c.default.is_some() || c.generated.is_some() || constants {
+                let given = c.default.iter().chain(&c.generated).any(is_constant);
+                if given || constants.get(i) == Some(&true) {
                     note!(values, ty);
                 }
                 note!(text, ty);
@@ -1302,8 +1310,8 @@ impl Refs {
         }
         for (_, v) in changed(&base.views, &side.views) {
             schemas.insert(v.schema.clone());
-            if has_constants(&v.query) {
-                note!(values, v.column_types);
+            for ((ty, _), _) in v.column_types.iter().zip(constant_columns(&v.query, v.column_types.len())).filter(|(_, c)| *c) {
+                note!(values, ty);
             }
             note!(text, v.column_types);
             note!(exprs, v.query, v.constants, v.columns_seen);
@@ -1316,7 +1324,7 @@ impl Refs {
             schemas.insert(t.schema.clone());
             match &t.kind {
                 super::TypeDefKind::Domain { base, default, checks, .. } => {
-                    if default.is_some() {
+                    if default.as_ref().is_some_and(is_constant) {
                         note!(values, base);
                     }
                     note!(text, base);
@@ -1328,12 +1336,12 @@ impl Refs {
         for (_, f) in changed(&base.functions, &side.functions) {
             schemas.insert(f.schema.clone());
             // Postgres records what a SQL-standard body uses, and nothing for a string.
-            for a in f.args.iter().filter(|a| a.default.is_some()) {
+            for a in f.args.iter().filter(|a| a.default.as_ref().is_some_and(is_constant)) {
                 note!(values, a.ty);
             }
             let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
             let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
-            if f.sql_body.as_ref().is_some_and(has_constants) {
+            if f.sql_body.as_ref().is_some_and(|b| b.statements.iter().any(statement_has_constant)) {
                 note!(values, f.ret);
             }
             note!(text, args, f.ret);
@@ -1375,13 +1383,27 @@ impl Refs {
             note!(exprs, k);
         }
         text.push_str(&exprs);
-        let (casts, used) = Refs::named(base, side);
+        let (casts, written, used) = Refs::named(base, side);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, exprs, casts, used, values, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs {
+            text,
+            exprs,
+            casts,
+            written,
+            used,
+            values,
+            acl,
+            parents,
+            attached,
+            left: Refs::left(base, side),
+            relations,
+            schemas,
+            rule_uses,
+        }
     }
 
-    /// `casts` and `used`.
-    fn named(base: &Catalog, side: &Catalog) -> (BTreeSet<QualName>, Vec<pgmem_ir::ObjectName>) {
+    /// `casts`, `written` and `used`.
+    fn named(base: &Catalog, side: &Catalog) -> (BTreeSet<QualName>, BTreeSet<QualName>, Vec<pgmem_ir::ObjectName>) {
         fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
             changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
         }
@@ -1395,16 +1417,29 @@ impl Refs {
         only.rules = new(&base.rules, &side.rules);
         only.policies = new(&base.policies, &side.policies);
         only.partition_keys = new(&base.partition_keys, &side.partition_keys);
-        let (mut casts, mut used) = (BTreeSet::new(), Vec::new());
+        let (mut casts, mut written, mut used) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut null = false;
         only.rewrite_names(&mut |leaf| match leaf {
-            Leaf::Type(TypeName { schema: Some(schema), name, .. }) => {
-                casts.insert(QualName::new(schema, name));
-                casts.extend(name.strip_prefix('_').map(|element| QualName::new(schema, element)));
+            Leaf::NullOf(_) => null = true,
+            Leaf::Type(TypeName { schema, name, .. }) => {
+                let null = std::mem::take(&mut null);
+                let Some(schema) = schema else { return };
+                let named = QualName::new(schema, name);
+                // `_name` is an array type, unless a type of its own has the name.
+                let element = name.strip_prefix('_').filter(|_| !side.has_type_named(&named)).map(|e| QualName::new(schema, e));
+                let names = element.into_iter().chain([named]);
+                if null {
+                    casts.extend(names);
+                } else {
+                    let names: Vec<_> = names.collect();
+                    written.extend(names.iter().cloned());
+                    casts.extend(names);
+                }
             }
             Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name) => used.push(name.clone()),
             _ => {}
         });
-        (casts, used)
+        (casts, written, used)
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
