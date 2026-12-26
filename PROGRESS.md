@@ -281,7 +281,13 @@ and what comes next. Updated with every PR.
 - User-defined aggregates take no polymorphic arguments (no function does) and no `internal` state.
   Ordered-set and hypothetical-set ones are stored but calls of them fail (0A000), and so do calls
   of an aggregate over a builtin function that pgmem has neither as a function nor as an operator.
-  `DROP TYPE` does not see the functions and aggregates over the type. `CREATE RULE` is missing.
+  `DROP TYPE` does not see the functions and aggregates over the type.
+- Rules are stored but do not rewrite statements. `DO [ALSO | INSTEAD] NOTHING` without a condition is
+  applied; an INSERT, UPDATE or DELETE that would fire another enabled rule fails (0A000). EXPLAIN
+  and foreign key actions leave rules out. `CREATE OR REPLACE RULE "_RETURN"` on a view fails (0A000; `CREATE OR REPLACE VIEW`
+  does the same). `TABLE t` is not accepted as an action, and constants of an INSERT are checked against
+  the length of a `varchar(n)` when the rule is created. Definitions, like those of views, print a field of a
+  composite column (`(new.c).f`) as nothing and leave out `FOR UPDATE`.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
   and `log_cnt` do not run ahead.
 - `pg_get_functiondef` of a builtin function is NULL.

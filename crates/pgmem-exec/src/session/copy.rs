@@ -468,7 +468,7 @@ impl Session {
             lines: rows.into_iter().map(|r| r.line).collect(),
         };
         self.copy_rows = Some(CopyRows::new(source, inserts_singly(&self.catalog_snapshot(), c, t, o, cols)));
-        let r = self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params);
+        let r = crate::rules::ignoring(|| self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params));
         self.copy_rows = None;
         let r = r?;
         Ok(QueryResult { tag: format!("COPY {}", count_tag(&r.tag)), notices: r.notices, ..Default::default() })

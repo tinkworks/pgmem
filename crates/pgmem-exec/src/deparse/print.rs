@@ -9,7 +9,7 @@ use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::Type;
 
-const INDENT_STD: i32 = 8;
+pub(super) const INDENT_STD: i32 = 8;
 const INDENT_JOIN: i32 = 4;
 const INDENT_VAR: i32 = 4;
 const INDENT_LIMIT: i32 = 40;
@@ -193,7 +193,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn push(&mut self, s: &str) {
+    pub(super) fn push(&mut self, s: &str) {
         self.buf.push_str(s);
     }
 
@@ -203,7 +203,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `appendContextKeyword`.
-    fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+    pub(super) fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
         self.indent += before;
         self.trim_trailing_spaces();
         self.buf.push('\n');
@@ -234,7 +234,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_rule_list_toplevel`.
-    fn list_toplevel(&mut self, items: &[Node], showimplicit: bool) {
+    pub(super) fn list_toplevel(&mut self, items: &[Node], showimplicit: bool) {
         for (i, n) in items.iter().enumerate() {
             if i > 0 {
                 self.push(", ");
@@ -289,7 +289,7 @@ impl<'a> Printer<'a> {
             Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
-                    self.expr(arg, false);
+                    self.paren(arg, false, n, true);
                 } else {
                     self.coercion(arg, ty, *typmod, n);
                 }
@@ -551,8 +551,15 @@ impl<'a> Printer<'a> {
 
     fn sublink(&mut self, kind: SubLinkKind, test: Option<&Node>, op: &str, query: &Query) {
         self.push(if kind == SubLinkKind::Array { "ARRAY(" } else { "(" });
-        if let Some(t) = test {
-            self.expr(t, true);
+        match test {
+            // `(a, b) IN (...)`: not a ROW constructor.
+            Some(Node::Row(items)) => {
+                self.push("(");
+                self.list(items, true);
+                self.push(")");
+            }
+            Some(t) => self.expr(t, true),
+            None => {}
         }
         let need_paren = match kind {
             SubLinkKind::Exists => {
@@ -740,21 +747,10 @@ impl<'a> Printer<'a> {
             Body::SetOp(tree) => self.setop(tree, result_desc, colnames_visible),
             Body::Values(rows) => {
                 self.indent += INDENT_STD;
-                self.push(" VALUES ");
-                for (i, r) in rows.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    self.push("(");
-                    for (j, n) in r.iter().enumerate() {
-                        if j > 0 {
-                            self.push(",");
-                        }
-                        self.expr_toplevel(n, false);
-                    }
-                    self.push(")");
-                }
+                self.push(" ");
+                self.values(rows);
             }
+            Body::Dml(d) => self.dml(d),
         }
         if !q.order_by.is_empty() {
             self.keyword(" ORDER BY ", -INDENT_STD, INDENT_STD, 1);
@@ -769,6 +765,34 @@ impl<'a> Printer<'a> {
             self.expr(l, false);
         }
         (self.indent, self.varprefix) = saved;
+    }
+
+    pub(super) fn shift(&mut self, by: i32) {
+        self.indent += by;
+    }
+
+    /// The query an INSERT stores.
+    pub(super) fn nested_query(&mut self, q: &Query) {
+        let indent = self.indent;
+        self.query_def(q, None, false, indent);
+    }
+
+    /// `get_values_def`.
+    pub(super) fn values(&mut self, rows: &[Vec<Node>]) {
+        self.push("VALUES ");
+        for (i, r) in rows.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.push("(");
+            for (j, n) in r.iter().enumerate() {
+                if j > 0 {
+                    self.push(",");
+                }
+                self.expr_toplevel(n, false);
+            }
+            self.push(")");
+        }
     }
 
     fn with_clause(&mut self, q: &Query) {
@@ -825,7 +849,7 @@ impl<'a> Printer<'a> {
             }
         }
         self.target_list(&s.targets, result_desc, colnames_visible);
-        self.print_from_clause(&s.from);
+        self.print_from(" FROM ", &s.from);
         if let Some(w) = &s.selection {
             self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
             self.expr(w, false);
@@ -855,7 +879,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_target_list`, including its line-wrapping rules (wrap column 0: one column per line).
-    fn target_list(&mut self, targets: &[Target], result_desc: Option<&[String]>, colnames_visible: bool) {
+    pub(super) fn target_list(&mut self, targets: &[Target], result_desc: Option<&[String]>, colnames_visible: bool) {
         let mut sep = " ";
         for (i, t) in targets.iter().enumerate() {
             self.push(sep);
@@ -889,10 +913,11 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn print_from_clause(&mut self, from: &[FromItem]) {
+    /// `get_from_clause`, starting with ` FROM ` or ` USING `.
+    pub(super) fn print_from(&mut self, prefix: &str, from: &[FromItem]) {
         for (i, item) in from.iter().enumerate() {
             if i == 0 {
-                self.keyword(" FROM ", -INDENT_STD, INDENT_STD, 2);
+                self.keyword(prefix, -INDENT_STD, INDENT_STD, 2);
                 self.print_from_item(item);
                 continue;
             }

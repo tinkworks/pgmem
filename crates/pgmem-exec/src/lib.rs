@@ -57,6 +57,7 @@ pub mod rls;
 pub mod roles;
 mod row_checks;
 mod rowtype_deps;
+mod rules;
 pub mod run;
 pub mod sequences;
 pub mod session;

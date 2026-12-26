@@ -62,7 +62,7 @@ pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
     dependents(cat, oid).into_iter().find_map(|(dep, _)| match dep {
         Dependent::Column { table, column, .. } => Some((table.name, column)),
         Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
-        Dependent::Default { .. } | Dependent::Cast { .. } => None,
+        Dependent::Default { .. } | Dependent::Cast { .. } | Dependent::Rule { .. } => None,
     })
 }
 
