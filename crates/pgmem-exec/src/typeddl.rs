@@ -228,6 +228,24 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
+/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
+/// `get_rels_with_domain` before it checks a new constraint against their rows.
+pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut domains = vec![oid];
+    let mut next = 0;
+    while let Some(d) = domains.get(next).copied() {
+        next += 1;
+        let over = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Domain { base, .. } if *base == Type::Domain(d)));
+        let new: Vec<Oid> = over.map(|t| t.oid).filter(|o| !domains.contains(o)).collect();
+        domains.extend(new);
+    }
+    let mut tables: Vec<Oid> =
+        domains.iter().flat_map(|d| direct_columns(cat, *d)).filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid)).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
 fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let schema = def.schema.clone();
     let old = def.name.clone();

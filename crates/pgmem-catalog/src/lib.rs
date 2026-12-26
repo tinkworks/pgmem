@@ -787,7 +787,7 @@ pub fn type_mentions(ty: &Type, oid: Oid) -> bool {
 }
 
 /// What a relation name refers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Relation {
     Table(Arc<TableDef>),
     View(Arc<ViewDef>),

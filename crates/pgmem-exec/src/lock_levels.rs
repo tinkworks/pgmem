@@ -154,6 +154,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
         Statement::CreateTable(ct) => l.create_table(ct),
+        Statement::AlterDomain(ad) => l.alter_domain(ad),
         Statement::CreateStatistics(cs) => cs.tables.iter().for_each(|t| l.on(t, SHARE_UPDATE_EXCLUSIVE)),
         Statement::CreatePolicy(cp) => l.on(&cp.table, ACCESS_EXCLUSIVE),
         Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
@@ -244,6 +245,7 @@ impl Locks<'_> {
                 }
                 AlterTableAction::AttachPartition { partition, .. } => {
                     self.on(partition, ACCESS_EXCLUSIVE);
+                    self.default_partition(&at.name);
                     // Attaching the partition's indexes to the parent's.
                     if let Some(t) = table_of(self.catalog, &at.name) {
                         self.out.extend(t.indexes.iter().map(|i| (i.oid, SHARE_UPDATE_EXCLUSIVE)));
@@ -252,6 +254,29 @@ impl Locks<'_> {
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
+        }
+    }
+
+    /// ACCESS EXCLUSIVE on the default partition of `parent` and what is below it: a new partition
+    /// takes over part of its rows, and must find none.
+    fn default_partition(&mut self, parent: &ir::ObjectName) {
+        let Some(parent) = table_of(self.catalog, parent) else { return };
+        for (t, of) in self.catalog.partitions(parent.oid) {
+            if of.bound == pgmem_catalog::PartitionBound::Default {
+                self.out.push((t.oid, ACCESS_EXCLUSIVE));
+                self.out.extend(self.catalog.partition_descendants(t.oid).iter().map(|d| (d.oid, ACCESS_EXCLUSIVE)));
+            }
+        }
+    }
+
+    /// SHARE on the tables whose rows a constraint added to a domain is checked against.
+    fn alter_domain(&mut self, ad: &ir::AlterDomain) {
+        use ir::AlterDomainAction as A;
+        if !matches!(ad.action, A::SetNotNull { .. } | A::AddCheck { not_valid: false, .. } | A::ValidateConstraint(_)) {
+            return;
+        }
+        if let Ok(Some(domain)) = self.catalog.lookup_type(&ad.name) {
+            self.out.extend(crate::typeddl::tables_of_domain(self.catalog, domain.oid).into_iter().map(|t| (t, SHARE)));
         }
     }
 
@@ -268,7 +293,8 @@ impl Locks<'_> {
             self.on(t, SHARE_UPDATE_EXCLUSIVE);
         }
         if let Some((parent, _)) = &ct.options.partition_of {
-            self.on(parent, SHARE_UPDATE_EXCLUSIVE);
+            self.on(parent, ACCESS_EXCLUSIVE);
+            self.default_partition(parent);
         }
         for l in &ct.options.likes {
             self.on(&l.table, ACCESS_SHARE);

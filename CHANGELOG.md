@@ -48,6 +48,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Two that change one function, or the grants on one object: the second waits, then fails with `XX000` (`tuple concurrently updated`).
   - `DROP TABLE IF EXISTS`, `REVOKE ... ON ALL TABLES`, `DROP OWNED` and `REASSIGN OWNED` no longer miss objects committed after the transaction's first DDL.
   - `CREATE TABLE` with a foreign key, `INHERITS`, `PARTITION OF` or `LIKE`, `CREATE STATISTICS` and the policy statements take PostgreSQL's locks on the tables they name.
+  - A new or attached partition waits for rows on their way to the default partition, and a constraint added to a domain for rows of the tables that use it. Both committed next to rows that break them.
   - Still `40001`: REPEATABLE READ and SERIALIZABLE transactions with DDL when others did more than add unrelated tables and sequences, and an object that uses something dropped, renamed or redefined meanwhile.
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.

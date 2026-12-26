@@ -41,7 +41,8 @@
 //! unless ours changed the grants on the session's database while theirs changed its owner, who is
 //! their grantor. When the owners are all that one side changed, whichever it is, the other side's
 //! changes are kept whatever they are (drops, role members, ...), unless they removed, renamed or
-//! replaced a role that became an owner ([`merge_database_owners`]).
+//! replaced a role that became an owner ([`merge_database_owners`]). (A REPEATABLE READ or
+//! SERIALIZABLE transaction gets no further than the commits since its snapshot: see above.)
 //!
 //! An added table qualifies only if it is closed: every column type is a built-in type (no enum,
 //! domain, composite or row type, `reg*`, extension type, or array or range of those); defaults,
@@ -1010,8 +1011,59 @@ impl Catalog {
         (merged && out.names_are_unique()).then_some(out)
     }
 
+    /// Whether the relation `oid` differs from `base`'s, or the rules its rows obey or its partitions
+    /// do. False for one `base` does not have.
+    pub fn relation_changed(&self, base: &Catalog, oid: Oid) -> bool {
+        let Some(before) = base.relation_by_oid(oid) else { return false };
+        self.relation_by_oid(oid).as_ref() != Some(&before)
+            || self.row_rules_changed(base, oid)
+            || self.partition_bounds_under(oid) != base.partition_bounds_under(oid)
+    }
+
+    fn partition_bounds_under(&self, parent: Oid) -> Vec<(&Oid, &super::PartitionOf)> {
+        self.partition_bounds.iter().filter(|(_, of)| of.parent == parent).collect()
+    }
+
+    /// Whether `oid` is a default partition, or below one, whose rows other partitions may hold now.
+    fn default_partition_shrank(&self, base: &Catalog, oid: Oid) -> bool {
+        let mut table = oid;
+        while let Some(of) = base.partition_bounds.get(&table) {
+            if of.bound == super::PartitionBound::Default
+                && self.partition_bounds_under(of.parent) != base.partition_bounds_under(of.parent)
+            {
+                return true;
+            }
+            table = of.parent;
+        }
+        false
+    }
+
+    /// Whether a domain that a column of `table` is of, or is made of, has other constraints.
+    fn domains_changed(&self, base: &Catalog, table: &TableDef) -> bool {
+        let mut changed: Vec<Oid> = replaced(&base.types, &self.types)
+            .filter(|(b, _)| matches!(b.kind, super::TypeDefKind::Domain { .. }))
+            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| t.kind != b.kind))
+            .map(|(b, _)| b.oid)
+            .collect();
+        let uses = |shown: String, changed: &[Oid]| changed.iter().any(|o| mentions(&shown, &o.to_string()));
+        // Types over a changed one count too.
+        let mut before = 0;
+        while before != changed.len() {
+            before = changed.len();
+            let over: Vec<Oid> = self
+                .types
+                .values()
+                .filter(|t| !changed.contains(&t.oid) && uses(format!("{:?}", t.kind), &changed))
+                .map(|t| t.oid)
+                .collect();
+            changed.extend(over);
+        }
+        table.live_columns().any(|(_, c)| uses(format!("{:?}", c.ty), &changed))
+    }
+
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
-    /// constraints, triggers, rules, row security or the foreign keys that refer to it. Rows
+    /// constraints, triggers, rules, row security, the domains of its columns, the partitions
+    /// beside a default partition, or the foreign keys that refer to it. Rows
     /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
     pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
@@ -1037,6 +1089,8 @@ impl Catalog {
             || triggers(base) != triggers(self)
             || rules(base) != rules(self)
             || base.row_security.get(&oid) != self.row_security.get(&oid)
+            || self.default_partition_shrank(base, oid)
+            || self.domains_changed(base, now)
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 

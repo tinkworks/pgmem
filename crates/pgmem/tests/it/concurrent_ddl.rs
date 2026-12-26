@@ -1156,3 +1156,59 @@ fn generated_names_avoid_names_in_flight() {
     assert_eq!(names(&mut a, "t_i_idx%"), ["t_i_idx", "t_i_idx1"]);
     assert_eq!(names(&mut a, "s_id_seq%"), ["s_id_seq", "s_id_seq1"]);
 }
+
+/// A row on its way to the default partition and a new partition that covers it: whichever comes
+/// second waits. An INSERT that waits for `CREATE TABLE ... PARTITION OF` waits for the parent and is
+/// routed to the new partition; one that waits for `ATTACH PARTITION` was routed before, and fails.
+/// With and without DDL in the writer's transaction.
+#[test]
+fn a_new_partition_waits_for_rows_of_the_default_one() {
+    let setup = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; CREATE TABLE p1 (i int)";
+    for ddl in
+        ["CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)", "ALTER TABLE par ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)"]
+    {
+        for write in [
+            "INSERT INTO par VALUES (5)",
+            "CREATE TABLE za (i int); INSERT INTO par VALUES (5)",
+            "CREATE TABLE za (i int); MERGE INTO par USING (SELECT 5 AS x) s ON i = x WHEN NOT MATCHED THEN INSERT VALUES (x)",
+        ] {
+            assert_eq!(outcome(setup, write, ddl), Err("23514".to_owned()), "A `{write}`, B `{ddl}`");
+        }
+        let routed = if ddl.starts_with("CREATE") { Ok(()) } else { Err("23514".to_owned()) };
+        assert_eq!(outcome(setup, ddl, "INSERT INTO par VALUES (5)"), routed, "A `{ddl}`");
+        assert_eq!(outcome(setup, ddl, "INSERT INTO par VALUES (50)"), Ok(()), "A `{ddl}`");
+    }
+}
+
+/// A value of a domain and a constraint added to the domain: whichever comes second waits, and
+/// fails.
+#[test]
+fn a_domain_constraint_waits_for_rows_of_the_domain() {
+    let setup = "CREATE DOMAIN d AS int; CREATE TABLE t (x d)";
+    for (ddl, value, code) in [("ALTER DOMAIN d ADD CHECK (VALUE > 0)", "-1", "23514"), ("ALTER DOMAIN d SET NOT NULL", "NULL", "23502")] {
+        for warm in ["", "CREATE TABLE za (i int); "] {
+            let write = format!("{warm}INSERT INTO t VALUES ({value})");
+            assert_eq!(outcome(setup, &write, ddl), Err(code.to_owned()), "A `{write}`, B `{ddl}`");
+        }
+        let write = if value == "NULL" { "INSERT INTO t VALUES (NULL)" } else { "INSERT INTO t VALUES (-1)" };
+        assert_eq!(outcome(setup, ddl, write), Err(code.to_owned()), "A `{ddl}`, B `{write}`");
+    }
+}
+
+/// Rows a function wrote (it takes no relation lock on pgmem) under rules that changed since.
+#[test]
+fn rows_of_a_function_do_not_break_a_new_domain_constraint() {
+    if self::setup().0.is_real_postgres() {
+        return; // the ALTER DOMAIN waits for B, which this order does not allow
+    }
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(
+        "CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d; CREATE TABLE t (x d2); \
+         CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (-1); END'",
+    )
+    .expect("setup");
+    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B");
+    a.batch_execute("ALTER DOMAIN d ADD CHECK (VALUE > 0)").expect("A");
+    expect_code(b.batch_execute("COMMIT"), "40001");
+}

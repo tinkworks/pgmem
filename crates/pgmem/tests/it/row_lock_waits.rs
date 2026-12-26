@@ -909,6 +909,18 @@ fn a_locking_cursor_reads_the_snapshot_of_its_declare() {
     c.batch_execute("COMMIT").expect("COMMIT");
 }
 
+/// The same with DDL committed since DECLARE.
+#[test]
+fn a_locking_cursor_keeps_its_snapshot_after_ddl() {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t VALUES (1, 0), (2, 0)").expect("setup");
+    c.batch_execute("BEGIN; DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id FOR UPDATE").expect("DECLARE");
+    let mut other = db.connect();
+    other.batch_execute("INSERT INTO t VALUES (4, 0); CREATE TABLE unrelated (i int)").expect("committed after DECLARE");
+    assert_eq!(ints(&mut c, "FETCH ALL FROM c"), [1, 2]);
+    c.batch_execute("COMMIT").expect("COMMIT");
+}
+
 /// Tables `p` and `ch` (a deferred foreign key to `p`) and `t` (rows 1 and 2), for the
 /// statements that follow a FETCH from a FOR UPDATE cursor.
 fn fk_tables(c: &mut Client) {
