@@ -7,15 +7,15 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **10285 / 10285 records (100.0%)**.
+pgmem passes **10420 / 10420 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 3013 | 3013 | 100.0% |
+| ddl | 3061 | 3061 | 100.0% |
 | dml | 595 | 595 | 100.0% |
-| functions | 975 | 975 | 100.0% |
+| functions | 1062 | 1062 | 100.0% |
 | queries | 1101 | 1101 | 100.0% |
 | session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
@@ -77,6 +77,7 @@ pgmem passes **10285 / 10285 records (100.0%)**.
 | ddl/generated.slt | 23 | 23 | 100.0% |
 | ddl/identity.slt | 38 | 38 | 100.0% |
 | ddl/identity_alter_type.slt | 72 | 72 | 100.0% |
+| ddl/imported_collations.slt | 48 | 48 | 100.0% |
 | ddl/index_access_methods.slt | 22 | 22 | 100.0% |
 | ddl/index_deparse.slt | 28 | 28 | 100.0% |
 | ddl/index_statistics.slt | 32 | 32 | 100.0% |
@@ -134,6 +135,7 @@ pgmem passes **10285 / 10285 records (100.0%)**.
 | functions/sql_body_checks.slt | 36 | 36 | 100.0% |
 | functions/sql_body_composite.slt | 29 | 29 | 100.0% |
 | functions/sql_body_row_fields.slt | 35 | 35 | 100.0% |
+| functions/sql_body_view_writes.slt | 87 | 87 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
 | functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregate_misuse.slt | 26 | 26 | 100.0% |

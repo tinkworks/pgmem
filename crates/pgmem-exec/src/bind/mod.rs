@@ -518,6 +518,30 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Runs `f` with a binder like this one over `catalog`, a variant of this one's, to analyze a
+    /// statement that is not run from it: it takes no locks. What it learns is noted here.
+    pub(crate) fn analyzing_in<T>(&self, catalog: &Catalog, f: impl FnOnce(&Binder) -> T) -> T {
+        let mut b = Binder::new(catalog, &self.params.borrow());
+        b.arguments.clone_from(&self.arguments);
+        b.rls.clone_from(&self.rls);
+        b.next_id.set(self.next_id.get());
+        b.quiet.set(self.quiet.get());
+        b.read_simplified.set(self.read_simplified.get());
+        let share_notes = |b: &Binder| {
+            self.column_use.swap(&b.column_use);
+            self.function_use.swap(&b.function_use);
+            self.function_names.swap(&b.function_names);
+            self.policy_uses.swap(&b.policy_uses);
+        };
+        share_notes(&b);
+        let out = f(&b);
+        share_notes(&b);
+        self.params.swap(&b.params);
+        self.next_id.set(b.next_id.get());
+        self.read_simplified.set(b.read_simplified.get());
+        out
+    }
+
     /// The user functions bound so far, each once.
     pub fn function_use(&self) -> Vec<Oid> {
         self.function_use.borrow().clone()

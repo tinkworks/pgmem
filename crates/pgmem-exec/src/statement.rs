@@ -83,13 +83,7 @@ fn run_with(
         let binding = match &cte.query.body {
             ir::SetExpr::Dml(inner) if leading_with(inner).is_none() && !cte_is_read(&cte.name, &with.ctes[i + 1..], &body) => {
                 deferred.push((inner, ctx.fresh(ctx.clause)));
-                let cols = match inner.as_ref() {
-                    Statement::Insert(ins) => bind::bind_insert(binder, ins, &ctx)?.returning_cols,
-                    Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
-                    Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
-                    Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
-                    _ => Vec::new(),
-                };
+                let cols = crate::rules::analyze(inner, binder, &ctx)?;
                 let mut columns: Vec<_> = cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
@@ -142,14 +136,10 @@ pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> Sql
     for cte in &with.ctes {
         let binding = match &cte.query.body {
             ir::SetExpr::Dml(inner) => {
-                let cols = match inner.as_ref() {
-                    _ if leading_with(inner).is_some() => return Err(bind::dml_not_top_level()),
-                    Statement::Insert(i) => bind::bind_insert(binder, i, &ctx)?.returning_cols,
-                    Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
-                    Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
-                    Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
-                    _ => Vec::new(),
-                };
+                if leading_with(inner).is_some() {
+                    return Err(bind::dml_not_top_level());
+                }
+                let cols = crate::rules::analyze(inner, binder, &ctx)?;
                 let mut columns: Vec<_> = cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
@@ -163,11 +153,7 @@ pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> Sql
     }
     let cols = match without_with(stmt) {
         Statement::Query(q) => binder.bind_query(&q, &ctx)?.columns,
-        Statement::Insert(i) => bind::bind_insert(binder, &i, &ctx)?.returning_cols,
-        Statement::Update(u) => bind::bind_update(binder, &u, &ctx)?.returning_cols,
-        Statement::Delete(d) => bind::bind_delete(binder, &d, &ctx)?.returning_cols,
-        Statement::Merge(m) => bind::merge::bind_merge(binder, &m, &ctx)?.returning_cols,
-        _ => Vec::new(),
+        dml => crate::rules::analyze(&dml, binder, &ctx)?,
     };
     Ok(match stmt {
         Statement::Query(_) => Some(cols),
@@ -192,7 +178,7 @@ pub(crate) fn exec_statement(
     if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
         return Ok(r);
     }
-    if let Some(r) = crate::triggers::instead_of(stmt, txn, params, env, state)? {
+    if let Some(r) = crate::triggers::instead_of(stmt, binder, txn, params, env, state)? {
         return Ok(r);
     }
     Ok(match stmt {

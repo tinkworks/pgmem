@@ -9,7 +9,7 @@ use crate::eval::StatementState;
 use crate::plan::OutCol;
 use crate::policy_refs::{self, RuleBody, RuleRow};
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, Oid, Relation, RuleDef, TableDef};
+use pgmem_catalog::{Catalog, Oid, Relation, RuleDef, TableDef, TriggerTiming, ViewDef};
 use pgmem_ir as ir;
 use pgmem_ir::RuleEvent;
 use pgmem_storage::Txn;
@@ -487,21 +487,51 @@ pub(crate) fn column_dependents(cat: &Catalog, rel: Oid, slot: usize) -> Vec<Arc
 /// INSTEAD OF triggers for the command stands for the relation it reads.
 fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relation {
     while let Relation::View(v) = &rel {
-        let triggered = cat.table_triggers(v.oid).iter().any(|t| match event {
-            RuleEvent::Insert => t.insert,
-            RuleEvent::Update => t.update.is_some(),
-            _ => t.delete,
-        } && t.timing == pgmem_catalog::TriggerTiming::InsteadOf);
-        if triggered || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
+        if has_instead_trigger(cat, v, event) || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
             break;
         }
-        let ir::SetExpr::Select(s) = &v.query.body else { break };
-        let [ir::TableRef::Table { name, .. }] = s.from.as_slice() else { break };
-        let base = pgmem_types::context::with_search_path(&v.search_path, || cat.find_relation(name));
-        let Ok(Some(base)) = base else { break };
+        let Some(base) = relation_below(cat, v) else { break };
         rel = base;
     }
     rel
+}
+
+/// Whether `view` has an INSTEAD OF trigger for the command (`view_has_instead_trigger`, which does
+/// not ask whether it is enabled).
+fn has_instead_trigger(cat: &Catalog, view: &ViewDef, event: RuleEvent) -> bool {
+    cat.table_triggers(view.oid).iter().any(|t| {
+        t.timing == TriggerTiming::InsteadOf
+            && match event {
+                RuleEvent::Insert => t.insert,
+                RuleEvent::Update => t.update.is_some(),
+                RuleEvent::Delete => t.delete,
+                RuleEvent::Select => false,
+            }
+    })
+}
+
+/// The relation a view of a single one reads.
+fn relation_below(cat: &Catalog, view: &ViewDef) -> Option<Relation> {
+    let ir::SetExpr::Select(s) = &view.query.body else { return None };
+    let [ir::TableRef::Table { name, .. }] = s.from.as_slice() else { return None };
+    pgmem_types::context::with_search_path(&view.search_path, || cat.find_relation(name)).ok()?
+}
+
+/// The view that takes the rows of a command on `target` itself, through an INSTEAD OF trigger or an
+/// unconditional INSTEAD rule: `target`, or one below it that it is automatically updatable onto.
+fn self_written_view(cat: &Catalog, target: &ir::ObjectName, event: RuleEvent) -> Option<Arc<ViewDef>> {
+    let mut rel = cat.find_relation(target).ok()??;
+    while let Relation::View(v) = &rel {
+        let replaces = |r: &Arc<RuleDef>| r.event == event && r.instead && r.condition.is_none() && r.enabled != 'D';
+        if has_instead_trigger(cat, v, event) || cat.table_rules(v.oid).iter().any(replaces) {
+            return Some(Arc::clone(v));
+        }
+        if crate::views::not_updatable_reason(v).is_some() {
+            return None;
+        }
+        rel = relation_below(cat, v)?;
+    }
+    None
 }
 
 thread_local! {
@@ -518,14 +548,31 @@ pub(crate) fn ignoring<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Binds an INSERT, UPDATE or DELETE for its errors.
-fn analyze(stmt: &ir::Statement, b: &Binder, ctx: &Ctx) -> SqlResult<()> {
-    match stmt {
-        ir::Statement::Insert(i) => bind::bind_insert(b, i, ctx).map(drop),
-        ir::Statement::Update(u) => bind::bind_update(b, u, ctx).map(drop),
-        ir::Statement::Delete(d) => bind::bind_delete(b, d, ctx).map(drop),
-        _ => Ok(()),
-    }
+/// Binds an INSERT, UPDATE, DELETE or MERGE (without its WITH) that is not run from this: its
+/// RETURNING columns, none for another statement. A view that a trigger or rule makes writable need
+/// not be updatable on its own: it is analyzed as a table.
+pub(crate) fn analyze(stmt: &ir::Statement, b: &Binder, ctx: &Ctx) -> SqlResult<Vec<OutCol>> {
+    let (target, event) = match stmt {
+        ir::Statement::Insert(i) => (&i.table, RuleEvent::Insert),
+        ir::Statement::Update(u) => (&u.table, RuleEvent::Update),
+        ir::Statement::Delete(d) => (&d.table, RuleEvent::Delete),
+        ir::Statement::Merge(m) => return Ok(bind::merge::bind_merge(b, m, ctx)?.returning_cols),
+        _ => return Ok(Vec::new()),
+    };
+    let bind = |b: &Binder| {
+        Ok(match stmt {
+            ir::Statement::Insert(i) => bind::bind_insert(b, i, ctx)?.returning_cols,
+            ir::Statement::Update(u) => bind::bind_update(b, u, ctx)?.returning_cols,
+            ir::Statement::Delete(d) => bind::bind_delete(b, d, ctx)?.returning_cols,
+            _ => Vec::new(),
+        })
+    };
+    let Some(view) = self_written_view(b.catalog, target, event) else { return bind(b) };
+    let mut catalog = b.catalog.clone();
+    catalog.drop_view(&pgmem_catalog::QualName::new(&view.schema, &view.name));
+    let table = bind::merge_view::view_table(&view);
+    catalog.replace_table(&table.qualified(), table);
+    b.analyzing_in(&catalog, bind)
 }
 
 /// What the rules on the target of an INSERT, UPDATE, DELETE or MERGE do to it (`RewriteQuery`). None
@@ -593,18 +640,7 @@ pub(crate) fn apply(
         return Err(SqlError::feature_not_supported(format!("cannot perform {name} RETURNING on relation \"{}\"", rel.name()))
             .with_hint(format!("You need an unconditional ON {name} DO INSTEAD rule with a RETURNING clause.")));
     }
-    if let Relation::View(v) = &rel {
-        // A view a rule makes writable need not be updatable on its own: analyzed as a table.
-        let mut catalog = cat.clone();
-        catalog.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
-        let table = bind::merge_view::view_table(v);
-        catalog.replace_table(&table.qualified(), table);
-        let b = Binder::new(&catalog, &[]);
-        *b.params.borrow_mut() = binder.params.borrow().clone();
-        analyze(stmt, &b, ctx)?;
-    } else {
-        analyze(stmt, binder, ctx)?;
-    }
+    analyze(stmt, binder, ctx)?;
     Ok(Some(tag(match event {
         RuleEvent::Insert => "INSERT 0 0",
         RuleEvent::Update => "UPDATE 0",

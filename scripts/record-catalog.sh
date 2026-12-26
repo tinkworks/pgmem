@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type and pg_attribute from a
-# fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
+# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type, pg_attribute and pg_collation
+# from a fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
 #
 #   scripts/record-catalog.sh -h 127.0.0.1 -U postgres
+#
+# Initdb imports the collations of the machine it runs on: use the postgres:18 image, as CI does.
 #
 # Fields are separated by tabs, with newline, tab and backslash escaped as \n, \t and \\. A field
 # at its usual value is empty, and empty fields at the end of a line are left out. The readers
@@ -82,3 +84,6 @@ record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning;
     WHERE NOT EXISTS (SELECT FROM pg_type t WHERE t.oid IN (oprleft, oprright) AND t.oid >= 16384 AND typname NOT IN ('citext', 'hstore', '_hstore'))
   ORDER BY 1, 2, 3, 4, 5;
   ROLLBACK"
+# The collations initdb imports from libc and ICU. An ICU one's locale is its name without -x-icu.
+record pg_collation.tsv "
+  SELECT oid, collname, collcollate, collversion FROM pg_collation WHERE oid BETWEEN 12000 AND 16383 ORDER BY oid"

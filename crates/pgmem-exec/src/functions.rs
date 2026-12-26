@@ -1173,14 +1173,12 @@ fn unsupported(e: &SqlError, simplified: bool, catalog: &Catalog) -> bool {
 fn body_columns(s: &ir::Statement, params: &[Type], binder: &Binder) -> SqlResult<Option<Vec<Type>>> {
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
-    let returning = |cols: Vec<crate::plan::OutCol>| (!cols.is_empty()).then_some(cols);
     let columns = match s {
         _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, binder, &ctx)?,
         ir::Statement::Query(q) => Some(binder.bind_query(q, &ctx)?.columns),
-        ir::Statement::Insert(i) => returning(crate::bind::bind_insert(binder, i, &ctx)?.returning_cols),
-        ir::Statement::Update(u) => returning(crate::bind::bind_update(binder, u, &ctx)?.returning_cols),
-        ir::Statement::Delete(d) => returning(crate::bind::bind_delete(binder, d, &ctx)?.returning_cols),
-        ir::Statement::Merge(m) => returning(crate::bind::merge::bind_merge(binder, m, &ctx)?.returning_cols),
+        ir::Statement::Insert(_) | ir::Statement::Update(_) | ir::Statement::Delete(_) | ir::Statement::Merge(_) => {
+            Some(crate::rules::analyze(s, binder, &ctx)?).filter(|cols| !cols.is_empty())
+        }
         // Utility statements are not analyzed before they run.
         _ => None,
     };

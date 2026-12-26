@@ -3,6 +3,7 @@
 //! only: text still compares bytewise under it, and values that a nondeterministic one calls
 //! equal stay different. What the others do to comparison is in [`linguistic`].
 
+pub(crate) mod imported;
 mod linguistic;
 
 pub(crate) use crate::bind::ddl::DEFAULT_COLLATION;
@@ -21,9 +22,9 @@ use pgmem_types::{SqlError, SqlResult, Type, code};
 const UTF8: i32 = 6;
 
 /// The versions PostgreSQL 18 reports for collations of the libraries it was built with, which
-/// differ between machines.
-const ICU_VERSION: &str = "153.121";
-const LIBC_VERSION: &str = "2.39";
+/// differ between machines: those of the `postgres:18` image, as in [`imported`].
+const ICU_VERSION: &str = "153.128";
+const LIBC_VERSION: &str = "2.41";
 const BUILTIN_VERSION: &str = "1";
 
 /// The languages ICU has locale data for (`uloc_getAvailable`).
@@ -34,7 +35,7 @@ const ICU_LANGUAGES: &str = include_str!("icu_languages.tsv");
 // ---------------------------------------------------------------------------------------------
 
 fn builtin(name: &str) -> Option<Oid> {
-    COLLATIONS.iter().find(|(n, _)| *n == name).map(|(_, oid)| *oid)
+    COLLATIONS.iter().find(|(n, _)| *n == name).map(|(_, oid)| *oid).or_else(|| imported::find(name))
 }
 
 /// The collation a possibly qualified name finds through the search path.
@@ -55,6 +56,9 @@ pub(crate) fn lookup(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<Oid> {
 pub(crate) fn names(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
     if let Some((n, _)) = COLLATIONS.iter().find(|(_, o)| *o == oid) {
         return Some((PG_CATALOG.to_owned(), (*n).to_owned()));
+    }
+    if let Some(c) = imported::by_oid(oid) {
+        return Some((PG_CATALOG.to_owned(), c.name.to_owned()));
     }
     cat.collation_by_oid(oid).map(|c| (c.schema.clone(), c.name.clone()))
 }
@@ -87,9 +91,9 @@ pub(crate) fn canonicalize_name(name: &mut ir::ObjectName, cat: &Catalog) {
     }
 }
 
-/// A name PostgreSQL would have imported from the machine's libc or ICU locales (`en_US`,
-/// `en_US.utf8`, `de-AT-x-icu`), which pgmem does not list.
-fn imported(name: &ir::ObjectName) -> bool {
+/// A name PostgreSQL would have imported from the machine's libc locales had it more of them than
+/// the `postgres:18` image (`de_DE`, `de_DE.utf8`), which pgmem does not list.
+fn other_machine(name: &ir::ObjectName) -> bool {
     let base = name.base();
     let locale = base.split(['.', '@']).next().unwrap_or(base);
     let regional = |(lang, region): (&str, &str)| {
@@ -98,8 +102,7 @@ fn imported(name: &ir::ObjectName) -> bool {
             && region.len() == 2
             && region.bytes().all(|b| b.is_ascii_uppercase())
     };
-    name.schema().is_none_or(|s| s == PG_CATALOG)
-        && (base.ends_with("-x-icu") || base.starts_with("C.") || locale.split_once('_').is_some_and(regional))
+    name.schema().is_none_or(|s| s == PG_CATALOG) && (base.starts_with("C.") || locale.split_once('_').is_some_and(regional))
 }
 
 fn not_collatable(ty: &Type) -> SqlError {
@@ -112,7 +115,7 @@ pub(crate) fn check_expr(cat: &Catalog, ty: &Type, name: &ir::ObjectName) -> Sql
         return Err(not_collatable(ty));
     }
     match find(cat, name)? {
-        None if !imported(name) => Err(missing(name)),
+        None if !other_machine(name) => Err(missing(name)),
         _ => Ok(()),
     }
 }
@@ -322,7 +325,7 @@ fn required(value: Option<String>, name: &str) -> SqlResult<String> {
 
 /// Whether a libc locale can exist: which ones do depends on the machine PostgreSQL runs on.
 fn check_libc_locale(locale: &str) -> SqlResult<()> {
-    if matches!(locale, "C" | "POSIX") || imported(&ir::ObjectName(vec![locale.to_owned()])) {
+    if matches!(locale, "C" | "POSIX") || other_machine(&ir::ObjectName(vec![locale.to_owned()])) {
         return Ok(());
     }
     Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("could not create locale \"{locale}\": No such file or directory"))
@@ -333,14 +336,18 @@ fn check_libc_locale(locale: &str) -> SqlResult<()> {
 fn actual_version(provider: char, locale: Option<&str>) -> Option<String> {
     match provider {
         'b' => Some(BUILTIN_VERSION.to_owned()),
-        'i' => Some(ICU_VERSION.to_owned()),
+        'i' => {
+            // The locales with rules of their own have another version than the root's.
+            let listed = locale.and_then(|l| imported::by_oid(imported::find(&format!("{l}-x-icu"))?)?.version);
+            Some(listed.unwrap_or(ICU_VERSION).to_owned())
+        }
         'c' if !locale.is_some_and(|l| l == "C" || l == "POSIX" || l.starts_with("C.")) => Some(LIBC_VERSION.to_owned()),
         _ => None,
     }
 }
 
 fn version_of(c: &CollationDef) -> Option<String> {
-    actual_version(c.provider, c.collate.as_deref())
+    actual_version(c.provider, c.collate.as_deref().or(c.locale.as_deref()))
 }
 
 /// `pg_collation_actual_version`: NULL for a collation without one, an error when none exists.
@@ -350,7 +357,10 @@ pub(crate) fn actual_version_by_oid(cat: &Catalog, oid: Oid) -> SqlResult<Option
         (950 | 951 | DEFAULT_COLLATION, None) => Ok(None),
         (_, None) => match COLLATIONS.iter().find(|(_, o)| *o == oid) {
             Some((n, _)) => Ok(actual_version(if *n == "unicode" { 'i' } else { 'b' }, None)),
-            None => Err(SqlError::new(code::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
+            None => match imported::by_oid(oid) {
+                Some(c) => Ok(c.version.map(str::to_owned)),
+                None => Err(SqlError::new(code::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
+            },
         },
     }
 }
@@ -360,9 +370,17 @@ fn copied(cat: &Catalog, oid: Oid) -> SqlResult<CollationDef> {
     if let Some(c) = cat.collation_by_oid(oid) {
         return Ok(CollationDef { version: None, ..(**c).clone() });
     }
-    let (_, name) = names(cat, oid).unwrap_or_default();
     let mut def = blank();
     let text = |s: &str| Some(s.to_owned());
+    if let Some(c) = imported::by_oid(oid) {
+        if let Some(locale) = c.libc {
+            (def.encoding, def.collate, def.ctype) = (UTF8, text(locale), text(locale));
+        } else {
+            (def.provider, def.locale) = ('i', c.icu().map(str::to_owned));
+        }
+        return Ok(def);
+    }
+    let (_, name) = names(cat, oid).unwrap_or_default();
     match name.as_str() {
         "C" | "POSIX" => (def.collate, def.ctype) = (text(&name), text(&name)),
         "ucs_basic" => (def.provider, def.encoding, def.locale) = ('b', UTF8, text("C")),
@@ -555,6 +573,9 @@ pub(crate) fn drop_collations(
             other => other?,
         };
         match oid {
+            Some(oid) if imported::by_oid(oid).is_some() => {
+                return Err(SqlError::feature_not_supported(format!("dropping built-in collation \"{name}\" is not supported by pgmem")));
+            }
             Some(oid) if oid < FIRST_USER_OID => {
                 let shown = display(txn.catalog(), oid).unwrap_or_default();
                 return Err(SqlError::new(
