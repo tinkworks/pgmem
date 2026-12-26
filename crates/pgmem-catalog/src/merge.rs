@@ -22,7 +22,8 @@
 //!   view), except, outside of inheritance, for indexes;
 //! - an enum label, attribute or column one side renamed, dropped or gave another type, if an
 //!   expression of the other has its name and uses something built over its type ([`Lost`]). Every
-//!   other change of a domain, enum or composite type reaches its users, who hold its OID;
+//!   other change of a domain, enum or composite type reaches its users, who hold its OID. Nor may an
+//!   expression write a whole value of a type that has other attributes now;
 //! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
 //! - a merge in which a name is no longer unique in its namespace.
 //!
@@ -925,6 +926,9 @@ struct Gone {
 /// Labels, attributes or columns a type or row type no longer has under their name and with their type.
 struct Lost {
     names: Vec<String>,
+    /// The types whose whole values are written otherwise now, as there are other attributes: this one
+    /// and those over it.
+    reshaped: BTreeSet<String>,
     /// The type and what is built over it: an expression reaches the lost ones through these.
     through: Touched,
 }
@@ -933,41 +937,58 @@ impl Lost {
     fn between(base: &Catalog, side: &Catalog) -> Vec<Lost> {
         use super::TypeDefKind::{Composite, Enum};
         let mut out = Vec::new();
-        let mut add = |oid: Oid, name: Option<&str>, names: Vec<String>| {
-            if !names.is_empty() {
+        // `row_of`: the relation, for a row type.
+        let mut add = |oid: Oid, name: &str, row_of: bool, names: Vec<String>, reshaped: bool| {
+            if !names.is_empty() || reshaped {
                 let mut through = Touched::default();
                 through.oids.insert(oid);
-                through.names.extend(name.map(str::to_owned));
+                if !row_of {
+                    through.names.insert(name.to_owned());
+                }
                 through.built_over(base, BTreeSet::from([oid]));
-                out.push(Lost { names, through });
+                let mut types = BTreeSet::new();
+                if reshaped {
+                    types.clone_from(&through.names);
+                    types.insert(name.to_owned());
+                }
+                out.push(Lost { names, reshaped: types, through });
             }
         };
         for (b, _) in replaced(&base.types, &side.types) {
             let Some(now) = side.type_by_oid(b.oid) else { continue };
-            let names = match (&b.kind, &now.kind) {
+            let (names, reshaped) = match (&b.kind, &now.kind) {
                 (Enum { labels: had }, Enum { labels }) => {
                     let kept = |h: &pgmem_types::usertype::EnumLabel| labels.iter().any(|l| l.oid == h.oid && l.label == h.label);
-                    had.iter().filter(|h| !kept(h)).map(|h| h.label.clone()).collect()
+                    (had.iter().filter(|h| !kept(h)).map(|h| h.label.clone()).collect(), false)
                 }
                 (Composite { fields: had, .. }, Composite { fields, .. }) => {
                     let kept = |h: &pgmem_types::usertype::Field| fields.iter().any(|f| f.name == h.name && f.ty == h.ty);
-                    had.iter().filter(|h| !kept(h)).map(|h| h.name.clone()).collect()
+                    let types = |l: &[pgmem_types::usertype::Field]| l.iter().map(|f| f.ty.clone()).collect::<Vec<_>>();
+                    (had.iter().filter(|h| !kept(h)).map(|h| h.name.clone()).collect(), types(had) != types(fields))
                 }
                 _ => continue,
             };
-            add(b.oid, Some(&b.name), names);
+            add(b.oid, &b.name, false, names, reshaped);
         }
         // The relation itself is locked, unlike what stores its rows.
         for (b, _) in replaced(&base.tables, &side.tables) {
             let Some(now) = side.table_by_oid(b.oid) else { continue };
             let kept = |c: &super::ColumnDef| now.live_columns().any(|(_, n)| n.name == c.name && n.ty == c.ty);
             let names = b.live_columns().filter(|(_, c)| !kept(c)).map(|(_, c)| c.name.clone()).collect();
-            add(super::rowtype_oid(b.oid), None, names);
+            let types = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
+            add(super::rowtype_oid(b.oid), &b.name, true, names, types(b) != types(now));
         }
         out
     }
 
     fn breaks(&self, refs: &Refs) -> bool {
+        // A cast to the type, or to an array of it, or a default without one.
+        let written = |n: &String| [n.clone(), format!("_{n}")].iter().any(|n| refs.exprs.contains(&format!("name: {n:?}")));
+        if !self.reshaped.is_empty()
+            && (self.reshaped.iter().any(written) || self.through.oids.iter().any(|o| mentions(&refs.defaults, &o.to_string())))
+        {
+            return true;
+        }
         // `(x).*` has no names.
         let named = refs.exprs.contains("FieldStar") || self.names.iter().any(|n| mentions(&refs.exprs, n));
         named
@@ -984,6 +1005,8 @@ struct Refs {
     /// Those of `text` that hold expressions: all but the types of columns, attributes, arguments and
     /// results.
     exprs: String,
+    /// The types of the columns, arguments and domains with a default.
+    defaults: String,
     /// Owners, grants, memberships and settings: they name objects and roles.
     acl: String,
     /// Inheritance and partitioning.
@@ -1009,6 +1032,8 @@ struct Renames {
     /// By OID: the old name, the new one and that of the array type.
     types: Vec<(Oid, Renamed, Option<String>)>,
     collations: Vec<(Oid, Renamed)>,
+    /// The types it dropped, whose names others may have now.
+    dropped: BTreeMap<QualName, Oid>,
 }
 
 impl Renames {
@@ -1023,6 +1048,8 @@ impl Renames {
             if let Some(n) = side.types.values().find(|t| t.oid == b.oid) {
                 let names = (QualName::new(&b.schema, &b.name), QualName::new(&n.schema, &n.name));
                 out.types.push((b.oid, names, side.array_names.get(&b.oid).cloned()));
+            } else {
+                out.dropped.insert(QualName::new(&b.schema, &b.name), b.oid);
             }
         }
         for (b, now) in replaced(&base.collations, &side.collations) {
@@ -1035,6 +1062,24 @@ impl Renames {
 
     fn is_empty(&self) -> bool {
         self.types.is_empty() && self.collations.is_empty()
+    }
+
+    fn names(&self) -> impl Iterator<Item = &Renamed> {
+        self.types.iter().map(|(_, renamed, _)| renamed).chain(self.collations.iter().map(|(_, renamed)| renamed))
+    }
+
+    /// Whether the objects went to a schema of the base that `other` no longer has.
+    fn schema_is_gone(&self, base: &Catalog, other: &Catalog) -> bool {
+        self.names().any(|(_, new)| {
+            base.schemas.get(&new.schema).is_some_and(|b| other.schemas.get(&new.schema).is_none_or(|now| now.oid != b.oid))
+        })
+    }
+
+    /// Whether an old name is left in `refs`, of a side that has the new names, where it may be the text
+    /// of a `regtype` or `regcollation`: those are not followed.
+    fn in_text(&self, refs: &Refs) -> bool {
+        let reg = refs.text.contains("Reg(") || refs.exprs.contains("\"regtype\"") || refs.exprs.contains("\"regcollation\"");
+        reg && self.names().any(|(old, _)| mentions(&refs.exprs, &old.name))
     }
 
     /// `to` with the new names, or None if it has another object of such a name, or one of these
@@ -1053,8 +1098,12 @@ impl Renames {
             }
         }
         for (name, def) in moved {
-            if out.types.insert(name, def).is_some() {
-                return None;
+            if let Some(holder) = out.types.insert(name.clone(), def) {
+                if self.dropped.get(&name) != Some(&holder.oid) {
+                    return None;
+                }
+                // It goes with the merge. Until then it keeps its definition, under a key no type has.
+                out.types.insert(QualName::new("", &holder.oid.to_string()), holder);
             }
         }
         for (oid, (old, new)) in &self.collations {
@@ -1231,13 +1280,17 @@ macro_rules! note {
 impl Refs {
     fn between(base: &Catalog, side: &Catalog) -> Refs {
         // `text` gets `exprs` at the end.
-        let (mut text, mut exprs) = (String::new(), String::new());
+        let (mut text, mut exprs, mut defaults) = (String::new(), String::new(), String::new());
         let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (_, def) in changed(&base.tables, &side.tables) {
             schemas.insert(def.schema.clone());
             let mut t = anonymous(def);
             for c in &mut t.columns {
-                note!(text, std::mem::replace(&mut c.ty, Type::Unknown));
+                let ty = std::mem::replace(&mut c.ty, Type::Unknown);
+                if c.default.is_some() || c.generated.is_some() {
+                    note!(defaults, ty);
+                }
+                note!(text, ty);
             }
             note!(exprs, t);
             relations.extend(def.constraints.iter().filter_map(|c| match &c.kind {
@@ -1258,6 +1311,9 @@ impl Refs {
             schemas.insert(t.schema.clone());
             match &t.kind {
                 super::TypeDefKind::Domain { base, default, checks, .. } => {
+                    if default.is_some() {
+                        note!(defaults, base);
+                    }
                     note!(text, base);
                     note!(exprs, default, checks);
                 }
@@ -1267,10 +1323,13 @@ impl Refs {
         for (_, f) in changed(&base.functions, &side.functions) {
             schemas.insert(f.schema.clone());
             // Postgres records what a SQL-standard body uses, and nothing for a string.
-            let defaults: Vec<_> = f.args.iter().map(|a| &a.default).collect();
+            for a in f.args.iter().filter(|a| a.default.is_some()) {
+                note!(defaults, a.ty);
+            }
+            let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
             let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
             note!(text, args, f.ret);
-            note!(exprs, defaults, f.extensions, f.aggregate, f.sql_body);
+            note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
             note!(exprs, t.table, t.when, t.function, t.parent);
@@ -1309,7 +1368,7 @@ impl Refs {
         }
         text.push_str(&exprs);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs { text, exprs, defaults, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
@@ -1419,8 +1478,15 @@ impl Catalog {
         let renames = [Renames::between(base, cur), Renames::between(base, self)];
         if renames.iter().any(|r| !r.is_empty()) {
             let [theirs, ours] = &renames;
-            let (base, cur) = (theirs.applied(base)?, ours.applied(cur)?);
-            return theirs.applied(self)?.merge(&ours.applied(&base)?, &cur, is_current);
+            if theirs.schema_is_gone(base, self) || ours.schema_is_gone(base, cur) {
+                return None;
+            }
+            let (new_base, cur) = (ours.applied(&theirs.applied(base)?)?, ours.applied(cur)?);
+            let mine = theirs.applied(self)?;
+            if theirs.in_text(&Refs::between(&new_base, &mine)) || ours.in_text(&Refs::between(&new_base, &cur)) {
+                return None;
+            }
+            return mine.merge(&new_base, &cur, is_current);
         }
         self.merge(base, cur, is_current)
     }
@@ -1570,7 +1636,7 @@ impl Catalog {
             .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| differs(&b.kind, &t.kind)))
             .map(|(b, _)| b.oid)
             .collect();
-        let fields = |t: &TableDef| t.live_columns().map(|(slot, c)| (slot, c.ty.clone())).collect::<Vec<_>>();
+        let fields = |t: &TableDef| t.live_columns().map(|(slot, c)| (slot, c.ty.clone(), c.typmod)).collect::<Vec<_>>();
         changed.extend(
             replaced(&base.tables, &self.tables)
                 .filter(|(b, _)| self.table_by_oid(b.oid).is_some_and(|t| fields(t) != fields(b)))
@@ -1722,15 +1788,17 @@ fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) ->
     }
 }
 
-/// [`stored_values_break`] for values nobody has rewritten: an attribute with another name may be a new
-/// one in the place of one that was dropped.
+/// [`stored_values_break`] for values nobody has rewritten or checked: an attribute with another name may
+/// be a new one in the place of one that was dropped, and one with another type modifier may refuse them.
 fn new_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
     use super::TypeDefKind::Composite;
-    let renamed = match (before, now) {
-        (Composite { fields: had, .. }, Composite { fields, .. }) => !had.iter().map(|f| &f.name).eq(fields.iter().map(|f| &f.name)),
+    let other = match (before, now) {
+        (Composite { fields: had, .. }, Composite { fields, .. }) => {
+            !had.iter().map(|f| (&f.name, f.typmod)).eq(fields.iter().map(|f| (&f.name, f.typmod)))
+        }
         _ => false,
     };
-    renamed || stored_values_break(before, now)
+    other || stored_values_break(before, now)
 }
 
 #[cfg(test)]

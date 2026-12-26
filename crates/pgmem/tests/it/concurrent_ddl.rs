@@ -1075,7 +1075,8 @@ fn independent_changes_both_commit() {
 /// What the pairs of [`uses_of_a_changed_type_both_commit`] and the tests after it are about.
 const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b'); CREATE TYPE comp AS (a int, b int); CREATE SCHEMA sc; \
     CREATE COLLATION co FROM \"C\"; CREATE TABLE t (i int, j text); CREATE TABLE tc (x comp, e en, d dom); \
-    CREATE VIEW vw AS SELECT e AS y FROM tc";
+    CREATE VIEW vw AS SELECT e AS y FROM tc; CREATE TYPE old AS ENUM ('o'); CREATE TYPE cv AS (a varchar(10)); \
+    CREATE TABLE tv (v varchar(10)); CREATE TYPE outr AS (i comp)";
 
 /// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
 /// says. Both must commit.
@@ -1120,6 +1121,16 @@ fn uses_of_a_changed_type_both_commit() {
             "CREATE TABLE n (x en DEFAULT 'a'::en, y dom DEFAULT 1::dom)",
             "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)::text || x || pg_typeof(y) || y",
             "domaen1",
+        ),
+        // The new name was a dropped type's.
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (i int)", "SELECT 'a'::old", "a"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "ALTER TABLE t ADD COLUMN k int", "SELECT 'a'::old", "a"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x en)", "INSERT INTO n VALUES ('a') RETURNING pg_typeof(x)", "old"),
+        (
+            "CREATE SCHEMA s2; ALTER DOMAIN dom SET SCHEMA s2",
+            "CREATE TABLE n (x dom)",
+            "INSERT INTO n VALUES (1) RETURNING pg_typeof(x)",
+            "s2.dom",
         ),
         ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom)", "INSERT INTO n VALUES (2) RETURNING x", "2"),
         ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE VIEW n AS SELECT 1::dom AS x", "SELECT x FROM n", "1"),
@@ -1205,6 +1216,24 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')"),
         ("ALTER TABLE t RENAME COLUMN i TO k", "CREATE TABLE n (r t CHECK ((r).i > 0))"),
+        // So does a dropped type whose name another one got.
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x old)"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE VIEW n AS SELECT 1 AS one WHERE 'o'::old IS NOT NULL"),
+        ("ALTER TYPE cv ALTER ATTRIBUTE a TYPE varchar(3)", "CREATE TABLE n (x cv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
+        ("ALTER TABLE tv ALTER v TYPE varchar(3)", "CREATE TABLE n (x tv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
+        // A value written with the old number of attributes.
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT '{\"(1,2)\"}'::comp[] AS x"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT '(1,2)'::comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(ROW(1, 2))::outr AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT '(1,2)')"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT ROW(1, 'a')::t AS x"),
+        // The name is in a string.
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom')"),
+        // It is moved into a schema that is dropped.
+        ("ALTER DOMAIN dom SET SCHEMA sc", "DROP SCHEMA sc"),
+        ("ALTER COLLATION co SET SCHEMA sc", "DROP SCHEMA sc"),
         // The new name is taken.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom"),
         ("ALTER COLLATION co RENAME TO co2", "CREATE COLLATION co2 FROM \"C\"; CREATE VIEW n AS SELECT j COLLATE co2 AS x FROM t"),
