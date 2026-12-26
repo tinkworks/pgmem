@@ -85,7 +85,8 @@ pub(crate) fn listed_objects(cat: &Catalog, table: Oid, name: &str, going: &[Col
         let object = match t.node {
             Node::Column((table, slot)) => (table, i32::try_from(slot + 1).unwrap_or(0)),
             Node::Default((table, slot)) => (crate::catalog_views::attrdef_oid(table, slot + 1), 0),
-            Node::Sequence(oid) | Node::Index(oid) | Node::Policy(oid) | Node::Trigger(oid) | Node::ForeignKey { oid, .. } => (oid, 0),
+            Node::Sequence(oid) | Node::Index(oid) | Node::Policy(oid) | Node::Rule(oid) | Node::Trigger(oid) => (oid, 0),
+            Node::ForeignKey { oid, .. } => (oid, 0),
             Node::View(oid) | Node::MatView(oid) => (oid, 0),
         };
         if out.contains(&object) {
@@ -229,6 +230,7 @@ enum Node {
     View(Oid),
     MatView(Oid),
     Policy(Oid),
+    Rule(Oid),
     Trigger(Oid),
     ForeignKey {
         table: Oid,
@@ -293,6 +295,8 @@ impl Target {
                 let copy = cat.partition_of(table).is_some() && cat.table_constraint_inheritance(t.oid, con).count > 0;
                 !copy && !columns.iter().any(|c| gone((table, *c)))
             }),
+            // One on a view that goes too is part of it.
+            Node::Rule(oid) => cat.rule_by_oid(oid).is_some_and(|r| !found.iter().any(|t| t.node == Node::View(r.table))),
             Node::View(_) | Node::MatView(_) | Node::Policy(_) => true,
         }
     }
@@ -327,6 +331,7 @@ impl Node {
             | Node::View(oid)
             | Node::MatView(oid)
             | Node::Policy(oid)
+            | Node::Rule(oid)
             | Node::Trigger(oid)
             | Node::ForeignKey { oid, .. } => (oid, 0),
         }
@@ -347,6 +352,7 @@ impl Node {
             Node::View(_) | Node::MatView(_) => return self.view(cat),
             Node::Column((table, _)) | Node::Default((table, _)) | Node::ForeignKey { table, .. } => table,
             Node::Policy(oid) => cat.policies().find(|p| p.oid == oid)?.table,
+            Node::Rule(oid) => return cat.relation_by_oid(cat.rule_by_oid(oid)?.table).map(|r| QualName::new(r.schema(), r.name())),
             Node::Trigger(oid) => cat.triggers().find(|t| t.oid == oid)?.table,
             Node::Sequence(_) | Node::Index(_) => return None,
         };
@@ -361,6 +367,7 @@ impl Node {
             Node::Sequence(_) | Node::Index(_) => true,
             Node::View(_) | Node::MatView(_) => self.view(cat).is_some(),
             Node::Policy(oid) => cat.policies().any(|p| p.oid == oid),
+            Node::Rule(oid) => cat.rule_by_oid(oid).is_some(),
             Node::Trigger(oid) => cat.triggers().any(|t| t.oid == oid),
             Node::ForeignKey { table, oid } => foreign_key(cat, table, oid).is_some(),
         }
@@ -386,6 +393,7 @@ impl Node {
             Node::Policy(oid) => {
                 cat.policies().find(|p| p.oid == oid).map(|p| format!("policy {} on table {}", p.name, table(p.table))).unwrap_or_default()
             }
+            Node::Rule(oid) => cat.rule_by_oid(oid).map(|r| crate::rules::describe(cat, r)).unwrap_or_default(),
             Node::Trigger(oid) => {
                 cat.triggers().find(|t| t.oid == oid).map(|t| format!("trigger {} on table {}", t.name, table(t.table))).unwrap_or_default()
             }
@@ -405,6 +413,7 @@ impl Node {
                 .chain(crate::deps::dependent_views(cat, oid).iter().map(|v| Node::View(v.oid)))
                 .chain(crate::deps::dependent_matviews(cat, oid, None).into_iter().map(Node::MatView))
                 .chain(cat.policies_reading(oid).iter().map(|p| Node::Policy(p.oid)))
+                .chain(cat.rules_reading(oid).iter().map(|r| Node::Rule(r.oid)))
                 .collect(),
             Node::Index(oid) => {
                 // A foreign key on a partitioned table uses its partitions' indexes too.
@@ -419,8 +428,9 @@ impl Node {
                 .map(|v| Node::View(v.oid))
                 .chain(crate::deps::dependent_matviews(cat, oid, None).into_iter().map(Node::MatView))
                 .chain(cat.policies_reading(oid).iter().map(|p| Node::Policy(p.oid)))
+                .chain(cat.rules_reading(oid).iter().map(|r| Node::Rule(r.oid)))
                 .collect(),
-            Node::Default(_) | Node::Policy(_) | Node::Trigger(_) | Node::ForeignKey { .. } => Vec::new(),
+            Node::Default(_) | Node::Policy(_) | Node::Rule(_) | Node::Trigger(_) | Node::ForeignKey { .. } => Vec::new(),
         }
     }
 
@@ -449,6 +459,9 @@ impl Node {
             Node::Policy(oid) => {
                 txn.catalog_mut().drop_policy(oid);
             }
+            Node::Rule(oid) => {
+                txn.catalog_mut().drop_rule(oid);
+            }
             Node::Trigger(oid) => {
                 txn.catalog_mut().drop_trigger(oid);
             }
@@ -472,6 +485,7 @@ fn column_dependents(cat: &Catalog, table: &TableDef, slot: usize) -> Vec<Node> 
     out.extend(cat.owned_sequences(table).filter(|s| s.owned_by == owner).map(|s| Node::Sequence(s.oid)));
     out.extend(table.indexes.iter().filter(|i| crate::bind::ddl::index_uses(i, slot, name)).map(|i| Node::Index(i.oid)));
     out.extend(crate::rls::column_dependents(cat, table, name).iter().map(|p| Node::Policy(p.oid)));
+    out.extend(crate::rules::column_dependents(cat, table.oid, slot).iter().map(|r| Node::Rule(r.oid)));
     out.extend(crate::triggers::column_dependents(cat, table, name).iter().map(|t| Node::Trigger(t.oid)));
     out.extend(crate::deps::views_using_column(cat, table.oid, slot).iter().map(|v| Node::View(v.oid)));
     out.extend(crate::deps::dependent_matviews(cat, table.oid, Some(slot)).into_iter().map(Node::MatView));

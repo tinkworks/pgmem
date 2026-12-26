@@ -386,6 +386,20 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE [OR REPLACE] RULE name AS ON event TO table ...`.
+    CreateRule(Box<CreateRule>),
+    /// `ALTER RULE name ON table RENAME TO new_name`.
+    RenameRule {
+        name: String,
+        table: ObjectName,
+        new_name: String,
+    },
+    /// `DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
+    DropRule {
+        name: String,
+        table: ObjectName,
+        if_exists: bool,
+    },
     /// `CREATE POLICY name ON table ...`.
     CreatePolicy(Box<CreatePolicy>),
     /// `ALTER POLICY name ON table {RENAME TO new | [TO roles] [USING (...)] [WITH CHECK (...)]}`.
@@ -540,6 +554,8 @@ pub enum CommentTarget {
     Trigger(ObjectName),
     /// `POLICY name ON table`.
     Policy(ObjectName),
+    /// `RULE name ON table`.
+    Rule(ObjectName),
     /// `STATISTICS name`.
     Statistics,
     /// `CAST (source AS target)`; the comment's name is empty.
@@ -1862,6 +1878,28 @@ pub enum AggregateOption {
     Type(TypeName),
 }
 
+/// The command a rule is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleEvent {
+    Select,
+    Update,
+    Insert,
+    Delete,
+}
+
+/// `CREATE [OR REPLACE] RULE name AS ON event TO table [WHERE condition] DO [ALSO | INSTEAD] ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRule {
+    pub name: String,
+    pub or_replace: bool,
+    pub event: RuleEvent,
+    pub table: ObjectName,
+    pub condition: Option<Expr>,
+    pub instead: bool,
+    /// Queries, INSERT, UPDATE, DELETE and NOTIFY; empty for `NOTHING`.
+    pub actions: Vec<Statement>,
+}
+
 /// `CREATE EVENT TRIGGER`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateEventTrigger {
@@ -2005,6 +2043,12 @@ pub enum AlterTableAction {
     /// 'A' always.
     EnableTrigger {
         name: Option<String>,
+        mode: char,
+    },
+    /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} RULE name`; `mode` as in `EnableTrigger`
+    /// (`pg_rewrite.ev_enabled`).
+    EnableRule {
+        name: String,
         mode: char,
     },
     SetNotNull {
@@ -3026,6 +3070,10 @@ impl Statement {
             Statement::AlterType(at) => alter_type_walk_leaves_mut(at, f),
             Statement::AlterDomain(ad) => alter_domain_walk_leaves_mut(ad, f),
             Statement::CreateFunction(cf) => create_function_walk_leaves_mut(cf, f),
+            Statement::CreateRule(cr) => {
+                cr.condition.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+                cr.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+            }
             Statement::CreatePolicy(cp) => policy_exprs_walk_leaves_mut(&mut cp.using, &mut cp.with_check, f),
             Statement::AlterPolicy(ap) => policy_exprs_walk_leaves_mut(&mut ap.using, &mut ap.with_check, f),
             Statement::CreateStatistics(cs) => create_statistics_walk_leaves_mut(cs, f),

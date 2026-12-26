@@ -212,7 +212,7 @@ pub(super) struct Built {
     rtes: usize,
 }
 
-fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
+pub(super) fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
     match t {
         ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone())),
         ir::TableRef::Subquery { alias, .. } => out.push(alias.as_ref().map_or_else(|| "unnamed_subquery".to_owned(), |a| a.name.clone())),
@@ -261,7 +261,7 @@ impl Analyzer<'_> {
         if super::out_of_stack() {
             return self.values_query(&[]);
         }
-        // A data-modifying WITH query (only a function body has one).
+        // A data-modifying WITH query (only a function body or a rule has one).
         if let ir::SetExpr::Dml(stmt) = &q.body {
             return self.dml(stmt);
         }
@@ -739,7 +739,12 @@ impl Analyzer<'_> {
                 ir::SelectItem::Expr { expr, alias } => {
                     let n = self.expr(expr);
                     // Unknown-typed outputs resolve to text (`resolveTargetListUnknowns`).
-                    let n = if n.ty() == Type::Unknown && matches!(n, Node::Const { .. }) { coerce(n, &Type::Text, -1, false) } else { n };
+                    let keep = self.keep_unknown == Some(self.levels.len());
+                    let n = if !keep && n.ty() == Type::Unknown && matches!(n, Node::Const { .. }) {
+                        coerce(n, &Type::Text, -1, false)
+                    } else {
+                        n
+                    };
                     let resname = alias.clone().unwrap_or_else(|| crate::bind::output_name(expr));
                     out.push(Target { expr: n, resname });
                 }

@@ -386,6 +386,9 @@ pub(super) struct Analyzer<'a> {
     pub param_types: Vec<Type>,
     /// The SQL function whose body is printed: its parameters by name.
     pub arguments: Option<std::rc::Rc<crate::bind::BodyArguments>>,
+    /// The number of levels at which a select list keeps its untyped constants: that of the query of
+    /// an INSERT, which converts them.
+    pub keep_unknown: Option<usize>,
 }
 
 impl Analyzer<'_> {
@@ -705,6 +708,17 @@ impl Analyzer<'_> {
     fn sublink_test(&mut self, left: &ir::Expr, op: &str, query: &ir::Query, kind: SubLinkKind) -> Node {
         let l = self.expr(left);
         let q = self.subquery(query);
+        // `(a, b) IN (...)` compares column by column.
+        if let Node::Row(items) = l {
+            let column = |i: usize| q.columns.get(i).map_or(Type::Unknown, |c| c.ty.clone());
+            let compared = |(i, n): (usize, Node)| {
+                let (lt, _, _) = pg::resolve_binary(op, &n.ty(), &column(i));
+                implicit(n, &lt)
+            };
+            let test = Node::Row(items.into_iter().enumerate().map(compared).collect());
+            let op = if op == "!=" { "<>" } else { op }.to_owned();
+            return Node::SubLink { kind, test: Some(Box::new(test)), op, query: Box::new(q), ty: Type::Bool };
+        }
         let ct = q.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         let (lt, _, _) = pg::resolve_binary(op, &l.ty(), &ct);
         let op = if op == "!=" { "<>" } else { op };

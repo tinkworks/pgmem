@@ -12,6 +12,7 @@
 use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::plan::{self, Rel};
+use crate::policy_refs::RuleBody;
 use pgmem_catalog::{Catalog, ConstraintKind, FIRST_USER_OID, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
 use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
@@ -99,6 +100,13 @@ impl Stored for Statement {
     }
 }
 
+impl Stored for RuleBody {
+    fn strings(&mut self, f: Visit) {
+        self.condition.iter_mut().for_each(|e| e.strings(f));
+        self.actions.iter_mut().for_each(|a| a.strings(f));
+    }
+}
+
 /// Replaces the string constants of `stored` that are `wanted` with what `new_text` makes of
 /// them and the types the binder reads them as; `bind` binds `stored`, whose parameters have the
 /// types `params`, where it is used.
@@ -164,6 +172,11 @@ pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult
 /// [`store_reg_constants`] for a statement of a function body with these parameters.
 pub(crate) fn store_body_constants(catalog: &Catalog, s: &mut Statement, params: &[Type]) -> SqlResult<()> {
     store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s)).map(drop)
+}
+
+/// [`store_reg_constants`] for a rule on `table`.
+pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) -> SqlResult<Vec<Oid>> {
+    store_constants(catalog, body, &[], |b: &Binder, body: &RuleBody| crate::rules::bind_body(b, table, body))
 }
 
 fn store_constants<S: Stored>(
@@ -364,6 +377,21 @@ pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &st
         }
         if def != **p {
             txn.catalog_mut().put_policy(def);
+        }
+    }
+    let mut updated = catalog.clone();
+    for rule in catalog.rules() {
+        crate::rules::update(
+            &mut updated,
+            |r| r.oid == rule.oid,
+            |_, table, body, _| {
+                r.apply(body, |b, body| rule.in_context(|| crate::rules::bind_body(b, table, body)));
+            },
+        );
+    }
+    for rule in updated.rules() {
+        if catalog.rule_by_oid(rule.oid) != Some(rule) {
+            txn.catalog_mut().put_rule((**rule).clone());
         }
     }
     for s in catalog.statistics() {

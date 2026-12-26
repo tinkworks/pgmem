@@ -64,6 +64,7 @@ impl Quals {
             function_items: OnceCell::new(),
             param_types: params.types.to_vec(),
             arguments: None,
+            keep_unknown: None,
         };
         let planner = Planner { catalog, values: params.values };
         let clause = planner.canonical(planner.clause(analyzer.boolean(selection), false)?);

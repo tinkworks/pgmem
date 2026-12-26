@@ -90,6 +90,20 @@ fn address_function(name: &str) -> SqlResult<Option<Resolved>> {
     resolved(f, vec![Type::Oid, Type::Oid, Type::Int4], ret)
 }
 
+/// `pg_get_ruledef` / `pg_get_viewdef`.
+fn query_text_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
+    let n = args.len();
+    if !matches!(n, 1 | 2) {
+        return Ok(None);
+    }
+    let by_name = args[0] == Type::Unknown || args[0].is_string();
+    let (f, first) = match name {
+        "pg_get_ruledef" => (strict("pg_get_ruledef", ruledef_fn), Type::Oid),
+        _ => (strict("pg_get_viewdef", viewdef_fn), if by_name { Type::Text } else { Type::Oid }),
+    };
+    resolved(f, [first, Type::Bool][..n].to_vec(), Type::Text)
+}
+
 /// `pg_get_function_*` / `pg_get_functiondef` / `pg_get_triggerdef`.
 fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Oid, Text};
@@ -570,6 +584,12 @@ fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relati
     }
 }
 
+fn ruledef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::catalog_views::ruledef(ctx.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
+}
+
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let catalog = ctx.txn.catalog();
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
@@ -874,10 +894,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("pg_get_constraintdef", constraintdef_fn), [Oid, Bool][..n].to_vec(), Text)
         }
         "pg_get_indexdef" if n == 1 || n == 3 => resolved(strict("pg_get_indexdef", indexdef_fn), [Oid, Int4, Bool][..n].to_vec(), Text),
-        "pg_get_viewdef" if n == 1 || n == 2 => {
-            let first = if args[0] == Type::Unknown || args[0].is_string() { Text } else { Oid };
-            resolved(strict("pg_get_viewdef", viewdef_fn), [first, Bool][..n].to_vec(), Text)
-        }
+        "pg_get_ruledef" | "pg_get_viewdef" => query_text_function(name, args),
         // pgmem stores the deparsed expression as the node tree, so printing it is the identity.
         "pg_get_expr" if n == 2 || n == 3 => {
             resolved(strict("pg_get_expr", |a, _| Ok(a[0].clone())), [Text, Oid, Bool][..n].to_vec(), Text)

@@ -1,4 +1,4 @@
-//! INSERT, UPDATE, DELETE and MERGE in SQL-standard function bodies: their analysis, and
+//! INSERT, UPDATE, DELETE and MERGE in SQL-standard function bodies and rules: their analysis, and
 //! ruleutils' `get_insert_query_def` and its siblings.
 
 use super::node::{Analyzer, Level, Node, ScopeCol, coerce};
@@ -213,8 +213,9 @@ impl Analyzer<'_> {
                 (columns, source)
             }
             ir::InsertSource::Query(q) => {
-                let mut query = self.query(q, true);
-                keep_untyped(&mut query, &q.body);
+                let outer = self.keep_unknown.replace(self.levels.len() + 1);
+                let query = self.query(q, true);
+                self.keep_unknown = outer;
                 (insert_columns(&i.columns, &t.cols, query.columns.len()), Source::Query(Box::new(query)))
             }
         };
@@ -336,21 +337,6 @@ struct Written<'a> {
     cols: Vec<ScopeCol>,
     qualifier: String,
     refname: String,
-}
-
-/// The SELECT of an INSERT keeps its untyped literals so: the INSERT converts them.
-fn keep_untyped(query: &mut Query, body: &ir::SetExpr) {
-    let (Body::Select(s), ir::SetExpr::Select(from)) = (&mut query.body, body) else { return };
-    if from.projection.iter().any(|p| !matches!(p, ir::SelectItem::Expr { .. })) {
-        return;
-    }
-    for (t, item) in s.targets.iter_mut().zip(&from.projection) {
-        if let ir::SelectItem::Expr { expr: ir::Expr::Literal(ir::Literal::String(_) | ir::Literal::Null), .. } = item
-            && let Node::Const { ty, .. } = &mut t.expr
-        {
-            *ty = Type::Unknown;
-        }
-    }
 }
 
 impl Printer<'_> {

@@ -322,6 +322,8 @@ pub struct Session {
     /// The data of a COPY FROM STDIN being finished (`copy_from`), or the client's CopyFail
     /// message.
     copy_data: Option<Result<Vec<u8>, String>>,
+    /// The input of the COPY FROM whose INSERT is running, for its errors' context.
+    copy_rows: Option<crate::copy_rows::CopyRows>,
     /// Notices raised by a statement that then failed, for the protocol to send before the
     /// error (Postgres sends NoticeResponse as they happen).
     pending_notices: Vec<Notice>,
@@ -415,6 +417,7 @@ impl Session {
             pending_checks: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
+            copy_rows: None,
             pending_notices: Vec::new(),
             can_wait: true,
             query_text: String::new(),
@@ -1004,6 +1007,7 @@ impl Session {
         // returns inside the inner function, e.g. CREATE SCHEMA elements), its notices are
         // delivered before the error.
         let state = StatementState::default();
+        state.copy_rows.borrow_mut().clone_from(&self.copy_rows);
         let result = self.run_in_txn_once_state(stmt, param_types, params, &state);
         if result.is_err() {
             self.pending_notices.extend(state.notices.take());
@@ -1863,6 +1867,9 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
         Statement::CreateCollation(_) => "CREATE COLLATION",
         Statement::AlterCollation { .. } => "ALTER COLLATION",
         Statement::DropCollation { .. } => "DROP COLLATION",
+        Statement::CreateRule(_) => "CREATE RULE",
+        Statement::RenameRule { .. } => "ALTER RULE",
+        Statement::DropRule { .. } => "DROP RULE",
         Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
         Statement::AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
         Statement::DropEventTrigger { .. } => "DROP EVENT TRIGGER",

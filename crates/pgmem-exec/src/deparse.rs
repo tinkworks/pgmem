@@ -20,6 +20,7 @@ pub(crate) mod plan_filter;
 mod print;
 mod query;
 mod refute;
+mod rule;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +35,7 @@ use print::{FunctionNames, Printer, expr_text, looks_like_function};
 use query::Query;
 
 pub use pg::{format_type, quote_ident};
+pub use rule::{deparse_rule, deparse_rule_parts};
 
 thread_local! {
     /// Whether the deparse running on this thread stopped short for lack of stack.
@@ -91,6 +93,7 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
         function_items: OnceCell::new(),
         param_types: Vec::new(),
         arguments: None,
+        keep_unknown: None,
     }
 }
 
@@ -149,6 +152,7 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
             function_items: OnceCell::new(),
             param_types: Vec::new(),
             arguments: None,
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
@@ -230,6 +234,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             function_items: OnceCell::new(),
             param_types: Vec::new(),
             arguments: None,
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         let mut p = Printer::new(true, catalog, None);
@@ -445,6 +450,7 @@ fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &
             function_items: OnceCell::new(),
             param_types: Vec::new(),
             arguments: None,
+            keep_unknown: None,
         };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
@@ -471,6 +477,7 @@ pub fn deparse_sql_body(catalog: &Catalog, function: &FunctionDef, body: &SqlBod
             function_items: OnceCell::new(),
             param_types,
             arguments: Some(std::rc::Rc::clone(&arguments)),
+            keep_unknown: None,
         };
         let names = FunctionNames { name: &function.name, arguments: names };
         let mut p = Printer::for_body(catalog, &body.search_path, names, !body.is_return);

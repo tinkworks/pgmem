@@ -155,6 +155,7 @@ fn comment_target(
             })?;
             (crate::rls::POLICY_CLASS_OID, p.oid, 0)
         }
+        T::Rule(table) => (crate::catalog_views::REWRITE_CLASS_OID, crate::rules::lookup(catalog, name.base(), table)?, 0),
         T::Statistics => {
             let st = crate::statistics::lookup(catalog, name)?.ok_or_else(|| crate::statistics::missing(name))?;
             (crate::statistics::STATISTIC_EXT_CLASS_OID, st.oid, 0)
@@ -279,6 +280,9 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateEventTrigger(ct) => crate::event_triggers::create_event_trigger(ct, txn, env),
         Statement::AlterEventTrigger { name, action } => crate::event_triggers::alter_event_trigger(name, action, txn, env),
         Statement::DropEventTrigger { names, if_exists } => crate::event_triggers::drop_event_triggers(names, *if_exists, txn),
+        Statement::CreateRule(cr) => crate::rules::create_rule(cr, txn),
+        Statement::RenameRule { name, table, new_name } => crate::rules::rename_rule(name, table, new_name, txn),
+        Statement::DropRule { name, table, if_exists } => crate::rules::drop_rule(name, table, *if_exists, txn),
         Statement::CreateTrigger(ct) => crate::triggers::create_trigger(ct, txn),
         Statement::RenameTrigger { name, table, new_name } => crate::triggers::rename_trigger(name, table, new_name, txn),
         Statement::DropTrigger { name, table, if_exists, .. } => crate::triggers::drop_trigger(name, table, *if_exists, txn),
@@ -362,6 +366,10 @@ pub(crate) fn alter_table_action(
         crate::triggers::set_enabled(&table, name.as_deref(), *mode, recurse, txn)?;
         return Ok(current.clone());
     }
+    if let ir::AlterTableAction::EnableRule { name, mode } = action {
+        crate::rules::set_enabled(&table, name, *mode, txn)?;
+        return Ok(current.clone());
+    }
     // Generated columns reading a dropped column go with it. `column_drop` has refused the drop or
     // dropped the other dependents.
     if let ir::AlterTableAction::DropColumn { name, .. } = action {
@@ -419,12 +427,14 @@ pub(crate) fn alter_table_action(
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
+                crate::rules::rename_column(txn.catalog_mut(), table.oid, old, new);
                 crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
             let checks = queue_checks(txn, &table, &def, validate, &snapshot, env, state)?;
             if let Some(old) = &rename_from {
                 rename_table_refs(txn.catalog_mut(), old, &def.name);
                 crate::rls::rename_relation(txn.catalog_mut(), def.oid, &def.name);
+                crate::rules::rename_relation(txn.catalog_mut(), def.oid, &def.name);
             }
             let new_name = def.qualified();
             if let Some(key) = txn.catalog().partition_key(def.oid).cloned() {
@@ -598,7 +608,11 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
             match crate::deps::views_using_column(txn.catalog(), table.oid, slot).first() {
                 Some(v) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
                     .with_detail(format!("rule _RETURN on view {} depends on column \"{column}\"", v.name))),
-                None => Ok(()),
+                None => match crate::rules::column_dependents(txn.catalog(), table.oid, slot).first() {
+                    Some(r) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
+                        .with_detail(format!("{} depends on column \"{column}\"", crate::rules::describe(txn.catalog(), r)))),
+                    None => Ok(()),
+                },
             }
         }
         _ => Ok(()),
@@ -1550,6 +1564,10 @@ pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_view
         }
         crate::rls::POLICY_CLASS_OID => table(cat.policy_by_oid(u.oid)?.table),
         crate::statistics::STATISTIC_EXT_CLASS_OID => cat.statistics_by_oid(u.oid).map(|s| QualName::new(&s.schema, &s.name)),
+        views::REWRITE_CLASS_OID => {
+            let on = cat.rule_by_oid(u.oid)?.table;
+            cat.relation_by_oid(on).map(|r| QualName::new(r.schema(), r.name()))
+        }
         views::PROC_CLASS_OID => cat.function_by_oid(u.oid).map(|f| QualName::new(&f.schema, &f.name)),
         _ => None,
     }

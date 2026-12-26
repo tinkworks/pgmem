@@ -353,7 +353,7 @@ impl<'a> Printer<'a> {
             Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
                 if *implicit && !showimplicit {
-                    self.expr(arg, false);
+                    self.paren(arg, false, n, true);
                 } else {
                     self.coercion(arg, ty, *typmod, n);
                 }
@@ -626,8 +626,15 @@ impl<'a> Printer<'a> {
 
     fn sublink(&mut self, kind: SubLinkKind, test: Option<&Node>, op: &str, query: &Query) {
         self.push(if kind == SubLinkKind::Array { "ARRAY(" } else { "(" });
-        if let Some(t) = test {
-            self.expr(t, true);
+        match test {
+            // `(a, b) IN (...)`: not a ROW constructor.
+            Some(Node::Row(items)) => {
+                self.push("(");
+                self.list(items, true);
+                self.push(")");
+            }
+            Some(t) => self.expr(t, true),
+            None => {}
         }
         let need_paren = match kind {
             SubLinkKind::Exists => {
@@ -852,6 +859,10 @@ impl<'a> Printer<'a> {
         (self.indent, self.varprefix) = saved;
     }
 
+    pub(super) fn shift(&mut self, by: i32) {
+        self.indent += by;
+    }
+
     /// `get_values_def`.
     pub(super) fn values(&mut self, rows: &[Vec<Node>]) {
         self.push("VALUES ");
@@ -991,6 +1002,7 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `get_from_clause`, starting with ` FROM ` or ` USING `.
     pub(super) fn print_from_clause(&mut self, prefix: &str, from: &[FromItem]) {
         for (i, item) in from.iter().enumerate() {
             if i == 0 {
