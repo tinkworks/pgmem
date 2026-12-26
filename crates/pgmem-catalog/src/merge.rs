@@ -1,15 +1,35 @@
-//! Merging a transaction's DDL into a catalog other transactions changed since it started.
+//! Merging a transaction's DDL into a catalog other transactions changed since it was copied.
 //!
-//! A transaction works on a copy of the committed catalog. When another transaction commits
-//! DDL first, the committer's copy ("ours") is stale against the current catalog ("theirs").
-//! Replaying ours onto theirs is a guess that nothing ours read, wrote or referred to changed,
-//! and the catalog does not record what a transaction read. So the guess is made only when
-//! theirs cannot have changed anything ours knew: every difference between theirs and the base
-//! is a **new object that refers to nothing outside itself**, and everything else is `40001`,
-//! as before any merge existed. Failing too often costs a test a retry; committing a catalog or
-//! rows no serial order could produce is worse.
+//! A transaction works on a copy of the committed catalog ("ours"). When another transaction
+//! commits DDL, that copy is stale against the current catalog ("theirs"), and ours' changes
+//! are replayed onto theirs: every object is taken from the side that changed it.
 //!
-//! What theirs may have added, and nothing else (every other field must be equal to the base):
+//! At READ COMMITTED this happens before every statement (`Txn::begin_statement`) and once more
+//! at COMMIT, so what a statement reads is as new as in PostgreSQL, whose catalog reads always see
+//! the latest commit. What may change between a statement and the next replay is what PostgreSQL's
+//! locks let change, provided ours holds the relation locks PostgreSQL takes. Where pgmem takes no
+//! such lock (functions, types, schemas and roles that new objects refer to), the replay itself
+//! refuses, with `40001`:
+//!
+//! - an object both sides changed, except added indexes of one table and a comment (ours is the
+//!   later one);
+//! - an object one side dropped or renamed that a change of the other mentions, by OID or by name
+//!   as a word (stored expressions name what they use). Relation references that are stored as
+//!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
+//!   name, its columns' names and a function's untracked body are not mentions;
+//! - a table or type one side changed that the other's changes refer to (a row type column, an
+//!   inheritance child, a view), except for added enum labels and, outside of inheritance, indexes;
+//! - a merge in which a name is no longer unique in its namespace.
+//!
+//! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot, so nothing
+//! tells whether something they read changed. Theirs is then merged (`strict`) only when it cannot
+//! have: every commit since the base only added **objects that refer to nothing outside
+//! themselves** ([`Catalog::only_adds_closed_objects`]), and everything else is `40001`. Failing
+//! too often costs a test a retry; committing a catalog or rows no serial order could produce is
+//! worse.
+//!
+//! What theirs may have added in the strict case, and nothing else (every other field must be equal
+//! to the base):
 //!
 //! - tables, with their indexes and constraints, in an existing schema or the session's own
 //!   `pg_temp_N` schema (which may be new), and their array type names and owners;
@@ -21,7 +41,8 @@
 //! unless ours changed the grants on the session's database while theirs changed its owner, who is
 //! their grantor. When the owners are all that one side changed, whichever it is, the other side's
 //! changes are kept whatever they are (drops, role members, ...), unless they removed, renamed or
-//! replaced a role that became an owner ([`merge_database_owners`]).
+//! replaced a role that became an owner ([`merge_database_owners`]). (A REPEATABLE READ or
+//! SERIALIZABLE transaction gets no further than the commits since its snapshot: see above.)
 //!
 //! An added table qualifies only if it is closed: every column type is a built-in type (no enum,
 //! domain, composite or row type, `reg*`, extension type, or array or range of those); defaults,
@@ -32,17 +53,12 @@
 //! an inheritance child or a materialized view and has no non-default operator class, collation
 //! or storage reference. Added sequences must not be owned by an existing table.
 //!
-//! Any other merge also requires that neither side dropped anything (but a database's owner), no object was changed by
-//! both, ours did not change role members or default privileges (they decide how theirs' new
-//! objects would have been created), and that after the merge every name is still unique in its
-//! namespace (relations with indexes, types with row and array types, functions by signature,
-//! statistics, casts, triggers and policies). Grants merge per (object, grantee, grantor).
-//!
 //! The kinds and fields are named exhaustively: [`Catalog`] is destructured below without a
 //! `..`, `Type` and `Expr` are matched without a wildcard, so a new catalog field, type or
 //! expression does not compile until someone decides whether it may be merged.
 
-use super::{BTreeMap, Catalog, Grant, GrantObject, IndexDef, QualName, SequenceDef, TableDef};
+use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
+use crate::names::{not_in, unlike};
 use pgmem_ir::{Expr, FunctionCall, Literal, TypeName};
 use pgmem_types::Type;
 use std::collections::{BTreeSet, HashSet};
@@ -70,40 +86,113 @@ plain_same!(
     super::ExtensionDef,
     super::ExtMember,
     String,
-    super::Oid,
+    Oid,
     Vec<String>,
     (bool, bool)
 );
 
-/// Replays `ours`' changes against `base` onto `out` (a copy of the current catalog).
-/// False if the two sides conflict: either dropped a key, both changed one, or both took a
-/// new key.
+/// The keys of either map, each once.
+fn keys<'a, K: Ord, V>(a: &'a BTreeMap<K, V>, b: &'a BTreeMap<K, V>) -> BTreeSet<&'a K> {
+    a.keys().chain(b.keys()).collect()
+}
+
+fn same<V: Same>(a: Option<&V>, b: Option<&V>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Replays `ours`' changes against `base` onto `out` (a copy of the current catalog's map): an
+/// entry one side added, changed or removed is taken. `both` merges one that both changed
+/// differently, given the base's, ours and theirs. False if it cannot.
 fn map<K: Ord + Clone, V: Same + Clone>(
     base: &BTreeMap<K, V>,
     ours: &BTreeMap<K, V>,
-    cur: &BTreeMap<K, V>,
     out: &mut BTreeMap<K, V>,
+    both: impl Fn(Option<&V>, &V, &V) -> Option<V>,
 ) -> bool {
-    if base.keys().any(|k| !ours.contains_key(k) || !cur.contains_key(k)) {
-        return false;
+    for k in keys(base, ours) {
+        let (b, o, c) = (base.get(k), ours.get(k), out.get(k));
+        if same(o, b) || same(o, c) {
+            continue;
+        }
+        let merged = if same(c, b) {
+            o.cloned()
+        } else {
+            let (Some(o), Some(c)) = (o, c) else { return false };
+            let Some(merged) = both(b, o, c) else { return false };
+            Some(merged)
+        };
+        match merged {
+            Some(v) => out.insert(k.clone(), v),
+            None => out.remove(k),
+        };
     }
-    for (k, o) in ours {
-        match base.get(k) {
-            Some(b) if b.same(o) => {}
-            Some(b) => {
-                if !cur.get(k).is_some_and(|c| c.same(b)) {
-                    return false;
-                }
-                out.insert(k.clone(), o.clone());
-            }
-            None => {
-                if cur.contains_key(k) {
-                    return false;
-                }
-                out.insert(k.clone(), o.clone());
-            }
+    true
+}
+
+fn never<V>(_: Option<&V>, _: &V, _: &V) -> Option<V> {
+    None
+}
+
+/// Two transactions may create indexes on one table at a time (SHARE does not conflict with
+/// itself). Every other change of a table conflicts with itself in Postgres' lock table.
+fn both_indexed(base: Option<&Arc<TableDef>>, ours: &Arc<TableDef>, theirs: &Arc<TableDef>) -> Option<Arc<TableDef>> {
+    let base = base?;
+    let only_added = |side: &TableDef| only_indexes_differ(base, side) && base.indexes.iter().all(|i| side.indexes.contains(i));
+    if !only_added(ours) || !only_added(theirs) {
+        return None;
+    }
+    let mut merged = (**theirs).clone();
+    merged.indexes.extend(ours.indexes.iter().filter(|i| !base.indexes.contains(i)).cloned());
+    Some(Arc::new(merged))
+}
+
+/// Whether the columns of `old` are in `new` with their names and types.
+fn keeps_columns(old: &TableDef, new: &TableDef) -> bool {
+    let shape = |c: &super::ColumnDef| (c.name.clone(), c.ty.clone(), c.typmod, c.dropped, c.collation);
+    old.columns.len() <= new.columns.len() && old.columns.iter().zip(&new.columns).all(|(a, b)| shape(a) == shape(b))
+}
+
+fn only_indexes_differ(a: &TableDef, b: &TableDef) -> bool {
+    let mut b = b.clone();
+    b.indexes.clone_from(&a.indexes);
+    *a == b
+}
+
+/// Merges a list per key: an entry one side added, changed or removed is taken, one both sides
+/// changed differently is a conflict.
+fn list<T: PartialEq + Clone>(base: &[T], ours: &[T], out: &mut Vec<T>, same_key: impl Fn(&T, &T) -> bool) -> bool {
+    if base == ours {
+        return true;
+    }
+    if base == out.as_slice() {
+        *out = ours.to_vec();
+        return true;
+    }
+    let cur = std::mem::take(out);
+    let mut keys: Vec<&T> = Vec::new();
+    for e in cur.iter().chain(ours).chain(base) {
+        if !keys.iter().any(|k| same_key(k, e)) {
+            keys.push(e);
         }
     }
+    let mut merged = Vec::new();
+    for k in keys {
+        let get = |l: &[T]| l.iter().find(|e| same_key(e, k)).cloned();
+        let (b, o, c) = (get(base), get(ours), get(&cur));
+        let pick = if o == b || o == c {
+            c
+        } else if c == b {
+            o
+        } else {
+            return false;
+        };
+        merged.extend(pick);
+    }
+    *out = merged;
     true
 }
 
@@ -135,39 +224,13 @@ fn same_key(a: &Grant, b: &Grant) -> bool {
     a.object == b.object && a.grantee == b.grantee && a.grantor == b.grantor
 }
 
-/// Grants merged per (object, grantee, grantor): an entry one side added, changed or removed
-/// is taken, one both sides changed differently is a conflict.
-fn grants(base: &[Grant], ours: &[Grant], cur: &[Grant], out: &mut Vec<Grant>) -> bool {
-    let mut keys: Vec<&Grant> = Vec::new();
-    for g in base.iter().chain(ours).chain(cur) {
-        if !keys.iter().any(|k| same_key(k, g)) {
-            keys.push(g);
-        }
-    }
-    let mut merged = Vec::new();
-    for k in keys {
-        let get = |l: &[Grant]| l.iter().find(|g| same_key(g, k)).cloned();
-        let (b, o, c) = (get(base), get(ours), get(cur));
-        let pick = if o == b {
-            c
-        } else if c == b || c == o {
-            o
-        } else {
-            return false;
-        };
-        merged.extend(pick);
-    }
-    *out = merged;
-    true
-}
-
 /// `Some(added keys)` if `cur` has every key of `base` unchanged and possibly more; `None` if it
 /// dropped or changed one.
 fn added_only<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> Option<Vec<K>> {
-    if base.iter().any(|(k, b)| !cur.get(k).is_some_and(|c| c.same(b))) {
+    if unlike(base, cur, Same::same).next().is_some() {
         return None;
     }
-    Some(cur.keys().filter(|k| !base.contains_key(*k)).cloned().collect())
+    Some(unlike(cur, base, Same::same).map(|(k, _)| k.clone()).collect())
 }
 
 fn unchanged<K: Ord + Clone, V: Same>(base: &BTreeMap<K, V>, cur: &BTreeMap<K, V>) -> bool {
@@ -262,7 +325,6 @@ impl Closed<'_> {
 
     fn call(&self, c: &FunctionCall) -> bool {
         let [name] = c.name.0.as_slice() else { return false };
-        let name = name.to_lowercase();
         if self.functions.contains(name.as_str())
             || c.filter.is_some()
             || c.over.is_some()
@@ -391,6 +453,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         grants: b_grants,
         default_privileges: b_default_privileges,
         inheritance: b_inheritance,
+        names_in_flight: _,
         next_oid: _,
     } = base;
     let Catalog {
@@ -424,6 +487,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         grants: c_grants,
         default_privileges: c_default_privileges,
         inheritance: c_inheritance,
+        names_in_flight: _,
         next_oid: _,
     } = cur;
 
@@ -494,8 +558,8 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     let array_names_ok = added_only(b_array_names, c_array_names)
         .is_some_and(|added| added.iter().all(|o| new_tables.iter().any(|k| c_tables[k].oid == *o)));
     // Grants: none removed or changed, new ones only on added tables and sequences.
-    let grants_ok = b_grants.iter().all(|g| c_grants.contains(g))
-        && c_grants.iter().filter(|g| !b_grants.contains(g)).all(|g| match &g.object {
+    let grants_ok = not_in(b_grants, c_grants).is_empty()
+        && not_in(c_grants, b_grants).into_iter().all(|g| match &g.object {
             GrantObject::Relation(o) | GrantObject::Column(o, _) => new_oids.contains(o),
             GrantObject::Schema(_)
             | GrantObject::Function(_)
@@ -543,219 +607,529 @@ fn merge_database_owners(base: &Catalog, owners: &Catalog, rest: &Catalog, is_cu
     database_owners(&base.database_owners, &owners.database_owners, &rest.database_owners, &mut out.database_owners).then_some(out)
 }
 
+/// What one side's changes took away or altered under objects the other side may refer to.
+#[derive(Default)]
+struct Gone {
+    /// Dropped objects.
+    oids: BTreeSet<Oid>,
+    /// Old names of dropped and renamed objects.
+    names: BTreeSet<String>,
+    /// Old names of dropped, renamed and moved relations.
+    relations: BTreeSet<QualName>,
+    schemas: BTreeSet<String>,
+    /// Tables, views and types with another definition (columns, constraints, fields).
+    changed: BTreeSet<Oid>,
+    changed_relations: BTreeSet<QualName>,
+    /// Those of `changed` that dropped, renamed or retyped a column.
+    reshaped: BTreeSet<Oid>,
+    /// Tables with other indexes.
+    indexed: BTreeSet<Oid>,
+}
+
+/// What one side's new and changed objects refer to, as text to look for OIDs and names in.
+#[derive(Default)]
+struct Refs {
+    /// Definitions, without the objects' own names.
+    text: String,
+    /// Owners, grants, memberships and settings: they name objects and roles.
+    acl: String,
+    /// Inheritance and partitioning.
+    parents: String,
+    /// Relations referred to by a stored name.
+    relations: BTreeSet<QualName>,
+    /// Schemas that new objects are in.
+    schemas: BTreeSet<String>,
+    /// Relations and functions that rules use. New constraints, columns and column settings of
+    /// theirs do not break a rule.
+    rule_uses: BTreeSet<Oid>,
+}
+
+/// Whether `text` (`{:?}` output) has `word` as a word of its own.
+fn mentions(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let find = |needle: &str| {
+        text.match_indices(needle).any(|(at, _)| {
+            let before = text[..at].chars().next_back().is_some_and(ident) && needle.starts_with(ident);
+            let after = text[at + needle.len()..].chars().next().is_some_and(ident) && needle.ends_with(ident);
+            !before && !after
+        })
+    };
+    // As the text shows it: escaped, and inside SQL text with its quotes doubled.
+    let shown = |s: &str| {
+        let s = format!("{s:?}");
+        s[1..s.len() - 1].to_owned()
+    };
+    !word.is_empty() && (find(&shown(word)) || (word.contains('"') && find(&shown(&word.replace('"', "\"\"")))))
+}
+
+/// The entries of `side` the base does not have or has otherwise.
+fn changed<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a K, &'a V)> {
+    unlike(side, base, Same::same)
+}
+
+/// The entries of the base that `side` does not have or has otherwise.
+fn replaced<'a, K: Ord, V: Same>(base: &'a BTreeMap<K, V>, side: &'a BTreeMap<K, V>) -> impl Iterator<Item = (&'a V, Option<&'a V>)> {
+    unlike(base, side, Same::same).map(|(k, b)| (b, side.get(k)))
+}
+
+/// A table's definition without its own name and those of its parts.
+fn anonymous(t: &TableDef) -> TableDef {
+    let mut t = t.clone();
+    (t.oid, t.schema, t.name) = (0, String::new(), String::new());
+    t.columns.iter_mut().for_each(|c| {
+        c.name.clear();
+        c.not_null_name = None;
+    });
+    for c in &mut t.constraints {
+        c.name.clear();
+        if let ConstraintKind::ForeignKey { ref_table, .. } = &mut c.kind {
+            *ref_table = QualName::new("", "");
+        }
+    }
+    t.indexes.iter_mut().for_each(|i| i.name.clear());
+    if let Some(m) = &mut t.matview {
+        m.search_path.clear();
+    }
+    t
+}
+
+impl Gone {
+    fn between(base: &Catalog, side: &Catalog) -> Gone {
+        let mut g = Gone::default();
+        for (b, now) in replaced(&base.schemas, &side.schemas) {
+            if now.is_none() {
+                g.schemas.insert(b.name.clone());
+            }
+        }
+        // Relations are keyed by name: a renamed or moved one is found again by its OID.
+        for (b, now) in replaced(&base.tables, &side.tables) {
+            let still = now.filter(|n| n.oid == b.oid);
+            if still.is_none() {
+                g.relations.insert(b.qualified());
+                g.names.insert(b.name.clone());
+            }
+            match still.cloned().or_else(|| side.table_by_oid(b.oid).cloned()) {
+                None => {
+                    g.oids.insert(b.oid);
+                }
+                Some(n) if only_indexes_differ(b, &n) => {
+                    g.indexed.insert(b.oid);
+                }
+                Some(n) => {
+                    if n.columns != b.columns || n.constraints != b.constraints {
+                        g.changed.insert(b.oid);
+                        g.changed_relations.insert(b.qualified());
+                        g.reshaped.extend((!keeps_columns(b, &n)).then_some(b.oid));
+                    }
+                }
+            }
+        }
+        for (b, now) in replaced(&base.views, &side.views) {
+            g.relation(b.oid, QualName::new(&b.schema, &b.name), now.map(|n| n.oid), side);
+            if now.is_some_and(|n| n.columns != b.columns || n.column_types != b.column_types) {
+                g.changed.insert(b.oid);
+                g.reshaped.insert(b.oid);
+            }
+        }
+        for (b, now) in replaced(&base.sequences, &side.sequences) {
+            g.relation(b.oid, QualName::new(&b.schema, &b.name), now.map(|n| n.oid), side);
+        }
+        for (b, now) in replaced(&base.types, &side.types) {
+            let still = now.filter(|n| n.oid == b.oid).or_else(|| side.types.values().find(|t| t.oid == b.oid));
+            g.object(b.oid, &b.name, still.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
+            let grown = |n: &super::TypeDef| match (&b.kind, &n.kind) {
+                (super::TypeDefKind::Enum { labels: old }, super::TypeDefKind::Enum { labels }) => old.iter().all(|l| labels.contains(l)),
+                (old, new) => old == new,
+            };
+            if still.is_some_and(|n| !grown(n)) {
+                g.changed.insert(b.oid);
+            }
+        }
+        for (b, now) in replaced(&base.functions, &side.functions) {
+            g.object(b.oid, &b.name, now.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
+        }
+        for (b, now) in replaced(&base.collations, &side.collations) {
+            g.object(b.oid, &b.name, now.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
+        }
+        for (b, now) in replaced(&base.roles, &side.roles) {
+            g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| Some(n.name.as_str())));
+        }
+        for (b, now) in replaced(&base.extensions, &side.extensions) {
+            g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| Some(n.name.as_str())));
+        }
+        g
+    }
+
+    /// An object that is dropped (`now` is None), or now has a name (None: it moved to another schema).
+    fn object(&mut self, oid: Oid, name: &str, now: Option<Option<&str>>) {
+        match now {
+            None => {
+                self.oids.insert(oid);
+                self.names.insert(name.to_owned());
+            }
+            Some(now) if now != Some(name) => {
+                self.names.insert(name.to_owned());
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn relation(&mut self, oid: Oid, name: QualName, now: Option<Oid>, side: &Catalog) {
+        if now == Some(oid) {
+            return;
+        }
+        if side.relation_by_oid(oid).is_none() {
+            self.oids.insert(oid);
+        }
+        self.names.insert(name.name.clone());
+        self.relations.insert(name);
+    }
+
+    /// Whether something the other side's changes refer to is gone or is another now.
+    fn breaks(&self, refs: &Refs) -> bool {
+        let oid = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
+        let name = |text: &str| self.names.iter().chain(&self.schemas).any(|n| mentions(text, n));
+        !self.schemas.is_disjoint(&refs.schemas)
+            || !self.oids.is_disjoint(&refs.rule_uses)
+            || !self.reshaped.is_disjoint(&refs.rule_uses)
+            || !self.relations.is_disjoint(&refs.relations)
+            || !self.changed_relations.is_disjoint(&refs.relations)
+            || [&refs.text, &refs.acl, &refs.parents].into_iter().any(|t| oid(t, &self.oids) || name(t))
+            || [&refs.text, &refs.parents].into_iter().any(|t| oid(t, &self.changed))
+            || oid(&refs.parents, &self.indexed)
+    }
+}
+
+// Appends values to a text of `Refs`.
+// Writing to a String does not fail.
+macro_rules! note {
+    ($to:ident, $($v:expr),+) => { { $(let _ = std::fmt::Write::write_fmt(&mut $to, format_args!("{:?} ", $v));)+ } };
+}
+
+impl Refs {
+    fn between(base: &Catalog, side: &Catalog) -> Refs {
+        let mut text = String::new();
+        let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for (_, t) in changed(&base.tables, &side.tables) {
+            schemas.insert(t.schema.clone());
+            note!(text, anonymous(t));
+            relations.extend(t.constraints.iter().filter_map(|c| match &c.kind {
+                ConstraintKind::ForeignKey { ref_table, .. } => Some(ref_table.clone()),
+                _ => None,
+            }));
+        }
+        for (_, v) in changed(&base.views, &side.views) {
+            schemas.insert(v.schema.clone());
+            note!(text, v.column_types, v.query, v.constants, v.columns_seen);
+        }
+        for (_, s) in changed(&base.sequences, &side.sequences) {
+            schemas.insert(s.schema.clone());
+            relations.extend(s.owned_by.iter().map(|(t, _)| QualName::new(&s.schema, t)));
+        }
+        for (_, t) in changed(&base.types, &side.types) {
+            schemas.insert(t.schema.clone());
+            note!(text, t.kind);
+        }
+        for (_, f) in changed(&base.functions, &side.functions) {
+            schemas.insert(f.schema.clone());
+            note!(text, f.args, f.ret, f.extensions, f.aggregate);
+            // Postgres records what a SQL-standard body uses, and nothing for a string.
+            let body = f.body.trim_start().to_ascii_uppercase();
+            if body.starts_with("BEGIN ATOMIC") || body.starts_with("RETURN") {
+                note!(text, f.body);
+            }
+        }
+        for (_, t) in changed(&base.triggers, &side.triggers) {
+            note!(text, t.table, t.when, t.function, t.parent);
+        }
+        for (_, s) in changed(&base.statistics, &side.statistics) {
+            schemas.insert(s.schema.clone());
+            note!(text, s.table, s.exprs);
+        }
+        for (_, c) in changed(&base.casts, &side.casts) {
+            note!(text, c.source, c.target, c.function);
+        }
+        for (_, c) in changed(&base.collations, &side.collations) {
+            schemas.insert(c.schema.clone());
+        }
+        for (_, t) in changed(&base.event_triggers, &side.event_triggers) {
+            note!(text, t.function);
+        }
+        for (_, r) in changed(&base.rules, &side.rules) {
+            note!(text, r.table, r.condition, r.actions);
+            rule_uses.extend(r.pins.relations.iter().chain(&r.pins.functions).map(|(_, oid)| *oid));
+        }
+        for (_, p) in changed(&base.policies, &side.policies) {
+            note!(text, p.table, p.roles, p.using, p.with_check);
+        }
+        for (_, e) in changed(&base.extensions, &side.extensions) {
+            schemas.insert(e.schema.clone());
+        }
+        for (_, m) in changed(&base.ext_members, &side.ext_members) {
+            note!(text, m.ext, m.oid);
+        }
+        for (k, _) in changed(&base.partition_keys, &side.partition_keys) {
+            note!(text, k, side.partition_keys[k]);
+        }
+        for (k, _) in changed(&base.row_security, &side.row_security) {
+            note!(text, k);
+        }
+        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas, rule_uses }
+    }
+
+    fn parents(base: &Catalog, side: &Catalog) -> String {
+        let mut parents = String::new();
+        for (k, v) in changed(&base.partition_bounds, &side.partition_bounds) {
+            note!(parents, k, v.parent);
+        }
+        for (k, v) in changed(&base.index_parents, &side.index_parents) {
+            note!(parents, k, v);
+        }
+        for (k, v) in changed(&base.constraint_parents, &side.constraint_parents) {
+            note!(parents, k, v);
+        }
+        for (k, v) in side.inheritance.changed_parents(&base.inheritance) {
+            note!(parents, k, v);
+        }
+        parents
+    }
+
+    fn acl(base: &Catalog, side: &Catalog) -> String {
+        let mut acl = String::new();
+        for (_, s) in changed(&base.schemas, &side.schemas) {
+            note!(acl, s.owner);
+        }
+        for (k, v) in changed(&base.owners, &side.owners) {
+            note!(acl, k, v);
+        }
+        for (k, _) in changed(&base.comments, &side.comments) {
+            note!(acl, k.1);
+        }
+        for (k, _) in changed(&base.db_role_settings, &side.db_role_settings) {
+            note!(acl, k.1);
+        }
+        for g in not_in(&side.grants, &base.grants) {
+            note!(acl, g.object, g.grantee, g.grantor);
+        }
+        for m in not_in(&side.members, &base.members) {
+            note!(acl, m.0, m.1);
+        }
+        for d in not_in(&side.default_privileges, &base.default_privileges) {
+            note!(acl, d.role, d.schema);
+            for i in &d.items {
+                note!(acl, i.grantee);
+            }
+        }
+        for (_, o) in changed_owners(base, side) {
+            note!(acl, o);
+        }
+        acl
+    }
+}
+
 impl Catalog {
-    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, provided one of
-    /// the two only changed the owners of databases, or `cur` only did that and added closed tables
-    /// and sequences (see the module comment); `None` otherwise. `is_current` tells whether a name
-    /// is that of the database the catalogs belong to. OIDs come from a counter the catalogs share,
-    /// so the new objects of both sides never collide.
-    pub fn rebase(&self, base: &Catalog, cur: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
+    /// Whether everything that changed from `base` to this catalog are added objects that refer to
+    /// nothing outside themselves, and owners of databases (see the module comment): nothing a
+    /// transaction with a snapshot of `base` read has changed.
+    pub fn only_adds_closed_objects(&self, base: &Catalog) -> bool {
+        only_closed_additions(base, self)
+    }
+
+    /// This (the transaction's) catalog's changes since `base`, applied to `cur`, or `None` if the
+    /// two conflict (see the module comment). `strict`: `cur` must have only closed additions, or
+    /// one side only other owners of databases. `is_current` tells whether a name is that of the
+    /// database the catalogs belong to. OIDs come from a counter the catalogs share, so the new
+    /// objects of both sides never collide.
+    pub fn rebase(&self, base: &Catalog, cur: &Catalog, strict: bool, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
         if only_database_owners(base, cur) {
             return merge_database_owners(base, cur, self, is_current);
         }
         if only_database_owners(base, self) {
             return merge_database_owners(base, self, cur, is_current);
         }
-        if !only_closed_additions(base, cur) {
+        if strict && !only_closed_additions(base, cur) {
+            return None;
+        }
+        if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
+            return None;
+        }
+        if database_grants_conflict(base, cur, self, is_current) || database_grants_conflict(base, self, cur, is_current) {
             return None;
         }
         // Every field is named, with no `..`: see the module comment.
-        let Catalog {
-            schemas: b_schemas,
-            tables: b_tables,
-            views: b_views,
-            sequences: b_sequences,
-            types: b_types,
-            functions: b_functions,
-            triggers: b_triggers,
-            statistics: b_statistics,
-            casts: b_casts,
-            collations: b_collations,
-            event_triggers: b_event_triggers,
-            rules: b_rules,
-            roles: b_roles,
-            db_role_settings: b_db_role_settings,
-            database_owners: b_database_owners,
-            owners: b_owners,
-            extensions: b_extensions,
-            ext_members: b_ext_members,
-            comments: b_comments,
-            partition_keys: b_partition_keys,
-            partition_bounds: b_partition_bounds,
-            policies: b_policies,
-            row_security: b_row_security,
-            index_parents: b_index_parents,
-            constraint_parents: b_constraint_parents,
-            array_names: b_array_names,
-            members: b_members,
-            grants: b_grants,
-            default_privileges: b_default_privileges,
-            inheritance: b_inheritance,
-            next_oid: _,
-        } = base;
-        let Catalog {
-            schemas: o_schemas,
-            tables: o_tables,
-            views: o_views,
-            sequences: o_sequences,
-            types: o_types,
-            functions: o_functions,
-            triggers: o_triggers,
-            statistics: o_statistics,
-            casts: o_casts,
-            collations: o_collations,
-            event_triggers: o_event_triggers,
-            rules: o_rules,
-            roles: o_roles,
-            db_role_settings: o_db_role_settings,
-            database_owners: o_database_owners,
-            owners: o_owners,
-            extensions: o_extensions,
-            ext_members: o_ext_members,
-            comments: o_comments,
-            partition_keys: o_partition_keys,
-            partition_bounds: o_partition_bounds,
-            policies: o_policies,
-            row_security: o_row_security,
-            index_parents: o_index_parents,
-            constraint_parents: o_constraint_parents,
-            array_names: o_array_names,
-            members: o_members,
-            grants: o_grants,
-            default_privileges: o_default_privileges,
-            inheritance: o_inheritance,
-            next_oid: _,
-        } = self;
-        let Catalog {
-            schemas: c_schemas,
-            tables: c_tables,
-            views: c_views,
-            sequences: c_sequences,
-            types: c_types,
-            functions: c_functions,
-            triggers: c_triggers,
-            statistics: c_statistics,
-            casts: c_casts,
-            collations: c_collations,
-            event_triggers: c_event_triggers,
-            rules: c_rules,
-            roles: c_roles,
-            db_role_settings: c_db_role_settings,
-            database_owners: c_database_owners,
-            owners: c_owners,
-            extensions: c_extensions,
-            ext_members: c_ext_members,
-            comments: c_comments,
-            partition_keys: c_partition_keys,
-            partition_bounds: c_partition_bounds,
-            policies: c_policies,
-            row_security: c_row_security,
-            index_parents: c_index_parents,
-            constraint_parents: c_constraint_parents,
-            array_names: c_array_names,
-            members: _,
-            grants: c_grants,
-            default_privileges: _,
-            inheritance: _,
-            next_oid: _,
-        } = cur;
-
         let mut out = cur.clone();
-        if !map(b_schemas, o_schemas, c_schemas, &mut out.schemas) {
-            return None;
-        }
-        if !map(b_tables, o_tables, c_tables, &mut out.tables) {
-            return None;
-        }
-        if !map(b_views, o_views, c_views, &mut out.views) {
-            return None;
-        }
-        if !map(b_sequences, o_sequences, c_sequences, &mut out.sequences) {
-            return None;
-        }
-        if !map(b_types, o_types, c_types, &mut out.types) {
-            return None;
-        }
-        if !map(b_functions, o_functions, c_functions, &mut out.functions) {
-            return None;
-        }
-        if !map(b_triggers, o_triggers, c_triggers, &mut out.triggers) {
-            return None;
-        }
-        if !map(b_statistics, o_statistics, c_statistics, &mut out.statistics) {
-            return None;
-        }
-        if !map(b_casts, o_casts, c_casts, &mut out.casts) {
-            return None;
-        }
-        if !map(b_collations, o_collations, c_collations, &mut out.collations) {
-            return None;
-        }
-        if !map(b_event_triggers, o_event_triggers, c_event_triggers, &mut out.event_triggers) {
-            return None;
-        }
-        if !map(b_rules, o_rules, c_rules, &mut out.rules) {
-            return None;
-        }
-        if !map(b_roles, o_roles, c_roles, &mut out.roles) {
-            return None;
-        }
-        if !map(b_db_role_settings, o_db_role_settings, c_db_role_settings, &mut out.db_role_settings) {
-            return None;
-        }
-        if !database_owners(b_database_owners, o_database_owners, c_database_owners, &mut out.database_owners) {
-            return None;
-        }
-        // (An owner's role cannot be gone: ours dropped or renamed none, see above.)
-        if database_grants_conflict(base, cur, self, is_current) {
-            return None;
-        }
-        if !map(b_owners, o_owners, c_owners, &mut out.owners) {
-            return None;
-        }
-        if !map(b_extensions, o_extensions, c_extensions, &mut out.extensions) {
-            return None;
-        }
-        if !map(b_ext_members, o_ext_members, c_ext_members, &mut out.ext_members) {
-            return None;
-        }
-        if !map(b_comments, o_comments, c_comments, &mut out.comments) {
-            return None;
-        }
-        if !map(b_partition_keys, o_partition_keys, c_partition_keys, &mut out.partition_keys) {
-            return None;
-        }
-        if !map(b_partition_bounds, o_partition_bounds, c_partition_bounds, &mut out.partition_bounds) {
-            return None;
-        }
-        if !map(b_policies, o_policies, c_policies, &mut out.policies) {
-            return None;
-        }
-        if !map(b_row_security, o_row_security, c_row_security, &mut out.row_security) {
-            return None;
-        }
-        if !map(b_index_parents, o_index_parents, c_index_parents, &mut out.index_parents) {
-            return None;
-        }
-        if !map(b_constraint_parents, o_constraint_parents, c_constraint_parents, &mut out.constraint_parents) {
-            return None;
-        }
-        if !map(b_array_names, o_array_names, c_array_names, &mut out.array_names) {
-            return None;
-        }
+        let Catalog {
+            schemas,
+            tables,
+            views,
+            sequences,
+            types,
+            functions,
+            triggers,
+            statistics,
+            casts,
+            collations,
+            event_triggers,
+            rules,
+            roles,
+            db_role_settings,
+            database_owners: owners_of_databases,
+            owners,
+            extensions,
+            ext_members,
+            comments,
+            partition_keys,
+            partition_bounds,
+            policies,
+            row_security,
+            index_parents,
+            constraint_parents,
+            array_names,
+            members,
+            grants,
+            default_privileges,
+            inheritance,
+            names_in_flight: _,
+            next_oid: _,
+        } = &mut out;
+        let merged = map(&base.schemas, &self.schemas, schemas, never)
+            && map(&base.tables, &self.tables, tables, both_indexed)
+            && map(&base.views, &self.views, views, never)
+            && map(&base.sequences, &self.sequences, sequences, never)
+            && map(&base.types, &self.types, types, never)
+            && map(&base.functions, &self.functions, functions, never)
+            && map(&base.triggers, &self.triggers, triggers, never)
+            && map(&base.statistics, &self.statistics, statistics, never)
+            && map(&base.casts, &self.casts, casts, never)
+            && map(&base.collations, &self.collations, collations, never)
+            && map(&base.event_triggers, &self.event_triggers, event_triggers, never)
+            && map(&base.rules, &self.rules, rules, never)
+            && map(&base.roles, &self.roles, roles, never)
+            && map(&base.db_role_settings, &self.db_role_settings, db_role_settings, never)
+            && database_owners(&base.database_owners, &self.database_owners, &cur.database_owners, owners_of_databases)
+            && map(&base.owners, &self.owners, owners, never)
+            && map(&base.extensions, &self.extensions, extensions, never)
+            && map(&base.ext_members, &self.ext_members, ext_members, never)
+            && map(&base.comments, &self.comments, comments, |_, ours, _| Some(ours.clone()))
+            && map(&base.partition_keys, &self.partition_keys, partition_keys, never)
+            && map(&base.partition_bounds, &self.partition_bounds, partition_bounds, never)
+            && map(&base.policies, &self.policies, policies, never)
+            && map(&base.row_security, &self.row_security, row_security, never)
+            && map(&base.index_parents, &self.index_parents, index_parents, never)
+            && map(&base.constraint_parents, &self.constraint_parents, constraint_parents, never)
+            && map(&base.array_names, &self.array_names, array_names, never)
+            && inheritance.merge(&base.inheritance, &self.inheritance)
+            && list(&base.members, &self.members, members, |a, b| (&a.0, &a.1) == (&b.0, &b.1))
+            && list(&base.grants, &self.grants, grants, same_key)
+            && list(&base.default_privileges, &self.default_privileges, default_privileges, |a, b| {
+                (&a.role, &a.schema, a.kind) == (&b.role, &b.schema, b.kind)
+            });
+        (merged && out.names_are_unique()).then_some(out)
+    }
 
-        // Role members and default privileges decide how theirs' new objects would have been
-        // created; changing them is a conflict.
-        if o_members != b_members || o_default_privileges != b_default_privileges {
-            return None;
+    /// Whether the relation `oid` differs from `base`'s, or the rules its rows obey or its partitions
+    /// do. False for one `base` does not have.
+    pub fn relation_changed(&self, base: &Catalog, oid: Oid) -> bool {
+        let Some(before) = base.relation_by_oid(oid) else { return false };
+        self.relation_by_oid(oid).as_ref() != Some(&before)
+            || self.row_rules_changed(base, oid)
+            || self.table_by_oid(oid).is_some_and(|t| self.types_changed(base, t, PartialEq::ne))
+            || self.partition_bounds_under(oid) != base.partition_bounds_under(oid)
+    }
+
+    fn partition_bounds_under(&self, parent: Oid) -> Vec<(&Oid, &super::PartitionOf)> {
+        self.partition_bounds.iter().filter(|(_, of)| of.parent == parent).collect()
+    }
+
+    /// Whether `oid` is a default partition, or below one, whose rows other partitions may hold now.
+    fn default_partition_shrank(&self, base: &Catalog, oid: Oid) -> bool {
+        let mut table = oid;
+        while let Some(of) = base.partition_bounds.get(&table) {
+            if of.bound == super::PartitionBound::Default
+                && self.partition_bounds_under(of.parent) != base.partition_bounds_under(of.parent)
+            {
+                return true;
+            }
+            table = of.parent;
         }
-        if !grants(b_grants, o_grants, c_grants, &mut out.grants) {
-            return None;
+        false
+    }
+
+    /// Whether `oid`, or a partitioned table above it, was attached to a parent since `base`: its rows
+    /// have a new bound to obey.
+    fn attached_since(&self, base: &Catalog, oid: Oid) -> bool {
+        let of = |c: &Catalog, t: Oid| c.partition_bounds.get(&t).cloned();
+        std::iter::once(oid).chain(self.partition_ancestors(oid)).any(|t| of(self, t).is_some_and(|now| of(base, t) != Some(now)))
+    }
+
+    /// Whether a domain or a composite or row type that a column of `table` is of, or is made of, was
+    /// dropped or `differs` from `base`'s.
+    fn types_changed(&self, base: &Catalog, table: &TableDef, differs: TypeDiffers) -> bool {
+        use super::TypeDefKind::{Composite, Domain};
+        let mut changed: Vec<Oid> = replaced(&base.types, &self.types)
+            .filter(|(b, _)| matches!(b.kind, Domain { .. } | Composite { .. }))
+            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| differs(&b.kind, &t.kind)))
+            .map(|(b, _)| b.oid)
+            .collect();
+        let fields = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
+        changed.extend(
+            replaced(&base.tables, &self.tables)
+                .filter(|(b, _)| self.table_by_oid(b.oid).is_some_and(|t| fields(t) != fields(b)))
+                .map(|(b, _)| super::rowtype_oid(b.oid)),
+        );
+        changed.extend(
+            replaced(&base.views, &self.views)
+                .filter(|(b, now)| now.is_some_and(|v| v.oid == b.oid && v.column_types != b.column_types))
+                .map(|(b, _)| super::rowtype_oid(b.oid)),
+        );
+        let uses = |shown: String, changed: &[Oid]| changed.iter().any(|o| mentions(&shown, &o.to_string()));
+        // Types over a changed one count too.
+        let mut before = 0;
+        while before != changed.len() {
+            before = changed.len();
+            let over: Vec<Oid> = self
+                .types
+                .values()
+                .filter(|t| !changed.contains(&t.oid) && uses(format!("{:?}", t.kind), &changed))
+                .map(|t| t.oid)
+                .collect();
+            changed.extend(over);
         }
-        if o_inheritance != b_inheritance {
-            out.inheritance = o_inheritance.clone();
-        }
-        out.names_are_unique().then_some(out)
+        table.live_columns().any(|(_, c)| uses(format!("{:?}", c.ty), &changed))
+    }
+
+    /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
+    /// constraints, triggers, rules, row security, the domains and composite types of its columns, its partition bound,
+    /// the partitions beside a default partition, or the foreign keys that refer to it. Rows
+    /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
+    pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
+        let Some(before) = base.table_by_oid(oid) else { return false };
+        let Some(now) = self.table_by_oid(oid) else { return true };
+        let constraints = |t: &TableDef| -> Vec<(Oid, ConstraintKind)> { t.constraints.iter().map(|c| (c.oid, c.kind.clone())).collect() };
+        let columns = |t: &TableDef| -> Vec<super::ColumnDef> {
+            let mut cols = t.columns.clone();
+            cols.iter_mut().for_each(|c| (c.stattarget, c.not_null_validated) = (None, true));
+            cols
+        };
+        let triggers = |c: &Catalog| -> Vec<Arc<super::TriggerDef>> { c.triggers.values().filter(|t| t.table == oid).cloned().collect() };
+        let rules = |c: &Catalog| -> Vec<Arc<super::RuleDef>> { c.rules.values().filter(|r| r.table == oid).cloned().collect() };
+        let referrers = |c: &Catalog, t: &TableDef| -> BTreeSet<Oid> {
+            let name = t.qualified();
+            c.tables
+                .values()
+                .flat_map(|t| &t.constraints)
+                .filter(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == name))
+                .map(|c| c.oid)
+                .collect()
+        };
+        (!Arc::ptr_eq(before, now) && (columns(before) != columns(now) || constraints(before) != constraints(now)))
+            || triggers(base) != triggers(self)
+            || rules(base) != rules(self)
+            || base.row_security.get(&oid) != self.row_security.get(&oid)
+            || self.default_partition_shrank(base, oid)
+            || self.attached_since(base, oid)
+            || self.types_changed(base, now, stored_values_break)
+            || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
     /// Whether every name is still unique in its namespace: relations (with indexes), types
@@ -817,10 +1191,29 @@ impl Catalog {
     }
 }
 
+/// Compares a type's definition before and now.
+type TypeDiffers = fn(&super::TypeDefKind, &super::TypeDefKind) -> bool;
+
+/// Whether values stored as `before` may not be ones of `now`: a domain has a NOT NULL or a validated
+/// CHECK constraint it did not have (one added `NOT VALID` does not apply to the rows there are), or a
+/// composite type has other attributes (a renamed one is the same).
+fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::{Composite, Domain};
+    match (before, now) {
+        (Domain { not_null: had_not_null, checks: had, .. }, Domain { not_null, checks, .. }) => {
+            (not_null.is_some() && had_not_null.is_none())
+                || checks.iter().any(|c| c.validated && !had.iter().any(|h| h.oid == c.oid && h.validated))
+        }
+        (Composite { fields: had, .. }, Composite { fields, .. }) => !had.iter().map(|f| &f.ty).eq(fields.iter().map(|f| &f.ty)),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, GrantObject};
-    use crate::RoleDef;
+    use super::{Catalog, GrantObject, mentions};
+    use crate::{ColumnDef, IndexDef, QualName, RoleDef, SequenceDef, TableDef};
+    use pgmem_types::Type;
 
     fn with_roles() -> Catalog {
         let mut c = Catalog::new();
@@ -841,7 +1234,7 @@ mod tests {
 
     /// `ours` rebased onto `theirs` in a session of the database `kept`.
     fn rebase(ours: &Catalog, base: &Catalog, theirs: &Catalog) -> Option<Catalog> {
-        ours.rebase(base, theirs, &|name| name == "kept")
+        ours.rebase(base, theirs, false, &|name| name == "kept")
     }
 
     #[test]
@@ -876,7 +1269,7 @@ mod tests {
             assert!(merged.role("unrelated").is_none());
             assert_eq!(merged.memberships().len(), 1);
         }
-        assert!(rebase(&other, &base, &other).is_none(), "neither side changed only owners");
+        assert!(other.rebase(&base, &other, true, &|_| false).is_none(), "neither side changed only owners");
     }
 
     #[test]
@@ -906,5 +1299,92 @@ mod tests {
             assert_eq!(rebase(&granted, &base, &owners).is_some(), merges, "{database}");
             assert_eq!(rebase(&owners, &base, &granted).is_some(), merges, "{database}");
         }
+    }
+
+    fn add_table(c: &mut Catalog, schema: &str, name: &str) {
+        let mut t = TableDef::empty(schema, name);
+        t.oid = c.alloc_oid();
+        t.columns.push(ColumnDef::new("i", Type::Int4));
+        c.create_table(t).expect("a new table");
+    }
+
+    fn btree(oid: u32, name: &str) -> IndexDef {
+        IndexDef {
+            method: "btree".into(),
+            opclasses: Vec::new(),
+            key_options: Vec::new(),
+            oid,
+            name: name.into(),
+            columns: vec![0],
+            exprs: Vec::new(),
+            include: Vec::new(),
+            unique: false,
+            primary: false,
+            nulls_not_distinct: false,
+            predicate: None,
+            clustered: false,
+            replica: false,
+            stattargets: Vec::new(),
+            reloptions: Vec::new(),
+            valid: true,
+            ready: true,
+        }
+    }
+
+    fn add_index(c: &mut Catalog, table: &str, name: &str) {
+        let table = QualName::new("public", table);
+        let mut t = (**c.table_q(&table).expect("the table")).clone();
+        t.indexes.push(btree(c.alloc_oid(), name));
+        c.replace_table(&table, t);
+    }
+
+    #[test]
+    fn words_are_found_as_the_text_shows_them() {
+        let text = format!("{:?}", "SELECT f(x) FROM \"a\"\"b\" WHERE t_id = 16400");
+        for (word, found) in [("f", true), ("t", false), ("t_id", true), ("a\"b", true), ("1640", false), ("16400", true), ("", false)] {
+            assert_eq!(mentions(&text, word), found, "{word}");
+        }
+    }
+
+    #[test]
+    fn indexes_of_one_table_merge_and_its_other_changes_do_not() {
+        let base = changed(&Catalog::new(), |c| add_table(c, "public", "t"));
+        let ours = changed(&base, |c| add_index(c, "t", "ix1"));
+        let theirs = changed(&base, |c| add_index(c, "t", "ix2"));
+        let merged = rebase(&ours, &base, &theirs).expect("two indexes");
+        let names: Vec<_> = merged.table_q(&QualName::new("public", "t")).expect("t").indexes.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, ["ix2", "ix1"]);
+        assert!(ours.rebase(&base, &theirs, true, &|_| false).is_none(), "a snapshot's table changed");
+        let renamed = changed(&base, |c| {
+            let old = QualName::new("public", "t");
+            let mut t = (**c.table_q(&old).expect("t")).clone();
+            t.name = "u".into();
+            c.replace_table(&old, t);
+        });
+        assert!(rebase(&ours, &base, &renamed).is_none());
+    }
+
+    #[test]
+    fn drops_merge_unless_the_other_side_uses_the_object() {
+        let base = changed(&Catalog::new(), |c| {
+            add_table(c, "public", "t");
+            add_table(c, "public", "u");
+        });
+        let dropped = changed(&base, |c| {
+            c.drop_table(&QualName::new("public", "t"));
+        });
+        let unrelated = changed(&base, |c| {
+            c.drop_table(&QualName::new("public", "u"));
+        });
+        let merged = rebase(&dropped, &base, &unrelated).expect("two drops");
+        assert_eq!(merged.tables().count(), 0);
+        let owner = changed(&base, |c| {
+            let mut s = SequenceDef::new("public", "s", Type::Int8);
+            s.oid = c.alloc_oid();
+            s.owned_by = Some(("t".into(), "i".into()));
+            c.create_sequence(s).expect("a new sequence");
+        });
+        assert!(rebase(&owner, &base, &dropped).is_none());
+        assert!(rebase(&dropped, &base, &owner).is_none());
     }
 }

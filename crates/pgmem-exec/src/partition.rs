@@ -1418,6 +1418,12 @@ pub(crate) fn exec_insert(
             }
         }
     }
+    let mut locked = std::collections::BTreeSet::new();
+    for (leaf, rows) in &groups {
+        if locked.insert(leaf.oid) {
+            lock_route(&catalog, root, leaf, rows, &EvalCtx::new(txn, params, env, state))?;
+        }
+    }
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
     let outer = outer_params(i, binder, ctx, params);
     let results = triggers::defer_after_rows(txn, env, state, |txn| {
@@ -1606,6 +1612,43 @@ fn finish_moves(txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &State
     Ok((count, returned))
 }
 
+/// Locks the partition `leaf` that `rows` of `root` go to ([`lock_path`]). A row routed to a default
+/// partition that waited for a new partition covering it is not routed again: Postgres finds that
+/// it breaks the partition constraint now.
+pub(crate) fn lock_route(catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>, rows: &[Row], ctx: &EvalCtx) -> SqlResult<()> {
+    let Err(e) = lock_path(ctx.txn, catalog, root, leaf) else { return Ok(()) };
+    let committed = ctx.txn.committed_catalog();
+    if e.code == code::STATEMENT_RESTART && committed.table_by_oid(leaf.oid).is_some_and(|now| now == leaf) {
+        for row in rows {
+            if !satisfies_constraint(&committed, leaf, row, ctx)? {
+                ctx.txn.take_lock_restart();
+                return Err(constraint_error(leaf, row));
+            }
+        }
+    }
+    Err(e)
+}
+
+/// Routing opens the partition, and the partitioned tables on the way to it, with their indexes
+/// (`ExecFindPartition`).
+fn lock_path(txn: &Txn, catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>) -> SqlResult<()> {
+    let locker = txn.locker();
+    let mut path = vec![Arc::clone(leaf)];
+    while let Some(of) = catalog.partition_of(path[path.len() - 1].oid)
+        && of.parent != root.oid
+        && let Some(parent) = catalog.table_by_oid(of.parent)
+    {
+        path.push(Arc::clone(parent));
+    }
+    for t in path.iter().rev() {
+        locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+        for i in &t.indexes {
+            locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+        }
+    }
+    Ok(())
+}
+
 /// Moves a row an UPDATE of a partitioned table takes out of a partition: deletes it (its BEFORE
 /// DELETE triggers already fired), then inserts it into the partition it now belongs to.
 fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
@@ -1625,22 +1668,7 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
         let ectx = EvalCtx::new(txn, params, env, state);
         route(&catalog, &Binder::new(&catalog, &[]), root, &remap(&m.new, leaf, root), &ectx)?
     };
-    // Routing opens the partition, and the partitioned tables on the way to it, with
-    // their indexes (`ExecFindPartition`): an UPDATE locks the partitions it moves rows to.
-    let locker = txn.locker();
-    let mut path = vec![Arc::clone(&target)];
-    while let Some(of) = catalog.partition_of(path[path.len() - 1].oid)
-        && of.parent != root.oid
-        && let Some(parent) = catalog.table_by_oid(of.parent)
-    {
-        path.push(Arc::clone(parent));
-    }
-    for t in path.iter().rev() {
-        locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        for i in &t.indexes {
-            locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        }
-    }
+    lock_route(&catalog, root, &target, std::slice::from_ref(&target_row), &EvalCtx::new(txn, params, env, state))?;
     // The inserted row (after the target's BEFORE triggers and generated columns) comes
     // back through the INSERT's RETURNING; the UPDATE's RETURNING is evaluated here.
     let live: Vec<usize> = target.live_columns().map(|(i, _)| i).collect();

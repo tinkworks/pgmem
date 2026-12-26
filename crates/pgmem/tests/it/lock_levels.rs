@@ -1126,3 +1126,153 @@ fn errors_of_constant_expressions_come_before_pruning() {
         crate::support::expect_code(c.query(&format!("SELECT k FROM {table} WHERE k < 3 + 2147483647 AND 1 = 0"), &[]), "22003");
     }
 }
+
+/// The strongest lock on each table below a parent after DDL on the parent, as `child:mode`.
+fn locks_below(ddl: &str) -> String {
+    locks_on(
+        &["c", "gc", "q1", "q2", "r1"],
+        "CREATE TABLE p (i int, k int, v text, CONSTRAINT ck CHECK (k < 100)); CREATE TABLE c () INHERITS (p); CREATE TABLE gc () INHERITS (c); \
+         ALTER TABLE p ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE p ADD CONSTRAINT uq UNIQUE (k); \
+         CREATE TABLE q (i int, k int NOT NULL, v text, CONSTRAINT ck CHECK (k < 100)) PARTITION BY RANGE (k); \
+         CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); CREATE TABLE q2 PARTITION OF q1 DEFAULT; \
+         ALTER TABLE q ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE q ADD CONSTRAINT uqq UNIQUE (k); \
+         CREATE TABLE r (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE r1 PARTITION OF r DEFAULT; CREATE TABLE plain (k int)",
+        ddl,
+    )
+}
+
+/// The strongest lock on each of `tables` after `ddl`, as `table:mode`.
+fn locks_on(tables: &[&str], setup_sql: &str, ddl: &str) -> String {
+    let (_db, mut c) = setup();
+    c.batch_execute(setup_sql).expect("setup");
+    c.batch_execute(&format!("BEGIN; {ddl}")).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    let rows = c
+        .query(
+            "SELECT DISTINCT ON (c.relname) c.relname || ':' || replace(l.mode, 'Lock', '') \
+             FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+             WHERE l.pid = pg_backend_pid() AND c.relname = ANY ($1) \
+             AND l.mode IN ('AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock', 'ShareUpdateExclusiveLock') \
+             ORDER BY c.relname, array_position(ARRAY['AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock'], l.mode)",
+            &[&tables],
+        )
+        .expect("pg_locks");
+    rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn ddl_on_a_parent_locks_the_children_it_changes() {
+    for action in [
+        "ADD CHECK (i > 0)",
+        "ADD CHECK (i > 0) NOT VALID",
+        "ALTER i SET NOT NULL",
+        "ADD COLUMN z int",
+        "DROP COLUMN v",
+        "ALTER v TYPE varchar",
+        "ALTER v SET DEFAULT 'x'",
+        "DROP CONSTRAINT ck",
+        "RENAME COLUMN v TO w",
+        "RENAME CONSTRAINT ck TO ck2",
+    ] {
+        assert_eq!(locks_below(&format!("ALTER TABLE p {action}")), "c:AccessExclusive gc:AccessExclusive", "{action}");
+        assert_eq!(locks_below(&format!("ALTER TABLE q {action}")), "q1:AccessExclusive q2:AccessExclusive", "{action}");
+    }
+    let sue = "ShareUpdateExclusive";
+    let sre = "ShareRowExclusive";
+    for (ddl, locks) in [
+        ("ALTER TABLE p ALTER v SET STATISTICS 5", format!("c:{sue} gc:{sue}")),
+        ("ALTER TABLE p VALIDATE CONSTRAINT nv", format!("c:{sue} gc:{sue}")),
+        ("ALTER TABLE q VALIDATE CONSTRAINT nv", format!("q1:{sue} q2:{sue}")),
+        ("ALTER TABLE p ADD PRIMARY KEY (i)", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD PRIMARY KEY (i, k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD PRIMARY KEY (k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD UNIQUE (k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD UNIQUE (k)", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD CHECK (i > 0) NO INHERIT", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD FOREIGN KEY (k) REFERENCES r", format!("c:{sre} gc:{sre} r1:{sre}")),
+        ("ALTER TABLE q DROP CONSTRAINT uqq", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("CREATE INDEX ON q (i)", "q1:Share q2:Share".to_owned()),
+        ("ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES r", format!("q1:{sre} q2:{sre} r1:{sre}")),
+        ("ALTER TABLE plain ADD FOREIGN KEY (k) REFERENCES r", format!("r1:{sre}")),
+        ("ALTER TABLE plain ADD COLUMN z int REFERENCES r", format!("r1:{sre}")),
+        ("CREATE TABLE n (k int REFERENCES r)", format!("r1:{sre}")),
+    ] {
+        assert_eq!(locks_below(ddl), locks, "{ddl}");
+    }
+}
+
+#[test]
+fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
+    for ddl in [
+        "ALTER TABLE ONLY p ADD CHECK (i > 0) NO INHERIT",
+        "ALTER TABLE p ALTER k DROP NOT NULL",
+        "ALTER TABLE q ALTER k SET NOT NULL",
+        "ALTER TABLE ONLY p ALTER v SET DEFAULT 'x'",
+        "ALTER TABLE p ALTER v SET COMPRESSION pglz",
+        "ALTER TABLE p VALIDATE CONSTRAINT ck",
+        "ALTER TABLE ONLY p ADD UNIQUE (k)",
+        "ALTER TABLE p DROP CONSTRAINT uq",
+        "ALTER TABLE p RENAME CONSTRAINT uq TO uq2",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE q RENAME CONSTRAINT uqq TO uq2",
+        "CREATE INDEX ON p (i)",
+        "CREATE INDEX ON ONLY q (i)",
+    ] {
+        assert_eq!(locks_below(ddl), "", "{ddl}");
+    }
+}
+
+/// Tables a statement does not name, whose rows it changes or checks.
+#[test]
+fn ddl_locks_the_other_tables_it_works_on() {
+    let setup = "CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r DEFAULT; \
+        CREATE TABLE q (k int REFERENCES r) PARTITION BY LIST (k); CREATE TABLE x (k int); \
+        CREATE TABLE p (k int PRIMARY KEY); CREATE TABLE f (k int PRIMARY KEY REFERENCES p); CREATE TABLE g (k int REFERENCES f)";
+    let tables = ["r", "r1", "f", "g"];
+    for (ddl, locks) in [
+        ("ALTER TABLE q ATTACH PARTITION x FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("TRUNCATE p CASCADE", "f:AccessExclusive g:AccessExclusive"),
+        ("CREATE SCHEMA s CREATE TABLE n (k int REFERENCES r)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("CREATE SCHEMA s CREATE TABLE q1 PARTITION OF public.q FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        // The new schema's `q`, not the other one.
+        ("CREATE SCHEMA s CREATE TABLE q (k int) PARTITION BY LIST (k) CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)", ""),
+    ] {
+        assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
+    }
+}
+
+/// `CREATE RULE` locks the relations its condition and actions use as their own statements would, a
+/// view without the tables below it.
+#[test]
+fn create_rule_locks_the_relations_it_uses() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int); CREATE TABLE log (m int); CREATE TABLE src (m int); CREATE TABLE below (m int); CREATE VIEW v AS SELECT m FROM below; \
+         CREATE TABLE par (m int) PARTITION BY LIST (m); CREATE TABLE par1 PARTITION OF par DEFAULT; CREATE INDEX log_m ON log (m)",
+    )
+    .expect("setup");
+    for (rule, locks) in [
+        ("ON INSERT TO t DO NOTHING", "t:AccessExclusive"),
+        ("ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)", "log:RowExclusive t:AccessExclusive"),
+        ("ON INSERT TO t DO ALSO INSERT INTO log SELECT m FROM src", "log:RowExclusive src:AccessShare t:AccessExclusive"),
+        ("ON UPDATE TO t DO ALSO UPDATE log SET m = 1 FROM v WHERE v.m = old.a", "log:RowExclusive t:AccessExclusive v:AccessShare"),
+        ("ON DELETE TO t DO ALSO DELETE FROM par WHERE m = old.a", "par:RowExclusive t:AccessExclusive"),
+        ("ON INSERT TO t WHERE EXISTS (SELECT FROM src) DO INSTEAD NOTHING", "src:AccessShare t:AccessExclusive"),
+        (
+            "ON INSERT TO t DO ALSO (DELETE FROM log; WITH w AS (SELECT m FROM src) INSERT INTO par SELECT m FROM w)",
+            "log:RowExclusive par:RowExclusive src:AccessShare t:AccessExclusive",
+        ),
+    ] {
+        c.batch_execute(&format!("BEGIN; CREATE RULE r AS {rule}")).unwrap_or_else(|e| panic!("{rule}: {e}"));
+        let held = c
+            .query(
+                "SELECT c.relname || ':' || replace(l.mode, 'Lock', '') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = pg_backend_pid() AND c.relnamespace = 'public'::regnamespace ORDER BY 1",
+                &[],
+            )
+            .expect("pg_locks");
+        let held: Vec<String> = held.iter().map(|r| r.get(0)).collect();
+        assert_eq!(held.join(" "), locks, "{rule}");
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+}
