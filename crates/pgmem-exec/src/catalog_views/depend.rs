@@ -976,6 +976,9 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         for t in types.into_iter().filter(|t| user_type(*t)) {
             d.add(me, Addr(TYPE_CLASS_OID, t, 0), 'n');
         }
+        for used in f.aggregate.iter().flat_map(|a| a.functions()).filter(|o| *o >= FIRST_USER_OID) {
+            d.add(me, Addr(PROC_CLASS_OID, used, 0), 'n');
+        }
         // Argument defaults are recorded separately, cooked to the parameter types.
         let defaults: Vec<&ir::Expr> = f.args.iter().filter_map(|a| a.default.as_ref()).collect();
         let mut refs = free_expr_refs(catalog, &f.schema, &defaults);
@@ -1449,7 +1452,11 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
             name: f.name.clone(),
             visible: m.catalog.function_visible(f, &super::builtin_function_exists),
             args,
-            kind: if f.procedure { "procedure" } else { "function" },
+            kind: match f.kind() {
+                'a' => "aggregate",
+                'p' => "procedure",
+                _ => "function",
+            },
         });
     }
     let p = super::builtin_proc(o)?;

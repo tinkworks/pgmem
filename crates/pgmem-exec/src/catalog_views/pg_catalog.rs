@@ -159,6 +159,7 @@ pub static DEFS: &[Def] = &[
     def!("pg_policy", 3256, 'r', super::policies::PG_POLICY, super::policies::pg_policy),
     def!("pg_statistic_ext", 3381, 'r', PG_STATISTIC_EXT, pg_statistic_ext),
     def!("pg_cast", 2605, 'r', PG_CAST, pg_cast),
+    def!("pg_aggregate", 2600, 'r', super::aggregates::PG_AGGREGATE, super::aggregates::pg_aggregate),
     def!("pg_event_trigger", 3466, 'r', PG_EVENT_TRIGGER, pg_event_trigger),
     def!("pg_publication", 6104, 'r', PG_PUBLICATION, empty),
     def!("pg_publication_namespace", 6237, 'r', PG_PUBLICATION_NAMESPACE, empty),

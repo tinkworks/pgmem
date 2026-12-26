@@ -8,7 +8,9 @@
 
 use super::node::{Analyzer, Level, Node, Rte, ScopeCol, make_op};
 use super::print::expr_text;
-use super::refute::refutes;
+use super::refute::{Exprs, refutes};
+use crate::bind::collate::Collation;
+use crate::collation::Linguistic;
 use pgmem_catalog::{Catalog, ColumnDef, ConstraintKind, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{Type, Value, compare_values, text};
@@ -104,13 +106,18 @@ impl Quals {
             return None;
         }
         let text = |n: &Node| identity(catalog, n);
+        let ordered = |n: &Node, ty: &Type, v: Value| match Linguistic::of(collation_of(n, table), ty) {
+            Some(order) => order.key(&v),
+            None => v,
+        };
+        let exprs = Exprs { text: &text, ordered: &ordered };
         let all = Node::And(quals.iter().map(|q| q.0.clone()).collect());
         let not_null = |c: &ColumnDef| Node::NullTest {
             arg: Box::new(Node::Var { refname: String::new(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod }),
             negated: true,
         };
         let columns = table.live_columns().filter(|(_, c)| c.not_null && c.not_null_validated).map(|(_, c)| not_null(c)).collect();
-        let excluded = refutes(&all, &all, &text) || refutes(&Node::And(columns), &all, &text);
+        let excluded = refutes(&all, &all, &exprs) || refutes(&Node::And(columns), &all, &exprs);
         Some(if excluded { Quals::Never } else { own })
     }
 
@@ -176,6 +183,19 @@ fn identity(catalog: &Catalog, n: &Node) -> String {
     match n {
         Node::Coerce { arg, ty, .. } => format!("({})::{}", identity(catalog, arg), ty.name()),
         n => expr_text(catalog, n),
+    }
+}
+
+/// The collation of an expression on `table`, from the columns it is made of. (A clause with a
+/// `COLLATE` has no planned form here.)
+fn collation_of(n: &Node, table: &TableDef) -> Collation {
+    let all = |items: &[Node]| items.iter().map(|n| collation_of(n, table)).fold(Collation::None, Collation::merge);
+    match n {
+        Node::Var { name, .. } => table.column(name).map_or(Collation::None, |c| Collation::of_column(c.collation, &c.ty)),
+        Node::Op { left, right, .. } => left.as_ref().map_or(Collation::None, |l| collation_of(l, table)).merge(collation_of(right, table)),
+        Node::Coerce { arg, .. } => collation_of(arg, table),
+        Node::Func { args, .. } | Node::Coalesce { args, .. } => all(args),
+        _ => Collation::None,
     }
 }
 

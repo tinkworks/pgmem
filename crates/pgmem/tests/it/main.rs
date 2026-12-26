@@ -193,6 +193,7 @@ mod union;
 mod unique;
 mod update;
 mod update_from;
+mod user_aggregates;
 mod user_functions;
 mod user_range_types;
 mod user_types;

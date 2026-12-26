@@ -7,16 +7,16 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **9571 / 9571 records (100.0%)**.
+pgmem passes **9814 / 9814 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 2447 | 2447 | 100.0% |
+| ddl | 2657 | 2657 | 100.0% |
 | dml | 580 | 580 | 100.0% |
 | functions | 875 | 875 | 100.0% |
-| queries | 1068 | 1068 | 100.0% |
+| queries | 1101 | 1101 | 100.0% |
 | session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -57,6 +57,7 @@ pgmem passes **9571 / 9571 records (100.0%)**.
 | constraints/include.slt | 16 | 16 | 100.0% |
 | constraints/keys_unique.slt | 32 | 32 | 100.0% |
 | constraints/not_null_names.slt | 48 | 48 | 100.0% |
+| ddl/aggregates.slt | 210 | 210 | 100.0% |
 | ddl/alter_table.slt | 46 | 46 | 100.0% |
 | ddl/alter_table_attrs.slt | 39 | 39 | 100.0% |
 | ddl/alter_table_combined.slt | 142 | 142 | 100.0% |
@@ -132,7 +133,7 @@ pgmem passes **9571 / 9571 records (100.0%)**.
 | functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregate_misuse.slt | 26 | 26 | 100.0% |
 | queries/aggregates.slt | 53 | 53 | 100.0% |
-| queries/collation_order.slt | 170 | 170 | 100.0% |
+| queries/collation_order.slt | 203 | 203 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
 | queries/errors.slt | 60 | 60 | 100.0% |

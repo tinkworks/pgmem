@@ -10,6 +10,14 @@ use std::cmp::Ordering;
 /// `MAX_SAOP_ARRAY_SIZE`: a longer array is not taken apart.
 const MAX_ARRAY: usize = 100;
 
+/// What the proofs need to know about the expressions compared.
+pub(super) struct Exprs<'a> {
+    /// Prints one; two that are equal print the same.
+    pub text: &'a dyn Fn(&Node) -> String,
+    /// A constant compared with one, as a value in the order of that comparison.
+    pub ordered: &'a dyn Fn(&Node, &Type, Value) -> Value,
+}
+
 /// A clause as predtest classifies it.
 enum Shape {
     And(Vec<Node>),
@@ -41,37 +49,37 @@ fn shape(n: &Node) -> Shape {
     }
 }
 
-/// Whether `b` cannot be true where `a` is; `text` prints an expression.
-pub(super) fn refutes(a: &Node, b: &Node, text: &dyn Fn(&Node) -> String) -> bool {
+/// Whether `b` cannot be true where `a` is.
+pub(super) fn refutes(a: &Node, b: &Node, exprs: &Exprs) -> bool {
     match (shape(a), shape(b)) {
-        (Shape::And(xs), Shape::And(ys)) => ys.iter().any(|y| refutes(a, y, text)) || xs.iter().any(|x| refutes(x, b, text)),
-        (Shape::And(_) | Shape::Or(_) | Shape::Atom, Shape::Or(ys)) => ys.iter().all(|y| refutes(a, y, text)),
-        (Shape::And(xs), Shape::Atom) => xs.iter().any(|x| refutes(x, b, text)),
-        (Shape::Or(xs), Shape::And(ys)) => xs.iter().all(|x| ys.iter().any(|y| refutes(x, y, text))),
-        (Shape::Or(xs), Shape::Atom) => xs.iter().all(|x| refutes(x, b, text)),
-        (Shape::Atom, Shape::And(ys)) => ys.iter().any(|y| refutes(a, y, text)),
-        (Shape::Atom, Shape::Atom) => atoms(a, b, text),
+        (Shape::And(xs), Shape::And(ys)) => ys.iter().any(|y| refutes(a, y, exprs)) || xs.iter().any(|x| refutes(x, b, exprs)),
+        (Shape::And(_) | Shape::Or(_) | Shape::Atom, Shape::Or(ys)) => ys.iter().all(|y| refutes(a, y, exprs)),
+        (Shape::And(xs), Shape::Atom) => xs.iter().any(|x| refutes(x, b, exprs)),
+        (Shape::Or(xs), Shape::And(ys)) => xs.iter().all(|x| ys.iter().any(|y| refutes(x, y, exprs))),
+        (Shape::Or(xs), Shape::Atom) => xs.iter().all(|x| refutes(x, b, exprs)),
+        (Shape::Atom, Shape::And(ys)) => ys.iter().any(|y| refutes(a, y, exprs)),
+        (Shape::Atom, Shape::Atom) => atoms(a, b, exprs),
     }
 }
 
-fn atoms(a: &Node, b: &Node, text: &dyn Fn(&Node) -> String) -> bool {
+fn atoms(a: &Node, b: &Node, exprs: &Exprs) -> bool {
     match (a, b) {
-        (Node::Not(x), y) | (y, Node::Not(x)) if text(x) == text(y) => true,
-        (Node::NullTest { arg: x, negated: p }, Node::NullTest { arg: y, negated: q }) => p != q && text(x) == text(y),
+        (Node::Not(x), y) | (y, Node::Not(x)) if (exprs.text)(x) == (exprs.text)(y) => true,
+        (Node::NullTest { arg: x, negated: p }, Node::NullTest { arg: y, negated: q }) => p != q && (exprs.text)(x) == (exprs.text)(y),
         (Node::NullTest { arg, negated: false }, other) | (other, Node::NullTest { arg, negated: false }) => {
-            strict_for(other, &text(arg), text)
+            strict_for(other, &(exprs.text)(arg), exprs)
         }
         // An operator and its negator on the same operands.
         (Node::Op { op: p, left: Some(l), right: r, .. }, Node::Op { op: q, left: Some(m), right: s, .. })
-            if negator(p) == Some(q.as_str()) && text(l) == text(m) && text(r) == text(s) =>
+            if negator(p) == Some(q.as_str()) && (exprs.text)(l) == (exprs.text)(m) && (exprs.text)(r) == (exprs.text)(s) =>
         {
             true
         }
         // A condition that holds is not false, not unknown, and true; two tests prove nothing.
         (Node::BoolTest { arg, test: "IS FALSE" | "IS NOT TRUE" | "IS UNKNOWN" }, x)
-        | (x, Node::BoolTest { arg, test: "IS FALSE" | "IS NOT TRUE" | "IS UNKNOWN" }) => text(arg) == text(x),
-        (Node::Op { .. }, Node::Op { .. }) if same_operands(a, b, text) => true,
-        _ => match (comparison(a, text), comparison(b, text)) {
+        | (x, Node::BoolTest { arg, test: "IS FALSE" | "IS NOT TRUE" | "IS UNKNOWN" }) => (exprs.text)(arg) == (exprs.text)(x),
+        (Node::Op { .. }, Node::Op { .. }) if same_operands(a, b, exprs) => true,
+        _ => match (comparison(a, exprs), comparison(b, exprs)) {
             // Nothing compares with NULL.
             (Some(a), Some(b)) => {
                 a.0 == b.0
@@ -86,25 +94,25 @@ fn atoms(a: &Node, b: &Node, text: &dyn Fn(&Node) -> String) -> bool {
 }
 
 /// Whether two comparisons of the same operands, in either order, exclude each other.
-fn same_operands(a: &Node, b: &Node, text: &dyn Fn(&Node) -> String) -> bool {
+fn same_operands(a: &Node, b: &Node, exprs: &Exprs) -> bool {
     let (Node::Op { op: p, left: Some(l), right: r, .. }, Node::Op { op: q, left: Some(m), right: s, .. }) = (a, b) else {
         return false;
     };
-    let (l, r, m, s) = (text(l), text(r), text(m), text(s));
+    let (l, r, m, s) = ((exprs.text)(l), (exprs.text)(r), (exprs.text)(m), (exprs.text)(s));
     let swapped = l == s && r == m;
     let (Some(p), Some(q)) = (Op::parse(p, false), Op::parse(q, swapped)) else { return false };
     (swapped || l == m && r == s) && ![Ordering::Less, Ordering::Equal, Ordering::Greater].iter().any(|o| p.holds(*o) && q.holds(*o))
 }
 
 /// `clause_is_strict_for`: `n` is NULL (or false) where the expression printed `of` is NULL.
-fn strict_for(n: &Node, of: &str, text: &dyn Fn(&Node) -> String) -> bool {
-    text(n) == of
+fn strict_for(n: &Node, of: &str, exprs: &Exprs) -> bool {
+    (exprs.text)(n) == of
         || match n {
             Node::Op { op, left, right, .. } => {
-                op != "||" && (left.as_ref().is_some_and(|l| strict_for(l, of, text)) || strict_for(right, of, text))
+                op != "||" && (left.as_ref().is_some_and(|l| strict_for(l, of, exprs)) || strict_for(right, of, exprs))
             }
-            Node::Func { args, .. } => args.iter().any(|a| strict_for(a, of, text)),
-            Node::Coerce { arg, .. } => strict_for(arg, of, text),
+            Node::Func { args, .. } => args.iter().any(|a| strict_for(a, of, exprs)),
+            Node::Coerce { arg, .. } => strict_for(arg, of, exprs),
             _ => false,
         }
 }
@@ -147,7 +155,7 @@ impl Op {
 
 /// `expression op constant` (None: NULL), with the expression printed; integers of any width
 /// as one type.
-fn comparison(n: &Node, text: &dyn Fn(&Node) -> String) -> Option<(String, Op, Option<Value>)> {
+fn comparison(n: &Node, exprs: &Exprs) -> Option<(String, Op, Option<Value>)> {
     let Node::Op { op, left: Some(left), right, .. } = n else { return None };
     let (of, constant, swapped) = match (&**left, &**right) {
         (e, c @ Node::Const { .. }) => (e, c, false),
@@ -157,8 +165,8 @@ fn comparison(n: &Node, text: &dyn Fn(&Node) -> String) -> Option<(String, Op, O
     let Node::Const { ty, value, .. } = constant else { return None };
     let op = Op::parse(op, swapped)?;
     let ty = if matches!(ty, Type::Int2 | Type::Int4) { &Type::Int8 } else { ty };
-    let value = value.as_ref().map(|v| text::decode(v, ty)).transpose().ok()?;
-    Some((text(of), op, value))
+    let value = value.as_ref().map(|v| text::decode(v, ty)).transpose().ok()?.map(|v| (exprs.ordered)(of, ty, v));
+    Some(((exprs.text)(of), op, value))
 }
 
 /// `BT_refute_table`: no `x` satisfies both `x a.0 a.1` and `x b.0 b.1`.

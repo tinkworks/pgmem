@@ -1222,3 +1222,185 @@ a | 1
 A | 1
 b | 1
 B | 1
+
+# User-defined aggregates: the collation of the arguments reaches the functions and DISTINCT
+
+statement ok
+CREATE AGGREGATE co_max (text) (SFUNC = text_larger, STYPE = text)
+
+statement ok
+CREATE AGGREGATE co_min (text) (SFUNC = text_smaller, STYPE = text)
+
+statement ok
+CREATE AGGREGATE co_bmax (character) (SFUNC = bpchar_larger, STYPE = character)
+
+statement ok
+CREATE AGGREGATE co_cat (text) (SFUNC = textcat, STYPE = text)
+
+statement ok
+CREATE FUNCTION co_add (text, text, text) RETURNS text LANGUAGE sql AS $$ SELECT $1 || $2 || $3 $$
+
+statement ok
+CREATE AGGREGATE co_cat2 (text, text) (SFUNC = co_add, STYPE = text, INITCOND = '')
+
+statement ok
+CREATE FUNCTION co_join (text, text[]) RETURNS text LANGUAGE sql AS $$ SELECT $1 || array_to_string($2, '') || '.' $$
+
+statement ok
+CREATE AGGREGATE co_catv (VARIADIC text[]) (SFUNC = co_join, STYPE = text, INITCOND = '')
+
+query
+SELECT co_max(s) AS a, co_max(s COLLATE unicode) AS b, co_min(s) AS c, co_min(s COLLATE unicode) AS d, co_max(u) AS e, co_min(u) AS f FROM co WHERE id < 5
+----
+a:text | b:text | c:text | d:text | e:text | f:text
+b | B | A | a | B | a
+
+query
+SELECT co_bmax(b) AS a, co_bmax(b COLLATE unicode) AS b FROM co WHERE id < 5
+----
+a:bpchar | b:bpchar
+b    | B   
+
+query
+SELECT co_cat(DISTINCT s) AS a, co_cat(DISTINCT s COLLATE unicode) AS b, co_cat(DISTINCT u) AS c FROM co WHERE id < 5
+----
+a:text | b:text | c:text
+ABab | aAbB | aAbB
+
+query
+SELECT co_cat(s ORDER BY s) AS a, co_cat(s ORDER BY s COLLATE unicode) AS b, co_cat(u ORDER BY u DESC) AS c FROM co WHERE id < 5
+----
+a:text | b:text | c:text
+ABab | aAbB | BbAa
+
+query
+SELECT co_cat2(DISTINCT s, u) AS a, co_cat2(DISTINCT u, s) AS b, co_cat2(DISTINCT c, s COLLATE unicode) AS c FROM co WHERE id < 5
+----
+a:text | b:text | c:text
+AABBaabb | aaAAbbBB | AABBaabb
+
+query
+SELECT co_catv(DISTINCT s, 'x') AS a, co_catv(DISTINCT u, 'x') AS b, co_catv(DISTINCT 'x', s COLLATE unicode) AS c FROM co WHERE id < 5
+----
+a:text | b:text | c:text
+Ax.Bx.ax.bx. | ax.Ax.bx.Bx. | xa.xA.xb.xB.
+
+query
+SELECT id, co_max(u) OVER (ORDER BY id) AS a, co_max(s) OVER (ORDER BY id) AS b FROM co WHERE id < 5 ORDER BY id
+----
+id:int4 | a:text | b:text
+1 | b | b
+2 | B | b
+3 | B | b
+4 | B | b
+
+query
+SELECT n, co_max(u) AS a, co_min(u) FILTER (WHERE u > 'a') AS b FROM co WHERE id < 5 GROUP BY n ORDER BY n
+----
+n:int4 | a:text | b:text
+0 | B | A
+1 | b | b
+
+query
+SELECT co_max(u) AS x FROM co WHERE id < 5 ORDER BY co_max(u)
+----
+x:text
+B
+
+statement ok
+CREATE VIEW co_agg_view AS SELECT co_max(s COLLATE unicode) AS x, co_cat(DISTINCT u) AS y FROM co WHERE id < 5
+
+query
+SELECT * FROM co_agg_view
+----
+x:text | y:text
+B | aAbB
+
+statement ok
+CREATE AGGREGATE co_sorted (text) (SFUNC = array_append, STYPE = text[], FINALFUNC = array_sort)
+
+query
+SELECT co_sorted(s) AS a, co_sorted(s COLLATE unicode) AS b, co_sorted(u) AS c FROM co WHERE id < 5
+----
+a:_text | b:_text | c:_text
+{A,B,a,b} | {a,A,b,B} | {a,A,b,B}
+
+# A condition in a collation's order next to a join's equality
+
+query
+SELECT x.id, y.id AS other FROM co x JOIN co y ON x.u < 'b' AND x.id = y.id ORDER BY x.id
+----
+id:int4 | other:int4
+3 | 3
+4 | 4
+8 | 8
+9 | 9
+
+query
+SELECT x.id, y.id AS other FROM co x LEFT JOIN co y ON y.u < 'b' AND x.id = y.id WHERE x.id < 5 ORDER BY x.id
+----
+id:int4 | other:int4
+1 | NULL
+2 | NULL
+3 | 3
+4 | 4
+
+# EXPLAIN leaves out a partition only for conditions that exclude each other in the column's order
+
+statement ok
+CREATE TABLE co_plan (n int, s text, u text COLLATE unicode) PARTITION BY RANGE (n)
+
+statement ok
+CREATE TABLE co_plan_1 PARTITION OF co_plan FOR VALUES FROM (0) TO (10)
+
+statement ok
+INSERT INTO co_plan VALUES (1, 'B', 'B'), (2, 'b', 'b'), (3, 'c', 'c')
+
+query
+SELECT n FROM co_plan WHERE u > 'b' AND u < 'C' ORDER BY n
+----
+n:int4
+1
+3
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE u > 'b' AND u < 'C'
+----
+QUERY PLAN:text
+Seq Scan on co_plan_1 co_plan
+  Filter: ((u > 'b'::text) AND (u < 'C'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE u > 'C' AND u < 'b'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE u = 'b' AND u > 'B'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE lower(u) > 'b' AND lower(u) < 'C'
+----
+QUERY PLAN:text
+Seq Scan on co_plan_1 co_plan
+  Filter: ((lower(u) > 'b'::text) AND (lower(u) < 'C'::text))
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE s > 'b' AND s < 'C'
+----
+QUERY PLAN:text
+Result
+  One-Time Filter: false
+
+query
+EXPLAIN (COSTS OFF) SELECT * FROM co_plan WHERE s > 'C' AND s < 'b'
+----
+QUERY PLAN:text
+Seq Scan on co_plan_1 co_plan
+  Filter: ((s > 'C'::text) AND (s < 'b'::text))
