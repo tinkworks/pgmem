@@ -1,0 +1,378 @@
+# What ALTER SEQUENCE, setval and TRUNCATE do to a sequence's state (#292). A second nextval after
+# log_cnt was set is not shown with its log_cnt: a checkpoint in between makes PostgreSQL log early.
+
+statement ok
+CREATE SEQUENCE s
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 0 | f
+
+statement ok
+ALTER SEQUENCE s START 5
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 0 | f
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+1
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 32 | t
+
+statement ok
+ALTER SEQUENCE s START 7
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+2
+
+statement ok
+ALTER SEQUENCE s INCREMENT 1
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+2 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+3
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+3 | 32 | t
+
+statement ok
+ALTER SEQUENCE s CACHE 1
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+3 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+4
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+4 | 32 | t
+
+statement ok
+ALTER SEQUENCE s NO CYCLE
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+4 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+5
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+5 | 32 | t
+
+statement ok
+ALTER SEQUENCE s MAXVALUE 1000
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+5 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+6
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+6 | 32 | t
+
+statement ok
+ALTER SEQUENCE s NO MAXVALUE
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+6 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+7
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+7 | 32 | t
+
+statement ok
+ALTER SEQUENCE s MINVALUE 1
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+7 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+8
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+8 | 32 | t
+
+statement ok
+ALTER SEQUENCE s NO MINVALUE
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+8 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+9
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+9 | 32 | t
+
+statement ok
+ALTER SEQUENCE s AS bigint
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+9 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+10
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+10 | 32 | t
+
+statement ok
+ALTER SEQUENCE s AS integer
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+10 | 0 | t
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+11
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+11 | 32 | t
+
+statement ok
+ALTER SEQUENCE s RESTART
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+7 | 0 | f
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+7
+
+query
+SELECT setval('s', 3)
+----
+setval:int8
+3
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+3 | 0 | t
+
+query
+SELECT setval('s', 9, false)
+----
+setval:int8
+9
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+9 | 0 | f
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+9
+
+query
+SELECT last_value, log_cnt, is_called FROM s
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+9 | 32 | t
+
+statement ok
+BEGIN
+
+statement ok
+ALTER SEQUENCE s START 99
+
+query
+SELECT nextval('s')
+----
+nextval:int8
+10
+
+statement ok
+ROLLBACK
+
+query
+SELECT last_value, is_called FROM s
+----
+last_value:int8 | is_called:bool
+9 | t
+
+query
+SELECT start_value, last_value FROM pg_sequences WHERE sequencename = 's'
+----
+start_value:int8 | last_value:int8
+7 | 9
+
+statement ok
+CREATE SEQUENCE few MAXVALUE 3
+
+query
+SELECT nextval('few')
+----
+nextval:int8
+1
+
+query
+SELECT * FROM few
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 2 | t
+
+statement ok
+CREATE SEQUENCE down INCREMENT -2 MINVALUE -5
+
+query
+SELECT nextval('down')
+----
+nextval:int8
+-1
+
+query
+SELECT * FROM down
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+-1 | 2 | t
+
+statement ok
+CREATE TABLE t (id int GENERATED BY DEFAULT AS IDENTITY, x int)
+
+statement ok
+ALTER TABLE t ALTER id SET START 50
+
+query
+INSERT INTO t (x) VALUES (1) RETURNING id
+----
+id:int4
+1
+
+statement ok
+ALTER TABLE t ALTER id TYPE bigint
+
+query
+SELECT * FROM t_id_seq
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+1 | 0 | t
+
+statement ok
+TRUNCATE t RESTART IDENTITY
+
+query
+SELECT * FROM t_id_seq
+----
+last_value:int8 | log_cnt:int8 | is_called:bool
+50 | 0 | f
+
+statement ok
+ALTER SEQUENCE t_id_seq START 70
+
+query
+INSERT INTO t (x) VALUES (1) RETURNING id
+----
+id:int8
+50
+

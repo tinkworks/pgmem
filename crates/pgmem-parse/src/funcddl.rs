@@ -7,7 +7,7 @@ use crate::expr::{lower_expr, lower_type};
 use crate::{ident, object_name};
 use pgmem_ir::{
     AlterFunctionAction, CreateFunction, CreateTrigger, FunctionArg, FunctionArgMode, FunctionConfig, FunctionReturns, RoutineKind,
-    Statement, TriggerTiming,
+    StandardBody, Statement, TriggerTiming,
 };
 use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::ast as sq;
@@ -105,13 +105,13 @@ fn set_value(p: &mut Parser) -> Result<String, ParserError> {
             Token::Number(n, _) => n,
             other => return p.expected("a numeric constant", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
         };
-        return Ok(if neg { format!("-{n}") } else { n });
+        return Ok(crate::set_number(&n, neg));
     }
     match p.next_token().token {
         Token::Word(w) => Ok(if w.quote_style.is_some() { w.value } else { w.value.to_lowercase() }),
         Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => Ok(s),
         Token::DollarQuotedString(d) => Ok(d.value),
-        Token::Number(n, _) => Ok(n),
+        Token::Number(n, _) => Ok(crate::set_number(&n, false)),
         other => p.expected("a value", sqlparser::tokenizer::TokenWithSpan::wrap(other)),
     }
 }
@@ -246,10 +246,8 @@ pub(crate) struct RawFunction {
     returns: Option<RawReturns>,
     language: Option<String>,
     body: Option<String>,
-    /// `RETURN expr` (SQL-standard body).
-    return_expr: Option<String>,
-    /// `BEGIN ATOMIC ... END`.
-    atomic: bool,
+    /// `RETURN expr` / `BEGIN ATOMIC ... END`.
+    standard_body: Option<StandardBody>,
     attrs: Attrs,
 }
 
@@ -462,6 +460,13 @@ fn arg_mode(p: &mut Parser) -> FunctionArgMode {
 
 /// `[mode] [name] type [{DEFAULT | =} expr]`: a name is present when a type follows it.
 pub(crate) fn function_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq::Ident>, sq::DataType, Option<sq::Expr>), ParserError> {
+    let (mode, name, ty) = bare_arg(p)?;
+    let default = if eat(p, "DEFAULT") || p.consume_token(&Token::Eq) { Some(p.parse_expr()?) } else { None };
+    Ok((mode, name, ty, default))
+}
+
+/// `[mode] [name] type`.
+pub(crate) fn bare_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq::Ident>, sq::DataType), ParserError> {
     let mode = arg_mode(p);
     // `name type`: the second token starts a type (a word, not `,` `)` `DEFAULT` `=` `[` `(`).
     let named = matches!(p.peek_token().token, Token::Word(_))
@@ -469,12 +474,12 @@ pub(crate) fn function_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq
         && !(word_at(p, 0, "double") && word_at(p, 1, "precision"))
         && !(word_at(p, 0, "character") && word_at(p, 1, "varying"))
         && !(word_at(p, 0, "bit") && word_at(p, 1, "varying"))
+        // The arguments of an ordered-set aggregate: `(float8 ORDER BY int)`.
+        && !(word_at(p, 1, "order") && word_at(p, 2, "by"))
         && !((word_at(p, 0, "timestamp") || word_at(p, 0, "time")) && (word_at(p, 1, "with") || word_at(p, 1, "without")))
         && !matches!(p.peek_nth_token(1).token, Token::Period);
     let name = if named { Some(p.parse_identifier()?) } else { None };
-    let ty = p.parse_data_type()?;
-    let default = if eat(p, "DEFAULT") || p.consume_token(&Token::Eq) { Some(p.parse_expr()?) } else { None };
-    Ok((mode, name, ty, default))
+    Ok((mode, name, p.parse_data_type()?))
 }
 
 fn create_function(p: &mut Parser, or_replace: bool, procedure: bool) -> Result<RawFunction, ParserError> {
@@ -498,8 +503,7 @@ fn create_function(p: &mut Parser, or_replace: bool, procedure: bool) -> Result<
         returns: None,
         language: None,
         body: None,
-        return_expr: None,
-        atomic: false,
+        standard_body: None,
         attrs: Attrs::default(),
     };
     if eat(p, "RETURNS") {
@@ -526,6 +530,11 @@ fn create_function(p: &mut Parser, or_replace: bool, procedure: bool) -> Result<
     Ok(f)
 }
 
+/// Nothing follows a SQL-standard body.
+fn end_of_statement(p: &Parser) -> Result<(), ParserError> {
+    if at_end(p) { Ok(()) } else { p.expected("end of statement", p.peek_token()) }
+}
+
 /// Parses an expression and returns its text.
 fn expr_text(p: &mut Parser) -> Result<String, ParserError> {
     let start = p.index();
@@ -550,7 +559,8 @@ fn function_options(p: &mut Parser, f: &mut RawFunction) -> Result<(), ParserErr
                 string(p)?;
             }
         } else if eat(p, "RETURN") {
-            f.return_expr = Some(expr_text(p)?);
+            f.standard_body = Some(StandardBody::Return(format!("SELECT {}", expr_text(p)?)));
+            return end_of_statement(p);
         } else if word_at(p, 0, "BEGIN") && word_at(p, 1, "ATOMIC") {
             // SQL-standard body: statements up to the matching END.
             p.next_token();
@@ -561,16 +571,21 @@ fn function_options(p: &mut Parser, f: &mut RawFunction) -> Result<(), ParserErr
                 let t = p.next_token();
                 match &t.token {
                     Token::EOF => return p.expected("END", t),
+                    Token::Word(w) if w.quote_style.is_some() => {}
                     Token::Word(w) if w.value.eq_ignore_ascii_case("end") && depth == 0 => break,
                     Token::Word(w) if w.value.eq_ignore_ascii_case("case") => depth += 1,
                     Token::Word(w) if w.value.eq_ignore_ascii_case("end") => depth -= 1,
                     _ => {}
                 }
-                text.push_str(&crate::tokens::token_sql(&t.token));
+                match &t.token {
+                    // The body is parsed on its own, without what this parse recorded.
+                    Token::Word(w) if let Some(e) = crate::conflict_expr(&w.value) => text.push_str(&format!("({e})")),
+                    other => text.push_str(&crate::tokens::token_sql(other)),
+                }
                 text.push(' ');
             }
-            f.body = Some(text);
-            f.atomic = true;
+            f.standard_body = Some(StandardBody::Atomic(text));
+            return end_of_statement(p);
         } else {
             return p.expected("a function option", p.peek_token());
         }
@@ -784,7 +799,7 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
 
 /// The argument types naming an existing function (`DROP FUNCTION f(int)`); Postgres gives
 /// an unknown one no position.
-fn signature_types(types: Vec<sq::DataType>) -> SqlResult<Vec<pgmem_ir::TypeName>> {
+pub(crate) fn signature_types(types: Vec<sq::DataType>) -> SqlResult<Vec<pgmem_ir::TypeName>> {
     crate::quietly(crate::QUIET_TYPES, || types.iter().map(lower_type).collect())
 }
 
@@ -816,13 +831,8 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                     })
                 })
                 .collect::<SqlResult<Vec<_>>>()?;
-            // A SQL-standard body (`RETURN expr` / `BEGIN ATOMIC`) is SQL.
-            let standard = f.return_expr.is_some() || f.atomic;
-            let body = match f.return_expr {
-                Some(e) => Some(format!("SELECT {e}")),
-                None => f.body,
-            };
-            let language = f.language.or_else(|| standard.then(|| "sql".to_owned()));
+            // A SQL-standard body is SQL.
+            let language = f.language.or_else(|| f.standard_body.is_some().then(|| "sql".to_owned()));
             Statement::CreateFunction(Box::new(CreateFunction {
                 name: object_name(&f.name)?,
                 or_replace: f.or_replace,
@@ -830,8 +840,8 @@ pub(crate) fn lower(d: FuncDdl) -> SqlResult<Statement> {
                 args,
                 returns: f.returns.map(lower_returns).transpose()?,
                 language,
-                body,
-                standard_body: standard,
+                body: f.body,
+                standard_body: f.standard_body,
                 volatility: f.attrs.volatility,
                 strict: f.attrs.strict.unwrap_or(false),
                 security_definer: f.attrs.security_definer.unwrap_or(false),

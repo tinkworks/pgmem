@@ -72,8 +72,12 @@ pub(super) const ROUTINES: &str = "specific_catalog:name, specific_schema:name, 
     result_cast_type_udt_name:name, result_cast_scope_catalog:name, result_cast_scope_schema:name, \
     result_cast_scope_name:name, result_cast_maximum_cardinality:int4, result_cast_dtd_identifier:name";
 pub(super) const PARAMETERS: &str = "specific_catalog:name, specific_schema:name, specific_name:name, ordinal_position:int4, \
-    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, udt_name:name, \
-    parameter_default:varchar";
+    parameter_mode:varchar, is_result:varchar, as_locator:varchar, parameter_name:name, data_type:varchar, \
+    character_maximum_length:int4, character_octet_length:int4, character_set_catalog:name, character_set_schema:name, \
+    character_set_name:name, collation_catalog:name, collation_schema:name, collation_name:name, numeric_precision:int4, \
+    numeric_precision_radix:int4, numeric_scale:int4, datetime_precision:int4, interval_type:varchar, interval_precision:int4, \
+    udt_catalog:name, udt_schema:name, udt_name:name, scope_catalog:name, scope_schema:name, scope_name:name, \
+    maximum_cardinality:int4, dtd_identifier:name, parameter_default:varchar";
 pub(super) const TRIGGERS: &str = "trigger_catalog:name, trigger_schema:name, trigger_name:name, event_manipulation:varchar, \
     event_object_catalog:name, event_object_schema:name, event_object_table:name, action_order:int4, action_condition:varchar, \
     action_statement:varchar, action_orientation:varchar, action_timing:varchar, action_reference_old_table:name, \
@@ -201,9 +205,7 @@ fn domains(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             vals.retain(|(k, _)| *k != "data_type");
             vals.push(("data_type", txt(data_type)));
         }
-        if let Some(coll) = crate::bind::ddl::collation_name(*collation) {
-            vals.extend([("collation_catalog", cat.clone()), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-        }
+        vals.extend(collation_columns(m.catalog, &cat, *collation));
         // The view selects `t.typdefault`, the text stored when the default was set (not
         // deparsed under the reading session's search_path).
         vals.extend([
@@ -325,6 +327,16 @@ fn user_defined(t: &Type) -> bool {
     }
 }
 
+/// The `collation_*` columns of an object with collation `oid`: none for the database default.
+fn collation_columns(catalog: &pgmem_catalog::Catalog, database: &Value, oid: u32) -> Vec<(&'static str, Value)> {
+    match crate::collation::names(catalog, oid) {
+        Some((schema, coll)) if oid != crate::collation::DEFAULT_COLLATION => {
+            vec![("collation_catalog", database.clone()), ("collation_schema", name(&schema)), ("collation_name", name(&coll))]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// numeric precision/radix/scale and datetime precision.
 fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, Value)> {
     // A domain column is described by its base type (with the domain's typmod) and names the
@@ -403,10 +415,8 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
     ];
     vals.extend(type_columns(&a.ty, a.typmod, &catalog_name(ctx)));
     // attcollation: the column's COLLATE, else its type's (a domain's own collation).
-    let own = a.column.and_then(|c| c.collation.as_deref());
-    if let Some(coll) = crate::bind::ddl::collation_name(crate::bind::ddl::column_collation_oid(&a.ty, own)) {
-        vals.extend([("collation_catalog", catalog_name(ctx)), ("collation_schema", name("pg_catalog")), ("collation_name", name(coll))]);
-    }
+    let own = a.column.and_then(|c| c.collation);
+    vals.extend(collation_columns(m.catalog, &catalog_name(ctx), crate::bind::ddl::column_collation_oid(&a.ty, own)));
     if let (Some(t), Some(c)) = (table, a.column) {
         if c.generated.is_none()
             && let Ok(Some(d)) = crate::deparse::deparse_default(m.catalog, t, c)

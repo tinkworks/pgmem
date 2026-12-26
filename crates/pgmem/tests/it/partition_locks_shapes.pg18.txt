@@ -221,3 +221,66 @@ DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v	rows 1	s1
 SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)	rows 1	sp11
 SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)	rows 2	sp1d
 DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k	rows 1	sp11
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	ku1
+SELECT v FROM ku WHERE k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid	rows 1	ku1
+SELECT v FROM ku WHERE k = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'	rows 1	ku1
+SELECT v FROM ku WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	ku1
+SELECT v FROM ku WHERE k = ANY ($1) | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}	rows 2	ku1,kud
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')	rows 2	ku1,ku2
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, NULL)	rows 1	ku1
+SELECT v FROM ku WHERE k <> 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 2	ku2,kud
+SELECT v FROM ku WHERE k > 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 2	ku2,kud
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text::uuid	rows 1	ku1
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'	rows 1	ku1
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 0	-
+SELECT v FROM ku WHERE k::text = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	ku1,ku2,kud
+SELECT * FROM ku JOIN hu USING (k) WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	hu0,ku1
+SELECT * FROM ku LEFT JOIN hu ON hu.k = ku.k WHERE ku.k = $1 | b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	hu0,ku2
+UPDATE ku SET v = 5 WHERE k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v	rows 1	ku2
+SELECT v FROM hu WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	hu0
+SELECT v FROM hu WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')	rows 2	hu0
+SELECT v FROM hu WHERE k IS NULL	rows 1	hu0
+DELETE FROM hu WHERE k = 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v	rows 1	hu1
+SELECT v FROM xl WHERE lower(k) = 'a'	rows 2	xl1
+SELECT v FROM xl x WHERE lower(x.k) = $1 | b	rows 1	xl2
+SELECT v FROM xl WHERE lower(k) IN ('a', 'q')	rows 2	xl1,xld
+SELECT v FROM xl WHERE lower(k) <> 'a'	rows 2	xl2,xld
+SELECT v FROM xl WHERE lower(k) IS NULL	rows 1	xld
+SELECT v FROM xl WHERE lower(k) IS NOT NULL	rows 4	xl1,xl2,xld
+SELECT v FROM xl WHERE k = 'a'	rows 1	xl1,xl2,xld
+SELECT v FROM xl WHERE upper(k) = 'A'	rows 2	xl1,xl2,xld
+SELECT v FROM xl WHERE NOT (lower(k) <> 'a') OR lower(k) = 'b'	rows 3	xl1,xl2
+SELECT v FROM xl WHERE lower(k) = 'a' AND lower(k) = 'b'	rows 0	-
+SELECT v FROM xl WHERE lower(k) = 'a' OR v = 3	rows 3	xl1,xl2,xld
+SELECT x.v FROM xl AS x (v, k) WHERE lower(x.v) = 'a'	rows 2	xl1
+UPDATE xl SET v = 5 WHERE lower(k) = 'a' RETURNING v	rows 2	xl1
+UPDATE xl SET k = 'b' WHERE lower(k) = 'a' RETURNING v	rows 2	xl1,xl2
+DELETE FROM xl WHERE lower(k) = 'a' RETURNING v	rows 2	xl1
+SELECT xl.v FROM xl JOIN p ON p.tx = xl.k WHERE lower(xl.k) = 'a'	rows 1	xl1
+SELECT p.k FROM p LEFT JOIN xl ON lower(xl.k) = 'a' AND xl.k = p.tx	rows 3	xl1
+SELECT p.k FROM p LEFT JOIN xl ON xl.k = p.tx WHERE lower(xl.k) IS NULL	rows 2	xl1,xl2,xld
+SELECT v FROM xr WHERE a + b = 5	rows 1	xr1
+SELECT v FROM xr WHERE (a + b) = $1 | 12	rows 1	xr2
+SELECT v FROM xr WHERE b + a = 5	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a + b + 0 = 5	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a = 1 AND b = 4	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a + b BETWEEN 11 AND 12	rows 1	xr2
+SELECT v FROM xr WHERE NOT (a + b >= 10)	rows 1	xr1,xrd
+SELECT v FROM xr WHERE a + b = 5 OR a + b = 12	rows 2	xr1,xr2
+SELECT v FROM xr WHERE 10 <= a + b	rows 2	xr2,xrd
+SELECT v FROM xr WHERE a + b = 5::bigint	rows 1	xr1
+SELECT v FROM xr WHERE a + b = ANY ('{3,5}')	rows 1	xr1
+SELECT v FROM xr AS x (b, a) WHERE x.a + x.b = 5	rows 1	xr1,xr2,xrd
+DELETE FROM xr WHERE a + b < 10 RETURNING v	rows 1	xr1,xrd
+SELECT v FROM xh WHERE lower(k) = 'a'	rows 2	xh0
+SELECT v FROM xh WHERE lower(k) IS NULL	rows 1	xh0
+SELECT v FROM xh WHERE lower(k) > 'a'	rows 2	xh0,xh1
+SELECT b FROM xm WHERE a % 4 = 1	rows 2	xm1
+SELECT b FROM xm WHERE a % 4 = 2 AND b < 0	rows 0	xm1
+SELECT b FROM xm WHERE b = 1	rows 2	xm1,xm2
+SELECT b FROM xs WHERE a % 4 = 1	rows 3	xs11,xs1d
+SELECT b FROM xs WHERE a % 4 = 1 AND a / 4 = 0	rows 1	xs11
+SELECT b FROM xs WHERE a / 4 = 3	rows 1	xs1d,xs2
+SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)	rows 1	xs11
+SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0	rows 2	xs11,xs2
+DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b	rows 1	xs1d

@@ -102,6 +102,95 @@ fn drop_table_with_its_sequence_used_elsewhere() {
     assert_eq!(refused(&mut c, "DROP TABLE par", "table par"), "table kid depends on table par");
 }
 
+// A partition copies its parent's default, which goes with the parent.
+#[test]
+fn partitions_of_a_dropped_table_do_not_keep_a_sequence() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE TABLE x (id serial);
+         CREATE TABLE p (k int, i int DEFAULT nextval('x_id_seq')) PARTITION BY LIST (k);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST (k);
+         CREATE TABLE a.p11 PARTITION OF p1 DEFAULT",
+    )
+    .expect("setup");
+    c.batch_execute("BEGIN; DROP TABLE x, p; ROLLBACK; BEGIN; DROP TABLE p, x; ROLLBACK").expect("together");
+    let line = |table: &str| format!("default value for column i of table {table} depends on sequence x_id_seq");
+    let all = [line("p"), line("p1"), line("a.p11")].join("\n");
+    assert_eq!(refused(&mut c, "DROP TABLE x", "table x"), all);
+
+    // With CASCADE they are not listed either.
+    let mut raw = RawConn::connect(&db, &mut c);
+    let r = raw.query("DROP TABLE x, p CASCADE");
+    assert!(r.errors.is_empty() && r.notices.is_empty(), "{:?} {:?}", r.errors, r.notices);
+}
+
+#[test]
+fn drop_schema_and_drop_owned_take_partitions_with_their_defaults() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SCHEMA b; CREATE SEQUENCE a.s;
+         CREATE TABLE a.p (k int, i int DEFAULT nextval('a.s')) PARTITION BY LIST (k);
+         CREATE TABLE b.p1 PARTITION OF a.p DEFAULT",
+    )
+    .expect("setup");
+    let detail = refused(&mut c, "DROP SCHEMA a", "schema a");
+    assert_eq!(detail, "sequence a.s depends on schema a\ntable a.p depends on schema a");
+
+    // The partition has another owner.
+    c.batch_execute(
+        "DROP ROLE IF EXISTS sd_owner; CREATE ROLE sd_owner; CREATE TABLE x (id serial);
+         CREATE TABLE p (k int, i int DEFAULT nextval('x_id_seq')) PARTITION BY LIST (k); CREATE TABLE p1 PARTITION OF p DEFAULT;
+         ALTER TABLE x OWNER TO sd_owner; ALTER TABLE ONLY p OWNER TO sd_owner",
+    )
+    .expect("setup");
+    let dropped = c.batch_execute("DROP OWNED BY sd_owner");
+    // A role is global on a server, so it goes before anything can fail.
+    c.batch_execute("DROP OWNED BY sd_owner CASCADE; DROP ROLE sd_owner").expect("cleanup");
+    dropped.expect("the partition goes with its parent");
+    assert!(!exists(&mut c, "p1"));
+}
+
+#[test]
+fn dependents_are_named_with_quotes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(r#"CREATE TABLE "Q t" ("Id" serial); CREATE VIEW "V w" AS SELECT nextval('"Q t_Id_seq"')"#).expect("setup");
+    let line = r#"view "V w" depends on sequence "Q t_Id_seq""#;
+    assert_eq!(refused(&mut c, r#"ALTER TABLE "Q t" DROP COLUMN "Id""#, r#"column Id of table "Q t""#), line);
+    assert_eq!(refused(&mut c, r#"DROP TABLE "Q t""#, r#"table "Q t""#), line);
+}
+
+#[test]
+fn views_over_a_partition_keep_its_parent() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.p (k int) PARTITION BY LIST (k);
+         CREATE TABLE b.p1 PARTITION OF a.p FOR VALUES IN (1) PARTITION BY LIST (k); CREATE TABLE b.p2 PARTITION OF b.p1 DEFAULT;
+         CREATE VIEW b.v AS SELECT * FROM b.p2; CREATE MATERIALIZED VIEW m AS SELECT * FROM b.p1; CREATE TABLE o (a int)",
+    )
+    .expect("setup");
+    let users = "view b.v depends on table b.p2\nmaterialized view m depends on table b.p1";
+    assert_eq!(refused(&mut c, "DROP TABLE a.p", "table a.p"), users);
+    assert_eq!(refused(&mut c, "DROP SCHEMA a", "schema a"), format!("table a.p depends on schema a\n{users}"));
+    let e = expect_code(c.batch_execute("DROP TABLE o, a.p"), "2BP01");
+    assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some(users));
+    c.batch_execute("DROP SCHEMA a CASCADE").expect("cascade");
+    assert!(!exists(&mut c, "b.p1") && !exists(&mut c, "b.p2") && !exists(&mut c, "b.v") && !exists(&mut c, "m"));
+}
+
+// PostgreSQL refuses it: the view would depend on a sequence that depends on the view.
+#[test]
+fn a_materialized_view_owns_no_sequence() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE TABLE t (a int); CREATE SEQUENCE s; CREATE MATERIALIZED VIEW m AS SELECT a, nextval('s') AS n FROM t")
+        .expect("setup");
+    for sql in ["ALTER SEQUENCE s OWNED BY m.n", "CREATE SEQUENCE s2 OWNED BY m.n"] {
+        let e = expect_code(c.batch_execute(sql), "42809");
+        assert_eq!(message(&e), "sequence cannot be owned by relation \"m\"");
+        assert_eq!(e.as_db_error().and_then(|d| d.detail()), Some("This operation is not supported for materialized views."));
+    }
+    assert_eq!(refused(&mut c, "DROP TABLE t", "table t"), "materialized view m depends on table t");
+}
+
 // Names follow the search path the view or default was created under, not the session's.
 #[test]
 fn sequence_dependents_in_other_schemas() {

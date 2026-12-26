@@ -39,6 +39,8 @@ UPDAT = "UPDAT"
 alikes = "alikes"
 Millenium = "Millenium"
 onn = "onn"
+# The `ks` value of an ICU locale for identical strength.
+identic = "identic"
 # British spellings used in the project's prose.
 behaviour = "behaviour"
 behavioural = "behavioural"
@@ -62,4 +64,8 @@ extend-exclude = [
     "clients/",
     # Builtin catalog data recorded from PostgreSQL.
     "*.tsv",
+    # Stemming algorithms, stop words and stems of 29 languages.
+    "crates/pgmem-exec/src/tsearch/snowball/algorithms/",
+    "crates/pgmem-exec/src/tsearch/stopwords/",
+    "crates/pgmem-exec/src/tsearch/snowball/stems.txt",
 ]

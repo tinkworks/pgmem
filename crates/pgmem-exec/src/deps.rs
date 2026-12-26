@@ -32,20 +32,19 @@ pub fn dependent_views(catalog: &Catalog, oid: Oid) -> Vec<Arc<ViewDef>> {
     catalog.views().filter(|v| v.oid != oid && depends(v)).cloned().collect()
 }
 
-/// Materialized views depending on relation `oid` directly.
-pub fn dependent_matviews(catalog: &Catalog, oid: Oid) -> Vec<Arc<TableDef>> {
-    let depends = |t: &TableDef| t.matview.as_ref().is_some_and(|m| query_depends(catalog, oid, &m.query, &m.constants, &m.search_path));
-    catalog.tables().filter(|t| t.oid != oid && depends(t)).cloned().collect()
+/// Views reading the column in `slot` of relation `oid` directly (a `*` reads every
+/// column the relation had when the view was created).
+pub fn views_using_column(catalog: &Catalog, oid: Oid, slot: usize) -> Vec<Arc<ViewDef>> {
+    catalog.views().filter(|v| v.oid != oid && crate::catalog_views::view_reads_column(catalog, v, oid, slot)).cloned().collect()
 }
 
-/// Views reading column `column` of table `oid` directly (a `*` reads every column).
-pub fn views_using_column(catalog: &Catalog, oid: Oid, column: &str) -> Vec<Arc<ViewDef>> {
-    reading_views(catalog, oid).into_iter().filter(|v| query_mentions(&v.query, column)).collect()
-}
-
-fn query_mentions(q: &ir::Query, column: &str) -> bool {
-    let refs = crate::views::references(q);
-    refs.wildcard || refs.columns.iter().any(|c| c == column)
+/// The materialized views depending on relation `oid`, or reading its column in `slot`, directly.
+pub(crate) fn dependent_matviews(catalog: &Catalog, oid: Oid, slot: Option<usize>) -> Vec<Oid> {
+    let reads = |t: &TableDef| match slot {
+        Some(slot) => crate::catalog_views::matview_reads_column(catalog, t, oid, slot),
+        None => t.matview.as_ref().is_some_and(|m| query_depends(catalog, oid, &m.query, &m.constants, &m.search_path)),
+    };
+    catalog.tables().filter(|t| t.oid != oid && reads(t)).map(|t| t.oid).collect()
 }
 
 /// The sequence name a `nextval('name')` / `currval` / `setval` call holds as a constant.

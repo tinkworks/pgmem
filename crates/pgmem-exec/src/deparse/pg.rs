@@ -23,13 +23,7 @@ pub fn format_type(t: &Type, typmod: i32) -> String {
     match t {
         Type::Array(elem) => format!("{}[]", format_type(elem, typmod)),
         Type::Bpchar if typmod < 0 => "bpchar".into(),
-        Type::Bpchar => format!("character({})", typmod - 4),
-        Type::Varchar if typmod >= 4 => format!("character varying({})", typmod - 4),
-        Type::Numeric if typmod >= 4 => {
-            let (p, s) = crate::cast::numeric_typmod_parts(typmod);
-            format!("numeric({p},{s})")
-        }
-        other => other.name(),
+        other => crate::funcs::catalog::with_typmod(other, typmod),
     }
 }
 
@@ -214,6 +208,9 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// Argument and result types of the binary operator Postgres resolves `l op r` to. Unknown
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
+        return types;
+    }
     let (l, r) = match (l, r) {
         (Type::Unknown, Type::Unknown) => (Type::Text, Type::Text),
         (Type::Unknown, t) => (unknown_peer(op, t, false), t.clone()),
@@ -252,6 +249,7 @@ pub fn resolve_unary(op: &str, t: &Type) -> (Type, Type) {
     let t = if *t == Type::Unknown { Type::Numeric } else { t.clone() };
     match op {
         "|/" | "||/" => (Type::Float8, Type::Float8),
+        "!!" => (Type::TsQuery, Type::TsQuery),
         _ => (t.clone(), t),
     }
 }
@@ -271,6 +269,7 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp", 0) => keep(Timestamptz),
         ("gen_random_uuid" | "uuid_generate_v4" | "uuidv4" | "uuidv7", 0) => keep(Uuid),
         ("random", 0) => keep(Float8),
+        ("pg_collation_for", 1) => keep(Text),
         ("extract", 2) => Some((vec![Text, datetime_source(&args[1])], Numeric)),
         ("date_part", 2) => Some((vec![Text, datetime_source(&args[1])], Float8)),
         ("date_trunc", 2) => {
@@ -424,7 +423,7 @@ pub fn common_type(types: &[Type]) -> Type {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
             (a, t) if a == t => a.clone(),
-            (a, t) => crate::funcs::common_type(a, t).unwrap_or_else(|| a.clone()),
+            (a, t) => crate::funcs::selected_type(a, t).unwrap_or_else(|| a.clone()),
         };
     }
     if acc == Type::Unknown { Type::Text } else { acc }

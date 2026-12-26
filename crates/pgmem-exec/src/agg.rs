@@ -1,5 +1,6 @@
 //! Aggregate functions and the GROUP BY operator.
 
+use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, eval, eval_pred};
 use crate::plan::{AggCall, AggKind, Expr, Row};
 use crate::run::sort_rows;
@@ -25,7 +26,9 @@ pub enum Accumulator {
         sum: Interval,
         n: i64,
     },
-    MinMax(Option<Value>),
+    /// The best value and what it is compared by: its key in the linguistic collation that the
+    /// arguments after the value name, else the value.
+    MinMax(Option<(Value, Value)>),
     Bool(Option<bool>),
     StringAgg(Option<String>),
     Values(Vec<Value>),
@@ -116,15 +119,16 @@ impl Accumulator {
             }
             Accumulator::MinMax(best) => {
                 if !first.is_null() {
+                    let key = args.get(1..).and_then(Linguistic::from_args).map_or_else(|| first.clone(), |c| c.key(&first));
                     let replace = match best {
                         None => true,
-                        Some(b) => {
-                            let o = compare_values(&first, b)?;
+                        Some((_, b)) => {
+                            let o = compare_values(&key, b)?;
                             if call.kind == AggKind::Max { o.is_gt() } else { o.is_lt() }
                         }
                     };
                     if replace {
-                        *best = Some(first);
+                        *best = Some((first, key));
                     }
                 }
             }
@@ -240,7 +244,7 @@ impl Accumulator {
                 #[allow(clippy::cast_precision_loss)]
                 if call.kind == AggKind::Avg { Value::Interval(sum.mul_f64(1.0 / *n as f64)?) } else { Value::Interval(*sum) }
             }
-            Accumulator::MinMax(v) => v.clone().unwrap_or(Value::Null),
+            Accumulator::MinMax(v) => v.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Accumulator::Bool(v) => v.map_or(Value::Null, Value::Bool),
             Accumulator::StringAgg(v) => v.clone().map_or(Value::Null, Value::Text),
             Accumulator::Values(items) => {
@@ -631,9 +635,12 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], ctx: &EvalCtx) -> SqlResult
             // DISTINCT ignores NULL inputs for strict aggregates like count(DISTINCT x).
             seen.insert(args.iter().map(Value::group_key).collect::<Vec<GroupKey>>())
         });
-        if !matches!(call.kind, AggKind::ArrayAgg | AggKind::JsonbAgg | AggKind::JsonAgg) {
+        if !matches!(call.kind, AggKind::ArrayAgg | AggKind::JsonbAgg | AggKind::JsonAgg | AggKind::User) {
             inputs.retain(|a| a.first().is_some_and(|v| !v.is_null()));
         }
+    }
+    if let Some(user) = &call.user {
+        return user.run(inputs, ctx);
     }
     for args in &inputs {
         acc.add(call, args)?;

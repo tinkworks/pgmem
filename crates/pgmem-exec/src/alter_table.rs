@@ -36,10 +36,9 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     for action in &at.actions {
         kind.check(rel.name(), action)?;
     }
-    let mut notices = Vec::new();
     match &rel {
         Relation::Table(t) => {
-            alter_columns(at, t.qualified(), txn, env, state, &mut notices)?;
+            alter_columns(at, t.qualified(), txn, env, state)?;
         }
         _ => {
             let mut actions: Vec<&A> = at.actions.iter().collect();
@@ -64,7 +63,7 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
             }
         }
     }
-    Ok(QueryResult { tag: tag.to_owned(), notices, ..Default::default() })
+    Ok(QueryResult { tag: tag.to_owned(), ..Default::default() })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -164,13 +163,26 @@ fn action_name(action: &A) -> &'static str {
         A::SetUnlogged(true) => "SET UNLOGGED",
         A::RelOptions { reset: false, .. } => "SET",
         A::RelOptions { reset: true, .. } => "RESET",
-        A::EnableTrigger { name, mode } => match (mode, name) {
+        A::EnableTrigger { name: None, internal: false, mode } => {
+            if *mode == 'D' {
+                "DISABLE TRIGGER USER"
+            } else {
+                "ENABLE TRIGGER USER"
+            }
+        }
+        A::EnableTrigger { name, mode, .. } => match (mode, name) {
             ('D', None) => "DISABLE TRIGGER ALL",
             ('D', Some(_)) => "DISABLE TRIGGER",
             ('R', _) => "ENABLE REPLICA TRIGGER",
             ('A', _) => "ENABLE ALWAYS TRIGGER",
             (_, None) => "ENABLE TRIGGER ALL",
             (_, Some(_)) => "ENABLE TRIGGER",
+        },
+        A::EnableRule { mode, .. } => match mode {
+            'D' => "DISABLE RULE",
+            'R' => "ENABLE REPLICA RULE",
+            'A' => "ENABLE ALWAYS RULE",
+            _ => "ENABLE RULE",
         },
         A::Inherit(_) => "INHERIT",
         A::NoInherit(_) => "NO INHERIT",
@@ -186,14 +198,7 @@ fn action_name(action: &A) -> &'static str {
 }
 
 /// Runs the actions on table `current` pass by pass, then checks the existing rows.
-fn alter_columns(
-    at: &ir::AlterTable,
-    mut current: QualName,
-    txn: &mut Txn,
-    env: &SessionEnv,
-    state: &StatementState,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<()> {
+fn alter_columns(at: &ir::AlterTable, mut current: QualName, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let mut passes: [Vec<Cow<A>>; PASSES] = Default::default();
     for action in &at.actions {
         passes[pass(action)].push(Cow::Borrowed(action));
@@ -219,17 +224,16 @@ fn alter_columns(
                 && txn.catalog().table_q(&current).is_some_and(|t| t.column_index(name).is_none())
             {
                 let message = format!("column \"{name}\" of relation \"{}\" does not exist, skipping", current.name);
-                notices.push(Notice { severity: "NOTICE", code: "00000", message });
+                state.notices.borrow_mut().push(Notice { severity: "NOTICE", code: "00000", message });
             }
             // DROP COLUMN takes the sequences its column (or a recursed-into child's) owns.
             let owned = matches!(*action, A::DropColumn { .. }).then(|| crate::ddl_sequences::column_owned(txn.catalog()));
             for column in new_key_columns(txn, &current, &action, at.only) {
                 current = crate::inherit::alter(txn, &current, &A::SetNotNull { column }, at.only, env, state)?;
             }
-            let table = current.clone();
             current = crate::inherit::alter(txn, &current, &action, at.only, env, state)?;
-            if let (Some(owned), A::DropColumn { name, cascade, .. }) = (owned, &*action) {
-                crate::ddl_sequences::drop_orphaned(txn, &owned, name, &table, *cascade, notices, env, state)?;
+            if let Some(owned) = owned {
+                crate::ddl_sequences::drop_orphaned(txn, &owned);
             }
             if i == INDEXES {
                 build_indexes(txn, env, state)?;

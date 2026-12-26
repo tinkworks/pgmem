@@ -6,6 +6,7 @@
 
 use crate::bind::dml::{RowRules, UniqueCheck};
 use crate::bind::{Binder, DeletePlan, InsertPlan, InsertRows, SYSTEM_COLUMNS, UpdatePlan};
+use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::plan::Row;
 use crate::run::run;
@@ -189,14 +190,15 @@ fn check_checks(rules: &RowRules, row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
     Ok(())
 }
 
+fn check_option_violation(table: &TableDef, view: &str, row: &Row) -> SqlError {
+    with_detail(SqlError::new("44000", format!("new row violates check option for view \"{view}\"")), failing_row(table, row))
+}
+
 /// WITH CHECK OPTION: a row written through a view must satisfy its WHERE.
 fn check_view_options(table: &TableDef, checks: &[(String, crate::plan::Expr)], row: &Row, ctx: &EvalCtx) -> SqlResult<()> {
     for (view, pred) in checks {
         if !eval_pred(pred, row, ctx)? {
-            return Err(with_detail(
-                SqlError::new("44000", format!("new row violates check option for view \"{view}\"")),
-                failing_row(table, row),
-            ));
+            return Err(check_option_violation(table, view, row));
         }
     }
     Ok(())
@@ -521,6 +523,10 @@ fn referential_actions_from(
             if gone.is_empty() {
                 continue;
             }
+            // The action is an UPDATE or DELETE of the referencing table (`ri_PerformCheck`).
+            if !matches!(action, FkAction::NoAction | FkAction::Restrict) {
+                txn.locker().lock(child.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+            }
             // The rows that reference a gone key now: also ones committed after this statement
             // started, which held it up at the parent row until then.
             let referencing = |txn: &Txn| -> Vec<(RowId, Row)> {
@@ -723,6 +729,25 @@ pub(crate) fn returning_row(current: &[Value], old: Option<(&Row, &[Value])>, ne
     out
 }
 
+/// [`returning_row`] for a statement on `table`, in the layout of partitioned table `root` when
+/// it runs on the partition `table` for that one.
+fn target_returning_row(
+    table: &TableDef,
+    root: Option<&Arc<TableDef>>,
+    current: &[Value],
+    old: Option<(&Row, &[Value])>,
+    new: Option<(&Row, &[Value])>,
+) -> Row {
+    let width = table.columns.len();
+    let Some(root) = root else { return returning_row(current, old, new, width) };
+    let shown = |r: &[Value]| crate::partition::remap(&r.to_vec(), table, root);
+    let mut row = shown(&current[..width]);
+    row.extend_from_slice(&current[width..]);
+    let version = |v: Option<(&Row, &[Value])>| v.map(|(r, system)| (shown(r), system.to_vec()));
+    let (old, new) = (version(old), version(new));
+    returning_row(&row, old.as_ref().map(|(r, s)| (r, s.as_slice())), new.as_ref().map(|(r, s)| (r, s.as_slice())), root.columns.len())
+}
+
 /// The system columns of the statement's target row in `combined` (target ++ system ++ ...).
 fn system_of(combined: &[Value], width: usize) -> &[Value] {
     &combined[width..width + SYSTEM_COLUMNS.len()]
@@ -734,9 +759,12 @@ fn identity_always_error(col: &str) -> SqlError {
         .with_hint("Use OVERRIDING SYSTEM VALUE to override.")
 }
 
-/// One INSERT row from its source values: explicit values in their slots (with the generated
+/// INSERT row `n` from its source values: explicit values in their slots (with the generated
 /// and identity column rules), defaults elsewhere.
-fn source_row(plan: &InsertPlan, table: &TableDef, src: Vec<Option<Value>>, ctx: &EvalCtx) -> SqlResult<Row> {
+fn source_row(plan: &InsertPlan, table: &TableDef, n: usize, src: Vec<Option<Value>>, ctx: &EvalCtx, at: &Progress) -> SqlResult<Row> {
+    at.set(Stage::Row(n));
+    // The columns the source gives DEFAULT for: COPY evaluates those as it reads the field.
+    let marked: Vec<usize> = src.iter().zip(&plan.columns).filter(|(v, _)| v.is_none()).map(|(_, slot)| *slot).collect();
     let width = table.columns.len();
     let mut row: Row = vec![Value::Null; width];
     let mut explicit = vec![false; width];
@@ -767,18 +795,25 @@ fn source_row(plan: &InsertPlan, table: &TableDef, src: Vec<Option<Value>>, ctx:
             && c.generated.is_none()
             && let Some(d) = &plan.rules.defaults[i]
         {
+            at.set(if marked.contains(&i) { Stage::Value { row: n, slot: i } } else { Stage::Row(n) });
             row[i] = eval(d, &[], ctx)?;
         }
     }
+    at.set(Stage::Row(n));
     Ok(row)
 }
 
-fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx) -> SqlResult<Vec<Vec<Option<Value>>>> {
+fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx, at: &Progress) -> SqlResult<Vec<Vec<Option<Value>>>> {
+    let value = |row: usize, pos: usize, e: &Option<crate::plan::Expr>| {
+        at.set(Stage::Value { row, slot: plan.columns[pos] });
+        e.as_ref().map(|e| eval(e, &[], ctx)).transpose()
+    };
     Ok(match &plan.rows {
         InsertRows::DefaultValues => vec![vec![]],
         InsertRows::Values(rows) => rows
             .iter()
-            .map(|r| r.iter().map(|e| e.as_ref().map(|e| eval(e, &[], ctx)).transpose()).collect::<SqlResult<Vec<_>>>())
+            .enumerate()
+            .map(|(n, r)| r.iter().enumerate().map(|(pos, e)| value(n, pos, e)).collect::<SqlResult<Vec<_>>>())
             .collect::<SqlResult<Vec<_>>>()?,
         InsertRows::Query(rel) => run(rel, ctx)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
     })
@@ -792,18 +827,38 @@ pub(crate) fn insert_preview(
     params: &[Value],
     env: &SessionEnv,
     state: &StatementState,
+    at: &Progress,
 ) -> SqlResult<Vec<Row>> {
     let ctx = EvalCtx::new(txn, params, env, state);
     let table = Arc::clone(&plan.rules.table);
     let mut rows = Vec::new();
-    for src in insert_sources(plan, &ctx)? {
+    for (n, src) in insert_sources(plan, &ctx, at)?.into_iter().enumerate() {
         // CHECKs are evaluated against the partition the row routes to, which names itself.
-        rows.push(source_row(plan, &table, src, &ctx)?);
+        rows.push(source_row(plan, &table, n, src, &ctx, at)?);
     }
     Ok(rows)
 }
 
 pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
+    let copy = state.copy_rows.take();
+    let at = Progress::default();
+    insert(plan, txn, params, env, state, &at).map_err(|e| match &copy {
+        Some(copy) => {
+            let table = &plan.rules.table;
+            copy.locate(e, at.get(), table, triggers::has_before_insert_row(txn.catalog(), table.oid))
+        }
+        None => e,
+    })
+}
+
+fn insert(
+    plan: &InsertPlan,
+    txn: &mut Txn,
+    params: &[Value],
+    env: &SessionEnv,
+    state: &StatementState,
+    at: &Progress,
+) -> SqlResult<DmlResult> {
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
     let routed = state.routed_leaf.get();
@@ -829,13 +884,13 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        let sources = insert_sources(plan, &ctx)?;
+        let sources = insert_sources(plan, &ctx, at)?;
         let mut inserter = Inserter::new(&plan.rules, plan.on_conflict.is_some());
         // The new versions of the rows ON CONFLICT DO UPDATE updated.
         let mut updated: BTreeMap<RowId, Row> = BTreeMap::new();
         let mut pending: Vec<Row> = Vec::new();
-        for src in sources {
-            let mut row = source_row(plan, &table, src, &ctx)?;
+        for (n, src) in sources.into_iter().enumerate() {
+            let mut row = source_row(plan, &table, n, src, &ctx, at)?;
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
                 match triggers::fire_row(&trig.before_row, &table, Event::Insert, Some(row), None, &mut exec)? {
@@ -940,7 +995,8 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                                 let mut current = new_row.clone();
                                 current.extend(system_values(table.oid, Some(id), env.txid));
                                 let system = system_of(&current, width);
-                                let r = returning_row(&current, Some((&existing_row, system)), Some((&new_row, system)), width);
+                                let versions = (Some((&existing_row, system)), Some((&new_row, system)));
+                                let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, versions.0, versions.1);
                                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
                             }
                             effects.push(Effect::Update(id, existing_row, new_row));
@@ -964,13 +1020,16 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
             if !plan.returning.is_empty() {
                 let mut current = row.clone();
                 current.extend(system_values(table.oid, None, 0));
-                let r = returning_row(&current, None, Some((&row, system_of(&current, width))), width);
+                let new = Some((&row, system_of(&current, width)));
+                let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, None, new);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
+            at.set(Stage::Index(n));
             inserter.add(None, &row, &ctx)?;
             pending.push(row.clone());
             effects.push(Effect::Insert(row));
         }
+        at.set(Stage::Statement);
         let new_rows: Vec<&Row> = effects
             .iter()
             .map(|e| match e {
@@ -1178,7 +1237,8 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
                 let mut out_row = new_row.clone();
                 out_row.extend(combined.iter().skip(width).cloned());
                 let system = system_of(&combined, width);
-                let out_row = returning_row(&out_row, Some((&old, system)), Some((&new_row, system)), width);
+                let versions = (Some((&old, system)), Some((&new_row, system)));
+                let out_row = target_returning_row(&table, plan.returning_root.as_ref(), &out_row, versions.0, versions.1);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &out_row, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             changes.push((id, old, new_row));
@@ -1328,7 +1388,8 @@ pub fn exec_delete(plan: &DeletePlan, txn: &mut Txn, params: &[Value], env: &Ses
             }
             if !plan.returning.is_empty() {
                 let width = table.columns.len();
-                let r = returning_row(&combined, Some((&row, system_of(&combined, width))), None, width);
+                let old = Some((&row, system_of(&combined, width)));
+                let r = target_returning_row(&table, plan.returning_root.as_ref(), &combined, old, None);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
             targets.push((id, row));

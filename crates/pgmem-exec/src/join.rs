@@ -165,7 +165,7 @@ fn on_right(e: &Expr, left_width: usize) -> SqlResult<Expr> {
     e.clone().transform(&mut |x| Ok(if let Expr::Col(i) = x { Expr::Col(i - left_width) } else { x }))
 }
 
-fn holds(conds: &[Cond], row: &[Value], ctx: &EvalCtx) -> SqlResult<bool> {
+pub(crate) fn holds(conds: &[Cond], row: &[Value], ctx: &EvalCtx) -> SqlResult<bool> {
     for c in conds {
         if !eval_pred(&c.expr, row, ctx)? {
             return Ok(false);

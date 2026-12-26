@@ -290,3 +290,32 @@ fn dropping_a_column_reports_policies_and_views_together() {
         &["view v", "view v2", "policy p on table t"],
     );
 }
+
+// What depends on a dropped column goes with the users of its row type, in one report.
+#[test]
+fn a_dropped_columns_materialized_views_have_row_types_too() {
+    assert_cascade(
+        "CREATE TABLE t (a int, b int); CREATE MATERIALIZED VIEW mv AS SELECT a FROM t; CREATE VIEW w AS SELECT a FROM mv; \
+         CREATE TABLE u (x mv, y int, z w); CREATE MATERIALIZED VIEW ux AS SELECT x FROM u",
+        "ALTER TABLE t DROP COLUMN a",
+        &[
+            "materialized view mv depends on column a of table t",
+            "column x of table u depends on type mv",
+            "materialized view ux depends on column x of table u",
+            "view w depends on materialized view mv",
+            "column z of table u depends on type w",
+        ],
+        &["materialized view mv", "column x of table u", "materialized view ux", "view w", "column z of table u"],
+    );
+    assert_cascade(
+        "CREATE TYPE en AS ENUM ('a'); CREATE TABLE t (e en UNIQUE, k int); CREATE MATERIALIZED VIEW mv AS SELECT e FROM t; \
+         CREATE TABLE u (x mv, y int)",
+        "DROP TYPE en",
+        &[
+            "column e of table t depends on type en",
+            "materialized view mv depends on column e of table t",
+            "column x of table u depends on type mv",
+        ],
+        &["column e of table t", "materialized view mv", "column x of table u"],
+    );
+}

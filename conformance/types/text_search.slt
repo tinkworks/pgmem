@@ -1,0 +1,241 @@
+# tsvector and tsquery: input, output, operators, functions, ordering.
+
+query
+SELECT 'a fat cat'::tsvector, 'b:2 a:1A,3 b:1B,2C'::tsvector, $$'it''s' 'a\\b' x\'y$$::tsvector, 'a:99999'::tsvector, ''::tsvector, 'a:1*,2d'::tsvector
+----
+tsvector:tsvector | tsvector:tsvector | tsvector:tsvector | tsvector:tsvector | tsvector:tsvector | tsvector:tsvector
+'a' 'cat' 'fat' | 'a':1A,3 'b':1B,2C | 'a\\b' 'it''s' 'x''y' | 'a':16383 | (empty) | 'a':1A,2
+
+statement error 42601 wrong position info in tsvector: "a:0"
+SELECT 'a:0'::tsvector
+
+statement error 42601 syntax error in tsvector: "a:"
+SELECT 'a:'::tsvector
+
+statement error 42601 syntax error in tsvector: "a:1AB"
+SELECT 'a:1AB'::tsvector
+
+statement error 42601 syntax error in tsvector: "'a"
+SELECT $$'a$$::tsvector
+
+statement error 42601 syntax error in tsvector: "''"
+SELECT $$''$$::tsvector
+
+statement error 42601 there is no escaped character: "a\"
+SELECT 'a\'::tsvector
+
+query
+SELECT length(repeat('a', 2047)::tsvector), numnode(repeat('a', 2047)::tsquery)
+----
+length:int4 | numnode:int4
+1 | 1
+
+statement error 54000 word is too long (2048 bytes, max 2047 bytes)
+SELECT repeat('a', 2048)::tsvector
+
+statement error 54000 word is too long (2048 bytes, max 2047 bytes)
+SELECT array_to_tsvector(ARRAY[repeat('a', 2048)])
+
+statement error 54000 tsquery is too complex
+SELECT (repeat('!', 33) || 'a')::tsquery
+
+query
+SELECT 'a & b | c'::tsquery, 'a&(b|c)'::tsquery, '!(a|b)'::tsquery, '!!a'::tsquery, 'a <-> b <2> c'::tsquery, 'a <-> (b <-> c)'::tsquery, 'x:*b & y:DA'::tsquery, $$'fat cat' & 'it''s'$$::tsquery
+----
+tsquery:tsquery | tsquery:tsquery | tsquery:tsquery | tsquery:tsquery | tsquery:tsquery | tsquery:tsquery | tsquery:tsquery | tsquery:tsquery
+'a' & 'b' | 'c' | 'a' & ( 'b' | 'c' ) | !( 'a' | 'b' ) | !!'a' | 'a' <-> 'b' <2> 'c' | 'a' <-> ( 'b' <-> 'c' ) | 'x':*B & 'y':AD | 'fat cat' & 'it''s'
+
+query
+SELECT ' '::tsquery, 'a<b'::text, 'a <0> b'::tsquery, 'a <16384> b'::tsquery
+----
+tsquery:tsquery | text:text | tsquery:tsquery | tsquery:tsquery
+(empty) | a<b | 'a' <0> 'b' | 'a' <16384> 'b'
+
+statement error 42601 syntax error in tsquery: "a b"
+SELECT 'a b'::tsquery
+
+statement error 42601 no operand in tsquery: "a &"
+SELECT 'a &'::tsquery
+
+statement error 42601 syntax error in tsquery: "(a"
+SELECT '(a'::tsquery
+
+statement error 42601 syntax error in tsquery: "a)"
+SELECT 'a)'::tsquery
+
+statement error 42601 syntax error in tsquery: ":a"
+SELECT ':a'::tsquery
+
+statement error 22023 distance in phrase operator must be an integer value between zero and 16384 inclusive
+SELECT 'a <16385> b'::tsquery
+
+statement error 42601 no operand in tsquery: "a <-> "
+SELECT 'a <-> '::tsquery
+
+# Matching: phrases, prefixes, weights, negation and lexemes without positions.
+
+query
+SELECT 'a:1 b:2'::tsvector @@ 'a <-> b'::tsquery, 'a:1 b:3'::tsvector @@ 'a <-> b'::tsquery, 'a:1 b:3'::tsvector @@ 'a <2> b'::tsquery, 'a b'::tsvector @@ 'a <-> b'::tsquery, 'a:1 b:2 c:3'::tsvector @@ 'a <-> (b <-> c)'::tsquery
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f | t
+
+query
+SELECT 'cat:3A dog'::tsvector @@ 'cat:A'::tsquery, 'cat:3A'::tsvector @@ 'cat:BC'::tsquery, 'dog'::tsvector @@ 'dog:A'::tsquery, 'cats:1'::tsvector @@ 'ca:*'::tsquery, 'cats:1'::tsvector @@ 'ca'::tsquery, 'a'::tsvector @@ ''::tsquery
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t | f | f
+
+query
+SELECT 'a:1 b:2'::tsvector @@ '!a <-> b'::tsquery, 'a:1 b:3'::tsvector @@ '!a <-> b'::tsquery, 'a:1'::tsvector @@ 'a <-> !b'::tsquery, 'a:1 c:5 d:6'::tsvector @@ '(a | c) <-> d'::tsquery, 'a:1 d:6'::tsvector @@ '!(a & d)'::tsquery
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | t | t | t | f
+
+query
+SELECT 'a:1'::tsvector @@ 'a', 'a' @@ 'a:1'::tsvector, 'a'::tsquery @@ 'a:1', 'fat cats'::text @@ 'cat', 'fat cats' @@ to_tsquery('cat'), 'fat cats'::varchar @@ 'dog'::text
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | t | t | f
+
+statement error 42883 operator does not exist: tsvector @@ integer
+SELECT 'a'::tsvector @@ 1
+
+statement error 42883 operator does not exist: tsvector = text
+SELECT 'a'::tsvector = 'a'::text
+
+query
+SELECT 'a:1 b:2A'::tsvector || 'b:1 c:3B'::tsvector, 'a:16380'::tsvector || 'b:10 c:20'::tsvector, 'a'::tsvector || 'b:1', 'a'::tsvector || 'b'::text
+----
+?column?:tsvector | ?column?:tsvector | ?column?:tsvector | ?column?:text
+'a':1 'b':2A,3 'c':5B | 'a':16380 'b':16383 'c':16383 | 'a' 'b':1 | 'a'b
+
+query
+SELECT 'a'::tsquery && 'b | c', 'a'::tsquery || 'b & c', 'a'::tsquery <-> 'b', !!'a & b'::tsquery, 'a'::tsquery && '', tsquery_phrase('a', 'b', 5), tsquery_phrase('a', 'b <-> c')
+----
+?column?:tsquery | ?column?:tsquery | ?column?:tsquery | ?column?:tsquery | ?column?:tsquery | tsquery_phrase:tsquery | tsquery_phrase:tsquery
+'a' & ( 'b' | 'c' ) | 'a' | 'b' & 'c' | 'a' <-> 'b' | !( 'a' & 'b' ) | 'a' | 'a' <5> 'b' | 'a' <-> ( 'b' <-> 'c' )
+
+statement error 22023 distance in phrase operator must be an integer value between zero and 16384 inclusive
+SELECT tsquery_phrase('a', 'b', -1)
+
+query
+SELECT 'a & b'::tsquery @> 'b', 'a & b'::tsquery @> 'c', 'a'::tsquery <@ '!a | b', numnode('a & !b'::tsquery), numnode(''::tsquery), querytree('a & !b'::tsquery), querytree('a | !b'::tsquery), querytree('!a'::tsquery)
+----
+?column?:bool | ?column?:bool | ?column?:bool | numnode:int4 | numnode:int4 | querytree:text | querytree:text | querytree:text
+t | f | t | 4 | 0 | 'a' | T | T
+
+query
+SELECT setweight('a:1 b:2C c'::tsvector, 'A'), setweight('a:1 b:2'::tsvector, 'b', '{b,zz}'), strip('a:1A b:2'::tsvector), length('a:1 b:2 c'::tsvector), tsvector_to_array('b:1 a'::tsvector), array_to_tsvector('{b,a,b}')
+----
+setweight:tsvector | setweight:tsvector | strip:tsvector | length:int4 | tsvector_to_array:_text | array_to_tsvector:tsvector
+'a':1A 'b':2A 'c' | 'a':1 'b':2B | 'a' 'b' | 3 | {a,b} | 'a' 'b'
+
+statement error 22004 lexeme array may not contain nulls
+SELECT array_to_tsvector('{a,null}')
+
+statement error 2200F lexeme array may not contain empty strings
+SELECT array_to_tsvector('{a,""}')
+
+statement error 22004 weight array may not contain nulls
+SELECT ts_filter('a:1', '{null}')
+
+query
+SELECT ts_delete('a:1 b:2 c:3'::tsvector, 'b'), ts_delete('a:1 b:2 c:3'::tsvector, '{a,c}'::text[]), ts_filter('a:1A,2B b:3C c'::tsvector, '{a,c}')
+----
+ts_delete:tsvector | ts_delete:tsvector | ts_filter:tsvector
+'a':1 'c':3 | 'b':2 | 'a':1A 'b':3C
+
+query
+SELECT * FROM unnest('a:1A,3 b'::tsvector)
+----
+lexeme:text | positions:_int2 | weights:_text
+a | {1,3} | {A,D}
+b | NULL | NULL
+
+query
+SELECT (unnest('b:1A a'::tsvector)).lexeme
+----
+lexeme:text
+a
+b
+
+query
+SELECT x FROM (VALUES ('b:1'::tsvector), ('a:1,2'), ('a'), ('a:1'), ('a:1A'), ('')) t(x) ORDER BY x
+----
+x:tsvector
+(empty)
+'a'
+'a':1A
+'a':1
+'b':1
+'a':1,2
+
+query
+SELECT x FROM (VALUES ('b'::tsquery), ('a & b'), ('a'), ('a | b'), ('b & a'), ('!a'), ('a <-> b')) t(x) ORDER BY x
+----
+x:tsquery
+'a'
+'b'
+!'a'
+'a' <-> 'b'
+'a' | 'b'
+'b' & 'a'
+'a' & 'b'
+
+query
+SELECT 'a:A'::tsquery = 'a'::tsquery, 'a:1'::tsvector = 'a:1A'::tsvector, 'a:1'::tsvector <> 'a'::tsvector, 'a'::tsvector < 'b'::tsvector
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | t
+
+query
+SELECT count(*) FROM (SELECT x FROM (VALUES ('a:1'::tsvector), ('a:1'), ('a:2')) t(x) GROUP BY x) g
+----
+count:int8
+2
+
+statement error 42883 function max(tsvector) does not exist
+SELECT max(x) FROM (VALUES ('a'::tsvector)) t(x)
+
+query
+SELECT ts_rank('a:1 b:5A c:9'::tsvector, 'a | b'), ts_rank('a:1 b:5A c:9'::tsvector, 'a & b'), ts_rank('{0.1,0.2,0.3,0.4}', 'a:1 b:5A c:9'::tsvector, 'a & b'), ts_rank('a:1 b:5A c:9'::tsvector, 'a & b', 63), ts_rank('a b'::tsvector, 'a & b'), ts_rank('a:1'::tsvector, 'z')
+----
+ts_rank:float4 | ts_rank:float4 | ts_rank:float4 | ts_rank:float4 | ts_rank:float4 | ts_rank:float4
+0.3343599 | 0.30118477 | 0.19048598 | 0.008296831 | 1e-16 | 0
+
+query
+SELECT ts_rank_cd('a:1 b:5A c:9 a:20 b:21'::tsvector, 'a & b'), ts_rank_cd('{0.1,0.2,0.3,0.4}', 'a:1 b:5A'::tsvector, 'a & b'), ts_rank_cd('a:1 b:5A a:20 b:21'::tsvector, 'a & b', 4), ts_rank_cd('a:1 b:5A'::tsvector, 'a & b', 32), ts_rank_cd('a b'::tsvector, 'a & b')
+----
+ts_rank_cd:float4 | ts_rank_cd:float4 | ts_rank_cd:float4 | ts_rank_cd:float4 | ts_rank_cd:float4
+0.15757576 | 0.04 | 0.012094631 | 0.04347826 | 0
+
+statement error 2202E array of weight is too short
+SELECT ts_rank('{1,2}'::real[], 'a'::tsvector, 'a')
+
+statement error 22023 weight out of range
+SELECT ts_rank('{1,2,3,4}'::real[], 'a'::tsvector, 'a')
+
+statement error 22004 array of weight must not contain nulls
+SELECT ts_rank('{1,null,1,1}'::real[], 'a'::tsvector, 'a')
+
+query
+SELECT '{a:1,"b c"}'::tsvector[], 'a b'::tsvector::text, 'a'::text::tsquery, array_agg(x) FROM (VALUES ('a:1'::tsvector)) t(x) GROUP BY ()
+----
+tsvector:_tsvector | text:text | tsquery:tsquery | array_agg:_tsvector
+{'a':1,"'b' 'c'"} | 'a' 'b' | 'a' | {'a':1}
+
+statement error 42846 cannot cast type tsvector to tsquery
+SELECT 'a'::tsvector::tsquery
+
+statement error 42846 cannot cast type integer to tsvector
+SELECT 1::tsvector
+
+query
+SELECT oid, typname, typlen, typcategory, typinput, typstorage, typarray FROM pg_type WHERE typname IN ('tsvector', 'tsquery', '_tsvector', '_tsquery') ORDER BY oid
+----
+oid:oid | typname:name | typlen:int2 | typcategory:char | typinput:regproc | typstorage:char | typarray:oid
+3614 | tsvector | -1 | U | tsvectorin | x | 3643
+3615 | tsquery | -1 | U | tsqueryin | p | 3645
+3643 | _tsvector | -1 | A | array_in | x | 0
+3645 | _tsquery | -1 | A | array_in | x | 0

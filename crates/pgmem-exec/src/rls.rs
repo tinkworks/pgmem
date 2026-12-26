@@ -101,7 +101,7 @@ pub(crate) fn check_row(checks: &[RlsCheck], row: &Row, ctx: &EvalCtx) -> SqlRes
 }
 
 /// The role taken for the bootstrap superuser in `env`.
-fn bootstrap(catalog: &Catalog, env: &SessionEnv) -> String {
+pub(crate) fn bootstrap(catalog: &Catalog, env: &SessionEnv) -> String {
     match &env.security_definer {
         Some(owner) if crate::roles::is_bootstrap(catalog, owner) => owner.clone(),
         _ => env.user.clone(),

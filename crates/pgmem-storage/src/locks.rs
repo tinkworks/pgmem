@@ -655,6 +655,19 @@ impl LockTable {
         }
     }
 
+    /// The single text keys of `table`'s index `index` that transactions other than `owner` hold.
+    pub fn text_keys_of_others(&self, owner: u64, table: Oid, index: &str) -> Vec<String> {
+        let st = guard(&self.rows);
+        st.keys
+            .iter()
+            .filter(|(id, (holder, _))| *holder != owner && id.0 == table && *id.1 == *index)
+            .filter_map(|(id, _)| match id.2.as_slice() {
+                [GroupKey::Text(s)] => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Waits until no transaction but `owner` holds unique key `key`.
     pub fn await_key(&self, owner: u64, pid: i32, key: &Arc<KeyId>, limits: &WaitLimits, graph: &WaitGraph) -> SqlResult<()> {
         self.wait_for(pid, &Want::Key { key: Arc::clone(key), owner }, limits, graph).map(|_| ())

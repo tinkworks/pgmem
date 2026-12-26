@@ -10,6 +10,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::sync::Arc;
 
 pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -58,7 +59,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                 }
                 let (ty, typmod) = resolve_type_name(binder.catalog, t)?;
                 let collation = match collation {
-                    Some(c) => crate::bind::ddl::resolve_column_collation(binder.catalog, &ty, c)?,
+                    Some(c) => crate::collation::resolve_for_column(binder.catalog, &ty, c)?,
                     None => None,
                 };
                 fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
@@ -100,7 +101,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
 pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> SqlResult<QueryResult> {
     let schema = binder.catalog.creation_schema(&cd.name)?;
     let name = cd.name.base().to_owned();
-    let (base, typmod) = domain_base_type(binder.catalog, &cd.ty)?;
+    let (base, typmod) = resolve_type_name(binder.catalog, &cd.ty)?;
     if matches!(base, Type::Record | Type::Unknown | Type::Void) {
         return Err(SqlError::datatype_mismatch(format!("\"{}\" is not a valid base type for a domain", base.name())));
     }
@@ -111,7 +112,7 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     })?;
     let (default, typdefault) = match &cd.default {
         Some(d) => {
-            validate_default(binder, d, &base, typmod)?;
+            validate_default(binder, d, &base, &name)?;
             let text = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, d).or_else(too_deep_only)?;
             (Some(d.clone()), text)
         }
@@ -150,23 +151,11 @@ pub fn create_domain(cd: &ir::CreateDomain, txn: &mut Txn, binder: &Binder) -> S
     Ok(tag("CREATE DOMAIN"))
 }
 
-/// A domain's base type and typmod. An array base keeps its element's typmod
-/// (`numeric(10,2)[]` has typtypmod 655366), as Postgres records it.
-fn domain_base_type(cat: &Catalog, t: &ir::TypeName) -> SqlResult<(Type, i32)> {
-    let (ty, typmod) = resolve_type_name(cat, t)?;
-    if t.array_dims == 0 {
-        return Ok((ty, typmod));
-    }
-    let elem = ir::TypeName { array_dims: 0, ..t.clone() };
-    Ok((ty, resolve_type_name(cat, &elem)?.1))
-}
-
 /// `typcollation` of a new domain: its `COLLATE` if given (checked as a column's), else the
 /// base type's (a base domain's own `typcollation`).
 pub(crate) fn domain_collation(cat: &Catalog, base: &Type, collation: Option<&ir::ObjectName>) -> SqlResult<u32> {
     if let Some(c) = collation {
-        let c = crate::bind::ddl::resolve_column_collation(cat, base, c)?;
-        return Ok(crate::bind::ddl::collation_oid(c.as_deref()));
+        return Ok(crate::collation::resolve_for_column(cat, base, c)?.unwrap_or(crate::collation::DEFAULT_COLLATION));
     }
     Ok(match base {
         Type::Domain(inner) => match cat.type_by_oid(*inner).map(|t| &t.kind) {
@@ -201,14 +190,19 @@ fn constraint_name(
     }
 }
 
-/// A domain DEFAULT must convert to the base type (it is checked against the domain's
-/// constraints when used).
-fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, typmod: i32) -> SqlResult<()> {
+/// A domain DEFAULT must convert to the base type. The typmod and the domain's constraints
+/// apply when it is used: `varchar(3) DEFAULT 'abcdef'` is accepted.
+fn validate_default(binder: &Binder, d: &ir::Expr, base: &Type, domain: &str) -> SqlResult<()> {
     let empty = Level::new(Scope::default());
     let ctx = Ctx::new(&empty).with_clause(Clause::Default);
     let (e, t) = binder.bind_expr(d, &ctx)?;
-    crate::bind::coerce_assignment(binder, e, &t, base, typmod, "default")?;
-    Ok(())
+    match crate::bind::coerce_assignment(binder, e, &t, base, -1, domain) {
+        Err(mut e) if e.code == code::DATATYPE_MISMATCH => {
+            e.message = e.message.replacen(" but expression is ", " but default expression is ", 1);
+            Err(e)
+        }
+        bound => bound.map(|_| ()),
+    }
 }
 
 fn user_type(cat: &Catalog, name: &ir::ObjectName) -> SqlResult<TypeDef> {
@@ -235,6 +229,32 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
+/// Domain `oid` and the domains over it, at any depth.
+fn with_domains_over(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut domains = vec![oid];
+    let mut next = 0;
+    while let Some(d) = domains.get(next).copied() {
+        next += 1;
+        let over = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Domain { base, .. } if *base == Type::Domain(d)));
+        let new: Vec<Oid> = over.map(|t| t.oid).filter(|o| !domains.contains(o)).collect();
+        domains.extend(new);
+    }
+    domains
+}
+
+/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
+/// `get_rels_with_domain` before it checks a new constraint against their rows.
+pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut tables: Vec<Oid> = with_domains_over(cat, oid)
+        .iter()
+        .flat_map(|d| direct_columns(cat, *d))
+        .filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
 fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let schema = def.schema.clone();
     let old = def.name.clone();
@@ -257,7 +277,8 @@ fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
 pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) {
     let old_array = format!("_{old_name}");
     let new_array = format!("_{new_name}");
-    rewrite_all_type_names(txn, &mut |ty| {
+    rewrite_all_names(txn, &mut |leaf| {
+        let ir::Leaf::Type(ty) = leaf else { return };
         if ty.schema.as_deref() != Some(old_schema) {
             return;
         }
@@ -271,13 +292,30 @@ pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str,
     });
 }
 
-/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type name in the schema moves, and
+/// `ALTER COLLATION ... RENAME` / `SET SCHEMA`: stored expressions name the collation by schema
+/// and name (`old` and `new` are both).
+pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&str, &str)) {
+    rewrite_all_names(txn, &mut |leaf| {
+        if let ir::Leaf::Collation(name) = leaf
+            && name.schema() == Some(old.0)
+            && name.base() == old.1
+        {
+            *name = ir::ObjectName(vec![new.0.to_owned(), new.1.to_owned()]);
+        }
+    });
+}
+
+/// `ALTER SCHEMA old RENAME TO new`: every qualified type, collation, relation or function name in the schema moves, and
 /// stored view / matview / policy search paths refer to the new schema name.
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
-    rewrite_all_type_names(txn, &mut |ty| {
-        if ty.schema.as_deref() == Some(old_schema) {
-            ty.schema = Some(new_schema.to_owned());
+    rewrite_all_names(txn, &mut |leaf| match leaf {
+        ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
+        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
+            if name.schema() == Some(old_schema) =>
+        {
+            new_schema.clone_into(&mut name.0[0]);
         }
+        _ => {}
     });
     let replace = |path: &mut Vec<String>| -> bool {
         let mut changed = false;
@@ -307,6 +345,12 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
             txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
         }
     }
+    for f in snapshot.functions() {
+        let mut def = (**f).clone();
+        if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
+            txn.catalog_mut().put_function(def);
+        }
+    }
     for p in snapshot.policies() {
         let mut def = (**p).clone();
         if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
@@ -315,60 +359,60 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
     }
 }
 
-fn visit_expr_types(e: &mut ir::Expr, f: &mut dyn FnMut(&mut ir::TypeName)) {
-    e.walk_types_mut(f);
+fn visit_expr_names(e: &mut ir::Expr, f: &mut dyn FnMut(ir::Leaf)) {
+    e.walk_leaves_mut(f);
 }
 
-fn visit_query_types(q: &mut ir::Query, f: &mut dyn FnMut(&mut ir::TypeName)) {
-    q.walk_types_mut(f);
+fn visit_query_names(q: &mut ir::Query, f: &mut dyn FnMut(ir::Leaf)) {
+    q.walk_leaves_mut(f);
 }
 
-fn rewrite_column_type_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_column_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(ir::Leaf)) {
     if let Some(e) = &mut col.default {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if let Some(e) = &mut col.generated {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
 }
 
-fn rewrite_table_constraint_type_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_table_constraint_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(ir::Leaf)) {
     match &mut con.kind {
-        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_types(expr, f),
+        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_names(expr, f),
         pgmem_catalog::ConstraintKind::Exclude { elements, predicate, .. } => {
             for (e, _) in elements {
-                visit_expr_types(e, f);
+                visit_expr_names(e, f);
             }
             if let Some(p) = predicate {
-                visit_expr_types(p, f);
+                visit_expr_names(p, f);
             }
         }
         _ => {}
     }
 }
 
-fn rewrite_index_type_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_index_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(ir::Leaf)) {
     for e in &mut idx.exprs {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if let Some(p) = &mut idx.predicate {
-        visit_expr_types(p, f);
+        visit_expr_names(p, f);
     }
 }
 
-fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_table_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = table.clone();
     for col in &mut def.columns {
-        rewrite_column_type_names(col, f);
+        rewrite_column_names(col, f);
     }
     for con in &mut def.constraints {
-        rewrite_table_constraint_type_names(con, f);
+        rewrite_table_constraint_names(con, f);
     }
     for idx in &mut def.indexes {
-        rewrite_index_type_names(idx, f);
+        rewrite_index_names(idx, f);
     }
     if let Some(mv) = &mut def.matview {
-        visit_query_types(&mut mv.query, f);
+        visit_query_names(&mut mv.query, f);
     }
     if def != *table {
         let key = def.qualified();
@@ -378,7 +422,7 @@ fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snap
         let mut key = pk.clone();
         for part in &mut key.parts {
             if let pgmem_catalog::PartitionKeyPart::Expr(e) = part {
-                visit_expr_types(e, f);
+                visit_expr_names(e, f);
             }
         }
         if key != *pk {
@@ -387,22 +431,22 @@ fn rewrite_table_type_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snap
     }
 }
 
-fn rewrite_view_type_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_view_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = view.clone();
-    visit_query_types(&mut def.query, f);
+    visit_query_names(&mut def.query, f);
     if def != *view {
         txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
     }
 }
 
-fn rewrite_type_def_type_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_type_def_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = original.clone();
     if let TypeDefKind::Domain { default, checks, .. } = &mut def.kind {
         if let Some(e) = default {
-            visit_expr_types(e, f);
+            visit_expr_names(e, f);
         }
         for c in checks {
-            visit_expr_types(&mut c.expr, f);
+            visit_expr_names(&mut c.expr, f);
         }
     }
     if def != *original {
@@ -410,70 +454,85 @@ fn rewrite_type_def_type_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn Fn
     }
 }
 
-fn rewrite_function_type_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_function_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = func.clone();
     for arg in &mut def.args {
         if let Some(e) = &mut arg.default {
-            visit_expr_types(e, f);
+            visit_expr_names(e, f);
         }
+    }
+    if let Some(body) = &mut def.sql_body {
+        Arc::make_mut(body).statements.iter_mut().for_each(|s| s.walk_leaves_mut(f));
     }
     if def != *func {
         txn.catalog_mut().put_function(def);
     }
 }
 
-fn rewrite_policy_type_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_policy_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = policy.clone();
     for e in def.exprs_mut() {
-        visit_expr_types(&mut e.expr, f);
+        visit_expr_names(&mut e.expr, f);
     }
     if def != *policy {
         txn.catalog_mut().put_policy(def);
     }
 }
 
-fn rewrite_statistics_type_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_rule_names(txn: &mut Txn, rule: &pgmem_catalog::RuleDef, f: &mut dyn FnMut(ir::Leaf)) {
+    let mut def = rule.clone();
+    def.condition.iter_mut().for_each(|e| visit_expr_names(e, f));
+    def.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+    if def != *rule {
+        txn.catalog_mut().put_rule(def);
+    }
+}
+
+fn rewrite_statistics_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = stats.clone();
     for e in &mut def.exprs {
-        visit_expr_types(e, f);
+        visit_expr_names(e, f);
     }
     if def != *stats {
         txn.catalog_mut().put_statistics(def);
     }
 }
 
-fn rewrite_trigger_type_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_trigger_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = trigger.clone();
     if let Some(w) = &mut def.when {
-        visit_expr_types(w, f);
+        visit_expr_names(w, f);
     }
     if def != *trigger {
         txn.catalog_mut().put_trigger(def);
     }
 }
 
-fn rewrite_all_type_names(txn: &mut Txn, f: &mut dyn FnMut(&mut ir::TypeName)) {
+fn rewrite_all_names(txn: &mut Txn, f: &mut dyn FnMut(ir::Leaf)) {
     let snapshot = txn.catalog().clone();
     for t in snapshot.tables() {
-        rewrite_table_type_names(txn, t, &snapshot, f);
+        rewrite_table_names(txn, t, &snapshot, f);
     }
     for v in snapshot.views() {
-        rewrite_view_type_names(txn, v, f);
+        rewrite_view_names(txn, v, f);
     }
     for t in snapshot.types() {
-        rewrite_type_def_type_names(txn, t, f);
+        rewrite_type_def_names(txn, t, f);
     }
     for func in snapshot.functions() {
-        rewrite_function_type_names(txn, func, f);
+        rewrite_function_names(txn, func, f);
     }
     for p in snapshot.policies() {
-        rewrite_policy_type_names(txn, p, f);
+        rewrite_policy_names(txn, p, f);
     }
     for s in snapshot.statistics() {
-        rewrite_statistics_type_names(txn, s, f);
+        rewrite_statistics_names(txn, s, f);
+    }
+    for r in snapshot.rules() {
+        rewrite_rule_names(txn, r, f);
     }
     for tr in snapshot.triggers() {
-        rewrite_trigger_type_names(txn, tr, f);
+        rewrite_trigger_names(txn, tr, f);
     }
 }
 
@@ -613,7 +672,7 @@ pub fn alter_domain(
     let missing = |c: &str| SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{c}\" of domain \"{name}\" does not exist"));
     match &ad.action {
         ir::AlterDomainAction::SetDefault(e) => {
-            validate_default(binder, e, &base, -1)?;
+            validate_default(binder, e, &base, &def.name)?;
             *default = Some(e.clone());
             *typdefault = crate::deparse::deparse_domain_default(binder.catalog, "", &base, typmod, e).or_else(too_deep_only)?;
         }
@@ -701,10 +760,11 @@ fn column_error(code: &'static str, table: &str, column: &str, what: &str) -> Sq
     SqlError::new(code, format!("column \"{column}\" of table \"{table}\" {what}")).with_table(table).with_column(column)
 }
 
-/// Every stored value of a column declared with domain `oid`: (table, slot, value).
+/// Every stored value of a column declared with domain `oid` or a domain over it: (table, slot, value).
 fn domain_values(txn: &Txn, oid: Oid) -> Vec<(QualName, usize, Value)> {
     let mut out = Vec::new();
-    for (table, slot) in direct_columns(txn.catalog(), oid) {
+    let cat = txn.catalog();
+    for (table, slot) in with_domains_over(cat, oid).into_iter().flat_map(|d| direct_columns(cat, d)) {
         let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
         for (_, row) in padded_rows(txn, &def) {
             out.push((table.clone(), slot, row[slot].clone()));
@@ -742,6 +802,8 @@ pub(crate) enum Dependent {
     Attribute { ty: QualName, oid: Oid, field: String },
     /// A user-defined cast from or to the type.
     Cast { oid: Oid, label: String },
+    /// A rule on `relation` with a constant of the type or a cast to it.
+    Rule { relation: QualName, oid: Oid, label: String },
 }
 
 impl Dependent {
@@ -751,7 +813,7 @@ impl Dependent {
             Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
             Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
-            Dependent::Cast { label, .. } => label.clone(),
+            Dependent::Cast { label, .. } | Dependent::Rule { label, .. } => label.clone(),
         }
     }
 
@@ -759,7 +821,9 @@ impl Dependent {
     fn order(&self) -> (Oid, usize) {
         match self {
             Dependent::Column { table_oid, slot, .. } | Dependent::Default { table_oid, slot, .. } => (*table_oid, *slot),
-            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } => (*oid, 0),
+            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => {
+                (*oid, 0)
+            }
         }
     }
 }
@@ -863,6 +927,17 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     for c in cat.casts().filter(|c| (type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) && !own_cast(c)) {
         direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, Via::Direct));
     }
+    let array = cat.type_by_oid(oid).map(|t| t.array_oid);
+    for r in cat.rules() {
+        let types = crate::catalog_views::rule_types(cat, r);
+        let Some(rel) = cat.relation_by_oid(r.table) else { continue };
+        let d = Dependent::Rule { relation: QualName::new(rel.schema(), rel.name()), oid: r.oid, label: crate::rules::describe(cat, r) };
+        if types.contains(&oid) {
+            direct.push((d, Via::Direct));
+        } else if array.is_some_and(|a| types.contains(&a)) {
+            via_array.push((d, Via::Array));
+        }
+    }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
@@ -881,7 +956,7 @@ fn row_type_owner(r: &Relation) -> Option<&'static str> {
 
 /// Objects with lower OIDs are part of the system itself (`FirstUnpinnedObjectId`); later ones
 /// were made by initdb's scripts.
-const FIRST_UNPINNED_OID: Oid = 12_000;
+pub(crate) const FIRST_UNPINNED_OID: Oid = 12_000;
 
 /// Why `DROP TYPE name` (or `name[]`, with `array`) cannot drop a type that is no `pg_type`
 /// entry of its own making: a builtin type, a relation's row type, or an array type, which goes
@@ -996,9 +1071,19 @@ fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
         Dependent::Column { table: name, .. }
         | Dependent::Default { table: name, .. }
         | Dependent::Type { name, .. }
+        | Dependent::Rule { relation: name, .. }
         | Dependent::Attribute { ty: name, .. } => dropping.contains(name),
         Dependent::Cast { .. } => false,
     }
+}
+
+/// The table columns among `dependents`.
+fn columns_of(dependents: &[(Dependent, Via)]) -> Vec<crate::column_drop::Column> {
+    let column = |(d, _): &(Dependent, Via)| match d {
+        Dependent::Column { table_oid, slot, .. } => Some((*table_oid, *slot)),
+        _ => None,
+    };
+    dependents.iter().filter_map(column).collect()
 }
 
 /// Whether `dep` is one of `types`, or a part of one.
@@ -1052,23 +1137,64 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 
 /// [`dependent_lines`] without the types in `types` and their parts.
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
-    for (dep, via) in dependents(cat, oid) {
-        if is_part_of(&dep, types) || is_dropped(&dep, dropping) {
+    let all = dependents(cat, oid);
+    let columns = columns_of(&all);
+    // A rule is listed with the type, not with a column that it uses too.
+    let of_rule = |line: &String| {
+        all.iter().any(|(d, _)| matches!(d, Dependent::Rule { label, .. } if line.starts_with(&format!("{label} depends on "))))
+    };
+    // A materialized view already listed, as a reader of a column, takes its own columns along.
+    let mut dropping = dropping.to_vec();
+    for (dep, via) in &all {
+        if is_part_of(dep, types) || is_dropped(dep, &dropping) {
             continue;
         }
         let target = match via {
             Via::Direct => format!("type {name}"),
             Via::Array => format!("type {name}[]"),
-            Via::Member(m) => m,
+            Via::Member(m) => m.clone(),
         };
         out.push(format!("{} depends on {target}", dep.describe()));
-        if let Dependent::Type { name: over, oid } = &dep {
-            dependent_lines_outside(cat, *oid, &display(*oid, &over.name), dropping, types, out);
+        if let Dependent::Type { name: over, oid } = dep {
+            dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
         }
-        if let Dependent::Column { table_oid, column, .. } = &dep
-            && let Some(t) = cat.table_by_oid(*table_oid)
-        {
-            out.extend(crate::readers::lines(cat, &crate::readers::of_column(cat, t, column, dropping), dropping));
+        if let Dependent::Column { table_oid, column, .. } = dep {
+            let (lines, views) = crate::column_drop::lines(cat, *table_oid, column, &columns, &dropping);
+            out.extend(lines.into_iter().filter(|l| !of_rule(l)));
+            dropping.extend(views);
+        }
+    }
+}
+
+/// Adds the objects [`dependent_lines`] lists for type `oid` to `out`, as OID and column number.
+/// What `out` has already is not followed again: a view can read a column of its own row type.
+pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let all = dependents(cat, oid);
+    let columns = columns_of(&all);
+    for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {
+        match dep {
+            Dependent::Column { table_oid, slot, column, .. } => {
+                let object = (table_oid, i32::try_from(slot + 1).unwrap_or(0));
+                if out.contains(&object) {
+                    continue;
+                }
+                out.push(object);
+                crate::column_drop::listed_objects(cat, table_oid, &column, &columns, dropping, out);
+            }
+            Dependent::Default { table_oid, slot, .. } => out.push((crate::catalog_views::attrdef_oid(table_oid, slot + 1), 0)),
+            Dependent::Type { oid, .. } if out.contains(&(oid, 0)) => {}
+            Dependent::Type { oid, .. } => {
+                out.push((oid, 0));
+                listed_objects(cat, oid, dropping, out);
+            }
+            Dependent::Attribute { oid, field, .. } => {
+                if let Some(TypeDefKind::Composite { fields, relid }) = cat.type_by_oid(oid).map(|t| &t.kind)
+                    && let Some(i) = fields.iter().position(|f| f.name == field)
+                {
+                    out.push((*relid, i32::try_from(i + 1).unwrap_or(0)));
+                }
+            }
+            Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => out.push((oid, 0)),
         }
     }
 }
@@ -1084,17 +1210,27 @@ pub(crate) fn drop_dependents(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    for (dep, _) in dependents(txn.catalog(), oid) {
-        if is_dropped(&dep, dropping) {
+    let all = dependents(txn.catalog(), oid);
+    let columns = columns_of(&all);
+    // The rules first: a column's cascade would list them.
+    for (dep, _) in &all {
+        if let Dependent::Rule { oid, .. } = dep
+            && !is_dropped(dep, dropping)
+        {
+            txn.catalog_mut().drop_rule(*oid);
+        }
+    }
+    for (dep, _) in all {
+        // An earlier dependent's cascade may have taken the table already.
+        let gone =
+            matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if txn.catalog().table_q(table).is_none());
+        if gone || is_dropped(&dep, dropping) {
             continue;
         }
         dropped.push(dep.describe());
         match dep {
             Dependent::Column { table, column, .. } => {
-                // An earlier dependent's cascade may have taken it already.
-                let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
-                let readers = crate::readers::of_column(txn.catalog(), &def, &column, dropping);
-                crate::readers::drop_all(txn, &readers, dropping, dropped, env, state)?;
+                dropped.extend(crate::column_drop::cascade(txn, &table, &column, &columns, dropping, env, state)?);
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
                 alter_table_action(txn, &table, &action, true, env, state)?;
             }
@@ -1109,26 +1245,24 @@ pub(crate) fn drop_dependents(
             Dependent::Cast { oid, .. } => {
                 txn.catalog_mut().drop_cast(oid);
             }
-            Dependent::Attribute { ty, field, .. } => {
-                if let Some(t) = txn.catalog().type_by_name(&ty.schema, &ty.name).cloned() {
-                    let mut t = (*t).clone();
-                    let mut position = None;
-                    if let TypeDefKind::Composite { fields, .. } = &mut t.kind {
-                        position = fields.iter().position(|f| f.name == field);
-                        fields.retain(|f| f.name != field);
-                    }
-                    let (oid, relid) = (t.oid, if let TypeDefKind::Composite { relid, .. } = &t.kind { *relid } else { 0 });
-                    txn.catalog_mut().replace_type(&ty, t);
-                    // Stored values of the type lose the field, and its comment goes.
-                    if let Some(i) = position {
-                        txn.catalog_mut().drop_attribute_comment(relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
-                        crate::rowtype_deps::rewrite_stored(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
-                    }
-                }
-            }
+            Dependent::Rule { .. } => {}
+            Dependent::Attribute { ty, field, .. } => drop_attribute(txn, &ty, &field)?,
         }
     }
     Ok(())
+}
+
+/// Removes attribute `field` of composite type `ty`, from stored values too.
+pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) -> SqlResult<()> {
+    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return Ok(()) };
+    let TypeDefKind::Composite { fields, relid } = &mut t.kind else { return Ok(()) };
+    let Some(i) = fields.iter().position(|f| f.name == field) else { return Ok(()) };
+    fields.remove(i);
+    let (oid, relid) = (t.oid, *relid);
+    txn.catalog_mut().replace_type(ty, t);
+    // Stored values of the type lose the field, and its comment goes.
+    txn.catalog_mut().drop_attribute_comment(relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
+    crate::rowtype_deps::rewrite_stored(txn, oid, crate::rowtype_deps::FieldChange::Remove(i))
 }
 
 /// An error deparsing a stored text leaves the text out, except running out of stack: the

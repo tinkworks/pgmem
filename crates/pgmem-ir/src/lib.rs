@@ -306,14 +306,15 @@ pub enum Statement {
         action: AlterExtensionAction,
     },
     CreateFunction(Box<CreateFunction>),
-    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE} name [(types)] action ...` (not `OWNER TO`).
+    CreateAggregate(Box<CreateAggregate>),
+    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} name [(types)] action ...` (not `OWNER TO`).
     AlterFunction {
         name: ObjectName,
         types: Option<Vec<TypeName>>,
         kind: RoutineKind,
         actions: Vec<AlterFunctionAction>,
     },
-    /// `DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name [(types)], ... [CASCADE]`.
+    /// `DROP {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} [IF EXISTS] name [(types)], ... [CASCADE]`.
     DropFunction {
         items: Vec<(ObjectName, Option<Vec<TypeName>>)>,
         if_exists: bool,
@@ -354,11 +355,50 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE COLLATION [IF NOT EXISTS] name (options)` or `FROM existing`.
+    CreateCollation(Box<CreateCollation>),
+    /// `ALTER COLLATION name REFRESH VERSION | RENAME TO | SET SCHEMA | OWNER TO`.
+    AlterCollation {
+        name: ObjectName,
+        action: AlterCollationAction,
+    },
+    /// `DROP COLLATION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropCollation {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// `CREATE EVENT TRIGGER name ON event [WHEN ...] EXECUTE FUNCTION function()`.
+    CreateEventTrigger(Box<CreateEventTrigger>),
+    /// `ALTER EVENT TRIGGER name DISABLE | ENABLE [REPLICA | ALWAYS] | RENAME TO | OWNER TO`.
+    AlterEventTrigger {
+        name: String,
+        action: AlterEventTriggerAction,
+    },
+    /// `DROP EVENT TRIGGER [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropEventTrigger {
+        names: Vec<String>,
+        if_exists: bool,
+    },
     DropTrigger {
         name: String,
         table: ObjectName,
         if_exists: bool,
         cascade: bool,
+    },
+    /// `CREATE [OR REPLACE] RULE name AS ON event TO table ...`.
+    CreateRule(Box<CreateRule>),
+    /// `ALTER RULE name ON table RENAME TO new_name`.
+    RenameRule {
+        name: String,
+        table: ObjectName,
+        new_name: String,
+    },
+    /// `DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
+    DropRule {
+        name: String,
+        table: ObjectName,
+        if_exists: bool,
     },
     /// `CREATE POLICY name ON table ...`.
     CreatePolicy(Box<CreatePolicy>),
@@ -504,6 +544,8 @@ pub enum CommentTarget {
     Domain,
     /// A function or procedure, with its argument types when given.
     Function(Option<Vec<TypeName>>),
+    /// An aggregate, with its argument types.
+    Aggregate(Vec<TypeName>),
     /// `CONSTRAINT name ON table`.
     Constraint(ObjectName),
     /// `CONSTRAINT name ON DOMAIN domain`.
@@ -512,10 +554,16 @@ pub enum CommentTarget {
     Trigger(ObjectName),
     /// `POLICY name ON table`.
     Policy(ObjectName),
+    /// `RULE name ON table`.
+    Rule(ObjectName),
     /// `STATISTICS name`.
     Statistics,
     /// `CAST (source AS target)`; the comment's name is empty.
     Cast(TypeName, TypeName),
+    /// `COLLATION name`.
+    Collation,
+    /// `EVENT TRIGGER name`.
+    EventTrigger,
     /// Object kinds pgmem has no catalog entry for (extensions, roles, databases, ...):
     /// accepted without effect.
     Other,
@@ -811,6 +859,19 @@ pub enum Leaf<'a> {
     Type(&'a mut TypeName),
     /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
     String(&'a mut String),
+    /// The collation of an [`Expr::Collate`].
+    Collation(&'a mut ObjectName),
+    /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
+    Relation(&'a mut ObjectName),
+    /// The table a data-modifying statement writes, never a WITH query.
+    Target(&'a mut ObjectName),
+    Function(&'a mut ObjectName),
+    /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
+    ColumnTable(&'a mut [String]),
+    /// From here on this WITH query is in scope.
+    Cte(&'a str),
+    /// The last so many WITH queries go out of scope.
+    EndCtes(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -921,7 +982,8 @@ pub enum Expr {
     /// `expr COLLATE "C"` (collations are accepted and ignored: pgmem compares bytewise).
     Collate {
         expr: Box<Expr>,
-        collation: String,
+        /// As written; in a stored expression, qualified when it is a user collation.
+        collation: ObjectName,
     },
     /// `expr AT TIME ZONE zone`.
     AtTimeZone {
@@ -958,6 +1020,8 @@ pub enum UnaryOp {
     /// `|/` square root, `||/` cube root, `@` absolute value.
     SquareRoot,
     CubeRoot,
+    /// `!!`: the negation of a `tsquery`.
+    QueryNot,
     Abs,
 }
 
@@ -970,6 +1034,7 @@ impl UnaryOp {
             UnaryOp::BitNot => "~",
             UnaryOp::SquareRoot => "|/",
             UnaryOp::CubeRoot => "||/",
+            UnaryOp::QueryNot => "!!",
             UnaryOp::Abs => "@",
         }
     }
@@ -1512,6 +1577,8 @@ pub enum ConfigAction {
     /// `SET name {TO | =} value [, ...]`, the values as a SET statement holds them
     /// (`["default"]` for `TO DEFAULT`).
     Set { name: String, value: Vec<String> },
+    /// `SET name FROM CURRENT`.
+    FromCurrent(String),
     /// `RESET name` / `RESET ALL` (None).
     Reset(Option<String>),
 }
@@ -1529,6 +1596,8 @@ pub enum GrantTarget {
     AllFunctionsInSchema(Vec<String>),
     Types(Vec<ObjectName>),
     Domains(Vec<ObjectName>),
+    /// `ON PARAMETER name, ...` (`pg_parameter_acl`).
+    Parameters(Vec<String>),
     /// Object kinds pgmem keeps no privileges for (languages, foreign servers, ...).
     Other,
 }
@@ -1567,6 +1636,7 @@ pub enum RoutineKind {
     Function,
     Procedure,
     Routine,
+    Aggregate,
 }
 
 /// `[IN | OUT | INOUT | VARIADIC] [name] type [DEFAULT expr]`.
@@ -1602,11 +1672,10 @@ pub struct CreateFunction {
     pub args: Vec<FunctionArg>,
     pub returns: Option<FunctionReturns>,
     pub language: Option<String>,
-    /// The body text: `AS '...'` / `AS $$...$$`, or a SQL-standard `RETURN expr` as
-    /// `SELECT expr` / `BEGIN ATOMIC ... END` as its statements.
+    /// The body text: `AS '...'` / `AS $$...$$`.
     pub body: Option<String>,
-    /// Whether the body is SQL-standard (`RETURN` / `BEGIN ATOMIC`), not a string.
-    pub standard_body: bool,
+    /// The SQL-standard body (`RETURN expr` / `BEGIN ATOMIC ... END`).
+    pub standard_body: Option<StandardBody>,
     pub volatility: Option<char>,
     pub strict: bool,
     pub security_definer: bool,
@@ -1617,6 +1686,15 @@ pub struct CreateFunction {
     pub rows: Option<f64>,
     /// `SET` / `RESET` options in the order written.
     pub config: Vec<FunctionConfig>,
+}
+
+/// The text of a SQL-standard function body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandardBody {
+    /// `RETURN expr`, as `SELECT expr`.
+    Return(String),
+    /// The statements between `BEGIN ATOMIC` and `END`.
+    Atomic(String),
 }
 
 /// A `SET name {TO | =} value | FROM CURRENT | DEFAULT` / `RESET name | ALL` function option.
@@ -1744,6 +1822,102 @@ pub enum AlterStatisticsAction {
     OwnerTo(String),
 }
 
+/// `CREATE COLLATION`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateCollation {
+    pub name: ObjectName,
+    pub if_not_exists: bool,
+    /// The options as written, names lower-cased; `FROM existing` is the option `from`.
+    pub options: Vec<(String, Option<CollationValue>)>,
+}
+
+/// The value of a `CREATE COLLATION` option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollationValue {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name.
+    Name(ObjectName),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterCollationAction {
+    RefreshVersion,
+    RenameTo(String),
+    SetSchema(String),
+    OwnerTo(String),
+}
+
+/// `CREATE [OR REPLACE] AGGREGATE name (arguments) (options)`, or the old syntax
+/// `CREATE AGGREGATE name (options)`, whose `basetype` is the argument.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateAggregate {
+    pub name: ObjectName,
+    pub or_replace: bool,
+    /// None in the old syntax.
+    pub args: Option<AggregateArgs>,
+    /// In the order given, the names lowercase unless quoted.
+    pub options: Vec<(String, Option<AggregateOption>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateArgs {
+    pub args: Vec<FunctionArg>,
+    /// With `ORDER BY`: how many of `args` are before it.
+    pub direct: Option<usize>,
+}
+
+/// The value of an option of `CREATE AGGREGATE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggregateOption {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name, of a function or an operator, or a keyword.
+    Name(ObjectName),
+    /// The type `stype`, `mstype` or `basetype` names.
+    Type(TypeName),
+}
+
+/// The command a rule is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleEvent {
+    Select,
+    Update,
+    Insert,
+    Delete,
+}
+
+/// `CREATE [OR REPLACE] RULE name AS ON event TO table [WHERE condition] DO [ALSO | INSTEAD] ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRule {
+    pub name: String,
+    pub or_replace: bool,
+    pub event: RuleEvent,
+    pub table: ObjectName,
+    pub condition: Option<Expr>,
+    pub instead: bool,
+    /// Queries, INSERT, UPDATE, DELETE and NOTIFY; empty for `NOTHING`.
+    pub actions: Vec<Statement>,
+}
+
+/// `CREATE EVENT TRIGGER`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateEventTrigger {
+    pub name: String,
+    pub event: String,
+    /// `WHEN variable IN (values) AND ...`.
+    pub filters: Vec<(String, Vec<String>)>,
+    pub function: ObjectName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterEventTriggerAction {
+    /// The new `evtenabled`: `O`, `D`, `R` or `A`.
+    SetEnabled(char),
+    RenameTo(String),
+    OwnerTo(String),
+}
+
 /// `CREATE CAST (source AS target) ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateCast {
@@ -1866,9 +2040,16 @@ pub enum AlterTableAction {
     ForceRowSecurity(bool),
     /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {name | ALL | USER}` (None: all);
     /// `mode` is the `pg_trigger.tgenabled` letter: 'O' origin, 'D' disabled, 'R' replica,
-    /// 'A' always.
+    /// 'A' always. `internal`: `ALL`, which includes the triggers constraints have.
     EnableTrigger {
         name: Option<String>,
+        internal: bool,
+        mode: char,
+    },
+    /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} RULE name`; `mode` as in `EnableTrigger`
+    /// (`pg_rewrite.ev_enabled`).
+    EnableRule {
+        name: String,
         mode: char,
     },
     SetNotNull {
@@ -2338,7 +2519,14 @@ impl Expr {
     pub fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
             Expr::Literal(Literal::String(s)) => f(Leaf::String(s)),
-            Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) | Expr::Default => {}
+            Expr::Column(parts) => {
+                if let [table @ .., _] = parts.as_mut_slice()
+                    && table.len() == 2
+                {
+                    f(Leaf::ColumnTable(table));
+                }
+            }
+            Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
             Expr::TypedString { ty, value } => {
                 f(Leaf::Type(ty));
                 f(Leaf::String(value));
@@ -2347,11 +2535,14 @@ impl Expr {
                 f(Leaf::Type(ty));
                 expr.walk_leaves_mut(f);
             }
+            Expr::Collate { expr, collation } => {
+                f(Leaf::Collation(collation));
+                expr.walk_leaves_mut(f);
+            }
             Expr::Unary { expr, .. }
             | Expr::Not(expr)
             | Expr::IsNull { expr, .. }
             | Expr::IsBool { expr, .. }
-            | Expr::Collate { expr, .. }
             | Expr::FieldAccess { expr, .. } => expr.walk_leaves_mut(f),
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)
@@ -2426,6 +2617,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        f(Leaf::Function(&mut self.name));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {
@@ -2467,7 +2659,8 @@ impl TableAlias {
 impl TableRef {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            TableRef::Table { alias, .. } => {
+            TableRef::Table { name, alias, .. } => {
+                f(Leaf::Relation(name));
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
                 }
@@ -2502,6 +2695,7 @@ impl SelectItem {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
             SelectItem::Expr { expr, .. } | SelectItem::FieldStar(expr) => expr.walk_leaves_mut(f),
+            SelectItem::QualifiedWildcard(table) if table.0.len() == 2 => f(Leaf::ColumnTable(&mut table.0)),
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
         }
     }
@@ -2509,7 +2703,16 @@ impl SelectItem {
 
 impl With {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        self.ctes.iter_mut().for_each(|cte| cte.query.walk_leaves_mut(f));
+        // Under RECURSIVE every one of the queries sees all of them.
+        if self.recursive {
+            self.ctes.iter().for_each(|cte| f(Leaf::Cte(&cte.name)));
+        }
+        for cte in &mut self.ctes {
+            cte.query.walk_leaves_mut(f);
+            if !self.recursive {
+                f(Leaf::Cte(&cte.name));
+            }
+        }
     }
 }
 
@@ -2554,6 +2757,13 @@ impl Query {
         if let Some(e) = &mut self.offset {
             e.walk_leaves_mut(f);
         }
+        end_with(self.with.as_ref(), f);
+    }
+}
+
+fn end_with(with: Option<&With>, f: &mut dyn FnMut(Leaf)) {
+    if let Some(with) = with {
+        f(Leaf::EndCtes(with.ctes.len()));
     }
 }
 
@@ -2632,6 +2842,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut ins.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut ins.table));
     match &mut ins.source {
         InsertSource::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_leaves_mut(f))),
         InsertSource::Query(q) => q.walk_leaves_mut(f),
@@ -2641,6 +2852,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
         on_conflict_walk_leaves_mut(oc, f);
     }
     ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    end_with(ins.with.as_ref(), f);
 }
 
 fn on_conflict_walk_leaves_mut(oc: &mut OnConflict, f: &mut dyn FnMut(Leaf)) {
@@ -2662,29 +2874,34 @@ fn update_walk_leaves_mut(upd: &mut Update, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut upd.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut upd.table));
     assignments_walk_leaves_mut(&mut upd.assignments, f);
     upd.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut upd.selection {
         e.walk_leaves_mut(f);
     }
     returning_walk_leaves_mut(&mut upd.returning, f);
+    end_with(upd.with.as_ref(), f);
 }
 
 fn delete_walk_leaves_mut(del: &mut Delete, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut del.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut del.table));
     del.using.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut del.selection {
         e.walk_leaves_mut(f);
     }
     returning_walk_leaves_mut(&mut del.returning, f);
+    end_with(del.with.as_ref(), f);
 }
 
 fn merge_walk_leaves_mut(m: &mut Merge, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut m.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut m.table));
     m.source.walk_leaves_mut(f);
     m.on.walk_leaves_mut(f);
     for when in &mut m.clauses {
@@ -2698,6 +2915,7 @@ fn merge_walk_leaves_mut(m: &mut Merge, f: &mut dyn FnMut(Leaf)) {
         }
     }
     returning_walk_leaves_mut(&mut m.returning, f);
+    end_with(m.with.as_ref(), f);
 }
 
 fn create_table_walk_leaves_mut(ct: &mut CreateTable, f: &mut dyn FnMut(Leaf)) {
@@ -2853,6 +3071,10 @@ impl Statement {
             Statement::AlterType(at) => alter_type_walk_leaves_mut(at, f),
             Statement::AlterDomain(ad) => alter_domain_walk_leaves_mut(ad, f),
             Statement::CreateFunction(cf) => create_function_walk_leaves_mut(cf, f),
+            Statement::CreateRule(cr) => {
+                cr.condition.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+                cr.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+            }
             Statement::CreatePolicy(cp) => policy_exprs_walk_leaves_mut(&mut cp.using, &mut cp.with_check, f),
             Statement::AlterPolicy(ap) => policy_exprs_walk_leaves_mut(&mut ap.using, &mut ap.with_check, f),
             Statement::CreateStatistics(cs) => create_statistics_walk_leaves_mut(cs, f),

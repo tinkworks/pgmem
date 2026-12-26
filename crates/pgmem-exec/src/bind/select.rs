@@ -1,8 +1,12 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
+use super::collate::Collation;
 use super::expr::{common_of, contains_agg, contains_window, output_name};
-use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol};
+use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
+use crate::catalog_views::FromRelation;
+use crate::collation::{self, Linguistic};
+use crate::partition_prune::PruneHint;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
@@ -51,16 +55,16 @@ impl Binder<'_> {
             }
         };
         if q.limit.is_some() || q.offset.is_some() {
-            let lim_ctx = ctx.with_clause(Clause::Other);
-            let as_int8 = |e: &ir::Expr, what: &str| -> SqlResult<Expr> {
-                let (x, t) = self.bind_expr(e, &lim_ctx)?;
+            let as_int8 = |e: &ir::Expr, clause: Clause| -> SqlResult<Expr> {
+                let (x, t) = self.bind_expr(e, &ctx.with_clause(clause))?;
                 if contains_column(&x) {
-                    return Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("argument of {what} must not contain variables")));
+                    let message = format!("argument of {} must not contain variables", clause.name());
+                    return Err(SqlError::new(code::INVALID_COLUMN_REFERENCE, message));
                 }
                 super::coerce(self, x, &t, &Type::Int8, CoercionContext::Assignment)
             };
-            let limit = q.limit.as_ref().map(|l| as_int8(l, "LIMIT")).transpose()?;
-            let offset = q.offset.as_ref().map(|o| as_int8(o, "OFFSET")).transpose()?;
+            let limit = q.limit.as_ref().map(|l| as_int8(l, Clause::Limit)).transpose()?;
+            let offset = q.offset.as_ref().map(|o| as_int8(o, Clause::Offset)).transpose()?;
             if lock_targets > 0 {
                 bound.rel = lock_rows(bound.rel, &q.locking, lock_targets, bound.columns.len(), limit, offset);
                 lock_targets = 0;
@@ -104,7 +108,8 @@ impl Binder<'_> {
             rename_columns(&mut columns, &cte.columns, &cte.name)?;
             let step_level = Level::new(Scope::default());
             let mut inner_ctx = ctx.from_item(&[&step_level]);
-            let binding = CteBinding { name: cte.name.clone(), id, columns: columns.clone(), no_returning: false };
+            let collations = base.columns.iter().map(|c| c.collation).collect();
+            let binding = CteBinding { name: cte.name.clone(), id, columns: columns.clone(), collations, no_returning: false };
             inner_ctx.ctes.push(binding.clone());
             let step = self.bind_set_expr(right, &inner_ctx)?;
             if has_aggregate(&step.rel) {
@@ -144,7 +149,9 @@ impl Binder<'_> {
         let bound = self.bind_query(&cte.query, &ctx.from_item(&[&level]))?;
         let mut columns: Vec<(String, Type)> = bound.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
-        Ok((CtePlan { id, plan: bound.rel, recursive: None }, CteBinding { name: cte.name.clone(), id, columns, no_returning: false }))
+        let collations = bound.columns.iter().map(|c| c.collation).collect();
+        let binding = CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: false };
+        Ok((CtePlan { id, plan: bound.rel, recursive: None }, binding))
     }
 
     /// Binds a set-expression operand (SELECT, VALUES, nested set op, parenthesized query).
@@ -172,7 +179,11 @@ impl Binder<'_> {
                 }
                 let lrel = coerce_columns(self, l.rel, &l.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
                 let rrel = coerce_columns(self, r.rel, &r.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(), &types)?;
-                let columns = l.columns.iter().zip(&types).map(|(c, t)| OutCol::new(c.name.clone(), t.clone())).collect();
+                let column = |((l, r), t): ((&OutCol, &OutCol), &Type)| OutCol {
+                    collation: collate::common([collate::of_out_col(l), collate::of_out_col(r)]),
+                    ..OutCol::new(l.name.clone(), t.clone())
+                };
+                let columns = l.columns.iter().zip(&r.columns).zip(&types).map(column).collect();
                 let kind = match op {
                     ir::SetOperator::Union => SetOpKind::Union,
                     ir::SetOperator::Intersect => SetOpKind::Intersect,
@@ -187,11 +198,18 @@ impl Binder<'_> {
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
+        let mut collations = vec![collate::Collation::None; width];
         for row in rows {
             if row.len() != width {
                 return Err(SqlError::syntax("VALUES lists must all be the same length"));
             }
-            bound_rows.push(row.iter().map(|e| self.bind_expr(e, &vctx)).collect::<SqlResult<Vec<_>>>()?);
+            let mut bound = Vec::with_capacity(width);
+            for (e, merged) in row.iter().zip(&mut collations) {
+                let (value, collation) = self.bind_with_collation(e, &vctx)?;
+                *merged = merged.merge(collation);
+                bound.push(value);
+            }
+            bound_rows.push(bound);
         }
         let mut types = Vec::with_capacity(width);
         for col in 0..width {
@@ -207,19 +225,27 @@ impl Binder<'_> {
                     .collect::<SqlResult<Vec<_>>>()
             })
             .collect::<SqlResult<Vec<_>>>()?;
-        let columns = types.iter().enumerate().map(|(i, t)| OutCol::new(format!("column{}", i + 1), t.clone())).collect();
+        let column = |(i, (t, c)): (usize, (&Type, &collate::Collation))| OutCol {
+            collation: c.of_output(),
+            ..OutCol::new(format!("column{}", i + 1), t.clone())
+        };
+        let columns = types.iter().zip(&collations).enumerate().map(column).collect();
         Ok(BoundQuery { rel: Rel::Values { rows: out_rows }, columns })
     }
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
     fn order_by_outputs(&self, b: BoundQuery, order_by: &[ir::OrderByExpr], set_op: bool, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let scope = Scope::from_cols(b.columns.iter().map(|c| ScopeCol::new(None, c.name.clone(), c.ty.clone())).collect());
+        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(None, c.name.clone(), c.ty.clone()) };
+        let scope = Scope::from_cols(b.columns.iter().map(column).collect());
         let level = Level::sharing(scope, ctx.current());
         let octx = ctx.nested_same_level(&level).with_clause(Clause::OrderBy);
         let mut keys = Vec::new();
         for o in order_by {
             let expr = match ordinal(&o.expr) {
-                Some(n) if n >= 1 && n <= b.columns.len() => Expr::Col(n - 1),
+                Some(n) if n >= 1 && n <= b.columns.len() => {
+                    let c = &b.columns[n - 1];
+                    collation::keyed(Expr::Col(n - 1), Linguistic::of(collate::of_out_col(c), &c.ty))
+                }
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
                         SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")),
@@ -232,7 +258,7 @@ impl Binder<'_> {
                         .with_detail("Only result column names can be used, not expressions or functions.")
                         .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."));
                 }
-                None => self.bind_expr(&o.expr, &octx)?.0,
+                None => self.bind_sort_expr(&o.expr, &octx)?,
             };
             keys.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
         }
@@ -241,6 +267,82 @@ impl Binder<'_> {
 
     fn bind_select(&self, s: &ir::Select, order_by: &[ir::OrderByExpr], ctx: &Ctx) -> SqlResult<BoundQuery> {
         Ok(self.bind_select_locking(s, order_by, &[], None, ctx)?.0)
+    }
+
+    /// The GROUP BY items of a query with these select-list expressions and output columns, and `scope`
+    /// from its FROM: each with the output column it names, by name or number.
+    fn bind_group_by(
+        &self,
+        group_by: &[ir::Expr],
+        exprs: &[Expr],
+        columns: &[OutCol],
+        scope: &Scope,
+        sctx: &Ctx,
+    ) -> SqlResult<Vec<(Expr, Option<usize>)>> {
+        let gctx = sctx.with_clause(Clause::GroupBy);
+        let mut group = Vec::new();
+        for g in group_by {
+            let (e, output) = match ordinal(g) {
+                Some(n) if n >= 1 && n <= exprs.len() => (exprs[n - 1].clone(), Some(n - 1)),
+                Some(n) => {
+                    return Err(super::at_expr_in_clause(
+                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
+                        "GROUP BY",
+                        g,
+                    ));
+                }
+                // A bare name that isn't an input column names an output column, before the columns of outer queries.
+                None if let Some(i) = bare_name(g)
+                    .filter(|n| !scope.cols.iter().any(|c| c.name == *n))
+                    .and_then(|n| columns.iter().position(|c| c.name == n)) =>
+                {
+                    (exprs[i].clone(), Some(i))
+                }
+                None => (self.bind_expr(g, &gctx)?.0, None),
+            };
+            // An enclosing query's aggregate is a constant here.
+            if contains_agg(&e) && !only_outer_aggs(&e) {
+                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
+            }
+            if contains_window(&e) {
+                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
+            }
+            group.push((e, output));
+        }
+        Ok(group)
+    }
+
+    /// The DISTINCT ON expressions of a query with these select-list expressions and output columns;
+    /// `octx` is the context its ORDER BY is bound in.
+    fn bind_distinct_on(&self, distinct: &ir::Distinct, exprs: &[Expr], columns: &[OutCol], octx: &Ctx) -> SqlResult<Option<Vec<OnKey>>> {
+        let ir::Distinct::On(items) = distinct else {
+            return Ok(None);
+        };
+        let mut on = Vec::new();
+        for i in items {
+            let output = match ordinal(i) {
+                Some(n) if n >= 1 && n <= exprs.len() => Some(n - 1),
+                _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
+            };
+            let (expr, collation) = match output {
+                Some(p) => (exprs[p].clone(), collate::of_out_col(&columns[p])),
+                None => {
+                    let ((e, _), collation) = self.bind_with_collation(i, octx)?;
+                    (e, collation)
+                }
+            };
+            on.push(OnKey { expr, collation, output });
+        }
+        Ok(Some(on))
+    }
+
+    /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
+    fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Vec<PruneHint> {
+        let types = self.params.borrow();
+        if self.marks_rows() {
+            return PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params(), &types);
+        }
+        PruneHint::for_select(self.catalog, s, order_by, self.bound_params(), &types)
     }
 
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
@@ -261,7 +363,8 @@ impl Binder<'_> {
         } else {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
-        let hints = crate::partition_prune::PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params());
+        let _marks = self.marking_rows(lock_mode.is_some());
+        let hints = self.prune_hints(s, order_by);
         let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?
@@ -296,6 +399,8 @@ impl Binder<'_> {
         let list_ctx = sctx.with_clause(Clause::SelectList);
         let mut exprs = Vec::new();
         let mut columns: Vec<OutCol> = Vec::new();
+        // The collations of `exprs`, which tell a `COLLATE` clause from a column's own.
+        let mut list_collations: Vec<Collation> = Vec::new();
         for item in &s.projection {
             match item {
                 ir::SelectItem::Wildcard => {
@@ -312,6 +417,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
@@ -331,18 +437,24 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            collation: c.collation,
                         });
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &list_ctx)?;
-                    for (fe, name, ty) in super::expr::expand_fields(e, &t)? {
+                    let fields = super::expr::expand_fields(e, &t)?;
+                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
+                        items.insert(super::expr_key(expr), cols.collect());
+                    }
+                    for (fe, name, ty) in fields {
                         exprs.push(fe);
                         columns.push(OutCol::new(name, ty));
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
-                    let (e, t) = self.bind_expr(expr, &list_ctx)?;
+                    let ((e, t), collation) = self.bind_with_collation(expr, &list_ctx)?;
                     // An untyped literal in the select list becomes text, as in Postgres (a set
                     // operation operand leaves it to the set operation).
                     let (e, t) = if t == Type::Unknown && ctx.clause != Clause::SetOperand {
@@ -351,6 +463,7 @@ impl Binder<'_> {
                         (e, t)
                     };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
+                    col.collation = collation.of_output();
                     if let Expr::Col(i) = &e {
                         let c = &level.scope.cols[*i];
                         col.table_oid = c.table_oid;
@@ -359,48 +472,23 @@ impl Binder<'_> {
                     }
                     exprs.push(e);
                     columns.push(col);
+                    list_collations.push(collation);
                 }
             }
+            list_collations.extend(columns.iter().skip(list_collations.len()).map(collate::of_out_col));
         }
+        // What else tells two copies of a subquery apart: its range table and output names.
+        for c in &level.scope.cols {
+            self.hash_name(&(&c.qualifier, &c.name));
+        }
+        columns.iter().for_each(|c| self.hash_name(&c.name));
         // GROUP BY
-        let gctx = sctx.with_clause(Clause::GroupBy);
-        let mut group = Vec::new();
-        for g in &s.group_by {
-            let e = match ordinal(g) {
-                Some(n) if n >= 1 && n <= exprs.len() => exprs[n - 1].clone(),
-                Some(n) => {
-                    return Err(super::at_expr_in_clause(
-                        SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")),
-                        "GROUP BY",
-                        g,
-                    ));
-                }
-                None => match self.bind_expr(g, &gctx) {
-                    Ok((e, _)) => e,
-                    // A bare name that isn't an input column may name an output column.
-                    Err(err) if err.code == code::UNDEFINED_COLUMN => {
-                        match bare_name(g).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(i) => exprs[i].clone(),
-                            None => return Err(err),
-                        }
-                    }
-                    Err(err) => return Err(err),
-                },
-            };
-            // An enclosing query's aggregate is a constant here.
-            if contains_agg(&e) && !only_outer_aggs(&e) {
-                return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in GROUP BY"));
-            }
-            if contains_window(&e) {
-                return Err(SqlError::new(code::WINDOWING_ERROR, "window functions are not allowed in GROUP BY"));
-            }
-            group.push(e);
-        }
+        let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
         let having = s.having.as_ref().map(|h| self.bind_predicate(h, "HAVING", &sctx.with_clause(Clause::Having))).transpose()?;
         // ORDER BY (bound against the input scope, or naming output columns).
         let octx = sctx.with_clause(Clause::OrderBy);
-        let mut order_exprs: Vec<(Expr, bool, bool)> = Vec::new();
+        let mut order_keys: Vec<OrderKey> = Vec::new();
         for o in order_by {
             let e = match ordinal(&o.expr) {
                 Some(n) if n >= 1 && n <= exprs.len() => OrderTarget::Output(n - 1),
@@ -422,42 +510,32 @@ impl Binder<'_> {
                         ));
                     }
                     Some(matches) if !matches.is_empty() => OrderTarget::Output(matches[0]),
-                    _ => OrderTarget::Expr(self.bind_expr(&o.expr, &octx)?.0),
+                    _ => {
+                        let ((e, t), collation) = self.bind_with_collation(&o.expr, &octx)?;
+                        OrderTarget::Expr(e, t, collation)
+                    }
                 },
             };
-            let e = match e {
-                OrderTarget::Output(i) => exprs[i].clone(),
-                OrderTarget::Expr(e) => e,
+            let (expr, ty, collation, output) = match e {
+                OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i]), Some(i)),
+                OrderTarget::Expr(e, t, collation) => (e, t, collation, None),
             };
-            order_exprs.push((e, o.desc, o.nulls_first.unwrap_or(o.desc)));
+            let nulls_first = o.nulls_first.unwrap_or(o.desc);
+            order_keys.push(OrderKey { expr, ty, collation, output, desc: o.desc, nulls_first, written: &o.expr });
         }
-        // DISTINCT ON expressions.
-        let distinct_on: Option<Vec<Expr>> = match &s.distinct {
-            ir::Distinct::On(items) => Some(
-                items
-                    .iter()
-                    .map(|i| match ordinal(i) {
-                        Some(n) if n >= 1 && n <= exprs.len() => Ok(exprs[n - 1].clone()),
-                        _ => match bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)) {
-                            Some(p) => Ok(exprs[p].clone()),
-                            None => Ok(self.bind_expr(i, &octx)?.0),
-                        },
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?,
-            ),
-            _ => None,
-        };
+        let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
+        share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
 
         // Aggregation.
         let mut all_aggs: Vec<AggCall> = Vec::new();
         let mut collect = |e: &Expr| collect_aggs(e, &mut all_aggs);
         exprs.iter().for_each(&mut collect);
-        order_exprs.iter().for_each(|(e, _, _)| collect(e));
+        order_keys.iter().for_each(|k| collect(&k.expr));
         if let Some(h) = &having {
             collect(h);
         }
         if let Some(d) = &distinct_on {
-            d.iter().for_each(&mut collect);
+            d.iter().for_each(|k| collect(&k.expr));
         }
         // An aggregate of this level inside a subquery (`(SELECT sum(t.x))`) groups it too.
         let grouped = !group.is_empty() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
@@ -465,14 +543,30 @@ impl Binder<'_> {
             return Err(lock_misuse(l, "aggregate functions"));
         }
         if grouped {
-            let sets = s.grouping_sets.clone();
-            let pk_groups = if sets.is_some() { Vec::new() } else { functional_dependencies(&group, &level.scope, self.catalog) };
-            let mut grouping = Grouping { group: group.clone(), aggs: all_aggs, scope: &level.scope, pk_tables: pk_groups, sets };
-            exprs = exprs.into_iter().map(|e| grouping.rewrite(e)).collect::<SqlResult<Vec<_>>>()?;
-            order_exprs = order_exprs.into_iter().map(|(e, d, n)| Ok((grouping.rewrite(e)?, d, n))).collect::<SqlResult<Vec<_>>>()?;
+            let keys = GroupKeys::new(group, &exprs, s.grouping_sets.clone());
+            let pk_tables = if keys.sets.is_some() { Vec::new() } else { functional_dependencies(&keys.exprs, &level.scope, self.catalog) };
+            let mut grouping = Grouping {
+                group: keys.exprs,
+                list: exprs.clone(),
+                own: keys.own,
+                aggs: all_aggs,
+                scope: &level.scope,
+                pk_tables,
+                sets: keys.sets,
+            };
+            if level.sublink_aggs.get() {
+                // The arguments of GROUPING() are checked before any ungrouped column.
+                let on = distinct_on.iter().flatten().map(|k| &k.expr);
+                for e in exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).chain(&having).chain(on) {
+                    grouping.check_groupings(e)?;
+                }
+            }
+            exprs = exprs.into_iter().enumerate().map(|(i, e)| grouping.rewrite_output(i, e)).collect::<SqlResult<Vec<_>>>()?;
+            order_keys = order_keys.into_iter().map(|k| k.try_map(|e| grouping.rewrite_item(e))).collect::<SqlResult<Vec<_>>>()?;
             let having = having.map(|h| grouping.rewrite(h)).transpose()?;
-            let distinct_rw =
-                distinct_on.clone().map(|d| d.into_iter().map(|e| grouping.rewrite(e)).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            let distinct_rw = distinct_on
+                .map(|d| d.into_iter().map(|k| k.try_map(|e| grouping.rewrite_item(e))).collect::<SqlResult<Vec<_>>>())
+                .transpose()?;
             rel = Rel::Aggregate {
                 input: Box::new(rel),
                 group: grouping.group.clone(),
@@ -487,8 +581,8 @@ impl Binder<'_> {
                 super::sublink::rewrite_expr(e, 0, &mut |x, k| {
                     Ok(match x {
                         // (One with arguments left is an enclosing query's.)
-                        Expr::Grouping { col: usize::MAX, values, args } if k == 0 && args.is_empty() => {
-                            Some(Expr::Grouping { args: args.clone(), col: set_col, values: values.clone() })
+                        Expr::Grouping { col: usize::MAX, values, args, .. } if k == 0 && args.is_empty() => {
+                            Some(Expr::Grouping { args: Vec::new(), levels_up: 0, at: Vec::new(), col: set_col, values: values.clone() })
                         }
                         Expr::Outer { depth, idx: SET_MARK } if *depth == k => Some(Expr::Outer { depth: k, idx: set_col }),
                         Expr::Col(i) if k == 0 && *i >= AGG_MARK => Some(Expr::Col(keys + i - AGG_MARK)),
@@ -500,9 +594,9 @@ impl Binder<'_> {
                 })
             };
             exprs = exprs.into_iter().map(&fix).collect::<SqlResult<Vec<_>>>()?;
-            order_exprs = order_exprs.into_iter().map(|(e, d, n)| Ok((fix(e)?, d, n))).collect::<SqlResult<Vec<_>>>()?;
+            order_keys = order_keys.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()?;
             let having = having.map(&fix).transpose()?;
-            let distinct_rw = distinct_rw.map(|d| d.into_iter().map(&fix).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            let distinct_rw = distinct_rw.map(|d| d.into_iter().map(|k| k.try_map(fix)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             if let Some(h) = having {
                 rel = Rel::Filter { input: Box::new(rel), pred: h };
             }
@@ -511,7 +605,8 @@ impl Binder<'_> {
                     rel,
                     exprs,
                     columns,
-                    order_exprs,
+                    list_collations,
+                    order_keys,
                     distinct_rw,
                     &s.distinct,
                     set_col + usize::from(grouping.sets.is_some()),
@@ -522,7 +617,7 @@ impl Binder<'_> {
         }
         let width = level.scope.width();
         let targets = lock_junk.len() / 2;
-        Ok((self.finish_select(rel, exprs, columns, order_exprs, distinct_on, &s.distinct, width, lock_junk)?, targets))
+        Ok((self.finish_select(rel, exprs, columns, list_collations, order_keys, distinct_on, &s.distinct, width, lock_junk)?, targets))
     }
 
     /// Window functions, projection, ORDER BY, DISTINCT and junk-column removal.
@@ -532,31 +627,34 @@ impl Binder<'_> {
         mut rel: Rel,
         mut exprs: Vec<Expr>,
         columns: Vec<OutCol>,
-        mut order_exprs: Vec<(Expr, bool, bool)>,
-        mut distinct_on: Option<Vec<Expr>>,
+        mut collations: Vec<Collation>,
+        mut order_keys: Vec<OrderKey>,
+        mut distinct_on: Option<Vec<OnKey>>,
         distinct: &ir::Distinct,
         input_width: usize,
         lock_junk: Vec<Expr>,
     ) -> SqlResult<BoundQuery> {
-        if !lock_junk.is_empty() && exprs.iter().chain(order_exprs.iter().map(|(e, _, _)| e)).any(|e| matches!(e, Expr::WindowCall(_))) {
+        if !lock_junk.is_empty() && exprs.iter().chain(order_keys.iter().map(|k| &k.expr)).any(|e| matches!(e, Expr::WindowCall(_))) {
             return Err(SqlError::feature_not_supported("FOR UPDATE is not allowed with window functions"));
         }
         // Window functions over the (possibly aggregated) input.
         let mut wins: Vec<WinCall> = Vec::new();
         exprs.iter().for_each(|e| collect_windows(e, &mut wins));
-        order_exprs.iter().for_each(|(e, _, _)| collect_windows(e, &mut wins));
+        order_keys.iter().for_each(|k| collect_windows(&k.expr, &mut wins));
         if !wins.is_empty() {
             let replace = |e: Expr| -> SqlResult<Expr> {
                 e.transform(&mut |x| {
                     Ok(match x {
-                        Expr::WindowCall(w) => Expr::Col(input_width + wins.iter().position(|c| *c == *w).unwrap_or(0)),
+                        Expr::WindowCall(w) => {
+                            Expr::Col(input_width + wins.iter().position(|c| super::sublink::same_window(c, &w)).unwrap_or(0))
+                        }
                         other => other,
                     })
                 })
             };
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
-            order_exprs = order_exprs.into_iter().map(|(e, d, n)| Ok((replace(e)?, d, n))).collect::<SqlResult<Vec<_>>>()?;
-            distinct_on = distinct_on.map(|d| d.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
+            distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             rel = Rel::Window { input: Box::new(rel), calls: wins.clone() };
         }
         // Set-returning functions in the select list, innermost first: each level is a
@@ -564,7 +662,7 @@ impl Binder<'_> {
         let mut width = input_width + wins.len();
         loop {
             let mut calls: Vec<Expr> = Vec::new();
-            for e in exprs.iter().chain(order_exprs.iter().map(|(e, _, _)| e)) {
+            for e in exprs.iter().chain(order_keys.iter().map(|k| &k.expr)) {
                 collect_innermost_srfs(e, &mut calls);
             }
             if calls.is_empty() {
@@ -574,7 +672,7 @@ impl Binder<'_> {
             let replace = |e: Expr| -> SqlResult<Expr> {
                 e.transform(&mut |x| {
                     Ok(match x {
-                        call @ Expr::SrfCall { .. } => match calls.iter().position(|c| *c == call) {
+                        call @ Expr::SrfCall { .. } => match calls.iter().position(|c| super::sublink::same_srf(c, &call)) {
                             Some(i) => Expr::Col(base + i),
                             None => call,
                         },
@@ -583,8 +681,8 @@ impl Binder<'_> {
                 })
             };
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
-            order_exprs = order_exprs.into_iter().map(|(e, d, n)| Ok((replace(e)?, d, n))).collect::<SqlResult<Vec<_>>>()?;
-            distinct_on = distinct_on.map(|d| d.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()).transpose()?;
+            order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
+            distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
             width += calls.len();
             let srfs = calls
                 .into_iter()
@@ -597,19 +695,27 @@ impl Binder<'_> {
         }
         let visible = exprs.len();
         let is_distinct = !matches!(distinct, ir::Distinct::All);
+        // The projected column that is a sort or DISTINCT ON key which names none.
+        let find = |exprs: &[Expr], collations: &[Collation], e: &Expr, c: Collation| {
+            exprs.iter().zip(collations).position(|(x, xc)| same_expr((x, *xc), (e, c)))
+        };
         // Sort keys refer to projected columns; expressions not in the list become junk.
         let mut keys = Vec::new();
-        for (e, desc, nulls_first) in order_exprs {
-            let pos = match exprs.iter().position(|x| *x == e) {
+        let mut order_collations = Vec::new();
+        for OrderKey { expr: e, ty, collation, output, desc, nulls_first, written } in order_keys {
+            order_collations.push(Linguistic::of(collation, &ty));
+            let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                 Some(p) => p,
                 None => {
                     if is_distinct && distinct_on.is_none() {
-                        return Err(SqlError::new(
+                        let e = SqlError::new(
                             code::INVALID_COLUMN_REFERENCE,
                             "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                        ));
+                        );
+                        return Err(super::at_expr_in_clause(e, "ORDER BY", written));
                     }
                     exprs.push(e);
+                    collations.push(collation);
                     exprs.len() - 1
                 }
             };
@@ -618,11 +724,12 @@ impl Binder<'_> {
         let distinct_cols = distinct_on.map(|items| {
             items
                 .into_iter()
-                .map(|e| {
-                    let pos = match exprs.iter().position(|x| *x == e) {
+                .map(|OnKey { expr: e, collation, output }| {
+                    let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                         Some(p) => p,
                         None => {
                             exprs.push(e);
+                            collations.push(collation);
                             exprs.len() - 1
                         }
                     };
@@ -631,15 +738,7 @@ impl Binder<'_> {
                 .collect::<Vec<_>>()
         });
         if let Some(on) = &distinct_cols {
-            // DISTINCT ON keys must lead the ORDER BY.
-            for (k, d) in keys.iter().zip(on) {
-                if k.expr != *d && on.iter().all(|o| *o != k.expr) {
-                    return Err(SqlError::new(
-                        code::INVALID_COLUMN_REFERENCE,
-                        "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
-                    ));
-                }
-            }
+            check_distinct_on(&keys, on, distinct)?;
         }
         // Locked tables' row identities stay after the visible columns (for LockRows).
         let lock_cols: Vec<usize> = lock_junk
@@ -650,6 +749,11 @@ impl Binder<'_> {
             })
             .collect();
         rel = Rel::Project { input: Box::new(rel), exprs: exprs.clone() };
+        for (k, order) in keys.iter_mut().zip(order_collations) {
+            if let Some(order) = order {
+                k.expr = order.wrap(k.expr.clone());
+            }
+        }
         if !keys.is_empty() {
             rel = Rel::Sort { input: Box::new(rel), keys };
         }
@@ -726,8 +830,9 @@ impl Binder<'_> {
                         .map_err(|e| sibling_reference(e, left))?
                 };
                 let alias_name = alias.as_ref().map(|a| a.name.clone());
-                let mut cols: Vec<ScopeCol> =
-                    bound.columns.iter().map(|c| ScopeCol::new(alias_name.clone(), c.name.clone(), c.ty.clone())).collect();
+                let column =
+                    |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(alias_name.clone(), c.name.clone(), c.ty.clone()) };
+                let mut cols: Vec<ScopeCol> = bound.columns.iter().map(column).collect();
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                 }
@@ -757,6 +862,7 @@ impl Binder<'_> {
                                 let c = &scope.cols[i];
                                 let mut n = ScopeCol::new(Some(a.name.clone()), c.name.clone(), c.ty.clone());
                                 n.typmod = c.typmod;
+                                n.collation = c.collation;
                                 n.table_oid = c.table_oid;
                                 n.attnum = c.attnum;
                                 n.perm = c.perm;
@@ -868,6 +974,7 @@ impl Binder<'_> {
                 if lt == rt {
                     col.typmod = src.typmod;
                 }
+                col.collation = src.collation;
                 scope.cols.push(col);
                 star.push(exprs.len() - 1);
             }
@@ -894,7 +1001,9 @@ impl Binder<'_> {
             .with_clause(Clause::FromFunction);
         let bound = super::expr::without_void_params(call.args.iter().map(|a| self.bind_expr(a, &fctx)).collect::<SqlResult<Vec<_>>>()?);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        if let Some(kind) = crate::funcs::json::record_function(name) {
+        // Another schema has only user functions, besides information_schema._pg_expandarray.
+        let builtin = !matches!(call.name.0.as_slice(), [.., s, _] if s != "pg_catalog");
+        if builtin && let Some(kind) = crate::funcs::json::record_function(name) {
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
@@ -905,16 +1014,19 @@ impl Binder<'_> {
         {
             let names = crate::funcs::array::EXPAND_ARRAY_COLUMNS.iter().map(|n| (*n).to_owned());
             (names.zip(outs).collect(), targets, crate::funcs::array::expand_array)
-        } else if let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)? {
-            let names: Vec<String> = match crate::funcs::array::srf_column_names(name) {
+        } else if builtin
+            && !crate::functions::precedes_text_search(name, &self.catalog.find_functions(&call.name), &types, call.variadic)
+            && let Some((outs, targets, f)) = crate::funcs::array::resolve_srf(name, &types)?
+        {
+            let names: Vec<String> = match crate::funcs::array::srf_column_names(crate::funcs::array::srf_record_name(name, &types)) {
                 Some(cols) => cols.iter().map(|c| (*c).to_owned()).collect(),
                 None if outs.len() == 1 => vec![name.to_owned()],
                 None => (0..outs.len()).map(|_| name.to_owned()).collect(),
             };
             (names.into_iter().zip(outs).collect(), targets, f)
-        } else if let Some((cols, f)) = crate::funcs::json::resolve_srf(name, &types) {
+        } else if builtin && let Some((cols, f)) = crate::funcs::json::resolve_srf(name, &types) {
             (cols.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(), vec![crate::funcs::json::srf_arg_type(name)], f)
-        } else if let Some((cols, targets, f)) = crate::funcs::json::resolve_path_srf(name, &types) {
+        } else if builtin && let Some((cols, targets, f)) = crate::funcs::json::resolve_path_srf(name, &types) {
             (cols.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(), targets, f)
         } else if let Some((def, uargs)) = self.user_call_args(call, bound.clone(), &fctx)?
             && def.returns_set()
@@ -963,6 +1075,7 @@ impl Binder<'_> {
                 .map(|f| {
                     let mut c = ScopeCol::new(Some(alias_name.clone()), f.name.clone(), f.ty.clone());
                     c.typmod = f.typmod;
+                    c.collation = f.collation;
                     c
                 })
                 .collect()
@@ -1092,6 +1205,9 @@ impl Binder<'_> {
     /// The OUT parameters (name, type) of the user function `e` calls.
     fn out_columns(&self, e: &Expr) -> Vec<(Option<String>, Type)> {
         let Expr::Call { func, args } = e else { return Vec::new() };
+        if let Some(fields) = crate::funcs::catalog::record_fields(func.name) {
+            return fields.into_iter().map(|(n, t)| (Some(n.to_owned()), t)).collect();
+        }
         let def = match args.first() {
             Some(Expr::Const(Value::Oid(oid))) if func.name == super::expr::USER_FUNCTION => self.catalog.function_by_oid(*oid),
             _ => None,
@@ -1179,6 +1295,7 @@ impl Binder<'_> {
             .map(|f| {
                 let mut c = ScopeCol::new(Some(qualifier.clone()), f.name.clone(), f.ty.clone());
                 c.typmod = f.typmod;
+                c.collation = f.collation;
                 c
             })
             .collect();
@@ -1202,44 +1319,23 @@ impl Binder<'_> {
         if name.0.len() == 1
             && let Some(cte) = ctx.ctes.iter().rev().find(|c| c.name == name.base())
         {
+            self.hash_name(&cte.name);
             if cte.no_returning {
                 return Err(SqlError::feature_not_supported(format!("WITH query \"{}\" does not have a RETURNING clause", cte.name)));
             }
-            let mut cols: Vec<ScopeCol> =
-                cte.columns.iter().map(|(n, t)| ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone())).collect();
+            let column = |((n, t), &collation): (&(String, Type), &Option<pgmem_catalog::Oid>)| ScopeCol {
+                collation,
+                ..ScopeCol::new(Some(qualifier.clone()), n.clone(), t.clone())
+            };
+            let mut cols: Vec<ScopeCol> = cte.columns.iter().zip(&cte.collations).map(column).collect();
             if let Some(a) = alias {
                 apply_column_aliases(&mut cols, &a.columns, &a.name)?;
             }
             return Ok((Rel::CteScan { id: cte.id }, Scope::from_cols(cols)));
         }
-        if let Some(schema) = name.schema()
-            && (schema == "pg_catalog" || schema == "information_schema")
-        {
-            return self.bind_virtual(schema, name.base(), &qualifier, alias);
-        }
-        let base = name.base();
-        // The search path puts pg_catalog's (virtual) relations first unless it is listed later.
-        enum Found {
-            System,
-            User(Relation),
-        }
-        // A policy's subqueries read the relations resolved when it was created.
-        let found = if let Some(r) = self.catalog.pinned_relation(name) {
-            Some(Found::User(r))
-        } else {
-            self.catalog
-                .resolve(name, |schema, n| {
-                    if schema == pgmem_catalog::PG_CATALOG {
-                        crate::catalog_views::lookup("pg_catalog", n).map(|_| Found::System)
-                    } else {
-                        self.catalog.relation(schema, n).map(Found::User)
-                    }
-                })
-                .or_else(|e| if e.code == code::INVALID_SCHEMA_NAME { Ok(None) } else { Err(e) })?
-        };
-        let rel = match found {
-            Some(Found::System) => return self.bind_virtual("pg_catalog", base, &qualifier, alias),
-            Some(Found::User(r)) => Some(r),
+        let rel = match crate::catalog_views::from_relation(self.catalog, name)? {
+            Some(FromRelation::System(schema)) => return self.bind_virtual(schema, name.base(), &qualifier, alias),
+            Some(FromRelation::User(r)) => Some(r),
             None => None,
         };
         match rel {
@@ -1265,6 +1361,7 @@ impl Binder<'_> {
                     sc.table_oid = def.oid;
                     sc.attnum = i16::try_from(i + 1).unwrap_or(i16::MAX);
                     sc.typmod = c.typmod;
+                    sc.collation = c.collation;
                     sc.perm = Some((def.oid, sc.attnum));
                     if c.generated_kind == pgmem_ir::GeneratedKind::Virtual {
                         sc.generated.clone_from(&c.generated);
@@ -1308,6 +1405,7 @@ impl Binder<'_> {
                     .map(|(i, (c, n))| {
                         let mut sc = ScopeCol::new(Some(qualifier.clone()), n.clone(), c.ty.clone());
                         sc.perm = Some((view.oid, i16::try_from(i + 1).unwrap_or(i16::MAX)));
+                        sc.collation = c.collation;
                         sc
                     })
                     .collect();
@@ -1330,7 +1428,7 @@ impl Binder<'_> {
                 };
                 let row = vec![
                     field("last_value", crate::funcs::misc::sequence_last_value),
-                    Expr::Const(Value::Int8(0)),
+                    field("log_cnt", crate::funcs::misc::sequence_log_count),
                     field("is_called", crate::funcs::misc::sequence_is_called),
                 ];
                 let mut cols = cols;
@@ -1339,7 +1437,7 @@ impl Binder<'_> {
                 }
                 Ok((Rel::Values { rows: vec![row] }, Scope::from_cols(cols)))
             }
-            Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{base}\" is an index"))),
+            Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", name.base()))),
             None => Err(SqlError::undefined_table(&name.to_string())),
         }
     }
@@ -1349,7 +1447,13 @@ impl Binder<'_> {
         if let Some(def) = crate::catalog_views::system_relation(Some(schema), name) {
             self.lock(def.oid, self.read_lock_mode(qualifier))?;
         }
-        let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(|(n, t)| ScopeCol::new(Some(qualifier.to_owned()), n, t)).collect();
+        // The text columns of the catalog tables are declared COLLATE "C".
+        let stored = crate::catalog_views::system_relation(Some(schema), name).is_some_and(|d| d.kind == 'r');
+        let column = |(n, t): (String, Type)| ScopeCol {
+            collation: (stored && super::ddl::collatable(&t)).then_some(super::ddl::C_COLLATION),
+            ..ScopeCol::new(Some(qualifier.to_owned()), n, t)
+        };
+        let mut cols: Vec<ScopeCol> = view.columns.into_iter().map(column).collect();
         if let Some(a) = alias {
             apply_column_aliases(&mut cols, &a.columns, &a.name)?;
         }
@@ -1357,9 +1461,89 @@ impl Binder<'_> {
     }
 }
 
+/// Whether two bound expressions with their collations are the same expression: `a` and
+/// `a COLLATE "x"` are bound alike.
+fn same_expr((a, a_collation): (&Expr, Collation), (b, b_collation): (&Expr, Collation)) -> bool {
+    let explicit = |c| if let Collation::Explicit(oid) = c { Some(oid) } else { None };
+    explicit(a_collation) == explicit(b_collation) && a == b
+}
+
 enum OrderTarget {
     Output(usize),
-    Expr(Expr),
+    Expr(Expr, Type, Collation),
+}
+
+/// An ORDER BY item of a SELECT, bound.
+struct OrderKey<'q> {
+    expr: Expr,
+    ty: Type,
+    collation: Collation,
+    /// The output column it names, by name or number. (An equal expression earlier in the
+    /// select list is another column: `SELECT random(), random() ORDER BY 2`.)
+    output: Option<usize>,
+    desc: bool,
+    nulls_first: bool,
+    written: &'q ir::Expr,
+}
+
+impl OrderKey<'_> {
+    fn try_map(self, f: impl FnOnce(Expr) -> SqlResult<Expr>) -> SqlResult<Self> {
+        Ok(OrderKey { expr: f(self.expr)?, ..self })
+    }
+}
+
+/// A DISTINCT ON item, bound.
+struct OnKey {
+    expr: Expr,
+    collation: Collation,
+    /// The output column it names, as in [`OrderKey`].
+    output: Option<usize>,
+}
+
+impl OnKey {
+    fn try_map(self, f: impl FnOnce(Expr) -> SqlResult<Expr>) -> SqlResult<Self> {
+        Ok(OnKey { expr: f(self.expr)?, ..self })
+    }
+}
+
+/// DISTINCT ON keys must lead the ORDER BY (`transformDistinctOnClause`): once it has another
+/// key, neither a later one nor its absence can account for a DISTINCT ON key. `keys` and `on`
+/// are projected columns; a sort key repeated later in the list adds nothing.
+fn check_distinct_on(keys: &[SortKey], on: &[Expr], distinct: &ir::Distinct) -> SqlResult<()> {
+    let lead = keys.iter().position(|k| !on.contains(&k.expr)).unwrap_or(keys.len());
+    let (lead, rest) = keys.split_at(lead);
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let missing = |d: &Expr| lead.iter().all(|k| k.expr != *d);
+    // Postgres reports the first misplaced sort key, then the first item that is not one.
+    let late = rest.iter().filter(|k| missing(&k.expr)).find_map(|k| on.iter().position(|d| *d == k.expr));
+    let Some(i) = late.or_else(|| on.iter().position(missing)) else {
+        return Ok(());
+    };
+    let e = SqlError::new(code::INVALID_COLUMN_REFERENCE, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+    Err(match distinct {
+        ir::Distinct::On(items) => super::at_expr(e, &items[i]),
+        _ => e,
+    })
+}
+
+/// Makes an `ORDER BY` or `DISTINCT ON` expression that repeats a select-list one, or each
+/// other, that very expression: Postgres computes them once, volatile subqueries included.
+/// One that names no output column is the first equal one.
+fn share_repeats(exprs: &[Expr], collations: &[Collation], order_keys: &mut [OrderKey], distinct_on: Option<&mut [OnKey]>) {
+    let mut known: Vec<(Expr, Collation)> = exprs.iter().cloned().zip(collations.iter().copied()).collect();
+    let order = order_keys.iter_mut().map(|k| (&mut k.expr, k.collation, &mut k.output));
+    let on = distinct_on.into_iter().flatten().map(|k| (&mut k.expr, k.collation, &mut k.output));
+    for (e, collation, output) in order.chain(on) {
+        match known.iter().position(|(x, c)| same_expr((x, *c), (e, collation))) {
+            Some(i) => {
+                *e = known[i].0.clone();
+                *output = output.or((i < exprs.len()).then_some(i));
+            }
+            None => known.push((e.clone(), collation)),
+        }
+    }
 }
 
 /// The composite result (column 0) of a function item as the item's whole row: a row of NULLs
@@ -1423,7 +1607,7 @@ fn collect_innermost_srfs(e: &Expr, out: &mut Vec<Expr>) {
             for a in args {
                 a.walk(&mut |y| nested |= matches!(y, Expr::SrfCall { .. }));
             }
-            if !nested && !out.contains(x) {
+            if !nested && !out.iter().any(|c| super::sublink::same_srf(c, x)) {
                 out.push(x.clone());
             }
         }
@@ -1464,6 +1648,10 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> Scope {
     let lw = l.width();
     let mut cols = l.cols.clone();
     cols.extend(r.cols.iter().cloned());
+    for (i, c) in cols.iter_mut().enumerate() {
+        c.nullable |=
+            if i < lw { matches!(kind, JoinKind::Right | JoinKind::Full) } else { matches!(kind, JoinKind::Left | JoinKind::Full) };
+    }
     let mut star = Vec::new();
     let mut merged_l = Vec::new();
     let mut merged_r = Vec::new();
@@ -1483,7 +1671,7 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> Scope {
     Scope { cols, star }
 }
 
-fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
+pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
     let live: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| !c.dropped && !c.system).map(|(i, _)| i).collect();
     if aliases.len() > live.len() {
         return Err(SqlError::new(
@@ -1554,7 +1742,7 @@ fn collect_aggs(e: &Expr, out: &mut Vec<AggCall>) {
     e.walk(&mut |x| match x {
         // An enclosing query's aggregate is that query's to compute.
         Expr::AggCall(a) if a.levels_up > 0 => {}
-        Expr::AggCall(a) if !out.contains(a) => out.push((**a).clone()),
+        Expr::AggCall(a) if !out.iter().any(|x| super::sublink::same_agg(x, a)) => out.push((**a).clone()),
         // A window call's arguments may hold the query's aggregates.
         Expr::WindowCall(w) => {
             let agg_args = w.agg.iter().flat_map(|a| a.args.iter());
@@ -1566,17 +1754,10 @@ fn collect_aggs(e: &Expr, out: &mut Vec<AggCall>) {
     });
 }
 
-/// Whether `e` holds a window function call.
-pub(crate) fn select_contains_window(e: &Expr) -> bool {
-    let mut found = false;
-    e.walk(&mut |x| found |= matches!(x, Expr::WindowCall(_)));
-    found
-}
-
 fn collect_windows(e: &Expr, out: &mut Vec<WinCall>) {
     e.walk(&mut |x| {
         if let Expr::WindowCall(w) = x
-            && !out.contains(w)
+            && !out.iter().any(|c| super::sublink::same_window(c, w))
         {
             out.push((**w).clone());
         }
@@ -1616,9 +1797,67 @@ const AGG_MARK: usize = usize::MAX / 2;
 /// Likewise the grouping-set index column, read by a subquery's GROUPING().
 const SET_MARK: usize = usize::MAX - 1;
 
+/// The keys of a grouped query. As in Postgres, a GROUP BY item is an entry of the target list:
+/// the output column it names, else the first equal one, else one of its own.
+struct GroupKeys {
+    exprs: Vec<Expr>,
+    /// For each output column, the key that is that column.
+    own: Vec<Option<usize>>,
+    sets: Option<Vec<Vec<usize>>>,
+}
+
+impl GroupKeys {
+    /// `items` are the GROUP BY items with the output column each names, `list` the select list,
+    /// and `sets` holds positions in `items`.
+    fn new(items: Vec<(Expr, Option<usize>)>, list: &[Expr], sets: Option<Vec<Vec<usize>>>) -> Self {
+        let mut keys = GroupKeys { exprs: Vec::new(), own: vec![None; list.len()], sets: None };
+        // Keys that are no output column.
+        let mut unlisted: Vec<usize> = Vec::new();
+        let mut key_of = Vec::with_capacity(items.len());
+        let one_set = sets.as_ref().is_none_or(|s| s.len() == 1);
+        for (e, named) in items {
+            let output = named.or_else(|| list.iter().position(|x| *x == e));
+            let equal = keys.exprs.iter().position(|x| *x == e);
+            let known = match output {
+                Some(i) => keys.own[i],
+                None => unlisted.iter().copied().find(|&k| keys.exprs[k] == e),
+            };
+            // With one grouping set, equal keys are one unless each calls a volatile function.
+            let known = known.or_else(|| equal.filter(|_| one_set && !super::sublink::calls_volatile(&e)));
+            let key = known.unwrap_or_else(|| {
+                // Equal keys share their subqueries, which run once.
+                let e = equal.map_or(e, |k| keys.exprs[k].clone());
+                keys.exprs.push(e);
+                keys.exprs.len() - 1
+            });
+            match output {
+                Some(i) => keys.own[i] = Some(key),
+                None => unlisted.push(key),
+            }
+            key_of.push(key);
+        }
+        keys.sets = sets.map(|sets| {
+            let distinct = |set: Vec<usize>| {
+                let mut out: Vec<usize> = Vec::with_capacity(set.len());
+                for k in set.into_iter().map(|i| key_of[i]) {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+                out
+            };
+            sets.into_iter().map(distinct).collect()
+        });
+        keys
+    }
+}
+
 /// Rewrites grouped-query expressions to reference the Aggregate's output.
 struct Grouping<'s> {
     group: Vec<Expr>,
+    /// The select list as written, and the key that is each of its columns ([`GroupKeys::own`]).
+    list: Vec<Expr>,
+    own: Vec<Option<usize>>,
     aggs: Vec<AggCall>,
     scope: &'s Scope,
     pk_tables: Vec<pgmem_catalog::Oid>,
@@ -1626,18 +1865,48 @@ struct Grouping<'s> {
 }
 
 impl Grouping<'_> {
+    /// Output column `i`, whose expression is `e`: its own key when it is one. (An equal column
+    /// can be another key, which other grouping sets hold.)
+    fn rewrite_output(&mut self, i: usize, e: Expr) -> SqlResult<Expr> {
+        match self.own[i] {
+            Some(k) => Ok(Expr::Col(k)),
+            None => self.rewrite(e),
+        }
+    }
+
+    /// An item of ORDER BY, DISTINCT ON or a window's clauses: the first equal output column or,
+    /// if there is none, the key equal to it.
+    fn rewrite_item(&mut self, e: Expr) -> SqlResult<Expr> {
+        if let Some(i) = self.list.iter().position(|x| *x == e) {
+            return self.rewrite_output(i, e);
+        }
+        match self.equal_key(&e) {
+            Some(k) => Ok(Expr::Col(k)),
+            None => self.rewrite(e),
+        }
+    }
+
+    /// The key equal to `e`: of several, the first in the select list.
+    fn equal_key(&self, e: &Expr) -> Option<usize> {
+        let mut listed = self.own.iter().flatten().copied();
+        listed.find(|&k| self.group[k] == *e).or_else(|| self.group.iter().position(|g| g == e))
+    }
+
     fn rewrite(&mut self, e: Expr) -> SqlResult<Expr> {
-        if let Some(i) = self.group.iter().position(|g| *g == e) {
+        if let Some(i) = self.equal_key(&e) {
+            // What depends on no input row is computed again, so it is not NULL in the grouping
+            // sets without the key. (The key's copy, to share its subqueries.)
+            if self.sets.is_some() && !super::sublink::varies_by_row(&e) {
+                return Ok(self.group[i].clone());
+            }
             return Ok(Expr::Col(i));
         }
         match e {
-            // GROUPING() of an enclosing query (its arguments all reference that query).
-            g @ Expr::Grouping { .. } if matches!(&g, Expr::Grouping { args, .. } if !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Outer { .. }))) => {
-                Ok(g)
-            }
-            Expr::Grouping { args, .. } => {
-                let values = self.grouping_values(&args)?;
-                Ok(Expr::Grouping { args: Vec::new(), col: usize::MAX, values })
+            // GROUPING() of an enclosing query.
+            g @ Expr::Grouping { .. } if matches!(&g, Expr::Grouping { levels_up, .. } if *levels_up > 0) => Ok(g),
+            Expr::Grouping { args, at, .. } => {
+                let values = self.grouping_values(&args, &at)?;
+                Ok(Expr::Grouping { args: Vec::new(), levels_up: 0, at: Vec::new(), col: usize::MAX, values })
             }
             // An enclosing query's aggregate: a constant here.
             agg @ Expr::AggCall(_) if matches!(&agg, Expr::AggCall(a) if a.levels_up > 0) => Ok(agg),
@@ -1652,7 +1921,8 @@ impl Grouping<'_> {
             },
             // A subquery sees the grouped row: its references to this level must be group keys,
             // and the aggregates of this level it holds are computed here.
-            Expr::Subquery { id, plan, kind, correlated } => {
+            Expr::Row { whole: Some(w), fields, .. } if self.ungrouped_row(&fields, 0) => Err(self.ungrouped_item(&w, false)),
+            Expr::Subquery { id, names, plan, kind, correlated } => {
                 let kind = match kind {
                     crate::plan::SubqueryKind::Quantified { probe, cmp, all } => {
                         crate::plan::SubqueryKind::Quantified { probe: Box::new(self.rewrite(*probe)?), cmp, all }
@@ -1660,13 +1930,13 @@ impl Grouping<'_> {
                     k => k,
                 };
                 let plan = super::sublink::rewrite_rel(*plan, 1, &mut |x, k| self.sublink(x, k))?;
-                Ok(Expr::Subquery { id, plan: Box::new(plan), kind, correlated })
+                Ok(Expr::Subquery { id, names, plan: Box::new(plan), kind, correlated })
             }
             Expr::WindowCall(mut w) => {
                 w.args = w.args.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
-                w.partition_by = w.partition_by.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
+                w.partition_by = w.partition_by.into_iter().map(|a| self.rewrite_item(a)).collect::<SqlResult<Vec<_>>>()?;
                 w.order_by =
-                    w.order_by.into_iter().map(|k| Ok(SortKey { expr: self.rewrite(k.expr)?, ..k })).collect::<SqlResult<Vec<_>>>()?;
+                    w.order_by.into_iter().map(|k| Ok(SortKey { expr: self.rewrite_item(k.expr)?, ..k })).collect::<SqlResult<Vec<_>>>()?;
                 if let Some(agg) = w.agg.take() {
                     let mut agg = agg;
                     agg.args = agg.args.into_iter().map(|a| self.rewrite(a)).collect::<SqlResult<Vec<_>>>()?;
@@ -1680,19 +1950,42 @@ impl Grouping<'_> {
 
     /// GROUPING(args)'s value for each grouping set: bit n (from the right, for the last
     /// argument) is set when that argument is not grouped by the set.
-    fn grouping_values(&self, args: &[Expr]) -> SqlResult<Vec<i32>> {
+    fn grouping_values(&self, args: &[Expr], at: &[Option<pgmem_types::ErrorRef>]) -> SqlResult<Vec<i32>> {
         let mut idx = Vec::with_capacity(args.len());
-        for a in args {
-            idx.push(self.group.iter().position(|g| g == a).ok_or_else(|| {
-                SqlError::new(code::GROUPING_ERROR, "arguments to GROUPING must be grouping expressions of the associated query level")
-            })?);
+        for (i, a) in args.iter().enumerate() {
+            idx.push(self.group.iter().position(|g| g == a).ok_or_else(|| not_a_key(at.get(i)))?);
         }
         let sets = self.sets.clone().unwrap_or_else(|| vec![(0..self.group.len()).collect()]);
         Ok(sets.iter().map(|set| idx.iter().fold(0i32, |acc, i| (acc << 1) | i32::from(!set.contains(i)))).collect())
     }
 
+    /// [`Grouping::grouping_values`] for a GROUPING() of this query `k` levels below it: in a
+    /// subquery Postgres only takes columns, not other expressions that are keys
+    /// (`finalize_grouping_exprs`).
+    fn sublink_grouping(&self, args: &[Expr], at: &[Option<pgmem_types::ErrorRef>], k: usize) -> SqlResult<Vec<i32>> {
+        if k > 0
+            && let Some(i) = args.iter().position(|a| !matches!(a, Expr::Col(_)))
+        {
+            return Err(not_a_key(at.get(i)));
+        }
+        self.grouping_values(args, at)
+    }
+
+    /// Checks the arguments of every GROUPING() of this query in `e`, subqueries included.
+    fn check_groupings(&self, e: &Expr) -> SqlResult<()> {
+        super::sublink::rewrite_expr(e.clone(), 0, &mut |x, k| {
+            if let Expr::Grouping { args, levels_up, at, .. } = x
+                && *levels_up == k
+            {
+                self.sublink_grouping(args, at, k)?;
+            }
+            Ok(None)
+        })
+        .map(drop)
+    }
+
     fn agg_index(&mut self, a: AggCall) -> usize {
-        match self.aggs.iter().position(|x| *x == a) {
+        match self.aggs.iter().position(|x| super::sublink::same_agg(x, &a)) {
             Some(p) => p,
             None => {
                 self.aggs.push(a);
@@ -1704,15 +1997,51 @@ impl Grouping<'_> {
     /// The group-key position of input column `i`: a GROUP BY key, or a column functionally
     /// dependent on a grouped primary key (carried as an extra key).
     fn key_column(&mut self, i: usize) -> Option<usize> {
-        if let Some(p) = self.group.iter().position(|g| *g == Expr::Col(i)) {
+        if let Some(p) = self.equal_key(&Expr::Col(i)) {
             return Some(p);
         }
-        let c = &self.scope.cols[i];
-        if c.table_oid != 0 && self.pk_tables.contains(&c.table_oid) {
+        if self.depends_on_key(i) {
             self.group.push(Expr::Col(i));
             return Some(self.group.len() - 1);
         }
         None
+    }
+
+    /// Whether column `i` is one of a table whose primary key is grouped (its system columns
+    /// carry no table of their own in the scope).
+    fn depends_on_key(&self, i: usize) -> bool {
+        let c = &self.scope.cols[i];
+        let table = if c.system {
+            self.scope.cols.iter().find(|x| x.table_oid != 0 && x.qualifier == c.qualifier).map_or(0, |x| x.table_oid)
+        } else {
+            c.table_oid
+        };
+        table != 0 && self.pk_tables.contains(&table)
+    }
+
+    /// Whether `fields`, of a whole-row reference `k` query levels below this query, are this
+    /// query's and not functionally dependent on its keys. (Grouping by every column does not
+    /// make the row a key.)
+    fn ungrouped_row(&self, fields: &[Expr], k: usize) -> bool {
+        let own = fields.iter().find_map(|f| match f {
+            Expr::Col(i) if k == 0 => Some(*i),
+            Expr::Outer { depth, idx } if *depth == k => Some(*idx),
+            _ => None,
+        });
+        own.is_some_and(|i| !self.depends_on_key(i))
+    }
+
+    /// The error for a whole-row reference that is not grouped.
+    fn ungrouped_item(&self, whole: &crate::plan::WholeRow, in_subquery: bool) -> SqlError {
+        use pgmem_types::ErrorRef;
+        let name = format!("{}.*", whole.item);
+        let message = if in_subquery {
+            format!("subquery uses ungrouped column \"{name}\" from outer query")
+        } else {
+            format!("column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function")
+        };
+        SqlError::new(code::GROUPING_ERROR, message)
+            .about(ErrorRef::AnyOf(vec![ErrorRef::Ungrouped(whole.item.clone()), ErrorRef::Ungrouped(name)]))
     }
 
     /// How the text can name column `i` of the scope: bare or qualified.
@@ -1722,7 +2051,9 @@ impl Grouping<'_> {
         let mut names = vec![ErrorRef::Ungrouped(c.name.clone())];
         if let Some(q) = &c.qualifier {
             names.push(ErrorRef::Ungrouped(format!("{q}.{}", c.name)));
+            names.push(ErrorRef::Ungrouped(format!("{q}.*")));
         }
+        names.push(ErrorRef::Ungrouped("*".into()));
         ErrorRef::AnyOf(names)
     }
 
@@ -1746,26 +2077,46 @@ impl Grouping<'_> {
                     .about(self.written_as(*idx)));
                 }
             },
+            Expr::Row { whole: Some(w), fields, .. } if fields.iter().any(|f| matches!(f, Expr::Outer { depth, .. } if *depth == k)) => {
+                // The row as this query's own expressions write it, which may be a group key.
+                let own = super::sublink::rebase_exprs(vec![e.clone()], k)?;
+                if let Some(p) = own.iter().find_map(|e| self.equal_key(e)) {
+                    return Ok(Some(Expr::Outer { depth: k, idx: p }));
+                }
+                if self.ungrouped_row(fields, k) {
+                    return Err(self.ungrouped_item(w, true));
+                }
+                None
+            }
             Expr::AggCall(a) if a.levels_up == k => {
                 let own = AggCall { levels_up: 0, ..(**a).clone() };
                 Some(Expr::Outer { depth: k, idx: AGG_MARK + self.agg_index(own) })
             }
             // GROUPING() of this level: its value for the grouped row's set.
-            Expr::Grouping { args, col: usize::MAX, .. }
-                if !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Outer { depth, .. } if *depth == k)) =>
-            {
-                let own: Vec<Expr> =
-                    args.iter().map(|a| if let Expr::Outer { idx, .. } = a { Expr::Col(*idx) } else { a.clone() }).collect();
-                let values = self.grouping_values(&own)?;
+            Expr::Grouping { args, levels_up, at, .. } if *levels_up == k => {
+                let values = self.sublink_grouping(args, at, k)?;
                 Some(match self.sets {
-                    Some(_) => {
-                        Expr::Grouping { args: vec![Expr::Outer { depth: k, idx: SET_MARK }], col: crate::plan::GROUPING_SET_ARG, values }
-                    }
+                    Some(_) => Expr::Grouping {
+                        args: vec![Expr::Outer { depth: k, idx: SET_MARK }],
+                        levels_up: 0,
+                        at: Vec::new(),
+                        col: crate::plan::GROUPING_SET_ARG,
+                        values,
+                    },
                     None => Expr::Const(Value::Int4(values.first().copied().unwrap_or(0))),
                 })
             }
             _ => None,
         })
+    }
+}
+
+/// The error for a GROUPING() argument, written at `at`, that is not a group key.
+fn not_a_key(at: Option<&Option<pgmem_types::ErrorRef>>) -> SqlError {
+    let e = SqlError::new(code::GROUPING_ERROR, "arguments to GROUPING must be grouping expressions of the associated query level");
+    match at {
+        Some(Some(at)) => e.about(at.clone()),
+        _ => e,
     }
 }
 
@@ -1787,8 +2138,10 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             else_result: else_result.map(|x| b(x, f)).transpose()?,
         },
         Expr::Coalesce(v) => Expr::Coalesce(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
-        Expr::Grouping { args, col, values } => {
-            Expr::Grouping { args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, col, values }
+        // An enclosing query's GROUPING() has its arguments in that query's terms.
+        g @ Expr::Grouping { .. } if matches!(&g, Expr::Grouping { levels_up, .. } if *levels_up > 0) => g,
+        Expr::Grouping { args, levels_up, at, col, values } => {
+            Expr::Grouping { args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, levels_up, at, col, values }
         }
         Expr::MinMax { args, greatest } => Expr::MinMax { args: args.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, greatest },
         Expr::NullIf(x, y) => Expr::NullIf(b(x, f)?, b(y, f)?),
@@ -1796,14 +2149,14 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
             Expr::InList { probe: b(probe, f)?, list: list.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, cmp, negated }
         }
         Expr::AnyAll { left, array, cmp, all } => Expr::AnyAll { left: b(left, f)?, array: b(array, f)?, cmp, all },
-        Expr::Subquery { id, plan, kind, correlated } => {
+        Expr::Subquery { id, names, plan, kind, correlated } => {
             let kind = match kind {
                 crate::plan::SubqueryKind::Quantified { probe, cmp, all } => {
                     crate::plan::SubqueryKind::Quantified { probe: b(probe, f)?, cmp, all }
                 }
                 k => k,
             };
-            Expr::Subquery { id, plan, kind, correlated }
+            Expr::Subquery { id, names, plan, kind, correlated }
         }
         Expr::Array(v) => Expr::Array(v.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?),
         Expr::SrfCall { srf, args, cols } => {
@@ -1823,8 +2176,9 @@ pub(super) fn map_children(e: Expr, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) 
                 .collect::<SqlResult<Vec<_>>>()?,
             slice,
         },
-        Expr::Row { fields, types, type_oid } => {
-            Expr::Row { fields: fields.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, types, type_oid }
+        Expr::Row { fields, types, type_oid, whole } => {
+            let whole = whole.map(|w| w.try_map(f)).transpose()?;
+            Expr::Row { fields: fields.into_iter().map(&mut *f).collect::<SqlResult<Vec<_>>>()?, types, type_oid, whole }
         }
         Expr::Field { expr, idx } => Expr::Field { expr: b(expr, f)?, idx },
         Expr::Store { expr, steps, value } => Expr::Store {

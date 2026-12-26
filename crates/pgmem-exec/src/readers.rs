@@ -6,11 +6,10 @@
 //! everything it depends on, with the last of those that lists it.
 
 use crate::catalog_views::rowtype_oid_of;
-use crate::ddl::display_name;
 use crate::deparse::relation_name;
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, SequenceDef, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, RuleDef, SequenceDef, TableDef, ViewDef};
 use pgmem_storage::Txn;
 use pgmem_types::SqlResult;
 use std::sync::Arc;
@@ -18,8 +17,12 @@ use std::sync::Arc;
 pub(crate) enum Reader {
     View(Arc<ViewDef>),
     Policy(Arc<PolicyDef>),
+    /// A rule on another relation.
+    Rule(Arc<RuleDef>),
     /// An inheritance child or a materialized view.
     Table(Arc<TableDef>),
+    /// A partition. It goes with its parent unreported, but its readers are listed.
+    Partition(Arc<TableDef>),
     /// A sequence a column owns. It goes with its table unreported, but its readers are listed.
     Sequence(Arc<SequenceDef>),
     /// The default of the column in `slot`, which draws from a sequence.
@@ -31,6 +34,11 @@ pub(crate) enum Reader {
 
 /// What tells readers apart: the OID and, for a column's default, the column's number.
 pub(crate) type Key = (Oid, usize);
+
+/// The object `key` stands for, as `pg_depend` has it: its OID and column number.
+pub(crate) fn object((oid, column): Key) -> (Oid, i32) {
+    if column == 0 { (oid, 0) } else { (crate::catalog_views::attrdef_oid(oid, column), 0) }
+}
 
 impl Reader {
     fn key(&self) -> Key {
@@ -44,7 +52,8 @@ impl Reader {
         match self {
             Reader::View(v) => v.oid,
             Reader::Policy(p) => p.oid,
-            Reader::Table(t) | Reader::Default { table: t, .. } => t.oid,
+            Reader::Rule(r) => r.oid,
+            Reader::Table(t) | Reader::Partition(t) | Reader::Default { table: t, .. } => t.oid,
             Reader::Sequence(s) => s.oid,
         }
     }
@@ -53,7 +62,8 @@ impl Reader {
         match self {
             Reader::View(v) => format!("view {}", relation_name(cat, &v.schema, &v.name)),
             Reader::Policy(p) => crate::rls::describe(cat, p),
-            Reader::Table(t) => {
+            Reader::Rule(r) => crate::rules::describe(cat, r),
+            Reader::Table(t) | Reader::Partition(t) => {
                 let kind = if t.matview.is_some() { "materialized view" } else { "table" };
                 format!("{kind} {}", relation_name(cat, &t.schema, &t.name))
             }
@@ -72,9 +82,9 @@ impl Reader {
     fn relation(&self) -> Option<QualName> {
         match self {
             Reader::View(v) => Some(QualName::new(&v.schema, &v.name)),
-            Reader::Table(t) => Some(t.qualified()),
+            Reader::Table(t) | Reader::Partition(t) => Some(t.qualified()),
             Reader::Sequence(s) => Some(QualName::new(&s.schema, &s.name)),
-            Reader::Policy(_) | Reader::Default { .. } => None,
+            Reader::Policy(_) | Reader::Rule(_) | Reader::Default { .. } => None,
         }
     }
 
@@ -83,7 +93,8 @@ impl Reader {
         match self {
             Reader::View(v) => cat.views().any(|x| x.oid == v.oid),
             Reader::Policy(p) => cat.policies().any(|x| x.oid == p.oid),
-            Reader::Table(t) => cat.table_by_oid(t.oid).is_some(),
+            Reader::Rule(r) => cat.rule_by_oid(r.oid).is_some(),
+            Reader::Table(t) | Reader::Partition(t) => cat.table_by_oid(t.oid).is_some(),
             Reader::Sequence(s) => cat.sequence(&s.schema, &s.name).is_some(),
             Reader::Default { table, slot } => cat.table_by_oid(table.oid).is_some_and(|t| t.columns[*slot].default.is_some()),
         }
@@ -104,24 +115,15 @@ fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -
         gone.push(t.oid);
         gone.extend(cat.partition_descendants(t.oid).iter().map(|p| p.oid));
     }
-    // A policy or default of a table that goes too is part of it.
+    // A policy, rule or default of a table that goes too is part of it.
     gone.extend(out.iter().filter_map(|(r, _)| if let Reader::Table(t) = r { Some(t.oid) } else { None }));
     out.retain(|(r, _)| match r {
         Reader::Policy(p) => !gone.contains(&p.table),
+        Reader::Rule(r) => !gone.contains(&r.table),
         Reader::Default { table, .. } => !gone.contains(&table.oid),
         _ => true,
     });
     out
-}
-
-/// The views and policies reading column `column` of table `table`, with their own readers.
-pub(crate) fn of_column(cat: &Catalog, table: &TableDef, column: &str, dropping: &[QualName]) -> Readers {
-    let on = format!("column {column} of table {}", display_name(cat, &table.qualified()));
-    let views = crate::deps::views_using_column(cat, table.oid, column).into_iter().map(Reader::View);
-    let policies = crate::rls::column_dependents(cat, table, column).into_iter().map(Reader::Policy);
-    let mut out = Vec::new();
-    add(cat, views.chain(policies).collect(), &on, dropping, &mut out);
-    reported(out)
 }
 
 /// View `oid`, which reads `on`, with its own readers.
@@ -142,7 +144,11 @@ pub(crate) fn of_relations(cat: &Catalog, roots: &[(Oid, String)], dropping: &[Q
 
 /// The readers [`add`] found, in the order they are reported.
 fn reported(mut found: Readers) -> Readers {
-    found.retain(|(r, _)| !matches!(r, Reader::Sequence(_)));
+    // A rule on a view that goes too is part of it.
+    let going: Vec<Oid> = found.iter().filter(|(r, _)| matches!(r, Reader::View(_) | Reader::Table(_))).map(|(r, _)| r.oid()).collect();
+    found.retain(|(r, _)| {
+        !matches!(r, Reader::Partition(_) | Reader::Sequence(_)) && !matches!(r, Reader::Rule(r) if going.contains(&r.table))
+    });
     found.reverse();
     found
 }
@@ -158,14 +164,14 @@ pub(crate) fn unseen(mut readers: Readers, seen: &mut Vec<Key>) -> Readers {
 fn collect(cat: &Catalog, oid: Oid, on: &str, dropping: &[QualName], out: &mut Readers) {
     let views = crate::deps::dependent_views(cat, oid).into_iter().map(Reader::View);
     let policies = cat.policies_reading(oid).into_iter().map(Reader::Policy);
+    let rules = cat.rules_reading(oid).into_iter().map(Reader::Rule);
     let children = cat.inherit_children(oid).into_iter().filter_map(|c| cat.table_by_oid(c).cloned()).map(Reader::Table);
-    let matviews = crate::deps::dependent_matviews(cat, oid).into_iter().map(Reader::Table);
-    let mut direct: Vec<Reader> = views.chain(matviews).chain(policies).chain(children).collect();
+    let matviews =
+        crate::deps::dependent_matviews(cat, oid, None).into_iter().filter_map(|m| cat.table_by_oid(m).cloned()).map(Reader::Table);
+    let mut direct: Vec<Reader> = views.chain(matviews).chain(policies).chain(rules).chain(children).collect();
     if let Some(t) = cat.table_by_oid(oid) {
-        // Partitions go with their table, and so do their sequences.
-        for t in std::iter::once(Arc::clone(t)).chain(cat.partition_descendants(oid)) {
-            direct.extend(cat.owned_sequences(&t).cloned().map(Reader::Sequence));
-        }
+        direct.extend(cat.partitions(oid).into_iter().map(|(p, _)| Reader::Partition(p)));
+        direct.extend(cat.owned_sequences(t).cloned().map(Reader::Sequence));
     }
     if cat.sequences().any(|s| s.oid == oid) {
         let defaults = crate::deps::defaults_using_sequence(cat, oid).into_iter();
@@ -178,8 +184,11 @@ fn add(cat: &Catalog, mut direct: Vec<Reader>, on: &str, dropping: &[QualName], 
     direct.sort_by_key(|r| std::cmp::Reverse(r.key()));
     for r in direct {
         let name = match &r {
+            // Those of a table in `dropping` are in it too, and their readers still count.
+            Reader::Partition(_) => None,
             Reader::Policy(p) => cat.table_by_oid(p.table).map(|t| t.qualified()),
             Reader::Default { table, .. } => Some(table.qualified()),
+            Reader::Rule(r) => cat.relation_by_oid(r.table).map(|t| QualName::new(t.schema(), t.name())),
             _ => r.relation(),
         };
         if name.is_some_and(|n| dropping.contains(&n)) || out.iter().any(|(seen, _)| seen.key() == r.key()) {
@@ -241,7 +250,11 @@ pub(crate) fn drop_all(
                 }
                 continue;
             }
-            Reader::Sequence(_) => continue,
+            Reader::Rule(r) => {
+                txn.catalog_mut().drop_rule(r.oid);
+                continue;
+            }
+            Reader::Partition(_) | Reader::Sequence(_) => continue,
         }
         crate::typeddl::drop_dependents(txn, rowtype_oid_of(r.oid()), dropping, dropped, env, state)?;
     }
@@ -257,11 +270,14 @@ fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     format!("{kind} {}", relation_name(cat, rel.schema(), rel.name()))
 }
 
-/// The policies calling function `f`, those on tables in `dropping` aside.
+/// The policies and rules calling function `f`, those on relations in `dropping` aside.
 fn of_function(cat: &Catalog, f: &FunctionDef, dropping: &[QualName]) -> Readers {
     let on = format!("function {}", crate::functions::qualified_signature(cat, f));
     let stays = |p: &PolicyDef| cat.table_by_oid(p.table).is_some_and(|t| !dropping.contains(&t.qualified()));
-    cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(|p| (Reader::Policy(p), on.clone())).collect()
+    let policies = cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(Reader::Policy);
+    let rule_stays = |r: &RuleDef| cat.relation_by_oid(r.table).is_some_and(|t| !dropping.contains(&QualName::new(t.schema(), t.name())));
+    let rules = cat.rules_calling(f.oid).into_iter().filter(|r| rule_stays(r)).map(Reader::Rule);
+    policies.chain(rules).map(|r| (r, on.clone())).collect()
 }
 
 /// The DETAIL lines for what depends on the relation, type or function `oid`, those in `dropping`
@@ -270,8 +286,15 @@ pub(crate) fn user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName]) -> Vec<
     more_user_lines(cat, oid, dropping, &mut Vec::new())
 }
 
+/// `dropping` with the partitions of its tables: they go with them, unreported.
+fn with_partitions(cat: &Catalog, dropping: &[QualName]) -> Vec<QualName> {
+    let partitions = dropping.iter().filter_map(|n| cat.table_q(n)).flat_map(|t| cat.partition_descendants(t.oid));
+    dropping.iter().cloned().chain(partitions.map(|p| p.qualified())).collect()
+}
+
 /// [`user_lines`] without the readers in `seen`, which gets those listed here.
 pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], seen: &mut Vec<Key>) -> Vec<String> {
+    let dropping = &with_partitions(cat, dropping);
     if let Some(rel) = cat.relation_by_oid(oid) {
         let readers = unseen(of_relation(cat, &rel, &describe_relation(cat, &rel), dropping), seen);
         // A child's columns go with the child, and each reader is listed once, below.
@@ -299,6 +322,7 @@ pub(crate) fn drop_users(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
+    let dropping = &with_partitions(txn.catalog(), dropping);
     if let Some(f) = txn.catalog().function_by_oid(oid) {
         let readers = of_function(txn.catalog(), f, dropping);
         return drop_all(txn, &readers, dropping, dropped, env, state);

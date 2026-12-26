@@ -9,6 +9,8 @@
 //! migration tools routinely send (`SET` variants, `COMMENT ON`, `CREATE EXTENSION`, ...) are
 //! recognized by prefix as a fallback and become no-ops, so connection setup never fails.
 
+mod aggddl;
+mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
@@ -22,6 +24,7 @@ mod positions;
 mod query;
 mod relopts;
 mod roles;
+mod rules;
 mod search_cycle;
 mod sqljson;
 mod tokens;
@@ -332,6 +335,16 @@ pub(crate) fn token_location(after: sqlparser::tokenizer::Location, text: &str) 
             .find(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column))
             .filter(|t| t.token.to_string() == text)
             .map(|t| t.span.start)
+    })
+}
+
+/// The location of the first unquoted `word` after `after` in the text being lowered.
+pub(crate) fn keyword_location(after: sqlparser::tokenizer::Location, word: &str) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    with_tokens(|tokens| {
+        let is_word = |t: &Token| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+        let later = tokens.iter().filter(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column));
+        later.filter(|t| is_word(&t.token)).map(|t| t.span.start).next()
     })
 }
 
@@ -757,6 +770,8 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::FuncDdl(f) => funcddl::lower(*f),
         Parsed::Role(r) => roles::lower(*r),
         Parsed::ObjDdl(o) => objddl::lower(*o),
+        Parsed::AggDdl(a) => aggddl::lower(*a),
+        Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
         Parsed::Schema(s, elements) => {
@@ -808,6 +823,8 @@ enum Parsed {
     FuncDdl(Box<funcddl::FuncDdl>),
     Role(Box<roles::RoleStmt>),
     ObjDdl(Box<objddl::ObjDdl>),
+    AggDdl(Box<aggddl::AggDdl>),
+    CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
     /// `CREATE SCHEMA ...` followed by its schema elements.
@@ -840,6 +857,16 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
             }
             if let Some(f) = funcddl::try_parse(&mut p)? {
                 out.push(Parsed::FuncDdl(Box::new(f)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(a) = aggddl::try_parse(&mut p)? {
+                out.push(Parsed::AggDdl(Box::new(a)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(s) = catalogddl::try_parse(&mut p)? {
+                out.push(Parsed::CatalogDdl(Box::new(s)));
                 expecting_delimiter = true;
                 continue;
             }
@@ -902,7 +929,8 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
 /// Rewrites Postgres syntax that sqlparser does not accept into equivalent syntax it does,
 /// for constructs pgmem treats identically: `FOR NO KEY UPDATE` / `FOR KEY SHARE` row locks
 /// (row locks are no-ops), `DROP INDEX CONCURRENTLY` / `REINDEX`-style modifiers, `AT LOCAL`
-/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), the `TABLE t`
+/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), `COLLATION FOR (x)`
+/// (`pg_catalog.pg_collation_for(x)`), the `TABLE t`
 /// statement (`SELECT * FROM t`) and `BETWEEN [A]SYMMETRIC` (the low bound wrapped in
 /// [`SYMMETRIC_MARKER`]). Works on tokens, so string literals and identifiers are never
 /// touched. Returns None if nothing changed.
@@ -929,6 +957,25 @@ fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usiz
 }
 
 type Tokens = [sqlparser::tokenizer::Token];
+
+/// Whether `sig[k]` opens parentheses around one expression.
+fn one_argument(tokens: &Tokens, sig: &[usize], k: usize) -> bool {
+    use sqlparser::tokenizer::Token;
+    if sig.get(k).is_none_or(|&j| tokens[j] != Token::LParen) {
+        return false;
+    }
+    let Some(close) = matching_paren(tokens, sig, k) else { return false };
+    let mut depth = 0usize;
+    let list = sig[k + 1..close].iter().any(|&j| {
+        match tokens[j] {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && tokens[j] == Token::Comma
+    });
+    close > k + 1 && !list
+}
 
 fn is_word(tokens: &Tokens, sig: &[usize], k: usize, w: &str) -> bool {
     use sqlparser::tokenizer::Token;
@@ -1768,6 +1815,9 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
                 drop[sig[k + 2]] = true;
             }
             DROP_CONCURRENTLY.with(|c| c.borrow_mut().push_back(concurrently));
+        } else if word(&tokens[i], "COLLATION") && at(1, "FOR") && one_argument(&tokens, &sig, k + 2) {
+            replace[i] = Some("pg_catalog.pg_collation_for");
+            drop[sig[k + 1]] = true;
         } else if word(&tokens[i], "AT") && at(1, "LOCAL") {
             replace[sig[k + 1]] = Some("TIME ZONE current_setting('TimeZone')");
         } else if word(&tokens[i], "TABLE") && (k == 0 || tokens[sig[k - 1]] == Token::SemiColon) {
@@ -2449,6 +2499,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             Statement::AlterRelOptions { object: ObjectType::Table, name: object_name(&at.name)?, if_exists: at.if_exists, reset, options }
         }
         S::AlterTable(at) => Statement::AlterTable(Box::new(ddl::lower_alter_table(at)?)),
+        S::CreateRule(r) => rules::lower_create(r)?,
+        S::DropRule(r) => rules::lower_drop(&r)?,
         S::CreatePolicy(p) => policy::lower_create(p)?,
         S::AlterPolicy(p) => policy::lower_alter(p)?,
         S::DropPolicy(p) => policy::lower_drop(&p)?,
@@ -2750,11 +2802,32 @@ fn set_value(e: &sq::Expr) -> String {
         sq::Expr::Identifier(i) => ident(i),
         sq::Expr::Value(v) => match &v.value {
             sq::Value::SingleQuotedString(s) | sq::Value::EscapedStringLiteral(s) => s.clone(),
-            sq::Value::Number(n, _) => n.clone(),
-            sq::Value::Boolean(b) => if *b { "on" } else { "off" }.to_owned(),
+            sq::Value::Number(n, _) => set_number(n, false),
+            sq::Value::Boolean(b) => b.to_string(),
             other => other.to_string(),
         },
+        sq::Expr::UnaryOp { op: op @ (sq::UnaryOperator::Minus | sq::UnaryOperator::Plus), expr } => match expr.as_ref() {
+            sq::Expr::Value(sq::ValueWithSpan { value: sq::Value::Number(n, _), .. }) => set_number(n, *op == sq::UnaryOperator::Minus),
+            _ => e.to_string(),
+        },
         other => other.to_string(),
+    }
+}
+
+/// A number in a SET value (`flatten_set_variable_args`): an integer constant prints as the
+/// integer (`0x10` is `16`), any other number as written.
+pub(crate) fn set_number(n: &str, negative: bool) -> String {
+    let digits = n.replace('_', "");
+    let radix = |r: u32| digits.get(2..).and_then(|d| i64::from_str_radix(d, r).ok());
+    let integer = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => radix(16),
+        Some("0o") => radix(8),
+        Some("0b") => radix(2),
+        _ => digits.parse().ok(),
+    };
+    match integer.filter(|i| i32::try_from(*i).is_ok()) {
+        Some(i) => if negative { -i } else { i }.to_string(),
+        None => format!("{}{n}", if negative { "-" } else { "" }),
     }
 }
 
@@ -2772,7 +2845,7 @@ fn show_name(parts: &[String]) -> String {
 pub(crate) fn lower_set(set: sq::Set) -> SqlResult<Statement> {
     Ok(match set {
         sq::Set::SingleAssignment { scope, variable, values, .. } => Statement::Set {
-            name: object_name(&variable)?.to_string().to_ascii_lowercase(),
+            name: object_name(&variable)?.to_string(),
             value: values.iter().map(set_value).collect(),
             local: matches!(scope, Some(sq::ContextModifier::Local)),
         },

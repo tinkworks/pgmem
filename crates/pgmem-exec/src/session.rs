@@ -3,9 +3,10 @@
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
-use pgmem_catalog::{ConstraintKind, Oid, Relation};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, Relation, SchemaDef, SequenceDef};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
 use pgmem_storage::activity::{BackendActivity, BackendState};
+use pgmem_storage::locks::TableLockMode;
 use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::{BTreeMap, HashMap};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 mod copy;
 mod objects;
-mod startup;
+pub(crate) mod startup;
 pub use startup::parse_options;
 
 pub use copy::{CopyIn, CopyOut};
@@ -159,6 +160,8 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("client_encoding", "UTF8"),
         ("client_min_messages", "notice"),
         ("datestyle", "ISO, MDY"),
+        // What initdb writes for an English locale, as in the postgres Docker image.
+        ("default_text_search_config", "pg_catalog.english"),
         ("default_transaction_isolation", "read committed"),
         ("default_transaction_read_only", "off"),
         ("extra_float_digits", "1"),
@@ -184,6 +187,7 @@ pub fn default_settings() -> BTreeMap<String, String> {
         ("synchronous_commit", "on"),
         ("work_mem", "4096"),
         ("max_connections", "100"),
+        ("role", "none"),
         ("session_authorization", "pgmem"),
     ]
     .into_iter()
@@ -319,6 +323,8 @@ pub struct Session {
     /// The data of a COPY FROM STDIN being finished (`copy_from`), or the client's CopyFail
     /// message.
     copy_data: Option<Result<Vec<u8>, String>>,
+    /// The input of the COPY FROM whose INSERT is running, for its errors' context.
+    copy_rows: Option<crate::copy_rows::CopyRows>,
     /// Notices raised by a statement that then failed, for the protocol to send before the
     /// error (Postgres sends NoticeResponse as they happen).
     pending_notices: Vec<Notice>,
@@ -338,6 +344,40 @@ struct Mark {
 /// The custom setting `pgmem.max_statement_restarts` overrides it (a no-op placeholder on
 /// Postgres).
 const MAX_RESTARTS: u32 = 1000;
+
+/// The restart cap under the setting's value.
+pub(crate) fn max_restarts(setting: Option<&str>) -> u32 {
+    setting.and_then(|v| v.trim().parse().ok()).unwrap_or(MAX_RESTARTS)
+}
+
+/// The error of a statement that met a concurrent change and does not run again, after `reruns` of them
+/// (None: it could not be undone).
+pub(crate) fn gave_up(reruns: Option<u32>) -> SqlError {
+    let err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
+    match reruns {
+        Some(n) => err.with_detail(format!("pgmem reran the statement {n} times after concurrent changes and gave up.")),
+        None => err,
+    }
+}
+
+/// Records in `db`'s catalog who owns the database `name`: nobody (None) once it is dropped. A
+/// role `db` does not have, such as the bootstrap superuser, is not recorded.
+fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) -> SqlResult<()> {
+    loop {
+        let state = db.current();
+        let owner = owner.filter(|o| state.catalog.role(o).is_some());
+        if state.catalog.database_owner(name) == owner {
+            return Ok(());
+        }
+        let mut txn = db.begin(Isolation::ReadCommitted);
+        txn.catalog_mut().set_database_owner(name, owner);
+        match txn.commit() {
+            // Another session committed DDL since `begin`; the statement does not depend on it.
+            Err(e) if e.code == code::SERIALIZATION_FAILURE => {}
+            done => return done,
+        }
+    }
+}
 
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
@@ -393,6 +433,7 @@ impl Session {
             pending_checks: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
+            copy_rows: None,
             pending_notices: Vec::new(),
             can_wait: true,
             query_text: String::new(),
@@ -593,15 +634,15 @@ impl Session {
             _ => IntervalStyle::Postgres,
         };
         let extra_float_digits = self.settings.get("extra_float_digits").and_then(|v| v.parse().ok()).unwrap_or(1);
-        let types = match &self.txn {
-            Some(t) => crate::usertypes::registry(t.catalog(), t.uncommitted_enum_values()),
-            None => crate::usertypes::registry(&self.db.current().catalog, &std::collections::HashSet::new()),
-        };
         let bytea_escape = self.settings.get("bytea_output").is_some_and(|v| v.eq_ignore_ascii_case("escape"));
         let search_path = self.search_path_context();
         let catalog = match &self.txn {
-            Some(t) => t.next_shared_catalog().unwrap_or_else(|| Arc::new(t.catalog().clone())),
+            Some(t) => t.next_shared_catalog().unwrap_or_else(|| t.next_own_catalog()),
             None => Arc::clone(&self.db.current().catalog),
+        };
+        let types = match &self.txn {
+            Some(t) => crate::usertypes::registry(&catalog, t.uncommitted_enum_values()),
+            None => crate::usertypes::registry(&catalog, &std::collections::HashSet::new()),
         };
         Context {
             pins: None,
@@ -855,9 +896,16 @@ impl Session {
                 .ok_or_else(|| SqlError::new(code::INVALID_CATALOG_NAME, format!("database \"{template}\" does not exist")))?,
             None => registry.new_database(),
         };
+        // The creator owns it. Each database has its own roles: one copied from a template may
+        // have the creator's.
+        let creator = crate::roles::current_role(&self.env());
+        record_database_owner(&db, name, Some(&creator))?;
         registry
             .register_database(name.to_owned(), db)
             .map_err(|_| SqlError::new("42P04", format!("database \"{name}\" already exists")))?;
+        // This also replaces the owner of an earlier database of that name, dropped from a
+        // session of another database.
+        record_database_owner(registry, name, Some(&creator))?;
         Ok(QueryResult { tag: "CREATE DATABASE".into(), ..Default::default() })
     }
 
@@ -881,6 +929,7 @@ impl Session {
             if db.live_sessions() > 0 && !force {
                 return Err(SqlError::new("55006", format!("database \"{name}\" is being accessed by other users")));
             }
+            record_database_owner(&self.db, name, None)?;
             self.db.drop_database(name);
         }
         Ok(result)
@@ -914,8 +963,7 @@ impl Session {
     /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let limits = self.wait_limits();
-        let max_restarts =
-            self.settings.get("pgmem.max_statement_restarts").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(MAX_RESTARTS);
+        let max_restarts = max_restarts(self.settings.get("pgmem.max_statement_restarts").map(String::as_str));
         let mut restarts = 0;
         loop {
             if let Some(txn) = self.txn.as_mut() {
@@ -933,14 +981,8 @@ impl Session {
                         restarts += 1;
                     }
                     if !undone || restarts > max_restarts {
-                        let mut err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
-                        if undone {
-                            err = err.with_detail(format!(
-                                "pgmem reran the statement {max_restarts} times after concurrent changes and gave up."
-                            ));
-                        }
                         txn.end_restartable();
-                        return Err(err);
+                        return Err(gave_up(undone.then_some(max_restarts)));
                     }
                     if let Err(e) = txn.start_over() {
                         txn.end_restartable();
@@ -974,6 +1016,7 @@ impl Session {
         // returns inside the inner function, e.g. CREATE SCHEMA elements), its notices are
         // delivered before the error.
         let state = StatementState::default();
+        state.copy_rows.borrow_mut().clone_from(&self.copy_rows);
         let result = self.run_in_txn_once_state(stmt, param_types, params, &state);
         if result.is_err() {
             self.pending_notices.extend(state.notices.take());
@@ -992,7 +1035,7 @@ impl Session {
         let temp_schema = self.temp_schema.clone();
         let user = self.user.clone();
         let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
-        txn.begin_statement();
+        txn.begin_statement()?;
         txn.begin_restartable();
         // Temporary objects live in the session's pg_temp_N schema, created on first use.
         let temp_stmt;
@@ -1014,14 +1057,24 @@ impl Session {
                 // A new schema is owned by the current role (SET ROLE's), not the session user.
                 let owner = crate::roles::current_role(&env);
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
-                return create_schema_with_elements(cs, txn, &owner, &env, state);
+                let before = txn.catalog().clone();
+                // Before the schema exists: from then on a statement that waited cannot start over.
+                let locker = txn.locker();
+                for (oid, mode) in schema_element_locks(cs, &before, &owner, &env) {
+                    locker.lock(oid, mode)?;
+                }
+                let result = create_schema_with_elements(cs, txn, &owner, &env, state)?;
+                crate::ddl_claims::claim_changes(&before, txn)?;
+                return Ok(result);
             }
             (Statement::AlterSchema { name, rename_to }, _) => {
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
-                return match rename_to {
-                    Some(new) => crate::ddl::alter_schema(name, new, txn),
-                    None => Ok(QueryResult { tag: "ALTER SCHEMA".into(), ..Default::default() }),
-                };
+                let before = txn.catalog().clone();
+                crate::ddl_claims::lock_objects(stmt, &before, txn)?;
+                let Some(new) = rename_to else { return Ok(QueryResult { tag: "ALTER SCHEMA".into(), ..Default::default() }) };
+                let result = crate::ddl::alter_schema(name, new, txn)?;
+                crate::ddl_claims::claim_changes(&before, txn)?;
+                return Ok(result);
             }
             (_, Some(temp)) if in_temp_schema(stmt, temp) => {
                 ensure_temp_schema(txn, temp, &user);
@@ -1029,7 +1082,9 @@ impl Session {
             }
             _ => stmt,
         };
-        let catalog = Arc::new(txn.catalog().clone());
+        let mut catalog = txn.catalog().clone();
+        catalog.set_names_in_flight(crate::ddl_claims::relations_in_flight(txn, &catalog));
+        let catalog = Arc::new(catalog);
         // A plain view's query is only analyzed, not planned: lock_levels locks what it reads.
         // A custom plan prunes partitions with the bound values before it locks them; a
         // generic plan locks every partition it may scan (PostgreSQL 18 `AcquireExecutorLocks`).
@@ -1046,23 +1101,18 @@ impl Session {
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types, false)?;
-        claim_created_name(stmt, &catalog, txn)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
-        let locker = txn.locker();
-        for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
-            locker.lock(oid, mode)?;
-        }
+        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });
         self.keep_on_error = result.is_err() && state.keep_on_error.get();
         let result = result?;
-        for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
-            txn.lock_relation(oid, mode)?;
-        }
+        crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
         // New objects: their owner and default privileges.
         crate::roles::record_new_relation(stmt, &catalog, txn, &env);
         record_new_owner(stmt, &catalog, txn, &env);
+        crate::ddl_claims::claim_changes(&catalog, txn)?;
         if let Statement::CreateTable(ct) = stmt
             && ct.options.on_commit != ir::OnCommit::PreserveRows
             && let Ok(Some(Relation::Table(t))) = txn.catalog().lookup_relation(&ct.name)
@@ -1108,7 +1158,9 @@ impl Session {
         }
         self.txn = None;
         let mut txn = self.db.begin(Isolation::ReadCommitted);
-        txn.begin_statement();
+        if txn.begin_statement().is_err() {
+            return;
+        }
         crate::ddl::drop_schema_contents(&mut txn, &temp);
         txn.catalog_mut().drop_schema(&temp);
         let _ = txn.commit();
@@ -1371,20 +1423,6 @@ impl Session {
     }
 }
 
-/// A SET statement's values as one setting string (`flatten_set_variable_args`): joined with
-/// ", ", search_path entries that need it double-quoted.
-pub fn flatten_set_value(name: &str, value: &[String]) -> String {
-    if name == "search_path" {
-        value
-            .iter()
-            .map(|v| if v.contains('$') || v.chars().any(|c| c.is_ascii_uppercase()) { format!("\"{v}\"") } else { v.clone() })
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        value.join(", ")
-    }
-}
-
 /// Validates `raw` for setting `name` (lower case) given its current value: the stored form.
 pub fn validate_setting(name: &str, raw: &str, current: Option<&str>) -> SqlResult<String> {
     if crate::settings::is_custom(name) && crate::settings::lookup(name).is_none() {
@@ -1394,12 +1432,10 @@ pub fn validate_setting(name: &str, raw: &str, current: Option<&str>) -> SqlResu
     crate::settings::check_settable(def)?;
     match name {
         "timezone" => timezone_setting(raw),
-        "client_encoding" => {
-            if raw.eq_ignore_ascii_case("utf8") || raw.eq_ignore_ascii_case("utf-8") || raw.eq_ignore_ascii_case("unicode") {
-                Ok("UTF8".to_owned())
-            } else {
-                Err(SqlError::feature_not_supported(format!("conversion to encoding \"{raw}\" is not supported by pgmem")))
-            }
+        "client_encoding" => crate::settings::client_encoding(raw),
+        "search_path" if !crate::settings::is_identifier_list(raw) => {
+            Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"search_path\": \"{raw}\""))
+                .with_detail("List syntax is invalid."))
         }
         "application_name" => Ok(raw.chars().filter(|c| (' '..='~').contains(c)).take(63).collect()),
         _ => crate::settings::normalize(def, raw, current),
@@ -1415,23 +1451,27 @@ impl Session {
             "session characteristics as transaction isolation level" => "default_transaction_isolation".to_owned(),
             _ => name,
         };
+        let flat = crate::settings::flatten_values(&name, value)?;
         if name == "role" || name == "session_authorization" {
-            let target = value.join(", ");
+            let target = flat;
             let catalog = self.catalog_snapshot();
             let env = self.env();
             if name == "role" {
-                crate::roles::check_set_role(&catalog, &env, &target)?;
-                let stored =
-                    if target.eq_ignore_ascii_case("none") || target.eq_ignore_ascii_case("default") { "none".to_owned() } else { target };
-                self.store_setting("role", stored, local);
+                // SET role TO DEFAULT is RESET ROLE.
+                let role = if target == "default" { self.default_role() } else { target };
+                crate::roles::check_set_role(&catalog, &env, &role)?;
+                self.store_setting("role", role, local);
             } else {
                 if !target.eq_ignore_ascii_case("default") && !crate::roles::role_exists(&catalog, &env, &target) {
                     return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("role \"{target}\" does not exist")));
                 }
-                self.store_setting("role", "none".to_owned(), local);
+                // The session user's own authorization brings back the role the session started with.
+                let role = if target.eq_ignore_ascii_case("default") { self.default_role() } else { "none".to_owned() };
+                self.store_setting("role", role, local);
             }
             return Ok(QueryResult { tag: "SET".into(), ..Default::default() });
         }
+        self.check_set_privilege(&name)?;
         let is_default = value.len() == 1 && value[0].eq_ignore_ascii_case("default");
         if is_default {
             match crate::settings::lookup(&name) {
@@ -1444,7 +1484,7 @@ impl Session {
             }
         }
         if name == "transaction_isolation" {
-            let level = match value.join(", ").to_ascii_lowercase().as_str() {
+            let level = match flat.to_ascii_lowercase().as_str() {
                 "repeatable read" => ir::IsolationLevel::RepeatableRead,
                 "serializable" => ir::IsolationLevel::Serializable,
                 "read uncommitted" => ir::IsolationLevel::ReadUncommitted,
@@ -1461,8 +1501,8 @@ impl Session {
         }
         if local && !self.in_block() {
             // Validated anyway, then ignored outside a transaction block.
-            if crate::settings::lookup(&name).is_none() && !crate::settings::is_custom(&name) {
-                return Err(crate::settings::unrecognized(&name));
+            if !is_default {
+                self.validate_setting(&name, &flat)?;
             }
             return Ok(QueryResult {
                 tag: "SET".into(),
@@ -1474,11 +1514,8 @@ impl Session {
                 ..Default::default()
             });
         }
-        let stored = if is_default {
-            reset_value(&self.session_defaults, &name).unwrap_or_default()
-        } else {
-            self.validate_setting(&name, &flatten_set_value(&name, value))?
-        };
+        let stored =
+            if is_default { reset_value(&self.session_defaults, &name).unwrap_or_default() } else { self.validate_setting(&name, &flat)? };
         if name == "default_transaction_isolation" {
             self.default_isolation = isolation_of(&stored);
             if self.txn.is_none() {
@@ -1498,6 +1535,20 @@ impl Session {
         Ok(QueryResult { tag: "SET".into(), changed_settings: reported, ..Default::default() })
     }
 
+    /// The role RESET ROLE restores: the one stored for the user or database, or given at
+    /// startup, else none.
+    fn default_role(&self) -> String {
+        reset_value(&self.session_defaults, "role").unwrap_or_default()
+    }
+
+    /// Refuses a superuser-only parameter to a role that may not set it.
+    fn check_set_privilege(&self, name: &str) -> SqlResult<()> {
+        match crate::settings::lookup(name) {
+            Some(def) if def.context == "superuser" => crate::roles::check_set_parameter(&self.catalog_snapshot(), &self.env(), def),
+            _ => Ok(()),
+        }
+    }
+
     /// A setting as SHOW prints it.
     pub fn show_value(&self, name: &str) -> String {
         crate::settings::show(crate::settings::lookup(name), &self.setting_value(name).unwrap_or_default())
@@ -1512,7 +1563,7 @@ impl Session {
                 for k in keys {
                     let resettable = crate::settings::lookup(&k)
                         .is_none_or(|d| crate::settings::check_settable(d).is_ok() && !crate::settings::no_reset(d));
-                    if k == "session_authorization" || !resettable {
+                    if matches!(k.as_str(), "role" | "session_authorization") || !resettable {
                         continue;
                     }
                     let v = defaults.get(&k).cloned();
@@ -1536,13 +1587,14 @@ impl Session {
                 let n = if n == "time zone" { "timezone".to_owned() } else { n };
                 if n == "role" || n == "session_authorization" {
                     // Not in pg_settings; SET ROLE / SESSION AUTHORIZATION state.
-                    if n == "role" {
-                        self.settings.remove(&n);
-                    } else {
+                    if n == "session_authorization" {
                         self.settings.insert(n, self.user.clone());
                     }
+                    let role = self.default_role();
+                    self.store_setting("role", role, false);
                     return Ok(QueryResult { tag: "RESET".into(), ..Default::default() });
                 }
+                self.check_set_privilege(&n)?;
                 match crate::settings::lookup(&n) {
                     Some(def) => {
                         crate::settings::check_settable(def)?;
@@ -1813,7 +1865,10 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
         Statement::AlterSequence { .. } => "ALTER SEQUENCE",
         Statement::CreateFunction(cf) if cf.procedure => "CREATE PROCEDURE",
         Statement::CreateFunction(_) => "CREATE FUNCTION",
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::AlterFunction { kind: pgmem_ir::RoutineKind::Aggregate, .. } => "ALTER AGGREGATE",
         Statement::AlterFunction { .. } => "ALTER FUNCTION",
+        Statement::DropFunction { kind: pgmem_ir::RoutineKind::Aggregate, .. } => "DROP AGGREGATE",
         Statement::DropFunction { .. } => "DROP FUNCTION",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::DropTrigger { .. } => "DROP TRIGGER",
@@ -1827,6 +1882,15 @@ fn write_command_name(stmt: &Statement) -> Option<&'static str> {
         Statement::CreateStatistics(_) => "CREATE STATISTICS",
         Statement::DropCast { .. } => "DROP CAST",
         Statement::DropStatistics { .. } => "DROP STATISTICS",
+        Statement::CreateCollation(_) => "CREATE COLLATION",
+        Statement::AlterCollation { .. } => "ALTER COLLATION",
+        Statement::DropCollation { .. } => "DROP COLLATION",
+        Statement::CreateRule(_) => "CREATE RULE",
+        Statement::RenameRule { .. } => "ALTER RULE",
+        Statement::DropRule { .. } => "DROP RULE",
+        Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
+        Statement::AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
+        Statement::DropEventTrigger { .. } => "DROP EVENT TRIGGER",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
         Statement::AlterTable(at) => crate::reloptions::alter_tag(at.object),
@@ -1924,6 +1988,43 @@ fn schema_element_rank(element: &Statement) -> u8 {
     }
 }
 
+/// What the elements of a `CREATE SCHEMA` run with: the new `schema`, which `catalog` has, first in the
+/// search path, and its owner as the user.
+fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgmem_types::context::Context, SessionEnv) {
+    let mut ctx = pgmem_types::context::current();
+    let mut env = env.clone();
+    if let Some(owner) = catalog.schema(schema).map(|s| s.owner.clone()) {
+        env.security_definer = Some(owner.clone());
+        ctx.search_path.no_usage = crate::roles::schemas_without_usage(catalog, &env, &owner);
+        ctx.search_path.user = owner;
+    }
+    ctx.search_path.entries.insert(0, schema.to_owned());
+    (ctx, env)
+}
+
+/// The locks the elements of a `CREATE SCHEMA` take on relations that exist before it runs. A name
+/// an earlier element creates hides one of another schema, so it is looked up with a stand-in for it.
+fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, env: &SessionEnv) -> Vec<(Oid, TableLockMode)> {
+    let Some(schema) = cs.name.as_ref().or(cs.authorization.as_ref()) else { return Vec::new() };
+    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
+    let mut catalog = catalog.clone();
+    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.clone(), owner }).is_err() {
+        return Vec::new();
+    }
+    let (ctx, _) = schema_element_env(&catalog, schema, env);
+    let _g = pgmem_types::context::enter(ctx);
+    let mut locks = Vec::new();
+    for element in &cs.elements {
+        locks.extend(crate::lock_levels::ddl_locks(element, &catalog));
+        if let Some((schema, name, _)) = crate::lock_levels::created_name(element, &catalog) {
+            // A name that is taken fails when the element runs.
+            let _ = catalog.create_sequence(SequenceDef::new(schema, name, Type::Int8));
+        }
+    }
+    locks.retain(|(oid, _)| *oid != 0);
+    locks
+}
+
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
 /// owner, with the new schema first in the search path and in the order of
 /// [`schema_element_rank`], as Postgres does.
@@ -1940,15 +2041,8 @@ fn create_schema_with_elements(
         return Ok(result);
     }
     crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Schema(schema.clone()), None, 'n');
-    let mut ctx = pgmem_types::context::current();
-    let mut env = env.clone();
-    if let Some(owner) = txn.catalog().schema(&schema).map(|s| s.owner.clone()) {
-        env.security_definer = Some(owner.clone());
-        ctx.search_path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &owner);
-        ctx.search_path.user = owner;
-    }
+    let (ctx, env) = schema_element_env(txn.catalog(), &schema, env);
     let env = &env;
-    ctx.search_path.entries.insert(0, schema);
     let _g = pgmem_types::context::enter(ctx);
     let mut elements: Vec<&Statement> = cs.elements.iter().collect();
     elements.sort_by_key(|e| schema_element_rank(e));
@@ -1970,35 +2064,4 @@ impl Drop for Session {
         self.db.activity().remove(self.backend_pid);
         self.db.session_ended();
     }
-}
-
-/// A second creator of a relation name another open transaction is creating waits for it to
-/// end, as Postgres does on the unique indexes of `pg_type` and `pg_class`: if the first one
-/// committed, it fails with 23505 (the name is only visible to its snapshot after the wait);
-/// if it rolled back, the statement goes on. A name the statement's catalog already has is not
-/// claimed: `IF NOT EXISTS` skips it, `OR REPLACE` and the error for an existing name wait on
-/// the relation's lock, not on a key.
-fn claim_created_name(stmt: &Statement, catalog: &pgmem_catalog::Catalog, txn: &mut Txn) -> SqlResult<()> {
-    const TYPE: &str = "pg_type_typname_nsp_index";
-    const CLASS: &str = "pg_class_relname_nsp_index";
-    let Some((schema, name, has_type)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
-    if catalog.relation(&schema, &name).is_some() {
-        return Ok(());
-    }
-    let key = vec![Value::Text(format!("{schema}.{name}")).group_key()];
-    // The type is inserted first, so a table or view meets another one's name on its type.
-    let mut claims = Vec::new();
-    if has_type {
-        claims.push((TYPE.to_owned(), key.clone()));
-    }
-    claims.push((CLASS.to_owned(), key));
-    if !txn.claim_keys(0, claims)? {
-        return Ok(());
-    }
-    let Some(found) = txn.committed_catalog().relation(&schema, &name) else { return Ok(()) };
-    let constraint = if has_type && !matches!(found, pgmem_catalog::Relation::Sequence(_)) { TYPE } else { CLASS };
-    let oid = catalog.namespace_oid(&schema).unwrap_or(0);
-    let columns = if constraint == TYPE { "(typname, typnamespace)" } else { "(relname, relnamespace)" };
-    Err(SqlError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{constraint}\""))
-        .with_detail(format!("Key {columns}=({name}, {oid}) already exists.")))
 }

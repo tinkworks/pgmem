@@ -13,23 +13,29 @@
 
 use std::cell::OnceCell;
 
+mod dml;
 mod node;
 pub(crate) mod pg;
 pub(crate) mod plan_filter;
 mod print;
 mod query;
 mod refute;
+mod rule;
 #[cfg(test)]
 mod tests;
 
 use node::{Analyzer, Level, Node, Rte, ScopeCol, coerce};
-use pgmem_catalog::{Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, IndexDef, TableDef, ViewDef};
+use pgmem_catalog::{
+    Catalog, ColumnDef, Constraint, ConstraintKind, FkAction, FuncReturn, FunctionDef, IndexDef, SqlBody, TableDef, ViewDef,
+};
 use pgmem_ir as ir;
 use pgmem_types::{SqlResult, Type};
 pub use print::with_pretty;
-use print::{Printer, expr_text, looks_like_function};
+use print::{FunctionNames, Printer, expr_text, looks_like_function};
+use query::Query;
 
 pub use pg::{format_type, quote_ident};
+pub use rule::{deparse_rule, deparse_rule_parts};
 
 thread_local! {
     /// Whether the deparse running on this thread stopped short for lack of stack.
@@ -86,6 +92,8 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
         root: None,
         function_items: OnceCell::new(),
         param_types: Vec::new(),
+        arguments: None,
+        keep_unknown: None,
     }
 }
 
@@ -143,6 +151,8 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
             root: None,
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            arguments: None,
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
@@ -223,6 +233,8 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             root: None,
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            arguments: None,
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         let mut p = Printer::new(true, catalog, None);
@@ -296,7 +308,9 @@ pub fn deparse_constraint(catalog: &Catalog, table: &TableDef, constraint: &Cons
                 }
                 s
             }
-            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns } => {
+            ConstraintKind::ForeignKey {
+                columns, ref_table, ref_columns, on_delete, on_update, match_full, delete_set_columns, ..
+            } => {
                 let ref_cols = match catalog.table_q(ref_table) {
                     Some(t) if *ref_table != table.qualified() => column_list(t, ref_columns),
                     _ => column_list(table, ref_columns),
@@ -355,8 +369,8 @@ pub fn deparse_index(catalog: &Catalog, table: &TableDef, index: &IndexDef) -> S
         for k in 0..index.key_count() {
             let mut key = index_key_text(catalog, table, index, k)?.unwrap_or_default();
             let options = index.key_options.get(k);
-            if let Some(name) = options.and_then(|o| o.shown_collation.as_ref()) {
-                key.push_str(&format!(" COLLATE {}", quote_ident(name)));
+            if let Some(name) = options.filter(|o| o.shown_collation).and_then(|o| crate::collation::display(catalog, o.collation)) {
+                key.push_str(&format!(" COLLATE {name}"));
             }
             if let Some(name) = index.opclasses.get(k).and_then(|o| o.shown.as_ref()) {
                 key.push(' ');
@@ -435,11 +449,60 @@ fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &
             root: Some(query),
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            arguments: None,
+            keep_unknown: None,
         };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));
         p.query_def(&q, Some(columns), true, 0);
         p.buf.push(';');
+        Ok(p.buf)
+    })
+}
+
+/// The SQL-standard body of `function` as `pg_get_function_sqlbody` prints it:
+/// `RETURN (a + 1)`, or `BEGIN ATOMIC`, a statement a line and `END`.
+pub fn deparse_sql_body(catalog: &Catalog, function: &FunctionDef, body: &SqlBody) -> SqlResult<String> {
+    guarded(|| {
+        let (arguments, param_types) = crate::functions::standard_arguments(function);
+        let named = function.args.iter().any(|a| a.name.is_some()) || matches!(function.ret, FuncReturn::Table(_));
+        // Once any argument has a name, PostgreSQL prints an unnamed one as an empty one.
+        let names = function.args.iter().filter(|_| named).map(|a| a.name.as_deref().unwrap_or_default()).collect();
+        let mut a = Analyzer {
+            catalog,
+            levels: Vec::new(),
+            display_path: Some(pgmem_types::context::search_path().entries),
+            function_path: None,
+            root: None,
+            function_items: OnceCell::new(),
+            param_types,
+            arguments: Some(std::rc::Rc::clone(&arguments)),
+            keep_unknown: None,
+        };
+        let names = FunctionNames { name: &function.name, arguments: names };
+        let mut p = Printer::for_body(catalog, &body.search_path, names, !body.is_return);
+        let analyzed = |f: &mut dyn FnMut() -> Query| {
+            crate::bind::in_body(Some(std::rc::Rc::clone(&arguments)), || pgmem_types::context::with_search_path(&body.search_path, f))
+        };
+        if let (true, [ir::Statement::Query(q)]) = (body.is_return, body.statements.as_slice()) {
+            if let query::Body::Select(s) = analyzed(&mut || a.query(q, true)).body
+                && let [target] = s.targets.as_slice()
+            {
+                p.buf.push_str("RETURN ");
+                p.expr(&target.expr, true);
+            }
+            return Ok(p.buf);
+        }
+        p.buf.push_str("BEGIN ATOMIC\n");
+        for s in &body.statements {
+            let q = analyzed(&mut || match s {
+                ir::Statement::Query(q) => a.query(q, true),
+                other => a.dml(other),
+            });
+            p.query_def(&q, None, false, 1);
+            p.buf.push_str(";\n");
+        }
+        p.buf.push_str("END");
         Ok(p.buf)
     })
 }

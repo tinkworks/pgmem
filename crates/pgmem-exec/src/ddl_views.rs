@@ -50,7 +50,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
             }
             // Stored values of the view's row type get a NULL for each new column.
             for _ in added {
-                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append);
+                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append)?;
             }
         }
         _ => def.oid = txn.catalog_mut().alloc_oid(),
@@ -103,9 +103,11 @@ fn create_from_query(
     let rows = if with_data { run(&bound.rel, &EvalCtx::new(txn, &[], env, state))? } else { Vec::new() };
     let oid = txn.catalog_mut().alloc_oid();
     let matview = if matview {
+        let search_path = binder.catalog.resolved_search_path();
+        let columns_seen = crate::catalog_views::columns_seen(binder.catalog, query, &search_path);
         let mut query = query.clone();
         let constants = crate::enum_labels::store_reg_constants(binder.catalog, &mut query)?;
-        Some(Box::new(MatView { query, constants, search_path: binder.catalog.resolved_search_path(), populated: with_data }))
+        Some(Box::new(MatView { query, constants, search_path, columns_seen, populated: with_data }))
     } else {
         None
     };
@@ -270,6 +272,7 @@ pub(crate) fn rename_view(
             let mut def = (*v).clone();
             def.name = new_name.to_owned();
             crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
+            crate::rules::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_view(&QualName::new(&v.schema, &v.name), def);
             crate::typeddl::rewrite_type_refs(txn, &v.schema, &v.name, &v.schema, new_name);
             Ok(tag(what))
@@ -282,6 +285,7 @@ pub(crate) fn rename_view(
             let mut def = (*t).clone();
             def.name = new_name.to_owned();
             crate::rls::rename_relation(txn.catalog_mut(), def.oid, new_name);
+            crate::rules::rename_relation(txn.catalog_mut(), def.oid, new_name);
             txn.catalog_mut().replace_table(&old, def);
             crate::typeddl::rewrite_type_refs(txn, &old.schema, &old.name, &old.schema, new_name);
             Ok(tag(what))

@@ -1,7 +1,6 @@
 //! The `reg*` OID alias types: name ↔ OID resolution against the catalog (`regclassin`,
 //! `regtypein`, ... and their output functions).
 
-use crate::bind::ddl::COLLATIONS;
 use crate::funcs::string::quote_ident;
 use pgmem_catalog::{Catalog, PG_CATALOG, PG_CATALOG_NAMESPACE_OID, PUBLIC_NAMESPACE_OID, PathEntry};
 use pgmem_types::context::{RegCatalog, RegNames};
@@ -28,6 +27,8 @@ struct Operator {
     /// The operand types; 0 for the missing left one of a prefix operator.
     left: u32,
     right: u32,
+    /// `oprcode`.
+    function: &'static str,
 }
 
 /// The built-in operators (recorded from PostgreSQL 18).
@@ -37,9 +38,9 @@ fn operators() -> &'static [Operator] {
         let row = |l: &'static str| {
             let mut f = l.split('\t');
             let mut next = || f.next().unwrap_or_default();
-            let (oid, name, left, right) = (next(), next(), next(), next());
+            let (oid, name, left, right, function) = (next(), next(), next(), next(), next());
             let number = |s: &str| s.parse().unwrap_or(0);
-            Operator { oid: number(oid), name, left: number(left), right: number(right) }
+            Operator { oid: number(oid), name, left: number(left), right: number(right), function }
         };
         include_str!("catalog_views/pg_operator.tsv").lines().map(row).collect()
     })
@@ -47,6 +48,16 @@ fn operators() -> &'static [Operator] {
 
 fn operators_named(name: &str) -> impl Iterator<Item = &'static Operator> {
     operators().iter().filter(move |o| o.name == name)
+}
+
+/// The binary operator on types `left` and `right`.
+pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> {
+    operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)
+}
+
+/// The binary operator that runs `function`.
+pub(crate) fn operator_calling(function: &str) -> Option<&'static str> {
+    operators().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)
 }
 
 fn operator_by_oid(oid: u32) -> Option<&'static Operator> {
@@ -62,6 +73,16 @@ fn ts_objects(kind: RegKind) -> impl Iterator<Item = (u32, &'static str)> {
         let (oid, name) = rest.split_once('\t')?;
         Some((oid.parse().ok()?, name))
     })
+}
+
+/// The name of a built-in text search configuration or dictionary.
+pub fn text_search_name(kind: RegKind, oid: u32) -> Option<&'static str> {
+    ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, name)| name)
+}
+
+/// The text search configuration or dictionary a (possibly qualified) name stands for.
+pub fn text_search_object(name: &str, kind: RegKind) -> SqlResult<Value> {
+    lookup_builtin(name, kind)
 }
 
 struct SessionCatalog {
@@ -186,7 +207,7 @@ pub fn reg_name(kind: RegKind, oid: u32, catalog: &Catalog, user: &str) -> Strin
             };
             format!("{}({},{})", o.name, ty(o.left), ty(o.right))
         }),
-        RegKind::Collation => COLLATIONS.iter().find(|(_, o)| *o == oid).map(|(n, _)| quote_ident(n)),
+        RegKind::Collation => crate::collation::display(catalog, oid),
         RegKind::Config | RegKind::Dictionary => ts_objects(kind).find(|(o, _)| *o == oid).map(|(_, n)| quote_ident(n)),
     };
     name.unwrap_or_else(|| oid.to_string())
@@ -374,20 +395,20 @@ fn names_builtin(parts: &[String], written: &str) -> SqlResult<bool> {
     }
 }
 
-/// `regcollationin`, `regconfigin`, `regdictionaryin`: one of the built-in objects by name.
+/// `regcollationin`.
+fn lookup_collation(s: &str, catalog: &Catalog) -> SqlResult<Value> {
+    let oid = crate::collation::lookup(catalog, &pgmem_ir::ObjectName(parse_qualified(s)?))?;
+    Ok(Value::Reg(RegKind::Collation, oid, crate::collation::display(catalog, oid).unwrap_or_default()))
+}
+
+/// `regconfigin`, `regdictionaryin`: one of the built-in objects by name.
 fn lookup_builtin(s: &str, kind: RegKind) -> SqlResult<Value> {
     let parts = parse_qualified(s)?;
     let written = parts.join(".");
     let name = parts.last().map_or("", String::as_str);
-    let found = names_builtin(&parts, &written)?
-        .then(|| match kind {
-            RegKind::Collation => COLLATIONS.iter().find(|(n, _)| *n == name).map(|(_, oid)| *oid),
-            _ => ts_objects(kind).find(|(_, n)| *n == name).map(|(oid, _)| oid),
-        })
-        .flatten();
+    let found = names_builtin(&parts, &written)?.then(|| ts_objects(kind).find(|(_, n)| *n == name).map(|(oid, _)| oid)).flatten();
     let oid = found.ok_or_else(|| {
         let missing = match kind {
-            RegKind::Collation => format!("collation \"{written}\" for encoding \"UTF8\" does not exist"),
             RegKind::Config => format!("text search configuration \"{written}\" does not exist"),
             _ => format!("text search dictionary \"{written}\" does not exist"),
         };
@@ -472,12 +493,16 @@ fn name_and_args(s: &str, catalog: &Catalog, allow_none: bool) -> SqlResult<(Vec
                 args.push(0);
                 continue;
             }
-            // Pseudo-types (`"any"`, `anyelement`, `internal`) by their pg_type name.
+            // Pseudo-types (`"any"`, `anyelement`, `internal`) by their pg_type name. The types of
+            // information_schema, which print qualified, have no bare name.
             let pseudo = p.trim_matches('"').to_ascii_lowercase();
             let oid = match lookup_type(p, catalog) {
                 Ok(Value::Reg(_, oid, _)) => oid,
                 Ok(_) => 0,
-                Err(e) => crate::catalog_views::builtin_type_name(|_, n| n == pseudo).map(|(oid, _, _)| oid).ok_or(e)?,
+                Err(e) => crate::catalog_views::builtin_type_name(|_, n| n == pseudo)
+                    .filter(|(_, _, formatted)| !formatted.starts_with("information_schema."))
+                    .map(|(oid, _, _)| oid)
+                    .ok_or(e)?,
             };
             args.push(oid);
         }
@@ -491,7 +516,7 @@ fn name_and_args(s: &str, catalog: &Catalog, allow_none: bool) -> SqlResult<(Vec
 pub fn call_name(catalog: &Catalog, user: Option<&pgmem_catalog::FunctionDef>, name: &str, args: &[Type]) -> String {
     let types: Vec<u32> = args.iter().map(Type::oid).collect();
     let Some(f) = user else {
-        let shadowed = !builtin_visible(catalog, name, &types);
+        let shadowed = !builtin_visible(catalog, PG_CATALOG, name, &types);
         return if shadowed { format!("{PG_CATALOG}.{}", quote_ident(name)) } else { quote_ident(name) };
     };
     let candidates = path_candidates(catalog, &f.name);
@@ -508,7 +533,10 @@ pub fn call_name(catalog: &Catalog, user: Option<&pgmem_catalog::FunctionDef>, n
 fn proc_name(catalog: &Catalog, oid: u32) -> Option<String> {
     let (schema, name) = match catalog.function_by_oid(oid) {
         Some(f) => (f.schema.clone(), f.name.clone()),
-        None => (PG_CATALOG.to_owned(), crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?.name.to_owned()),
+        None => {
+            let p = crate::catalog_views::builtin_proc(oid)?;
+            (p.schema().to_owned(), p.name.to_owned())
+        }
     };
     let unique = matches!(path_candidates(catalog, &name).as_slice(), [(only, _)] if *only == oid);
     Some(if unique { quote_ident(&name) } else { format!("{}.{}", quote_ident(&schema), quote_ident(&name)) })
@@ -550,9 +578,12 @@ fn procedure_name(catalog: &Catalog, oid: u32) -> Option<String> {
             (name, f.input_types().iter().map(Type::oid).collect::<Vec<_>>())
         }
         None => {
-            let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
-            let name =
-                if builtin_visible(catalog, p.name, &p.args) { quote_ident(p.name) } else { format!("pg_catalog.{}", quote_ident(p.name)) };
+            let p = crate::catalog_views::builtin_proc(oid)?;
+            let name = if builtin_visible(catalog, p.schema(), p.name, &p.args) {
+                quote_ident(p.name)
+            } else {
+                format!("{}.{}", p.schema(), quote_ident(p.name))
+            };
             (name, p.args.clone())
         }
     };
@@ -566,17 +597,19 @@ pub fn function_visible(catalog: &Catalog, oid: u32) -> Option<bool> {
     if let Some(f) = catalog.function_by_oid(oid) {
         return Some(catalog.function_visible(f, &crate::catalog_views::builtin_function_exists));
     }
-    let p = crate::catalog_views::builtin_procs().iter().find(|p| p.oid == oid)?;
-    Some(builtin_visible(catalog, p.name, &p.args))
+    let p = crate::catalog_views::builtin_proc(oid)?;
+    Some(builtin_visible(catalog, p.schema(), p.name, &p.args))
 }
 
-/// `FunctionIsVisible` for a pg_catalog function: no user function with the same signature
-/// sits in a schema searched before pg_catalog (which is first unless listed later).
-fn builtin_visible(catalog: &Catalog, name: &str, args: &[u32]) -> bool {
+/// `FunctionIsVisible` for a builtin function: its schema is searched (`pg_catalog` always is,
+/// first unless listed later), and no function with the same signature sits in one before it.
+fn builtin_visible(catalog: &Catalog, schema: &str, name: &str, args: &[u32]) -> bool {
     let temp = pgmem_types::context::search_path().temp_schema;
     for e in catalog.search_path() {
         match e {
-            PathEntry::System => return true,
+            PathEntry::System if schema == PG_CATALOG => return true,
+            PathEntry::System => {}
+            PathEntry::Schema(s) if s == schema => return true,
             PathEntry::Schema(s) if temp.as_deref() == Some(s.as_str()) => {}
             PathEntry::Schema(s) => {
                 let shadows = catalog
@@ -588,7 +621,7 @@ fn builtin_visible(catalog: &Catalog, name: &str, args: &[u32]) -> bool {
             }
         }
     }
-    true
+    schema == PG_CATALOG
 }
 
 /// The text a `reg*` constant written `text` prints as in a deparsed expression. Postgres
@@ -700,7 +733,8 @@ pub fn to_reg(v: Value, kind: RegKind, catalog: &Catalog, user: &str) -> SqlResu
                 RegKind::Procedure => lookup_procedure(&s, catalog),
                 RegKind::Oper => lookup_oper(&s, catalog),
                 RegKind::Operator => lookup_operator(&s, catalog),
-                RegKind::Collation | RegKind::Config | RegKind::Dictionary => lookup_builtin(&s, kind),
+                RegKind::Collation => lookup_collation(&s, catalog),
+                RegKind::Config | RegKind::Dictionary => lookup_builtin(&s, kind),
             }
         }
         other => Err(SqlError::cannot_coerce(&other.natural_type().name(), &Type::Reg(kind).name())),

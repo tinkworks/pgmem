@@ -132,6 +132,7 @@ pub(crate) fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state:
             crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
         }
         FieldUser::Generated { table, column, .. } => {
+            dropped.extend(crate::column_drop::cascade(txn, &table, &column, &[], &[], env, state)?);
             let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
             crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
         }

@@ -124,6 +124,10 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     }
     session.publish_idle();
     out.auth_ok();
+    // Warnings about stored settings that no longer apply.
+    for n in session.take_notices() {
+        out.notice(n.severity, n.code, &n.message);
+    }
     for (k, v) in session.settings.clone() {
         if is_reported(&k) {
             out.parameter_status(setting_display_name(&k), &v);

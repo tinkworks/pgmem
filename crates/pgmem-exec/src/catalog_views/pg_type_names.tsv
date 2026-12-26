@@ -471,3 +471,15 @@
 12353	pg_wait_events	pg_wait_events
 12356	_pg_aios	pg_aios[]
 12357	pg_aios	pg_aios
+13286	_cardinal_number	information_schema.cardinal_number[]
+13287	cardinal_number	information_schema.cardinal_number
+13289	_character_data	information_schema.character_data[]
+13290	character_data	information_schema.character_data
+13291	_sql_identifier	information_schema.sql_identifier[]
+13292	sql_identifier	information_schema.sql_identifier
+13294	_information_schema_catalog_name	information_schema.information_schema_catalog_name[]
+13295	information_schema_catalog_name	information_schema.information_schema_catalog_name
+13297	_time_stamp	information_schema.time_stamp[]
+13298	time_stamp	information_schema.time_stamp
+13299	_yes_or_no	information_schema.yes_or_no[]
+13300	yes_or_no	information_schema.yes_or_no
