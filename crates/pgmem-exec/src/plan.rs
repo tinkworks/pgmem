@@ -5,6 +5,7 @@ use crate::eval::EvalCtx;
 use pgmem_catalog::Oid;
 use pgmem_types::{SqlResult, Type, Value};
 use std::fmt;
+use std::sync::Arc;
 
 pub type Row = Vec<Value>;
 
@@ -125,14 +126,47 @@ impl fmt::Debug for Srf {
 pub enum SubqueryKind {
     /// `(SELECT x ...)`: at most one row, one column.
     Scalar,
-    /// `EXISTS (...)`.
-    Exists,
+    /// `EXISTS (...)`. `written`: the query as written, when the plan leaves out parts that
+    /// cannot change the result (they still tell `EXISTS (SELECT 1 ...)` from
+    /// `EXISTS (SELECT 2 ...)` when the two are compared).
+    Exists { written: Option<Arc<Rel>> },
     /// `probe op ANY/ALL (SELECT ...)` (IN is `= ANY`).
     Quantified { probe: Box<Expr>, cmp: Func, all: bool },
     /// `ARRAY(SELECT ...)`.
     Array,
     /// `SET (a, b) = (SELECT x, y ...)`: at most one row, as a record (NULL without rows).
     Row,
+}
+
+/// An identifier the binder hands out: of a subquery (its rows are cached under it) or a CTE.
+/// Any two compare equal, so that two copies of the same subquery text do, as in Postgres. What
+/// an id stands for is compared elsewhere: a subquery by its plan and the names it uses, which
+/// include those of the CTEs it reads ([`Expr::Subquery`]).
+#[derive(Clone, Copy, Debug)]
+pub struct BindId(pub usize);
+
+impl PartialEq for BindId {
+    fn eq(&self, _: &BindId) -> bool {
+        true
+    }
+}
+
+/// What makes an [`Expr::Row`] a whole-row reference (`t`, `t.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeRow {
+    /// The FROM item's name.
+    pub item: String,
+    /// For a table an outer join may give no row: a system column, NULL when there is none
+    /// (the reference is NULL then, not a row of NULLs).
+    pub present: Option<Expr>,
+}
+
+impl WholeRow {
+    /// Applies `f` to the presence column.
+    pub fn try_map(mut self: Box<Self>, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<Box<WholeRow>> {
+        self.present = self.present.map(f).transpose()?;
+        Ok(self)
+    }
 }
 
 /// One dimension of a subscript: `[i]` (`lower` only) or `[lo:hi]` (either bound optional).
@@ -188,9 +222,12 @@ pub const GROUPING_SET_ARG: usize = usize::MAX - 1;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     /// `GROUPING(args)`: bound with its arguments, then (after aggregation) the value for
-    /// each grouping set, read through the aggregate's set-index column `col`.
+    /// each grouping set, read through the aggregate's set-index column `col`. `levels_up` as
+    /// for [`AggCall`], until then. `at`: where each argument is, for the errors about it.
     Grouping {
         args: Vec<Expr>,
+        levels_up: usize,
+        at: Vec<Option<pgmem_types::ErrorRef>>,
         col: usize,
         values: Vec<i32>,
     },
@@ -256,8 +293,11 @@ pub enum Expr {
         cmp: Func,
         all: bool,
     },
+    /// `names` is a hash of the names the query uses that its plan does not show (aliases,
+    /// output columns): Postgres tells subqueries apart by them.
     Subquery {
-        id: usize,
+        id: BindId,
+        names: u64,
         plan: Box<Rel>,
         kind: SubqueryKind,
         correlated: bool,
@@ -285,6 +325,7 @@ pub enum Expr {
         fields: Vec<Expr>,
         types: Vec<Type>,
         type_oid: u32,
+        whole: Option<Box<WholeRow>>,
     },
     /// `(composite).field`, by field position.
     Field {
@@ -353,7 +394,9 @@ impl Expr {
                 args.iter().for_each(|a| a.walk(f));
             }
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => expr.walk(f),
-            Expr::Row { fields, .. } => fields.iter().for_each(|a| a.walk(f)),
+            Expr::Row { fields, whole, .. } => {
+                fields.iter().chain(whole.iter().filter_map(|w| w.present.as_ref())).for_each(|a| a.walk(f));
+            }
             Expr::Store { expr, steps, value } => {
                 expr.walk(f);
                 steps.iter().flat_map(StoreStep::bounds).for_each(|b| b.walk(f));
@@ -425,7 +468,7 @@ impl Expr {
             | Expr::Array(args)
             | Expr::MinMax { args, .. } => out.extend(args),
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => out.push(expr),
-            Expr::Row { fields, .. } => out.extend(fields),
+            Expr::Row { fields, whole, .. } => out.extend(fields.iter().chain(whole.iter().filter_map(|w| w.present.as_ref()))),
             Expr::Store { expr, steps, value } => {
                 out.push(expr);
                 out.extend(steps.iter().flat_map(StoreStep::bounds));
@@ -505,17 +548,20 @@ impl Expr {
                 else_result: else_result.map(|e| boxed(e, f)).transpose()?,
             },
             Expr::Coalesce(v) => Expr::Coalesce(vec(v, f)?),
-            Expr::Grouping { args, col, values } => Expr::Grouping { args: vec(args, f)?, col, values },
+            Expr::Grouping { args, levels_up, at, col, values } => {
+                let args = if levels_up == 0 { vec(args, f)? } else { args };
+                Expr::Grouping { args, levels_up, at, col, values }
+            }
             Expr::MinMax { args, greatest } => Expr::MinMax { args: vec(args, f)?, greatest },
             Expr::NullIf(a, b) => Expr::NullIf(boxed(a, f)?, boxed(b, f)?),
             Expr::InList { probe, list, cmp, negated } => Expr::InList { probe: boxed(probe, f)?, list: vec(list, f)?, cmp, negated },
             Expr::AnyAll { left, array, cmp, all } => Expr::AnyAll { left: boxed(left, f)?, array: boxed(array, f)?, cmp, all },
-            Expr::Subquery { id, plan, kind, correlated } => {
+            Expr::Subquery { id, names, plan, kind, correlated } => {
                 let kind = match kind {
                     SubqueryKind::Quantified { probe, cmp, all } => SubqueryKind::Quantified { probe: boxed(probe, f)?, cmp, all },
                     k => k,
                 };
-                Expr::Subquery { id, plan, kind, correlated }
+                Expr::Subquery { id, names, plan, kind, correlated }
             }
             Expr::Array(v) => Expr::Array(vec(v, f)?),
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: vec(args, f)?, cols },
@@ -533,7 +579,10 @@ impl Expr {
                     .collect::<SqlResult<Vec<_>>>()?,
                 slice,
             },
-            Expr::Row { fields, types, type_oid } => Expr::Row { fields: vec(fields, f)?, types, type_oid },
+            Expr::Row { fields, types, type_oid, whole } => {
+                let whole = whole.map(|w| w.try_map(&mut |e| e.transform(f))).transpose()?;
+                Expr::Row { fields: vec(fields, f)?, types, type_oid, whole }
+            }
             Expr::Field { expr, idx } => Expr::Field { expr: boxed(expr, f)?, idx },
             Expr::Store { expr, steps, value } => Expr::Store {
                 expr: boxed(expr, f)?,
@@ -805,7 +854,7 @@ pub enum Rel {
     /// Rows of a CTE materialized earlier in the statement (or the working table of a
     /// recursive CTE while it iterates).
     CteScan {
-        id: usize,
+        id: BindId,
     },
     /// SELECT ... FOR UPDATE / SHARE: locks the rows of each target (`(tableoid, ctid)`
     /// column pairs), then applies OFFSET / LIMIT to the rows it locked; outputs the first
@@ -827,7 +876,7 @@ pub enum Rel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CtePlan {
-    pub id: usize,
+    pub id: BindId,
     pub plan: Rel,
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.

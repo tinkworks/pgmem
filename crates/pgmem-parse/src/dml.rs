@@ -44,7 +44,7 @@ fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
                 sq::AssignmentTarget::ColumnName(n) => vec![column_target(&n)?],
                 sq::AssignmentTarget::Tuple(names) => names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?,
             };
-            let value = lower_expr(a.value)?;
+            let value = in_clause("UPDATE", || lower_expr(a.value))?;
             if at.is_some() {
                 let hash = pgmem_types::node_hash(&value);
                 crate::note_part("assigned", &(hash, n), at);
@@ -276,7 +276,7 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
                         if rows.len() != 1 {
                             return Err(SqlError::syntax("syntax error at or near \",\""));
                         }
-                        let row = crate::expr::row_items(crate::expr::lower_exprs(rows.remove(0).content)?)?;
+                        let row = in_clause("VALUES", || crate::expr::row_items(crate::expr::lower_exprs(rows.remove(0).content)?))?;
                         let default_values =
                             matches!(row.as_slice(), [pgmem_ir::Expr::Function(f)] if f.name.base() == MERGE_DEFAULT_VALUES);
                         (!default_values).then_some(row)
@@ -286,14 +286,24 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
                 MergeAction::Insert { columns, values, overriding_system_value: false }
             }
         };
-        clauses.push(MergeWhen { kind, condition: c.predicate.map(lower_expr).transpose()?, action });
+        let condition = c.predicate.map(|e| in_clause("MERGE WHEN conditions", || lower_expr(e))).transpose()?;
+        clauses.push(MergeWhen { kind, condition, action });
     }
     let returning = match m.output {
         Some(sq::OutputClause::Returning { select_items, .. }) => lower_returning(Some(select_items))?,
         Some(sq::OutputClause::Output { .. }) => return Err(SqlError::syntax("syntax error at or near \"OUTPUT\"")),
         None => Vec::new(),
     };
-    Ok(pgmem_ir::Merge { with: None, table, alias, only, source, on: lower_expr(*m.on)?, clauses, returning })
+    Ok(pgmem_ir::Merge {
+        with: None,
+        table,
+        alias,
+        only,
+        source,
+        on: in_clause("JOIN conditions", || lower_expr(*m.on))?,
+        clauses,
+        returning,
+    })
 }
 
 /// An ON CONFLICT target element that is an expression (`lower(email)`, `(a + b)`).

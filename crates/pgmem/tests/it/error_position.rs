@@ -192,6 +192,68 @@ fn grouping_errors_point_at_the_column_or_aggregate() {
     at(&mut c, "SELECT sum(count(a)) FROM pt", "42803", Some(12));
 }
 
+/// Checks that `sql` fails with `code` where the `^` in it (not sent) stands.
+#[track_caller]
+fn marked(c: &mut Client, sql: &str, code: &str) {
+    let mark = u32::try_from(sql.split('^').next().expect("a first part").chars().count() + 1).expect("short");
+    assert!(sql.contains('^'), "{sql}");
+    at(c, &sql.replace('^', ""), code, Some(mark));
+}
+
+#[test]
+fn grouping_errors_point_at_whole_rows_stars_and_grouping_arguments() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "SELECT count(*), ^pt FROM pt",
+        "SELECT (SELECT ^pt FROM pu LIMIT 1) FROM pt GROUP BY a",
+        "SELECT (SELECT to_json(^pt.*) FROM pu LIMIT 1) FROM pt GROUP BY a",
+        "SELECT count(*), (SELECT ^pt.a) FROM pt",
+        "SELECT ^* FROM pt GROUP BY a",
+        "SELECT a, ^pt.* FROM pt GROUP BY a",
+        "SELECT grouping(^a) FROM pt",
+        "SELECT a, (SELECT grouping(pt.a, ^pt.b)) FROM pt GROUP BY a",
+        "SELECT a FROM pt ORDER BY (SELECT grouping(^pt.a))",
+        "SELECT sum(^grouping(a)) FROM pt GROUP BY a",
+        "SELECT sum(^row_number() OVER ()) FROM pt",
+    ] {
+        marked(&mut c, sql, "42803");
+    }
+}
+
+#[test]
+fn distinct_errors_point_at_the_order_by_or_distinct_on_expression() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "SELECT DISTINCT a FROM pt ORDER BY ^b",
+        "SELECT DISTINCT a + 1 FROM pt ORDER BY ^a",
+        "SELECT DISTINCT ON (^a) a FROM pt ORDER BY b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a + 1, b, a",
+        "SELECT DISTINCT ON (a, ^b) a FROM pt ORDER BY a, a + 1, a",
+        "SELECT DISTINCT (SELECT 1 FROM pu WHERE pt.a = 1 LIMIT 1) FROM pt ORDER BY ^(SELECT 2 FROM pu WHERE pt.a = 1 LIMIT 1)",
+    ] {
+        marked(&mut c, sql, "42P10");
+    }
+}
+
+#[test]
+fn aggregates_outside_queries_point_at_the_call() {
+    let (_db, mut c) = with_tables();
+    for sql in [
+        "UPDATE pt SET a = ^sum(a)",
+        // The one in SET, not the one in the subquery's select list.
+        "UPDATE pt SET a = (SELECT sum(x) FROM (SELECT 1 AS x) q) + ^sum(a)",
+        "UPDATE pt SET a = max(^sum(a))",
+        "SELECT a FROM pt LIMIT ^max(1)",
+        "SELECT max(1) FROM pt OFFSET ^max(1)",
+        "MERGE INTO pt USING pu ON pt.a = 1 WHEN MATCHED AND ^sum(pt.a) > 1 THEN DELETE",
+        "CREATE INDEX ON pt (^sum(a))",
+        "CREATE INDEX ON pt (a) WHERE ^sum(a) > 1",
+        "SELECT a FROM pt WHERE (SELECT ^grouping(pt.a)) = 0",
+    ] {
+        marked(&mut c, sql, "42803");
+    }
+}
+
 #[test]
 fn misplaced_aggregates_and_window_calls_point_at_the_call() {
     let (_db, mut c) = with_tables();
@@ -637,6 +699,47 @@ fn sql_function_bodies_are_checked_when_created() {
     assert_eq!(crate::support::texts(&mut c, "SELECT f1(2), f3(4)::text, f4()::text"), [["two", "24", "3"].map(|v| Some(v.to_owned()))]);
     // The setting turns the check off.
     c.batch_execute("SET check_function_bodies = off; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT nope$$").expect("unchecked");
+}
+
+/// PostgreSQL creates all of these. pgmem lacks what some of them use, which only calling them
+/// may show.
+#[test]
+fn sql_function_bodies_can_use_system_relations_and_types_pgmem_lacks() {
+    let (_db, mut c) = with_tables();
+    let bodies = [
+        // Relations.
+        ("bigint", "SELECT sum(n_live_tup)::bigint FROM pg_stat_user_tables"),
+        ("bigint", "SELECT xact_commit FROM pg_catalog.pg_stat_database LIMIT 1"),
+        ("bigint", "SELECT count(*) FROM pt, pg_statio_user_tables s WHERE s.relid = 'pt'::regclass"),
+        ("oid", "SELECT 'pg_stat_user_tables'::regclass::oid"),
+        // Types.
+        ("text", "SELECT '(1,2)'::point::text"),
+        ("text", "SELECT CAST('(1,2),(3,4)' AS pg_catalog.box)::text"),
+        ("int", "SELECT cardinality('{}'::point[])"),
+        ("oid", "SELECT 'point'::regtype::oid"),
+        // Columns pgmem declares with a simpler type.
+        ("inet", "SELECT client_addr FROM pg_stat_activity LIMIT 1"),
+        ("SETOF inet", "SELECT a FROM (SELECT * FROM pg_stat_activity) AS s (d, n, p, l, u, un, app, a)"),
+        ("xid", "SELECT backend_xmin FROM pg_stat_activity LIMIT 1"),
+        ("bool", "SELECT client_addr << inet '10.0.0.0/8' FROM pg_stat_activity LIMIT 1"),
+        ("SETOF inet", "SELECT j.a FROM (pg_stat_activity x (d, n, p, l, u, un, app, a) CROSS JOIN (SELECT 1) y) AS j"),
+        ("TABLE (pid int, addr inet)", "SELECT pid, client_addr FROM pg_stat_activity"),
+    ];
+    for (n, (returns, body)) in bodies.iter().enumerate() {
+        let sql = format!("CREATE FUNCTION lacks{n}() RETURNS {returns} LANGUAGE sql AS $${body}$$");
+        c.batch_execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    // Mistakes in such bodies, and in ones over other catalog columns, are still found.
+    let mut refused = |returns: &str, body: &str, code: &str| {
+        expect_code(c.batch_execute(&format!("CREATE FUNCTION f() RETURNS {returns} LANGUAGE sql AS $${body}$$")), code);
+    };
+    refused("int", "SELECT 1 FROM pg_stat_nope", "42P01");
+    refused("int", "SELECT 1 FROM pt.pg_stat_user_tables", "42P01");
+    refused("int", "SELECT 'x'::pointy", "42704");
+    refused("inet", "SELECT client_addr, pid FROM pg_stat_activity", "42P13");
+    refused("inet", "SELECT nope FROM pg_stat_activity", "42703");
+    refused("int", "SELECT query FROM pg_stat_activity", "42P13");
+    refused("int", "SELECT relname FROM pg_class", "42P13");
 }
 
 #[test]

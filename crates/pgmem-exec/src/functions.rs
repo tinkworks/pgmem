@@ -1024,24 +1024,40 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
 fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
     let in_body = |n: usize, e: SqlError| pgmem_parse::locate_error(&def.body, n, e).in_query(&def.body, true).without_position();
     let stmts = pgmem_parse::parse(&def.body).map_err(|e| in_body(0, e))?;
-    let mut last = None;
+    let (mut last, mut simplified) = (None, false);
     for (n, s) in stmts.iter().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
         let (arguments, params) = body_arguments(def);
-        last = Some(match crate::bind::in_body(Some(arguments), || body_columns(s, &params, catalog)) {
+        let columns;
+        (columns, simplified) = crate::bind::in_body(Some(arguments), || {
+            let binder = Binder::new(catalog, &params);
+            (body_columns(s, &params, &binder), binder.read_simplified.get())
+        });
+        last = match columns {
             Ok(columns) => columns,
             // What only pgmem cannot do fails when the function runs.
-            Err(e) if unsupported(&e) => return Ok(()),
+            Err(e) if unsupported(&e, simplified) => return Ok(()),
             Err(e) => return Err(in_body(n, e)),
-        });
+        };
     }
-    check_returned(def, catalog, last.flatten().as_deref()).map_err(|e| e.with_context(format!("SQL function \"{}\"", def.name)))
+    check_returned(def, catalog, last.as_deref(), simplified).map_err(|e| e.with_context(format!("SQL function \"{}\"", def.name)))
 }
 
-/// Whether `e` may be about something PostgreSQL has and pgmem does not.
-fn unsupported(e: &SqlError) -> bool {
+/// Whether `e` may be about something PostgreSQL has and pgmem does not. `simplified`: the
+/// statement reads a catalog column whose type pgmem simplifies.
+fn unsupported(e: &SqlError, simplified: bool) -> bool {
+    use crate::catalog_views::{builtin_relation_named, builtin_type_named};
     use pgmem_types::ErrorRef;
+    // The name in `<kind> "name" does not exist`.
+    let missing = |kind: &str| e.message.strip_prefix(kind)?.strip_prefix(" \"")?.strip_suffix("\" does not exist");
     match e.subject() {
         _ if matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => true,
+        _ if e.code == code::UNDEFINED_TABLE => missing("relation").is_some_and(builtin_relation_named),
+        _ if e.code == code::UNDEFINED_OBJECT => missing("type").is_some_and(builtin_type_named),
+        _ if simplified
+            && matches!(e.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION | code::DATATYPE_MISMATCH | code::CANNOT_COERCE) =>
+        {
+            true
+        }
         Some(ErrorRef::Keyed(node, _)) if e.code == code::UNDEFINED_FUNCTION => {
             matches!(node.as_ref(), ErrorRef::Function(name) if crate::catalog_views::builtin_function_named(name))
         }
@@ -1049,20 +1065,19 @@ fn unsupported(e: &SqlError) -> bool {
     }
 }
 
-/// The types of the columns statement `s` of a SQL function body with these parameters returns;
-/// `None` when it returns no rows.
-fn body_columns(s: &ir::Statement, params: &[Type], catalog: &Catalog) -> SqlResult<Option<Vec<Type>>> {
-    let binder = Binder::new(catalog, params);
+/// The types of the columns statement `s` of a SQL function body with these parameters returns,
+/// bound with `binder`; `None` when it returns no rows.
+fn body_columns(s: &ir::Statement, params: &[Type], binder: &Binder) -> SqlResult<Option<Vec<Type>>> {
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
     let returning = |cols: Vec<crate::plan::OutCol>| (!cols.is_empty()).then_some(cols);
     let columns = match s {
-        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, &binder, &ctx)?,
+        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, binder, &ctx)?,
         ir::Statement::Query(q) => Some(binder.bind_query(q, &ctx)?.columns),
-        ir::Statement::Insert(i) => returning(crate::bind::bind_insert(&binder, i, &ctx)?.returning_cols),
-        ir::Statement::Update(u) => returning(crate::bind::bind_update(&binder, u, &ctx)?.returning_cols),
-        ir::Statement::Delete(d) => returning(crate::bind::bind_delete(&binder, d, &ctx)?.returning_cols),
-        ir::Statement::Merge(m) => returning(crate::bind::merge::bind_merge(&binder, m, &ctx)?.returning_cols),
+        ir::Statement::Insert(i) => returning(crate::bind::bind_insert(binder, i, &ctx)?.returning_cols),
+        ir::Statement::Update(u) => returning(crate::bind::bind_update(binder, u, &ctx)?.returning_cols),
+        ir::Statement::Delete(d) => returning(crate::bind::bind_delete(binder, d, &ctx)?.returning_cols),
+        ir::Statement::Merge(m) => returning(crate::bind::merge::bind_merge(binder, m, &ctx)?.returning_cols),
         // Utility statements are not analyzed before they run.
         _ => None,
     };
@@ -1075,8 +1090,9 @@ fn body_columns(s: &ir::Statement, params: &[Type], catalog: &Catalog) -> SqlRes
 }
 
 /// Checks the columns of a SQL function's last statement against its declared result
-/// (`check_sql_fn_retval`).
-fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>) -> SqlResult<()> {
+/// (`check_sql_fn_retval`): only their number when their types are not PostgreSQL's
+/// (`simplified`, see [`unsupported`]).
+fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>, simplified: bool) -> SqlResult<()> {
     let outs: Vec<Type> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).map(|a| a.ty.clone()).collect();
     // The declared type's name, and its columns when it is a row.
     let (declared, row) = match &def.ret {
@@ -1097,7 +1113,8 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
     };
     let assignable = |from: &Type, to: &Type| {
         let context = crate::cast::CoercionContext::Assignment;
-        from == to
+        simplified
+            || from == to
             || crate::cast::cast_context(from, to).is_some_and(|c| c <= context)
             || crate::usercast::find(catalog, from, to, context).is_some()
     };

@@ -1088,11 +1088,8 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             }
             e => {
                 let level = Level::new(physical_scope(&table, &table.name));
-                let ctx = Ctx::new(&level).with_clause(Clause::Other);
+                let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
                 let (bound, ty) = b.bind_expr(e, &ctx)?;
-                if super::expr::contains_agg(&bound) {
-                    return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
-                }
                 immutable &= !is_not_immutable(b, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
@@ -1132,11 +1129,8 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     }
     if let Some(p) = &ci.predicate {
         let level = Level::new(physical_scope(&table, &table.name));
-        let ctx = Ctx::new(&level).with_clause(Clause::Where);
+        let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        if super::expr::contains_agg(&bound) {
-            return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
-        }
         if is_not_immutable(b, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
@@ -2160,7 +2154,7 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::IndexKey))?;
                 ty
             };
             let inherent = key_collation(b.catalog, def, &key_ty, key);

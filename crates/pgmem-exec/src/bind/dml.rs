@@ -780,7 +780,7 @@ fn bind_on_conflict(
                     let combined = Level::new(Scope { star: row_scope.star.clone(), cols });
                     let uctx = Ctx::new(&combined);
                     let assigns = bind_assignments(b, table, assignments, &uctx)?;
-                    let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx)).transpose()?;
+                    let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx.with_clause(Clause::Where))).transpose()?;
                     Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
                 }
             };
@@ -804,7 +804,7 @@ pub(crate) fn bind_assignments(
             && let ir::Expr::Subquery(q) = &a.value
         {
             // SET (a, b) = (SELECT x, y ...): one record, its fields assigned in order.
-            let (sub, types) = b.bind_row_subquery(q, &ctx.with_clause(Clause::Other))?;
+            let (sub, types) = b.bind_row_subquery(q, &ctx.with_clause(Clause::UpdateSet))?;
             if types.len() != a.columns.len() {
                 return Err(at_assigned(SqlError::syntax("number of columns does not match number of values")));
             }
@@ -880,7 +880,7 @@ fn bind_one_assignment(
             .with_detail(format!("Column \"{column}\" is an identity column defined as GENERATED ALWAYS.")));
     }
     if steps.is_empty() {
-        let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::Other))?;
+        let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::UpdateSet))?;
         out.push((slot, Some(coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)));
         return Ok(());
     }
@@ -943,7 +943,7 @@ fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], valu
         let what = if matches!(steps, [TargetStep::Field(_), ..]) { "a subfield" } else { "an array element" };
         return Err(at_target(SqlError::feature_not_supported(format!("cannot set {what} to DEFAULT"))));
     }
-    let ctx = &ctx.with_clause(Clause::Other);
+    let ctx = &ctx.with_clause(Clause::UpdateSet);
     let (mut ty, mut typmod) = (col.ty.clone(), col.typmod);
     let mut bound = Vec::with_capacity(steps.len());
     for step in steps {

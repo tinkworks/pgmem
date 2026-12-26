@@ -53,6 +53,19 @@ PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgm
 
 After any change: `cargo c && cargo lint && cargo t`.
 
+Only the crates the change touches (`cargo binstall one-unit@0.2.0`, or
+`cargo install one-unit --version 0.2.0 --locked`):
+
+```bash
+one-unit affected origin/main --ignore CHANGELOG.md --ignore CONFORMANCE.md --ignore PROGRESS.md --ignore conformance
+```
+
+It lints those crates and the crates that use them, and runs the tests of the changed crates only, with
+`cargo test`; CI still runs everything. When `crates/pgmem` itself changed, its integration tests run too,
+and that is no faster than the whole workspace. Exit code 125 is "can't tell", never "passed": a
+changed file that no crate covers, such as this one, ends in it. The corpus and `clients/` aren't covered:
+also run `cargo run -p pgmem-conformance`.
+
 CI is `.github/workflows/ci.yml` (`ci` is the one check to require): `rust` runs fmt, clippy and the
 workspace tests; `policy` runs cargo-deny, repo-rules (`repo-rules.toml`), lock-rules, cargo-shear,
 actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-fidelity`,
@@ -71,6 +84,13 @@ until you find the one that broke it, then fix forward:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
+```
+
+Or on your machine: `one-unit` finds the commit in the range, in a worktree of its own. The test's name is
+the one nextest prints (`pgmem::it transactions::some_test`):
+
+```bash
+one-unit test <crate>::<target> <test name> --range <last green sha>..<red sha>
 ```
 
 ## Releasing

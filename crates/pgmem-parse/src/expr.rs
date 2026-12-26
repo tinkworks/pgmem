@@ -15,6 +15,9 @@ fn b(e: Expr) -> Box<Expr> {
 pub(crate) fn whole_row(name: &sq::ObjectName) -> SqlResult<Expr> {
     let mut parts = object_name(name)?.0;
     parts.push("*".into());
+    if let Some(at) = crate::name_start(name) {
+        crate::note_column(&parts, at);
+    }
     Ok(Expr::Column(parts))
 }
 
@@ -945,7 +948,9 @@ fn lower_function(f: sq::Function) -> SqlResult<Expr> {
         && let (Some(at), Expr::Function(call)) = (at, &e)
         && let Some(key) = pgmem_types::node_key(call.as_ref())
     {
-        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Function(written)), key), at);
+        let this = ErrorRef::Keyed(Box::new(ErrorRef::Function(written)), key);
+        crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(this.clone())));
+        note_ref(this, at);
     }
     Ok(e)
 }
