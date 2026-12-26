@@ -1065,3 +1065,160 @@ SELECT nextval('co_seq')
 ----
 nextval:int8
 8
+
+# Arrays with a lower bound other than 1
+
+statement ok
+CREATE TABLE co_arr (id int, a text[] COLLATE unicode)
+
+statement ok
+INSERT INTO co_arr VALUES (1, '{b}'), (2, '[0:0]={a}'), (3, '[0:0]={B}'), (4, '{a}'), (5, '[2:3]={a,NULL}')
+
+query
+SELECT min(a), max(a) FROM co_arr
+----
+min:_text | max:_text
+[0:0]={a} | [0:0]={B}
+
+query
+SELECT min(a), max(a) FROM co_arr WHERE id IN (2, 3)
+----
+min:_text | max:_text
+[0:0]={a} | [0:0]={B}
+
+query
+SELECT min(a), max(a) FROM co_arr WHERE id IN (2, 4)
+----
+min:_text | max:_text
+[0:0]={a} | {a}
+
+query
+SELECT id, a FROM co_arr ORDER BY a
+----
+id:int4 | a:_text
+2 | [0:0]={a}
+4 | {a}
+5 | [2:3]={a,NULL}
+1 | {b}
+3 | [0:0]={B}
+
+query
+SELECT id, a FROM co_arr ORDER BY a DESC
+----
+id:int4 | a:_text
+3 | [0:0]={B}
+1 | {b}
+5 | [2:3]={a,NULL}
+4 | {a}
+2 | [0:0]={a}
+
+query
+SELECT id FROM co_arr WHERE a > '{a}' ORDER BY id
+----
+id:int4
+1
+3
+5
+
+query
+SELECT id FROM co_arr WHERE a <= '[0:0]={B}' ORDER BY id
+----
+id:int4
+1
+2
+3
+4
+5
+
+query
+SELECT greatest('[0:0]={b}'::text[] COLLATE unicode, '{a}') AS g, least('[0:0]={B}'::text[] COLLATE unicode, '{c}') AS l
+----
+g:_text | l:_text
+[0:0]={b} | [0:0]={B}
+
+query
+SELECT greatest('{a}'::text[] COLLATE unicode, '[0:0]={a}') AS g, least('{a}'::text[] COLLATE unicode, '[0:0]={a}') AS l
+----
+g:_text | l:_text
+{a} | [0:0]={a}
+
+query
+SELECT '{a}'::text[] COLLATE unicode > '[0:0]={a}'::text[] AS gt, '{a}'::text[] COLLATE unicode <= '[0:0]={a}'::text[] AS le, '[0:0]={a}'::text[] COLLATE unicode < '{B}'::text[] AS lt
+----
+gt:bool | le:bool | lt:bool
+t | f | t
+
+statement ok
+CREATE TABLE co_arr_part (a text[] COLLATE unicode) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE co_arr_part1 PARTITION OF co_arr_part FOR VALUES FROM ('{a}') TO ('{B}')
+
+statement ok
+CREATE TABLE co_arr_part2 PARTITION OF co_arr_part FOR VALUES FROM ('{B}') TO ('[0:0]={z}')
+
+statement ok
+INSERT INTO co_arr_part VALUES ('[0:0]={b}'), ('[2:2]={C}'), ('{y}')
+
+query
+SELECT tableoid::regclass, a FROM co_arr_part ORDER BY a
+----
+tableoid:regclass | a:_text
+co_arr_part1 | [0:0]={b}
+co_arr_part2 | [2:2]={C}
+co_arr_part2 | {y}
+
+statement ok
+DELETE FROM co_arr_part WHERE a = '[0:0]={b}'
+
+statement ok
+DELETE FROM co_arr_part WHERE a > '[0:0]={c}'
+
+query
+SELECT tableoid::regclass, a FROM co_arr_part ORDER BY a
+----
+tableoid:regclass | a:_text
+
+# Repeated keys and subqueries, with and without a COLLATE
+
+query
+SELECT DISTINCT ON (s, s COLLATE unicode) s, id FROM co WHERE id < 5 ORDER BY s COLLATE unicode, s, id
+----
+s:text | id:int4
+a | 3
+A | 4
+b | 1
+B | 2
+
+query
+SELECT DISTINCT ON ((SELECT co.s) COLLATE unicode) s, id FROM co WHERE id < 5 ORDER BY (SELECT co.s) COLLATE unicode, id
+----
+s:text | id:int4
+a | 3
+A | 4
+b | 1
+B | 2
+
+query
+SELECT DISTINCT (SELECT co.s) COLLATE unicode AS x FROM co WHERE id < 5 ORDER BY (SELECT co.s) COLLATE unicode
+----
+x:text
+a
+A
+b
+B
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (SELECT co.s) AS x FROM co WHERE id < 5 ORDER BY (SELECT co.s) COLLATE unicode
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON ((SELECT co.s)) s, id FROM co WHERE id < 5 ORDER BY (SELECT co.s) COLLATE unicode, id
+
+query
+SELECT s, count(*) FROM co WHERE id < 5 GROUP BY s ORDER BY s COLLATE unicode, s
+----
+s:text | count:int8
+a | 1
+A | 1
+b | 1
+B | 1

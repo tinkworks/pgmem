@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **9314 / 9314 records (100.0%)**.
+pgmem passes **9571 / 9571 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -16,7 +16,7 @@ pgmem passes **9314 / 9314 records (100.0%)**.
 | ddl | 2447 | 2447 | 100.0% |
 | dml | 580 | 580 | 100.0% |
 | functions | 875 | 875 | 100.0% |
-| queries | 811 | 811 | 100.0% |
+| queries | 1068 | 1068 | 100.0% |
 | session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -130,20 +130,26 @@ pgmem passes **9314 / 9314 records (100.0%)**.
 | functions/security_definer.slt | 46 | 46 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
 | functions/text_search.slt | 41 | 41 | 100.0% |
+| queries/aggregate_misuse.slt | 26 | 26 | 100.0% |
 | queries/aggregates.slt | 53 | 53 | 100.0% |
-| queries/collation_order.slt | 144 | 144 | 100.0% |
+| queries/collation_order.slt | 170 | 170 | 100.0% |
 | queries/correlated_subqueries.slt | 45 | 45 | 100.0% |
 | queries/cte.slt | 36 | 36 | 100.0% |
 | queries/errors.slt | 60 | 60 | 100.0% |
+| queries/exists_first_row.slt | 64 | 64 | 100.0% |
 | queries/explain_partitions.slt | 89 | 89 | 100.0% |
+| queries/group_key_copies.slt | 45 | 45 | 100.0% |
 | queries/grouped_subqueries.slt | 72 | 72 | 100.0% |
+| queries/grouping_levels.slt | 26 | 26 | 100.0% |
 | queries/joins.slt | 45 | 45 | 100.0% |
 | queries/ordering_limits.slt | 44 | 44 | 100.0% |
+| queries/repeated_subqueries.slt | 46 | 46 | 100.0% |
 | queries/select_basics.slt | 37 | 37 | 100.0% |
 | queries/set_operation_order.slt | 21 | 21 | 100.0% |
 | queries/set_operations.slt | 36 | 36 | 100.0% |
 | queries/subqueries.slt | 39 | 39 | 100.0% |
-| queries/where_operators.slt | 51 | 51 | 100.0% |
+| queries/where_operators.slt | 52 | 52 | 100.0% |
+| queries/whole_rows.slt | 23 | 23 | 100.0% |
 | queries/windows.slt | 39 | 39 | 100.0% |
 | session/alter_extension.slt | 29 | 29 | 100.0% |
 | session/column_privileges.slt | 63 | 63 | 100.0% |

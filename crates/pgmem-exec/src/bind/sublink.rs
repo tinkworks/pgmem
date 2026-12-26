@@ -3,7 +3,7 @@
 //! enclosing level bound inside a subquery, and the outer references of a grouped query's
 //! subqueries, which must read the grouped row.
 
-use crate::plan::{AggCall, CtePlan, Expr, FrameBound, Rel, SortKey, SubqueryKind, WinCall};
+use crate::plan::{AggCall, CtePlan, Expr, FrameBound, Func, Rel, SortKey, SubqueryKind, WinCall};
 use pgmem_types::SqlResult;
 
 /// Called on each node with its subquery nesting depth (0 for the expression itself, 1 inside
@@ -16,14 +16,14 @@ pub(crate) fn rewrite_expr(e: Expr, k: usize, f: &mut Visit) -> SqlResult<Expr> 
         return Ok(r);
     }
     Ok(match e {
-        Expr::Subquery { id, plan, kind, correlated } => {
+        Expr::Subquery { id, names, plan, kind, correlated } => {
             let kind = match kind {
                 SubqueryKind::Quantified { probe, cmp, all } => {
                     SubqueryKind::Quantified { probe: Box::new(rewrite_expr(*probe, k, f)?), cmp, all }
                 }
                 other => other,
             };
-            Expr::Subquery { id, plan: Box::new(rewrite_rel(*plan, k + 1, f)?), kind, correlated }
+            Expr::Subquery { id, names, plan: Box::new(rewrite_rel(*plan, k + 1, f)?), kind, correlated }
         }
         // An aggregate of an enclosing level has its arguments in that level's terms.
         Expr::AggCall(a) if a.levels_up == 0 => Expr::AggCall(Box::new(rewrite_agg(*a, k, f)?)),
@@ -133,6 +133,17 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
 /// The query level an aggregate call belongs to, counted out from where it appears: the
 /// nearest level its arguments, FILTER and ORDER BY reference (0 when they reference none).
 pub(crate) fn agg_level(a: &AggCall) -> usize {
+    // The visitor never fails.
+    nearest_level(|note| drop(rewrite_agg(a.clone(), 0, note)))
+}
+
+/// Likewise the level of `GROUPING(args)`.
+pub(crate) fn grouping_level(args: &[Expr]) -> usize {
+    nearest_level(|note| drop(exprs(args.to_vec(), 0, note)))
+}
+
+/// The nearest level the expressions `visit` hands its visitor reference (0 when none).
+fn nearest_level(visit: impl FnOnce(&mut Visit)) -> usize {
     let mut level: Option<usize> = None;
     let mut note = |e: &Expr, k: usize| -> SqlResult<Option<Expr>> {
         let at = match e {
@@ -145,21 +156,94 @@ pub(crate) fn agg_level(a: &AggCall) -> usize {
         }
         Ok(None)
     };
-    // The visitor never fails.
-    let _ = rewrite_agg(a.clone(), 0, &mut note);
+    visit(&mut note);
     level.unwrap_or(0)
+}
+
+/// Whether `a` and `b` are one aggregate, computed once (see [`same_subqueries`]).
+pub(crate) fn same_agg(a: &AggCall, b: &AggCall) -> bool {
+    let subqueries = |a: &AggCall| subqueries(|f| rewrite_agg(a.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Likewise two window calls.
+pub(crate) fn same_window(a: &WinCall, b: &WinCall) -> bool {
+    let subqueries = |w: &WinCall| subqueries(|f| rewrite_win(w.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Likewise two set-returning calls.
+pub(crate) fn same_srf(a: &Expr, b: &Expr) -> bool {
+    let subqueries = |e: &Expr| subqueries(|f| rewrite_expr(e.clone(), 0, f).map(drop));
+    a == b && same_subqueries(&subqueries(a), &subqueries(b))
+}
+
+/// Whether equal calls with these [`subqueries`] are one call: if a volatile function runs in
+/// a subquery of theirs, only the same call is, not two copies of it.
+fn same_subqueries(a: &(Vec<usize>, bool), b: &(Vec<usize>, bool)) -> bool {
+    !a.1 || a.0 == b.0
+}
+
+/// The ids of the subqueries `visit` reaches, and whether a volatile function runs in one.
+fn subqueries(visit: impl FnOnce(&mut Visit) -> SqlResult<()>) -> (Vec<usize>, bool) {
+    let (mut ids, mut volatile) = (Vec::new(), false);
+    // The visitor never fails.
+    let _ = visit(&mut |e, k| {
+        match e {
+            Expr::Subquery { id, .. } => ids.push(id.0),
+            Expr::Call { func, .. } if k > 0 => volatile |= is_volatile(func),
+            _ => {}
+        }
+        Ok(None)
+    });
+    (ids, volatile)
+}
+
+fn is_volatile(func: &Func) -> bool {
+    func.name == super::expr::USER_FUNCTION || crate::catalog_views::builtin_function_volatile(func.name)
+}
+
+/// Whether `e` calls a volatile function itself, not in a subquery.
+pub(crate) fn calls_volatile(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x, Expr::Call { func, .. } if is_volatile(func)));
+    found
+}
+
+/// Whether `e` can differ between the input rows of its query: it, or a subquery of it, reads
+/// one of their columns, or it calls a volatile function itself. A bare column of an enclosing
+/// query counts too: Postgres treats it as any other column, but not an expression over it.
+pub(crate) fn varies_by_row(e: &Expr) -> bool {
+    let mut found = calls_volatile(e) || matches!(e, Expr::Outer { .. });
+    // The visitor never fails.
+    let _ = rewrite_expr(e.clone(), 0, &mut |x, k| {
+        found |= match x {
+            Expr::Col(_) => k == 0,
+            Expr::Outer { depth, .. } => k > 0 && *depth == k,
+            _ => false,
+        };
+        Ok(None)
+    });
+    found
 }
 
 /// Rebases an aggregate's arguments onto the level `up` levels out, which it belongs to.
 pub(crate) fn rebase_agg(a: AggCall, up: usize) -> SqlResult<AggCall> {
-    rewrite_agg(a, 0, &mut |e, k| {
-        Ok(match e {
-            Expr::Outer { depth, idx } if *depth >= k + up => {
-                Some(if *depth == up { Expr::Col(*idx) } else { Expr::Outer { depth: depth - up, idx: *idx } })
-            }
-            _ => None,
-        })
-    })
+    rewrite_agg(a, 0, &mut |e, k| Ok(rebased(e, k, up)))
+}
+
+/// Likewise the arguments of a GROUPING().
+pub(crate) fn rebase_exprs(args: Vec<Expr>, up: usize) -> SqlResult<Vec<Expr>> {
+    exprs(args, 0, &mut |e, k| Ok(rebased(e, k, up)))
+}
+
+fn rebased(e: &Expr, k: usize, up: usize) -> Option<Expr> {
+    match e {
+        Expr::Outer { depth, idx } if *depth >= k + up => {
+            Some(if *depth == up { Expr::Col(*idx) } else { Expr::Outer { depth: depth - up, idx: *idx } })
+        }
+        _ => None,
+    }
 }
 
 /// Whether `e` reads anything of an enclosing query (a column, or an aggregate of that level).
@@ -169,6 +253,7 @@ fn references_outside(e: &Expr) -> bool {
         found |= match x {
             Expr::Outer { depth, .. } => *depth > k,
             Expr::AggCall(a) => a.levels_up > k,
+            Expr::Grouping { levels_up, .. } => *levels_up > k,
             _ => false,
         };
         Ok(None)
@@ -182,9 +267,11 @@ fn references_outside(e: &Expr) -> bool {
 /// Kept when the query aggregates, has window functions, set-returning functions in its
 /// select list, HAVING, OFFSET or a locking clause, or when a dropped expression references an
 /// enclosing query (which the enclosing query's grouping checks still need to see).
-pub(crate) fn simplify_exists(rel: Rel) -> Rel {
+///
+/// Also returns the plan as it was, when anything was dropped.
+pub(crate) fn simplify_exists(rel: Rel) -> (Rel, Option<Rel>) {
     if !exists_simplifiable(&rel) {
-        return rel;
+        return (rel, None);
     }
     fn strip(rel: Rel) -> Rel {
         match rel {
@@ -197,7 +284,7 @@ pub(crate) fn simplify_exists(rel: Rel) -> Rel {
             other => other,
         }
     }
-    strip(rel)
+    (strip(rel.clone()), Some(rel))
 }
 
 /// The nodes a SELECT puts over its select list's input.

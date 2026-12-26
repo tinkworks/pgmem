@@ -107,6 +107,7 @@ impl Linguistic {
             // `citextcmp` compares the lower-cased strings.
             Value::CiText(s) => Value::Bytea(self.text_key(&s.to_lowercase())),
             Value::Array(items) => Value::Array(items.iter().map(|i| self.key(i)).collect()),
+            Value::BoundedArray(lower, items) => Value::BoundedArray(lower.clone(), items.iter().map(|i| self.key(i)).collect()),
             other => other.clone(),
         }
     }

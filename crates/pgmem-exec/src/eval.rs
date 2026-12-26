@@ -363,22 +363,26 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             };
             quantified(&l, items.into_iter(), cmp, *all, ctx)?
         }
-        Expr::Subquery { id, plan, kind, correlated } => {
+        Expr::Subquery { id, plan, kind, correlated, .. } => {
+            // EXISTS reads no further than the first row.
+            let run = |plan: &crate::plan::Rel, ctx: &EvalCtx| {
+                if matches!(kind, SubqueryKind::Exists { .. }) { crate::run::first_row(plan, ctx) } else { run(plan, ctx) }
+            };
             let rows = if *correlated {
                 Rc::new(run(plan, &ctx.child(row))?)
             } else {
-                let cached = ctx.state.subqueries.borrow().get(id).cloned();
+                let cached = ctx.state.subqueries.borrow().get(&id.0).cloned();
                 match cached {
                     Some(r) => r,
                     None => {
                         let r = Rc::new(run(plan, &ctx.child(row))?);
-                        ctx.state.subqueries.borrow_mut().insert(*id, Rc::clone(&r));
+                        ctx.state.subqueries.borrow_mut().insert(id.0, Rc::clone(&r));
                         r
                     }
                 }
             };
             match kind {
-                SubqueryKind::Exists => Value::Bool(!rows.is_empty()),
+                SubqueryKind::Exists { .. } => Value::Bool(!rows.is_empty()),
                 SubqueryKind::Scalar => match rows.len() {
                     0 => Value::Null,
                     1 => rows[0].first().cloned().unwrap_or(Value::Null),
@@ -452,10 +456,15 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             }
             if *slice { array_slice(&items, &bounds) } else { array_element(&items, &bounds) }
         }
-        Expr::Row { fields, type_oid, .. } => {
+        Expr::Row { fields, type_oid, whole, .. } => {
+            if let Some(present) = whole.as_ref().and_then(|w| w.present.as_ref())
+                && eval(present, row, ctx)?.is_null()
+            {
+                return Ok(Value::Null);
+            }
             Value::Record(*type_oid, fields.iter().map(|e| eval(e, row, ctx)).collect::<SqlResult<Vec<_>>>()?)
         }
-        Expr::Grouping { col, values, args } => grouping(*col, values, args, row, ctx)?,
+        Expr::Grouping { col, values, args, .. } => grouping(*col, values, args, row, ctx)?,
         Expr::Field { expr, idx } => match eval(expr, row, ctx)? {
             Value::Record(_, mut fields) if *idx < fields.len() => fields.swap_remove(*idx),
             Value::Null => Value::Null,
@@ -475,7 +484,21 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
-const BOUND_AWARE: &[&str] = &["array_dims", "array_lower", "array_upper", "=", "<>", "<", "<=", ">", ">=", "array_eq"];
+const BOUND_AWARE: &[&str] = &[
+    "__pgmem_collation_key",
+    "array_dims",
+    "array_eq",
+    "array_lower",
+    "array_upper",
+    "greatest",
+    "least",
+    "=",
+    "<>",
+    "<",
+    "<=",
+    ">",
+    ">=",
+];
 
 /// `x op ANY/ALL (items)` with three-valued logic.
 fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::Func, all: bool, ctx: &EvalCtx) -> SqlResult<Value> {
