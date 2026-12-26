@@ -46,6 +46,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER TYPE ... ATTRIBUTE` and `ALTER TABLE p RENAME COLUMN` need the owner of the type (`must be owner of table p`, in PostgreSQL's words), and with `CASCADE` the owner of each typed table. `CREATE TABLE ... OF` and `ALTER TABLE ... OF` need `USAGE` on the type.
   - Using a composite type as a table fails with `cannot open relation "p"` or the error PostgreSQL has for the statement, not with `relation "p" does not exist`. `CREATE TABLE (LIKE p)` copies its attributes.
   - A row that does not fit a domain over a composite type names the domain in the error. `INSERT ... SELECT ROW(...)` into a composite column is refused.
+- Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
+  - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.
+  - `EXISTS` and `LIMIT` stop at the last row they need, so volatile functions no longer run for the rows after it, errors in those rows are not raised, and `FOR UPDATE` in an `EXISTS` locks one row.
+  - A whole-row reference that is not grouped is reported as `"t.*"`, also when every column is grouped. `count(t.*)`, and any other use of a table's row, is NULL where an outer join has no row for the table; it was a row of NULLs, so `count(t.*)` counted it.
+  - `GROUPING()` belongs to the query its arguments reference. Outside a grouped query it fails with `42803`; it returned 0.
+  - Aggregate, window and set-returning functions in `UPDATE ... SET`, `ON CONFLICT DO UPDATE`, `MERGE ... WHEN`, `LIMIT`, `OFFSET` and index definitions are refused with PostgreSQL's message, which names the clause.
+  - More `42803` and `42P10` errors carry a position: whole rows, `*`, `GROUPING()` arguments, `DISTINCT` and `DISTINCT ON`.
+  - `SELECT DISTINCT ON (a, a) ... ORDER BY a, b` is accepted.
+  - Equal select-list expressions that are different `GROUP BY` keys each read their own: `SELECT v, v ... GROUP BY GROUPING SETS ((1), (2))` gave both the first key's value. An expression that reads no column of the query is not NULL in the grouping sets without the equal key.
 - `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
 - `CREATE TABLE (LIKE ...)` copies the columns' collations.
 - `pg_partitioned_table.partcollation` holds the key's collation, and `pg_get_partkeydef` prints a key's `COLLATE` as PostgreSQL does. `pg_depend` lists what a trigger's `WHEN` condition and a partition key expression use.
