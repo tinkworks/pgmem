@@ -131,7 +131,7 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
                             crate::note_ref(pgmem_types::ErrorRef::ValuesItem(n, i), e.span().start);
                         }
                     }
-                    in_clause("VALUES", || crate::expr::row_items(lower_exprs(row.content)?))
+                    in_clause("VALUES", || crate::expr::values_items(lower_exprs(row.content)?))
                 })
                 .collect::<SqlResult<Vec<_>>>()?,
         ),

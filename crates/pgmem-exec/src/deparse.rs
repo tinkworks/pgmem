@@ -19,6 +19,7 @@ pub(crate) mod plan_filter;
 mod print;
 mod query;
 mod refute;
+mod rule;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,7 @@ pub use print::with_pretty;
 use print::{Printer, expr_text, looks_like_function};
 
 pub use pg::{format_type, quote_ident};
+pub use rule::{deparse_rule, deparse_rule_parts};
 
 thread_local! {
     /// Whether the deparse running on this thread stopped short for lack of stack.
@@ -86,6 +88,7 @@ fn table_analyzer<'a>(catalog: &'a Catalog, table: &TableDef) -> Analyzer<'a> {
         root: None,
         function_items: OnceCell::new(),
         param_types: Vec::new(),
+        keep_unknown: None,
     }
 }
 
@@ -143,6 +146,7 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
             root: None,
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         Ok(expr_text(catalog, &n))
@@ -223,6 +227,7 @@ pub fn deparse_trigger_when(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -
             root: None,
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            keep_unknown: None,
         };
         let n = a.boolean(e);
         let mut p = Printer::new(true, catalog, None);
@@ -437,6 +442,7 @@ fn deparse_view_query<'a>(catalog: &'a Catalog, query: &'a ir::Query, columns: &
             root: Some(query),
             function_items: OnceCell::new(),
             param_types: Vec::new(),
+            keep_unknown: None,
         };
         let q = pgmem_types::context::with_search_path(search_path, || a.query(query, false));
         let mut p = Printer::new(q.varprefix, catalog, Some(search_path));

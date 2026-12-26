@@ -454,6 +454,15 @@ fn trigger_toggle(name: &sq::Ident, mode: char) -> SqlResult<AlterTableAction> {
     Ok(AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode })
 }
 
+/// `ENABLE / DISABLE RULE name`: a rule name is a `ColId`, so not a bare `ALL` or `USER`.
+fn rule_toggle(name: &sq::Ident, mode: char) -> SqlResult<AlterTableAction> {
+    let n = ident(name);
+    if name.quote_style.is_none() && (n == "all" || n == "user") {
+        return Err(SqlError::syntax(format!("syntax error at or near \"{}\"", name.value)));
+    }
+    Ok(AlterTableAction::EnableRule { name: n, mode })
+}
+
 /// `PARTITION BY RANGE (a, (expr))` arrives as the function call `RANGE(a, (expr))`.
 fn partition_spec(e: sq::Expr) -> SqlResult<pgmem_ir::PartitionSpec> {
     let bad = || SqlError::syntax("syntax error at or near \"PARTITION\"");
@@ -596,6 +605,10 @@ pub(crate) fn lower_alter_operation(op: sq::AlterTableOperation, actions: &mut V
         O::EnableReplicaTrigger { name } => actions.push(trigger_toggle(&name, 'R')?),
         O::EnableAlwaysTrigger { name } => actions.push(trigger_toggle(&name, 'A')?),
         O::DisableTrigger { name } => actions.push(trigger_toggle(&name, 'D')?),
+        O::EnableRule { name } => actions.push(rule_toggle(&name, 'O')?),
+        O::EnableReplicaRule { name } => actions.push(rule_toggle(&name, 'R')?),
+        O::EnableAlwaysRule { name } => actions.push(rule_toggle(&name, 'A')?),
+        O::DisableRule { name } => actions.push(rule_toggle(&name, 'D')?),
         O::OwnerTo { new_owner } => actions.push(AlterTableAction::OwnerTo(match new_owner {
             sq::Owner::Ident(i) => ident(&i),
             sq::Owner::CurrentRole => "current_role".to_owned(),

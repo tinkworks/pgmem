@@ -171,6 +171,12 @@ fn action_name(action: &A) -> &'static str {
             (_, None) => "ENABLE TRIGGER ALL",
             (_, Some(_)) => "ENABLE TRIGGER",
         },
+        A::EnableRule { mode, .. } => match mode {
+            'D' => "DISABLE RULE",
+            'R' => "ENABLE REPLICA RULE",
+            'A' => "ENABLE ALWAYS RULE",
+            _ => "ENABLE RULE",
+        },
         A::Inherit(_) => "INHERIT",
         A::NoInherit(_) => "NO INHERIT",
         A::ReplicaIdentity { .. } => "REPLICA IDENTITY",

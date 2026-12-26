@@ -155,6 +155,7 @@ mod row_lock_waits;
 mod row_security;
 mod row_type_users;
 mod row_types;
+mod rules;
 mod savepoint;
 mod schema_changes;
 mod schemas;
