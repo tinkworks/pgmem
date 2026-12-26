@@ -20,17 +20,25 @@
 //! the table it renames), so a condition reaches only the table it names.
 
 use super::PruneHint;
+use super::steps::Fold;
+use pgmem_catalog::{Catalog, Relation};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{Type, Value};
 use std::collections::BTreeSet;
 
-/// The columns of a table by name, in order (None: unknown, as for a view).
-pub(crate) type Columns<'a> = &'a dyn Fn(&ir::ObjectName) -> Option<Vec<(String, Type)>>;
+/// A column's name, type and collation (0: none).
+pub(crate) type Column = (String, Type, u32);
+
+/// The columns of a table, in order (None: unknown, as for a view).
+pub(crate) type Columns<'a> = &'a dyn Fn(&ir::ObjectName) -> Option<Vec<Column>>;
+
+/// `pg_collation.oid` of `default`.
+const DEFAULT_COLLATION: u32 = 100;
 
 struct Leaf {
     qualifier: String,
-    /// (name as the query sees it, name in the table, type)
-    cols: Vec<(String, String, Type)>,
+    /// (name as the query sees it, name in the table, type, collation)
+    cols: Vec<(String, String, Type, u32)>,
     /// A table (not a subquery or function) whose partitions may be pruned.
     table: bool,
     domain: usize,
@@ -107,12 +115,23 @@ struct Pushed {
 /// An equivalence class: members and constants (in the order the conditions name them).
 struct Class {
     domain: usize,
+    /// The collation its members are compared with, by which PostgreSQL tells classes apart.
+    collation: u32,
     members: Vec<Member>,
     consts: Vec<Expr>,
 }
 
+impl Class {
+    /// The first constant, preferring a literal to a parameter as
+    /// `generate_base_implied_equalities_const` does.
+    fn constant(&self) -> Option<Expr> {
+        self.consts.iter().find(|c| !matches!(c, Expr::Param(_))).or_else(|| self.consts.first()).cloned()
+    }
+}
+
 struct Planner<'a> {
     columns: Columns<'a>,
+    fold: Fold<'a>,
     /// The values bound for this execution (empty: none, or a generic plan).
     params: &'a [Value],
     leaves: Vec<Leaf>,
@@ -165,6 +184,27 @@ fn qual(e: &Expr, params: &[Value]) -> Expr {
     canonical(&negated(e, false, params))
 }
 
+/// `e` with the parts that fold to NULL, true or false as that literal: such a condition restricts
+/// no table, or ends the conditions around it. One that fails stays, for `steps` to fail with it.
+fn with_constants(e: &Expr, fold: Fold) -> Expr {
+    let side = |e: &Expr| Box::new(with_constants(e, fold));
+    match e {
+        Expr::And(a, b) => Expr::And(side(a), side(b)),
+        Expr::Or(a, b) => Expr::Or(side(a), side(b)),
+        Expr::Not(x) => Expr::Not(side(x)),
+        e => {
+            let mut e = e.clone();
+            e.walk_mut(&mut |x| match fold.immutable(x) {
+                // `||` takes a NULL array for an array, and an untyped NULL for one of the other side.
+                Ok(Some((Value::Null, ty))) if ty.element().is_none() => *x = Expr::Literal(Literal::Null),
+                Ok(Some((Value::Bool(b), _))) => *x = Expr::Literal(Literal::Bool(b)),
+                _ => {}
+            });
+            e
+        }
+    }
+}
+
 /// `e` (negated when `neg`) with `NOT` pushed in as `negate_clause` does.
 fn negated(e: &Expr, neg: bool, params: &[Value]) -> Expr {
     let both = |a: &Expr, b: &Expr, and: bool| {
@@ -183,6 +223,13 @@ fn negated(e: &Expr, neg: bool, params: &[Value]) -> Expr {
             negated(if *not { &outside } else { &between }, neg, params)
         }
         Expr::Literal(Literal::Bool(b)) => Expr::Literal(Literal::Bool(*b != neg)),
+        // `IS UNKNOWN` is `IS NULL` of a boolean.
+        Expr::IsBool { expr, value: None, negated: not } => {
+            Expr::IsNull { expr: Box::new(bound_nulls(expr, params)), negated: *not != neg }
+        }
+        Expr::IsBool { expr, value, negated: not } => {
+            Expr::IsBool { expr: Box::new(bound_nulls(expr, params)), value: *value, negated: *not != neg }
+        }
         e => {
             let e = bound_nulls(e, params);
             if !neg {
@@ -202,7 +249,7 @@ fn negated(e: &Expr, neg: bool, params: &[Value]) -> Expr {
 }
 
 /// A comparison's negator (`<` is `>=` negated).
-fn negator(op: &str) -> Option<&'static str> {
+pub(super) fn negator(op: &str) -> Option<&'static str> {
     Some(match op {
         "=" => "<>",
         "<>" | "!=" => "=",
@@ -247,6 +294,8 @@ fn canonical(e: &Expr) -> Expr {
         Expr::Or(a, b) => {
             let (a, b) = (canonical(a), canonical(b));
             match (truth(&a), truth(&b)) {
+                // Nothing after a true argument is folded, nor after a false one of an AND.
+                _ if matches!(a, Expr::Literal(Literal::Bool(true))) => a,
                 (Some(true), _) if !arithmetic(&b) => Expr::Literal(Literal::Bool(true)),
                 (_, Some(true)) if !arithmetic(&a) => Expr::Literal(Literal::Bool(true)),
                 (Some(false), _) => b,
@@ -257,6 +306,7 @@ fn canonical(e: &Expr) -> Expr {
         Expr::And(a, b) => {
             let (a, b) = (canonical(a), canonical(b));
             match (truth(&a), truth(&b)) {
+                _ if matches!(a, Expr::Literal(Literal::Bool(false))) => a,
                 (Some(false), _) if !arithmetic(&b) => Expr::Literal(Literal::Bool(false)),
                 (_, Some(false)) if !arithmetic(&a) => Expr::Literal(Literal::Bool(false)),
                 (Some(true), _) => b,
@@ -399,7 +449,7 @@ impl<'a> Planner<'a> {
                     .unwrap_or_default()
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (n, ty))| (renamed.get(i).cloned().unwrap_or_else(|| n.clone()), n, ty))
+                    .map(|(i, (n, ty, collation))| (renamed.get(i).cloned().unwrap_or_else(|| n.clone()), n, ty, collation))
                     .collect();
                 let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
                 self.leaf(qualifier, cols, true)
@@ -411,7 +461,7 @@ impl<'a> Planner<'a> {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(&qual(e, self.params), false, &mut on);
+                    conjuncts(&qual(&with_constants(e, self.fold), self.params), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -443,7 +493,7 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn leaf(&mut self, qualifier: String, cols: Vec<(String, String, Type)>, table: bool) -> Node {
+    fn leaf(&mut self, qualifier: String, cols: Vec<(String, String, Type, u32)>, table: bool) -> Node {
         self.leaves.push(Leaf { qualifier, cols, table, domain: 0 });
         Node::Leaf(self.leaves.len() - 1)
     }
@@ -539,6 +589,24 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// The collation of a member (0: its type has none).
+    fn collation(&self, m: &Member) -> u32 {
+        match m {
+            Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map_or(0, |x| x.3),
+            Member::Coalesce(a, b) => self.common_collation(a, b),
+            Member::Cast(m, _) => self.collation(m),
+        }
+    }
+
+    /// The collation `a = b` compares with (`merge_collation_state`: one that is not the default
+    /// wins).
+    fn common_collation(&self, a: &Member, b: &Member) -> u32 {
+        match (self.collation(a), self.collation(b)) {
+            (0 | DEFAULT_COLLATION, c) if c != 0 => c,
+            (c, _) => c,
+        }
+    }
+
     /// `e` with its columns qualified by the tables they are in (opaque when unresolved).
     fn qualify(&self, scope: &[&Node], e: &Expr) -> Expr {
         let mut e = e.clone();
@@ -557,6 +625,12 @@ impl<'a> Planner<'a> {
     fn member(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
         match e {
             Expr::Column(path) => self.resolve(scope, path),
+            // The cast of a varchar to text does nothing (a `RelabelType`).
+            Expr::Cast { expr, ty } if matches!(**expr, Expr::Column(_)) => {
+                let text = matches!(crate::bind::resolve_type_name(self.fold.catalog, ty), Ok((Type::Text, _)));
+                let m = self.member(scope, expr).filter(|_| text)?;
+                matches!(self.member_type(&m), Some(Type::Text | Type::Varchar)).then_some(m)
+            }
             Expr::Function(f) if f.name.base() == "coalesce" && f.args.len() == 2 => {
                 Some(Member::Coalesce(Box::new(self.member(scope, &f.args[0])?), Box::new(self.member(scope, &f.args[1])?)))
             }
@@ -601,6 +675,9 @@ impl<'a> Planner<'a> {
                     out.extend(self.nonnullable(scope, low, false));
                     out.extend(self.nonnullable(scope, high, false));
                 }
+            }
+            Expr::IsBool { expr, negated: false, .. } if top => {
+                out.extend(self.nonnullable(scope, expr, false));
             }
             Expr::Between { expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
             _ => {}
@@ -784,12 +861,19 @@ impl<'a> Planner<'a> {
                 return;
             }
         };
+        // `k = true` is `k` to the planner (`simplify_boolean_equality`), and no equality.
+        // `varchar = character` compares as character, which is not the `=` of the column's class.
+        let apart = |m: &Member, c: &Expr| match self.member_type(m) {
+            Some(Type::Bool) => true,
+            Some(Type::Varchar) => self.fold.padded_as_text(c).is_ok_and(|v| v.is_some()),
+            _ => false,
+        };
         match (self.member(scope, l), self.member(scope, r)) {
             (Some(a), Some(b)) if self.member_type(&a).zip(self.member_type(&b)).is_some_and(|(x, y)| same_family(&x, &y)) => {
                 self.class_of_equal(d, a, b);
             }
-            (Some(a), None) if var_free(r) => self.join_class(d, a, None, Some(r.clone())),
-            (None, Some(b)) if var_free(l) => self.join_class(d, b, None, Some(l.clone())),
+            (Some(a), None) if var_free(r) && !apart(&a, r) => self.join_class(d, a, None, Some(r.clone())),
+            (None, Some(b)) if var_free(l) && !apart(&b, l) => self.join_class(d, b, None, Some(l.clone())),
             _ => {
                 let e = self.qualify(scope, c);
                 self.pushed.push(Pushed { e, domain: d, var_free: false });
@@ -799,11 +883,17 @@ impl<'a> Planner<'a> {
 
     /// Puts `a` (and `b`, and constant `c`) in one class of domain `d`, merging classes.
     fn join_class(&mut self, d: usize, a: Member, b: Option<Member>, c: Option<Expr>) {
-        let find = |classes: &[Class], m: &Member| classes.iter().position(|k| k.domain == d && k.members.contains(m));
+        let collation = b.as_ref().map_or_else(|| self.collation(&a), |b| self.common_collation(&a, b));
+        self.join_collated(d, collation, a, b, c);
+    }
+
+    fn join_collated(&mut self, d: usize, collation: u32, a: Member, b: Option<Member>, c: Option<Expr>) {
+        let find =
+            |classes: &[Class], m: &Member| classes.iter().position(|k| k.domain == d && k.collation == collation && k.members.contains(m));
         let ia = match find(&self.classes, &a) {
             Some(i) => i,
             None => {
-                self.classes.push(Class { domain: d, members: vec![a], consts: Vec::new() });
+                self.classes.push(Class { domain: d, collation, members: vec![a], consts: Vec::new() });
                 self.classes.len() - 1
             }
         };
@@ -828,11 +918,9 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// The first constant of the class holding `m` in domain `d`, preferring a literal to a
-    /// parameter as `generate_base_implied_equalities_const` does.
-    fn constant_of(&self, d: usize, m: &Member) -> Option<Expr> {
-        let k = self.classes.iter().find(|k| k.domain == d && k.members.contains(m))?;
-        k.consts.iter().find(|c| !matches!(c, Expr::Param(_))).or_else(|| k.consts.first()).cloned()
+    /// The constant of the class holding `m` in domain `d` and `collation`.
+    fn constant_of(&self, d: usize, collation: u32, m: &Member) -> Option<Expr> {
+        self.classes.iter().find(|k| k.domain == d && k.collation == collation && k.members.contains(m))?.constant()
     }
 
     fn member_domain(&self, m: &Member) -> usize {
@@ -852,19 +940,21 @@ impl<'a> Planner<'a> {
                 // the domain of the outer join it is the outer side of, as the WHERE clause's
                 // `COALESCE(t.k, r.k) = 2` is (the same nullingrels: `equal` matches them).
                 let od = if matches!(o, Member::Coalesce(..)) { join } else { self.member_domain(&o) };
-                if let Some(c) = self.constant_of(od, &o) {
+                let collation = self.common_collation(&o, &inner);
+                if let Some(c) = self.constant_of(od, collation, &o) {
                     self.left_clauses.remove(i);
-                    self.join_class(d, inner, None, Some(c));
+                    self.join_collated(d, collation, inner, None, Some(c));
                     learned = true;
                 }
             }
             for i in (0..self.full_clauses.len()).rev() {
                 let (l, r, dl, dr, d) = self.full_clauses[i].clone();
                 let merged = Member::Coalesce(Box::new(l.clone()), Box::new(r.clone()));
-                if let Some(c) = self.constant_of(d, &merged) {
+                let collation = self.common_collation(&l, &r);
+                if let Some(c) = self.constant_of(d, collation, &merged) {
                     self.full_clauses.remove(i);
-                    self.join_class(dl, l, None, Some(c.clone()));
-                    self.join_class(dr, r, None, Some(c));
+                    self.join_collated(dl, collation, l, None, Some(c.clone()));
+                    self.join_collated(dr, collation, r, None, Some(c));
                     learned = true;
                 }
             }
@@ -899,15 +989,17 @@ impl<'a> Planner<'a> {
             let mut quals: Vec<Expr> =
                 self.pushed.iter().filter(|p| p.domain == leaf.domain && (!var_free(&p.e) || p.var_free)).map(|p| p.e.clone()).collect();
             for k in self.classes.iter().filter(|k| k.domain == leaf.domain) {
-                let Some(c) = self.constant_of(k.domain, &k.members[0]) else { continue };
+                let Some(c) = k.constant() else { continue };
                 // Two constants: PostgreSQL adds `c1 = c2` with the class's operator, which
                 // restricts the table when the query reads it alone. Each constant then
                 // restricts the members as the column's type (`steps` coerces it to the key's
                 // type and compares it so: `k = '1' AND k = '01'` on an int key is `k = 1`).
                 let consts: Vec<&Expr> = if single { k.consts.iter().collect() } else { vec![&c] };
                 for m in &k.members {
+                    // A partition key is pruned by comparisons in its own collation only.
                     if let Member::Col(l, _) = m
                         && *l == i
+                        && self.collation(m) == k.collation
                     {
                         for x in &consts {
                             quals.push(Expr::Binary { op: "=".into(), left: Box::new(self.expr_of(m)), right: Box::new((*x).clone()) });
@@ -926,6 +1018,17 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// Whether a FROM item is a partitioned table or joins one: no other table is pruned.
+fn reads_partitioned(catalog: &Catalog, t: &ir::TableRef) -> bool {
+    match t {
+        ir::TableRef::Table { name, .. } => {
+            matches!(catalog.find_relation(name), Ok(Some(Relation::Table(t))) if catalog.is_partitioned(t.oid))
+        }
+        ir::TableRef::Join { left, right, .. } => reads_partitioned(catalog, left) || reads_partitioned(catalog, right),
+        _ => false,
+    }
+}
+
 /// The hints of the tables a FROM list reads (with `target`, the table an UPDATE or DELETE
 /// changes, joined to them), under WHERE clause `selection`.
 pub(super) fn for_from(
@@ -933,10 +1036,15 @@ pub(super) fn for_from(
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
     columns: Columns,
+    catalog: &Catalog,
     params: &[Value],
 ) -> Vec<PruneHint> {
+    if !target.into_iter().chain(from).any(|t| reads_partitioned(catalog, t)) {
+        return Vec::new();
+    }
     let mut p = Planner {
         columns,
+        fold: Fold { catalog, params, types: &[] },
         params,
         leaves: Vec::new(),
         domains: 1,
@@ -956,7 +1064,7 @@ pub(super) fn for_from(
     let single = p.leaves.len() == 1;
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(&qual(w, params), false, &mut where_);
+        conjuncts(&qual(&with_constants(w, p.fold), params), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();

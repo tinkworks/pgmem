@@ -1331,6 +1331,53 @@ fn pruning_works_for_expression_and_uuid_keys() {
     }
 }
 
+/// Tables by keys of three more types, each with a row in both partitions, and one by int.
+fn by_other_types(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE fl (k bool, v int) PARTITION BY LIST (k); \
+         CREATE TABLE fl1 PARTITION OF fl FOR VALUES IN (true); CREATE TABLE fl2 PARTITION OF fl DEFAULT; \
+         INSERT INTO fl VALUES (true, 1), (false, 2); \
+         CREATE TABLE dp (k float8, v int) PARTITION BY RANGE (k); \
+         CREATE TABLE dp1 PARTITION OF dp FOR VALUES FROM (0) TO (1.5); CREATE TABLE dp2 PARTITION OF dp DEFAULT; \
+         INSERT INTO dp VALUES (1, 1), (9, 2); \
+         CREATE TABLE ch (k char(3), v int) PARTITION BY LIST (k); \
+         CREATE TABLE ch1 PARTITION OF ch FOR VALUES IN ('a'); CREATE TABLE ch2 PARTITION OF ch DEFAULT; \
+         INSERT INTO ch VALUES ('a', 1), ('b', 2); \
+         CREATE TABLE n (k int, v int) PARTITION BY LIST (k); \
+         CREATE TABLE n1 PARTITION OF n FOR VALUES IN (1); CREATE TABLE n2 PARTITION OF n DEFAULT; \
+         INSERT INTO n VALUES (1, 1), (2, 2)",
+    )
+    .expect("setup");
+}
+
+/// What the planner knows of a key of type boolean, double precision or character, and of the value
+/// of an immutable function, keeps a statement off the partitions it cannot reach (#414).
+#[test]
+fn pruning_works_for_more_key_types_and_functions_of_constants() {
+    for (ddl, query) in [
+        ("TRUNCATE fl2", "SELECT v FROM fl WHERE k"),
+        ("TRUNCATE fl1", "DELETE FROM fl WHERE k IS NOT TRUE"),
+        ("TRUNCATE dp2", "SELECT v FROM dp WHERE k BETWEEN 0 AND 1"),
+        ("TRUNCATE ch2", "UPDATE ch SET v = 1 WHERE k = 'a'"),
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = abs(-1)"),
+        ("TRUNCATE n2", "UPDATE n SET v = 1 WHERE k = length('x')"),
+    ] {
+        run_pair_free(by_other_types, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE fl2", "SELECT v FROM fl WHERE NOT k"),
+        ("TRUNCATE ch2", "SELECT v FROM ch WHERE k = 'a'::text"),
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = abs(-2)"),
+        // Known only when the statement runs.
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = floor(random())::int + 1"),
+    ] {
+        run_pair_waits(by_other_types, ddl, query);
+    }
+    // The type a parameter has decides, too.
+    bound_waiter(by_other_types, "", "TRUNCATE ch2", "SELECT v FROM ch WHERE k = $1", one("a"), false);
+    bound_waiter(by_other_types, "", "TRUNCATE ch2", "SELECT v FROM ch WHERE k = $1::text", one("a"), true);
+}
+
 /// The functions of a key are those it was created with, whatever they are called on the path of the
 /// statement that reads the table.
 #[test]

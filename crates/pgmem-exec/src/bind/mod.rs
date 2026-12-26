@@ -614,7 +614,8 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
+            let reachable =
+                hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
             let reachable = reachable.filter(|_| self.pruning);
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);

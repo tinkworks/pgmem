@@ -2112,3 +2112,29 @@ fn drop_schema_cascade_lists_partitioned_tables_not_partitions() {
           drop cascades to table dt.b\ndrop cascades to view dt.vb1"]
     );
 }
+
+/// The trailing spaces of a `character(n)` key do not count: a row goes to the partition whose bound
+/// is the value without them.
+#[test]
+fn character_keys_ignore_trailing_spaces() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(
+        "CREATE TABLE l (k char(3), v int) PARTITION BY LIST (k); CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a'); \
+         CREATE TABLE r (k char(3), v int) PARTITION BY RANGE (k); \
+         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (MINVALUE) TO ('m'); CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('m') TO (MAXVALUE); \
+         INSERT INTO l VALUES ('a', 1), ('a  ', 2); INSERT INTO l1 VALUES ('a', 3); \
+         INSERT INTO r VALUES ('m', 1), (E'm\\t', 2), ('l', 3)",
+    )
+    .expect("setup");
+    let rows = |c: &mut postgres::Client, sql: &str| -> Vec<(String, i32)> {
+        c.query(sql, &[]).expect(sql).iter().map(|r| (r.get(0), r.get(1))).collect()
+    };
+    let l = rows(&mut c, "SELECT tableoid::regclass::text, v FROM l ORDER BY v");
+    assert_eq!(l, [("l1".to_owned(), 1), ("l1".to_owned(), 2), ("l1".to_owned(), 3)]);
+    let r = rows(&mut c, "SELECT tableoid::regclass::text, v FROM r ORDER BY v");
+    assert_eq!(r, [("r2".to_owned(), 1), ("r2".to_owned(), 2), ("r1".to_owned(), 3)]);
+    // The default partition may not take what the partition of 'a' would.
+    let err = c.batch_execute("CREATE TABLE l0 PARTITION OF l DEFAULT; INSERT INTO l0 VALUES ('a', 4)").expect_err("wrong partition");
+    assert_eq!(err.code().map(postgres::error::SqlState::code), Some("23514"));
+}

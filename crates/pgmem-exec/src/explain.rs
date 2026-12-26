@@ -245,7 +245,7 @@ impl Target {
             return Ok(None);
         }
         let reached = |values: &[Value]| match hint {
-            Some(h) => partition_prune::reachable(catalog, root, h, values).map(Some),
+            Some(h) => partition_prune::reachable(catalog, root, h, values, cx.types).map(Some),
             None => Ok(None),
         };
         // Off, the constants are folded all the same (with their errors).

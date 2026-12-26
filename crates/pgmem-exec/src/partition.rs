@@ -95,9 +95,36 @@ pub(crate) fn key_types(b: &Binder, table: &TableDef, key: &PartitionKey) -> Sql
         .collect()
 }
 
-/// The linguistic collation of each part of a partition key (`partcollation`), which its bounds
-/// are ordered by.
-pub(crate) struct KeyOrder(Vec<Option<Linguistic>>);
+/// How each part of a partition key compares, which its bounds are ordered by.
+pub(crate) struct KeyOrder(Vec<PartOrder>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum PartOrder {
+    /// As the values do ([`compare_values`]).
+    Plain,
+    /// `character`: trailing spaces do not count (`bpcharcmp`).
+    Unpadded,
+    /// By a linguistic collation (`partcollation`).
+    Linguistic(Linguistic),
+}
+
+impl PartOrder {
+    fn of(collation: Collation, ty: &Type) -> PartOrder {
+        match Linguistic::of(collation, ty) {
+            Some(c) => PartOrder::Linguistic(c),
+            None if ty.base() == Type::Bpchar => PartOrder::Unpadded,
+            None => PartOrder::Plain,
+        }
+    }
+
+    fn key(self, v: &Value) -> Value {
+        match (self, v) {
+            (PartOrder::Unpadded, Value::Text(s)) => Value::Text(s.trim_end_matches(' ').to_owned()),
+            (PartOrder::Plain | PartOrder::Unpadded, v) => v.clone(),
+            (PartOrder::Linguistic(c), v) => c.key(v),
+        }
+    }
+}
 
 impl KeyOrder {
     pub(crate) fn of(b: &Binder, table: &TableDef, key: &PartitionKey) -> SqlResult<KeyOrder> {
@@ -109,11 +136,11 @@ impl KeyOrder {
             Ok(match p {
                 PartitionKeyPart::Column(slot) => {
                     let c = &level.scope.cols[*slot];
-                    Linguistic::of(Collation::of_column(c.collation, &c.ty), &c.ty)
+                    PartOrder::of(Collation::of_column(c.collation, &c.ty), &c.ty)
                 }
                 PartitionKeyPart::Expr(e) => {
                     let ((_, ty), collation) = b.bind_with_collation(e, &Ctx::new(&level))?;
-                    Linguistic::of(collation, &ty)
+                    PartOrder::of(collation, &ty)
                 }
             })
         };
@@ -122,7 +149,7 @@ impl KeyOrder {
 
     /// The value of key part `i` as it compares.
     pub(crate) fn value(&self, i: usize, v: &Value) -> Value {
-        self.0.get(i).copied().flatten().map_or_else(|| v.clone(), |c| c.key(v))
+        self.0.get(i).copied().unwrap_or(PartOrder::Plain).key(v)
     }
 
     fn side(&self, bound: &[RangeDatum]) -> Vec<RangeDatum> {
@@ -134,7 +161,7 @@ impl KeyOrder {
     }
 
     pub(crate) fn cmp_bounds(&self, a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
-        if self.0.iter().all(Option::is_none) { cmp_bounds(a, b) } else { cmp_bounds(&self.side(a), &self.side(b)) }
+        if self.0.iter().all(|p| *p == PartOrder::Plain) { cmp_bounds(a, b) } else { cmp_bounds(&self.side(a), &self.side(b)) }
     }
 
     /// The bound with its values as they compare.
@@ -149,7 +176,7 @@ impl KeyOrder {
     /// Whether a non-default bound accepts key values.
     fn accepts(&self, bound: &PartitionBound, values: &[Value]) -> bool {
         match bound {
-            PartitionBound::Range { .. } if self.0.iter().any(Option::is_some) => {
+            PartitionBound::Range { .. } | PartitionBound::List(_) if self.0.iter().any(|p| *p != PartOrder::Plain) => {
                 accepts(&self.bound(bound), &values.iter().enumerate().map(|(i, v)| self.value(i, v)).collect::<Vec<_>>())
             }
             bound => accepts(bound, values),
