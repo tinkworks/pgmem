@@ -20,7 +20,7 @@ fn pgmem_database_oid_is_reserved() {
 fn db_with_tables(names: &[&str], seed: &[(i32, &str)]) -> (Arc<Database>, Vec<Oid>) {
     let db = Arc::new(Database::new());
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     let mut oids = Vec::new();
     for name in names {
         let oid = tx.catalog_mut().alloc_oid();
@@ -62,7 +62,7 @@ fn ids(tx: &Txn, oid: Oid) -> Vec<i32> {
 
 fn committed_ids(db: &Arc<Database>, oid: Oid) -> Vec<i32> {
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     ids(&tx, oid)
 }
 
@@ -70,17 +70,17 @@ fn committed_ids(db: &Arc<Database>, oid: Oid) -> Vec<i32> {
 fn nested_snapshot_restores_outer_snapshot() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha")]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     let outer = tx.snapshot();
 
     let mut writer = db.begin(Isolation::ReadCommitted);
-    writer.begin_statement();
+    writer.begin_statement().expect("begin");
     writer.insert(oids[0], row(2));
     writer.commit().expect("commit concurrent row");
 
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     let inner = tx.latest_snapshot();
-    tx.enter_snapshot(outer);
+    tx.enter_snapshot(outer.expect("snapshot"));
     tx.enter_snapshot(inner);
     assert_eq!(ids(&tx, oids[0]), [1, 2]);
     tx.leave_snapshot();
@@ -93,10 +93,10 @@ fn nested_snapshot_restores_outer_snapshot() {
 fn in_entered_snapshot_reports_entered_and_nested_snapshots() {
     let (db, _oids) = db_with_tables(&["items"], &[]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     assert!(!tx.in_entered_snapshot());
     let outer = tx.snapshot();
-    tx.enter_snapshot(outer);
+    tx.enter_snapshot(outer.expect("snapshot"));
     assert!(tx.in_entered_snapshot());
     let inner = tx.latest_snapshot();
     tx.enter_snapshot(inner);
@@ -115,7 +115,7 @@ fn row(id: i32) -> Row {
 fn txn_writes_not_visible_until_commit() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     tx.insert(oids[0], row(3));
     assert_eq!(ids(&tx, oids[0]), [1, 2, 3]);
     assert_eq!(committed_ids(&db, oids[0]), [1, 2]);
@@ -131,7 +131,7 @@ fn rewrite_invalidates_expr_keys_only_after_commit() {
     db.store_expr_keys(table, rule_hash, HashMap::from([(1, None)]));
 
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     tx.rewrite(table, |row| row[0] = Value::Int4(2));
 
     assert!(db.expr_keys(table, rule_hash).contains_key(&1));
@@ -143,7 +143,7 @@ fn rewrite_invalidates_expr_keys_only_after_commit() {
 fn txn_rollback_discards() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     tx.insert(oids[0], row(99));
     for (id, _) in tx.scan(oids[0]) {
         tx.delete(oids[0], id);
@@ -159,19 +159,19 @@ fn txn_rollback_discards() {
 fn txn_snapshot_isolation() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     a.insert(oids[0], row(3));
 
     let mut rr = db.begin(Isolation::RepeatableRead);
-    rr.begin_statement();
+    rr.begin_statement().expect("begin");
     let mut rc = db.begin(Isolation::ReadCommitted);
-    rc.begin_statement();
+    rc.begin_statement().expect("begin");
     assert_eq!(ids(&rr, oids[0]).len(), 2);
     assert_eq!(ids(&rc, oids[0]).len(), 2);
 
     a.commit().expect("commit A");
-    rr.begin_statement();
-    rc.begin_statement();
+    rr.begin_statement().expect("begin");
+    rc.begin_statement().expect("begin");
     assert_eq!(ids(&rr, oids[0]).len(), 2, "repeatable read keeps its snapshot");
     assert_eq!(ids(&rc, oids[0]).len(), 3, "read committed sees the new commit");
     assert_eq!(committed_ids(&db, oids[0]).len(), 3);
@@ -190,7 +190,7 @@ fn fresh(seed: &[i32]) -> (Arc<Database>, Oid, Txn) {
     let rows: Vec<(i32, &str)> = seed.iter().map(|n| (*n, "")).collect();
     let (db, oids) = db_with_tables(&["items"], &rows);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     (db, oids[0], tx)
 }
 
@@ -244,10 +244,10 @@ fn commit_conflict_two_concurrent_writes() {
     let (db, oids) = db_with_tables(&["items"], &[]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     a.insert(t, row(1));
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     b.insert(t, row(2));
     a.commit().expect("commit A");
     b.commit().expect("commit B: disjoint rows do not conflict");
@@ -260,9 +260,9 @@ fn commit_conflict_same_row_update() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     let id = a.scan(t)[0].0;
     a.update(t, id, row(10));
     b.update(t, id, row(20));
@@ -277,13 +277,13 @@ fn commit_no_conflict_one_side_read_only() {
     let (db, oids) = db_with_tables(&["items"], &[(0, "")]);
     let t = oids[0];
     let mut reader = db.begin(Isolation::RepeatableRead);
-    reader.begin_statement();
+    reader.begin_statement().expect("begin");
     assert_eq!(reader.scan(t).len(), 1);
     let mut writer = db.begin(Isolation::ReadCommitted);
-    writer.begin_statement();
+    writer.begin_statement().expect("begin");
     writer.insert(t, row(1));
     writer.commit().expect("writer commit");
-    reader.begin_statement();
+    reader.begin_statement().expect("begin");
     assert_eq!(reader.scan(t).len(), 1);
     reader.commit().expect("reader commit");
 }
@@ -292,10 +292,10 @@ fn commit_no_conflict_one_side_read_only() {
 fn commit_no_conflict_disjoint_tables() {
     let (db, oids) = db_with_tables(&["a", "b"], &[]);
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     a.insert(oids[0], row(1));
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     b.insert(oids[1], row(2));
     a.commit().expect("commit A");
     b.commit().expect("commit B");
@@ -308,20 +308,20 @@ fn commit_conflict_detected_across_delete() {
     let (db, oids) = db_with_tables(&["items"], &[(1, ""), (2, "")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let second = a.scan(t)[1].0;
     a.delete(t, second);
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     b.insert(t, row(3));
     a.commit().expect("commit A");
     b.commit().expect("commit B");
     assert_eq!(committed_ids(&db, t), [1, 3]);
     // Deleting a row another transaction already deleted does conflict.
     let mut c = db.begin(Isolation::ReadCommitted);
-    c.begin_statement();
+    c.begin_statement().expect("begin");
     let mut d = db.begin(Isolation::ReadCommitted);
-    d.begin_statement();
+    d.begin_statement().expect("begin");
     let first = c.scan(t)[0].0;
     c.delete(t, first);
     d.delete(t, first);
@@ -333,7 +333,7 @@ fn commit_conflict_detected_across_delete() {
 fn ddl_is_transactional() {
     let (db, _) = db_with_tables(&["items"], &[]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     tx.catalog_mut().drop_table(&pgmem_catalog::QualName::new("public", "items"));
     assert!(tx.catalog().table("public", "items").is_none());
     tx.rollback();
@@ -345,7 +345,7 @@ fn updated_rows_move_to_end_of_heap() {
     let (db, oids) = db_with_tables(&["items"], &[(1, ""), (2, ""), (3, "")]);
     let t = oids[0];
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     let first = tx.scan(t)[0].0;
     tx.update(t, first, row(1));
     tx.commit().expect("commit");
@@ -415,7 +415,7 @@ fn log_cnt_counts_down_from_32() {
 fn db_with_unique_id() -> (Arc<Database>, Oid) {
     let (db, oids) = db_with_tables(&["items"], &[(1, "alpha"), (2, "beta")]);
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     let def = tx.catalog().table_by_oid(oids[0]).cloned().expect("items");
     let mut def = (*def).clone();
     def.indexes.push(pgmem_catalog::IndexDef {
@@ -459,7 +459,7 @@ fn lookup_ids(tx: &Txn, oid: Oid, id: i32) -> Vec<i32> {
 fn lookup_sees_committed_pending_deleted_and_savepoint_state() {
     let (db, t) = db_with_unique_id();
     let mut tx = db.begin(Isolation::ReadCommitted);
-    tx.begin_statement();
+    tx.begin_statement().expect("begin");
     assert_eq!(lookup_ids(&tx, t, 1), [1]);
     assert_eq!(lookup_ids(&tx, t, 3), Vec::<i32>::new());
     tx.insert(t, row(3));
@@ -478,7 +478,7 @@ fn lookup_sees_committed_pending_deleted_and_savepoint_state() {
     assert_eq!(lookup_ids(&tx, t, 4), Vec::<i32>::new());
     tx.commit().expect("commit");
     let mut after = db.begin(Isolation::ReadCommitted);
-    after.begin_statement();
+    after.begin_statement().expect("begin");
     assert_eq!(lookup_ids(&after, t, 3), [3], "committed into the maintained index");
     assert_eq!(committed_ids(&db, t), [1, 2, 3]);
 }
@@ -488,15 +488,15 @@ fn lookup_sees_committed_pending_deleted_and_savepoint_state() {
 fn commit_leaves_an_open_snapshot_unchanged() {
     let (db, t) = db_with_unique_id();
     let mut reader = db.begin(Isolation::RepeatableRead);
-    reader.begin_statement();
+    reader.begin_statement().expect("begin");
     assert_eq!(lookup_ids(&reader, t, 1), [1]);
     let mut writer = db.begin(Isolation::ReadCommitted);
-    writer.begin_statement();
+    writer.begin_statement().expect("begin");
     let one = writer.scan(t)[0].0;
     writer.delete(t, one);
     writer.insert(t, row(5));
     writer.commit().expect("commit");
-    reader.begin_statement();
+    reader.begin_statement().expect("begin");
     assert_eq!(ids(&reader, t), [1, 2]);
     assert_eq!(lookup_ids(&reader, t, 1), [1]);
     assert_eq!(lookup_ids(&reader, t, 5), Vec::<i32>::new());
@@ -508,9 +508,9 @@ fn commit_leaves_an_open_snapshot_unchanged() {
 fn commit_rechecks_unique_keys_committed_concurrently() {
     let (db, t) = db_with_unique_id();
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     a.insert(t, row(7));
     b.insert(t, row(8));
     b.insert(t, row(7));
@@ -524,7 +524,7 @@ fn commit_rechecks_unique_keys_committed_concurrently() {
     assert_eq!(committed_ids(&db, t), [1, 2, 7]);
     // A key freed by the committing transaction's own delete is not a duplicate.
     let mut c = db.begin(Isolation::ReadCommitted);
-    c.begin_statement();
+    c.begin_statement().expect("begin");
     let seven = c.scan(t).into_iter().find(|(_, r)| r[0] == Value::Int4(7)).expect("row 7").0;
     c.delete(t, seven);
     c.insert(t, row(7));
@@ -538,9 +538,9 @@ fn commit_rechecks_unique_keys_committed_concurrently() {
 fn commit_checked_sees_concurrent_commits_and_can_refuse() {
     let (db, t) = db_with_unique_id();
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let mut b = db.begin(Isolation::ReadCommitted);
-    b.begin_statement();
+    b.begin_statement().expect("begin");
     a.insert(t, row(7));
     let one = b.scan(t).into_iter().find(|(_, r)| r[0] == Value::Int4(1)).expect("row 1").0;
     b.delete(t, one);
@@ -572,7 +572,7 @@ fn a_rerun_statement_gives_up_the_keys_it_does_not_repeat() {
     let t = oids[0];
     let key = || vec![("items_pkey".to_owned(), vec![Value::Int4(7).group_key()])];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     a.begin_restartable();
     a.insert(t, row(7));
     assert!(!a.claim_keys(t, key()).expect("claim"), "nobody else holds the key");
@@ -594,7 +594,7 @@ fn a_self_modified_row_is_skipped_not_restarted() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let own = a.insert(t, row(2));
     let committed = a.scan(t)[0].0;
     a.delete(t, own);
@@ -610,7 +610,7 @@ fn a_statement_side_can_be_undone() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let id = a.scan(t)[0].0;
     let change = |txn: &mut Txn| {
         txn.delete(t, id);
@@ -632,7 +632,7 @@ fn a_statement_side_can_be_undone() {
 /// A transaction that fails instead of waiting.
 fn impatient(db: &std::sync::Arc<Database>) -> Txn {
     let mut txn = db.begin(Isolation::ReadCommitted);
-    txn.begin_statement();
+    txn.begin_statement().expect("begin");
     txn.set_wait_limits(WaitLimits { can_wait: false, ..WaitLimits::default() });
     txn
 }
@@ -644,7 +644,7 @@ fn an_undone_delete_stays_claimed_until_the_statement_ends() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let id = a.scan(t)[0].0;
     a.begin_restartable();
     a.delete(t, id);
@@ -662,7 +662,7 @@ fn rolling_back_to_a_savepoint_releases_the_deletes_after_it() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x"), (2, "y")]);
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let ids: Vec<RowId> = a.scan(t).iter().map(|(id, _)| *id).collect();
     a.delete(t, ids[0]);
     a.savepoint("s");
@@ -699,20 +699,20 @@ fn a_waiter_follows_a_row_through_every_replacement() {
     let t = oids[0];
     let mode = locks::RowLockMode::NoKeyUpdate;
     let mut holder = db.begin(Isolation::ReadCommitted);
-    holder.begin_statement();
+    holder.begin_statement().expect("begin");
     let id = holder.scan(t)[0].0;
     assert!(holder.lock_row(t, "items", id, mode, LockWait::Block).expect("lock"));
     holder.update(t, id, row(1));
     let waiters: Vec<_> = (1..=6)
         .map(|pid| {
             let mut txn = db.begin(Isolation::ReadCommitted);
-            txn.begin_statement();
+            txn.begin_statement().expect("begin");
             waiting(&db, txn, pid, move |mut txn| {
                 let mut at = id;
                 // As a session runs its statement again.
                 while let Err(e) = txn.lock_row(t, "items", at, mode, LockWait::Block) {
                     assert_eq!(e.code, code::STATEMENT_RESTART);
-                    txn.begin_statement();
+                    txn.begin_statement().expect("begin");
                     at = txn.scan(t)[0].0;
                 }
                 let locked: Vec<RowId> = txn.held_rows.borrow().iter().map(|(_, id, _)| *id).collect();
@@ -736,11 +736,11 @@ fn a_foreign_key_check_follows_a_version_newer_than_its_snapshot() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut check = db.begin(Isolation::ReadCommitted);
-    check.begin_statement();
+    check.begin_statement().expect("begin");
     let id = check.scan(t)[0].0;
     let update = |id| {
         let mut txn = db.begin(Isolation::ReadCommitted);
-        txn.begin_statement();
+        txn.begin_statement().expect("begin");
         assert!(txn.lock_row(t, "items", id, locks::RowLockMode::Update, LockWait::Block).expect("lock"));
         let new = txn.update(t, id, row(1));
         (txn, new)
@@ -763,11 +763,11 @@ fn a_key_share_lock_follows_the_row_through_an_update() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut child = db.begin(Isolation::ReadCommitted);
-    child.begin_statement();
+    child.begin_statement().expect("begin");
     let id = child.scan(t)[0].0;
     assert!(child.lock_found(t, id, locks::RowLockMode::KeyShare).expect("lock"));
     let mut other = db.begin(Isolation::ReadCommitted);
-    other.begin_statement();
+    other.begin_statement().expect("begin");
     let new = other.update(t, id, row(1));
     other.commit().expect("commit");
     assert!(impatient(&db).lock_found(t, new, locks::RowLockMode::Update).is_err(), "the child holds the new version");
@@ -782,12 +782,12 @@ fn a_key_share_lock_reaches_the_version_being_written() {
     let (db, oids) = db_with_tables(&["items"], &[(1, "x")]);
     let t = oids[0];
     let mut updater = db.begin(Isolation::ReadCommitted);
-    updater.begin_statement();
+    updater.begin_statement().expect("begin");
     let id = updater.scan(t)[0].0;
     let first = updater.update(t, id, row(1));
     let second = updater.update(t, first, row(1));
     let mut child = db.begin(Isolation::ReadCommitted);
-    child.begin_statement();
+    child.begin_statement().expect("begin");
     assert!(child.lock_found(t, id, locks::RowLockMode::KeyShare).expect("lock"));
     updater.commit().expect("commit");
     assert!(impatient(&db).lock_found(t, second, locks::RowLockMode::Update).is_err(), "the child holds the new version");
@@ -802,7 +802,7 @@ fn giving_up_a_claim_wakes_its_waiter() {
     let t = oids[0];
     let mut a = db.begin(Isolation::ReadCommitted);
     a.set_backend_pid(1);
-    a.begin_statement();
+    a.begin_statement().expect("begin");
     let id = a.scan(t)[0].0;
     a.begin_restartable();
     a.claim_delete(t, id);
@@ -814,7 +814,7 @@ fn giving_up_a_claim_wakes_its_waiter() {
             let mut b = db.begin(Isolation::ReadCommitted);
             b.set_backend_pid(2);
             b.set_wait_limits(WaitLimits { deadlock_timeout: std::time::Duration::from_secs(600), ..WaitLimits::default() });
-            b.begin_statement();
+            b.begin_statement().expect("begin");
             tx.send(b.row_stays(t, id).expect("wait")).expect("send");
         })
     };
@@ -825,4 +825,30 @@ fn giving_up_a_claim_wakes_its_waiter() {
     a.end_restartable();
     assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("woken"), "the row stays");
     waiter.join().expect("waiter");
+}
+
+/// A lock that keeps writers out restarts a statement that started before the last of them committed;
+/// one that lets them in does not.
+#[test]
+fn a_lock_that_did_not_wait_restarts_for_rows_committed_since() {
+    let (db, oids) = db_with_tables(&["t", "u"], &[]);
+    let mut a = db.begin(Isolation::ReadCommitted);
+    let start = |a: &mut Txn| {
+        a.begin_statement().expect("begin");
+        a.begin_restartable();
+    };
+    start(&mut a);
+    let mut b = db.begin(Isolation::ReadCommitted);
+    b.begin_statement().expect("begin");
+    b.insert(oids[0], vec![Value::Int4(1), Value::Text("a".into())]);
+    b.commit().expect("commit");
+    let (row_exclusive, share) = (3, 5);
+    a.locker().lock(oids[0], row_exclusive).expect("writers do not keep each other out");
+    a.locker().lock(oids[1], share).expect("another table's rows");
+    let err = a.locker().lock(oids[0], share).expect_err("the snapshot lacks the row");
+    assert_eq!(err.code, code::STATEMENT_RESTART);
+    assert!(a.undo_statement() && a.take_lock_restart());
+    start(&mut a);
+    a.locker().lock(oids[0], share).expect("the new snapshot has it");
+    assert_eq!(ids(&a, oids[0]), [1]);
 }

@@ -21,6 +21,7 @@ mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
+pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
 pub(crate) use select::{dml_not_top_level, rename_columns};
 
@@ -389,6 +390,8 @@ pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The highest number of a parameter bound so far (0: none).
+    highest_param: Cell<usize>,
     next_id: Cell<usize>,
     /// The names used by the subquery being bound, and those nested in it (see
     /// [`Binder::hashing_names`]).
@@ -434,6 +437,9 @@ pub struct Binder<'a> {
     /// Set just before binding a FROM subquery or view the locking clause reaches: every
     /// relation in that query's FROM is locked.
     rls_lock_next: Cell<bool>,
+    /// Whether the statement being bound marks the rows of the tables it reads
+    /// ([`Binder::marking_rows`]).
+    row_marks: Cell<bool>,
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
@@ -455,15 +461,43 @@ pub struct Binder<'a> {
     /// Whether a [`ScopeCol::simplified`] column was read: the types of what was bound may not be
     /// the ones Postgres gives it.
     pub(crate) read_simplified: Cell<bool>,
+    pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+}
+
+/// What a statement is bound for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Run,
+    /// To create a function with it in its body, or to learn its columns. PostgreSQL analyzes and
+    /// rewrites it then: the checks of its planner and executor wait until it runs.
+    Create,
+    /// To look into the body of a function that exists: every view is a target like a table, even
+    /// when the trigger that made it one is gone.
+    Read,
 }
 
 /// The SQL function a statement is in the body of.
 pub(crate) struct BodyArguments {
     pub function: String,
-    /// The names of its arguments, which are the statement's parameters in order (`None`: unnamed).
+    /// The names of its arguments, which are the statement's first parameters in order (`None`:
+    /// unnamed). More follow when a partition stores rows: their values.
     pub names: Vec<Option<String>>,
+}
+
+impl BodyArguments {
+    /// The parameter `parts` names (`arg` or `function.arg`), and the field of it, if any.
+    pub fn find<'p>(&self, parts: &'p [String]) -> Option<(usize, Option<&'p str>)> {
+        let index = |name: &String| self.names.iter().position(|n| n.as_ref() == Some(name));
+        match parts {
+            [name] => Some((index(name)?, None)),
+            [f, name] if *f == self.function && index(name).is_some() => Some((index(name)?, None)),
+            [name, field] => Some((index(name)?, Some(field))),
+            [f, name, field] if *f == self.function => Some((index(name)?, Some(field))),
+            _ => None,
+        }
+    }
 }
 
 thread_local! {
@@ -490,6 +524,7 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            highest_param: Cell::new(0),
             next_id: Cell::new(1),
             names: RefCell::default(),
             column_use: RefCell::new(None),
@@ -501,15 +536,17 @@ impl<'a> Binder<'a> {
             rls_moved: Cell::new(None),
             rls_lock: RefCell::new(None),
             rls_lock_next: Cell::new(false),
+            row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
-            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() == declared.len()),
+            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             read_simplified: Cell::new(false),
             constant_types: None,
+            purpose: Cell::new(Purpose::Run),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
@@ -518,27 +555,14 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Runs `f` with a binder like this one over `catalog`, a variant of this one's, to analyze a
-    /// statement that is not run from it: it takes no locks. What it learns is noted here.
-    pub(crate) fn analyzing_in<T>(&self, catalog: &Catalog, f: impl FnOnce(&Binder) -> T) -> T {
-        let mut b = Binder::new(catalog, &self.params.borrow());
-        b.arguments.clone_from(&self.arguments);
-        b.rls.clone_from(&self.rls);
-        b.next_id.set(self.next_id.get());
-        b.quiet.set(self.quiet.get());
-        b.read_simplified.set(self.read_simplified.get());
-        let share_notes = |b: &Binder| {
-            self.column_use.swap(&b.column_use);
-            self.function_use.swap(&b.function_use);
-            self.function_names.swap(&b.function_names);
-            self.policy_uses.swap(&b.policy_uses);
-        };
-        share_notes(&b);
-        let out = f(&b);
-        share_notes(&b);
-        self.params.swap(&b.params);
-        self.next_id.set(b.next_id.get());
-        self.read_simplified.set(b.read_simplified.get());
+    /// Runs `f`, which binds a statement that is not run from it, only analyzed.
+    pub(crate) fn analyzing<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.purpose.get();
+        if before == Purpose::Run {
+            self.purpose.set(Purpose::Create);
+        }
+        let out = f();
+        self.purpose.set(before);
         out
     }
 
@@ -614,9 +638,10 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
+            let reachable =
+                hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
-            let reachable = reachable.filter(|_| self.pruning);
+            let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
@@ -653,6 +678,24 @@ impl<'a> Binder<'a> {
         let out = f();
         *self.prune.borrow_mut() = saved;
         out
+    }
+
+    /// With `on`, what is bound while the result lives is part of an UPDATE, DELETE, MERGE or a query with
+    /// FOR UPDATE / SHARE. The planner needs the row identity of every table such a statement reads
+    /// (`preprocess_rowmarks`), so it removes no join.
+    pub(crate) fn marking_rows(&self, on: bool) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        Restore(&self.row_marks, self.row_marks.replace(on || self.row_marks.get()))
+    }
+
+    /// Whether what is being bound marks rows ([`Binder::marking_rows`]).
+    pub(crate) fn marks_rows(&self) -> bool {
+        self.row_marks.get()
     }
 
     /// The hint for the relation the FROM clause binds as `qualifier`, taken once.
@@ -753,6 +796,17 @@ impl<'a> Binder<'a> {
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
+    }
+
+    /// Notes a use of parameter `i` (from 0).
+    pub(crate) fn note_param(&self, i: usize) {
+        self.highest_param.set(self.highest_param.get().max(i + 1));
+    }
+
+    /// How many of the first parameters what was bound needs: those it uses, and all arguments
+    /// of the function whose body it is in.
+    pub(crate) fn params_needed(&self) -> usize {
+        self.highest_param.get().max(self.arguments.as_ref().map_or(0, |a| a.names.len()))
     }
 
     pub fn fresh_id(&self) -> crate::plan::BindId {

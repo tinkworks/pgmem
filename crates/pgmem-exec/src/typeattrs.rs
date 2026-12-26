@@ -131,7 +131,7 @@ pub(crate) fn alter_attributes(
         fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
-        crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Append);
+        crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Append)?;
     }
     Ok(QueryResult { tag: "ALTER TYPE".into(), notices, ..Default::default() })
 }
@@ -188,7 +188,7 @@ fn drop_attribute(
     if let TypeDefKind::Composite { relid, .. } = &def.kind {
         txn.catalog_mut().drop_attribute_comment(*relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
     }
-    crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i));
+    crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i))?;
     Ok(())
 }
 

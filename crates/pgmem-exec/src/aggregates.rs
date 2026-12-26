@@ -491,6 +491,7 @@ pub(crate) fn create_aggregate(ca: &ir::CreateAggregate, txn: &mut Txn, env: &Se
         ret: FuncReturn::Scalar(ret),
         language: INTERNAL_LANGUAGE.to_owned(),
         body: "aggregate_dummy".to_owned(),
+        sql_body: None,
         volatility: 'i',
         strict: false,
         security_definer: false,

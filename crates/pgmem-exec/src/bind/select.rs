@@ -6,6 +6,7 @@ use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
 use crate::collation::{self, Linguistic};
+use crate::partition_prune::PruneHint;
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
@@ -371,6 +372,15 @@ impl Binder<'_> {
         Ok(Some(on))
     }
 
+    /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
+    fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Vec<PruneHint> {
+        let types = self.params.borrow();
+        if self.marks_rows() {
+            return PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params(), &types);
+        }
+        PruneHint::for_select(self.catalog, s, order_by, self.bound_params(), &types)
+    }
+
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
     /// `(tableoid, ctid)` follow the visible columns (their number is returned).
     fn bind_select_locking(
@@ -389,7 +399,8 @@ impl Binder<'_> {
         } else {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
-        let hints = crate::partition_prune::PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params());
+        let _marks = self.marking_rows(lock_mode.is_some());
+        let hints = self.prune_hints(s, order_by);
         let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?

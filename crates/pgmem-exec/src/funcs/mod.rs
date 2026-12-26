@@ -241,6 +241,16 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
     }
 }
 
+/// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
+/// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
+/// about, compare and compute with both as double precision.
+pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    match (l.base(), r.base()) {
+        (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        _ => common_type(l, r),
+    }
+}
+
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
 /// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
 /// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types are

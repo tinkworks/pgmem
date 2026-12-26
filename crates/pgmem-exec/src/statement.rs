@@ -178,7 +178,8 @@ pub(crate) fn exec_statement(
     if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
         return Ok(r);
     }
-    if let Some(r) = crate::triggers::instead_of(stmt, binder, txn, params, env, state)? {
+    let types = binder.params.borrow().clone();
+    if let Some(r) = crate::triggers::instead_of(stmt, &types, txn, params, env, state)? {
         return Ok(r);
     }
     Ok(match stmt {

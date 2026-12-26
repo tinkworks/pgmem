@@ -9,7 +9,7 @@ use pgmem_ir::Expr;
 pub use pgmem_ir::GeneratedKind;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,6 +20,7 @@ mod event_triggers;
 mod extmembers;
 mod inherit;
 mod merge;
+mod names;
 mod partitions;
 mod policies;
 mod roles;
@@ -30,12 +31,21 @@ pub use collations::CollationDef;
 pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
+pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
 pub use rules::RuleDef;
 
 pub type Oid = u32;
+
+/// Where the OIDs of row types start.
+pub const ROWTYPE_OID_BASE: Oid = 0x6000_0000;
+
+/// The OID of a relation's composite row type.
+pub fn rowtype_oid(relation: Oid) -> Oid {
+    ROWTYPE_OID_BASE.wrapping_add(relation)
+}
 
 /// The schema every database starts with, first on the default `search_path` after `$user`.
 pub const PUBLIC_SCHEMA: &str = "public";
@@ -403,6 +413,14 @@ impl TableDef {
         })
     }
 
+    /// The unique indexes that prove two rows differ in their columns: valid, checked at once, on
+    /// columns only and of every row.
+    pub fn usable_unique_indexes(&self) -> impl Iterator<Item = &IndexDef> {
+        self.indexes.iter().filter(|i| {
+            i.valid && i.unique && i.exprs.is_empty() && i.predicate.is_none() && !i.columns.is_empty() && !self.is_deferrable(i)
+        })
+    }
+
     fn is_deferrable(&self, index: &IndexDef) -> bool {
         self.constraints.iter().any(|c| c.name == index.name && c.deferrable)
     }
@@ -543,6 +561,19 @@ pub enum FuncReturn {
 /// The language of the constructor functions of range types (users cannot create functions in it).
 pub const INTERNAL_LANGUAGE: &str = "internal";
 
+/// A SQL-standard function body: parsed when the function is created, unlike a body in a string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlBody {
+    /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
+    /// relations and user functions schema-qualified.
+    pub statements: Vec<pgmem_ir::Statement>,
+    /// Whether it was written `RETURN expr`.
+    pub is_return: bool,
+    /// The effective search path when the function was created. The body prints from it and does
+    /// not run under it.
+    pub search_path: Vec<String>,
+}
+
 /// A user function or procedure (`pg_proc`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionDef {
@@ -554,8 +585,10 @@ pub struct FunctionDef {
     pub ret: FuncReturn,
     /// `sql` or `plpgsql`, or `internal` for the constructors of a range type.
     pub language: String,
-    /// The function body as written (`prosrc`).
+    /// The function body as written (`prosrc`); empty with a SQL-standard body.
     pub body: String,
+    /// The SQL-standard body (`prosqlbody`).
+    pub sql_body: Option<Arc<SqlBody>>,
     /// `i`, `s` or `v`.
     pub volatility: char,
     pub strict: bool,
@@ -785,7 +818,7 @@ pub fn type_mentions(ty: &Type, oid: Oid) -> bool {
 }
 
 /// What a relation name refers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Relation {
     Table(Arc<TableDef>),
     View(Arc<ViewDef>),
@@ -926,6 +959,9 @@ pub struct Catalog {
     constraint_parents: BTreeMap<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
     array_names: BTreeMap<Oid, String>,
+    /// Relation names other open transactions are creating, which a generated name avoids
+    /// ([`Catalog::set_names_in_flight`]). Never part of a committed catalog.
+    names_in_flight: Arc<BTreeSet<QualName>>,
     /// The next OID to hand out, shared by every copy of the catalog (transactions' working
     /// copies included) so two open transactions never give different objects the same OID.
     /// A rollback does not give its OIDs back, as in Postgres.
@@ -994,6 +1030,7 @@ impl Catalog {
             index_parents: BTreeMap::new(),
             constraint_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
+            names_in_flight: Arc::default(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         };
         // initdb lets everyone use the public schema.
@@ -1840,7 +1877,18 @@ impl Catalog {
     /// joins the label, so long names are truncated further to fit it). `taken` holds names
     /// already claimed by the statement being analyzed.
     pub fn choose_relation_name(&self, schema: &str, name1: &str, columns: &[&str], label: &str, taken: &[String]) -> String {
-        choose_object_name(name1, columns, label, |n| self.relation(schema, n).is_none() && !taken.iter().any(|t| t == n))
+        choose_object_name(name1, columns, label, |n| {
+            self.relation(schema, n).is_none()
+                && !taken.iter().any(|t| t == n)
+                && (self.names_in_flight.is_empty() || !self.names_in_flight.contains(&QualName::new(schema, n)))
+        })
+    }
+
+    /// Makes [`Catalog::choose_relation_name`] on this copy avoid `names`: Postgres'
+    /// `ChooseRelationName` looks for a name with a dirty snapshot, which shows what other
+    /// transactions have not committed yet.
+    pub fn set_names_in_flight(&mut self, names: BTreeSet<QualName>) {
+        self.names_in_flight = Arc::new(names);
     }
 }
 

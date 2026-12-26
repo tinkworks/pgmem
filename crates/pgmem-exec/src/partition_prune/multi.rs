@@ -10,11 +10,11 @@
 //! keep PostgreSQL's quirks: a prefix shorter than the key also scans the default partition,
 //! `IS NULL` on a range level scans the default partition only.
 
-use super::steps::{Fold, Op, Operand, cmp, flatten, names};
+use super::steps::{Fold, Op, Operand, cmp, flag_equality, flatten, names};
 use crate::partition::KeyOrder;
 use pgmem_catalog::{ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
 use pgmem_ir::{AnyAllRight, Expr, Literal};
-use pgmem_types::{SqlResult, Value};
+use pgmem_types::{SqlResult, Type, Value};
 use std::cmp::Ordering;
 
 /// What a step reaches: bound offsets (range: into the sorted bounds, each the upper bound of
@@ -407,6 +407,11 @@ impl<'a> Multi<'a> {
         self.keys.iter().position(|k| names(e, self.qualifier, k))
     }
 
+    /// The key column `e` is when that is a boolean, and so a condition itself.
+    fn flag_of(&self, e: &Expr) -> Option<usize> {
+        self.key_of(e).filter(|i| self.keys[*i].ty.base() == Type::Bool)
+    }
+
     /// The conjuncts of an ANDed list, folded in order up to one that folds to false.
     fn synth_list<'e>(&self, list: Vec<Clause<'e>>) -> SqlResult<Vec<Synth<'e>>> {
         let mut out = Vec::new();
@@ -440,7 +445,14 @@ impl<'a> Multi<'a> {
                     (None, Some(i)) => (i, left, op.commuted()),
                     _ => return Ok(Synth::Nothing),
                 };
-                Synth::Compare(i, op, self.fold.operand(self.keys[i], other)?)
+                let (op, o) = flag_equality(op, self.fold.operand(self.keys[i], other)?);
+                Synth::Compare(i, op, o)
+            }
+            e if let Some(i) = self.flag_of(e) => Synth::Compare(i, Op::Eq, Operand::Value(Value::Bool(!neg))),
+            Expr::IsBool { expr, value: Some(v), negated } => {
+                let Some(i) = self.flag_of(expr) else { return Ok(Synth::Nothing) };
+                let is = |v: bool| Synth::Compare(i, Op::Eq, Operand::Value(Value::Bool(v)));
+                if *negated == neg { is(*v) } else { Synth::Or(vec![vec![is(!*v)], vec![Synth::Null(i, true)]]) }
             }
             Expr::IsNull { expr, negated } => match self.key_of(expr) {
                 Some(i) => Synth::Null(i, *negated == neg),
@@ -449,11 +461,12 @@ impl<'a> Multi<'a> {
             Expr::InList { expr, list, negated } => {
                 let Some(i) = self.key_of(expr) else { return Ok(Synth::Nothing) };
                 let not_in = *negated != neg;
-                let operands = list.iter().map(|e| self.fold.operand(self.keys[i], e)).collect::<SqlResult<Vec<_>>>()?;
+                let operands = self.fold.listed(self.keys[i], list)?;
                 match (operands.len(), not_in) {
                     (1, _) => {
                         let o = operands.into_iter().next().unwrap_or(Operand::Unknown);
-                        Synth::Compare(i, if not_in { Op::Ne } else { Op::Eq }, o)
+                        let (op, o) = flag_equality(if not_in { Op::Ne } else { Op::Eq }, o);
+                        Synth::Compare(i, op, o)
                     }
                     (_, true) => Synth::Nothing,
                     _ => any(i, Op::Eq, operands, false),
@@ -465,7 +478,7 @@ impl<'a> Multi<'a> {
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let col = self.keys[i];
                 let operands: Vec<Operand> = match &**array {
-                    Expr::Array(items) => {
+                    Expr::Array(items) if Fold::by_element(col) => {
                         let operands = items.iter().map(|e| self.fold.operand(col, e)).collect::<SqlResult<Vec<_>>>()?;
                         // One element's collation orders every comparison, and one that is not
                         // folded may have another than the key's (`'d' COLLATE unicode`).
@@ -480,7 +493,7 @@ impl<'a> Multi<'a> {
                         flatten(&pgmem_types::text::parse_array(s, &col.ty.base())?, &mut flat);
                         flat.into_iter().map(|v| Fold::typed(col, v)).collect()
                     }
-                    other => match self.fold.scalar(other)? {
+                    other => match self.fold.array(col, other)? {
                         None => return Ok(Synth::Nothing),
                         Some(Value::Null) => return Ok(Synth::Contradiction),
                         Some(Value::Array(items) | Value::BoundedArray(_, items)) => {

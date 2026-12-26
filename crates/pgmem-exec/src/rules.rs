@@ -9,7 +9,7 @@ use crate::eval::StatementState;
 use crate::plan::OutCol;
 use crate::policy_refs::{self, RuleBody, RuleRow};
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, Oid, Relation, RuleDef, TableDef, TriggerTiming, ViewDef};
+use pgmem_catalog::{Catalog, Oid, Relation, RuleDef, TableDef, ViewDef};
 use pgmem_ir as ir;
 use pgmem_ir::RuleEvent;
 use pgmem_storage::Txn;
@@ -483,31 +483,32 @@ pub(crate) fn column_dependents(cat: &Catalog, rel: Oid, slot: usize) -> Vec<Arc
     cat.rules().filter(|r| reads(r)).cloned().collect()
 }
 
+/// `view_has_instead_trigger`, which does not ask whether the trigger is enabled.
+fn has_instead_trigger(cat: &Catalog, view: Oid, event: RuleEvent) -> bool {
+    cat.table_triggers(view).iter().any(|t| {
+        t.timing == pgmem_catalog::TriggerTiming::InsteadOf
+            && match event {
+                RuleEvent::Insert => t.insert,
+                RuleEvent::Update => t.update.is_some(),
+                _ => t.delete,
+            }
+    })
+}
+
 /// The relation whose rules apply to a statement on `rel`: an updatable view without rules or
 /// INSTEAD OF triggers for the command stands for the relation it reads.
 fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relation {
     while let Relation::View(v) = &rel {
-        if has_instead_trigger(cat, v, event) || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
+        if has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
+            break;
+        }
+        if crate::views::not_updatable_reason(v).is_some() {
             break;
         }
         let Some(base) = relation_below(cat, v) else { break };
         rel = base;
     }
     rel
-}
-
-/// Whether `view` has an INSTEAD OF trigger for the command (`view_has_instead_trigger`, which does
-/// not ask whether it is enabled).
-fn has_instead_trigger(cat: &Catalog, view: &ViewDef, event: RuleEvent) -> bool {
-    cat.table_triggers(view.oid).iter().any(|t| {
-        t.timing == TriggerTiming::InsteadOf
-            && match event {
-                RuleEvent::Insert => t.insert,
-                RuleEvent::Update => t.update.is_some(),
-                RuleEvent::Delete => t.delete,
-                RuleEvent::Select => false,
-            }
-    })
 }
 
 /// The relation a view of a single one reads.
@@ -517,21 +518,21 @@ fn relation_below(cat: &Catalog, view: &ViewDef) -> Option<Relation> {
     pgmem_types::context::with_search_path(&view.search_path, || cat.find_relation(name)).ok()?
 }
 
-/// The view that takes the rows of a command on `target` itself, through an INSTEAD OF trigger or an
-/// unconditional INSTEAD rule: `target`, or one below it that it is automatically updatable onto.
-fn self_written_view(cat: &Catalog, target: &ir::ObjectName, event: RuleEvent) -> Option<Arc<ViewDef>> {
-    let mut rel = cat.find_relation(target).ok()??;
+/// Whether an INSTEAD OF trigger or an unconditional INSTEAD rule takes the `event` on view `rel`, or
+/// on a view below that it is automatically updatable onto: then that one need not be updatable.
+pub(crate) fn takes_over(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> bool {
     while let Relation::View(v) = &rel {
         let replaces = |r: &Arc<RuleDef>| r.event == event && r.instead && r.condition.is_none() && r.enabled != 'D';
-        if has_instead_trigger(cat, v, event) || cat.table_rules(v.oid).iter().any(replaces) {
-            return Some(Arc::clone(v));
+        if has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(replaces) {
+            return true;
         }
         if crate::views::not_updatable_reason(v).is_some() {
-            return None;
+            return false;
         }
-        rel = relation_below(cat, v)?;
+        let Some(base) = relation_below(cat, v) else { return false };
+        rel = base;
     }
-    None
+    false
 }
 
 thread_local! {
@@ -552,27 +553,15 @@ pub(crate) fn ignoring<T>(f: impl FnOnce() -> T) -> T {
 /// RETURNING columns, none for another statement. A view that a trigger or rule makes writable need
 /// not be updatable on its own: it is analyzed as a table.
 pub(crate) fn analyze(stmt: &ir::Statement, b: &Binder, ctx: &Ctx) -> SqlResult<Vec<OutCol>> {
-    let (target, event) = match stmt {
-        ir::Statement::Insert(i) => (&i.table, RuleEvent::Insert),
-        ir::Statement::Update(u) => (&u.table, RuleEvent::Update),
-        ir::Statement::Delete(d) => (&d.table, RuleEvent::Delete),
-        ir::Statement::Merge(m) => return Ok(bind::merge::bind_merge(b, m, ctx)?.returning_cols),
-        _ => return Ok(Vec::new()),
-    };
-    let bind = |b: &Binder| {
+    b.analyzing(|| {
         Ok(match stmt {
             ir::Statement::Insert(i) => bind::bind_insert(b, i, ctx)?.returning_cols,
             ir::Statement::Update(u) => bind::bind_update(b, u, ctx)?.returning_cols,
             ir::Statement::Delete(d) => bind::bind_delete(b, d, ctx)?.returning_cols,
+            ir::Statement::Merge(m) => bind::merge::bind_merge(b, m, ctx)?.returning_cols,
             _ => Vec::new(),
         })
-    };
-    let Some(view) = self_written_view(b.catalog, target, event) else { return bind(b) };
-    let mut catalog = b.catalog.clone();
-    catalog.drop_view(&pgmem_catalog::QualName::new(&view.schema, &view.name));
-    let table = bind::merge_view::view_table(&view);
-    catalog.replace_table(&table.qualified(), table);
-    b.analyzing_in(&catalog, bind)
+    })
 }
 
 /// What the rules on the target of an INSERT, UPDATE, DELETE or MERGE do to it (`RewriteQuery`). None

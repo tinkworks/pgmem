@@ -724,7 +724,7 @@ pub(crate) fn alter(
 }
 
 /// Whether renaming constraint `name` renames its copies on the children too.
-fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
+pub(crate) fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
     inheritable_checks(catalog, table).any(|c| c.name == name)
         || table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && not_null_name(table, c) == name)
 }

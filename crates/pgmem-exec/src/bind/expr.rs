@@ -362,7 +362,7 @@ pub(super) fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlErro
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
-            (a, t) => common_type(a, t)
+            (a, t) => funcs::selected_type(a, t)
                 .filter(|c| *c != Type::Unknown)
                 .ok_or_else(|| (SqlError::datatype_mismatch(format!("{what} types {} and {} cannot be matched", a.name(), t.name())), i))?,
         };
@@ -593,6 +593,7 @@ impl Binder<'_> {
             }),
             ir::Expr::Param(n) => {
                 let idx = n - 1;
+                self.note_param(idx);
                 Ok((Expr::Param(idx), self.param_type(idx)))
             }
             ir::Expr::TypedString { ty, value } => {
@@ -797,28 +798,33 @@ impl Binder<'_> {
     /// is still an error).
     fn bind_column_or_argument(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
         self.bind_column(parts, ctx).or_else(|e| match e.code {
-            code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE => self.bind_argument(parts).unwrap_or(Err(e)),
+            code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE => self.bind_argument(parts).ok_or(e),
             _ => Err(e),
         })
     }
 
     /// The argument of the SQL function being bound that `parts` names when it is no column
-    /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either.
-    fn bind_argument(&self, parts: &[String]) -> Option<SqlResult<Bound>> {
-        let super::BodyArguments { function, names } = self.arguments.as_deref()?;
-        let index = |name: &String| names.iter().position(|n| n.as_ref() == Some(name));
-        let (i, field) = match parts {
-            [name] => (index(name)?, None),
-            [f, name] if f == function && index(name).is_some() => (index(name)?, None),
-            [name, field] => (index(name)?, Some(field)),
-            [f, name, field] if f == function => (index(name)?, Some(field)),
-            _ => return None,
+    /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either; `arg.*` is the
+    /// whole argument.
+    pub(super) fn bind_argument(&self, parts: &[String]) -> Option<Bound> {
+        let named = match parts {
+            [named @ .., star] if star == "*" => named,
+            _ => parts,
         };
+        let (i, field) = self.arguments.as_deref()?.find(named)?;
+        self.note_param(i);
         let ty = self.param_type(i);
-        Some(match field {
-            Some(field) => select_field(Expr::Param(i), &ty, field),
-            None => Ok((Expr::Param(i), ty)),
-        })
+        match field {
+            // With no such field, the name is reported as the column it is not.
+            Some(field) => {
+                self.note_field_collation(&ty, field);
+                select_field(Expr::Param(i), &ty, field).ok()
+            }
+            None => {
+                self.note_argument_collation(&ty);
+                Some((Expr::Param(i), ty))
+            }
+        }
     }
 
     fn bind_column(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
@@ -1114,11 +1120,35 @@ impl Binder<'_> {
         }
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
+        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e)) {
+            return Ok((self.bind_in_items(node, probe, &pt, items, negated)?, Type::Bool));
+        }
+        // Only the items without a column of this query, also in their subqueries, make an array, of one
+        // type, and only several of them. Any other is compared with the probe by itself
+        // (`transformAExprIn`), a `real` with a numeric column as double precision. Lists without a
+        // `real` are bound as one.
+        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
+        let mut alts = Vec::new();
+        if !constants.is_empty() {
+            alts.push(self.bind_in_items(node, probe.clone(), &pt, constants, false)?);
+        }
+        for item in columns {
+            alts.push(self.bind_in_items(node, probe.clone(), &pt, vec![item], false)?);
+        }
+        let e = Expr::Or(alts);
+        Ok((if negated { Expr::Not(Box::new(e)) } else { e }, Type::Bool))
+    }
+
+    /// `probe IN (items)` with the items as one array; a single item is a plain comparison.
+    fn bind_in_items(&self, node: &ir::Expr, probe: Expr, pt: &Type, items: Vec<Bound>, negated: bool) -> SqlResult<Expr> {
         let mut types = vec![pt.clone()];
         types.extend(items.iter().map(|(_, t)| t.clone()));
         let common = match types.as_slice() {
             // One item is a plain comparison.
-            [probe, item] if matches!(probe.base(), Type::Reg(_)) => funcs::comparison_type(probe, item).ok_or(()),
+            [probe, item] if matches!(probe.base(), Type::Reg(_)) || Type::Float4 == probe.base() || Type::Float4 == item.base() => {
+                funcs::comparison_type(probe, item).ok_or(())
+            }
             _ => common_of(&types, "IN").or_else(|_| {
                 // Rows of different types are each compared with the probe, as records.
                 let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
@@ -1126,13 +1156,26 @@ impl Binder<'_> {
             }),
         };
         let t = common.map_err(|()| {
-            let bad = items.iter().map(|(_, t)| t.clone()).find(|t| common_type(&pt, t).is_none()).unwrap_or(Type::Unknown);
-            super::at_part(funcs::no_operator(if negated { "<>" } else { "=" }, Some(&pt), &bad), "operator", node)
+            let not_in = matches!(node, ir::Expr::InList { negated: true, .. });
+            let bad = items.iter().map(|(_, t)| t.clone()).find(|t| common_type(pt, t).is_none()).unwrap_or(Type::Unknown);
+            super::at_part(funcs::no_operator(if not_in { "<>" } else { "=" }, Some(pt), &bad), "operator", node)
         })?;
-        let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
-        let list = items.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+        // The list is an array of the common type, the probe an operand of `= ANY`: a numeric and
+        // `real` elements compare as double precision.
+        let elements = t;
+        let t = match pt.base() {
+            Type::Unknown | Type::Float4 => elements.clone(),
+            _ if elements == Type::Float4 => Type::Float8,
+            _ => elements.clone(),
+        };
+        let probe = coerce(self, probe, pt, &t, CoercionContext::Implicit)?;
+        let element = |(e, et)| {
+            let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
+            coerce(self, e, &elements, &t, CoercionContext::Implicit)
+        };
+        let list = items.into_iter().map(element).collect::<SqlResult<Vec<_>>>()?;
         let cmp = funcs::comparison_for("=", &t).unwrap_or(EQ);
-        Ok((Expr::InList { probe: Box::new(probe), list, cmp, negated }, Type::Bool))
+        Ok(Expr::InList { probe: Box::new(probe), list, cmp, negated })
     }
 
     fn bind_any_all(&self, node: &ir::Expr, left: &ir::Expr, op: &str, right: &ir::AnyAllRight, all: bool, ctx: &Ctx) -> SqlResult<Bound> {

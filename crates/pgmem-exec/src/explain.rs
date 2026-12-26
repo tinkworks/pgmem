@@ -120,7 +120,9 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
             _ => break,
         }
     }
-    let hint = PruneHint::for_from(catalog, &s.from, s.selection.as_ref(), cx.plan_values()).into_iter().find(|h| h.is_for(&target.alias));
+    let hint = PruneHint::for_from(catalog, &s.from, s.selection.as_ref(), cx.plan_values(), cx.types)
+        .into_iter()
+        .find(|h| h.is_for(&target.alias));
     let Some(scans) = target.scans(catalog, s.selection.as_ref(), hint.as_ref(), cx)? else { return Ok(None) };
     // One partition alone is read under the name of its table.
     let alone = scans.planned <= 1;
@@ -135,7 +137,7 @@ fn modify(
     cx: &Context,
 ) -> SqlResult<Option<Plan>> {
     let Some(target) = Target::find(catalog, name, alias, only) else { return Ok(None) };
-    let (hint, _) = partition_prune::dml_hints(catalog, name, alias, &[], selection, cx.plan_values());
+    let (hint, _) = partition_prune::dml_hints(catalog, name, alias, &[], selection, cx.plan_values(), cx.types);
     let Some(scans) = target.scans(catalog, selection, hint.as_ref(), cx)? else { return Ok(None) };
     // Below a second level PostgreSQL goes on listing some of those as targets.
     if (scans.excluded || scans.planned == 0) && catalog.partitions(target.table.oid).iter().any(|(t, _)| catalog.is_partitioned(t.oid)) {
@@ -245,7 +247,7 @@ impl Target {
             return Ok(None);
         }
         let reached = |values: &[Value]| match hint {
-            Some(h) => partition_prune::reachable(catalog, root, h, values).map(Some),
+            Some(h) => partition_prune::reachable(catalog, root, h, values, cx.types).map(Some),
             None => Ok(None),
         };
         // Off, the constants are folded all the same (with their errors).

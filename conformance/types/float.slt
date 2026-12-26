@@ -126,3 +126,122 @@ SELECT sum(r)::text IS NOT NULL, max(d), min(d) FROM f
 ----
 ?column?:bool | max:float8 | min:float8
 t | Infinity | -1e-300
+
+# real with integers and numerics is real, so 0.1 is the real one; one value alone is compared as float8
+query
+SELECT 0.1::real IN (0.1, 7), 0.1::real IN (0.1), 0.1::real NOT IN (0.1, 7), 0.1 IN (0.1::real, 1)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | f
+
+query
+SELECT coalesce(NULL, 0.1, 0.1::real), greatest(0.1::real, 0.05, 0), ARRAY[1, 0.1::real, 2.5], CASE WHEN true THEN 0.1 ELSE 1::real END
+----
+coalesce:float4 | greatest:float4 | array:_float4 | case:float4
+0.1 | 0.1 | {1,0.1,2.5} | 0.1
+
+query
+SELECT x FROM (SELECT 0.1::real AS x UNION ALL SELECT 0.2 UNION ALL SELECT 3) z ORDER BY x
+----
+x:float4
+0.1
+0.2
+3
+
+# An item with a column is compared by itself, as float8
+statement ok
+CREATE TABLE fin (r real, n numeric, i int, j int)
+
+statement ok
+INSERT INTO fin VALUES (0.1, 5, 1, 2), (16777216, 5, 16777217, 0), (7, 7, 0, 0), (0.1, 0.1, NULL, 0)
+
+query
+SELECT r, r IN (0.1, n), r IN (0.1, 3, n), r NOT IN (0.1, n), r IN (i, j), r IN (n, 0.1::real), n IN (r, 5), n IN (r, 0.1, 9), i IN (r, 16777216.5) FROM fin ORDER BY r, n
+----
+r:float4 | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+0.1 | f | t | t | NULL | t | f | t | NULL
+0.1 | f | t | t | f | t | t | f | f
+7 | t | t | f | f | t | t | t | f
+1.6777216e+07 | f | f | t | f | f | t | f | f
+
+query
+SELECT r, n FROM fin o WHERE EXISTS (SELECT 1 WHERE o.r IN (0.1, o.n)) ORDER BY r, n
+----
+r:float4 | n:numeric
+0.1 | 0.1
+0.1 | 5
+7 | 7
+
+query
+DELETE FROM fin WHERE r IN (0.1, n) RETURNING r, n
+----
+r:float4 | n:numeric
+7 | 7
+
+# A subquery that reads a column of the query is an item with a column; one that reads none, or only one
+# of a query further out, is in the array
+statement ok
+CREATE TABLE fsub (r real, n numeric)
+
+statement ok
+INSERT INTO fsub VALUES (0.1, 5), (0.1, 0.1), (7, 7)
+
+query
+SELECT r, n, r IN (0.1, (SELECT f.n)), r NOT IN (0.1, (SELECT f.n)), r IN (0.1, 3, (SELECT f.n)), r IN (0.1, (SELECT (SELECT f.n))), r IN (0.1, (SELECT f.n + x FROM (VALUES (0)) v(x))) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+0.1 | 0.1 | f | t | t | f | f
+0.1 | 5 | f | t | t | f | f
+7 | 7 | t | f | t | t | t
+
+query
+SELECT r, n, r IN (0.1, (SELECT 5.0)), r NOT IN (0.1, (SELECT 5.0)), r IN (5, (SELECT 0.1)), r IN (0.1, (SELECT max(n) FROM fsub)) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f | t | t
+0.1 | 5 | t | f | t | t
+7 | 7 | f | t | f | t
+
+query
+SELECT r, n, (SELECT f.r IN (0.1, (SELECT f.n))), (SELECT f.r IN (0.1, (SELECT f.n + x)) FROM (VALUES (0)) v(x)) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f
+0.1 | 5 | t | f
+7 | 7 | t | t
+
+# An aggregate of the query inside a subquery reads its columns; a window's definition is not in the call
+query
+SELECT r, r IN (0.1, (SELECT max(f.n))), r IN (0.1, (SELECT max(x) FROM (VALUES (5.0)) v(x))) FROM fsub f GROUP BY r ORDER BY r
+----
+r:float4 | ?column?:bool | ?column?:bool
+0.1 | f | t
+7 | t | f
+
+query
+SELECT r, n, r IN (0.1, row_number() OVER (ORDER BY f.n)), r IN (0.1, max(f.n) OVER ()) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f
+0.1 | 5 | t | f
+7 | 7 | f | t
+
+query
+SELECT r, n FROM fsub f WHERE r IN (0.1, (SELECT f.n)) ORDER BY r, n
+----
+r:float4 | n:numeric
+7 | 7
+
+query
+UPDATE fsub SET n = n + 1 WHERE r IN (0.1, (SELECT fsub.n)) RETURNING r, n
+----
+r:float4 | n:numeric
+7 | 8
+
+query
+DELETE FROM fsub WHERE r NOT IN (0.1, (SELECT fsub.n)) RETURNING r, n
+----
+r:float4 | n:numeric
+0.1 | 5
+0.1 | 0.1
+7 | 8

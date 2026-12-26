@@ -523,6 +523,10 @@ fn referential_actions_from(
             if gone.is_empty() {
                 continue;
             }
+            // The action is an UPDATE or DELETE of the referencing table (`ri_PerformCheck`).
+            if !matches!(action, FkAction::NoAction | FkAction::Restrict) {
+                txn.locker().lock(child.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+            }
             // The rows that reference a gone key now: also ones committed after this statement
             // started, which held it up at the parent row until then.
             let referencing = |txn: &Txn| -> Vec<(RowId, Row)> {

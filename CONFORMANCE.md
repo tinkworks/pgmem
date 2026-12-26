@@ -7,20 +7,20 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **10420 / 10420 records (100.0%)**.
+pgmem passes **10567 / 10567 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
 | ddl | 3061 | 3061 | 100.0% |
-| dml | 595 | 595 | 100.0% |
-| functions | 1062 | 1062 | 100.0% |
+| dml | 580 | 580 | 100.0% |
+| functions | 1206 | 1206 | 100.0% |
 | queries | 1101 | 1101 | 100.0% |
 | session | 1885 | 1885 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
-| types | 984 | 984 | 100.0% |
+| types | 1002 | 1002 | 100.0% |
 
 ## By file
 
@@ -106,7 +106,6 @@ pgmem passes **10420 / 10420 records (100.0%)**.
 | ddl/views.slt | 33 | 33 | 100.0% |
 | dml/delete.slt | 32 | 32 | 100.0% |
 | dml/insert.slt | 45 | 45 | 100.0% |
-| dml/insert_select_untyped.slt | 15 | 15 | 100.0% |
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
 | dml/merge.slt | 92 | 92 | 100.0% |
 | dml/merge_views.slt | 78 | 78 | 100.0% |
@@ -132,10 +131,11 @@ pgmem passes **10420 / 10420 records (100.0%)**.
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
 | functions/regex.slt | 34 | 34 | 100.0% |
 | functions/security_definer.slt | 46 | 46 | 100.0% |
-| functions/sql_body_checks.slt | 36 | 36 | 100.0% |
-| functions/sql_body_composite.slt | 29 | 29 | 100.0% |
-| functions/sql_body_row_fields.slt | 35 | 35 | 100.0% |
-| functions/sql_body_view_writes.slt | 87 | 87 | 100.0% |
+| functions/sql_standard_bodies.slt | 122 | 122 | 100.0% |
+| functions/sql_standard_bodies_collation.slt | 30 | 30 | 100.0% |
+| functions/sql_standard_bodies_moved.slt | 51 | 51 | 100.0% |
+| functions/sql_standard_bodies_partitions.slt | 31 | 31 | 100.0% |
+| functions/sql_standard_bodies_views.slt | 97 | 97 | 100.0% |
 | functions/string.slt | 68 | 68 | 100.0% |
 | functions/text_search.slt | 41 | 41 | 100.0% |
 | queries/aggregate_misuse.slt | 26 | 26 | 100.0% |
@@ -203,7 +203,7 @@ pgmem passes **10420 / 10420 records (100.0%)**.
 | types/domain_defaults.slt | 27 | 27 | 100.0% |
 | types/enum_uncommitted.slt | 63 | 63 | 100.0% |
 | types/enums_domains.slt | 58 | 58 | 100.0% |
-| types/float.slt | 24 | 24 | 100.0% |
+| types/float.slt | 42 | 42 | 100.0% |
 | types/integers.slt | 36 | 36 | 100.0% |
 | types/json.slt | 34 | 34 | 100.0% |
 | types/numeric.slt | 27 | 27 | 100.0% |

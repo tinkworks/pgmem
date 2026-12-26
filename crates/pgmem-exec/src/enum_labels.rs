@@ -10,11 +10,11 @@
 //! A view's `reg*` constants are found the same way when it is created ([`store_reg_constants`]).
 
 use crate::bind::dml::physical_scope;
-use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use crate::bind::{self, Binder, Clause, Ctx, Level, Purpose, Scope};
 use crate::plan::{self, Rel};
 use crate::policy_refs::RuleBody;
 use pgmem_catalog::{Catalog, ConstraintKind, FIRST_USER_OID, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
-use pgmem_ir::{Expr, Leaf, Query};
+use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context::{self, with_search_path};
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, text};
@@ -90,24 +90,30 @@ impl Stored for Query {
     }
 }
 
+impl Stored for Statement {
+    fn strings(&mut self, f: Visit) {
+        self.walk_leaves_mut(&mut |leaf| {
+            if let Leaf::String(s) = leaf {
+                f(s);
+            }
+        });
+    }
+}
+
 impl Stored for RuleBody {
     fn strings(&mut self, f: Visit) {
         self.condition.iter_mut().for_each(|e| e.strings(f));
-        for action in &mut self.actions {
-            action.walk_leaves_mut(&mut |leaf| {
-                if let Leaf::String(s) = leaf {
-                    f(s);
-                }
-            });
-        }
+        self.actions.iter_mut().for_each(|a| a.strings(f));
     }
 }
 
 /// Replaces the string constants of `stored` that are `wanted` with what `new_text` makes of
-/// them and the types the binder reads them as; `bind` binds `stored` where it is used.
+/// them and the types the binder reads them as; `bind` binds `stored`, whose parameters have the
+/// types `params`, where it is used.
 fn rewrite_constants<S: Stored>(
     catalog: &Catalog,
     stored: &mut S,
+    params: &[Type],
     wanted: impl Fn(&str) -> bool,
     bind: impl Fn(&Binder, &S) -> SqlResult<()>,
     mut new_text: impl FnMut(&str, &[&Type]) -> Option<String>,
@@ -135,7 +141,7 @@ fn rewrite_constants<S: Stored>(
                 types.originals.insert(stand_in.clone(), (id, std::mem::replace(s, stand_in)));
             }
         });
-        let mut b = Binder::new(catalog, &[]);
+        let mut b = Binder::new(catalog, params);
         b.constant_types = Some(types);
         if b.quietly(|| b.deferring_conversions(|| bind(&b, &numbered))).is_err() {
             continue;
@@ -160,21 +166,32 @@ fn rewrite_constants<S: Stored>(
 /// keeps meaning the same objects when the search path changes or they are renamed.
 pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult<Vec<Oid>> {
     let top = Level::new(Scope::default());
-    store_constants(catalog, q, |b, q| b.bind_query(q, &Ctx::new(&top)).map(|_| ()))
+    store_constants(catalog, q, &[], |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ()))
+}
+
+/// [`store_reg_constants`] for a statement of a function body with these parameters.
+pub(crate) fn store_body_constants(catalog: &Catalog, s: &mut Statement, params: &[Type]) -> SqlResult<()> {
+    store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s, Purpose::Read)).map(drop)
 }
 
 /// [`store_reg_constants`] for a rule on `table`.
 pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) -> SqlResult<Vec<Oid>> {
-    store_constants(catalog, body, |b, body| crate::rules::bind_body(b, table, body))
+    store_constants(catalog, body, &[], |b: &Binder, body: &RuleBody| crate::rules::bind_body(b, table, body))
 }
 
-fn store_constants<S: Stored>(catalog: &Catalog, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) -> SqlResult<Vec<Oid>> {
+fn store_constants<S: Stored>(
+    catalog: &Catalog,
+    stored: &mut S,
+    params: &[Type],
+    bind: impl Fn(&Binder, &S) -> SqlResult<()>,
+) -> SqlResult<Vec<Oid>> {
     let user = context::search_path().user;
     let mut constants: Vec<Oid> = Vec::new();
     let mut refused = false;
     rewrite_constants(
         catalog,
         stored,
+        params,
         |s| crate::reg::names_object(s, catalog, &user),
         bind,
         |s, types| {
@@ -214,7 +231,7 @@ impl Rename<'_> {
     /// used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let new_text = |s: &str, types: &[&Type]| types.iter().find_map(|ty| self.renamed_text(s, ty));
-        rewrite_constants(self.catalog, stored, |s| s.contains(self.from), bind, new_text);
+        rewrite_constants(self.catalog, stored, &[], |s| s.contains(self.from), bind, new_text);
     }
 
     /// The text of constant `s` of type `ty` after the rename, when that changes it.

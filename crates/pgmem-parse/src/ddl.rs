@@ -456,7 +456,7 @@ fn trigger_toggle(name: &sq::Ident, mode: char) -> SqlResult<AlterTableAction> {
     if all && matches!(mode, 'R' | 'A') {
         return Err(SqlError::syntax(format!("syntax error at or near \"{}\"", name.value)));
     }
-    Ok(AlterTableAction::EnableTrigger { name: (!all).then_some(n), mode })
+    Ok(AlterTableAction::EnableTrigger { internal: all && n == "all", name: (!all).then_some(n), mode })
 }
 
 /// `ENABLE / DISABLE RULE name`: a rule name is a `ColId`, so not a bare `ALL` or `USER`.

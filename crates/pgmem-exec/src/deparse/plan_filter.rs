@@ -65,6 +65,7 @@ impl Quals {
             root: None,
             function_items: OnceCell::new(),
             param_types: params.types.to_vec(),
+            arguments: None,
             keep_unknown: None,
         };
         let planner = Planner { catalog, values: params.values };
