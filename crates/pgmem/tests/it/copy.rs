@@ -238,6 +238,176 @@ fn copy_from_error_context() {
     assert_eq!(copy_context(&e), None);
 }
 
+/// The COPY part of an error's context: PostgreSQL has the lines of a PL/pgSQL function before it.
+fn copy_part(e: &postgres::Error) -> Option<&str> {
+    let context = copy_context(e)?;
+    if context.starts_with("COPY ") { Some(context) } else { context.find("\nCOPY ").map(|i| &context[i + 1..]) }
+}
+
+/// Runs each COPY, which must fail with the SQLSTATE and the COPY context given.
+fn check_contexts(c: &mut postgres::Client, cases: &[(&str, &str, &str, Option<&str>)]) {
+    for (sql, data, code, context) in cases {
+        let e = expect_code(copy_in(c, sql, data), code);
+        assert_eq!(copy_part(&e), *context, "{sql} {data:?}");
+    }
+}
+
+#[test]
+fn insert_error_context() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN pos AS int CHECK (VALUE > 0);
+         CREATE DOMAIN filled AS int NOT NULL;
+         CREATE TABLE t (a int PRIMARY KEY, b text NOT NULL, c int CHECK (c > 0), v varchar(3), d pos, n numeric(3,1),
+             g int GENERATED ALWAYS AS (10 / c) STORED);
+         CREATE TABLE f (a int, d filled);
+         CREATE TABLE zero (a int, z int DEFAULT 1 / (random() * 0)::int);
+         CREATE TABLE fk (a int REFERENCES t);
+         CREATE TABLE late (a int UNIQUE DEFERRABLE);
+         CREATE TABLE ex (a int, EXCLUDE USING btree (a WITH =))",
+    )
+    .expect("setup");
+    let long = format!("1\t{}\t-1\n", "x".repeat(120));
+    let clipped = format!("COPY t, line 1: \"1\t{}...\"", "x".repeat(98));
+    check_contexts(
+        &mut c,
+        &[
+            // The line as it was sent: escapes and quotes stay.
+            ("COPY t (a, b, c) FROM STDIN", "1\tx\t1\n2\ty\\tz\t-1\n", "23514", Some("COPY t, line 2: \"2\ty\\tz\t-1\"")),
+            ("COPY t (a, b, c) FROM STDIN", "1\tx\t1\r\n2\t\\N\t1\r\n", "23502", Some("COPY t, line 2: \"2\t\\N\t1\"")),
+            ("COPY t (a, b, c) FROM STDIN", &long, "23514", Some(&clipped)),
+            (
+                "COPY t (a, b, c) FROM STDIN (FORMAT csv, HEADER)",
+                "a,b,c\n1,\"x\n\"\"q\"\"\",1\n2,,1\n",
+                "23502",
+                Some("COPY t, line 4: \"2,,1\""),
+            ),
+            (
+                "COPY t (a, b, c) FROM STDIN (FORMAT csv)",
+                "1,\"x\n\"\"q\"\"\",-1\n",
+                "23514",
+                Some("COPY t, line 1: \"1,\"x\n\"\"q\"\"\",-1\""),
+            ),
+            // Lines WHERE leaves out count.
+            ("COPY t (a, b, c) FROM STDIN WHERE a > 1", "1\tx\t-1\n2\ty\t-1\n", "23514", Some("COPY t, line 2: \"2\ty\t-1\"")),
+            ("COPY t (a, b, c) FROM STDIN", "1\tx\t0\n", "22012", Some("COPY t, line 1: \"1\tx\t0\"")),
+            ("COPY zero (a) FROM STDIN", "1\n", "22012", Some("COPY zero, line 1: \"1\"")),
+            ("COPY zero FROM STDIN (DEFAULT '?')", "1\t?\n", "22012", Some("COPY zero, line 1, column z: \"?\"")),
+            // Batches go into the indexes after their lines were read.
+            ("COPY t (a, b, c) FROM STDIN", "1\tx\t1\n2\ty\t1\n1\tz\t1\n", "23505", Some("COPY t, line 3")),
+            ("COPY ex FROM STDIN", "9\n9\n", "23P01", Some("COPY ex, line 2")),
+            // Values are converted to the column's type as they are read.
+            ("COPY t (a, b, v) FROM STDIN", "1\tx\tabc\n2\tx\tab\\tcd\n", "22001", Some("COPY t, line 2, column v: \"ab\tcd\"")),
+            ("COPY t (b, d, a) FROM STDIN (FORMAT csv)", "x,\"-1\",1\n", "23514", Some("COPY t, line 1, column d: \"-1\"")),
+            ("COPY t (a, b, n) FROM STDIN", "1\tx\t12345\n", "22003", Some("COPY t, line 1, column n: \"12345\"")),
+            ("COPY f FROM STDIN", "1\t\\N\n", "23502", Some("COPY f, line 1, column d: null input")),
+            // After the last row.
+            ("COPY fk FROM STDIN", "9\n", "23503", None),
+            ("COPY late FROM STDIN", "9\n9\n", "23505", None),
+        ],
+    );
+    // Binary input has no text to show.
+    let binary = |rows: &[[i32; 2]]| {
+        let mut out = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+        for row in rows {
+            out.extend(2i16.to_be_bytes());
+            row.iter().for_each(|v| out.extend([4i32.to_be_bytes(), v.to_be_bytes()].concat()));
+        }
+        out.extend((-1i16).to_be_bytes());
+        out
+    };
+    c.batch_execute("CREATE TABLE b (a int UNIQUE, c int CHECK (c > 0)); CREATE TABLE bd (a int, d pos)").expect("setup");
+    for (table, rows, code, context) in [
+        ("b", [[1, 1], [2, -1]], "23514", "COPY b, line 2"),
+        ("b", [[1, 1], [1, 1]], "23505", "COPY b, line 2"),
+        ("bd", [[1, 1], [2, -1]], "23514", "COPY bd, line 2, column d"),
+    ] {
+        let e = expect_code(copy_in_bytes(&mut c, &format!("COPY {table} FROM STDIN (FORMAT binary)"), &binary(&rows)), code);
+        assert_eq!(copy_context(&e), Some(context));
+    }
+    // An INSERT has none, also after a COPY failed.
+    let e = expect_code(c.batch_execute("INSERT INTO b VALUES (1, -1)"), "23514");
+    assert_eq!(copy_context(&e), None);
+}
+
+/// PostgreSQL stores the rows one by one, each while its line is at hand, when a trigger or a
+/// volatile function could look at the rows before.
+#[test]
+fn insert_error_context_row_by_row() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE v (a int UNIQUE, r float DEFAULT random(), s serial);
+         CREATE TABLE inner_t (x int CHECK (x < 5));
+         CREATE TABLE trg (a int UNIQUE, b text);
+         CREATE FUNCTION check_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF NEW.b = 'raise' THEN RAISE EXCEPTION 'no'; END IF;
+             IF NEW.b = 'nested' THEN INSERT INTO inner_t VALUES (1), (9); END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER x BEFORE INSERT ON trg FOR EACH ROW EXECUTE FUNCTION check_row()",
+    )
+    .expect("setup");
+    check_contexts(
+        &mut c,
+        &[
+            ("COPY v (a) FROM STDIN", "1\n1\n", "23505", Some("COPY v, line 2: \"1\"")),
+            // The volatile default is not used; nextval does not count.
+            ("COPY v (a, r) FROM STDIN", "1\t1\n1\t1\n", "23505", Some("COPY v, line 2")),
+            ("COPY v (a, r) FROM STDIN (DEFAULT '?')", "1\t1\n1\t1\n", "23505", Some("COPY v, line 2: \"1\t1\"")),
+            ("COPY v (a, r) FROM STDIN WHERE random() >= 0", "1\t1\n1\t1\n", "23505", Some("COPY v, line 2: \"1\t1\"")),
+            ("COPY trg FROM STDIN", "1\tok\n1\tok\n", "23505", Some("COPY trg, line 2: \"1\tok\"")),
+            ("COPY trg FROM STDIN", "1\tok\n2\traise\n", "P0001", Some("COPY trg, line 2: \"2\traise\"")),
+            ("COPY trg FROM STDIN", "1\tok\n2\tok\n3\tnested\n", "23514", Some("COPY trg, line 3: \"3\tnested\"")),
+        ],
+    );
+    // A disabled trigger still keeps PostgreSQL from batching.
+    c.batch_execute("ALTER TABLE trg DISABLE TRIGGER x").expect("disable");
+    check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n1\tok\n", "23505", Some("COPY trg, line 2: \"1\tok\""))]);
+    // AFTER triggers and statement triggers run outside the rows.
+    for trigger in ["AFTER INSERT ON trg FOR EACH ROW", "BEFORE INSERT ON trg FOR EACH STATEMENT"] {
+        c.batch_execute(&format!(
+            "DROP TRIGGER x ON trg;
+             CREATE OR REPLACE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+             CREATE TRIGGER x {trigger} EXECUTE FUNCTION fail()"
+        ))
+        .expect("trigger");
+        check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n2\tok\n", "P0001", None)]);
+    }
+}
+
+#[test]
+fn insert_error_context_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int, b int, CHECK (a <> 5), UNIQUE (a, b)) PARTITION BY LIST (b);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+    )
+    .expect("setup");
+    check_contexts(
+        &mut c,
+        &[
+            ("COPY p FROM STDIN", "1\t1\n1\t3\n", "23514", Some("COPY p, line 2: \"1\t3\"")),
+            ("COPY p FROM STDIN", "1\t1\n1\t2\n5\t1\n", "23514", Some("COPY p, line 3: \"5\t1\"")),
+            ("COPY p FROM STDIN", "1\t1\n1\t2\n1\t1\n", "23505", Some("COPY p, line 3")),
+            ("COPY p1 FROM STDIN", "1\t1\n1\t2\n", "23514", Some("COPY p1, line 2: \"1\t2\"")),
+        ],
+    );
+    // Only the partition with a trigger stores its rows one by one.
+    c.batch_execute(
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+         CREATE TRIGGER x BEFORE INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION keep()",
+    )
+    .expect("trigger");
+    check_contexts(
+        &mut c,
+        &[
+            ("COPY p FROM STDIN", "1\t1\n1\t2\n1\t1\n", "23505", Some("COPY p, line 3: \"1\t1\"")),
+            ("COPY p FROM STDIN", "1\t2\n1\t1\n1\t2\n", "23505", Some("COPY p, line 3")),
+        ],
+    );
+}
+
 #[test]
 fn simple_query_protocol() {
     let (db, mut c) = setup();

@@ -51,6 +51,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `-'1'`, `~'1'` and `-NULL` fail with `42725` (`operator is not unique`), and `+'1'` is a `double precision`, as in PostgreSQL.
 - An invalid length or precision, such as `varchar(0)`, `numeric(1001)` or `varchar(10485761)`, fails with `22023`, and a modifier on a type without one (`int4(5)`) with `42601`. Several were accepted or had the wrong code.
 - A `DEFAULT` that calls `nextval` on a sequence that does not exist is refused when it is defined.
+- Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):

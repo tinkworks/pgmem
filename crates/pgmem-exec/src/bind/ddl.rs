@@ -2019,12 +2019,23 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
 
 /// Whether a default calls a volatile function (`contain_volatile_functions`).
 pub(crate) fn expr_is_volatile(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |_| true)
+}
+
+/// Whether it calls a volatile function other than `nextval`
+/// (`contain_volatile_functions_not_nextval`).
+pub(crate) fn expr_is_volatile_not_nextval(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |name| name != "nextval")
+}
+
+fn calls_volatile(catalog: &Catalog, e: &ir::Expr, counts: impl Fn(&str) -> bool) -> bool {
     let mut volatile = false;
     e.walk(&mut |e| {
         if let ir::Expr::Function(f) = e {
             let name = f.name.base();
-            volatile |= crate::catalog_views::builtin_function_volatile(name)
-                || catalog.functions().any(|def| def.name == name && def.volatility == 'v');
+            volatile |= counts(name)
+                && (crate::catalog_views::builtin_function_volatile(name)
+                    || catalog.functions().any(|def| def.name == name && def.volatility == 'v'));
         }
     });
     volatile
