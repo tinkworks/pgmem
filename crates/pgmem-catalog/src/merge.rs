@@ -21,15 +21,20 @@
 //!   inheritance child, a view), except for added enum labels and, outside of inheritance, indexes;
 //! - a merge in which a name is no longer unique in its namespace.
 //!
-//! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot, so nothing
-//! tells whether something they read changed. Theirs is then merged (`strict`) only when it cannot
-//! have: every commit since the base only added **objects that refer to nothing outside
-//! themselves** ([`Catalog::only_adds_closed_objects`]), and everything else is `40001`. Failing
-//! too often costs a test a retry; committing a catalog or rows no serial order could produce is
-//! worse.
+//! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
+//! what their statements read can be long out of date. They commit as if they had run before theirs
+//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
+//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added indexes
+//! aside), or a type that a type, column or function they refer to is made of, they did not both attach
+//! something to one parent, neither changed the triggers of a table the other attached a partition to,
+//! the owner of an object the other granted something on, or default privileges for objects like one
+//! the other created (unless it only added some), neither took a child or partition from a table that
+//! the other changed or refers to with a foreign key, and they did not both change role members or the
+//! grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing
+//! a catalog or rows no serial order could produce is worse.
 //!
-//! What theirs may have added in the strict case, and nothing else (every other field must be equal
-//! to the base):
+//! Independent of all but changed default privileges is a theirs that only added objects that refer to
+//! nothing outside themselves, and nothing else (every other field must be equal to the base):
 //!
 //! - tables, with their indexes and constraints, in an existing schema or the session's own
 //!   `pg_temp_N` schema (which may be new), and their array type names and owners;
@@ -570,6 +575,290 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     owners_ok && array_names_ok && grants_ok
 }
 
+/// What a side changed that the other's changes may have been made for as it was.
+#[derive(Default)]
+struct Touched {
+    /// Relations and types, with the row types of relations.
+    oids: BTreeSet<Oid>,
+    names: BTreeSet<String>,
+    relations: BTreeSet<QualName>,
+    /// Objects a grant or an owner may be out of date for: relations whose columns changed (a grant
+    /// on a column names it), and all with another owner (a first grant writes down the owner's).
+    acl: BTreeSet<Oid>,
+    /// Schemas with another owner.
+    schemas: BTreeSet<String>,
+    /// Tables whose triggers changed: new partitions get copies.
+    triggers: BTreeSet<Oid>,
+    /// Partitions that were detached or got another bound.
+    detached: BTreeSet<Oid>,
+    /// The partitioned tables above them: rows a new foreign key refers to may be gone.
+    shrunk: BTreeSet<QualName>,
+}
+
+impl Touched {
+    fn between(base: &Catalog, side: &Catalog) -> Touched {
+        let mut out = Touched::default();
+        // Types and row types whose values or fields are others now.
+        let mut types = BTreeSet::new();
+        for (b, now) in replaced(&base.tables, &side.tables) {
+            let adds_indexes = |n: &TableDef| only_indexes_differ(b, n) && b.indexes.iter().all(|i| n.indexes.contains(i));
+            if now.is_some_and(|n| adds_indexes(n)) {
+                continue;
+            }
+            out.relation(b.oid, b.qualified());
+            if now.is_none_or(|n| n.columns != b.columns) {
+                out.acl.insert(b.oid);
+                types.insert(super::rowtype_oid(b.oid));
+            }
+        }
+        for (b, _) in replaced(&base.views, &side.views) {
+            types.insert(super::rowtype_oid(b.oid));
+            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+            out.acl.insert(b.oid);
+        }
+        for (b, _) in replaced(&base.sequences, &side.sequences) {
+            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+        }
+        for (b, now) in replaced(&base.types, &side.types) {
+            out.oids.insert(b.oid);
+            out.names.insert(b.name.clone());
+            // What uses an enum through something else does not notice a new label.
+            if now.is_none_or(|n| n.oid != b.oid || !same_or_grown(&b.kind, &n.kind)) {
+                types.insert(b.oid);
+            }
+        }
+        out.built_over(base, types);
+        // Its new members move and go along with an extension.
+        for (b, _) in replaced(&base.extensions, &side.extensions) {
+            out.oids.insert(b.oid);
+            out.names.insert(b.name.clone());
+        }
+        out.owners(base, side);
+        let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
+        out.triggers.extend(triggers.map(|(_, t)| t.table));
+        out.detached.extend(changed(&side.partition_bounds, &base.partition_bounds).map(|(oid, _)| *oid));
+        let above = out.detached.iter().flat_map(|oid| base.partition_ancestors(*oid));
+        out.shrunk = above.filter_map(|oid| base.table_by_oid(oid)).map(|t| t.qualified()).collect();
+        out
+    }
+
+    /// Counts what the base builds over `types`, directly or not, as changed too: other types, relations
+    /// with such a column and functions with such an argument or result. Who uses one of these need not
+    /// mention the type itself.
+    fn built_over(&mut self, base: &Catalog, mut types: BTreeSet<Oid>) {
+        if types.is_empty() {
+            return;
+        }
+        enum User {
+            Type(Oid, String),
+            Relation(Oid, QualName),
+            Function(Oid, String),
+        }
+        let defs = base.types.values().map(|t| (format!("{:?}", t.kind), User::Type(t.oid, t.name.clone())));
+        let tables = base.tables.values().map(|t| {
+            let columns: Vec<_> = t.live_columns().map(|(_, c)| &c.ty).collect();
+            (format!("{columns:?}"), User::Relation(t.oid, t.qualified()))
+        });
+        let views = base.views.values().map(|v| {
+            let name = QualName::new(&v.schema, &v.name);
+            (format!("{:?}", v.column_types), User::Relation(v.oid, name))
+        });
+        let functions = base.functions.values().map(|f| {
+            let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
+            (format!("{args:?} {:?}", f.ret), User::Function(f.oid, f.name.clone()))
+        });
+        let mut rest: Vec<(String, User)> = defs.chain(tables).chain(views).chain(functions).collect();
+        while !types.is_empty() {
+            let (users, others): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|(shown, _)| types.iter().any(|o| mentions(shown, &o.to_string())));
+            rest = others;
+            types.clear();
+            for (_, user) in users {
+                match user {
+                    User::Type(oid, name) => {
+                        types.insert(oid);
+                        self.oids.insert(oid);
+                        self.names.insert(name);
+                    }
+                    User::Relation(oid, name) => {
+                        types.insert(super::rowtype_oid(oid));
+                        self.relation(oid, name);
+                    }
+                    User::Function(oid, name) => {
+                        self.oids.insert(oid);
+                        self.names.insert(name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Existing objects with another owner. A relation counts as changed itself: its owner is that of
+    /// the sequences its new columns own.
+    fn owners(&mut self, base: &Catalog, side: &Catalog) {
+        let owned = changed(&base.owners, &side.owners).chain(changed(&side.owners, &base.owners));
+        for oid in owned.map(|(oid, _)| *oid).collect::<BTreeSet<_>>() {
+            self.acl.insert(oid);
+            if let Some(r) = base.relation_by_oid(oid) {
+                self.relation(oid, QualName::new(r.schema(), r.name()));
+            }
+        }
+        for (b, now) in replaced(&base.schemas, &side.schemas) {
+            if now.is_none_or(|n| n.owner != b.owner) {
+                self.schemas.insert(b.name.clone());
+            }
+        }
+    }
+
+    fn relation(&mut self, oid: Oid, name: QualName) {
+        self.oids.extend([oid, super::rowtype_oid(oid)]);
+        self.names.insert(name.name.clone());
+        self.relations.insert(name);
+    }
+
+    fn used_by(&self, refs: &Refs) -> bool {
+        let shown = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
+        !self.relations.is_disjoint(&refs.relations)
+            || !self.oids.is_disjoint(&refs.rule_uses)
+            || !self.oids.is_disjoint(&refs.attached)
+            || !self.detached.is_disjoint(&refs.attached)
+            || !self.shrunk.is_disjoint(&refs.relations)
+            || !self.oids.is_disjoint(&refs.left)
+            || !self.triggers.is_disjoint(&refs.left)
+            || shown(&refs.text, &self.oids)
+            || shown(&refs.parents, &self.oids)
+            || shown(&refs.parents, &self.triggers)
+            || shown(&refs.acl, &self.acl)
+            || self.schemas.iter().any(|n| mentions(&refs.acl, n))
+            || self.names.iter().any(|n| mentions(&refs.text, n))
+    }
+}
+
+/// Whether ours, made on the catalog `base`, can commit as if it had run before theirs (`cur`): no
+/// side changed what the other's changes were made for. What [`Gone::breaks`] and the merge itself
+/// refuse is not repeated here.
+fn independent(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
+    let (our_refs, their_refs) = (Refs::between(base, ours), Refs::between(base, cur));
+    // Two partitions, say, whose bounds overlap, or two indexes that make their parent valid.
+    let one_parent = !our_refs.parents.is_empty()
+        && !their_refs.parents.is_empty()
+        && base.tables.values().flat_map(|t| t.indexes.iter().map(|i| i.oid).chain([t.oid])).any(|oid| {
+            let oid = oid.to_string();
+            mentions(&our_refs.parents, &oid) && mentions(&their_refs.parents, &oid)
+        });
+    // Two grants can make a circle.
+    let both_members = base.members != ours.members && base.members != cur.members;
+    // The first change of an object's grants writes down its owner's, which the other may have revoked.
+    let granted = |side: &Catalog| -> Vec<GrantObject> {
+        let changes = not_in(&side.grants, &base.grants).into_iter().chain(not_in(&base.grants, &side.grants));
+        // Revoking a privilege on a table revokes it on the columns.
+        let whole = |o: &GrantObject| if let GrantObject::Column(t, _) = o { GrantObject::Relation(*t) } else { o.clone() };
+        changes.map(|g| whole(&g.object)).collect()
+    };
+    let theirs = granted(cur);
+    let both_grants = granted(ours).iter().any(|o| theirs.contains(o));
+    // Nothing records which cast an expression uses.
+    let lost_cast = |side: &Catalog| replaced(&base.casts, &side.casts).next().is_some();
+    !one_parent
+        && !both_members
+        && !both_grants
+        && !lost_cast(ours)
+        && !lost_cast(cur)
+        && !Touched::between(base, cur).used_by(&our_refs)
+        && !Touched::between(base, ours).used_by(&their_refs)
+}
+
+/// The new objects of `side` that default privileges apply to: their kind (as in
+/// [`super::DefaultPrivilege`]) and schema.
+fn created<'a>(base: &'a Catalog, side: &'a Catalog) -> BTreeSet<(char, Option<&'a str>)> {
+    // By OID: a renamed or moved object is not new.
+    let mut out = BTreeSet::new();
+    let before: BTreeSet<Oid> = base.tables.values().map(|t| t.oid).chain(base.views.values().map(|v| v.oid)).collect();
+    let relations = changed(&base.tables, &side.tables).map(|(_, t)| (t.oid, t.schema.as_str()));
+    let relations = relations.chain(changed(&base.views, &side.views).map(|(_, v)| (v.oid, v.schema.as_str())));
+    out.extend(relations.filter(|(oid, _)| !before.contains(oid)).map(|(_, s)| ('r', Some(s))));
+    let before: BTreeSet<Oid> = base.sequences.values().map(|s| s.oid).collect();
+    let sequences = changed(&base.sequences, &side.sequences).filter(|(_, s)| !before.contains(&s.oid));
+    out.extend(sequences.map(|(_, s)| ('S', Some(s.schema.as_str()))));
+    let before: BTreeSet<Oid> = base.functions.values().map(|f| f.oid).collect();
+    let functions = changed(&base.functions, &side.functions).filter(|(_, f)| !before.contains(&f.oid));
+    out.extend(functions.map(|(_, f)| ('f', Some(f.schema.as_str()))));
+    let before: BTreeSet<Oid> = base.types.values().map(|t| t.oid).collect();
+    let types = changed(&base.types, &side.types).filter(|(_, t)| !before.contains(&t.oid));
+    out.extend(types.map(|(_, t)| ('T', Some(t.schema.as_str()))));
+    // No entry of a schema applies to schemas.
+    out.extend(side.schemas.keys().any(|k| !base.schemas.contains_key(k)).then_some(('n', None)));
+    out
+}
+
+/// The default privileges `side` changed: kind and schema, what it took away and what it added.
+struct DefaultChange<'a> {
+    kind: char,
+    schema: Option<&'a str>,
+    lost: bool,
+    /// Who got a privilege.
+    gained: Vec<String>,
+}
+
+impl DefaultChange<'_> {
+    fn applies(&self, created: &BTreeSet<(char, Option<&str>)>) -> bool {
+        created.iter().any(|(kind, schema)| *kind == self.kind && (self.schema.is_none() || self.schema == *schema))
+    }
+}
+
+/// Whether `items` give `grantee` the privilege `p`, with the grant option if `grantable`.
+fn gives(items: &[super::DefaultItem], grantee: &str, p: char, grantable: bool) -> bool {
+    items.iter().any(|i| i.grantee == grantee && if grantable { &i.grantable } else { &i.privileges }.contains(&p))
+}
+
+/// The grantees of `items` with something that `other` does not give them.
+fn more(items: &[super::DefaultItem], other: &[super::DefaultItem]) -> Vec<String> {
+    let missing = |i: &super::DefaultItem| {
+        i.privileges.iter().any(|p| !gives(other, &i.grantee, *p, false)) || i.grantable.iter().any(|p| !gives(other, &i.grantee, *p, true))
+    };
+    items.iter().filter(|i| missing(i)).map(|i| i.grantee.clone()).collect()
+}
+
+fn default_changes<'a>(base: &'a Catalog, side: &'a Catalog) -> Vec<DefaultChange<'a>> {
+    // A missing entry stands for the hard-wired privileges.
+    let items = |c: &Catalog, d: &super::DefaultPrivilege| {
+        let entry = c.default_privilege(&d.role, d.schema.as_deref(), d.kind).cloned();
+        entry.unwrap_or_else(|| super::DefaultPrivilege::new(&d.role, d.schema.as_deref(), d.kind)).items
+    };
+    let new = not_in(&side.default_privileges, &base.default_privileges);
+    let gone = not_in(&base.default_privileges, &side.default_privileges);
+    let change = |d: &'a super::DefaultPrivilege| {
+        let (before, now) = (items(base, d), items(side, d));
+        DefaultChange { kind: d.kind, schema: d.schema.as_deref(), lost: !more(&before, &now).is_empty(), gained: more(&now, &before) }
+    };
+    new.into_iter().chain(gone).map(change).collect()
+}
+
+/// Whether default privileges that one side changed apply to an object the other created, which has
+/// those of the base, and no serial order gives that. Any role's entry counts: the object may have had
+/// another owner when it was created.
+///
+/// - Privileges taken away: `DROP OWNED` also revokes them from the objects it sees.
+/// - Privileges added are fine: the object was there first. Not if the side that added them also
+///   granted something on existing objects to the same role (`GRANT ... ON ALL TABLES` misses the new
+///   one), or if each side added some that apply to an object of the other.
+fn stale_defaults(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
+    if base.default_privileges == ours.default_privileges && base.default_privileges == cur.default_privileges {
+        return false;
+    }
+    let applying = |entries: &Catalog, objects: &Catalog| -> (bool, bool) {
+        let created = created(base, objects);
+        let changes = default_changes(base, entries);
+        let mut applying = changes.iter().filter(|c| c.applies(&created)).peekable();
+        let any = applying.peek().is_some();
+        let grants = not_in(&entries.grants, &base.grants);
+        let granted = |to: &str| grants.iter().any(|g| g.grantee == to && base.has_object(&g.object));
+        (any, applying.any(|c| c.lost || c.gained.iter().any(|to| granted(to))))
+    };
+    let ((our_any, our_stale), (their_any, their_stale)) = (applying(ours, cur), applying(cur, ours));
+    our_stale || their_stale || (our_any && their_any)
+}
+
 /// Whether `side` differs from the base in nothing but the owners of databases. Every other field
 /// is compared by [`only_closed_additions`], whose additions all belong to a new schema, table or
 /// sequence.
@@ -635,6 +924,11 @@ struct Refs {
     acl: String,
     /// Inheritance and partitioning.
     parents: String,
+    /// The tables of indexes attached to a parent, and of the indexes above.
+    attached: BTreeSet<Oid>,
+    /// Children and partitions that lost a parent, and those parents: a change of the parent went to
+    /// the child as well. Only [`independent`] asks: locks keep the two apart at READ COMMITTED.
+    left: BTreeSet<Oid>,
     /// Relations referred to by a stored name.
     relations: BTreeSet<QualName>,
     /// Schemas that new objects are in.
@@ -737,11 +1031,7 @@ impl Gone {
         for (b, now) in replaced(&base.types, &side.types) {
             let still = now.filter(|n| n.oid == b.oid).or_else(|| side.types.values().find(|t| t.oid == b.oid));
             g.object(b.oid, &b.name, still.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
-            let grown = |n: &super::TypeDef| match (&b.kind, &n.kind) {
-                (super::TypeDefKind::Enum { labels: old }, super::TypeDefKind::Enum { labels }) => old.iter().all(|l| labels.contains(l)),
-                (old, new) => old == new,
-            };
-            if still.is_some_and(|n| !grown(n)) {
+            if still.is_some_and(|n| !same_or_grown(&b.kind, &n.kind)) {
                 g.changed.insert(b.oid);
             }
         }
@@ -832,12 +1122,8 @@ impl Refs {
         }
         for (_, f) in changed(&base.functions, &side.functions) {
             schemas.insert(f.schema.clone());
-            note!(text, f.args, f.ret, f.extensions, f.aggregate);
             // Postgres records what a SQL-standard body uses, and nothing for a string.
-            let body = f.body.trim_start().to_ascii_uppercase();
-            if body.starts_with("BEGIN ATOMIC") || body.starts_with("RETURN") {
-                note!(text, f.body);
-            }
+            note!(text, f.args, f.ret, f.extensions, f.aggregate, f.sql_body);
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
             note!(text, t.table, t.when, t.function, t.parent);
@@ -874,7 +1160,23 @@ impl Refs {
         for (k, _) in changed(&base.row_security, &side.row_security) {
             note!(text, k);
         }
-        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas, rule_uses }
+        let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
+        Refs { text, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+    }
+
+    fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
+        let partitions = changed(&side.partition_bounds, &base.partition_bounds).flat_map(|(k, v)| [*k, v.parent]);
+        let children = base.inheritance.changed_parents(&side.inheritance).flat_map(|(k, v)| v.iter().chain([k]).copied());
+        partitions.chain(children).collect()
+    }
+
+    fn attached(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
+        let indexes: BTreeSet<Oid> =
+            changed(&base.index_parents, &side.index_parents).flat_map(|(k, _)| side.with_index_parents(*k)).collect();
+        if indexes.is_empty() {
+            return BTreeSet::new();
+        }
+        side.tables.values().filter(|t| t.indexes.iter().any(|i| indexes.contains(&i.oid))).map(|t| t.oid).collect()
     }
 
     fn parents(base: &Catalog, side: &Catalog) -> String {
@@ -882,8 +1184,11 @@ impl Refs {
         for (k, v) in changed(&base.partition_bounds, &side.partition_bounds) {
             note!(parents, k, v.parent);
         }
-        for (k, v) in changed(&base.index_parents, &side.index_parents) {
-            note!(parents, k, v);
+        // An index that becomes valid may make those above it valid.
+        for (k, _) in changed(&base.index_parents, &side.index_parents) {
+            for index in side.with_index_parents(*k) {
+                note!(parents, index);
+            }
         }
         for (k, v) in changed(&base.constraint_parents, &side.constraint_parents) {
             note!(parents, k, v);
@@ -928,16 +1233,25 @@ impl Refs {
 }
 
 impl Catalog {
-    /// Whether everything that changed from `base` to this catalog are added objects that refer to
-    /// nothing outside themselves, and owners of databases (see the module comment): nothing a
-    /// transaction with a snapshot of `base` read has changed.
-    pub fn only_adds_closed_objects(&self, base: &Catalog) -> bool {
-        only_closed_additions(base, self)
+    /// The index `oid` and those it is attached to, directly or not.
+    fn with_index_parents(&self, oid: Oid) -> impl Iterator<Item = Oid> {
+        std::iter::successors(Some(oid), |i| self.index_parent(*i))
+    }
+
+    /// Whether the relation, function, type or schema a grant names exists.
+    fn has_object(&self, object: &GrantObject) -> bool {
+        match object {
+            GrantObject::Relation(o) | GrantObject::Column(o, _) => self.relation_by_oid(*o).is_some(),
+            GrantObject::Function(o) => self.function_by_oid(*o).is_some(),
+            GrantObject::Type(o) => self.type_by_oid(*o).is_some(),
+            GrantObject::Schema(s) => self.schemas.contains_key(s),
+            GrantObject::Database | GrantObject::Parameter(_) => false,
+        }
     }
 
     /// This (the transaction's) catalog's changes since `base`, applied to `cur`, or `None` if the
-    /// two conflict (see the module comment). `strict`: `cur` must have only closed additions, or
-    /// one side only other owners of databases. `is_current` tells whether a name is that of the
+    /// two conflict (see the module comment). `strict`: the two must be [`independent`], or
+    /// one side have changed only owners of databases. `is_current` tells whether a name is that of the
     /// database the catalogs belong to. OIDs come from a counter the catalogs share, so the new
     /// objects of both sides never collide.
     pub fn rebase(&self, base: &Catalog, cur: &Catalog, strict: bool, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
@@ -947,7 +1261,10 @@ impl Catalog {
         if only_database_owners(base, self) {
             return merge_database_owners(base, self, cur, is_current);
         }
-        if strict && !only_closed_additions(base, cur) {
+        if strict && stale_defaults(base, self, cur) {
+            return None;
+        }
+        if strict && !only_closed_additions(base, cur) && !independent(base, self, cur) {
             return None;
         }
         if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
@@ -1100,8 +1417,9 @@ impl Catalog {
 
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
     /// constraints, triggers, rules, row security, the domains and composite types of its columns, its partition bound,
-    /// the partitions beside a default partition, or the foreign keys that refer to it. Rows
-    /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
+    /// the partitions beside a default partition, or the foreign keys that refer to it or to a
+    /// partitioned table above it. Rows written under the old ones cannot be committed. (Indexes
+    /// are checked at COMMIT.)
     pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
         let Some(now) = self.table_by_oid(oid) else { return true };
@@ -1114,11 +1432,13 @@ impl Catalog {
         let triggers = |c: &Catalog| -> Vec<Arc<super::TriggerDef>> { c.triggers.values().filter(|t| t.table == oid).cloned().collect() };
         let rules = |c: &Catalog| -> Vec<Arc<super::RuleDef>> { c.rules.values().filter(|r| r.table == oid).cloned().collect() };
         let referrers = |c: &Catalog, t: &TableDef| -> BTreeSet<Oid> {
-            let name = t.qualified();
+            // A key to a partitioned table refers to the rows of its partitions.
+            let mut names = vec![t.qualified()];
+            names.extend(c.partition_ancestors(t.oid).into_iter().filter_map(|a| c.table_by_oid(a)).map(|t| t.qualified()));
             c.tables
                 .values()
                 .flat_map(|t| &t.constraints)
-                .filter(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == name))
+                .filter(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table)))
                 .map(|c| c.oid)
                 .collect()
         };
@@ -1188,6 +1508,15 @@ impl Catalog {
             ok &= seen.insert(format!("policy {} {}", p.table, p.name));
         }
         ok
+    }
+}
+
+/// Whether a type's definition is the same but for added enum labels.
+fn same_or_grown(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::Enum;
+    match (before, now) {
+        (Enum { labels: had }, Enum { labels }) => had.iter().all(|l| labels.contains(l)),
+        _ => before == now,
     }
 }
 
@@ -1354,7 +1683,7 @@ mod tests {
         let merged = rebase(&ours, &base, &theirs).expect("two indexes");
         let names: Vec<_> = merged.table_q(&QualName::new("public", "t")).expect("t").indexes.iter().map(|i| i.name.clone()).collect();
         assert_eq!(names, ["ix2", "ix1"]);
-        assert!(ours.rebase(&base, &theirs, true, &|_| false).is_none(), "a snapshot's table changed");
+        assert!(ours.rebase(&base, &theirs, true, &|_| false).is_some(), "neither index is made for the other's table as it was");
         let renamed = changed(&base, |c| {
             let old = QualName::new("public", "t");
             let mut t = (**c.table_q(&old).expect("t")).clone();
@@ -1362,6 +1691,34 @@ mod tests {
             c.replace_table(&old, t);
         });
         assert!(rebase(&ours, &base, &renamed).is_none());
+    }
+
+    /// A transaction that keeps its snapshot's catalog may have made an object for a table as it was.
+    #[test]
+    fn a_strict_merge_needs_what_the_other_side_uses_unchanged() {
+        let base = changed(&Catalog::new(), |c| {
+            add_table(c, "public", "t");
+            add_table(c, "public", "u");
+        });
+        let with_column = |table: &str| {
+            changed(&base, |c| {
+                let name = QualName::new("public", table);
+                let mut t = (**c.table_q(&name).expect("the table")).clone();
+                t.columns.push(ColumnDef::new("x", Type::Int4));
+                c.replace_table(&name, t);
+            })
+        };
+        let sequence = changed(&base, |c| {
+            let mut s = SequenceDef::new("public", "s", Type::Int8);
+            s.oid = c.alloc_oid();
+            s.owned_by = Some(("t".into(), "i".into()));
+            c.create_sequence(s).expect("a new sequence");
+        });
+        for (table, merges) in [("t", false), ("u", true)] {
+            let altered = with_column(table);
+            assert_eq!(sequence.rebase(&base, &altered, true, &|_| false).is_some(), merges, "{table} changed by theirs");
+            assert_eq!(altered.rebase(&base, &sequence, true, &|_| false).is_some(), merges, "{table} changed by ours");
+        }
     }
 
     #[test]

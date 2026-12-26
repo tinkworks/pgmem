@@ -311,10 +311,29 @@ where Postgres commits both.
   is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
   match), so it prunes neither table, and pgmem takes varchar as text and prunes both
   (#425 makes these locks equal).
-  Postgres also removes useless outer joins and self-joins on unique keys
-  before it expands partitions, and folds immutable functions other than integer `+`, `-`,
-  `*` and casts; pgmem locks every partition there, and for expression keys, other key types
-  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  Postgres removes a useless outer join before it expands partitions: its nullable side is one table
+  with a unique index on columns the ON condition fixes, and nothing else names that table.
+  `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still
+  runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
+  subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
+  side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
+  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
+  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
+  constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
+  settings and stay), but pgmem folds no user function, and none in an expression of more than 64
+  parts. A comparison prunes only if it is in the operator family and the collation of the key:
+  a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
+  `COLLATE`, and equivalence classes keep their collation. Timestamps are not
+  pruned. An expression key is pruned like a column where the
+  conditions have the expression as the key does, but for casts of a varchar to text
+  (`partition_prune::Keys`), unless a function or
+  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  turn into others, so such a level is not pruned (`same_on_every_path`). An immutable
+  expression of one table's columns is a member of equivalence classes like a column
+  (`a.x + 1 = b.y`), so constants pass through it. Not through the equality of a `FULL JOIN` when the expression is
+  not strict: PostgreSQL 18 loses rows there (`a FULL JOIN b ON coalesce(a.x, 1) = b.y WHERE
+  coalesce(coalesce(a.x, 1), b.y) = 1` leaves out a `b` row of `y = 1` without a match), and
+  pgmem returns them. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
@@ -333,8 +352,10 @@ where Postgres commits both.
   writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP
   COLLATION`), that lock comes too late to start over: if it had to wait for new rows, COMMIT fails
   with `40001`, as for every rewrite of a table whose rows changed since it read them
-  (`Txn::rewrite`). Triggers created, enabled or disabled on a partitioned table lock only that table, and
-  can miss a wait Postgres has (#414). Parse and Describe take no locks and never wait.
+  (`Txn::rewrite`). A row trigger created, dropped, enabled or disabled on a partitioned table
+  has clones on the partitions, which are locked at the same level; `ALTER TRIGGER ... RENAME` locks
+  them for every trigger. `{ENABLE | DISABLE} TRIGGER ALL` counts the triggers PostgreSQL has for
+  foreign keys and deferrable constraints. Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
   if it is in a cycle that stays after the queue is rearranged (below). A session waits for the

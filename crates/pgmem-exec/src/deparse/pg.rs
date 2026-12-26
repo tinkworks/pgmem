@@ -454,7 +454,7 @@ pub fn common_type(types: &[Type]) -> Type {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
             (a, t) if a == t => a.clone(),
-            (a, t) => crate::funcs::common_type(a, t).unwrap_or_else(|| a.clone()),
+            (a, t) => crate::funcs::selected_type(a, t).unwrap_or_else(|| a.clone()),
         };
     }
     if acc == Type::Unknown { Type::Text } else { acc }

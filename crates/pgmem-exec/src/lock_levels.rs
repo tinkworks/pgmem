@@ -180,9 +180,32 @@ fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
         A::ValidateConstraint { name } if is_validated(table, name) => Reach::Table,
         A::ValidateConstraint { name } if crate::inherit::renames_children(catalog, table, name) => Reach::Children,
         A::ValidateConstraint { .. } => Reach::Partitions,
+        A::EnableTrigger { name, internal, .. } if toggles_row_trigger(catalog, table, name.as_deref(), *internal) => Reach::Partitions,
         A::AlterConstraint { .. } | A::AddIdentity { .. } | A::SetIdentity { .. } | A::DropIdentity { .. } => Reach::Partitions,
         _ => Reach::Table,
     }
+}
+
+/// Whether `{ENABLE | DISABLE} TRIGGER {name | ALL | USER}` changes a row trigger, whose clones on
+/// the partitions follow (`EnableDisableTrigger`). `ALL` (`internal`) includes those of foreign keys,
+/// on both tables, and of deferrable unique and exclusion constraints.
+fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, internal: bool) -> bool {
+    use pgmem_catalog::ConstraintKind as K;
+    catalog.table_triggers(table.oid).iter().any(|t| t.for_each_row && name.is_none_or(|n| n == t.name))
+        || internal
+            && (table.constraints.iter().any(|c| match c.kind {
+                K::ForeignKey { .. } => true,
+                K::Check { .. } => false,
+                _ => c.deferrable,
+            }) || is_referenced(catalog, table))
+}
+
+/// Whether a foreign key refers to `table`, or to a table it is a partition of (`addFkRecurseReferenced`).
+fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
+    let mut names = vec![table.qualified()];
+    names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
+    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
+    catalog.tables().any(|t| t.constraints.iter().any(refers))
 }
 
 /// Whether the constraint `name` of `table` holds for every row already.
@@ -227,12 +250,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
         Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::CreateIndex(ci) => l.create_index(ci),
-        Statement::CreateTrigger(ct) => l.on(&ct.table, SHARE_ROW_EXCLUSIVE),
-        Statement::DropTrigger { table, .. } => {
-            l.on(table, ACCESS_EXCLUSIVE);
-            l.on(table, ACCESS_SHARE);
-        }
-        Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
+        // A row trigger is cloned to the partitions (`CreateTriggerFiringOn`).
+        Statement::CreateTrigger(ct) => l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row),
+        Statement::DropTrigger { name, table, .. } => l.drop_trigger(name, table),
+        // `renametrig` locks every partition, also for a statement trigger, which has no clones.
+        Statement::RenameTrigger { table, .. } => l.trigger(table, ACCESS_EXCLUSIVE, true),
+        Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
             l.on(table, ACCESS_EXCLUSIVE);
         }
         Statement::CreateRule(cr) => l.create_rule(cr),
@@ -266,7 +289,14 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 }
             }
         }
+        Statement::Drop(d) if matches!(d.object_type, ir::ObjectType::Type | ir::ObjectType::Domain) => {
+            if d.cascade {
+                let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
+                l.drop_types(&types);
+            }
+        }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
         Statement::Cluster { table, .. } => {
             if let Some(def) = table_of(catalog, table) {
                 table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
@@ -299,6 +329,23 @@ impl Locks<'_> {
         if let Some(oid) = relation_oid(self.catalog, name) {
             self.out.push((oid, mode));
         }
+    }
+
+    /// The table of a trigger, with its partitions when they have clones of the trigger.
+    fn trigger(&mut self, table: &ir::ObjectName, mode: TableLockMode, cloned: bool) {
+        self.on(table, mode);
+        if let (true, Some(t)) = (cloned, table_of(self.catalog, table)) {
+            self.partitions(t.oid, mode);
+        }
+    }
+
+    /// The table is opened to look for the trigger; only one that exists takes the stronger lock.
+    fn drop_trigger(&mut self, name: &str, table: &ir::ObjectName) {
+        let triggers = relation_oid(self.catalog, table).map(|t| self.catalog.table_triggers(t)).unwrap_or_default();
+        if let Some(t) = triggers.iter().find(|t| t.name == name) {
+            self.trigger(table, ACCESS_EXCLUSIVE, t.for_each_row);
+        }
+        self.on(table, ACCESS_SHARE);
     }
 
     /// The strongest subcommand's level on the table, plus the other tables subcommands lock.
@@ -405,6 +452,50 @@ impl Locks<'_> {
         {
             self.stored_values(ty.oid);
         }
+    }
+
+    /// What `DROP TYPE ... CASCADE` takes columns and attributes from: the tables, and those that store
+    /// values of their row types or of the composite types.
+    fn drop_types(&mut self, types: &[Oid]) {
+        let mut listed = Vec::new();
+        types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
+        for (oid, _) in listed.into_iter().filter(|(_, column)| *column != 0) {
+            self.lose_field(oid);
+        }
+    }
+
+    /// The table or composite type's relation `oid` loses a column or attribute.
+    fn lose_field(&mut self, oid: Oid) {
+        if let Some(ty) = self.catalog.composite_by_relid(oid) {
+            self.stored_values(ty.oid);
+        } else if self.catalog.table_by_oid(oid).is_some() {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.stored_rows(oid);
+        }
+    }
+
+    /// [`Locks::drop_types`] for `DROP COLLATION ... CASCADE`: columns and attributes with the collation
+    /// go, and domains and ranges over it with what uses them.
+    fn drop_collations(&mut self, names: &[ir::ObjectName]) {
+        use pgmem_catalog::TypeDefKind as K;
+        let dropped: Vec<Oid> = names.iter().filter_map(|n| crate::collation::find(self.catalog, n).ok().flatten()).collect();
+        let uses = |c: &Oid| dropped.contains(c);
+        let tables: Vec<Oid> = self
+            .catalog
+            .tables()
+            .filter(|t| t.live_columns().any(|(_, c)| c.collation.as_ref().is_some_and(uses)))
+            .map(|t| t.oid)
+            .collect();
+        let (mut types, mut composites) = (Vec::new(), Vec::new());
+        for t in self.catalog.types() {
+            match &t.kind {
+                K::Domain { collation, .. } | K::Range { collation, .. } if uses(collation) => types.push(t.oid),
+                K::Composite { fields, relid } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => composites.push(*relid),
+                _ => {}
+            }
+        }
+        self.drop_types(&types);
+        tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
     }
 
     /// The table, and what parse analysis of the rule's condition and actions locks.

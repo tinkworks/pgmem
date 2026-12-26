@@ -17,6 +17,7 @@
 //! Folding fails as PostgreSQL's does (`integer out of range` for `11 * 2147483647`), before
 //! any partition is locked.
 
+use super::fold::unpadded;
 use super::{constant, key_value};
 use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
@@ -123,6 +124,8 @@ pub(super) struct Level<'a> {
 pub(super) struct Fold<'a> {
     pub(super) catalog: &'a Catalog,
     pub(super) params: &'a [Value],
+    /// Their types, declared by the client or inferred (empty: not known).
+    pub(super) types: &'a [Type],
 }
 
 /// Whether `e` names column `col` of the table read as `qualifier`.
@@ -278,6 +281,11 @@ impl<'a> Level<'a> {
         names(e, self.qualifier, self.col)
     }
 
+    /// Whether `e` is the key and the key a boolean, so that it is a condition itself.
+    fn is_flag(&self, e: &Expr) -> bool {
+        self.col.ty.base() == Type::Bool && self.is_key(e)
+    }
+
     /// What a clause reaches (None: every partition), or with `neg` what its negation reaches.
     /// Both sides of `AND` and `OR` are folded, as the planner folds the whole clause.
     fn clause(&self, e: &Expr, neg: bool) -> SqlResult<Option<Hit>> {
@@ -319,24 +327,31 @@ impl<'a> Level<'a> {
                 }
             }
             Expr::Not(x) => self.clause(x, !neg)?,
+            // A key of type boolean: `k`, `NOT k` (`match_boolean_partition_clause`).
+            e if self.is_flag(e) => self.compare(Op::Eq, &Operand::Value(Value::Bool(!neg))),
+            Expr::IsBool { expr, value: Some(v), negated } if self.is_flag(expr) => {
+                let is = |v: bool| self.compare(Op::Eq, &Operand::Value(Value::Bool(v)));
+                // `k IS NOT TRUE` is `k = false OR k IS NULL`.
+                if *negated == neg { is(*v) } else { is(!*v).map(|h| or(h, &self.null_hit())) }
+            }
             Expr::Binary { op, left, right } => match Op::parse(op) {
                 Some(op) if self.is_key(left) => {
                     let o = self.operand(right)?;
-                    self.compare(if neg { op.negated() } else { op }, &o)
+                    self.compare_one(if neg { op.negated() } else { op }, o)
                 }
                 Some(op) if self.is_key(right) => {
                     let o = self.operand(left)?;
                     let op = op.commuted();
-                    self.compare(if neg { op.negated() } else { op }, &o)
+                    self.compare_one(if neg { op.negated() } else { op }, o)
                 }
                 _ => None,
             },
             Expr::InList { expr, list, negated } if self.is_key(expr) => {
                 let not_in = *negated != neg;
-                let operands = list.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?;
+                let mut operands = self.fold.listed(self.col, list)?;
                 match operands.as_slice() {
                     // `k IN (x)` is `k = x` (`transformAExprIn`).
-                    [one] => self.compare(if not_in { Op::Ne } else { Op::Eq }, one),
+                    [_] => operands.pop().and_then(|one| self.compare_one(if not_in { Op::Ne } else { Op::Eq }, one)),
                     _ if not_in => self.any(Op::Ne, operands, true),
                     _ => self.any(Op::Eq, operands, false),
                 }
@@ -346,14 +361,16 @@ impl<'a> Level<'a> {
                 // `NOT (k op ANY (a))` is `k negator ALL (a)`.
                 let (op, all) = if neg { (op.negated(), !*all) } else { (op, *all) };
                 let operands = match &**array {
-                    Expr::Array(items) => items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?,
+                    Expr::Array(items) if Fold::by_element(self.col) => {
+                        items.iter().map(|e| self.operand(e)).collect::<SqlResult<Vec<_>>>()?
+                    }
                     // An unknown-typed literal takes the array type of the key.
                     Expr::Literal(Literal::String(s)) => {
                         let mut flat = Vec::new();
                         flatten(&pgmem_types::text::parse_array(s, &self.col.ty.base())?, &mut flat);
                         flat.into_iter().map(|v| self.typed(v)).collect()
                     }
-                    other => match self.fold.scalar(other)? {
+                    other => match self.fold.array(self.col, other)? {
                         None => return Ok(None),
                         Some(Value::Null) => return Ok(Some(self.nothing())),
                         Some(Value::Array(items) | Value::BoundedArray(_, items)) => {
@@ -406,6 +423,7 @@ impl<'a> Level<'a> {
                         other = true;
                     }
                 }
+                c if self.is_flag(c) => other = true,
                 Expr::Binary { op, left, right } if let Some(op) = Op::parse(op) => {
                     let with = if self.is_key(left) {
                         right
@@ -461,6 +479,13 @@ impl<'a> Level<'a> {
         let mut hits = hits.into_iter();
         let first = hits.next()?;
         Some(hits.fold(first, |acc, h| if all { and(acc, &h) } else { or(acc, &h) }))
+    }
+
+    /// A comparison that is a clause of its own: `k <> true` is `NOT k` to the planner
+    /// (`simplify_boolean_equality`).
+    fn compare_one(&self, op: Op, with: Operand) -> Option<Hit> {
+        let (op, with) = flag_equality(op, with);
+        self.compare(op, &with)
     }
 
     fn compare(&self, op: Op, with: &Operand) -> Option<Hit> {
@@ -535,8 +560,10 @@ impl Fold<'_> {
         if super::joins::folds_to_null(e) {
             return Ok(Some(None));
         }
-        Ok(match e {
+        let truth = match e {
             Expr::Literal(Literal::Bool(b)) => Some(Some(*b)),
+            // Their arguments are folded one by one.
+            Expr::And(..) | Expr::Or(..) | Expr::Not(_) => return Ok(None),
             Expr::Binary { op, left, right } => match Op::parse(op) {
                 Some(op) => match (self.scalar(left)?, self.scalar(right)?) {
                     (Some(a), Some(b)) if a.is_null() || b.is_null() => Some(None),
@@ -555,6 +582,14 @@ impl Fold<'_> {
                 None => None,
             },
             _ => None,
+        };
+        if truth.is_some() {
+            return Ok(truth);
+        }
+        Ok(match self.immutable_value(e)? {
+            Some(Value::Bool(b)) => Some(Some(b)),
+            Some(Value::Null) => Some(None),
+            _ => None,
         })
     }
 
@@ -563,10 +598,54 @@ impl Fold<'_> {
         if let Some(v) = constant(col, e) {
             return Ok(Operand::Value(v));
         }
+        let key = col.ty.base();
+        if key == Type::Bpchar {
+            return Ok(self.padded_value(e)?.map_or(Operand::Unknown, |v| Self::typed(col, v)));
+        }
+        if self.padded_param(e) && key.is_string() {
+            // `text = character` compares as text, `varchar = character` as character.
+            let text = if key == Type::Text { self.padded_as_text(e)? } else { None };
+            return Ok(text.map_or(Operand::Unknown, Operand::Value));
+        }
         Ok(match self.scalar(e)? {
             Some(v) => Self::typed(col, v),
+            None if key == Type::Text => self.padded_as_text(e)?.map_or(Operand::Unknown, Operand::Value),
             None => Operand::Unknown,
         })
+    }
+
+    /// The values `col IN (list)` compares key column `col` with. The elements of a list of
+    /// several take the type they share with the key (`transformAExprIn`): a `text` among them is
+    /// compared with a `character` key as one.
+    pub(super) fn listed(&self, col: &ColumnDef, list: &[Expr]) -> SqlResult<Vec<Operand>> {
+        // Several constants compared with a `real` key are made `real`, `0.1` too.
+        let real = col.ty.base() == Type::Float4 && list.len() > 1 && !self.doubles(list);
+        list.iter()
+            .map(|e| match self.operand(col, e)? {
+                Operand::Value(v) if real => Ok(Operand::Value(crate::cast::cast_value(v, &Type::Float4, -1)?)),
+                Operand::Unknown if list.len() > 1 && col.ty.base() == Type::Bpchar => {
+                    Ok(self.scalar(e)?.map_or(Operand::Unknown, |v| Self::typed(col, unpadded(v))))
+                }
+                o => Ok(o),
+            })
+            .collect()
+    }
+
+    /// The value of the array of `col op ANY / ALL (array)`, NULL included (None: not known, or its
+    /// comparison with the key is not one the key is pruned by).
+    pub(super) fn array(&self, col: &ColumnDef, e: &Expr) -> SqlResult<Option<Value>> {
+        match col.ty.base() {
+            Type::Bpchar => self.padded_value(e),
+            Type::Float4 => self.real_array(e),
+            _ if self.padded_param(e) => Ok(None),
+            _ => self.scalar(e),
+        }
+    }
+
+    /// Whether the elements of `ARRAY[...]` compare with key column `col` each on its own: with a
+    /// `character` or `real` key the type of the whole array decides ([`Fold::array`]).
+    pub(super) fn by_element(col: &ColumnDef) -> bool {
+        !matches!(col.ty.base(), Type::Bpchar | Type::Float4)
     }
 
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {
@@ -576,12 +655,25 @@ impl Fold<'_> {
         key_value(col, v).map_or(Operand::Unknown, Operand::Value)
     }
 
-    /// An expression of constants and bound parameters as a value, as the planner folds it:
-    /// literals, casts to integer, text and date types and their arrays, `ARRAY[...]`, unary
+    /// An expression of constants and bound parameters as a value, as the planner folds it (None:
+    /// not a constant, or a `character`, whose trailing spaces do not count).
+    pub(super) fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        match self.simple(e)? {
+            Some(v) => Ok(Some(v)),
+            // The elements of an array have been tried one by one.
+            None if matches!(e, Expr::Array(_)) => Ok(None),
+            None => self.immutable_value(e),
+        }
+    }
+
+    /// [`Fold::scalar`] without the functions and operators of `fold`: literals, casts to
+    /// integer, text, date and uuid types and their arrays, `ARRAY[...]`, unary
     /// minus, `+`, `-` and `*` on integers (typed as PostgreSQL types them, with its overflow
     /// errors). NULL propagates (the operators are strict). None for anything else.
-    pub(super) fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
+    fn simple(&self, e: &Expr) -> SqlResult<Option<Value>> {
         Ok(match e {
+            // Its trailing spaces count or not by what is done with it: `immutable` binds that.
+            e if self.padded_param(e) => None,
             Expr::Param(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned(),
             Expr::Literal(Literal::Null) => Some(Value::Null),
             Expr::Literal(Literal::Integer(s)) => s.parse::<i64>().ok().map(|n| i32::try_from(n).map_or(Value::Int8(n), Value::Int4)),
@@ -603,7 +695,7 @@ impl Fold<'_> {
                     Type::Array(t) => &**t,
                     t => t,
                 };
-                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date) {
+                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date | Type::Uuid) {
                     return Ok(None);
                 }
                 if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }
@@ -623,6 +715,14 @@ impl Fold<'_> {
             }
             _ => None,
         })
+    }
+}
+
+/// `k <> b` with a boolean constant as `k = NOT b`; any other comparison as it is.
+pub(super) fn flag_equality(op: Op, with: Operand) -> (Op, Operand) {
+    match (op, with) {
+        (Op::Ne, Operand::Value(Value::Bool(b))) => (Op::Eq, Operand::Value(Value::Bool(!b))),
+        other => other,
     }
 }
 

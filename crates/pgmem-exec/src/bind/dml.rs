@@ -989,6 +989,7 @@ pub fn bind_update(b: &Binder, upd: &ir::Update, outer: &Ctx) -> SqlResult<Updat
 
 /// [`bind_update`] of `child` alone, for an UPDATE of its inheritance parent or of a view of it.
 pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<UpdatePlan> {
+    let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &upd.table, "update")? {
         vt.write_to(child);
         let mut base = upd.clone();
@@ -1016,8 +1017,15 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
     // to another partition locks that one when it is routed there.
     let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
-    let (hint, from_hints) =
-        crate::partition_prune::dml_hints(b.catalog, &upd.table, upd.alias.as_deref(), &upd.from, upd.selection.as_ref(), b.bound_params());
+    let (hint, from_hints) = crate::partition_prune::dml_hints(
+        b.catalog,
+        &upd.table,
+        upd.alias.as_deref(),
+        &upd.from,
+        upd.selection.as_ref(),
+        b.bound_params(),
+        &b.params.borrow(),
+    );
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1068,6 +1076,7 @@ pub fn bind_delete(b: &Binder, del: &ir::Delete, outer: &Ctx) -> SqlResult<Delet
 
 /// [`bind_delete`] from `child` alone, for a DELETE from its inheritance parent or a view of it.
 pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: Option<&ir::ObjectName>) -> SqlResult<DeletePlan> {
+    let _marks = b.marking_rows(true);
     if let Some(mut vt) = view_target(b, &del.table, "delete")? {
         vt.write_to(child);
         let mut base = del.clone();
@@ -1092,6 +1101,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         &del.using,
         del.selection.as_ref(),
         b.bound_params(),
+        &b.params.borrow(),
     );
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {

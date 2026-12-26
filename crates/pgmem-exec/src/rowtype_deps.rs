@@ -108,8 +108,9 @@ pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Ty
 
 /// Rewrites the values of row type `rowtype` stored in other tables' columns ([`stored_in`]) after
 /// `change`. A statement that names the type or its table locked them before it started
-/// (`lock_levels::ddl_locks`). One that gets here by `CASCADE` locks them now; if it has to wait for
-/// rows it did not see, its COMMIT fails (`Txn::rewrite`).
+/// (`lock_levels::ddl_locks`), as `DROP TYPE` and `DROP COLLATION ... CASCADE` do. Another `CASCADE`
+/// that gets here locks them now; if it has to wait for rows it did not see, its COMMIT fails
+/// (`Txn::rewrite`).
 pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change: FieldChange) -> SqlResult<()> {
     for (table, slots) in stored_in(txn.catalog(), rowtype) {
         txn.lock_relation(table, REWRITE_LOCK)?;

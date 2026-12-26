@@ -413,6 +413,14 @@ impl TableDef {
         })
     }
 
+    /// The unique indexes that prove two rows differ in their columns: valid, checked at once, on
+    /// columns only and of every row.
+    pub fn usable_unique_indexes(&self) -> impl Iterator<Item = &IndexDef> {
+        self.indexes.iter().filter(|i| {
+            i.valid && i.unique && i.exprs.is_empty() && i.predicate.is_none() && !i.columns.is_empty() && !self.is_deferrable(i)
+        })
+    }
+
     fn is_deferrable(&self, index: &IndexDef) -> bool {
         self.constraints.iter().any(|c| c.name == index.name && c.deferrable)
     }

@@ -1221,6 +1221,230 @@ fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
     }
 }
 
+/// A row trigger on a partitioned table has a clone on every partition, whose table the DDL locks at
+/// the level of the partitioned one.
+#[test]
+fn trigger_ddl_locks_the_partitions_with_clones() {
+    let setup = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+        CREATE TABLE q (k int, v int) PARTITION BY LIST (k); CREATE TABLE q1 PARTITION OF q DEFAULT PARTITION BY LIST (v); \
+        CREATE TABLE q2 PARTITION OF q1 DEFAULT; CREATE TRIGGER r AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f(); \
+        CREATE TRIGGER s AFTER INSERT ON q FOR EACH STATEMENT EXECUTE FUNCTION f(); \
+        CREATE TABLE st (k int) PARTITION BY LIST (k); CREATE TABLE st1 PARTITION OF st DEFAULT; \
+        CREATE TRIGGER s AFTER INSERT ON st FOR EACH STATEMENT EXECUTE FUNCTION f(); \
+        CREATE TABLE pk (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE pk1 PARTITION OF pk DEFAULT; \
+        CREATE TABLE fk (k int REFERENCES pk) PARTITION BY LIST (k); CREATE TABLE fk1 PARTITION OF fk DEFAULT; \
+        CREATE TABLE du (k int UNIQUE DEFERRABLE) PARTITION BY LIST (k); CREATE TABLE du1 PARTITION OF du DEFAULT; \
+        CREATE TABLE n (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE na PARTITION OF n DEFAULT PARTITION BY LIST (k); \
+        CREATE TABLE na1 PARTITION OF na DEFAULT; CREATE TABLE nf (k int REFERENCES n); \
+        CREATE TABLE p (k int); CREATE TABLE c () INHERITS (p); CREATE TRIGGER r AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()";
+    let tables = ["q", "q1", "q2", "st1", "pk1", "fk1", "du1", "na1", "p", "c"];
+    let all = |mode: &str| format!("q:{mode} q1:{mode} q2:{mode}");
+    let (sre, ae) = (all("ShareRowExclusive"), all("AccessExclusive"));
+    let (table, below) = ("q:ShareRowExclusive", "q1:ShareRowExclusive q2:ShareRowExclusive");
+    for (ddl, locks) in [
+        ("CREATE TRIGGER n AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f()", sre.as_str()),
+        ("CREATE OR REPLACE TRIGGER r AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f()", &sre),
+        ("CREATE TRIGGER n AFTER INSERT ON q FOR EACH STATEMENT EXECUTE FUNCTION f()", table),
+        ("CREATE TRIGGER n AFTER INSERT ON q1 FOR EACH ROW EXECUTE FUNCTION f()", below),
+        ("DROP TRIGGER r ON q", &ae),
+        ("DROP TRIGGER IF EXISTS r ON q", &ae),
+        ("DROP TRIGGER s ON q", "q:AccessExclusive"),
+        ("DROP TRIGGER IF EXISTS nope ON q", ""),
+        ("ALTER TRIGGER r ON q RENAME TO r2", &ae),
+        ("ALTER TRIGGER s ON q RENAME TO s2", &ae),
+        ("ALTER TABLE q DISABLE TRIGGER r", &sre),
+        ("ALTER TABLE q ENABLE TRIGGER r", &sre),
+        ("ALTER TABLE q ENABLE ALWAYS TRIGGER r", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER USER", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER ALL", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER s", table),
+        ("ALTER TABLE ONLY q DISABLE TRIGGER r", table),
+        ("ALTER TABLE st DISABLE TRIGGER ALL", ""),
+        // ALL reaches the triggers constraints have, USER does not.
+        ("ALTER TABLE pk DISABLE TRIGGER ALL", "pk1:ShareRowExclusive"),
+        ("ALTER TABLE pk DISABLE TRIGGER USER", ""),
+        ("ALTER TABLE fk ENABLE TRIGGER ALL", "fk1:ShareRowExclusive"),
+        ("ALTER TABLE fk ENABLE TRIGGER USER", ""),
+        ("ALTER TABLE du DISABLE TRIGGER ALL", "du1:ShareRowExclusive"),
+        ("ALTER TABLE du DISABLE TRIGGER USER", ""),
+        // A foreign key to the table above.
+        ("ALTER TABLE na DISABLE TRIGGER ALL", "na1:ShareRowExclusive"),
+        ("ALTER TABLE na DISABLE TRIGGER USER", ""),
+        // Inheritance children have no clones.
+        ("CREATE TRIGGER n AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()", "p:ShareRowExclusive"),
+        ("ALTER TRIGGER r ON p RENAME TO r2", "p:AccessExclusive"),
+        ("ALTER TABLE p DISABLE TRIGGER ALL", "p:ShareRowExclusive"),
+    ] {
+        assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
+    }
+}
+
+fn with_triggers(c: &mut Client) {
+    partitioned(c);
+    c.batch_execute(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+         CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f(); \
+         CREATE TRIGGER s AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
+    )
+    .expect("setup");
+}
+
+/// A writer that names the partition holds at most ACCESS SHARE on the partitioned table (PostgreSQL
+/// reads the partition's constraint from it).
+#[test]
+fn row_trigger_ddl_waits_for_a_writer_of_a_partition() {
+    let writer = "INSERT INTO t1 VALUES (1, 11)";
+    for ddl in [
+        "CREATE TRIGGER n AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        "DROP TRIGGER r ON t",
+        "ALTER TRIGGER s ON t RENAME TO s2",
+        "ALTER TABLE t DISABLE TRIGGER r",
+    ] {
+        run_pair_waits(with_triggers, writer, ddl);
+    }
+    run_pair_free(with_triggers, writer, "CREATE TRIGGER n AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()");
+    run_pair_free(with_triggers, "INSERT INTO t VALUES (1, 11)", "DROP TRIGGER IF EXISTS nope ON t");
+}
+
+fn by_expression(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE e (s text, u uuid, v int) PARTITION BY LIST (lower(s)); \
+         CREATE TABLE ea PARTITION OF e FOR VALUES IN ('a'); \
+         CREATE TABLE eb PARTITION OF e FOR VALUES IN ('b') PARTITION BY LIST (u); \
+         CREATE TABLE eb1 PARTITION OF eb FOR VALUES IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'); \
+         CREATE TABLE eb2 PARTITION OF eb DEFAULT",
+    )
+    .expect("setup");
+}
+
+#[test]
+fn pruning_works_for_expression_and_uuid_keys() {
+    for query in [
+        "SELECT v FROM e WHERE lower(s) = 'a'",
+        "UPDATE e SET v = 1 WHERE lower(s) = 'a'",
+        "SELECT v FROM e WHERE lower(s) = 'b' AND u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+    ] {
+        run_pair_free(by_expression, "TRUNCATE eb2", query);
+    }
+    for query in ["SELECT v FROM e WHERE lower(s) = 'b'", "SELECT v FROM e WHERE upper(s) = 'A'", "SELECT v FROM e WHERE s = 'a'"] {
+        run_pair_waits(by_expression, "TRUNCATE eb2", query);
+    }
+}
+
+/// Tables by keys of three more types, each with a row in both partitions, and one by int.
+fn by_other_types(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE fl (k bool, v int) PARTITION BY LIST (k); \
+         CREATE TABLE fl1 PARTITION OF fl FOR VALUES IN (true); CREATE TABLE fl2 PARTITION OF fl DEFAULT; \
+         INSERT INTO fl VALUES (true, 1), (false, 2); \
+         CREATE TABLE dp (k float8, v int) PARTITION BY RANGE (k); \
+         CREATE TABLE dp1 PARTITION OF dp FOR VALUES FROM (0) TO (1.5); CREATE TABLE dp2 PARTITION OF dp DEFAULT; \
+         INSERT INTO dp VALUES (1, 1), (9, 2); \
+         CREATE TABLE ch (k char(3), v int) PARTITION BY LIST (k); \
+         CREATE TABLE ch1 PARTITION OF ch FOR VALUES IN ('a'); CREATE TABLE ch2 PARTITION OF ch DEFAULT; \
+         INSERT INTO ch VALUES ('a', 1), ('b', 2); \
+         CREATE TABLE n (k int, v int) PARTITION BY LIST (k); \
+         CREATE TABLE n1 PARTITION OF n FOR VALUES IN (1); CREATE TABLE n2 PARTITION OF n DEFAULT; \
+         INSERT INTO n VALUES (1, 1), (2, 2)",
+    )
+    .expect("setup");
+}
+
+/// What the planner knows of a key of type boolean, double precision or character, and of the value
+/// of an immutable function, keeps a statement off the partitions it cannot reach (#414).
+#[test]
+fn pruning_works_for_more_key_types_and_functions_of_constants() {
+    for (ddl, query) in [
+        ("TRUNCATE fl2", "SELECT v FROM fl WHERE k"),
+        ("TRUNCATE fl1", "DELETE FROM fl WHERE k IS NOT TRUE"),
+        ("TRUNCATE dp2", "SELECT v FROM dp WHERE k BETWEEN 0 AND 1"),
+        ("TRUNCATE ch2", "UPDATE ch SET v = 1 WHERE k = 'a'"),
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = abs(-1)"),
+        ("TRUNCATE n2", "UPDATE n SET v = 1 WHERE k = length('x')"),
+    ] {
+        run_pair_free(by_other_types, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE fl2", "SELECT v FROM fl WHERE NOT k"),
+        ("TRUNCATE ch2", "SELECT v FROM ch WHERE k = 'a'::text"),
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = abs(-2)"),
+        // Known only when the statement runs.
+        ("TRUNCATE n2", "SELECT v FROM n WHERE k = floor(random())::int + 1"),
+    ] {
+        run_pair_waits(by_other_types, ddl, query);
+    }
+    // The type a parameter has decides, too.
+    bound_waiter(by_other_types, "", "TRUNCATE ch2", "SELECT v FROM ch WHERE k = $1", one("a"), false);
+    bound_waiter(by_other_types, "", "TRUNCATE ch2", "SELECT v FROM ch WHERE k = $1::text", one("a"), true);
+}
+
+fn by_expressions(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE x (a int, b int, v int) PARTITION BY LIST ((a + b)); CREATE TABLE x1 PARTITION OF x FOR VALUES IN (1); \
+         CREATE TABLE x2 PARTITION OF x DEFAULT; INSERT INTO x VALUES (1, 0, 1), (1, 1, 2); \
+         CREATE TABLE u (k int PRIMARY KEY, v int) PARTITION BY LIST (k); CREATE TABLE u1 PARTITION OF u FOR VALUES IN (1); \
+         CREATE TABLE u2 PARTITION OF u DEFAULT; INSERT INTO u VALUES (1, 1), (2, 2); \
+         CREATE TABLE r (k real, v int) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r FOR VALUES IN (0.1); \
+         CREATE TABLE r2 PARTITION OF r DEFAULT; INSERT INTO r VALUES (0.1, 1), (7, 2); \
+         CREATE TABLE p (k int, v int); INSERT INTO p VALUES (1, 1), (2, 2)",
+    )
+    .expect("setup");
+}
+
+/// A constant reaches a key through an equality with an expression of another table, and a table
+/// whose outer join changes nothing is not read (#414).
+#[test]
+fn pruning_carries_constants_through_expressions_and_drops_useless_joins() {
+    for (ddl, query) in [
+        ("TRUNCATE x2", "SELECT x.v FROM p JOIN x ON x.a + x.b = p.k WHERE p.k = 1"),
+        ("TRUNCATE u2", "SELECT u.v FROM x JOIN u ON x.a + x.b = u.k WHERE x.a + x.b = 1"),
+        ("TRUNCATE r2", "SELECT v FROM r WHERE k = 0.1::real"),
+        ("TRUNCATE u", "SELECT p.v FROM p JOIN x ON x.v = p.v"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "INSERT INTO p SELECT p.k, p.v FROM p LEFT JOIN u USING (k)"),
+    ] {
+        run_pair_free(by_expressions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE x2", "SELECT x.v FROM p JOIN x ON x.a + x.b = p.k WHERE p.k = 2"),
+        // `0.1` is a numeric here, which no `real` equals.
+        ("TRUNCATE r2", "SELECT v FROM r WHERE k = 0.1"),
+        // The table itself is locked when the statement is parsed.
+        ("TRUNCATE u", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE u.v IS NULL"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.v = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k FOR SHARE OF p"),
+        ("TRUNCATE u1", "UPDATE p SET v = 0 FROM (SELECT x.v FROM x LEFT JOIN u ON u.k = x.v) y WHERE y.v = p.k"),
+    ] {
+        run_pair_waits(by_expressions, ddl, query);
+    }
+}
+
+/// The functions of a key are those it was created with, whatever they are called on the path of the
+/// statement that reads the table.
+#[test]
+fn a_search_path_does_not_change_what_an_expression_key_means() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; SET search_path = app; \
+         CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT lower($1)'; \
+         CREATE TABLE u (k text, v int) PARTITION BY LIST (norm(k)); \
+         CREATE TABLE ua PARTITION OF u FOR VALUES IN ('a'); CREATE TABLE ud PARTITION OF u DEFAULT; \
+         INSERT INTO u VALUES ('a', 1), ('xa', 2), ('b', 3); \
+         SET search_path = public",
+    )
+    .expect("setup");
+    // The key's function is not on the path.
+    assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE v = 1"), [1]);
+    assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE v = 3 RETURNING v"), [3]);
+    // Another function of the same name is.
+    c.batch_execute("CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT right($1, 1)'").expect("function");
+    assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE norm(k) = 'a' ORDER BY v"), [1, 2]);
+    for dml in ["UPDATE app.u SET v = v WHERE norm(k) = 'a' RETURNING v", "DELETE FROM app.u WHERE norm(k) = 'a' RETURNING v"] {
+        assert_eq!(ints(&mut c, &format!("WITH d AS ({dml}) SELECT v FROM d ORDER BY v")), [1, 2], "{dml}");
+    }
+}
+
 /// Tables a statement does not name, whose rows it changes or checks.
 #[test]
 fn ddl_locks_the_other_tables_it_works_on() {
