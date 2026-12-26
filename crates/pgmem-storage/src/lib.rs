@@ -154,6 +154,10 @@ pub struct DbState {
     pub tables: HashMap<Oid, Arc<TableData>>,
     /// Bumped on every committed catalog change; used to detect concurrent DDL.
     pub catalog_version: u64,
+    /// The last version that did more than add objects referring to nothing outside themselves
+    /// ([`Catalog::only_adds_closed_objects`]): a snapshot older than it may have read something
+    /// that changed, even if it was changed back since.
+    changed_version: u64,
     /// The rows later commits replaced without changing their keys.
     later: lineage::Lineage,
 }
@@ -650,6 +654,9 @@ struct TableChanges {
     deleted: BTreeSet<RowId>,
     /// TRUNCATE (or creation in this transaction): committed rows are invisible.
     truncated: bool,
+    /// Truncated by [`Txn::rewrite`]: `inserted` holds this version of the committed rows
+    /// (`TableData::version`).
+    rewrote: Option<u64>,
     /// Hash indexes over `inserted`, kept current by every change to it.
     index: RefCell<KeyIndexes>,
 }
@@ -686,6 +693,9 @@ struct Savepoint {
     /// How many relation locks the transaction held when the savepoint was set.
     table_locks: usize,
     catalog: Option<Catalog>,
+    /// What `catalog` was copied from or last replayed onto.
+    catalog_base_version: u64,
+    catalog_base: Option<Arc<Catalog>>,
     changes: HashMap<Oid, TableChanges>,
     /// `seq_undo` length when the savepoint was set.
     seq_undo: usize,
@@ -765,7 +775,8 @@ pub struct Txn {
     /// Private catalog copy, present once this transaction has run DDL.
     catalog: Option<Catalog>,
     catalog_base_version: u64,
-    /// The committed catalog `catalog` was copied from, to replay its changes onto a newer one.
+    /// The committed catalog `catalog` was copied from or last replayed onto
+    /// ([`Txn::refresh_catalog`]).
     catalog_base: Option<Arc<Catalog>>,
     changes: HashMap<Oid, TableChanges>,
     /// The changes reads see while a statement with data-modifying WITH queries runs: all its
@@ -1041,8 +1052,9 @@ impl Txn {
     }
 
     /// Call at the start of every statement: READ COMMITTED refreshes its snapshot, the
-    /// stricter levels take theirs on the first statement only.
-    pub fn begin_statement(&mut self) {
+    /// stricter levels take theirs on the first statement only. Fails with `40001` when the DDL
+    /// this transaction ran conflicts with DDL committed since.
+    pub fn begin_statement(&mut self) -> SqlResult<()> {
         self.settle();
         if let Some(c) = self.cursor_read.as_mut() {
             // A rerun reads the newest committed state, still with the changes this
@@ -1062,13 +1074,50 @@ impl Txn {
             }
         }
         self.started = true;
+        if self.isolation == Isolation::ReadCommitted && self.cursor_read.is_none() {
+            let base = Arc::clone(&self.base);
+            self.refresh_catalog(&base)?;
+        }
+        Ok(())
+    }
+
+    /// This transaction's own catalog, if it has one, replayed onto `cur`'s when that is newer:
+    /// a statement sees what other transactions committed, as Postgres' catalog reads do.
+    fn refreshed_catalog(&self, cur: &DbState) -> SqlResult<Option<Catalog>> {
+        let (Some(ours), Some(base)) = (&self.catalog, &self.catalog_base) else { return Ok(None) };
+        if cur.catalog_version == self.catalog_base_version {
+            return Ok(None);
+        }
+        let db = &self.db;
+        let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
+        // The stricter levels keep their snapshot's catalog: nothing they read may have changed.
+        let strict = self.isolation != Isolation::ReadCommitted;
+        // Rows written through a function's statement, which takes no relation lock.
+        let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
+        let merged = if (strict && cur.changed_version > self.catalog_base_version) || stale_rows() {
+            None
+        } else {
+            ours.rebase(base, &cur.catalog, strict, &is_current)
+        };
+        merged
+            .map(Some)
+            .ok_or_else(|| SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"))
+    }
+
+    fn refresh_catalog(&mut self, cur: &DbState) -> SqlResult<()> {
+        if let Some(merged) = self.refreshed_catalog(cur)? {
+            self.catalog = Some(merged);
+            self.catalog_base_version = cur.catalog_version;
+            self.catalog_base = Some(Arc::clone(&cur.catalog));
+        }
+        Ok(())
     }
 
     /// The snapshot a statement starting now would read: the committed state and this
     /// transaction's changes so far (a `DECLARE ... FOR UPDATE` cursor's, run at FETCH).
-    pub fn snapshot(&mut self) -> Snapshot {
-        self.begin_statement();
-        Snapshot { base: Arc::clone(&self.base), changes: self.read_changes().clone() }
+    pub fn snapshot(&mut self) -> SqlResult<Snapshot> {
+        self.begin_statement()?;
+        Ok(Snapshot { base: Arc::clone(&self.base), changes: self.read_changes().clone() })
     }
 
     /// Snapshot used by deferred constraint checks: latest committed state plus our writes.
@@ -1133,6 +1182,23 @@ impl Txn {
         }
         let refreshes = self.cursor_read.is_none() && (!self.started || self.isolation == Isolation::ReadCommitted);
         Some(if refreshes { Arc::clone(&self.db.current().catalog) } else { Arc::clone(&self.base.catalog) })
+    }
+
+    /// The catalog the next statement will read when the transaction has one of its own
+    /// ([`Txn::next_shared_catalog`]). One that conflicts with a commit is given as it is: the
+    /// statement reports it.
+    pub fn next_own_catalog(&self) -> Arc<Catalog> {
+        let refreshed = if self.isolation == Isolation::ReadCommitted && self.cursor_read.is_none() {
+            self.refreshed_catalog(&self.db.current()).ok().flatten()
+        } else {
+            None
+        };
+        Arc::new(refreshed.unwrap_or_else(|| self.catalog().clone()))
+    }
+
+    /// The committed catalog this transaction's own one is based on; `None` before any DDL.
+    pub fn catalog_base(&self) -> Option<&Arc<Catalog>> {
+        self.catalog_base.as_ref().filter(|_| self.catalog.is_some())
     }
 
     /// A mutable catalog for DDL. The first call copies the visible catalog.
@@ -1224,12 +1290,18 @@ impl Txn {
     }
 
     /// Rewrites every visible row of a table in place, keeping row ids (used by ALTER TABLE
-    /// operations that change the physical row shape inside this transaction).
+    /// operations that change the physical row shape inside this transaction). COMMIT fails with
+    /// `40001` when another transaction changed rows of the table that this did not see: relation
+    /// locks prevent that, but not every write takes one.
     pub fn rewrite(&mut self, table: Oid, mut f: impl FnMut(&mut Row)) {
         self.settle();
         self.stmt_dirty = true;
         let rows = self.scan(table);
+        let read = self.base.tables.get(&table).map_or(0, |d| d.version);
         let ch = self.changes.entry(table).or_default();
+        if !ch.truncated {
+            ch.rewrote = Some(read);
+        }
         ch.truncated = true;
         ch.deleted.clear();
         ch.clear_inserted();
@@ -1245,6 +1317,7 @@ impl Txn {
         self.stmt_dirty = true;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
+        ch.rewrote = None;
         ch.clear_inserted();
         ch.deleted.clear();
         self.cache_resets.push(table);
@@ -1291,6 +1364,8 @@ impl Txn {
             claims: self.claims.borrow().len(),
             table_locks: self.db.locks.table_lock_count(self.id),
             catalog: self.catalog.clone(),
+            catalog_base_version: self.catalog_base_version,
+            catalog_base: self.catalog_base.clone(),
             changes: self.changes.clone(),
             seq_undo: self.seq_undo.entries.len(),
         });
@@ -1309,6 +1384,8 @@ impl Txn {
         let idx = self.find_savepoint(name)?;
         let sp = self.savepoints[idx].clone();
         self.catalog = sp.catalog;
+        self.catalog_base_version = sp.catalog_base_version;
+        self.catalog_base = sp.catalog_base;
         self.changes = sp.changes;
         self.seq_undo.undo_to(sp.seq_undo);
         self.savepoints.truncate(idx + 1);
@@ -1361,26 +1438,16 @@ impl Txn {
         // committers (holding the commit lock) replace it.
         {
             let cur = db.current();
-            if self.catalog.is_some() && cur.catalog_version != self.catalog_base_version {
-                // Another transaction committed DDL since this one's catalog copy: replay this
-                // one's changes onto it unless they touch the same objects.
-                let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, &db));
-                let merged = match (&self.catalog, &self.catalog_base) {
-                    (Some(ours), Some(base)) => ours.rebase(base, &cur.catalog, &is_current),
-                    _ => None,
-                };
-                let Some(merged) = merged else {
-                    return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
-                };
-                self.catalog = Some(merged);
-                self.catalog_base_version = cur.catalog_version;
-                self.catalog_base = Some(Arc::clone(&cur.catalog));
-            }
+            // Another transaction may have committed DDL since the last statement.
+            self.refresh_catalog(&cur)?;
             let catalog = self.catalog.as_ref().unwrap_or(&cur.catalog);
             for (oid, ch) in &self.changes {
                 let Some(def) = catalog.table_by_oid(*oid) else {
                     continue; // dropped in this transaction
                 };
+                if ch.rewrote.is_some_and(|read| read != cur.tables.get(oid).map_or(0, |d| d.version)) {
+                    return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+                }
                 let data = cur.tables.get(oid).filter(|_| !ch.truncated);
                 if ch.deleted.iter().any(|id| !data.is_some_and(|d| d.rows.contains_key(id))) {
                     return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
@@ -1397,6 +1464,7 @@ impl Txn {
             let kept = db.locks.kept_keys(self.id, *oid, ch.deleted.iter().copied(), |id| ch.inserted.contains_key(&id));
             replaced.extend(kept.into_iter().map(|(old, new)| ((*oid, old), new)));
         }
+        let changes_objects = self.catalog.as_ref().is_some_and(|c| !c.only_adds_closed_objects(&db.current().catalog));
         // Apply in place when no snapshot shares the committed state (the usual case), so a
         // commit costs O(its changes), not O(the database).
         self.base = empty_state();
@@ -1407,6 +1475,9 @@ impl Txn {
             next.tables.retain(|oid, _| catalog.table_by_oid(*oid).is_some());
             next.catalog = Arc::new(catalog);
             next.catalog_version += 1;
+            if changes_objects {
+                next.changed_version = next.catalog_version;
+            }
         }
         for (oid, ch) in std::mem::take(&mut self.changes) {
             if next.catalog.table_by_oid(oid).is_none() {
@@ -1569,6 +1640,27 @@ impl Txn {
             waited |= self.claim_key(&Arc::new((table, index.into(), key)))? == locks::Claimed::Busy;
         }
         Ok(waited)
+    }
+
+    /// [`Txn::claim_keys`] of catalog rows a statement is about to change; at READ COMMITTED a
+    /// statement that waited is restarted, holding the keys, as [`Locker::lock`] does.
+    pub fn claim_keys_or_restart(&self, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<()> {
+        if self.claim_keys(0, keys)? { self.restart_after_wait() } else { Ok(()) }
+    }
+
+    /// Restarts a statement that waited, at READ COMMITTED and while it can still be undone: its
+    /// snapshot is from before the wait.
+    pub fn restart_after_wait(&self) -> SqlResult<()> {
+        if self.stmt_undo.is_some() && !self.stmt_dirty {
+            self.lock_restart.store(true, Ordering::SeqCst);
+            return Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"));
+        }
+        Ok(())
+    }
+
+    /// The text keys of the index `index` of `table` other open transactions have claimed.
+    pub fn keys_of_others(&self, table: Oid, index: &str) -> Vec<String> {
+        self.db.locks.text_keys_of_others(self.id, table, index)
     }
 
     /// Claims one unique key as [`Txn::claim_keys`] does; `Busy` when it had to wait.
@@ -1926,6 +2018,7 @@ impl Txn {
             pid: self.pid,
             wait: self.wait,
             restartable: self.stmt_undo.is_some() && !self.stmt_dirty,
+            base: self.cursor_read.is_none().then(|| Arc::clone(&self.base)),
             restarted: Arc::clone(&self.lock_restart),
         }
     }
@@ -1961,6 +2054,9 @@ pub struct Locker {
     wait: WaitLimits,
     /// The statement can be undone and rerun ([`Txn::undo_statement`]).
     restartable: bool,
+    /// The committed state the statement reads; `None` while it reads the older snapshot of a
+    /// cursor's DECLARE, which a restart would lose.
+    base: Option<Arc<DbState>>,
     restarted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1968,15 +2064,28 @@ impl Locker {
     /// Locks a relation, waiting for a conflicting lock. A statement that waited analyzed
     /// the catalog and took its snapshot before the holder ended, as Postgres does not: at
     /// READ COMMITTED it is restarted ([`code::STATEMENT_RESTART`]) holding the lock, so
-    /// its rerun starts from what the holder committed.
+    /// its rerun starts from what the holder committed. So is one that did not wait because a
+    /// change of the relation was committed just before, after the statement started, or one of its
+    /// rows if the lock keeps writers out: the statement may check them all.
     pub fn lock(&self, table: Oid, mode: locks::TableLockMode) -> SqlResult<()> {
         match self.db.locks.acquire_table((self.owner, self.pid), table, mode, LockWait::Block, &self.wait, &self.db.waits)? {
-            locks::Acquired::Granted { waited: true } if self.restartable => {
+            locks::Acquired::Granted { waited } if self.restartable && (waited || self.changed(table, mode)) => {
                 self.restarted.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether another transaction changed the relation since the statement started, or its rows if
+    /// `mode` conflicts with the lock of their writers.
+    fn changed(&self, table: Oid, mode: locks::TableLockMode) -> bool {
+        const ROW_EXCLUSIVE: locks::TableLockMode = 3;
+        let Some(base) = &self.base else { return false };
+        let cur = self.db.current();
+        let version = |s: &DbState| s.tables.get(&table).map_or(0, |d| d.version);
+        (locks::table_conflicts(mode, ROW_EXCLUSIVE) && version(&cur) != version(base))
+            || (!Arc::ptr_eq(&base.catalog, &cur.catalog) && cur.catalog.relation_changed(&base.catalog, table))
     }
 }
 

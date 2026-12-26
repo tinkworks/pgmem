@@ -620,7 +620,7 @@ pub(crate) fn drop_with_users(
     // What depends on an object is listed after it.
     for (user, attribute) in users.iter().zip(&attributes).rev() {
         match attribute {
-            Some((ty, field)) => crate::typeddl::drop_attribute(txn, ty, field),
+            Some((ty, field)) => crate::typeddl::drop_attribute(txn, ty, field)?,
             None => drop_user(user, txn, env, state)?,
         }
     }

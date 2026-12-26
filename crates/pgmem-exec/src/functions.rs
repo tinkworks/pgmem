@@ -1121,11 +1121,11 @@ impl Exec<'_, '_> {
                         format!("cannot execute {what} in a read-only transaction"),
                     ));
                 }
+                txn.begin_statement()?;
                 let catalog = txn.catalog().clone();
                 // Statements in a function body are checked for the current user: the
                 // caller, or the owner of a SECURITY DEFINER function.
                 crate::roles::check_statement(stmt, &catalog, env, types)?;
-                txn.begin_statement();
                 // Statements in a function body run in the transaction's current type
                 // registry (DDL earlier in the body may have added types or enum labels).
                 let _ctx = pgmem_types::context::enter(pgmem_types::context::Context {
@@ -1139,6 +1139,7 @@ impl Exec<'_, '_> {
                 // New objects: their owner and default privileges.
                 crate::roles::record_new_relation(stmt, &catalog, txn, env);
                 crate::session::record_new_owner(stmt, &catalog, txn, env);
+                crate::ddl_claims::claim_changes(&catalog, txn)?;
                 if !matches!(
                     stmt,
                     ir::Statement::Query(_)

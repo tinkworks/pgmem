@@ -229,6 +229,24 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
+/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
+/// `get_rels_with_domain` before it checks a new constraint against their rows.
+pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut domains = vec![oid];
+    let mut next = 0;
+    while let Some(d) = domains.get(next).copied() {
+        next += 1;
+        let over = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Domain { base, .. } if *base == Type::Domain(d)));
+        let new: Vec<Oid> = over.map(|t| t.oid).filter(|o| !domains.contains(o)).collect();
+        domains.extend(new);
+    }
+    let mut tables: Vec<Oid> =
+        domains.iter().flat_map(|d| direct_columns(cat, *d)).filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid)).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
 fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let schema = def.schema.clone();
     let old = def.name.clone();
@@ -1219,23 +1237,23 @@ pub(crate) fn drop_dependents(
                 txn.catalog_mut().drop_cast(oid);
             }
             Dependent::Rule { .. } => {}
-            Dependent::Attribute { ty, field, .. } => drop_attribute(txn, &ty, &field),
+            Dependent::Attribute { ty, field, .. } => drop_attribute(txn, &ty, &field)?,
         }
     }
     Ok(())
 }
 
 /// Removes attribute `field` of composite type `ty`, from stored values too.
-pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) {
-    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return };
-    let TypeDefKind::Composite { fields, relid } = &mut t.kind else { return };
-    let Some(i) = fields.iter().position(|f| f.name == field) else { return };
+pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) -> SqlResult<()> {
+    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return Ok(()) };
+    let TypeDefKind::Composite { fields, relid } = &mut t.kind else { return Ok(()) };
+    let Some(i) = fields.iter().position(|f| f.name == field) else { return Ok(()) };
     fields.remove(i);
     let (oid, relid) = (t.oid, *relid);
     txn.catalog_mut().replace_type(ty, t);
     // Stored values of the type lose the field, and its comment goes.
     txn.catalog_mut().drop_attribute_comment(relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
-    crate::rowtype_deps::rewrite_stored(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
+    crate::rowtype_deps::rewrite_stored(txn, oid, crate::rowtype_deps::FieldChange::Remove(i))
 }
 
 /// An error deparsing a stored text leaves the text out, except running out of stack: the
