@@ -319,7 +319,7 @@ where Postgres commits both.
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
   a statement wait that does not there. `INSERT` and `MERGE` lock the partitions
   they route rows to. `ALTER TABLE` locks the partitions and inheritance children it changes at the
-  level of the parent (`reach`), `CREATE INDEX` and a constraint with an index the partitions, a new
+  level of the parent (`reach`), `CREATE INDEX` on a partitioned table the partitions, a new
   foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
   it checks. Triggers created, enabled or disabled on a partitioned table lock only that table, and
   can miss a wait Postgres has (#414). Parse and Describe take no locks and never wait.

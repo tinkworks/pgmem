@@ -1178,8 +1178,11 @@ fn ddl_on_a_parent_locks_the_children_it_changes() {
         ("ALTER TABLE q VALIDATE CONSTRAINT nv", format!("q1:{sue} q2:{sue}")),
         ("ALTER TABLE p ADD PRIMARY KEY (i)", "c:AccessExclusive gc:AccessExclusive".to_owned()),
         ("ALTER TABLE q ADD PRIMARY KEY (i, k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
-        ("ALTER TABLE q ADD PRIMARY KEY (k)", "q1:Share q2:Share".to_owned()),
-        ("ALTER TABLE q ADD UNIQUE (k)", "q1:Share q2:Share".to_owned()),
+        ("ALTER TABLE q ADD PRIMARY KEY (k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD UNIQUE (k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD UNIQUE (k)", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD CHECK (i > 0) NO INHERIT", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE p ADD FOREIGN KEY (k) REFERENCES r", format!("c:{sre} gc:{sre} r1:{sre}")),
         ("ALTER TABLE q DROP CONSTRAINT uqq", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
         ("CREATE INDEX ON q (i)", "q1:Share q2:Share".to_owned()),
         ("ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES r", format!("q1:{sre} q2:{sre} r1:{sre}")),
@@ -1194,20 +1197,20 @@ fn ddl_on_a_parent_locks_the_children_it_changes() {
 #[test]
 fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
     for ddl in [
-        "ALTER TABLE p ADD CHECK (i > 0) NO INHERIT",
+        "ALTER TABLE ONLY p ADD CHECK (i > 0) NO INHERIT",
+        "ALTER TABLE p ALTER k DROP NOT NULL",
+        "ALTER TABLE q ALTER k SET NOT NULL",
         "ALTER TABLE ONLY p ALTER v SET DEFAULT 'x'",
         "ALTER TABLE p ALTER v SET COMPRESSION pglz",
         "ALTER TABLE p VALIDATE CONSTRAINT ck",
-        "ALTER TABLE p ADD UNIQUE (k)",
+        "ALTER TABLE ONLY p ADD UNIQUE (k)",
         "ALTER TABLE p DROP CONSTRAINT uq",
         "ALTER TABLE p RENAME CONSTRAINT uq TO uq2",
-        "ALTER TABLE p ADD FOREIGN KEY (k) REFERENCES plain2",
         "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
         "ALTER TABLE q RENAME CONSTRAINT uqq TO uq2",
         "CREATE INDEX ON p (i)",
         "CREATE INDEX ON ONLY q (i)",
     ] {
-        let ddl = if ddl.ends_with("plain2") { format!("CREATE TABLE plain2 (k int PRIMARY KEY); {ddl}") } else { ddl.to_owned() };
-        assert_eq!(locks_below(&ddl), "", "{ddl}");
+        assert_eq!(locks_below(ddl), "", "{ddl}");
     }
 }

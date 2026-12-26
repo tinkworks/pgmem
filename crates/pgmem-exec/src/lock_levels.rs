@@ -155,7 +155,8 @@ enum Reach {
     Children,
 }
 
-/// How far a subcommand reaches (`ATPrepCmd`), checked against a running server's `pg_locks`.
+/// How far a subcommand reaches (`ATPrepCmd` of PostgreSQL 18, checked against a running server's
+/// `pg_locks`). Every ADD CONSTRAINT locks the children, whether they get the constraint or not.
 fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
     use AlterTableAction as A;
     let children_if = |yes: bool| if yes { Reach::Children } else { Reach::Table };
@@ -163,8 +164,7 @@ fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
         A::AddColumn { .. }
         | A::DropColumn { .. }
         | A::RenameColumn { .. }
-        | A::SetNotNull { .. }
-        | A::DropNotNull { .. }
+        | A::AddConstraint(_)
         | A::SetDefault { .. }
         | A::DropDefault { .. }
         | A::AlterType { .. }
@@ -172,12 +172,8 @@ fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
         | A::DropExpression { .. }
         | A::SetStatistics { .. }
         | A::SetStorage { .. } => Reach::Children,
-        A::AddConstraint(c) => match &c.kind {
-            ir::TableConstraintKind::Check(_) | ir::TableConstraintKind::NotNull(_) => children_if(!c.timing.no_inherit),
-            ir::TableConstraintKind::ForeignKey { .. } => Reach::Partitions,
-            // A primary key makes its columns NOT NULL in the children.
-            kind => children_if(!crate::alter_table::nullable_key_columns(table, kind).is_empty()),
-        },
+        A::SetNotNull { column } => children_if(!table.column(column).is_some_and(|c| c.not_null && c.not_null_validated)),
+        A::DropNotNull { column } => children_if(table.column(column).is_some_and(|c| c.not_null && !c.not_null_no_inherit)),
         A::DropConstraint { name, .. } if !crate::inherit::renames_children(catalog, table, name) => Reach::Partitions,
         A::DropConstraint { .. } => Reach::Children,
         A::RenameConstraint { old, .. } => children_if(crate::inherit::renames_children(catalog, table, old)),
@@ -194,19 +190,6 @@ fn is_validated(table: &TableDef, name: &str) -> bool {
     match table.constraints.iter().find(|c| c.name == name) {
         Some(c) => c.validated,
         None => table.live_columns().all(|(_, c)| c.not_null_validated || crate::inherit::not_null_name(table, c) != name),
-    }
-}
-
-fn adds_index(a: &AlterTableAction) -> bool {
-    use ir::TableConstraintKind as K;
-    let of_column =
-        |c: &ir::ColumnConstraint| matches!(c.kind, ir::ColumnConstraintKind::PrimaryKey | ir::ColumnConstraintKind::Unique { .. });
-    match a {
-        AlterTableAction::AddConstraint(c) => {
-            matches!(c.kind, K::PrimaryKey(_) | K::Unique { .. } | K::Exclude { .. } | K::Temporal { .. })
-        }
-        AlterTableAction::AddColumn { column, .. } => column.constraints.iter().any(of_column),
-        _ => false,
     }
 }
 
@@ -336,8 +319,7 @@ impl Locks<'_> {
         }
     }
 
-    /// The children of `table` that `actions` change too, at the statement's `level`. An index is
-    /// built on each partition under SHARE.
+    /// The children of `table` that `actions` change too, at the statement's `level`.
     fn altered_children(&mut self, table: &TableDef, actions: &[AlterTableAction], level: TableLockMode) {
         let reach = actions.iter().map(|a| reach(self.catalog, table, a)).max().unwrap_or(Reach::Table);
         if reach == Reach::Children {
@@ -345,9 +327,6 @@ impl Locks<'_> {
         }
         if reach >= Reach::Partitions {
             self.partitions(table.oid, level);
-        }
-        if actions.iter().any(adds_index) {
-            self.partitions(table.oid, SHARE);
         }
     }
 
