@@ -14,17 +14,24 @@
 //!   `reconsider_outer_join_clauses` carries a constant through an outer join's
 //!   `outer = inner` clause to the nullable side, and through a `FULL JOIN`'s `l = r` to
 //!   both sides when `COALESCE(l, r)` (in that order: a USING merged column of one type,
-//!   nested ones too) equals a constant.
+//!   nested ones too) equals a constant. A member is a column or an immutable expression of one
+//!   table's columns (`lower(a.k) = b.k`).
+//! - `remove_useless_joins` (analyzejoins.c): the module `removal`.
 //!
 //! Column references are resolved to tables (a bare name through USING merges, an alias to
 //! the table it renames), so a condition reaches only the table it names.
 
+mod removal;
+
+pub(super) use removal::Uses;
+
 use super::PruneHint;
 use super::steps::Fold;
-use pgmem_catalog::{Catalog, Relation};
+use pgmem_catalog::{Catalog, Relation, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{Type, Value};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// A column's name, type and collation (0: none).
 pub(crate) type Column = (String, Type, u32);
@@ -41,7 +48,11 @@ struct Leaf {
     cols: Vec<(String, String, Type, u32)>,
     /// A table (not a subquery or function) whose partitions may be pruned.
     table: bool,
+    /// The table, when its unique indexes cover every row read (see [`removal::indexed`]).
+    def: Option<Arc<TableDef>>,
     domain: usize,
+    /// The domain of the innermost FULL JOIN it is below. Domains are numbered from the top.
+    full: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +76,8 @@ enum Node {
         /// The `l = r` of each USING column, on the columns each side shows.
         using_eq: Vec<(Member, Member)>,
         alias: Option<String>,
+        /// Its alias has column names of its own (`(a JOIN b) AS j (x, y)`).
+        renamed: bool,
         leaves: BTreeSet<usize>,
     },
 }
@@ -76,12 +89,19 @@ enum Member {
     /// A column coerced to another type by a function (`int8(t.k)`): no partition key, and
     /// in a class only with what equals it as written.
     Cast(Box<Member>, Type),
+    /// An immutable expression of columns of one table, which are qualified.
+    Expr {
+        leaf: usize,
+        expr: Expr,
+        ty: Type,
+        collation: u32,
+    },
 }
 
 impl Member {
     fn leaves(&self, out: &mut BTreeSet<usize>) {
         match self {
-            Member::Col(l, _) => {
+            Member::Col(l, _) | Member::Expr { leaf: l, .. } => {
                 out.insert(*l);
             }
             Member::Coalesce(a, b) => {
@@ -100,7 +120,27 @@ impl Member {
                 out.insert(*l);
             }
             Member::Cast(m, _) => m.strict_leaves(out),
-            Member::Coalesce(..) => {}
+            Member::Coalesce(..) | Member::Expr { .. } => {}
+        }
+    }
+
+    /// Whether the member is certainly NULL when its columns are. An outer join makes an expression
+    /// that is not (`COALESCE(a.x, 1)`) another value than it is of the table's own rows.
+    fn strict(&self, catalog: &Catalog) -> bool {
+        match self {
+            Member::Expr { expr, .. } => {
+                let mut strict = true;
+                expr.walk(&mut |x| {
+                    strict &= match x {
+                        Expr::Binary { op, .. } => is_strict_op(op),
+                        Expr::Column(_) | Expr::Literal(_) | Expr::Unary { .. } | Expr::Cast { .. } => true,
+                        Expr::Function(f) => strict_call(catalog, f),
+                        _ => false,
+                    };
+                });
+                strict
+            }
+            _ => true,
         }
     }
 }
@@ -139,7 +179,7 @@ struct Planner<'a> {
     pushed: Vec<Pushed>,
     classes: Vec<Class>,
     /// `outer = inner` clauses of left joins: (outer, inner, the inner side's domain, the
-    /// join's domain).
+    /// domain a constant of the outer member is taken from).
     left_clauses: Vec<(Member, Member, usize, usize)>,
     /// `l = r` of full joins: (l, r, l's domain, r's domain, the join's domain).
     full_clauses: Vec<(Member, Member, usize, usize, usize)>,
@@ -355,6 +395,15 @@ fn is_strict_op(op: &str) -> bool {
     matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%")
 }
 
+/// Whether `f` calls a strict builtin function.
+fn strict_call(catalog: &Catalog, f: &ir::FunctionCall) -> bool {
+    let plain = !f.star && !f.distinct && !f.variadic && f.filter.is_none() && f.over.is_none() && f.order_by.is_empty();
+    plain
+        && f.name.schema().is_none_or(|s| s == pgmem_catalog::PG_CATALOG)
+        && !catalog.functions().any(|u| u.name == f.name.base())
+        && crate::catalog_views::builtin_call_strict(f.name.base(), f.args.len())
+}
+
 /// Whether `e` may be an array: an array constructor or cast, a parameter, a column of an
 /// array type (`column_type`; None: unknown, taken as one), or `||` of one.
 fn maybe_array(e: &Expr, column_type: &dyn Fn(&[String]) -> Option<Option<Type>>) -> bool {
@@ -442,7 +491,7 @@ fn same_family(a: &Type, b: &Type) -> bool {
 impl<'a> Planner<'a> {
     fn build(&mut self, t: &ir::TableRef) -> Option<Node> {
         Some(match t {
-            ir::TableRef::Table { name, alias, .. } => {
+            ir::TableRef::Table { name, alias, only } => {
                 let real = (self.columns)(name);
                 let renamed = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
                 let cols = real
@@ -452,7 +501,11 @@ impl<'a> Planner<'a> {
                     .map(|(i, (n, ty, collation))| (renamed.get(i).cloned().unwrap_or_else(|| n.clone()), n, ty, collation))
                     .collect();
                 let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
-                self.leaf(qualifier, cols, true)
+                let node = self.leaf(qualifier, cols, true);
+                if let Some(leaf) = self.leaves.last_mut() {
+                    leaf.def = removal::indexed(self.fold.catalog, name, *only);
+                }
+                node
             }
             ir::TableRef::Subquery { alias, .. } | ir::TableRef::Function { alias, .. } => {
                 self.leaf(alias.as_ref().map_or_else(String::new, |a| a.name.clone()), Vec::new(), false)
@@ -487,14 +540,15 @@ impl<'a> Planner<'a> {
                 };
                 let mut leaves = node_leaves(&l);
                 leaves.extend(node_leaves(&r));
+                let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
                 let alias = alias.as_ref().map(|a| a.name.clone());
-                Node::Join { kind, written: kind, left: Box::new(l), right: Box::new(r), on, using, using_eq, alias, leaves }
+                Node::Join { kind, written: kind, left: Box::new(l), right: Box::new(r), on, using, using_eq, alias, renamed, leaves }
             }
         })
     }
 
     fn leaf(&mut self, qualifier: String, cols: Vec<(String, String, Type, u32)>, table: bool) -> Node {
-        self.leaves.push(Leaf { qualifier, cols, table, domain: 0 });
+        self.leaves.push(Leaf { qualifier, cols, table, def: None, domain: 0, full: None });
         Node::Leaf(self.leaves.len() - 1)
     }
 
@@ -517,6 +571,8 @@ impl<'a> Planner<'a> {
     fn bare(&self, n: &Node, name: &str) -> Option<Member> {
         match n {
             Node::Leaf(l) => self.leaves[*l].cols.iter().find(|c| c.0 == name).map(|c| Member::Col(*l, c.1.clone())),
+            // Its columns go by other names: they are none of the tables' own here.
+            Node::Join { renamed: true, .. } => None,
             Node::Join { written, left, right, using, .. } => {
                 if !using.iter().any(|c| c == name) {
                     return self.bare(left, name).or_else(|| self.bare(right, name));
@@ -567,6 +623,7 @@ impl<'a> Planner<'a> {
             Member::Col(l, c) => Expr::Column(vec![self.leaves[*l].qualifier.clone(), c.clone()]),
             // A merged column is no table's own column: an opaque reference.
             Member::Coalesce(..) | Member::Cast(..) => Expr::Column(vec![String::new(), String::new(), String::new()]),
+            Member::Expr { expr, .. } => expr.clone(),
         }
     }
 
@@ -586,6 +643,7 @@ impl<'a> Planner<'a> {
             Member::Coalesce(a, b) => common_type(&self.member_type(a)?, &self.member_type(b)?),
             Member::Cast(_, Type::Unknown) => None,
             Member::Cast(_, t) => Some(t.clone()),
+            Member::Expr { ty, .. } => Some(ty.clone()),
         }
     }
 
@@ -595,6 +653,7 @@ impl<'a> Planner<'a> {
             Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map_or(0, |x| x.3),
             Member::Coalesce(a, b) => self.common_collation(a, b),
             Member::Cast(m, _) => self.collation(m),
+            Member::Expr { collation, .. } => *collation,
         }
     }
 
@@ -621,18 +680,70 @@ impl<'a> Planner<'a> {
         e
     }
 
-    /// An equality's member: a column, or `COALESCE` of two (a FULL JOIN USING merge).
+    /// An equality's member: a column, `COALESCE` of two (a FULL JOIN USING merge), or an
+    /// expression of one table's columns.
     fn member(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
+        self.own_member(scope, e).or_else(|| self.expression(scope, e))
+    }
+
+    /// An immutable expression whose columns are all of one table, with its type and collation.
+    fn expression(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
+        if matches!(e, Expr::Column(_)) {
+            return None;
+        }
+        let (mut leaf, mut collation, mut one) = (None, DEFAULT_COLLATION, true);
+        e.walk(&mut |x| match x {
+            Expr::Column(path) => match self.resolve(scope, path) {
+                Some(m @ Member::Col(l, _)) => {
+                    one &= *leaf.get_or_insert(l) == l;
+                    match self.collation(&m) {
+                        0 | DEFAULT_COLLATION => {}
+                        c => {
+                            one &= collation == DEFAULT_COLLATION || collation == c;
+                            collation = c;
+                        }
+                    }
+                }
+                _ => one = false,
+            },
+            // Its value is not known here, or its collation is not the columns'.
+            Expr::Param(_) | Expr::Collate { .. } => one = false,
+            _ => {}
+        });
+        let leaf = leaf.filter(|_| one)?;
+        let mut expr = self.qualify(scope, e);
+        // The cast of a varchar to text does nothing, in the key's expression either.
+        expr.walk_mut(&mut |x| {
+            if let Expr::Cast { expr, .. } = &*x
+                && matches!(**expr, Expr::Column(_))
+                && self.own_member(scope, x).is_some()
+            {
+                *x = (**expr).clone();
+            }
+        });
+        let of = &self.leaves[leaf];
+        let cols = of.cols.iter().map(|(_, name, ty, _)| (of.qualifier.as_str(), name.as_str(), ty));
+        let ty = self.fold.immutable_type(&expr, cols)?.base();
+        let collation = if ty.is_string() { collation } else { 0 };
+        Some(Member::Expr { leaf, expr, ty, collation })
+    }
+
+    fn own_member(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
         match e {
             Expr::Column(path) => self.resolve(scope, path),
             // The cast of a varchar to text does nothing (a `RelabelType`).
             Expr::Cast { expr, ty } if matches!(**expr, Expr::Column(_)) => {
                 let text = matches!(crate::bind::resolve_type_name(self.fold.catalog, ty), Ok((Type::Text, _)));
-                let m = self.member(scope, expr).filter(|_| text)?;
+                let m = self.own_member(scope, expr).filter(|_| text)?;
                 matches!(self.member_type(&m), Some(Type::Text | Type::Varchar)).then_some(m)
             }
             Expr::Function(f) if f.name.base() == "coalesce" && f.args.len() == 2 => {
-                Some(Member::Coalesce(Box::new(self.member(scope, &f.args[0])?), Box::new(self.member(scope, &f.args[1])?)))
+                let (a, b) = (self.member(scope, &f.args[0])?, self.member(scope, &f.args[1])?);
+                let mut leaves = BTreeSet::new();
+                a.leaves(&mut leaves);
+                b.leaves(&mut leaves);
+                // Of one table it is an expression like any other.
+                (leaves.len() > 1).then(|| Member::Coalesce(Box::new(a), Box::new(b)))
             }
             _ => None,
         }
@@ -662,6 +773,9 @@ impl<'a> Planner<'a> {
             }
             Expr::Not(x) => out.extend(self.nonnullable(scope, x, false)),
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => out.extend(self.nonnullable(scope, expr, false)),
+            Expr::Function(f) if strict_call(self.fold.catalog, f) => {
+                f.args.iter().for_each(|a| out.extend(self.nonnullable(scope, a, false)));
+            }
             Expr::IsNull { expr, negated: true } if top => out.extend(self.nonnullable(scope, expr, false)),
             Expr::AnyAll { left, all: true, right, .. } => {
                 if matches!(right, ir::AnyAllRight::Array(a) if nonempty_array(a, self.params)) {
@@ -765,37 +879,39 @@ impl<'a> Planner<'a> {
                 let inner = self.new_domain();
                 self.distribute(right, inner, single);
                 let ll = node_leaves(left);
+                // The preserved tables the ON condition names.
+                let mut outer = BTreeSet::new();
+                for (a, b) in using_eq {
+                    a.leaves(&mut outer);
+                    b.leaves(&mut outer);
+                }
+                on.iter().for_each(|c| outer.extend(self.named_by(&scope, c)));
+                outer.retain(|l| ll.contains(l));
                 for c in on {
-                    let mut named = BTreeSet::new();
-                    c.walk(&mut |x| {
-                        if let Expr::Column(path) = x
-                            && let Some(m) = self.resolve(&scope, path)
-                        {
-                            m.leaves(&mut named);
-                        }
-                    });
+                    let named = self.named_by(&scope, c);
                     if named.is_disjoint(&ll) {
                         // Degenerate: it names the nullable side only.
                         if !var_free(c) {
                             self.push(&scope, c, inner, false);
                         }
                     } else if let Some((o, i)) = self.equality(&scope, c) {
-                        self.left_clause(&ll, o, i, inner, d);
+                        self.left_clause(&ll, &outer, (o, i), inner, d);
                     }
                 }
                 for (o, i) in using_eq {
-                    self.left_clause(&ll, o.clone(), i.clone(), inner, d);
+                    self.left_clause(&ll, &outer, (o.clone(), i.clone()), inner, d);
                 }
             }
             Kind::Full => {
                 let (dl, dr) = (self.new_domain(), self.new_domain());
+                node_leaves(n).into_iter().for_each(|l| self.leaves[l].full = Some(d));
                 self.distribute(left, dl, single);
                 self.distribute(right, dr, single);
                 let ll = node_leaves(left);
                 let eqs: Vec<(Member, Member)> =
                     on.iter().filter_map(|c| self.equality(&scope, c)).chain(using_eq.iter().cloned()).collect();
                 let eqs: Vec<(Member, Member)> = eqs.into_iter().filter(|(a, b)| self.one_family(a, b)).collect();
-                for (a, b) in eqs {
+                for (a, b) in eqs.into_iter().filter(|(a, b)| a.strict(self.fold.catalog) && b.strict(self.fold.catalog)) {
                     // As written: `reconsider_full_join_clause` matches `COALESCE(a, b)` only.
                     let (mut al, mut bl) = (BTreeSet::new(), BTreeSet::new());
                     a.leaves(&mut al);
@@ -810,9 +926,23 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// The tables whose columns `e` names.
+    fn named_by(&self, scope: &[&Node], e: &Expr) -> BTreeSet<usize> {
+        let mut named = BTreeSet::new();
+        e.walk(&mut |x| {
+            if let Expr::Column(path) = x
+                && let Some(m) = self.resolve(scope, path)
+            {
+                m.leaves(&mut named);
+            }
+        });
+        named
+    }
+
     /// An outer join's equality `a = b`: kept as `outer = inner` when one side names only the
-    /// preserved tables `ll` and the other none of them. `d` is the join's domain.
-    fn left_clause(&mut self, ll: &BTreeSet<usize>, a: Member, b: Member, inner: usize, d: usize) {
+    /// preserved tables `ll` and the other none of them. `d` is the join's domain, `outer` the
+    /// preserved tables its ON condition names.
+    fn left_clause(&mut self, ll: &BTreeSet<usize>, outer: &BTreeSet<usize>, (a, b): (Member, Member), inner: usize, d: usize) {
         if !self.one_family(&a, &b) {
             // `n.k = t.k` over numeric and int compares `t.k::numeric`, no key of `t`.
             return;
@@ -821,10 +951,23 @@ impl<'a> Planner<'a> {
         a.leaves(&mut al);
         b.leaves(&mut bl);
         if al.is_subset(ll) && bl.is_disjoint(ll) {
-            self.left_clauses.push((a, b, inner, d));
+            self.left_clauses.push((a.clone(), b, inner, self.constant_domain(&a, outer, d)));
         } else if bl.is_subset(ll) && al.is_disjoint(ll) {
-            self.left_clauses.push((b, a, inner, d));
+            self.left_clauses.push((b.clone(), a, inner, self.constant_domain(&b, outer, d)));
         }
+    }
+
+    /// The domain where a constant that equals `o`, the outer member of a clause of a left join in
+    /// domain `d`, restricts the join's inner side. It is `d` for a FULL JOIN's merged column
+    /// (`COALESCE(t.k, r.k)`), which is above that join, as the WHERE clause's
+    /// `COALESCE(t.k, r.k) = 2` is (the same nullingrels: `equal` matches them). A column that a join
+    /// below makes NULL is there another one than in its table's own conditions, unless the two joins
+    /// commute (identity 3 of optimizer/README): both are left joins, and this one's condition is
+    /// strict and names only tables on the nullable side of the other.
+    fn constant_domain(&self, o: &Member, outer: &BTreeSet<usize>, d: usize) -> usize {
+        let own = self.member_domain(o);
+        let commutes = o.strict(self.fold.catalog) && !self.under_full(o, d) && outer.iter().all(|l| self.leaves[*l].domain == own);
+        if matches!(o, Member::Coalesce(..)) || !commutes { d } else { own }
     }
 
     /// Whether one btree family has `=` for the types of `a` and `b`, so that neither is cast.
@@ -925,9 +1068,16 @@ impl<'a> Planner<'a> {
 
     fn member_domain(&self, m: &Member) -> usize {
         match m {
-            Member::Col(l, _) => self.leaves[*l].domain,
+            Member::Col(l, _) | Member::Expr { leaf: l, .. } => self.leaves[*l].domain,
             Member::Coalesce(a, _) | Member::Cast(a, _) => self.member_domain(a),
         }
+    }
+
+    /// Whether a FULL JOIN is between a table of `m` and the join of domain `join` above it.
+    fn under_full(&self, m: &Member, join: usize) -> bool {
+        let mut leaves = BTreeSet::new();
+        m.leaves(&mut leaves);
+        leaves.iter().any(|l| self.leaves[*l].full.is_some_and(|d| d >= join))
     }
 
     /// `reconsider_outer_join_clauses`, until nothing more is learned.
@@ -935,11 +1085,7 @@ impl<'a> Planner<'a> {
         loop {
             let mut learned = false;
             for i in (0..self.left_clauses.len()).rev() {
-                let (o, inner, d, join) = self.left_clauses[i].clone();
-                // A FULL JOIN's merged column (`COALESCE(t.k, r.k)`) is above that join, in
-                // the domain of the outer join it is the outer side of, as the WHERE clause's
-                // `COALESCE(t.k, r.k) = 2` is (the same nullingrels: `equal` matches them).
-                let od = if matches!(o, Member::Coalesce(..)) { join } else { self.member_domain(&o) };
+                let (o, inner, d, od) = self.left_clauses[i].clone();
                 let collation = self.common_collation(&o, &inner);
                 if let Some(c) = self.constant_of(od, collation, &o) {
                     self.left_clauses.remove(i);
@@ -997,7 +1143,7 @@ impl<'a> Planner<'a> {
                 let consts: Vec<&Expr> = if single { k.consts.iter().collect() } else { vec![&c] };
                 for m in &k.members {
                     // A partition key is pruned by comparisons in its own collation only.
-                    if let Member::Col(l, _) = m
+                    if let Member::Col(l, _) | Member::Expr { leaf: l, .. } = m
                         && *l == i
                         && self.collation(m) == k.collation
                     {
@@ -1030,11 +1176,13 @@ fn reads_partitioned(catalog: &Catalog, t: &ir::TableRef) -> bool {
 }
 
 /// The hints of the tables a FROM list reads (with `target`, the table an UPDATE or DELETE
-/// changes, joined to them), under WHERE clause `selection`.
+/// changes, joined to them), under WHERE clause `selection`. `uses`: what else of the query names
+/// their columns, when its useless outer joins are removed.
 pub(super) fn for_from(
     from: &[ir::TableRef],
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
+    uses: Option<&Uses>,
     columns: Columns,
     fold: Fold,
 ) -> Vec<PruneHint> {
@@ -1061,7 +1209,6 @@ pub(super) fn for_from(
             None => return Vec::new(),
         }
     }
-    let single = p.leaves.len() == 1;
     let mut where_ = Vec::new();
     if let Some(w) = selection {
         conjuncts(&qual(&with_constants(w, p.fold), params), false, &mut where_);
@@ -1073,6 +1220,8 @@ pub(super) fn for_from(
     for n in &mut nodes {
         p.reduce(n, &above);
     }
+    let removed = uses.map(|u| p.removed(&nodes, u)).unwrap_or_default();
+    let single = p.leaves.len() == 1 + removed.len();
     for n in &nodes {
         p.distribute(n, 0, single);
     }
@@ -1081,5 +1230,10 @@ pub(super) fn for_from(
         p.push(&scope, c, 0, single);
     }
     p.reconsider();
-    p.hints(single)
+    let mut hints = p.hints(single);
+    for qualifier in removed {
+        hints.retain(|h| !h.is_for(&qualifier));
+        hints.push(PruneHint::removed(qualifier));
+    }
+    hints
 }

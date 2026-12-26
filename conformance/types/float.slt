@@ -126,3 +126,24 @@ SELECT sum(r)::text IS NOT NULL, max(d), min(d) FROM f
 ----
 ?column?:bool | max:float8 | min:float8
 t | Infinity | -1e-300
+
+# real with integers and numerics is real, so 0.1 is the real one; one value alone is compared as float8
+query
+SELECT 0.1::real IN (0.1, 7), 0.1::real IN (0.1), 0.1::real NOT IN (0.1, 7), 0.1 IN (0.1::real, 1)
+----
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | f | f
+
+query
+SELECT coalesce(NULL, 0.1, 0.1::real), greatest(0.1::real, 0.05, 0), ARRAY[1, 0.1::real, 2.5], CASE WHEN true THEN 0.1 ELSE 1::real END
+----
+coalesce:float4 | greatest:float4 | array:_float4 | case:float4
+0.1 | 0.1 | {1,0.1,2.5} | 0.1
+
+query
+SELECT x FROM (SELECT 0.1::real AS x UNION ALL SELECT 0.2 UNION ALL SELECT 3) z ORDER BY x
+----
+x:float4
+0.1
+0.2
+3

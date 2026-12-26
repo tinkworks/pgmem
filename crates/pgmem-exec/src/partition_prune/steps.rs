@@ -618,8 +618,11 @@ impl Fold<'_> {
     /// several take the type they share with the key (`transformAExprIn`): a `text` among them is
     /// compared with a `character` key as one.
     pub(super) fn listed(&self, col: &ColumnDef, list: &[Expr]) -> SqlResult<Vec<Operand>> {
+        // Several constants compared with a `real` key are made `real`, `0.1` too.
+        let real = col.ty.base() == Type::Float4 && list.len() > 1 && !self.doubles(list);
         list.iter()
             .map(|e| match self.operand(col, e)? {
+                Operand::Value(v) if real => Ok(Operand::Value(crate::cast::cast_value(v, &Type::Float4, -1)?)),
                 Operand::Unknown if list.len() > 1 && col.ty.base() == Type::Bpchar => {
                     Ok(self.scalar(e)?.map_or(Operand::Unknown, |v| Self::typed(col, unpadded(v))))
                 }
@@ -633,15 +636,16 @@ impl Fold<'_> {
     pub(super) fn array(&self, col: &ColumnDef, e: &Expr) -> SqlResult<Option<Value>> {
         match col.ty.base() {
             Type::Bpchar => self.padded_value(e),
+            Type::Float4 => self.real_array(e),
             _ if self.padded_param(e) => Ok(None),
             _ => self.scalar(e),
         }
     }
 
     /// Whether the elements of `ARRAY[...]` compare with key column `col` each on its own: with a
-    /// `character` key the type of the whole array decides ([`Fold::array`]).
+    /// `character` or `real` key the type of the whole array decides ([`Fold::array`]).
     pub(super) fn by_element(col: &ColumnDef) -> bool {
-        col.ty.base() != Type::Bpchar
+        !matches!(col.ty.base(), Type::Bpchar | Type::Float4)
     }
 
     pub(super) fn typed(col: &ColumnDef, v: Value) -> Operand {

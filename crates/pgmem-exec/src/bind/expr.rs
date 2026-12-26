@@ -362,7 +362,7 @@ fn common_of_idx(types: &[Type], what: &str) -> Result<Type, (SqlError, usize)> 
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
-            (a, t) => common_type(a, t)
+            (a, t) => funcs::selected_type(a, t)
                 .filter(|c| *c != Type::Unknown)
                 .ok_or_else(|| (SqlError::datatype_mismatch(format!("{what} types {} and {} cannot be matched", a.name(), t.name())), i))?,
         };
@@ -1064,7 +1064,9 @@ impl Binder<'_> {
         types.extend(items.iter().map(|(_, t)| t.clone()));
         let common = match types.as_slice() {
             // One item is a plain comparison.
-            [probe, item] if matches!(probe.base(), Type::Reg(_)) => funcs::comparison_type(probe, item).ok_or(()),
+            [probe, item] if matches!(probe.base(), Type::Reg(_)) || Type::Float4 == probe.base() || Type::Float4 == item.base() => {
+                funcs::comparison_type(probe, item).ok_or(())
+            }
             _ => common_of(&types, "IN").or_else(|_| {
                 // Rows of different types are each compared with the probe, as records.
                 let row = |t: &Type| matches!(t.base(), Type::Composite(_) | Type::Record | Type::Unknown);
@@ -1078,8 +1080,20 @@ impl Binder<'_> {
                 &items.iter().map(|(_, t)| t.clone()).find(|t| common_type(&pt, t).is_none()).unwrap_or(Type::Unknown),
             )
         })?;
+        // The list is an array of the common type, the probe an operand of `= ANY`: a numeric and
+        // `real` elements compare as double precision.
+        let elements = t;
+        let t = match pt.base() {
+            Type::Unknown | Type::Float4 => elements.clone(),
+            _ if elements == Type::Float4 => Type::Float8,
+            _ => elements.clone(),
+        };
         let probe = coerce(self, probe, &pt, &t, CoercionContext::Implicit)?;
-        let list = items.into_iter().map(|(e, et)| coerce(self, e, &et, &t, CoercionContext::Implicit)).collect::<SqlResult<Vec<_>>>()?;
+        let element = |(e, et)| {
+            let e = coerce(self, e, &et, &elements, CoercionContext::Implicit)?;
+            coerce(self, e, &elements, &t, CoercionContext::Implicit)
+        };
+        let list = items.into_iter().map(element).collect::<SqlResult<Vec<_>>>()?;
         let cmp = funcs::comparison_for("=", &t).unwrap_or(EQ);
         Ok((Expr::InList { probe: Box::new(probe), list, cmp, negated }, Type::Bool))
     }

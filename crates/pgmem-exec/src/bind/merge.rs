@@ -53,6 +53,7 @@ pub struct MergePlan {
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
+    let _marks = b.marking_rows(true);
     match b.catalog.find_relation(&m.table)? {
         Some(Relation::View(v)) => {
             let vt = merge_view::resolve(b, m, v)?;

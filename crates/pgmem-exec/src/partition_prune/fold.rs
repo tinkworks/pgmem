@@ -7,7 +7,7 @@
 //! not have yet would not be locked where PostgreSQL locks it. A user's function never folds.
 
 use super::steps::Fold;
-use crate::bind::{Binder, Ctx, Level, Scope};
+use crate::bind::{Binder, Ctx, Level, Scope, ScopeCol};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::plan;
 use pgmem_ir::{AnyAllRight, Expr, Literal};
@@ -76,6 +76,22 @@ impl Fold<'_> {
             Err(e) if e.code == code::FEATURE_NOT_SUPPORTED => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The type of an immutable expression of a table's columns (qualifier, name and type) and
+    /// constants; None when it is not certainly one.
+    pub(super) fn immutable_type<'c>(&self, e: &Expr, cols: impl Iterator<Item = (&'c str, &'c str, &'c Type)>) -> Option<Type> {
+        let mut nodes = 0;
+        e.walk(&mut |_| nodes += 1);
+        if nodes > MAX_NODES {
+            return None;
+        }
+        let cols = cols.map(|(q, name, ty)| ScopeCol::new(Some(q.to_owned()), name, ty.clone())).collect();
+        let binder = Binder::new(self.catalog, &[]);
+        let level = Level::new(Scope::from_cols(cols));
+        let ctx = Ctx::new(&level);
+        let (bound, ty) = binder.bind_expr(e, &ctx).ok()?;
+        (plain(&ty) && immutable_plan(&bound, &immutable_calls(e, &binder, &ctx))).then_some(ty)
     }
 
     /// Whether `e` is made of nodes that fold when their arguments do, and is no constant already.
@@ -150,6 +166,21 @@ impl Fold<'_> {
         Ok(self.typed_value(e)?.filter(|(v, t)| v.is_null() || same(t)).map(|(v, _)| unpadded(v)))
     }
 
+    /// The value of an array compared with a `real` key: typed as a whole, `ARRAY[0.1, 1]` is of
+    /// numerics, which compare as double precision.
+    pub(super) fn real_array(&self, e: &Expr) -> SqlResult<Option<Value>> {
+        Ok(self.typed_value(e)?.map(|(v, _)| v))
+    }
+
+    /// Whether `col IN (list)` with a `real` column compares as double precision: an element of the
+    /// list is of that type. The others are of types `real` takes (`select_common_type`).
+    pub(super) fn doubles(&self, list: &[Expr]) -> bool {
+        let binder = Binder::new(self.catalog, self.types);
+        let level = Level::new(Scope::default());
+        let ctx = Ctx::new(&level);
+        list.iter().any(|e| !matches!(e, Expr::Literal(_)) && binder.bind_expr(e, &ctx).is_ok_and(|(_, t)| t.base() == Type::Float8))
+    }
+
     /// Whether `e` is a parameter of type `character` or an array of it. Its trailing spaces do not
     /// count in a comparison, which is then not one by the operators of a text or varchar key.
     pub(super) fn padded_param(&self, e: &Expr) -> bool {
@@ -194,7 +225,12 @@ fn immutable_plan(e: &plan::Expr, vetted: &[String]) -> bool {
         ok &= match x {
             plan::Expr::Call { func, .. } => crate::funcs::is_immutable(func) || vetted.iter().any(|n| n == func.name),
             plan::Expr::Cast { to, .. } => plain(to),
-            plan::Expr::Const(_) | plan::Expr::Param(_) | plan::Expr::And(_) | plan::Expr::Or(_) | plan::Expr::Not(_) => true,
+            plan::Expr::Const(_)
+            | plan::Expr::Param(_)
+            | plan::Expr::Col(_)
+            | plan::Expr::And(_)
+            | plan::Expr::Or(_)
+            | plan::Expr::Not(_) => true,
             plan::Expr::IsNull { .. } | plan::Expr::IsDistinct { .. } | plan::Expr::Case { .. } | plan::Expr::Coalesce(_) => true,
             plan::Expr::MinMax { .. } | plan::Expr::NullIf(..) | plan::Expr::InList { .. } | plan::Expr::AnyAll { .. } => true,
             plan::Expr::Array(_) | plan::Expr::Subscript { .. } => true,

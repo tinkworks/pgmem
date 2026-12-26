@@ -2139,6 +2139,19 @@ fn character_keys_ignore_trailing_spaces() {
     assert_eq!(err.code().map(postgres::error::SqlState::code), Some("23514"));
 }
 
+/// Two list partitions may not have bounds that are equal as the key compares them: `'a'` and `'a  '`
+/// of a `character`. Within one bound such a value counts once.
+#[test]
+fn list_bounds_overlap_as_the_key_compares_them() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute("CREATE TABLE l (k char(3)) PARTITION BY LIST (k); CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a')").expect("setup");
+    let err = c.batch_execute("CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('b', 'a  ')").expect_err("overlap");
+    let err = err.as_db_error().expect("a server error");
+    assert_eq!((err.code().code(), err.message()), ("42P17", "partition \"l2\" would overlap partition \"l1\""));
+    c.batch_execute("CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('b', 'b  ')").expect("one value twice");
+}
+
 /// A `character` parameter keeps the trailing spaces it is bound with, which count only where it is
 /// one: `length($1)`, `$1::text` and `$1 = 'a'` see it without them. Pruning folds these too, and an
 /// UPDATE or DELETE runs on the partitions it leaves only.
