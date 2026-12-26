@@ -149,8 +149,11 @@ from the side that changed it, and fails with `40001` "concurrent schema change"
 one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
 something the other's changes mention, or when a name is no longer unique. Rows a transaction wrote
 through a function's statements, which take no relation locks, are refused if the table's columns,
-constraints, triggers, rules, referring foreign keys, partition bounds or domains changed. A new catalog field does not compile
-until someone decides how it merges.
+constraints, triggers, rules, referring foreign keys, partition bounds or domains changed. The other
+order is not noticed: when a function's rows are committed after another transaction's `ALTER TABLE ...
+ADD CHECK` checked the table and before it commits, both commit, and the row breaks the constraint
+(Postgres makes the `ALTER TABLE` wait and fail). A new catalog field does not compile until someone
+decides how it merges.
 
 REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
 not record what a transaction read, so theirs is merged into their DDL only if every commit since
@@ -315,10 +318,11 @@ where Postgres commits both.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
   a statement wait that does not there. `INSERT` and `MERGE` lock the partitions
-  they route rows to. `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
-  parent and can miss a wait Postgres has (#414), except `ATTACH PARTITION`, which locks the
-  tables whose rows it checks. Parse and Describe take no locks and
-  never wait.
+  they route rows to. `ALTER TABLE` locks the partitions and inheritance children it changes at the
+  level of the parent (`reach`), `CREATE INDEX` and a constraint with an index the partitions, a new
+  foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
+  it checks. Triggers created, enabled or disabled on a partitioned table lock only that table, and
+  can miss a wait Postgres has (#414). Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
   if it is in a cycle that stays after the queue is rearranged (below). A session waits for the

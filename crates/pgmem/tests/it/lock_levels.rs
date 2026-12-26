@@ -1126,3 +1126,88 @@ fn errors_of_constant_expressions_come_before_pruning() {
         crate::support::expect_code(c.query(&format!("SELECT k FROM {table} WHERE k < 3 + 2147483647 AND 1 = 0"), &[]), "22003");
     }
 }
+
+/// The strongest lock on each table below a parent after DDL on the parent, as `child:mode`.
+fn locks_below(ddl: &str) -> String {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (i int, k int, v text, CONSTRAINT ck CHECK (k < 100)); CREATE TABLE c () INHERITS (p); CREATE TABLE gc () INHERITS (c); \
+         ALTER TABLE p ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE p ADD CONSTRAINT uq UNIQUE (k); \
+         CREATE TABLE q (i int, k int NOT NULL, v text, CONSTRAINT ck CHECK (k < 100)) PARTITION BY RANGE (k); \
+         CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); CREATE TABLE q2 PARTITION OF q1 DEFAULT; \
+         ALTER TABLE q ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE q ADD CONSTRAINT uqq UNIQUE (k); \
+         CREATE TABLE r (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE r1 PARTITION OF r DEFAULT; CREATE TABLE plain (k int)",
+    )
+    .expect("setup");
+    c.batch_execute(&format!("BEGIN; {ddl}")).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    let rows = c
+        .query(
+            "SELECT DISTINCT ON (c.relname) c.relname || ':' || replace(l.mode, 'Lock', '') \
+             FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+             WHERE l.pid = pg_backend_pid() AND c.relname IN ('c', 'gc', 'q1', 'q2', 'r1') \
+             AND l.mode IN ('AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock', 'ShareUpdateExclusiveLock') \
+             ORDER BY c.relname, array_position(ARRAY['AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock'], l.mode)",
+            &[],
+        )
+        .expect("pg_locks");
+    rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn ddl_on_a_parent_locks_the_children_it_changes() {
+    for action in [
+        "ADD CHECK (i > 0)",
+        "ADD CHECK (i > 0) NOT VALID",
+        "ALTER i SET NOT NULL",
+        "ADD COLUMN z int",
+        "DROP COLUMN v",
+        "ALTER v TYPE varchar",
+        "ALTER v SET DEFAULT 'x'",
+        "DROP CONSTRAINT ck",
+        "RENAME COLUMN v TO w",
+        "RENAME CONSTRAINT ck TO ck2",
+    ] {
+        assert_eq!(locks_below(&format!("ALTER TABLE p {action}")), "c:AccessExclusive gc:AccessExclusive", "{action}");
+        assert_eq!(locks_below(&format!("ALTER TABLE q {action}")), "q1:AccessExclusive q2:AccessExclusive", "{action}");
+    }
+    let sue = "ShareUpdateExclusive";
+    let sre = "ShareRowExclusive";
+    for (ddl, locks) in [
+        ("ALTER TABLE p ALTER v SET STATISTICS 5", format!("c:{sue} gc:{sue}")),
+        ("ALTER TABLE p VALIDATE CONSTRAINT nv", format!("c:{sue} gc:{sue}")),
+        ("ALTER TABLE q VALIDATE CONSTRAINT nv", format!("q1:{sue} q2:{sue}")),
+        ("ALTER TABLE p ADD PRIMARY KEY (i)", "c:AccessExclusive gc:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD PRIMARY KEY (i, k)", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("ALTER TABLE q ADD PRIMARY KEY (k)", "q1:Share q2:Share".to_owned()),
+        ("ALTER TABLE q ADD UNIQUE (k)", "q1:Share q2:Share".to_owned()),
+        ("ALTER TABLE q DROP CONSTRAINT uqq", "q1:AccessExclusive q2:AccessExclusive".to_owned()),
+        ("CREATE INDEX ON q (i)", "q1:Share q2:Share".to_owned()),
+        ("ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES r", format!("q1:{sre} q2:{sre} r1:{sre}")),
+        ("ALTER TABLE plain ADD FOREIGN KEY (k) REFERENCES r", format!("r1:{sre}")),
+        ("ALTER TABLE plain ADD COLUMN z int REFERENCES r", format!("r1:{sre}")),
+        ("CREATE TABLE n (k int REFERENCES r)", format!("r1:{sre}")),
+    ] {
+        assert_eq!(locks_below(ddl), locks, "{ddl}");
+    }
+}
+
+#[test]
+fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
+    for ddl in [
+        "ALTER TABLE p ADD CHECK (i > 0) NO INHERIT",
+        "ALTER TABLE ONLY p ALTER v SET DEFAULT 'x'",
+        "ALTER TABLE p ALTER v SET COMPRESSION pglz",
+        "ALTER TABLE p VALIDATE CONSTRAINT ck",
+        "ALTER TABLE p ADD UNIQUE (k)",
+        "ALTER TABLE p DROP CONSTRAINT uq",
+        "ALTER TABLE p RENAME CONSTRAINT uq TO uq2",
+        "ALTER TABLE p ADD FOREIGN KEY (k) REFERENCES plain2",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE q RENAME CONSTRAINT uqq TO uq2",
+        "CREATE INDEX ON p (i)",
+        "CREATE INDEX ON ONLY q (i)",
+    ] {
+        let ddl = if ddl.ends_with("plain2") { format!("CREATE TABLE plain2 (k int PRIMARY KEY); {ddl}") } else { ddl.to_owned() };
+        assert_eq!(locks_below(&ddl), "", "{ddl}");
+    }
+}

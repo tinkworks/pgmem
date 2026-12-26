@@ -137,6 +137,79 @@ fn foreign_table(c: &ir::TableConstraint) -> Option<&ir::ObjectName> {
     }
 }
 
+/// The tables a column's `REFERENCES` name.
+fn column_references(column: &ir::ColumnDef) -> impl Iterator<Item = &ir::ObjectName> {
+    column.constraints.iter().filter_map(|c| match &c.kind {
+        ir::ColumnConstraintKind::References(r) => Some(&r.table),
+        _ => None,
+    })
+}
+
+/// The tables below the altered one that an ALTER TABLE subcommand without `ONLY` changes too, and so
+/// locks as it locks that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Table,
+    Partitions,
+    /// Partitions and inheritance children.
+    Children,
+}
+
+/// How far a subcommand reaches (`ATPrepCmd`), checked against a running server's `pg_locks`.
+fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
+    use AlterTableAction as A;
+    let children_if = |yes: bool| if yes { Reach::Children } else { Reach::Table };
+    match a {
+        A::AddColumn { .. }
+        | A::DropColumn { .. }
+        | A::RenameColumn { .. }
+        | A::SetNotNull { .. }
+        | A::DropNotNull { .. }
+        | A::SetDefault { .. }
+        | A::DropDefault { .. }
+        | A::AlterType { .. }
+        | A::SetExpression { .. }
+        | A::DropExpression { .. }
+        | A::SetStatistics { .. }
+        | A::SetStorage { .. } => Reach::Children,
+        A::AddConstraint(c) => match &c.kind {
+            ir::TableConstraintKind::Check(_) | ir::TableConstraintKind::NotNull(_) => children_if(!c.timing.no_inherit),
+            ir::TableConstraintKind::ForeignKey { .. } => Reach::Partitions,
+            // A primary key makes its columns NOT NULL in the children.
+            kind => children_if(!crate::alter_table::nullable_key_columns(table, kind).is_empty()),
+        },
+        A::DropConstraint { name, .. } if !crate::inherit::renames_children(catalog, table, name) => Reach::Partitions,
+        A::DropConstraint { .. } => Reach::Children,
+        A::RenameConstraint { old, .. } => children_if(crate::inherit::renames_children(catalog, table, old)),
+        A::ValidateConstraint { name } if is_validated(table, name) => Reach::Table,
+        A::ValidateConstraint { name } if crate::inherit::renames_children(catalog, table, name) => Reach::Children,
+        A::ValidateConstraint { .. } => Reach::Partitions,
+        A::AlterConstraint { .. } | A::AddIdentity { .. } | A::SetIdentity { .. } | A::DropIdentity { .. } => Reach::Partitions,
+        _ => Reach::Table,
+    }
+}
+
+/// Whether the constraint `name` of `table` holds for every row already.
+fn is_validated(table: &TableDef, name: &str) -> bool {
+    match table.constraints.iter().find(|c| c.name == name) {
+        Some(c) => c.validated,
+        None => table.live_columns().all(|(_, c)| c.not_null_validated || crate::inherit::not_null_name(table, c) != name),
+    }
+}
+
+fn adds_index(a: &AlterTableAction) -> bool {
+    use ir::TableConstraintKind as K;
+    let of_column =
+        |c: &ir::ColumnConstraint| matches!(c.kind, ir::ColumnConstraintKind::PrimaryKey | ir::ColumnConstraintKind::Unique { .. });
+    match a {
+        AlterTableAction::AddConstraint(c) => {
+            matches!(c.kind, K::PrimaryKey(_) | K::Unique { .. } | K::Exclude { .. } | K::Temporal { .. })
+        }
+        AlterTableAction::AddColumn { column, .. } => column.constraints.iter().any(of_column),
+        _ => false,
+    }
+}
+
 fn relation_oid(catalog: &Catalog, name: &ir::ObjectName) -> Option<Oid> {
     catalog.find_relation(name).ok().flatten().map(|r| r.oid())
 }
@@ -159,7 +232,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::CreatePolicy(cp) => l.on(&cp.table, ACCESS_EXCLUSIVE),
         Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
         Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
-        Statement::CreateIndex(ci) => l.on(&ci.table, if ci.concurrently { SHARE_UPDATE_EXCLUSIVE } else { SHARE }),
+        Statement::CreateIndex(ci) => l.create_index(ci),
         Statement::CreateTrigger(ct) => l.on(&ct.table, SHARE_ROW_EXCLUSIVE),
         Statement::DropTrigger { table, .. } => {
             l.on(table, ACCESS_EXCLUSIVE);
@@ -230,18 +303,20 @@ impl Locks<'_> {
     fn alter_table(&mut self, at: &ir::AlterTable) {
         if let Some(level) = at.actions.iter().map(alter_action_level).max() {
             self.on(&at.name, level);
+            if let (false, Some(t)) = (at.only, table_of(self.catalog, &at.name)) {
+                self.altered_children(&t, &at.actions, level);
+            }
         }
         for a in &at.actions {
             match a {
                 AlterTableAction::AddConstraint(c) => {
                     if let Some(ft) = foreign_table(c) {
                         self.on(&at.name, ACCESS_SHARE);
-                        self.on(ft, SHARE_ROW_EXCLUSIVE);
-                        self.on(ft, ACCESS_SHARE);
-                        if let Some(t) = table_of(self.catalog, ft) {
-                            self.out.extend(t.indexes.iter().filter(|i| i.primary).map(|i| (i.oid, ACCESS_SHARE)));
-                        }
+                        self.referenced(ft);
                     }
+                }
+                AlterTableAction::AddColumn { column, .. } => {
+                    column_references(column).for_each(|ft| self.referenced(ft));
                 }
                 AlterTableAction::AttachPartition { partition, .. } => {
                     self.on(partition, ACCESS_EXCLUSIVE);
@@ -258,6 +333,44 @@ impl Locks<'_> {
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
+        }
+    }
+
+    /// The children of `table` that `actions` change too, at the statement's `level`. An index is
+    /// built on each partition under SHARE.
+    fn altered_children(&mut self, table: &TableDef, actions: &[AlterTableAction], level: TableLockMode) {
+        let reach = actions.iter().map(|a| reach(self.catalog, table, a)).max().unwrap_or(Reach::Table);
+        if reach == Reach::Children {
+            self.out.extend(self.catalog.inherit_descendants(table.oid).iter().map(|c| (c.oid, level)));
+        }
+        if reach >= Reach::Partitions {
+            self.partitions(table.oid, level);
+        }
+        if actions.iter().any(adds_index) {
+            self.partitions(table.oid, SHARE);
+        }
+    }
+
+    fn partitions(&mut self, parent: Oid, mode: TableLockMode) {
+        self.out.extend(self.catalog.partition_descendants(parent).iter().map(|p| (p.oid, mode)));
+    }
+
+    /// The table a new foreign key refers to, with its partitions: their rows must stay.
+    fn referenced(&mut self, name: &ir::ObjectName) {
+        self.on(name, SHARE_ROW_EXCLUSIVE);
+        self.on(name, ACCESS_SHARE);
+        if let Some(t) = table_of(self.catalog, name) {
+            self.out.extend(t.indexes.iter().filter(|i| i.primary).map(|i| (i.oid, ACCESS_SHARE)));
+            self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+        }
+    }
+
+    /// The table, and the partitions that get an index of their own.
+    fn create_index(&mut self, ci: &ir::CreateIndex) {
+        let mode = if ci.concurrently { SHARE_UPDATE_EXCLUSIVE } else { SHARE };
+        self.on(&ci.table, mode);
+        if let (false, Some(t)) = (ci.only, table_of(self.catalog, &ci.table)) {
+            self.partitions(t.oid, mode);
         }
     }
 
@@ -286,12 +399,11 @@ impl Locks<'_> {
 
     /// The tables a new one refers to: foreign keys, parents and `LIKE`.
     fn create_table(&mut self, ct: &ir::CreateTable) {
-        let columns = ct.columns.iter().flat_map(|c| &c.constraints).filter_map(|c| match &c.kind {
-            ir::ColumnConstraintKind::References(r) => Some(&r.table),
-            _ => None,
-        });
-        for t in columns.chain(ct.constraints.iter().filter_map(foreign_table)) {
-            self.on(t, SHARE_ROW_EXCLUSIVE);
+        for name in ct.columns.iter().flat_map(column_references).chain(ct.constraints.iter().filter_map(foreign_table)) {
+            self.on(name, SHARE_ROW_EXCLUSIVE);
+            if let Some(t) = table_of(self.catalog, name) {
+                self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+            }
         }
         for t in &ct.options.inherits {
             self.on(t, SHARE_UPDATE_EXCLUSIVE);

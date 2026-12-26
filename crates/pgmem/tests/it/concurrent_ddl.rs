@@ -1293,3 +1293,30 @@ fn partition_and_domain_changes_that_allow_the_rows_commit() {
         assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
     }
 }
+
+/// A row written to a child, by a transaction with DDL of its own, and a constraint added through the
+/// parent: the constraint waits for the row, and fails.
+#[test]
+fn a_constraint_added_through_a_parent_waits_for_rows_of_the_children() {
+    let setup = "CREATE TABLE other (i int); \
+        CREATE TABLE p (i int); CREATE TABLE c () INHERITS (p); CREATE TABLE gc () INHERITS (c); \
+        CREATE TABLE q (i int, k int) PARTITION BY LIST (k); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1) PARTITION BY LIST (k); \
+        CREATE TABLE q2 PARTITION OF q1 DEFAULT; \
+        CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r DEFAULT; INSERT INTO r VALUES (1); \
+        CREATE TABLE f (k int); INSERT INTO f VALUES (1)";
+    for (write, ddl, code) in [
+        ("INSERT INTO c VALUES (-1)", "ALTER TABLE p ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO gc VALUES (-1)", "ALTER TABLE p ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO c VALUES (NULL)", "ALTER TABLE p ALTER i SET NOT NULL", "23502"),
+        ("INSERT INTO q2 VALUES (-1, 1)", "ALTER TABLE q ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO q2 VALUES (NULL, 1)", "ALTER TABLE q ALTER i SET NOT NULL", "23502"),
+        ("INSERT INTO q2 VALUES (1, 1), (1, 1)", "CREATE UNIQUE INDEX ON q (i, k)", "23505"),
+        ("INSERT INTO q2 VALUES (1, 1), (1, 1)", "ALTER TABLE q ADD UNIQUE (i, k)", "23505"),
+        ("DELETE FROM r1", "ALTER TABLE f ADD FOREIGN KEY (k) REFERENCES r", "23503"),
+    ] {
+        for own in ["", "; CREATE INDEX ON other (i)"] {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, ddl), Err(code.to_owned()), "A `{a}`, B `{ddl}`");
+        }
+    }
+}
