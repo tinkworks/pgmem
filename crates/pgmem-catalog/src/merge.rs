@@ -784,15 +784,16 @@ impl Gone {
     }
 }
 
+// Appends values to a text of `Refs`.
+// Writing to a String does not fail.
+macro_rules! note {
+    ($to:ident, $($v:expr),+) => { { $(let _ = std::fmt::Write::write_fmt(&mut $to, format_args!("{:?} ", $v));)+ } };
+}
+
 impl Refs {
     fn between(base: &Catalog, side: &Catalog) -> Refs {
-        use std::fmt::Write;
-        let (mut text, mut acl, mut parents) = (String::new(), String::new(), String::new());
+        let mut text = String::new();
         let (mut relations, mut schemas) = (BTreeSet::new(), BTreeSet::new());
-        // Writing to a String does not fail.
-        macro_rules! note {
-            ($to:ident, $($v:expr),+) => { { $(let _ = write!($to, "{:?} ", $v);)+ } };
-        }
         for (_, t) in changed(&base.tables, &side.tables) {
             schemas.insert(t.schema.clone());
             note!(text, anonymous(t));
@@ -856,6 +857,11 @@ impl Refs {
         for (k, _) in changed(&base.row_security, &side.row_security) {
             note!(text, k);
         }
+        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas }
+    }
+
+    fn parents(base: &Catalog, side: &Catalog) -> String {
+        let mut parents = String::new();
         for (k, v) in changed(&base.partition_bounds, &side.partition_bounds) {
             note!(parents, k, v.parent);
         }
@@ -868,6 +874,11 @@ impl Refs {
         for (k, v) in side.inheritance.changed_parents(&base.inheritance) {
             note!(parents, k, v);
         }
+        parents
+    }
+
+    fn acl(base: &Catalog, side: &Catalog) -> String {
+        let mut acl = String::new();
         for (_, s) in changed(&base.schemas, &side.schemas) {
             note!(acl, s.owner);
         }
@@ -895,7 +906,7 @@ impl Refs {
         for (_, o) in changed_owners(base, side) {
             note!(acl, o);
         }
-        Refs { text, acl, parents, relations, schemas }
+        acl
     }
 }
 
