@@ -26,12 +26,13 @@
 //! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
 //! changed a relation, type or cast that the other's changes refer to, by OID or by name (added
 //! indexes aside), they did not both attach something to one parent, neither changed the triggers of a
-//! table the other attached a partition to, or the owner of an object the other granted something on,
-//! and they did not both change role members or the grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing a catalog
-//! or rows no serial order could produce is worse.
+//! table the other attached a partition to, the owner of an object the other granted something on, or
+//! default privileges for objects like one the other created, and they did not both change role
+//! members or the grants of one object. Everything else is `40001`. Failing too often costs a test a
+//! retry; committing a catalog or rows no serial order could produce is worse.
 //!
-//! Always independent is a theirs that only added objects that refer to nothing outside themselves,
-//! and nothing else (every other field must be equal to the base):
+//! Independent of all but changed default privileges is a theirs that only added objects that refer to
+//! nothing outside themselves, and nothing else (every other field must be equal to the base):
 //!
 //! - tables, with their indexes and constraints, in an existing schema or the session's own
 //!   `pg_temp_N` schema (which may be new), and their array type names and owners;
@@ -586,6 +587,8 @@ struct Touched {
     schemas: BTreeSet<String>,
     /// Tables whose triggers changed: new partitions get copies.
     triggers: BTreeSet<Oid>,
+    /// Partitions that were detached or got another bound.
+    detached: BTreeSet<Oid>,
 }
 
 impl Touched {
@@ -620,6 +623,7 @@ impl Touched {
         out.owners(base, side);
         let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
         out.triggers.extend(triggers.map(|(_, t)| t.table));
+        out.detached.extend(changed(&side.partition_bounds, &base.partition_bounds).map(|(oid, _)| *oid));
         out
     }
 
@@ -650,6 +654,8 @@ impl Touched {
         let shown = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
         !self.relations.is_disjoint(&refs.relations)
             || !self.oids.is_disjoint(&refs.rule_uses)
+            || !self.oids.is_disjoint(&refs.attached)
+            || !self.detached.is_disjoint(&refs.attached)
             || shown(&refs.text, &self.oids)
             || shown(&refs.parents, &self.oids)
             || shown(&refs.parents, &self.triggers)
@@ -664,11 +670,11 @@ impl Touched {
 /// refuse is not repeated here.
 fn independent(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
     let (our_refs, their_refs) = (Refs::between(base, ours), Refs::between(base, cur));
-    // Two partitions, say, whose bounds overlap.
+    // Two partitions, say, whose bounds overlap, or two indexes that make their parent valid.
     let one_parent = !our_refs.parents.is_empty()
         && !their_refs.parents.is_empty()
-        && base.tables.values().any(|t| {
-            let oid = t.oid.to_string();
+        && base.tables.values().flat_map(|t| t.indexes.iter().map(|i| i.oid).chain([t.oid])).any(|oid| {
+            let oid = oid.to_string();
             mentions(&our_refs.parents, &oid) && mentions(&their_refs.parents, &oid)
         });
     // Two grants can make a circle.
@@ -691,6 +697,45 @@ fn independent(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
         && !lost_cast(cur)
         && !Touched::between(base, cur).used_by(&our_refs)
         && !Touched::between(base, ours).used_by(&their_refs)
+}
+
+/// The new objects of `side` that default privileges apply to: their kind (as in
+/// [`super::DefaultPrivilege`]) and schema.
+fn created<'a>(base: &'a Catalog, side: &'a Catalog) -> BTreeSet<(char, Option<&'a str>)> {
+    // By OID: a renamed or moved object is not new.
+    let mut out = BTreeSet::new();
+    let before: BTreeSet<Oid> = base.tables.values().map(|t| t.oid).chain(base.views.values().map(|v| v.oid)).collect();
+    let relations = changed(&base.tables, &side.tables).map(|(_, t)| (t.oid, t.schema.as_str()));
+    let relations = relations.chain(changed(&base.views, &side.views).map(|(_, v)| (v.oid, v.schema.as_str())));
+    out.extend(relations.filter(|(oid, _)| !before.contains(oid)).map(|(_, s)| ('r', Some(s))));
+    let before: BTreeSet<Oid> = base.sequences.values().map(|s| s.oid).collect();
+    let sequences = changed(&base.sequences, &side.sequences).filter(|(_, s)| !before.contains(&s.oid));
+    out.extend(sequences.map(|(_, s)| ('S', Some(s.schema.as_str()))));
+    let before: BTreeSet<Oid> = base.functions.values().map(|f| f.oid).collect();
+    let functions = changed(&base.functions, &side.functions).filter(|(_, f)| !before.contains(&f.oid));
+    out.extend(functions.map(|(_, f)| ('f', Some(f.schema.as_str()))));
+    let before: BTreeSet<Oid> = base.types.values().map(|t| t.oid).collect();
+    let types = changed(&base.types, &side.types).filter(|(_, t)| !before.contains(&t.oid));
+    out.extend(types.map(|(_, t)| ('T', Some(t.schema.as_str()))));
+    // No entry of a schema applies to schemas.
+    out.extend(side.schemas.keys().any(|k| !base.schemas.contains_key(k)).then_some(('n', None)));
+    out
+}
+
+/// Whether one side changed default privileges that apply to an object the other created, which has
+/// those of the base. `DROP OWNED` also revokes them from the objects it sees. Any role's entry counts:
+/// the object may have had another owner when it was created.
+fn stale_defaults(base: &Catalog, entries: &Catalog, objects: &Catalog) -> bool {
+    if base.default_privileges == entries.default_privileges {
+        return false;
+    }
+    let created = created(base, objects);
+    let of = |a: &Catalog, b: &Catalog| {
+        not_in(&a.default_privileges, &b.default_privileges)
+            .into_iter()
+            .any(|d| created.iter().any(|(kind, schema)| *kind == d.kind && (d.schema.is_none() || d.schema.as_deref() == *schema)))
+    };
+    of(base, entries) || of(entries, base)
 }
 
 /// Whether `side` differs from the base in nothing but the owners of databases. Every other field
@@ -758,6 +803,8 @@ struct Refs {
     acl: String,
     /// Inheritance and partitioning.
     parents: String,
+    /// The tables of indexes attached to a parent, and of the indexes above.
+    attached: BTreeSet<Oid>,
     /// Relations referred to by a stored name.
     relations: BTreeSet<QualName>,
     /// Schemas that new objects are in.
@@ -997,7 +1044,17 @@ impl Refs {
         for (k, _) in changed(&base.row_security, &side.row_security) {
             note!(text, k);
         }
-        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas, rule_uses }
+        let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
+        Refs { text, acl, parents, attached, relations, schemas, rule_uses }
+    }
+
+    fn attached(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
+        let indexes: BTreeSet<Oid> =
+            changed(&base.index_parents, &side.index_parents).flat_map(|(k, _)| side.with_index_parents(*k)).collect();
+        if indexes.is_empty() {
+            return BTreeSet::new();
+        }
+        side.tables.values().filter(|t| t.indexes.iter().any(|i| indexes.contains(&i.oid))).map(|t| t.oid).collect()
     }
 
     fn parents(base: &Catalog, side: &Catalog) -> String {
@@ -1005,8 +1062,11 @@ impl Refs {
         for (k, v) in changed(&base.partition_bounds, &side.partition_bounds) {
             note!(parents, k, v.parent);
         }
-        for (k, v) in changed(&base.index_parents, &side.index_parents) {
-            note!(parents, k, v);
+        // An index that becomes valid may make those above it valid.
+        for (k, _) in changed(&base.index_parents, &side.index_parents) {
+            for index in side.with_index_parents(*k) {
+                note!(parents, index);
+            }
         }
         for (k, v) in changed(&base.constraint_parents, &side.constraint_parents) {
             note!(parents, k, v);
@@ -1051,6 +1111,11 @@ impl Refs {
 }
 
 impl Catalog {
+    /// The index `oid` and those it is attached to, directly or not.
+    fn with_index_parents(&self, oid: Oid) -> impl Iterator<Item = Oid> {
+        std::iter::successors(Some(oid), |i| self.index_parent(*i))
+    }
+
     /// This (the transaction's) catalog's changes since `base`, applied to `cur`, or `None` if the
     /// two conflict (see the module comment). `strict`: the two must be [`independent`], or
     /// one side have changed only owners of databases. `is_current` tells whether a name is that of the
@@ -1062,6 +1127,9 @@ impl Catalog {
         }
         if only_database_owners(base, self) {
             return merge_database_owners(base, self, cur, is_current);
+        }
+        if strict && (stale_defaults(base, self, cur) || stale_defaults(base, cur, self)) {
+            return None;
         }
         if strict && !only_closed_additions(base, cur) && !independent(base, self, cur) {
             return None;

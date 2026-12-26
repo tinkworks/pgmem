@@ -1226,7 +1226,15 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
         CREATE TRIGGER old BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TABLE att (k int); \
         CREATE VIEW vi AS SELECT 1 AS one; \
-        DROP ROLE IF EXISTS cd_r1, cd_r2; CREATE ROLE cd_r1; CREATE ROLE cd_r2";
+        CREATE TABLE q (k int) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k); \
+        CREATE TABLE q21 PARTITION OF q2 FOR VALUES FROM (10) TO (20); \
+        CREATE INDEX qi ON ONLY q (k); CREATE INDEX qi1 ON q1 (k); CREATE INDEX qi1b ON q1 (k); \
+        CREATE INDEX qi2 ON ONLY q2 (k); CREATE INDEX qi21 ON q21 (k); \
+        DROP ROLE IF EXISTS cd_r1, cd_r2; CREATE ROLE cd_r1; CREATE ROLE cd_r2; \
+        ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO cd_r1; \
+        ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO cd_r1; \
+        ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO cd_r1; ALTER DEFAULT PRIVILEGES IN SCHEMA sc GRANT INSERT ON TABLES TO cd_r2";
     for (one, other) in [
         ("ALTER TABLE t DROP COLUMN j", "CREATE VIEW v AS SELECT j FROM t"),
         ("ALTER TABLE t DROP COLUMN j", "GRANT SELECT (j) ON t TO PUBLIC"),
@@ -1257,6 +1265,24 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         ("ALTER SCHEMA sc OWNER TO cd_r1", "GRANT USAGE ON SCHEMA sc TO PUBLIC"),
         ("REVOKE ALL ON t FROM CURRENT_USER", "GRANT SELECT ON t TO PUBLIC"),
         ("REVOKE ALL ON t FROM PUBLIC", "GRANT SELECT (i) ON t TO PUBLIC"),
+        ("DROP OWNED BY cd_r1", "CREATE TABLE n (i int)"),
+        ("DROP OWNED BY cd_r1", "CREATE VIEW v AS SELECT 1 AS one"),
+        ("DROP OWNED BY cd_r1", "CREATE SEQUENCE n"),
+        ("DROP OWNED BY cd_r1", "CREATE FUNCTION n() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP OWNED BY cd_r1", "CREATE TYPE n AS ENUM ('a')"),
+        ("DROP OWNED BY cd_r1", "CREATE SCHEMA n"),
+        ("DROP OWNED BY cd_r2", "CREATE TABLE sc.n (i int)"),
+        (
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM cd_r1; REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM cd_r1",
+            "CREATE TABLE n (i int)",
+        ),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER INDEX qi ATTACH PARTITION qi2"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER INDEX qi ATTACH PARTITION qi1b"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "DROP INDEX qi"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "DROP INDEX qi1"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER TABLE q DETACH PARTITION q1"),
+        // The index above becomes valid with the second.
+        ("ALTER INDEX qi ATTACH PARTITION qi2", "ALTER INDEX qi2 ATTACH PARTITION qi21"),
     ] {
         for (a_sql, b_sql) in [(one, other), (other, one)] {
             let (db, mut a) = setup();
@@ -1287,6 +1313,34 @@ fn a_row_rewritten_since_the_snapshot_is_not_updated() {
             assert_eq!(got, expected, "{warm}, {write}");
             holds(&mut a, "SELECT (count(*) = 1 AND min(i) = 10)::int FROM t");
         }
+    }
+}
+
+/// A type change for which PostgreSQL keeps the rows does not stand in the way of a REPEATABLE READ
+/// UPDATE, unless the same transaction also rewrote them.
+#[test]
+fn a_row_whose_column_got_longer_since_the_snapshot_is_updated() {
+    let longer = "ALTER TABLE t ALTER c TYPE varchar(20)";
+    let rewrite = "ALTER TABLE t ALTER i TYPE int USING i * 10";
+    for (alter, kept) in [
+        (longer.to_owned(), true),
+        ("ALTER TABLE t ALTER c TYPE text".to_owned(), true),
+        (format!("BEGIN; {longer}; {rewrite}; COMMIT"), false),
+        (format!("BEGIN; {rewrite}; {longer}; COMMIT"), false),
+    ] {
+        let (db, mut a) = setup();
+        if !kept && db.is_real_postgres() {
+            continue; // As in `a_row_rewritten_since_the_snapshot_is_not_updated`.
+        }
+        let mut b = db.connect();
+        a.batch_execute("CREATE TABLE t (i int, c varchar(10)); INSERT INTO t VALUES (1, 'a')").expect("setup");
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        a.batch_execute(&alter).expect("A");
+        let write = b.batch_execute("UPDATE t SET c = 'x'").and_then(|()| b.batch_execute("COMMIT"));
+        let got = write.map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, if kept { Ok(()) } else { Err("40001".to_owned()) }, "{alter}");
+        let row = if kept { "i = 1 AND c = 'x'" } else { "i = 10 AND c = 'a'" };
+        holds(&mut a, &format!("SELECT (count(*) = 1 AND bool_and({row}))::int FROM t"));
     }
 }
 

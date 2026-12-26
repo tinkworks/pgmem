@@ -801,7 +801,8 @@ fn apply_validation(
             if column.not_null && column.not_null_validated {
                 checks.not_null(def.oid, slot);
             }
-            if rewrites_table(snapshot, old, &column, slot, using.is_some()) {
+            let rewrites = rewrites_table(snapshot, old, &column, slot, using.is_some());
+            if rewrites {
                 checks.rewritten(def.oid);
             }
             let (using_expr, default_expr, generated_expr) = {
@@ -866,7 +867,7 @@ fn apply_validation(
                 }
             }
             let mut i = 0;
-            txn.rewrite(old.oid, |row| {
+            let convert = |row: &mut pgmem_storage::Row| {
                 while row.len() < old.columns.len() {
                     row.push(old.columns[row.len()].missing.clone());
                 }
@@ -876,7 +877,13 @@ fn apply_validation(
                     row[slot] = v.clone();
                 }
                 i += 1;
-            });
+            };
+            // The value of a new column is nowhere else.
+            if rewrites || new_slot {
+                txn.rewrite(old.oid, convert);
+            } else {
+                txn.relabel(old.oid, convert);
+            }
             Ok(())
         }
     }

@@ -55,7 +55,8 @@ pub struct TableData {
     indexes: Mutex<KeyIndexes>,
     /// Moves with every change to the rows.
     version: u64,
-    /// The version that last replaced all rows ([`Txn::rewrite`], [`Txn::truncate`]).
+    /// The version that last replaced all rows ([`Txn::rewrite`], [`Txn::truncate`]), except by equal
+    /// ones ([`Txn::relabel`]).
     rewritten: u64,
 }
 
@@ -657,6 +658,8 @@ struct TableChanges {
     /// Truncated by [`Txn::rewrite`]: `inserted` holds this version of the committed rows
     /// (`TableData::version`).
     rewrote: Option<u64>,
+    /// Truncated by [`Txn::relabel`] only: the committed rows kept their values.
+    relabeled: bool,
     /// Hash indexes over `inserted`, kept current by every change to it.
     index: RefCell<KeyIndexes>,
 }
@@ -1302,7 +1305,17 @@ impl Txn {
     /// operations that change the physical row shape inside this transaction). COMMIT fails with
     /// `40001` when another transaction changed rows of the table that this did not see: relation
     /// locks prevent that, but not every write takes one.
-    pub fn rewrite(&mut self, table: Oid, mut f: impl FnMut(&mut Row)) {
+    pub fn rewrite(&mut self, table: Oid, f: impl FnMut(&mut Row)) {
+        self.replace_rows(table, false, f);
+    }
+
+    /// [`Txn::rewrite`] where PostgreSQL keeps the rows as they are (a longer varchar): `f` leaves
+    /// every value equal, so a transaction with an older snapshot may still update them.
+    pub fn relabel(&mut self, table: Oid, f: impl FnMut(&mut Row)) {
+        self.replace_rows(table, true, f);
+    }
+
+    fn replace_rows(&mut self, table: Oid, equal: bool, mut f: impl FnMut(&mut Row)) {
         self.settle();
         self.stmt_dirty = true;
         let rows = self.scan(table);
@@ -1311,6 +1324,7 @@ impl Txn {
         if !ch.truncated {
             ch.rewrote = Some(read);
         }
+        ch.relabeled = equal && (ch.relabeled || !ch.truncated);
         ch.truncated = true;
         ch.deleted.clear();
         ch.clear_inserted();
@@ -1326,6 +1340,7 @@ impl Txn {
         self.stmt_dirty = true;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
+        ch.relabeled = false;
         ch.rewrote = None;
         ch.clear_inserted();
         ch.deleted.clear();
@@ -1494,7 +1509,9 @@ impl Txn {
             let data = Arc::make_mut(next.tables.entry(oid).or_default());
             if ch.truncated {
                 data.clear();
-                data.rewritten = data.version;
+                if !ch.relabeled {
+                    data.rewritten = data.version;
+                }
             }
             for id in &ch.deleted {
                 data.remove_row(*id);
