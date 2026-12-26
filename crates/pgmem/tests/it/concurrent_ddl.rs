@@ -1195,54 +1195,35 @@ fn a_domain_constraint_waits_for_rows_of_the_domain() {
     }
 }
 
-/// Rows a function wrote (it takes no relation lock on pgmem) under rules that changed since.
+/// The statements of a function lock the tables they write to: a row it wrote and a constraint added
+/// to the domain wait for each other.
 #[test]
 fn rows_of_a_function_do_not_break_a_new_domain_constraint() {
-    if self::setup().0.is_real_postgres() {
-        return; // the ALTER DOMAIN waits for B, which this order does not allow
-    }
-    let (db, mut a) = setup();
-    let mut b = db.connect();
-    a.batch_execute(
-        "CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d; CREATE TABLE t (x d2); \
-         CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (-1); END'",
-    )
-    .expect("setup");
-    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B");
-    a.batch_execute("ALTER DOMAIN d ADD CHECK (VALUE > 0)").expect("A");
-    expect_code(b.batch_execute("COMMIT"), "40001");
+    let setup = "CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d; CREATE TABLE t (x d2); \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (-1); END'";
+    let ddl = "ALTER DOMAIN d ADD CHECK (VALUE > 0)";
+    assert_eq!(outcome(setup, "SELECT w()", ddl), Err("23514".to_owned()), "A writes");
+    assert_eq!(outcome(setup, ddl, "SELECT w()"), Err("23514".to_owned()), "B writes");
 }
 
-/// B, with DDL of its own or without, writes a row that A's DDL then forbids. A waits for B and
-/// fails with 23514; with the write made through a function, which takes no relation lock in pgmem,
-/// B's COMMIT may fail instead. `check` holds in the end.
+/// B, with DDL of its own or without, writes a row that A's DDL then forbids, itself or through a
+/// function. A waits for B and fails with 23514. `check` holds in the end.
 fn forbidden_row(setup_sql: &str, b_write: &str, a_ddl: &'static str, check: &str) {
-    let broken = Err("23514".to_owned());
-    for warm in ["", "CREATE TABLE zz_b (i int); "] {
-        let (db, mut b) = setup();
-        b.batch_execute(setup_sql).expect("setup");
-        let a = db.connect();
-        b.batch_execute(&format!("BEGIN; {warm}{b_write}")).expect("B writes");
-        let w = spawn(a, a_ddl);
-        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{a_ddl}` waits for `{warm}{b_write}`");
-        b.batch_execute("COMMIT").expect("B commits");
-        assert_eq!(w.outcome().map(|_| ()), broken, "`{a_ddl}` after `{warm}{b_write}`");
-        holds(&mut b, check);
+    let function = format!("CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS $$ BEGIN {b_write}; END $$");
+    for write in [b_write, "SELECT w()"] {
+        for warm in ["", "CREATE TABLE zz_b (i int); "] {
+            let (db, mut b) = setup();
+            b.batch_execute(setup_sql).expect("setup");
+            b.batch_execute(&function).expect("function");
+            let a = db.connect();
+            b.batch_execute(&format!("BEGIN; {warm}{write}")).expect("B writes");
+            let w = spawn(a, a_ddl);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{a_ddl}` waits for `{warm}{write}` ({b_write})");
+            b.batch_execute("COMMIT").expect("B commits");
+            assert_eq!(w.outcome().map(|_| ()), Err("23514".to_owned()), "`{a_ddl}` after `{warm}{write}` ({b_write})");
+            holds(&mut b, check);
+        }
     }
-    let (db, mut b) = setup();
-    b.batch_execute(setup_sql).expect("setup");
-    b.batch_execute(&format!("CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS $$ BEGIN {b_write}; END $$")).expect("function");
-    let a = db.connect();
-    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B writes");
-    let w = spawn(a, a_ddl);
-    let early = w.outcome_within(Duration::from_millis(150));
-    let commit = b.batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e));
-    let ddl = early.unwrap_or_else(|| w.outcome()).map(|_| ());
-    assert!(
-        (&commit, &ddl) == (&Ok(()), &broken) || (&commit, &ddl) == (&Err("40001".to_owned()), &Ok(())),
-        "`{a_ddl}` {ddl:?}, COMMIT {commit:?}"
-    );
-    holds(&mut b, check);
 }
 
 /// A new partition takes no rows the default partition got meanwhile, at any level.
@@ -1427,13 +1408,13 @@ const STORED_ROWS: &str = "CREATE TABLE other (i int); CREATE TYPE comp AS (a in
     CREATE TABLE base (a int, b int); CREATE VIEW v AS SELECT 1 AS a, 2 AS b; \
     CREATE TABLE src (x comp, n outr, r base, w v, l comp[]); \
     INSERT INTO src VALUES (ROW(1, 2), ROW(ROW(1, 2), 3), ROW(1, 2), ROW(1, 2), ARRAY[ROW(1, 2)::comp]); \
-    CREATE TABLE t (LIKE src)";
+    CREATE TABLE t (LIKE src); \
+    CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t SELECT * FROM src; END'";
 
 /// A row stored while its composite type gains or loses a field is kept, and reads by the new
 /// definition, whichever commits first. (pgmem waits here, PostgreSQL need not.)
 #[test]
 fn a_changed_composite_type_keeps_the_rows_written_meanwhile() {
-    let write = "INSERT INTO t SELECT * FROM src";
     let good = "SELECT (count(*) = 1 AND bool_and((x).b = 2 AND ((n).c).b = 2 AND (r).b = 2 AND (w).b = 2 AND (l[1]).b = 2))::int FROM t";
     for ddl in [
         "ALTER TYPE comp DROP ATTRIBUTE a",
@@ -1442,22 +1423,24 @@ fn a_changed_composite_type_keeps_the_rows_written_meanwhile() {
         "ALTER TABLE base ADD COLUMN z int",
         "CREATE OR REPLACE VIEW v AS SELECT 1 AS a, 2 AS b, 3 AS z",
     ] {
-        for own in OWN_DDL {
-            let a = format!("{write}{own}");
-            let (stmt, commit, _db, mut c) = race(STORED_ROWS, &a, ddl, "CREATE TABLE zz_b (i int)");
-            assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`, B `{ddl}`");
-            holds(&mut c, good);
-        }
-        for warm in ["", "CREATE TABLE zz_b (i int)"] {
-            let (stmt, commit, _db, mut c) = race(STORED_ROWS, ddl, write, warm);
-            assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{ddl}`, B `{write}`");
-            holds(&mut c, good);
+        for write in ["INSERT INTO t SELECT * FROM src", "SELECT w()"] {
+            for own in OWN_DDL {
+                let a = format!("{write}{own}");
+                let (stmt, commit, _db, mut c) = race(STORED_ROWS, &a, ddl, "CREATE TABLE zz_b (i int)");
+                assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`, B `{ddl}`");
+                holds(&mut c, good);
+            }
+            for warm in ["", "CREATE TABLE zz_b (i int)"] {
+                let (stmt, commit, _db, mut c) = race(STORED_ROWS, ddl, write, warm);
+                assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{ddl}`, B `{write}`");
+                holds(&mut c, good);
+            }
         }
     }
 }
 
-/// pgmem only: where it takes no lock beforehand (a type changed by `CASCADE`, rows written by a
-/// function), one of the two fails instead of losing or misreading the row.
+/// pgmem only: a type changed by `CASCADE` takes no lock beforehand, and fails instead of losing or
+/// misreading the row.
 #[test]
 fn a_composite_type_changed_without_a_lock_fails_with_40001() {
     if self::setup().0.is_real_postgres() {
@@ -1467,25 +1450,13 @@ fn a_composite_type_changed_without_a_lock_fails_with_40001() {
     let setup = "CREATE TABLE other (i int); CREATE TYPE en AS ENUM ('e'); CREATE TYPE comp AS (a en, b int); CREATE TABLE t (x comp); \
         CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (ROW(''e'', 2)); END'";
     let kept = "SELECT (count(*) = 1 AND bool_and((x).b = 2))::int FROM t";
-    for (write, ddl) in [
-        ("INSERT INTO t VALUES (ROW('e', 2))", "DROP TYPE en CASCADE"),
-        ("SELECT w()", "ALTER TYPE comp DROP ATTRIBUTE a"),
-        ("SELECT w()", "DROP TYPE en CASCADE"),
-    ] {
+    for (write, ddl) in [("INSERT INTO t VALUES (ROW('e', 2))", "DROP TYPE en CASCADE"), ("SELECT w()", "DROP TYPE en CASCADE")] {
         for own in OWN_DDL {
             let a = format!("{write}{own}");
             let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
             assert_eq!(stmt.and(commit), refused, "A `{a}`, B `{ddl}`");
             holds(&mut c, kept);
         }
-    }
-    for ddl in ["ALTER TYPE comp DROP ATTRIBUTE a", "ALTER TYPE comp ADD ATTRIBUTE z int"] {
-        let (db, mut a) = self::setup();
-        let mut b = db.connect();
-        a.batch_execute(setup).expect("setup");
-        b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B");
-        a.batch_execute(ddl).expect("A");
-        expect_code(b.batch_execute("COMMIT"), "40001");
     }
 }
 
@@ -1506,7 +1477,13 @@ fn a_rule_and_ddl_on_the_tables_it_uses_wait() {
         ] {
             let ddl: &'static str = format!("ALTER TABLE {table} {ddl}").leak();
             for (own, warm) in [(OWN_DDL[0], ""), (OWN_DDL[1], "CREATE TABLE zz_b (i int)")] {
-                for (a, b, expected) in [(rule, ddl, after_rule), (ddl, rule, before_rule)] {
+                let mut orders = vec![(rule, ddl, after_rule), (ddl, rule, before_rule)];
+                if own.is_empty() {
+                    // A function's statement takes the same locks.
+                    let called: &'static str = format!("DO $$ BEGIN EXECUTE '{rule}'; END $$").leak();
+                    orders.extend([(called, ddl, after_rule), (ddl, called, before_rule)]);
+                }
+                for (a, b, expected) in orders {
                     let a = format!("{a}{own}");
                     let (stmt, commit, _db, mut c) = race(setup, &a, b, warm);
                     assert_eq!(stmt.and(commit), expected.map_err(str::to_owned), "A `{a}`, B `{b}`");
@@ -1537,23 +1514,170 @@ fn a_rule_and_harmless_changes_of_the_tables_it_uses_commit() {
     }
 }
 
-/// pgmem only: a rule created by a function, whose statements take no relation locks, fails at COMMIT
-/// when a column it uses is gone, and only then.
+/// A table two functions of each kind write to and read, and a log of what they did.
+const CALLED: &str = "CREATE TABLE other (i int); CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 0); \
+    CREATE TABLE log (n bigint); \
+    CREATE FUNCTION rows_v() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM t); END'; \
+    CREATE FUNCTION rows_s() RETURNS bigint STABLE LANGUAGE sql AS 'SELECT count(*) FROM t'; \
+    CREATE FUNCTION put() RETURNS void LANGUAGE sql AS 'INSERT INTO t VALUES (2, 0)'; \
+    CREATE FUNCTION bump() RETURNS int LANGUAGE plpgsql AS \
+        'DECLARE r int; BEGIN INSERT INTO log VALUES (-1); UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v INTO r; RETURN r; END'; \
+    CREATE FUNCTION on_other() RETURNS trigger LANGUAGE plpgsql AS \
+        'BEGIN INSERT INTO log SELECT count(*) FROM t; UPDATE t SET v = v + 1 WHERE id = 1; RETURN NEW; END'; \
+    CREATE TRIGGER tr AFTER INSERT ON other FOR EACH ROW EXECUTE FUNCTION on_other()";
+
+/// What a function reads or writes waits for a transaction that has the table locked, and then finds
+/// what that one committed, also when the calling statement has written rows and cannot start over.
 #[test]
-fn a_rule_created_without_locks_on_a_changed_table_fails_with_40001() {
-    if self::setup().0.is_real_postgres() {
-        return;
-    }
-    let setup = "CREATE TABLE t (a int); CREATE TABLE log (msg int, x int)";
-    let rule = "DO $$ BEGIN EXECUTE 'CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) VALUES (new.a)'; END $$";
-    for (ddl, expected) in [
-        ("ALTER TABLE log DROP COLUMN msg", Err("40001")),
-        ("ALTER TABLE log RENAME COLUMN msg TO m", Err("40001")),
-        ("ALTER TABLE log ALTER COLUMN msg TYPE bigint", Err("40001")),
-        ("ALTER TABLE log ADD COLUMN y int", Ok(())),
-        ("ALTER TABLE log ADD CHECK (msg > 0)", Ok(())),
+fn a_function_waits_for_a_lock_and_reads_what_was_committed() {
+    let lock = "LOCK TABLE t; INSERT INTO t VALUES (3, 0), (4, 0)";
+    for (call, rows) in [
+        ("INSERT INTO log SELECT rows_v()", 3),
+        ("INSERT INTO log SELECT rows_s()", 3),
+        ("DO 'BEGIN INSERT INTO log VALUES (0); DELETE FROM log; INSERT INTO log SELECT rows_v(); END'", 3),
+        ("DO 'BEGIN PERFORM put(); INSERT INTO log SELECT rows_v(); END'", 4),
+        ("INSERT INTO other VALUES (1)", 3),
     ] {
-        assert_eq!(outcome(setup, rule, ddl), expected.map_err(str::to_owned), "A `{rule}`, B `{ddl}`");
-        assert_eq!(outcome(setup, ddl, rule), expected.map_err(str::to_owned), "A `{ddl}`, B `{rule}`");
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, mut c) = race(CALLED, lock, call, warm);
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "`{call}`");
+            let got: Vec<i64> = c.query("SELECT n FROM log", &[]).expect("log").iter().map(|r| r.get(0)).collect();
+            assert_eq!(got, [rows], "`{call}`");
+        }
+    }
+}
+
+/// A statement of a function that waited for a row goes on from the row's new version; what the
+/// function and the calling statement did before it is neither lost nor done twice.
+#[test]
+fn a_function_updates_a_row_changed_meanwhile() {
+    for (call, v, logged) in [
+        ("SELECT bump()", 11, 1),
+        ("INSERT INTO log SELECT bump()", 11, 2),
+        ("DO 'BEGIN INSERT INTO log VALUES (0); PERFORM bump(); PERFORM bump(); END'", 12, 3),
+        ("INSERT INTO other VALUES (1), (2)", 12, 2),
+        ("WITH w AS (INSERT INTO log VALUES (7) RETURNING n) SELECT bump() FROM w", 11, 2),
+    ] {
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, mut c) = race(CALLED, "UPDATE t SET v = 10 WHERE id = 1", call, warm);
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "`{call}`");
+            let row = c.query_one("SELECT (SELECT v FROM t WHERE id = 1), (SELECT count(*) FROM log)", &[]).expect("result");
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (v, logged), "`{call}`");
+        }
+    }
+}
+
+/// DDL waits for a function's reads and writes, and a function's DDL for others'.
+#[test]
+fn a_function_and_ddl_wait_for_each_other() {
+    let ddl = "ALTER TABLE t ADD CONSTRAINT few CHECK (id < 2)";
+    let called: &'static str = "DO 'BEGIN ALTER TABLE t ADD CONSTRAINT few CHECK (id < 2); END'";
+    for own in OWN_DDL {
+        for ddl in [ddl, called] {
+            for write in ["SELECT put()", "INSERT INTO t VALUES (2, 0)"] {
+                let write: &'static str = write;
+                assert_eq!(outcome(CALLED, &format!("{write}{own}"), ddl), Err("23514".to_owned()), "A `{write}`, B `{ddl}`");
+                assert_eq!(outcome(CALLED, &format!("{ddl}{own}"), write), Err("23514".to_owned()), "A `{ddl}`, B `{write}`");
+            }
+        }
+    }
+    for read in ["SELECT rows_v()", "SELECT rows_s()"] {
+        let (db, mut a) = setup();
+        a.batch_execute(CALLED).expect("setup");
+        a.batch_execute(&format!("BEGIN; {read}")).expect("A reads");
+        let w = spawn(db.connect(), "ALTER TABLE t DROP COLUMN v");
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "DROP COLUMN waits for `{read}`");
+        a.batch_execute("COMMIT").expect("A commits");
+        assert_eq!(w.outcome(), Ok(vec![]), "after `{read}`");
+    }
+}
+
+/// An exception block gives up the locks its statements took, also one that only read.
+#[test]
+fn an_exception_block_releases_the_locks_of_its_statements() {
+    let locks = "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 't' AND l.pid = pg_backend_pid()";
+    for body in ["PERFORM count(*) FROM t;", "INSERT INTO t VALUES (5, 0);", "PERFORM rows_s();"] {
+        let (_db, mut a) = setup();
+        a.batch_execute(CALLED).expect("setup");
+        let function = |fail: &str| {
+            format!(
+                "CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS \
+                 $$ BEGIN BEGIN {body} {fail} EXCEPTION WHEN division_by_zero THEN NULL; END; END $$"
+            )
+        };
+        for (fail, held) in [("PERFORM 1 / 0;", false), ("", true)] {
+            for call in ["SELECT f()", "DO 'BEGIN PERFORM f(); END'"] {
+                a.batch_execute(&function(fail)).expect("function");
+                a.batch_execute(&format!("BEGIN; {call}")).expect("call");
+                let n: i64 = a.query_one(locks, &[]).expect("pg_locks").get(0);
+                a.batch_execute("ROLLBACK").expect("rollback");
+                assert_eq!(n > 0, held, "`{call}` of `{body} {fail}`");
+            }
+        }
+    }
+}
+
+/// A row a function's INSERT sends to a partition waits for DDL on it, and is checked against what
+/// that changed.
+#[test]
+fn a_function_routes_a_row_to_a_partition_changed_meanwhile() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO par VALUES (5); END'";
+    for call in ["SELECT w()", "DO 'BEGIN PERFORM w(); END'"] {
+        for own in OWN_DDL {
+            let a = format!("ALTER TABLE pd ADD CHECK (i > 9){own}");
+            assert_eq!(outcome(setup, &a, call), Err("23514".to_owned()), "A `{a}`, B `{call}`");
+        }
+    }
+}
+
+/// `lock_timeout` ends a wait inside a function; an exception block catches it and goes on.
+#[test]
+fn a_function_catches_a_lock_timeout() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(CALLED).expect("setup");
+    a.batch_execute("BEGIN; LOCK TABLE t").expect("A");
+    b.batch_execute("SET lock_timeout = '50ms'").expect("SET");
+    for call in ["put()", "rows_v()", "rows_s()"] {
+        expect_code(b.batch_execute(&format!("SELECT {call}")), "55P03");
+        let caught = format!(
+            "DO $$ BEGIN INSERT INTO log VALUES (1); BEGIN PERFORM {call}; EXCEPTION WHEN lock_not_available THEN \
+             INSERT INTO log VALUES (2); END; END $$"
+        );
+        b.batch_execute(&caught).unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+    let sum: i64 = b.query_one("SELECT sum(n)::bigint FROM log", &[]).expect("log").get(0);
+    assert_eq!(sum, 9);
+}
+
+/// A key, or a deleted row, that an undone attempt claimed, an exception block gave up and its handler
+/// claimed again stays claimed after the calling statement: others wait for it.
+#[test]
+fn a_handler_keeps_what_it_claims_again_after_a_rerun() {
+    // The first attempt changes row 1 and waits for row 2; the second fails at once.
+    let key = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN INSERT INTO t VALUES (101, 5);";
+    let row = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN DELETE FROM t WHERE id = 1;";
+    for (body, other, expected) in
+        [(key, "INSERT INTO t VALUES (101, 9)", Err("23505".to_owned())), (row, "INSERT INTO t VALUES (1, 9)", Ok(vec![]))]
+    {
+        for call in ["SELECT f()", "DO 'BEGIN PERFORM f(); END'"] {
+            let (db, mut b) = setup();
+            b.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 1), (2, 1)").expect("setup");
+            b.batch_execute(&format!("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN BEGIN {body} END; END $$"))
+                .expect("function");
+            let mut a = db.connect();
+            a.batch_execute("BEGIN").expect("A begins");
+            b.batch_execute("BEGIN; UPDATE t SET v = 0 WHERE id = 2").expect("B");
+            let w = spawn(a, call);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{call}` waits for B");
+            b.batch_execute("COMMIT").expect("B commits");
+            assert!(w.outcome().is_ok(), "`{call}` of `{body}`");
+            let mut a = w.join();
+            let c = spawn(db.connect(), other);
+            assert!(c.outcome_within(Duration::from_millis(150)).is_none(), "`{other}` waits for `{call}`");
+            a.batch_execute("COMMIT").expect("A commits");
+            assert_eq!(c.outcome(), expected, "`{other}` after `{call}`");
+        }
     }
 }

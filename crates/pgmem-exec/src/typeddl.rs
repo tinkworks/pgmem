@@ -229,9 +229,8 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
-/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
-/// `get_rels_with_domain` before it checks a new constraint against their rows.
-pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+/// Domain `oid` and the domains over it, at any depth.
+fn with_domains_over(cat: &Catalog, oid: Oid) -> Vec<Oid> {
     let mut domains = vec![oid];
     let mut next = 0;
     while let Some(d) = domains.get(next).copied() {
@@ -240,8 +239,17 @@ pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
         let new: Vec<Oid> = over.map(|t| t.oid).filter(|o| !domains.contains(o)).collect();
         domains.extend(new);
     }
-    let mut tables: Vec<Oid> =
-        domains.iter().flat_map(|d| direct_columns(cat, *d)).filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid)).collect();
+    domains
+}
+
+/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
+/// `get_rels_with_domain` before it checks a new constraint against their rows.
+pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut tables: Vec<Oid> = with_domains_over(cat, oid)
+        .iter()
+        .flat_map(|d| direct_columns(cat, *d))
+        .filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid))
+        .collect();
     tables.sort_unstable();
     tables.dedup();
     tables
@@ -752,10 +760,11 @@ fn column_error(code: &'static str, table: &str, column: &str, what: &str) -> Sq
     SqlError::new(code, format!("column \"{column}\" of table \"{table}\" {what}")).with_table(table).with_column(column)
 }
 
-/// Every stored value of a column declared with domain `oid`: (table, slot, value).
+/// Every stored value of a column declared with domain `oid` or a domain over it: (table, slot, value).
 fn domain_values(txn: &Txn, oid: Oid) -> Vec<(QualName, usize, Value)> {
     let mut out = Vec::new();
-    for (table, slot) in direct_columns(txn.catalog(), oid) {
+    let cat = txn.catalog();
+    for (table, slot) in with_domains_over(cat, oid).into_iter().flat_map(|d| direct_columns(cat, d)) {
         let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
         for (_, row) in padded_rows(txn, &def) {
             out.push((table.clone(), slot, row[slot].clone()));
