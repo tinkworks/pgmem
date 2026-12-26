@@ -1212,3 +1212,84 @@ fn rows_of_a_function_do_not_break_a_new_domain_constraint() {
     a.batch_execute("ALTER DOMAIN d ADD CHECK (VALUE > 0)").expect("A");
     expect_code(b.batch_execute("COMMIT"), "40001");
 }
+
+/// B, with DDL of its own or without, writes a row that A's DDL then forbids. A waits for B and
+/// fails with 23514; with the write made through a function, which takes no relation lock in pgmem,
+/// B's COMMIT may fail instead. `check` holds in the end.
+fn forbidden_row(setup_sql: &str, b_write: &str, a_ddl: &'static str, check: &str) {
+    let broken = Err("23514".to_owned());
+    for warm in ["", "CREATE TABLE zz_b (i int); "] {
+        let (db, mut b) = setup();
+        b.batch_execute(setup_sql).expect("setup");
+        let a = db.connect();
+        b.batch_execute(&format!("BEGIN; {warm}{b_write}")).expect("B writes");
+        let w = spawn(a, a_ddl);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{a_ddl}` waits for `{warm}{b_write}`");
+        b.batch_execute("COMMIT").expect("B commits");
+        assert_eq!(w.outcome().map(|_| ()), broken, "`{a_ddl}` after `{warm}{b_write}`");
+        holds(&mut b, check);
+    }
+    let (db, mut b) = setup();
+    b.batch_execute(setup_sql).expect("setup");
+    b.batch_execute(&format!("CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS $$ BEGIN {b_write}; END $$")).expect("function");
+    let a = db.connect();
+    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B writes");
+    let w = spawn(a, a_ddl);
+    let early = w.outcome_within(Duration::from_millis(150));
+    let commit = b.batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e));
+    let ddl = early.unwrap_or_else(|| w.outcome()).map(|_| ());
+    assert!(
+        (&commit, &ddl) == (&Ok(()), &broken) || (&commit, &ddl) == (&Err("40001".to_owned()), &Ok(())),
+        "`{a_ddl}` {ddl:?}, COMMIT {commit:?}"
+    );
+    holds(&mut b, check);
+}
+
+/// A new partition takes no rows the default partition got meanwhile, at any level.
+#[test]
+fn a_partition_added_for_a_row_in_the_default_partition() {
+    let flat = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; CREATE TABLE p1 (i int)";
+    let nested = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT PARTITION BY RANGE (i); \
+        CREATE TABLE leaf PARTITION OF pd DEFAULT; CREATE TABLE p1 (i int)";
+    for (setup_sql, target) in [(flat, "par"), (flat, "pd"), (nested, "par"), (nested, "leaf")] {
+        for ddl in [
+            "CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE par ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)",
+        ] {
+            forbidden_row(
+                setup_sql,
+                &format!("INSERT INTO {target} VALUES (5)"),
+                ddl,
+                "SELECT ((SELECT count(*) FROM par) = (SELECT count(*) FROM par WHERE i = 5))::int",
+            );
+        }
+    }
+}
+
+/// A row written to a partition of the table that is attached.
+#[test]
+fn a_table_attached_with_a_row_outside_of_its_bound() {
+    forbidden_row(
+        "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE sub (i int) PARTITION BY RANGE (i); \
+         CREATE TABLE leaf PARTITION OF sub DEFAULT",
+        "INSERT INTO leaf VALUES (50)",
+        "ALTER TABLE par ATTACH PARTITION sub FOR VALUES FROM (0) TO (10)",
+        "SELECT (count(*) = 0)::int FROM par WHERE i >= 10",
+    );
+}
+
+/// Changes of a partitioned table or a domain that the rows written meanwhile cannot break.
+#[test]
+fn partition_and_domain_changes_that_allow_the_rows_commit() {
+    let setup = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10); \
+        CREATE DOMAIN d AS int CONSTRAINT pos CHECK (VALUE > 0); CREATE TABLE t (x d); CREATE TABLE u (i int)";
+    for (a, b) in [
+        ("CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (10) TO (20)", "INSERT INTO p1 VALUES (5)"),
+        ("ALTER DOMAIN d ADD CONSTRAINT small CHECK (VALUE < 100) NOT VALID", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d DROP CONSTRAINT pos", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d SET DEFAULT 7", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d SET NOT NULL", "INSERT INTO u VALUES (1)"),
+    ] {
+        assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
+    }
+}

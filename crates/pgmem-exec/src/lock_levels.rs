@@ -245,6 +245,10 @@ impl Locks<'_> {
                 }
                 AlterTableAction::AttachPartition { partition, .. } => {
                     self.on(partition, ACCESS_EXCLUSIVE);
+                    // Its partitions' rows are checked against the bound too.
+                    if let Some(t) = table_of(self.catalog, partition) {
+                        self.out.extend(self.catalog.partition_descendants(t.oid).iter().map(|d| (d.oid, ACCESS_EXCLUSIVE)));
+                    }
                     self.default_partition(&at.name);
                     // Attaching the partition's indexes to the parent's.
                     if let Some(t) = table_of(self.catalog, &at.name) {

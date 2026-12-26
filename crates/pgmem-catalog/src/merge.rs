@@ -1017,6 +1017,7 @@ impl Catalog {
         let Some(before) = base.relation_by_oid(oid) else { return false };
         self.relation_by_oid(oid).as_ref() != Some(&before)
             || self.row_rules_changed(base, oid)
+            || self.table_by_oid(oid).is_some_and(|t| self.domains_changed(base, t, PartialEq::ne))
             || self.partition_bounds_under(oid) != base.partition_bounds_under(oid)
     }
 
@@ -1038,11 +1039,19 @@ impl Catalog {
         false
     }
 
-    /// Whether a domain that a column of `table` is of, or is made of, has other constraints.
-    fn domains_changed(&self, base: &Catalog, table: &TableDef) -> bool {
+    /// Whether `oid`, or a partitioned table above it, was attached to a parent since `base`: its rows
+    /// have a new bound to obey.
+    fn attached_since(&self, base: &Catalog, oid: Oid) -> bool {
+        let of = |c: &Catalog, t: Oid| c.partition_bounds.get(&t).cloned();
+        std::iter::once(oid).chain(self.partition_ancestors(oid)).any(|t| of(self, t).is_some_and(|now| of(base, t) != Some(now)))
+    }
+
+    /// Whether a domain that a column of `table` is of, or is made of, was dropped or `differs` from
+    /// `base`'s.
+    fn domains_changed(&self, base: &Catalog, table: &TableDef, differs: DomainDiffers) -> bool {
         let mut changed: Vec<Oid> = replaced(&base.types, &self.types)
             .filter(|(b, _)| matches!(b.kind, super::TypeDefKind::Domain { .. }))
-            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| t.kind != b.kind))
+            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| differs(&b.kind, &t.kind)))
             .map(|(b, _)| b.oid)
             .collect();
         let uses = |shown: String, changed: &[Oid]| changed.iter().any(|o| mentions(&shown, &o.to_string()));
@@ -1062,8 +1071,8 @@ impl Catalog {
     }
 
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
-    /// constraints, triggers, rules, row security, the domains of its columns, the partitions
-    /// beside a default partition, or the foreign keys that refer to it. Rows
+    /// constraints, triggers, rules, row security, the domains of its columns, its partition bound,
+    /// the partitions beside a default partition, or the foreign keys that refer to it. Rows
     /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
     pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
@@ -1090,7 +1099,8 @@ impl Catalog {
             || rules(base) != rules(self)
             || base.row_security.get(&oid) != self.row_security.get(&oid)
             || self.default_partition_shrank(base, oid)
-            || self.domains_changed(base, now)
+            || self.attached_since(base, oid)
+            || self.domains_changed(base, now, domain_constraint_added)
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
@@ -1151,6 +1161,18 @@ impl Catalog {
         }
         ok
     }
+}
+
+/// Compares a domain's definition before and now.
+type DomainDiffers = fn(&super::TypeDefKind, &super::TypeDefKind) -> bool;
+
+/// Whether the domain `now` has a NOT NULL or a validated CHECK constraint `before` did not have. One
+/// added `NOT VALID` does not apply to the rows there are.
+fn domain_constraint_added(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::Domain;
+    let (Domain { not_null: had_not_null, checks: had, .. }, Domain { not_null, checks, .. }) = (before, now) else { return true };
+    (not_null.is_some() && had_not_null.is_none())
+        || checks.iter().any(|c| c.validated && !had.iter().any(|h| h.oid == c.oid && h.validated))
 }
 
 #[cfg(test)]

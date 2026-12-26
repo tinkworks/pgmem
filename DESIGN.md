@@ -149,7 +149,7 @@ from the side that changed it, and fails with `40001` "concurrent schema change"
 one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
 something the other's changes mention, or when a name is no longer unique. Rows a transaction wrote
 through a function's statements, which take no relation locks, are refused if the table's columns,
-constraints, triggers, rules or referring foreign keys changed. A new catalog field does not compile
+constraints, triggers, rules, referring foreign keys, partition bounds or domains changed. A new catalog field does not compile
 until someone decides how it merges.
 
 REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
@@ -314,9 +314,10 @@ where Postgres commits both.
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
-  a statement wait that does not there. `INSERT` locks the table, not the partition it routes
-  a row to, and `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
-  parent: both can miss a wait Postgres has (#414). Parse and Describe take no locks and
+  a statement wait that does not there. `INSERT` and `MERGE` lock the partitions
+  they route rows to. `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
+  parent and can miss a wait Postgres has (#414), except `ATTACH PARTITION`, which locks the
+  tables whose rows it checks. Parse and Describe take no locks and
   never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
