@@ -1129,25 +1129,31 @@ fn errors_of_constant_expressions_come_before_pruning() {
 
 /// The strongest lock on each table below a parent after DDL on the parent, as `child:mode`.
 fn locks_below(ddl: &str) -> String {
-    let (_db, mut c) = setup();
-    c.batch_execute(
+    locks_on(
+        &["c", "gc", "q1", "q2", "r1"],
         "CREATE TABLE p (i int, k int, v text, CONSTRAINT ck CHECK (k < 100)); CREATE TABLE c () INHERITS (p); CREATE TABLE gc () INHERITS (c); \
          ALTER TABLE p ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE p ADD CONSTRAINT uq UNIQUE (k); \
          CREATE TABLE q (i int, k int NOT NULL, v text, CONSTRAINT ck CHECK (k < 100)) PARTITION BY RANGE (k); \
          CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); CREATE TABLE q2 PARTITION OF q1 DEFAULT; \
          ALTER TABLE q ADD CONSTRAINT nv CHECK (k < 200) NOT VALID; ALTER TABLE q ADD CONSTRAINT uqq UNIQUE (k); \
          CREATE TABLE r (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE r1 PARTITION OF r DEFAULT; CREATE TABLE plain (k int)",
+        ddl,
     )
-    .expect("setup");
+}
+
+/// The strongest lock on each of `tables` after `ddl`, as `table:mode`.
+fn locks_on(tables: &[&str], setup_sql: &str, ddl: &str) -> String {
+    let (_db, mut c) = setup();
+    c.batch_execute(setup_sql).expect("setup");
     c.batch_execute(&format!("BEGIN; {ddl}")).unwrap_or_else(|e| panic!("{ddl}: {e}"));
     let rows = c
         .query(
             "SELECT DISTINCT ON (c.relname) c.relname || ':' || replace(l.mode, 'Lock', '') \
              FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
-             WHERE l.pid = pg_backend_pid() AND c.relname IN ('c', 'gc', 'q1', 'q2', 'r1') \
+             WHERE l.pid = pg_backend_pid() AND c.relname = ANY ($1) \
              AND l.mode IN ('AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock', 'ShareUpdateExclusiveLock') \
              ORDER BY c.relname, array_position(ARRAY['AccessExclusiveLock', 'ShareRowExclusiveLock', 'ShareLock'], l.mode)",
-            &[],
+            &[&tables],
         )
         .expect("pg_locks");
     rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join(" ")
@@ -1212,5 +1218,21 @@ fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
         "CREATE INDEX ON ONLY q (i)",
     ] {
         assert_eq!(locks_below(ddl), "", "{ddl}");
+    }
+}
+
+/// Tables a statement does not name, whose rows it changes or checks.
+#[test]
+fn ddl_locks_the_other_tables_it_works_on() {
+    let setup = "CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r DEFAULT; \
+        CREATE TABLE q (k int REFERENCES r) PARTITION BY LIST (k); CREATE TABLE x (k int); \
+        CREATE TABLE p (k int PRIMARY KEY); CREATE TABLE f (k int PRIMARY KEY REFERENCES p); CREATE TABLE g (k int REFERENCES f)";
+    let tables = ["r", "r1", "f", "g"];
+    for (ddl, locks) in [
+        ("ALTER TABLE q ATTACH PARTITION x FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("TRUNCATE p CASCADE", "f:AccessExclusive g:AccessExclusive"),
+    ] {
+        assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
     }
 }

@@ -211,6 +211,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::AlterTable(at) => l.alter_table(at),
         Statement::CreateTable(ct) => l.create_table(ct),
         Statement::AlterDomain(ad) => l.alter_domain(ad),
+        Statement::AlterType(at) => l.alter_type(at),
         Statement::CreateStatistics(cs) => cs.tables.iter().for_each(|t| l.on(t, SHARE_UPDATE_EXCLUSIVE)),
         Statement::CreatePolicy(cp) => l.on(&cp.table, ACCESS_EXCLUSIVE),
         Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
@@ -249,6 +250,11 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                     }
                 }
             }
+            if t.cascade {
+                for def in crate::ddl::truncate_cascade(catalog, t) {
+                    table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, Some(&[]), &mut l.out);
+                }
+            }
         }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
         Statement::Cluster { table, .. } => {
@@ -263,6 +269,9 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
             if cv.or_replace {
                 l.on(&cv.name, ACCESS_EXCLUSIVE);
+                if let Some(view) = relation_oid(catalog, &cv.name) {
+                    l.stored_rows(view);
+                }
             }
         }
         _ => {}
@@ -290,6 +299,15 @@ impl Locks<'_> {
                 self.altered_children(&t, &at.actions, level);
             }
         }
+        if at.actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn { .. } | AlterTableAction::DropColumn { .. }))
+            && let Some(t) = table_of(self.catalog, &at.name)
+        {
+            self.stored_rows(t.oid);
+            if !at.only {
+                self.catalog.inherit_descendants(t.oid).iter().for_each(|c| self.stored_rows(c.oid));
+                self.catalog.partition_descendants(t.oid).iter().for_each(|p| self.stored_rows(p.oid));
+            }
+        }
         for a in &at.actions {
             match a {
                 AlterTableAction::AddConstraint(c) => {
@@ -308,6 +326,7 @@ impl Locks<'_> {
                         self.out.extend(self.catalog.partition_descendants(t.oid).iter().map(|d| (d.oid, ACCESS_EXCLUSIVE)));
                     }
                     self.default_partition(&at.name);
+                    self.foreign_keys_of(&at.name);
                     // Attaching the partition's indexes to the parent's.
                     if let Some(t) = table_of(self.catalog, &at.name) {
                         self.out.extend(t.indexes.iter().map(|i| (i.oid, SHARE_UPDATE_EXCLUSIVE)));
@@ -336,11 +355,45 @@ impl Locks<'_> {
 
     /// The table a new foreign key refers to, with its partitions: their rows must stay.
     fn referenced(&mut self, name: &ir::ObjectName) {
-        self.on(name, SHARE_ROW_EXCLUSIVE);
-        self.on(name, ACCESS_SHARE);
         if let Some(t) = table_of(self.catalog, name) {
+            self.out.extend([(t.oid, SHARE_ROW_EXCLUSIVE), (t.oid, ACCESS_SHARE)]);
             self.out.extend(t.indexes.iter().filter(|i| i.primary).map(|i| (i.oid, ACCESS_SHARE)));
             self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+        }
+    }
+
+    /// The tables the foreign keys of `parent` refer to, which a new partition of it gets too
+    /// (`CloneFkReferencing`).
+    fn foreign_keys_of(&mut self, parent: &ir::ObjectName) {
+        let Some(parent) = table_of(self.catalog, parent) else { return };
+        for c in &parent.constraints {
+            if let pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } = &c.kind
+                && let Some(t) = self.catalog.table_q(ref_table)
+            {
+                self.out.push((t.oid, SHARE_ROW_EXCLUSIVE));
+                self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
+            }
+        }
+    }
+
+    /// The tables that store values of a composite or row type whose fields are to change.
+    fn stored_values(&mut self, rowtype: Oid) {
+        let tables = crate::rowtype_deps::stored_in(self.catalog, rowtype);
+        self.out.extend(tables.into_iter().map(|(t, _)| (t, crate::rowtype_deps::REWRITE_LOCK)));
+    }
+
+    fn stored_rows(&mut self, relation: Oid) {
+        self.stored_values(crate::catalog_views::rowtype_oid_of(relation));
+    }
+
+    /// The tables whose values of the type gain or lose an attribute.
+    fn alter_type(&mut self, at: &ir::AlterType) {
+        use ir::TypeAttributeAction as A;
+        if let ir::AlterTypeAction::Attributes(actions) = &at.action
+            && actions.iter().any(|a| matches!(a, A::Add { .. } | A::Drop { .. }))
+            && let Ok(Some(ty)) = self.catalog.lookup_type(&at.name)
+        {
+            self.stored_values(ty.oid);
         }
     }
 
@@ -390,6 +443,7 @@ impl Locks<'_> {
         if let Some((parent, _)) = &ct.options.partition_of {
             self.on(parent, ACCESS_EXCLUSIVE);
             self.default_partition(parent);
+            self.foreign_keys_of(parent);
         }
         for l in &ct.options.likes {
             self.on(&l.table, ACCESS_SHARE);

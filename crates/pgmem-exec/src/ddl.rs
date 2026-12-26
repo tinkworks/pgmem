@@ -475,7 +475,7 @@ pub(crate) fn alter_table_action(
             }
             // Values of the table's row type stored elsewhere gain or lose the field.
             if let Some(change) = change {
-                crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change);
+                crate::rowtype_deps::rewrite_stored(txn, crate::catalog_views::rowtype_oid_of(oid), change)?;
             }
             alter_partitions(txn, &table, oid, action, recurse, env, state)?;
             for index in gone {
@@ -1258,6 +1258,38 @@ fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out
     }
 }
 
+/// The tables a truncated `target` needs truncated too: those with a foreign key to it, or to a
+/// partitioned table it is a partition of.
+fn truncate_referencing(catalog: &Catalog, target: &TableDef) -> Vec<Arc<TableDef>> {
+    let ancestors = catalog.partition_ancestors(target.oid);
+    let referenced: Vec<QualName> =
+        std::iter::once(target.qualified()).chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified()))).collect();
+    let refers =
+        |c: &pgmem_catalog::Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table));
+    catalog.tables().filter(|o| o.constraints.iter().any(refers)).cloned().collect()
+}
+
+/// The tables `TRUNCATE ... CASCADE` empties that it does not name.
+pub(crate) fn truncate_cascade(catalog: &Catalog, t: &ir::Truncate) -> Vec<Arc<TableDef>> {
+    let mut tables = Vec::new();
+    for (i, n) in t.tables.iter().enumerate() {
+        if let Ok(table) = catalog.lookup_table(n) {
+            truncate_targets(catalog, &table, !t.only.get(i).copied().unwrap_or(false), &mut tables);
+        }
+    }
+    let named = tables.len();
+    let mut i = 0;
+    while let Some(target) = tables.get(i).cloned() {
+        for r in truncate_referencing(catalog, &target) {
+            if tables.iter().all(|t| t.oid != r.oid) {
+                tables.push(r);
+            }
+        }
+        i += 1;
+    }
+    tables.split_off(named)
+}
+
 /// TRUNCATE (`ExecuteTruncate`): the BEFORE triggers of every table, the truncation, then their
 /// AFTER triggers.
 fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
@@ -1275,22 +1307,7 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
     let mut i = 0;
     while i < tables.len() {
         let target = Arc::clone(&tables[i]);
-        // A foreign key to a partitioned table references its partitions too.
-        let catalog = txn.catalog();
-        let ancestors = catalog.partition_ancestors(target.oid);
-        let referenced: Vec<QualName> = std::iter::once(target.qualified())
-            .chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified())))
-            .collect();
-        let referencing: Vec<Arc<TableDef>> = catalog
-            .tables()
-            .filter(|o| {
-                o.constraints
-                    .iter()
-                    .any(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table)))
-            })
-            .cloned()
-            .collect();
-        for r in referencing {
+        for r in truncate_referencing(txn.catalog(), &target) {
             if tables.iter().any(|t| t.oid == r.oid) {
                 continue;
             }

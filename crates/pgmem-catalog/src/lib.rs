@@ -39,6 +39,14 @@ pub use rules::RuleDef;
 
 pub type Oid = u32;
 
+/// Where the OIDs of row types start.
+pub const ROWTYPE_OID_BASE: Oid = 0x6000_0000;
+
+/// The OID of a relation's composite row type.
+pub fn rowtype_oid(relation: Oid) -> Oid {
+    ROWTYPE_OID_BASE.wrapping_add(relation)
+}
+
 /// The schema every database starts with, first on the default `search_path` after `$user`.
 pub const PUBLIC_SCHEMA: &str = "public";
 pub const PUBLIC_NAMESPACE_OID: Oid = 2200;

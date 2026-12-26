@@ -89,23 +89,30 @@ pub(crate) enum FieldChange {
     Remove(usize),
 }
 
-/// Rewrites the values of row type `rowtype` stored in other tables' columns (directly, in
-/// arrays, domains or other composite values) after `change`.
-pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change: FieldChange) {
-    let users: Vec<(Oid, Vec<(usize, Type)>)> = txn
-        .catalog()
-        .tables()
+/// The lock [`rewrite_stored`] needs on a table: no other transaction may be writing to it. Postgres
+/// takes none, as it leaves the stored values alone and reads them by the new definition. Readers
+/// don't wait: they see the old rows with the old type, or both new.
+pub(crate) const REWRITE_LOCK: pgmem_storage::locks::TableLockMode = crate::lock_levels::SHARE_ROW_EXCLUSIVE;
+
+/// The tables that store values of row type `rowtype` (directly, in arrays, domains or other
+/// composite values), with the columns that do.
+pub(crate) fn stored_in(cat: &Catalog, rowtype: Oid) -> Vec<(Oid, Vec<(usize, Type)>)> {
+    cat.tables()
         .map(|t| {
-            let slots = t
-                .live_columns()
-                .filter(|(_, c)| contains(txn.catalog(), &c.ty, rowtype, 0))
-                .map(|(slot, c)| (slot, c.ty.clone()))
-                .collect::<Vec<_>>();
-            (t.oid, slots)
+            let slots = t.live_columns().filter(|(_, c)| contains(cat, &c.ty, rowtype, 0)).map(|(slot, c)| (slot, c.ty.clone()));
+            (t.oid, slots.collect::<Vec<_>>())
         })
         .filter(|(_, slots)| !slots.is_empty())
-        .collect();
-    for (table, slots) in users {
+        .collect()
+}
+
+/// Rewrites the values of row type `rowtype` stored in other tables' columns ([`stored_in`]) after
+/// `change`. A statement that names the type or its table locked them before it started
+/// (`lock_levels::ddl_locks`). One that gets here by `CASCADE` locks them now; if it has to wait for
+/// rows it did not see, its COMMIT fails (`Txn::rewrite`).
+pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change: FieldChange) -> SqlResult<()> {
+    for (table, slots) in stored_in(txn.catalog(), rowtype) {
+        txn.lock_relation(table, REWRITE_LOCK)?;
         let cat = txn.catalog().clone();
         txn.rewrite(table, |row| {
             for (slot, ty) in &slots {
@@ -115,6 +122,7 @@ pub(crate) fn rewrite_stored(txn: &mut pgmem_storage::Txn, rowtype: Oid, change:
             }
         });
     }
+    Ok(())
 }
 
 /// True if values of `ty` can hold values of row type `rowtype`.

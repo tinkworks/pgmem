@@ -1320,3 +1320,128 @@ fn a_constraint_added_through_a_parent_waits_for_rows_of_the_children() {
         }
     }
 }
+
+/// With and without DDL of its own in the writer's transaction.
+const OWN_DDL: [&str; 2] = ["", "; CREATE INDEX ON other (i)"];
+
+/// Foreign key actions write to the referencing table: DDL on it waits for them, and they for it.
+#[test]
+fn foreign_key_actions_and_ddl_on_the_referencing_table_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1), (-1); \
+        CREATE TABLE n (k int REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE); INSERT INTO n VALUES (1); \
+        CREATE TABLE d (k int DEFAULT -1 REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE); INSERT INTO d VALUES (1); \
+        CREATE TABLE q (k int REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE) PARTITION BY LIST (k); \
+        CREATE TABLE q1 PARTITION OF q DEFAULT; INSERT INTO q VALUES (1)";
+    for (write, ddl, code) in [
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE n ALTER k SET NOT NULL", "23502"),
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE q1 ALTER k SET NOT NULL", "23502"),
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE d ADD CHECK (k > 0)", "23514"),
+        ("UPDATE p SET k = -2 WHERE k = 1", "ALTER TABLE n ADD CHECK (k > 0)", "23514"),
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, ddl), Err(code.to_owned()), "A `{a}`, B `{ddl}`");
+        }
+    }
+    for (ddl, own) in [("ALTER TABLE n ALTER k SET NOT NULL", ""), ("ALTER TABLE n ALTER k SET NOT NULL", OWN_DDL[1])] {
+        let a = format!("{ddl}{own}");
+        assert_eq!(outcome(setup, &a, "DELETE FROM p WHERE k = 1"), Err("23502".to_owned()), "A `{a}`");
+    }
+    // A foreign key without an action leaves the table alone.
+    let plain = "CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1); CREATE TABLE c (k int REFERENCES p)";
+    assert_eq!(outcome(plain, "DELETE FROM p", "CREATE INDEX ON c (k)"), Ok(()));
+}
+
+/// A partition gets its parent's foreign keys: attaching a table waits for rows its rows refer to.
+#[test]
+fn attaching_a_partition_waits_for_the_tables_its_foreign_keys_refer_to() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); \
+        CREATE TABLE r1 PARTITION OF r DEFAULT; INSERT INTO r VALUES (1); \
+        CREATE TABLE q (k int REFERENCES r) PARTITION BY LIST (k); CREATE TABLE x (k int); INSERT INTO x VALUES (1)";
+    for write in ["DELETE FROM r", "DELETE FROM r1"] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, "ALTER TABLE q ATTACH PARTITION x FOR VALUES IN (1)"), Err("23503".to_owned()), "A `{a}`");
+        }
+    }
+}
+
+/// `TRUNCATE ... CASCADE` waits for rows of the tables it does not name, and removes them.
+#[test]
+fn truncate_cascade_waits_for_rows_of_the_referencing_tables() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1); \
+        CREATE TABLE c (k int PRIMARY KEY REFERENCES p); CREATE TABLE g (k int REFERENCES c)";
+    for own in OWN_DDL {
+        let a = format!("INSERT INTO c VALUES (1){own}");
+        let (stmt, commit, _db, mut c) = race(setup, &a, "TRUNCATE p CASCADE", "CREATE TABLE zz_b (i int)");
+        assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`");
+        holds(&mut c, "SELECT (NOT EXISTS (SELECT FROM p) AND NOT EXISTS (SELECT FROM c))::int");
+    }
+}
+
+/// Values of a composite type, a table's or a view's row type.
+const STORED_ROWS: &str = "CREATE TABLE other (i int); CREATE TYPE comp AS (a int, b int); CREATE TYPE outr AS (c comp, o int); \
+    CREATE TABLE base (a int, b int); CREATE VIEW v AS SELECT 1 AS a, 2 AS b; \
+    CREATE TABLE src (x comp, n outr, r base, w v, l comp[]); \
+    INSERT INTO src VALUES (ROW(1, 2), ROW(ROW(1, 2), 3), ROW(1, 2), ROW(1, 2), ARRAY[ROW(1, 2)::comp]); \
+    CREATE TABLE t (LIKE src)";
+
+/// A row stored while its composite type gains or loses a field is kept, and reads by the new
+/// definition, whichever commits first. (pgmem waits here, PostgreSQL need not.)
+#[test]
+fn a_changed_composite_type_keeps_the_rows_written_meanwhile() {
+    let write = "INSERT INTO t SELECT * FROM src";
+    let good = "SELECT (count(*) = 1 AND bool_and((x).b = 2 AND ((n).c).b = 2 AND (r).b = 2 AND (w).b = 2 AND (l[1]).b = 2))::int FROM t";
+    for ddl in [
+        "ALTER TYPE comp DROP ATTRIBUTE a",
+        "ALTER TYPE comp ADD ATTRIBUTE z int",
+        "ALTER TABLE base DROP COLUMN a",
+        "ALTER TABLE base ADD COLUMN z int",
+        "CREATE OR REPLACE VIEW v AS SELECT 1 AS a, 2 AS b, 3 AS z",
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            let (stmt, commit, _db, mut c) = race(STORED_ROWS, &a, ddl, "CREATE TABLE zz_b (i int)");
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`, B `{ddl}`");
+            holds(&mut c, good);
+        }
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, mut c) = race(STORED_ROWS, ddl, write, warm);
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{ddl}`, B `{write}`");
+            holds(&mut c, good);
+        }
+    }
+}
+
+/// pgmem only: where it takes no lock beforehand (a type changed by `CASCADE`, rows written by a
+/// function), one of the two fails instead of losing or misreading the row.
+#[test]
+fn a_composite_type_changed_without_a_lock_fails_with_40001() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let refused = Err("40001".to_owned());
+    let setup = "CREATE TABLE other (i int); CREATE TYPE en AS ENUM ('e'); CREATE TYPE comp AS (a en, b int); CREATE TABLE t (x comp); \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (ROW(''e'', 2)); END'";
+    let kept = "SELECT (count(*) = 1 AND bool_and((x).b = 2))::int FROM t";
+    for (write, ddl) in [
+        ("INSERT INTO t VALUES (ROW('e', 2))", "DROP TYPE en CASCADE"),
+        ("SELECT w()", "ALTER TYPE comp DROP ATTRIBUTE a"),
+        ("SELECT w()", "DROP TYPE en CASCADE"),
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), refused, "A `{a}`, B `{ddl}`");
+            holds(&mut c, kept);
+        }
+    }
+    for ddl in ["ALTER TYPE comp DROP ATTRIBUTE a", "ALTER TYPE comp ADD ATTRIBUTE z int"] {
+        let (db, mut a) = self::setup();
+        let mut b = db.connect();
+        a.batch_execute(setup).expect("setup");
+        b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SELECT w()").expect("B");
+        a.batch_execute(ddl).expect("A");
+        expect_code(b.batch_execute("COMMIT"), "40001");
+    }
+}

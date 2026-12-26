@@ -654,6 +654,9 @@ struct TableChanges {
     deleted: BTreeSet<RowId>,
     /// TRUNCATE (or creation in this transaction): committed rows are invisible.
     truncated: bool,
+    /// Truncated by [`Txn::rewrite`]: `inserted` holds this version of the committed rows
+    /// (`TableData::version`).
+    rewrote: Option<u64>,
     /// Hash indexes over `inserted`, kept current by every change to it.
     index: RefCell<KeyIndexes>,
 }
@@ -1287,12 +1290,18 @@ impl Txn {
     }
 
     /// Rewrites every visible row of a table in place, keeping row ids (used by ALTER TABLE
-    /// operations that change the physical row shape inside this transaction).
+    /// operations that change the physical row shape inside this transaction). COMMIT fails with
+    /// `40001` when another transaction changed rows of the table that this did not see: relation
+    /// locks prevent that, but not every write takes one.
     pub fn rewrite(&mut self, table: Oid, mut f: impl FnMut(&mut Row)) {
         self.settle();
         self.stmt_dirty = true;
         let rows = self.scan(table);
+        let read = self.base.tables.get(&table).map_or(0, |d| d.version);
         let ch = self.changes.entry(table).or_default();
+        if !ch.truncated {
+            ch.rewrote = Some(read);
+        }
         ch.truncated = true;
         ch.deleted.clear();
         ch.clear_inserted();
@@ -1308,6 +1317,7 @@ impl Txn {
         self.stmt_dirty = true;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
+        ch.rewrote = None;
         ch.clear_inserted();
         ch.deleted.clear();
         self.cache_resets.push(table);
@@ -1435,6 +1445,9 @@ impl Txn {
                 let Some(def) = catalog.table_by_oid(*oid) else {
                     continue; // dropped in this transaction
                 };
+                if ch.rewrote.is_some_and(|read| read != cur.tables.get(oid).map_or(0, |d| d.version)) {
+                    return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+                }
                 let data = cur.tables.get(oid).filter(|_| !ch.truncated);
                 if ch.deleted.iter().any(|id| !data.is_some_and(|d| d.rows.contains_key(id))) {
                     return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));

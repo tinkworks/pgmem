@@ -149,7 +149,8 @@ from the side that changed it, and fails with `40001` "concurrent schema change"
 one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
 something the other's changes mention, or when a name is no longer unique. Rows a transaction wrote
 through a function's statements, which take no relation locks, are refused if the table's columns,
-constraints, triggers, rules, referring foreign keys, partition bounds or domains changed. The other
+constraints, triggers, rules, referring foreign keys, partition bounds, domains or composite types
+changed. The other
 order is not noticed: when a function's rows are committed after another transaction's `ALTER TABLE ...
 ADD CHECK` checked the table and before it commits, both commit, and the row breaks the constraint
 (Postgres makes the `ALTER TABLE` wait and fail). A new catalog field does not compile until someone
@@ -321,7 +322,15 @@ where Postgres commits both.
   they route rows to. `ALTER TABLE` locks the partitions and inheritance children it changes at the
   level of the parent (`reach`), `CREATE INDEX` on a partitioned table the partitions, a new
   foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
-  it checks. Triggers created, enabled or disabled on a partitioned table lock only that table, and
+  it checks, with those the parent's foreign keys refer to. `TRUNCATE ... CASCADE` locks the tables it
+  empties, and a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` the referencing table (ROW
+  EXCLUSIVE). A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
+  ATTRIBUTE`, `ALTER TABLE ... ADD | DROP COLUMN`, `CREATE OR REPLACE VIEW`) has its stored values
+  rewritten here, so it takes SHARE ROW EXCLUSIVE on the tables that store them and waits for their
+  writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP
+  COLLATION`), that lock comes too late to start over: if it had to wait for new rows, COMMIT fails
+  with `40001`, as for every rewrite of a table whose rows changed since it read them
+  (`Txn::rewrite`). Triggers created, enabled or disabled on a partitioned table lock only that table, and
   can miss a wait Postgres has (#414). Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`

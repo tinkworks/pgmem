@@ -1017,7 +1017,7 @@ impl Catalog {
         let Some(before) = base.relation_by_oid(oid) else { return false };
         self.relation_by_oid(oid).as_ref() != Some(&before)
             || self.row_rules_changed(base, oid)
-            || self.table_by_oid(oid).is_some_and(|t| self.domains_changed(base, t, PartialEq::ne))
+            || self.table_by_oid(oid).is_some_and(|t| self.types_changed(base, t, PartialEq::ne))
             || self.partition_bounds_under(oid) != base.partition_bounds_under(oid)
     }
 
@@ -1046,14 +1046,26 @@ impl Catalog {
         std::iter::once(oid).chain(self.partition_ancestors(oid)).any(|t| of(self, t).is_some_and(|now| of(base, t) != Some(now)))
     }
 
-    /// Whether a domain that a column of `table` is of, or is made of, was dropped or `differs` from
-    /// `base`'s.
-    fn domains_changed(&self, base: &Catalog, table: &TableDef, differs: DomainDiffers) -> bool {
+    /// Whether a domain or a composite or row type that a column of `table` is of, or is made of, was
+    /// dropped or `differs` from `base`'s.
+    fn types_changed(&self, base: &Catalog, table: &TableDef, differs: TypeDiffers) -> bool {
+        use super::TypeDefKind::{Composite, Domain};
         let mut changed: Vec<Oid> = replaced(&base.types, &self.types)
-            .filter(|(b, _)| matches!(b.kind, super::TypeDefKind::Domain { .. }))
+            .filter(|(b, _)| matches!(b.kind, Domain { .. } | Composite { .. }))
             .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| differs(&b.kind, &t.kind)))
             .map(|(b, _)| b.oid)
             .collect();
+        let fields = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
+        changed.extend(
+            replaced(&base.tables, &self.tables)
+                .filter(|(b, _)| self.table_by_oid(b.oid).is_some_and(|t| fields(t) != fields(b)))
+                .map(|(b, _)| super::rowtype_oid(b.oid)),
+        );
+        changed.extend(
+            replaced(&base.views, &self.views)
+                .filter(|(b, now)| now.is_some_and(|v| v.oid == b.oid && v.column_types != b.column_types))
+                .map(|(b, _)| super::rowtype_oid(b.oid)),
+        );
         let uses = |shown: String, changed: &[Oid]| changed.iter().any(|o| mentions(&shown, &o.to_string()));
         // Types over a changed one count too.
         let mut before = 0;
@@ -1071,7 +1083,7 @@ impl Catalog {
     }
 
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
-    /// constraints, triggers, rules, row security, the domains of its columns, its partition bound,
+    /// constraints, triggers, rules, row security, the domains and composite types of its columns, its partition bound,
     /// the partitions beside a default partition, or the foreign keys that refer to it. Rows
     /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
     pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
@@ -1100,7 +1112,7 @@ impl Catalog {
             || base.row_security.get(&oid) != self.row_security.get(&oid)
             || self.default_partition_shrank(base, oid)
             || self.attached_since(base, oid)
-            || self.domains_changed(base, now, domain_constraint_added)
+            || self.types_changed(base, now, stored_values_break)
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
@@ -1163,16 +1175,22 @@ impl Catalog {
     }
 }
 
-/// Compares a domain's definition before and now.
-type DomainDiffers = fn(&super::TypeDefKind, &super::TypeDefKind) -> bool;
+/// Compares a type's definition before and now.
+type TypeDiffers = fn(&super::TypeDefKind, &super::TypeDefKind) -> bool;
 
-/// Whether the domain `now` has a NOT NULL or a validated CHECK constraint `before` did not have. One
-/// added `NOT VALID` does not apply to the rows there are.
-fn domain_constraint_added(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
-    use super::TypeDefKind::Domain;
-    let (Domain { not_null: had_not_null, checks: had, .. }, Domain { not_null, checks, .. }) = (before, now) else { return true };
-    (not_null.is_some() && had_not_null.is_none())
-        || checks.iter().any(|c| c.validated && !had.iter().any(|h| h.oid == c.oid && h.validated))
+/// Whether values stored as `before` may not be ones of `now`: a domain has a NOT NULL or a validated
+/// CHECK constraint it did not have (one added `NOT VALID` does not apply to the rows there are), or a
+/// composite type has other attributes (a renamed one is the same).
+fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::{Composite, Domain};
+    match (before, now) {
+        (Domain { not_null: had_not_null, checks: had, .. }, Domain { not_null, checks, .. }) => {
+            (not_null.is_some() && had_not_null.is_none())
+                || checks.iter().any(|c| c.validated && !had.iter().any(|h| h.oid == c.oid && h.validated))
+        }
+        (Composite { fields: had, .. }, Composite { fields, .. }) => !had.iter().map(|f| &f.ty).eq(fields.iter().map(|f| &f.ty)),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
