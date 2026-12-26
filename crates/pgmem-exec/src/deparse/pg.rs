@@ -151,7 +151,8 @@ fn json_op(op: &str, l: &Type, r: &Type) -> Option<(Type, Type, Type)> {
         "#-" => (Type::Jsonb, text_arr, Type::Jsonb),
         "-" if r.is_integer() => (Type::Jsonb, Type::Int4, Type::Jsonb),
         "-" => (Type::Jsonb, Type::Text, Type::Jsonb),
-        "||" => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
+        // With a string, `json[b]` is the `anynonarray` of the text operators.
+        "||" if *l == Type::Jsonb && !r.is_string() => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
         _ => return None,
     })
 }
@@ -209,7 +210,20 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
     // Domains have no operators of their own.
-    let (l, r) = (&l.base(), &r.base());
+    let (lb, rb) = (l.base(), r.base());
+    let (lt, rt, ret) = resolve_binary_base(op, &lb, &rb);
+    // An operator on `anynonarray` or `record` takes the domain as it is.
+    let as_is = |t: &Type| match op {
+        "||" => ret == Type::Text && !t.is_string(),
+        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => t.is_composite(),
+        _ => false,
+    };
+    let lt = if l.is_domain() && as_is(&lb) { l.clone() } else { lt };
+    let rt = if r.is_domain() && as_is(&rb) { r.clone() } else { rt };
+    (lt, rt, ret)
+}
+
+fn resolve_binary_base(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
     if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
         return types;
     }
@@ -238,7 +252,9 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
         }
         "<<" | ">>" if l.is_integer() => (l.clone(), Type::Int4, l),
         "^" => {
-            let t = if l == Type::Numeric || r == Type::Numeric { Type::Numeric } else { Type::Float8 };
+            // `float8 ^ float8` is preferred where either side is a float.
+            let numeric = (l == Type::Numeric || r == Type::Numeric) && !l.is_float() && !r.is_float();
+            let t = if numeric { Type::Numeric } else { Type::Float8 };
             (t.clone(), t.clone(), t)
         }
         "&&" | "@>" | "<@" | "@@" | "@?" => (l.clone(), r, Type::Bool),
@@ -290,8 +306,9 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("array_length", 2) => Some((vec![first, Int4], Int4)),
         ("cardinality" | "array_ndims", 1) => keep(Int4),
         ("pg_typeof", 1) => keep(Reg(pgmem_types::RegKind::Type)),
-        // `quote_nullable(anyelement)`; strings and unknown literals take the `text` one.
-        ("quote_nullable", 1) if first != Unknown && !first.base().is_string() => keep(Text),
+        ("num_nulls" | "num_nonnulls", 1..) | ("pg_column_size", 1) => keep(Int4),
+        // `quote_literal(anyelement)`; strings and unknown literals take the `text` one.
+        ("quote_literal" | "quote_nullable", 1) if first != Unknown && !first.base().is_string() => keep(Text),
         ("to_jsonb", 1) => keep(Jsonb),
         ("to_json", 1) => keep(Json),
         _ => None,

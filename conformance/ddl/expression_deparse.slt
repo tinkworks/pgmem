@@ -413,3 +413,65 @@ SELECT * FROM ed_quote_nullable
 ----
 a1:text | a2:text | a3:text | a4:text | a5:text | a6:text | a7:text | a8:text | a9:text | b1:text | b2:text | b3:text
 '(1,2)' | '(1,)' | '1' | NULL | NULL | NULL | NULL | NULL | '{1,2}' | 'x' | NULL | '1.5'
+
+# Operators and functions that take a value of any type, or a record, take a domain as it is.
+statement ok
+CREATE DOMAIN ed_darr2 AS darr
+
+statement ok
+CREATE TABLE ed_any (f8 float8, f4 float4, n numeric, s text, vc varchar(9), jb jsonb, p ed_pair, i dint, dn dnum, d dtext, ar darr, ar2 ed_darr2, js djs, dp ed_dpair)
+
+statement ok
+CREATE VIEW ed_any_power AS SELECT f8 ^ dn a1, dn ^ f8 a2, f4 ^ dn a3, f8 ^ n a4, n ^ f8 a5, dn ^ n a6, dn ^ i a7, i ^ i a8, dn ^ 2 a9 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_power'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (f8 ^ (dn)::double precision) AS a1,\n    ((dn)::double precision ^ f8) AS a2,\n    ((f4)::double precision ^ (dn)::double precision) AS a3,\n    (f8 ^ (n)::double precision) AS a4,\n    ((n)::double precision ^ f8) AS a5,\n    ((dn)::numeric ^ n) AS a6,\n    ((dn)::numeric ^ (i)::numeric) AS a7,\n    ((i)::double precision ^ (i)::double precision) AS a8,\n    ((dn)::numeric ^ (2)::numeric) AS a9\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_concat AS SELECT s || i a1, i || 'x' a2, 'x' || dn a3, vc || i a4, s || d a5, d || i a6, i || d a7, s || dp a8, js || s a9, vc || js b1, js || js b2, js || jb b3, jb || s b4, jb || '{}' b5, ar || i b6 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_concat'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (s || i) AS a1,\n    (i || 'x'::text) AS a2,\n    ('x'::text || dn) AS a3,\n    ((vc)::text || i) AS a4,\n    (s || (d)::text) AS a5,\n    ((d)::text || i) AS a6,\n    (i || (d)::text) AS a7,\n    (s || dp) AS a8,\n    (js || s) AS a9,\n    ((vc)::text || js) AS b1,\n    ((js)::jsonb || (js)::jsonb) AS b2,\n    ((js)::jsonb || jb) AS b3,\n    (jb || s) AS b4,\n    (jb || '{}'::jsonb) AS b5,\n    ((ar)::integer[] || (i)::integer) AS b6\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_function AS SELECT to_json(ar) a1, to_jsonb(ar2) a2, json_build_array(ar, 1) a3, jsonb_build_object('k', ar) a4, concat(ar, i) a5, concat_ws(',', i, ar) a6, format('%s %s', i, ar) a7, num_nulls(ar, i, 'x') a8, num_nonnulls(i, ar) a9, pg_column_size(ar) b1, quote_literal(ar) b2, quote_literal(i) b3, quote_literal(d) b4, quote_literal('x') b5, array_length(ar, 1) b6, cardinality(ar2) b7, array_to_string(ar, ',') b8 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_function'::regclass)
+----
+pg_get_viewdef:text
+ SELECT to_json(ar) AS a1,\n    to_jsonb(ar2) AS a2,\n    json_build_array(ar, 1) AS a3,\n    jsonb_build_object('k', ar) AS a4,\n    concat(ar, i) AS a5,\n    concat_ws(','::text, i, ar) AS a6,\n    format('%s %s'::text, i, ar) AS a7,\n    num_nulls(ar, i, 'x') AS a8,\n    num_nonnulls(i, ar) AS a9,\n    pg_column_size(ar) AS b1,\n    quote_literal(ar) AS b2,\n    quote_literal(i) AS b3,\n    quote_literal((d)::text) AS b4,\n    quote_literal('x'::text) AS b5,\n    array_length((ar)::integer[], 1) AS b6,\n    cardinality((ar2)::integer[]) AS b7,\n    array_to_string((ar)::integer[], ','::text) AS b8\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_record AS SELECT dp = p a1, p <> dp a2, dp < dp a3, dp >= ROW(1, 'x') a4, dp IN (p, dp) a5, dp BETWEEN p AND dp a6, dp IS DISTINCT FROM p a7, nullif(dp, p) a8 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_record'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (dp = p) AS a1,\n    (p <> dp) AS a2,\n    (dp < dp) AS a3,\n    (dp >= ROW(1, 'x')) AS a4,\n    ((dp = p) OR (dp = dp)) AS a5,\n    ((dp >= p) AND (dp <= dp)) AS a6,\n    (dp IS DISTINCT FROM p) AS a7,\n    NULLIF(dp, p) AS a8\n   FROM ed_any;
+
+statement ok
+CREATE TABLE ed_any_check (s text, i dint, dp ed_dpair, p ed_pair, CONSTRAINT c1 CHECK (s || i <> 'x'), CONSTRAINT c2 CHECK (dp <> p))
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ed_any_check'::regclass ORDER BY conname
+----
+conname:name | pg_get_constraintdef:text
+c1 | CHECK (((s || i) <> 'x'::text))
+c2 | CHECK ((dp <> p))
+
+statement ok
+INSERT INTO ed_any (f8, dn, i) VALUES (2, 3, 4)
+
+query
+SELECT pg_typeof(a1), a1 FROM ed_any_power
+----
+pg_typeof:regtype | a1:float8
+double precision | 8

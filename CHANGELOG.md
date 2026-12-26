@@ -50,6 +50,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Printed definitions follow PostgreSQL in more places (part of #413); a tool that compares them saw false changes:
   - `- (-5)` prints `5` (it printed `'--5'::numeric`, which does not run), and `ROW(a, b)::text` keeps its cast.
   - A value of a domain prints the cast to its base type where an operator or function takes that type (`((d)::text = 'x'::text)`), a literal cast to a domain prints both types (`('x'::text)::dtext`), and a domain column's default prints the base type (`'x'::text`).
+  - `float8 ^ numeric` prints a cast to `double precision` (it printed one to `numeric`, which changes the result's type), and `jsonb || text` no longer prints casts to `jsonb`.
   - `(a, b) = (1, 2)`, `<>`, `IN` and `IS DISTINCT FROM` on rows expand to `AND` / `OR` of their fields.
   - `substring(s, 1, 2)` and `SUBSTRING(s FROM 1 FOR 2)`, `btrim(s)` and `TRIM(s)`, `overlay` likewise, print as they were written; `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` no longer print as `ltrim` and `rtrim`.
   - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out.
