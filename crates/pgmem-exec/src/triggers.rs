@@ -392,6 +392,12 @@ pub(crate) fn load(
         .collect()
 }
 
+/// Whether a table has a BEFORE INSERT row trigger, enabled or not
+/// (`TriggerDesc.trig_insert_before_row`).
+pub(crate) fn has_before_insert_row(catalog: &pgmem_catalog::Catalog, table: Oid) -> bool {
+    catalog.table_triggers(table).iter().any(|t| t.insert && t.for_each_row && t.timing == TriggerTiming::Before)
+}
+
 fn live(table: &TableDef, row: &Row) -> Row {
     table.live_columns().map(|(i, _)| row.get(i).cloned().unwrap_or(Value::Null)).collect()
 }
