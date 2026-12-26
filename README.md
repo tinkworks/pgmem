@@ -70,6 +70,8 @@ on in a crate your program also uses changes that crate for your whole program.
 - `jiff`: `std`, `tzdb-bundle-always` and `tz-fat` (the bundled time zone database).
 - `tokio` (only with the default `server` feature): `rt-multi-thread`, `macros`, `net`, `io-util`,
   `time`, `sync`. Use `default-features = false` to leave it out.
+- `icu_collator`: `compiled_data` (Unicode's collation tables, for `COLLATE`), which turns it on in
+  `icu_normalizer` and other `icu_*` crates too. `icu_locale_core`: none.
 - `regex`: `std`, `unicode-perl`, `unicode-case`. `uuid`, `getrandom`, `num-*` and `sqlparser`: `std`
   only; `blowfish`: `bcrypt`; `md-5` and `sha2`: none.
 
