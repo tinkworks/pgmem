@@ -177,8 +177,39 @@ struct Keys<'a> {
     selection: Cow<'a, Expr>,
 }
 
+/// Whether an expression means the same whatever the session's `search_path` is. A key keeps the
+/// functions and types it was created with, but is stored here by their names, as written: one that a
+/// user function or type has too may be another in a condition, or not be found.
+fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
+    let builtin_schema = |s: Option<&str>| s.is_none_or(|s| s == pgmem_catalog::PG_CATALOG);
+    let builtin_type = |t: &ir::TypeName| {
+        builtin_schema(t.schema.as_deref()) && Type::from_sql_name(&t.name).is_some() && !catalog.types().any(|u| u.name == t.name)
+    };
+    let mut same = true;
+    e.walk(&mut |x| {
+        same &= match x {
+            Expr::Column(_) | Expr::Literal(_) | Expr::Unary { .. } | Expr::Binary { .. } => true,
+            Expr::And(..) | Expr::Or(..) | Expr::Not(_) | Expr::IsNull { .. } | Expr::Case { .. } => true,
+            Expr::Cast { ty, .. } | Expr::TypedString { ty, .. } => builtin_type(ty),
+            Expr::Function(f) => builtin_schema(f.name.schema()) && !catalog.functions().any(|u| u.name == f.name.base()),
+            _ => false,
+        };
+    });
+    same
+}
+
 impl<'a> Keys<'a> {
-    fn of(catalog: &Catalog, parent: &'a TableDef, key: &PartitionKey, qualifier: &str, selection: &'a Expr) -> SqlResult<Keys<'a>> {
+    /// None: the level is not pruned, for a key expression another `search_path` could change.
+    fn of(
+        catalog: &Catalog,
+        parent: &'a TableDef,
+        key: &PartitionKey,
+        qualifier: &str,
+        selection: &'a Expr,
+    ) -> SqlResult<Option<Keys<'a>>> {
+        if key.parts.iter().any(|p| matches!(p, PartitionKeyPart::Expr(e) if !same_on_every_path(catalog, e))) {
+            return Ok(None);
+        }
         let binder = crate::bind::Binder::new(catalog, &[]);
         let mut keys = Keys { cols: Vec::new(), selection: Cow::Borrowed(selection) };
         let mut types = None;
@@ -218,7 +249,7 @@ impl<'a> Keys<'a> {
             });
             keys.cols.push(Cow::Owned(col));
         }
-        Ok(keys)
+        Ok(Some(keys))
     }
 
     fn columns(&self) -> Vec<&ColumnDef> {
@@ -238,7 +269,7 @@ fn level_reached(
     let Some(key) = catalog.partition_key(parent.oid) else { return Ok(None) };
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
-    let keys = Keys::of(catalog, parent, key, qualifier, selection)?;
+    let Some(keys) = Keys::of(catalog, parent, key, qualifier, selection)? else { return Ok(None) };
     let (cols, selection) = (keys.columns(), &*keys.selection);
     let fold = steps::Fold { catalog, params };
     let order = KeyOrder::of(&crate::bind::Binder::new(catalog, &[]), parent, key)?;
@@ -324,7 +355,10 @@ fn descend(
     let (qualifier, selection, params) = bound;
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
-    let keys = Keys::of(catalog, parent, key, qualifier, selection)?;
+    let Some(keys) = Keys::of(catalog, parent, key, qualifier, selection)? else {
+        out.extend(catalog.partition_descendants(parent.oid));
+        return Ok(());
+    };
     let cols = keys.columns();
     // A partition that is partitioned: an OR argument without a step for its key is left out
     // when it refutes the partition's constraint (`gen_partprune_steps_internal`), and with a

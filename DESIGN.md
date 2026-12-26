@@ -315,7 +315,9 @@ where Postgres commits both.
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
   `*` and casts; pgmem locks every partition there, and for other key types (`bool`, `float8`,
   `char(n)`, timestamps) and no WHERE. An expression key is pruned like a column where the
-  conditions have the expression as the key does (`partition_prune::Keys`); PostgreSQL also sees
+  conditions have the expression as the key does (`partition_prune::Keys`), unless a function or
+  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  turn into others, so such a level is not pruned (`same_on_every_path`). PostgreSQL also sees
   through a cast it does not need (`lower(s::text)`) and carries a constant from one table's
   expression to another's (`a.x + 1 = b.y`), where pgmem locks every partition. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement

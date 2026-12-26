@@ -200,10 +200,11 @@ fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, 
             }) || is_referenced(catalog, table))
 }
 
-/// Whether a foreign key refers to `table`.
+/// Whether a foreign key refers to `table`, or to a table it is a partition of (`addFkRecurseReferenced`).
 fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
-    let name = table.qualified();
-    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == name);
+    let mut names = vec![table.qualified()];
+    names.extend(catalog.partition_ancestors(table.oid).into_iter().filter_map(|a| catalog.table_by_oid(a)).map(|t| t.qualified()));
+    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table));
     catalog.tables().any(|t| t.constraints.iter().any(refers))
 }
 

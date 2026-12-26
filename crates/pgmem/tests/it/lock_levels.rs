@@ -1234,8 +1234,10 @@ fn trigger_ddl_locks_the_partitions_with_clones() {
         CREATE TABLE pk (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE pk1 PARTITION OF pk DEFAULT; \
         CREATE TABLE fk (k int REFERENCES pk) PARTITION BY LIST (k); CREATE TABLE fk1 PARTITION OF fk DEFAULT; \
         CREATE TABLE du (k int UNIQUE DEFERRABLE) PARTITION BY LIST (k); CREATE TABLE du1 PARTITION OF du DEFAULT; \
+        CREATE TABLE n (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE na PARTITION OF n DEFAULT PARTITION BY LIST (k); \
+        CREATE TABLE na1 PARTITION OF na DEFAULT; CREATE TABLE nf (k int REFERENCES n); \
         CREATE TABLE p (k int); CREATE TABLE c () INHERITS (p); CREATE TRIGGER r AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()";
-    let tables = ["q", "q1", "q2", "st1", "pk1", "fk1", "du1", "p", "c"];
+    let tables = ["q", "q1", "q2", "st1", "pk1", "fk1", "du1", "na1", "p", "c"];
     let all = |mode: &str| format!("q:{mode} q1:{mode} q2:{mode}");
     let (sre, ae) = (all("ShareRowExclusive"), all("AccessExclusive"));
     let (table, below) = ("q:ShareRowExclusive", "q1:ShareRowExclusive q2:ShareRowExclusive");
@@ -1265,6 +1267,9 @@ fn trigger_ddl_locks_the_partitions_with_clones() {
         ("ALTER TABLE fk ENABLE TRIGGER USER", ""),
         ("ALTER TABLE du DISABLE TRIGGER ALL", "du1:ShareRowExclusive"),
         ("ALTER TABLE du DISABLE TRIGGER USER", ""),
+        // A foreign key to the table above.
+        ("ALTER TABLE na DISABLE TRIGGER ALL", "na1:ShareRowExclusive"),
+        ("ALTER TABLE na DISABLE TRIGGER USER", ""),
         // Inheritance children have no clones.
         ("CREATE TRIGGER n AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()", "p:ShareRowExclusive"),
         ("ALTER TRIGGER r ON p RENAME TO r2", "p:AccessExclusive"),
@@ -1323,6 +1328,31 @@ fn pruning_works_for_expression_and_uuid_keys() {
     }
     for query in ["SELECT v FROM e WHERE lower(s) = 'b'", "SELECT v FROM e WHERE upper(s) = 'A'", "SELECT v FROM e WHERE s = 'a'"] {
         run_pair_waits(by_expression, "TRUNCATE eb2", query);
+    }
+}
+
+/// The functions of a key are those it was created with, whatever they are called on the path of the
+/// statement that reads the table.
+#[test]
+fn a_search_path_does_not_change_what_an_expression_key_means() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; SET search_path = app; \
+         CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT lower($1)'; \
+         CREATE TABLE u (k text, v int) PARTITION BY LIST (norm(k)); \
+         CREATE TABLE ua PARTITION OF u FOR VALUES IN ('a'); CREATE TABLE ud PARTITION OF u DEFAULT; \
+         INSERT INTO u VALUES ('a', 1), ('xa', 2), ('b', 3); \
+         SET search_path = public",
+    )
+    .expect("setup");
+    // The key's function is not on the path.
+    assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE v = 1"), [1]);
+    assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE v = 3 RETURNING v"), [3]);
+    // Another function of the same name is.
+    c.batch_execute("CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT right($1, 1)'").expect("function");
+    assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE norm(k) = 'a' ORDER BY v"), [1, 2]);
+    for dml in ["UPDATE app.u SET v = v WHERE norm(k) = 'a' RETURNING v", "DELETE FROM app.u WHERE norm(k) = 'a' RETURNING v"] {
+        assert_eq!(ints(&mut c, &format!("WITH d AS ({dml}) SELECT v FROM d ORDER BY v")), [1, 2], "{dml}");
     }
 }
 
