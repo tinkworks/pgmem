@@ -1061,13 +1061,14 @@ impl Binder<'_> {
         let (probe, pt) = self.bind_expr(expr, ctx)?;
         let items = list.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
         let real = pt.base() == Type::Float4 || items.iter().any(|(_, t)| t.base() == Type::Float4);
-        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::select::contains_column(e)) {
+        if !real || items.len() == 1 || !items.iter().any(|(e, _)| super::sublink::reads_own_column(e)) {
             return Ok((self.bind_in_items(probe, &pt, items, negated)?, Type::Bool));
         }
-        // Only the items without a column make an array, of one type, and only several of them. Any other
-        // is compared with the probe by itself (`transformAExprIn`), a `real` with a numeric column as
-        // double precision. Lists without a `real` are bound as one.
-        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::select::contains_column(e));
+        // Only the items without a column of this query, also in their subqueries, make an array, of one
+        // type, and only several of them. Any other is compared with the probe by itself
+        // (`transformAExprIn`), a `real` with a numeric column as double precision. Lists without a
+        // `real` are bound as one.
+        let (columns, constants): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| super::sublink::reads_own_column(e));
         let mut alts = Vec::new();
         if !constants.is_empty() {
             alts.push(self.bind_in_items(probe.clone(), &pt, constants, false)?);

@@ -177,3 +177,71 @@ DELETE FROM fin WHERE r IN (0.1, n) RETURNING r, n
 ----
 r:float4 | n:numeric
 7 | 7
+
+# A subquery that reads a column of the query is an item with a column; one that reads none, or only one
+# of a query further out, is in the array
+statement ok
+CREATE TABLE fsub (r real, n numeric)
+
+statement ok
+INSERT INTO fsub VALUES (0.1, 5), (0.1, 0.1), (7, 7)
+
+query
+SELECT r, n, r IN (0.1, (SELECT f.n)), r NOT IN (0.1, (SELECT f.n)), r IN (0.1, 3, (SELECT f.n)), r IN (0.1, (SELECT (SELECT f.n))), r IN (0.1, (SELECT f.n + x FROM (VALUES (0)) v(x))) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+0.1 | 0.1 | f | t | t | f | f
+0.1 | 5 | f | t | t | f | f
+7 | 7 | t | f | t | t | t
+
+query
+SELECT r, n, r IN (0.1, (SELECT 5.0)), r NOT IN (0.1, (SELECT 5.0)), r IN (5, (SELECT 0.1)), r IN (0.1, (SELECT max(n) FROM fsub)) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f | t | t
+0.1 | 5 | t | f | t | t
+7 | 7 | f | t | f | t
+
+query
+SELECT r, n, (SELECT f.r IN (0.1, (SELECT f.n))), (SELECT f.r IN (0.1, (SELECT f.n + x)) FROM (VALUES (0)) v(x)) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f
+0.1 | 5 | t | f
+7 | 7 | t | t
+
+# An aggregate of the query inside a subquery reads its columns; a window's definition is not in the call
+query
+SELECT r, r IN (0.1, (SELECT max(f.n))), r IN (0.1, (SELECT max(x) FROM (VALUES (5.0)) v(x))) FROM fsub f GROUP BY r ORDER BY r
+----
+r:float4 | ?column?:bool | ?column?:bool
+0.1 | f | t
+7 | t | f
+
+query
+SELECT r, n, r IN (0.1, row_number() OVER (ORDER BY f.n)), r IN (0.1, max(f.n) OVER ()) FROM fsub f ORDER BY r, n
+----
+r:float4 | n:numeric | ?column?:bool | ?column?:bool
+0.1 | 0.1 | t | f
+0.1 | 5 | t | f
+7 | 7 | f | t
+
+query
+SELECT r, n FROM fsub f WHERE r IN (0.1, (SELECT f.n)) ORDER BY r, n
+----
+r:float4 | n:numeric
+7 | 7
+
+query
+UPDATE fsub SET n = n + 1 WHERE r IN (0.1, (SELECT fsub.n)) RETURNING r, n
+----
+r:float4 | n:numeric
+7 | 8
+
+query
+DELETE FROM fsub WHERE r NOT IN (0.1, (SELECT fsub.n)) RETURNING r, n
+----
+r:float4 | n:numeric
+0.1 | 5
+0.1 | 0.1
+7 | 8
