@@ -668,6 +668,8 @@ impl Fold<'_> {
     /// errors). NULL propagates (the operators are strict). None for anything else.
     fn simple(&self, e: &Expr) -> SqlResult<Option<Value>> {
         Ok(match e {
+            // Its trailing spaces count or not by what is done with it: `immutable` binds that.
+            e if self.padded_param(e) => None,
             Expr::Param(n) => n.checked_sub(1).and_then(|i| self.params.get(i)).cloned(),
             Expr::Literal(Literal::Null) => Some(Value::Null),
             Expr::Literal(Literal::Integer(s)) => s.parse::<i64>().ok().map(|n| i32::try_from(n).map_or(Value::Int8(n), Value::Int4)),

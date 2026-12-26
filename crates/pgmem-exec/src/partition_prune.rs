@@ -54,9 +54,16 @@ impl PruneHint {
 
     /// The hints of the tables a FROM list reads, with its WHERE clause `selection`, as
     /// PostgreSQL's planner gathers each one's `baserestrictinfo` (`joins`).
-    /// `params`: the values bound for this execution (empty: none, or a generic plan).
-    pub(crate) fn for_from(catalog: &Catalog, from: &[ir::TableRef], selection: Option<&Expr>, params: &[Value]) -> Vec<PruneHint> {
-        joins::for_from(from, selection, None, &|n| columns_of(catalog, n), catalog, params)
+    /// `params`: the values bound for this execution (empty: none, or a generic plan), `types` the
+    /// parameters' types.
+    pub(crate) fn for_from(
+        catalog: &Catalog,
+        from: &[ir::TableRef],
+        selection: Option<&Expr>,
+        params: &[Value],
+        types: &[Type],
+    ) -> Vec<PruneHint> {
+        joins::for_from(from, selection, None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types })
     }
 
     /// Whether the hint is for the relation read as `qualifier`.
@@ -491,11 +498,12 @@ pub(crate) fn dml_hints(
     from: &[ir::TableRef],
     selection: Option<&Expr>,
     params: &[Value],
+    types: &[Type],
 ) -> (Option<PruneHint>, Vec<PruneHint>) {
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
     let target = ir::TableRef::Table { name: table.clone(), alias, only: false };
-    let mut hints = joins::for_from(from, selection, Some(&target), &|n| columns_of(catalog, n), catalog, params);
+    let mut hints = joins::for_from(from, selection, Some(&target), &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));
     (own, hints)
 }

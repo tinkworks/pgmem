@@ -1036,15 +1036,15 @@ pub(super) fn for_from(
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
     columns: Columns,
-    catalog: &Catalog,
-    params: &[Value],
+    fold: Fold,
 ) -> Vec<PruneHint> {
+    let Fold { catalog, params, .. } = fold;
     if !target.into_iter().chain(from).any(|t| reads_partitioned(catalog, t)) {
         return Vec::new();
     }
     let mut p = Planner {
         columns,
-        fold: Fold { catalog, params, types: &[] },
+        fold,
         params,
         leaves: Vec::new(),
         domains: 1,

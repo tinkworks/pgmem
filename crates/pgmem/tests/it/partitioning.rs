@@ -2138,3 +2138,69 @@ fn character_keys_ignore_trailing_spaces() {
     let err = c.batch_execute("CREATE TABLE l0 PARTITION OF l DEFAULT; INSERT INTO l0 VALUES ('a', 4)").expect_err("wrong partition");
     assert_eq!(err.code().map(postgres::error::SqlState::code), Some("23514"));
 }
+
+/// A `character` parameter keeps the trailing spaces it is bound with, which count only where it is
+/// one: `length($1)`, `$1::text` and `$1 = 'a'` see it without them. Pruning folds these too, and an
+/// UPDATE or DELETE runs on the partitions it leaves only.
+#[test]
+fn padded_character_parameters_reach_the_partition_of_their_rows() {
+    let db = crate::support::TestDb::new();
+    let mut c = db.connect();
+    c.batch_execute(
+        "CREATE TABLE ch (k char(3), v int) PARTITION BY HASH (k); \
+         CREATE TABLE ch0 PARTITION OF ch FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+         CREATE TABLE ch1 PARTITION OF ch FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+         CREATE TABLE tx (k text, v int) PARTITION BY LIST (k); CREATE TABLE tx1 PARTITION OF tx FOR VALUES IN ('a'); \
+         CREATE TABLE txd PARTITION OF tx DEFAULT; \
+         CREATE TABLE vc (k varchar(9), v int) PARTITION BY LIST (k); CREATE TABLE vc1 PARTITION OF vc FOR VALUES IN ('a'); \
+         CREATE TABLE vcd PARTITION OF vc DEFAULT; \
+         INSERT INTO ch VALUES ('a', 1), ('b', 2); INSERT INTO tx VALUES ('a', 1), ('b', 2), ('a  ', 3); INSERT INTO vc SELECT * FROM tx; \
+         CREATE FUNCTION del(p bpchar) RETURNS SETOF int LANGUAGE plpgsql AS \
+         'BEGIN RETURN QUERY DELETE FROM tx WHERE k = p::text AND length(p) = 1 RETURNING v; END'",
+    )
+    .expect("setup");
+    let mut wrong = Vec::new();
+    let mut check = |ty: &str, value: &str, table: &str, condition: &str, expected: &[i32]| {
+        for (dml, from) in [("DELETE FROM", ""), ("UPDATE", " SET v = v")] {
+            let sql = format!("PREPARE p({ty}) AS {dml} {table}{from} WHERE {condition} RETURNING v");
+            c.batch_execute(&format!("BEGIN; {sql}")).expect(&sql);
+            let mut rows: Vec<i32> = c
+                .simple_query(&format!("EXECUTE p('{value}')"))
+                .expect(&sql)
+                .iter()
+                .filter_map(|m| if let postgres::SimpleQueryMessage::Row(r) = m { r.get(0)?.parse().ok() } else { None })
+                .collect();
+            rows.sort_unstable();
+            if rows != expected {
+                wrong.push(format!("{sql}: {rows:?}, not {expected:?}"));
+            }
+            c.batch_execute("ROLLBACK; DEALLOCATE p").expect("rollback");
+        }
+    };
+    for (table, condition, expected) in [
+        ("ch", "k = $1", &[1][..]),
+        ("ch", "k = $1 AND length($1) = 1", &[1]),
+        ("ch", "k = $1 AND length($1) = 3", &[]),
+        ("ch", "k = 'a' AND $1 = 'a'", &[1]),
+        ("ch", "k = 'a' AND $1 IN ('a', 'c')", &[1]),
+        ("tx", "k = $1", &[1]),
+        ("tx", "k = $1::text", &[1]),
+        ("tx", "k = $1::varchar::text", &[1]),
+        ("tx", "k = $1 || ''", &[1]),
+        ("tx", "k IN ($1::text, 'c')", &[1]),
+        ("tx", "k = ANY (ARRAY[$1::text])", &[1]),
+        ("tx", "k = 'a' AND $1 = 'a'", &[1]),
+        ("tx", "k = 'a' AND $1 <> 'a'", &[]),
+        ("tx", "k = 'a' AND $1::text = 'a  '", &[]),
+        ("tx", "k = 'a  ' AND length($1) = 1", &[3]),
+        ("vc", "k = $1::varchar", &[1]),
+        ("vc", "k = 'a' AND length($1) = 1", &[1]),
+    ] {
+        check("bpchar", "a  ", table, condition, expected);
+    }
+    // A text has its spaces everywhere.
+    check("text", "a  ", "tx", "k = $1 AND length($1) = 3", &[3]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let deleted: Vec<i32> = c.query("SELECT * FROM del('a  ')", &[]).expect("function").iter().map(|r| r.get(0)).collect();
+    assert_eq!(deleted, [1]);
+}

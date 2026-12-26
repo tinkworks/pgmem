@@ -1525,6 +1525,7 @@ pub(crate) fn exec_update(
         &u.from,
         u.selection.as_ref(),
         binder.bound_params(),
+        &binder.params.borrow(),
     );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1776,6 +1777,7 @@ pub(crate) fn exec_delete(
         &d.using,
         d.selection.as_ref(),
         binder.bound_params(),
+        &binder.params.borrow(),
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let results = triggers::defer_after_rows(txn, env, state, |txn| {

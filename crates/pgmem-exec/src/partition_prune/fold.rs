@@ -58,14 +58,11 @@ impl Fold<'_> {
         if !self.may_fold(e) {
             return Ok(None);
         }
-        let natural: Vec<Type>;
-        let types = if self.types.len() == self.params.len() {
-            self.types
-        } else {
-            natural = self.params.iter().map(Value::natural_type).collect();
-            &natural
-        };
-        let binder = Binder::new(self.catalog, types);
+        // A `character` value is told from a text by its parameter's type only.
+        if self.types.len() < self.params.len() {
+            return Ok(None);
+        }
+        let binder = Binder::new(self.catalog, self.types);
         let level = Level::new(Scope::default());
         let ctx = Ctx::new(&level);
         // An error of the binding is raised when the statement itself is bound.
