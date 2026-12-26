@@ -235,7 +235,7 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
             l.on(table, ACCESS_EXCLUSIVE);
         }
-        Statement::CreateRule(cr) => l.on(&cr.table, ACCESS_EXCLUSIVE),
+        Statement::CreateRule(cr) => l.create_rule(cr),
         Statement::Comment { target, name, .. } => l.comment(target, name),
         Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),
@@ -405,6 +405,15 @@ impl Locks<'_> {
         {
             self.stored_values(ty.oid);
         }
+    }
+
+    /// The table, and what parse analysis of the rule's condition and actions locks.
+    fn create_rule(&mut self, cr: &ir::CreateRule) {
+        self.on(&cr.table, ACCESS_EXCLUSIVE);
+        let Some(table) = relation_oid(self.catalog, &cr.table).and_then(|t| crate::rules::event_table(self.catalog, t)) else { return };
+        let body = crate::policy_refs::RuleBody { event: cr.event, condition: cr.condition.clone(), actions: cr.actions.clone() };
+        let uses = body.uses(self.catalog, &table);
+        self.out.extend(uses.into_iter().map(|(r, written)| (r, if written { ROW_EXCLUSIVE } else { ACCESS_SHARE })));
     }
 
     /// The table, and the partitions that get an index of their own.

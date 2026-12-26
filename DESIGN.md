@@ -329,7 +329,8 @@ where Postgres commits both.
   it checks, with those the parent's foreign keys refer to. `TRUNCATE ... CASCADE` locks the tables it
   empties, and a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` the referencing table (ROW
   EXCLUSIVE). `CREATE SCHEMA` takes the locks of all its elements before it creates the schema, while
-  it can still start over. A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
+  it can still start over. `CREATE RULE` locks the relations its condition and actions use, as those
+  statements would (ROW EXCLUSIVE to write, ACCESS SHARE to read). A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
   ATTRIBUTE`, `ALTER TABLE ... ADD | DROP COLUMN`, `CREATE OR REPLACE VIEW`) has its stored values
   rewritten here, so it takes SHARE ROW EXCLUSIVE on the tables that store them and waits for their
   writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP

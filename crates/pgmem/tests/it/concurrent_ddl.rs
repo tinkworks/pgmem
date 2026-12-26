@@ -1488,3 +1488,72 @@ fn a_composite_type_changed_without_a_lock_fails_with_40001() {
         expect_code(b.batch_execute("COMMIT"), "40001");
     }
 }
+
+/// A rule and DDL on the tables its condition and actions use wait for each other: a rule never names
+/// a column or table that is gone.
+#[test]
+fn a_rule_and_ddl_on_the_tables_it_uses_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE t (a int); CREATE TABLE log (msg int, x int); CREATE TABLE src (msg int, x int)";
+    let writes = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) VALUES (new.a)";
+    let updates = "CREATE RULE r AS ON UPDATE TO t DO ALSO UPDATE log SET x = 1 WHERE msg = old.a";
+    let reads = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO other SELECT msg FROM src";
+    let condition = "CREATE RULE r AS ON INSERT TO t WHERE new.a IN (SELECT msg FROM src) DO INSTEAD NOTHING";
+    for (rule, table) in [(writes, "log"), (updates, "log"), (reads, "src"), (condition, "src")] {
+        for (ddl, after_rule, before_rule) in [
+            ("DROP COLUMN msg", Err("2BP01"), Err("42703")),
+            ("RENAME COLUMN msg TO m", Ok(()), Err("42703")),
+            ("ALTER COLUMN msg TYPE bigint", Err("0A000"), Ok(())),
+        ] {
+            let ddl: &'static str = format!("ALTER TABLE {table} {ddl}").leak();
+            for (own, warm) in [(OWN_DDL[0], ""), (OWN_DDL[1], "CREATE TABLE zz_b (i int)")] {
+                for (a, b, expected) in [(rule, ddl, after_rule), (ddl, rule, before_rule)] {
+                    let a = format!("{a}{own}");
+                    let (stmt, commit, _db, mut c) = race(setup, &a, b, warm);
+                    assert_eq!(stmt.and(commit), expected.map_err(str::to_owned), "A `{a}`, B `{b}`");
+                    if ddl.contains("RENAME") && expected.is_ok() {
+                        holds(&mut c, r"SELECT (definition ~ '\mm\M')::int FROM pg_rules WHERE rulename = 'r'");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a rule's locks allow on the tables it uses commits, whichever comes first.
+#[test]
+fn a_rule_and_harmless_changes_of_the_tables_it_uses_commit() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE t (a int); CREATE TABLE log (msg int, x int); \
+        ALTER TABLE log ADD CONSTRAINT nv CHECK (msg > 0) NOT VALID; CREATE TABLE src (msg int, x int); CREATE TABLE p (k int PRIMARY KEY)";
+    let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) SELECT msg FROM src";
+    for ddl in [
+        "INSERT INTO log VALUES (1, 1)",
+        "CREATE INDEX ON src (msg)",
+        "ALTER TABLE log ALTER msg SET STATISTICS 5",
+        "ALTER TABLE log VALIDATE CONSTRAINT nv",
+        "ALTER TABLE src ADD FOREIGN KEY (msg) REFERENCES p",
+    ] {
+        assert_eq!(outcome(setup, ddl, rule), Ok(()), "A `{ddl}`");
+        assert_eq!(outcome(setup, rule, ddl), Ok(()), "B `{ddl}`");
+    }
+}
+
+/// pgmem only: a rule created by a function, whose statements take no relation locks, fails at COMMIT
+/// when a column it uses is gone, and only then.
+#[test]
+fn a_rule_created_without_locks_on_a_changed_table_fails_with_40001() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup = "CREATE TABLE t (a int); CREATE TABLE log (msg int, x int)";
+    let rule = "DO $$ BEGIN EXECUTE 'CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) VALUES (new.a)'; END $$";
+    for (ddl, expected) in [
+        ("ALTER TABLE log DROP COLUMN msg", Err("40001")),
+        ("ALTER TABLE log RENAME COLUMN msg TO m", Err("40001")),
+        ("ALTER TABLE log ALTER COLUMN msg TYPE bigint", Err("40001")),
+        ("ALTER TABLE log ADD COLUMN y int", Ok(())),
+        ("ALTER TABLE log ADD CHECK (msg > 0)", Ok(())),
+    ] {
+        assert_eq!(outcome(setup, rule, ddl), expected.map_err(str::to_owned), "A `{rule}`, B `{ddl}`");
+        assert_eq!(outcome(setup, ddl, rule), expected.map_err(str::to_owned), "A `{ddl}`, B `{rule}`");
+    }
+}

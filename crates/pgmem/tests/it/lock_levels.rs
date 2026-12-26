@@ -1240,3 +1240,39 @@ fn ddl_locks_the_other_tables_it_works_on() {
         assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
     }
 }
+
+/// `CREATE RULE` locks the relations its condition and actions use as their own statements would, a
+/// view without the tables below it.
+#[test]
+fn create_rule_locks_the_relations_it_uses() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (a int); CREATE TABLE log (m int); CREATE TABLE src (m int); CREATE TABLE below (m int); CREATE VIEW v AS SELECT m FROM below; \
+         CREATE TABLE par (m int) PARTITION BY LIST (m); CREATE TABLE par1 PARTITION OF par DEFAULT; CREATE INDEX log_m ON log (m)",
+    )
+    .expect("setup");
+    for (rule, locks) in [
+        ("ON INSERT TO t DO NOTHING", "t:AccessExclusive"),
+        ("ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)", "log:RowExclusive t:AccessExclusive"),
+        ("ON INSERT TO t DO ALSO INSERT INTO log SELECT m FROM src", "log:RowExclusive src:AccessShare t:AccessExclusive"),
+        ("ON UPDATE TO t DO ALSO UPDATE log SET m = 1 FROM v WHERE v.m = old.a", "log:RowExclusive t:AccessExclusive v:AccessShare"),
+        ("ON DELETE TO t DO ALSO DELETE FROM par WHERE m = old.a", "par:RowExclusive t:AccessExclusive"),
+        ("ON INSERT TO t WHERE EXISTS (SELECT FROM src) DO INSTEAD NOTHING", "src:AccessShare t:AccessExclusive"),
+        (
+            "ON INSERT TO t DO ALSO (DELETE FROM log; WITH w AS (SELECT m FROM src) INSERT INTO par SELECT m FROM w)",
+            "log:RowExclusive par:RowExclusive src:AccessShare t:AccessExclusive",
+        ),
+    ] {
+        c.batch_execute(&format!("BEGIN; CREATE RULE r AS {rule}")).unwrap_or_else(|e| panic!("{rule}: {e}"));
+        let held = c
+            .query(
+                "SELECT c.relname || ':' || replace(l.mode, 'Lock', '') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = pg_backend_pid() AND c.relnamespace = 'public'::regnamespace ORDER BY 1",
+                &[],
+            )
+            .expect("pg_locks");
+        let held: Vec<String> = held.iter().map(|r| r.get(0)).collect();
+        assert_eq!(held.join(" "), locks, "{rule}");
+        c.batch_execute("ROLLBACK").expect("rollback");
+    }
+}

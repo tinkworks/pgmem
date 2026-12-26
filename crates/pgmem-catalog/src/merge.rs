@@ -150,6 +150,12 @@ fn both_indexed(base: Option<&Arc<TableDef>>, ours: &Arc<TableDef>, theirs: &Arc
     Some(Arc::new(merged))
 }
 
+/// Whether the columns of `old` are in `new` with their names and types.
+fn keeps_columns(old: &TableDef, new: &TableDef) -> bool {
+    let shape = |c: &super::ColumnDef| (c.name.clone(), c.ty.clone(), c.typmod, c.dropped, c.collation);
+    old.columns.len() <= new.columns.len() && old.columns.iter().zip(&new.columns).all(|(a, b)| shape(a) == shape(b))
+}
+
 fn only_indexes_differ(a: &TableDef, b: &TableDef) -> bool {
     let mut b = b.clone();
     b.indexes.clone_from(&a.indexes);
@@ -614,6 +620,8 @@ struct Gone {
     /// Tables, views and types with another definition (columns, constraints, fields).
     changed: BTreeSet<Oid>,
     changed_relations: BTreeSet<QualName>,
+    /// Those of `changed` that dropped, renamed or retyped a column.
+    reshaped: BTreeSet<Oid>,
     /// Tables with other indexes.
     indexed: BTreeSet<Oid>,
 }
@@ -631,6 +639,9 @@ struct Refs {
     relations: BTreeSet<QualName>,
     /// Schemas that new objects are in.
     schemas: BTreeSet<String>,
+    /// Relations and functions that rules use. New constraints, columns and column settings of
+    /// theirs do not break a rule.
+    rule_uses: BTreeSet<Oid>,
 }
 
 /// Whether `text` (`{:?}` output) has `word` as a word of its own.
@@ -708,6 +719,7 @@ impl Gone {
                     if n.columns != b.columns || n.constraints != b.constraints {
                         g.changed.insert(b.oid);
                         g.changed_relations.insert(b.qualified());
+                        g.reshaped.extend((!keeps_columns(b, &n)).then_some(b.oid));
                     }
                 }
             }
@@ -716,6 +728,7 @@ impl Gone {
             g.relation(b.oid, QualName::new(&b.schema, &b.name), now.map(|n| n.oid), side);
             if now.is_some_and(|n| n.columns != b.columns || n.column_types != b.column_types) {
                 g.changed.insert(b.oid);
+                g.reshaped.insert(b.oid);
             }
         }
         for (b, now) in replaced(&base.sequences, &side.sequences) {
@@ -777,6 +790,8 @@ impl Gone {
         let oid = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
         let name = |text: &str| self.names.iter().chain(&self.schemas).any(|n| mentions(text, n));
         !self.schemas.is_disjoint(&refs.schemas)
+            || !self.oids.is_disjoint(&refs.rule_uses)
+            || !self.reshaped.is_disjoint(&refs.rule_uses)
             || !self.relations.is_disjoint(&refs.relations)
             || !self.changed_relations.is_disjoint(&refs.relations)
             || [&refs.text, &refs.acl, &refs.parents].into_iter().any(|t| oid(t, &self.oids) || name(t))
@@ -794,7 +809,7 @@ macro_rules! note {
 impl Refs {
     fn between(base: &Catalog, side: &Catalog) -> Refs {
         let mut text = String::new();
-        let (mut relations, mut schemas) = (BTreeSet::new(), BTreeSet::new());
+        let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (_, t) in changed(&base.tables, &side.tables) {
             schemas.insert(t.schema.clone());
             note!(text, anonymous(t));
@@ -842,6 +857,7 @@ impl Refs {
         }
         for (_, r) in changed(&base.rules, &side.rules) {
             note!(text, r.table, r.condition, r.actions);
+            rule_uses.extend(r.pins.relations.iter().chain(&r.pins.functions).map(|(_, oid)| *oid));
         }
         for (_, p) in changed(&base.policies, &side.policies) {
             note!(text, p.table, p.roles, p.using, p.with_check);
@@ -858,7 +874,7 @@ impl Refs {
         for (k, _) in changed(&base.row_security, &side.row_security) {
             note!(text, k);
         }
-        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas }
+        Refs { text, acl: Refs::acl(base, side), parents: Refs::parents(base, side), relations, schemas, rule_uses }
     }
 
     fn parents(base: &Catalog, side: &Catalog) -> String {
