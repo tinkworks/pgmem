@@ -595,6 +595,7 @@ impl Binder<'_> {
                 }),
             ir::Expr::Param(n) => {
                 let idx = n - 1;
+                self.note_param(idx);
                 Ok((Expr::Param(idx), self.param_type(idx)))
             }
             ir::Expr::TypedString { ty, value } => {
@@ -785,6 +786,7 @@ impl Binder<'_> {
     /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either.
     fn bind_argument(&self, parts: &[String]) -> Option<Bound> {
         let (i, field) = self.arguments.as_deref()?.find(parts)?;
+        self.note_param(i);
         let ty = self.param_type(i);
         match field {
             // With no such field, the name is reported as the column it is not.

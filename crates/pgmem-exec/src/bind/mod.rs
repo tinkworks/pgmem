@@ -385,6 +385,8 @@ pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The highest number of a parameter bound so far (0: none).
+    highest_param: Cell<usize>,
     next_id: Cell<usize>,
     /// The names used by the subquery being bound, and those nested in it (see
     /// [`Binder::hashing_names`]).
@@ -468,7 +470,8 @@ pub(crate) enum Purpose {
 /// The SQL function a statement is in the body of.
 pub(crate) struct BodyArguments {
     pub function: String,
-    /// The names of its arguments, which are the statement's parameters in order (`None`: unnamed).
+    /// The names of its arguments, which are the statement's first parameters in order (`None`:
+    /// unnamed). More follow when a partition stores rows: their values.
     pub names: Vec<Option<String>>,
 }
 
@@ -510,6 +513,7 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            highest_param: Cell::new(0),
             next_id: Cell::new(1),
             names: RefCell::default(),
             column_use: RefCell::new(None),
@@ -525,7 +529,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
-            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() == declared.len()),
+            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
@@ -749,6 +753,17 @@ impl<'a> Binder<'a> {
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
+    }
+
+    /// Notes a use of parameter `i` (from 0).
+    pub(crate) fn note_param(&self, i: usize) {
+        self.highest_param.set(self.highest_param.get().max(i + 1));
+    }
+
+    /// How many of the first parameters what was bound needs: those it uses, and all arguments
+    /// of the function whose body it is in.
+    pub(crate) fn params_needed(&self) -> usize {
+        self.highest_param.get().max(self.arguments.as_ref().map_or(0, |a| a.names.len()))
     }
 
     pub fn fresh_id(&self) -> crate::plan::BindId {
