@@ -1,0 +1,196 @@
+# SQL-standard function bodies keep using a table, view, sequence or function that moves to another schema.
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE t (i int, n serial)
+
+statement ok
+INSERT INTO t (i) VALUES (1), (2), (2)
+
+statement ok
+CREATE VIEW v AS SELECT 50 AS i
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT 7 AS i
+
+statement ok
+CREATE SEQUENCE seq START 5
+
+statement ok
+CREATE FUNCTION counts() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION adds(x int) RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO t (i) VALUES (x); UPDATE t SET i = i + 1 WHERE i = x; DELETE FROM t WHERE i = x + 1; SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION qualified() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(public.t.i) + (SELECT count(*) FROM (SELECT public.t.* FROM public.t) s) FROM public.t; END
+
+statement ok
+CREATE FUNCTION shadowed() RETURNS bigint LANGUAGE sql BEGIN ATOMIC WITH t AS (SELECT i FROM t WHERE i > 1) SELECT count(*) FROM t; END
+
+statement ok
+CREATE FUNCTION views() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT (SELECT sum(i) FROM v) + (SELECT i FROM mv); END
+
+statement ok
+CREATE FUNCTION sequences() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT nextval('seq') || ' ' || (SELECT last_value FROM seq) || ' ' || (SELECT last_value FROM t_n_seq); END
+
+statement ok
+ALTER TABLE t SET SCHEMA app
+
+statement ok
+ALTER VIEW v SET SCHEMA app
+
+statement ok
+ALTER MATERIALIZED VIEW mv SET SCHEMA app
+
+statement ok
+ALTER TABLE seq SET SCHEMA app
+
+query
+SELECT counts(), adds(20), qualified(), shadowed(), views(), sequences()
+----
+counts:int8 | adds:int8 | qualified:int8 | shadowed:int8 | views:int8 | sequences:text
+3 | 3 | 8 | 2 | 57 | 5 5 4
+
+statement ok
+SET search_path = public, app
+
+query
+SELECT counts(), adds(20), qualified(), shadowed(), views(), sequences()
+----
+counts:int8 | adds:int8 | qualified:int8 | shadowed:int8 | views:int8 | sequences:text
+3 | 3 | 8 | 2 | 57 | 6 6 5
+
+query
+SELECT pg_get_function_sqlbody('counts'::regproc), pg_get_function_sqlbody('qualified'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT count(*) AS count\n    FROM t;\nEND | BEGIN ATOMIC\n SELECT (sum(t.i) + ( SELECT count(*) AS count\n            FROM ( SELECT t_1.i,\n                     t_1.n\n                    FROM t t_1) s))\n    FROM t;\nEND
+
+statement ok
+SET search_path = public
+
+query
+SELECT pg_get_function_sqlbody('adds'::regproc), pg_get_function_sqlbody('shadowed'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO app.t (i)\n   VALUES (adds.x);\n UPDATE app.t SET i = (t.i + 1)\n   WHERE (t.i = adds.x);\n DELETE FROM app.t\n   WHERE (t.i = (adds.x + 1));\n SELECT count(*) AS count\n    FROM app.t;\nEND | BEGIN ATOMIC\n WITH t AS (\n          SELECT t_1.i\n            FROM app.t t_1\n           WHERE (t_1.i > 1)\n         )\n  SELECT count(*) AS count\n    FROM t;\nEND
+
+# Another table that takes the old name is not the one the body reads.
+
+statement ok
+CREATE TABLE t (i int)
+
+query
+SELECT counts(), shadowed()
+----
+counts:int8 | shadowed:int8
+3 | 2
+
+# A function that moves takes its callers along.
+
+statement ok
+CREATE FUNCTION helper(a int) RETURNS int RETURN a + 1
+
+statement ok
+CREATE FUNCTION rows_of(a int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT generate_series(1, a); END
+
+statement ok
+CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int, initcond = '0')
+
+statement ok
+CREATE FUNCTION calls(a int) RETURNS int RETURN helper(a) + helper(helper(a))
+
+statement ok
+CREATE FUNCTION from_calls() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM rows_of(3); END
+
+statement ok
+CREATE FUNCTION totals() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT total(i) FROM app.t; END
+
+statement ok
+ALTER FUNCTION helper(int) SET SCHEMA app
+
+statement ok
+ALTER FUNCTION rows_of(int) SET SCHEMA app
+
+statement ok
+ALTER AGGREGATE total(int) SET SCHEMA app
+
+query
+SELECT calls(1), from_calls(), totals()
+----
+calls:int4 | from_calls:int8 | totals:int4
+5 | 3 | 5
+
+query
+SELECT pg_get_function_sqlbody('calls'::regproc), pg_get_function_sqlbody('from_calls'::regproc), pg_get_function_sqlbody('totals'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+RETURN (app.helper(a) + app.helper(app.helper(a))) | BEGIN ATOMIC\n SELECT count(*) AS count\n    FROM app.rows_of(3) rows_of(rows_of);\nEND | BEGIN ATOMIC\n SELECT app.total(t.i) AS total\n    FROM app.t;\nEND
+
+# Only the overload that moves does: the others keep their callers.
+
+statement ok
+CREATE FUNCTION pick(a int) RETURNS text RETURN 'int'
+
+statement ok
+CREATE FUNCTION pick(a bigint) RETURNS text RETURN 'bigint'
+
+statement ok
+CREATE FUNCTION pick(a text) RETURNS text RETURN 'text'
+
+statement ok
+CREATE FUNCTION picks(a int, b bigint) RETURNS text RETURN pick(a) || ' ' || pick(b) || ' ' || pick(pick(a)) || ' ' || pick('x')
+
+statement ok
+CREATE FUNCTION pick_left(b bigint) RETURNS text RETURN pick(b)
+
+statement ok
+CREATE FUNCTION pick_grouped() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT pick(i) || count(*) FROM app.t GROUP BY pick(i) ORDER BY pick(i); END
+
+statement ok
+CREATE FUNCTION pick_with(b bigint) RETURNS text LANGUAGE sql BEGIN ATOMIC WITH c AS (SELECT pick(1) AS p) SELECT p || (SELECT pick(b)) FROM c WHERE EXISTS (SELECT 1 WHERE pick(1) = p); END
+
+statement ok
+ALTER FUNCTION pick(int) SET SCHEMA app
+
+query
+SELECT picks(1, 2), pick_left(3), pick_grouped(), pick_with(4)
+----
+picks:text | pick_left:text | pick_grouped:text | pick_with:text
+int bigint text text | bigint | int3 | intbigint
+
+query
+SELECT pg_get_function_sqlbody('picks'::regproc), pg_get_function_sqlbody('pick_left'::regproc), pg_get_function_sqlbody('pick_grouped'::regproc), pg_get_function_sqlbody('pick_with'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+RETURN ((((((app.pick(a) || ' '::text) || pick(b)) || ' '::text) || pick(app.pick(a))) || ' '::text) || pick('x'::text)) | RETURN pick(b) | BEGIN ATOMIC\n SELECT (app.pick(t.i) || count(*))\n    FROM app.t\n   GROUP BY (app.pick(t.i))\n   ORDER BY (app.pick(t.i));\nEND | BEGIN ATOMIC\n WITH c AS (\n          SELECT app.pick(1) AS p\n         )\n  SELECT (c.p || ( SELECT pick(pick_with.b) AS pick))\n    FROM c\n   WHERE (EXISTS ( SELECT 1\n           WHERE (app.pick(1) = c.p)));\nEND
+
+statement ok
+ALTER FUNCTION pick(bigint) SET SCHEMA app
+
+statement ok
+ALTER FUNCTION pick(text) SET SCHEMA app
+
+query
+SELECT picks(1, 2), pick_left(3), pick_grouped(), pick_with(4)
+----
+picks:text | pick_left:text | pick_grouped:text | pick_with:text
+int bigint text text | bigint | int3 | intbigint
+
+statement ok
+ALTER FUNCTION app.pick(int) SET SCHEMA public
+
+query
+SELECT picks(1, 2), pick_left(3), pick_grouped(), pick_with(4)
+----
+picks:text | pick_left:text | pick_grouped:text | pick_with:text
+int bigint text text | bigint | int3 | intbigint
+
+query
+SELECT pg_get_function_sqlbody('picks'::regproc)
+----
+pg_get_function_sqlbody:text
+RETURN ((((((pick(a) || ' '::text) || app.pick(b)) || ' '::text) || app.pick(pick(a))) || ' '::text) || app.pick('x'::text))

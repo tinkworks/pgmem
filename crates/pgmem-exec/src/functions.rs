@@ -566,7 +566,11 @@ pub(crate) fn alter_function(
         }
     }
     let oid = def.oid;
+    let schema = def.schema.clone();
     txn.catalog_mut().put_function(def);
+    if schema != f.schema {
+        crate::body_moves::follow_function(txn, &f, &schema);
+    }
     if let Some(role) = owner {
         crate::roles::set_owner(txn, env, oid, role)?;
     }

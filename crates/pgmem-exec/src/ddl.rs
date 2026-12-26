@@ -1723,6 +1723,7 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 let mut moved = seq.clone();
                 moved.schema = target.clone();
                 txn.catalog_mut().replace_sequence(&key, moved);
+                crate::body_moves::follow_relation(txn, &key, &target);
                 retarget_nextval(&mut def, &key, &target);
             }
             txn.catalog_mut().replace_table(&old, def);
@@ -1757,13 +1758,14 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
                 return Err(SqlError::feature_not_supported("cannot move an owned sequence into another schema"));
             }
             let mut def = (*s).clone();
-            def.schema = target;
+            def.schema.clone_from(&target);
             txn.catalog_mut().replace_sequence(&old, def);
         }
         Relation::Index { .. } => {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", old.name)));
         }
     }
+    crate::body_moves::follow_relation(txn, &old, &target);
     Ok(tag(tag_name))
 }
 

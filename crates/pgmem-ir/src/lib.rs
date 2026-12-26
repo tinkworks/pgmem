@@ -850,6 +850,8 @@ pub enum Leaf<'a> {
     /// The table a data-modifying statement writes, never a WITH query.
     Target(&'a mut ObjectName),
     Function(&'a mut ObjectName),
+    /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
+    ColumnTable(&'a mut [String]),
     /// From here on this WITH query is in scope.
     Cte(&'a str),
     /// The last so many WITH queries go out of scope.
@@ -2472,7 +2474,14 @@ impl Expr {
     pub fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
             Expr::Literal(Literal::String(s)) => f(Leaf::String(s)),
-            Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) | Expr::Default => {}
+            Expr::Column(parts) => {
+                if let [table @ .., _] = parts.as_mut_slice()
+                    && table.len() == 2
+                {
+                    f(Leaf::ColumnTable(table));
+                }
+            }
+            Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
             Expr::TypedString { ty, value } => {
                 f(Leaf::Type(ty));
                 f(Leaf::String(value));
@@ -2641,6 +2650,7 @@ impl SelectItem {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
             SelectItem::Expr { expr, .. } | SelectItem::FieldStar(expr) => expr.walk_leaves_mut(f),
+            SelectItem::QualifiedWildcard(table) if table.0.len() == 2 => f(Leaf::ColumnTable(&mut table.0)),
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
         }
     }
