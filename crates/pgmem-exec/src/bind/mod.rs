@@ -432,6 +432,9 @@ pub struct Binder<'a> {
     /// Set just before binding a FROM subquery or view the locking clause reaches: every
     /// relation in that query's FROM is locked.
     rls_lock_next: Cell<bool>,
+    /// Whether the statement being bound marks the rows of the tables it reads
+    /// ([`Binder::marking_rows`]).
+    row_marks: Cell<bool>,
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
@@ -525,6 +528,7 @@ impl<'a> Binder<'a> {
             rls_moved: Cell::new(None),
             rls_lock: RefCell::new(None),
             rls_lock_next: Cell::new(false),
+            row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
@@ -617,7 +621,7 @@ impl<'a> Binder<'a> {
             let reachable =
                 hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
-            let reachable = reachable.filter(|_| self.pruning);
+            let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
@@ -654,6 +658,24 @@ impl<'a> Binder<'a> {
         let out = f();
         *self.prune.borrow_mut() = saved;
         out
+    }
+
+    /// With `on`, what is bound while the result lives is part of an UPDATE, DELETE, MERGE or a query with
+    /// FOR UPDATE / SHARE. The planner needs the row identity of every table such a statement reads
+    /// (`preprocess_rowmarks`), so it removes no join.
+    pub(crate) fn marking_rows(&self, on: bool) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        Restore(&self.row_marks, self.row_marks.replace(on || self.row_marks.get()))
+    }
+
+    /// Whether what is being bound marks rows ([`Binder::marking_rows`]).
+    pub(crate) fn marks_rows(&self) -> bool {
+        self.row_marks.get()
     }
 
     /// The hint for the relation the FROM clause binds as `qualifier`, taken once.

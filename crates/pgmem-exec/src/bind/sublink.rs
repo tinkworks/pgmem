@@ -227,6 +227,39 @@ pub(crate) fn varies_by_row(e: &Expr) -> bool {
     found
 }
 
+/// Whether `e`, or a subquery of it, reads a column of its own query's rows (Postgres'
+/// `contain_vars_of_level(e, 0)`). A column of a query further out does not count.
+pub(crate) fn reads_own_column(e: &Expr) -> bool {
+    let mut found = false;
+    // The visitor never fails.
+    let _ = rewrite_expr(e.clone(), 0, &mut |x, k| note_own_column(x, k, &mut found));
+    found
+}
+
+fn note_own_column(e: &Expr, k: usize, found: &mut bool) -> SqlResult<Option<Expr>> {
+    match e {
+        Expr::Col(_) => *found |= k == 0,
+        Expr::Outer { depth, .. } => *found |= *depth == k,
+        // The arguments of an enclosing level's aggregate are in that level's terms.
+        Expr::AggCall(a) if (1..=k).contains(&a.levels_up) => {
+            rewrite_agg((**a).clone(), k - a.levels_up, &mut |x, k| note_own_column(x, k, found))?;
+        }
+        Expr::Grouping { args, levels_up, .. } if (1..=k).contains(levels_up) => {
+            exprs(args.clone(), k - levels_up, &mut |x, k| note_own_column(x, k, found))?;
+        }
+        // The query's own window definitions are not part of the call.
+        Expr::WindowCall(w) if k == 0 => {
+            exprs(w.args.clone(), k, &mut |x, k| note_own_column(x, k, found))?;
+            if let Some(a) = &w.agg {
+                rewrite_agg(a.clone(), k, &mut |x, k| note_own_column(x, k, found))?;
+            }
+            return Ok(Some(e.clone()));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
 /// Rebases an aggregate's arguments onto the level `up` levels out, which it belongs to.
 pub(crate) fn rebase_agg(a: AggCall, up: usize) -> SqlResult<AggCall> {
     rewrite_agg(a, 0, &mut |e, k| Ok(rebased(e, k, up)))

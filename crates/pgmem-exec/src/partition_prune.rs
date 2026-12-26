@@ -44,12 +44,24 @@ pub(crate) struct PruneHint {
     qualifier: String,
     /// The conditions on the table, pruned as PostgreSQL's planner prunes (`steps`, `multi`).
     selection: Expr,
+    /// The planner removes the join to the table (`joins::removal`): it reads no partition.
+    removed: bool,
 }
 
 impl PruneHint {
     /// The hint of the WHERE clause `selection`.
     pub(crate) fn new(qualifier: &str, selection: &Expr) -> Option<PruneHint> {
-        Some(PruneHint { qualifier: qualifier.to_owned(), selection: selection.clone() })
+        Some(PruneHint { qualifier: qualifier.to_owned(), selection: selection.clone(), removed: false })
+    }
+
+    /// The hint of a table whose join is removed.
+    fn removed(qualifier: String) -> PruneHint {
+        PruneHint { qualifier, selection: Expr::Literal(Literal::Bool(false)), removed: true }
+    }
+
+    /// Whether the statement reads no partition of the table, whatever the settings.
+    pub(crate) fn is_removed(&self) -> bool {
+        self.removed
     }
 
     /// The hints of the tables a FROM list reads, with its WHERE clause `selection`, as
@@ -63,7 +75,21 @@ impl PruneHint {
         params: &[Value],
         types: &[Type],
     ) -> Vec<PruneHint> {
-        joins::for_from(from, selection, None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types })
+        joins::for_from(from, selection, None, None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types })
+    }
+
+    /// [`PruneHint::for_from`] of a whole query, ordered by `order_by`: the outer joins that change
+    /// nothing in its result are removed, as the planner removes them.
+    pub(crate) fn for_select(
+        catalog: &Catalog,
+        s: &ir::Select,
+        order_by: &[ir::OrderByExpr],
+        params: &[Value],
+        types: &[Type],
+    ) -> Vec<PruneHint> {
+        let uses = joins::Uses::of(s, order_by);
+        let fold = steps::Fold { catalog, params, types };
+        joins::for_from(&s.from, s.selection.as_ref(), None, uses.as_ref(), &|n| columns_of(catalog, n), fold)
     }
 
     /// Whether the hint is for the relation read as `qualifier`.
@@ -120,8 +146,10 @@ fn value_as(ty: &Type, v: Value) -> Option<Value> {
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
         (Type::Date, Value::Date(_)) => Some(v),
         (Type::Uuid, Value::Uuid(_)) | (Type::Bool, Value::Bool(_)) | (Type::Float8, Value::Float8(_)) => Some(v),
-        (Type::Float8, Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Numeric(_)) => {
-            crate::cast::cast_value(v, ty, -1).ok()
+        (Type::Float4, Value::Float4(_) | Value::Float8(_)) => Some(v),
+        // Any other number compares with a `real` as double precision (`float48eq`).
+        (Type::Float4 | Type::Float8, Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Numeric(_)) => {
+            crate::cast::cast_value(v, &Type::Float8, -1).ok()
         }
         (Type::Bpchar, Value::Text(_)) => Some(fold::unpadded(v)),
         _ => None,
@@ -161,7 +189,9 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
         (Type::Uuid, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_uuid(s).ok().map(Value::Uuid),
         (Type::Bool, Expr::Literal(Literal::Bool(b))) => Some(Value::Bool(*b)),
         (Type::Bool, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_bool(s).ok().map(Value::Bool),
-        (Type::Float8, Expr::Literal(Literal::Integer(s) | Literal::Decimal(s) | Literal::String(s))) => {
+        (Type::Float4, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_float4(s).ok().map(Value::Float4),
+        (Type::Float4, Expr::Literal(Literal::Integer(s) | Literal::Decimal(s)))
+        | (Type::Float8, Expr::Literal(Literal::Integer(s) | Literal::Decimal(s) | Literal::String(s))) => {
             pgmem_types::text::parse_float(s, "double precision").ok().map(Value::Float8)
         }
         (Type::Bpchar, Expr::Literal(Literal::String(s))) => Some(fold::unpadded(Value::Text(s.clone()))),
@@ -191,6 +221,9 @@ pub(crate) fn reachable(
     types: &[Type],
 ) -> SqlResult<Vec<Arc<TableDef>>> {
     let mut out = Vec::new();
+    if hint.removed {
+        return Ok(out);
+    }
     let bound = (hint.qualifier.as_str(), &hint.selection, steps::Fold { catalog, params, types });
     descend(catalog, table, bound, &[], &mut out)?;
     Ok(out)
@@ -503,7 +536,8 @@ pub(crate) fn dml_hints(
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
     let target = ir::TableRef::Table { name: table.clone(), alias, only: false };
-    let mut hints = joins::for_from(from, selection, Some(&target), &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
+    let mut hints =
+        joins::for_from(from, selection, Some(&target), None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));
     (own, hints)
 }
