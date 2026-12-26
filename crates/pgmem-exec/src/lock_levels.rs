@@ -204,6 +204,16 @@ fn table_of(catalog: &Catalog, name: &ir::ObjectName) -> Option<std::sync::Arc<T
     }
 }
 
+/// Those of [`ddl_locks`] a `CREATE TABLE` has when it waits for its name: the parents' and `LIKE`
+/// tables'. Postgres locks the default partition and the tables of foreign keys later.
+pub fn locks_before_name(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
+    let mut l = Locks { catalog, out: Vec::new() };
+    if let Statement::CreateTable(ct) = stmt {
+        l.parents(ct);
+    }
+    l.out
+}
+
 /// The locks a DDL statement takes on relations that exist before it runs.
 pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode)> {
     let mut l = Locks { catalog, out: Vec::new() };
@@ -437,13 +447,19 @@ impl Locks<'_> {
                 self.partitions(t.oid, SHARE_ROW_EXCLUSIVE);
             }
         }
+        self.parents(ct);
+        if let Some((parent, _)) = &ct.options.partition_of {
+            self.default_partition(parent);
+            self.foreign_keys_of(parent);
+        }
+    }
+
+    fn parents(&mut self, ct: &ir::CreateTable) {
         for t in &ct.options.inherits {
             self.on(t, SHARE_UPDATE_EXCLUSIVE);
         }
         if let Some((parent, _)) = &ct.options.partition_of {
             self.on(parent, ACCESS_EXCLUSIVE);
-            self.default_partition(parent);
-            self.foreign_keys_of(parent);
         }
         for l in &ct.options.likes {
             self.on(&l.table, ACCESS_SHARE);

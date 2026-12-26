@@ -1645,7 +1645,13 @@ impl Txn {
     /// [`Txn::claim_keys`] of catalog rows a statement is about to change; at READ COMMITTED a
     /// statement that waited is restarted, holding the keys, as [`Locker::lock`] does.
     pub fn claim_keys_or_restart(&self, keys: Vec<(String, Vec<GroupKey>)>) -> SqlResult<()> {
-        if self.claim_keys(0, keys)? && self.stmt_undo.is_some() && !self.stmt_dirty {
+        if self.claim_keys(0, keys)? { self.restart_after_wait() } else { Ok(()) }
+    }
+
+    /// Restarts a statement that waited, at READ COMMITTED and while it can still be undone: its
+    /// snapshot is from before the wait.
+    pub fn restart_after_wait(&self) -> SqlResult<()> {
+        if self.stmt_undo.is_some() && !self.stmt_dirty {
             self.lock_restart.store(true, Ordering::SeqCst);
             return Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"));
         }
@@ -2012,7 +2018,7 @@ impl Txn {
             pid: self.pid,
             wait: self.wait,
             restartable: self.stmt_undo.is_some() && !self.stmt_dirty,
-            base: self.cursor_read.is_none().then(|| Arc::clone(&self.base.catalog)),
+            base: self.cursor_read.is_none().then(|| Arc::clone(&self.base)),
             restarted: Arc::clone(&self.lock_restart),
         }
     }
@@ -2048,9 +2054,9 @@ pub struct Locker {
     wait: WaitLimits,
     /// The statement can be undone and rerun ([`Txn::undo_statement`]).
     restartable: bool,
-    /// The committed catalog the statement reads; `None` while it reads the older snapshot of a
+    /// The committed state the statement reads; `None` while it reads the older snapshot of a
     /// cursor's DECLARE, which a restart would lose.
-    base: Option<Arc<Catalog>>,
+    base: Option<Arc<DbState>>,
     restarted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2059,10 +2065,11 @@ impl Locker {
     /// the catalog and took its snapshot before the holder ended, as Postgres does not: at
     /// READ COMMITTED it is restarted ([`code::STATEMENT_RESTART`]) holding the lock, so
     /// its rerun starts from what the holder committed. So is one that did not wait because a
-    /// change of the relation was committed just before, after the statement started.
+    /// change of the relation was committed just before, after the statement started, or one of its
+    /// rows if the lock keeps writers out: the statement may check them all.
     pub fn lock(&self, table: Oid, mode: locks::TableLockMode) -> SqlResult<()> {
         match self.db.locks.acquire_table((self.owner, self.pid), table, mode, LockWait::Block, &self.wait, &self.db.waits)? {
-            locks::Acquired::Granted { waited } if self.restartable && (waited || self.changed(table)) => {
+            locks::Acquired::Granted { waited } if self.restartable && (waited || self.changed(table, mode)) => {
                 self.restarted.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"))
             }
@@ -2070,10 +2077,15 @@ impl Locker {
         }
     }
 
-    /// Whether another transaction changed the relation since the statement started.
-    fn changed(&self, table: Oid) -> bool {
+    /// Whether another transaction changed the relation since the statement started, or its rows if
+    /// `mode` conflicts with the lock of their writers.
+    fn changed(&self, table: Oid, mode: locks::TableLockMode) -> bool {
+        const ROW_EXCLUSIVE: locks::TableLockMode = 3;
+        let Some(base) = &self.base else { return false };
         let cur = self.db.current();
-        self.base.as_ref().is_some_and(|base| !Arc::ptr_eq(base, &cur.catalog) && cur.catalog.relation_changed(base, table))
+        let version = |s: &DbState| s.tables.get(&table).map_or(0, |d| d.version);
+        (locks::table_conflicts(mode, ROW_EXCLUSIVE) && version(&cur) != version(base))
+            || (!Arc::ptr_eq(&base.catalog, &cur.catalog) && cur.catalog.relation_changed(&base.catalog, table))
     }
 }
 

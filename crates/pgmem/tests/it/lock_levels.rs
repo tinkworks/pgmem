@@ -1232,6 +1232,10 @@ fn ddl_locks_the_other_tables_it_works_on() {
         ("ALTER TABLE q ATTACH PARTITION x FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
         ("CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
         ("TRUNCATE p CASCADE", "f:AccessExclusive g:AccessExclusive"),
+        ("CREATE SCHEMA s CREATE TABLE n (k int REFERENCES r)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        ("CREATE SCHEMA s CREATE TABLE q1 PARTITION OF public.q FOR VALUES IN (1)", "r:ShareRowExclusive r1:ShareRowExclusive"),
+        // The new schema's `q`, not the other one.
+        ("CREATE SCHEMA s CREATE TABLE q (k int) PARTITION BY LIST (k) CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1)", ""),
     ] {
         assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
     }

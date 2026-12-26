@@ -169,7 +169,9 @@ keys: a second creator waits, then fails with `23505` on the catalog's unique in
 updated outside of any relation lock (functions, types, schemas, grants, default privileges, ...)
 are claimed too: the second of two `GRANT`s on one object waits, then fails with `XX000` "tuple
 concurrently updated". `DROP`, `ALTER TYPE` and `COMMENT` of such objects wait first and then start
-over. Generated names (`t_i_idx`, `t_id_seq`) avoid names in flight.
+over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transaction gave up.
+A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
+names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
 Differences from Postgres: a statement that uses a function, type, schema or sequence another
 transaction is dropping (or a schema it is renaming) does not wait, and the later COMMIT fails with
@@ -226,7 +228,9 @@ where Postgres commits both.
   that conflicts with that waiter's request. Statements take their relation locks while they
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
-  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions:
+  then start from what the holder committed. So does a statement whose lock keeps writers out
+  (SHARE and above) and that did not wait, when rows of the table were committed after it started.
+  `LOCK TABLE` takes no snapshot. Partitions:
   Postgres locks a partitioned table and the partitions its planner keeps after pruning, so
   a statement on one partition does not wait for DDL on another. pgmem scans every partition
   and has no pruning of its own, but `partition_prune` decides the partitions to lock (and
@@ -324,7 +328,8 @@ where Postgres commits both.
   foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
   it checks, with those the parent's foreign keys refer to. `TRUNCATE ... CASCADE` locks the tables it
   empties, and a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` the referencing table (ROW
-  EXCLUSIVE). A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
+  EXCLUSIVE). `CREATE SCHEMA` takes the locks of all its elements before it creates the schema, while
+  it can still start over. A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
   ATTRIBUTE`, `ALTER TABLE ... ADD | DROP COLUMN`, `CREATE OR REPLACE VIEW`) has its stored values
   rewritten here, so it takes SHARE ROW EXCLUSIVE on the tables that store them and waits for their
   writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP

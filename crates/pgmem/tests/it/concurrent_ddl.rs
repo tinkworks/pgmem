@@ -1266,6 +1266,49 @@ fn a_partition_added_for_a_row_in_the_default_partition() {
     }
 }
 
+const DEFAULT_PARTITION: &str = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; \
+    CREATE TABLE other (i int)";
+/// A row for the default partition, without and with DDL.
+const DEFAULT_ROWS: [&str; 2] = ["INSERT INTO par VALUES (5)", "INSERT INTO par VALUES (5); CREATE INDEX ON other (i)"];
+
+/// The elements of a CREATE SCHEMA lock what they name, as the same statements on their own do.
+#[test]
+fn a_schema_element_waits_for_rows_of_the_default_partition() {
+    for a in DEFAULT_ROWS {
+        let b = "CREATE SCHEMA s CREATE TABLE p1 PARTITION OF public.par FOR VALUES FROM (0) TO (10)";
+        assert_eq!(outcome(DEFAULT_PARTITION, a, b), Err("23514".to_owned()), "A `{a}`");
+        let b = "CREATE SCHEMA s CREATE TABLE p1 PARTITION OF public.par FOR VALUES FROM (10) TO (20)";
+        assert_eq!(outcome(DEFAULT_PARTITION, a, b), Ok(()), "A `{a}`");
+    }
+}
+
+/// `CREATE TABLE ... PARTITION OF` locks the parent before it waits for its name, so a row written
+/// through the parent meanwhile goes to the new partition. For one written to the default partition,
+/// the row or the new partition fails (PostgreSQL may find a deadlock); they never both commit.
+#[test]
+fn a_partition_that_waits_for_its_name_and_a_row_of_the_default_one() {
+    for (table, warm) in [("par", ""), ("par", "CREATE INDEX ON other (i); "), ("pd", ""), ("pd", "CREATE INDEX ON other (i); ")] {
+        let (db, mut c) = setup();
+        c.batch_execute(DEFAULT_PARTITION).expect("setup");
+        c.batch_execute("BEGIN; CREATE TABLE p1 (i int)").expect("C");
+        let b = spawn(db.connect(), "CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10)");
+        assert!(b.outcome_within(Duration::from_millis(150)).is_none(), "B waits for the name");
+        let sql: &'static str = format!("BEGIN; {warm}INSERT INTO {table} VALUES (5); COMMIT").leak();
+        let a = spawn(db.connect(), sql);
+        let early = a.outcome_within(Duration::from_millis(150));
+        assert!(table == "pd" || early.is_none(), "`{sql}` waits for B");
+        c.batch_execute("ROLLBACK").expect("C rolls back");
+        let b = b.outcome().map(|_| ());
+        let a = early.unwrap_or_else(|| a.outcome()).map(|_| ());
+        if table == "par" {
+            assert_eq!((&a, &b), (&Ok(()), &Ok(())), "`{sql}`");
+        } else {
+            assert!(a.is_ok() != b.is_ok(), "`{sql}` {a:?}, B {b:?}");
+        }
+        holds(&mut c, "SELECT ((SELECT count(*) FROM par) = (SELECT count(*) FROM par WHERE i = 5))::int");
+    }
+}
+
 /// A row written to a partition of the table that is attached.
 #[test]
 fn a_table_attached_with_a_row_outside_of_its_bound() {

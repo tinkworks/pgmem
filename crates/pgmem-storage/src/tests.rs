@@ -826,3 +826,29 @@ fn giving_up_a_claim_wakes_its_waiter() {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("woken"), "the row stays");
     waiter.join().expect("waiter");
 }
+
+/// A lock that keeps writers out restarts a statement that started before the last of them committed;
+/// one that lets them in does not.
+#[test]
+fn a_lock_that_did_not_wait_restarts_for_rows_committed_since() {
+    let (db, oids) = db_with_tables(&["t", "u"], &[]);
+    let mut a = db.begin(Isolation::ReadCommitted);
+    let start = |a: &mut Txn| {
+        a.begin_statement().expect("begin");
+        a.begin_restartable();
+    };
+    start(&mut a);
+    let mut b = db.begin(Isolation::ReadCommitted);
+    b.begin_statement().expect("begin");
+    b.insert(oids[0], vec![Value::Int4(1), Value::Text("a".into())]);
+    b.commit().expect("commit");
+    let (row_exclusive, share) = (3, 5);
+    a.locker().lock(oids[0], row_exclusive).expect("writers do not keep each other out");
+    a.locker().lock(oids[1], share).expect("another table's rows");
+    let err = a.locker().lock(oids[0], share).expect_err("the snapshot lacks the row");
+    assert_eq!(err.code, code::STATEMENT_RESTART);
+    assert!(a.undo_statement() && a.take_lock_restart());
+    start(&mut a);
+    a.locker().lock(oids[0], share).expect("the new snapshot has it");
+    assert_eq!(ids(&a, oids[0]), [1]);
+}

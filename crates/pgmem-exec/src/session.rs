@@ -3,9 +3,10 @@
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
-use pgmem_catalog::{ConstraintKind, Oid, Relation};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, Relation, SchemaDef, SequenceDef};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
 use pgmem_storage::activity::{BackendActivity, BackendState};
+use pgmem_storage::locks::TableLockMode;
 use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::{BTreeMap, HashMap};
@@ -1049,6 +1050,11 @@ impl Session {
                 let owner = crate::roles::current_role(&env);
                 crate::ownership::check_ddl(stmt, txn.catalog(), &env)?;
                 let before = txn.catalog().clone();
+                // Before the schema exists: from then on a statement that waited cannot start over.
+                let locker = txn.locker();
+                for (oid, mode) in schema_element_locks(cs, &before, &owner, &env) {
+                    locker.lock(oid, mode)?;
+                }
                 let result = create_schema_with_elements(cs, txn, &owner, &env, state)?;
                 crate::ddl_claims::claim_changes(&before, txn)?;
                 return Ok(result);
@@ -1087,10 +1093,13 @@ impl Session {
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
-        crate::ddl_claims::claim_created_name(stmt, &catalog, txn)?;
-        crate::ddl_claims::lock_objects(stmt, &catalog, txn)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
         let locker = txn.locker();
+        for (oid, mode) in crate::lock_levels::locks_before_name(stmt, &catalog) {
+            locker.lock(oid, mode)?;
+        }
+        crate::ddl_claims::claim_created_name(stmt, &catalog, txn)?;
+        crate::ddl_claims::lock_objects(stmt, &catalog, txn)?;
         for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
             locker.lock(oid, mode)?;
         }
@@ -1966,6 +1975,43 @@ pub(crate) fn record_new_owner(stmt: &Statement, before: &pgmem_catalog::Catalog
     }
 }
 
+/// What the elements of a `CREATE SCHEMA` run with: the new `schema`, which `catalog` has, first in the
+/// search path, and its owner as the user.
+fn schema_element_env(catalog: &Catalog, schema: &str, env: &SessionEnv) -> (pgmem_types::context::Context, SessionEnv) {
+    let mut ctx = pgmem_types::context::current();
+    let mut env = env.clone();
+    if let Some(owner) = catalog.schema(schema).map(|s| s.owner.clone()) {
+        env.security_definer = Some(owner.clone());
+        ctx.search_path.no_usage = crate::roles::schemas_without_usage(catalog, &env, &owner);
+        ctx.search_path.user = owner;
+    }
+    ctx.search_path.entries.insert(0, schema.to_owned());
+    (ctx, env)
+}
+
+/// The locks the elements of a `CREATE SCHEMA` take on relations that exist before it runs. A name
+/// an earlier element creates hides one of another schema, so it is looked up with a stand-in for it.
+fn schema_element_locks(cs: &ir::CreateSchema, catalog: &Catalog, user: &str, env: &SessionEnv) -> Vec<(Oid, TableLockMode)> {
+    let Some(schema) = cs.name.as_ref().or(cs.authorization.as_ref()) else { return Vec::new() };
+    let owner = cs.authorization.clone().unwrap_or_else(|| user.to_owned());
+    let mut catalog = catalog.clone();
+    if cs.elements.is_empty() || catalog.create_schema(SchemaDef { oid: 0, name: schema.clone(), owner }).is_err() {
+        return Vec::new();
+    }
+    let (ctx, _) = schema_element_env(&catalog, schema, env);
+    let _g = pgmem_types::context::enter(ctx);
+    let mut locks = Vec::new();
+    for element in &cs.elements {
+        locks.extend(crate::lock_levels::ddl_locks(element, &catalog));
+        if let Some((schema, name, _)) = crate::lock_levels::created_name(element, &catalog) {
+            // A name that is taken fails when the element runs.
+            let _ = catalog.create_sequence(SequenceDef::new(schema, name, Type::Int8));
+        }
+    }
+    locks.retain(|(oid, _)| *oid != 0);
+    locks
+}
+
 /// `CREATE SCHEMA s CREATE TABLE ... CREATE VIEW ...`: the elements are created by the schema's
 /// owner, with the new schema first in the search path, as Postgres does.
 fn create_schema_with_elements(
@@ -1981,15 +2027,8 @@ fn create_schema_with_elements(
         return Ok(result);
     }
     crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Schema(schema.clone()), None, 'n');
-    let mut ctx = pgmem_types::context::current();
-    let mut env = env.clone();
-    if let Some(owner) = txn.catalog().schema(&schema).map(|s| s.owner.clone()) {
-        env.security_definer = Some(owner.clone());
-        ctx.search_path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &owner);
-        ctx.search_path.user = owner;
-    }
+    let (ctx, env) = schema_element_env(txn.catalog(), &schema, env);
     let env = &env;
-    ctx.search_path.entries.insert(0, schema);
     let _g = pgmem_types::context::enter(ctx);
     for element in &cs.elements {
         let catalog = Arc::new(txn.catalog().clone());

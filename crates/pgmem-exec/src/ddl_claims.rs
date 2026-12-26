@@ -108,9 +108,10 @@ pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
 /// Before a `CREATE TABLE`, `CREATE VIEW` or `CREATE SEQUENCE` runs: a second creator of a relation
 /// name another open transaction is creating waits for it to end, as Postgres does on the unique
 /// indexes of `pg_type` and `pg_class`: if the first one committed, it fails with 23505 (the name
-/// is only visible to its snapshot after the wait); if it rolled back, the statement goes on. A
-/// name the statement's catalog already has is not claimed: `IF NOT EXISTS` skips it, `OR REPLACE`
-/// and the error for an existing name wait on the relation's lock, not on a key.
+/// is only visible to its snapshot after the wait); if it rolled back, the statement starts over,
+/// holding the name, to read the rows committed while it waited. A name the statement's
+/// catalog already has is not claimed: `IF NOT EXISTS` skips it, `OR REPLACE` and the error for an
+/// existing name wait on the relation's lock, not on a key.
 pub fn claim_created_name(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<()> {
     let Some((schema, name, has_type)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
     if catalog.relation(&schema, &name).is_some() {
@@ -127,5 +128,5 @@ pub fn claim_created_name(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> Sql
     }
     let committed = txn.committed_catalog();
     let base = txn.catalog_base().cloned().unwrap_or_else(|| std::sync::Arc::new(catalog.clone()));
-    Catalog::taken_since(&names, &base, &committed).map_or(Ok(()), |n| Err(exists(n)))
+    Catalog::taken_since(&names, &base, &committed).map_or_else(|| txn.restart_after_wait(), |n| Err(exists(n)))
 }
