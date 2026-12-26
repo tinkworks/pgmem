@@ -4,9 +4,11 @@
 //! validate and answer CopyInResponse, then (`copy_from`) with the data the client sent.
 
 use super::Session;
+use crate::bind::ddl::{expr_is_volatile, expr_is_volatile_not_nextval};
 use crate::copy::{self, Field, Kind, Options, Verbosity};
+use crate::copy_rows::{CopyRows, Line, Source};
 use crate::session::{Notice, QueryResult};
-use pgmem_catalog::{Relation, TableDef};
+use pgmem_catalog::{Catalog, Relation, TableDef};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::{Format, SqlError, SqlResult, Type, Value, code};
 
@@ -89,10 +91,16 @@ fn check_force(o: &Options, table: Option<&TableDef>, names: &[String]) -> SqlRe
     Ok(())
 }
 
-/// A decoded input row: a value or the column default per field.
+/// A decoded field: a value or the column default.
 enum Cell {
     Value(Value),
     Default,
+}
+
+/// A decoded input row and the line it came from.
+struct CopyRow {
+    line: Line,
+    cells: Vec<Cell>,
 }
 
 /// Why a row could not be decoded: a value its type rejects (skipped by ON_ERROR IGNORE:
@@ -330,7 +338,7 @@ impl Session {
                 }
             }
         }
-        let mut result = match self.insert_rows(c, t, &cols, rows) {
+        let mut result = match self.insert_rows(c, t, o, &cols, rows) {
             Ok(r) => r,
             Err(e) => {
                 self.pending_notices.extend(notices);
@@ -348,7 +356,7 @@ impl Session {
         cols: &[(String, Type)],
         notices: &mut Vec<Notice>,
         rel: &str,
-    ) -> SqlResult<Vec<Vec<Cell>>> {
+    ) -> SqlResult<Vec<CopyRow>> {
         if o.kind == Kind::Binary {
             let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
             let mut rows = Vec::new();
@@ -362,7 +370,7 @@ impl Session {
                             .map_err(|e| e.with_context(copy::copy_column_only(rel, line, col)))?,
                     }));
                 }
-                rows.push(row);
+                rows.push(CopyRow { line: Line { number: line, raw: Vec::new() }, cells: row });
             }
             return Ok(rows);
         }
@@ -371,7 +379,7 @@ impl Session {
         let mut skipped = 0i64;
         for r in copy::read_text(o, data, &names, rel)? {
             match decode_row(r.fields, cols) {
-                Ok(row) => rows.push(row),
+                Ok(cells) => rows.push(CopyRow { line: Line { number: r.line, raw: r.raw }, cells }),
                 Err(RowError::Row(e)) => {
                     return Err(e.with_context(copy::copy_line_context(rel, r.line, &r.raw)));
                 }
@@ -411,7 +419,7 @@ impl Session {
     }
 
     /// Keeps the rows the WHERE condition accepts (evaluated over the copied columns).
-    fn filter_rows(&mut self, rows: Vec<Vec<Cell>>, cond: &ir::Expr, t: &TableDef, cols: &[(String, Type)]) -> SqlResult<Vec<Vec<Cell>>> {
+    fn filter_rows(&mut self, rows: Vec<CopyRow>, cond: &ir::Expr, t: &TableDef, cols: &[(String, Type)]) -> SqlResult<Vec<CopyRow>> {
         if rows.is_empty() {
             return Ok(rows);
         }
@@ -430,7 +438,14 @@ impl Session {
         Ok(rows.into_iter().zip(r.rows).filter(|(_, keep)| keep.first() == Some(&Value::Bool(true))).map(|(row, _)| row).collect())
     }
 
-    fn insert_rows(&mut self, c: &ir::Copy, t: &TableDef, cols: &[(String, Type)], rows: Vec<Vec<Cell>>) -> SqlResult<QueryResult> {
+    fn insert_rows(
+        &mut self,
+        c: &ir::Copy,
+        t: &TableDef,
+        o: &Options,
+        cols: &[(String, Type)],
+        rows: Vec<CopyRow>,
+    ) -> SqlResult<QueryResult> {
         if rows.is_empty() {
             return Ok(QueryResult { tag: "COPY 0".into(), ..Default::default() });
         }
@@ -446,9 +461,30 @@ impl Session {
             on_conflict: None,
             returning: Vec::new(),
         };
-        let r = crate::rules::ignoring(|| self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params))?;
+        let source = Source {
+            relation: t.name.clone(),
+            options: o.clone(),
+            columns: cols.iter().map(|(n, _)| n.clone()).collect(),
+            lines: rows.into_iter().map(|r| r.line).collect(),
+        };
+        self.copy_rows = Some(CopyRows::new(source, inserts_singly(&self.catalog_snapshot(), c, t, o, cols)));
+        let r = crate::rules::ignoring(|| self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params));
+        self.copy_rows = None;
+        let r = r?;
         Ok(QueryResult { tag: format!("COPY {}", count_tag(&r.tag)), notices: r.notices, ..Default::default() })
     }
+}
+
+/// Whether PostgreSQL inserts the rows one by one, not in batches (`CopyFrom`'s
+/// `insertMethod`): a trigger or a volatile function could look at the rows before. A partition
+/// may do so on its own, for its triggers.
+fn inserts_singly(catalog: &Catalog, c: &ir::Copy, t: &TableDef, o: &Options, cols: &[(String, Type)]) -> bool {
+    // With the DEFAULT option any column may take its default.
+    let takes_default = |name: &str| o.default.is_some() || cols.iter().all(|(n, _)| n != name);
+    crate::triggers::has_before_insert_row(catalog, t.oid)
+        || c.where_clause.as_ref().is_some_and(|w| expr_is_volatile(catalog, w))
+        || t.live_columns()
+            .any(|(_, col)| takes_default(&col.name) && col.default.as_ref().is_some_and(|d| expr_is_volatile_not_nextval(catalog, d)))
 }
 
 fn notice(message: String) -> Notice {
@@ -457,13 +493,13 @@ fn notice(message: String) -> Notice {
 
 /// The rows as a VALUES list of parameters: (parameter types, parameters, rows). Defaults
 /// become DEFAULT when `defaults` is set, else NULL.
-fn values_list(rows: &[Vec<Cell>], cols: &[(String, Type)], defaults: bool) -> (Vec<Type>, Vec<Value>, Vec<Vec<ir::Expr>>) {
+fn values_list(rows: &[CopyRow], cols: &[(String, Type)], defaults: bool) -> (Vec<Type>, Vec<Value>, Vec<Vec<ir::Expr>>) {
     let mut types = Vec::new();
     let mut params = Vec::new();
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut exprs = Vec::with_capacity(row.len());
-        for (cell, (_, ty)) in row.iter().zip(cols) {
+        let mut exprs = Vec::with_capacity(row.cells.len());
+        for (cell, (_, ty)) in row.cells.iter().zip(cols) {
             match cell {
                 Cell::Default if defaults => exprs.push(ir::Expr::Default),
                 Cell::Default => {

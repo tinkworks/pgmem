@@ -5,6 +5,7 @@
 
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::CoercionContext;
+use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, MovedRow, Moves, StatementState, eval};
 use crate::plan::Row;
 use crate::session::{QueryResult, SessionEnv};
@@ -1271,6 +1272,14 @@ pub(crate) fn exec_insert(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
+    let copy = state.copy_rows.take();
+    let at = Progress::default();
+    // Errors of rows on their way to their partitions; those the partitions raise have their
+    // context.
+    let locate = |e: SqlError| match &copy {
+        Some(copy) => copy.locate(e, at.get(), root, false),
+        None => e,
+    };
     let mut stripped = i.clone();
     stripped.returning.clear();
     stripped.on_conflict = None;
@@ -1288,14 +1297,15 @@ pub(crate) fn exec_insert(
     if set_columns.is_some() {
         crate::triggers::root_statement(txn, root, Event::Update, TriggerTiming::Before, set_columns.as_deref(), env, state)?;
     }
-    let rows = crate::dml::insert_preview(&plan, txn, params, env, state)?;
+    let rows = crate::dml::insert_preview(&plan, txn, params, env, state, &at).map_err(locate)?;
     let catalog = Arc::new(txn.catalog().clone());
     let b = Binder::new(&catalog, &[]);
     let mut groups: Vec<(Arc<TableDef>, Vec<Row>)> = Vec::new();
     {
         let ectx = EvalCtx::new(txn, params, env, state);
-        for row in rows {
-            let (leaf, leaf_row) = route(&catalog, &b, root, &row, &ectx)?;
+        for (n, row) in rows.into_iter().enumerate() {
+            at.set(Stage::Row(n));
+            let (leaf, leaf_row) = route(&catalog, &b, root, &row, &ectx).map_err(locate)?;
             match groups.last_mut() {
                 Some((t, rs)) if t.oid == leaf.oid => rs.push(leaf_row),
                 _ => groups.push((leaf, vec![leaf_row])),
@@ -1305,7 +1315,10 @@ pub(crate) fn exec_insert(
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
     let results = triggers::defer_after_rows(txn, env, state, |txn| {
         let mut results = Vec::new();
+        let mut stored = 0;
         for (leaf, rows) in groups {
+            *state.copy_rows.borrow_mut() = copy.as_ref().map(|c| c.from(stored));
+            stored += rows.len();
             let on_conflict = i.on_conflict.clone();
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
