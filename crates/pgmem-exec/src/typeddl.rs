@@ -440,6 +440,15 @@ fn rewrite_policy_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mu
     }
 }
 
+fn rewrite_rule_names(txn: &mut Txn, rule: &pgmem_catalog::RuleDef, f: &mut dyn FnMut(ir::Leaf)) {
+    let mut def = rule.clone();
+    def.condition.iter_mut().for_each(|e| visit_expr_names(e, f));
+    def.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+    if def != *rule {
+        txn.catalog_mut().put_rule(def);
+    }
+}
+
 fn rewrite_statistics_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(ir::Leaf)) {
     let mut def = stats.clone();
     for e in &mut def.exprs {
@@ -479,6 +488,9 @@ fn rewrite_all_names(txn: &mut Txn, f: &mut dyn FnMut(ir::Leaf)) {
     }
     for s in snapshot.statistics() {
         rewrite_statistics_names(txn, s, f);
+    }
+    for r in snapshot.rules() {
+        rewrite_rule_names(txn, r, f);
     }
     for tr in snapshot.triggers() {
         rewrite_trigger_names(txn, tr, f);
@@ -756,6 +768,8 @@ pub(crate) enum Dependent {
     Table { name: QualName, oid: Oid },
     /// A view or materialized view whose query names the type.
     View { name: QualName, node: Node },
+    /// A rule on `relation` with a constant of the type or a cast to it.
+    Rule { relation: QualName, oid: Oid, label: String },
 }
 
 impl Dependent {
@@ -765,7 +779,7 @@ impl Dependent {
             Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
             Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
-            Dependent::Cast { label, .. } => label.clone(),
+            Dependent::Cast { label, .. } | Dependent::Rule { label, .. } => label.clone(),
             Dependent::Table { name, .. } => format!("table {}", name.name),
             Dependent::View { name, .. } => format!("view {}", name.name),
         }
@@ -775,9 +789,11 @@ impl Dependent {
     fn order(&self) -> (Oid, usize) {
         match self {
             Dependent::Column { table_oid, slot, .. } | Dependent::Default { table_oid, slot, .. } => (*table_oid, *slot),
-            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } | Dependent::Table { oid, .. } => {
-                (*oid, 0)
-            }
+            Dependent::Type { oid, .. }
+            | Dependent::Attribute { oid, .. }
+            | Dependent::Cast { oid, .. }
+            | Dependent::Table { oid, .. }
+            | Dependent::Rule { oid, .. } => (*oid, 0),
             Dependent::View { node, .. } => node.order(),
         }
     }
@@ -915,6 +931,17 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     for c in cat.casts().filter(|c| (type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) && !own_cast(c)) {
         direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, Via::Direct));
     }
+    let array = cat.type_by_oid(oid).map(|t| t.array_oid);
+    for r in cat.rules() {
+        let types = crate::catalog_views::rule_types(cat, r);
+        let Some(rel) = cat.relation_by_oid(r.table) else { continue };
+        let d = Dependent::Rule { relation: QualName::new(rel.schema(), rel.name()), oid: r.oid, label: crate::rules::describe(cat, r) };
+        if types.contains(&oid) {
+            direct.push((d, Via::Direct));
+        } else if array.is_some_and(|a| types.contains(&a)) {
+            via_array.push((d, Via::Array));
+        }
+    }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
@@ -1050,6 +1077,7 @@ fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
         | Dependent::Type { name, .. }
         | Dependent::View { name, .. }
         | Dependent::Table { name, .. }
+        | Dependent::Rule { relation: name, .. }
         | Dependent::Attribute { ty: name, .. } => dropping.contains(name),
         Dependent::Cast { .. } => false,
     }
@@ -1117,37 +1145,41 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
     let all = dependents(cat, oid);
     let columns = columns_of(&all);
+    // A rule is listed with the type, not with a column that it uses too.
+    let of_rule = |line: &String| {
+        all.iter().any(|(d, _)| matches!(d, Dependent::Rule { label, .. } if line.starts_with(&format!("{label} depends on "))))
+    };
     // A materialized view already listed, as a reader of a column, takes its own columns along.
     let mut dropping = dropping.to_vec();
-    for (dep, via) in all {
-        if is_part_of(&dep, types) || is_dropped(&dep, &dropping) {
+    for (dep, via) in &all {
+        if is_part_of(dep, types) || is_dropped(dep, &dropping) {
             continue;
         }
         let target = match via {
             Via::Direct => format!("type {name}"),
             Via::Array => format!("type {name}[]"),
-            Via::Member(m) => m,
+            Via::Member(m) => m.clone(),
         };
-        if let Dependent::View { node, .. } = &dep {
+        if let Dependent::View { node, .. } = dep {
             let mut listed = Vec::new();
             out.extend(crate::column_drop::object_lines(cat, *node, &target, &dropping, &mut listed));
             dropping.extend(crate::column_drop::views(cat, &listed));
             continue;
         }
         out.push(format!("{} depends on {target}", dep.describe()));
-        if let Dependent::Type { name: over, oid } = &dep {
+        if let Dependent::Type { name: over, oid } = dep {
             dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
         }
-        if let Dependent::Table { oid, .. } = &dep {
+        if let Dependent::Table { oid, .. } = dep {
             out.extend(crate::readers::user_lines(cat, *oid, &dropping));
         }
-        if let Dependent::Attribute { ty, oid, field } = &dep {
+        if let Dependent::Attribute { ty, oid, field } = dep {
             let on = format!("column {field} of composite type {}", ty.name);
             out.extend(crate::fielddeps::lines(cat, &crate::fielddeps::users(cat, *oid, field), &on));
         }
-        if let Dependent::Column { table_oid, column, .. } = &dep {
+        if let Dependent::Column { table_oid, column, .. } = dep {
             let (lines, views) = crate::column_drop::lines(cat, *table_oid, column, &columns, &dropping);
-            out.extend(lines);
+            out.extend(lines.into_iter().filter(|l| !of_rule(l)));
             dropping.extend(views);
         }
     }
@@ -1187,7 +1219,7 @@ pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out
                 out.push((oid, 0));
                 crate::readers::listed_objects(cat, oid, dropping, out);
             }
-            Dependent::Cast { oid, .. } => out.push((oid, 0)),
+            Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => out.push((oid, 0)),
         }
     }
 }
@@ -1205,6 +1237,14 @@ pub(crate) fn drop_dependents(
 ) -> SqlResult<()> {
     let all = dependents(txn.catalog(), oid);
     let columns = columns_of(&all);
+    // The rules first: a column's cascade would list them.
+    for (dep, _) in &all {
+        if let Dependent::Rule { oid, .. } = dep
+            && !is_dropped(dep, dropping)
+        {
+            txn.catalog_mut().drop_rule(*oid);
+        }
+    }
     for (dep, _) in all {
         // An earlier dependent's cascade may have taken the table already.
         let gone = match &dep {
@@ -1240,6 +1280,7 @@ pub(crate) fn drop_dependents(
             Dependent::Cast { oid, .. } => {
                 txn.catalog_mut().drop_cast(oid);
             }
+            Dependent::Rule { .. } => {}
             Dependent::Attribute { ty, oid, field } => {
                 let users = crate::fielddeps::users(txn.catalog(), oid, &field);
                 dropped.extend(crate::fielddeps::drop_all(txn, users, env, state)?);

@@ -3,9 +3,10 @@
 
 use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use crate::policy_refs::RuleBody;
 use pgmem_catalog::{
-    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, StatisticsDef, TableDef, TriggerDef,
-    TypeDef, TypeDefKind, ViewDef,
+    Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, StatisticsDef, TableDef,
+    TriggerDef, TypeDef, TypeDefKind, ViewDef,
 };
 use pgmem_ir::{Expr, Leaf, Query};
 use pgmem_storage::Txn;
@@ -30,6 +31,13 @@ impl Stored for Query {
     }
 }
 
+impl Stored for RuleBody {
+    fn leaves(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.condition.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+        self.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+    }
+}
+
 pub(crate) trait Rewriter {
     /// Rewrites `stored`; `bind` binds it where it is used.
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>);
@@ -47,6 +55,7 @@ pub(crate) enum Change {
     Type(Arc<TypeDef>, TypeDef),
     Function(FunctionDef),
     Policy(PolicyDef),
+    Rule(RuleDef),
     Statistics(StatisticsDef),
     Trigger(TriggerDef),
 }
@@ -183,6 +192,17 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
             out.push(Change::Policy(def));
         }
     }
+    for rule in catalog.rules() {
+        let Some(table) = crate::rules::event_table(catalog, rule.table) else { continue };
+        let mut body = crate::rules::body(rule);
+        rule.in_context(|| crate::rules::assigned_values(catalog, &mut body.actions, &mut |e, ty| rewriter.value(e, ty)));
+        let keys = crate::rules::action_keys(&mut body.actions);
+        r.apply(&mut body, |b, body| rule.in_context(|| crate::rules::bind_body_noting(b, &table, body, &keys)));
+        let def = RuleDef { condition: body.condition, actions: body.actions, ..(**rule).clone() };
+        if def != **rule {
+            out.push(Change::Rule(def));
+        }
+    }
     for s in catalog.statistics() {
         let Some(table) = catalog.table_by_oid(s.table) else { continue };
         let mut def = (**s).clone();
@@ -217,6 +237,7 @@ pub(crate) fn store(txn: &mut Txn, changes: Vec<Change>) {
             Change::Type(old, new) => catalog.replace_type(&QualName::new(&old.schema, &old.name), new),
             Change::Function(def) => catalog.put_function(def),
             Change::Policy(def) => catalog.put_policy(def),
+            Change::Rule(def) => catalog.put_rule(def),
             Change::Statistics(def) => catalog.put_statistics(def),
             Change::Trigger(def) => catalog.put_trigger(def),
         }

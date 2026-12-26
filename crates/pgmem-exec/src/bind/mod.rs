@@ -377,10 +377,15 @@ pub fn expr_key(expr: &pgmem_ir::Expr) -> usize {
     std::ptr::from_ref(expr) as usize
 }
 
+/// Identifies a name of a parsed statement by the address of its text.
+pub(crate) fn name_key(name: &str) -> usize {
+    name.as_ptr() as usize
+}
+
 /// Statement-wide binder state.
 pub struct Binder<'a> {
     /// The scope columns of each function item bound, when they are asked for.
-    function_items: RefCell<Option<FunctionItems>>,
+    pub(crate) function_items: RefCell<Option<FunctionItems>>,
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
@@ -440,8 +445,8 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
-    /// When recording: the composite type each `(expr).field` outside views is read from, by
-    /// the address of the field's name.
+    /// When recording: the composite type of each field that an `(expr).field` or a SET target
+    /// outside views names, by [`name_key`] of its name.
     pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
     /// While an expression binds: the collation its children bound so far merge to.
     collation: Cell<collate::Collation>,

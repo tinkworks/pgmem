@@ -728,9 +728,7 @@ impl Binder<'_> {
             }
             ir::Expr::FieldAccess { expr, field } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
-                if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), t.base()) {
-                    reads.insert(std::ptr::from_ref(field) as usize, oid);
-                }
+                self.note_field(&t, field);
                 self.note_field_collation(&t, field);
                 select_field(e, &t, field)
             }
@@ -961,6 +959,13 @@ impl Binder<'_> {
         let (oid, _) = cols.first()?.perm?;
         let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
         self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
+    }
+
+    /// Notes, for [`Self::field_reads`], that `field` is one of the composite type `ty`.
+    pub(super) fn note_field(&self, ty: &Type, field: &str) {
+        if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), ty.base()) {
+            reads.insert(super::name_key(field), oid);
+        }
     }
 
     /// `expr BETWEEN low AND high` as the comparisons it stands for. The operands are bound where

@@ -7,13 +7,13 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **10152 / 10152 records (100.0%)**.
+pgmem passes **10594 / 10594 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 3143 | 3143 | 100.0% |
+| ddl | 3585 | 3585 | 100.0% |
 | dml | 580 | 580 | 100.0% |
 | functions | 875 | 875 | 100.0% |
 | queries | 898 | 898 | 100.0% |
@@ -71,6 +71,7 @@ pgmem passes **10152 / 10152 records (100.0%)**.
 | ddl/composite_field_deparse.slt | 51 | 51 | 100.0% |
 | ddl/composite_reads.slt | 147 | 147 | 100.0% |
 | ddl/composite_relations.slt | 51 | 51 | 100.0% |
+| ddl/composite_rules.slt | 86 | 86 | 100.0% |
 | ddl/composite_type_attributes.slt | 75 | 75 | 100.0% |
 | ddl/concurrent_index.slt | 94 | 94 | 100.0% |
 | ddl/create_table.slt | 40 | 40 | 100.0% |
@@ -98,6 +99,7 @@ pgmem passes **10152 / 10152 records (100.0%)**.
 | ddl/reloptions.slt | 96 | 96 | 100.0% |
 | ddl/row_type_cascade.slt | 66 | 66 | 100.0% |
 | ddl/rowtype_dependencies.slt | 35 | 35 | 100.0% |
+| ddl/rules.slt | 356 | 356 | 100.0% |
 | ddl/schema.slt | 31 | 31 | 100.0% |
 | ddl/sequence_state.slt | 74 | 74 | 100.0% |
 | ddl/sequences.slt | 34 | 34 | 100.0% |

@@ -386,6 +386,20 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE [OR REPLACE] RULE name AS ON event TO table ...`.
+    CreateRule(Box<CreateRule>),
+    /// `ALTER RULE name ON table RENAME TO new_name`.
+    RenameRule {
+        name: String,
+        table: ObjectName,
+        new_name: String,
+    },
+    /// `DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
+    DropRule {
+        name: String,
+        table: ObjectName,
+        if_exists: bool,
+    },
     /// `CREATE POLICY name ON table ...`.
     CreatePolicy(Box<CreatePolicy>),
     /// `ALTER POLICY name ON table {RENAME TO new | [TO roles] [USING (...)] [WITH CHECK (...)]}`.
@@ -540,6 +554,8 @@ pub enum CommentTarget {
     Trigger(ObjectName),
     /// `POLICY name ON table`.
     Policy(ObjectName),
+    /// `RULE name ON table`.
+    Rule(ObjectName),
     /// `STATISTICS name`.
     Statistics,
     /// `CAST (source AS target)`; the comment's name is empty.
@@ -847,7 +863,10 @@ pub enum Leaf<'a> {
     Field(&'a mut String),
     /// The items of a `ROW(...)` cast to a type, before their leaves.
     Row(&'a mut TypeName, &'a mut Vec<Expr>),
-    /// The select list of a [`Select`], before the leaves of its items.
+    /// A SET target below a column (`c.x` in `SET c.x = 1`), before the leaves of its value. The
+    /// fields after a subscript are strings among those ([`STORE_FUNCTION`]).
+    Target(&'a mut Vec<String>),
+    /// The select list of a [`Select`] or a RETURNING list, before the leaves of its items.
     Projection(&'a mut Vec<SelectItem>),
     /// The collation of an [`Expr::Collate`].
     Collation(&'a mut ObjectName),
@@ -1850,6 +1869,28 @@ pub enum AggregateOption {
     Type(TypeName),
 }
 
+/// The command a rule is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleEvent {
+    Select,
+    Update,
+    Insert,
+    Delete,
+}
+
+/// `CREATE [OR REPLACE] RULE name AS ON event TO table [WHERE condition] DO [ALSO | INSTEAD] ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRule {
+    pub name: String,
+    pub or_replace: bool,
+    pub event: RuleEvent,
+    pub table: ObjectName,
+    pub condition: Option<Expr>,
+    pub instead: bool,
+    /// Queries, INSERT, UPDATE, DELETE and NOTIFY; empty for `NOTHING`.
+    pub actions: Vec<Statement>,
+}
+
 /// `CREATE EVENT TRIGGER`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateEventTrigger {
@@ -1995,6 +2036,12 @@ pub enum AlterTableAction {
     /// 'A' always.
     EnableTrigger {
         name: Option<String>,
+        mode: char,
+    },
+    /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} RULE name`; `mode` as in `EnableTrigger`
+    /// (`pg_rewrite.ev_enabled`).
+    EnableRule {
+        name: String,
         mode: char,
     },
     SetNotNull {
@@ -2706,10 +2753,14 @@ impl SetExpr {
 }
 
 fn assignments_walk_leaves_mut(sets: &mut [Assignment], f: &mut dyn FnMut(Leaf)) {
-    sets.iter_mut().for_each(|a| a.value.walk_leaves_mut(f));
+    for a in sets {
+        a.columns.iter_mut().filter(|path| path.len() > 1).for_each(|path| f(Leaf::Target(path)));
+        a.value.walk_leaves_mut(f);
+    }
 }
 
-fn returning_walk_leaves_mut(items: &mut [SelectItem], f: &mut dyn FnMut(Leaf)) {
+fn returning_walk_leaves_mut(items: &mut Vec<SelectItem>, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Projection(items));
     items.iter_mut().for_each(|i| i.walk_leaves_mut(f));
 }
 
@@ -2773,7 +2824,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(oc) = &mut ins.on_conflict {
         on_conflict_walk_leaves_mut(oc, f);
     }
-    ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    returning_walk_leaves_mut(&mut ins.returning, f);
 }
 
 fn on_conflict_walk_leaves_mut(oc: &mut OnConflict, f: &mut dyn FnMut(Leaf)) {
@@ -2989,6 +3040,10 @@ impl Statement {
             Statement::AlterType(at) => alter_type_walk_leaves_mut(at, f),
             Statement::AlterDomain(ad) => alter_domain_walk_leaves_mut(ad, f),
             Statement::CreateFunction(cf) => create_function_walk_leaves_mut(cf, f),
+            Statement::CreateRule(cr) => {
+                cr.condition.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+                cr.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
+            }
             Statement::CreatePolicy(cp) => policy_exprs_walk_leaves_mut(&mut cp.using, &mut cp.with_check, f),
             Statement::AlterPolicy(ap) => policy_exprs_walk_leaves_mut(&mut ap.using, &mut ap.with_check, f),
             Statement::CreateStatistics(cs) => create_statistics_walk_leaves_mut(cs, f),

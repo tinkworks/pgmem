@@ -9,6 +9,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - Typed tables (#302): `CREATE TABLE ... OF type`, with column options and constraints, and `ALTER TABLE ... [NOT] OF`. `ALTER TYPE ... ATTRIBUTE ... CASCADE` changes the typed tables too, and is refused without `CASCADE`. `pg_class.reloftype`, `pg_depend` and `information_schema.tables` show the type.
+- `CREATE [OR REPLACE] RULE`, `ALTER RULE ... RENAME TO`, `DROP RULE`, `COMMENT ON RULE` and `ALTER TABLE ... {ENABLE [REPLICA | ALWAYS] | DISABLE} RULE` (#159), with PostgreSQL's checks of conditions, actions and `RETURNING` lists.
+  - `pg_rewrite`, the new `pg_rules` and `pg_get_ruledef` (also for the `_RETURN` rule of a view), `pg_class.relhasrules` and psql's `\d` show them. Definitions follow renamed tables, columns, functions, types, enum labels, sequences and schemas.
+  - `pg_depend` lists what a rule uses. Dropping a relation, column, type, function, sequence, collation or schema it uses is refused, and takes the rule along with `CASCADE`; so is changing the type of a column it uses.
+  - Rules are stored, not applied: only `DO NOTHING` and an unconditional `DO INSTEAD NOTHING` take effect. An `INSERT`, `UPDATE` or `DELETE` that would fire any other enabled rule fails with `0A000`.
 - `CREATE [OR REPLACE] AGGREGATE` in both syntaxes, with every option but `serialfunc` / `deserialfunc`, `ALTER AGGREGATE` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`), `DROP AGGREGATE`, `COMMENT ON AGGREGATE` and `ALTER EXTENSION ... ADD | DROP AGGREGATE` (part of #159).
   - Calls run, with `DISTINCT`, `ORDER BY`, `FILTER` and `OVER`, in grouped queries and views. Transition and final functions are SQL or PL/pgSQL functions, or PostgreSQL's: those behind an operator (`int4pl`, `numeric_add`, `textcat`), `..larger` / `..smaller`, `array_append`, `jsonb_concat`, `int8inc`, `float8_accum` and others.
   - `pg_aggregate`, also with PostgreSQL's own 161 aggregates; `pg_proc`, `pg_depend`, `pg_get_viewdef`, `pg_get_function_arguments` and psql's `\da` show user aggregates.
@@ -41,16 +45,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - Composite types follow PostgreSQL more closely (#302):
   - `(value).field` prints in constraint, index, trigger, policy, statistics and view definitions. It was left out: `CHECK ((c).x > 0)` read `CHECK ( > 0)`.
-  - `ALTER TYPE ... RENAME ATTRIBUTE` changes every stored expression that reads the attribute, views and reads through arrays, domains and nested composites included, and a view keeps its column names. Such a view failed after the rename.
-  - `ALTER TYPE ... DROP ATTRIBUTE` finds the same readers, and also triggers, policies, statistics, materialized views and partition keys. It refuses the drop or, with `CASCADE`, takes them along.
+  - `ALTER TYPE ... RENAME ATTRIBUTE` changes every stored expression that reads the attribute, views, rules and reads through arrays, domains and nested composites included, and a view keeps its column names. Such a view failed after the rename.
+  - `ALTER TYPE ... DROP ATTRIBUTE` finds the same readers, and also triggers, policies, rules, statistics, materialized views and partition keys. It refuses the drop or, with `CASCADE`, takes them along.
   - `DROP TYPE` and `DROP TABLE` are refused while a view names the type or the table's row type, as in `NULL::p`. The view stayed behind, broken.
-  - Changing the type of an attribute, or of a column of a table whose row type is used, is refused while a view or a column default names the type, as PostgreSQL 18.7 does: `cannot alter type "p" because rule _RETURN on view v uses it`.
+  - Changing the type of an attribute, or of a column of a table whose row type is used, is refused while a view, a rule or a column default names the type, as PostgreSQL 18.7 does: `cannot alter type "p" because rule _RETURN on view v uses it`.
   - A dropped attribute keeps its number: `pg_attribute` has it with `attisdropped`, and the attributes after it are not renumbered.
   - `(value).*` in a view stands for the fields the type had when the view was created. A view with `ROW(...)::p`, or a default `ROW(...)` of a column of the type, still works after an attribute is added or dropped.
   - `ALTER TYPE t RENAME ATTRIBUTE` renames the column of a table, and `ALTER TABLE p RENAME COLUMN` the attribute of a composite type.
   - `ALTER TYPE ... ATTRIBUTE` and `ALTER TABLE p RENAME COLUMN` need the owner of the type (`must be owner of table p`, in PostgreSQL's words), and with `CASCADE` the owner of each typed table. `CREATE TABLE ... OF` and `ALTER TABLE ... OF` need `USAGE` on the type.
   - Using a composite type as a table fails with `cannot open relation "p"` or the error PostgreSQL has for the statement, not with `relation "p" does not exist`. `CREATE TABLE (LIKE p)` copies its attributes.
   - A row that does not fit a domain over a composite type names the domain in the error. `INSERT ... SELECT ROW(...)` into a composite column is refused.
+- `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
   - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.

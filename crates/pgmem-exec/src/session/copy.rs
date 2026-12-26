@@ -446,7 +446,7 @@ impl Session {
             on_conflict: None,
             returning: Vec::new(),
         };
-        let r = self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params)?;
+        let r = crate::rules::ignoring(|| self.run_in_txn(&Statement::Insert(Box::new(insert)), &types, &params))?;
         Ok(QueryResult { tag: format!("COPY {}", count_tag(&r.tag)), notices: r.notices, ..Default::default() })
     }
 }

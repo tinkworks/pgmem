@@ -372,6 +372,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: b_casts,
         collations: b_collations,
         event_triggers: b_event_triggers,
+        rules: b_rules,
         roles: b_roles,
         db_role_settings: b_db_role_settings,
         database_owners: _,
@@ -404,6 +405,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         casts: c_casts,
         collations: c_collations,
         event_triggers: c_event_triggers,
+        rules: c_rules,
         roles: c_roles,
         db_role_settings: c_db_role_settings,
         database_owners: _,
@@ -434,6 +436,7 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         && unchanged(b_casts, c_casts)
         && unchanged(b_collations, c_collations)
         && unchanged(b_event_triggers, c_event_triggers)
+        && unchanged(b_rules, c_rules)
         && unchanged(b_roles, c_roles)
         && unchanged(b_db_role_settings, c_db_role_settings)
         && unchanged(b_extensions, c_extensions)
@@ -569,6 +572,7 @@ impl Catalog {
             casts: b_casts,
             collations: b_collations,
             event_triggers: b_event_triggers,
+            rules: b_rules,
             roles: b_roles,
             db_role_settings: b_db_role_settings,
             database_owners: b_database_owners,
@@ -601,6 +605,7 @@ impl Catalog {
             casts: o_casts,
             collations: o_collations,
             event_triggers: o_event_triggers,
+            rules: o_rules,
             roles: o_roles,
             db_role_settings: o_db_role_settings,
             database_owners: o_database_owners,
@@ -633,6 +638,7 @@ impl Catalog {
             casts: c_casts,
             collations: c_collations,
             event_triggers: c_event_triggers,
+            rules: c_rules,
             roles: c_roles,
             db_role_settings: c_db_role_settings,
             database_owners: c_database_owners,
@@ -686,6 +692,9 @@ impl Catalog {
             return None;
         }
         if !map(b_event_triggers, o_event_triggers, c_event_triggers, &mut out.event_triggers) {
+            return None;
+        }
+        if !map(b_rules, o_rules, c_rules, &mut out.rules) {
             return None;
         }
         if !map(b_roles, o_roles, c_roles, &mut out.roles) {
@@ -797,6 +806,9 @@ impl Catalog {
         }
         for t in self.triggers.values() {
             ok &= seen.insert(format!("trigger {} {}", t.table, t.name));
+        }
+        for r in self.rules.values() {
+            ok &= seen.insert(format!("rule {} {}", r.table, r.name));
         }
         for p in self.policies.values() {
             ok &= seen.insert(format!("policy {} {}", p.table, p.name));

@@ -9,7 +9,7 @@ use crate::catalog_views::rowtype_oid_of;
 use crate::ddl::display_name;
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, SequenceDef, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, RuleDef, SequenceDef, TableDef, ViewDef};
 use pgmem_storage::Txn;
 use pgmem_types::SqlResult;
 use std::sync::Arc;
@@ -17,6 +17,8 @@ use std::sync::Arc;
 pub(crate) enum Reader {
     View(Arc<ViewDef>),
     Policy(Arc<PolicyDef>),
+    /// A rule on another relation.
+    Rule(Arc<RuleDef>),
     /// An inheritance child.
     Child(Arc<TableDef>),
     /// A sequence a column owns. It goes with its table unreported, but its readers are listed.
@@ -28,6 +30,7 @@ impl Reader {
         match self {
             Reader::View(v) => v.oid,
             Reader::Policy(p) => p.oid,
+            Reader::Rule(r) => r.oid,
             Reader::Child(t) => t.oid,
             Reader::Sequence(s) => s.oid,
         }
@@ -37,6 +40,7 @@ impl Reader {
         match self {
             Reader::View(v) => format!("view {}", display_name(cat, &QualName::new(&v.schema, &v.name))),
             Reader::Policy(p) => crate::rls::describe(cat, p),
+            Reader::Rule(r) => crate::rules::describe(cat, r),
             Reader::Child(t) => format!("table {}", display_name(cat, &t.qualified())),
             Reader::Sequence(s) => format!("sequence {}", display_name(cat, &QualName::new(&s.schema, &s.name))),
         }
@@ -48,7 +52,7 @@ impl Reader {
             Reader::View(v) => Some(QualName::new(&v.schema, &v.name)),
             Reader::Child(t) => Some(t.qualified()),
             Reader::Sequence(s) => Some(QualName::new(&s.schema, &s.name)),
-            Reader::Policy(_) => None,
+            Reader::Policy(_) | Reader::Rule(_) => None,
         }
     }
 
@@ -57,6 +61,7 @@ impl Reader {
         match self {
             Reader::View(v) => cat.views().any(|x| x.oid == v.oid),
             Reader::Policy(p) => cat.policies().any(|x| x.oid == p.oid),
+            Reader::Rule(r) => cat.rule_by_oid(r.oid).is_some(),
             Reader::Child(t) => cat.table_by_oid(t.oid).is_some(),
             Reader::Sequence(s) => cat.sequence(&s.schema, &s.name).is_some(),
         }
@@ -77,7 +82,9 @@ fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -
     }
     // A policy on a table that goes too is part of it.
     gone.extend(out.iter().filter_map(|(r, _)| if let Reader::Child(t) = r { Some(t.oid) } else { None }));
-    out.retain(|(r, _)| !matches!(r, Reader::Policy(p) if gone.contains(&p.table)));
+    out.retain(|(r, _)| {
+        !matches!(r, Reader::Policy(p) if gone.contains(&p.table)) && !matches!(r, Reader::Rule(r) if gone.contains(&r.table))
+    });
     out
 }
 
@@ -92,7 +99,9 @@ pub(crate) fn of_relations(cat: &Catalog, roots: &[(Oid, String)], dropping: &[Q
 
 /// The readers [`add`] found, in the order they are reported.
 fn reported(mut found: Readers) -> Readers {
-    found.retain(|(r, _)| !matches!(r, Reader::Sequence(_)));
+    // A rule on a view that goes too is part of it.
+    let going: Vec<Oid> = found.iter().filter(|(r, _)| matches!(r, Reader::View(_) | Reader::Child(_))).map(|(r, _)| r.oid()).collect();
+    found.retain(|(r, _)| !matches!(r, Reader::Sequence(_)) && !matches!(r, Reader::Rule(r) if going.contains(&r.table)));
     found.reverse();
     found
 }
@@ -108,9 +117,10 @@ pub(crate) fn unseen(mut readers: Readers, seen: &mut Vec<Oid>) -> Readers {
 fn collect(cat: &Catalog, oid: Oid, on: &str, dropping: &[QualName], out: &mut Readers) {
     let views = crate::deps::dependent_views(cat, oid).into_iter().map(Reader::View);
     let policies = cat.policies_reading(oid).into_iter().map(Reader::Policy);
+    let rules = cat.rules_reading(oid).into_iter().map(Reader::Rule);
     let children = cat.inherit_children(oid).into_iter().filter_map(|c| cat.table_by_oid(c).cloned()).map(Reader::Child);
     let sequences = cat.table_by_oid(oid).into_iter().flat_map(|t| cat.owned_sequences(t)).cloned().map(Reader::Sequence);
-    add(cat, views.chain(policies).chain(children).chain(sequences).collect(), on, dropping, out);
+    add(cat, views.chain(policies).chain(rules).chain(children).chain(sequences).collect(), on, dropping, out);
 }
 
 fn add(cat: &Catalog, mut direct: Vec<Reader>, on: &str, dropping: &[QualName], out: &mut Readers) {
@@ -118,6 +128,7 @@ fn add(cat: &Catalog, mut direct: Vec<Reader>, on: &str, dropping: &[QualName], 
     for r in direct {
         let name = match &r {
             Reader::Policy(p) => cat.table_by_oid(p.table).map(|t| t.qualified()),
+            Reader::Rule(r) => cat.relation_by_oid(r.table).map(|t| QualName::new(t.schema(), t.name())),
             _ => r.relation(),
         };
         if name.is_some_and(|n| dropping.contains(&n)) || out.iter().any(|(seen, _)| seen.oid() == r.oid()) {
@@ -171,6 +182,10 @@ pub(crate) fn drop_all(
                 txn.catalog_mut().drop_policy(p.oid);
                 continue;
             }
+            Reader::Rule(r) => {
+                txn.catalog_mut().drop_rule(r.oid);
+                continue;
+            }
             Reader::Sequence(_) => continue,
         }
         crate::typeddl::drop_dependents(txn, rowtype_oid_of(r.oid()), dropping, dropped, env, state)?;
@@ -187,11 +202,14 @@ fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     format!("{kind} {}", display_name(cat, &QualName::new(rel.schema(), rel.name())))
 }
 
-/// The policies calling function `f`, those on tables in `dropping` aside.
+/// The policies and rules calling function `f`, those on relations in `dropping` aside.
 fn of_function(cat: &Catalog, f: &FunctionDef, dropping: &[QualName]) -> Readers {
     let on = format!("function {}", crate::functions::qualified_signature(cat, f));
     let stays = |p: &PolicyDef| cat.table_by_oid(p.table).is_some_and(|t| !dropping.contains(&t.qualified()));
-    cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(|p| (Reader::Policy(p), on.clone())).collect()
+    let policies = cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(Reader::Policy);
+    let rule_stays = |r: &RuleDef| cat.relation_by_oid(r.table).is_some_and(|t| !dropping.contains(&QualName::new(t.schema(), t.name())));
+    let rules = cat.rules_calling(f.oid).into_iter().filter(|r| rule_stays(r)).map(Reader::Rule);
+    policies.chain(rules).map(|r| (r, on.clone())).collect()
 }
 
 /// The DETAIL lines for what depends on the relation, type or function `oid`, those in `dropping`

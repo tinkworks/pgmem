@@ -450,7 +450,12 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &rctx)?;
-                    for (fe, name, ty) in super::expr::expand_fields(e, &t)? {
+                    let fields = super::expr::expand_fields(e, &t)?;
+                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
+                        items.insert(super::expr_key(expr), cols.collect());
+                    }
+                    for (fe, name, ty) in fields {
                         exprs.push(fe);
                         cols.push(OutCol::new(name, ty));
                     }
@@ -907,6 +912,7 @@ fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], valu
                     .iter()
                     .position(|f| f.name == *field)
                     .ok_or_else(|| cannot(code::UNDEFINED_COLUMN, format!("there is no such column in data type {}", ty.name())))?;
+                b.note_field(&ty, field);
                 (ty, typmod) = (fields[idx].ty.clone(), fields[idx].typmod);
                 bound.push(StoreStep::Field { idx, type_oid: oid, width: fields.len() });
             }

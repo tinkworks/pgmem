@@ -11,8 +11,9 @@
 
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::plan::{self, Rel};
+use crate::policy_refs::RuleBody;
 use crate::stored_exprs::{self, Rewriter, Stored};
-use pgmem_catalog::{Catalog, FIRST_USER_OID, Oid};
+use pgmem_catalog::{Catalog, FIRST_USER_OID, Oid, TableDef};
 use pgmem_ir::{Leaf, Query};
 use pgmem_storage::Txn;
 use pgmem_types::context;
@@ -128,14 +129,22 @@ fn rewrite_constants<S: Stored>(
 /// the OIDs they name, and returns the user objects among them. Postgres stores OIDs: the view
 /// keeps meaning the same objects when the search path changes or they are renamed.
 pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult<Vec<Oid>> {
+    let top = Level::new(Scope::default());
+    store_constants(catalog, q, |b, q| b.bind_query(q, &Ctx::new(&top)).map(|_| ()))
+}
+
+/// [`store_reg_constants`] for a rule on `table`.
+pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) -> SqlResult<Vec<Oid>> {
+    store_constants(catalog, body, |b, body| crate::rules::bind_body(b, table, body))
+}
+
+fn store_constants<S: Stored>(catalog: &Catalog, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) -> SqlResult<Vec<Oid>> {
     let user = context::search_path().user;
     let mut constants: Vec<Oid> = Vec::new();
     let mut refused = false;
-    let top = Level::new(Scope::default());
-    let bind = |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ());
     rewrite_constants(
         catalog,
-        q,
+        stored,
         |s| crate::reg::names_object(s, catalog, &user),
         bind,
         |s, types| {

@@ -2,9 +2,10 @@
 //! that attribute, so `ALTER TYPE ... DROP ATTRIBUTE` needs CASCADE for them and takes them
 //! along with it, and `RENAME ATTRIBUTE` keeps them reading it.
 
-use crate::bind::{Binder, expr_key, output_name, resolve_type_name};
+use crate::bind::{Binder, FunctionItems, expr_key, name_key, output_name, resolve_type_name};
 use crate::column_drop::Node;
 use crate::eval::StatementState;
+use crate::policy_refs::RuleBody;
 use crate::rowtype_deps::FieldChange;
 use crate::session::SessionEnv;
 use crate::stored_exprs::{self, Change, Rewriter, Stored};
@@ -22,7 +23,7 @@ pub(crate) enum FieldUser {
     Index { table: QualName, name: String, oid: Oid },
     /// A generated column computed from the attribute.
     Generated { table: QualName, column: String, table_oid: Oid },
-    /// A view, materialized view, policy, trigger or column default.
+    /// A view, materialized view, policy, rule, trigger or column default.
     Object(Node),
     /// Extended statistics on an expression reading it.
     Statistics { name: QualName, oid: Oid },
@@ -80,13 +81,14 @@ impl FieldUser {
         }
     }
 
-    /// The table the object is part of.
+    /// The table or view the object is part of.
     fn table(&self, cat: &Catalog) -> Option<Oid> {
         match self {
             FieldUser::Check { table, .. } | FieldUser::Index { table, .. } => cat.table_q(table).map(|t| t.oid),
             FieldUser::Generated { table_oid, .. } => Some(*table_oid),
             FieldUser::Object(Node::Default((table, _))) => Some(*table),
             FieldUser::Object(Node::Policy(oid)) => cat.policies().find(|p| p.oid == *oid).map(|p| p.table),
+            FieldUser::Object(Node::Rule(oid)) => cat.rule_by_oid(*oid).map(|r| r.table),
             FieldUser::Object(Node::Trigger(oid)) => cat.triggers().find(|t| t.oid == *oid).map(|t| t.table),
             FieldUser::Statistics { oid, .. } => cat.statistics().find(|s| s.oid == *oid).map(|s| s.table),
             FieldUser::Object(_) | FieldUser::Partitioned { .. } | FieldUser::DomainCheck { .. } => None,
@@ -107,10 +109,13 @@ impl FieldUser {
     }
 }
 
-/// The view, materialized view or policy `oid` is.
+/// The view, materialized view, policy or rule `oid` is.
 fn reader_node(cat: &Catalog, oid: Oid) -> Option<Node> {
     if cat.policies().any(|p| p.oid == oid) {
         return Some(Node::Policy(oid));
+    }
+    if cat.rule_by_oid(oid).is_some() {
+        return Some(Node::Rule(oid));
     }
     match cat.relation_by_oid(oid)? {
         Relation::View(_) => Some(Node::View(oid)),
@@ -131,7 +136,13 @@ struct Rename<'a> {
 impl Rewriter for Rename<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut holds = false;
-        stored.leaves(&mut |leaf| holds |= matches!(leaf, Leaf::Field(f) if f == self.from));
+        stored.leaves(&mut |leaf| {
+            holds |= match leaf {
+                Leaf::Field(f) | Leaf::String(f) => f == self.from,
+                Leaf::Target(path) => path.iter().any(|f| f == self.from),
+                _ => false,
+            }
+        });
         if !holds {
             return;
         }
@@ -144,12 +155,17 @@ impl Rewriter for Rename<'_> {
         let names = output_names(stored);
         let mut renamed = false;
         stored.leaves(&mut |leaf| {
-            if let Leaf::Field(f) = leaf
-                && f == self.from
-                && reads.get(&(std::ptr::from_ref(f) as usize)) == Some(&self.ty)
-            {
-                self.to.clone_into(f);
-                renamed = true;
+            let mut rename = |f: &mut String| {
+                if f == self.from && reads.get(&name_key(f)) == Some(&self.ty) {
+                    self.to.clone_into(f);
+                    renamed = true;
+                }
+            };
+            match leaf {
+                // A string: a field after a subscript of a SET target.
+                Leaf::Field(f) | Leaf::String(f) => rename(f),
+                Leaf::Target(path) => path.iter_mut().for_each(rename),
+                _ => {}
             }
         });
         if renamed {
@@ -197,6 +213,7 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
             Change::PartitionKey(t, _) => out.push(FieldUser::Partitioned { table: t.qualified(), oid: t.oid }),
             Change::View(v, _) => out.push(FieldUser::Object(Node::View(v.oid))),
             Change::Policy(p) => out.push(FieldUser::Object(Node::Policy(p.oid))),
+            Change::Rule(r) => out.push(FieldUser::Object(Node::Rule(r.oid))),
             Change::Trigger(t) => out.push(FieldUser::Object(Node::Trigger(t.oid))),
             Change::Statistics(s) => out.push(FieldUser::Statistics { name: QualName::new(&s.schema, &s.name), oid: s.oid }),
             Change::Type(old, new) => {
@@ -214,11 +231,13 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
     out
 }
 
-/// Leaves out what goes with a table that is itself in `users` (partitioned by the attribute): its
-/// partitions and their parts, which Postgres does not report either.
+/// Leaves out what goes with a table that is itself in `users` (partitioned by the attribute), its
+/// partitions and their parts, and the rules on a view in it, which Postgres does not report either.
 fn drop_parts_of_going(cat: &Catalog, users: &mut Vec<FieldUser>) {
-    let mut going: Vec<Oid> =
-        users.iter().filter_map(|u| if let FieldUser::Partitioned { oid, .. } = u { Some(*oid) } else { None }).collect();
+    let mut going: Vec<Oid> = users
+        .iter()
+        .filter_map(|u| if let FieldUser::Partitioned { oid, .. } | FieldUser::Object(Node::View(oid)) = u { Some(*oid) } else { None })
+        .collect();
     let mut partitions = Vec::new();
     let mut n = 0;
     while let Some(parent) = going.get(n).copied() {
@@ -433,15 +452,31 @@ pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) {
 /// Replaces every `(expr).*` in the select lists of `q`, a view's query being stored, with the
 /// fields it stands for now, as Postgres does.
 pub(crate) fn expand_stars(catalog: &Catalog, q: &mut ir::Query) {
+    expand_stars_in(q, |q| Binder::new(catalog, &[]).function_items(q));
+}
+
+/// [`expand_stars`] in the actions of a rule on `table`, and in their RETURNING lists.
+pub(crate) fn expand_rule_stars(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) {
+    expand_stars_in(body, |body| {
+        let keys = crate::rules::action_keys(&mut body.actions);
+        let b = Binder::new(catalog, &[]);
+        *b.function_items.borrow_mut() = Some(FunctionItems::new());
+        // The rule was bound before.
+        let _ = crate::rules::bind_body_noting(&b, table, body, &keys);
+        b.function_items.take().unwrap_or_default()
+    });
+}
+
+fn expand_stars_in<S: Stored>(stored: &mut S, fields: impl FnOnce(&mut S) -> FunctionItems) {
     let mut holds = false;
-    q.walk_leaves_mut(&mut |leaf| {
+    stored.leaves(&mut |leaf| {
         holds |= matches!(leaf, Leaf::Projection(items) if items.iter().any(|i| matches!(i, SelectItem::FieldStar(_))));
     });
     if !holds {
         return;
     }
-    let fields = Binder::new(catalog, &[]).function_items(q);
-    q.walk_leaves_mut(&mut |leaf| {
+    let fields = fields(stored);
+    stored.leaves(&mut |leaf| {
         let Leaf::Projection(items) = leaf else { return };
         // The keys are the addresses of the expressions: look them up before any moves.
         let names: Vec<Option<Vec<String>>> = items

@@ -68,6 +68,7 @@ pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<String> {
         Dependent::Default { table, column, .. } => {
             Some(format!("default value for column {column} of table {}", display_name(cat, &table)))
         }
+        Dependent::Rule { label, .. } => Some(label),
         Dependent::View { name, node } => Some(view_user(cat, oid, &name, node)),
         Dependent::Cast { .. } | Dependent::Table { .. } => None,
     })

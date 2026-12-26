@@ -524,3 +524,31 @@ fn dropping_a_collation_lists_what_reads_an_attribute_with_it() {
     assert_eq!(rows(&mut c, "SELECT conname FROM pg_constraint WHERE conname IN ('k', 'keep', 'dk')"), ["keep"]);
     assert_eq!(rows(&mut c, "SELECT relname FROM pg_class WHERE relname IN ('i', 'v', 'w', 'g', 't') ORDER BY 1"), ["g", "t"]);
 }
+
+#[test]
+fn rules_reading_an_attribute_are_listed_and_dropped_with_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE p AS (x int, y int);
+         CREATE TABLE t (id int, c p);
+         CREATE TABLE lg (a int, c p);
+         CREATE VIEW v AS SELECT (c).x AS x FROM t;
+         CREATE RULE r1 AS ON INSERT TO t WHERE (new.c).x > 1 DO INSTEAD NOTHING;
+         CREATE RULE r2 AS ON INSERT TO t DO ALSO UPDATE lg SET c.x = 1;
+         CREATE RULE r3 AS ON DELETE TO t DO ALSO WITH q AS (DELETE FROM lg RETURNING (c).y) SELECT * FROM q WHERE q.y = (old.c).x;
+         CREATE RULE r4 AS ON INSERT TO t DO ALSO SELECT (new.c).y;
+         CREATE RULE r5 AS ON INSERT TO v DO INSTEAD SELECT (NULL::p).x;",
+    )
+    .expect("rules");
+    let e = c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x").expect_err("rules read x");
+    let on = "column x of composite type p";
+    // The rule on the view goes with the view.
+    assert_eq!(
+        detail(&e),
+        format!(
+            "view v depends on {on}\nrule r1 on table t depends on {on}\nrule r2 on table t depends on {on}\nrule r3 on table t depends on {on}"
+        )
+    );
+    c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
+    assert_eq!(rows(&mut c, "SELECT rulename FROM pg_rules WHERE tablename IN ('t', 'v') ORDER BY 1"), ["r4"]);
+}

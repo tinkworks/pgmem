@@ -658,6 +658,9 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         crate::rls::POLICY_CLASS_OID => {
             txn.catalog_mut().drop_policy(user.oid);
         }
+        views::REWRITE_CLASS_OID => {
+            txn.catalog_mut().drop_rule(user.oid);
+        }
         views::TRIGGER_CLASS_OID => {
             txn.catalog_mut().drop_comments(user.oid);
             txn.catalog_mut().drop_trigger(user.oid);

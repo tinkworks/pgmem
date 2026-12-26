@@ -434,6 +434,12 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             }
             Ok(())
         }
+        Statement::CreateRule(cr) => ck.relation_named(&cr.table, Label::Kind, |_| true).map(drop),
+        Statement::RenameRule { table, .. } => ck.relation_named(table, Label::Kind, |_| true).map(drop),
+        // A rule that does not exist is reported first.
+        Statement::DropRule { name, table, .. } if crate::rules::lookup(catalog, name, table).is_ok() => {
+            ck.relation_named(table, Label::Relation, |_| true).map(drop)
+        }
         Statement::CreateEventTrigger(ct) => Err(crate::event_triggers::create_denied(&ct.name)),
         Statement::AlterEventTrigger { name, .. } => ck.require_event_trigger(name).map(drop),
         Statement::DropEventTrigger { names, if_exists } => {
@@ -877,7 +883,9 @@ fn check_comment(ck: &Checker, target: &ir::CommentTarget, name: &ir::ObjectName
             let table = ir::ObjectName(name.0[..name.0.len().saturating_sub(1)].to_vec());
             ck.relation_named(&table, Label::Relation, |_| true).map(drop)
         }
-        T::Constraint(table) | T::Trigger(table) | T::Policy(table) => ck.relation_named(table, Label::Relation, |_| true).map(drop),
+        T::Constraint(table) | T::Trigger(table) | T::Policy(table) | T::Rule(table) => {
+            ck.relation_named(table, Label::Relation, |_| true).map(drop)
+        }
         T::Schema => ck.require_schema(name.base()),
         T::Type | T::Domain => ck.require_type(name).map(drop),
         T::DomainConstraint(domain) => ck.require_type(domain).map(drop),
