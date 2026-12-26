@@ -1650,3 +1650,34 @@ fn a_function_catches_a_lock_timeout() {
     let sum: i64 = b.query_one("SELECT sum(n)::bigint FROM log", &[]).expect("log").get(0);
     assert_eq!(sum, 9);
 }
+
+/// A key, or a deleted row, that an undone attempt claimed, an exception block gave up and its handler
+/// claimed again stays claimed after the calling statement: others wait for it.
+#[test]
+fn a_handler_keeps_what_it_claims_again_after_a_rerun() {
+    // The first attempt changes row 1 and waits for row 2; the second fails at once.
+    let key = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN INSERT INTO t VALUES (101, 5);";
+    let row = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN DELETE FROM t WHERE id = 1;";
+    for (body, other, expected) in
+        [(key, "INSERT INTO t VALUES (101, 9)", Err("23505".to_owned())), (row, "INSERT INTO t VALUES (1, 9)", Ok(vec![]))]
+    {
+        for call in ["SELECT f()", "DO 'BEGIN PERFORM f(); END'"] {
+            let (db, mut b) = setup();
+            b.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 1), (2, 1)").expect("setup");
+            b.batch_execute(&format!("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN BEGIN {body} END; END $$"))
+                .expect("function");
+            let mut a = db.connect();
+            a.batch_execute("BEGIN").expect("A begins");
+            b.batch_execute("BEGIN; UPDATE t SET v = 0 WHERE id = 2").expect("B");
+            let w = spawn(a, call);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{call}` waits for B");
+            b.batch_execute("COMMIT").expect("B commits");
+            assert!(w.outcome().is_ok(), "`{call}` of `{body}`");
+            let mut a = w.join();
+            let c = spawn(db.connect(), other);
+            assert!(c.outcome_within(Duration::from_millis(150)).is_none(), "`{other}` waits for `{call}`");
+            a.batch_execute("COMMIT").expect("A commits");
+            assert_eq!(c.outcome(), expected, "`{other}` after `{call}`");
+        }
+    }
+}

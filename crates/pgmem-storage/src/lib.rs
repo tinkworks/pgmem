@@ -927,7 +927,7 @@ impl Txn {
             if let Some(mut fork) = side.take() {
                 fork.settle();
                 self.db.locks.release_rows(self.id, fork.held_rows.get_mut(), &self.db.waits);
-                self.db.locks.release_claims(self.id, fork.claims.get_mut(), &self.db.waits);
+                self.give_up(fork.claims.get_mut());
             }
             if let Some(held) = table_locks {
                 self.db.locks.release_tables_from(self.id, held, &self.db.waits);
@@ -1406,7 +1406,7 @@ impl Txn {
         let released: Vec<_> = self.held_rows.borrow_mut().drain(sp.row_locks..).collect();
         self.db.locks.release_rows(self.id, &released, &self.db.waits);
         let claims: Vec<_> = self.claims.borrow_mut().drain(sp.claims..).collect();
-        self.db.locks.release_claims(self.id, &claims, &self.db.waits);
+        self.give_up(&claims);
         self.db.locks.release_tables_from(self.id, sp.table_locks, &self.db.waits);
         Ok(())
     }
@@ -1722,6 +1722,19 @@ impl Txn {
     fn repeat(&self, claim: Claim) -> bool {
         let mut undone = lock(&self.undone);
         undone.claims.contains(&claim) && undone.repeated.insert(claim)
+    }
+
+    /// Releases the claims a rollback undoes. Those of an undone attempt are no longer its
+    /// ([`Undone`]): claimed again, they are kept when the statement ends.
+    fn give_up(&self, claims: &[Claim]) {
+        {
+            let mut undone = lock(&self.undone);
+            for c in claims {
+                undone.claims.remove(c);
+                undone.repeated.remove(c);
+            }
+        }
+        self.db.locks.release_claims(self.id, claims, &self.db.waits);
     }
 
     /// Gives up a claim this statement made for a row that does not go in after all.
