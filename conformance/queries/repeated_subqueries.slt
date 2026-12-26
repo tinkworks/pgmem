@@ -1,0 +1,275 @@
+# Two copies of a subquery are the same expression to DISTINCT, ORDER BY and GROUP BY; what
+# tells them apart is their meaning, aliases and output names (#296).
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int, w int)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3), (4, NULL, 4)
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2)
+
+query
+SELECT DISTINCT ON ((SELECT a FROM u WHERE a = t.id)) id FROM t ORDER BY (SELECT a FROM u WHERE a = t.id), id
+----
+id:int4
+1
+2
+3
+
+query
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT a FROM u WHERE a = t.id)
+----
+a:int4
+1
+2
+NULL
+
+query
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT u.a FROM u WHERE u.a = id)
+----
+a:int4
+1
+2
+NULL
+
+query
+SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE a = t.id) FROM t ORDER BY EXISTS (SELECT 1 FROM u WHERE a = t.id)
+----
+exists:bool
+f
+t
+
+query
+SELECT DISTINCT id IN (SELECT a FROM u) AS c FROM t ORDER BY id IN (SELECT a FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT id > ALL (SELECT a FROM u) AS c FROM t ORDER BY id > ALL (SELECT a FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT (id, id) IN (SELECT a, b FROM u) AS c FROM t ORDER BY (id, id) IN (SELECT a, b FROM u)
+----
+c:bool
+f
+t
+
+query
+SELECT DISTINCT array(SELECT a FROM u ORDER BY a) FROM t ORDER BY array(SELECT a FROM u ORDER BY a)
+----
+array:_int4
+{1,2}
+
+query
+SELECT DISTINCT (SELECT (SELECT t.id)) FROM t ORDER BY (SELECT (SELECT t.id))
+----
+id:int4
+1
+2
+3
+4
+
+# A WITH inside each copy.
+query
+SELECT DISTINCT (WITH c AS (SELECT a FROM u WHERE a = t.id) SELECT a FROM c) FROM t ORDER BY (WITH c AS (SELECT a FROM u WHERE a = t.id) SELECT a FROM c)
+----
+a:int4
+1
+2
+NULL
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS a) SELECT x.a FROM c x) FROM t ORDER BY (WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS a) SELECT x.a FROM d x)
+
+# Grouping by a subquery.
+query
+SELECT (SELECT a FROM u WHERE a = t.v / 10) AS x, count(*) FROM t GROUP BY (SELECT a FROM u WHERE a = t.v / 10) ORDER BY 1
+----
+x:int4 | count:int8
+1 | 2
+2 | 1
+NULL | 1
+
+query
+SELECT (SELECT a FROM u WHERE a = t.v / 10) + 1 AS x, count(*) FROM t GROUP BY (SELECT a FROM u WHERE a = t.v / 10) ORDER BY (SELECT a FROM u WHERE a = t.v / 10)
+----
+x:int4 | count:int8
+2 | 2
+3 | 1
+NULL | 1
+
+# Different subqueries.
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON ((SELECT a FROM u WHERE a = t.id)) id FROM t ORDER BY (SELECT a FROM u WHERE a = t.id + 0), id
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (SELECT x.a FROM u x WHERE x.a = t.id) FROM t ORDER BY (SELECT y.a FROM u y WHERE y.a = t.id)
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT (SELECT a FROM u WHERE a = t.id) FROM t ORDER BY (SELECT a AS z FROM u WHERE a = t.id)
+
+statement error 42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list
+SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE a = t.id) FROM t ORDER BY EXISTS (SELECT 2 FROM u WHERE a = t.id)
+
+# DISTINCT ON and the leading ORDER BY keys.
+query
+SELECT DISTINCT ON (a, a) a FROM u ORDER BY a, b
+----
+a:int4
+1
+2
+
+query
+SELECT DISTINCT ON (b, a) a FROM u ORDER BY a, b
+----
+a:int4
+1
+2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a, b) a FROM u ORDER BY a, a + b, b
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a) a FROM u ORDER BY b, a
+
+# A DISTINCT ON or ORDER BY item that names an output column is that column, also when an
+# equal one precedes it; a repeated sort key adds nothing.
+query
+SELECT DISTINCT ON (y) a AS x, a AS y FROM u ORDER BY y
+----
+x:int4 | y:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 2
+----
+a:int4 | a:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (y) a AS x, a AS y, count(*) FROM u GROUP BY a ORDER BY y, count(*)
+----
+x:int4 | y:int4 | count:int8
+1 | 1 | 1
+2 | 2 | 1
+
+query
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 2, 1
+----
+a:int4 | a:int4
+1 | 1
+2 | 2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (2) a, a FROM u ORDER BY 1, 2
+
+query
+SELECT DISTINCT ON (a) a, b FROM u ORDER BY a, b, a
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (a) a, b FROM u ORDER BY a, b, a DESC
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+query
+SELECT DISTINCT ON (a, b) a, b FROM u ORDER BY a, a, b, a + b, b
+----
+a:int4 | b:int4
+1 | 1
+2 | 2
+
+statement error 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (a, b) a, b FROM u ORDER BY a, a + b, a, b
+
+# Each copy still runs on its own.
+statement ok
+CREATE SEQUENCE s
+
+query
+SELECT sum((SELECT nextval('s') WHERE t.id > 0)) < sum((SELECT nextval('s') WHERE t.id > 0)) AS separate FROM t
+----
+separate:bool
+t
+
+query
+SELECT (SELECT -nextval('s') WHERE t.id > 0) = (SELECT -nextval('s') WHERE t.id > 0) AS same FROM t
+----
+same:bool
+f
+f
+f
+f
+
+# Copies of a subquery that runs a volatile function are computed separately in two
+# set-returning or window calls, but a sort key equal to an output column is that column.
+
+statement ok
+CREATE SEQUENCE copies
+
+query
+SELECT unnest(ARRAY(SELECT nextval('copies'))) AS a, unnest(ARRAY(SELECT nextval('copies'))) AS b
+----
+a:int8 | b:int8
+1 | 2
+
+query
+SELECT sum((SELECT nextval('copies'))) OVER () AS a, sum((SELECT nextval('copies'))) OVER () AS b
+----
+a:numeric | b:numeric
+3 | 4
+
+query
+SELECT unnest(ARRAY(SELECT nextval('copies'))) + 0 AS a, unnest(ARRAY(SELECT nextval('copies'))) + 0 AS b
+----
+a:int8 | b:int8
+5 | 6
+
+query
+SELECT DISTINCT sum((SELECT nextval('copies'))) OVER () AS a ORDER BY sum((SELECT nextval('copies'))) OVER ()
+----
+a:numeric
+7
+
+query
+SELECT nextval('copies')
+----
+nextval:int8
+8
+
+# An aggregate over one, repeated in ORDER BY or DISTINCT ON, is computed once.
+query
+SELECT DISTINCT sum((SELECT nextval('copies'))) FROM t ORDER BY sum((SELECT nextval('copies')))
+----
+sum:numeric
+36
+
+query
+SELECT DISTINCT ON (sum((SELECT nextval('copies')))) sum((SELECT nextval('copies'))) FROM t ORDER BY sum((SELECT nextval('copies')))
+----
+sum:numeric
+40
+
+query
+SELECT nextval('copies')
+----
+nextval:int8
+11

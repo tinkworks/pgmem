@@ -107,14 +107,14 @@ fn run_with(
                 if r.returns_rows {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                state.ctes.borrow_mut().insert(id, Rc::new(r.rows));
+                state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
                 let collations = r.columns.iter().map(|c| c.collation).collect();
                 CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: !r.returns_rows }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
                 let rows = crate::run::materialize_cte(&plan, &EvalCtx::new(txn, params, env, state))?;
-                state.ctes.borrow_mut().insert(plan.id, Rc::new(rows));
+                state.ctes.borrow_mut().insert(plan.id.0, Rc::new(rows));
                 binding
             }
         };
