@@ -12,6 +12,7 @@
 use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
 use crate::plan::{self, Rel};
+use crate::policy_refs::RuleBody;
 use pgmem_catalog::{Catalog, ConstraintKind, FIRST_USER_OID, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
 use pgmem_ir::{Expr, Leaf, Query};
 use pgmem_storage::Txn;
@@ -89,6 +90,19 @@ impl Stored for Query {
     }
 }
 
+impl Stored for RuleBody {
+    fn strings(&mut self, f: Visit) {
+        self.condition.iter_mut().for_each(|e| e.strings(f));
+        for action in &mut self.actions {
+            action.walk_leaves_mut(&mut |leaf| {
+                if let Leaf::String(s) = leaf {
+                    f(s);
+                }
+            });
+        }
+    }
+}
+
 /// Replaces the string constants of `stored` that are `wanted` with what `new_text` makes of
 /// them and the types the binder reads them as; `bind` binds `stored` where it is used.
 fn rewrite_constants<S: Stored>(
@@ -145,14 +159,22 @@ fn rewrite_constants<S: Stored>(
 /// the OIDs they name, and returns the user objects among them. Postgres stores OIDs: the view
 /// keeps meaning the same objects when the search path changes or they are renamed.
 pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult<Vec<Oid>> {
+    let top = Level::new(Scope::default());
+    store_constants(catalog, q, |b, q| b.bind_query(q, &Ctx::new(&top)).map(|_| ()))
+}
+
+/// [`store_reg_constants`] for a rule on `table`.
+pub(crate) fn store_rule_constants(catalog: &Catalog, table: &TableDef, body: &mut RuleBody) -> SqlResult<Vec<Oid>> {
+    store_constants(catalog, body, |b, body| crate::rules::bind_body(b, table, body))
+}
+
+fn store_constants<S: Stored>(catalog: &Catalog, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) -> SqlResult<Vec<Oid>> {
     let user = context::search_path().user;
     let mut constants: Vec<Oid> = Vec::new();
     let mut refused = false;
-    let top = Level::new(Scope::default());
-    let bind = |b: &Binder, q: &Query| b.bind_query(q, &Ctx::new(&top)).map(|_| ());
     rewrite_constants(
         catalog,
-        q,
+        stored,
         |s| crate::reg::names_object(s, catalog, &user),
         bind,
         |s, types| {
@@ -338,6 +360,21 @@ pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &st
         }
         if def != **p {
             txn.catalog_mut().put_policy(def);
+        }
+    }
+    let mut updated = catalog.clone();
+    for rule in catalog.rules() {
+        crate::rules::update(
+            &mut updated,
+            |r| r.oid == rule.oid,
+            |_, table, body, _| {
+                r.apply(body, |b, body| rule.in_context(|| crate::rules::bind_body(b, table, body)));
+            },
+        );
+    }
+    for rule in updated.rules() {
+        if catalog.rule_by_oid(rule.oid) != Some(rule) {
+            txn.catalog_mut().put_rule((**rule).clone());
         }
     }
     for s in catalog.statistics() {

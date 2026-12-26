@@ -46,7 +46,7 @@ pub(super) fn initial_state(b: &Binder, initial: &str, ty: &Type) -> SqlResult<V
 
 impl UserAggregate {
     /// The plain implementation of `aggregate`, for arguments of `types` that have `collation`,
-    /// which its functions get too.
+    /// which PostgreSQL's functions among its steps get too (a user-defined one does not).
     pub(crate) fn bind(b: &Binder, aggregate: &AggregateDef, types: &[Type], collation: Collation) -> SqlResult<UserAggregate> {
         let steps = &aggregate.plain;
         let row: Vec<Bound> = std::iter::once(&steps.state).chain(types).cloned().enumerate().map(|(i, t)| (Expr::Col(i), t)).collect();

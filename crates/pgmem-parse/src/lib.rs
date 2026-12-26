@@ -24,6 +24,7 @@ mod positions;
 mod query;
 mod relopts;
 mod roles;
+mod rules;
 mod search_cycle;
 mod sqljson;
 mod tokens;
@@ -334,6 +335,16 @@ pub(crate) fn token_location(after: sqlparser::tokenizer::Location, text: &str) 
             .find(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column))
             .filter(|t| t.token.to_string() == text)
             .map(|t| t.span.start)
+    })
+}
+
+/// The location of the first unquoted `word` after `after` in the text being lowered.
+pub(crate) fn keyword_location(after: sqlparser::tokenizer::Location, word: &str) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    with_tokens(|tokens| {
+        let is_word = |t: &Token| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+        let later = tokens.iter().filter(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column));
+        later.filter(|t| is_word(&t.token)).map(|t| t.span.start).next()
     })
 }
 
@@ -2488,6 +2499,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             Statement::AlterRelOptions { object: ObjectType::Table, name: object_name(&at.name)?, if_exists: at.if_exists, reset, options }
         }
         S::AlterTable(at) => Statement::AlterTable(Box::new(ddl::lower_alter_table(at)?)),
+        S::CreateRule(r) => rules::lower_create(r)?,
+        S::DropRule(r) => rules::lower_drop(&r)?,
         S::CreatePolicy(p) => policy::lower_create(p)?,
         S::AlterPolicy(p) => policy::lower_alter(p)?,
         S::DropPolicy(p) => policy::lower_drop(&p)?,

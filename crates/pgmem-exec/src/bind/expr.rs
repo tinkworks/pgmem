@@ -2327,12 +2327,12 @@ fn field_of(e: Expr, idx: usize) -> Expr {
     }
 }
 
-/// Wraps a single-column plan in a cast when its column type differs from `to`.
 /// Whether the operator orders its operands (`=` and `<>` do not depend on a collation).
 fn orders(op: &str) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=")
 }
 
+/// Wraps a single-column plan in a cast when its column type differs from `to`.
 fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::plan::Rel {
     if from == to {
         return plan;

@@ -281,7 +281,13 @@ and what comes next. Updated with every PR.
 - User-defined aggregates take no polymorphic arguments (no function does) and no `internal` state.
   Ordered-set and hypothetical-set ones are stored but calls of them fail (0A000), and so do calls
   of an aggregate over a builtin function that pgmem has neither as a function nor as an operator.
-  `DROP TYPE` does not see the functions and aggregates over the type. `CREATE RULE` is missing.
+  `DROP TYPE` does not see the functions and aggregates over the type.
+- Rules are stored but do not rewrite statements. `DO [ALSO | INSTEAD] NOTHING` without a condition is
+  applied; an INSERT, UPDATE or DELETE that would fire another enabled rule fails (0A000). EXPLAIN
+  and foreign key actions leave rules out. `CREATE OR REPLACE RULE "_RETURN"` on a view fails (0A000; `CREATE OR REPLACE VIEW`
+  does the same). `TABLE t` is not accepted as an action, and constants of an INSERT are checked against
+  the length of a `varchar(n)` when the rule is created. Definitions, like those of views, print a field of a
+  composite column (`(new.c).f`) as nothing and leave out `FOR UPDATE`.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
   and `log_cnt` do not run ahead.
 - `pg_get_functiondef` of a builtin function is NULL.
@@ -299,9 +305,10 @@ and what comes next. Updated with every PR.
   unless the expression has a linguistic collation (`unicode`, `"de-x-icu"`, `"en_US"`;
   `pgmem-exec/src/collation/linguistic.rs`). libc names use ICU's data with glibc's treatment of
   punctuation: strings with several punctuation characters may sort differently. Composite and
-  range values compare their text bytewise, `upper` / `lower` ignore the collation, conflicting
-  collations are no error (the comparison is bytewise), and CREATE TABLE AS and views do not carry
-  collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
+  range values compare their text bytewise, `upper` / `lower` ignore the collation, the body
+  of a user-defined function does not get the collation of its arguments (so neither do such
+  functions as steps of an aggregate), conflicting collations are no error (the comparison is
+  bytewise), and CREATE TABLE AS and views do not carry collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
   are recorded and reported but do not change comparison; it does not check that the machine has a
   libc locale nor that ICU rules parse. The libc and ICU locales PostgreSQL imports at initdb
   (`"en_US"`, `"de-x-icu"`) are accepted in expressions but not listed, so a column cannot be

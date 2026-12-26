@@ -49,6 +49,9 @@ pub struct StatementState {
     pub keep_on_error: std::cell::Cell<bool>,
     /// While an ALTER TABLE runs: the checks on existing rows its actions queued.
     pub row_checks: RefCell<Option<crate::row_checks::RowChecks>>,
+    /// The input of the COPY FROM whose rows the next INSERT stores; that INSERT takes it, so
+    /// statements its triggers run do not see it.
+    pub(crate) copy_rows: RefCell<Option<crate::copy_rows::CopyRows>>,
 }
 
 /// The row movement of an UPDATE of a partitioned table.

@@ -55,6 +55,7 @@ pub(super) enum Body {
     Select(Box<Select>),
     SetOp(Box<SetTree>),
     Values(Vec<Vec<Node>>),
+    Dml(Box<super::rule::Dml>),
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +176,7 @@ struct Built {
     rtes: usize,
 }
 
-fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
+pub(super) fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
     match t {
         ir::TableRef::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone())),
         ir::TableRef::Subquery { alias, .. } => out.push(alias.as_ref().map_or_else(|| "unnamed_subquery".to_owned(), |a| a.name.clone())),
@@ -196,7 +197,7 @@ impl Analyzer<'_> {
     }
 
     /// Assigns this level's range-table names, unique across all enclosing levels.
-    fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
+    pub(super) fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
         let mut bases = Vec::new();
         from.iter().for_each(|t| base_refname(t, &mut bases));
         let mut out = VecDeque::new();
@@ -233,8 +234,11 @@ impl Analyzer<'_> {
             ir::SetExpr::Select(s) => self.select_query(s, q, names),
             ir::SetExpr::SetOp { .. } => self.setop_query(&q.body, q),
             ir::SetExpr::Values(rows) => self.values_query(rows),
-            // Views cannot contain data-modifying WITH queries (rejected when bound).
-            ir::SetExpr::Dml(_) => self.values_query(&[]),
+            // In a rule; views cannot contain data-modifying WITH queries (rejected when bound).
+            ir::SetExpr::Dml(s) => {
+                self.levels.pop();
+                return self.statement(s).unwrap_or_else(|| self.values_query(&[]));
+            }
             ir::SetExpr::Query(inner) => {
                 self.levels.pop();
                 let mut inner = self.query(inner, has_parent);
@@ -252,7 +256,7 @@ impl Analyzer<'_> {
         out
     }
 
-    fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
+    pub(super) fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
         let Some(with) = with else { return (Vec::new(), false) };
         let mut out = Vec::new();
         for cte in &with.ctes {
@@ -416,6 +420,12 @@ impl Analyzer<'_> {
         let cols =
             cols.into_iter().filter(|c| !c.dropped).map(|c| ScopeCol { name: c.name, ty: c.ty, typmod: c.typmod, hidden: false }).collect();
         (cols, row_type, is_value)
+    }
+
+    /// A FROM item and its `*` columns.
+    pub(super) fn analyze_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> (FromItem, Vec<(usize, usize)>) {
+        let b = self.build_from_item(t, names);
+        (b.item, b.star)
     }
 
     fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {
@@ -624,7 +634,7 @@ impl Analyzer<'_> {
         Vec::new()
     }
 
-    fn targets(&mut self, items: &[ir::SelectItem], star: &[(usize, usize)]) -> Vec<Target> {
+    pub(super) fn targets(&mut self, items: &[ir::SelectItem], star: &[(usize, usize)]) -> Vec<Target> {
         let mut out = Vec::new();
         for item in items {
             match item {
@@ -649,7 +659,12 @@ impl Analyzer<'_> {
                 ir::SelectItem::Expr { expr, alias } => {
                     let n = self.expr(expr);
                     // Unknown-typed outputs resolve to text (`resolveTargetListUnknowns`).
-                    let n = if n.ty() == Type::Unknown && matches!(n, Node::Const { .. }) { coerce(n, &Type::Text, -1, false) } else { n };
+                    let keep = self.keep_unknown == Some(self.levels.len());
+                    let n = if !keep && n.ty() == Type::Unknown && matches!(n, Node::Const { .. }) {
+                        coerce(n, &Type::Text, -1, false)
+                    } else {
+                        n
+                    };
                     let resname = alias.clone().unwrap_or_else(|| crate::bind::output_name(expr));
                     out.push(Target { expr: n, resname });
                 }

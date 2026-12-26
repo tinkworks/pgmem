@@ -159,7 +159,10 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             l.on(table, ACCESS_EXCLUSIVE);
             l.on(table, ACCESS_SHARE);
         }
-        Statement::RenameTrigger { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
+        Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
+            l.on(table, ACCESS_EXCLUSIVE);
+        }
+        Statement::CreateRule(cr) => l.on(&cr.table, ACCESS_EXCLUSIVE),
         Statement::Comment { target, name, .. } => l.comment(target, name),
         Statement::AlterRelOptions { name, options, .. } => l.on(name, relopts_level(options)),
         Statement::RenameIndex { name, .. } => l.on(name, SHARE_UPDATE_EXCLUSIVE),

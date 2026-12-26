@@ -181,6 +181,7 @@ pub static DEFS: &[Def] = &[
     live!("pg_cursors", 12_077, 'v', PG_CURSORS, pg_cursors),
     live!("pg_locks", 12_073, 'v', PG_LOCKS, pg_locks),
     live!("pg_stat_activity", 12_226, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    def!("pg_rules", 12_023, 'v', super::depend::PG_RULES, super::depend::pg_rules),
     def!("pg_policies", 12_018, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
 
@@ -550,7 +551,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     ("relispartition", boolean(bound.is_some())),
                     ("relpartbound", bound.map_or(Value::Null, txt)),
                     ("relhasindex", boolean(!t.indexes.is_empty())),
-                    ("relhasrules", boolean(t.matview.is_some())),
+                    ("relhasrules", boolean(t.matview.is_some() || m.catalog.rules().any(|r| r.table == t.oid))),
                     ("relispopulated", boolean(t.matview.as_ref().is_none_or(|mv| mv.populated))),
                     ("relchecks", int2(checks)),
                     ("relhassubclass", boolean(m.catalog.had_inherit_children(t.oid))),
