@@ -27,8 +27,9 @@
 //! changed a relation, type or cast that the other's changes refer to, by OID or by name (added
 //! indexes aside), they did not both attach something to one parent, neither changed the triggers of a
 //! table the other attached a partition to, the owner of an object the other granted something on, or
-//! default privileges for objects like one the other created, and they did not both change role
-//! members or the grants of one object. Everything else is `40001`. Failing too often costs a test a
+//! default privileges for objects like one the other created (unless it only added some), neither took
+//! a child or partition from a table that the other changed or refers to with a foreign key, and they
+//! did not both change role members or the grants of one object. Everything else is `40001`. Failing too often costs a test a
 //! retry; committing a catalog or rows no serial order could produce is worse.
 //!
 //! Independent of all but changed default privileges is a theirs that only added objects that refer to
@@ -589,6 +590,8 @@ struct Touched {
     triggers: BTreeSet<Oid>,
     /// Partitions that were detached or got another bound.
     detached: BTreeSet<Oid>,
+    /// The partitioned tables above them: rows a new foreign key refers to may be gone.
+    shrunk: BTreeSet<QualName>,
 }
 
 impl Touched {
@@ -624,6 +627,8 @@ impl Touched {
         let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
         out.triggers.extend(triggers.map(|(_, t)| t.table));
         out.detached.extend(changed(&side.partition_bounds, &base.partition_bounds).map(|(oid, _)| *oid));
+        let above = out.detached.iter().flat_map(|oid| base.partition_ancestors(*oid));
+        out.shrunk = above.filter_map(|oid| base.table_by_oid(oid)).map(|t| t.qualified()).collect();
         out
     }
 
@@ -656,6 +661,9 @@ impl Touched {
             || !self.oids.is_disjoint(&refs.rule_uses)
             || !self.oids.is_disjoint(&refs.attached)
             || !self.detached.is_disjoint(&refs.attached)
+            || !self.shrunk.is_disjoint(&refs.relations)
+            || !self.oids.is_disjoint(&refs.left)
+            || !self.triggers.is_disjoint(&refs.left)
             || shown(&refs.text, &self.oids)
             || shown(&refs.parents, &self.oids)
             || shown(&refs.parents, &self.triggers)
@@ -722,20 +730,72 @@ fn created<'a>(base: &'a Catalog, side: &'a Catalog) -> BTreeSet<(char, Option<&
     out
 }
 
-/// Whether one side changed default privileges that apply to an object the other created, which has
-/// those of the base. `DROP OWNED` also revokes them from the objects it sees. Any role's entry counts:
-/// the object may have had another owner when it was created.
-fn stale_defaults(base: &Catalog, entries: &Catalog, objects: &Catalog) -> bool {
-    if base.default_privileges == entries.default_privileges {
+/// The default privileges `side` changed: kind and schema, what it took away and what it added.
+struct DefaultChange<'a> {
+    kind: char,
+    schema: Option<&'a str>,
+    lost: bool,
+    /// Who got a privilege.
+    gained: Vec<String>,
+}
+
+impl DefaultChange<'_> {
+    fn applies(&self, created: &BTreeSet<(char, Option<&str>)>) -> bool {
+        created.iter().any(|(kind, schema)| *kind == self.kind && (self.schema.is_none() || self.schema == *schema))
+    }
+}
+
+/// Whether `items` give `grantee` the privilege `p`, with the grant option if `grantable`.
+fn gives(items: &[super::DefaultItem], grantee: &str, p: char, grantable: bool) -> bool {
+    items.iter().any(|i| i.grantee == grantee && if grantable { &i.grantable } else { &i.privileges }.contains(&p))
+}
+
+/// The grantees of `items` with something that `other` does not give them.
+fn more(items: &[super::DefaultItem], other: &[super::DefaultItem]) -> Vec<String> {
+    let missing = |i: &super::DefaultItem| {
+        i.privileges.iter().any(|p| !gives(other, &i.grantee, *p, false)) || i.grantable.iter().any(|p| !gives(other, &i.grantee, *p, true))
+    };
+    items.iter().filter(|i| missing(i)).map(|i| i.grantee.clone()).collect()
+}
+
+fn default_changes<'a>(base: &'a Catalog, side: &'a Catalog) -> Vec<DefaultChange<'a>> {
+    // A missing entry stands for the hard-wired privileges.
+    let items = |c: &Catalog, d: &super::DefaultPrivilege| {
+        let entry = c.default_privilege(&d.role, d.schema.as_deref(), d.kind).cloned();
+        entry.unwrap_or_else(|| super::DefaultPrivilege::new(&d.role, d.schema.as_deref(), d.kind)).items
+    };
+    let new = not_in(&side.default_privileges, &base.default_privileges);
+    let gone = not_in(&base.default_privileges, &side.default_privileges);
+    let change = |d: &'a super::DefaultPrivilege| {
+        let (before, now) = (items(base, d), items(side, d));
+        DefaultChange { kind: d.kind, schema: d.schema.as_deref(), lost: !more(&before, &now).is_empty(), gained: more(&now, &before) }
+    };
+    new.into_iter().chain(gone).map(change).collect()
+}
+
+/// Whether default privileges that one side changed apply to an object the other created, which has
+/// those of the base, and no serial order gives that. Any role's entry counts: the object may have had
+/// another owner when it was created.
+///
+/// - Privileges taken away: `DROP OWNED` also revokes them from the objects it sees.
+/// - Privileges added are fine: the object was there first. Not if the side that added them also
+///   granted something on existing objects to the same role (`GRANT ... ON ALL TABLES` misses the new
+///   one), or if each side added some that apply to an object of the other.
+fn stale_defaults(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
+    if base.default_privileges == ours.default_privileges && base.default_privileges == cur.default_privileges {
         return false;
     }
-    let created = created(base, objects);
-    let of = |a: &Catalog, b: &Catalog| {
-        not_in(&a.default_privileges, &b.default_privileges)
-            .into_iter()
-            .any(|d| created.iter().any(|(kind, schema)| *kind == d.kind && (d.schema.is_none() || d.schema.as_deref() == *schema)))
+    let applying = |entries: &Catalog, objects: &Catalog| -> (bool, bool) {
+        let created = created(base, objects);
+        let changes = default_changes(base, entries);
+        let mut applying = changes.iter().filter(|c| c.applies(&created)).peekable();
+        let any = applying.peek().is_some();
+        let grants = not_in(&entries.grants, &base.grants);
+        let granted = |to: &str| grants.iter().any(|g| g.grantee == to && base.has_object(&g.object));
+        (any, applying.any(|c| c.lost || c.gained.iter().any(|to| granted(to))))
     };
-    of(base, entries) || of(entries, base)
+    let ((our_any, our_stale), (their_any, their_stale)) = (applying(ours, cur), applying(cur, ours));
+    our_stale || their_stale || (our_any && their_any)
 }
 
 /// Whether `side` differs from the base in nothing but the owners of databases. Every other field
@@ -805,6 +865,9 @@ struct Refs {
     parents: String,
     /// The tables of indexes attached to a parent, and of the indexes above.
     attached: BTreeSet<Oid>,
+    /// Children and partitions that lost a parent, and those parents: a change of the parent went to
+    /// the child as well. Only [`independent`] asks: locks keep the two apart at READ COMMITTED.
+    left: BTreeSet<Oid>,
     /// Relations referred to by a stored name.
     relations: BTreeSet<QualName>,
     /// Schemas that new objects are in.
@@ -1045,7 +1108,13 @@ impl Refs {
             note!(text, k);
         }
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, acl, parents, attached, relations, schemas, rule_uses }
+        Refs { text, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+    }
+
+    fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
+        let partitions = changed(&side.partition_bounds, &base.partition_bounds).flat_map(|(k, v)| [*k, v.parent]);
+        let children = base.inheritance.changed_parents(&side.inheritance).flat_map(|(k, v)| v.iter().chain([k]).copied());
+        partitions.chain(children).collect()
     }
 
     fn attached(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
@@ -1116,6 +1185,17 @@ impl Catalog {
         std::iter::successors(Some(oid), |i| self.index_parent(*i))
     }
 
+    /// Whether the relation, function, type or schema a grant names exists.
+    fn has_object(&self, object: &GrantObject) -> bool {
+        match object {
+            GrantObject::Relation(o) | GrantObject::Column(o, _) => self.relation_by_oid(*o).is_some(),
+            GrantObject::Function(o) => self.function_by_oid(*o).is_some(),
+            GrantObject::Type(o) => self.type_by_oid(*o).is_some(),
+            GrantObject::Schema(s) => self.schemas.contains_key(s),
+            GrantObject::Database | GrantObject::Parameter(_) => false,
+        }
+    }
+
     /// This (the transaction's) catalog's changes since `base`, applied to `cur`, or `None` if the
     /// two conflict (see the module comment). `strict`: the two must be [`independent`], or
     /// one side have changed only owners of databases. `is_current` tells whether a name is that of the
@@ -1128,7 +1208,7 @@ impl Catalog {
         if only_database_owners(base, self) {
             return merge_database_owners(base, self, cur, is_current);
         }
-        if strict && (stale_defaults(base, self, cur) || stale_defaults(base, cur, self)) {
+        if strict && stale_defaults(base, self, cur) {
             return None;
         }
         if strict && !only_closed_additions(base, cur) && !independent(base, self, cur) {

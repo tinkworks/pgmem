@@ -1025,6 +1025,8 @@ fn outcome_at(level: &str, setup_sql: &str, a_sql: &str, b_sql: &'static str) ->
 fn independent_changes_both_commit() {
     let setup = "CREATE TABLE t (i int); CREATE TABLE u (i int); CREATE TABLE d1 (i int); CREATE TABLE d2 (i int); \
         CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.w (i int); CREATE TYPE en AS ENUM ('a'); \
+        CREATE TABLE k1 () INHERITS (u); CREATE TABLE k2 () INHERITS (u); \
+        CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10); \
         CREATE FUNCTION f1() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION f2() RETURNS int LANGUAGE sql AS 'SELECT 2'";
     for (a, b) in [
         ("CREATE INDEX ix1 ON t (i)", "CREATE INDEX ix2 ON t (i)"),
@@ -1049,8 +1051,14 @@ fn independent_changes_both_commit() {
             "ALTER DEFAULT PRIVILEGES IN SCHEMA s2 GRANT SELECT ON TABLES TO PUBLIC",
         ),
         ("ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO PUBLIC", "CREATE TABLE n (i int)"),
+        ("CREATE TABLE n (i int)", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC"),
+        ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC", "CREATE TABLE n (i int)"),
+        ("CREATE VIEW v AS SELECT 1 AS one", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC"),
         ("CREATE TABLE c1 () INHERITS (t)", "CREATE TABLE c2 () INHERITS (t)"),
         ("CREATE TABLE c1 () INHERITS (t)", "CREATE TABLE c2 () INHERITS (u)"),
+        ("ALTER TABLE k1 NO INHERIT u", "ALTER TABLE k2 NO INHERIT u"),
+        ("ALTER TABLE k1 NO INHERIT u", "ALTER TABLE t ADD COLUMN x int"),
+        ("ALTER TABLE pt DETACH PARTITION pt1", "ALTER TABLE t ADD COLUMN x int"),
         ("CREATE EXTENSION hstore", "CREATE TABLE n (i int)"),
     ] {
         assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
@@ -1226,11 +1234,13 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
         CREATE TRIGGER old BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TABLE att (k int); \
         CREATE VIEW vi AS SELECT 1 AS one; \
-        CREATE TABLE q (k int) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE q (k int NOT NULL) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k); \
         CREATE TABLE q21 PARTITION OF q2 FOR VALUES FROM (10) TO (20); \
         CREATE INDEX qi ON ONLY q (k); CREATE INDEX qi1 ON q1 (k); CREATE INDEX qi1b ON q1 (k); \
         CREATE INDEX qi2 ON ONLY q2 (k); CREATE INDEX qi21 ON q21 (k); \
+        CREATE TRIGGER qold BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg(); \
+        CREATE TABLE c () INHERITS (t); CREATE TABLE t0 (z int); CREATE TABLE c2 () INHERITS (t0, t); \
         DROP ROLE IF EXISTS cd_r1, cd_r2; CREATE ROLE cd_r1; CREATE ROLE cd_r2; \
         ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO cd_r1; \
         ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO cd_r1; \
@@ -1283,6 +1293,29 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER TABLE q DETACH PARTITION q1"),
         // The index above becomes valid with the second.
         ("ALTER INDEX qi ATTACH PARTITION qi2", "ALTER INDEX qi2 ATTACH PARTITION qi21"),
+        // What went to the child stays there without its parent.
+        ("ALTER TABLE q DETACH PARTITION q1", "CREATE TRIGGER tr BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg()"),
+        ("ALTER TABLE q DETACH PARTITION q1", "DROP TRIGGER qold ON q"),
+        ("ALTER TABLE q2 DETACH PARTITION q21", "CREATE TRIGGER tr BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg()"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES t (i)"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ALTER k ADD GENERATED ALWAYS AS IDENTITY"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ADD COLUMN x int"),
+        ("ALTER TABLE q DETACH PARTITION q1", "CREATE INDEX ON q (k)"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t ADD COLUMN x int"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t ADD CHECK (i > 0)"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t DROP COLUMN j"),
+        // One of two parents.
+        ("ALTER TABLE c2 NO INHERIT t", "ALTER TABLE t ADD COLUMN x int"),
+        // The new table lacks what the other side grants on all tables, now and later.
+        (
+            "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO cd_r1; GRANT INSERT ON ALL TABLES IN SCHEMA public TO cd_r1",
+            "CREATE TABLE n (i int)",
+        ),
+        // Each side's new table lacks what the other side grants by default.
+        (
+            "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO cd_r1; CREATE TABLE n1 (i int)",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT INSERT ON TABLES TO cd_r2; CREATE TABLE n2 (i int)",
+        ),
     ] {
         for (a_sql, b_sql) in [(one, other), (other, one)] {
             let (db, mut a) = setup();
@@ -1293,6 +1326,29 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
             let got = b.batch_execute(b_sql).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
             assert_eq!(got, Err("40001".to_owned()), "A `{a_sql}`, B `{b_sql}`");
             holds(&mut a, "SELECT (to_regclass('zz_b') IS NULL)::int");
+        }
+    }
+}
+
+/// pgmem only, as above: a new foreign key does not lose the partition with the row it refers to.
+#[test]
+fn repeatable_read_foreign_key_does_not_merge_with_a_partition_taken_away() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); \
+        CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); \
+        CREATE TABLE q11 PARTITION OF q1 FOR VALUES FROM (0) TO (10); INSERT INTO q VALUES (5)";
+    let key = "CREATE TABLE r (k int REFERENCES q); INSERT INTO r VALUES (5)";
+    for away in ["ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q1 DETACH PARTITION q11", "DROP TABLE q1"] {
+        for (a_sql, b_sql) in [(key, away), (away, key)] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+            a.batch_execute(a_sql).unwrap_or_else(|e| panic!("A `{a_sql}`: {e}"));
+            let got = b.batch_execute(b_sql).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "A `{a_sql}`, B `{b_sql}`");
         }
     }
 }
