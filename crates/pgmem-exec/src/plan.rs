@@ -600,6 +600,8 @@ impl Expr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
+    /// A user-defined aggregate ([`AggCall::user`]).
+    User,
     /// `range_agg` / `range_intersect_agg`.
     RangeAgg,
     RangeIntersectAgg,
@@ -668,6 +670,8 @@ pub struct AggCall {
     /// arguments reference only an enclosing query is that query's aggregate (Postgres'
     /// `agglevelsup`), its arguments rebased to that level. Zero for the query's own.
     pub levels_up: usize,
+    /// What [`AggKind::User`] runs.
+    pub user: Option<std::sync::Arc<crate::aggregates::call::UserAggregate>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

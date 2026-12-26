@@ -57,7 +57,7 @@ impl Drop for CallGuard {
 // DDL
 // ---------------------------------------------------------------------------------------------
 
-fn arg_mode(m: ir::FunctionArgMode) -> ArgMode {
+pub(crate) fn arg_mode(m: ir::FunctionArgMode) -> ArgMode {
     match m {
         ir::FunctionArgMode::In => ArgMode::In,
         ir::FunctionArgMode::Out => ArgMode::Out,
@@ -85,7 +85,7 @@ fn is_event_trigger(t: &ir::TypeName) -> bool {
 
 /// [`resolve_type`] for a parameter (or `RETURNS TABLE` column), whose unknown type Postgres
 /// reports without quotes.
-fn resolve_param_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
+pub(crate) fn resolve_param_type(catalog: &Catalog, t: &ir::TypeName) -> SqlResult<Type> {
     resolve_type(catalog, t).map_err(|mut e| {
         if e.code == code::UNDEFINED_OBJECT && e.message.starts_with("type \"") && e.message.ends_with("\" does not exist") {
             e.message = e.message.replacen('"', "", 2);
@@ -117,8 +117,58 @@ pub(crate) fn qualified_signature(catalog: &Catalog, f: &FunctionDef) -> String 
     format!("{name}({})", args.join(","))
 }
 
-fn kind_word(procedure: bool) -> &'static str {
-    if procedure { "procedure" } else { "function" }
+/// What messages call the kind of `f` where they do not tell aggregates from functions.
+fn kind_word(f: &FunctionDef) -> &'static str {
+    if f.procedure { "procedure" } else { "function" }
+}
+
+/// The word for what a statement names.
+pub(crate) fn routine_word(kind: ir::RoutineKind) -> &'static str {
+    match kind {
+        ir::RoutineKind::Procedure => "procedure",
+        ir::RoutineKind::Routine => "routine",
+        ir::RoutineKind::Function => "function",
+        ir::RoutineKind::Aggregate => "aggregate",
+    }
+}
+
+/// 42723 for a new routine with the name and arguments of `old`.
+pub(crate) fn already_exists(old: &FunctionDef) -> SqlError {
+    SqlError::new(code::DUPLICATE_FUNCTION, format!("{} \"{}\" already exists with same argument types", kind_word(old), old.name))
+}
+
+/// The error for `CREATE OR REPLACE` with another kind of routine than `old`.
+pub(crate) fn wrong_kind(old: &FunctionDef) -> SqlError {
+    let kind = if old.aggregate.is_some() {
+        "an aggregate function"
+    } else if old.procedure {
+        "a procedure"
+    } else {
+        "a function"
+    };
+    SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is {kind}.", old.name))
+}
+
+/// 42809 for a statement about functions that names an aggregate.
+fn is_an_aggregate(name: &str) -> SqlError {
+    SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is an aggregate function"))
+}
+
+/// Whether `new` can replace `old`, of the same name, arguments and kind.
+pub(crate) fn check_replacement(old: &FunctionDef, new: &FunctionDef) -> SqlResult<()> {
+    let drop = if old.aggregate.is_some() { "AGGREGATE" } else { "FUNCTION" };
+    let refused = |message: String| {
+        SqlError::new(code::INVALID_FUNCTION_DEFINITION, message)
+            .with_hint(format!("Use DROP {drop} {} first.", signature(&new.name, &new.input_types())))
+    };
+    if old.ret != new.ret {
+        return Err(refused("cannot change return type of existing function".into()));
+    }
+    let renamed = old.args.iter().zip(&new.args).find(|(o, n)| o.name.is_some() && o.name != n.name);
+    match renamed {
+        Some((o, _)) => Err(refused(format!("cannot change name of input parameter \"{}\"", o.name.clone().unwrap_or_default()))),
+        None => Ok(()),
+    }
 }
 
 /// CREATE [OR REPLACE] FUNCTION / PROCEDURE.
@@ -197,6 +247,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         rows: 0.0,
         config: Vec::new(),
         extensions: Vec::new(),
+        aggregate: None,
     };
     if cf.procedure
         && (cf.volatility.is_some() || cf.strict || cf.leakproof || cf.parallel.is_some() || cf.cost.is_some() || cf.rows.is_some())
@@ -215,29 +266,14 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     let new = existing.is_none();
     match existing {
         Some(old) if !cf.or_replace => {
-            return Err(SqlError::new(
-                code::DUPLICATE_FUNCTION,
-                format!("{} \"{name}\" already exists with same argument types", kind_word(old.procedure)),
-            ));
+            return Err(already_exists(&old));
         }
         Some(old) => {
             crate::ownership::check_replace_function(&catalog, env, &old)?;
-            if old.procedure != def.procedure {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind")
-                    .with_detail(format!("\"{name}\" is a {}.", kind_word(old.procedure))));
+            if old.kind() != def.kind() {
+                return Err(wrong_kind(&old));
             }
-            if old.ret != def.ret {
-                return Err(SqlError::new(code::INVALID_FUNCTION_DEFINITION, "cannot change return type of existing function")
-                    .with_hint(format!("Use DROP FUNCTION {} first.", signature(&name, &inputs))));
-            }
-            let renamed = old.args.iter().zip(&def.args).find(|(o, n)| o.name.is_some() && o.name != n.name);
-            if let Some((o, _)) = renamed {
-                return Err(SqlError::new(
-                    code::INVALID_FUNCTION_DEFINITION,
-                    format!("cannot change name of input parameter \"{}\"", o.name.clone().unwrap_or_default()),
-                )
-                .with_hint(format!("Use DROP FUNCTION {} first.", signature(&name, &inputs))));
-            }
+            check_replacement(&old, &def)?;
             def.oid = old.oid;
             def.extensions.clone_from(&old.extensions);
         }
@@ -391,11 +427,7 @@ pub(crate) fn alter_function(
 ) -> SqlResult<QueryResult> {
     use ir::AlterFunctionAction as A;
     let catalog = txn.catalog().clone();
-    let word = match kind {
-        ir::RoutineKind::Procedure => "procedure",
-        ir::RoutineKind::Routine => "routine",
-        ir::RoutineKind::Function => "function",
-    };
+    let word = routine_word(kind);
     let Some(f) = find_for_drop(&catalog, name, types, kind)? else {
         let shown = match types {
             Some(ts) => signature(&name.to_string(), &ts.iter().map(|t| resolve_type(&catalog, t)).collect::<SqlResult<Vec<_>>>()?),
@@ -403,13 +435,7 @@ pub(crate) fn alter_function(
         };
         return Err(SqlError::undefined_function(format!("{word} {shown} does not exist")));
     };
-    let sig = signature(&f.name, &f.input_types());
-    if kind == ir::RoutineKind::Function && f.procedure {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a function")));
-    }
-    if kind == ir::RoutineKind::Procedure && !f.procedure {
-        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure")));
-    }
+    check_kind(&f, kind, name)?;
     let mut def = (*f).clone();
     let mut owner = None;
     for a in actions {
@@ -444,6 +470,7 @@ pub(crate) fn alter_function(
                     def.extensions.push(extension.clone());
                 }
             }
+            _ if def.aggregate.is_some() => return Err(is_an_aggregate(&name.to_string())),
             _ if def.procedure => return Err(procedure_attribute()),
             A::Volatility(v) => def.volatility = *v,
             A::Strict(v) => def.strict = *v,
@@ -467,7 +494,31 @@ pub(crate) fn alter_function(
         ir::RoutineKind::Procedure => "ALTER PROCEDURE",
         ir::RoutineKind::Routine => "ALTER ROUTINE",
         ir::RoutineKind::Function => "ALTER FUNCTION",
+        ir::RoutineKind::Aggregate => "ALTER AGGREGATE",
     }))
+}
+
+/// Whether a statement about `kind` can name `f`, which it calls `name`.
+pub(crate) fn check_kind(f: &FunctionDef, kind: ir::RoutineKind, name: &ir::ObjectName) -> SqlResult<()> {
+    let message = match kind {
+        ir::RoutineKind::Function if f.procedure => format!("{} is not a function", signature(&f.name, &f.input_types())),
+        ir::RoutineKind::Procedure if !f.procedure => format!("{} is not a procedure", signature(&f.name, &f.input_types())),
+        ir::RoutineKind::Aggregate if f.aggregate.is_none() => {
+            format!("function {} is not an aggregate", signature(&name.to_string(), &f.input_types()))
+        }
+        _ => return Ok(()),
+    };
+    Err(SqlError::new(code::WRONG_OBJECT_TYPE, message))
+}
+
+/// The aggregate `name(types)` names.
+pub fn find_aggregate(catalog: &Catalog, name: &ir::ObjectName, types: &[ir::TypeName]) -> SqlResult<Arc<FunctionDef>> {
+    let Some(f) = find_for_drop(catalog, name, Some(types), ir::RoutineKind::Aggregate)? else {
+        let types = types.iter().map(|t| resolve_type(catalog, t)).collect::<SqlResult<Vec<_>>>()?;
+        return Err(SqlError::undefined_function(format!("aggregate {} does not exist", signature(&name.to_string(), &types))));
+    };
+    check_kind(&f, ir::RoutineKind::Aggregate, name)?;
+    Ok(f)
 }
 
 /// The routine `name [(types)]` names (COMMENT ON FUNCTION, ...): exactly one.
@@ -492,11 +543,7 @@ fn find_for_drop(
     kind: ir::RoutineKind,
 ) -> SqlResult<Option<Arc<FunctionDef>>> {
     let cands = catalog.find_functions(name);
-    let word = match kind {
-        ir::RoutineKind::Procedure => "procedure",
-        ir::RoutineKind::Routine => "routine",
-        ir::RoutineKind::Function => "function",
-    };
+    let word = routine_word(kind);
     let base = name.base();
     let Some(types) = types else {
         return match cands.as_slice() {
@@ -619,7 +666,34 @@ impl FunctionDependents {
     }
 }
 
-/// DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name [(types)], ... [CASCADE].
+const USE_DROP_AGGREGATE: &str = "Use DROP AGGREGATE to drop aggregate functions.";
+
+/// The error for dropping a function of PostgreSQL, if `name(types)` names one.
+fn drop_builtin(catalog: &Catalog, name: &ir::ObjectName, types: &[ir::TypeName], kind: ir::RoutineKind) -> Option<SqlError> {
+    let types = types.iter().map(|t| resolve_type(catalog, t)).collect::<SqlResult<Vec<_>>>().ok()?;
+    let named = name.schema().is_none_or(|s| s == "pg_catalog");
+    let mut procs = crate::catalog_views::builtin_procs().iter().filter(|p| named && p.name == name.base());
+    let p = procs.find(|p| p.args.iter().copied().eq(types.iter().map(Type::oid)))?;
+    Some(match kind {
+        ir::RoutineKind::Function if p.is_aggregate() => is_an_aggregate(&name.to_string()).with_hint(USE_DROP_AGGREGATE),
+        ir::RoutineKind::Aggregate if !p.is_aggregate() => {
+            SqlError::new(code::WRONG_OBJECT_TYPE, format!("function {} is not an aggregate", signature(&name.to_string(), &types)))
+        }
+        ir::RoutineKind::Procedure => {
+            SqlError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a procedure", signature(&name.to_string(), &types)))
+        }
+        _ => SqlError::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!(
+                "cannot drop function {}({}) because it is required by the database system",
+                p.name,
+                types.iter().map(Type::name).collect::<Vec<_>>().join(",")
+            ),
+        ),
+    })
+}
+
+/// DROP {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} [IF EXISTS] name [(types)], ... [CASCADE].
 pub(crate) fn drop_function(
     items: &[(ir::ObjectName, Option<Vec<ir::TypeName>>)],
     if_exists: bool,
@@ -629,11 +703,7 @@ pub(crate) fn drop_function(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
-    let word = match kind {
-        ir::RoutineKind::Procedure => "procedure",
-        ir::RoutineKind::Routine => "routine",
-        ir::RoutineKind::Function => "function",
-    };
+    let word = routine_word(kind);
     let mut notices = Vec::new();
     let mut dropped = Vec::new();
     for (name, types) in items {
@@ -654,17 +724,22 @@ pub(crate) fn drop_function(
                 });
                 continue;
             }
+            if let Some(e) = types.as_deref().and_then(|ts| drop_builtin(&catalog, name, ts, kind)) {
+                return Err(e);
+            }
             return Err(SqlError::undefined_function(format!("{word} {shown} does not exist")));
         };
-        if kind == ir::RoutineKind::Function && f.procedure {
-            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a function", signature(&f.name, &f.input_types()))));
-        }
-        if kind == ir::RoutineKind::Procedure && !f.procedure {
-            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a procedure", signature(&f.name, &f.input_types()))));
+        check_kind(&f, kind, name)?;
+        if kind == ir::RoutineKind::Function && f.aggregate.is_some() {
+            return Err(is_an_aggregate(&name.to_string()).with_hint(USE_DROP_AGGREGATE));
         }
         if let Some(t) = catalog.range_constructor(f.oid) {
             let what = format!("function {}", qualified_signature(&catalog, &f));
             return Err(crate::rangeddl::required(&what, &format!("type {}", t.name())));
+        }
+        if crate::aggregates::involved(&catalog, f.oid) {
+            dropped.extend(crate::aggregates::drop_with_dependents(&f, cascade, txn, env, state)?);
+            continue;
         }
         let deps = FunctionDependents::of(&catalog, &f);
         if !deps.is_empty() && !cascade {
@@ -683,6 +758,7 @@ pub(crate) fn drop_function(
         ir::RoutineKind::Procedure => "DROP PROCEDURE",
         ir::RoutineKind::Routine => "DROP ROUTINE",
         ir::RoutineKind::Function => "DROP FUNCTION",
+        ir::RoutineKind::Aggregate => "DROP AGGREGATE",
     };
     Ok(QueryResult { tag: what.into(), notices, ..Default::default() })
 }

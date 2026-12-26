@@ -34,7 +34,7 @@ fn pseudo(t: &Type) -> bool {
 }
 
 /// `IsBinaryCoercible` for the types pgmem knows.
-fn binary_coercible(a: &Type, b: &Type) -> bool {
+pub(crate) fn binary_coercible(a: &Type, b: &Type) -> bool {
     let (a, b) = (a.base(), b.base());
     a == b
         || matches!(

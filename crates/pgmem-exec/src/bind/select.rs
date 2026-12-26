@@ -496,11 +496,7 @@ impl Binder<'_> {
             }
         }
         check_named_windows(&s.windows)?;
-        // What else tells two copies of a subquery apart: its range table and output names.
-        for c in &level.scope.cols {
-            self.hash_name(&(&c.qualifier, &c.name));
-        }
-        columns.iter().for_each(|c| self.hash_name(&c.name));
+        self.hash_names(&level.scope, &columns);
         // GROUP BY
         let group = self.bind_group_by(&s.group_by, &exprs, &columns, &level.scope, &sctx)?;
         // HAVING
@@ -1441,6 +1437,14 @@ impl Binder<'_> {
             Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", name.base()))),
             None => Err(SqlError::undefined_table(&name.to_string())),
         }
+    }
+
+    /// What else tells two copies of a subquery apart: its range table and output names.
+    fn hash_names(&self, scope: &Scope, columns: &[OutCol]) {
+        for c in &scope.cols {
+            self.hash_name(&(&c.qualifier, &c.name));
+        }
+        columns.iter().for_each(|c| self.hash_name(&c.name));
     }
 
     fn bind_virtual(&self, schema: &str, name: &str, qualifier: &str, alias: Option<&ir::TableAlias>) -> SqlResult<(Rel, Scope)> {

@@ -441,6 +441,7 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
     let first = args.first().cloned().unwrap_or(Type::Unknown);
     let numeric_arg = |t: &Type| if *t == Type::Unknown { Type::Numeric } else { t.clone() };
     Ok(match kind {
+        AggKind::User => return Err(err()),
         AggKind::CountStar => (vec![], Type::Int8),
         AggKind::Count => (vec![if first == Type::Unknown { Type::Text } else { first }], Type::Int8),
         AggKind::Sum => {
@@ -1325,6 +1326,13 @@ impl Binder<'_> {
     }
 
     fn bind_function(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
+        if self.calls_user_aggregate(f, ctx)? {
+            let (name, kind) = (f.name.base(), AggKind::User);
+            return match f.over {
+                Some(_) => self.bind_window_call(name, WinKind::Agg(kind), Some(kind), f, ctx),
+                None => self.bind_aggregate(name, kind, f, ctx),
+            };
+        }
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),
             [s, n] if s == "pg_catalog" => n.as_str(),
@@ -1553,6 +1561,10 @@ impl Binder<'_> {
             }
             return Ok(None);
         };
+        if call.def.aggregate.is_some() {
+            // The other places a call can be are bound as calls of aggregates.
+            return Err(SqlError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in functions in FROM"));
+        }
         self.note_function(&f.name, call.def.oid);
         let mut args = vec![Expr::Const(Value::Oid(call.def.oid))];
         for ((e, et), target) in bound.into_iter().zip(&call.targets) {
@@ -1629,6 +1641,9 @@ impl Binder<'_> {
     }
 
     fn make_agg(&self, name: &str, kind: AggKind, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<AggCall> {
+        if kind == AggKind::User {
+            return self.make_user_agg(f, ctx);
+        }
         let ordered_set = matches!(kind, AggKind::PercentileCont | AggKind::PercentileDisc | AggKind::Mode);
         if ordered_set {
             return self.make_ordered_set_agg(name, kind, f, ctx);
@@ -1671,6 +1686,22 @@ impl Binder<'_> {
             .zip(&targets)
             .map(|((e, et), t)| coerce(self, e, &et, t, CoercionContext::Implicit))
             .collect::<SqlResult<Vec<_>>>()?;
+        let (filter, order_by) = self.bind_agg_modifiers(f, ctx)?;
+        Ok(AggCall {
+            kind,
+            args,
+            distinct: f.distinct,
+            filter,
+            order_by,
+            arg_ty: targets.first().cloned().unwrap_or(Type::Unknown),
+            ty: ret,
+            levels_up: 0,
+            user: None,
+        })
+    }
+
+    /// The `FILTER` and `ORDER BY` of an aggregate call.
+    fn bind_agg_modifiers(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<(Option<Expr>, Vec<SortKey>)> {
         let inner = ctx.with_clause(Clause::Other);
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let order_by = f
@@ -1681,15 +1712,77 @@ impl Binder<'_> {
                 Ok(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) })
             })
             .collect::<SqlResult<Vec<_>>>()?;
+        Ok((filter, order_by))
+    }
+
+    /// Whether `f` calls a user-defined aggregate; an error when it only can but no aggregate of
+    /// the name takes the arguments.
+    fn calls_user_aggregate(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<bool> {
+        let candidates = self.catalog.find_functions(&f.name);
+        if candidates.iter().all(|c| c.aggregate.is_none()) {
+            return Ok(false);
+        }
+        // Bound for their types only.
+        let windows = ctx.current().windows.borrow().len();
+        let args = f.args.iter().chain(f.within_group.iter().map(|o| &o.expr));
+        let types = args.map(|a| Ok(self.bind_expr(a, ctx)?.1)).collect::<SqlResult<Vec<_>>>()?;
+        ctx.current().windows.borrow_mut().truncate(windows);
+        if crate::aggregates::call::resolve(&f.name, &candidates, &types, f.variadic)?.is_some() {
+            return Ok(true);
+        }
+        if candidates.iter().all(|c| c.aggregate.is_some()) && !crate::aggregates::call::shares_name(&f.name) {
+            return Err(funcs::no_function(&f.name.to_string(), &types));
+        }
+        Ok(false)
+    }
+
+    fn make_user_agg(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<AggCall> {
+        let shown = f.name.to_string();
+        let sorted = f.within_group.iter().map(|o| self.bind_expr(&o.expr, ctx)).collect::<SqlResult<Vec<_>>>()?;
+        let bound = self.bind_agg_args(f, ctx)?;
+        let types: Vec<Type> = bound.iter().chain(&sorted).map(|(_, t)| t.clone()).collect();
+        let candidates = self.catalog.find_functions(&f.name);
+        let call = crate::aggregates::call::resolve(&f.name, &candidates, &types, f.variadic)?;
+        let call = call.ok_or_else(|| funcs::no_function(&shown, &types))?;
+        let Some(aggregate) = &call.def.aggregate else { return Err(SqlError::internal("not an aggregate")) };
+        let wrong = |message: String| SqlError::new(code::WRONG_OBJECT_TYPE, message);
+        match (aggregate.kind, f.within_group.is_empty()) {
+            ('n', true) => {}
+            ('n', false) => return Err(wrong(format!("{shown} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"))),
+            (_, true) => return Err(wrong(format!("WITHIN GROUP is required for ordered-set aggregate {shown}"))),
+            (_, false) => return Err(SqlError::feature_not_supported("pgmem does not run user-defined ordered-set aggregates")),
+        }
+        if types.is_empty() && !f.star {
+            return Err(wrong(format!("{shown}(*) must be used to call a parameterless aggregate function")));
+        }
+        self.note_function(&f.name, call.def.oid);
+        let mut args = bound
+            .into_iter()
+            .zip(&call.targets)
+            .map(|((e, t), to)| coerce(self, e, &t, to, CoercionContext::Implicit))
+            .collect::<SqlResult<Vec<_>>>()?;
+        call.collect_variadic(&mut args, 0);
+        let (filter, mut order_by) = self.bind_agg_modifiers(f, ctx)?;
+        if f.distinct && order_by.is_empty() {
+            // PostgreSQL finds the distinct inputs by sorting them.
+            order_by = args.iter().map(|a| SortKey { expr: a.clone(), desc: false, nulls_first: false }).collect();
+        }
+        let params = call.def.input_types();
+        let user = crate::aggregates::call::UserAggregate::bind(self, aggregate, &params)?;
+        let ty = match &call.def.ret {
+            pgmem_catalog::FuncReturn::Scalar(t) => t.clone(),
+            _ => Type::Record,
+        };
         Ok(AggCall {
-            kind,
+            kind: AggKind::User,
             args,
             distinct: f.distinct,
             filter,
             order_by,
-            arg_ty: targets.first().cloned().unwrap_or(Type::Unknown),
-            ty: ret,
+            arg_ty: params.into_iter().next().unwrap_or(Type::Unknown),
+            ty,
             levels_up: 0,
+            user: Some(std::sync::Arc::new(user)),
         })
     }
 
@@ -1742,7 +1835,7 @@ impl Binder<'_> {
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let o = &f.within_group[0];
         let order_by = vec![SortKey { expr: args[0].clone(), desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }];
-        Ok(AggCall { kind, args, distinct: false, filter, order_by, arg_ty: sort_target, ty, levels_up: 0 })
+        Ok(AggCall { kind, args, distinct: false, filter, order_by, arg_ty: sort_target, ty, levels_up: 0, user: None })
     }
 
     /// `rank(args) WITHIN GROUP (ORDER BY cols)` and the other hypothetical-set aggregates.
@@ -1769,7 +1862,8 @@ impl Binder<'_> {
         }
         let filter = f.filter.as_ref().map(|fl| self.bind_predicate(fl, "FILTER", &ctx.with_clause(Clause::Filter))).transpose()?;
         let ty = if matches!(kind, AggKind::HypRank | AggKind::HypDenseRank) { Type::Int8 } else { Type::Float8 };
-        let call = AggCall { kind, args, distinct: false, filter, order_by, arg_ty: Type::Unknown, ty: ty.clone(), levels_up: 0 };
+        let call =
+            AggCall { kind, args, distinct: false, filter, order_by, arg_ty: Type::Unknown, ty: ty.clone(), levels_up: 0, user: None };
         place_agg(call, ctx, f)
     }
 

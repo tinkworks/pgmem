@@ -278,6 +278,10 @@ and what comes next. Updated with every PR.
   inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
+- User-defined aggregates take no polymorphic arguments (no function does) and no `internal` state.
+  Ordered-set and hypothetical-set ones are stored but calls of them fail (0A000), and so do calls
+  of an aggregate over a builtin function that pgmem has neither as a function nor as an operator.
+  `DROP TYPE` does not see the functions and aggregates over the type. `CREATE RULE` is missing.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
   and `log_cnt` do not run ahead.
 - `pg_get_functiondef` of a builtin function is NULL.

@@ -10,12 +10,12 @@ use pgmem_ir::{
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 
-fn word_at(p: &Parser, n: usize, w: &str) -> bool {
+pub(crate) fn word_at(p: &Parser, n: usize, w: &str) -> bool {
     matches!(&p.peek_nth_token(n).token, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w))
 }
 
 /// Consumes the words of `phrase` if they come next.
-fn eat(p: &mut Parser, phrase: &str) -> bool {
+pub(crate) fn eat(p: &mut Parser, phrase: &str) -> bool {
     let words = phrase.split(' ');
     if !words.clone().enumerate().all(|(i, w)| word_at(p, i, w)) {
         return false;
@@ -26,11 +26,11 @@ fn eat(p: &mut Parser, phrase: &str) -> bool {
     true
 }
 
-fn expect(p: &mut Parser, w: &str) -> Result<(), ParserError> {
+pub(crate) fn expect(p: &mut Parser, w: &str) -> Result<(), ParserError> {
     if eat(p, w) { Ok(()) } else { p.expected(w, p.peek_token()) }
 }
 
-fn string(p: &mut Parser) -> Result<String, ParserError> {
+pub(crate) fn string(p: &mut Parser) -> Result<String, ParserError> {
     let token = p.next_token();
     match token.token {
         Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => Ok(s),
@@ -39,16 +39,16 @@ fn string(p: &mut Parser) -> Result<String, ParserError> {
     }
 }
 
-fn name(p: &mut Parser) -> Result<String, ParserError> {
+pub(crate) fn name(p: &mut Parser) -> Result<String, ParserError> {
     Ok(ident(&p.parse_identifier()?))
 }
 
-fn any_name(p: &mut Parser) -> Result<ObjectName, ParserError> {
+pub(crate) fn any_name(p: &mut Parser) -> Result<ObjectName, ParserError> {
     let name = p.parse_object_name(false)?;
     object_name(&name).map_err(|e| ParserError::ParserError(e.message))
 }
 
-fn list<T>(p: &mut Parser, item: impl Fn(&mut Parser) -> Result<T, ParserError>) -> Result<Vec<T>, ParserError> {
+pub(crate) fn list<T>(p: &mut Parser, item: impl Fn(&mut Parser) -> Result<T, ParserError>) -> Result<Vec<T>, ParserError> {
     let mut out = vec![item(p)?];
     while p.consume_token(&Token::Comma) {
         out.push(item(p)?);
@@ -57,7 +57,7 @@ fn list<T>(p: &mut Parser, item: impl Fn(&mut Parser) -> Result<T, ParserError>)
 }
 
 /// `CASCADE | RESTRICT`: whether CASCADE was given.
-fn behavior(p: &mut Parser) -> bool {
+pub(crate) fn behavior(p: &mut Parser) -> bool {
     let cascade = eat(p, "CASCADE");
     if !cascade {
         eat(p, "RESTRICT");
@@ -65,7 +65,7 @@ fn behavior(p: &mut Parser) -> bool {
     cascade
 }
 
-fn role(p: &mut Parser) -> Result<String, ParserError> {
+pub(crate) fn role(p: &mut Parser) -> Result<String, ParserError> {
     Ok(if eat(p, "CURRENT_USER") || eat(p, "CURRENT_ROLE") {
         "current_user".to_owned()
     } else if eat(p, "SESSION_USER") {
@@ -75,7 +75,7 @@ fn role(p: &mut Parser) -> Result<String, ParserError> {
     })
 }
 
-fn comment(p: &mut Parser, target: CommentTarget, name: ObjectName) -> Result<Statement, ParserError> {
+pub(crate) fn comment(p: &mut Parser, target: CommentTarget, name: ObjectName) -> Result<Statement, ParserError> {
     expect(p, "IS")?;
     let text = if eat(p, "NULL") { None } else { Some(string(p)?) };
     Ok(Statement::Comment { target, name, text })

@@ -9,6 +9,7 @@
 //! migration tools routinely send (`SET` variants, `COMMENT ON`, `CREATE EXTENSION`, ...) are
 //! recognized by prefix as a fallback and become no-ops, so connection setup never fails.
 
+mod aggddl;
 mod body;
 mod catalogddl;
 mod copy;
@@ -973,6 +974,7 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::FuncDdl(f) => funcddl::lower(*f),
         Parsed::Role(r) => roles::lower(*r),
         Parsed::ObjDdl(o) => objddl::lower(*o),
+        Parsed::AggDdl(a) => aggddl::lower(*a),
         Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
@@ -1025,6 +1027,7 @@ enum Parsed {
     FuncDdl(Box<funcddl::FuncDdl>),
     Role(Box<roles::RoleStmt>),
     ObjDdl(Box<objddl::ObjDdl>),
+    AggDdl(Box<aggddl::AggDdl>),
     CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
@@ -1058,6 +1061,11 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
             }
             if let Some(f) = funcddl::try_parse(&mut p)? {
                 out.push(Parsed::FuncDdl(Box::new(f)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(a) = aggddl::try_parse(&mut p)? {
+                out.push(Parsed::AggDdl(Box::new(a)));
                 expecting_delimiter = true;
                 continue;
             }
