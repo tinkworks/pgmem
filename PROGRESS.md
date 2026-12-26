@@ -244,7 +244,7 @@ and what comes next. Updated with every PR.
   `information_schema.element_types`, `pg_policy` / `pg_partitioned_table` (empty),
   `pg_partition_ancestors`, system views' `pg_get_viewdef` (recorded from Postgres 18), `UPDATE
   pg_settings` (Postgres' rule: `set_config`), column `COLLATE` (C, POSIX, ucs_basic,
-  pg_c_utf8, unicode, pg_unicode_fast; `COLLATION FOR`, `attcollation`, information_schema collation columns).
+  pg_c_utf8, unicode, pg_unicode_fast, the ICU locales, `en_US`; `COLLATION FOR`, `attcollation`, information_schema collation columns).
 - **Functions**: string (format with `*` widths, VARIADIC calls, unistr, to_bin/to_oct,
   string_to_table, SIMILAR substring), regex (`~`, regexp_match(es)/replace/count/instr/substr/
   split with Postgres' flags and empty-match rules), LIKE/ILIKE/SIMILAR TO, math (numeric
@@ -310,9 +310,11 @@ and what comes next. Updated with every PR.
   functions as steps of an aggregate), conflicting collations are no error (the comparison is
   bytewise), and CREATE TABLE AS and views do not carry collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
   are recorded and reported but do not change comparison; it does not check that the machine has a
-  libc locale nor that ICU rules parse. The libc and ICU locales PostgreSQL imports at initdb
-  (`"en_US"`, `"de-x-icu"`) are accepted in expressions but not listed, so a column cannot be
-  declared with one of these.
+  libc locale nor that ICU rules parse. `pg_collation` lists the libc and ICU locales initdb
+  imports in the `postgres:18` image (`pg_collation.tsv`); they cannot be altered or dropped. Other libc names
+  (`"de_DE"`) are accepted in expressions only. A few ICU locales sort
+  differently (`blo`, `haw`, `kl`, `kok`, `lkt`, `mr`, `se`, `smn`, `yi`, `az-Cyrl`, `hi-Latn`, `pa-Arab`,
+  `uz-Arab`, `uz-Cyrl`, `en-US-u-va-posix`).
 - Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
   modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every

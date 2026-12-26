@@ -933,7 +933,7 @@ fn row_type_owner(r: &Relation) -> Option<&'static str> {
 
 /// Objects with lower OIDs are part of the system itself (`FirstUnpinnedObjectId`); later ones
 /// were made by initdb's scripts.
-const FIRST_UNPINNED_OID: Oid = 12_000;
+pub(crate) const FIRST_UNPINNED_OID: Oid = 12_000;
 
 /// Why `DROP TYPE name` (or `name[]`, with `array`) cannot drop a type that is no `pg_type`
 /// entry of its own making: a builtin type, a relation's row type, or an array type, which goes
