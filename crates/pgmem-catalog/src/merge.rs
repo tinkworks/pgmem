@@ -21,11 +21,11 @@
 //! - a table or view one side changed that the other's changes refer to (an inheritance child, a
 //!   view), except, outside of inheritance, for indexes;
 //! - a change of a type, or of a relation's columns, with which a stored expression of the other side
-//!   is no longer valid or a new view has other columns (`Txn::refreshed_catalog` has them bound
+//!   is no longer valid, has another enum value or, as a view, other columns (`Txn::refreshed_catalog` has them bound
 //!   again). Every other change of a domain, enum or composite type reaches its users, who hold its
 //!   OID, as if they had been created after it;
 //! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
-//! - a merge in which a name is no longer unique in its namespace.
+//! - a merge in which a name is no longer unique in its namespace, or a type contains itself.
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
@@ -1503,7 +1503,48 @@ impl Catalog {
             && list(&base.default_privileges, &self.default_privileges, default_privileges, |a, b| {
                 (&a.role, &a.schema, a.kind) == (&b.role, &b.schema, b.kind)
             });
-        (merged && out.names_are_unique()).then_some(out)
+        (merged && out.names_are_unique() && !out.nests_types(base, self, cur)).then_some(out)
+    }
+
+    /// Whether a type contains itself here, but in neither of the `sides` that were merged.
+    fn nests_types(&self, base: &Catalog, ours: &Catalog, theirs: &Catalog) -> bool {
+        // Nothing of the base refers to a type that is new, so each side must have changed one it had.
+        if !ours.redefines_types(base) || !theirs.redefines_types(base) {
+            return false;
+        }
+        let nested = self.nested_types();
+        !nested.is_empty() && !nested.is_subset(&(&ours.nested_types() | &theirs.nested_types()))
+    }
+
+    /// The types and row types that contain themselves, or one that does.
+    fn nested_types(&self) -> BTreeSet<Oid> {
+        use super::TypeDefKind::{Composite, Domain, Enum, Multirange, Range};
+        let types = self.types.values().map(|t| {
+            let members = match &t.kind {
+                Enum { .. } => Vec::new(),
+                Composite { fields, .. } => fields.iter().filter_map(|f| made_of(&f.ty)).collect(),
+                Domain { base, .. } => Vec::from_iter(made_of(base)),
+                Range { subtype, .. } | Multirange { subtype, .. } => Vec::from_iter(made_of(subtype)),
+            };
+            (t.oid, members)
+        });
+        let tables = self
+            .tables
+            .values()
+            .map(|t| (super::rowtype_oid(t.oid), t.live_columns().filter_map(|(_, c)| made_of(&c.ty)).collect::<Vec<_>>()));
+        let views = self
+            .views
+            .values()
+            .map(|v| (super::rowtype_oid(v.oid), v.column_types.iter().filter_map(|(ty, _)| made_of(ty)).collect::<Vec<_>>()));
+        let mut left: BTreeMap<Oid, Vec<Oid>> = types.chain(tables).chain(views).collect();
+        // Those made of nothing that is left leave, until none does.
+        loop {
+            let of: BTreeSet<Oid> = left.keys().copied().collect();
+            left.retain(|_, members| members.iter().any(|m| of.contains(m)));
+            if left.len() == of.len() {
+                return of;
+            }
+        }
     }
 
     /// Whether the relation `oid` differs from `base`'s, or the rules its rows obey or its partitions
@@ -1736,6 +1777,15 @@ fn new_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bo
         _ => false,
     };
     other || stored_values_break(before, now)
+}
+
+/// The user type `ty` is or is an array of.
+fn made_of(ty: &Type) -> Option<Oid> {
+    match ty {
+        Type::Array(element) => made_of(element),
+        Type::Domain(oid) | Type::Composite(oid) | Type::Range(oid) | Type::Multirange(oid) => Some(*oid),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

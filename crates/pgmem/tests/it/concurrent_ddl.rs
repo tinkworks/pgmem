@@ -1078,7 +1078,10 @@ const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b')
     CREATE VIEW vw AS SELECT e AS y FROM tc; CREATE TYPE old AS ENUM ('o'); CREATE TYPE cv AS (a varchar(10)); \
     CREATE TABLE tv (v varchar(10)); CREATE TYPE outr AS (i comp); \
     CREATE TABLE u (i int); CREATE SCHEMA s9; CREATE TABLE s9.t (i int); CREATE TYPE s9.comp AS (a int, b int); \
-    CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'";
+    CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'; CREATE TYPE o2 AS (p int)";
+
+/// Gives the label of one value to another.
+const REUSE: &str = "ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en RENAME VALUE 'b' TO 'a'";
 
 /// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
 /// says. Both must commit.
@@ -1229,7 +1232,8 @@ fn an_unrelated_object_with_the_name_of_a_changed_one_commits() {
 fn uses_a_changed_type_does_not_break_both_commit() {
     let setup = format!(
         "{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a'); \
-        CREATE FUNCTION ft(k text) RETURNS t LANGUAGE sql AS 'SELECT i, $1 FROM (VALUES (1)) v(i)'"
+        CREATE FUNCTION ft(k text) RETURNS t LANGUAGE sql AS 'SELECT i, $1 FROM (VALUES (1)) v(i)'; \
+        CREATE VIEW lab AS SELECT 'a'::en AS l, 'a'::en <> 'b' AS is_l; CREATE DOMAIN not_l AS en CHECK (value <> 'a')"
     );
     let (add_column, add_attribute) = ("ALTER TABLE t ADD COLUMN k int", "ALTER TYPE comp ADD ATTRIBUTE c int");
     let (drop_column, rename_value) = ("ALTER TABLE t DROP COLUMN j", "ALTER TYPE en RENAME VALUE 'a' TO 'z'");
@@ -1278,6 +1282,15 @@ fn uses_a_changed_type_does_not_break_both_commit() {
         // The constant is one of a type that did not change.
         (add_attribute, "CREATE VIEW n AS SELECT x, COALESCE(e, 'a') AS y FROM tc", "SELECT count(*) FROM n", "0"),
         (add_attribute, "CREATE FUNCTION n() RETURNS text LANGUAGE sql RETURN '(1,2)'", "SELECT n()", "(1,2)"),
+        // A parameter that is no use of what changed.
+        (add_attribute, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "SELECT (n(NULL) IS NULL)::text", "true"),
+        // The label that is another value's now is in a string, or in what the new object only reads.
+        (REUSE, "CREATE VIEW n AS SELECT e, 'a' AS y FROM tc WHERE 'a'::text <> 'b'", "SELECT count(*) FROM n", "0"),
+        (REUSE, "CREATE VIEW n AS SELECT * FROM lab", "SELECT l::text || is_l FROM n", "ztrue"),
+        (REUSE, "CREATE TABLE n (x not_l DEFAULT NULL)", "INSERT INTO n VALUES ('a') RETURNING x", "a"),
+        // Neither type contains the other.
+        (add_attribute, "ALTER TYPE outr ADD ATTRIBUTE q comp", "SELECT count((NULL::outr).q)", "0"),
+        (add_attribute, "ALTER TYPE o2 ADD ATTRIBUTE q comp", "SELECT count((NULL::o2).q)", "0"),
     ] {
         for (a, b) in [(alter, create), (create, alter)] {
             let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
@@ -1392,6 +1405,34 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE DOMAIN n AS comp DEFAULT '(1,2)'"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE RULE n AS ON INSERT TO u WHERE NEW.i > ('(1,2)'::comp).a DO ALSO NOTHING"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc"),
+        // A function's body names its parameter.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (n.c).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int BEGIN ATOMIC SELECT 1; SELECT (c).a; END"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(c comp) RETURNS comp LANGUAGE sql RETURN COALESCE(c, '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(k int) RETURNS comp LANGUAGE sql RETURN ROW(k, 2)::comp"),
+        // The label is another value's now.
+        (REUSE, "CREATE VIEW n AS SELECT 'a'::en AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT '{b,a}'::en[] AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT ROW(NULL, 'a', 1)::tc AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT e FROM tc UNION ALL SELECT 'a'"),
+        (REUSE, "CREATE VIEW n AS SELECT e, CASE e WHEN 'a' THEN 1 ELSE 2 END AS c FROM tc"),
+        (REUSE, "CREATE VIEW n AS SELECT e = 'a' AS c FROM tc GROUP BY e = 'a'"),
+        (REUSE, "CREATE TABLE n (k int, x en DEFAULT 'a')"),
+        (REUSE, "CREATE TABLE n (x en CHECK (x <> 'a'))"),
+        (REUSE, "CREATE INDEX n ON tc (d) WHERE e = 'a'"),
+        (REUSE, "CREATE POLICY n ON tc USING (e = 'a')"),
+        (REUSE, "CREATE RULE n AS ON INSERT TO tc WHERE NEW.e = 'a' DO ALSO NOTHING"),
+        (REUSE, "CREATE DOMAIN n AS en CHECK (value <> 'a')"),
+        (REUSE, "CREATE FUNCTION n(x en DEFAULT 'a') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (REUSE, "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'"),
+        (REUSE, "CREATE FUNCTION n() RETURNS en LANGUAGE sql RETURN 'a'::en"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en ADD VALUE 'a'", "CREATE TABLE n (k int, x en DEFAULT 'a')"),
+        // Each type would contain the other.
+        ("ALTER TYPE comp ADD ATTRIBUTE c o2", "ALTER TYPE o2 ADD ATTRIBUTE q comp"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c o2[]", "CREATE DOMAIN n AS comp; ALTER TYPE o2 ADD ATTRIBUTE q n"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c u", "ALTER TABLE u ADD COLUMN q comp"),
         // A NULL has no attributes, but this one is named; `(x).*` is all of them.
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc"),

@@ -1,20 +1,24 @@
 //! Whether what a transaction defined still holds after its DDL is merged with DDL committed meanwhile
 //! (`Txn::refreshed_catalog`). pgmem keeps expressions as text-like trees, so a label, an attribute or
-//! the number of attributes a constant was written with may be gone from the merged catalog. Each new
-//! or changed definition is bound there once more: if it binds, with the result columns it had, the
-//! merged catalog is the one that running it after the other transaction gives.
+//! the number of attributes a constant was written with may be gone from the merged catalog, and a label
+//! may be another value's there. Each new or changed definition is bound there once more: if it binds,
+//! with the result columns and enum values it had, the merged catalog is the one that running it after
+//! the other transaction gives.
 
 use crate::bind::dml::physical_scope;
 use crate::bind::select::check_constants;
 use crate::bind::{Binder, Clause, Ctx, Level, Purpose, Scope, coerce_assignment, in_body};
+use crate::enum_labels::{Stored, constants_stay, reused_labels};
 use crate::functions::{bind_statement, standard_arguments};
 use crate::plan::OutCol;
 use pgmem_catalog::{Catalog, ConstraintKind, FuncReturn, FunctionDef, Oid, PartitionKeyPart, PolicyDef, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::context::{self, Context, with_search_path};
+use pgmem_types::usertype::Registry;
 use pgmem_types::{SqlResult, Type};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A result column: its name, type and type modifier.
 type Column = (String, Type, i32);
@@ -23,11 +27,16 @@ type Column = (String, Type, i32);
 type Place = (Oid, usize);
 
 /// Whether every definition of `side` that `base` does not have, and that is valid there, is so in
-/// `merged`, with the same result columns.
+/// `merged`, with the same result columns and the same enum values in its constants.
 pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> bool {
     let new = side.definitions_since(base);
-    let (before, after) = (Definitions::bound(&new, side), Definitions::bound(&new, merged));
-    before.0.iter().all(|(place, had)| match (had, after.0.get(place)) {
+    let reused = reused_labels(side, merged);
+    let labels = (!reused.is_empty()).then(|| Labels { reused, types: crate::usertypes::registry(merged, &HashSet::new()) });
+    let (before, after) = (Definitions::bound(&new, side, labels), Definitions::bound(&new, merged, None));
+    if before.other_values {
+        return false;
+    }
+    before.columns.iter().all(|(place, had)| match (had, after.columns.get(place)) {
         (None, _) => true,
         (Some(had), Some(Some(has))) => keeps_columns(had, has),
         (Some(_), _) => false,
@@ -46,18 +55,29 @@ fn keeps_columns(had: &[Column], has: &[Column]) -> bool {
         })
 }
 
-/// The result columns of each definition, or None for one that does not bind.
-struct Definitions(BTreeMap<Place, Option<Vec<Column>>>);
+/// Enum labels that stand for another value in the merged catalog, and its types.
+struct Labels {
+    reused: Vec<String>,
+    types: Arc<Registry>,
+}
+
+struct Definitions {
+    /// The result columns of each definition, or None for one that does not bind.
+    columns: BTreeMap<Place, Option<Vec<Column>>>,
+    labels: Option<Labels>,
+    /// Whether a constant is another value with the types of `labels`.
+    other_values: bool,
+}
 
 impl Definitions {
-    /// Those `new` has, as they are in `catalog`.
-    fn bound(new: &Catalog, catalog: &Catalog) -> Definitions {
+    /// Those `new` has, as they are in `catalog`. Their constants are compared if `labels` are given.
+    fn bound(new: &Catalog, catalog: &Catalog, labels: Option<Labels>) -> Definitions {
         let mut search_path = context::search_path();
         // Who runs the statement does not matter to what others stored.
         search_path.no_usage.clear();
         let types = crate::usertypes::registry(catalog, &HashSet::new());
         let _guard = context::enter(Context { types, search_path, ..context::current() });
-        let mut out = Definitions(BTreeMap::new());
+        let mut out = Definitions { columns: BTreeMap::new(), labels, other_values: false };
         for t in new.tables().filter_map(|t| catalog.table_by_oid(t.oid)) {
             out.table(catalog, t);
         }
@@ -76,7 +96,7 @@ impl Definitions {
         for r in new.rules().filter_map(|r| catalog.rule_by_oid(r.oid)) {
             let Some(table) = crate::rules::event_table(catalog, r.table) else { continue };
             let body = crate::rules::body(r);
-            out.add(catalog, (r.oid, 0), &[], |b| r.in_context(|| crate::rules::bind_body(b, &table, &body)));
+            out.add(catalog, (r.oid, 0), &body, &[], |b, body| r.in_context(|| crate::rules::bind_body(b, &table, body)));
         }
         for s in new.statistics().filter_map(|s| catalog.statistics_by_oid(s.oid)) {
             let Some(table) = catalog.table_by_oid(s.table) else { continue };
@@ -93,21 +113,39 @@ impl Definitions {
         out
     }
 
-    fn add(&mut self, catalog: &Catalog, place: Place, params: &[Type], bind: impl FnOnce(&Binder) -> SqlResult<()>) {
-        self.add_columns(catalog, place, params, |b| bind(b).map(|()| Vec::new()));
+    /// `stored`, which `bind` binds with parameters of the types `params`.
+    fn add<S: Stored>(
+        &mut self,
+        catalog: &Catalog,
+        place: Place,
+        stored: &S,
+        params: &[Type],
+        bind: impl Fn(&Binder, &S) -> SqlResult<()>,
+    ) {
+        self.add_columns(catalog, place, stored, params, |b, s| bind(b, s).map(|()| Vec::new()));
     }
 
-    fn add_columns(&mut self, catalog: &Catalog, place: Place, params: &[Type], bind: impl FnOnce(&Binder) -> SqlResult<Vec<OutCol>>) {
+    fn add_columns<S: Stored>(
+        &mut self,
+        catalog: &Catalog,
+        place: Place,
+        stored: &S,
+        params: &[Type],
+        bind: impl Fn(&Binder, &S) -> SqlResult<Vec<OutCol>>,
+    ) {
         let mut b = Binder::new(catalog, params);
         b.checks_constants = true;
-        let columns = b.quietly(|| bind(&b)).ok();
-        self.0.insert(place, columns.map(|c| c.into_iter().map(|c| (c.name, c.ty, c.typmod)).collect()));
+        let columns = b.quietly(|| bind(&b, stored)).ok();
+        if let Some(Labels { reused, types }) = self.labels.as_ref().filter(|_| columns.is_some()) {
+            self.other_values |= !constants_stay(catalog, stored, params, reused, types, |b, s| bind(b, s).map(drop));
+        }
+        self.columns.insert(place, columns.map(|c| c.into_iter().map(|c| (c.name, c.ty, c.typmod)).collect()));
     }
 
     /// An expression, converted to `target` when that is given.
     fn expr(&mut self, catalog: &Catalog, place: Place, e: &ir::Expr, scope: Scope, target: Option<(&Type, i32)>) {
         let level = Level::new(scope);
-        self.add(catalog, place, &[], |b| {
+        self.add(catalog, place, e, &[], |b, e| {
             let (bound, t) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Check))?;
             match target {
                 Some((ty, typmod)) => coerce_assignment(b, bound, &t, ty, typmod, "").map(drop),
@@ -122,7 +160,7 @@ impl Definitions {
 
     fn query(&mut self, catalog: &Catalog, place: Place, q: &ir::Query, search_path: &[String]) {
         let top = Level::new(Scope::default());
-        self.add_columns(catalog, place, &[], |b| with_search_path(search_path, || Ok(b.bind_query(q, &Ctx::new(&top))?.columns)));
+        self.add_columns(catalog, place, q, &[], |b, q| with_search_path(search_path, || Ok(b.bind_query(q, &Ctx::new(&top))?.columns)));
     }
 
     fn table(&mut self, catalog: &Catalog, table: &TableDef) {
@@ -167,7 +205,7 @@ impl Definitions {
             self.expr(catalog, (t.oid, 0), e, Scope::default(), Some((base, *typmod)));
         }
         for (i, c) in checks.iter().enumerate() {
-            self.add(catalog, (t.oid, i + 1), &[], |b| b.bind_domain_check(&c.expr, base).map(drop));
+            self.add(catalog, (t.oid, i + 1), &c.expr, &[], |b, e| b.bind_domain_check(e, base).map(drop));
         }
     }
 
@@ -181,14 +219,11 @@ impl Definitions {
         let (arguments, types) = standard_arguments(f);
         let last = body.statements.len().saturating_sub(1);
         for (i, s) in body.statements.iter().enumerate() {
-            self.add(catalog, (f.oid, f.args.len() + i), &types, |b| {
-                in_body(Some(Rc::clone(&arguments)), || {
-                    with_search_path(
-                        &body.search_path,
-                        || if i == last { returns(b, s, &f.ret) } else { bind_statement(b, s, Purpose::Read) },
-                    )
-                })
-            });
+            let bind = |b: &Binder, s: &Statement| {
+                with_search_path(&body.search_path, || if i == last { returns(b, s, &f.ret) } else { bind_statement(b, s, Purpose::Read) })
+            };
+            // A binder takes the names of the arguments when it is made.
+            in_body(Some(Rc::clone(&arguments)), || self.add(catalog, (f.oid, f.args.len() + i), s, &types, bind));
         }
     }
 
@@ -198,7 +233,7 @@ impl Definitions {
         for (i, e) in [&p.using, &p.with_check].into_iter().enumerate() {
             let Some(e) = e else { continue };
             let ctx = Ctx::new(&level).with_clause(Clause::Policy);
-            self.add(catalog, (p.oid, i), &[], |b| e.in_context(|| b.bind_predicate(&e.expr, "POLICY", &ctx)).map(drop));
+            self.add(catalog, (p.oid, i), &e.expr, &[], |b, x| e.in_context(|| b.bind_predicate(x, "POLICY", &ctx)).map(drop));
         }
     }
 }
