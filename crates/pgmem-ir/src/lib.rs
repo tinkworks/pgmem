@@ -306,14 +306,15 @@ pub enum Statement {
         action: AlterExtensionAction,
     },
     CreateFunction(Box<CreateFunction>),
-    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE} name [(types)] action ...` (not `OWNER TO`).
+    CreateAggregate(Box<CreateAggregate>),
+    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} name [(types)] action ...` (not `OWNER TO`).
     AlterFunction {
         name: ObjectName,
         types: Option<Vec<TypeName>>,
         kind: RoutineKind,
         actions: Vec<AlterFunctionAction>,
     },
-    /// `DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name [(types)], ... [CASCADE]`.
+    /// `DROP {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} [IF EXISTS] name [(types)], ... [CASCADE]`.
     DropFunction {
         items: Vec<(ObjectName, Option<Vec<TypeName>>)>,
         if_exists: bool,
@@ -529,6 +530,8 @@ pub enum CommentTarget {
     Domain,
     /// A function or procedure, with its argument types when given.
     Function(Option<Vec<TypeName>>),
+    /// An aggregate, with its argument types.
+    Aggregate(Vec<TypeName>),
     /// `CONSTRAINT name ON table`.
     Constraint(ObjectName),
     /// `CONSTRAINT name ON DOMAIN domain`.
@@ -1615,6 +1618,7 @@ pub enum RoutineKind {
     Function,
     Procedure,
     Routine,
+    Aggregate,
 }
 
 /// `[IN | OUT | INOUT | VARIADIC] [name] type [DEFAULT expr]`.
@@ -1814,6 +1818,36 @@ pub enum AlterCollationAction {
     RenameTo(String),
     SetSchema(String),
     OwnerTo(String),
+}
+
+/// `CREATE [OR REPLACE] AGGREGATE name (arguments) (options)`, or the old syntax
+/// `CREATE AGGREGATE name (options)`, whose `basetype` is the argument.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateAggregate {
+    pub name: ObjectName,
+    pub or_replace: bool,
+    /// None in the old syntax.
+    pub args: Option<AggregateArgs>,
+    /// In the order given, the names lowercase unless quoted.
+    pub options: Vec<(String, Option<AggregateOption>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateArgs {
+    pub args: Vec<FunctionArg>,
+    /// With `ORDER BY`: how many of `args` are before it.
+    pub direct: Option<usize>,
+}
+
+/// The value of an option of `CREATE AGGREGATE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggregateOption {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name, of a function or an operator, or a keyword.
+    Name(ObjectName),
+    /// The type `stype`, `mstype` or `basetype` names.
+    Type(TypeName),
 }
 
 /// `CREATE EVENT TRIGGER`.

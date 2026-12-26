@@ -9,6 +9,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Added
 
 - Typed tables (#302): `CREATE TABLE ... OF type`, with column options and constraints, and `ALTER TABLE ... [NOT] OF`. `ALTER TYPE ... ATTRIBUTE ... CASCADE` changes the typed tables too, and is refused without `CASCADE`. `pg_class.reloftype`, `pg_depend` and `information_schema.tables` show the type.
+- `CREATE [OR REPLACE] AGGREGATE` in both syntaxes, with every option but `serialfunc` / `deserialfunc`, `ALTER AGGREGATE` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`), `DROP AGGREGATE`, `COMMENT ON AGGREGATE` and `ALTER EXTENSION ... ADD | DROP AGGREGATE` (part of #159).
+  - Calls run, with `DISTINCT`, `ORDER BY`, `FILTER` and `OVER`, in grouped queries and views. Transition and final functions are SQL or PL/pgSQL functions, or PostgreSQL's: those behind an operator (`int4pl`, `numeric_add`, `textcat`), `..larger` / `..smaller`, `array_append`, `jsonb_concat`, `int8inc`, `float8_accum` and others.
+  - `pg_aggregate`, also with PostgreSQL's own 161 aggregates; `pg_proc`, `pg_depend`, `pg_get_viewdef`, `pg_get_function_arguments` and psql's `\da` show user aggregates.
+  - Dropping an aggregate or a function it calls lists what depends on it, views included, and takes it along with `CASCADE`.
+  - Not supported (`0A000`): polymorphic arguments (`anyelement`), the state type `internal`, and calls of ordered-set aggregates, which are only stored.
 - `CREATE COLLATION` (libc, ICU and builtin providers, `deterministic`, `rules`, `version`, `IF NOT EXISTS`, `FROM existing`), `ALTER COLLATION` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`, `REFRESH VERSION`), `DROP COLLATION` and `COMMENT ON COLLATION` (part of #159).
   - Columns, composite type attributes, domains, range types, index keys and `COLLATE` in expressions take them. `pg_collation`, `information_schema`, `pg_get_indexdef`, `pg_get_viewdef` and the other `pg_get_*` functions show them, also after a rename.
   - `DROP COLLATION` and `DROP SCHEMA` refuse while something uses the collation and list the users as PostgreSQL does; `CASCADE` drops them.
@@ -46,6 +51,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER TYPE ... ATTRIBUTE` and `ALTER TABLE p RENAME COLUMN` need the owner of the type (`must be owner of table p`, in PostgreSQL's words), and with `CASCADE` the owner of each typed table. `CREATE TABLE ... OF` and `ALTER TABLE ... OF` need `USAGE` on the type.
   - Using a composite type as a table fails with `cannot open relation "p"` or the error PostgreSQL has for the statement, not with `relation "p" does not exist`. `CREATE TABLE (LIKE p)` copies its attributes.
   - A row that does not fit a domain over a composite type names the domain in the error. `INSERT ... SELECT ROW(...)` into a composite column is refused.
+- `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
   - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.
   - `EXISTS` and `LIMIT` stop at the last row they need, so volatile functions no longer run for the rows after it, errors in those rows are not raised, and `FOR UPDATE` in an `EXISTS` locks one row.

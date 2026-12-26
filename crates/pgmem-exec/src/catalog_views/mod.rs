@@ -7,6 +7,7 @@
 //! rows. Builtin data that never changes (builtin types, predefined roles) is recorded from
 //! Postgres 18 in the `*.tsv` files next to this module.
 
+mod aggregates;
 mod builtin;
 pub mod cache;
 mod depend;

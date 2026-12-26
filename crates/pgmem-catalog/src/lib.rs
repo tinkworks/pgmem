@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+mod aggregates;
 mod arraynames;
 mod collations;
 mod event_triggers;
@@ -22,6 +23,7 @@ mod merge;
 mod partitions;
 mod policies;
 mod roles;
+pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};
 pub use arraynames::default_array_name;
 pub use collations::CollationDef;
 pub use event_triggers::EventTriggerDef;
@@ -570,9 +572,20 @@ pub struct FunctionDef {
     /// Extensions the function depends on (`ALTER FUNCTION ... DEPENDS ON EXTENSION`):
     /// dropping one drops the function.
     pub extensions: Vec<String>,
+    /// What makes it an aggregate, if it is one.
+    pub aggregate: Option<Arc<AggregateDef>>,
 }
 
 impl FunctionDef {
+    /// `pg_proc.prokind`: `f` (function), `p` (procedure) or `a` (aggregate).
+    pub fn kind(&self) -> char {
+        match (&self.aggregate, self.procedure) {
+            (Some(_), _) => 'a',
+            (None, true) => 'p',
+            (None, false) => 'f',
+        }
+    }
+
     /// The input argument types (what overload resolution matches).
     pub fn input_types(&self) -> Vec<Type> {
         self.args.iter().filter(|a| a.mode.is_input()).map(|a| a.ty.clone()).collect()
@@ -1592,7 +1605,15 @@ impl Catalog {
         self.casts.retain(|_, c| c.function != Some(oid));
         self.grants.retain(|g| g.object != GrantObject::Function(oid));
         self.owners.remove(&oid);
-        self.functions.remove(&oid)
+        let dropped = self.functions.remove(&oid);
+        // So do the aggregates that call it.
+        let calls = |f: &FunctionDef| f.aggregate.as_ref().is_some_and(|a| a.functions().contains(&oid));
+        let aggregates: Vec<Oid> = self.functions.values().filter(|f| calls(f)).map(|f| f.oid).collect();
+        for aggregate in aggregates {
+            self.drop_comments(aggregate);
+            self.drop_function(aggregate);
+        }
+        dropped
     }
 
     pub fn triggers(&self) -> impl Iterator<Item = &Arc<TriggerDef>> {

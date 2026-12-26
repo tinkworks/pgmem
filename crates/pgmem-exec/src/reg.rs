@@ -27,6 +27,8 @@ struct Operator {
     /// The operand types; 0 for the missing left one of a prefix operator.
     left: u32,
     right: u32,
+    /// `oprcode`.
+    function: &'static str,
 }
 
 /// The built-in operators (recorded from PostgreSQL 18).
@@ -36,9 +38,9 @@ fn operators() -> &'static [Operator] {
         let row = |l: &'static str| {
             let mut f = l.split('\t');
             let mut next = || f.next().unwrap_or_default();
-            let (oid, name, left, right) = (next(), next(), next(), next());
+            let (oid, name, left, right, function) = (next(), next(), next(), next(), next());
             let number = |s: &str| s.parse().unwrap_or(0);
-            Operator { oid: number(oid), name, left: number(left), right: number(right) }
+            Operator { oid: number(oid), name, left: number(left), right: number(right), function }
         };
         include_str!("catalog_views/pg_operator.tsv").lines().map(row).collect()
     })
@@ -46,6 +48,16 @@ fn operators() -> &'static [Operator] {
 
 fn operators_named(name: &str) -> impl Iterator<Item = &'static Operator> {
     operators().iter().filter(move |o| o.name == name)
+}
+
+/// The binary operator on types `left` and `right`.
+pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> {
+    operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)
+}
+
+/// The binary operator that runs `function`.
+pub(crate) fn operator_calling(function: &str) -> Option<&'static str> {
+    operators().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)
 }
 
 fn operator_by_oid(oid: u32) -> Option<&'static Operator> {

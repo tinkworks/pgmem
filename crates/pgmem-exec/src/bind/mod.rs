@@ -5,7 +5,7 @@
 pub(crate) mod collate;
 pub mod ddl;
 pub mod dml;
-mod expr;
+pub(crate) mod expr;
 pub(crate) mod keys;
 pub(crate) mod like;
 

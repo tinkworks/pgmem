@@ -68,6 +68,10 @@ pub(super) enum Bound {
 #[derive(Clone, Debug)]
 pub(super) struct AggCall {
     pub name: String,
+    /// The user-defined aggregate it is, if not one of PostgreSQL.
+    pub user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
+    /// The last argument is a VARIADIC array.
+    pub variadic: bool,
     pub args: Vec<Node>,
     pub star: bool,
     pub distinct: bool,
@@ -781,6 +785,9 @@ impl Analyzer<'_> {
         if let Some(n) = self.sql_value(&name, &f.args) {
             return n;
         }
+        if let Some(n) = self.user_aggregate(&name, f) {
+            return n;
+        }
         let builtin_schema = matches!(f.name.0.as_slice(), [_]) || f.name.0.first().is_some_and(|s| s == "pg_catalog");
         if f.over.is_some() || (builtin_schema && pg::is_aggregate(&name)) {
             return self.aggregate(&name, f);
@@ -851,15 +858,7 @@ impl Analyzer<'_> {
     /// except where Postgres prefers the user's.
     fn user_call(&self, f: &ir::FunctionCall, types: &[Type]) -> Option<crate::functions::UserCall> {
         let name = f.name.base();
-        let mut candidates = self.catalog.find_functions(&f.name);
-        if let Some(path) = &self.function_path
-            && f.name.0.len() == 1
-        {
-            let stored = pgmem_types::context::with_search_path(path, || self.catalog.find_functions(&f.name));
-            if !stored.is_empty() {
-                candidates = stored;
-            }
-        }
+        let candidates = self.candidates(f);
         // Only user functions live in the schemas other than these.
         let other_schema = matches!(f.name.0.as_slice(), [.., s, _] if s != "pg_catalog" && s != "information_schema");
         if candidates.is_empty()
@@ -874,11 +873,53 @@ impl Analyzer<'_> {
         crate::functions::resolve(name, &candidates, types, false, f.variadic).ok().flatten()
     }
 
+    /// The user functions with the name `f` calls.
+    fn candidates(&self, f: &ir::FunctionCall) -> Vec<std::sync::Arc<pgmem_catalog::FunctionDef>> {
+        let mut candidates = self.catalog.find_functions(&f.name);
+        if let Some(path) = &self.function_path
+            && f.name.0.len() == 1
+        {
+            let stored = pgmem_types::context::with_search_path(path, || self.catalog.find_functions(&f.name));
+            if !stored.is_empty() {
+                candidates = stored;
+            }
+        }
+        candidates
+    }
+
     fn aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Node {
         let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
         let types: Vec<Type> = args.iter().map(Node::ty).collect();
         let (targets, ty) = pg::window_function(name, &types).unwrap_or_else(|| pg::aggregate(name, &types));
         let args = args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
+        let ty = if name == "count" { Type::Int8 } else { ty };
+        self.agg_call(name, None, args, false, ty, f)
+    }
+
+    /// A call of a user-defined aggregate, if `f` is one.
+    fn user_aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Option<Node> {
+        let candidates = self.candidates(f);
+        if candidates.iter().all(|c| c.aggregate.is_none()) {
+            return None;
+        }
+        let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
+        let types: Vec<Type> = args.iter().map(Node::ty).collect();
+        let call = crate::aggregates::call::resolve(&f.name, &candidates, &types, f.variadic).ok().flatten()?;
+        match user_function(name, args, &call, f.variadic) {
+            Node::Func { user, args, ty, variadic, .. } => Some(self.agg_call(name, user, args, variadic, ty, f)),
+            _ => None,
+        }
+    }
+
+    fn agg_call(
+        &mut self,
+        name: &str,
+        user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
+        args: Vec<Node>,
+        variadic: bool,
+        ty: Type,
+        f: &ir::FunctionCall,
+    ) -> Node {
         let order_by = f.order_by.iter().map(|o| self.sort(o)).collect();
         let within_group = f.within_group.iter().map(|o| self.sort(o)).collect();
         let filter = f.filter.as_ref().map(|fl| self.boolean(fl));
@@ -888,9 +929,10 @@ impl Analyzer<'_> {
                 _ => Ok(self.window_spec(spec)),
             }
         });
-        let ty = if name == "count" { Type::Int8 } else { ty };
         Node::Agg(Box::new(AggCall {
             name: name.to_owned(),
+            user,
+            variadic,
             args,
             star: f.star,
             distinct: f.distinct,

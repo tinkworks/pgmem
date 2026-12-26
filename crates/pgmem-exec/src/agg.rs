@@ -631,9 +631,12 @@ pub fn aggregate_rows(call: &AggCall, rows: &[&Row], ctx: &EvalCtx) -> SqlResult
             // DISTINCT ignores NULL inputs for strict aggregates like count(DISTINCT x).
             seen.insert(args.iter().map(Value::group_key).collect::<Vec<GroupKey>>())
         });
-        if !matches!(call.kind, AggKind::ArrayAgg | AggKind::JsonbAgg | AggKind::JsonAgg) {
+        if !matches!(call.kind, AggKind::ArrayAgg | AggKind::JsonbAgg | AggKind::JsonAgg | AggKind::User) {
             inputs.retain(|a| a.first().is_some_and(|v| !v.is_null()));
         }
+    }
+    if let Some(user) = &call.user {
+        return user.run(inputs, ctx);
     }
     for args in &inputs {
         acc.add(call, args)?;

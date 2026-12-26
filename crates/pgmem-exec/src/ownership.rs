@@ -316,14 +316,23 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
                     }
                     return Ok(());
                 };
-                let word = routine_word(*kind);
-                if *kind == ir::RoutineKind::Routine || (*kind == ir::RoutineKind::Procedure) == f.procedure {
+                let word = crate::functions::routine_word(*kind);
+                if crate::functions::check_kind(&f, *kind, name).is_ok() {
                     ck.require_function_named(&f, word, &name_text(name))?;
                 }
             }
             Ok(())
         }
         Statement::AlterFunction { name, types, kind, actions } => check_alter_function(&ck, name, types.as_deref(), *kind, actions),
+        Statement::CreateAggregate(ca) => {
+            ck.create_in(&ca.name)?;
+            let args = ca.args.iter().flat_map(|a| &a.args).map(|a| &a.ty);
+            let states = ca.options.iter().filter_map(|(_, v)| match v {
+                Some(ir::AggregateOption::Type(t)) if !t.name.eq_ignore_ascii_case("any") => Some(t),
+                _ => None,
+            });
+            args.chain(states).try_for_each(|t| ck.type_privilege(t))
+        }
         Statement::CreateFunction(cf) => {
             ck.create_in(&cf.name)?;
             let returned: Vec<&ir::TypeName> = match &cf.returns {
@@ -518,14 +527,6 @@ fn rename_create(ck: &Checker, rel: Option<&Relation>, renames: bool) -> SqlResu
     }
 }
 
-fn routine_word(kind: ir::RoutineKind) -> &'static str {
-    match kind {
-        ir::RoutineKind::Procedure => "procedure",
-        ir::RoutineKind::Routine => "routine",
-        ir::RoutineKind::Function => "function",
-    }
-}
-
 /// USAGE on the schemas of the qualified relation names a query or DML statement reads or
 /// writes (checked at parse analysis, before any table privilege).
 fn check_read_usage(ck: &Checker, stmt: &Statement) -> SqlResult<()> {
@@ -611,7 +612,7 @@ fn check_alter_function(
             // DEPENDS ON EXTENSION and the attribute actions keep the statement's name list.
             A::DependsOnExtension { .. } => ck.require_function_named(&f, "function", &name_text(name))?,
             A::OwnerTo(_) => {}
-            _ => ck.require_function_named(&f, routine_word(kind), &name_text(name))?,
+            _ => ck.require_function_named(&f, crate::functions::routine_word(kind), &name_text(name))?,
         }
     }
     for a in actions {
@@ -880,6 +881,10 @@ fn check_comment(ck: &Checker, target: &ir::CommentTarget, name: &ir::ObjectName
         T::Schema => ck.require_schema(name.base()),
         T::Type | T::Domain => ck.require_type(name).map(drop),
         T::DomainConstraint(domain) => ck.require_type(domain).map(drop),
+        T::Aggregate(types) => match ck.routine(name, Some(types))? {
+            Some(f) if f.aggregate.is_some() => ck.require_function_named(&f, "aggregate", &name_text(name)),
+            _ => Ok(()),
+        },
         T::Function(types) => {
             let text = name_text(name);
             match ck.routine(name, types.as_deref())? {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Records the builtin rows of pg_proc, pg_type and pg_attribute from a fresh PostgreSQL 18 cluster
-# into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
+# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type and pg_attribute from a
+# fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
 #
 #   scripts/record-catalog.sh -h 127.0.0.1 -U postgres
 #
@@ -31,6 +31,17 @@ record pg_proc.tsv "
     replace(replace(replace(pg_get_function_sqlbody(p.oid), '\\', '\\\\'), E'\n', '\n'), E'\t', '\t'),
     nullif(pronamespace::regnamespace::text, 'pg_catalog')
   FROM pg_proc p JOIN pg_language l ON l.oid = prolang WHERE p.oid < 16384 ORDER BY p.oid"
+
+record pg_aggregate.tsv "
+  SELECT aggfnoid::oid, concat(aggkind, aggfinalmodify, aggmfinalmodify, CASE WHEN aggfinalextra THEN 'x' END, CASE WHEN aggmfinalextra THEN 'm' END),
+    nullif(aggnumdirectargs, 0), aggtransfn::oid, nullif(aggfinalfn::oid, 0), nullif(aggcombinefn::oid, 0), nullif(aggserialfn::oid, 0),
+    nullif(aggdeserialfn::oid, 0), nullif(aggmtransfn::oid, 0), nullif(aggminvtransfn::oid, 0), nullif(aggmfinalfn::oid, 0),
+    nullif(aggsortop, 0), aggtranstype, nullif(aggtransspace, 0), nullif(aggmtranstype, 0), nullif(aggmtransspace, 0), agginitval, aggminitval
+  FROM pg_aggregate WHERE aggfnoid::oid < 16384 ORDER BY aggfnoid::oid"
+
+record pg_operator.tsv "
+  SELECT o.oid, oprname, oprleft, oprright, proname
+  FROM pg_operator o JOIN pg_proc p ON p.oid = oprcode WHERE o.oid < 16384 ORDER BY o.oid"
 
 # Row types and their arrays are made from system_rowtypes.tsv.
 record pg_type.tsv "

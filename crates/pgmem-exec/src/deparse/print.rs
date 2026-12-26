@@ -454,6 +454,24 @@ impl<'a> Printer<'a> {
         self.push(&format!("::{}", format_type(ty, typmod)));
     }
 
+    fn call_name(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node]) {
+        let types: Vec<Type> = args.iter().map(Node::ty).collect();
+        self.push(&crate::reg::call_name(self.catalog, user, name, &types));
+    }
+
+    /// The arguments of a call, `VARIADIC` before the last if it is an array of such arguments.
+    fn arguments(&mut self, args: &[Node], variadic: bool) {
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            if variadic && i + 1 == args.len() {
+                self.push("VARIADIC ");
+            }
+            self.expr(a, true);
+        }
+    }
+
     fn func(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node], syntax: Syntax, variadic: bool) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
@@ -518,18 +536,9 @@ impl<'a> Printer<'a> {
                 if name == crate::funcs::array::EXPAND_ARRAY {
                     self.push("information_schema.");
                 }
-                let types: Vec<Type> = args.iter().map(Node::ty).collect();
-                self.push(&crate::reg::call_name(self.catalog, user, name, &types));
+                self.call_name(name, user, args);
                 self.push("(");
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    if variadic && i + 1 == args.len() {
-                        self.push("VARIADIC ");
-                    }
-                    self.expr(a, true);
-                }
+                self.arguments(args, variadic);
                 self.push(")");
             }
         }
@@ -585,7 +594,11 @@ impl<'a> Printer<'a> {
     }
 
     fn agg(&mut self, a: &AggCall) {
-        self.push(&format!("{}({}", quote_ident(&a.name), if a.distinct { "DISTINCT " } else { "" }));
+        match &a.user {
+            Some(user) => self.call_name(&a.name, Some(user), &a.args),
+            None => self.push(&quote_ident(&a.name)),
+        }
+        self.push(if a.distinct { "(DISTINCT " } else { "(" });
         if !a.within_group.is_empty() {
             self.list(&a.args, true);
             self.push(") WITHIN GROUP (ORDER BY ");
@@ -594,7 +607,7 @@ impl<'a> Printer<'a> {
             if a.star {
                 self.push("*");
             } else {
-                self.list(&a.args, true);
+                self.arguments(&a.args, a.variadic);
             }
             if !a.order_by.is_empty() {
                 self.push(" ORDER BY ");

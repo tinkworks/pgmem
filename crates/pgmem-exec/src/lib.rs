@@ -4,6 +4,7 @@
 
 pub mod acl;
 mod agg;
+mod aggregates;
 mod alter_table;
 pub mod bind;
 pub mod cast;
