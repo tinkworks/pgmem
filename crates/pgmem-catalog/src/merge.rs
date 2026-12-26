@@ -1417,8 +1417,9 @@ impl Catalog {
 
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
     /// constraints, triggers, rules, row security, the domains and composite types of its columns, its partition bound,
-    /// the partitions beside a default partition, or the foreign keys that refer to it. Rows
-    /// written under the old ones cannot be committed. (Indexes are checked at COMMIT.)
+    /// the partitions beside a default partition, or the foreign keys that refer to it or to a
+    /// partitioned table above it. Rows written under the old ones cannot be committed. (Indexes
+    /// are checked at COMMIT.)
     pub fn row_rules_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
         let Some(now) = self.table_by_oid(oid) else { return true };
@@ -1431,11 +1432,13 @@ impl Catalog {
         let triggers = |c: &Catalog| -> Vec<Arc<super::TriggerDef>> { c.triggers.values().filter(|t| t.table == oid).cloned().collect() };
         let rules = |c: &Catalog| -> Vec<Arc<super::RuleDef>> { c.rules.values().filter(|r| r.table == oid).cloned().collect() };
         let referrers = |c: &Catalog, t: &TableDef| -> BTreeSet<Oid> {
-            let name = t.qualified();
+            // A key to a partitioned table refers to the rows of its partitions.
+            let mut names = vec![t.qualified()];
+            names.extend(c.partition_ancestors(t.oid).into_iter().filter_map(|a| c.table_by_oid(a)).map(|t| t.qualified()));
             c.tables
                 .values()
                 .flat_map(|t| &t.constraints)
-                .filter(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == name))
+                .filter(|c| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if names.contains(ref_table)))
                 .map(|c| c.oid)
                 .collect()
         };

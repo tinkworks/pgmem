@@ -1371,6 +1371,56 @@ fn repeatable_read_foreign_key_does_not_merge_with_a_partition_taken_away() {
     }
 }
 
+/// pgmem only, as above: rows taken from a partition do not leave a new foreign key to a partitioned
+/// table above it without its row.
+#[test]
+fn repeatable_read_rows_taken_from_a_partition_do_not_merge_with_a_foreign_key_above() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); \
+        CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); \
+        CREATE TABLE q11 PARTITION OF q1 FOR VALUES FROM (0) TO (10); INSERT INTO q VALUES (5)";
+    for key in
+        ["CREATE TABLE r (k int REFERENCES q); INSERT INTO r VALUES (5)", "CREATE TABLE r (k int REFERENCES q1); INSERT INTO r VALUES (5)"]
+    {
+        for write in ["DELETE FROM q WHERE k = 5", "DELETE FROM q11", "UPDATE q SET k = 6", "TRUNCATE q1", "TRUNCATE q11"] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+            a.batch_execute(key).unwrap_or_else(|e| panic!("A `{key}`: {e}"));
+            let got = b.batch_execute(write).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "A `{key}`, B `{write}`");
+            holds(&mut a, "SELECT (count(*) = 0)::int FROM r WHERE k NOT IN (SELECT k FROM q)");
+            // The other way around: the key must not miss that the row is gone.
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+            a.batch_execute(write).unwrap_or_else(|e| panic!("A `{write}`: {e}"));
+            let got = b.batch_execute(key).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert!(got.as_ref().is_err_and(|e| e == "40001" || e == "23503"), "A `{write}`, B `{key}`: {got:?}");
+        }
+    }
+}
+
+/// A foreign key to one partition says nothing about the rows of another.
+#[test]
+fn repeatable_read_rows_of_a_partition_merge_with_a_foreign_key_beside_it() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(
+        "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO q VALUES (5), (15)",
+    )
+    .expect("setup");
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+    a.batch_execute("CREATE TABLE r (k int REFERENCES q1); INSERT INTO r VALUES (5)").expect("A");
+    b.batch_execute("DELETE FROM q WHERE k = 15; COMMIT").expect("B");
+    holds(&mut a, "SELECT (count(*) = 1 AND min(k) = 5)::int FROM q");
+}
+
 /// Rows a REPEATABLE READ transaction updates or deletes may have been rewritten since its snapshot:
 /// A's new values are not overwritten. (PostgreSQL shows B an empty table, so B changes nothing.)
 #[test]
