@@ -862,6 +862,15 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
             resolved(strict("pg_get_constraintdef", constraintdef_fn), [Oid, Bool][..n].to_vec(), Text)
         }
         "pg_get_indexdef" if n == 1 || n == 3 => resolved(strict("pg_get_indexdef", indexdef_fn), [Oid, Int4, Bool][..n].to_vec(), Text),
+        "pg_get_ruledef" if n == 1 || n == 2 => resolved(
+            strict("pg_get_ruledef", |a, c| {
+                let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+                let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+                Ok(crate::catalog_views::ruledef(c.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
+            }),
+            [Oid, Bool][..n].to_vec(),
+            Text,
+        ),
         "pg_get_viewdef" if n == 1 || n == 2 => {
             let first = if args[0] == Type::Unknown || args[0].is_string() { Text } else { Oid };
             resolved(strict("pg_get_viewdef", viewdef_fn), [first, Bool][..n].to_vec(), Text)

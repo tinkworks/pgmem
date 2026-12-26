@@ -23,6 +23,7 @@ mod merge;
 mod partitions;
 mod policies;
 mod roles;
+mod rules;
 pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};
 pub use arraynames::default_array_name;
 pub use collations::CollationDef;
@@ -32,6 +33,7 @@ pub use inherit::Inherited;
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
+pub use rules::RuleDef;
 
 pub type Oid = u32;
 
@@ -885,6 +887,8 @@ pub struct Catalog {
     collations: BTreeMap<Oid, Arc<CollationDef>>,
     /// Event triggers by OID.
     event_triggers: BTreeMap<Oid, Arc<EventTriggerDef>>,
+    /// Rules made by CREATE RULE, by OID.
+    rules: BTreeMap<Oid, Arc<RuleDef>>,
     /// Roles created with CREATE ROLE (the session user and predefined roles are implicit).
     roles: BTreeMap<String, Arc<RoleDef>>,
     /// (role, member, admin option).
@@ -971,6 +975,7 @@ impl Catalog {
             casts: BTreeMap::new(),
             collations: BTreeMap::new(),
             event_triggers: BTreeMap::new(),
+            rules: BTreeMap::new(),
             roles: BTreeMap::new(),
             members: Vec::new(),
             grants: Vec::new(),
@@ -1768,6 +1773,7 @@ impl Catalog {
         }
         self.triggers.retain(|_, t| t.table != dropped.oid);
         self.drop_table_policies(dropped.oid);
+        self.drop_table_rules(dropped.oid);
         let gone: Vec<Oid> = self.statistics.values().filter(|s| s.table == dropped.oid).map(|s| s.oid).collect();
         for oid in gone {
             self.drop_statistics(oid);
@@ -1807,6 +1813,7 @@ impl Catalog {
         let dropped = self.views.remove(name)?;
         self.array_names.remove(&dropped.oid);
         self.triggers.retain(|_, t| t.table != dropped.oid);
+        self.drop_table_rules(dropped.oid);
         self.grants.retain(|g| g.object.relation_oid() != Some(dropped.oid));
         self.owners.remove(&dropped.oid);
         Some(dropped)

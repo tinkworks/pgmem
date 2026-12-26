@@ -1,0 +1,1394 @@
+# CREATE / ALTER / DROP RULE, pg_rewrite, pg_rules, pg_get_ruledef, dependencies and renames.
+# pgmem stores rules; of those a statement would fire it applies only DO [INSTEAD] NOTHING.
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b text, m mood, arr int[], z int)
+
+statement ok
+CREATE TABLE log (id serial, a bigint, msg varchar(20), m mood, arr int[], at timestamptz DEFAULT now())
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a FROM t
+
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE TABLE s2.o (a int)
+
+# Definitions
+
+statement ok
+CREATE RULE r01 AS ON INSERT TO t DO ALSO INSERT INTO log (a, msg) VALUES (new.a, 'ins')
+
+statement ok
+CREATE RULE r02 AS ON UPDATE TO t WHERE old.b IS DISTINCT FROM new.b AND new.a > 1 DO INSERT INTO log (a, msg) SELECT new.a, 'upd ' || new.b FROM t x WHERE x.a = old.a
+
+statement ok
+CREATE RULE r03 AS ON DELETE TO t DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE r04 AS ON DELETE TO t WHERE a > 5 DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE r05 AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (new.a, new.b) RETURNING a, b
+
+statement ok
+CREATE RULE r06 AS ON UPDATE TO v DO INSTEAD UPDATE t SET b = new.b, a = new.a WHERE a = old.a RETURNING t.a, t.b
+
+statement ok
+CREATE RULE r07 AS ON DELETE TO v DO INSTEAD DELETE FROM t WHERE a = old.a
+
+statement ok
+CREATE RULE r08 AS ON INSERT TO t DO ALSO (INSERT INTO log (a) VALUES (new.a); UPDATE log SET msg = 'x', at = DEFAULT WHERE log.a = new.a; DELETE FROM log l USING t WHERE l.a = t.a AND l.a = new.a; NOTIFY ch, 'pay'; NOTIFY foo; SELECT new.a, new.b AS q;)
+
+statement ok
+CREATE RULE r09 AS ON INSERT TO t DO INSERT INTO log DEFAULT VALUES
+
+statement ok
+CREATE RULE r10 AS ON INSERT TO t DO INSERT INTO log (a, msg) VALUES (new.a, '1'), (2, new.b) ON CONFLICT DO NOTHING
+
+statement ok
+CREATE RULE r11 AS ON UPDATE TO t DO INSERT INTO t AS tt VALUES (new.a, new.b) ON CONFLICT (a) DO UPDATE SET b = excluded.b, z = tt.z + 1 WHERE tt.a > 3
+
+statement ok
+CREATE RULE r12 AS ON UPDATE TO t DO INSERT INTO t VALUES (new.*)
+
+statement ok
+CREATE RULE r13 AS ON UPDATE TO t DO INSERT INTO t SELECT new.*
+
+statement ok
+CREATE RULE r14 AS ON UPDATE TO t DO ALSO WITH q AS (SELECT 1 AS z) UPDATE t SET (a, b) = (1, 'x') FROM q WHERE t.a = q.z
+
+statement ok
+CREATE RULE r15 AS ON UPDATE TO t DO ALSO UPDATE ONLY t AS tz SET (a, b) = (SELECT id, msg FROM log) WHERE tz.a = old.a
+
+statement ok
+CREATE RULE r16 AS ON INSERT TO t DO ALSO NOTHING
+
+statement ok
+CREATE RULE "R 17" AS ON INSERT TO t WHERE EXISTS (SELECT 1 FROM log WHERE log.a = new.a) DO ALSO SELECT * FROM log ORDER BY id LIMIT 3
+
+statement ok
+CREATE RULE r18 AS ON UPDATE TO t DO INSTEAD SELECT 1 UNION SELECT 2
+
+statement ok
+CREATE RULE r19 AS ON INSERT TO t DO INSERT INTO log (a) VALUES (DEFAULT)
+
+statement ok
+CREATE RULE r20 AS ON INSERT TO t DO DELETE FROM ONLY log WHERE (a, msg) IN (SELECT a, b FROM t)
+
+statement ok
+CREATE RULE r21 AS ON UPDATE TO t DO UPDATE log SET arr[1] = 3, m = 'ok', a = new.a
+
+statement ok
+CREATE RULE r22 AS ON UPDATE TO t WHERE new.* IS DISTINCT FROM old.* DO SELECT new, old.a, row_to_json(new.*)
+
+statement ok
+CREATE RULE r23 AS ON UPDATE TO t DO INSERT INTO t AS x (a) VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET b = 'q' WHERE x.a = excluded.a
+
+statement ok
+CREATE RULE r24 AS ON DELETE TO v DO INSTEAD UPDATE log SET a = 1 FROM t x, log y WHERE x.a = y.a RETURNING x.a, x.b
+
+statement ok
+CREATE RULE r25 AS ON INSERT TO t DO INSERT INTO log (a) SELECT a FROM log UNION ALL SELECT 2 ORDER BY 1 LIMIT 2
+
+statement ok
+CREATE RULE r26 AS ON INSERT TO t DO INSERT INTO log (a) OVERRIDING USER VALUE VALUES (f(new.a))
+
+statement ok
+CREATE RULE r27 AS ON DELETE TO t DO NOTIFY x
+
+statement ok
+CREATE RULE r28 AS ON DELETE TO t DO WITH d AS (DELETE FROM log RETURNING id, a AS aa) SELECT * FROM d
+
+statement ok
+CREATE RULE r29 AS ON DELETE TO t DO INSERT INTO s2.o VALUES ((SELECT max(a) FROM log)), (nextval('sq'))
+
+statement ok
+CREATE RULE r30 AS ON INSERT TO t DO VALUES (1, new.b)
+
+statement ok
+CREATE RULE r31 AS ON DELETE TO t DO ()
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname <> 'pg_catalog' ORDER BY rulename
+----
+rulename:name | definition:text
+R 17 | CREATE RULE "R 17" AS\n    ON INSERT TO public.t\n   WHERE (EXISTS ( SELECT 1\n           FROM log log_1\n          WHERE (log_1.a = new.a))) DO  SELECT log.id,\n    log.a,\n    log.msg,\n    log.m,\n    log.arr,\n    log.at\n   FROM log\n  ORDER BY log.id\n LIMIT 3;
+r01 | CREATE RULE r01 AS\n    ON INSERT TO public.t DO  INSERT INTO log (a, msg)\n  VALUES (new.a, 'ins'::character varying);
+r02 | CREATE RULE r02 AS\n    ON UPDATE TO public.t\n   WHERE ((old.b IS DISTINCT FROM new.b) AND (new.a > 1)) DO  INSERT INTO log (a, msg)  SELECT new.a,\n            ('upd '::text || new.b)\n           FROM t x\n          WHERE (x.a = old.a);
+r03 | CREATE RULE r03 AS\n    ON DELETE TO public.t DO INSTEAD NOTHING;
+r04 | CREATE RULE r04 AS\n    ON DELETE TO public.t\n   WHERE (old.a > 5) DO INSTEAD NOTHING;
+r05 | CREATE RULE r05 AS\n    ON INSERT TO public.v DO INSTEAD  INSERT INTO t (a, b)\n  VALUES (new.a, new.b)\n  RETURNING t.a,\n    t.b;
+r06 | CREATE RULE r06 AS\n    ON UPDATE TO public.v DO INSTEAD  UPDATE t SET b = new.b, a = new.a\n  WHERE (t.a = old.a)\n  RETURNING t.a,\n    t.b;
+r07 | CREATE RULE r07 AS\n    ON DELETE TO public.v DO INSTEAD  DELETE FROM t\n  WHERE (t.a = old.a);
+r08 | CREATE RULE r08 AS\n    ON INSERT TO public.t DO ( INSERT INTO log (a)\n  VALUES (new.a);\n UPDATE log SET msg = 'x'::character varying, at = DEFAULT\n  WHERE (log.a = new.a);\n DELETE FROM log AS l\n   USING t\n  WHERE ((l.a = t.a) AND (l.a = new.a));\n\n NOTIFY ch, 'pay';\n\n NOTIFY foo;\n SELECT new.a,\n    new.b AS q;\n);
+r09 | CREATE RULE r09 AS\n    ON INSERT TO public.t DO  INSERT INTO log DEFAULT VALUES;
+r10 | CREATE RULE r10 AS\n    ON INSERT TO public.t DO  INSERT INTO log (a, msg) VALUES (new.a,'1'::character varying), (2,new.b) ON CONFLICT DO NOTHING;
+r11 | CREATE RULE r11 AS\n    ON UPDATE TO public.t DO  INSERT INTO t AS tt (a, b)\n  VALUES (new.a, new.b) ON CONFLICT(a) DO UPDATE SET b = excluded.b, z = (tt.z + 1)\n  WHERE (tt.a > 3);
+r12 | CREATE RULE r12 AS\n    ON UPDATE TO public.t DO  INSERT INTO t (a, b, m, arr, z)\n  VALUES (new.a, new.b, new.m, new.arr, new.z);
+r13 | CREATE RULE r13 AS\n    ON UPDATE TO public.t DO  INSERT INTO t (a, b, m, arr, z)  SELECT new.a,\n            new.b,\n            new.m,\n            new.arr,\n            new.z;
+r14 | CREATE RULE r14 AS\n    ON UPDATE TO public.t DO  WITH q AS (\n         SELECT 1 AS z\n        )\n UPDATE t SET a = 1, b = 'x'::text\n   FROM q\n  WHERE (t.a = q.z);
+r15 | CREATE RULE r15 AS\n    ON UPDATE TO public.t DO  UPDATE ONLY t AS tz SET (a, b) = ( SELECT log.id,\n            log.msg\n           FROM log)\n  WHERE (tz.a = old.a);
+r16 | CREATE RULE r16 AS\n    ON INSERT TO public.t DO NOTHING;
+r18 | CREATE RULE r18 AS\n    ON UPDATE TO public.t DO INSTEAD  SELECT 1 AS "?column?"\nUNION\n SELECT 2;
+r19 | CREATE RULE r19 AS\n    ON INSERT TO public.t DO  INSERT INTO log (a)\n  VALUES (DEFAULT);
+r20 | CREATE RULE r20 AS\n    ON INSERT TO public.t DO  DELETE FROM ONLY log\n  WHERE ((log.a, (log.msg)::text) IN ( SELECT t.a,\n            t.b\n           FROM t));
+r21 | CREATE RULE r21 AS\n    ON UPDATE TO public.t DO  UPDATE log SET arr[1] = 3, m = 'ok'::mood, a = new.a;
+r22 | CREATE RULE r22 AS\n    ON UPDATE TO public.t\n   WHERE (new.* IS DISTINCT FROM old.*) DO  SELECT new.*::t AS new,\n    old.a,\n    row_to_json(new.*) AS row_to_json;
+r23 | CREATE RULE r23 AS\n    ON UPDATE TO public.t DO  INSERT INTO t AS x (a)\n  VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET b = 'q'::text\n  WHERE (x.a = excluded.a);
+r24 | CREATE RULE r24 AS\n    ON DELETE TO public.v DO INSTEAD  UPDATE log SET a = 1\n   FROM t x,\n    log y\n  WHERE (x.a = y.a)\n  RETURNING x.a,\n    x.b;
+r25 | CREATE RULE r25 AS\n    ON INSERT TO public.t DO  INSERT INTO log (a)  SELECT log_1.a\n           FROM log log_1\n        UNION ALL\n         SELECT 2\n  ORDER BY 1\n LIMIT 2;
+r26 | CREATE RULE r26 AS\n    ON INSERT TO public.t DO  INSERT INTO log (a) OVERRIDING USER VALUE\n  VALUES (f(new.a));
+r27 | CREATE RULE r27 AS\n    ON DELETE TO public.t DO\n NOTIFY x;
+r28 | CREATE RULE r28 AS\n    ON DELETE TO public.t DO  WITH d AS (\n         DELETE FROM log\n          RETURNING log.id,\n            log.a AS aa\n        )\n SELECT d.id,\n    d.aa\n   FROM d;
+r29 | CREATE RULE r29 AS\n    ON DELETE TO public.t DO  INSERT INTO s2.o (a) VALUES (( SELECT max(log.a) AS max\n           FROM log)), (nextval('sq'::regclass));
+r30 | CREATE RULE r30 AS\n    ON INSERT TO public.t DO  VALUES (1,new.b);
+r31 | CREATE RULE r31 AS\n    ON DELETE TO public.t DO NOTHING;
+
+query
+SELECT rulename, pg_get_ruledef(oid, true) FROM pg_rewrite WHERE ev_class IN ('t'::regclass, 'v'::regclass) ORDER BY rulename
+----
+rulename:name | pg_get_ruledef:text
+R 17 | CREATE RULE "R 17" AS\n    ON INSERT TO t\n   WHERE (EXISTS ( SELECT 1\n           FROM log log_1\n          WHERE log_1.a = new.a)) DO  SELECT log.id,\n    log.a,\n    log.msg,\n    log.m,\n    log.arr,\n    log.at\n   FROM log\n  ORDER BY log.id\n LIMIT 3;
+_RETURN | CREATE RULE "_RETURN" AS\n    ON SELECT TO v DO INSTEAD  SELECT a,\n    b\n   FROM t;
+r01 | CREATE RULE r01 AS\n    ON INSERT TO t DO  INSERT INTO log (a, msg)\n  VALUES (new.a, 'ins'::character varying);
+r02 | CREATE RULE r02 AS\n    ON UPDATE TO t\n   WHERE old.b IS DISTINCT FROM new.b AND new.a > 1 DO  INSERT INTO log (a, msg)  SELECT new.a,\n            'upd '::text || new.b\n           FROM t x\n          WHERE x.a = old.a;
+r03 | CREATE RULE r03 AS\n    ON DELETE TO t DO INSTEAD NOTHING;
+r04 | CREATE RULE r04 AS\n    ON DELETE TO t\n   WHERE old.a > 5 DO INSTEAD NOTHING;
+r05 | CREATE RULE r05 AS\n    ON INSERT TO v DO INSTEAD  INSERT INTO t (a, b)\n  VALUES (new.a, new.b)\n  RETURNING t.a,\n    t.b;
+r06 | CREATE RULE r06 AS\n    ON UPDATE TO v DO INSTEAD  UPDATE t SET b = new.b, a = new.a\n  WHERE t.a = old.a\n  RETURNING t.a,\n    t.b;
+r07 | CREATE RULE r07 AS\n    ON DELETE TO v DO INSTEAD  DELETE FROM t\n  WHERE t.a = old.a;
+r08 | CREATE RULE r08 AS\n    ON INSERT TO t DO ( INSERT INTO log (a)\n  VALUES (new.a);\n UPDATE log SET msg = 'x'::character varying, at = DEFAULT\n  WHERE log.a = new.a;\n DELETE FROM log AS l\n   USING t\n  WHERE l.a = t.a AND l.a = new.a;\n\n NOTIFY ch, 'pay';\n\n NOTIFY foo;\n SELECT new.a,\n    new.b AS q;\n);
+r09 | CREATE RULE r09 AS\n    ON INSERT TO t DO  INSERT INTO log DEFAULT VALUES;
+r10 | CREATE RULE r10 AS\n    ON INSERT TO t DO  INSERT INTO log (a, msg) VALUES (new.a,'1'::character varying), (2,new.b) ON CONFLICT DO NOTHING;
+r11 | CREATE RULE r11 AS\n    ON UPDATE TO t DO  INSERT INTO t AS tt (a, b)\n  VALUES (new.a, new.b) ON CONFLICT(a) DO UPDATE SET b = excluded.b, z = tt.z + 1\n  WHERE tt.a > 3;
+r12 | CREATE RULE r12 AS\n    ON UPDATE TO t DO  INSERT INTO t (a, b, m, arr, z)\n  VALUES (new.a, new.b, new.m, new.arr, new.z);
+r13 | CREATE RULE r13 AS\n    ON UPDATE TO t DO  INSERT INTO t (a, b, m, arr, z)  SELECT new.a,\n            new.b,\n            new.m,\n            new.arr,\n            new.z;
+r14 | CREATE RULE r14 AS\n    ON UPDATE TO t DO  WITH q AS (\n         SELECT 1 AS z\n        )\n UPDATE t SET a = 1, b = 'x'::text\n   FROM q\n  WHERE t.a = q.z;
+r15 | CREATE RULE r15 AS\n    ON UPDATE TO t DO  UPDATE ONLY t AS tz SET (a, b) = ( SELECT log.id,\n            log.msg\n           FROM log)\n  WHERE tz.a = old.a;
+r16 | CREATE RULE r16 AS\n    ON INSERT TO t DO NOTHING;
+r18 | CREATE RULE r18 AS\n    ON UPDATE TO t DO INSTEAD  SELECT 1 AS "?column?"\nUNION\n SELECT 2;
+r19 | CREATE RULE r19 AS\n    ON INSERT TO t DO  INSERT INTO log (a)\n  VALUES (DEFAULT);
+r20 | CREATE RULE r20 AS\n    ON INSERT TO t DO  DELETE FROM ONLY log\n  WHERE ((log.a, log.msg::text) IN ( SELECT t.a,\n            t.b\n           FROM t));
+r21 | CREATE RULE r21 AS\n    ON UPDATE TO t DO  UPDATE log SET arr[1] = 3, m = 'ok'::mood, a = new.a;
+r22 | CREATE RULE r22 AS\n    ON UPDATE TO t\n   WHERE new.* IS DISTINCT FROM old.* DO  SELECT new.*::t AS new,\n    old.a,\n    row_to_json(new.*) AS row_to_json;
+r23 | CREATE RULE r23 AS\n    ON UPDATE TO t DO  INSERT INTO t AS x (a)\n  VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET b = 'q'::text\n  WHERE x.a = excluded.a;
+r24 | CREATE RULE r24 AS\n    ON DELETE TO v DO INSTEAD  UPDATE log SET a = 1\n   FROM t x,\n    log y\n  WHERE x.a = y.a\n  RETURNING x.a,\n    x.b;
+r25 | CREATE RULE r25 AS\n    ON INSERT TO t DO  INSERT INTO log (a)  SELECT log_1.a\n           FROM log log_1\n        UNION ALL\n         SELECT 2\n  ORDER BY 1\n LIMIT 2;
+r26 | CREATE RULE r26 AS\n    ON INSERT TO t DO  INSERT INTO log (a) OVERRIDING USER VALUE\n  VALUES (f(new.a));
+r27 | CREATE RULE r27 AS\n    ON DELETE TO t DO\n NOTIFY x;
+r28 | CREATE RULE r28 AS\n    ON DELETE TO t DO  WITH d AS (\n         DELETE FROM log\n          RETURNING log.id,\n            log.a AS aa\n        )\n SELECT d.id,\n    d.aa\n   FROM d;
+r29 | CREATE RULE r29 AS\n    ON DELETE TO t DO  INSERT INTO s2.o (a) VALUES ((( SELECT max(log.a) AS max\n           FROM log))), (nextval('sq'::regclass));
+r30 | CREATE RULE r30 AS\n    ON INSERT TO t DO  VALUES (1,new.b);
+r31 | CREATE RULE r31 AS\n    ON DELETE TO t DO NOTHING;
+
+query rowsort
+SELECT ev_class::regclass, pg_get_ruledef(oid), pg_get_ruledef(oid, true) FROM pg_rewrite WHERE ev_class IN ('v'::regclass, 'mv'::regclass) AND rulename = '_RETURN'
+----
+ev_class:regclass | pg_get_ruledef:text | pg_get_ruledef:text
+v | CREATE RULE "_RETURN" AS\n    ON SELECT TO public.v DO INSTEAD  SELECT a,\n    b\n   FROM t; | CREATE RULE "_RETURN" AS\n    ON SELECT TO v DO INSTEAD  SELECT a,\n    b\n   FROM t;
+mv | CREATE RULE "_RETURN" AS\n    ON SELECT TO public.mv DO INSTEAD  SELECT a\n   FROM t; | CREATE RULE "_RETURN" AS\n    ON SELECT TO mv DO INSTEAD  SELECT a\n   FROM t;
+
+query
+SELECT schemaname, tablename, rulename, definition FROM pg_rules WHERE schemaname = 'pg_catalog' ORDER BY rulename
+----
+schemaname:name | tablename:name | rulename:name | definition:text
+pg_catalog | pg_settings | pg_settings_n | CREATE RULE pg_settings_n AS\n    ON UPDATE TO pg_catalog.pg_settings DO INSTEAD NOTHING;
+pg_catalog | pg_settings | pg_settings_u | CREATE RULE pg_settings_u AS\n    ON UPDATE TO pg_catalog.pg_settings\n   WHERE (new.name = old.name) DO  SELECT set_config(old.name, new.setting, false) AS set_config;
+
+query
+SELECT pg_get_ruledef(1), pg_get_ruledef(NULL)
+----
+pg_get_ruledef:text | pg_get_ruledef:text
+NULL | NULL
+
+query
+SELECT rulename, ev_class::regclass, ev_type, ev_enabled, is_instead, ev_qual::text = '<>' AS unconditional FROM pg_rewrite WHERE ev_class IN ('t'::regclass, 'v'::regclass) ORDER BY rulename
+----
+rulename:name | ev_class:regclass | ev_type:char | ev_enabled:char | is_instead:bool | unconditional:bool
+R 17 | t | 3 | O | f | f
+_RETURN | v | 1 | O | t | t
+r01 | t | 3 | O | f | t
+r02 | t | 2 | O | f | f
+r03 | t | 4 | O | t | t
+r04 | t | 4 | O | t | f
+r05 | v | 3 | O | t | t
+r06 | v | 2 | O | t | t
+r07 | v | 4 | O | t | t
+r08 | t | 3 | O | f | t
+r09 | t | 3 | O | f | t
+r10 | t | 3 | O | f | t
+r11 | t | 2 | O | f | t
+r12 | t | 2 | O | f | t
+r13 | t | 2 | O | f | t
+r14 | t | 2 | O | f | t
+r15 | t | 2 | O | f | t
+r16 | t | 3 | O | f | t
+r18 | t | 2 | O | t | t
+r19 | t | 3 | O | f | t
+r20 | t | 3 | O | f | t
+r21 | t | 2 | O | f | t
+r22 | t | 2 | O | f | f
+r23 | t | 2 | O | f | t
+r24 | v | 4 | O | t | t
+r25 | t | 3 | O | f | t
+r26 | t | 3 | O | f | t
+r27 | t | 4 | O | f | t
+r28 | t | 4 | O | f | t
+r29 | t | 4 | O | f | t
+r30 | t | 3 | O | f | t
+r31 | t | 4 | O | f | t
+
+query
+SELECT relname, relhasrules FROM pg_class WHERE relname IN ('t', 'log', 'v', 'mv') ORDER BY 1
+----
+relname:name | relhasrules:bool
+log | f
+mv | t
+t | t
+v | t
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype
+FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND objid IN (SELECT oid FROM pg_rewrite WHERE rulename <> '_RETURN' AND ev_class <> 'pg_settings'::regclass)
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+rule r01 on table t | table t | a
+rule r01 on table t | column a of table log | n
+rule r01 on table t | column msg of table log | n
+rule r01 on table t | column a of table t | n
+rule r02 on table t | table t | a
+rule r02 on table t | column a of table log | n
+rule r02 on table t | column msg of table log | n
+rule r02 on table t | column a of table t | n
+rule r02 on table t | column b of table t | n
+rule r02 on table t | column a of table t | n
+rule r02 on table t | column b of table t | n
+rule r03 on table t | table t | a
+rule r03 on table t | table t | n
+rule r04 on table t | table t | a
+rule r04 on table t | table t | n
+rule r04 on table t | column a of table t | n
+rule r05 on view v | view v | a
+rule r05 on view v | column a of view v | n
+rule r05 on view v | column b of view v | n
+rule r05 on view v | column a of table t | n
+rule r05 on view v | column b of table t | n
+rule r06 on view v | view v | a
+rule r06 on view v | column a of view v | n
+rule r06 on view v | column b of view v | n
+rule r06 on view v | column a of table t | n
+rule r06 on view v | column b of table t | n
+rule r07 on view v | view v | a
+rule r07 on view v | column a of view v | n
+rule r07 on view v | column a of table t | n
+rule r08 on table t | table t | a
+rule r08 on table t | column a of table log | n
+rule r08 on table t | column msg of table log | n
+rule r08 on table t | column at of table log | n
+rule r08 on table t | column a of table t | n
+rule r08 on table t | column b of table t | n
+rule r09 on table t | table t | a
+rule r09 on table t | table log | n
+rule r09 on table t | table t | n
+rule r10 on table t | table t | a
+rule r10 on table t | column a of table log | n
+rule r10 on table t | column msg of table log | n
+rule r10 on table t | column a of table t | n
+rule r10 on table t | column b of table t | n
+rule r11 on table t | table t | a
+rule r11 on table t | column a of table t | n
+rule r11 on table t | column b of table t | n
+rule r11 on table t | column m of table t | n
+rule r11 on table t | column arr of table t | n
+rule r11 on table t | column z of table t | n
+rule r12 on table t | table t | a
+rule r12 on table t | column a of table t | n
+rule r12 on table t | column b of table t | n
+rule r12 on table t | column m of table t | n
+rule r12 on table t | column arr of table t | n
+rule r12 on table t | column z of table t | n
+rule r13 on table t | table t | a
+rule r13 on table t | column a of table t | n
+rule r13 on table t | column b of table t | n
+rule r13 on table t | column m of table t | n
+rule r13 on table t | column arr of table t | n
+rule r13 on table t | column z of table t | n
+rule r14 on table t | table t | a
+rule r14 on table t | column a of table t | n
+rule r14 on table t | column b of table t | n
+rule r15 on table t | table t | a
+rule r15 on table t | column id of table log | n
+rule r15 on table t | column msg of table log | n
+rule r15 on table t | column a of table t | n
+rule r15 on table t | column b of table t | n
+rule r16 on table t | table t | a
+rule r16 on table t | table t | n
+rule R 17 on table t | table t | a
+rule R 17 on table t | column id of table log | n
+rule R 17 on table t | column a of table log | n
+rule R 17 on table t | column msg of table log | n
+rule R 17 on table t | column m of table log | n
+rule R 17 on table t | column arr of table log | n
+rule R 17 on table t | column at of table log | n
+rule R 17 on table t | table t | n
+rule R 17 on table t | column a of table log | n
+rule R 17 on table t | column a of table t | n
+rule r18 on table t | table t | a
+rule r18 on table t | table t | n
+rule r19 on table t | table t | a
+rule r19 on table t | column a of table log | n
+rule r19 on table t | table t | n
+rule r20 on table t | table t | a
+rule r20 on table t | column a of table log | n
+rule r20 on table t | column msg of table log | n
+rule r20 on table t | column a of table t | n
+rule r20 on table t | column b of table t | n
+rule r21 on table t | table t | a
+rule r21 on table t | column a of table log | n
+rule r21 on table t | column m of table log | n
+rule r21 on table t | column arr of table log | n
+rule r21 on table t | column a of table t | n
+rule r21 on table t | type mood | n
+rule r22 on table t | table t | a
+rule r22 on table t | column a of table t | n
+rule r23 on table t | table t | a
+rule r23 on table t | constraint t_pkey on table t | n
+rule r23 on table t | column a of table t | n
+rule r23 on table t | column b of table t | n
+rule r23 on table t | column m of table t | n
+rule r23 on table t | column arr of table t | n
+rule r23 on table t | column z of table t | n
+rule r24 on view v | view v | a
+rule r24 on view v | view v | n
+rule r24 on view v | column a of table log | n
+rule r24 on view v | column a of table t | n
+rule r24 on view v | column b of table t | n
+rule r25 on table t | table t | a
+rule r25 on table t | column a of table log | n
+rule r25 on table t | table t | n
+rule r26 on table t | table t | a
+rule r26 on table t | function f(integer) | n
+rule r26 on table t | column a of table log | n
+rule r26 on table t | column a of table t | n
+rule r27 on table t | table t | a
+rule r28 on table t | table t | a
+rule r28 on table t | column id of table log | n
+rule r28 on table t | column a of table log | n
+rule r28 on table t | table t | n
+rule r29 on table t | table t | a
+rule r29 on table t | column a of table s2.o | n
+rule r29 on table t | sequence sq | n
+rule r29 on table t | column a of table log | n
+rule r29 on table t | table t | n
+rule r30 on table t | table t | a
+rule r30 on table t | column b of table t | n
+rule r31 on table t | table t | a
+rule r31 on table t | table t | n
+
+query
+SELECT type, schema, name, identity FROM pg_identify_object('pg_rewrite'::regclass, (SELECT oid FROM pg_rewrite WHERE rulename = 'R 17'), 0)
+----
+type:text | schema:text | name:text | identity:text
+rule | NULL | NULL | "R 17" on public.t
+
+query
+SELECT type, object_names, object_args FROM pg_identify_object_as_address('pg_rewrite'::regclass, (SELECT oid FROM pg_rewrite WHERE rulename = 'R 17'), 0)
+----
+type:text | object_names:_text | object_args:_text
+rule | {public,t,"R 17"} | {}
+
+# Errors
+
+statement ok
+CREATE INDEX ti ON t (b)
+
+statement ok
+CREATE TYPE ct AS (x int)
+
+statement ok
+CREATE TABLE e1 (a int, b text)
+
+statement ok
+CREATE TABLE e2 (a int, b text)
+
+statement ok
+CREATE VIEW ev AS SELECT a, b FROM e1
+
+statement ok
+CREATE TABLE pt (a int) PARTITION BY LIST (a)
+
+statement ok
+CREATE RULE r AS ON INSERT TO pt DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE taken AS ON INSERT TO e1 DO NOTHING
+
+statement error 42P01 relation "nope" does not exist
+CREATE RULE r AS ON INSERT TO nope DO NOTHING
+
+statement error 0A000 rules on materialized views are not supported
+CREATE RULE r AS ON INSERT TO mv DO INSTEAD NOTHING
+
+statement error 42809 relation "sq" cannot have rules
+CREATE RULE r AS ON INSERT TO sq DO INSTEAD NOTHING
+
+statement error 42809 cannot open relation "ct"
+CREATE RULE r AS ON INSERT TO ct DO INSTEAD NOTHING
+
+statement error 42809 cannot open relation "ti"
+CREATE RULE r AS ON INSERT TO ti DO INSTEAD NOTHING
+
+statement error 42501 permission denied: "pg_class" is a system catalog
+CREATE RULE r AS ON INSERT TO pg_class DO INSTEAD NOTHING
+
+statement error 42P01 invalid reference to FROM-clause entry for table "old"
+CREATE RULE r AS ON INSERT TO e1 WHERE old.a > 1 DO NOTHING
+
+statement error 42703 column new.zz does not exist
+CREATE RULE r AS ON INSERT TO e1 WHERE new.zz > 1 DO NOTHING
+
+statement error 42804 argument of WHERE must be type boolean, not type integer
+CREATE RULE r AS ON INSERT TO e1 WHERE new.a DO NOTHING
+
+statement error 42803 aggregate functions are not allowed in WHERE
+CREATE RULE r AS ON INSERT TO e1 WHERE sum(new.a) > 1 DO NOTHING
+
+statement error 42P17 ON INSERT rule cannot use OLD
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (old.a)
+
+statement error 42703 column new.zz does not exist
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (new.zz)
+
+statement error 42703 column "a" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (a)
+
+statement error 42P01 relation "nope" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO nope VALUES (1)
+
+statement error 42703 column "q" of relation "e2" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 (q) VALUES (1)
+
+statement error 42601 INSERT has more expressions than target columns
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (1, 'x', 3)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES ('x')
+
+statement error 42804 column "a" is of type integer but expression is of type text
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (new.b)
+
+statement error 42703 column "q" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO UPDATE e1 SET a = 1 WHERE q = 1
+
+statement error 42P01 relation "new" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO DELETE FROM new
+
+statement error 42P01 relation "old" does not exist
+CREATE RULE r AS ON INSERT TO e1 DO SELECT * FROM old
+
+statement error 42P02 there is no parameter $1
+CREATE RULE r AS ON INSERT TO e1 DO SELECT $1
+
+statement error 0A000 cannot refer to NEW within WITH query
+CREATE RULE r AS ON INSERT TO e1 DO WITH w AS (SELECT new.a) INSERT INTO e2 SELECT a FROM w
+
+statement error 0A000 conditional UNION/INTERSECT/EXCEPT statements are not implemented
+CREATE RULE r AS ON INSERT TO e1 WHERE new.a > 1 DO SELECT 1 UNION SELECT 2
+
+statement error 42P17 rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions
+CREATE RULE r AS ON INSERT TO e1 WHERE new.a > 1 DO NOTIFY x
+
+statement error 0A000 RETURNING lists are not supported in non-INSTEAD rules
+CREATE RULE r AS ON INSERT TO e1 DO INSERT INTO e2 VALUES (1) RETURNING a, b
+
+statement error 0A000 RETURNING lists are not supported in conditional rules
+CREATE RULE r AS ON INSERT TO e1 WHERE new.a > 1 DO INSTEAD INSERT INTO e2 VALUES (1) RETURNING a, b
+
+statement error 0A000 cannot have multiple RETURNING lists in a rule
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD (INSERT INTO e2 VALUES (1) RETURNING a, b; INSERT INTO e2 VALUES (1) RETURNING a, b)
+
+statement error 42P17 RETURNING list has too few entries
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD INSERT INTO e2 VALUES (1) RETURNING a
+
+statement error 42P17 RETURNING list has too many entries
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD INSERT INTO e2 VALUES (1) RETURNING a, b, 1
+
+statement error 42P17 RETURNING list's entry 1 has different type from column "a"
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD INSERT INTO e2 VALUES (1) RETURNING b, a
+
+statement error 42P17 RETURNING list's entry 2 has different type from column "b"
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD INSERT INTO e2 VALUES (1) RETURNING a, b::varchar(5)
+
+statement error 42601 syntax error at or near "TRUNCATE"
+CREATE RULE r AS ON INSERT TO e1 DO TRUNCATE e2
+
+statement error 42601 SELECT ... INTO is not allowed here
+CREATE RULE r AS ON INSERT TO e1 DO SELECT a INTO zz FROM e2
+
+statement error 42P01 invalid reference to FROM-clause entry for table "new"
+CREATE RULE r AS ON DELETE TO e1 WHERE new.a > 1 DO NOTHING
+
+statement error 42P17 ON DELETE rule cannot use NEW
+CREATE RULE r AS ON DELETE TO e1 DO INSERT INTO e2 VALUES (new.a)
+
+statement error 42702 column reference "a" is ambiguous
+CREATE RULE r AS ON UPDATE TO e1 WHERE a > 1 DO NOTHING
+
+statement error 0A000 cannot refer to OLD within WITH query
+CREATE RULE r AS ON UPDATE TO e1 DO WITH w AS (SELECT old.a) INSERT INTO e2 SELECT a FROM w
+
+statement error 42P10 UNION/INTERSECT/EXCEPT member statement cannot refer to other relations of same query level
+CREATE RULE r AS ON UPDATE TO e1 DO SELECT old.a UNION SELECT 2
+
+statement error 42601 syntax error at or near "TRUNCATE"
+CREATE RULE r AS ON TRUNCATE TO e1 DO NOTHING
+
+statement error 42710 rule "taken" for relation "e1" already exists
+CREATE RULE taken AS ON INSERT TO e1 DO INSTEAD NOTHING
+
+statement error 42P17 non-view rule for "e1" must not be named "_RETURN"
+CREATE RULE "_RETURN" AS ON INSERT TO e1 DO NOTHING
+
+statement error 42P17 non-view rule for "ev" must not be named "_RETURN"
+CREATE RULE "_RETURN" AS ON INSERT TO ev DO INSTEAD NOTHING
+
+# ON SELECT rules
+
+statement error 42809 relation "e1" cannot have ON SELECT rules
+CREATE RULE r AS ON SELECT TO e1 DO INSTEAD SELECT 1
+
+statement error 42809 relation "e1" cannot have ON SELECT rules
+CREATE RULE "_RETURN" AS ON SELECT TO e1 DO INSTEAD SELECT * FROM e2
+
+statement error 55000 "ev" is already a view
+CREATE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD SELECT a, b FROM e1
+
+statement error 42P17 view rule for "ev" must be named "_RETURN"
+CREATE OR REPLACE RULE r AS ON SELECT TO ev DO INSTEAD SELECT a, b FROM e1
+
+statement error 0A000 rules on SELECT must have action INSTEAD SELECT
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD NOTHING
+
+statement error 0A000 rules on SELECT must have action INSTEAD SELECT
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO SELECT a, b FROM e1
+
+statement error 0A000 rules on SELECT must have action INSTEAD SELECT
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD DELETE FROM e1
+
+statement error 0A000 multiple actions for rules on SELECT are not implemented
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD (SELECT a, b FROM e1; SELECT a, b FROM e1)
+
+statement error 42P17 ON SELECT rule cannot use OLD
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev WHERE a > 1 DO INSTEAD SELECT a, b FROM e1
+
+statement error 0A000 event qualifications are not implemented for rules on SELECT
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev WHERE 1 > 0 DO INSTEAD SELECT a, b FROM e1
+
+statement error 42P17 SELECT rule's target list has too few entries
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD SELECT a FROM e1
+
+statement error 42P17 SELECT rule's target list has too many entries
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD SELECT a, b, 1 FROM e1
+
+statement error 42P17 SELECT rule's target entry 2 has different column name from column "b"
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD SELECT a, b AS z FROM e1
+
+statement error 42P17 SELECT rule's target entry 2 has different type from column "b"
+CREATE OR REPLACE RULE "_RETURN" AS ON SELECT TO ev DO INSTEAD SELECT a, a AS b FROM e1
+
+# ALTER, COMMENT ON and DROP RULE
+
+statement ok
+CREATE RULE r AS ON INSERT TO e1 DO INSTEAD NOTHING
+
+statement error 42704 rule "nope" for relation "e1" does not exist
+ALTER RULE nope ON e1 RENAME TO x
+
+statement error 42P01 relation "nope" does not exist
+ALTER RULE r ON nope RENAME TO x
+
+statement error 42710 rule "taken" for relation "e1" already exists
+ALTER RULE r ON e1 RENAME TO taken
+
+statement error 42710 rule "r" for relation "e1" already exists
+ALTER RULE r ON e1 RENAME TO r
+
+statement error 42P17 non-view rule for "e1" must not be named "_RETURN"
+ALTER RULE r ON e1 RENAME TO "_RETURN"
+
+statement error 42P17 renaming an ON SELECT rule is not allowed
+ALTER RULE "_RETURN" ON ev RENAME TO zz
+
+statement error 42809 relation "sq" cannot have rules
+ALTER RULE r ON sq RENAME TO zz
+
+statement ok
+ALTER RULE r ON e1 RENAME TO rr
+
+statement ok
+COMMENT ON RULE rr ON e1 IS 'hello'
+
+statement ok
+COMMENT ON RULE "_RETURN" ON ev IS 'the query'
+
+statement error 42704 rule "nope" for relation "e1" does not exist
+COMMENT ON RULE nope ON e1 IS 'x'
+
+statement error 42P01 relation "nope" does not exist
+COMMENT ON RULE rr ON nope IS 'x'
+
+query
+SELECT rulename, obj_description(oid, 'pg_rewrite') FROM pg_rewrite WHERE ev_class IN ('e1'::regclass, 'ev'::regclass) ORDER BY 1
+----
+rulename:name | obj_description:text
+_RETURN | the query
+rr | hello
+taken | NULL
+
+statement ok
+ALTER TABLE e1 DISABLE RULE rr
+
+query
+SELECT ev_enabled FROM pg_rewrite WHERE rulename = 'rr'
+----
+ev_enabled:char
+D
+
+statement ok
+ALTER TABLE e1 ENABLE REPLICA RULE rr
+
+query
+SELECT ev_enabled FROM pg_rewrite WHERE rulename = 'rr'
+----
+ev_enabled:char
+R
+
+statement ok
+ALTER TABLE e1 ENABLE ALWAYS RULE rr
+
+query
+SELECT ev_enabled FROM pg_rewrite WHERE rulename = 'rr'
+----
+ev_enabled:char
+A
+
+statement error 42704 rule "nope" for relation "e1" does not exist
+ALTER TABLE e1 ENABLE RULE nope
+
+statement error 42601 syntax error at or near "all"
+ALTER TABLE e1 DISABLE RULE all
+
+statement error 42809 ALTER action DISABLE RULE cannot be performed on relation "ev"
+ALTER TABLE ev DISABLE RULE "_RETURN"
+
+statement error 42809 ALTER action ENABLE RULE cannot be performed on relation "mv"
+ALTER TABLE mv ENABLE RULE "_RETURN"
+
+statement ok
+CREATE OR REPLACE RULE rr AS ON DELETE TO e1 DO NOTHING
+
+query
+SELECT obj_description(oid, 'pg_rewrite'), ev_type, ev_enabled, is_instead FROM pg_rewrite WHERE rulename = 'rr'
+----
+obj_description:text | ev_type:char | ev_enabled:char | is_instead:bool
+hello | 4 | A | f
+
+statement error 42704 rule "nope" for relation "e1" does not exist
+DROP RULE nope ON e1
+
+statement ok
+DROP RULE IF EXISTS nope ON e1
+
+statement error 42P01 relation "nope" does not exist
+DROP RULE rr ON nope
+
+statement ok
+DROP RULE IF EXISTS rr ON nope
+
+statement ok
+DROP RULE IF EXISTS rr ON nos.nope
+
+statement error 2BP01 cannot drop rule _RETURN on view ev because view ev requires it
+DROP RULE "_RETURN" ON ev
+
+statement error 2BP01 cannot drop rule _RETURN on materialized view mv because materialized view mv requires it
+DROP RULE "_RETURN" ON mv
+
+statement ok
+DROP RULE rr ON e1 CASCADE
+
+statement error 42704 rule "rr" for relation "e1" does not exist
+DROP RULE rr ON e1
+
+query
+SELECT count(*) FROM pg_description WHERE description = 'hello'
+----
+count:int8
+0
+
+# Statements on a relation with rules that do nothing
+
+statement ok
+CREATE TABLE n (a int PRIMARY KEY)
+
+statement ok
+INSERT INTO n VALUES (1)
+
+statement ok
+CREATE RULE also AS ON INSERT TO n DO ALSO NOTHING
+
+statement ok
+INSERT INTO n VALUES (2)
+
+query
+INSERT INTO n VALUES (3) RETURNING a
+----
+a:int4
+3
+
+statement ok
+CREATE RULE ins AS ON INSERT TO n DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE del AS ON DELETE TO n DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE upd AS ON UPDATE TO n DO INSTEAD NOTHING
+
+statement ok
+INSERT INTO n VALUES (4)
+
+statement error 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+INSERT INTO n VALUES (1) ON CONFLICT DO NOTHING
+
+statement error 22P02 invalid input syntax for type integer: "x"
+INSERT INTO n VALUES ('x')
+
+statement error 0A000 cannot perform INSERT RETURNING on relation "n"
+INSERT INTO n VALUES (4) RETURNING a
+
+statement ok
+UPDATE n SET a = 9
+
+statement error 0A000 cannot perform UPDATE RETURNING on relation "n"
+UPDATE n SET a = 9 RETURNING a
+
+statement ok
+DELETE FROM n
+
+statement error 0A000 cannot perform DELETE RETURNING on relation "n"
+DELETE FROM n RETURNING a
+
+statement error 0A000 cannot execute MERGE on relation "n"
+MERGE INTO n USING e1 ON true WHEN MATCHED THEN DELETE
+
+query
+SELECT a FROM n ORDER BY a
+----
+a:int4
+1
+2
+3
+
+statement ok
+ALTER TABLE n DISABLE RULE ins
+
+statement ok
+INSERT INTO n VALUES (4)
+
+statement ok
+ALTER TABLE n ENABLE REPLICA RULE del
+
+statement ok
+DELETE FROM n WHERE a = 1
+
+statement ok
+SET session_replication_role = replica
+
+statement ok
+DELETE FROM n WHERE a = 2
+
+statement ok
+UPDATE n SET a = a + 1 WHERE a = 4
+
+statement ok
+RESET session_replication_role
+
+query
+SELECT a FROM n ORDER BY a
+----
+a:int4
+2
+3
+5
+
+statement ok
+CREATE VIEW nv AS SELECT count(*) AS c FROM n
+
+statement ok
+CREATE RULE nvi AS ON INSERT TO nv DO INSTEAD NOTHING
+
+statement ok
+INSERT INTO nv VALUES (1)
+
+statement ok
+CREATE VIEW through AS SELECT a FROM n
+
+statement ok
+UPDATE through SET a = 7
+
+statement ok
+ALTER TABLE n ENABLE RULE ins
+
+statement ok
+INSERT INTO through VALUES (8)
+
+statement error 0A000 cannot perform INSERT RETURNING on relation "n"
+INSERT INTO through VALUES (8) RETURNING a
+
+query
+SELECT a FROM through ORDER BY a
+----
+a:int4
+2
+3
+5
+
+# Renames
+
+statement ok
+ALTER TABLE log RENAME COLUMN msg TO message
+
+statement ok
+ALTER TABLE t RENAME COLUMN a TO aa
+
+statement ok
+ALTER TABLE log RENAME TO lg
+
+statement ok
+ALTER TABLE t RENAME TO tt
+
+statement ok
+ALTER FUNCTION f(int) RENAME TO ff
+
+statement ok
+ALTER SCHEMA s2 RENAME TO s3
+
+statement ok
+ALTER TYPE mood RENAME TO feeling
+
+statement ok
+ALTER TYPE feeling RENAME VALUE 'ok' TO 'fine'
+
+statement ok
+ALTER SEQUENCE sq RENAME TO sqq
+
+statement ok
+ALTER VIEW v RENAME TO vv
+
+statement ok
+ALTER TABLE tt ADD COLUMN extra int
+
+query
+SELECT tablename, rulename, definition FROM pg_rules WHERE tablename IN ('tt', 'vv') ORDER BY rulename
+----
+tablename:name | rulename:name | definition:text
+tt | R 17 | CREATE RULE "R 17" AS\n    ON INSERT TO public.tt\n   WHERE (EXISTS ( SELECT 1\n           FROM lg lg_1\n          WHERE (lg_1.a = new.aa))) DO  SELECT lg.id,\n    lg.a,\n    lg.message AS msg,\n    lg.m,\n    lg.arr,\n    lg.at\n   FROM lg\n  ORDER BY lg.id\n LIMIT 3;
+tt | r01 | CREATE RULE r01 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg (a, message)\n  VALUES (new.aa, 'ins'::character varying);
+tt | r02 | CREATE RULE r02 AS\n    ON UPDATE TO public.tt\n   WHERE ((old.b IS DISTINCT FROM new.b) AND (new.aa > 1)) DO  INSERT INTO lg (a, message)  SELECT new.aa AS a,\n            ('upd '::text || new.b)\n           FROM tt x\n          WHERE (x.aa = old.aa);
+tt | r03 | CREATE RULE r03 AS\n    ON DELETE TO public.tt DO INSTEAD NOTHING;
+tt | r04 | CREATE RULE r04 AS\n    ON DELETE TO public.tt\n   WHERE (old.aa > 5) DO INSTEAD NOTHING;
+vv | r05 | CREATE RULE r05 AS\n    ON INSERT TO public.vv DO INSTEAD  INSERT INTO tt (aa, b)\n  VALUES (new.a, new.b)\n  RETURNING tt.aa AS a,\n    tt.b;
+vv | r06 | CREATE RULE r06 AS\n    ON UPDATE TO public.vv DO INSTEAD  UPDATE tt SET b = new.b, aa = new.a\n  WHERE (tt.aa = old.a)\n  RETURNING tt.aa AS a,\n    tt.b;
+vv | r07 | CREATE RULE r07 AS\n    ON DELETE TO public.vv DO INSTEAD  DELETE FROM tt\n  WHERE (tt.aa = old.a);
+tt | r08 | CREATE RULE r08 AS\n    ON INSERT TO public.tt DO ( INSERT INTO lg (a)\n  VALUES (new.aa);\n UPDATE lg SET message = 'x'::character varying, at = DEFAULT\n  WHERE (lg.a = new.aa);\n DELETE FROM lg AS l\n   USING tt\n  WHERE ((l.a = tt.aa) AND (l.a = new.aa));\n\n NOTIFY ch, 'pay';\n\n NOTIFY foo;\n SELECT new.aa AS a,\n    new.b AS q;\n);
+tt | r09 | CREATE RULE r09 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg DEFAULT VALUES;
+tt | r10 | CREATE RULE r10 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg (a, message) VALUES (new.aa,'1'::character varying), (2,new.b) ON CONFLICT DO NOTHING;
+tt | r11 | CREATE RULE r11 AS\n    ON UPDATE TO public.tt DO  INSERT INTO tt AS tt (aa, b)\n  VALUES (new.aa, new.b) ON CONFLICT(aa) DO UPDATE SET b = excluded.b, z = (tt.z + 1)\n  WHERE (tt.aa > 3);
+tt | r12 | CREATE RULE r12 AS\n    ON UPDATE TO public.tt DO  INSERT INTO tt (aa, b, m, arr, z)\n  VALUES (new.aa, new.b, new.m, new.arr, new.z);
+tt | r13 | CREATE RULE r13 AS\n    ON UPDATE TO public.tt DO  INSERT INTO tt (aa, b, m, arr, z)  SELECT new.aa AS a,\n            new.b,\n            new.m,\n            new.arr,\n            new.z;
+tt | r14 | CREATE RULE r14 AS\n    ON UPDATE TO public.tt DO  WITH q AS (\n         SELECT 1 AS z\n        )\n UPDATE tt SET aa = 1, b = 'x'::text\n   FROM q\n  WHERE (tt.aa = q.z);
+tt | r15 | CREATE RULE r15 AS\n    ON UPDATE TO public.tt DO  UPDATE ONLY tt AS tz SET (aa, b) = ( SELECT lg.id,\n            lg.message AS msg\n           FROM lg)\n  WHERE (tz.aa = old.aa);
+tt | r16 | CREATE RULE r16 AS\n    ON INSERT TO public.tt DO NOTHING;
+tt | r18 | CREATE RULE r18 AS\n    ON UPDATE TO public.tt DO INSTEAD  SELECT 1 AS "?column?"\nUNION\n SELECT 2;
+tt | r19 | CREATE RULE r19 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg (a)\n  VALUES (DEFAULT);
+tt | r20 | CREATE RULE r20 AS\n    ON INSERT TO public.tt DO  DELETE FROM ONLY lg\n  WHERE ((lg.a, (lg.message)::text) IN ( SELECT tt.aa AS a,\n            tt.b\n           FROM tt));
+tt | r21 | CREATE RULE r21 AS\n    ON UPDATE TO public.tt DO  UPDATE lg SET arr[1] = 3, m = 'fine'::feeling, a = new.aa;
+tt | r22 | CREATE RULE r22 AS\n    ON UPDATE TO public.tt\n   WHERE (new.* IS DISTINCT FROM old.*) DO  SELECT new.*::tt AS new,\n    old.aa AS a,\n    row_to_json(new.*) AS row_to_json;
+tt | r23 | CREATE RULE r23 AS\n    ON UPDATE TO public.tt DO  INSERT INTO tt AS x (aa)\n  VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET b = 'q'::text\n  WHERE (x.aa = excluded.aa);
+vv | r24 | CREATE RULE r24 AS\n    ON DELETE TO public.vv DO INSTEAD  UPDATE lg SET a = 1\n   FROM tt x,\n    lg y\n  WHERE (x.aa = y.a)\n  RETURNING x.aa AS a,\n    x.b;
+tt | r25 | CREATE RULE r25 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg (a)  SELECT lg_1.a\n           FROM lg lg_1\n        UNION ALL\n         SELECT 2\n  ORDER BY 1\n LIMIT 2;
+tt | r26 | CREATE RULE r26 AS\n    ON INSERT TO public.tt DO  INSERT INTO lg (a) OVERRIDING USER VALUE\n  VALUES (ff(new.aa));
+tt | r27 | CREATE RULE r27 AS\n    ON DELETE TO public.tt DO\n NOTIFY x;
+tt | r28 | CREATE RULE r28 AS\n    ON DELETE TO public.tt DO  WITH d AS (\n         DELETE FROM lg\n          RETURNING lg.id,\n            lg.a AS aa\n        )\n SELECT d.id,\n    d.aa\n   FROM d;
+tt | r29 | CREATE RULE r29 AS\n    ON DELETE TO public.tt DO  INSERT INTO s3.o (a) VALUES (( SELECT max(lg.a) AS max\n           FROM lg)), (nextval('sqq'::regclass));
+tt | r30 | CREATE RULE r30 AS\n    ON INSERT TO public.tt DO  VALUES (1,new.b);
+tt | r31 | CREATE RULE r31 AS\n    ON DELETE TO public.tt DO NOTHING;
+
+statement ok
+CREATE TABLE lg2 ()
+
+statement ok
+ALTER TABLE lg SET SCHEMA s3
+
+query
+SELECT definition FROM pg_rules WHERE rulename = 'r01'
+----
+definition:text
+CREATE RULE r01 AS\n    ON INSERT TO public.tt DO  INSERT INTO s3.lg (a, message)\n  VALUES (new.aa, 'ins'::character varying);
+
+statement ok
+SET search_path = ''
+
+query
+SELECT rulename, definition FROM pg_catalog.pg_rules WHERE rulename IN ('r01', 'r05', 'r21', 'r26', 'r29') ORDER BY 1
+----
+rulename:name | definition:text
+r01 | CREATE RULE r01 AS\n    ON INSERT TO public.tt DO  INSERT INTO s3.lg (a, message)\n  VALUES (new.aa, 'ins'::character varying);
+r05 | CREATE RULE r05 AS\n    ON INSERT TO public.vv DO INSTEAD  INSERT INTO public.tt (aa, b)\n  VALUES (new.a, new.b)\n  RETURNING tt.aa AS a,\n    tt.b;
+r21 | CREATE RULE r21 AS\n    ON UPDATE TO public.tt DO  UPDATE s3.lg SET arr[1] = 3, m = 'fine'::public.feeling, a = new.aa;
+r26 | CREATE RULE r26 AS\n    ON INSERT TO public.tt DO  INSERT INTO s3.lg (a) OVERRIDING USER VALUE\n  VALUES (public.ff(new.aa));
+r29 | CREATE RULE r29 AS\n    ON DELETE TO public.tt DO  INSERT INTO s3.o (a) VALUES (( SELECT max(lg.a) AS max\n           FROM s3.lg)), (nextval('public.sqq'::regclass));
+
+statement ok
+RESET search_path
+
+# What keeps an object a rule uses from being dropped
+
+statement ok
+CREATE SCHEMA d
+
+statement ok
+SET search_path = d
+
+statement ok
+CREATE TYPE en AS ENUM ('x', 'y')
+
+statement ok
+CREATE TABLE t (a int PRIMARY KEY, b text, z int)
+
+statement ok
+CREATE TABLE l (a int, msg text, k int, g int)
+
+statement ok
+CREATE VIEW v AS SELECT a, b FROM t
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE TABLE et (e en)
+
+statement ok
+CREATE SEQUENCE sq
+
+statement ok
+CREATE COLLATION co (provider = libc, locale = 'C')
+
+statement ok
+CREATE SCHEMA d2
+
+statement ok
+CREATE TABLE d2.o (a int)
+
+statement ok
+CREATE TABLE d2.p (a int)
+
+statement ok
+CREATE RULE r1 AS ON INSERT TO t WHERE f(new.z) > 1 DO INSERT INTO l (a, msg) VALUES (new.a, 'ins')
+
+statement ok
+CREATE RULE r2 AS ON INSERT TO t DO INSERT INTO et VALUES ('x')
+
+statement ok
+CREATE RULE r3 AS ON INSERT TO t DO SELECT nextval('sq')
+
+statement ok
+CREATE RULE r4 AS ON INSERT TO v DO INSTEAD INSERT INTO l (a) VALUES (new.a)
+
+statement ok
+CREATE RULE r5 AS ON INSERT TO t DO INSERT INTO d2.o VALUES (new.a)
+
+statement ok
+CREATE RULE r6 AS ON INSERT TO d2.p DO INSERT INTO t VALUES (new.a)
+
+statement ok
+CREATE VIEW vl AS SELECT a FROM l
+
+statement ok
+CREATE RULE r7 AS ON INSERT TO vl DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE r8 AS ON INSERT TO t DO SELECT * FROM vl
+
+statement ok
+CREATE RULE r9 AS ON INSERT TO t WHERE new.b COLLATE co > 'a' DO NOTHING
+
+statement error 2BP01 cannot drop table l because other objects depend on it
+DROP TABLE l
+
+statement error 2BP01 cannot drop table t because other objects depend on it
+DROP TABLE t
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement error 2BP01 cannot drop type en because other objects depend on it
+DROP TYPE en
+
+statement error 2BP01 cannot drop sequence sq because other objects depend on it
+DROP SEQUENCE sq
+
+statement error 2BP01 cannot drop schema d2 because other objects depend on it
+DROP SCHEMA d2
+
+statement error 2BP01 cannot drop view vl because other objects depend on it
+DROP VIEW vl
+
+statement error 2BP01 cannot drop collation co because other objects depend on it
+DROP COLLATION co
+
+statement error 2BP01 cannot drop column z of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN z
+
+statement error 2BP01 cannot drop column a of table t because other objects depend on it
+ALTER TABLE t DROP COLUMN a
+
+statement error 2BP01 cannot drop column msg of table l because other objects depend on it
+ALTER TABLE l DROP COLUMN msg
+
+statement ok
+ALTER TABLE l DROP COLUMN k
+
+statement ok
+ALTER TABLE l ALTER COLUMN g TYPE bigint
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE t ALTER COLUMN z TYPE bigint
+
+statement error 0A000 cannot alter type of a column used by a view or rule
+ALTER TABLE l ALTER COLUMN msg TYPE varchar
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE l CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r2
+r3
+r5
+r6
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE t CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r7
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP FUNCTION f(int) CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r2
+r3
+r4
+r5
+r6
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE en CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r1
+r3
+r4
+r5
+r6
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP SEQUENCE sq CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r1
+r2
+r4
+r5
+r6
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA d2 CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r1
+r2
+r3
+r4
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP VIEW vl CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r1
+r2
+r3
+r4
+r5
+r6
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP COLLATION co CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r1
+r2
+r3
+r4
+r5
+r6
+r7
+r8
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t DROP COLUMN z CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r2
+r3
+r4
+r5
+r6
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE t DROP COLUMN a CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r2
+r3
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE l DROP COLUMN msg CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+r2
+r3
+r4
+r5
+r6
+r7
+r8
+r9
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE t, l CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE schemaname IN ('d', 'd2') ORDER BY 1
+----
+rulename:name
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP SCHEMA d CASCADE
+
+query
+SELECT count(*) FROM pg_rewrite WHERE rulename IN ('r2', 'r5')
+----
+count:int8
+0
+
+statement ok
+RESET search_path
+
+# Privileges
+
+statement ok
+CREATE ROLE rules_u1
+
+statement ok
+CREATE TABLE owned (a int)
+
+statement ok
+CREATE TABLE other (a int)
+
+statement ok
+ALTER TABLE owned OWNER TO rules_u1
+
+statement ok
+CREATE RULE p AS ON INSERT TO other DO INSERT INTO owned VALUES (new.a)
+
+statement ok
+SET ROLE rules_u1
+
+statement ok
+CREATE RULE p AS ON INSERT TO owned DO INSERT INTO other VALUES (new.a)
+
+statement error 42501 must be owner of table other
+CREATE RULE q AS ON INSERT TO other DO NOTHING
+
+statement error 42501 must be owner of relation other
+DROP RULE p ON other
+
+statement error 42704 rule "nope" for relation "other" does not exist
+DROP RULE nope ON other
+
+statement error 42501 must be owner of table other
+ALTER RULE p ON other RENAME TO q
+
+statement error 42501 must be owner of relation other
+COMMENT ON RULE p ON other IS 'x'
+
+statement error 42501 must be owner of table other
+ALTER TABLE other DISABLE RULE p
+
+statement ok
+DROP RULE p ON owned
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE owned CASCADE
+
+statement ok
+DROP TABLE other
+
+statement ok
+DROP ROLE rules_u1
