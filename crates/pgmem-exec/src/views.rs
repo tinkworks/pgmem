@@ -54,11 +54,6 @@ pub struct Updatable {
     pub base: ir::ObjectName,
     /// The view reads `ONLY` the base table: writes leave out its inheritance children too.
     pub only: bool,
-    /// The WHERE clauses of this view and the views below it, with the FROM qualifier each is
-    /// written against.
-    pub filters: Vec<(ir::Expr, String)>,
-    /// WITH CHECK OPTION predicates: (view name, predicate, qualifier).
-    pub checks: Vec<(String, ir::Expr, String)>,
     /// Per view column, in order: (view column name, the base column it is, if any).
     pub columns: Vec<(String, Option<String>)>,
 }
@@ -172,31 +167,20 @@ pub fn check_option_allowed(catalog: &Catalog, v: &ViewDef) -> SqlResult<()> {
 
 /// Resolves `v` to its base table, or the reason it cannot be written.
 pub fn resolve(catalog: &Catalog, v: &ViewDef) -> SqlResult<Result<Updatable, &'static str>> {
-    resolve_below(catalog, v, false)
-}
-
-/// [`resolve`] for a view below one whose CASCADED check option (`cascaded`) applies to it too.
-fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Result<Updatable, &'static str>> {
-    // A view's check option reaches the views below it when CASCADED; a view below with one of
-    // its own checks its condition either way.
-    let mode = check_mode(v);
-    let cascaded_here = cascaded || mode == Some(true);
-    let checked = mode.is_some() || cascaded;
     if let Some(reason) = not_updatable_reason(v) {
         return Ok(Err(reason));
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
-    let [ir::TableRef::Table { name, alias, only }] = sel.from.as_slice() else { return Ok(Err("")) };
-    let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
+    let [ir::TableRef::Table { name, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.
-    let (base, only, below_columns, mut filters, mut checks): (ir::ObjectName, _, Vec<(String, Option<String>)>, _, _) = match rel {
+    let (base, only, below_columns): (ir::ObjectName, _, Vec<(String, Option<String>)>) = match rel {
         Some(Relation::Table(t)) => {
             let cols = t.live_columns().map(|(_, c)| (c.name.clone(), Some(c.name.clone()))).collect();
-            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols, Vec::new(), Vec::new())
+            (ir::ObjectName(vec![t.schema.clone(), t.name.clone()]), *only, cols)
         }
-        Some(Relation::View(inner)) => match resolve_below(catalog, &inner, cascaded_here)? {
-            Ok(u) => (u.base, u.only, u.columns, u.filters, u.checks),
+        Some(Relation::View(inner)) => match resolve(catalog, &inner)? {
+            Ok(u) => (u.base, u.only, u.columns),
             Err(reason) => return Ok(Err(reason)),
         },
         _ => return Ok(Err("Views that do not select from a single table or view are not automatically updatable.")),
@@ -219,14 +203,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
             c.0.clone_from(out);
         }
     }
-    if let Some(w) = &sel.selection {
-        filters.push((w.clone(), qualifier.clone()));
-        if checked {
-            // The conditions of the views below it are checked before the view's own.
-            checks.push((v.name.clone(), w.clone(), qualifier.clone()));
-        }
-    }
-    Ok(Ok(Updatable { base, only, filters, checks, columns }))
+    Ok(Ok(Updatable { base, only, columns }))
 }
 
 /// What a view's query reads: relations as written (resolve them with the view's search

@@ -230,6 +230,8 @@ impl Binder<'_> {
     }
 
     fn bind_values(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<BoundQuery> {
+        let expanded = self.expand_rows(rows, ctx)?;
+        let rows = expanded.as_deref().unwrap_or(rows);
         let width = rows.first().map_or(0, Vec::len);
         let vctx = ctx.with_clause(Clause::Values);
         let mut bound_rows = Vec::with_capacity(rows.len());
@@ -458,23 +460,9 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
-                    let qual = q.base();
-                    if !level.scope.has_qualifier(qual) {
-                        return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
-                            .about(ErrorRef::Column(format!("{q}.*"))));
-                    }
-                    for i in level.scope.qualified_star(qual) {
-                        let c = &level.scope.cols[i];
-                        self.note_read(c);
-                        exprs.push(self.column_expr(&level.scope, i, 0)?);
-                        columns.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            collation: c.collation,
-                        });
+                    for (e, column) in self.bind_qualified_star(q, &level.scope)? {
+                        exprs.push(e);
+                        columns.push(column);
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {

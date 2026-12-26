@@ -729,6 +729,8 @@ impl Analyzer<'_> {
                         for col in 0..level.rtes[rte].cols.len() {
                             out.push(self.var_target(rte, col));
                         }
+                    } else {
+                        self.argument_targets(name, &mut out);
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -751,6 +753,16 @@ impl Analyzer<'_> {
             }
         }
         out
+    }
+
+    /// The fields of the function's argument `name`, for `name.*`.
+    fn argument_targets(&mut self, name: &ir::ObjectName, out: &mut Vec<Target>) {
+        let whole = ir::Expr::Column(name.0.clone());
+        let Type::Composite(oid) = self.expr(&whole).ty().base() else { return };
+        for f in crate::usertypes::composite_fields(oid) {
+            let field = ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field: f.name.clone() };
+            out.push(Target { expr: self.expr(&field), resname: f.name });
+        }
     }
 
     fn var_target(&self, rte: usize, col: usize) -> Target {

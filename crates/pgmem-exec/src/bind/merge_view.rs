@@ -133,7 +133,7 @@ fn not_updatable(b: &Binder, view: &ViewDef, m: &ir::Merge, reason: &str) -> Sql
 }
 
 /// Runs `f` with row-level security as inside the views of `chain`, outermost first.
-fn as_owners<T>(b: &Binder, chain: &[Arc<ViewDef>], f: impl FnOnce() -> T) -> T {
+pub(super) fn as_owners<T>(b: &Binder, chain: &[Arc<ViewDef>], f: impl FnOnce() -> T) -> T {
     match chain.split_first() {
         Some((v, below)) => b.as_view_owner(v, || as_owners(b, below, f)),
         None => f(),
@@ -209,7 +209,7 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
 }
 
 /// The one table or view an automatically updatable view reads.
-fn from_item(view: &ViewDef) -> Option<(&ir::ObjectName, Option<&ir::TableAlias>, bool)> {
+pub(super) fn from_item(view: &ViewDef) -> Option<(&ir::ObjectName, Option<&ir::TableAlias>, bool)> {
     let ir::SetExpr::Select(sel) = &view.query.body else { return None };
     let [ir::TableRef::Table { name, alias, only }] = sel.from.as_slice() else { return None };
     Some((name, alias.as_ref(), *only))

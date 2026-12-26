@@ -269,7 +269,9 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         apply_config(&mut def.config, c, txn.catalog(), env)?;
     }
     // Unlike a body in a string, a standard one is analyzed before the function exists.
-    def.sql_body = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?.map(Arc::new);
+    let standard = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?;
+    let (sql_body, returned) = standard.map_or((None, None), |(body, returned)| (Some(Arc::new(body)), returned));
+    def.sql_body = sql_body;
     let inputs = def.input_types();
     let existing = catalog.functions().find(|f| f.schema == schema && f.name == name && f.input_types() == inputs).cloned();
     let new = existing.is_none();
@@ -293,10 +295,14 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         crate::plpgsql::parse(&def.body).map_err(|e| e.in_query(&def.body, true))?;
     }
     let oid = def.oid;
-    let sql_body = (checked && def.language == "sql" && def.sql_body.is_none()).then(|| def.clone());
+    let sql_body = (checked && def.language == "sql").then(|| def.clone());
     txn.catalog_mut().put_function(def);
     // Checked once it exists: the body may call the function itself.
-    if let Some(def) = sql_body {
+    if let Some(def) = &sql_body
+        && let Some(last) = returned
+    {
+        check_returned_by(def, &catalog, &last)?;
+    } else if let Some(def) = sql_body.filter(|def| def.sql_body.is_none()) {
         // Of the function's environment only its search_path matters here.
         let config = def.config.iter().filter(|c| c.to_ascii_lowercase().starts_with("search_path=")).cloned().collect();
         let def = FunctionDef { security_definer: false, config, ..def };
@@ -311,29 +317,49 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
 }
 
-/// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
-fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
+/// What a statement of a SQL function body returns.
+#[derive(Default)]
+struct Returned {
+    /// The types of its columns; `None` when it returns no rows.
+    columns: Option<Vec<Type>>,
+    /// It reads a catalog column whose type pgmem simplifies.
+    simplified: bool,
+}
+
+/// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`), and tells what its last
+/// statement returns, when pgmem can bind all of them.
+fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<(SqlBody, Option<Returned>)> {
     let (text, is_return) = match body {
         ir::StandardBody::Return(text) => (text, true),
         ir::StandardBody::Atomic(text) => (text, false),
     };
-    let mut statements = pgmem_parse::parse(text).map_err(SqlError::without_position)?;
-    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    let mut statements = pgmem_parse::parse(text).map_err(|e| in_new_body(text, 0, e))?;
     let (arguments, types) = standard_arguments(def);
-    for s in &mut statements {
+    let mut returned = Some(Returned::default());
+    for (n, s) in statements.iter_mut().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
         crate::usertypes::canonicalize_type_names(s, catalog);
-        crate::bind::in_body(Some(Rc::clone(&arguments)), || {
-            analyze(s, &types, catalog)?;
+        let last = crate::bind::in_body(Some(Rc::clone(&arguments)), || {
+            let last = analyze(s, &types, catalog)?;
             crate::usertypes::qualify_names(s, catalog);
-            crate::enum_labels::store_body_constants(catalog, s, &types)
+            crate::enum_labels::store_body_constants(catalog, s, &types)?;
+            Ok(last)
         })
-        .map_err(SqlError::without_position)?;
+        .map_err(|e| in_new_body(text, n, e))?;
+        returned = returned.and(last);
     }
-    Ok(SqlBody { statements, is_return, search_path: catalog.resolved_search_path() })
+    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    Ok((SqlBody { statements, is_return, search_path: catalog.resolved_search_path() }, returned))
 }
 
-/// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
-fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()> {
+/// `e`, an error of statement number `n` of the body `text` of a function being created, with its place
+/// there.
+fn in_new_body(text: &str, n: usize, e: SqlError) -> SqlError {
+    pgmem_parse::locate_error(text, n, e).in_query(text, true).without_position()
+}
+
+/// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound:
+/// what it returns, unless only pgmem cannot bind it.
+fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<Option<Returned>> {
     use ir::TransactionStmt as T;
     let utility = match s {
         ir::Statement::Query(_)
@@ -351,14 +377,11 @@ fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()
         return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
     }
     let binder = Binder::new(catalog, types);
-    match bind_statement(&binder, s, Purpose::Create) {
+    match body_columns(s, types, &binder) {
+        Ok(columns) => Ok(Some(Returned { columns, simplified: binder.read_simplified.get() })),
         // What only pgmem cannot do fails when the function runs.
-        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),
-        _ => {}
-    }
-    match binder.params.borrow().len() {
-        n if n > types.len() => Err(SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"))),
-        _ => Ok(()),
+        Err(e) if matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -1326,24 +1349,29 @@ fn result_rows(def: &FunctionDef, rows: Vec<Row>) -> SqlResult<Vec<Row>> {
 /// (`fmgr_sql_validator`): each statement is analyzed, though not run, and the last one must
 /// return what the function declares.
 fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
-    let in_body = |n: usize, e: SqlError| pgmem_parse::locate_error(&def.body, n, e).in_query(&def.body, true).without_position();
+    let in_body = |n: usize, e: SqlError| in_new_body(&def.body, n, e);
     let stmts = pgmem_parse::parse(&def.body).map_err(|e| in_body(0, e))?;
-    let (mut last, mut simplified) = (None, false);
+    let mut last = Returned::default();
     for (n, s) in stmts.iter().enumerate().filter(|(_, s)| !matches!(s, ir::Statement::Empty)) {
         let (arguments, params) = body_arguments(def);
-        let columns;
-        (columns, simplified) = crate::bind::in_body(Some(arguments), || {
+        let (columns, simplified) = crate::bind::in_body(Some(arguments), || {
             let binder = Binder::new(catalog, &params);
             (body_columns(s, &params, &binder), binder.read_simplified.get())
         });
         last = match columns {
-            Ok(columns) => columns,
+            Ok(columns) => Returned { columns, simplified },
             // What only pgmem cannot do fails when the function runs.
             Err(e) if unsupported(&e, simplified, catalog) => return Ok(()),
             Err(e) => return Err(in_body(n, e)),
         };
     }
-    check_returned(def, catalog, last.as_deref(), simplified).map_err(|e| e.with_context(format!("SQL function \"{}\"", def.name)))
+    check_returned_by(def, catalog, &last)
+}
+
+/// [`check_returned`] for the `last` statement of the body of `def`.
+fn check_returned_by(def: &FunctionDef, catalog: &Catalog, last: &Returned) -> SqlResult<()> {
+    check_returned(def, catalog, last.columns.as_deref(), last.simplified)
+        .map_err(|e| e.with_context(format!("SQL function \"{}\"", def.name)))
 }
 
 /// Whether `e` may be about something PostgreSQL has and pgmem does not. `simplified`: the

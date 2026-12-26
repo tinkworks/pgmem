@@ -175,6 +175,11 @@ pub(crate) fn exec_statement(
     if let Some(with) = leading_with(stmt) {
         return exec_with(stmt, with, binder, ctx, txn, params, env, state);
     }
+    let expanded = match stmt {
+        Statement::Insert(i) => bind::dml::expand_insert(binder, i, ctx)?.map(|i| Statement::Insert(Box::new(i))),
+        _ => None,
+    };
+    let stmt = expanded.as_ref().unwrap_or(stmt);
     if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
         return Ok(r);
     }

@@ -18,6 +18,7 @@ pub(crate) mod own_type;
 mod rls;
 mod select;
 mod sublink;
+mod written_view;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
@@ -58,6 +59,9 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// For a column of the view a statement writes through: what it is on the base table's row.
+    /// Such columns come after those of the row and have no position in it.
+    pub view_column: Option<written_view::ViewColumn>,
     /// On the side of an outer join that may have no row: every column is NULL then.
     pub nullable: bool,
     /// The column holds the value of its whole FROM item, a function: its only column, or for
@@ -87,6 +91,7 @@ impl ScopeCol {
             system: false,
             perm: None,
             generated: None,
+            view_column: None,
             nullable: false,
             whole_item: false,
             simplified: false,
@@ -417,10 +422,9 @@ pub struct Binder<'a> {
     /// Nonzero while binding what runs with other privileges (a view's query) or reads no
     /// user data (defaults, CHECK constraints, generated columns).
     quiet: Cell<u32>,
-    /// While binding DML through an automatically updatable view: (base table, view, the view
-    /// attnum of each base column, 0 when the view does not show it). Uses of the target's
-    /// columns are noted on the view, whose privileges Postgres checks for the target.
-    target_view: RefCell<Option<(Oid, Oid, Vec<i16>)>>,
+    /// While binding DML through an automatically updatable view. Uses of the target's columns are
+    /// noted on the view, whose privileges Postgres checks for the target.
+    written_view: RefCell<Option<Rc<written_view::WrittenView>>>,
     /// Row-level security: the role whose policies apply (None: policies are not applied)
     /// and the tables whose policies are being expanded (to detect recursion).
     rls: RefCell<Option<crate::rls::RlsUser>>,
@@ -487,8 +491,10 @@ pub(crate) struct BodyArguments {
 }
 
 impl BodyArguments {
-    /// The parameter `parts` names (`arg` or `function.arg`), and the field of it, if any.
+    /// The parameter `parts` names (`arg` or `function.arg`, or either with `.*` for the whole of it),
+    /// and the field of it, if any.
     pub fn find<'p>(&self, parts: &'p [String]) -> Option<(usize, Option<&'p str>)> {
+        let parts = parts.strip_suffix(&["*".to_owned()]).unwrap_or(parts);
         let index = |name: &String| self.names.iter().position(|n| n.as_ref() == Some(name));
         match parts {
             [name] => Some((index(name)?, None)),
@@ -529,7 +535,7 @@ impl<'a> Binder<'a> {
             names: RefCell::default(),
             column_use: RefCell::new(None),
             quiet: Cell::new(0),
-            target_view: RefCell::new(None),
+            written_view: RefCell::new(None),
             rls: RefCell::new(None),
             rls_expanding: RefCell::new(Vec::new()),
             rls_root: RefCell::new(None),
@@ -713,21 +719,21 @@ impl<'a> Binder<'a> {
         out
     }
 
-    /// Runs `f` with the DML target's column uses noted on `view` instead of `base`.
-    pub(crate) fn with_target_view<T>(&self, map: (Oid, Oid, Vec<i16>), f: impl FnOnce() -> T) -> T {
-        let previous = self.target_view.replace(Some(map));
+    /// Runs `f`, which binds a statement on the base table of the view it names.
+    pub(crate) fn with_written_view<T>(&self, view: Rc<written_view::WrittenView>, f: impl FnOnce() -> T) -> T {
+        let previous = self.written_view.replace(Some(view));
         let r = f();
-        *self.target_view.borrow_mut() = previous;
+        *self.written_view.borrow_mut() = previous;
         r
     }
 
     /// The relation column a use of DML target column (`rel`, `attnum`) is checked on.
     fn target_perm(&self, rel: Oid, attnum: i16) -> (Oid, i16) {
-        match &*self.target_view.borrow() {
-            Some((base, view, map)) if *base == rel => {
-                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| map.get(i).copied());
+        match &*self.written_view.borrow() {
+            Some(w) if w.written == rel => {
+                let mapped = usize::try_from(attnum - 1).ok().and_then(|i| w.attnums.get(i).copied());
                 // System columns and base columns the view does not show: no column grant.
-                (*view, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
+                (w.chain[0].oid, if attnum < 0 { attnum } else { mapped.unwrap_or(0) })
             }
             _ => (rel, attnum),
         }

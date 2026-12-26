@@ -1008,7 +1008,7 @@ fn lower_create_schema(schema_name: sq::SchemaName, if_not_exists: bool, element
 
 /// The function name `(x).*` is rewritten to before parsing; the select-list lowering turns
 /// it back into a field expansion.
-pub(crate) const FIELD_STAR_MARKER: &str = "__pgmem_field_star";
+pub const FIELD_STAR_MARKER: &str = "__pgmem_field_star";
 
 /// The pseudo-function `RETURNING WITH (OLD AS o, NEW AS n)` becomes, as the first RETURNING
 /// item: `__pgmem_returning_aliases('o', 'n')`.

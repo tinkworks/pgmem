@@ -1,11 +1,13 @@
 //! INSERT / UPDATE / DELETE planning.
 
 use super::expr::output_name;
+use super::written_view::WrittenView;
 use super::{Binder, Clause, Ctx, Level, Purpose, Scope, ScopeCol, coerce_assignment};
 use crate::plan::{Expr, OutCol, Rel, StoreStep, SubscriptPart};
 use pgmem_catalog::{ColumnDef, ConstraintKind, Identity, TableDef};
 use pgmem_ir as ir;
 use pgmem_types::{ErrorRef, SqlError, SqlResult, Type, code};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A unique index to enforce, with its key expressions bound against the physical row.
@@ -158,8 +160,9 @@ pub fn physical_scope(table: &TableDef, qualifier: &str) -> Scope {
 /// restrictions.
 struct ViewTarget {
     view: String,
-    oid: pgmem_catalog::Oid,
     u: crate::views::Updatable,
+    root: Arc<TableDef>,
+    chain: Vec<Arc<pgmem_catalog::ViewDef>>,
 }
 
 /// The view `name` names, when it does: resolved for writing (`verb`: insert / update /
@@ -184,7 +187,10 @@ fn view_target(b: &Binder, name: &ir::ObjectName, verb: &str) -> SqlResult<Optio
     }
     b.lock(v.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     match crate::views::resolve(b.catalog, &v)? {
-        Ok(u) => Ok(Some(ViewTarget { view: v.name.clone(), oid: v.oid, u })),
+        Ok(u) => {
+            let root = lookup_table(b, &u.base)?;
+            Ok(Some(ViewTarget { view: v.name.clone(), u, root, chain: super::written_view::chain(b.catalog, v) }))
+        }
         Err(reason) => {
             let (what, gerund, cmd) = match verb {
                 "insert" => ("insert into", "inserting into", "INSERT"),
@@ -209,26 +215,37 @@ impl ViewTarget {
         }
     }
 
-    /// Binds `f` (the statement on the base table) with the target's column uses noted on the
-    /// view's columns.
+    /// Binds `f` (the statement on the base table) with the view's columns as the target's, and the
+    /// uses of those noted on the view.
     fn bind_through<T>(&self, b: &Binder, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-        let base = lookup_table(b, &self.u.base)?;
-        let map = base
-            .columns
-            .iter()
-            .map(|c| {
-                let shown = self.u.columns.iter().position(|(_, bc)| bc.as_deref() == Some(c.name.as_str()));
-                shown.map_or(0, |j| i16::try_from(j + 1).unwrap_or(i16::MAX))
-            })
-            .collect();
-        let view = match b.catalog.relation_by_oid(self.oid) {
-            Some(pgmem_catalog::Relation::View(v)) => Some(v),
-            _ => None,
+        let written = Rc::new(self.written(b)?);
+        b.as_view_owner(&self.chain[0], || b.with_written_view(written, f))
+    }
+
+    fn written(&self, b: &Binder) -> SqlResult<WrittenView> {
+        let table = lookup_table(b, &self.u.base)?;
+        let attnum = |c: &ColumnDef| {
+            let shown = self.u.columns.iter().position(|(_, bc)| bc.as_deref() == Some(c.name.as_str()));
+            shown.map_or(0, |j| i16::try_from(j + 1).unwrap_or(i16::MAX))
         };
-        match view {
-            Some(v) => b.as_view_owner(&v, || b.with_target_view((base.oid, self.oid, map), f)),
-            None => b.with_target_view((base.oid, self.oid, map), f),
+        let attnums = table.columns.iter().map(attnum).collect();
+        Ok(WrittenView {
+            written: table.oid,
+            root: Arc::clone(&self.root),
+            chain: self.chain.clone(),
+            attnums,
+            columns: self.u.columns.clone(),
+        })
+    }
+
+    /// Names the columns the `assignments` set as the base table does.
+    fn assign_base(&self, assignments: &mut [ir::Assignment]) -> SqlResult<()> {
+        for target in assignments.iter_mut().flat_map(|a| &mut a.columns) {
+            if let Some(first) = target.first_mut() {
+                *first = self.base_column(first, "update")?;
+            }
         }
+        Ok(())
     }
 
     /// The base column a view column writes (Postgres' error for a computed one).
@@ -249,18 +266,24 @@ impl ViewTarget {
     }
 
     fn bind_predicates_inner(&self, b: &Binder, table: &TableDef, checks: bool) -> SqlResult<Vec<(String, Expr)>> {
-        let items: Vec<(String, ir::Expr, String)> = if checks {
-            self.u.checks.clone()
-        } else {
-            self.u.filters.iter().map(|(e, q)| (self.view.clone(), e.clone(), q.clone())).collect()
-        };
-        items
-            .into_iter()
-            .map(|(view, e, q)| {
-                let level = Level::new(physical_scope(table, &q));
-                Ok((view, b.bind_predicate(&e, "WHERE", &Ctx::new(&level).with_clause(Clause::Where))?))
-            })
-            .collect()
+        let written = self.written(b)?;
+        let mut out = Vec::new();
+        for (n, layer) in written.layers(b, table)?.iter().enumerate() {
+            let at = self.chain.len() - 1 - n;
+            let view = &self.chain[at];
+            // A view's CHECK OPTION reaches the views below it when CASCADED.
+            let checked = || {
+                crate::views::check_mode(view).is_some()
+                    || self.chain[..at].iter().any(|outer| crate::views::check_mode(outer) == Some(true))
+            };
+            if checks && !checked() {
+                continue;
+            }
+            if let Some(filter) = written.as_owner(b, n, || layer.bind_filter(b))? {
+                out.push((if checks { view.name.clone() } else { self.view.clone() }, filter));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -423,7 +446,9 @@ impl Binder<'_> {
             return Ok((Vec::new(), Vec::new()));
         }
         let current = &ctx.current().scope;
-        let mut cols = current.cols.clone();
+        // The columns of a view the statement is written through stay last.
+        let (mut cols, shown): (Vec<ScopeCol>, Vec<ScopeCol>) = current.cols.iter().cloned().partition(|c| c.view_column.is_none());
+        let row = cols.len();
         let is_view = matches!(self.catalog.relation_by_oid(table.oid), Some(pgmem_catalog::Relation::View(_)));
         for alias in [&aliases.0, &aliases.1] {
             let system: Vec<ScopeCol> =
@@ -433,7 +458,13 @@ impl Binder<'_> {
                 c
             }));
         }
-        let level = Level::new(Scope { cols, star: current.star.clone() });
+        let versions = cols.len() - row;
+        cols.extend(shown);
+        let star = current.star.iter().map(|&i| if i < row { i } else { i + versions }).collect();
+        let mut scope = Scope { cols, star };
+        self.show_view(&mut scope, table, &aliases.0, row)?;
+        self.show_view(&mut scope, table, &aliases.1, row + versions / 2)?;
+        let level = Level::new(scope);
         let rctx = ctx.nested_same_level(&level).with_clause(Clause::Returning);
         let scope = &level.scope;
         let mut exprs = Vec::new();
@@ -456,23 +487,9 @@ impl Binder<'_> {
                     }
                 }
                 ir::SelectItem::QualifiedWildcard(q) => {
-                    let qual = q.base();
-                    if !scope.has_qualifier(qual) {
-                        return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
-                            .about(ErrorRef::Column(format!("{q}.*"))));
-                    }
-                    for i in scope.qualified_star(qual) {
-                        let c = &scope.cols[i];
-                        self.note_read(c);
-                        exprs.push(self.column_expr(scope, i, 0)?);
-                        cols.push(OutCol {
-                            name: c.name.clone(),
-                            ty: c.ty.clone(),
-                            table_oid: c.table_oid,
-                            attnum: c.attnum,
-                            typmod: c.typmod,
-                            collation: c.collation,
-                        });
+                    for (e, column) in self.bind_qualified_star(q, scope)? {
+                        exprs.push(e);
+                        cols.push(column);
                     }
                 }
                 ir::SelectItem::FieldStar(expr) => {
@@ -490,6 +507,12 @@ impl Binder<'_> {
                     if let Expr::Col(i) = &e
                         && let Some(c) = scope.cols.get(*i)
                     {
+                        let named = |v: &&ScopeCol| {
+                            v.view_column.is_some()
+                                && v.qualifier == c.qualifier
+                                && matches!(expr, ir::Expr::Column(parts) if parts.last() == Some(&v.name))
+                        };
+                        let c = scope.cols.iter().find(named).unwrap_or(c);
                         col.table_oid = c.table_oid;
                         col.attnum = c.attnum;
                         col.typmod = c.typmod;
@@ -518,10 +541,17 @@ fn bind_target_returning(
     let own = table.columns.len() + super::SYSTEM_COLUMNS.len();
     let mut scope = b.target_cols(b.statement_scope(root, qualifier));
     let width = scope.width();
-    scope.star.extend(level.scope.star.iter().filter(|i| **i >= own).map(|i| i - own + width));
-    scope.cols.extend(level.scope.cols[own..].iter().cloned());
+    let others = || level.scope.cols[own..].iter().take_while(|c| c.view_column.is_none());
+    let end = own + others().count();
+    scope.star.extend(level.scope.star.iter().filter(|i| (own..end).contains(*i)).map(|i| i - own + width));
+    scope.cols.extend(others().cloned());
+    b.show_view(&mut scope, root, qualifier, 0)?;
     let level = Level::sharing(scope, level);
     b.bind_returning(items, &ctx.nested_same_level(&level), root)
+}
+
+fn no_arbiter() -> SqlError {
+    SqlError::new(code::INVALID_COLUMN_REFERENCE, "there is no unique or exclusion constraint matching the ON CONFLICT specification")
 }
 
 /// Finds the unique index matching an ON CONFLICT column list (order-insensitive), as
@@ -540,7 +570,9 @@ fn arbiter_for(
         ir::ConflictTarget::Columns { columns, exprs, selection } => {
             // A partial unique index is only inferred when the ON CONFLICT WHERE clause
             // matches its predicate (Postgres accepts any clause that implies it).
-            let row_level = Level::new(b.target_cols(physical_scope(table, &table.name)));
+            let mut row = b.target_cols(physical_scope(table, &table.name));
+            b.show_view(&mut row, table, &table.name, 0)?;
+            let row_level = Level::new(row);
             let row_ctx = Ctx::new(&row_level).with_clause(Clause::Check);
             let selection = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &row_ctx)).transpose()?;
             let mut wanted = Vec::new();
@@ -589,12 +621,7 @@ fn arbiter_for(
                 .map(Some)
                 // The planner looks for the index.
                 .or_else(|| (b.purpose.get() != Purpose::Run).then_some(None))
-                .ok_or_else(|| {
-                    SqlError::new(
-                        code::INVALID_COLUMN_REFERENCE,
-                        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-                    )
-                })
+                .ok_or_else(no_arbiter)
         }
         ir::ConflictTarget::Constraint(name) => {
             let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
@@ -612,7 +639,17 @@ fn arbiter_for(
 /// The first RETURNING item `RETURNING WITH (OLD AS o, NEW AS n)` is parsed into.
 const RETURNING_ALIASES: &str = "__pgmem_returning_aliases";
 
+/// `ins` with each `(expr).*` in its `VALUES` written out as the fields of that value, if there is any.
+pub(crate) fn expand_insert(b: &Binder, ins: &ir::Insert, ctx: &Ctx) -> SqlResult<Option<ir::Insert>> {
+    let ir::InsertSource::Values(rows) = &ins.source else { return Ok(None) };
+    let Some(rows) = b.expand_rows(rows, ctx)? else { return Ok(None) };
+    Ok(Some(ir::Insert { source: ir::InsertSource::Values(rows), ..ins.clone() }))
+}
+
 pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<InsertPlan> {
+    if let Some(ins) = expand_insert(b, ins, outer)? {
+        return bind_insert(b, &ins, outer);
+    }
     if let Some(vt) = view_target(b, &ins.table, "insert")? {
         // INSERT through a view: the base table, the view's columns mapped onto it.
         let mut base = ins.clone();
@@ -625,6 +662,23 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
             _ => names.len(),
         };
         base.columns = names.iter().take(needed).map(|c| vt.base_column(c, "insert into")).collect::<SqlResult<Vec<_>>>()?;
+        if let Some(oc) = &mut base.on_conflict {
+            if let ir::ConflictTarget::Columns { columns, .. } = &mut oc.target {
+                for c in columns {
+                    match vt.u.columns.iter().find(|(n, _)| n == c) {
+                        Some((_, Some(base))) => c.clone_from(base),
+                        Some((_, None)) => return Err(no_arbiter()),
+                        None => {
+                            let e = SqlError::undefined_column(&format!("\"{c}\""));
+                            return Err(super::at_part(e, "conflict target", &ins.table));
+                        }
+                    }
+                }
+            }
+            if let ir::ConflictAction::Update { assignments, .. } = &mut oc.action {
+                vt.assign_base(assignments)?;
+            }
+        }
         let mut plan = vt.bind_through(b, || bind_insert(b, &base, outer))?;
         plan.view_checks.extend(vt.bind_predicates(b, &plan.rules.table, true)?);
         return Ok(plan);
@@ -738,7 +792,9 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
     let ((mut on_conflict, (returning, returning_cols)), reads) = b.tracking_target_reads(table.oid, || {
         let on_conflict = bind_on_conflict(b, ins, &rules, &table, &row_scope)?;
         let shown = returning_root.as_ref().unwrap_or(&table);
-        let returning_level = Level::new(b.target_cols(b.statement_scope(shown, &qualifier)));
+        let mut returning_scope = b.target_cols(b.statement_scope(shown, &qualifier));
+        b.show_view(&mut returning_scope, shown, &qualifier, 0)?;
+        let returning_level = Level::new(returning_scope);
         Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), shown)?))
     })?;
     if let Some(up) = on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
@@ -807,7 +863,10 @@ fn bind_on_conflict(
                         e.perm = None;
                         cols.push(e);
                     }
-                    let combined = Level::new(Scope { star: row_scope.star.clone(), cols });
+                    let mut combined = Scope { star: row_scope.star.clone(), cols };
+                    b.show_view(&mut combined, table, ins.alias.as_deref().unwrap_or(&table.name), 0)?;
+                    b.show_view(&mut combined, table, "excluded", row_scope.width())?;
+                    let combined = Level::new(combined);
                     let uctx = Ctx::new(&combined);
                     let assigns = bind_assignments(b, table, assignments, &uctx)?;
                     let filter = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &uctx.with_clause(Clause::Where))).transpose()?;
@@ -1051,13 +1110,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         base.table = vt.u.base.clone();
         base.only = vt.u.only;
         base.alias = Some(upd.alias.clone().unwrap_or_else(|| vt.view.clone()));
-        for a in &mut base.assignments {
-            for target in &mut a.columns {
-                if let Some(first) = target.first_mut() {
-                    *first = vt.base_column(first, "update")?;
-                }
-            }
-        }
+        vt.assign_base(&mut base.assignments)?;
         let mut plan = vt.bind_through(b, || bind_update(b, &base, outer))?;
         let filters = vt.bind_predicates(b, &plan.rules.table, false)?;
         plan.filter = and_filters(plan.filter.take(), filters);
@@ -1072,12 +1125,13 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
     // to another partition locks that one when it is routed there.
     let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
+    let selection = b.pruning_selection(&table, &qualifier, upd.selection.as_ref());
     let (hint, from_hints) = crate::partition_prune::dml_hints(
         b.catalog,
         &upd.table,
         upd.alias.as_deref(),
         &upd.from,
-        upd.selection.as_ref(),
+        selection.as_deref(),
         b.bound_params(),
         &b.params.borrow(),
     );
@@ -1101,6 +1155,8 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         star.extend(fscope.star.iter().map(|i| i + width));
         (Some((rel, fw)), Scope { cols, star })
     };
+    let mut scope = scope;
+    b.show_view(&mut scope, &table, &qualifier, 0)?;
     let level = Level::new(scope);
     let ctx = outer.from_item(&[&level]);
     let returning_root = b.returning_root(&table);
@@ -1149,12 +1205,13 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
     }
     let table = lookup_table(b, &del.table)?;
     let qualifier = del.alias.clone().unwrap_or_else(|| table.name.clone());
+    let selection = b.pruning_selection(&table, &qualifier, del.selection.as_ref());
     let (hint, using_hints) = crate::partition_prune::dml_hints(
         b.catalog,
         &del.table,
         del.alias.as_deref(),
         &del.using,
-        del.selection.as_ref(),
+        selection.as_deref(),
         b.bound_params(),
         &b.params.borrow(),
     );
@@ -1177,6 +1234,8 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         star.extend(uscope.star.iter().map(|i| i + width));
         (Some((rel, uw)), Scope { cols, star })
     };
+    let mut scope = scope;
+    b.show_view(&mut scope, &table, &qualifier, 0)?;
     let level = Level::new(scope);
     let ctx = outer.from_item(&[&level]);
     let returning_root = b.returning_root(&table);

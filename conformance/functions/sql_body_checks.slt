@@ -132,3 +132,17 @@ CREATE FUNCTION sbc_setof_void() RETURNS SETOF void LANGUAGE sql AS 'DELETE FROM
 
 statement ok
 CREATE FUNCTION sbc_setof_void_select() RETURNS SETOF void LANGUAGE sql AS 'SELECT 1, 2'
+
+# A SQL-standard body must return the declared type too.
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbk_atomic() RETURNS int BEGIN ATOMIC SELECT 1, 2; END
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbk_atomic() RETURNS int RETURN date '2020-01-01'
+
+statement error 42P13 return type mismatch in function declared to return integer
+CREATE FUNCTION sbk_atomic() RETURNS int BEGIN ATOMIC END
+
+statement ok
+CREATE FUNCTION sbk_atomic() RETURNS void BEGIN ATOMIC END

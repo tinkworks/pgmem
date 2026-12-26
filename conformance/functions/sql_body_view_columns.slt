@@ -1,0 +1,289 @@
+# SQL functions that name the columns of a view they write through, and `arg.*`.
+
+statement ok
+CREATE TABLE sbc_docs (id int PRIMARY KEY, body text, extra int DEFAULT 5)
+
+statement ok
+INSERT INTO sbc_docs VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)
+
+statement ok
+CREATE VIEW sbc_v AS SELECT upper(body) AS ub, body AS content, id, id AS id2 FROM sbc_docs
+
+# An argument named like a column the view renames or hides.
+
+statement ok
+CREATE PROCEDURE sbc_edit(i int, body text) LANGUAGE sql AS 'UPDATE sbc_v SET content = body WHERE id = i'
+
+statement ok
+CALL sbc_edit(1, 'new')
+
+statement ok
+CREATE PROCEDURE sbc_hidden(i int, extra int) LANGUAGE sql AS 'UPDATE sbc_v SET content = content || extra WHERE id2 = i AND ub = upper(content)'
+
+statement ok
+CALL sbc_hidden(2, 77)
+
+statement ok
+CREATE PROCEDURE sbc_drop(c text) LANGUAGE sql AS 'DELETE FROM sbc_v WHERE content = c'
+
+statement ok
+CALL sbc_drop('c')
+
+statement ok
+CREATE PROCEDURE sbc_drop_hidden(body text) LANGUAGE sql AS 'DELETE FROM sbc_v WHERE content = body AND NOT EXISTS (SELECT 1 FROM sbc_docs d WHERE d.id = id2 AND ub <> upper(d.body))'
+
+statement ok
+CALL sbc_drop_hidden('nothing')
+
+query
+SELECT * FROM sbc_docs ORDER BY id
+----
+id:int4 | body:text | extra:int4
+1 | new | 1
+2 | b77 | 2
+
+statement ok
+CALL sbc_drop_hidden('b77')
+
+query
+SELECT * FROM sbc_docs ORDER BY id
+----
+id:int4 | body:text | extra:int4
+1 | new | 1
+
+statement ok
+INSERT INTO sbc_docs VALUES (2, 'b', 2)
+
+# The base table's own columns cannot be named.
+
+statement error 42703 column "body" does not exist
+UPDATE sbc_v SET content = 'q' WHERE body = 'new'
+
+statement error 42703 column "ctid" does not exist
+DELETE FROM sbc_v WHERE ctid IS NOT NULL
+
+statement error 42703 column "body" does not exist
+CREATE PROCEDURE sbc_bad(c text) LANGUAGE sql AS 'DELETE FROM sbc_v WHERE body = c'
+
+# RETURNING gives the view's columns.
+
+query
+UPDATE sbc_v SET content = 'q' WHERE id = 1 RETURNING *
+----
+ub:text | content:text | id:int4 | id2:int4
+Q | q | 1 | 1
+
+query
+UPDATE sbc_v SET content = 'r' WHERE id = 1 RETURNING sbc_v, ub, (SELECT ub || content), old.ub, new.content
+----
+sbc_v:sbc_v | ub:text | ?column?:text | ub:text | content:text
+(R,r,1,1) | R | Rr | Q | r
+
+query
+UPDATE sbc_v v SET content = x FROM (VALUES (1, 's')) z (n, x) WHERE id2 = n RETURNING *
+----
+ub:text | content:text | id:int4 | id2:int4 | n:int4 | x:text
+S | s | 1 | 1 | 1 | s
+
+query
+INSERT INTO sbc_v (id, content) VALUES (9, 'nine') RETURNING *
+----
+ub:text | content:text | id:int4 | id2:int4
+NINE | nine | 9 | 9
+
+query
+INSERT INTO sbc_v (id2, content) VALUES (9, 'ix') ON CONFLICT (id) DO UPDATE SET content = excluded.content || sbc_v.content || excluded.ub RETURNING *
+----
+ub:text | content:text | id:int4 | id2:int4
+IXNINEIX | ixnineIX | 9 | 9
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO sbc_v (id, content) VALUES (9, 'ix') ON CONFLICT (ub) DO NOTHING
+
+statement error 42703 column "body" does not exist
+INSERT INTO sbc_v (id, content) VALUES (9, 'ix') ON CONFLICT (body) DO NOTHING
+
+query
+DELETE FROM sbc_v v WHERE v.id2 = 9 RETURNING v.*
+----
+ub:text | content:text | id:int4 | id2:int4
+IXNINEIX | ixnineIX | 9 | 9
+
+# A view over that view.
+
+statement ok
+CREATE VIEW sbc_w (label, n, big) AS SELECT z.content, z.id2, z.id > 1 FROM sbc_v AS z WHERE content <> 'zz' WITH CHECK OPTION
+
+query
+UPDATE sbc_w SET label = 'two' WHERE n = 2 AND big RETURNING *
+----
+label:text | n:int4 | big:bool
+two | 2 | t
+
+statement error 44000 new row violates check option for view "sbc_w"
+UPDATE sbc_w SET label = 'zz' WHERE big
+
+statement ok
+CREATE FUNCTION sbc_set(content text, id int) RETURNS SETOF sbc_w LANGUAGE sql AS 'UPDATE sbc_w SET label = content WHERE n = id RETURNING *'
+
+query
+SELECT * FROM sbc_set('three', 2)
+----
+label:text | n:int4 | big:bool
+three | 2 | t
+
+statement ok
+CREATE FUNCTION sbc_put(id int, body text) RETURNS sbc_w LANGUAGE sql AS 'INSERT INTO sbc_w (n, label) VALUES (id, body) ON CONFLICT (n) DO UPDATE SET label = excluded.label || body || sbc_w.label RETURNING *'
+
+query
+SELECT * FROM sbc_put(2, 'x')
+----
+label:text | n:int4 | big:bool
+xxthree | 2 | t
+
+# On the tables below an inheritance parent, whose columns are in another order.
+
+statement ok
+CREATE TABLE sbc_parent (a int, b text, h int)
+
+statement ok
+CREATE TABLE sbc_child (x text, h int, b text, a int)
+
+statement ok
+ALTER TABLE sbc_child INHERIT sbc_parent
+
+statement ok
+INSERT INTO sbc_parent VALUES (1, 'p', 10)
+
+statement ok
+INSERT INTO sbc_child VALUES ('x', 20, 'c', 2)
+
+statement ok
+CREATE VIEW sbc_swap AS SELECT b AS a, a AS b, h * 2 AS h2 FROM sbc_parent
+
+statement ok
+CREATE PROCEDURE sbc_swap_set(h int, x text) LANGUAGE sql AS 'UPDATE sbc_swap SET a = x WHERE h2 = h'
+
+statement ok
+CALL sbc_swap_set(40, 'set')
+
+query
+UPDATE sbc_swap SET a = a || '!' WHERE b > 0 RETURNING *
+----
+a:text | b:int4 | h2:int4
+p! | 1 | 20
+set! | 2 | 40
+
+# The fields of an argument of a row type.
+
+statement ok
+CREATE TABLE sbc_users (id int, name text)
+
+statement ok
+CREATE FUNCTION sbc_same(u sbc_users) RETURNS sbc_users LANGUAGE sql AS 'SELECT u.*'
+
+statement ok
+CREATE FUNCTION sbc_same_named(u sbc_users) RETURNS sbc_users LANGUAGE sql AS 'SELECT sbc_same_named.u.*'
+
+query
+SELECT sbc_same(ROW(1, 'x')), (sbc_same_named(ROW(2, 'y'))).name
+----
+sbc_same:sbc_users | name:text
+(1,x) | y
+
+statement ok
+CREATE FUNCTION sbc_json(u sbc_users) RETURNS jsonb LANGUAGE sql AS 'SELECT to_jsonb(u.*) || to_jsonb(sbc_json.u.*)'
+
+query
+SELECT sbc_json(ROW(1, 'x'))
+----
+sbc_json:jsonb
+{"id": 1, "name": "x"}
+
+statement ok
+CREATE PROCEDURE sbc_add(u sbc_users) LANGUAGE sql AS 'INSERT INTO sbc_users SELECT u.*'
+
+statement ok
+CALL sbc_add(ROW(1, 'x'))
+
+statement ok
+CREATE PROCEDURE sbc_add_values(u sbc_users) LANGUAGE sql AS 'INSERT INTO sbc_users (id, name) VALUES ((u).*), (3, ''z'')'
+
+statement ok
+CALL sbc_add_values(ROW(2, 'y'))
+
+statement ok
+CREATE FUNCTION sbc_given(u sbc_users) RETURNS SETOF sbc_users LANGUAGE sql AS 'UPDATE sbc_users SET name = ''w'' WHERE id = (u).id RETURNING u.*'
+
+query
+SELECT * FROM sbc_given(ROW(1, 'x'))
+----
+id:int4 | name:text
+1 | x
+
+query
+SELECT * FROM sbc_users ORDER BY id
+----
+id:int4 | name:text
+1 | w
+2 | y
+3 | z
+
+# A FROM item goes before the argument, unless the function's name qualifies that.
+
+statement ok
+CREATE FUNCTION sbc_from(u sbc_users) RETURNS SETOF sbc_users LANGUAGE sql AS 'SELECT u.* FROM sbc_users u WHERE u.id = sbc_from.u.id'
+
+query
+SELECT * FROM sbc_from(ROW(1, 'x'))
+----
+id:int4 | name:text
+1 | w
+
+statement ok
+CREATE FUNCTION sbc_not_from(u sbc_users) RETURNS SETOF sbc_users LANGUAGE sql AS 'SELECT sbc_not_from.u.* FROM sbc_users u WHERE u.id = 1'
+
+query
+SELECT * FROM sbc_not_from(ROW(1, 'x'))
+----
+id:int4 | name:text
+1 | x
+
+statement error 42809 type integer is not composite
+CREATE FUNCTION sbc_bad(i int) RETURNS int LANGUAGE sql AS 'SELECT i.*'
+
+statement error 42P01 missing FROM-clause entry for table "nope"
+CREATE FUNCTION sbc_bad(u sbc_users) RETURNS sbc_users LANGUAGE sql AS 'SELECT nope.*'
+
+statement ok
+CREATE FUNCTION sbc_atomic(u sbc_users) RETURNS sbc_users LANGUAGE sql BEGIN ATOMIC SELECT u.*; END
+
+statement ok
+CREATE FUNCTION sbc_return(u sbc_users) RETURNS jsonb LANGUAGE sql RETURN to_jsonb(u.*)
+
+query
+SELECT sbc_atomic(ROW(1, 'x')), pg_get_function_sqlbody('sbc_atomic'::regproc)
+----
+sbc_atomic:sbc_users | pg_get_function_sqlbody:text
+(1,x) | BEGIN ATOMIC\n SELECT (u).id AS id,\n     (u).name AS name;\nEND
+
+query
+SELECT sbc_return(ROW(1, 'x')), pg_get_function_sqlbody('sbc_return'::regproc)
+----
+sbc_return:jsonb | pg_get_function_sqlbody:text
+{"id": 1, "name": "x"} | RETURN to_jsonb(u)
+
+# `(expr).*` in a row.
+
+query
+VALUES ((ROW(1, 'x')::sbc_users).*, 5), (2, 'y', 6)
+----
+column1:int4 | column2:text | column3:int4
+1 | x | 5
+2 | y | 6
+
+query
+SELECT ROW((u).*, 1) FROM (SELECT ROW(1, 'x')::sbc_users AS u) s
+----
+row:record
+(1,x,1)

@@ -458,6 +458,11 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// RETURNING items for a child. A view's `*` stands for its columns on every table.
+    fn returning(&self, items: &[ir::SelectItem], alias: &str) -> Vec<ir::SelectItem> {
+        if self.view_columns.is_some() { items.to_vec() } else { returning_for(items, &self.root, alias) }
+    }
+
     /// The parent's column a target column names.
     fn base_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         match &self.view_columns {
@@ -562,7 +567,7 @@ pub(crate) fn exec_update(
         for t in targets(txn, root) {
             let mut tu = u.clone();
             tu.alias = Some(alias.clone());
-            tu.returning = returning_for(&u.returning, root, &alias);
+            tu.returning = target.returning(&u.returning, &alias);
             root_defaults(&mut tu.assignments, root, &t, &|c| target.base_column(c));
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
@@ -601,7 +606,7 @@ pub(crate) fn exec_delete(
         for t in targets(txn, root) {
             let mut td = d.clone();
             td.alias = Some(alias.clone());
-            td.returning = returning_for(&d.returning, root, &alias);
+            td.returning = target.returning(&d.returning, &alias);
             // The rows of every table below the parent take the parent's policies.
             results.push(binder.with_policy_root(root, || {
                 routed(state, t.oid, || {

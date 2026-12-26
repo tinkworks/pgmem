@@ -5,7 +5,7 @@ use super::{Binder, Clause, Ctx, Level, agg_misuse, resolve_cast_type, resolve_t
 use crate::cast::{CoercionContext, cast_context, cast_value, cast_value_ctx};
 use crate::collation::{self, Linguistic};
 use crate::funcs::{self, EQ, common_type, comparison, resolve_binary, resolve_function, resolve_unary};
-use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, SortKey, SubqueryKind, WinCall, WinKind};
+use crate::plan::{AggCall, AggKind, Expr, Frame, FrameBound, FrameUnits, OutCol, SortKey, SubqueryKind, WinCall, WinKind};
 use pgmem_ir as ir;
 use pgmem_types::usertype::RECORD_OID;
 use pgmem_types::{ErrorRef, Numeric, RegKind, SqlError, SqlResult, Type, Value, code, text};
@@ -740,6 +740,7 @@ impl Binder<'_> {
             }
             ir::Expr::Subscript { .. } => self.bind_subscripts(e, ctx),
             ir::Expr::Row(items) => {
+                let items = self.expand_items(items, ctx)?;
                 let bound = items.iter().map(|i| self.bind_expr(i, ctx)).collect::<SqlResult<Vec<_>>>()?;
                 let (fields, types): (Vec<Expr>, Vec<Type>) = bound.into_iter().unzip();
                 Ok((Expr::Row { fields, types, type_oid: RECORD_OID, whole: None }, Type::Record))
@@ -797,21 +798,94 @@ impl Binder<'_> {
     /// The column `parts` names, or the argument when there is no such column (an ambiguous one
     /// is still an error).
     fn bind_column_or_argument(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
+        if let [function, relation, _] = parts
+            && self.names_argument(function, relation)
+            && let Some(argument) = self.bind_argument(parts)
+        {
+            return Ok(argument);
+        }
         self.bind_column(parts, ctx).or_else(|e| match e.code {
             code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE => self.bind_argument(parts).ok_or(e),
             _ => Err(e),
         })
     }
 
+    /// Whether `function.name` is an argument of the SQL function being bound, and no relation.
+    fn names_argument(&self, function: &str, name: &str) -> bool {
+        let known = |a: &super::BodyArguments| a.function == function && a.names.iter().any(|n| n.as_deref() == Some(name));
+        let relation = || ir::ObjectName(vec![function.to_owned(), name.to_owned()]);
+        self.arguments.as_deref().is_some_and(known) && !matches!(self.catalog.find_relation(&relation()), Ok(Some(_)))
+    }
+
+    /// The fields `q.*` stands for when `q` is an argument of the SQL function being bound and no
+    /// FROM item of `scope`.
+    pub(super) fn argument_fields(&self, q: &ir::ObjectName, scope: &super::Scope) -> Option<SqlResult<Vec<(Expr, String, Type)>>> {
+        let named = matches!(q.0.as_slice(), [function, name] if self.names_argument(function, name));
+        if !named && scope.has_qualifier(q.base()) {
+            return None;
+        }
+        let (e, t) = self.bind_argument(&q.0)?;
+        Some(expand_fields(e, &t))
+    }
+
+    /// The columns `q.*` stands for in a select list or RETURNING over `scope`.
+    pub(super) fn bind_qualified_star(&self, q: &ir::ObjectName, scope: &super::Scope) -> SqlResult<Vec<(Expr, OutCol)>> {
+        if let Some(fields) = self.argument_fields(q, scope) {
+            return Ok(fields?.into_iter().map(|(e, name, ty)| (e, OutCol::new(name, ty))).collect());
+        }
+        let qual = q.base();
+        if !scope.has_qualifier(qual) {
+            return Err(SqlError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{qual}\""))
+                .about(ErrorRef::Column(format!("{q}.*"))));
+        }
+        let column = |i| {
+            let c: &super::ScopeCol = &scope.cols[i];
+            self.note_read(c);
+            let out = OutCol {
+                name: c.name.clone(),
+                ty: c.ty.clone(),
+                table_oid: c.table_oid,
+                attnum: c.attnum,
+                typmod: c.typmod,
+                collation: c.collation,
+            };
+            Ok((self.column_expr(scope, i, 0)?, out))
+        };
+        scope.qualified_star(qual).into_iter().map(column).collect()
+    }
+
+    /// The rows of `VALUES` with each `(expr).*` written out ([`Self::expand_items`]), if any has one.
+    pub(crate) fn expand_rows(&self, rows: &[Vec<ir::Expr>], ctx: &Ctx) -> SqlResult<Option<Vec<Vec<ir::Expr>>>> {
+        if !rows.iter().flatten().any(|e| field_star(e).is_some()) {
+            return Ok(None);
+        }
+        rows.iter().map(|r| Ok(self.expand_items(r, ctx)?.into_owned())).collect::<SqlResult<_>>().map(Some)
+    }
+
+    /// `items`, the elements of a `ROW` or of a list of `VALUES`, with each `(expr).*` written out as
+    /// the fields of that value.
+    fn expand_items<'e>(&self, items: &'e [ir::Expr], ctx: &Ctx) -> SqlResult<std::borrow::Cow<'e, [ir::Expr]>> {
+        if !items.iter().any(|e| field_star(e).is_some()) {
+            return Ok(items.into());
+        }
+        let mut out = Vec::new();
+        for item in items {
+            let Some(whole) = field_star(item) else {
+                out.push(item.clone());
+                continue;
+            };
+            let (e, t) = self.bind_expr(whole, ctx)?;
+            let field = |(_, field, _)| ir::Expr::FieldAccess { expr: Box::new(whole.clone()), field };
+            out.extend(expand_fields(e, &t)?.into_iter().map(field));
+        }
+        Ok(out.into())
+    }
+
     /// The argument of the SQL function being bound that `parts` names when it is no column
     /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either; `arg.*` is the
     /// whole argument.
     pub(super) fn bind_argument(&self, parts: &[String]) -> Option<Bound> {
-        let named = match parts {
-            [named @ .., star] if star == "*" => named,
-            _ => parts,
-        };
-        let (i, field) = self.arguments.as_deref()?.find(named)?;
+        let (i, field) = self.arguments.as_deref()?.find(parts)?;
         self.note_param(i);
         let ty = self.param_type(i);
         match field {
@@ -878,6 +952,11 @@ impl Binder<'_> {
                 let t = scope.cols[i].ty.clone();
                 self.note_read(&scope.cols[i]);
                 ctx.note_outer_reference(depth);
+                if let Some(c) = &scope.cols[i].view_column {
+                    let (e, collation) = self.bind_view_column(c, &t, depth)?;
+                    self.collation.set(Collation::of_column(collation, &t));
+                    return Ok((e, t));
+                }
                 let e = self.column_expr(scope, i, depth)?;
                 self.note_column_collation(&scope.cols[i]);
                 return Ok((e, t));
@@ -925,6 +1004,9 @@ impl Binder<'_> {
         let col = &scope.cols[i];
         if col.simplified {
             self.read_simplified.set(true);
+        }
+        if let Some(c) = &col.view_column {
+            return Ok(self.bind_view_column(c, &col.ty, depth)?.0);
         }
         let Some(g) = &col.generated else {
             return Ok(if depth == 0 { Expr::Col(i) } else { Expr::Outer { depth, idx: i } });
@@ -2473,6 +2555,14 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
     }
 }
 
+/// The value whose fields the item `(expr).*` of a `ROW` or `VALUES` list stands for.
+fn field_star(item: &ir::Expr) -> Option<&ir::Expr> {
+    match item {
+        ir::Expr::Function(f) if f.name.base() == pgmem_parse::FIELD_STAR_MARKER => f.args.first(),
+        _ => None,
+    }
+}
+
 /// `(expr).*`: one (expression, name, type) per field of a composite expression.
 pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
     let names: Vec<String> = match t {
@@ -2485,7 +2575,7 @@ pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> 
             },
         },
         Type::Domain(_) => return expand_fields(e, &t.base()),
-        other => return Err(SqlError::syntax(format!("type {} is not composite", other.name()))),
+        other => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("type {} is not composite", other.name()))),
     };
     names
         .into_iter()
