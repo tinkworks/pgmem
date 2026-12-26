@@ -313,8 +313,13 @@ where Postgres commits both.
   (#425 makes these locks equal).
   Postgres also removes useless outer joins and self-joins on unique keys
   before it expands partitions, and folds immutable functions other than integer `+`, `-`,
-  `*` and casts; pgmem locks every partition there, and for expression keys, other key types
-  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  `*` and casts; pgmem locks every partition there, and for other key types (`bool`, `float8`,
+  `char(n)`, timestamps) and no WHERE. An expression key is pruned like a column where the
+  conditions have the expression as the key does (`partition_prune::Keys`), unless a function or
+  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  turn into others, so such a level is not pruned (`same_on_every_path`). PostgreSQL also sees
+  through a cast it does not need (`lower(s::text)`) and carries a constant from one table's
+  expression to another's (`a.x + 1 = b.y`), where pgmem locks every partition. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
@@ -333,8 +338,10 @@ where Postgres commits both.
   writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP
   COLLATION`), that lock comes too late to start over: if it had to wait for new rows, COMMIT fails
   with `40001`, as for every rewrite of a table whose rows changed since it read them
-  (`Txn::rewrite`). Triggers created, enabled or disabled on a partitioned table lock only that table, and
-  can miss a wait Postgres has (#414). Parse and Describe take no locks and never wait.
+  (`Txn::rewrite`). A row trigger created, dropped, enabled or disabled on a partitioned table
+  has clones on the partitions, which are locked at the same level; `ALTER TRIGGER ... RENAME` locks
+  them for every trigger. `{ENABLE | DISABLE} TRIGGER ALL` counts the triggers PostgreSQL has for
+  foreign keys and deferrable constraints. Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
   if it is in a cycle that stays after the queue is rearranged (below). A session waits for the
