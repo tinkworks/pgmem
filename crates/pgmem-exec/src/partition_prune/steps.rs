@@ -702,13 +702,13 @@ impl Fold<'_> {
         if timestamps && key == Type::Date { items.iter().map(|e| self.as_timestamp(e)).collect() } else { Ok(operands) }
     }
 
-    /// Whether an array of `items` and type `ty` is no constant to the planner: an element is a
-    /// stable cast, or a date or timestamp is made a
+    /// Whether an array of `items` and type `ty` is no constant to the planner: an element is not
+    /// one (`localtimestamp`, a column, a stable cast), or a date or timestamp is made a
     /// timestamptz. None of its elements prunes then, NULL ones and those under ALL included.
     fn not_constant<'e>(&self, items: impl Iterator<Item = &'e Expr>, ty: Option<&Type>) -> SqlResult<bool> {
         for e in items {
             let varies = match self.scalar(e)? {
-                None => matches!(e, Expr::Cast { expr, ty } if self.stable_cast(expr, ty)),
+                None => !self.calls_immutable(e)?,
                 Some(Value::Date(_) | Value::Timestamp(_)) => ty == Some(&Type::Timestamptz),
                 Some(_) => false,
             };
@@ -717,6 +717,22 @@ impl Fold<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `e` calls a user's immutable function with constants. The planner folds that and
+    /// [`Fold::scalar`] does not.
+    fn calls_immutable(&self, e: &Expr) -> SqlResult<bool> {
+        let Expr::Function(f) = e else { return Ok(false) };
+        let mut named = self.catalog.functions().filter(|u| u.name == f.name.base()).peekable();
+        if named.peek().is_none() || named.any(|u| u.volatility != 'i') {
+            return Ok(false);
+        }
+        for a in &f.args {
+            if self.scalar(a)?.is_none() && !self.calls_immutable(a)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// An element of a list or an array of timestamps, for a date key. A date stays one: it

@@ -2000,7 +2000,17 @@ const TIME_KEYS: &str = "SET timezone = 'UTC'; \
     CREATE TABLE dm (k date, v int) PARTITION BY RANGE (k, v); \
     CREATE TABLE dm1 PARTITION OF dm FOR VALUES FROM ('2023-12-01', 0) TO ('2024-01-01', 0); \
     CREATE TABLE dm2 PARTITION OF dm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-02-01', 0); \
-    INSERT INTO dm VALUES ('2023-12-31', 1), ('2024-01-01', 2)";
+    INSERT INTO dm VALUES ('2023-12-31', 1), ('2024-01-01', 2); \
+    CREATE TABLE tm (k timestamp, v int) PARTITION BY RANGE (k, v); \
+    CREATE TABLE tm1 PARTITION OF tm FOR VALUES FROM ('2024-01-01', 0) TO ('2024-02-01', 0); \
+    CREATE TABLE tm2 PARTITION OF tm FOR VALUES FROM ('2024-02-01', 0) TO ('2024-03-01', 0); \
+    INSERT INTO tm VALUES ('2024-01-01', 1), ('2024-02-01', 2); \
+    CREATE TABLE ts (k timestamp, v int) PARTITION BY LIST (k); \
+    CREATE TABLE ts1 PARTITION OF ts FOR VALUES IN ('2024-01-01'); \
+    CREATE TABLE ts2 PARTITION OF ts FOR VALUES IN ('2024-01-01 13:00'); \
+    INSERT INTO ts VALUES ('2024-01-01', 1), ('2024-01-01 13:00', 2); \
+    CREATE FUNCTION same_i(date) RETURNS date IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'; \
+    CREATE FUNCTION same_s(date) RETURNS date STABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'";
 
 /// A table of [`TIME_KEYS`], a condition, the types declared for its `$1` when it has one
 /// (bound to NULL; empty: inferred), the `v` of the matching rows and the partitions PostgreSQL locks.
@@ -2071,6 +2081,22 @@ const TYPED_NULLS: &[TypedNull] = &[
     ("dl", "k NOT IN (NULL, '2024-01-01'::text::timestamp)", None, &[], &["dl1", "dl2"]),
     ("tz", "k < ALL (ARRAY[NULL, timestamp '2024-01-01', NULL::timestamptz])", None, &[], &["tz1", "tz2"]),
     ("tl", "k NOT IN (NULL, timestamp '2024-01-01')", None, &[], &["tl1", "tl2"]),
+    // Nor with a function that is not immutable, or a column.
+    ("tm", "k < ALL (ARRAY[timestamp '2024-01-15', localtimestamp])", None, &[1], &["tm1", "tm2"]),
+    ("tm", "k < ALL (ARRAY[timestamp '2024-01-15', k + interval '1 day'])", None, &[1], &["tm1", "tm2"]),
+    ("tr", "k < ALL (ARRAY[NULL::timestamp, localtimestamp])", None, &[], &["tr1", "tr2"]),
+    ("tr", "k < ALL (ARRAY[NULL::timestamp, k])", None, &[], &["tr1", "tr2"]),
+    ("ts", "k NOT IN (NULL::timestamp, localtimestamp)", None, &[], &["ts1", "ts2"]),
+    ("ts", "k NOT IN (timestamp '2024-01-01', localtimestamp)", None, &[2], &["ts1", "ts2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', current_date])", None, &[1], &["dm1", "dm2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_s('2024-01-15')])", None, &[1], &["dm1", "dm2"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_i(current_date)])", None, &[1], &["dm1", "dm2"]),
+    // The planner folds an immutable one of constants, also a user's.
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', date '2024-01-14' + 1])", None, &[1], &["dm1"]),
+    ("dm", "k < ALL (ARRAY[date '2024-01-01', same_i('2024-01-15')])", None, &[1], &["dm1"]),
+    ("ts", "k NOT IN (timestamp '2024-01-01', timestamp '2024-01-01' + interval '13 hours')", None, &[], &[]),
+    // An element of a list with a column is compared by itself: the other one still prunes.
+    ("ts", "k NOT IN (NULL::timestamp, k + interval '1 day')", None, &[], &[]),
     // That `=` is in no hash operator family.
     ("dh", "k IN ('2023-12-31', $1)", Some(&[PgType::TIMESTAMP]), &[1], &["dh1", "dh2"]),
     ("dh", "k = ANY (ARRAY['2023-12-31', NULL::timestamp])", None, &[1], &["dh1", "dh2"]),
