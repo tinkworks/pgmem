@@ -25,6 +25,7 @@ mod joins;
 mod multi;
 mod steps;
 
+use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{SqlResult, Type, Value};
@@ -185,11 +186,12 @@ fn level_reached(
         }
     }
     let fold = steps::Fold { catalog, params };
+    let order = KeyOrder::of(&crate::bind::Binder::new(catalog, &[]), parent, key)?;
     let reached = match (key.strategy, cols.as_slice()) {
         (pgmem_catalog::PartitionStrategy::List | pgmem_catalog::PartitionStrategy::Range, [col]) => {
-            steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params).map(|l| l.reached(selection, parts.len()))
+            steps::Level::new(fold, qualifier, key.strategy, col, &bounds, order).map(|l| l.reached(selection, parts.len()))
         }
-        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds).map(|m| m.reached(selection, parts.len())),
+        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds, order).map(|m| m.reached(selection, parts.len())),
     };
     reached.transpose()
 }
@@ -284,6 +286,7 @@ fn descend(
     let refute = |e: &Expr, neg: bool| refutes(catalog, ancestors, qualifier, e, neg, params);
     let refute: Option<steps::Refute> = if ancestors.is_empty() { None } else { Some(&refute) };
     let fold = steps::Fold { catalog, params };
+    let order = KeyOrder::of(&crate::bind::Binder::new(catalog, &[]), parent, key)?;
     let reached = match (key.strategy, cols.as_slice()) {
         _ if let Some(refute) = refute
             && bounds.contains(&&pgmem_catalog::PartitionBound::Default)
@@ -292,10 +295,10 @@ fn descend(
             Some(Ok(Vec::new()))
         }
         (pgmem_catalog::PartitionStrategy::List | pgmem_catalog::PartitionStrategy::Range, [col]) => {
-            steps::Level::new(catalog, qualifier, key.strategy, col, &bounds, params)
+            steps::Level::new(fold, qualifier, key.strategy, col, &bounds, order)
                 .map(|l| l.with_refute(refute).reached(selection, parts.len()))
         }
-        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds).map(|m| m.reached(selection, parts.len())),
+        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds, order).map(|m| m.reached(selection, parts.len())),
     };
     let reached = match reached {
         Some(r) => r?,

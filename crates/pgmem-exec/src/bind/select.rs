@@ -1,9 +1,11 @@
 //! Query binding: WITH, SELECT, VALUES, set operations, FROM, ORDER BY, LIMIT.
 
+use super::collate::Collation;
 use super::expr::{common_of, contains_agg, contains_window, output_name};
 use super::{Binder, Clause, CteBinding, Ctx, Level, Scope, ScopeCol, collate};
 use crate::cast::CoercionContext;
 use crate::catalog_views::FromRelation;
+use crate::collation::{self, Linguistic};
 use crate::plan::{AggCall, CtePlan, Expr, JoinKind, OutCol, Rel, SetOpKind, SortKey, WinCall};
 use pgmem_catalog::Relation;
 use pgmem_ir as ir;
@@ -232,13 +234,17 @@ impl Binder<'_> {
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
     fn order_by_outputs(&self, b: BoundQuery, order_by: &[ir::OrderByExpr], set_op: bool, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let scope = Scope::from_cols(b.columns.iter().map(|c| ScopeCol::new(None, c.name.clone(), c.ty.clone())).collect());
+        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(None, c.name.clone(), c.ty.clone()) };
+        let scope = Scope::from_cols(b.columns.iter().map(column).collect());
         let level = Level::sharing(scope, ctx.current());
         let octx = ctx.nested_same_level(&level).with_clause(Clause::OrderBy);
         let mut keys = Vec::new();
         for o in order_by {
             let expr = match ordinal(&o.expr) {
-                Some(n) if n >= 1 && n <= b.columns.len() => Expr::Col(n - 1),
+                Some(n) if n >= 1 && n <= b.columns.len() => {
+                    let c = &b.columns[n - 1];
+                    collation::keyed(Expr::Col(n - 1), Linguistic::of(collate::of_out_col(c), &c.ty))
+                }
                 Some(n) => {
                     return Err(super::at_expr_in_clause(
                         SqlError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")),
@@ -251,7 +257,7 @@ impl Binder<'_> {
                         .with_detail("Only result column names can be used, not expressions or functions.")
                         .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause."));
                 }
-                None => self.bind_expr(&o.expr, &octx)?.0,
+                None => self.bind_sort_expr(&o.expr, &octx)?,
             };
             keys.push(SortKey { expr, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
         }
@@ -317,11 +323,14 @@ impl Binder<'_> {
                 Some(n) if n >= 1 && n <= exprs.len() => Some(n - 1),
                 _ => bare_name(i).and_then(|n| columns.iter().position(|c| c.name == n)),
             };
-            let expr = match output {
-                Some(p) => exprs[p].clone(),
-                None => self.bind_expr(i, octx)?.0,
+            let (expr, collation) = match output {
+                Some(p) => (exprs[p].clone(), collate::of_out_col(&columns[p])),
+                None => {
+                    let ((e, _), collation) = self.bind_with_collation(i, octx)?;
+                    (e, collation)
+                }
             };
-            on.push(OnKey { expr, output });
+            on.push(OnKey { expr, collation, output });
         }
         Ok(Some(on))
     }
@@ -379,6 +388,8 @@ impl Binder<'_> {
         let list_ctx = sctx.with_clause(Clause::SelectList);
         let mut exprs = Vec::new();
         let mut columns: Vec<OutCol> = Vec::new();
+        // The collations of `exprs`, which tell a `COLLATE` clause from a column's own.
+        let mut list_collations: Vec<Collation> = Vec::new();
         for item in &s.projection {
             match item {
                 ir::SelectItem::Wildcard => {
@@ -450,8 +461,10 @@ impl Binder<'_> {
                     }
                     exprs.push(e);
                     columns.push(col);
+                    list_collations.push(collation);
                 }
             }
+            list_collations.extend(columns.iter().skip(list_collations.len()).map(collate::of_out_col));
         }
         // What else tells two copies of a subquery apart: its range table and output names.
         for c in &level.scope.cols {
@@ -486,17 +499,21 @@ impl Binder<'_> {
                         ));
                     }
                     Some(matches) if !matches.is_empty() => OrderTarget::Output(matches[0]),
-                    _ => OrderTarget::Expr(self.bind_expr(&o.expr, &octx)?.0),
+                    _ => {
+                        let ((e, t), collation) = self.bind_with_collation(&o.expr, &octx)?;
+                        OrderTarget::Expr(e, t, collation)
+                    }
                 },
             };
-            let (expr, output) = match e {
-                OrderTarget::Output(i) => (exprs[i].clone(), Some(i)),
-                OrderTarget::Expr(e) => (e, None),
+            let (expr, ty, collation, output) = match e {
+                OrderTarget::Output(i) => (exprs[i].clone(), columns[i].ty.clone(), collate::of_out_col(&columns[i]), Some(i)),
+                OrderTarget::Expr(e, t, collation) => (e, t, collation, None),
             };
-            order_keys.push(OrderKey { expr, output, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc), written: &o.expr });
+            let nulls_first = o.nulls_first.unwrap_or(o.desc);
+            order_keys.push(OrderKey { expr, ty, collation, output, desc: o.desc, nulls_first, written: &o.expr });
         }
         let mut distinct_on = self.bind_distinct_on(&s.distinct, &exprs, &columns, &octx)?;
-        share_repeats(&exprs, &mut order_keys, distinct_on.as_deref_mut());
+        share_repeats(&exprs, &list_collations, &mut order_keys, distinct_on.as_deref_mut());
 
         // Aggregation.
         let mut all_aggs: Vec<AggCall> = Vec::new();
@@ -577,6 +594,7 @@ impl Binder<'_> {
                     rel,
                     exprs,
                     columns,
+                    list_collations,
                     order_keys,
                     distinct_rw,
                     &s.distinct,
@@ -588,7 +606,7 @@ impl Binder<'_> {
         }
         let width = level.scope.width();
         let targets = lock_junk.len() / 2;
-        Ok((self.finish_select(rel, exprs, columns, order_keys, distinct_on, &s.distinct, width, lock_junk)?, targets))
+        Ok((self.finish_select(rel, exprs, columns, list_collations, order_keys, distinct_on, &s.distinct, width, lock_junk)?, targets))
     }
 
     /// Window functions, projection, ORDER BY, DISTINCT and junk-column removal.
@@ -598,6 +616,7 @@ impl Binder<'_> {
         mut rel: Rel,
         mut exprs: Vec<Expr>,
         columns: Vec<OutCol>,
+        mut collations: Vec<Collation>,
         mut order_keys: Vec<OrderKey>,
         mut distinct_on: Option<Vec<OnKey>>,
         distinct: &ir::Distinct,
@@ -665,10 +684,16 @@ impl Binder<'_> {
         }
         let visible = exprs.len();
         let is_distinct = !matches!(distinct, ir::Distinct::All);
+        // The projected column that is a sort or DISTINCT ON key which names none.
+        let find = |exprs: &[Expr], collations: &[Collation], e: &Expr, c: Collation| {
+            exprs.iter().zip(collations).position(|(x, xc)| same_expr((x, *xc), (e, c)))
+        };
         // Sort keys refer to projected columns; expressions not in the list become junk.
         let mut keys = Vec::new();
-        for OrderKey { expr: e, output, desc, nulls_first, written } in order_keys {
-            let pos = match output.or_else(|| exprs.iter().position(|x| *x == e)) {
+        let mut order_collations = Vec::new();
+        for OrderKey { expr: e, ty, collation, output, desc, nulls_first, written } in order_keys {
+            order_collations.push(Linguistic::of(collation, &ty));
+            let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                 Some(p) => p,
                 None => {
                     if is_distinct && distinct_on.is_none() {
@@ -679,6 +704,7 @@ impl Binder<'_> {
                         return Err(super::at_expr_in_clause(e, "ORDER BY", written));
                     }
                     exprs.push(e);
+                    collations.push(collation);
                     exprs.len() - 1
                 }
             };
@@ -687,11 +713,12 @@ impl Binder<'_> {
         let distinct_cols = distinct_on.map(|items| {
             items
                 .into_iter()
-                .map(|OnKey { expr: e, output }| {
-                    let pos = match output.or_else(|| exprs.iter().position(|x| *x == e)) {
+                .map(|OnKey { expr: e, collation, output }| {
+                    let pos = match output.or_else(|| find(&exprs, &collations, &e, collation)) {
                         Some(p) => p,
                         None => {
                             exprs.push(e);
+                            collations.push(collation);
                             exprs.len() - 1
                         }
                     };
@@ -711,6 +738,11 @@ impl Binder<'_> {
             })
             .collect();
         rel = Rel::Project { input: Box::new(rel), exprs: exprs.clone() };
+        for (k, order) in keys.iter_mut().zip(order_collations) {
+            if let Some(order) = order {
+                k.expr = order.wrap(k.expr.clone());
+            }
+        }
         if !keys.is_empty() {
             rel = Rel::Sort { input: Box::new(rel), keys };
         }
@@ -1418,14 +1450,23 @@ impl Binder<'_> {
     }
 }
 
+/// Whether two bound expressions with their collations are the same expression: `a` and
+/// `a COLLATE "x"` are bound alike.
+fn same_expr((a, a_collation): (&Expr, Collation), (b, b_collation): (&Expr, Collation)) -> bool {
+    let explicit = |c| if let Collation::Explicit(oid) = c { Some(oid) } else { None };
+    explicit(a_collation) == explicit(b_collation) && a == b
+}
+
 enum OrderTarget {
     Output(usize),
-    Expr(Expr),
+    Expr(Expr, Type, Collation),
 }
 
 /// An ORDER BY item of a SELECT, bound.
 struct OrderKey<'q> {
     expr: Expr,
+    ty: Type,
+    collation: Collation,
     /// The output column it names, by name or number. (An equal expression earlier in the
     /// select list is another column: `SELECT random(), random() ORDER BY 2`.)
     output: Option<usize>,
@@ -1443,6 +1484,7 @@ impl OrderKey<'_> {
 /// A DISTINCT ON item, bound.
 struct OnKey {
     expr: Expr,
+    collation: Collation,
     /// The output column it names, as in [`OrderKey`].
     output: Option<usize>,
 }
@@ -1478,16 +1520,17 @@ fn check_distinct_on(keys: &[SortKey], on: &[Expr], distinct: &ir::Distinct) -> 
 /// Makes an `ORDER BY` or `DISTINCT ON` expression that repeats a select-list one, or each
 /// other, that very expression: Postgres computes them once, volatile subqueries included.
 /// One that names no output column is the first equal one.
-fn share_repeats(exprs: &[Expr], order_keys: &mut [OrderKey], distinct_on: Option<&mut [OnKey]>) {
-    let mut known: Vec<Expr> = exprs.to_vec();
-    let order = order_keys.iter_mut().map(|k| (&mut k.expr, &mut k.output));
-    for (e, output) in order.chain(distinct_on.into_iter().flatten().map(|k| (&mut k.expr, &mut k.output))) {
-        match known.iter().position(|x| x == e) {
+fn share_repeats(exprs: &[Expr], collations: &[Collation], order_keys: &mut [OrderKey], distinct_on: Option<&mut [OnKey]>) {
+    let mut known: Vec<(Expr, Collation)> = exprs.iter().cloned().zip(collations.iter().copied()).collect();
+    let order = order_keys.iter_mut().map(|k| (&mut k.expr, k.collation, &mut k.output));
+    let on = distinct_on.into_iter().flatten().map(|k| (&mut k.expr, k.collation, &mut k.output));
+    for (e, collation, output) in order.chain(on) {
+        match known.iter().position(|(x, c)| same_expr((x, *c), (e, collation))) {
             Some(i) => {
-                *e = known[i].clone();
+                *e = known[i].0.clone();
                 *output = output.or((i < exprs.len()).then_some(i));
             }
-            None => known.push(e.clone()),
+            None => known.push((e.clone(), collation)),
         }
     }
 }
