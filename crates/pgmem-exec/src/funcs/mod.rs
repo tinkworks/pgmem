@@ -48,10 +48,11 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons, a few text functions, and the `to_reg*` lookups,
-/// which answer NULL for a name they cannot resolve and read only the catalog and the session,
-/// which a query cannot change while it runs ([`crate::catalog_views::cache`]). (Comparing
-/// records of different shapes does fail; Postgres' planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
+/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
+/// catalog and the session, which a query cannot change while it runs
+/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
+/// planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
     matches!(
         func.name,
@@ -60,6 +61,7 @@ pub fn cannot_fail(func: &Func) -> bool {
             | "<="
             | ">"
             | ">="
+            | "__pgmem_collation_key"
             | "left"
             | "right"
             | "lower"
