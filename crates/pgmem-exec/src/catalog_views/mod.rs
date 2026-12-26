@@ -204,6 +204,20 @@ pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
 }
 
+/// Whether argument `i` of a call of the builtin function `name` with `n` arguments can be a
+/// value of any type as it is (`"any"`, `anyelement`, `anynonarray`).
+pub fn builtin_takes_any(name: &str, n: usize, i: usize) -> bool {
+    const ANY: u32 = 2276;
+    const ANYELEMENT: u32 = 2283;
+    const ANYNONARRAY: u32 = 2776;
+    builtin_procs().iter().filter(|p| p.name == name).any(|p| {
+        // Only `VARIADIC "any"` takes more arguments than are declared.
+        let variadic = p.args.last() == Some(&ANY) && n >= p.args.len();
+        let declared = if variadic { p.args.get(i).or(p.args.last()) } else { p.args.get(i).filter(|_| p.args.len() == n) };
+        declared.is_some_and(|t| matches!(*t, ANY | ANYELEMENT | ANYNONARRAY))
+    })
+}
+
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
 /// Functions missing from the recorded data are not assumed immutable.
 pub fn builtin_function_immutable(name: &str) -> bool {

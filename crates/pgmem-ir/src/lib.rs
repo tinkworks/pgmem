@@ -1055,6 +1055,25 @@ pub struct FunctionCall {
     pub within_group: Vec<OrderByExpr>,
     /// `VARIADIC` on the last argument.
     pub variadic: bool,
+    pub form: CallForm,
+}
+
+/// How a call was written, for printing it back.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CallForm {
+    /// `name(args)`.
+    #[default]
+    Call,
+    /// The syntax SQL has for the function: `TRIM(LEADING 'x' FROM s)`, `SUBSTRING(s FROM 2)`.
+    SqlSyntax,
+}
+
+/// Two calls are the same however they are written (PostgreSQL's `equal` skips `CoercionForm`):
+/// `GROUP BY substring(s, 1, 2)` covers `SUBSTRING(s FROM 1 FOR 2)`.
+impl PartialEq for CallForm {
+    fn eq(&self, _: &CallForm) -> bool {
+        true
+    }
 }
 
 impl FunctionCall {
@@ -1069,6 +1088,7 @@ impl FunctionCall {
             over: None,
             within_group: Vec::new(),
             variadic: false,
+            form: CallForm::Call,
         }
     }
 }

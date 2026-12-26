@@ -1,0 +1,477 @@
+# Deparsed expressions (#413): domains, row comparisons and casts, SQL call syntax, constants, the pretty flag of pg_get_expr.
+
+statement ok
+CREATE SCHEMA ed2
+
+statement ok
+CREATE FUNCTION ed2.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select $1'
+
+statement ok
+CREATE DOMAIN dtext AS text
+
+statement ok
+CREATE DOMAIN dint AS int
+
+statement ok
+CREATE DOMAIN dvc AS varchar(5)
+
+statement ok
+CREATE DOMAIN dnested AS dint
+
+statement ok
+CREATE DOMAIN darr AS int[]
+
+statement ok
+CREATE DOMAIN dbool AS bool
+
+statement ok
+CREATE DOMAIN dnum AS numeric(6,2)
+
+statement ok
+CREATE DOMAIN djs AS jsonb
+
+statement ok
+CREATE DOMAIN dts AS timestamptz
+
+statement ok
+CREATE DOMAIN div AS interval
+
+statement ok
+CREATE DOMAIN dchecked AS dint DEFAULT 5 CHECK (VALUE > 0 AND VALUE < 10)
+
+statement ok
+CREATE TABLE t (a int, b int, s text, vc varchar(9), n numeric, d dtext, e dint, f dvc, g dnested, ar darr, bo dbool, nu dnum, js djs, ts dts, iv div, ea dint[])
+
+statement ok
+CREATE VIEW ed_schema AS SELECT ed2.g(a) AS x, ed2.g(1) + 1 AS y FROM t
+
+query
+SELECT pg_get_viewdef('ed_schema'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ed2.g(a) AS x,\n    (ed2.g(1) + 1) AS y\n   FROM t;
+
+statement ok
+CREATE VIEW ed_minus AS SELECT - (-5) a1, -(-5.5) a2, - (- a) a3, -(-(-7)) a4, - 5 a5, -(-9223372036854775808) a6, -(+5) a7 FROM t
+
+query
+SELECT pg_get_viewdef('ed_minus'::regclass)
+----
+pg_get_viewdef:text
+ SELECT 5 AS a1,\n    5.5 AS a2,\n    (- (- a)) AS a3,\n    '-7'::integer AS a4,\n    '-5'::integer AS a5,\n    '9223372036854775808'::numeric AS a6,\n    (- (+ 5)) AS a7\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_cast AS SELECT ROW(a, b)::text r1, ROW(1, 'x')::text r2, (a, b)::text r3, ROW(a, b)::varchar r4, ROW(a, b)::text || 'x' r5 FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_cast'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (ROW(a, b))::text AS r1,\n    (ROW(1, 'x'))::text AS r2,\n    (ROW(a, b))::text AS r3,\n    (ROW(a, b))::character varying AS r4,\n    ((ROW(a, b))::text || 'x'::text) AS r5\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_eq AS SELECT (a, b) = (1, 2) x, NOT (a, b) = (1, 2) y, (a, b) = (1, 2) AND a = 1 z, ROW(a, s) = ROW(1, 'x') w, (a, b) <> (1, 2) v, ROW(a) = ROW(1) u FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_eq'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((a = 1) AND (b = 2)) AS x,\n    (NOT ((a = 1) AND (b = 2))) AS y,\n    (((a = 1) AND (b = 2)) AND (a = 1)) AS z,\n    ((a = 1) AND (s = 'x'::text)) AS w,\n    ((a <> 1) OR (b <> 2)) AS v,\n    (a = 1) AS u\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_order AS SELECT (a, b) < (1, 2) x, (a, b, s) >= (1, 2, 'x') y, (a, b) > (1.5, 2) z, (a, b) BETWEEN (1, 2) AND (3, 4) w FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_order'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (ROW(a, b) < ROW(1, 2)) AS x,\n    (ROW(a, b, s) >= ROW(1, 2, 'x'::text)) AS y,\n    (ROW((a)::numeric, b) > ROW(1.5, 2)) AS z,\n    ((ROW(a, b) >= ROW(1, 2)) AND (ROW(a, b) <= ROW(3, 4))) AS w\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_in AS SELECT (a, b) IN ((1, 2), (3, 4)) x, (a, b) NOT IN ((1, 2), (3, 4)) y, (a, b) IN ((1, 2)) z, (a, s) IN ((1, 'x'), (b, 'y'), (3, 'z')) w, (e, d) = (1, 'x') v FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_in'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (((a = 1) AND (b = 2)) OR ((a = 3) AND (b = 4))) AS x,\n    (((a <> 1) OR (b <> 2)) AND ((a <> 3) OR (b <> 4))) AS y,\n    ((a = 1) AND (b = 2)) AS z,\n    ((((a = 1) AND (s = 'x'::text)) OR ((a = b) AND (s = 'y'::text))) OR ((a = 3) AND (s = 'z'::text))) AS w,\n    (((e)::integer = 1) AND ((d)::text = 'x'::text)) AS v\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_distinct AS SELECT (a, b) IS DISTINCT FROM (1, 2) x, (a, b) IS NOT DISTINCT FROM (1, 2) y, ROW(a, b) IS NULL z FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_distinct'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((a IS DISTINCT FROM 1) OR (b IS DISTINCT FROM 2)) AS x,\n    (NOT ((a IS DISTINCT FROM 1) OR (b IS DISTINCT FROM 2))) AS y,\n    (ROW(a, b) IS NULL) AS z\n   FROM t;
+
+statement ok
+CREATE VIEW ed_row_sub AS SELECT (a, b) IN (SELECT 1, 2) x, ROW(a, b) IN (SELECT 1, 2) y FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_sub'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((a, b) IN ( SELECT 1,\n            2)) AS x,\n    ((a, b) IN ( SELECT 1,\n            2)) AS y\n   FROM t;
+
+statement ok
+CREATE VIEW ed_call_syntax AS SELECT substring(s, 1, 2) s1, substring(s from 1 for 2) s2, substring(s from 2) s3, substring(s, 2) s4, substring(s for 2) s5, substr(s, 1) s6, overlay(s placing 'x' from 1) s7, overlay(s, 'x', 1) s8, overlay(s placing 'a' from 1 for 2) s9, position('a' in s) s10, extract(year from now()) s11, pg_catalog.position('a', s) s12, pg_catalog.extract('year', now()) s13 FROM t
+
+query
+SELECT pg_get_viewdef('ed_call_syntax'::regclass)
+----
+pg_get_viewdef:text
+ SELECT "substring"(s, 1, 2) AS s1,\n    SUBSTRING(s FROM 1 FOR 2) AS s2,\n    SUBSTRING(s FROM 2) AS s3,\n    "substring"(s, 2) AS s4,\n    SUBSTRING(s FROM 1 FOR 2) AS s5,\n    substr(s, 1) AS s6,\n    OVERLAY(s PLACING 'x'::text FROM 1) AS s7,\n    "overlay"(s, 'x'::text, 1) AS s8,\n    OVERLAY(s PLACING 'a'::text FROM 1 FOR 2) AS s9,\n    POSITION(('a'::text) IN (s)) AS s10,\n    EXTRACT(year FROM now()) AS s11,\n    "position"('a'::text, s) AS s12,\n    "extract"('year'::text, now()) AS s13\n   FROM t;
+
+statement ok
+CREATE VIEW ed_trim_syntax AS SELECT trim(leading 'x' from s) s1, trim(leading from s) s2, trim(trailing from s) s3, trim(trailing 'x' from s) s4, trim(s) s5, trim(both 'x' from s) s6, trim(s, 'x') s7, btrim(s) s8, btrim(s, 'x') s9, ltrim(s) s10, ltrim(s, 'x') s11, rtrim(s) s12, pg_catalog.btrim(s) s13 FROM t
+
+query
+SELECT pg_get_viewdef('ed_trim_syntax'::regclass)
+----
+pg_get_viewdef:text
+ SELECT TRIM(LEADING 'x'::text FROM s) AS s1,\n    TRIM(LEADING FROM s) AS s2,\n    TRIM(TRAILING FROM s) AS s3,\n    TRIM(TRAILING 'x'::text FROM s) AS s4,\n    TRIM(BOTH FROM s) AS s5,\n    TRIM(BOTH 'x'::text FROM s) AS s6,\n    TRIM(BOTH 'x'::text FROM s) AS s7,\n    btrim(s) AS s8,\n    btrim(s, 'x'::text) AS s9,\n    ltrim(s) AS s10,\n    ltrim(s, 'x'::text) AS s11,\n    rtrim(s) AS s12,\n    btrim(s) AS s13\n   FROM t;
+
+statement ok
+CREATE VIEW ed_call_key AS SELECT substring(s from 1 for 2) x, count(*) FROM t GROUP BY substring(s, 1, 2)
+
+query
+SELECT pg_get_viewdef('ed_call_key'::regclass)
+----
+pg_get_viewdef:text
+ SELECT SUBSTRING(s FROM 1 FOR 2) AS x,\n    count(*) AS count\n   FROM t\n  GROUP BY (SUBSTRING(s FROM 1 FOR 2));
+
+statement ok
+CREATE VIEW ed_dom_arith AS SELECT e + 1 a1, 1 + e a2, e + e a3, e * 2.5 a4, - e a5, g + 1 a6, nu + 1 a7, nu * nu a8, e + g a9, d || 'x' a10, f || 'x' a11, s || f a12, d || 1 a13 FROM t
+
+query
+SELECT pg_get_viewdef('ed_dom_arith'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((e)::integer + 1) AS a1,\n    (1 + (e)::integer) AS a2,\n    ((e)::integer + (e)::integer) AS a3,\n    ((e)::numeric * 2.5) AS a4,\n    (- (e)::integer) AS a5,\n    ((g)::integer + 1) AS a6,\n    ((nu)::numeric + (1)::numeric) AS a7,\n    ((nu)::numeric * (nu)::numeric) AS a8,\n    ((e)::integer + (g)::integer) AS a9,\n    ((d)::text || 'x'::text) AS a10,\n    ((f)::text || 'x'::text) AS a11,\n    (s || (f)::text) AS a12,\n    ((d)::text || 1) AS a13\n   FROM t;
+
+statement ok
+CREATE VIEW ed_dom_compare AS SELECT 1 q FROM t WHERE e = 1 AND e > b AND d = 'x' AND f = 'y' AND g = e AND d = f AND nu > 1 AND e = 1.5 AND e IN (1, 2) AND d IN ('a', 'b') AND e BETWEEN 1 AND 3 AND d LIKE 'x%' AND d IS NULL AND e IS DISTINCT FROM 2 AND e = ANY('{1,2}'::int[]) AND e NOT IN (1, 2)
+
+query
+SELECT pg_get_viewdef('ed_dom_compare'::regclass)
+----
+pg_get_viewdef:text
+ SELECT 1 AS q\n   FROM t\n  WHERE (((e)::integer = 1) AND ((e)::integer > b) AND ((d)::text = 'x'::text) AND ((f)::text = 'y'::text) AND ((g)::integer = (e)::integer) AND ((d)::text = (f)::text) AND ((nu)::numeric > (1)::numeric) AND ((e)::numeric = 1.5) AND ((e)::integer = ANY (ARRAY[1, 2])) AND ((d)::text = ANY (ARRAY['a'::text, 'b'::text])) AND (((e)::integer >= 1) AND ((e)::integer <= 3)) AND ((d)::text ~~ 'x%'::text) AND (d IS NULL) AND ((e)::integer IS DISTINCT FROM 2) AND ((e)::integer = ANY ('{1,2}'::integer[])) AND ((e)::integer <> ALL (ARRAY[1, 2])));
+
+statement ok
+CREATE VIEW ed_dom_calls AS SELECT length(d) a1, upper(f) a2, abs(e) a3, round(nu, 1) a4, array_length(ar, 1) a5, coalesce(d, 'x') a6, coalesce(e, e) a7, greatest(e, 1) a8, nullif(d, 'x') a9, nullif(e, e) a10, to_jsonb(e) a11, cardinality(ar) a12 FROM t
+
+query
+SELECT pg_get_viewdef('ed_dom_calls'::regclass)
+----
+pg_get_viewdef:text
+ SELECT length((d)::text) AS a1,\n    upper((f)::text) AS a2,\n    abs((e)::integer) AS a3,\n    round((nu)::numeric, 1) AS a4,\n    array_length((ar)::integer[], 1) AS a5,\n    COALESCE((d)::text, 'x'::text) AS a6,\n    COALESCE(e, e) AS a7,\n    GREATEST((e)::integer, 1) AS a8,\n    NULLIF((d)::text, 'x'::text) AS a9,\n    NULLIF((e)::integer, (e)::integer) AS a10,\n    to_jsonb(e) AS a11,\n    cardinality((ar)::integer[]) AS a12\n   FROM t;
+
+statement ok
+CREATE VIEW ed_dom_aggs AS SELECT max(e) a1, sum(e) a2, min(d) a3, count(d) a4, array_agg(e) a5, string_agg(d, ',') a6, avg(nu) a7 FROM t
+
+query
+SELECT pg_get_viewdef('ed_dom_aggs'::regclass)
+----
+pg_get_viewdef:text
+ SELECT max((e)::integer) AS a1,\n    sum((e)::integer) AS a2,\n    min((d)::text) AS a3,\n    count(d) AS a4,\n    array_agg(e) AS a5,\n    string_agg((d)::text, ','::text) AS a6,\n    avg((nu)::numeric) AS a7\n   FROM t;
+
+statement ok
+CREATE VIEW ed_dom_case AS SELECT CASE WHEN a = 1 THEN d ELSE 'x' END a1, CASE WHEN a = 1 THEN d ELSE d END a2, CASE e WHEN 1 THEN 2 END a3, CASE WHEN a = 1 THEN d ELSE s END a4, ARRAY[e, 1] a5, ARRAY[e, e] a6, ARRAY[d, 'x'] a7, ARRAY[1, 2]::dint[] a8 FROM t
+
+query
+SELECT pg_get_viewdef('ed_dom_case'::regclass)
+----
+pg_get_viewdef:text
+ SELECT\n        CASE\n            WHEN (a = 1) THEN (d)::text\n            ELSE 'x'::text\n        END AS a1,\n        CASE\n            WHEN (a = 1) THEN d\n            ELSE d\n        END AS a2,\n        CASE e\n            WHEN 1 THEN 2\n            ELSE NULL::integer\n        END AS a3,\n        CASE\n            WHEN (a = 1) THEN (d)::text\n            ELSE s\n        END AS a4,\n    ARRAY[(e)::integer, 1] AS a5,\n    ARRAY[e, e] AS a6,\n    ARRAY[(d)::text, 'x'::text] AS a7,\n    ARRAY[(1)::dint, (2)::dint] AS a8\n   FROM t;
+
+statement ok
+CREATE VIEW ed_dom_casts AS SELECT 'x'::dtext a1, d::text a2, d::varchar a3, d::dvc a4, e::bigint a5, a::dnum a6, 1.234::dnum a7, '1.234'::dnum a8, 1::dint::int a9, g::dint a10, NULL::dtext a11, dtext 'zz' a12, '1 day'::div a13, 'true'::dbool a14, 'abc'::dvc a15, 1::dnested a16, '{1,2}'::darr a17 FROM t
+
+query
+SELECT pg_get_viewdef('ed_dom_casts'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ('x'::text)::dtext AS a1,\n    (d)::text AS a2,\n    (d)::character varying AS a3,\n    (d)::dvc AS a4,\n    (e)::bigint AS a5,\n    (a)::dnum AS a6,\n    (1.234)::dnum AS a7,\n    (1.234)::dnum AS a8,\n    ((1)::dint)::integer AS a9,\n    (g)::dint AS a10,\n    (NULL::text)::dtext AS a11,\n    ('zz'::text)::dtext AS a12,\n    ('1 day'::interval)::div AS a13,\n    (true)::dbool AS a14,\n    ('abc'::character varying)::dvc AS a15,\n    (1)::dnested AS a16,\n    ('{1,2}'::integer[])::darr AS a17\n   FROM t;
+
+statement ok
+CREATE VIEW ed_dom_union AS SELECT d, s FROM t UNION SELECT 'x', 'y'
+
+query
+SELECT pg_get_viewdef('ed_dom_union'::regclass)
+----
+pg_get_viewdef:text
+ SELECT t.d,\n    t.s\n   FROM t\nUNION\n SELECT 'x'::text AS d,\n    'y'::text AS s;
+
+statement ok
+CREATE VIEW ed_precedence AS SELECT - a ^ 2 p1, ~ a + 1 p2, - a * b p3, -2 ^ 2 p4, @ a + 1 p5, - n ^ 2 ^ 3 p6, ~ a * 2 p7, 2 ^ - a p8, + a ^ 2 p9, |/ n + 1 p10, ~ a = 1 p11, - a::text::int p12, ~ a & b p13, a & b + 1 p14, a ^ - b ^ 2 p15, a * ~ b + 1 p16, - ~ a + 1 p17, 1 - - a p18, a - @ b * 2 p19 FROM t
+
+query
+SELECT pg_get_viewdef('ed_precedence'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (((- a))::double precision ^ (2)::double precision) AS p1,\n    (~ (a + 1)) AS p2,\n    ((- a) * b) AS p3,\n    (('-2'::integer)::double precision ^ (2)::double precision) AS p4,\n    (@ (a + 1)) AS p5,\n    (((- n) ^ (2)::numeric) ^ (3)::numeric) AS p6,\n    (~ (a * 2)) AS p7,\n    ((2)::double precision ^ ((- a))::double precision) AS p8,\n    (((+ a))::double precision ^ (2)::double precision) AS p9,\n    (|/ ((n + (1)::numeric))::double precision) AS p10,\n    ((~ a) = 1) AS p11,\n    (- ((a)::text)::integer) AS p12,\n    ((~ a) & b) AS p13,\n    (a & (b + 1)) AS p14,\n    (((a)::double precision ^ ((- b))::double precision) ^ (2)::double precision) AS p15,\n    (a * (~ (b + 1))) AS p16,\n    (- (~ (a + 1))) AS p17,\n    (1 - (- a)) AS p18,\n    (a - (@ (b * 2))) AS p19\n   FROM t;
+
+statement ok
+CREATE TABLE u (a dtext DEFAULT 'x' CHECK (a <> 'q'), b dint DEFAULT 1 CHECK (b > 0), c dnum DEFAULT 1.234, d dbool DEFAULT true, e darr DEFAULT '{1}', f djs DEFAULT '{}', g dts DEFAULT now(), h dvc DEFAULT 'abc'::text, i dvc DEFAULT 'abc'::dvc, j dint DEFAULT '7', k dtext[] DEFAULT '{a}', l dvc DEFAULT upper('abc'), m div DEFAULT '1 day', n int DEFAULT ed2.g(1), o int DEFAULT (1 + 2) * 3, p text DEFAULT lower('A' || 'b'), q int GENERATED ALWAYS AS (o * 2 + 1) STORED, r text DEFAULT CASE WHEN 1 = 1 THEN 'x' END, s timestamptz DEFAULT now() + interval '1 day')
+
+statement ok
+CREATE INDEX ui ON u ((a || 'x'), (b + 1)) WHERE b > 1 AND o + 1 > 2
+
+query
+SELECT adnum, pg_get_expr(adbin, adrelid) AS plain, pg_get_expr(adbin, adrelid, true) AS pretty FROM pg_attrdef WHERE adrelid = 'u'::regclass ORDER BY adnum
+----
+adnum:int2 | plain:text | pretty:text
+1 | 'x'::text | 'x'::text
+2 | 1 | 1
+3 | 1.234 | 1.234
+4 | true | true
+5 | '{1}'::integer[] | '{1}'::integer[]
+6 | '{}'::jsonb | '{}'::jsonb
+7 | now() | now()
+8 | 'abc'::text | 'abc'::text
+9 | ('abc'::character varying)::dvc | 'abc'::character varying::dvc
+10 | 7 | 7
+11 | '{a}'::dtext[] | '{a}'::dtext[]
+12 | upper('abc'::text) | upper('abc'::text)
+13 | '1 day'::interval | '1 day'::interval
+14 | ed2.g(1) | ed2.g(1)
+15 | ((1 + 2) * 3) | (1 + 2) * 3
+16 | lower(('A'::text || 'b'::text)) | lower('A'::text || 'b'::text)
+17 | ((o * 2) + 1) | o * 2 + 1
+18 | \nCASE\n    WHEN (1 = 1) THEN 'x'::text\n    ELSE NULL::text\nEND | \nCASE\n    WHEN 1 = 1 THEN 'x'::text\n    ELSE NULL::text\nEND
+19 | (now() + '1 day'::interval) | now() + '1 day'::interval
+
+query
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'u' ORDER BY ordinal_position
+----
+column_name:name | column_default:varchar
+a | 'x'::text
+b | 1
+c | 1.234
+d | true
+e | '{1}'::integer[]
+f | '{}'::jsonb
+g | now()
+h | 'abc'::text
+i | ('abc'::character varying)::dvc
+j | 7
+k | '{a}'::dtext[]
+l | upper('abc'::text)
+m | '1 day'::interval
+n | ed2.g(1)
+o | ((1 + 2) * 3)
+p | lower(('A'::text || 'b'::text))
+q | NULL
+r | \nCASE\n    WHEN (1 = 1) THEN 'x'::text\n    ELSE NULL::text\nEND
+s | (now() + '1 day'::interval)
+
+query
+SELECT conname, pg_get_constraintdef(oid), pg_get_expr(conbin, conrelid, true) FROM pg_constraint WHERE conrelid = 'u'::regclass AND contype = 'c' ORDER BY conname
+----
+conname:name | pg_get_constraintdef:text | pg_get_expr:text
+u_a_check | CHECK (((a)::text <> 'q'::text)) | a::text <> 'q'::text
+u_b_check | CHECK (((b)::integer > 0)) | b::integer > 0
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'dchecked'::regtype
+----
+pg_get_constraintdef:text
+CHECK ((((VALUE)::integer > 0) AND ((VALUE)::integer < 10)))
+
+query
+SELECT pg_get_indexdef('ui'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ui ON public.u USING btree ((((a)::text || 'x'::text)), (((b)::integer + 1))) WHERE (((b)::integer > 1) AND ((o + 1) > 2))
+
+query
+SELECT pg_get_expr(indpred, indrelid, true), pg_get_expr(indexprs, indrelid, true) FROM pg_index WHERE indexrelid = 'ui'::regclass
+----
+pg_get_expr:text | pg_get_expr:text
+b::integer > 1 AND (o + 1) > 2 | a::text || 'x'::text, b::integer + 1
+
+# A sort or group key is a target only when it calls the same function.
+statement ok
+CREATE FUNCTION ed2.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select -$1'
+
+statement ok
+CREATE FUNCTION ed2.upper(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'select $1'
+
+statement ok
+CREATE SCHEMA ed3
+
+statement ok
+CREATE FUNCTION ed3.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select $1'
+
+statement ok
+CREATE VIEW ed_key_order AS SELECT ed2.f(a) x, ed2.upper(s) y FROM t ORDER BY ed3.f(a), upper(s), ed2.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_order'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ed2.f(a) AS x,\n    ed2.upper(s) AS y\n   FROM t\n  ORDER BY (ed3.f(a)), (upper(s)), (ed2.f(a));
+
+statement ok
+CREATE VIEW ed_key_group AS SELECT ed2.f(a) x, ed3.f(a) y FROM t GROUP BY ed2.f(a), ed3.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_group'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ed2.f(a) AS x,\n    ed3.f(a) AS y\n   FROM t\n  GROUP BY (ed2.f(a)), (ed3.f(a));
+
+statement ok
+CREATE VIEW ed_key_distinct AS SELECT DISTINCT ON (ed3.f(a)) ed2.f(a) x, ed3.f(a) y FROM t ORDER BY ed3.f(a), ed2.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_distinct'::regclass)
+----
+pg_get_viewdef:text
+ SELECT DISTINCT ON ((ed3.f(a))) ed2.f(a) AS x,\n    ed3.f(a) AS y\n   FROM t\n  ORDER BY (ed3.f(a)), (ed2.f(a));
+
+# A row converted to a composite type names the type of an explicit cast only.
+statement ok
+CREATE TYPE ed_pair AS (a int, s text)
+
+statement ok
+CREATE TYPE ed_nest AS (p ed_pair, n int)
+
+statement ok
+CREATE DOMAIN ed_dpair AS ed_pair
+
+statement ok
+CREATE FUNCTION ed2.fp(ed_pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'select 1'
+
+statement ok
+CREATE FUNCTION ed2.fd(ed_dpair) RETURNS int LANGUAGE sql IMMUTABLE AS 'select 1'
+
+statement ok
+CREATE VIEW ed_row_arg AS SELECT ed2.fp(ROW(a, s)) a1, ed2.fp((1, 'x')) a2, ed2.fp(ROW(a, vc)) a3, ed2.fp(ROW(a, s)::ed_pair) a4, ed2.fd(ROW(a, s)) a5, ROW(a, s)::ed_dpair a6, ROW(ROW(a, s), 1)::ed_nest a7, ROW(ROW(a, s)::ed_pair, 1)::ed_nest a8 FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_arg'::regclass), pg_get_viewdef('ed_row_arg'::regclass, true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT ed2.fp(ROW(a, s)) AS a1,\n    ed2.fp(ROW(1, 'x'::text)) AS a2,\n    ed2.fp(ROW(a, (vc)::text)) AS a3,\n    ed2.fp(ROW(a, s)::ed_pair) AS a4,\n    ed2.fd((ROW(a, s))::ed_dpair) AS a5,\n    (ROW(a, s))::ed_dpair AS a6,\n    ROW(ROW(a, s), 1)::ed_nest AS a7,\n    ROW(ROW(a, s)::ed_pair, 1)::ed_nest AS a8\n   FROM t; |  SELECT ed2.fp(ROW(a, s)) AS a1,\n    ed2.fp(ROW(1, 'x'::text)) AS a2,\n    ed2.fp(ROW(a, vc::text)) AS a3,\n    ed2.fp(ROW(a, s)::ed_pair) AS a4,\n    ed2.fd(ROW(a, s)::ed_dpair) AS a5,\n    ROW(a, s)::ed_dpair AS a6,\n    ROW(ROW(a, s), 1)::ed_nest AS a7,\n    ROW(ROW(a, s)::ed_pair, 1)::ed_nest AS a8\n   FROM t;
+
+statement ok
+CREATE TABLE ed_row_default (a ed_pair DEFAULT ROW(1, 'x'), b ed_dpair DEFAULT ROW(1, 'x'), c ed_pair DEFAULT ROW(1, 'x')::ed_pair, d ed_nest DEFAULT ROW(ROW(1, 'x'), 2))
+
+query
+SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = 'ed_row_default'::regclass ORDER BY a.attnum
+----
+attname:name | pg_get_expr:text
+a | ROW(1, 'x'::text)
+b | ROW(1, 'x'::text)
+c | ROW(1, 'x'::text)::ed_pair
+d | ROW(ROW(1, 'x'::text), 2)
+
+# Rows inside compared rows are compared as records.
+statement ok
+CREATE VIEW ed_row_nested AS SELECT ROW(ROW(a, b), b) = ROW(ROW(1, 2), 3) a1, ROW(ROW(a, b), b) <> ROW(ROW(1, 2), 3) a2, ROW(ROW(a, b), b) IS DISTINCT FROM ROW(ROW(1, 2), 3) a3, ROW(ROW(a, b), b) IS NOT DISTINCT FROM ROW(ROW(1, 2), 3) a4, ROW(ROW(a, b)) = ROW(ROW(1, 2)) a5, (ROW(a, b), b) IN ((ROW(1, 2), 3), (ROW(3, 4), 5)) a6, ROW(ROW(a, b), b) < ROW(ROW(1, 2), 3) a7 FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_nested'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((ROW(a, b) = ROW(1, 2)) AND (b = 3)) AS a1,\n    ((ROW(a, b) <> ROW(1, 2)) OR (b <> 3)) AS a2,\n    ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3)) AS a3,\n    (NOT ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3))) AS a4,\n    (ROW(a, b) = ROW(1, 2)) AS a5,\n    (((ROW(a, b) = ROW(1, 2)) AND (b = 3)) OR ((ROW(a, b) = ROW(3, 4)) AND (b = 5))) AS a6,\n    (ROW(ROW(a, b), b) < ROW(ROW(1, 2), 3)) AS a7\n   FROM t;
+
+# pg_typeof takes its argument as it is, and returns regtype.
+statement ok
+CREATE VIEW ed_typeof AS SELECT pg_typeof(ROW(a, b)) a1, pg_typeof(ROW(a, s)::ed_pair) a2, pg_typeof(a) a3, pg_typeof(vc) a4, pg_typeof(e) a5, pg_typeof(ar) a6, pg_typeof(ARRAY[a, b]) a7, pg_typeof('x') a8, pg_typeof(1.5) a9, pg_typeof(a)::text b1, pg_typeof(a) = 'int'::regtype b2 FROM t
+
+query
+SELECT pg_get_viewdef('ed_typeof'::regclass)
+----
+pg_get_viewdef:text
+ SELECT pg_typeof(ROW(a, b)) AS a1,\n    pg_typeof(ROW(a, s)::ed_pair) AS a2,\n    pg_typeof(a) AS a3,\n    pg_typeof(vc) AS a4,\n    pg_typeof(e) AS a5,\n    pg_typeof(ar) AS a6,\n    pg_typeof(ARRAY[a, b]) AS a7,\n    pg_typeof('x') AS a8,\n    pg_typeof(1.5) AS a9,\n    (pg_typeof(a))::text AS b1,\n    ((pg_typeof(a))::oid = ('integer'::regtype)::oid) AS b2\n   FROM t;
+
+statement ok
+INSERT INTO t (a, b) VALUES (1, 2)
+
+query
+SELECT * FROM ed_typeof
+----
+a1:regtype | a2:regtype | a3:regtype | a4:regtype | a5:regtype | a6:regtype | a7:regtype | a8:regtype | a9:regtype | b1:text | b2:bool
+record | ed_pair | integer | character varying | dint | darr | integer[] | unknown | numeric | integer | t
+
+# quote_nullable takes a string as text and anything else as it is.
+statement ok
+CREATE VIEW ed_quote_nullable AS SELECT quote_nullable(ROW(a, b)) a1, quote_nullable(ROW(a, s)::ed_pair) a2, quote_nullable(a) a3, quote_nullable(s) a4, quote_nullable(vc) a5, quote_nullable(d) a6, quote_nullable(e) a7, quote_nullable(ar) a8, quote_nullable(ARRAY[a, b]) a9, quote_nullable('x') b1, quote_nullable(NULL) b2, quote_nullable(1.5) b3 FROM t
+
+query
+SELECT pg_get_viewdef('ed_quote_nullable'::regclass)
+----
+pg_get_viewdef:text
+ SELECT quote_nullable(ROW(a, b)) AS a1,\n    quote_nullable(ROW(a, s)::ed_pair) AS a2,\n    quote_nullable(a) AS a3,\n    quote_nullable(s) AS a4,\n    quote_nullable((vc)::text) AS a5,\n    quote_nullable((d)::text) AS a6,\n    quote_nullable(e) AS a7,\n    quote_nullable(ar) AS a8,\n    quote_nullable(ARRAY[a, b]) AS a9,\n    quote_nullable('x'::text) AS b1,\n    quote_nullable(NULL::text) AS b2,\n    quote_nullable(1.5) AS b3\n   FROM t;
+
+query
+SELECT * FROM ed_quote_nullable
+----
+a1:text | a2:text | a3:text | a4:text | a5:text | a6:text | a7:text | a8:text | a9:text | b1:text | b2:text | b3:text
+'(1,2)' | '(1,)' | '1' | NULL | NULL | NULL | NULL | NULL | '{1,2}' | 'x' | NULL | '1.5'
+
+# Operators and functions that take a value of any type, or a record, take a domain as it is.
+statement ok
+CREATE DOMAIN ed_darr2 AS darr
+
+statement ok
+CREATE TABLE ed_any (f8 float8, f4 float4, n numeric, s text, vc varchar(9), jb jsonb, p ed_pair, i dint, dn dnum, d dtext, ar darr, ar2 ed_darr2, js djs, dp ed_dpair)
+
+statement ok
+CREATE VIEW ed_any_power AS SELECT f8 ^ dn a1, dn ^ f8 a2, f4 ^ dn a3, f8 ^ n a4, n ^ f8 a5, dn ^ n a6, dn ^ i a7, i ^ i a8, dn ^ 2 a9 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_power'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (f8 ^ (dn)::double precision) AS a1,\n    ((dn)::double precision ^ f8) AS a2,\n    ((f4)::double precision ^ (dn)::double precision) AS a3,\n    (f8 ^ (n)::double precision) AS a4,\n    ((n)::double precision ^ f8) AS a5,\n    ((dn)::numeric ^ n) AS a6,\n    ((dn)::numeric ^ (i)::numeric) AS a7,\n    ((i)::double precision ^ (i)::double precision) AS a8,\n    ((dn)::numeric ^ (2)::numeric) AS a9\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_concat AS SELECT s || i a1, i || 'x' a2, 'x' || dn a3, vc || i a4, s || d a5, d || i a6, i || d a7, s || dp a8, js || s a9, vc || js b1, js || js b2, js || jb b3, jb || s b4, jb || '{}' b5, ar || i b6 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_concat'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (s || i) AS a1,\n    (i || 'x'::text) AS a2,\n    ('x'::text || dn) AS a3,\n    ((vc)::text || i) AS a4,\n    (s || (d)::text) AS a5,\n    ((d)::text || i) AS a6,\n    (i || (d)::text) AS a7,\n    (s || dp) AS a8,\n    (js || s) AS a9,\n    ((vc)::text || js) AS b1,\n    ((js)::jsonb || (js)::jsonb) AS b2,\n    ((js)::jsonb || jb) AS b3,\n    (jb || s) AS b4,\n    (jb || '{}'::jsonb) AS b5,\n    ((ar)::integer[] || (i)::integer) AS b6\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_function AS SELECT to_json(ar) a1, to_jsonb(ar2) a2, json_build_array(ar, 1) a3, jsonb_build_object('k', ar) a4, concat(ar, i) a5, concat_ws(',', i, ar) a6, format('%s %s', i, ar) a7, num_nulls(ar, i, 'x') a8, num_nonnulls(i, ar) a9, pg_column_size(ar) b1, quote_literal(ar) b2, quote_literal(i) b3, quote_literal(d) b4, quote_literal('x') b5, array_length(ar, 1) b6, cardinality(ar2) b7, array_to_string(ar, ',') b8 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_function'::regclass)
+----
+pg_get_viewdef:text
+ SELECT to_json(ar) AS a1,\n    to_jsonb(ar2) AS a2,\n    json_build_array(ar, 1) AS a3,\n    jsonb_build_object('k', ar) AS a4,\n    concat(ar, i) AS a5,\n    concat_ws(','::text, i, ar) AS a6,\n    format('%s %s'::text, i, ar) AS a7,\n    num_nulls(ar, i, 'x') AS a8,\n    num_nonnulls(i, ar) AS a9,\n    pg_column_size(ar) AS b1,\n    quote_literal(ar) AS b2,\n    quote_literal(i) AS b3,\n    quote_literal((d)::text) AS b4,\n    quote_literal('x'::text) AS b5,\n    array_length((ar)::integer[], 1) AS b6,\n    cardinality((ar2)::integer[]) AS b7,\n    array_to_string((ar)::integer[], ','::text) AS b8\n   FROM ed_any;
+
+statement ok
+CREATE VIEW ed_any_record AS SELECT dp = p a1, p <> dp a2, dp < dp a3, dp >= ROW(1, 'x') a4, dp IN (p, dp) a5, dp BETWEEN p AND dp a6, dp IS DISTINCT FROM p a7, nullif(dp, p) a8 FROM ed_any
+
+query
+SELECT pg_get_viewdef('ed_any_record'::regclass)
+----
+pg_get_viewdef:text
+ SELECT (dp = p) AS a1,\n    (p <> dp) AS a2,\n    (dp < dp) AS a3,\n    (dp >= ROW(1, 'x')) AS a4,\n    ((dp = p) OR (dp = dp)) AS a5,\n    ((dp >= p) AND (dp <= dp)) AS a6,\n    (dp IS DISTINCT FROM p) AS a7,\n    NULLIF(dp, p) AS a8\n   FROM ed_any;
+
+statement ok
+CREATE TABLE ed_any_check (s text, i dint, dp ed_dpair, p ed_pair, CONSTRAINT c1 CHECK (s || i <> 'x'), CONSTRAINT c2 CHECK (dp <> p))
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ed_any_check'::regclass ORDER BY conname
+----
+conname:name | pg_get_constraintdef:text
+c1 | CHECK (((s || i) <> 'x'::text))
+c2 | CHECK ((dp <> p))
+
+statement ok
+INSERT INTO ed_any (f8, dn, i) VALUES (2, 3, 4)
+
+query
+SELECT pg_typeof(a1), a1 FROM ed_any_power
+----
+pg_typeof:regtype | a1:float8
+double precision | 8

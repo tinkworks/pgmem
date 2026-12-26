@@ -47,6 +47,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Printed definitions follow PostgreSQL in more places (part of #413); a tool that compares them saw false changes:
+  - `- (-5)` prints `5` (it printed `'--5'::numeric`, which does not run), and `ROW(a, b)::text` keeps its cast.
+  - A value of a domain prints the cast to its base type where an operator or function takes that type (`((d)::text = 'x'::text)`), a literal cast to a domain prints both types (`('x'::text)::dtext`), and a domain column's default prints the base type (`'x'::text`).
+  - `float8 ^ numeric` prints a cast to `double precision` (it printed one to `numeric`, which changes the result's type), and `jsonb || text` no longer prints casts to `jsonb`.
+  - `(a, b) = (1, 2)`, `<>`, `IN` and `IS DISTINCT FROM` on rows expand to `AND` / `OR` of their fields.
+  - `substring(s, 1, 2)` and `SUBSTRING(s FROM 1 FOR 2)`, `btrim(s)` and `TRIM(s)`, `overlay` likewise, print as they were written; `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` no longer print as `ltrim` and `rtrim`.
+  - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out.
+- Operators bind as in PostgreSQL's grammar (part of #413), which changes results: `- 2 ^ 2` is `4` (it was `-4`) and `~ 1 + 1` is `-3` (it was `-1`), likewise `@`, `|/`, `||/` and `!!`. `a = b = c` and other chained comparisons are a syntax error.
 - `$n` in the `ON CONFLICT` or `RETURNING` of an `INSERT` into a partitioned table is the statement's parameter. It was the nth value of the rows stored in the partition (#387).
 - Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
 - Concurrent DDL commits where PostgreSQL commits it (#404). A READ COMMITTED transaction that ran DDL now sees what other sessions committed since, in every statement, and its COMMIT no longer fails with `40001` because others changed, dropped, granted or attached anything unrelated: rows written to one table while another gets an index or constraint, two `CREATE INDEX` on one table, drops, role members, default privileges, objects that only share a name.

@@ -151,7 +151,8 @@ fn json_op(op: &str, l: &Type, r: &Type) -> Option<(Type, Type, Type)> {
         "#-" => (Type::Jsonb, text_arr, Type::Jsonb),
         "-" if r.is_integer() => (Type::Jsonb, Type::Int4, Type::Jsonb),
         "-" => (Type::Jsonb, Type::Text, Type::Jsonb),
-        "||" => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
+        // With a string, `json[b]` is the `anynonarray` of the text operators.
+        "||" if *l == Type::Jsonb && !r.is_string() => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
         _ => return None,
     })
 }
@@ -208,6 +209,21 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// Argument and result types of the binary operator Postgres resolves `l op r` to. Unknown
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    // Domains have no operators of their own.
+    let (lb, rb) = (l.base(), r.base());
+    let (lt, rt, ret) = resolve_binary_base(op, &lb, &rb);
+    // An operator on `anynonarray` or `record` takes the domain as it is.
+    let as_is = |t: &Type| match op {
+        "||" => ret == Type::Text && !t.is_string(),
+        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => t.is_composite(),
+        _ => false,
+    };
+    let lt = if l.is_domain() && as_is(&lb) { l.clone() } else { lt };
+    let rt = if r.is_domain() && as_is(&rb) { r.clone() } else { rt };
+    (lt, rt, ret)
+}
+
+fn resolve_binary_base(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
     if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
         return types;
     }
@@ -236,7 +252,9 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
         }
         "<<" | ">>" if l.is_integer() => (l.clone(), Type::Int4, l),
         "^" => {
-            let t = if l == Type::Numeric || r == Type::Numeric { Type::Numeric } else { Type::Float8 };
+            // `float8 ^ float8` is preferred where either side is a float.
+            let numeric = (l == Type::Numeric || r == Type::Numeric) && !l.is_float() && !r.is_float();
+            let t = if numeric { Type::Numeric } else { Type::Float8 };
             (t.clone(), t.clone(), t)
         }
         "&&" | "@>" | "<@" | "@@" | "@?" => (l.clone(), r, Type::Bool),
@@ -246,7 +264,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
 
 /// Argument and result type of a prefix operator.
 pub fn resolve_unary(op: &str, t: &Type) -> (Type, Type) {
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.clone() };
+    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     match op {
         "|/" | "||/" => (Type::Float8, Type::Float8),
         "!!" => (Type::TsQuery, Type::TsQuery),
@@ -287,6 +305,10 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("length" | "char_length" | "character_length" | "octet_length", 1) if first == Bpchar => keep(Int4),
         ("array_length", 2) => Some((vec![first, Int4], Int4)),
         ("cardinality" | "array_ndims", 1) => keep(Int4),
+        ("pg_typeof", 1) => keep(Reg(pgmem_types::RegKind::Type)),
+        ("num_nulls" | "num_nonnulls", 1..) | ("pg_column_size", 1) => keep(Int4),
+        // `quote_literal(anyelement)`; strings and unknown literals take the `text` one.
+        ("quote_literal" | "quote_nullable", 1) if first != Unknown && !first.base().is_string() => keep(Text),
         ("to_jsonb", 1) => keep(Jsonb),
         ("to_json", 1) => keep(Json),
         _ => None,
@@ -304,6 +326,8 @@ fn datetime_source(t: &Type) -> Type {
 pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
     use Type::*;
     let first = args.first().cloned().unwrap_or(Unknown);
+    // Only the polymorphic aggregates see a domain.
+    let first = if matches!(name, "array_agg" | "jsonb_agg" | "json_agg") { first } else { first.base() };
     let resolved = |t: &Type| if *t == Unknown { Text } else { t.clone() };
     match name {
         "count" => (args.to_vec(), Int8),
@@ -415,10 +439,17 @@ pub fn window_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
 }
 
 /// The common type of a set of expressions (`select_common_type`): unknowns defer to the
-/// others, all-unknown resolves to text.
+/// others, all-unknown resolves to text. A domain survives only when every type is that domain.
 pub fn common_type(types: &[Type]) -> Type {
+    if let [first, rest @ ..] = types
+        && first.is_domain()
+        && rest.iter().all(|t| t == first)
+    {
+        return first.clone();
+    }
+    let types: Vec<Type> = types.iter().map(Type::base).collect();
     let mut acc = Type::Unknown;
-    for t in types {
+    for t in &types {
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),

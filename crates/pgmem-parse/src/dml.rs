@@ -280,8 +280,7 @@ pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
 
 /// An ON CONFLICT target element that is an expression (`lower(email)`, `(a + b)`).
 fn conflict_target_expr(text: &str) -> SqlResult<pgmem_ir::Expr> {
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let e = sqlparser::parser::Parser::new(&dialect)
+    let e = sqlparser::parser::Parser::new(&crate::dialect::PgDialect)
         .try_with_sql(text)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| SqlError::syntax(e.to_string()))?;
