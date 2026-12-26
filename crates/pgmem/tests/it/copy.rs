@@ -239,8 +239,7 @@ fn copy_from_error_context() {
 }
 
 /// The COPY part of an error's context: PostgreSQL has the lines of a PL/pgSQL function before it.
-fn copy_part(e: &postgres::Error) -> Option<&str> {
-    let context = copy_context(e)?;
+fn copy_part(context: &str) -> Option<&str> {
     if context.starts_with("COPY ") { Some(context) } else { context.find("\nCOPY ").map(|i| &context[i + 1..]) }
 }
 
@@ -248,7 +247,7 @@ fn copy_part(e: &postgres::Error) -> Option<&str> {
 fn check_contexts(c: &mut postgres::Client, cases: &[(&str, &str, &str, Option<&str>)]) {
     for (sql, data, code, context) in cases {
         let e = expect_code(copy_in(c, sql, data), code);
-        assert_eq!(copy_part(&e), *context, "{sql} {data:?}");
+        assert_eq!(copy_context(&e).and_then(copy_part), *context, "{sql} {data:?}");
     }
 }
 
@@ -334,7 +333,7 @@ fn insert_error_context() {
 /// volatile function could look at the rows before.
 #[test]
 fn insert_error_context_row_by_row() {
-    let (_db, mut c) = setup();
+    let (db, mut c) = setup();
     c.batch_execute(
         "CREATE TABLE v (a int UNIQUE, r float DEFAULT random(), s serial);
          CREATE TABLE inner_t (x int CHECK (x < 5));
@@ -364,15 +363,27 @@ fn insert_error_context_row_by_row() {
     c.batch_execute("ALTER TABLE trg DISABLE TRIGGER x").expect("disable");
     check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n1\tok\n", "23505", Some("COPY trg, line 2: \"1\tok\""))]);
     // AFTER triggers and statement triggers run outside the rows.
-    for trigger in ["AFTER INSERT ON trg FOR EACH ROW", "BEFORE INSERT ON trg FOR EACH STATEMENT"] {
+    let set_trigger = |c: &mut postgres::Client, trigger: &str| {
         c.batch_execute(&format!(
             "DROP TRIGGER x ON trg;
              CREATE OR REPLACE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
              CREATE TRIGGER x {trigger} EXECUTE FUNCTION fail()"
         ))
         .expect("trigger");
-        check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n2\tok\n", "P0001", None)]);
-    }
+    };
+    set_trigger(&mut c, "AFTER INSERT ON trg FOR EACH ROW");
+    check_contexts(&mut c, &[("COPY trg FROM STDIN", "1\tok\n2\tok\n", "P0001", None)]);
+    // This one fails before PostgreSQL reads any data. It then answers both Syncs the postgres crate sends
+    // for a COPY, and the crate reports the second ReadyForQuery as an unexpected message, sometimes instead
+    // of the error. A simple Query has no Sync.
+    set_trigger(&mut c, "BEFORE INSERT ON trg FOR EACH STATEMENT");
+    let mut raw = RawConn::connect(&db, &mut c);
+    raw.send(Some(b'Q'), b"COPY trg FROM STDIN\0");
+    raw.send(Some(b'd'), b"1\tok\n2\tok\n");
+    raw.send(Some(b'c'), &[]);
+    let r = raw.reply();
+    assert_eq!(r.errors, ["P0001"]);
+    assert_eq!(r.error_contexts[0].as_deref().and_then(copy_part), None, "{:?}", r.error_contexts);
 }
 
 #[test]

@@ -7,7 +7,6 @@
 use crate::expr::lower_expr;
 use pgmem_ir::{AnyAllRight, Cte, Expr, FunctionCall, Literal, SelectItem, SetExpr, SetOperator, TableRef, TypeName};
 use pgmem_types::{SqlError, SqlResult, code};
-use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::Token;
 use std::cell::RefCell;
 
@@ -96,7 +95,7 @@ fn column(q: &str, c: &str) -> Expr {
 
 fn literal(text: Option<&str>, fallback: bool) -> SqlResult<Expr> {
     let Some(text) = text else { return Ok(Expr::Literal(Literal::Bool(fallback))) };
-    let e = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+    let e = sqlparser::parser::Parser::new(&crate::dialect::PgDialect)
         .try_with_sql(text)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| SqlError::syntax(e.to_string()))?;
