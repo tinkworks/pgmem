@@ -581,11 +581,17 @@ impl Binder<'_> {
         }
         match e {
             ir::Expr::Literal(l) => literal(l),
-            ir::Expr::Column(parts) => self.bind_column(parts, ctx).or_else(|e| self.bind_argument(parts).ok_or(e)).map_err(|e| {
-                super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
-                    ErrorRef::Column(parts.join("."))
+            ir::Expr::Column(parts) => self
+                .bind_column(parts, ctx)
+                .or_else(|e| match e.code {
+                    code::AMBIGUOUS_COLUMN => Err(e),
+                    _ => self.bind_argument(parts).ok_or(e),
                 })
-            }),
+                .map_err(|e| {
+                    super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
+                        ErrorRef::Column(parts.join("."))
+                    })
+                }),
             ir::Expr::Param(n) => {
                 let idx = n - 1;
                 Ok((Expr::Param(idx), self.param_type(idx)))

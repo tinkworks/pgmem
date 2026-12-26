@@ -845,6 +845,15 @@ pub enum Leaf<'a> {
     String(&'a mut String),
     /// The collation of an [`Expr::Collate`].
     Collation(&'a mut ObjectName),
+    /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
+    Relation(&'a mut ObjectName),
+    /// The table a data-modifying statement writes, never a WITH query.
+    Target(&'a mut ObjectName),
+    Function(&'a mut ObjectName),
+    /// From here on this WITH query is in scope.
+    Cte(&'a str),
+    /// The last so many WITH queries go out of scope.
+    EndCtes(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2554,6 +2563,7 @@ impl Expr {
 
 impl FunctionCall {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        f(Leaf::Function(&mut self.name));
         self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {
@@ -2595,7 +2605,8 @@ impl TableAlias {
 impl TableRef {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            TableRef::Table { alias, .. } => {
+            TableRef::Table { name, alias, .. } => {
+                f(Leaf::Relation(name));
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
                 }
@@ -2637,7 +2648,16 @@ impl SelectItem {
 
 impl With {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
-        self.ctes.iter_mut().for_each(|cte| cte.query.walk_leaves_mut(f));
+        // Under RECURSIVE every one of the queries sees all of them.
+        if self.recursive {
+            self.ctes.iter().for_each(|cte| f(Leaf::Cte(&cte.name)));
+        }
+        for cte in &mut self.ctes {
+            cte.query.walk_leaves_mut(f);
+            if !self.recursive {
+                f(Leaf::Cte(&cte.name));
+            }
+        }
     }
 }
 
@@ -2682,6 +2702,13 @@ impl Query {
         if let Some(e) = &mut self.offset {
             e.walk_leaves_mut(f);
         }
+        end_with(self.with.as_ref(), f);
+    }
+}
+
+fn end_with(with: Option<&With>, f: &mut dyn FnMut(Leaf)) {
+    if let Some(with) = with {
+        f(Leaf::EndCtes(with.ctes.len()));
     }
 }
 
@@ -2760,6 +2787,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut ins.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut ins.table));
     match &mut ins.source {
         InsertSource::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_leaves_mut(f))),
         InsertSource::Query(q) => q.walk_leaves_mut(f),
@@ -2769,6 +2797,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
         on_conflict_walk_leaves_mut(oc, f);
     }
     ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    end_with(ins.with.as_ref(), f);
 }
 
 fn on_conflict_walk_leaves_mut(oc: &mut OnConflict, f: &mut dyn FnMut(Leaf)) {
@@ -2790,29 +2819,34 @@ fn update_walk_leaves_mut(upd: &mut Update, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut upd.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut upd.table));
     assignments_walk_leaves_mut(&mut upd.assignments, f);
     upd.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut upd.selection {
         e.walk_leaves_mut(f);
     }
     returning_walk_leaves_mut(&mut upd.returning, f);
+    end_with(upd.with.as_ref(), f);
 }
 
 fn delete_walk_leaves_mut(del: &mut Delete, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut del.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut del.table));
     del.using.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut del.selection {
         e.walk_leaves_mut(f);
     }
     returning_walk_leaves_mut(&mut del.returning, f);
+    end_with(del.with.as_ref(), f);
 }
 
 fn merge_walk_leaves_mut(m: &mut Merge, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut m.with {
         with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut m.table));
     m.source.walk_leaves_mut(f);
     m.on.walk_leaves_mut(f);
     for when in &mut m.clauses {
@@ -2826,6 +2860,7 @@ fn merge_walk_leaves_mut(m: &mut Merge, f: &mut dyn FnMut(Leaf)) {
         }
     }
     returning_walk_leaves_mut(&mut m.returning, f);
+    end_with(m.with.as_ref(), f);
 }
 
 fn create_table_walk_leaves_mut(ct: &mut CreateTable, f: &mut dyn FnMut(Leaf)) {

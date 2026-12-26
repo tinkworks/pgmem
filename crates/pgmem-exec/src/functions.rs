@@ -318,42 +318,57 @@ fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) 
     let (arguments, types) = standard_arguments(def);
     for s in &mut statements {
         crate::usertypes::canonicalize_type_names(s, catalog);
-        crate::bind::in_body(Some(Rc::clone(&arguments)), || analyze(s, &types, catalog)).map_err(SqlError::without_position)?;
+        crate::bind::in_body(Some(Rc::clone(&arguments)), || {
+            analyze(s, &types, catalog)?;
+            crate::usertypes::qualify_names(s, catalog);
+            crate::enum_labels::store_body_constants(catalog, s, &types)
+        })
+        .map_err(SqlError::without_position)?;
     }
     Ok(SqlBody { statements, is_return, search_path: catalog.resolved_search_path() })
 }
 
 /// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
 fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()> {
-    let binder = Binder::new(catalog, types);
-    let top = Level::new(Scope::default());
-    let ctx = Ctx::new(&top);
-    let bound = match s {
-        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, &binder, &ctx).map(drop),
-        ir::Statement::Query(q) => binder.bind_query(q, &ctx).map(drop),
-        ir::Statement::Insert(i) => crate::bind::bind_insert(&binder, i, &ctx).map(drop),
-        ir::Statement::Update(u) => crate::bind::bind_update(&binder, u, &ctx).map(drop),
-        ir::Statement::Delete(d) => crate::bind::bind_delete(&binder, d, &ctx).map(drop),
-        ir::Statement::Merge(m) => crate::bind::merge::bind_merge(&binder, m, &ctx).map(drop),
-        other => {
-            use ir::TransactionStmt as T;
-            let what = match other {
-                ir::Statement::Transaction(T::Commit { .. }) => "COMMIT",
-                ir::Statement::Transaction(T::Rollback { .. } | T::RollbackTo(_)) => "ROLLBACK",
-                ir::Statement::Transaction(T::Savepoint(_)) => "SAVEPOINT",
-                ir::Statement::Transaction(T::Release(_)) => "RELEASE",
-                other => crate::session::command_name(other).unwrap_or("this statement"),
-            };
-            return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
-        }
+    use ir::TransactionStmt as T;
+    let utility = match s {
+        ir::Statement::Query(_)
+        | ir::Statement::Insert(_)
+        | ir::Statement::Update(_)
+        | ir::Statement::Delete(_)
+        | ir::Statement::Merge(_) => None,
+        ir::Statement::Transaction(T::Commit { .. }) => Some("COMMIT"),
+        ir::Statement::Transaction(T::Rollback { .. } | T::RollbackTo(_)) => Some("ROLLBACK"),
+        ir::Statement::Transaction(T::Savepoint(_)) => Some("SAVEPOINT"),
+        ir::Statement::Transaction(T::Release(_)) => Some("RELEASE"),
+        other => Some(crate::session::command_name(other).unwrap_or("this statement")),
     };
-    match bound {
+    if let Some(what) = utility {
+        return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
+    }
+    let binder = Binder::new(catalog, types);
+    match bind_statement(&binder, s) {
         // What only pgmem cannot do fails when the function runs.
         Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),
         _ => {}
     }
     match binder.params.borrow().len() {
         n if n > types.len() => Err(SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Binds a query or data-modifying statement for its errors.
+pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement) -> SqlResult<()> {
+    let top = Level::new(Scope::default());
+    let ctx = Ctx::new(&top);
+    match s {
+        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, binder, &ctx).map(drop),
+        ir::Statement::Query(q) => binder.bind_query(q, &ctx).map(drop),
+        ir::Statement::Insert(i) => crate::bind::bind_insert(binder, i, &ctx).map(drop),
+        ir::Statement::Update(u) => crate::bind::bind_update(binder, u, &ctx).map(drop),
+        ir::Statement::Delete(d) => crate::bind::bind_delete(binder, d, &ctx).map(drop),
+        ir::Statement::Merge(m) => crate::bind::merge::bind_merge(binder, m, &ctx).map(drop),
         _ => Ok(()),
     }
 }
@@ -1153,13 +1168,10 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
     if let Some(body) = &def.sql_body {
         let (arguments, types) = standard_arguments(def);
         let mut last = Vec::new();
-        // Its names stand for what they did when the function was created.
-        return pgmem_types::context::with_search_path(&body.search_path, || {
-            for s in &body.statements {
-                last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args)?.rows;
-            }
-            Ok(last)
-        });
+        for s in &body.statements {
+            last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args)?.rows;
+        }
+        return Ok(last);
     }
     let names = input_names(def);
     let text = crate::plpgsql::substitute(&def.body, &names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());

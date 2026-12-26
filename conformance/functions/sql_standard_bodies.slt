@@ -331,6 +331,119 @@ id:int4 | a:int4
 3 | 35
 9 | NULL
 
+# What a body calls runs under the search path of the call, not the one its own names were found on.
+
+statement ok
+CREATE SCHEMA o
+
+statement ok
+CREATE TABLE where_am_i (s text)
+
+statement ok
+INSERT INTO where_am_i VALUES ('public')
+
+statement ok
+CREATE TABLE o.where_am_i (s text)
+
+statement ok
+INSERT INTO o.where_am_i VALUES ('o')
+
+statement ok
+CREATE SEQUENCE counter START 5
+
+statement ok
+CREATE FUNCTION in_schema() RETURNS text RETURN current_schema()
+
+statement ok
+CREATE FUNCTION in_schemas() RETURNS text RETURN current_schemas(false)::text
+
+statement ok
+CREATE FUNCTION string_reads() RETURNS text LANGUAGE sql AS 'SELECT s FROM where_am_i'
+
+statement ok
+CREATE FUNCTION plpgsql_reads() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT s FROM where_am_i); END $$
+
+statement ok
+CREATE FUNCTION plpgsql_creates() RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE made (i int); RETURN 1; END $$
+
+statement ok
+CREATE FUNCTION calls() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT s || ' ' || string_reads() || ' ' || plpgsql_reads() FROM where_am_i; END
+
+statement ok
+CREATE FUNCTION creates() RETURNS int RETURN plpgsql_creates()
+
+statement ok
+CREATE FUNCTION shadows() RETURNS text LANGUAGE sql BEGIN ATOMIC WITH where_am_i AS (SELECT s || '!' AS s FROM where_am_i) SELECT s FROM where_am_i; END
+
+statement ok
+CREATE FUNCTION counts() RETURNS bigint RETURN nextval('counter')
+
+statement ok
+CREATE FUNCTION log_path() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := (SELECT s FROM where_am_i); RETURN NEW; END $$
+
+statement ok
+CREATE TABLE logged (name text)
+
+statement ok
+CREATE TRIGGER logged_path BEFORE INSERT ON logged FOR EACH ROW EXECUTE FUNCTION log_path()
+
+statement ok
+CREATE FUNCTION logs() RETURNS text LANGUAGE sql BEGIN ATOMIC INSERT INTO logged VALUES ('x') RETURNING name; END
+
+statement ok
+CREATE FUNCTION own_path() RETURNS text SET search_path = o RETURN current_schema()
+
+query
+SELECT in_schema(), in_schemas(), calls(), shadows(), counts(), logs(), own_path()
+----
+in_schema:text | in_schemas:text | calls:text | shadows:text | counts:int8 | logs:text | own_path:text
+public | {public} | public public public | public! | 5 | public | o
+
+query
+SELECT creates()
+----
+creates:int4
+1
+
+query
+SELECT to_regclass('public.made')
+----
+to_regclass:regclass
+made
+
+statement ok
+DROP TABLE made
+
+statement ok
+SET search_path = o, public
+
+query
+SELECT in_schema(), in_schemas(), calls(), shadows(), counts(), logs(), own_path()
+----
+in_schema:text | in_schemas:text | calls:text | shadows:text | counts:int8 | logs:text | own_path:text
+o | {o,public} | public o o | public! | 6 | o | o
+
+query
+SELECT creates()
+----
+creates:int4
+1
+
+query
+SELECT to_regclass('o.made'), to_regclass('public.made')
+----
+to_regclass:regclass | to_regclass:regclass
+made | NULL
+
+query
+SELECT pg_get_function_sqlbody('calls'::regproc), pg_get_function_sqlbody('shadows'::regproc), pg_get_function_sqlbody('counts'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT ((((where_am_i.s || ' '::text) || string_reads()) || ' '::text) || plpgsql_reads())\n    FROM public.where_am_i;\nEND | BEGIN ATOMIC\n WITH where_am_i AS (\n          SELECT (where_am_i_1.s || '!'::text) AS s\n            FROM public.where_am_i where_am_i_1\n         )\n  SELECT where_am_i.s\n    FROM where_am_i;\nEND | RETURN nextval('counter'::regclass)
+
+statement ok
+SET search_path = public
+
 # CREATE OR REPLACE changes the kind of body.
 
 statement ok
@@ -385,6 +498,9 @@ CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; COMMI
 
 statement error 42P13 no function body specified
 CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql
+
+statement error 42702 column reference "id" is ambiguous
+CREATE FUNCTION bad(id int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT id FROM t, v; END
 
 # Views print the same clauses.
 

@@ -279,12 +279,16 @@ pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&st
     });
 }
 
-/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type or collation name in the schema moves, and
+/// `ALTER SCHEMA old RENAME TO new`: every qualified type, collation, relation or function name in the schema moves, and
 /// stored view / matview / policy search paths refer to the new schema name.
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
     rewrite_all_names(txn, &mut |leaf| match leaf {
         ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
-        ir::Leaf::Collation(name) if name.schema() == Some(old_schema) => new_schema.clone_into(&mut name.0[0]),
+        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
+            if name.schema() == Some(old_schema) =>
+        {
+            new_schema.clone_into(&mut name.0[0]);
+        }
         _ => {}
     });
     let replace = |path: &mut Vec<String>| -> bool {
@@ -430,6 +434,9 @@ fn rewrite_function_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &
         if let Some(e) = &mut arg.default {
             visit_expr_names(e, f);
         }
+    }
+    if let Some(body) = &mut def.sql_body {
+        Arc::make_mut(body).statements.iter_mut().for_each(|s| s.walk_leaves_mut(f));
     }
     if def != *func {
         txn.catalog_mut().put_function(def);

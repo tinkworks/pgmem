@@ -544,11 +544,13 @@ pub const INTERNAL_LANGUAGE: &str = "internal";
 /// A SQL-standard function body: parsed when the function is created, unlike a body in a string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SqlBody {
-    /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`.
+    /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
+    /// relations and user functions schema-qualified.
     pub statements: Vec<pgmem_ir::Statement>,
     /// Whether it was written `RETURN expr`.
     pub is_return: bool,
-    /// The effective search path when the function was created (as [`ViewDef::search_path`]).
+    /// The effective search path when the function was created. The body prints from it and does
+    /// not run under it.
     pub search_path: Vec<String>,
 }
 
