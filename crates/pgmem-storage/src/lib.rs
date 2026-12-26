@@ -13,6 +13,8 @@
 //! the rows they change, waiting for a concurrent holder's transaction to end ([`locks`],
 //! [`wait`]). A READ COMMITTED statement that then finds its row version replaced is rerun
 //! on a fresh snapshot ([`Txn::undo_statement`]); the stricter levels fail with `40001`.
+//! A transaction with DDL keeps the catalog of its snapshot at the stricter levels, and commits
+//! unless others changed what its DDL is about.
 //! Sequences are non-transactional, as in Postgres.
 
 pub mod activity;
@@ -53,12 +55,15 @@ pub struct TableData {
     indexes: Mutex<KeyIndexes>,
     /// Moves with every change to the rows.
     version: u64,
+    /// The version that last replaced all rows ([`Txn::rewrite`], [`Txn::truncate`]), except by equal
+    /// ones ([`Txn::relabel`]).
+    rewritten: u64,
 }
 
 impl Clone for TableData {
     fn clone(&self) -> TableData {
         // Indexes are derived data: rebuilt lazily on first lookup instead of deep-copied.
-        TableData { rows: self.rows.clone(), indexes: Mutex::default(), version: self.version }
+        TableData { rows: self.rows.clone(), indexes: Mutex::default(), version: self.version, rewritten: self.rewritten }
     }
 }
 
@@ -154,10 +159,6 @@ pub struct DbState {
     pub tables: HashMap<Oid, Arc<TableData>>,
     /// Bumped on every committed catalog change; used to detect concurrent DDL.
     pub catalog_version: u64,
-    /// The last version that did more than add objects referring to nothing outside themselves
-    /// ([`Catalog::only_adds_closed_objects`]): a snapshot older than it may have read something
-    /// that changed, even if it was changed back since.
-    changed_version: u64,
     /// The rows later commits replaced without changing their keys.
     later: lineage::Lineage,
 }
@@ -657,6 +658,8 @@ struct TableChanges {
     /// Truncated by [`Txn::rewrite`]: `inserted` holds this version of the committed rows
     /// (`TableData::version`).
     rewrote: Option<u64>,
+    /// Truncated by [`Txn::relabel`] only: the committed rows kept their values.
+    relabeled: bool,
     /// Hash indexes over `inserted`, kept current by every change to it.
     index: RefCell<KeyIndexes>,
 }
@@ -1103,15 +1106,11 @@ impl Txn {
         }
         let db = &self.db;
         let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
-        // The stricter levels keep their snapshot's catalog: nothing they read may have changed.
+        // The stricter levels keep their snapshot's catalog, and commit as if they came first.
         let strict = self.isolation != Isolation::ReadCommitted;
         // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
-        let merged = if (strict && cur.changed_version > self.catalog_base_version) || stale_rows() {
-            None
-        } else {
-            ours.rebase(base, &cur.catalog, strict, &is_current)
-        };
+        let merged = if stale_rows() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
         merged
             .map(Some)
             .ok_or_else(|| SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"))
@@ -1306,7 +1305,17 @@ impl Txn {
     /// operations that change the physical row shape inside this transaction). COMMIT fails with
     /// `40001` when another transaction changed rows of the table that this did not see: relation
     /// locks prevent that, but not every write takes one.
-    pub fn rewrite(&mut self, table: Oid, mut f: impl FnMut(&mut Row)) {
+    pub fn rewrite(&mut self, table: Oid, f: impl FnMut(&mut Row)) {
+        self.replace_rows(table, false, f);
+    }
+
+    /// [`Txn::rewrite`] where PostgreSQL keeps the rows as they are (a longer varchar): `f` leaves
+    /// every value equal, so a transaction with an older snapshot may still update them.
+    pub fn relabel(&mut self, table: Oid, f: impl FnMut(&mut Row)) {
+        self.replace_rows(table, true, f);
+    }
+
+    fn replace_rows(&mut self, table: Oid, equal: bool, mut f: impl FnMut(&mut Row)) {
         self.settle();
         self.stmt_dirty = true;
         let rows = self.scan(table);
@@ -1315,6 +1324,7 @@ impl Txn {
         if !ch.truncated {
             ch.rewrote = Some(read);
         }
+        ch.relabeled = equal && (ch.relabeled || !ch.truncated);
         ch.truncated = true;
         ch.deleted.clear();
         ch.clear_inserted();
@@ -1330,6 +1340,7 @@ impl Txn {
         self.stmt_dirty = true;
         let ch = self.changes.entry(table).or_default();
         ch.truncated = true;
+        ch.relabeled = false;
         ch.rewrote = None;
         ch.clear_inserted();
         ch.deleted.clear();
@@ -1462,7 +1473,10 @@ impl Txn {
                     return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
                 }
                 let data = cur.tables.get(oid).filter(|_| !ch.truncated);
-                if ch.deleted.iter().any(|id| !data.is_some_and(|d| d.rows.contains_key(id))) {
+                // Rewritten rows keep their ids: one deleted or updated here may be another by now.
+                let read = self.base.tables.get(oid).map_or(0, |d| d.version);
+                let rewritten = self.isolation != Isolation::ReadCommitted && data.is_some_and(|d| d.rewritten > read);
+                if ch.deleted.iter().any(|id| rewritten || !data.is_some_and(|d| d.rows.contains_key(id))) {
                     return Err(SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
                 }
                 if !ch.inserted.is_empty() {
@@ -1477,7 +1491,6 @@ impl Txn {
             let kept = db.locks.kept_keys(self.id, *oid, ch.deleted.iter().copied(), |id| ch.inserted.contains_key(&id));
             replaced.extend(kept.into_iter().map(|(old, new)| ((*oid, old), new)));
         }
-        let changes_objects = self.catalog.as_ref().is_some_and(|c| !c.only_adds_closed_objects(&db.current().catalog));
         // Apply in place when no snapshot shares the committed state (the usual case), so a
         // commit costs O(its changes), not O(the database).
         self.base = empty_state();
@@ -1488,9 +1501,6 @@ impl Txn {
             next.tables.retain(|oid, _| catalog.table_by_oid(*oid).is_some());
             next.catalog = Arc::new(catalog);
             next.catalog_version += 1;
-            if changes_objects {
-                next.changed_version = next.catalog_version;
-            }
         }
         for (oid, ch) in std::mem::take(&mut self.changes) {
             if next.catalog.table_by_oid(oid).is_none() {
@@ -1499,6 +1509,9 @@ impl Txn {
             let data = Arc::make_mut(next.tables.entry(oid).or_default());
             if ch.truncated {
                 data.clear();
+                if !ch.relabeled {
+                    data.rewritten = data.version;
+                }
             }
             for id in &ch.deleted {
                 data.remove_row(*id);
