@@ -1260,8 +1260,9 @@ fn write_statement_once(
 }
 
 /// A binder for a statement of a function body, planned for the values of its parameters.
-fn function_binder<'a>(catalog: &'a Catalog, types: &[Type], params: &[Value], env: &SessionEnv) -> Binder<'a> {
+fn function_binder<'a>(catalog: &'a Catalog, types: &[Type], params: &[Value], env: &'a SessionEnv) -> Binder<'a> {
     let binder = Binder::new(catalog, types)
+        .with_env(env)
         .with_bound_params(params)
         .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off"));
     binder.set_rls(crate::rls::RlsUser::from_env(catalog, env));
@@ -1272,6 +1273,7 @@ fn function_binder<'a>(catalog: &'a Catalog, types: &[Type], params: &[Value], e
 fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCtx, locker: Locker) -> SqlResult<QueryResult> {
     let ir::Statement::Query(q) = stmt else { return Err(SqlError::internal("not a query")) };
     let catalog = c.txn.catalog().clone();
+    crate::partition_prune::check_query(stmt, &catalog)?;
     crate::roles::check_statement(stmt, &catalog, c.env, types)?;
     let binder = function_binder(&catalog, types, params, c.env).with_locker(locker);
     let top = Level::new(Scope::default());
@@ -1368,6 +1370,7 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
 
 fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
     let _guard = enter_call()?;
+    crate::partition_prune::check_call(def)?;
     if def.strict && args.iter().any(Value::is_null) {
         return Ok(if def.returns_set() { Vec::new() } else { vec![vec![Value::Null]] });
     }

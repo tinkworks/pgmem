@@ -1093,6 +1093,7 @@ impl Session {
         let binder = match stmt {
             Statement::CreateView(cv) if !cv.materialized => Binder::new(&catalog, param_types),
             _ => Binder::new(&catalog, param_types)
+                .with_env(&env)
                 .with_locker(txn.locker())
                 .with_bound_params(bound)
                 .with_pruning(env.setting("enable_partition_pruning").is_none_or(|v| v != "off")),

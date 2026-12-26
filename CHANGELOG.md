@@ -67,12 +67,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - A query, `UPDATE` or `DELETE` on a table partitioned by a `uuid` or by an expression (`PARTITION BY LIST (lower(name))` with `WHERE lower(name) = 'a'`) locks only the partitions its WHERE clause leaves open, as in PostgreSQL (#414). It waited for `TRUNCATE` or other DDL on every partition.
 - A query, `UPDATE` or `DELETE` waits for DDL on fewer partitions it cannot reach, as in PostgreSQL (#414):
   - Partition keys of type `boolean` (`WHERE active`, `IS NOT TRUE`), `double precision` and `character(n)`, and text keys with a `COLLATE`.
-  - Immutable built-in functions and operators of constants and parameters: `k = lower($1)`, `k = 7 / 2`, `day = date '2024-12-31' + 1`. A user's function still locks every partition.
+  - Immutable built-in functions and operators of constants and parameters: `k = lower($1)`, `k = 7 / 2`, `day = date '2024-12-31' + 1`.
+  - Immutable functions of your own: `k = next_id($1)`, a table partitioned by one (`PARTITION BY LIST (norm(name))` with `WHERE norm(name) = 'a'`), and SQL functions of one expression, which stand for it: `WHERE is_first(k)`. One that reads a table or calls a volatile function still locks every partition.
   - A key expression written with a cast that does nothing: `lower(name::text)`.
   - An error in such a constant (`1 / 0`) is raised even when no row is read.
   - Partition keys of type `real`.
   - A constant carried through an equality with an expression: `a JOIN b ON lower(a.name) = b.name WHERE b.name = 'x'` prunes both tables, also below outer joins.
-  - An outer join that changes nothing (`SELECT p.* FROM p LEFT JOIN u ON u.id = p.id`, with a unique index on `u.id`): no partition of `u` is locked. A query with a subquery outside FROM, a user's function and joins to a subquery still lock more than in PostgreSQL.
+  - An outer join that changes nothing (`SELECT p.* FROM p LEFT JOIN u ON u.id = p.id`, with a unique index on `u.id`): no partition of `u` is locked. Also in a query with subqueries or `LATERAL`, through a join's alias with column names, and when `u` is a view or a subquery (`LEFT JOIN (SELECT id, count(*) FROM u GROUP BY id) s ON s.id = p.id`).
+  - Still waiting where PostgreSQL does not: a condition outside a view, subquery or `WITH` query does not reach the partitions read in it.
 - `real` with integers or numerics in one `IN` list, `ARRAY[...]`, `CASE`, `COALESCE`, `GREATEST`, `VALUES`, `UNION` or `JOIN ... USING` gives `real`, as in PostgreSQL. It gave `double precision`, so `r IN (0.1, 7)` did not find a `real` `0.1`.
 - `CREATE TABLE ... PARTITION OF ... FOR VALUES IN ('a  ')` is refused with `42P17` when another partition of the `character(n)` key has `'a'`.
 - `character(n)` partition keys ignore trailing spaces. With `PARTITION BY LIST (k)` and a partition `FOR VALUES IN ('a')`, a `character(3)` `'a'` failed with `23514` or went to the default partition.

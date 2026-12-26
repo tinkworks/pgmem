@@ -1437,11 +1437,96 @@ fn a_search_path_does_not_change_what_an_expression_key_means() {
     // The key's function is not on the path.
     assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE v = 1"), [1]);
     assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE v = 3 RETURNING v"), [3]);
+    assert_eq!(ints(&mut c, "DELETE FROM app.u WHERE app.norm(k) = 'xa' RETURNING v"), [2]);
+    c.batch_execute("SET search_path = app; INSERT INTO u VALUES ('xa', 2); SET search_path = public").expect("insert");
     // Another function of the same name is.
     c.batch_execute("CREATE FUNCTION norm(text) RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT right($1, 1)'").expect("function");
     assert_eq!(ints(&mut c, "SELECT v FROM app.u WHERE norm(k) = 'a' ORDER BY v"), [1, 2]);
     for dml in ["UPDATE app.u SET v = v WHERE norm(k) = 'a' RETURNING v", "DELETE FROM app.u WHERE norm(k) = 'a' RETURNING v"] {
         assert_eq!(ints(&mut c, &format!("WITH d AS ({dml}) SELECT v FROM d ORDER BY v")), [1, 2], "{dml}");
+    }
+}
+
+fn by_functions(c: &mut Client) {
+    by_expressions(c);
+    c.batch_execute(
+        "CREATE FUNCTION next(a int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN a + 1; END'; \
+         CREATE FUNCTION is_one(int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT $1 = 1'; \
+         CREATE FUNCTION first_v() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT min(v) FROM p'; \
+         CREATE FUNCTION one_or_so() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1 + floor(random())::int'; \
+         CREATE TABLE f (k int, v int) PARTITION BY LIST (next(k)); CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); \
+         CREATE TABLE f2 PARTITION OF f DEFAULT; INSERT INTO f VALUES (0, 1), (1, 2); \
+         CREATE VIEW uv AS SELECT * FROM u WHERE v > 0",
+    )
+    .expect("setup");
+}
+
+/// The planner runs a user's immutable function on constants, takes a SQL function for its body, and
+/// finds a partition key that calls one (#414).
+#[test]
+fn pruning_works_for_user_functions() {
+    for (ddl, query) in [
+        ("TRUNCATE u2", "SELECT v FROM u WHERE k = next(0)"),
+        ("TRUNCATE u2", "SELECT v FROM u WHERE is_one(k)"),
+        ("TRUNCATE u2", "UPDATE u SET v = 1 WHERE k = next(0)"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE next(k) = 1"),
+        ("TRUNCATE f2", "DELETE FROM f WHERE next(k) = next(0)"),
+    ] {
+        run_pair_free(by_functions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT v FROM u WHERE k = next(0)"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE next(k) = 2"),
+        ("TRUNCATE f2", "SELECT v FROM f WHERE k = 0"),
+    ] {
+        run_pair_waits(by_functions, ddl, query);
+    }
+}
+
+/// A function that is not what it says it is, immutable, is not trusted: the rows it finds are the
+/// ones it asks for when the statement runs.
+#[test]
+fn functions_that_read_more_than_their_arguments_prune_nothing() {
+    let db = TestDb::pgmem();
+    let mut c = db.connect();
+    by_functions(&mut c);
+    for (query, locks) in [
+        ("SELECT v FROM u WHERE k = first_v()", "u1 u2"),
+        ("SELECT v FROM u WHERE k = one_or_so()", "u1 u2"),
+        ("SELECT v FROM u WHERE k = next(0)", "u1"),
+    ] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(ints(&mut c, query), [1], "{query}");
+        let held = "SELECT DISTINCT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+            WHERE l.pid = pg_backend_pid() AND c.relname IN ('u1', 'u2') ORDER BY 1";
+        let held: Vec<String> = c.query(held, &[]).expect("pg_locks").iter().map(|r| r.get(0)).collect();
+        assert_eq!(held.join(" "), locks, "{query}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+    assert_eq!(ints(&mut c, "DELETE FROM u WHERE k = one_or_so() RETURNING v"), [1]);
+}
+
+/// An outer join is also useless when the query has subqueries, when it joins a view or subquery, and
+/// when it is read through an alias with column names (#414).
+#[test]
+fn useless_joins_are_dropped_around_subqueries() {
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT p.v, (SELECT max(r.v) FROM r WHERE r.v = p.k) FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN u ON u.k = p.k WHERE EXISTS (SELECT 1 FROM r WHERE r.v = p.k)"),
+        ("TRUNCATE u1", "SELECT x.k FROM p LEFT JOIN u ON u.k = p.k, LATERAL (SELECT p.k) x"),
+        ("TRUNCATE u1", "SELECT j.b FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)"),
+        ("TRUNCATE u1", "SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k"),
+        ("TRUNCATE x1", "SELECT p.v FROM p LEFT JOIN (SELECT v, count(*) FROM x GROUP BY v) s ON s.v = p.k"),
+        ("TRUNCATE u1", "UPDATE p SET v = (SELECT max(x.v) FROM x LEFT JOIN u ON u.k = x.v)"),
+    ] {
+        run_pair_free(by_functions, ddl, query);
+    }
+    for (ddl, query) in [
+        ("TRUNCATE u1", "SELECT p.v, (SELECT max(r.v) FROM r WHERE r.v = u.v) FROM p LEFT JOIN u ON u.k = p.k"),
+        ("TRUNCATE u1", "SELECT j.d FROM (p LEFT JOIN u ON u.k = p.k) AS j (a, b, c, d)"),
+        ("TRUNCATE x1", "SELECT p.v FROM p LEFT JOIN (SELECT a, v, count(*) FROM x GROUP BY a, v) s ON s.v = p.k"),
+    ] {
+        run_pair_waits(by_functions, ddl, query);
     }
 }
 

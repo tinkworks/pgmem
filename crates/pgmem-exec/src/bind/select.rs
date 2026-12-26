@@ -337,12 +337,12 @@ impl Binder<'_> {
     }
 
     /// What restricts the tables of a query's FROM list, whose partitions are locked accordingly.
-    fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Vec<PruneHint> {
+    fn prune_hints(&self, s: &ir::Select, order_by: &[ir::OrderByExpr], ctx: &Ctx) -> Vec<PruneHint> {
         let types = self.params.borrow();
         if self.marks_rows() {
-            return PruneHint::for_from(self.catalog, &s.from, s.selection.as_ref(), self.bound_params(), &types);
+            return PruneHint::for_from(&s.from, s.selection.as_ref(), self.fold(&types));
         }
-        PruneHint::for_select(self.catalog, s, order_by, self.bound_params(), &types)
+        PruneHint::for_select(s, order_by, ctx.ctes.iter().map(|c| c.name.clone()).collect(), self.fold(&types))
     }
 
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's
@@ -364,7 +364,7 @@ impl Binder<'_> {
             Some(locking.iter().flat_map(|l| l.of.iter().map(|n| n.base().to_owned())).collect())
         };
         let _marks = self.marking_rows(lock_mode.is_some());
-        let hints = self.prune_hints(s, order_by);
+        let hints = self.prune_hints(s, order_by, ctx);
         let bind_from = || self.with_prune(hints, || self.with_lock_mode(lock_mode, || self.bind_from(&s.from, ctx)));
         let (mut rel, scope) = if locking.is_empty() {
             bind_from()?
@@ -823,6 +823,7 @@ impl Binder<'_> {
                 let level = Level::new(Scope::default());
                 let lateral = *lateral && !left.cols.is_empty();
                 let qualifier = alias.as_ref().map_or("", |a| a.name.as_str());
+                let _unplanned = self.unplanned(self.take_prune(qualifier).as_ref());
                 let bound = if lateral {
                     self.locking_into(qualifier, || self.bind_query(query, &ctx.from_item(&[&left_level, &level])))?
                 } else {
@@ -1385,6 +1386,7 @@ impl Binder<'_> {
             Some(Relation::View(view)) => {
                 let mode = self.read_lock_mode(&qualifier);
                 self.lock(view.oid, mode)?;
+                let _unplanned = self.unplanned(hint.as_ref());
                 let top = Level::new(Scope::default());
                 let vctx = Ctx::new(&top);
                 // The view's query runs with its owner's privileges (and policies), or the

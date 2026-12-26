@@ -245,6 +245,11 @@ pub fn builtin_call_strict(name: &str, args: usize) -> bool {
     calls.peek().is_some() && calls.all(BuiltinProc::is_strict)
 }
 
+/// The `provolatile` of every pg_catalog function named `name`.
+pub fn builtin_volatilities(name: &str) -> Vec<char> {
+    builtin_procs().iter().filter(|p| p.name == name).map(BuiltinProc::volatility).collect()
+}
+
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
 pub fn builtin_function_volatile(name: &str) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.volatility() == 'v')

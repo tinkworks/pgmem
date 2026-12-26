@@ -405,6 +405,10 @@ pub struct Binder<'a> {
     /// `enable_partition_pruning`: off, every partition is locked and an UPDATE or DELETE runs
     /// on every one.
     pruning: bool,
+    /// The session, for the user functions whose values prune partitions (None: none is run), and
+    /// the values found.
+    env: Option<&'a crate::session::SessionEnv>,
+    plan_time_calls: crate::partition_prune::Memo,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
     /// updatedCols).
@@ -435,6 +439,8 @@ pub struct Binder<'a> {
     /// Whether the statement being bound marks the rows of the tables it reads
     /// ([`Binder::marking_rows`]).
     row_marks: Cell<bool>,
+    /// Whether what is being bound is a subquery the planner leaves out ([`Binder::unplanned`]).
+    unplanned: Cell<bool>,
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
@@ -510,6 +516,15 @@ pub(crate) fn in_body<T>(arguments: Option<Rc<BodyArguments>>, f: impl FnOnce() 
     f()
 }
 
+/// Sets a flag back when it is dropped.
+struct Restore<'a>(&'a Cell<bool>, bool);
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, declared: &[Type]) -> Binder<'a> {
         Binder {
@@ -529,6 +544,7 @@ impl<'a> Binder<'a> {
             rls_lock: RefCell::new(None),
             rls_lock_next: Cell::new(false),
             row_marks: Cell::new(false),
+            unplanned: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
@@ -543,6 +559,8 @@ impl<'a> Binder<'a> {
             prune: RefCell::new(Vec::new()),
             bound: Vec::new(),
             pruning: true,
+            env: None,
+            plan_time_calls: RefCell::default(),
         }
     }
 
@@ -579,9 +597,17 @@ impl<'a> Binder<'a> {
         self
     }
 
-    /// The values bound to the statement's parameters (empty: not known).
-    pub(crate) fn bound_params(&self) -> &[pgmem_types::Value] {
-        &self.bound
+    /// A binder that runs immutable functions of constants for the partitions they decide, in the
+    /// session `env`.
+    pub(crate) fn with_env(mut self, env: &'a crate::session::SessionEnv) -> Binder<'a> {
+        self.env = Some(env);
+        self
+    }
+
+    /// What folds the statement's constants; `types`: those of its parameters.
+    pub(crate) fn fold<'b>(&'b self, types: &'b [Type]) -> crate::partition_prune::Fold<'b> {
+        let calls = self.env.map(|env| crate::partition_prune::Calls { env, memo: &self.plan_time_calls });
+        crate::partition_prune::Fold { catalog: self.catalog, params: &self.bound, types, calls }
     }
 
     /// With `enable_partition_pruning` off: no partition is pruned.
@@ -618,10 +644,14 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable =
-                hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
+            let types = self.params.borrow();
+            let reachable = hint
+                .filter(|_| !self.unplanned.get())
+                .map(|h| crate::partition_prune::reachable(table, h, self.fold(&types)))
+                .transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
             let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
+            let reachable = if self.unplanned.get() { Some(Vec::new()) } else { reachable };
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
@@ -633,7 +663,7 @@ impl<'a> Binder<'a> {
     /// Locks `table`'s inheritance descendants (and their indexes) in `mode`: a statement on
     /// a parent without ONLY reads or writes its children too.
     pub fn lock_inherit_children(&self, table: &pgmem_catalog::TableDef, mode: pgmem_storage::locks::TableLockMode) -> SqlResult<()> {
-        if self.locker.is_some() {
+        if self.locker.is_some() && !self.unplanned.get() {
             let mut locks = Vec::new();
             crate::lock_levels::inherit_children(self.catalog, table.oid, mode, &mut locks);
             for (oid, m) in locks {
@@ -664,13 +694,20 @@ impl<'a> Binder<'a> {
     /// FOR UPDATE / SHARE. The planner needs the row identity of every table such a statement reads
     /// (`preprocess_rowmarks`), so it removes no join.
     pub(crate) fn marking_rows(&self, on: bool) -> impl Drop + '_ {
-        struct Restore<'a>(&'a Cell<bool>, bool);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
         Restore(&self.row_marks, self.row_marks.replace(on || self.row_marks.get()))
+    }
+
+    /// While the result lives, a subquery is bound that is planned by itself (`(SELECT ...)`), for whose
+    /// tables the statement around it needs no row identity.
+    pub(crate) fn marking_no_rows(&self) -> impl Drop + '_ {
+        Restore(&self.row_marks, self.row_marks.replace(false))
+    }
+
+    /// While the result lives, the subquery or view of `hint` is bound. When its join is removed the
+    /// planner never sees the tables in it, so no partition or child of theirs is locked.
+    pub(crate) fn unplanned(&self, hint: Option<&crate::partition_prune::PruneHint>) -> impl Drop + '_ {
+        let removed = hint.is_some_and(crate::partition_prune::PruneHint::is_removed);
+        Restore(&self.unplanned, self.unplanned.replace(removed || self.unplanned.get()))
     }
 
     /// Whether what is being bound marks rows ([`Binder::marking_rows`]).

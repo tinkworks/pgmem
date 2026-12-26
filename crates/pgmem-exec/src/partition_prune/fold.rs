@@ -4,12 +4,13 @@
 //! `ece_evaluate_expr`). They are bound and run like any other expression.
 //!
 //! Only what is certainly immutable folds, for a partition left out by a value the planner does
-//! not have yet would not be locked where PostgreSQL locks it. A user's function never folds.
+//! not have yet would not be locked where PostgreSQL locks it. User functions: the module `calls`.
 
 use super::steps::Fold;
 use crate::bind::{Binder, Ctx, Level, Scope, ScopeCol};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::plan;
+use pgmem_catalog::Catalog;
 use pgmem_ir::{AnyAllRight, Expr, Literal};
 use pgmem_storage::{Database, Isolation, Txn};
 use pgmem_types::{SqlResult, Type, Value, code};
@@ -58,6 +59,9 @@ impl Fold<'_> {
         if !self.may_fold(e) {
             return Ok(None);
         }
+        if let Some(known) = self.remembered(e) {
+            return Ok(known);
+        }
         // A `character` value is told from a text by its parameter's type only.
         if self.types.len() < self.params.len() {
             return Ok(None);
@@ -67,8 +71,11 @@ impl Fold<'_> {
         let ctx = Ctx::new(&level);
         // An error of the binding is raised when the statement itself is bound.
         let Ok((bound, ty)) = binder.bind_expr(e, &ctx) else { return Ok(None) };
-        if !plain(&ty) || !self.settled(e, &binder, &ctx) || !immutable_plan(&bound, &immutable_calls(e, &binder, &ctx)) {
+        if !plain(&ty) || !self.settled(e, &binder, &ctx) || !immutable_plan(self.catalog, &bound, &immutable_calls(e, &binder, &ctx)) {
             return Ok(None);
+        }
+        if super::calls::calls_user_function(&bound) {
+            return self.run_calls(e, &bound, ty);
         }
         let value = NOWHERE.with(|(txn, env)| eval(&bound, &[], &EvalCtx::new(txn, self.params, env, &StatementState::default())));
         match value {
@@ -91,7 +98,7 @@ impl Fold<'_> {
         let level = Level::new(Scope::from_cols(cols));
         let ctx = Ctx::new(&level);
         let (bound, ty) = binder.bind_expr(e, &ctx).ok()?;
-        (plain(&ty) && immutable_plan(&bound, &immutable_calls(e, &binder, &ctx))).then_some(ty)
+        (plain(&ty) && immutable_plan(self.catalog, &bound, &immutable_calls(e, &binder, &ctx))).then_some(ty)
     }
 
     /// Whether `e` is made of nodes that fold when their arguments do, and is no constant already.
@@ -200,7 +207,7 @@ impl Fold<'_> {
 
 /// The builtin functions `e` calls by overloads that are immutable (`length(text)`), where others of
 /// the name are not.
-fn immutable_calls(e: &Expr, binder: &Binder, ctx: &Ctx) -> Vec<String> {
+pub(super) fn immutable_calls(e: &Expr, binder: &Binder, ctx: &Ctx) -> Vec<String> {
     let ty = |x: &Expr| match x {
         Expr::Literal(Literal::String(_) | Literal::Null) => Type::Unknown,
         x => binder.bind_expr(x, ctx).map_or(Type::Unknown, |(_, t)| t.base()),
@@ -217,13 +224,17 @@ fn immutable_calls(e: &Expr, binder: &Binder, ctx: &Ctx) -> Vec<String> {
     verdicts.iter().map(|(n, _)| n.clone()).filter(|n| every(n)).collect()
 }
 
-/// Whether a bound expression calls immutable builtins only (or those of `vetted`), and has no part
-/// that is not one value.
-fn immutable_plan(e: &plan::Expr, vetted: &[String]) -> bool {
+/// Whether a bound expression calls immutable functions only (`vetted`: builtins known to be), and
+/// has no part that is not one value.
+pub(super) fn immutable_plan(catalog: &Catalog, e: &plan::Expr, vetted: &[String]) -> bool {
     let mut ok = true;
     e.walk(&mut |x| {
         ok &= match x {
-            plan::Expr::Call { func, .. } => crate::funcs::is_immutable(func) || vetted.iter().any(|n| n == func.name),
+            plan::Expr::Call { func, args } => {
+                crate::funcs::is_immutable(func)
+                    || vetted.iter().any(|n| n == func.name)
+                    || super::calls::immutable_call(catalog, func, args)
+            }
             plan::Expr::Cast { to, .. } => plain(to),
             plan::Expr::Const(_)
             | plan::Expr::Param(_)

@@ -1,125 +1,18 @@
 //! Useless outer joins (`remove_useless_joins`, analyzejoins.c): an outer join whose nullable
-//! side is one table that gives each row at most one match, by a unique index on columns the ON
-//! condition compares, changes nothing when nothing else in the query names that table. The
-//! planner drops the table before it expands its partitions, so they are not locked.
+//! side is one table or subquery (`shape`) that gives each row at most one match, by a unique index on
+//! columns the ON condition compares, or as it groups its rows, changes nothing when nothing else in
+//! the query names that table (`refs`). The planner drops it before it expands partitions, so they
+//! are not locked.
 //!
 //! pgmem still runs the join. That is why a table may only be left out here when its rows cannot
-//! show in the result: every doubt (a subquery, a `*`, a name that is not resolved) keeps it.
+//! show in the result: every doubt (a `*`, a name that is not resolved) keeps it.
 
 use super::super::steps::Operand;
-use super::{Kind, Member, Node, Planner};
-use pgmem_catalog::{Relation, TableDef};
-use pgmem_ir::{self as ir, AnyAllRight, Expr, FrameBound, SelectItem, WindowSpec};
+use super::{Kind, Member, Node, Planner, Uses};
+use pgmem_catalog::{ColumnDef, Relation, TableDef};
+use pgmem_ir::{self as ir, Expr};
 use pgmem_types::Type;
 use std::collections::BTreeSet;
-
-/// What a query names besides its FROM list.
-pub(in super::super) struct Uses {
-    /// Column references, as written.
-    columns: Vec<Vec<String>>,
-    /// The tables of `t.*` items.
-    tables: Vec<String>,
-}
-
-impl Uses {
-    /// None when it cannot tell: the query has a `*` or a subquery, whose references are not
-    /// looked for, or an item of FROM that may refer to the ones before it.
-    pub(in super::super) fn of(s: &ir::Select, order_by: &[ir::OrderByExpr]) -> Option<Uses> {
-        if !s.from.iter().any(has_outer_join) || !s.from.iter().all(plain) {
-            return None;
-        }
-        let mut uses = Uses { columns: Vec::new(), tables: Vec::new() };
-        for item in &s.projection {
-            match item {
-                SelectItem::Expr { expr, .. } => uses.expr(expr)?,
-                SelectItem::QualifiedWildcard(q) => uses.tables.push(q.base().to_owned()),
-                SelectItem::Wildcard | SelectItem::FieldStar(_) => return None,
-            }
-        }
-        let distinct = if let ir::Distinct::On(on) = &s.distinct { on.as_slice() } else { &[] };
-        for e in distinct.iter().chain(&s.group_by).chain(&s.selection).chain(&s.having) {
-            uses.expr(e)?;
-        }
-        for w in &s.windows {
-            uses.window(&w.spec)?;
-        }
-        uses.ordering(order_by)?;
-        Some(uses)
-    }
-
-    fn ordering(&mut self, order_by: &[ir::OrderByExpr]) -> Option<()> {
-        order_by.iter().try_for_each(|o| self.expr(&o.expr))
-    }
-
-    fn window(&mut self, w: &WindowSpec) -> Option<()> {
-        w.partition_by.iter().try_for_each(|e| self.expr(e))?;
-        self.ordering(&w.order_by)?;
-        for bound in w.frame.iter().flat_map(|f| [&f.start, &f.end]) {
-            if let FrameBound::Preceding(e) | FrameBound::Following(e) = bound {
-                self.expr(e)?;
-            }
-        }
-        Some(())
-    }
-
-    fn expr(&mut self, e: &Expr) -> Option<()> {
-        // `walk` does not go into a call's ORDER BY and OVER, nor into subqueries.
-        let (mut calls, mut known) = (Vec::new(), true);
-        e.walk(&mut |x| match x {
-            Expr::Column(path) => self.columns.push(path.clone()),
-            Expr::Function(f) => calls.push(f.clone()),
-            x if is_subquery(x) => known = false,
-            _ => {}
-        });
-        if !known {
-            return None;
-        }
-        for f in calls {
-            self.ordering(&f.order_by)?;
-            self.ordering(&f.within_group)?;
-            f.over.as_ref().map_or(Some(()), |w| self.window(w))?;
-        }
-        Some(())
-    }
-}
-
-fn is_subquery(e: &Expr) -> bool {
-    match e {
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::ArraySubquery(_) => true,
-        Expr::AnyAll { right, .. } => !matches!(right, AnyAllRight::Array(_)),
-        _ => false,
-    }
-}
-
-fn has_outer_join(t: &ir::TableRef) -> bool {
-    match t {
-        ir::TableRef::Join { left, right, kind, .. } => {
-            matches!(kind, ir::JoinKind::Left | ir::JoinKind::Right | ir::JoinKind::Full) || has_outer_join(left) || has_outer_join(right)
-        }
-        _ => false,
-    }
-}
-
-/// Whether no item of `t` refers to another one but by the conditions of the joins, and every
-/// column goes by the name its table gives it.
-fn plain(t: &ir::TableRef) -> bool {
-    match t {
-        ir::TableRef::Table { .. } => true,
-        ir::TableRef::Subquery { lateral, .. } => !lateral,
-        ir::TableRef::Function { call, .. } => {
-            let mut constant = true;
-            call.args.iter().for_each(|a| a.walk(&mut |x| constant &= !matches!(x, Expr::Column(_)) && !is_subquery(x)));
-            constant
-        }
-        ir::TableRef::Join { left, right, constraint, alias, .. } => {
-            let mut known = alias.as_ref().is_none_or(|a| a.columns.is_empty());
-            if let ir::JoinConstraint::On(e) = constraint {
-                e.walk(&mut |x| known &= !is_subquery(x));
-            }
-            known && plain(left) && plain(right)
-        }
-    }
-}
 
 /// The joins of a tree, from the top.
 fn joins<'n>(n: &'n Node, out: &mut Vec<&'n Node>) {
@@ -162,12 +55,27 @@ impl Planner<'_> {
             m.leaves(used);
             return;
         }
+        if let [name] = path {
+            used.extend((0..self.leaves.len()).filter(|l| self.leaves[*l].computed.contains(name)));
+            scope.iter().for_each(|n| self.opaque(n, used));
+        }
         // A whole row, a system column, a composite's field, or no column of these tables.
         for part in path {
             used.extend((0..self.leaves.len()).filter(|l| self.leaves[*l].qualifier == *part));
             if let Some(n) = scope.iter().find_map(|n| self.named(n, part)) {
                 used.extend(super::node_leaves(n));
             }
+        }
+    }
+
+    /// Adds the tables below a join with names of its own for columns that are not known.
+    fn opaque(&self, n: &Node, used: &mut BTreeSet<usize>) {
+        let Node::Join { renamed, left, right, .. } = n else { return };
+        if !renamed.is_empty() && self.outputs(n).is_none() {
+            used.extend(super::node_leaves(n));
+        } else {
+            self.opaque(left, used);
+            self.opaque(right, used);
         }
     }
 
@@ -178,7 +86,7 @@ impl Planner<'_> {
         let [leaf] = inner.as_slice() else { return None };
         let of = &self.leaves[*leaf];
         let alone = self.leaves.iter().filter(|l| l.qualifier == of.qualifier).count() == 1;
-        if !of.table || !alone || used.contains(leaf) {
+        if of.unique.is_empty() || !alone || used.contains(leaf) {
             return None;
         }
         // The conditions of the other joins.
@@ -207,13 +115,14 @@ impl Planner<'_> {
         for c in on {
             if let Some((a, b)) = self.equality(&scope, c) {
                 fixed.extend(self.fixed(*leaf, &a, &b));
-            } else {
+            } else if !of.grouped {
                 fixed.extend(self.fixed_by_constant(&scope, *leaf, c));
             }
         }
         for (a, b) in using_eq {
             fixed.extend(self.fixed(*leaf, a, b));
         }
+        fixed.retain(|c| !of.constant.contains(c));
         self.unique_by(*leaf, &fixed).then_some(*leaf)
     }
 
@@ -249,18 +158,19 @@ impl Planner<'_> {
         if l != leaf {
             return None;
         }
-        let table = self.leaves[leaf].def.as_ref()?;
-        let col = &table.columns[table.column_index(&name)?];
+        let (_, _, ty, collation) = self.leaves[leaf].cols.iter().find(|c| c.1 == name)?;
+        let mut col = ColumnDef::new(name.clone(), ty.clone());
+        col.collation = Some(*collation).filter(|c| *c != crate::bind::ddl::column_collation_oid(ty, None));
         // `k = true` is `k`, which is no equality.
-        let known = col.ty.base() != Type::Bool && matches!(self.fold.operand(col, constant), Ok(Operand::Value(_)));
+        let known = col.ty.base() != Type::Bool && matches!(self.fold.operand(&col, constant), Ok(Operand::Value(_)));
         known.then_some(name)
     }
 
     /// Whether at most one row of `leaf` has given values in `columns`: they hold every key of a
-    /// unique index the planner can use (`relation_has_unique_index_for`).
+    /// unique index the planner can use (`relation_has_unique_index_for`), or of what a subquery
+    /// groups by.
     fn unique_by(&self, leaf: usize, columns: &[String]) -> bool {
-        let Some(table) = &self.leaves[leaf].def else { return false };
-        table.usable_unique_indexes().any(|i| i.columns.iter().all(|c| columns.contains(&table.columns[*c].name)))
+        self.leaves[leaf].unique.iter().any(|set| set.iter().all(|c| columns.contains(c)))
     }
 }
 

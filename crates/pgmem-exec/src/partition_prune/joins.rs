@@ -21,17 +21,19 @@
 //! Column references are resolved to tables (a bare name through USING merges, an alias to
 //! the table it renames), so a condition reaches only the table it names.
 
+mod refs;
 mod removal;
+mod shape;
 
-pub(super) use removal::Uses;
+pub(super) use refs::{Uses, is_subquery};
 
 use super::PruneHint;
 use super::steps::Fold;
-use pgmem_catalog::{Catalog, Relation, TableDef};
+use pgmem_catalog::{Catalog, Relation};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{Type, Value};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 /// A column's name, type and collation (0: none).
 pub(crate) type Column = (String, Type, u32);
@@ -44,12 +46,18 @@ const DEFAULT_COLLATION: u32 = 100;
 
 struct Leaf {
     qualifier: String,
-    /// (name as the query sees it, name in the table, type, collation)
-    cols: Vec<(String, String, Type, u32)>,
+    cols: Vec<shape::Col>,
+    /// The other columns of a subquery, as the query sees them.
+    computed: Vec<String>,
     /// A table (not a subquery or function) whose partitions may be pruned.
     table: bool,
-    /// The table, when its unique indexes cover every row read (see [`removal::indexed`]).
-    def: Option<Arc<TableDef>>,
+    /// The sets of columns (as the table names them) that at most one of the rows read has given values
+    /// in (see [`removal::indexed`] and [`shape::Shape`]).
+    unique: Vec<Vec<String>>,
+    /// See [`shape::Shape::grouped`].
+    grouped: bool,
+    /// Its columns that equal a constant, if it is `grouped`.
+    constant: Vec<String>,
     domain: usize,
     /// The domain of the innermost FULL JOIN it is below. Domains are numbered from the top.
     full: Option<usize>,
@@ -76,8 +84,10 @@ enum Node {
         /// The `l = r` of each USING column, on the columns each side shows.
         using_eq: Vec<(Member, Member)>,
         alias: Option<String>,
-        /// Its alias has column names of its own (`(a JOIN b) AS j (x, y)`).
-        renamed: bool,
+        /// The names its alias gives its first columns (`(a JOIN b) AS j (x, y)`).
+        renamed: Vec<String>,
+        /// `left` is the side written second.
+        swapped: bool,
         leaves: BTreeSet<usize>,
     },
 }
@@ -128,18 +138,7 @@ impl Member {
     /// that is not (`COALESCE(a.x, 1)`) another value than it is of the table's own rows.
     fn strict(&self, catalog: &Catalog) -> bool {
         match self {
-            Member::Expr { expr, .. } => {
-                let mut strict = true;
-                expr.walk(&mut |x| {
-                    strict &= match x {
-                        Expr::Binary { op, .. } => is_strict_op(op),
-                        Expr::Column(_) | Expr::Literal(_) | Expr::Unary { .. } | Expr::Cast { .. } => true,
-                        Expr::Function(f) => strict_call(catalog, f),
-                        _ => false,
-                    };
-                });
-                strict
-            }
+            Member::Expr { expr, .. } => strict_expression(catalog, expr),
             _ => true,
         }
     }
@@ -174,6 +173,10 @@ struct Planner<'a> {
     fold: Fold<'a>,
     /// The values bound for this execution (empty: none, or a generic plan).
     params: &'a [Value],
+    /// Useless joins are removed.
+    removes: bool,
+    /// The WITH queries the FROM list can name.
+    ctes: Vec<String>,
     leaves: Vec<Leaf>,
     domains: usize,
     pushed: Vec<Pushed>,
@@ -395,13 +398,28 @@ fn is_strict_op(op: &str) -> bool {
     matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%")
 }
 
-/// Whether `f` calls a strict builtin function.
+/// Whether `e` is certainly NULL when one of its columns or parameters is.
+pub(super) fn strict_expression(catalog: &Catalog, e: &Expr) -> bool {
+    let mut strict = true;
+    e.walk(&mut |x| {
+        strict &= match x {
+            Expr::Binary { op, .. } => is_strict_op(op),
+            Expr::Column(_) | Expr::Param(_) | Expr::Literal(_) | Expr::Unary { .. } | Expr::Cast { .. } => true,
+            Expr::Function(f) => strict_call(catalog, f),
+            _ => false,
+        };
+    });
+    strict
+}
+
+/// Whether `f` calls a strict function.
 fn strict_call(catalog: &Catalog, f: &ir::FunctionCall) -> bool {
     let plain = !f.star && !f.distinct && !f.variadic && f.filter.is_none() && f.over.is_none() && f.order_by.is_empty();
-    plain
-        && f.name.schema().is_none_or(|s| s == pgmem_catalog::PG_CATALOG)
+    let user = || super::calls::known(catalog, &f.name).is_some_and(|u| u.strict && u.args.len() == f.args.len());
+    let builtin = f.name.schema().is_none_or(|s| s == pgmem_catalog::PG_CATALOG)
         && !catalog.functions().any(|u| u.name == f.name.base())
-        && crate::catalog_views::builtin_call_strict(f.name.base(), f.args.len())
+        && crate::catalog_views::builtin_call_strict(f.name.base(), f.args.len());
+    plain && (builtin || user())
 }
 
 /// Whether `e` may be an array: an array constructor or cast, a parameter, a column of an
@@ -502,19 +520,33 @@ impl<'a> Planner<'a> {
                     .collect();
                 let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
                 let node = self.leaf(qualifier, cols, true);
-                if let Some(leaf) = self.leaves.last_mut() {
-                    leaf.def = removal::indexed(self.fold.catalog, name, *only);
+                if let Some(t) = removal::indexed(self.fold.catalog, name, *only)
+                    && let Some(leaf) = self.leaves.last_mut()
+                {
+                    leaf.unique = shape::unique_sets(&t);
+                } else if self.removes
+                    && let Some(view) = shape::view(self.fold, name)
+                {
+                    self.shape(alias.as_ref(), shape::of_view(self.fold, &view, 0));
                 }
                 node
             }
-            ir::TableRef::Subquery { alias, .. } | ir::TableRef::Function { alias, .. } => {
+            ir::TableRef::Subquery { query, alias, lateral } => {
+                let node = self.leaf(alias.as_ref().map_or_else(String::new, |a| a.name.clone()), Vec::new(), false);
+                if self.removes && !lateral {
+                    self.shape(alias.as_ref(), shape::of_query(self.fold, &self.ctes, query, 0));
+                }
+                node
+            }
+            ir::TableRef::Function { alias, .. } => {
                 self.leaf(alias.as_ref().map_or_else(String::new, |a| a.name.clone()), Vec::new(), false)
             }
             ir::TableRef::Join { left, right, kind, constraint, alias, .. } => {
                 let (l, r) = (self.build(left)?, self.build(right)?);
                 let mut on = Vec::new();
                 if let ir::JoinConstraint::On(e) = constraint {
-                    conjuncts(&qual(&with_constants(e, self.fold), self.params), false, &mut on);
+                    let e = self.inlined(&[&l, &r], e);
+                    conjuncts(&qual(&with_constants(&e, self.fold), self.params), false, &mut on);
                 }
                 let using = match constraint {
                     ir::JoinConstraint::Using(cols) => cols.clone(),
@@ -529,6 +561,7 @@ impl<'a> Planner<'a> {
                     let (Some(a), Some(b)) = (self.bare(&l, c), self.bare(&r, c)) else { return None };
                     using_eq.push((a, b));
                 }
+                let swapped = *kind == ir::JoinKind::Right;
                 let (kind, l, r) = match kind {
                     ir::JoinKind::Inner | ir::JoinKind::Cross => (Kind::Inner, l, r),
                     ir::JoinKind::Left => (Kind::Left, l, r),
@@ -540,15 +573,67 @@ impl<'a> Planner<'a> {
                 };
                 let mut leaves = node_leaves(&l);
                 leaves.extend(node_leaves(&r));
-                let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+                let renamed = alias.as_ref().map_or_else(Vec::new, |a| a.columns.clone());
                 let alias = alias.as_ref().map(|a| a.name.clone());
-                Node::Join { kind, written: kind, left: Box::new(l), right: Box::new(r), on, using, using_eq, alias, renamed, leaves }
+                let (left, right) = (Box::new(l), Box::new(r));
+                Node::Join { kind, written: kind, left, right, on, using, using_eq, alias, renamed, swapped, leaves }
             }
         })
     }
 
-    fn leaf(&mut self, qualifier: String, cols: Vec<(String, String, Type, u32)>, table: bool) -> Node {
-        self.leaves.push(Leaf { qualifier, cols, table, def: None, domain: 0, full: None });
+    /// `e` with the SQL functions it calls inlined.
+    fn inlined<'e>(&self, scope: &[&Node], e: &'e Expr) -> Cow<'e, Expr> {
+        self.fold.inlined(e, &|path| self.resolve(scope, path).and_then(|m| self.member_type(&m)))
+    }
+
+    /// Gives the last leaf the columns of the subquery or view it is, unless the alias has names of its
+    /// own for them.
+    fn shape(&mut self, alias: Option<&ir::TableAlias>, shape: Option<shape::Shape>) {
+        if let Some(shape) = shape
+            && alias.is_none_or(|a| a.columns.is_empty())
+            && let Some(leaf) = self.leaves.last_mut()
+        {
+            leaf.cols = shape.cols;
+            leaf.computed = shape.computed;
+            leaf.unique = shape.unique;
+            leaf.grouped = shape.grouped;
+        }
+    }
+
+    /// The columns a subtree shows, in order (None: not known), each with what it is.
+    fn outputs(&self, n: &Node) -> Option<Vec<(String, Option<Member>)>> {
+        let (left, right, using, renamed, swapped) = match n {
+            Node::Leaf(l) => {
+                let leaf = &self.leaves[*l];
+                let known = !leaf.cols.is_empty() && leaf.computed.is_empty();
+                return known.then(|| leaf.cols.iter().map(|c| (c.0.clone(), Some(Member::Col(*l, c.1.clone())))).collect());
+            }
+            Node::Join { left, right, using, renamed, swapped, .. } => (left, right, using, renamed, *swapped),
+        };
+        let (first, second) = if swapped { (right, left) } else { (left, right) };
+        let mut out: Vec<(String, Option<Member>)> = using.iter().map(|c| (c.clone(), self.shown(n, c))).collect();
+        for side in [first, second] {
+            out.extend(self.outputs(side)?.into_iter().filter(|(c, _)| !using.contains(c)));
+        }
+        if renamed.len() > out.len() {
+            return None;
+        }
+        out.iter_mut().zip(renamed).for_each(|(o, name)| o.0.clone_from(name));
+        Some(out)
+    }
+
+    fn leaf(&mut self, qualifier: String, cols: Vec<shape::Col>, table: bool) -> Node {
+        self.leaves.push(Leaf {
+            qualifier,
+            cols,
+            computed: Vec::new(),
+            table,
+            unique: Vec::new(),
+            grouped: false,
+            constant: Vec::new(),
+            domain: 0,
+            full: None,
+        });
         Node::Leaf(self.leaves.len() - 1)
     }
 
@@ -556,6 +641,9 @@ impl<'a> Planner<'a> {
     fn visible(&self, n: &Node) -> Vec<String> {
         match n {
             Node::Leaf(l) => self.leaves[*l].cols.iter().map(|c| c.0.clone()).collect(),
+            Node::Join { renamed, .. } if !renamed.is_empty() => {
+                self.outputs(n).unwrap_or_default().into_iter().map(|(name, _)| name).collect()
+            }
             Node::Join { left, right, .. } => {
                 let mut v = self.visible(left);
                 v.extend(self.visible(right).into_iter().filter(|c| !v.contains(c)).collect::<Vec<_>>());
@@ -571,8 +659,16 @@ impl<'a> Planner<'a> {
     fn bare(&self, n: &Node, name: &str) -> Option<Member> {
         match n {
             Node::Leaf(l) => self.leaves[*l].cols.iter().find(|c| c.0 == name).map(|c| Member::Col(*l, c.1.clone())),
-            // Its columns go by other names: they are none of the tables' own here.
-            Node::Join { renamed: true, .. } => None,
+            // Its columns go by other names.
+            Node::Join { renamed, .. } if !renamed.is_empty() => self.outputs(n)?.into_iter().find(|(c, _)| c == name)?.1,
+            Node::Join { .. } => self.shown(n, name),
+        }
+    }
+
+    /// [`Planner::bare`] for a join, by the names its sides have for their columns.
+    fn shown(&self, n: &Node, name: &str) -> Option<Member> {
+        match n {
+            Node::Leaf(_) => self.bare(n, name),
             Node::Join { written, left, right, using, .. } => {
                 if !using.iter().any(|c| c == name) {
                     return self.bare(left, name).or_else(|| self.bare(right, name));
@@ -806,7 +902,7 @@ impl<'a> Planner<'a> {
 
     /// `reduce_outer_joins_pass2`.
     fn reduce(&self, n: &mut Node, above: &BTreeSet<usize>) {
-        let Node::Join { kind, left, right, on, using_eq, .. } = n else { return };
+        let Node::Join { kind, left, right, on, using_eq, swapped, .. } = n else { return };
         let (ll, rl) = (node_leaves(left), node_leaves(right));
         let hits = |s: &BTreeSet<usize>| !above.is_disjoint(s);
         match *kind {
@@ -817,6 +913,7 @@ impl<'a> Planner<'a> {
                 (false, true) => {
                     *kind = Kind::Left;
                     std::mem::swap(left, right);
+                    *swapped = !*swapped;
                 }
                 _ => {}
             },
@@ -843,6 +940,40 @@ impl<'a> Planner<'a> {
         };
         self.reduce(left, &pass_left);
         self.reduce(right, &pass_right);
+    }
+
+    /// Finds the conditions of each join domain and its equivalence classes. `single`: the query reads
+    /// one table.
+    fn classify(&mut self, nodes: &[Node], where_: &[Expr], single: bool) {
+        self.domains = 1;
+        self.pushed.clear();
+        self.classes.clear();
+        self.left_clauses.clear();
+        self.full_clauses.clear();
+        self.leaves.iter_mut().for_each(|l| l.full = None);
+        for n in nodes {
+            self.distribute(n, 0, single);
+        }
+        let scope: Vec<&Node> = nodes.iter().collect();
+        for c in where_ {
+            self.push(&scope, c, 0, single);
+        }
+        self.reconsider();
+    }
+
+    /// Keeps the columns of grouped subqueries that equal a constant: PostgreSQL then has
+    /// `column = constant` in the place of the join condition.
+    fn note_constants(&mut self) {
+        let of =
+            |k: &Class, l: usize| k.members.iter().filter(move |m| matches!(m, Member::Col(c, _) if *c == l)).cloned().collect::<Vec<_>>();
+        for (i, leaf) in self.leaves.iter_mut().enumerate().filter(|(_, l)| l.grouped) {
+            let constant = self.classes.iter().filter(|k| k.domain == leaf.domain && !k.consts.is_empty());
+            for m in constant.flat_map(|k| of(k, i)) {
+                if let Member::Col(_, name) = m {
+                    leaf.constant.push(name);
+                }
+            }
+        }
     }
 
     fn new_domain(&mut self) -> usize {
@@ -1164,14 +1295,18 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// Whether a FROM item is a partitioned table or joins one: no other table is pruned.
-fn reads_partitioned(catalog: &Catalog, t: &ir::TableRef) -> bool {
+/// Whether a FROM item is a partitioned table or joins one: no other table is pruned. With `removes`,
+/// a subquery or view may read one, and be removed.
+fn reads_partitioned(catalog: &Catalog, t: &ir::TableRef, removes: bool) -> bool {
     match t {
-        ir::TableRef::Table { name, .. } => {
-            matches!(catalog.find_relation(name), Ok(Some(Relation::Table(t))) if catalog.is_partitioned(t.oid))
-        }
-        ir::TableRef::Join { left, right, .. } => reads_partitioned(catalog, left) || reads_partitioned(catalog, right),
-        _ => false,
+        ir::TableRef::Table { name, .. } => match catalog.find_relation(name) {
+            Ok(Some(Relation::Table(t))) => catalog.is_partitioned(t.oid),
+            Ok(Some(Relation::View(_))) => removes,
+            _ => false,
+        },
+        ir::TableRef::Join { left, right, .. } => reads_partitioned(catalog, left, removes) || reads_partitioned(catalog, right, removes),
+        ir::TableRef::Subquery { .. } => removes,
+        ir::TableRef::Function { .. } => false,
     }
 }
 
@@ -1187,13 +1322,15 @@ pub(super) fn for_from(
     fold: Fold,
 ) -> Vec<PruneHint> {
     let Fold { catalog, params, .. } = fold;
-    if !target.into_iter().chain(from).any(|t| reads_partitioned(catalog, t)) {
+    if !target.into_iter().chain(from).any(|t| reads_partitioned(catalog, t, uses.is_some())) {
         return Vec::new();
     }
     let mut p = Planner {
         columns,
         fold,
         params,
+        removes: uses.is_some(),
+        ctes: uses.map(|u| u.ctes.clone()).unwrap_or_default(),
         leaves: Vec::new(),
         domains: 1,
         pushed: Vec::new(),
@@ -1211,7 +1348,8 @@ pub(super) fn for_from(
     }
     let mut where_ = Vec::new();
     if let Some(w) = selection {
-        conjuncts(&qual(&with_constants(w, p.fold), params), false, &mut where_);
+        let scope: Vec<&Node> = nodes.iter().collect();
+        conjuncts(&qual(&with_constants(&p.inlined(&scope, w), p.fold), params), false, &mut where_);
     }
     let above: BTreeSet<usize> = {
         let scope: Vec<&Node> = nodes.iter().collect();
@@ -1220,16 +1358,13 @@ pub(super) fn for_from(
     for n in &mut nodes {
         p.reduce(n, &above);
     }
+    if p.leaves.iter().any(|l| l.grouped) {
+        p.classify(&nodes, &where_, false);
+        p.note_constants();
+    }
     let removed = uses.map(|u| p.removed(&nodes, u)).unwrap_or_default();
     let single = p.leaves.len() == 1 + removed.len();
-    for n in &nodes {
-        p.distribute(n, 0, single);
-    }
-    let scope: Vec<&Node> = nodes.iter().collect();
-    for c in &where_ {
-        p.push(&scope, c, 0, single);
-    }
-    p.reconsider();
+    p.classify(&nodes, &where_, single);
     let mut hints = p.hints(single);
     for qualifier in removed {
         hints.retain(|h| !h.is_for(&qualifier));

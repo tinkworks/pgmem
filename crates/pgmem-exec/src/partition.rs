@@ -1522,13 +1522,11 @@ pub(crate) fn exec_update(
     }
     // The partitions the WHERE clause rules out are neither read nor locked (DESIGN.md).
     let (hint, _) = crate::partition_prune::dml_hints(
-        txn.catalog(),
         &u.table,
         u.alias.as_deref(),
         &u.from,
         u.selection.as_ref(),
-        binder.bound_params(),
-        &binder.params.borrow(),
+        crate::partition_prune::Fold { catalog: txn.catalog(), ..binder.fold(&binder.params.borrow()) },
     );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1774,13 +1772,11 @@ pub(crate) fn exec_delete(
     let alias = d.alias.clone().unwrap_or_else(|| root.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let (hint, _) = crate::partition_prune::dml_hints(
-        txn.catalog(),
         &d.table,
         d.alias.as_deref(),
         &d.using,
         d.selection.as_ref(),
-        binder.bound_params(),
-        &binder.params.borrow(),
+        crate::partition_prune::Fold { catalog: txn.catalog(), ..binder.fold(&binder.params.borrow()) },
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let results = triggers::defer_after_rows(txn, env, state, |txn| {
