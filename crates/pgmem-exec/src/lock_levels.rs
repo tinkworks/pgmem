@@ -266,7 +266,14 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
                 }
             }
         }
+        Statement::Drop(d) if matches!(d.object_type, ir::ObjectType::Type | ir::ObjectType::Domain) => {
+            if d.cascade {
+                let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
+                l.drop_types(&types);
+            }
+        }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
+        Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
         Statement::Cluster { table, .. } => {
             if let Some(def) = table_of(catalog, table) {
                 table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
@@ -405,6 +412,50 @@ impl Locks<'_> {
         {
             self.stored_values(ty.oid);
         }
+    }
+
+    /// What `DROP TYPE ... CASCADE` takes columns and attributes from: the tables, and those that store
+    /// values of their row types or of the composite types.
+    fn drop_types(&mut self, types: &[Oid]) {
+        let mut listed = Vec::new();
+        types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
+        for (oid, _) in listed.into_iter().filter(|(_, column)| *column != 0) {
+            self.lose_field(oid);
+        }
+    }
+
+    /// The table or composite type's relation `oid` loses a column or attribute.
+    fn lose_field(&mut self, oid: Oid) {
+        if let Some(ty) = self.catalog.composite_by_relid(oid) {
+            self.stored_values(ty.oid);
+        } else if self.catalog.table_by_oid(oid).is_some() {
+            self.out.push((oid, ACCESS_EXCLUSIVE));
+            self.stored_rows(oid);
+        }
+    }
+
+    /// [`Locks::drop_types`] for `DROP COLLATION ... CASCADE`: columns and attributes with the collation
+    /// go, and domains and ranges over it with what uses them.
+    fn drop_collations(&mut self, names: &[ir::ObjectName]) {
+        use pgmem_catalog::TypeDefKind as K;
+        let dropped: Vec<Oid> = names.iter().filter_map(|n| crate::collation::find(self.catalog, n).ok().flatten()).collect();
+        let uses = |c: &Oid| dropped.contains(c);
+        let tables: Vec<Oid> = self
+            .catalog
+            .tables()
+            .filter(|t| t.live_columns().any(|(_, c)| c.collation.as_ref().is_some_and(uses)))
+            .map(|t| t.oid)
+            .collect();
+        let (mut types, mut composites) = (Vec::new(), Vec::new());
+        for t in self.catalog.types() {
+            match &t.kind {
+                K::Domain { collation, .. } | K::Range { collation, .. } if uses(collation) => types.push(t.oid),
+                K::Composite { fields, relid } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => composites.push(*relid),
+                _ => {}
+            }
+        }
+        self.drop_types(&types);
+        tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
     }
 
     /// The table, and what parse analysis of the rule's condition and actions locks.

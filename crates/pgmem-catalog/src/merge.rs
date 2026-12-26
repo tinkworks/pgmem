@@ -21,15 +21,16 @@
 //!   inheritance child, a view), except for added enum labels and, outside of inheritance, indexes;
 //! - a merge in which a name is no longer unique in its namespace.
 //!
-//! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot, so nothing
-//! tells whether something they read changed. Theirs is then merged (`strict`) only when it cannot
-//! have: every commit since the base only added **objects that refer to nothing outside
-//! themselves** ([`Catalog::only_adds_closed_objects`]), and everything else is `40001`. Failing
-//! too often costs a test a retry; committing a catalog or rows no serial order could produce is
-//! worse.
+//! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
+//! what their statements read can be long out of date. They commit as if they had run before theirs
+//! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
+//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added
+//! indexes aside), they did not both attach something to one parent, and did not both change role
+//! members. Everything else is `40001`. Failing too often costs a test a retry; committing a catalog
+//! or rows no serial order could produce is worse.
 //!
-//! What theirs may have added in the strict case, and nothing else (every other field must be equal
-//! to the base):
+//! Always independent is a theirs that only added objects that refer to nothing outside themselves,
+//! and nothing else (every other field must be equal to the base):
 //!
 //! - tables, with their indexes and constraints, in an existing schema or the session's own
 //!   `pg_temp_N` schema (which may be new), and their array type names and owners;
@@ -570,6 +571,85 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     owners_ok && array_names_ok && grants_ok
 }
 
+/// What a side changed that the other's changes may have been made for as it was.
+#[derive(Default)]
+struct Touched {
+    /// Relations and types, with the row types of relations.
+    oids: BTreeSet<Oid>,
+    names: BTreeSet<String>,
+    relations: BTreeSet<QualName>,
+    /// Tables whose columns changed: a grant on a column may be of one that is gone.
+    reshaped: BTreeSet<Oid>,
+}
+
+impl Touched {
+    fn between(base: &Catalog, side: &Catalog) -> Touched {
+        let mut out = Touched::default();
+        for (b, now) in replaced(&base.tables, &side.tables) {
+            let adds_indexes = |n: &TableDef| only_indexes_differ(b, n) && b.indexes.iter().all(|i| n.indexes.contains(i));
+            if now.is_some_and(|n| adds_indexes(n)) {
+                continue;
+            }
+            out.relation(b.oid, b.qualified());
+            if now.is_none_or(|n| n.columns != b.columns) {
+                out.reshaped.insert(b.oid);
+            }
+        }
+        for (b, _) in replaced(&base.views, &side.views) {
+            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+            out.reshaped.insert(b.oid);
+        }
+        for (b, _) in replaced(&base.sequences, &side.sequences) {
+            out.relation(b.oid, QualName::new(&b.schema, &b.name));
+        }
+        for (b, _) in replaced(&base.types, &side.types) {
+            out.oids.insert(b.oid);
+            out.names.insert(b.name.clone());
+        }
+        out
+    }
+
+    fn relation(&mut self, oid: Oid, name: QualName) {
+        self.oids.extend([oid, super::rowtype_oid(oid)]);
+        self.names.insert(name.name.clone());
+        self.relations.insert(name);
+    }
+
+    fn used_by(&self, refs: &Refs) -> bool {
+        let shown = |text: &str, oids: &BTreeSet<Oid>| oids.iter().any(|o| mentions(text, &o.to_string()));
+        !self.relations.is_disjoint(&refs.relations)
+            || !self.oids.is_disjoint(&refs.rule_uses)
+            || shown(&refs.text, &self.oids)
+            || shown(&refs.parents, &self.oids)
+            || shown(&refs.acl, &self.reshaped)
+            || self.names.iter().any(|n| mentions(&refs.text, n))
+    }
+}
+
+/// Whether ours, made on the catalog `base`, can commit as if it had run before theirs (`cur`): no
+/// side changed what the other's changes were made for. What [`Gone::breaks`] and the merge itself
+/// refuse is not repeated here.
+fn independent(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
+    let (our_refs, their_refs) = (Refs::between(base, ours), Refs::between(base, cur));
+    // Two partitions, say, whose bounds overlap.
+    let one_parent = !our_refs.parents.is_empty()
+        && !their_refs.parents.is_empty()
+        && base.tables.values().any(|t| {
+            let oid = t.oid.to_string();
+            mentions(&our_refs.parents, &oid) && mentions(&their_refs.parents, &oid)
+        });
+    // Two grants can make a circle.
+    let both_members = base.members != ours.members && base.members != cur.members;
+    // Nothing records which cast an expression uses.
+    let lost_cast = |side: &Catalog| replaced(&base.casts, &side.casts).next().is_some();
+    !one_parent
+        && !both_members
+        && !lost_cast(ours)
+        && !lost_cast(cur)
+        && !Touched::between(base, cur).used_by(&our_refs)
+        && !Touched::between(base, ours).used_by(&their_refs)
+}
+
 /// Whether `side` differs from the base in nothing but the owners of databases. Every other field
 /// is compared by [`only_closed_additions`], whose additions all belong to a new schema, table or
 /// sequence.
@@ -928,16 +1008,9 @@ impl Refs {
 }
 
 impl Catalog {
-    /// Whether everything that changed from `base` to this catalog are added objects that refer to
-    /// nothing outside themselves, and owners of databases (see the module comment): nothing a
-    /// transaction with a snapshot of `base` read has changed.
-    pub fn only_adds_closed_objects(&self, base: &Catalog) -> bool {
-        only_closed_additions(base, self)
-    }
-
     /// This (the transaction's) catalog's changes since `base`, applied to `cur`, or `None` if the
-    /// two conflict (see the module comment). `strict`: `cur` must have only closed additions, or
-    /// one side only other owners of databases. `is_current` tells whether a name is that of the
+    /// two conflict (see the module comment). `strict`: the two must be [`independent`], or
+    /// one side have changed only owners of databases. `is_current` tells whether a name is that of the
     /// database the catalogs belong to. OIDs come from a counter the catalogs share, so the new
     /// objects of both sides never collide.
     pub fn rebase(&self, base: &Catalog, cur: &Catalog, strict: bool, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
@@ -947,7 +1020,7 @@ impl Catalog {
         if only_database_owners(base, self) {
             return merge_database_owners(base, self, cur, is_current);
         }
-        if strict && !only_closed_additions(base, cur) {
+        if strict && !only_closed_additions(base, cur) && !independent(base, self, cur) {
             return None;
         }
         if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
@@ -1354,7 +1427,7 @@ mod tests {
         let merged = rebase(&ours, &base, &theirs).expect("two indexes");
         let names: Vec<_> = merged.table_q(&QualName::new("public", "t")).expect("t").indexes.iter().map(|i| i.name.clone()).collect();
         assert_eq!(names, ["ix2", "ix1"]);
-        assert!(ours.rebase(&base, &theirs, true, &|_| false).is_none(), "a snapshot's table changed");
+        assert!(ours.rebase(&base, &theirs, true, &|_| false).is_some(), "neither index is made for the other's table as it was");
         let renamed = changed(&base, |c| {
             let old = QualName::new("public", "t");
             let mut t = (**c.table_q(&old).expect("t")).clone();
@@ -1362,6 +1435,34 @@ mod tests {
             c.replace_table(&old, t);
         });
         assert!(rebase(&ours, &base, &renamed).is_none());
+    }
+
+    /// A transaction that keeps its snapshot's catalog may have made an object for a table as it was.
+    #[test]
+    fn a_strict_merge_needs_what_the_other_side_uses_unchanged() {
+        let base = changed(&Catalog::new(), |c| {
+            add_table(c, "public", "t");
+            add_table(c, "public", "u");
+        });
+        let with_column = |table: &str| {
+            changed(&base, |c| {
+                let name = QualName::new("public", table);
+                let mut t = (**c.table_q(&name).expect("the table")).clone();
+                t.columns.push(ColumnDef::new("x", Type::Int4));
+                c.replace_table(&name, t);
+            })
+        };
+        let sequence = changed(&base, |c| {
+            let mut s = SequenceDef::new("public", "s", Type::Int8);
+            s.oid = c.alloc_oid();
+            s.owned_by = Some(("t".into(), "i".into()));
+            c.create_sequence(s).expect("a new sequence");
+        });
+        for (table, merges) in [("t", false), ("u", true)] {
+            let altered = with_column(table);
+            assert_eq!(sequence.rebase(&base, &altered, true, &|_| false).is_some(), merges, "{table} changed by theirs");
+            assert_eq!(altered.rebase(&base, &sequence, true, &|_| false).is_some(), merges, "{table} changed by ours");
+        }
     }
 
     #[test]
