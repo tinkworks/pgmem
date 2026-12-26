@@ -292,6 +292,7 @@ fn insert_error_context() {
             ("COPY t (a, b, c) FROM STDIN WHERE a > 1", "1\tx\t-1\n2\ty\t-1\n", "23514", Some("COPY t, line 2: \"2\ty\t-1\"")),
             ("COPY t (a, b, c) FROM STDIN", "1\tx\t0\n", "22012", Some("COPY t, line 1: \"1\tx\t0\"")),
             ("COPY zero (a) FROM STDIN", "1\n", "22012", Some("COPY zero, line 1: \"1\"")),
+            ("COPY zero FROM STDIN (DEFAULT '?')", "1\t?\n", "22012", Some("COPY zero, line 1, column z: \"?\"")),
             // Batches go into the indexes after their lines were read.
             ("COPY t (a, b, c) FROM STDIN", "1\tx\t1\n2\ty\t1\n1\tz\t1\n", "23505", Some("COPY t, line 3")),
             ("COPY ex FROM STDIN", "9\n9\n", "23P01", Some("COPY ex, line 2")),

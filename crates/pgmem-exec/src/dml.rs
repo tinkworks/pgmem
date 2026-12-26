@@ -755,9 +755,12 @@ fn identity_always_error(col: &str) -> SqlError {
         .with_hint("Use OVERRIDING SYSTEM VALUE to override.")
 }
 
-/// One INSERT row from its source values: explicit values in their slots (with the generated
+/// INSERT row `n` from its source values: explicit values in their slots (with the generated
 /// and identity column rules), defaults elsewhere.
-fn source_row(plan: &InsertPlan, table: &TableDef, src: Vec<Option<Value>>, ctx: &EvalCtx) -> SqlResult<Row> {
+fn source_row(plan: &InsertPlan, table: &TableDef, n: usize, src: Vec<Option<Value>>, ctx: &EvalCtx, at: &Progress) -> SqlResult<Row> {
+    at.set(Stage::Row(n));
+    // The columns the source gives DEFAULT for: COPY evaluates those as it reads the field.
+    let marked: Vec<usize> = src.iter().zip(&plan.columns).filter(|(v, _)| v.is_none()).map(|(_, slot)| *slot).collect();
     let width = table.columns.len();
     let mut row: Row = vec![Value::Null; width];
     let mut explicit = vec![false; width];
@@ -788,9 +791,11 @@ fn source_row(plan: &InsertPlan, table: &TableDef, src: Vec<Option<Value>>, ctx:
             && c.generated.is_none()
             && let Some(d) = &plan.rules.defaults[i]
         {
+            at.set(if marked.contains(&i) { Stage::Value { row: n, slot: i } } else { Stage::Row(n) });
             row[i] = eval(d, &[], ctx)?;
         }
     }
+    at.set(Stage::Row(n));
     Ok(row)
 }
 
@@ -824,9 +829,8 @@ pub(crate) fn insert_preview(
     let table = Arc::clone(&plan.rules.table);
     let mut rows = Vec::new();
     for (n, src) in insert_sources(plan, &ctx, at)?.into_iter().enumerate() {
-        at.set(Stage::Row(n));
         // CHECKs are evaluated against the partition the row routes to, which names itself.
-        rows.push(source_row(plan, &table, src, &ctx)?);
+        rows.push(source_row(plan, &table, n, src, &ctx, at)?);
     }
     Ok(rows)
 }
@@ -882,8 +886,7 @@ fn insert(
         let mut updated: BTreeMap<RowId, Row> = BTreeMap::new();
         let mut pending: Vec<Row> = Vec::new();
         for (n, src) in sources.into_iter().enumerate() {
-            at.set(Stage::Row(n));
-            let mut row = source_row(plan, &table, src, &ctx)?;
+            let mut row = source_row(plan, &table, n, src, &ctx, at)?;
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
                 match triggers::fire_row(&trig.before_row, &table, Event::Insert, Some(row), None, &mut exec)? {

@@ -22,7 +22,8 @@ pub(crate) enum Stage {
     /// Before the first row, or after the last one.
     #[default]
     Statement,
-    /// Converting the value for a column (its physical slot) of a source row.
+    /// Converting the value for a column (its physical slot) of a source row, or evaluating the
+    /// default the row asks for there.
     Value { row: usize, slot: usize },
     /// Computing or checking a source row.
     Row(usize),
@@ -107,7 +108,11 @@ impl CopyRows {
         match copy::line_fields(&s.options, &line.raw, &s.columns).ok()?.get(i) {
             Some(Field::Text(v)) => Some(copy::copy_column_context(&s.relation, line.number, column, v)),
             Some(Field::Null) => Some(format!("{}: null input", copy::copy_column_only(&s.relation, line.number, column))),
-            _ => self.line(row, true),
+            Some(Field::Default) => {
+                let marker = s.options.default.as_deref().unwrap_or_default();
+                Some(copy::copy_column_context(&s.relation, line.number, column, marker))
+            }
+            None => self.line(row, true),
         }
     }
 }
