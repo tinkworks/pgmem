@@ -18,6 +18,7 @@
 //! any partition is locked.
 
 use super::{constant, key_value};
+use crate::partition::KeyOrder;
 use pgmem_catalog::{Catalog, ColumnDef, PartitionBound, PartitionStrategy, RangeDatum};
 use pgmem_ir::{AnyAllRight, Expr, Literal, UnaryOp};
 use pgmem_types::{SqlError, SqlResult, Type, Value, compare_values};
@@ -107,6 +108,8 @@ pub(super) struct Level<'a> {
     fold: Fold<'a>,
     qualifier: &'a str,
     col: &'a ColumnDef,
+    /// The order of the key; `cells` hold their values as they compare in it.
+    order: KeyOrder,
     cells: Cells,
     default: Option<usize>,
     /// For a partition that is partitioned: whether a clause (negated) refutes its partition
@@ -139,7 +142,7 @@ pub(super) fn cmp(a: &Value, b: &Value) -> Ordering {
 }
 
 /// The cells of range partitions with one key column; None for several.
-fn range_cells(bounds: &[&PartitionBound]) -> Option<Cells> {
+fn range_cells(bounds: &[PartitionBound]) -> Option<Cells> {
     let single = |d: &[RangeDatum]| match d {
         [d] => Some(d.clone()),
         _ => None,
@@ -190,14 +193,15 @@ impl<'a> Level<'a> {
     /// The level of a single-column list or range key `col` over the partitions' bounds; None
     /// for anything else (hash, several columns).
     pub(super) fn new(
-        catalog: &'a Catalog,
+        fold: Fold<'a>,
         qualifier: &'a str,
         strategy: PartitionStrategy,
         col: &'a ColumnDef,
         bounds: &[&PartitionBound],
-        params: &'a [Value],
+        order: KeyOrder,
     ) -> Option<Level<'a>> {
-        let default = bounds.iter().position(|b| **b == PartitionBound::Default);
+        let bounds: Vec<PartitionBound> = bounds.iter().map(|b| order.bound(b)).collect();
+        let default = bounds.iter().position(|b| *b == PartitionBound::Default);
         let cells = match strategy {
             PartitionStrategy::List => {
                 let mut values = Vec::new();
@@ -215,10 +219,10 @@ impl<'a> Level<'a> {
                 }
                 Cells::List { values, null }
             }
-            PartitionStrategy::Range => range_cells(bounds)?,
+            PartitionStrategy::Range => range_cells(&bounds)?,
             PartitionStrategy::Hash => return None,
         };
-        Some(Level { fold: Fold { catalog, params }, qualifier, col, cells, default, refute: None })
+        Some(Level { fold, qualifier, col, order, cells, default, refute: None })
     }
 
     /// The level of a partition that is itself partitioned, with the refutation of its
@@ -461,7 +465,7 @@ impl<'a> Level<'a> {
 
     fn compare(&self, op: Op, with: &Operand) -> Option<Hit> {
         let v = match with {
-            Operand::Value(v) => v,
+            Operand::Value(v) => &self.order.value(0, v),
             Operand::Null => return Some(self.nothing()),
             Operand::Unknown => return None,
         };

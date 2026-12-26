@@ -329,7 +329,12 @@ fn prunable(catalog: &Catalog, root: &TableDef, quals: &Quals) -> bool {
 /// default partition last.
 fn ordered_leaves(catalog: &Catalog, parent: &TableDef) -> Vec<Arc<TableDef>> {
     let mut parts = catalog.partitions(parent.oid);
-    parts.sort_by(|(_, a), (_, b)| bound_order(&a.bound, &b.bound));
+    let binder = crate::bind::Binder::new(catalog, &[]);
+    // (The key was bound when the table was created.)
+    let order = catalog.partition_key(parent.oid).and_then(|k| crate::partition::KeyOrder::of(&binder, parent, k).ok());
+    if let Some(order) = order {
+        parts.sort_by(|(_, a), (_, b)| bound_order(&order, &a.bound, &b.bound));
+    }
     let mut out = Vec::new();
     for (t, _) in parts {
         if catalog.is_partitioned(t.oid) {
@@ -341,14 +346,14 @@ fn ordered_leaves(catalog: &Catalog, parent: &TableDef) -> Vec<Arc<TableDef>> {
     out
 }
 
-fn bound_order(a: &PartitionBound, b: &PartitionBound) -> Ordering {
+fn bound_order(order: &crate::partition::KeyOrder, a: &PartitionBound, b: &PartitionBound) -> Ordering {
     use PartitionBound as B;
-    let compare = |a: &Value, b: &Value| pgmem_types::compare_values(a, b).unwrap_or(Ordering::Equal);
+    let compare = |a: &Value, b: &Value| pgmem_types::compare_values(&order.value(0, a), &order.value(0, b)).unwrap_or(Ordering::Equal);
     match (a, b) {
         (B::Default, B::Default) => Ordering::Equal,
         (B::Default, _) => Ordering::Greater,
         (_, B::Default) => Ordering::Less,
-        (B::Range { from: a, .. }, B::Range { from: b, .. }) => crate::partition::cmp_bounds(a, b),
+        (B::Range { from: a, .. }, B::Range { from: b, .. }) => order.cmp_bounds(a, b),
         (B::Hash { modulus: m, remainder: r }, B::Hash { modulus: n, remainder: s }) => (m, r).cmp(&(n, s)),
         (B::List(a), B::List(b)) => {
             // By the lowest value; the partition of NULL alone after them.
