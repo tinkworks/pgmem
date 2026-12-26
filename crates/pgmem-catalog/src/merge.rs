@@ -25,8 +25,9 @@
 //! what their statements read can be long out of date. They commit as if they had run before theirs
 //! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
 //! changed a relation, type or cast that the other's changes refer to, by OID or by name (added
-//! indexes aside), they did not both attach something to one parent, and did not both change role
-//! members. Everything else is `40001`. Failing too often costs a test a retry; committing a catalog
+//! indexes aside), they did not both attach something to one parent, neither changed the triggers of a
+//! table the other attached a partition to, or the owner of an object the other granted something on,
+//! and they did not both change role members or the grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing a catalog
 //! or rows no serial order could produce is worse.
 //!
 //! Always independent is a theirs that only added objects that refer to nothing outside themselves,
@@ -578,8 +579,13 @@ struct Touched {
     oids: BTreeSet<Oid>,
     names: BTreeSet<String>,
     relations: BTreeSet<QualName>,
-    /// Tables whose columns changed: a grant on a column may be of one that is gone.
-    reshaped: BTreeSet<Oid>,
+    /// Objects a grant or an owner may be out of date for: relations whose columns changed (a grant
+    /// on a column names it), and all with another owner (a first grant writes down the owner's).
+    acl: BTreeSet<Oid>,
+    /// Schemas with another owner.
+    schemas: BTreeSet<String>,
+    /// Tables whose triggers changed: new partitions get copies.
+    triggers: BTreeSet<Oid>,
 }
 
 impl Touched {
@@ -592,12 +598,12 @@ impl Touched {
             }
             out.relation(b.oid, b.qualified());
             if now.is_none_or(|n| n.columns != b.columns) {
-                out.reshaped.insert(b.oid);
+                out.acl.insert(b.oid);
             }
         }
         for (b, _) in replaced(&base.views, &side.views) {
             out.relation(b.oid, QualName::new(&b.schema, &b.name));
-            out.reshaped.insert(b.oid);
+            out.acl.insert(b.oid);
         }
         for (b, _) in replaced(&base.sequences, &side.sequences) {
             out.relation(b.oid, QualName::new(&b.schema, &b.name));
@@ -606,7 +612,32 @@ impl Touched {
             out.oids.insert(b.oid);
             out.names.insert(b.name.clone());
         }
+        // Its new members move and go along with an extension.
+        for (b, _) in replaced(&base.extensions, &side.extensions) {
+            out.oids.insert(b.oid);
+            out.names.insert(b.name.clone());
+        }
+        out.owners(base, side);
+        let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
+        out.triggers.extend(triggers.map(|(_, t)| t.table));
         out
+    }
+
+    /// Existing objects with another owner. A relation counts as changed itself: its owner is that of
+    /// the sequences its new columns own.
+    fn owners(&mut self, base: &Catalog, side: &Catalog) {
+        let owned = changed(&base.owners, &side.owners).chain(changed(&side.owners, &base.owners));
+        for oid in owned.map(|(oid, _)| *oid).collect::<BTreeSet<_>>() {
+            self.acl.insert(oid);
+            if let Some(r) = base.relation_by_oid(oid) {
+                self.relation(oid, QualName::new(r.schema(), r.name()));
+            }
+        }
+        for (b, now) in replaced(&base.schemas, &side.schemas) {
+            if now.is_none_or(|n| n.owner != b.owner) {
+                self.schemas.insert(b.name.clone());
+            }
+        }
     }
 
     fn relation(&mut self, oid: Oid, name: QualName) {
@@ -621,7 +652,9 @@ impl Touched {
             || !self.oids.is_disjoint(&refs.rule_uses)
             || shown(&refs.text, &self.oids)
             || shown(&refs.parents, &self.oids)
-            || shown(&refs.acl, &self.reshaped)
+            || shown(&refs.parents, &self.triggers)
+            || shown(&refs.acl, &self.acl)
+            || self.schemas.iter().any(|n| mentions(&refs.acl, n))
             || self.names.iter().any(|n| mentions(&refs.text, n))
     }
 }
@@ -640,10 +673,20 @@ fn independent(base: &Catalog, ours: &Catalog, cur: &Catalog) -> bool {
         });
     // Two grants can make a circle.
     let both_members = base.members != ours.members && base.members != cur.members;
+    // The first change of an object's grants writes down its owner's, which the other may have revoked.
+    let granted = |side: &Catalog| -> Vec<GrantObject> {
+        let changes = not_in(&side.grants, &base.grants).into_iter().chain(not_in(&base.grants, &side.grants));
+        // Revoking a privilege on a table revokes it on the columns.
+        let whole = |o: &GrantObject| if let GrantObject::Column(t, _) = o { GrantObject::Relation(*t) } else { o.clone() };
+        changes.map(|g| whole(&g.object)).collect()
+    };
+    let theirs = granted(cur);
+    let both_grants = granted(ours).iter().any(|o| theirs.contains(o));
     // Nothing records which cast an expression uses.
     let lost_cast = |side: &Catalog| replaced(&base.casts, &side.casts).next().is_some();
     !one_parent
         && !both_members
+        && !both_grants
         && !lost_cast(ours)
         && !lost_cast(cur)
         && !Touched::between(base, cur).used_by(&our_refs)
