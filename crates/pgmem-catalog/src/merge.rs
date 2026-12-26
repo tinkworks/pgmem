@@ -24,13 +24,14 @@
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
 //! (`strict`), which needs the two sides to be [`independent`]: besides the rules above, neither
-//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added
-//! indexes aside), they did not both attach something to one parent, neither changed the triggers of a
-//! table the other attached a partition to, the owner of an object the other granted something on, or
-//! default privileges for objects like one the other created (unless it only added some), neither took
-//! a child or partition from a table that the other changed or refers to with a foreign key, and they
-//! did not both change role members or the grants of one object. Everything else is `40001`. Failing
-//! too often costs a test a retry; committing a catalog or rows no serial order could produce is worse.
+//! changed a relation, type or cast that the other's changes refer to, by OID or by name (added indexes
+//! aside), or a type that a type, column or function they refer to is made of, they did not both attach
+//! something to one parent, neither changed the triggers of a table the other attached a partition to,
+//! the owner of an object the other granted something on, or default privileges for objects like one
+//! the other created (unless it only added some), neither took a child or partition from a table that
+//! the other changed or refers to with a foreign key, and they did not both change role members or the
+//! grants of one object. Everything else is `40001`. Failing too often costs a test a retry; committing
+//! a catalog or rows no serial order could produce is worse.
 //!
 //! Independent of all but changed default privileges is a theirs that only added objects that refer to
 //! nothing outside themselves, and nothing else (every other field must be equal to the base):
@@ -597,6 +598,8 @@ struct Touched {
 impl Touched {
     fn between(base: &Catalog, side: &Catalog) -> Touched {
         let mut out = Touched::default();
+        // Types and row types whose values or fields are others now.
+        let mut types = BTreeSet::new();
         for (b, now) in replaced(&base.tables, &side.tables) {
             let adds_indexes = |n: &TableDef| only_indexes_differ(b, n) && b.indexes.iter().all(|i| n.indexes.contains(i));
             if now.is_some_and(|n| adds_indexes(n)) {
@@ -605,19 +608,26 @@ impl Touched {
             out.relation(b.oid, b.qualified());
             if now.is_none_or(|n| n.columns != b.columns) {
                 out.acl.insert(b.oid);
+                types.insert(super::rowtype_oid(b.oid));
             }
         }
         for (b, _) in replaced(&base.views, &side.views) {
+            types.insert(super::rowtype_oid(b.oid));
             out.relation(b.oid, QualName::new(&b.schema, &b.name));
             out.acl.insert(b.oid);
         }
         for (b, _) in replaced(&base.sequences, &side.sequences) {
             out.relation(b.oid, QualName::new(&b.schema, &b.name));
         }
-        for (b, _) in replaced(&base.types, &side.types) {
+        for (b, now) in replaced(&base.types, &side.types) {
             out.oids.insert(b.oid);
             out.names.insert(b.name.clone());
+            // What uses an enum through something else does not notice a new label.
+            if now.is_none_or(|n| n.oid != b.oid || !same_or_grown(&b.kind, &n.kind)) {
+                types.insert(b.oid);
+            }
         }
+        out.built_over(base, types);
         // Its new members move and go along with an extension.
         for (b, _) in replaced(&base.extensions, &side.extensions) {
             out.oids.insert(b.oid);
@@ -630,6 +640,57 @@ impl Touched {
         let above = out.detached.iter().flat_map(|oid| base.partition_ancestors(*oid));
         out.shrunk = above.filter_map(|oid| base.table_by_oid(oid)).map(|t| t.qualified()).collect();
         out
+    }
+
+    /// Counts what the base builds over `types`, directly or not, as changed too: other types, relations
+    /// with such a column and functions with such an argument or result. Who uses one of these need not
+    /// mention the type itself.
+    fn built_over(&mut self, base: &Catalog, mut types: BTreeSet<Oid>) {
+        if types.is_empty() {
+            return;
+        }
+        enum User {
+            Type(Oid, String),
+            Relation(Oid, QualName),
+            Function(Oid, String),
+        }
+        let defs = base.types.values().map(|t| (format!("{:?}", t.kind), User::Type(t.oid, t.name.clone())));
+        let tables = base.tables.values().map(|t| {
+            let columns: Vec<_> = t.live_columns().map(|(_, c)| &c.ty).collect();
+            (format!("{columns:?}"), User::Relation(t.oid, t.qualified()))
+        });
+        let views = base.views.values().map(|v| {
+            let name = QualName::new(&v.schema, &v.name);
+            (format!("{:?}", v.column_types), User::Relation(v.oid, name))
+        });
+        let functions = base.functions.values().map(|f| {
+            let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
+            (format!("{args:?} {:?}", f.ret), User::Function(f.oid, f.name.clone()))
+        });
+        let mut rest: Vec<(String, User)> = defs.chain(tables).chain(views).chain(functions).collect();
+        while !types.is_empty() {
+            let (users, others): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|(shown, _)| types.iter().any(|o| mentions(shown, &o.to_string())));
+            rest = others;
+            types.clear();
+            for (_, user) in users {
+                match user {
+                    User::Type(oid, name) => {
+                        types.insert(oid);
+                        self.oids.insert(oid);
+                        self.names.insert(name);
+                    }
+                    User::Relation(oid, name) => {
+                        types.insert(super::rowtype_oid(oid));
+                        self.relation(oid, name);
+                    }
+                    User::Function(oid, name) => {
+                        self.oids.insert(oid);
+                        self.names.insert(name);
+                    }
+                }
+            }
+        }
     }
 
     /// Existing objects with another owner. A relation counts as changed itself: its owner is that of
@@ -970,11 +1031,7 @@ impl Gone {
         for (b, now) in replaced(&base.types, &side.types) {
             let still = now.filter(|n| n.oid == b.oid).or_else(|| side.types.values().find(|t| t.oid == b.oid));
             g.object(b.oid, &b.name, still.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
-            let grown = |n: &super::TypeDef| match (&b.kind, &n.kind) {
-                (super::TypeDefKind::Enum { labels: old }, super::TypeDefKind::Enum { labels }) => old.iter().all(|l| labels.contains(l)),
-                (old, new) => old == new,
-            };
-            if still.is_some_and(|n| !grown(n)) {
+            if still.is_some_and(|n| !same_or_grown(&b.kind, &n.kind)) {
                 g.changed.insert(b.oid);
             }
         }
@@ -1065,12 +1122,8 @@ impl Refs {
         }
         for (_, f) in changed(&base.functions, &side.functions) {
             schemas.insert(f.schema.clone());
-            note!(text, f.args, f.ret, f.extensions, f.aggregate);
             // Postgres records what a SQL-standard body uses, and nothing for a string.
-            let body = f.body.trim_start().to_ascii_uppercase();
-            if body.starts_with("BEGIN ATOMIC") || body.starts_with("RETURN") {
-                note!(text, f.body);
-            }
+            note!(text, f.args, f.ret, f.extensions, f.aggregate, f.sql_body);
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
             note!(text, t.table, t.when, t.function, t.parent);
@@ -1452,6 +1505,15 @@ impl Catalog {
             ok &= seen.insert(format!("policy {} {}", p.table, p.name));
         }
         ok
+    }
+}
+
+/// Whether a type's definition is the same but for added enum labels.
+fn same_or_grown(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::Enum;
+    match (before, now) {
+        (Enum { labels: had }, Enum { labels }) => had.iter().all(|l| labels.contains(l)),
+        _ => before == now,
     }
 }
 

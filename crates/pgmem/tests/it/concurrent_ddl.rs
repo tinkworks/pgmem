@@ -1024,7 +1024,7 @@ fn outcome_at(level: &str, setup_sql: &str, a_sql: &str, b_sql: &'static str) ->
 #[test]
 fn independent_changes_both_commit() {
     let setup = "CREATE TABLE t (i int); CREATE TABLE u (i int); CREATE TABLE d1 (i int); CREATE TABLE d2 (i int); \
-        CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.w (i int); CREATE TYPE en AS ENUM ('a'); \
+        CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.w (i int); CREATE TYPE en AS ENUM ('a'); CREATE TABLE te (e en); \
         CREATE TABLE k1 () INHERITS (u); CREATE TABLE k2 () INHERITS (u); \
         CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10); \
         CREATE FUNCTION f1() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION f2() RETURNS int LANGUAGE sql AS 'SELECT 2'";
@@ -1044,6 +1044,7 @@ fn independent_changes_both_commit() {
         ("GRANT SELECT ON t TO PUBLIC", "CREATE INDEX ix ON t (i)"),
         ("CREATE VIEW v AS SELECT i FROM t", "CREATE INDEX ix ON t (i)"),
         ("ALTER TYPE en ADD VALUE 'b'", "CREATE TABLE n (e en)"),
+        ("ALTER TYPE en ADD VALUE 'b'", "CREATE VIEW v AS SELECT 1 AS one FROM te"),
         ("ALTER TYPE en ADD VALUE 'b'", "ALTER TYPE en ADD VALUE 'c'"),
         ("COMMENT ON SCHEMA s1 IS 'a'", "COMMENT ON SCHEMA s1 IS 'b'"),
         (
@@ -1244,7 +1245,10 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         DROP ROLE IF EXISTS cd_r1, cd_r2; CREATE ROLE cd_r1; CREATE ROLE cd_r2; \
         ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO cd_r1; \
         ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO cd_r1; \
-        ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO cd_r1; ALTER DEFAULT PRIVILEGES IN SCHEMA sc GRANT INSERT ON TABLES TO cd_r2";
+        ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO cd_r1; ALTER DEFAULT PRIVILEGES IN SCHEMA sc GRANT INSERT ON TABLES TO cd_r2; \
+        CREATE TYPE outr AS (i comp); CREATE DOMAIN dom2 AS dom; CREATE TYPE en AS ENUM ('a'); \
+        CREATE TABLE tc (x comp, e en); CREATE TABLE tr (r tc); CREATE VIEW vc AS SELECT x AS y FROM tc; \
+        CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'";
     for (one, other) in [
         ("ALTER TABLE t DROP COLUMN j", "CREATE VIEW v AS SELECT j FROM t"),
         ("ALTER TABLE t DROP COLUMN j", "GRANT SELECT (j) ON t TO PUBLIC"),
@@ -1253,6 +1257,20 @@ fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
         ("DROP INDEX ti", "CREATE TABLE n (i int REFERENCES t (i))"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT ((1, 2)::comp).a"),
         ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n AS SELECT (-1)::dom AS d"),
+        // The changed type is under what the other side names.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c outr); INSERT INTO n VALUES (ROW(ROW(1, 2)))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c outr[])"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c tc)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c tr)"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom2); INSERT INTO n VALUES (-1)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT ((r).x).a FROM tr"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (y).a FROM vc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (fc()).a"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW v AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW v AS SELECT 1 AS one FROM tc WHERE e = 'a'"),
+        ("ALTER TABLE tc RENAME COLUMN e TO z", "CREATE VIEW v AS SELECT (r).e FROM tr"),
+        ("ALTER TABLE t SET SCHEMA sc", "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)"),
         ("DROP SEQUENCE s", "CREATE TABLE n (i int DEFAULT nextval('s'))"),
         ("DROP FUNCTION f()", "CREATE VIEW v AS SELECT f()"),
         ("DROP SCHEMA sc", "CREATE TABLE sc.n (i int)"),
