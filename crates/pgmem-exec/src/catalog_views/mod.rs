@@ -24,7 +24,7 @@ use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
 use pgmem_types::{SqlResult, Type, Value, code, text};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
@@ -232,6 +232,13 @@ pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
 pub fn builtin_function_named(name: &str) -> bool {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     builtin_procs().iter().any(|p| p.name == name)
+}
+
+/// Whether PostgreSQL has a built-in aggregate function `name` (as written).
+pub fn builtin_aggregate_named(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| builtin_procs().iter().filter(|p| p.is_aggregate()).map(|p| p.name).collect());
+    names.contains(name.strip_prefix("pg_catalog.").unwrap_or(name))
 }
 
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).

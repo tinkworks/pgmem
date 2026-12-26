@@ -14,6 +14,7 @@ btree_gist	operator	<->	time without time zone	time without time zone
 btree_gist	operator	<->	timestamp with time zone	timestamp with time zone
 btree_gist	operator	<->	timestamp without time zone	timestamp without time zone
 btree_gist	type	gbtreekey16 gbtreekey2 gbtreekey32 gbtreekey4 gbtreekey8 gbtreekey_var
+citext	aggregate	max min
 citext	function	citext citext_cmp citext_eq citext_ge citext_gt citext_hash citext_hash_extended citext_larger citext_le citext_lt citext_ne citext_pattern_cmp citext_pattern_ge citext_pattern_gt citext_pattern_le citext_pattern_lt citext_smaller citextsend max min regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table replace split_part strpos texticlike texticnlike texticregexeq texticregexne translate
 citext	operator	!~	citext	citext
 citext	operator	!~	citext	text
@@ -74,6 +75,7 @@ hstore	operator	?|	hstore	text[]
 hstore	operator	@>	hstore	hstore
 hstore	operator	||	hstore	hstore
 hstore	type	ghstore hstore
+intagg	aggregate	int_array_aggregate
 intagg	function	int_array_aggregate int_array_enum
 intarray	function	_int_contained _int_contains _int_different _int_inter _int_overlap _int_same _int_union boolop icount idx intarray_del_elem intarray_push_array intarray_push_elem intset intset_subtract intset_union_elem querytree rboolop sort sort_asc sort_desc subarray uniq
 intarray	operator	#	integer[]	integer

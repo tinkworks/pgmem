@@ -1334,6 +1334,16 @@ impl Binder<'_> {
         Ok((fold(Expr::Array(out)), array))
     }
 
+    /// Whether `name` is an aggregate function of PostgreSQL, or of an installed extension, that
+    /// pgmem does not have.
+    fn lacks_aggregate(&self, name: &ir::ObjectName) -> bool {
+        aggregate_kind(name.base()).is_none()
+            && window_kind(name.base()).is_none()
+            && self.catalog.find_functions(name).is_empty()
+            && (crate::catalog_views::builtin_aggregate_named(&name.to_string())
+                || crate::extensions::provides(self.catalog, "aggregate", &name.to_string()))
+    }
+
     fn bind_function(&self, f: &ir::FunctionCall, ctx: &Ctx) -> SqlResult<Bound> {
         if self.calls_user_aggregate(f, ctx)? {
             let (name, kind) = (f.name.base(), AggKind::User);
@@ -1341,6 +1351,10 @@ impl Binder<'_> {
                 Some(_) => self.bind_window_call(name, WinKind::Agg(kind), Some(kind), f, ctx),
                 None => self.bind_aggregate(name, kind, f, ctx),
             };
+        }
+        // Before its arguments and clauses, whose errors would be those of a plain function.
+        if self.lacks_aggregate(&f.name) {
+            return Err(SqlError::feature_not_supported(format!("pgmem does not support the aggregate function {}", f.name)));
         }
         let name = match f.name.0.as_slice() {
             [n] => n.as_str(),

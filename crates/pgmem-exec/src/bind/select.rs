@@ -1005,6 +1005,7 @@ impl Binder<'_> {
             let (rel, scope) = self.bind_json_record_scan(kind, name, bound, alias, ordinality)?;
             return Ok((rel, scope, correlated));
         }
+        let mut user_args = None;
         let (out_cols, targets, srf): (Vec<(String, Type)>, Vec<Type>, crate::plan::SrfFn) = if name == crate::funcs::array::EXPAND_ARRAY
             && matches!(call.name.0.as_slice(), [s, _] if s == "information_schema")
             && let Some((outs, targets)) = crate::funcs::array::expand_array_types(&types)
@@ -1028,34 +1029,22 @@ impl Binder<'_> {
         } else if let Some((def, uargs)) = self.user_call_args(call, bound.clone(), &fctx)?
             && def.returns_set()
         {
-            let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
-            let mut cols: Vec<ScopeCol> =
-                crate::functions::result_columns(&def).into_iter().map(|(n, t)| ScopeCol::new(Some(alias_name.clone()), n, t)).collect();
-            if ordinality {
-                cols.push(ScopeCol::new(Some(alias_name.clone()), "ordinality", Type::Int8));
-            }
-            if let Some(a) = alias {
-                if a.columns.is_empty() && cols.len() == 1 + usize::from(ordinality) {
-                    cols[0].name = a.name.clone();
-                }
-                apply_column_aliases(&mut cols, &a.columns, &a.name)?;
-            }
-            if let [c] = cols.as_mut_slice() {
-                c.whole_item = true;
-            }
-            let correlated = !left.cols.is_empty() && own_level.correlated.get();
-            let srf = crate::plan::Srf { name: "user function", f: crate::functions::call_set };
-            return Ok((Rel::FuncScan { srf, args: uargs, ordinality }, Scope::from_cols(cols), correlated));
+            // Its arguments are coerced already.
+            user_args = Some(uargs);
+            (crate::functions::result_columns(&def), Vec::new(), crate::functions::call_set)
         } else {
             let (rel, scope) = self.bind_scalar_function_scan(call, alias, ordinality, &fctx)?;
             let correlated = !left.cols.is_empty() && own_level.correlated.get();
             return Ok((rel, scope, correlated));
         };
-        let args = bound
-            .into_iter()
-            .zip(&targets)
-            .map(|((e, et), t)| super::coerce(self, e, &et, t, CoercionContext::Implicit))
-            .collect::<SqlResult<Vec<_>>>()?;
+        let args = match user_args {
+            Some(args) => args,
+            None => bound
+                .into_iter()
+                .zip(&targets)
+                .map(|((e, et), t)| super::coerce(self, e, &et, t, CoercionContext::Implicit))
+                .collect::<SqlResult<Vec<_>>>()?,
+        };
         let alias_name = alias.map_or_else(|| name.to_owned(), |a| a.name.clone());
         // A function returning one composite column (unnest of a row type array) yields the
         // type's fields as columns.

@@ -747,7 +747,8 @@ fn sql_function_bodies_can_use_functions_operators_and_casts_pgmem_lacks() {
     let (_db, mut c) = with_tables();
     c.batch_execute(
         "CREATE EXTENSION unaccent; CREATE EXTENSION fuzzystrmatch; CREATE EXTENSION tablefunc; CREATE EXTENSION ltree;
-         CREATE EXTENSION intarray; CREATE EXTENSION pg_stat_statements;
+         CREATE EXTENSION intarray; CREATE EXTENSION pg_stat_statements; CREATE EXTENSION intagg;
+         CREATE TABLE g (a int, b int);
          CREATE SCHEMA ext; CREATE EXTENSION cube SCHEMA ext; CREATE DOMAIN addr AS inet",
     )
     .expect("extensions");
@@ -777,6 +778,15 @@ fn sql_function_bodies_can_use_functions_operators_and_casts_pgmem_lacks() {
         ("text", "text", "SELECT pg_catalog.casefold($1)"),
         // Built-in casts.
         ("int", "bytea", "SELECT $1::bytea"),
+        // Aggregates, whose clauses and grouping a plain function does not have.
+        ("", "text", "SELECT any_value(a::text) FILTER (WHERE a > 1) FROM g"),
+        ("", "text", "SELECT any_value(a::text ORDER BY b) FROM g"),
+        ("", "text", "SELECT any_value(DISTINCT a::text) FROM g"),
+        ("", "text", "SELECT pg_catalog.any_value(a::text) OVER (PARTITION BY b) FROM g"),
+        ("", "int", "SELECT any_value(a) FROM g GROUP BY b"),
+        ("", "bigint", "SELECT count(*) FROM g GROUP BY b HAVING any_value(a) = 1"),
+        ("", "int[]", "SELECT int_array_aggregate(a ORDER BY b) FROM g"),
+        ("", "int[]", "SELECT public.int_array_aggregate(a) FROM g GROUP BY b"),
     ];
     for (n, (args, returns, body)) in bodies.iter().enumerate() {
         let sql = format!("CREATE FUNCTION lacks{n}({args}) RETURNS {returns} LANGUAGE sql AS $${body}$$");
@@ -792,6 +802,10 @@ fn sql_function_bodies_can_use_functions_operators_and_casts_pgmem_lacks() {
     refused("int[]", "int[]", "SELECT $1 * 1", "42883");
     refused("date", "date", "SELECT $1 + $1", "42883");
     refused("int", "uuid", "SELECT $1::uuid", "42846");
+    // Not aggregates.
+    refused("text", "text", "SELECT lower($1) FILTER (WHERE true)", "42809");
+    refused("text", "text", "SELECT lower($1) OVER ()", "42809");
+    refused("int[]", "int", "SELECT int_array_enum($1 ORDER BY 1)", "42809");
     // Of extensions that are not installed.
     refused("text", "int", "SELECT '1'::seg::int", "42704");
     refused("", "bigint", "SELECT count(*) FROM pg_buffercache", "42P01");

@@ -213,7 +213,7 @@ fn resolve_more(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         ),
         "starts_with" => text_fn(strict("starts_with", |a, _| Ok(Value::Bool(s(&a[0]).starts_with(s(&a[1]))))), 2, Type::Bool),
         "translate" => text_fn(strict("translate", translate), 3, Type::Text),
-        "overlay" if args[0] == Type::Bytea && matches!(n, 3 | 4) => {
+        "overlay" if matches!(n, 3 | 4) && args[0] == Type::Bytea => {
             let types = [Type::Bytea, Type::Bytea, Type::Int4, Type::Int4];
             resolved(strict("overlay", overlay), types[..n].to_vec(), Type::Bytea)
         }

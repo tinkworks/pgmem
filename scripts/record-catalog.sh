@@ -69,6 +69,8 @@ record pg_extension_objects.tsv "BEGIN; SET LOCAL client_min_messages = warning;
     SELECT extname, 'function' AS kind, proname AS name FROM member JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass
       WHERE NOT ARRAY['internal', 'cstring', 'trigger', 'fdw_handler', 'index_am_handler', 'tsm_handler']::regtype[]
         && (proargtypes::oid[] || prorettype)::regtype[]
+    UNION SELECT extname, 'aggregate', proname FROM member JOIN pg_proc p ON p.oid = objid AND classid = 'pg_proc'::regclass
+      WHERE prokind = 'a'
     UNION SELECT extname, 'type', typname FROM member JOIN pg_type t ON t.oid = objid AND classid = 'pg_type'::regclass
       WHERE typrelid = 0 AND typcategory <> 'A'
     UNION SELECT extname, 'relation', relname FROM member JOIN pg_class c ON c.oid = objid AND classid = 'pg_class'::regclass

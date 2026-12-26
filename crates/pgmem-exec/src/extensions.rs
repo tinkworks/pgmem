@@ -32,7 +32,7 @@ fn provided<'a>(catalog: &'a Catalog, kind: &'a str) -> impl Iterator<Item = (&'
     })
 }
 
-/// Whether an installed extension provides the `kind` (`function`, `type`, `relation`,
+/// Whether an installed extension provides the `kind` (`function`, `aggregate`, `type`, `relation`,
 /// `dictionary`) `name`, as written, whether or not pgmem has it.
 pub(crate) fn provides(catalog: &Catalog, kind: &str, name: &str) -> bool {
     let (schema, name) = name.rsplit_once('.').map_or((None, name), |(s, n)| (Some(s), n));

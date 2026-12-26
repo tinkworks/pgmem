@@ -881,13 +881,13 @@ pub fn precedes_text_search(name: &str, cands: &[Arc<FunctionDef>], types: &[Typ
 /// The columns of `def` as a FROM item, by its declaration.
 pub fn item_columns(def: &FunctionDef) -> Vec<(String, Type)> {
     let outs: Vec<&FuncArg> = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).collect();
+    if let Some(Type::Composite(oid)) = single_result(&def.ret) {
+        return crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect();
+    }
     match (&def.ret, outs.as_slice()) {
         (FuncReturn::Scalar(t), [out]) => vec![(out.name.clone().unwrap_or_else(|| def.name.clone()), t.clone())],
         (FuncReturn::Scalar(_), [_, _, ..]) => {
             outs.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| format!("column{}", i + 1)), a.ty.clone())).collect()
-        }
-        (FuncReturn::Scalar(Type::Composite(oid)), _) => {
-            crate::usertypes::composite_fields(*oid).into_iter().map(|f| (f.name, f.ty)).collect()
         }
         _ => result_columns(def),
     }
@@ -1102,6 +1102,9 @@ fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<
         }
         last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args).map_err(|e| in_body(n, e))?.rows;
     }
+    if let Some(Type::Composite(oid)) = single_result(&def.ret).map(Type::base) {
+        return last.into_iter().map(|row| composite_result(row, oid)).collect();
+    }
     Ok(last)
 }
 
@@ -1189,6 +1192,19 @@ fn body_columns(s: &ir::Statement, params: &[Type], binder: &Binder) -> SqlResul
     Ok(columns.map(|c| c.into_iter().map(|c| c.ty).collect()))
 }
 
+/// The type of each result of a function that is one value: a lone column of `RETURNS TABLE`
+/// makes its type the function's result type.
+fn single_result(ret: &FuncReturn) -> Option<&Type> {
+    match ret {
+        FuncReturn::Table(cols) => match cols.as_slice() {
+            [(_, t)] => Some(t),
+            _ => None,
+        },
+        FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => Some(t),
+        FuncReturn::EventTrigger | FuncReturn::None => None,
+    }
+}
+
 /// Checks the columns of a SQL function's last statement against its declared result
 /// (`check_sql_fn_retval`): only their number when their types are not PostgreSQL's
 /// (`simplified`, see [`unsupported`]).
@@ -1199,12 +1215,14 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
         FuncReturn::None | FuncReturn::EventTrigger | FuncReturn::Scalar(Type::Void | Type::Unknown) | FuncReturn::SetOf(Type::Void) => {
             return Ok(());
         }
-        FuncReturn::Table(cols) if cols.len() != 1 => ("record".to_owned(), Some(cols.iter().map(|(_, t)| t.clone()).collect())),
-        FuncReturn::Table(cols) => (cols[0].1.name(), None),
         FuncReturn::Scalar(Type::Record) if outs.len() > 1 => ("record".to_owned(), Some(outs)),
-        FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => match t.base() {
-            Type::Composite(oid) => (t.name(), Some(crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty).collect::<Vec<_>>())),
-            _ => (t.name(), None),
+        ret => match (ret, single_result(ret)) {
+            (_, Some(t)) => match t.base() {
+                Type::Composite(oid) => (t.name(), Some(crate::usertypes::composite_fields(oid).into_iter().map(|f| f.ty).collect())),
+                _ => (t.name(), None),
+            },
+            (FuncReturn::Table(cols), None) => ("record".to_owned(), Some(cols.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>())),
+            _ => return Ok(()),
         },
     };
     let mismatch = |detail: String| {
@@ -1221,11 +1239,7 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
     let Some(columns) = columns else {
         return mismatch("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into());
     };
-    let single = match &def.ret {
-        FuncReturn::Table(cols) if cols.len() == 1 => Some(&cols[0].1),
-        FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => Some(t),
-        _ => None,
-    };
+    let single = single_result(&def.ret);
     match row {
         None => match (columns, single) {
             // `RETURNS record` without OUT parameters takes any row.
@@ -1313,6 +1327,20 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
         }
         Exec::Write { txn, state, .. } => f(&mut Exec::Write { txn, env: &env, state }),
     }
+}
+
+/// A row of a SQL function's last statement as the one value of the composite type `oid` it
+/// declares: the row holds that value, or its fields.
+fn composite_result(row: Row, oid: u32) -> SqlResult<Row> {
+    let fields = crate::usertypes::composite_fields(oid);
+    let is_field = |from: u32| matches!(fields.as_slice(), [f] if f.ty.base() == Type::Composite(from));
+    match row.as_slice() {
+        [Value::Null] => return Ok(row),
+        [Value::Record(from, _)] if *from == oid || !is_field(*from) => return Ok(row),
+        _ => {}
+    }
+    let values = row.into_iter().zip(&fields).map(|(v, f)| crate::cast::cast_value(v, &f.ty, -1)).collect::<SqlResult<_>>()?;
+    Ok(vec![Value::Record(oid, values)])
 }
 
 /// The `columns` values of a result row that may hold them all in one composite value.
