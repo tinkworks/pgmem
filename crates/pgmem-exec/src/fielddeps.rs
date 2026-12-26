@@ -139,7 +139,7 @@ impl Rewriter for Rename<'_> {
         stored.leaves(&mut |leaf| {
             holds |= match leaf {
                 Leaf::Field(f) | Leaf::String(f) => f == self.from,
-                Leaf::Target(path) => path.iter().any(|f| f == self.from),
+                Leaf::SetTarget(path) => path.iter().any(|f| f == self.from),
                 _ => false,
             }
         });
@@ -164,7 +164,7 @@ impl Rewriter for Rename<'_> {
             match leaf {
                 // A string: a field after a subscript of a SET target.
                 Leaf::Field(f) | Leaf::String(f) => rename(f),
-                Leaf::Target(path) => path.iter_mut().for_each(rename),
+                Leaf::SetTarget(path) => path.iter_mut().for_each(rename),
                 _ => {}
             }
         });
@@ -442,11 +442,12 @@ pub(crate) fn is_added_field(e: &ir::Expr) -> bool {
 
 /// After an attribute of composite type `ty` was added or dropped: fits the stored values of the
 /// type to it, in tables and in expressions.
-pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) {
-    crate::rowtype_deps::rewrite_stored(txn, ty, change);
+pub(crate) fn fit_values(txn: &mut Txn, ty: Oid, change: FieldChange) -> SqlResult<()> {
+    crate::rowtype_deps::rewrite_stored(txn, ty, change)?;
     let catalog = txn.catalog().clone();
     let changes = stored_exprs::changes(&catalog, &FitRows { catalog: &catalog, ty, change });
     stored_exprs::store(txn, changes);
+    Ok(())
 }
 
 /// Replaces every `(expr).*` in the select lists of `q`, a view's query being stored, with the

@@ -83,6 +83,8 @@ struct Walk<'a> {
     ctes: Vec<(String, Columns)>,
     /// The relations read (`Change::Resolve`).
     relations: Vec<(Vec<String>, Oid)>,
+    /// Those an INSERT, UPDATE or DELETE writes to.
+    written: Vec<Oid>,
     /// How a rule's rows are used (`Change::RowParams`).
     uses: RowUses,
     /// How many WITH queries the walk is in.
@@ -190,6 +192,14 @@ impl RuleBody {
         w.relations
     }
 
+    /// The relations the condition and actions of a rule on `table` use, and whether an action
+    /// writes to them.
+    pub fn uses(mut self, catalog: &Catalog, table: &TableDef) -> Vec<(Oid, bool)> {
+        let mut w = Walk::new(catalog, Change::Resolve);
+        self.walk(table, &mut w);
+        w.relations.iter().map(|(_, r)| (*r, w.written.contains(r))).collect()
+    }
+
     /// [`rename_column`] for a rule on `table`.
     pub fn rename_column(&mut self, catalog: &Catalog, table: &TableDef, (rel, old, new): (Oid, &str, &str)) {
         self.walk(table, &mut Walk::new(catalog, Change::Column { rel, old, new }));
@@ -258,7 +268,7 @@ fn find<'i>(levels: &'i [Vec<Item>], parts: &[String]) -> Option<(&'i Item, bool
 
 impl<'a> Walk<'a> {
     fn new(catalog: &'a Catalog, change: Change<'a>) -> Walk<'a> {
-        Walk { catalog, change, ctes: Vec::new(), relations: Vec::new(), uses: RowUses::default(), with_depth: 0 }
+        Walk { catalog, change, ctes: Vec::new(), relations: Vec::new(), written: Vec::new(), uses: RowUses::default(), with_depth: 0 }
     }
 
     /// The parameter for a reference to a rule's row, `new.c`, `new` or `new.*` (`Change::RowParams`).
@@ -571,6 +581,7 @@ impl<'a> Walk<'a> {
     fn target(&mut self, name: &mut ir::ObjectName, alias: Option<&str>) -> Item {
         let base = name.base().to_owned();
         let (rel, columns) = self.relation(name);
+        self.written.extend(rel);
         let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
         from_item(base, rel, columns, alias.as_ref())
     }

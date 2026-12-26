@@ -50,7 +50,7 @@ pub(crate) fn create_view(cv: &ir::CreateView, txn: &mut Txn, binder: &Binder, e
             }
             // Stored values of the view's row type get a NULL for each new column.
             for _ in added {
-                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append);
+                crate::rowtype_deps::rewrite_stored(txn, row_type, crate::rowtype_deps::FieldChange::Append)?;
             }
         }
         _ => def.oid = txn.catalog_mut().alloc_oid(),

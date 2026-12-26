@@ -26,7 +26,7 @@ fn oids(c: &mut Client, names: &[&str]) -> Vec<u32> {
 }
 
 fn names(c: &mut Client, like: &str) -> Vec<String> {
-    c.query("SELECT relname::text FROM pg_class WHERE relname LIKE $1 AND relkind IN ('r', 'v', 'S') ORDER BY 1", &[&like])
+    c.query("SELECT relname::text FROM pg_class WHERE relname LIKE $1 AND relkind IN ('r', 'v', 'S', 'i') ORDER BY 1", &[&like])
         .expect("pg_class")
         .iter()
         .map(|r| r.get(0))
@@ -171,12 +171,7 @@ fn every_kind_of_object_can_be_created_concurrently() {
     ] {
         b = at_once(b, sql);
     }
-    // pgmem merges only tables and sequences (#404): A's commit may be refused with 40001.
-    if let Err(e) = a.batch_execute("COMMIT") {
-        assert!(!db.is_real_postgres(), "PostgreSQL commits both: {e}");
-        assert_eq!(crate::support::sqlstate(&e), "40001");
-        return;
-    }
+    a.batch_execute("COMMIT").expect("A commits");
     let mut all: Vec<u32> = a
         .query(
             "SELECT oid FROM pg_class UNION ALL SELECT oid FROM pg_proc WHERE proname IN ('fa', 'fb') \
@@ -219,14 +214,8 @@ fn alter_table_and_an_unrelated_create_table_both_commit() {
         let mut b = at_once(b, "BEGIN; CREATE TABLE t2 (i int)");
         if a_first {
             a.batch_execute("COMMIT").expect("A commits");
-            // pgmem refuses B: A changed a table that existed, which B's copy does not show (#404).
-            match b.batch_execute("COMMIT") {
-                Ok(()) => b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist"),
-                Err(e) => {
-                    assert!(!db.is_real_postgres(), "PostgreSQL commits both: {e}");
-                    assert_eq!(crate::support::sqlstate(&e), "40001");
-                }
-            }
+            b.batch_execute("COMMIT").expect("B commits");
+            b.batch_execute("INSERT INTO t1 (i, x) VALUES (1, 2); INSERT INTO t2 (i) VALUES (3)").expect("both exist");
         } else {
             b.batch_execute("COMMIT").expect("B commits");
             a.batch_execute("COMMIT").expect("A commits");
@@ -314,12 +303,23 @@ fn unrelated_ddl_on_a_current_thread_runtime_does_not_need_to_wait() {
 /// and its COMMIT are given their turn. Returns whether B's statement succeeded, B's COMMIT
 /// outcome, and a fresh connection. Everything that could wait is bounded.
 fn race(setup_sql: &str, a_sql: &str, b_sql: &'static str, b_warm: &str) -> (Result<(), String>, Result<(), String>, TestDb, Client) {
+    race_at("READ COMMITTED", setup_sql, a_sql, b_sql, b_warm)
+}
+
+/// [`race`] with B at isolation level `level`.
+fn race_at(
+    level: &str,
+    setup_sql: &str,
+    a_sql: &str,
+    b_sql: &'static str,
+    b_warm: &str,
+) -> (Result<(), String>, Result<(), String>, TestDb, Client) {
     let (db, mut a) = setup();
     let mut b = db.connect();
     a.batch_execute(setup_sql).expect("setup");
     a.batch_execute("BEGIN").expect("A begins");
     a.batch_execute(a_sql).expect("A");
-    b.batch_execute(&format!("BEGIN; {b_warm}")).expect("B begins");
+    b.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; {b_warm}")).expect("B begins");
     let w = spawn(b, b_sql);
     let early = w.outcome_within(Duration::from_millis(150));
     a.batch_execute("COMMIT").expect("A commits");
@@ -340,12 +340,11 @@ fn holds(c: &mut Client, sql: &str) {
     assert_eq!(ok, 1, "{sql}");
 }
 
-/// Two open transactions that create a same-named object of a kind the name claim does not
-/// cover never commit both: one of them fails (on PostgreSQL B's statement waits for A and then
-/// fails; on pgmem B's COMMIT fails with 40001).
-fn duplicates_never_commit(setup_sql: &str, a_sql: &str, b_sql: &'static str, check: &str) {
-    let (stmt, commit, _db, mut c) = race(setup_sql, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
-    assert!(stmt.is_err() || commit.is_err(), "B must not get through: {stmt:?} {commit:?}");
+/// Two open transactions that create a same-named object: B's statement waits for A and then fails
+/// with `code`.
+fn duplicates_never_commit(setup_sql: &str, a_sql: &str, b_sql: &'static str, code: &str, check: &str) {
+    let (stmt, _, _db, mut c) = race(setup_sql, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+    assert_eq!(stmt, Err(code.to_owned()), "A `{a_sql}`, B `{b_sql}`");
     holds(&mut c, check);
 }
 
@@ -355,6 +354,7 @@ fn same_function_in_two_transactions_does_not_commit_twice() {
         "SELECT 1",
         "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_proc WHERE proname = 'f'",
     );
 }
@@ -365,6 +365,7 @@ fn same_index_name_on_two_tables_does_not_commit_twice() {
         "CREATE TABLE t1 (i int); CREATE TABLE t2 (i int)",
         "CREATE INDEX ix ON t1 (i)",
         "CREATE INDEX ix ON t2 (i)",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'ix'",
     );
 }
@@ -375,6 +376,7 @@ fn table_and_sequence_of_one_name_do_not_commit_twice() {
         "SELECT 1",
         "CREATE TABLE x (i int)",
         "CREATE SEQUENCE x",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'x'",
     );
 }
@@ -385,6 +387,7 @@ fn table_and_type_of_one_name_do_not_commit_twice() {
         "SELECT 1",
         "CREATE TABLE x (i int)",
         "CREATE TYPE x AS ENUM ('a')",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_type WHERE typname = 'x'",
     );
 }
@@ -395,6 +398,7 @@ fn serial_sequence_name_taken_by_another_table_does_not_commit_twice() {
         "SELECT 1",
         "CREATE TABLE x (id serial)",
         "CREATE TABLE x_id_seq (i int)",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_class WHERE relname = 'x_id_seq'",
     );
 }
@@ -405,6 +409,7 @@ fn two_partitions_with_one_bound_do_not_commit_twice() {
         "CREATE TABLE par (i int) PARTITION BY RANGE (i)",
         "CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)",
+        "42P17",
         "SELECT (count(*) <= 1)::int FROM pg_inherits WHERE inhparent = 'par'::regclass",
     );
 }
@@ -415,6 +420,7 @@ fn same_statistics_name_does_not_commit_twice() {
         "CREATE TABLE t1 (a int, b int); CREATE TABLE t2 (a int, b int)",
         "CREATE STATISTICS st ON a, b FROM t1",
         "CREATE STATISTICS st ON a, b FROM t2",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_statistic_ext WHERE stxname = 'st'",
     );
 }
@@ -425,13 +431,14 @@ fn same_cast_does_not_commit_twice() {
         "CREATE TYPE ct AS (a int); CREATE FUNCTION cf(ct) RETURNS text LANGUAGE sql AS 'SELECT 1::text'",
         "CREATE CAST (ct AS text) WITH FUNCTION cf(ct)",
         "CREATE CAST (ct AS text) WITH FUNCTION cf(ct)",
+        "23505",
         "SELECT (count(*) <= 1)::int FROM pg_cast WHERE castsource = 'ct'::regtype",
     );
 }
 
 /// B writes to a table after A committed a change to its definition, in a transaction whose
 /// catalog copy is older. What B wrote must fit the new definition: on PostgreSQL the statement
-/// fails (or converts the value), on pgmem the COMMIT fails with 40001. Either way the table
+/// fails (or converts the value). The table
 /// holds nothing that breaks its definition, and `check` (1 = fine) says so.
 fn stale_write(setup_sql: &str, a_ddl: &str, b_write: &'static str, check: &str) {
     let (db, mut a) = setup();
@@ -669,97 +676,97 @@ fn a_view_created_on_a_function_renamed_meanwhile() {
 }
 
 /// B has an open transaction with DDL of its own (an unrelated table); A changes something B's
-/// statement then reads, and B commits. PostgreSQL's B sees A's change; pgmem does not record what a
-/// transaction read, so it refuses B's COMMIT with 40001 (it merges B only when A just added
-/// tables and sequences). `check` (1 = fine) must hold afterwards either way.
-fn refused(setup_sql: &str, a_ddl: &str, b_stmt: &'static str, check: &str) {
+/// statement then reads, and B commits. B's statement sees A's change: `outcome` is what it gives,
+/// and `check` (1 = fine) holds afterwards.
+fn sees(setup_sql: &str, a_ddl: &str, b_stmt: &'static str, outcome: Result<(), &str>, check: &str) {
     let (db, mut a) = setup();
     let mut b = db.connect();
     a.batch_execute(setup_sql).expect("setup");
     b.batch_execute("BEGIN; CREATE TABLE zz_b (i int)").expect("B begins with DDL of its own");
     a.batch_execute(a_ddl).expect("A commits");
     let w = spawn(b, b_stmt);
-    let stmt = w.outcome();
+    let stmt = w.outcome().map(|_| ());
     let mut b = w.join();
-    let commit = if stmt.is_ok() {
-        b.batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e))
-    } else {
-        b.batch_execute("ROLLBACK").map_err(|e| e.to_string())
-    };
-    if !db.is_real_postgres() {
-        assert_eq!((stmt, commit), (Ok(vec![]), Err("40001".to_owned())), "B on a stale catalog is refused at COMMIT");
-    }
+    b.batch_execute(if stmt.is_ok() { "COMMIT" } else { "ROLLBACK" }).expect("B ends");
+    assert_eq!(stmt, outcome.map_err(str::to_owned), "A `{a_ddl}`, B `{b_stmt}`");
     holds(&mut a, check);
 }
 
 #[test]
 fn create_table_as_after_a_column_was_retyped_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE t (a int); INSERT INTO t VALUES (1)",
         "ALTER TABLE t ALTER a TYPE text USING 'abc'",
         "CREATE TABLE n AS SELECT a FROM t",
+        Ok(()),
         "SELECT (to_regclass('n') IS NULL OR (SELECT data_type FROM information_schema.columns WHERE table_name = 'n' AND column_name = 'a') = 'text')::int",
     );
 }
 
 #[test]
 fn insert_select_after_a_column_was_retyped_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int)",
         "ALTER TABLE t ALTER a TYPE text USING 'abc'",
         "INSERT INTO n SELECT a FROM t",
+        Err("42804"),
         "SELECT (count(*) = 0)::int FROM n",
     );
 }
 
 #[test]
 fn insert_select_after_select_was_revoked_meanwhile() {
-    refused(
+    sees(
         "DROP ROLE IF EXISTS cd_rd; CREATE ROLE cd_rd; CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int); \
          GRANT SELECT ON t TO cd_rd; GRANT INSERT ON n TO cd_rd",
         "REVOKE SELECT ON t FROM cd_rd",
         "SET ROLE cd_rd; INSERT INTO n SELECT a FROM t",
+        Err("42501"),
         "SELECT (count(*) = 0)::int FROM n",
     );
 }
 
 #[test]
 fn insert_select_after_row_security_was_enabled_meanwhile() {
-    refused(
+    sees(
         "DROP ROLE IF EXISTS cd_rd2; CREATE ROLE cd_rd2; CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE TABLE n (a int); \
          GRANT SELECT ON t TO cd_rd2; GRANT INSERT ON n TO cd_rd2",
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
         "SET ROLE cd_rd2; INSERT INTO n SELECT a FROM t",
+        Ok(()),
         "SELECT (count(*) = 0)::int FROM n",
     );
 }
 
 #[test]
 fn insert_select_from_a_view_replaced_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE t (a int); INSERT INTO t VALUES (1); CREATE VIEW vw AS SELECT a FROM t; CREATE TABLE n (a int)",
         "CREATE OR REPLACE VIEW vw AS SELECT a + 100 AS a FROM t",
         "INSERT INTO n SELECT a FROM vw",
+        Ok(()),
         "SELECT (SELECT count(*) = 0 OR bool_and(a > 100) FROM n)::int",
     );
 }
 
 #[test]
 fn insert_select_calling_a_function_replaced_meanwhile() {
-    refused(
+    sees(
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE n (a int)",
         "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
         "INSERT INTO n SELECT f()",
+        Ok(()),
         "SELECT (SELECT count(*) = 0 OR bool_and(a = 2) FROM n)::int",
     );
 }
 
 #[test]
 fn create_table_like_after_a_column_was_added_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE t (a int)",
         "ALTER TABLE t ADD COLUMN b int",
         "CREATE TABLE n (LIKE t)",
+        Ok(()),
         "SELECT (to_regclass('n') IS NULL OR (SELECT count(*) FROM information_schema.columns WHERE table_name = 'n') \
          = (SELECT count(*) FROM information_schema.columns WHERE table_name = 't'))::int",
     );
@@ -767,10 +774,11 @@ fn create_table_like_after_a_column_was_added_meanwhile() {
 
 #[test]
 fn select_star_view_after_a_column_was_added_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE t (a int)",
         "ALTER TABLE t ADD COLUMN b int",
         "CREATE VIEW sv AS SELECT * FROM t",
+        Ok(()),
         "SELECT (to_regclass('sv') IS NULL OR (SELECT count(*) FROM information_schema.columns WHERE table_name = 'sv') \
          = (SELECT count(*) FROM information_schema.columns WHERE table_name = 't'))::int",
     );
@@ -778,27 +786,29 @@ fn select_star_view_after_a_column_was_added_meanwhile() {
 
 #[test]
 fn a_foreign_key_to_a_quoted_key_dropped_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE \"a\"\"b\" (id int PRIMARY KEY)",
         "ALTER TABLE \"a\"\"b\" DROP CONSTRAINT \"a\"\"b_pkey\"",
         "CREATE TABLE c (p int REFERENCES \"a\"\"b\" (id))",
+        Err("42830"),
         "SELECT (to_regclass('c') IS NULL)::int",
     );
 }
 
 #[test]
 fn a_quoted_parent_row_deleted_after_a_foreign_key_was_added_meanwhile() {
-    refused(
+    sees(
         "CREATE TABLE \"a\"\"b\" (id int PRIMARY KEY); CREATE TABLE c (p int); INSERT INTO \"a\"\"b\" VALUES (1); INSERT INTO c VALUES (1)",
         "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES \"a\"\"b\" (id)",
         "DELETE FROM \"a\"\"b\"",
+        Err("23503"),
         "SELECT (count(*) = 0)::int FROM c WHERE p NOT IN (SELECT id FROM \"a\"\"b\")",
     );
 }
 
 #[test]
 fn a_column_of_a_row_type_after_the_table_changed_meanwhile() {
-    refused("CREATE TABLE t (a int)", "ALTER TABLE t ADD COLUMN b int", "CREATE TABLE n (r t)", "SELECT 1");
+    sees("CREATE TABLE t (a int)", "ALTER TABLE t ADD COLUMN b int", "CREATE TABLE n (r t)", Ok(()), "SELECT 1");
 }
 
 const SETUP: &str = "CREATE TABLE t1 (i int PRIMARY KEY); CREATE TABLE t2 (i int); INSERT INTO t1 VALUES (1); \
@@ -809,7 +819,7 @@ const SETUP: &str = "CREATE TABLE t1 (i int PRIMARY KEY); CREATE TABLE t2 (i int
 /// Statements two transactions run against [`SETUP`]: new tables (one name twice), ALTERs, writes,
 /// deletes and TRUNCATE, indexes, drops, functions (replaced and renamed), foreign keys,
 /// inheritance, GRANT and REVOKE, triggers, policies and default privileges.
-const STATEMENTS: [&str; 25] = [
+const STATEMENTS: [&str; 29] = [
     "CREATE TABLE n1 (i int)",
     "ALTER TABLE t1 ADD COLUMN x int",
     "ALTER TABLE t1 ADD CHECK (i > 0)",
@@ -835,6 +845,10 @@ const STATEMENTS: [&str; 25] = [
     "CREATE TABLE \"q\"\"t\" (i int)",
     "CREATE TABLE n6 (p int REFERENCES \"a\"\"b\" (id))",
     "DROP TABLE \"a\"\"b\" CASCADE",
+    "CREATE TABLE n1 (i int, j int)",
+    "CREATE INDEX ix ON t1 (i)",
+    "CREATE INDEX ON t1 (i)",
+    "DROP FUNCTION trg()",
 ];
 
 /// The first column of every row of `q`, as text.
@@ -889,31 +903,49 @@ fn after(stmts: &[&str]) -> Vec<String> {
 
 /// Any two transactions, each with one statement of [`STATEMENTS`], A committing first (B's
 /// statement may wait for A): the database ends in the state of one serial order, or B failed and
-/// only A's change is there. Failing with 40001 too often is allowed; a catalog or rows no serial
+/// only A's change is there. Failing with 40001 is allowed; a catalog or rows no serial
 /// order could produce is not. One test per statement of A, so each stays short.
 fn serial_outcomes(a: usize) {
+    serial_outcomes_at("READ COMMITTED", a);
+}
+
+/// [`serial_outcomes`] with B at REPEATABLE READ. pgmem only: PostgreSQL's DDL reads the newest catalog
+/// next to the rows of its snapshot, which is not always a serial order.
+fn serial_outcomes_of_snapshots(a: usize) {
+    if !self::setup().0.is_real_postgres() {
+        serial_outcomes_at("REPEATABLE READ", a);
+    }
+}
+
+fn serial_outcomes_at(level: &str, a: usize) {
     let a_sql = STATEMENTS[a];
     for b_sql in STATEMENTS {
-        let (stmt, commit, _db, mut c) = race(SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+        // A gap of its own, whatever the catalogs do: at the stricter levels a new constraint is checked
+        // against the rows of the snapshot, PostgreSQL's against the newest ones (23514).
+        if level != "READ COMMITTED" && (a_sql, b_sql) == ("INSERT INTO t1 VALUES (-1)", "ALTER TABLE t1 ADD CHECK (i > 0)") {
+            continue;
+        }
+        let (stmt, commit, _db, mut c) = race_at(level, SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
         let got = state(&mut c);
         if stmt.is_err() || commit.is_err() {
-            assert_eq!(got, after(&[a_sql]), "B failed: A `{a_sql}`, B `{b_sql}`");
+            assert_eq!(got, after(&[a_sql]), "{level}, B failed: A `{a_sql}`, B `{b_sql}`");
         } else {
             let a_then_b = after(&[a_sql, "CREATE TABLE zz_b (i int)", b_sql]);
             let b_then_a = after(&["CREATE TABLE zz_b (i int)", b_sql, a_sql]);
             assert!(
                 got == a_then_b || got == b_then_a,
-                "A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {a_then_b:?}\nB then A: {b_then_a:?}"
+                "{level}, A `{a_sql}`, B `{b_sql}`: {got:?}\nA then B: {a_then_b:?}\nB then A: {b_then_a:?}"
             );
         }
     }
 }
 
 macro_rules! serial_outcome_tests {
-    ($($name:ident => $a:expr),* $(,)?) => { $(#[test] fn $name() { serial_outcomes($a); })* };
+    ($run:ident: $($name:ident => $a:expr),* $(,)?) => { $(#[test] fn $name() { $run($a); })* };
 }
 
 serial_outcome_tests!(
+    serial_outcomes:
     two_transactions_serial_outcome_a00 => 0,
     two_transactions_serial_outcome_a01 => 1,
     two_transactions_serial_outcome_a02 => 2,
@@ -939,4 +971,1079 @@ serial_outcome_tests!(
     two_transactions_serial_outcome_a22 => 22,
     two_transactions_serial_outcome_a23 => 23,
     two_transactions_serial_outcome_a24 => 24,
+    two_transactions_serial_outcome_a25 => 25,
+    two_transactions_serial_outcome_a26 => 26,
+    two_transactions_serial_outcome_a27 => 27,
+    two_transactions_serial_outcome_a28 => 28,
 );
+
+serial_outcome_tests!(
+    serial_outcomes_of_snapshots:
+    repeatable_read_serial_outcome_a00 => 0,
+    repeatable_read_serial_outcome_a01 => 1,
+    repeatable_read_serial_outcome_a02 => 2,
+    repeatable_read_serial_outcome_a03 => 3,
+    repeatable_read_serial_outcome_a04 => 4,
+    repeatable_read_serial_outcome_a05 => 5,
+    repeatable_read_serial_outcome_a06 => 6,
+    repeatable_read_serial_outcome_a07 => 7,
+    repeatable_read_serial_outcome_a08 => 8,
+    repeatable_read_serial_outcome_a09 => 9,
+    repeatable_read_serial_outcome_a10 => 10,
+    repeatable_read_serial_outcome_a11 => 11,
+    repeatable_read_serial_outcome_a12 => 12,
+    repeatable_read_serial_outcome_a13 => 13,
+    repeatable_read_serial_outcome_a14 => 14,
+    repeatable_read_serial_outcome_a15 => 15,
+    repeatable_read_serial_outcome_a16 => 16,
+    repeatable_read_serial_outcome_a17 => 17,
+    repeatable_read_serial_outcome_a18 => 18,
+    repeatable_read_serial_outcome_a19 => 19,
+    repeatable_read_serial_outcome_a20 => 20,
+    repeatable_read_serial_outcome_a21 => 21,
+    repeatable_read_serial_outcome_a22 => 22,
+    repeatable_read_serial_outcome_a23 => 23,
+    repeatable_read_serial_outcome_a24 => 24,
+    repeatable_read_serial_outcome_a25 => 25,
+    repeatable_read_serial_outcome_a26 => 26,
+    repeatable_read_serial_outcome_a27 => 27,
+    repeatable_read_serial_outcome_a28 => 28,
+);
+
+/// How B's statement ends when it runs while A's transaction is open, and A then commits.
+fn outcome(setup_sql: &str, a_sql: &str, b_sql: &'static str) -> Result<(), String> {
+    outcome_at("READ COMMITTED", setup_sql, a_sql, b_sql)
+}
+
+fn outcome_at(level: &str, setup_sql: &str, a_sql: &str, b_sql: &'static str) -> Result<(), String> {
+    let (stmt, commit, _db, _c) = race_at(level, setup_sql, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
+    stmt.and(commit)
+}
+
+/// DDL on different objects, and on one object where PostgreSQL's locks allow it: both commit.
+#[test]
+fn independent_changes_both_commit() {
+    let setup = "CREATE TABLE t (i int); CREATE TABLE u (i int); CREATE TABLE d1 (i int); CREATE TABLE d2 (i int); \
+        CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s1.w (i int); CREATE TYPE en AS ENUM ('a'); CREATE TABLE te (e en); \
+        CREATE TABLE k1 () INHERITS (u); CREATE TABLE k2 () INHERITS (u); \
+        CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10); \
+        CREATE FUNCTION f1() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION f2() RETURNS int LANGUAGE sql AS 'SELECT 2'";
+    for (a, b) in [
+        ("CREATE INDEX ix1 ON t (i)", "CREATE INDEX ix2 ON t (i)"),
+        ("CREATE INDEX ix1 ON t (i)", "INSERT INTO u VALUES (1)"),
+        ("ALTER TABLE t ADD COLUMN x int", "INSERT INTO u VALUES (1)"),
+        ("INSERT INTO t VALUES (1)", "ALTER TABLE u ADD CHECK (i > 0)"),
+        ("DROP TABLE d1", "DROP TABLE d2"),
+        ("DROP TABLE d1", "CREATE TABLE n (i int)"),
+        ("CREATE TABLE n (i int)", "DROP TABLE d1"),
+        ("DROP TABLE s1.w", "CREATE TABLE s2.w (i int)"),
+        ("DROP FUNCTION f1()", "CREATE VIEW v AS SELECT f2()"),
+        ("DROP FUNCTION f1()", "ALTER TABLE t ADD COLUMN x int"),
+        ("CREATE OR REPLACE FUNCTION f1() RETURNS int LANGUAGE sql AS 'SELECT 3'", "CREATE VIEW v AS SELECT f1()"),
+        ("GRANT SELECT ON t TO PUBLIC", "GRANT SELECT ON u TO PUBLIC"),
+        ("GRANT SELECT ON t TO PUBLIC", "CREATE INDEX ix ON t (i)"),
+        ("CREATE VIEW v AS SELECT i FROM t", "CREATE INDEX ix ON t (i)"),
+        ("ALTER TYPE en ADD VALUE 'b'", "CREATE TABLE n (e en)"),
+        ("ALTER TYPE en ADD VALUE 'b'", "CREATE VIEW v AS SELECT 1 AS one FROM te"),
+        ("ALTER TYPE en ADD VALUE 'b'", "ALTER TYPE en ADD VALUE 'c'"),
+        ("COMMENT ON SCHEMA s1 IS 'a'", "COMMENT ON SCHEMA s1 IS 'b'"),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO PUBLIC",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA s2 GRANT SELECT ON TABLES TO PUBLIC",
+        ),
+        ("ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO PUBLIC", "CREATE TABLE n (i int)"),
+        ("CREATE TABLE n (i int)", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC"),
+        ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC", "CREATE TABLE n (i int)"),
+        ("CREATE VIEW v AS SELECT 1 AS one", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC"),
+        ("CREATE TABLE c1 () INHERITS (t)", "CREATE TABLE c2 () INHERITS (t)"),
+        ("CREATE TABLE c1 () INHERITS (t)", "CREATE TABLE c2 () INHERITS (u)"),
+        ("ALTER TABLE k1 NO INHERIT u", "ALTER TABLE k2 NO INHERIT u"),
+        ("ALTER TABLE k1 NO INHERIT u", "ALTER TABLE t ADD COLUMN x int"),
+        ("ALTER TABLE pt DETACH PARTITION pt1", "ALTER TABLE t ADD COLUMN x int"),
+        ("CREATE EXTENSION hstore", "CREATE TABLE n (i int)"),
+    ] {
+        assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
+        // At the stricter levels B's catalog is that of its snapshot: only its COMMIT meets A's change.
+        if !SHARED.contains(&(a, b)) || self::setup().0.is_real_postgres() {
+            for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+                assert_eq!(outcome_at(level, setup, a, b), Ok(()), "{level}, A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
+/// Of [`independent_changes_both_commit`], those where pgmem answers 40001 at the stricter levels: both
+/// sides are about one object.
+const SHARED: [(&str, &str); 3] = [
+    ("ALTER TYPE en ADD VALUE 'b'", "CREATE TABLE n (e en)"),
+    ("ALTER TYPE en ADD VALUE 'b'", "ALTER TYPE en ADD VALUE 'c'"),
+    ("CREATE TABLE c1 () INHERITS (t)", "CREATE TABLE c2 () INHERITS (t)"),
+];
+
+/// Members of different roles are granted at the same time.
+#[test]
+fn role_members_and_other_ddl_both_commit() {
+    let setup = "DROP ROLE IF EXISTS cd_g1, cd_g2, cd_m; CREATE ROLE cd_g1; CREATE ROLE cd_g2; CREATE ROLE cd_m; CREATE TABLE t (i int)";
+    for (a, b) in [("GRANT cd_g1 TO cd_m", "GRANT cd_g2 TO cd_m"), ("GRANT cd_g1 TO cd_m", "ALTER TABLE t ADD COLUMN x int")] {
+        assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
+    }
+    let (_db, mut c) = self::setup();
+    c.batch_execute("DROP ROLE IF EXISTS cd_g1, cd_g2, cd_m").expect("clean up");
+}
+
+/// Two transactions that write the same row of a system catalog: B waits for A, then fails as
+/// PostgreSQL does.
+#[test]
+fn changes_of_one_catalog_row_wait_and_fail() {
+    let setup = "CREATE TABLE t (i int); CREATE SCHEMA s1; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 0'";
+    for (a, b, code) in [
+        ("GRANT SELECT ON t TO PUBLIC", "GRANT INSERT ON t TO PUBLIC", "XX000"),
+        ("GRANT SELECT ON t TO PUBLIC", "GRANT INSERT ON t TO pg_monitor", "XX000"),
+        ("GRANT USAGE ON SCHEMA s1 TO PUBLIC", "GRANT CREATE ON SCHEMA s1 TO PUBLIC", "XX000"),
+        (
+            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "XX000",
+        ),
+        ("ALTER FUNCTION f() RENAME TO g", "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", "XX000"),
+        ("DROP FUNCTION f()", "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", "XX000"),
+        ("DROP FUNCTION f()", "DROP FUNCTION f()", "42883"),
+        ("CREATE SCHEMA s9", "CREATE SCHEMA s9", "23505"),
+        ("CREATE TYPE ty AS ENUM ('a')", "CREATE TYPE ty AS (a int)", "23505"),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT SELECT ON TABLES TO PUBLIC",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA s1 GRANT INSERT ON TABLES TO PUBLIC",
+            "23505",
+        ),
+    ] {
+        assert_eq!(outcome(setup, a, b), Err(code.to_owned()), "A `{a}`, B `{b}`");
+    }
+}
+
+/// The message and detail of a name another transaction took meanwhile.
+#[test]
+fn a_function_created_twice_reports_the_key() {
+    let (db, mut a) = setup();
+    let b = db.connect();
+    let sql = "CREATE FUNCTION f(int, text) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+    a.batch_execute(&format!("BEGIN; {sql}")).expect("A");
+    let t = std::thread::spawn(move || {
+        let mut b = b;
+        b.batch_execute(sql).expect_err("B fails")
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    a.batch_execute("COMMIT").expect("A commits");
+    let e = t.join().expect("B");
+    let e = e.as_db_error().expect("a server error");
+    assert_eq!(e.message(), "duplicate key value violates unique constraint \"pg_proc_proname_args_nsp_index\"");
+    let detail = e.detail().unwrap_or_default();
+    assert!(
+        detail.starts_with("Key (proname, proargtypes, pronamespace)=(f, 23 25, ") && detail.ends_with(") already exists."),
+        "{detail}"
+    );
+}
+
+/// B waits for the transaction that has the name or the row; when it rolls back, B goes on.
+#[test]
+fn a_rollback_lets_the_waiting_statement_go_on() {
+    for (a_sql, b_sql) in [
+        ("CREATE TYPE ty AS ENUM ('a')", "CREATE TYPE ty AS (a int)"),
+        ("CREATE INDEX ix ON t (i)", "CREATE INDEX ix ON u (i)"),
+        ("GRANT SELECT ON t TO PUBLIC", "GRANT INSERT ON t TO PUBLIC"),
+        ("DROP FUNCTION f()", "DROP FUNCTION f()"),
+    ] {
+        let (db, mut a) = setup();
+        let b = db.connect();
+        a.batch_execute("CREATE TABLE t (i int); CREATE TABLE u (i int); CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 0'")
+            .expect("setup");
+        a.batch_execute(&format!("BEGIN; {a_sql}")).expect("A");
+        let w = spawn(b, b_sql);
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{b_sql}` waits for `{a_sql}`");
+        a.batch_execute("ROLLBACK").expect("A rolls back");
+        assert_eq!(w.outcome().map(|_| ()), Ok(()), "`{b_sql}` after `{a_sql}` was rolled back");
+    }
+}
+
+/// What a transaction with DDL of its own looks up includes what others committed since: a table
+/// it is to drop, grants of all tables, and an object it conflicts with only before a savepoint.
+#[test]
+fn a_transaction_with_ddl_sees_new_objects() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    b.batch_execute("BEGIN; CREATE TABLE zz_b (i int); SAVEPOINT sp; CREATE TABLE gone (i int)").expect("B");
+    a.batch_execute("CREATE TABLE q (i int); CREATE TABLE q2 (i int); GRANT SELECT ON q2 TO PUBLIC; CREATE TYPE en AS ENUM ('x')")
+        .expect("A");
+    b.batch_execute("DROP TABLE IF EXISTS q; REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC").expect("B sees both");
+    assert_eq!(b.query_one("SELECT 'x'::en::text", &[]).expect("the new type").get::<_, String>(0), "x");
+    b.batch_execute("ROLLBACK TO sp").expect("back");
+    a.batch_execute("ALTER TABLE q2 ADD COLUMN x int").expect("A again");
+    b.batch_execute("DROP TABLE IF EXISTS q; REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC; INSERT INTO q2 (x) VALUES (1); COMMIT")
+        .expect("B commits");
+    holds(
+        &mut a,
+        "SELECT (to_regclass('q') IS NULL AND to_regclass('gone') IS NULL AND to_regclass('zz_b') IS NOT NULL \
+         AND NOT EXISTS (SELECT FROM information_schema.role_table_grants WHERE table_name = 'q2' AND grantee = 'PUBLIC') \
+         AND (SELECT x = 1 FROM q2))::int",
+    );
+}
+
+/// A privilege revoked while there is something to hide, and granted again before B commits: B's
+/// statement was refused.
+#[test]
+fn a_privilege_revoked_and_granted_again_hides_what_was_there() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(
+        "DROP ROLE IF EXISTS cd_back; CREATE ROLE cd_back; CREATE TABLE t (a int); GRANT SELECT ON t TO cd_back; \
+         GRANT CREATE ON SCHEMA public TO cd_back",
+    )
+    .expect("setup");
+    b.batch_execute("BEGIN; SET ROLE cd_back; CREATE TABLE zz_b (i int)").expect("B");
+    a.batch_execute("BEGIN; REVOKE SELECT ON t FROM cd_back; INSERT INTO t VALUES (42); COMMIT").expect("A hides a row");
+    expect_code(b.batch_execute("INSERT INTO zz_b SELECT a FROM t"), "42501");
+    a.batch_execute("DELETE FROM t; GRANT SELECT ON t TO cd_back").expect("A takes it back");
+    b.batch_execute("ROLLBACK").expect("B ends");
+    a.batch_execute("DROP OWNED BY cd_back; DROP ROLE cd_back").expect("clean up");
+}
+
+/// A REPEATABLE READ transaction commits its DDL after unrelated changes, also when they were undone.
+#[test]
+fn repeatable_read_ddl_commits_after_a_change_that_was_undone() {
+    let (db, mut a) = setup();
+    a.batch_execute("CREATE TABLE t (a int); GRANT SELECT ON t TO PUBLIC").expect("setup");
+    for theirs in ["CREATE TABLE unrelated (i int)", "REVOKE SELECT ON t FROM PUBLIC; GRANT SELECT ON t TO PUBLIC"] {
+        let mut b = db.connect();
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b AS SELECT a FROM t").expect("B");
+        for sql in theirs.split("; ") {
+            a.batch_execute(sql).expect("A");
+        }
+        b.batch_execute("COMMIT").unwrap_or_else(|e| panic!("A `{theirs}`: {e}"));
+        a.batch_execute("DROP TABLE zz_b").expect("clean up");
+    }
+}
+
+/// pgmem only: the DDL of a REPEATABLE READ transaction reads the catalog of its snapshot (PostgreSQL
+/// reads the newest one). It is refused when A has changed what it is about since, and leaves nothing.
+#[test]
+fn repeatable_read_ddl_is_refused_after_a_change_of_what_it_uses() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE t (i int, j int); CREATE UNIQUE INDEX ti ON t (i); CREATE TYPE comp AS (a int, b int); \
+        CREATE DOMAIN dom AS int; CREATE SEQUENCE s; CREATE TABLE p (k int) PARTITION BY RANGE (k); CREATE SCHEMA sc; \
+        CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE CAST (comp AS dom) WITH INOUT; \
+        CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+        CREATE TRIGGER old BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TABLE att (k int); \
+        CREATE VIEW vi AS SELECT 1 AS one; \
+        CREATE TABLE q (k int NOT NULL) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k); \
+        CREATE TABLE q21 PARTITION OF q2 FOR VALUES FROM (10) TO (20); \
+        CREATE INDEX qi ON ONLY q (k); CREATE INDEX qi1 ON q1 (k); CREATE INDEX qi1b ON q1 (k); \
+        CREATE INDEX qi2 ON ONLY q2 (k); CREATE INDEX qi21 ON q21 (k); \
+        CREATE TRIGGER qold BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg(); \
+        CREATE TABLE c () INHERITS (t); CREATE TABLE t0 (z int); CREATE TABLE c2 () INHERITS (t0, t); \
+        DROP ROLE IF EXISTS cd_r1, cd_r2; CREATE ROLE cd_r1; CREATE ROLE cd_r2; \
+        ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO cd_r1; \
+        ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO cd_r1; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO cd_r1; \
+        ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO cd_r1; ALTER DEFAULT PRIVILEGES IN SCHEMA sc GRANT INSERT ON TABLES TO cd_r2; \
+        CREATE TYPE outr AS (i comp); CREATE DOMAIN dom2 AS dom; CREATE TYPE en AS ENUM ('a'); \
+        CREATE TABLE tc (x comp, e en); CREATE TABLE tr (r tc); CREATE VIEW vc AS SELECT x AS y FROM tc; \
+        CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'";
+    for (one, other) in [
+        ("ALTER TABLE t DROP COLUMN j", "CREATE VIEW v AS SELECT j FROM t"),
+        ("ALTER TABLE t DROP COLUMN j", "GRANT SELECT (j) ON t TO PUBLIC"),
+        ("ALTER TABLE t ADD COLUMN x int", "CREATE TABLE n (r t)"),
+        ("ALTER TABLE t ADD COLUMN x int", "ALTER TABLE t ADD COLUMN y int"),
+        ("DROP INDEX ti", "CREATE TABLE n (i int REFERENCES t (i))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT ((1, 2)::comp).a"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n AS SELECT (-1)::dom AS d"),
+        // The changed type is under what the other side names.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c outr); INSERT INTO n VALUES (ROW(ROW(1, 2)))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c outr[])"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c tc)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (c tr)"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom2); INSERT INTO n VALUES (-1)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT ((r).x).a FROM tr"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (y).a FROM vc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW v AS SELECT (fc()).a"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW v AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW v AS SELECT 1 AS one FROM tc WHERE e = 'a'"),
+        ("ALTER TABLE tc RENAME COLUMN e TO z", "CREATE VIEW v AS SELECT (r).e FROM tr"),
+        ("ALTER TABLE t SET SCHEMA sc", "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t)"),
+        ("DROP SEQUENCE s", "CREATE TABLE n (i int DEFAULT nextval('s'))"),
+        ("DROP FUNCTION f()", "CREATE VIEW v AS SELECT f()"),
+        ("DROP SCHEMA sc", "CREATE TABLE sc.n (i int)"),
+        ("DROP CAST (comp AS dom)", "CREATE VIEW v AS SELECT 1 AS one"),
+        ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)", "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (5) TO (15)"),
+        ("GRANT cd_r1 TO cd_r2", "GRANT cd_r2 TO cd_r1"),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        ),
+        ("DROP TRIGGER old ON p", "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)"),
+        ("ALTER TABLE p DISABLE TRIGGER old", "ALTER TABLE p ATTACH PARTITION att FOR VALUES FROM (0) TO (10)"),
+        ("ALTER TABLE t OWNER TO cd_r1", "GRANT SELECT ON t TO PUBLIC"),
+        ("ALTER TABLE t OWNER TO cd_r1", "GRANT SELECT (i) ON t TO PUBLIC"),
+        ("ALTER TABLE t OWNER TO cd_r1", "ALTER TABLE t ADD COLUMN x serial"),
+        ("ALTER VIEW vi OWNER TO cd_r1", "GRANT SELECT ON vi TO PUBLIC"),
+        ("ALTER SEQUENCE s OWNER TO cd_r1", "GRANT USAGE ON SEQUENCE s TO PUBLIC"),
+        ("ALTER FUNCTION f() OWNER TO cd_r1", "GRANT EXECUTE ON FUNCTION f() TO cd_r2"),
+        ("ALTER TYPE comp OWNER TO cd_r1", "GRANT USAGE ON TYPE comp TO cd_r2"),
+        ("ALTER SCHEMA sc OWNER TO cd_r1", "GRANT USAGE ON SCHEMA sc TO PUBLIC"),
+        ("REVOKE ALL ON t FROM CURRENT_USER", "GRANT SELECT ON t TO PUBLIC"),
+        ("REVOKE ALL ON t FROM PUBLIC", "GRANT SELECT (i) ON t TO PUBLIC"),
+        ("DROP OWNED BY cd_r1", "CREATE TABLE n (i int)"),
+        ("DROP OWNED BY cd_r1", "CREATE VIEW v AS SELECT 1 AS one"),
+        ("DROP OWNED BY cd_r1", "CREATE SEQUENCE n"),
+        ("DROP OWNED BY cd_r1", "CREATE FUNCTION n() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP OWNED BY cd_r1", "CREATE TYPE n AS ENUM ('a')"),
+        ("DROP OWNED BY cd_r1", "CREATE SCHEMA n"),
+        ("DROP OWNED BY cd_r2", "CREATE TABLE sc.n (i int)"),
+        (
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM cd_r1; REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM cd_r1",
+            "CREATE TABLE n (i int)",
+        ),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER INDEX qi ATTACH PARTITION qi2"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER INDEX qi ATTACH PARTITION qi1b"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "DROP INDEX qi"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "DROP INDEX qi1"),
+        ("ALTER INDEX qi ATTACH PARTITION qi1", "ALTER TABLE q DETACH PARTITION q1"),
+        // The index above becomes valid with the second.
+        ("ALTER INDEX qi ATTACH PARTITION qi2", "ALTER INDEX qi2 ATTACH PARTITION qi21"),
+        // What went to the child stays there without its parent.
+        ("ALTER TABLE q DETACH PARTITION q1", "CREATE TRIGGER tr BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg()"),
+        ("ALTER TABLE q DETACH PARTITION q1", "DROP TRIGGER qold ON q"),
+        ("ALTER TABLE q2 DETACH PARTITION q21", "CREATE TRIGGER tr BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION trg()"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ADD FOREIGN KEY (k) REFERENCES t (i)"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ALTER k ADD GENERATED ALWAYS AS IDENTITY"),
+        ("ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q ADD COLUMN x int"),
+        ("ALTER TABLE q DETACH PARTITION q1", "CREATE INDEX ON q (k)"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t ADD COLUMN x int"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t ADD CHECK (i > 0)"),
+        ("ALTER TABLE c NO INHERIT t", "ALTER TABLE t DROP COLUMN j"),
+        // One of two parents.
+        ("ALTER TABLE c2 NO INHERIT t", "ALTER TABLE t ADD COLUMN x int"),
+        // The new table lacks what the other side grants on all tables, now and later.
+        (
+            "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO cd_r1; GRANT INSERT ON ALL TABLES IN SCHEMA public TO cd_r1",
+            "CREATE TABLE n (i int)",
+        ),
+        // Each side's new table lacks what the other side grants by default.
+        (
+            "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO cd_r1; CREATE TABLE n1 (i int)",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT INSERT ON TABLES TO cd_r2; CREATE TABLE n2 (i int)",
+        ),
+    ] {
+        for (a_sql, b_sql) in [(one, other), (other, one)] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+            a.batch_execute(a_sql).unwrap_or_else(|e| panic!("A `{a_sql}`: {e}"));
+            let got = b.batch_execute(b_sql).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "A `{a_sql}`, B `{b_sql}`");
+            holds(&mut a, "SELECT (to_regclass('zz_b') IS NULL)::int");
+        }
+    }
+}
+
+/// pgmem only, as above: a new foreign key does not lose the partition with the row it refers to.
+#[test]
+fn repeatable_read_foreign_key_does_not_merge_with_a_partition_taken_away() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); \
+        CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); \
+        CREATE TABLE q11 PARTITION OF q1 FOR VALUES FROM (0) TO (10); INSERT INTO q VALUES (5)";
+    let key = "CREATE TABLE r (k int REFERENCES q); INSERT INTO r VALUES (5)";
+    for away in ["ALTER TABLE q DETACH PARTITION q1", "ALTER TABLE q1 DETACH PARTITION q11", "DROP TABLE q1"] {
+        for (a_sql, b_sql) in [(key, away), (away, key)] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+            a.batch_execute(a_sql).unwrap_or_else(|e| panic!("A `{a_sql}`: {e}"));
+            let got = b.batch_execute(b_sql).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "A `{a_sql}`, B `{b_sql}`");
+        }
+    }
+}
+
+/// pgmem only, as above: rows taken from a partition do not leave a new foreign key to a partitioned
+/// table above it without its row.
+#[test]
+fn repeatable_read_rows_taken_from_a_partition_do_not_merge_with_a_foreign_key_above() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); \
+        CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k); \
+        CREATE TABLE q11 PARTITION OF q1 FOR VALUES FROM (0) TO (10); INSERT INTO q VALUES (5)";
+    for key in
+        ["CREATE TABLE r (k int REFERENCES q); INSERT INTO r VALUES (5)", "CREATE TABLE r (k int REFERENCES q1); INSERT INTO r VALUES (5)"]
+    {
+        for write in ["DELETE FROM q WHERE k = 5", "DELETE FROM q11", "UPDATE q SET k = 6", "TRUNCATE q1", "TRUNCATE q11"] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+            a.batch_execute(key).unwrap_or_else(|e| panic!("A `{key}`: {e}"));
+            let got = b.batch_execute(write).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "A `{key}`, B `{write}`");
+            holds(&mut a, "SELECT (count(*) = 0)::int FROM r WHERE k NOT IN (SELECT k FROM q)");
+            // The other way around: the key must not miss that the row is gone.
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute(setup_sql).expect("setup");
+            b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+            a.batch_execute(write).unwrap_or_else(|e| panic!("A `{write}`: {e}"));
+            let got = b.batch_execute(key).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert!(got.as_ref().is_err_and(|e| e == "40001" || e == "23503"), "A `{write}`, B `{key}`: {got:?}");
+        }
+    }
+}
+
+/// A foreign key to one partition says nothing about the rows of another.
+#[test]
+fn repeatable_read_rows_of_a_partition_merge_with_a_foreign_key_beside_it() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(
+        "CREATE TABLE q (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO q VALUES (5), (15)",
+    )
+    .expect("setup");
+    b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; CREATE TABLE zz_b (i int)").expect("B's snapshot");
+    a.batch_execute("CREATE TABLE r (k int REFERENCES q1); INSERT INTO r VALUES (5)").expect("A");
+    b.batch_execute("DELETE FROM q WHERE k = 15; COMMIT").expect("B");
+    holds(&mut a, "SELECT (count(*) = 1 AND min(k) = 5)::int FROM q");
+}
+
+/// Rows a REPEATABLE READ transaction updates or deletes may have been rewritten since its snapshot:
+/// A's new values are not overwritten. (PostgreSQL shows B an empty table, so B changes nothing.)
+#[test]
+fn a_row_rewritten_since_the_snapshot_is_not_updated() {
+    for warm in ["SELECT 1", "CREATE TABLE zz_b (i int)"] {
+        for write in ["UPDATE t SET i = i + 1", "DELETE FROM t"] {
+            let (db, mut a) = setup();
+            let mut b = db.connect();
+            a.batch_execute("CREATE TABLE t (i int); INSERT INTO t VALUES (1)").expect("setup");
+            b.batch_execute(&format!("BEGIN ISOLATION LEVEL REPEATABLE READ; {warm}")).expect("B's snapshot");
+            a.batch_execute("ALTER TABLE t ALTER i TYPE int USING i * 10").expect("A");
+            let got = b.batch_execute(write).and_then(|()| b.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            let expected = if db.is_real_postgres() { Ok(()) } else { Err("40001".to_owned()) };
+            assert_eq!(got, expected, "{warm}, {write}");
+            holds(&mut a, "SELECT (count(*) = 1 AND min(i) = 10)::int FROM t");
+        }
+    }
+}
+
+/// A type change for which PostgreSQL keeps the rows does not stand in the way of a REPEATABLE READ
+/// UPDATE, unless the same transaction also rewrote them.
+#[test]
+fn a_row_whose_column_got_longer_since_the_snapshot_is_updated() {
+    let longer = "ALTER TABLE t ALTER c TYPE varchar(20)";
+    let rewrite = "ALTER TABLE t ALTER i TYPE int USING i * 10";
+    for (alter, kept) in [
+        (longer.to_owned(), true),
+        ("ALTER TABLE t ALTER c TYPE text".to_owned(), true),
+        (format!("BEGIN; {longer}; {rewrite}; COMMIT"), false),
+        (format!("BEGIN; {rewrite}; {longer}; COMMIT"), false),
+    ] {
+        let (db, mut a) = setup();
+        if !kept && db.is_real_postgres() {
+            continue; // As in `a_row_rewritten_since_the_snapshot_is_not_updated`.
+        }
+        let mut b = db.connect();
+        a.batch_execute("CREATE TABLE t (i int, c varchar(10)); INSERT INTO t VALUES (1, 'a')").expect("setup");
+        b.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        a.batch_execute(&alter).expect("A");
+        let write = b.batch_execute("UPDATE t SET c = 'x'").and_then(|()| b.batch_execute("COMMIT"));
+        let got = write.map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, if kept { Ok(()) } else { Err("40001".to_owned()) }, "{alter}");
+        let row = if kept { "i = 1 AND c = 'x'" } else { "i = 10 AND c = 'a'" };
+        holds(&mut a, &format!("SELECT (count(*) = 1 AND bool_and({row}))::int FROM t"));
+    }
+}
+
+/// A generated name avoids one another open transaction is creating.
+#[test]
+fn generated_names_avoid_names_in_flight() {
+    let (db, mut a) = setup();
+    // Older PostgreSQL releases do not look at uncommitted names: B waits there and fails.
+    if db.is_real_postgres() {
+        return;
+    }
+    let b = db.connect();
+    a.batch_execute("CREATE TABLE t (i int)").expect("setup");
+    a.batch_execute("BEGIN; CREATE INDEX ON t (i); CREATE SEQUENCE s_id_seq").expect("A");
+    let _b = at_once(b, "BEGIN; CREATE INDEX ON t (i); CREATE TABLE s (id serial); COMMIT");
+    a.batch_execute("COMMIT").expect("A commits");
+    assert_eq!(names(&mut a, "t_i_idx%"), ["t_i_idx", "t_i_idx1"]);
+    assert_eq!(names(&mut a, "s_id_seq%"), ["s_id_seq", "s_id_seq1"]);
+}
+
+/// A row on its way to the default partition and a new partition that covers it: whichever comes
+/// second waits. An INSERT that waits for `CREATE TABLE ... PARTITION OF` waits for the parent and is
+/// routed to the new partition; one that waits for `ATTACH PARTITION` was routed before, and fails.
+/// With and without DDL in the writer's transaction.
+#[test]
+fn a_new_partition_waits_for_rows_of_the_default_one() {
+    let setup = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; CREATE TABLE p1 (i int)";
+    for ddl in
+        ["CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)", "ALTER TABLE par ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)"]
+    {
+        for write in [
+            "INSERT INTO par VALUES (5)",
+            "CREATE TABLE za (i int); INSERT INTO par VALUES (5)",
+            "CREATE TABLE za (i int); MERGE INTO par USING (SELECT 5 AS x) s ON i = x WHEN NOT MATCHED THEN INSERT VALUES (x)",
+        ] {
+            assert_eq!(outcome(setup, write, ddl), Err("23514".to_owned()), "A `{write}`, B `{ddl}`");
+        }
+        let routed = if ddl.starts_with("CREATE") { Ok(()) } else { Err("23514".to_owned()) };
+        assert_eq!(outcome(setup, ddl, "INSERT INTO par VALUES (5)"), routed, "A `{ddl}`");
+        assert_eq!(outcome(setup, ddl, "INSERT INTO par VALUES (50)"), Ok(()), "A `{ddl}`");
+    }
+}
+
+/// A value of a domain and a constraint added to the domain: whichever comes second waits, and
+/// fails.
+#[test]
+fn a_domain_constraint_waits_for_rows_of_the_domain() {
+    let setup = "CREATE DOMAIN d AS int; CREATE TABLE t (x d)";
+    for (ddl, value, code) in [("ALTER DOMAIN d ADD CHECK (VALUE > 0)", "-1", "23514"), ("ALTER DOMAIN d SET NOT NULL", "NULL", "23502")] {
+        for warm in ["", "CREATE TABLE za (i int); "] {
+            let write = format!("{warm}INSERT INTO t VALUES ({value})");
+            assert_eq!(outcome(setup, &write, ddl), Err(code.to_owned()), "A `{write}`, B `{ddl}`");
+        }
+        let write = if value == "NULL" { "INSERT INTO t VALUES (NULL)" } else { "INSERT INTO t VALUES (-1)" };
+        assert_eq!(outcome(setup, ddl, write), Err(code.to_owned()), "A `{ddl}`, B `{write}`");
+    }
+}
+
+/// The statements of a function lock the tables they write to: a row it wrote and a constraint added
+/// to the domain wait for each other.
+#[test]
+fn rows_of_a_function_do_not_break_a_new_domain_constraint() {
+    let setup = "CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d; CREATE TABLE t (x d2); \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (-1); END'";
+    let ddl = "ALTER DOMAIN d ADD CHECK (VALUE > 0)";
+    assert_eq!(outcome(setup, "SELECT w()", ddl), Err("23514".to_owned()), "A writes");
+    assert_eq!(outcome(setup, ddl, "SELECT w()"), Err("23514".to_owned()), "B writes");
+}
+
+/// B, with DDL of its own or without, writes a row that A's DDL then forbids, itself or through a
+/// function. A waits for B and fails with 23514. `check` holds in the end.
+fn forbidden_row(setup_sql: &str, b_write: &str, a_ddl: &'static str, check: &str) {
+    let function = format!("CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS $$ BEGIN {b_write}; END $$");
+    for write in [b_write, "SELECT w()"] {
+        for warm in ["", "CREATE TABLE zz_b (i int); "] {
+            let (db, mut b) = setup();
+            b.batch_execute(setup_sql).expect("setup");
+            b.batch_execute(&function).expect("function");
+            let a = db.connect();
+            b.batch_execute(&format!("BEGIN; {warm}{write}")).expect("B writes");
+            let w = spawn(a, a_ddl);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{a_ddl}` waits for `{warm}{write}` ({b_write})");
+            b.batch_execute("COMMIT").expect("B commits");
+            assert_eq!(w.outcome().map(|_| ()), Err("23514".to_owned()), "`{a_ddl}` after `{warm}{write}` ({b_write})");
+            holds(&mut b, check);
+        }
+    }
+}
+
+/// A new partition takes no rows the default partition got meanwhile, at any level.
+#[test]
+fn a_partition_added_for_a_row_in_the_default_partition() {
+    let flat = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; CREATE TABLE p1 (i int)";
+    let nested = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT PARTITION BY RANGE (i); \
+        CREATE TABLE leaf PARTITION OF pd DEFAULT; CREATE TABLE p1 (i int)";
+    for (setup_sql, target) in [(flat, "par"), (flat, "pd"), (nested, "par"), (nested, "leaf")] {
+        for ddl in [
+            "CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE par ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)",
+        ] {
+            forbidden_row(
+                setup_sql,
+                &format!("INSERT INTO {target} VALUES (5)"),
+                ddl,
+                "SELECT ((SELECT count(*) FROM par) = (SELECT count(*) FROM par WHERE i = 5))::int",
+            );
+        }
+    }
+}
+
+const DEFAULT_PARTITION: &str = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; \
+    CREATE TABLE other (i int)";
+/// A row for the default partition, without and with DDL.
+const DEFAULT_ROWS: [&str; 2] = ["INSERT INTO par VALUES (5)", "INSERT INTO par VALUES (5); CREATE INDEX ON other (i)"];
+
+/// The elements of a CREATE SCHEMA lock what they name, as the same statements on their own do.
+#[test]
+fn a_schema_element_waits_for_rows_of_the_default_partition() {
+    for a in DEFAULT_ROWS {
+        let b = "CREATE SCHEMA s CREATE TABLE p1 PARTITION OF public.par FOR VALUES FROM (0) TO (10)";
+        assert_eq!(outcome(DEFAULT_PARTITION, a, b), Err("23514".to_owned()), "A `{a}`");
+        let b = "CREATE SCHEMA s CREATE TABLE p1 PARTITION OF public.par FOR VALUES FROM (10) TO (20)";
+        assert_eq!(outcome(DEFAULT_PARTITION, a, b), Ok(()), "A `{a}`");
+    }
+}
+
+/// `CREATE TABLE ... PARTITION OF` locks the parent before it waits for its name, so a row written
+/// through the parent meanwhile goes to the new partition. For one written to the default partition,
+/// the row or the new partition fails (PostgreSQL may find a deadlock); they never both commit.
+#[test]
+fn a_partition_that_waits_for_its_name_and_a_row_of_the_default_one() {
+    for (table, warm) in [("par", ""), ("par", "CREATE INDEX ON other (i); "), ("pd", ""), ("pd", "CREATE INDEX ON other (i); ")] {
+        let (db, mut c) = setup();
+        c.batch_execute(DEFAULT_PARTITION).expect("setup");
+        c.batch_execute("BEGIN; CREATE TABLE p1 (i int)").expect("C");
+        let b = spawn(db.connect(), "CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10)");
+        assert!(b.outcome_within(Duration::from_millis(150)).is_none(), "B waits for the name");
+        let sql: &'static str = format!("BEGIN; {warm}INSERT INTO {table} VALUES (5); COMMIT").leak();
+        let a = spawn(db.connect(), sql);
+        let early = a.outcome_within(Duration::from_millis(150));
+        assert!(table == "pd" || early.is_none(), "`{sql}` waits for B");
+        c.batch_execute("ROLLBACK").expect("C rolls back");
+        let b = b.outcome().map(|_| ());
+        let a = early.unwrap_or_else(|| a.outcome()).map(|_| ());
+        if table == "par" {
+            assert_eq!((&a, &b), (&Ok(()), &Ok(())), "`{sql}`");
+        } else {
+            assert!(a.is_ok() != b.is_ok(), "`{sql}` {a:?}, B {b:?}");
+        }
+        holds(&mut c, "SELECT ((SELECT count(*) FROM par) = (SELECT count(*) FROM par WHERE i = 5))::int");
+    }
+}
+
+/// A row written to a partition of the table that is attached.
+#[test]
+fn a_table_attached_with_a_row_outside_of_its_bound() {
+    forbidden_row(
+        "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE sub (i int) PARTITION BY RANGE (i); \
+         CREATE TABLE leaf PARTITION OF sub DEFAULT",
+        "INSERT INTO leaf VALUES (50)",
+        "ALTER TABLE par ATTACH PARTITION sub FOR VALUES FROM (0) TO (10)",
+        "SELECT (count(*) = 0)::int FROM par WHERE i >= 10",
+    );
+}
+
+/// Changes of a partitioned table or a domain that the rows written meanwhile cannot break.
+#[test]
+fn partition_and_domain_changes_that_allow_the_rows_commit() {
+    let setup = "CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE p1 PARTITION OF par FOR VALUES FROM (0) TO (10); \
+        CREATE DOMAIN d AS int CONSTRAINT pos CHECK (VALUE > 0); CREATE TABLE t (x d); CREATE TABLE u (i int)";
+    for (a, b) in [
+        ("CREATE TABLE p2 PARTITION OF par FOR VALUES FROM (10) TO (20)", "INSERT INTO p1 VALUES (5)"),
+        ("ALTER DOMAIN d ADD CONSTRAINT small CHECK (VALUE < 100) NOT VALID", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d DROP CONSTRAINT pos", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d SET DEFAULT 7", "INSERT INTO t VALUES (5)"),
+        ("ALTER DOMAIN d SET NOT NULL", "INSERT INTO u VALUES (1)"),
+    ] {
+        assert_eq!(outcome(setup, a, b), Ok(()), "A `{a}`, B `{b}`");
+    }
+}
+
+/// A row written to a child, by a transaction with DDL of its own, and a constraint added through the
+/// parent: the constraint waits for the row, and fails.
+#[test]
+fn a_constraint_added_through_a_parent_waits_for_rows_of_the_children() {
+    let setup = "CREATE TABLE other (i int); \
+        CREATE TABLE p (i int); CREATE TABLE c () INHERITS (p); CREATE TABLE gc () INHERITS (c); \
+        CREATE TABLE q (i int, k int) PARTITION BY LIST (k); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1) PARTITION BY LIST (k); \
+        CREATE TABLE q2 PARTITION OF q1 DEFAULT; \
+        CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE r1 PARTITION OF r DEFAULT; INSERT INTO r VALUES (1); \
+        CREATE TABLE f (k int); INSERT INTO f VALUES (1)";
+    for (write, ddl, code) in [
+        ("INSERT INTO c VALUES (-1)", "ALTER TABLE p ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO gc VALUES (-1)", "ALTER TABLE p ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO c VALUES (NULL)", "ALTER TABLE p ALTER i SET NOT NULL", "23502"),
+        ("INSERT INTO q2 VALUES (-1, 1)", "ALTER TABLE q ADD CONSTRAINT pos CHECK (i > 0)", "23514"),
+        ("INSERT INTO q2 VALUES (NULL, 1)", "ALTER TABLE q ALTER i SET NOT NULL", "23502"),
+        ("INSERT INTO q2 VALUES (1, 1), (1, 1)", "CREATE UNIQUE INDEX ON q (i, k)", "23505"),
+        ("INSERT INTO q2 VALUES (1, 1), (1, 1)", "ALTER TABLE q ADD UNIQUE (i, k)", "23505"),
+        ("DELETE FROM r1", "ALTER TABLE f ADD FOREIGN KEY (k) REFERENCES r", "23503"),
+    ] {
+        for own in ["", "; CREATE INDEX ON other (i)"] {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, ddl), Err(code.to_owned()), "A `{a}`, B `{ddl}`");
+        }
+    }
+}
+
+/// With and without DDL of its own in the writer's transaction.
+const OWN_DDL: [&str; 2] = ["", "; CREATE INDEX ON other (i)"];
+
+/// Foreign key actions write to the referencing table: DDL on it waits for them, and they for it.
+#[test]
+fn foreign_key_actions_and_ddl_on_the_referencing_table_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1), (-1); \
+        CREATE TABLE n (k int REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE); INSERT INTO n VALUES (1); \
+        CREATE TABLE d (k int DEFAULT -1 REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE); INSERT INTO d VALUES (1); \
+        CREATE TABLE q (k int REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE) PARTITION BY LIST (k); \
+        CREATE TABLE q1 PARTITION OF q DEFAULT; INSERT INTO q VALUES (1)";
+    for (write, ddl, code) in [
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE n ALTER k SET NOT NULL", "23502"),
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE q1 ALTER k SET NOT NULL", "23502"),
+        ("DELETE FROM p WHERE k = 1", "ALTER TABLE d ADD CHECK (k > 0)", "23514"),
+        ("UPDATE p SET k = -2 WHERE k = 1", "ALTER TABLE n ADD CHECK (k > 0)", "23514"),
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, ddl), Err(code.to_owned()), "A `{a}`, B `{ddl}`");
+        }
+    }
+    for (ddl, own) in [("ALTER TABLE n ALTER k SET NOT NULL", ""), ("ALTER TABLE n ALTER k SET NOT NULL", OWN_DDL[1])] {
+        let a = format!("{ddl}{own}");
+        assert_eq!(outcome(setup, &a, "DELETE FROM p WHERE k = 1"), Err("23502".to_owned()), "A `{a}`");
+    }
+    // A foreign key without an action leaves the table alone.
+    let plain = "CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1); CREATE TABLE c (k int REFERENCES p)";
+    assert_eq!(outcome(plain, "DELETE FROM p", "CREATE INDEX ON c (k)"), Ok(()));
+}
+
+/// A partition gets its parent's foreign keys: attaching a table waits for rows its rows refer to.
+#[test]
+fn attaching_a_partition_waits_for_the_tables_its_foreign_keys_refer_to() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE r (k int PRIMARY KEY) PARTITION BY LIST (k); \
+        CREATE TABLE r1 PARTITION OF r DEFAULT; INSERT INTO r VALUES (1); \
+        CREATE TABLE q (k int REFERENCES r) PARTITION BY LIST (k); CREATE TABLE x (k int); INSERT INTO x VALUES (1)";
+    for write in ["DELETE FROM r", "DELETE FROM r1"] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            assert_eq!(outcome(setup, &a, "ALTER TABLE q ATTACH PARTITION x FOR VALUES IN (1)"), Err("23503".to_owned()), "A `{a}`");
+        }
+    }
+}
+
+/// `TRUNCATE ... CASCADE` waits for rows of the tables it does not name, and removes them.
+#[test]
+fn truncate_cascade_waits_for_rows_of_the_referencing_tables() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE p (k int PRIMARY KEY); INSERT INTO p VALUES (1); \
+        CREATE TABLE c (k int PRIMARY KEY REFERENCES p); CREATE TABLE g (k int REFERENCES c)";
+    for own in OWN_DDL {
+        let a = format!("INSERT INTO c VALUES (1){own}");
+        let (stmt, commit, _db, mut c) = race(setup, &a, "TRUNCATE p CASCADE", "CREATE TABLE zz_b (i int)");
+        assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`");
+        holds(&mut c, "SELECT (NOT EXISTS (SELECT FROM p) AND NOT EXISTS (SELECT FROM c))::int");
+    }
+}
+
+/// Values of a composite type, a table's or a view's row type.
+const STORED_ROWS: &str = "CREATE TABLE other (i int); CREATE TYPE comp AS (a int, b int); CREATE TYPE outr AS (c comp, o int); \
+    CREATE TABLE base (a int, b int); CREATE VIEW v AS SELECT 1 AS a, 2 AS b; \
+    CREATE TABLE src (x comp, n outr, r base, w v, l comp[]); \
+    INSERT INTO src VALUES (ROW(1, 2), ROW(ROW(1, 2), 3), ROW(1, 2), ROW(1, 2), ARRAY[ROW(1, 2)::comp]); \
+    CREATE TABLE t (LIKE src); \
+    CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO t SELECT * FROM src; END'";
+
+/// A row stored while its composite type gains or loses a field is kept, and reads by the new
+/// definition, whichever commits first. (pgmem waits here, PostgreSQL need not.)
+#[test]
+fn a_changed_composite_type_keeps_the_rows_written_meanwhile() {
+    let good = "SELECT (count(*) = 1 AND bool_and((x).b = 2 AND ((n).c).b = 2 AND (r).b = 2 AND (w).b = 2 AND (l[1]).b = 2))::int FROM t";
+    for ddl in [
+        "ALTER TYPE comp DROP ATTRIBUTE a",
+        "ALTER TYPE comp ADD ATTRIBUTE z int",
+        "ALTER TABLE base DROP COLUMN a",
+        "ALTER TABLE base ADD COLUMN z int",
+        "CREATE OR REPLACE VIEW v AS SELECT 1 AS a, 2 AS b, 3 AS z",
+    ] {
+        for write in ["INSERT INTO t SELECT * FROM src", "SELECT w()"] {
+            for own in OWN_DDL {
+                let a = format!("{write}{own}");
+                let (stmt, commit, _db, mut c) = race(STORED_ROWS, &a, ddl, "CREATE TABLE zz_b (i int)");
+                assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{a}`, B `{ddl}`");
+                holds(&mut c, good);
+            }
+            for warm in ["", "CREATE TABLE zz_b (i int)"] {
+                let (stmt, commit, _db, mut c) = race(STORED_ROWS, ddl, write, warm);
+                assert_eq!((stmt, commit), (Ok(()), Ok(())), "A `{ddl}`, B `{write}`");
+                holds(&mut c, good);
+            }
+        }
+    }
+}
+
+/// `DROP ... CASCADE` that takes an attribute or a column along keeps the rows written meanwhile.
+#[test]
+fn a_type_changed_by_cascade_keeps_the_rows_written_meanwhile() {
+    let setup = "CREATE TABLE other (i int); CREATE TYPE en AS ENUM ('e'); CREATE DOMAIN den AS en; \
+        CREATE COLLATION co FROM \"C\"; CREATE DOMAIN dco AS text COLLATE co; \
+        CREATE TYPE comp AS (a den, b int, c text COLLATE co, d dco); CREATE TABLE base (e en, b int, c text COLLATE co); \
+        CREATE TABLE t (x comp, y comp[], r base); \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS \
+        'BEGIN INSERT INTO t VALUES (ROW(''e'', 2, ''c'', ''d''), ARRAY[ROW(''e'', 2, ''c'', ''d'')::comp], ROW(''e'', 2, ''c'')); END'";
+    let kept = "SELECT (count(*) = 1 AND bool_and((x).b = 2 AND (y[1]).b = 2 AND (r).b = 2))::int FROM t";
+    for write in ["INSERT INTO t VALUES (ROW('e', 2, 'c', 'd'), ARRAY[ROW('e', 2, 'c', 'd')::comp], ROW('e', 2, 'c'))", "SELECT w()"] {
+        for ddl in ["DROP TYPE en CASCADE", "DROP DOMAIN den CASCADE", "DROP COLLATION co CASCADE"] {
+            for own in OWN_DDL {
+                let a = format!("{write}{own}");
+                let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{ddl}`");
+                holds(&mut c, kept);
+            }
+        }
+    }
+}
+
+/// `ALTER TYPE ... CASCADE` and `DROP TYPE ... CASCADE` lock the typed tables they change: they wait for
+/// rows written meanwhile, and writers for them.
+#[test]
+fn a_type_and_the_rows_of_its_typed_tables_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TYPE p AS (a int, b int); CREATE TABLE tt OF p";
+    let write = "INSERT INTO tt (b) VALUES (2)";
+    for (ddl, column, after_ddl) in [
+        ("ALTER TYPE p DROP ATTRIBUTE a CASCADE", "b", Ok(())),
+        ("ALTER TYPE p ADD ATTRIBUTE z int CASCADE", "b", Ok(())),
+        ("ALTER TYPE p ALTER ATTRIBUTE b TYPE bigint CASCADE", "b", Ok(())),
+        ("ALTER TYPE p RENAME ATTRIBUTE b TO c CASCADE", "c", Err("42703")),
+        ("DROP TYPE p CASCADE", "", Err("42P01")),
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{ddl}`");
+            let good = match column {
+                "" => "SELECT (to_regclass('tt') IS NULL)::int".to_owned(),
+                column => format!("SELECT (count(*) = 1 AND bool_and({column} = 2))::int FROM tt"),
+            };
+            holds(&mut c, &good);
+        }
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, _c) = race(setup, ddl, write, warm);
+            assert_eq!(stmt.and(commit), after_ddl.map_err(str::to_owned), "A `{ddl}`, B `{write}`");
+        }
+    }
+    // Of a table, it is ALTER TABLE ... RENAME COLUMN.
+    let plain = "CREATE TABLE other (i int); CREATE TABLE tt (a int, b int)";
+    let rename = "ALTER TYPE tt RENAME ATTRIBUTE b TO c";
+    for own in OWN_DDL {
+        assert_eq!(outcome(plain, &format!("{write}{own}"), rename), Ok(()));
+    }
+    assert_eq!(outcome(plain, rename, write), Err("42703".to_owned()));
+}
+
+/// A rule and DDL on the tables its condition and actions use wait for each other: a rule never names
+/// a column or table that is gone.
+#[test]
+fn a_rule_and_ddl_on_the_tables_it_uses_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE t (a int); CREATE TABLE log (msg int, x int); CREATE TABLE src (msg int, x int)";
+    let writes = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) VALUES (new.a)";
+    let updates = "CREATE RULE r AS ON UPDATE TO t DO ALSO UPDATE log SET x = 1 WHERE msg = old.a";
+    let reads = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO other SELECT msg FROM src";
+    let condition = "CREATE RULE r AS ON INSERT TO t WHERE new.a IN (SELECT msg FROM src) DO INSTEAD NOTHING";
+    for (rule, table) in [(writes, "log"), (updates, "log"), (reads, "src"), (condition, "src")] {
+        for (ddl, after_rule, before_rule) in [
+            ("DROP COLUMN msg", Err("2BP01"), Err("42703")),
+            ("RENAME COLUMN msg TO m", Ok(()), Err("42703")),
+            ("ALTER COLUMN msg TYPE bigint", Err("0A000"), Ok(())),
+        ] {
+            let ddl: &'static str = format!("ALTER TABLE {table} {ddl}").leak();
+            for (own, warm) in [(OWN_DDL[0], ""), (OWN_DDL[1], "CREATE TABLE zz_b (i int)")] {
+                let mut orders = vec![(rule, ddl, after_rule), (ddl, rule, before_rule)];
+                if own.is_empty() {
+                    // A function's statement takes the same locks.
+                    let called: &'static str = format!("DO $$ BEGIN EXECUTE '{rule}'; END $$").leak();
+                    orders.extend([(called, ddl, after_rule), (ddl, called, before_rule)]);
+                }
+                for (a, b, expected) in orders {
+                    let a = format!("{a}{own}");
+                    let (stmt, commit, _db, mut c) = race(setup, &a, b, warm);
+                    assert_eq!(stmt.and(commit), expected.map_err(str::to_owned), "A `{a}`, B `{b}`");
+                    if ddl.contains("RENAME") && expected.is_ok() {
+                        holds(&mut c, r"SELECT (definition ~ '\mm\M')::int FROM pg_rules WHERE rulename = 'r'");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a rule's locks allow on the tables it uses commits, whichever comes first.
+#[test]
+fn a_rule_and_harmless_changes_of_the_tables_it_uses_commit() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE t (a int); CREATE TABLE log (msg int, x int); \
+        ALTER TABLE log ADD CONSTRAINT nv CHECK (msg > 0) NOT VALID; CREATE TABLE src (msg int, x int); CREATE TABLE p (k int PRIMARY KEY)";
+    let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (msg) SELECT msg FROM src";
+    for ddl in [
+        "INSERT INTO log VALUES (1, 1)",
+        "CREATE INDEX ON src (msg)",
+        "ALTER TABLE log ALTER msg SET STATISTICS 5",
+        "ALTER TABLE log VALIDATE CONSTRAINT nv",
+        "ALTER TABLE src ADD FOREIGN KEY (msg) REFERENCES p",
+    ] {
+        assert_eq!(outcome(setup, ddl, rule), Ok(()), "A `{ddl}`");
+        assert_eq!(outcome(setup, rule, ddl), Ok(()), "B `{ddl}`");
+    }
+}
+
+/// A table two functions of each kind write to and read, and a log of what they did.
+const CALLED: &str = "CREATE TABLE other (i int); CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 0); \
+    CREATE TABLE log (n bigint); \
+    CREATE FUNCTION rows_v() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM t); END'; \
+    CREATE FUNCTION rows_s() RETURNS bigint STABLE LANGUAGE sql AS 'SELECT count(*) FROM t'; \
+    CREATE FUNCTION put() RETURNS void LANGUAGE sql AS 'INSERT INTO t VALUES (2, 0)'; \
+    CREATE FUNCTION bump() RETURNS int LANGUAGE plpgsql AS \
+        'DECLARE r int; BEGIN INSERT INTO log VALUES (-1); UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v INTO r; RETURN r; END'; \
+    CREATE FUNCTION on_other() RETURNS trigger LANGUAGE plpgsql AS \
+        'BEGIN INSERT INTO log SELECT count(*) FROM t; UPDATE t SET v = v + 1 WHERE id = 1; RETURN NEW; END'; \
+    CREATE TRIGGER tr AFTER INSERT ON other FOR EACH ROW EXECUTE FUNCTION on_other()";
+
+/// What a function reads or writes waits for a transaction that has the table locked, and then finds
+/// what that one committed, also when the calling statement has written rows and cannot start over.
+#[test]
+fn a_function_waits_for_a_lock_and_reads_what_was_committed() {
+    let lock = "LOCK TABLE t; INSERT INTO t VALUES (3, 0), (4, 0)";
+    for (call, rows) in [
+        ("INSERT INTO log SELECT rows_v()", 3),
+        ("INSERT INTO log SELECT rows_s()", 3),
+        ("DO 'BEGIN INSERT INTO log VALUES (0); DELETE FROM log; INSERT INTO log SELECT rows_v(); END'", 3),
+        ("DO 'BEGIN PERFORM put(); INSERT INTO log SELECT rows_v(); END'", 4),
+        ("INSERT INTO other VALUES (1)", 3),
+    ] {
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, mut c) = race(CALLED, lock, call, warm);
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "`{call}`");
+            let got: Vec<i64> = c.query("SELECT n FROM log", &[]).expect("log").iter().map(|r| r.get(0)).collect();
+            assert_eq!(got, [rows], "`{call}`");
+        }
+    }
+}
+
+/// A statement of a function that waited for a row goes on from the row's new version; what the
+/// function and the calling statement did before it is neither lost nor done twice.
+#[test]
+fn a_function_updates_a_row_changed_meanwhile() {
+    for (call, v, logged) in [
+        ("SELECT bump()", 11, 1),
+        ("INSERT INTO log SELECT bump()", 11, 2),
+        ("DO 'BEGIN INSERT INTO log VALUES (0); PERFORM bump(); PERFORM bump(); END'", 12, 3),
+        ("INSERT INTO other VALUES (1), (2)", 12, 2),
+        ("WITH w AS (INSERT INTO log VALUES (7) RETURNING n) SELECT bump() FROM w", 11, 2),
+    ] {
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, mut c) = race(CALLED, "UPDATE t SET v = 10 WHERE id = 1", call, warm);
+            assert_eq!((stmt, commit), (Ok(()), Ok(())), "`{call}`");
+            let row = c.query_one("SELECT (SELECT v FROM t WHERE id = 1), (SELECT count(*) FROM log)", &[]).expect("result");
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (v, logged), "`{call}`");
+        }
+    }
+}
+
+/// DDL waits for a function's reads and writes, and a function's DDL for others'.
+#[test]
+fn a_function_and_ddl_wait_for_each_other() {
+    let ddl = "ALTER TABLE t ADD CONSTRAINT few CHECK (id < 2)";
+    let called: &'static str = "DO 'BEGIN ALTER TABLE t ADD CONSTRAINT few CHECK (id < 2); END'";
+    for own in OWN_DDL {
+        for ddl in [ddl, called] {
+            for write in ["SELECT put()", "INSERT INTO t VALUES (2, 0)"] {
+                let write: &'static str = write;
+                assert_eq!(outcome(CALLED, &format!("{write}{own}"), ddl), Err("23514".to_owned()), "A `{write}`, B `{ddl}`");
+                assert_eq!(outcome(CALLED, &format!("{ddl}{own}"), write), Err("23514".to_owned()), "A `{ddl}`, B `{write}`");
+            }
+        }
+    }
+    for read in ["SELECT rows_v()", "SELECT rows_s()"] {
+        let (db, mut a) = setup();
+        a.batch_execute(CALLED).expect("setup");
+        a.batch_execute(&format!("BEGIN; {read}")).expect("A reads");
+        let w = spawn(db.connect(), "ALTER TABLE t DROP COLUMN v");
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "DROP COLUMN waits for `{read}`");
+        a.batch_execute("COMMIT").expect("A commits");
+        assert_eq!(w.outcome(), Ok(vec![]), "after `{read}`");
+    }
+}
+
+/// An exception block gives up the locks its statements took, also one that only read.
+#[test]
+fn an_exception_block_releases_the_locks_of_its_statements() {
+    let locks = "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 't' AND l.pid = pg_backend_pid()";
+    for body in ["PERFORM count(*) FROM t;", "INSERT INTO t VALUES (5, 0);", "PERFORM rows_s();"] {
+        let (_db, mut a) = setup();
+        a.batch_execute(CALLED).expect("setup");
+        let function = |fail: &str| {
+            format!(
+                "CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS \
+                 $$ BEGIN BEGIN {body} {fail} EXCEPTION WHEN division_by_zero THEN NULL; END; END $$"
+            )
+        };
+        for (fail, held) in [("PERFORM 1 / 0;", false), ("", true)] {
+            for call in ["SELECT f()", "DO 'BEGIN PERFORM f(); END'"] {
+                a.batch_execute(&function(fail)).expect("function");
+                a.batch_execute(&format!("BEGIN; {call}")).expect("call");
+                let n: i64 = a.query_one(locks, &[]).expect("pg_locks").get(0);
+                a.batch_execute("ROLLBACK").expect("rollback");
+                assert_eq!(n > 0, held, "`{call}` of `{body} {fail}`");
+            }
+        }
+    }
+}
+
+/// A row a function's INSERT sends to a partition waits for DDL on it, and is checked against what
+/// that changed.
+#[test]
+fn a_function_routes_a_row_to_a_partition_changed_meanwhile() {
+    let setup = "CREATE TABLE other (i int); CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE TABLE pd PARTITION OF par DEFAULT; \
+        CREATE FUNCTION w() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO par VALUES (5); END'";
+    for call in ["SELECT w()", "DO 'BEGIN PERFORM w(); END'"] {
+        for own in OWN_DDL {
+            let a = format!("ALTER TABLE pd ADD CHECK (i > 9){own}");
+            assert_eq!(outcome(setup, &a, call), Err("23514".to_owned()), "A `{a}`, B `{call}`");
+        }
+    }
+}
+
+/// `lock_timeout` ends a wait inside a function; an exception block catches it and goes on.
+#[test]
+fn a_function_catches_a_lock_timeout() {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(CALLED).expect("setup");
+    a.batch_execute("BEGIN; LOCK TABLE t").expect("A");
+    b.batch_execute("SET lock_timeout = '50ms'").expect("SET");
+    for call in ["put()", "rows_v()", "rows_s()"] {
+        expect_code(b.batch_execute(&format!("SELECT {call}")), "55P03");
+        let caught = format!(
+            "DO $$ BEGIN INSERT INTO log VALUES (1); BEGIN PERFORM {call}; EXCEPTION WHEN lock_not_available THEN \
+             INSERT INTO log VALUES (2); END; END $$"
+        );
+        b.batch_execute(&caught).unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+    let sum: i64 = b.query_one("SELECT sum(n)::bigint FROM log", &[]).expect("log").get(0);
+    assert_eq!(sum, 9);
+}
+
+/// A key, or a deleted row, that an undone attempt claimed, an exception block gave up and its handler
+/// claimed again stays claimed after the calling statement: others wait for it.
+#[test]
+fn a_handler_keeps_what_it_claims_again_after_a_rerun() {
+    // The first attempt changes row 1 and waits for row 2; the second fails at once.
+    let key = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN INSERT INTO t VALUES (101, 5);";
+    let row = "UPDATE t SET id = id + 100, v = 10 / v; EXCEPTION WHEN division_by_zero THEN DELETE FROM t WHERE id = 1;";
+    for (body, other, expected) in
+        [(key, "INSERT INTO t VALUES (101, 9)", Err("23505".to_owned())), (row, "INSERT INTO t VALUES (1, 9)", Ok(vec![]))]
+    {
+        for call in ["SELECT f()", "DO 'BEGIN PERFORM f(); END'"] {
+            let (db, mut b) = setup();
+            b.batch_execute("CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 1), (2, 1)").expect("setup");
+            b.batch_execute(&format!("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN BEGIN {body} END; END $$"))
+                .expect("function");
+            let mut a = db.connect();
+            a.batch_execute("BEGIN").expect("A begins");
+            b.batch_execute("BEGIN; UPDATE t SET v = 0 WHERE id = 2").expect("B");
+            let w = spawn(a, call);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{call}` waits for B");
+            b.batch_execute("COMMIT").expect("B commits");
+            assert!(w.outcome().is_ok(), "`{call}` of `{body}`");
+            let mut a = w.join();
+            let c = spawn(db.connect(), other);
+            assert!(c.outcome_within(Duration::from_millis(150)).is_none(), "`{other}` waits for `{call}`");
+            a.batch_execute("COMMIT").expect("A commits");
+            assert_eq!(c.outcome(), expected, "`{other}` after `{call}`");
+        }
+    }
+}

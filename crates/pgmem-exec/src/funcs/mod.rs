@@ -48,10 +48,11 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons, a few text functions, and the `to_reg*` lookups,
-/// which answer NULL for a name they cannot resolve and read only the catalog and the session,
-/// which a query cannot change while it runs ([`crate::catalog_views::cache`]). (Comparing
-/// records of different shapes does fail; Postgres' planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
+/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
+/// catalog and the session, which a query cannot change while it runs
+/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
+/// planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
     matches!(
         func.name,
@@ -60,6 +61,7 @@ pub fn cannot_fail(func: &Func) -> bool {
             | "<="
             | ">"
             | ">="
+            | "__pgmem_collation_key"
             | "left"
             | "right"
             | "lower"
@@ -236,6 +238,16 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 _ => None,
             }
         }
+    }
+}
+
+/// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
+/// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
+/// about, compare and compute with both as double precision.
+pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    match (l.base(), r.base()) {
+        (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        _ => common_type(l, r),
     }
 }
 

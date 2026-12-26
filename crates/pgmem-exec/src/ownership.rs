@@ -19,9 +19,9 @@ fn denied(kind: &str, name: &str) -> SqlError {
     SqlError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for {kind} {name}"))
 }
 
-/// A name list as `NameListToString` prints it: each identifier quoted when needed.
+/// A name list as `NameListToString` prints it, without quotes.
 fn name_text(name: &ir::ObjectName) -> String {
-    name.0.iter().map(|p| crate::funcs::string::quote_ident(p)).collect::<Vec<_>>().join(".")
+    name.0.join(".")
 }
 
 /// How an ownership error names a relation: its own kind, or `relation` (COMMENT ON

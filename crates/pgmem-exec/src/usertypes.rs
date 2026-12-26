@@ -113,6 +113,31 @@ fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
     }
 }
 
+/// Schema-qualifies the relations and user functions `stmt` names, as the current search path
+/// finds them: a stored statement keeps meaning them whatever the path is when it runs.
+pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    use pgmem_ir::{Leaf, ObjectName};
+    let mut ctes: Vec<String> = Vec::new();
+    let qualify = |name: &mut ObjectName| {
+        if let ([base], Ok(Some(rel))) = (name.0.as_slice(), catalog.find_relation(name)) {
+            *name = ObjectName(vec![rel.schema().to_owned(), base.clone()]);
+        }
+    };
+    stmt.walk_leaves_mut(&mut |leaf| match leaf {
+        Leaf::Cte(name) => ctes.push(name.to_owned()),
+        Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
+        Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
+        Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
+        // A name PostgreSQL has too stays as it is: the arguments tell which one is called.
+        Leaf::Function(name) if name.0.len() == 1 && !crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) => {
+            if let Some(f) = catalog.find_functions(name).first() {
+                *name = ObjectName(vec![f.schema.clone(), f.name.clone()]);
+            }
+        }
+        _ => {}
+    });
+}
+
 pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
     expr.walk_leaves_mut(&mut |leaf| canonicalize_leaf(leaf, catalog));
 }

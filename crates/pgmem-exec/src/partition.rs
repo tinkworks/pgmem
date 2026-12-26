@@ -3,8 +3,10 @@
 //! DML on partitioned tables, which runs on their partitions (a partitioned table stores no
 //! rows itself).
 
+use crate::bind::collate::Collation;
 use crate::bind::{Binder, Ctx, Level, Scope};
 use crate::cast::CoercionContext;
+use crate::collation::Linguistic;
 use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, MovedRow, Moves, StatementState, eval};
 use crate::plan::Row;
@@ -91,6 +93,95 @@ pub(crate) fn key_types(b: &Binder, table: &TableDef, key: &PartitionKey) -> Sql
             PartitionKeyPart::Expr(e) => bind_key_expr(b, table, e).map(|(_, t)| t),
         })
         .collect()
+}
+
+/// How each part of a partition key compares, which its bounds are ordered by.
+pub(crate) struct KeyOrder(Vec<PartOrder>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum PartOrder {
+    /// As the values do ([`compare_values`]).
+    Plain,
+    /// `character`: trailing spaces do not count (`bpcharcmp`).
+    Unpadded,
+    /// By a linguistic collation (`partcollation`).
+    Linguistic(Linguistic),
+}
+
+impl PartOrder {
+    fn of(collation: Collation, ty: &Type) -> PartOrder {
+        match Linguistic::of(collation, ty) {
+            Some(c) => PartOrder::Linguistic(c),
+            None if ty.base() == Type::Bpchar => PartOrder::Unpadded,
+            None => PartOrder::Plain,
+        }
+    }
+
+    fn key(self, v: &Value) -> Value {
+        match (self, v) {
+            (PartOrder::Unpadded, Value::Text(s)) => Value::Text(s.trim_end_matches(' ').to_owned()),
+            (PartOrder::Plain | PartOrder::Unpadded, v) => v.clone(),
+            (PartOrder::Linguistic(c), v) => c.key(v),
+        }
+    }
+}
+
+impl KeyOrder {
+    pub(crate) fn of(b: &Binder, table: &TableDef, key: &PartitionKey) -> SqlResult<KeyOrder> {
+        if key.strategy == PartitionStrategy::Hash {
+            return Ok(KeyOrder(Vec::new()));
+        }
+        let part = |p: &PartitionKeyPart| {
+            let level = Level::new(crate::bind::dml::physical_scope(table, &table.name));
+            Ok(match p {
+                PartitionKeyPart::Column(slot) => {
+                    let c = &level.scope.cols[*slot];
+                    PartOrder::of(Collation::of_column(c.collation, &c.ty), &c.ty)
+                }
+                PartitionKeyPart::Expr(e) => {
+                    let ((_, ty), collation) = b.bind_with_collation(e, &Ctx::new(&level))?;
+                    PartOrder::of(collation, &ty)
+                }
+            })
+        };
+        Ok(KeyOrder(key.parts.iter().map(part).collect::<SqlResult<_>>()?))
+    }
+
+    /// The value of key part `i` as it compares.
+    pub(crate) fn value(&self, i: usize, v: &Value) -> Value {
+        self.0.get(i).copied().unwrap_or(PartOrder::Plain).key(v)
+    }
+
+    fn side(&self, bound: &[RangeDatum]) -> Vec<RangeDatum> {
+        let datum = |(i, d): (usize, &RangeDatum)| match d {
+            RangeDatum::Value(v) => RangeDatum::Value(self.value(i, v)),
+            other => other.clone(),
+        };
+        bound.iter().enumerate().map(datum).collect()
+    }
+
+    pub(crate) fn cmp_bounds(&self, a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+        if self.0.iter().all(|p| *p == PartOrder::Plain) { cmp_bounds(a, b) } else { cmp_bounds(&self.side(a), &self.side(b)) }
+    }
+
+    /// The bound with its values as they compare.
+    pub(crate) fn bound(&self, bound: &PartitionBound) -> PartitionBound {
+        match bound {
+            PartitionBound::Range { from, to } => PartitionBound::Range { from: self.side(from), to: self.side(to) },
+            PartitionBound::List(values) => PartitionBound::List(values.iter().map(|v| self.value(0, v)).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether a non-default bound accepts key values.
+    fn accepts(&self, bound: &PartitionBound, values: &[Value]) -> bool {
+        match bound {
+            PartitionBound::Range { .. } | PartitionBound::List(_) if self.0.iter().any(|p| *p != PartOrder::Plain) => {
+                accepts(&self.bound(bound), &values.iter().enumerate().map(|(i, v)| self.value(i, v)).collect::<Vec<_>>())
+            }
+            bound => accepts(bound, values),
+        }
+    }
 }
 
 /// The collation of a key part (`partcollation`); 0 for a type without collations.
@@ -258,7 +349,7 @@ fn range_side(b: &Binder, items: &[ir::RangeBoundSpec], types: &[Type], which: &
 }
 
 /// Compares two range bound tuples (`partition_rbound_cmp`, without the lower/upper tie-break).
-pub(crate) fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
+fn cmp_bounds(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
     let rank = |d: &RangeDatum| match d {
         RangeDatum::MinValue => 0,
         RangeDatum::Value(_) => 1,
@@ -315,10 +406,11 @@ pub(crate) fn bind_bound(
             if key.strategy != PartitionStrategy::List {
                 return Err(wrong());
             }
+            let order = KeyOrder::of(b, parent, key)?;
             let mut out: Vec<Value> = Vec::new();
             for e in values {
                 let v = bound_value(b, e, &types[0], ectx)?;
-                if !out.iter().any(|x| same_value(x, &v)) {
+                if !out.iter().any(|x| same_value(&order.value(0, x), &order.value(0, &v))) {
                     out.push(v);
                 }
             }
@@ -330,7 +422,7 @@ pub(crate) fn bind_bound(
             }
             let from = range_side(b, from, &types, "FROM", ectx)?;
             let to = range_side(b, to, &types, "TO", ectx)?;
-            if cmp_bounds(&from, &to) != Ordering::Less {
+            if KeyOrder::of(b, parent, key)?.cmp_bounds(&from, &to) != Ordering::Less {
                 let side = |ds: &[RangeDatum]| ds.iter().enumerate().map(|(i, d)| datum_text(d, &types[i])).collect::<Vec<_>>().join(", ");
                 return Err(bad_definition(format!("empty range bound specified for partition \"{name}\"")).with_detail(format!(
                     "Specified lower bound ({}) is greater than or equal to upper bound ({}).",
@@ -366,18 +458,28 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Rejects a bound that overlaps a sibling's (`check_new_partition_bound`).
-pub(crate) fn check_overlap(catalog: &Catalog, parent: &TableDef, bound: &PartitionBound, name: &str) -> SqlResult<()> {
+pub(crate) fn check_overlap(
+    b: &Binder,
+    catalog: &Catalog,
+    parent: &TableDef,
+    key: &PartitionKey,
+    bound: &PartitionBound,
+    name: &str,
+) -> SqlResult<()> {
+    let order = KeyOrder::of(b, parent, key)?;
     let overlap = |other: &str| bad_definition(format!("partition \"{name}\" would overlap partition \"{other}\""));
     for (sibling, of) in catalog.partitions(parent.oid) {
         match (bound, &of.bound) {
             (PartitionBound::Default, PartitionBound::Default) => {
                 return Err(bad_definition(format!("partition \"{name}\" conflicts with existing default partition \"{}\"", sibling.name)));
             }
-            (PartitionBound::List(new), PartitionBound::List(old)) if new.iter().any(|v| old.iter().any(|o| same_value(v, o))) => {
+            (PartitionBound::List(new), PartitionBound::List(old))
+                if new.iter().any(|v| old.iter().any(|o| same_value(&order.value(0, v), &order.value(0, o)))) =>
+            {
                 return Err(overlap(&sibling.name));
             }
             (PartitionBound::Range { from, to }, PartitionBound::Range { from: of_from, to: of_to })
-                if cmp_bounds(from, of_to) == Ordering::Less && cmp_bounds(of_from, to) == Ordering::Less =>
+                if order.cmp_bounds(from, of_to) == Ordering::Less && order.cmp_bounds(of_from, to) == Ordering::Less =>
             {
                 return Err(overlap(&sibling.name));
             }
@@ -535,8 +637,9 @@ fn choose_partition(catalog: &Catalog, b: &Binder, parent: &TableDef, row: &Row,
         return Err(SqlError::internal("routing into a table that is not partitioned"));
     };
     let values = key_values(b, parent, key, row, ectx)?;
+    let order = KeyOrder::of(b, parent, key)?;
     let parts = catalog.partitions(parent.oid);
-    if let Some((t, _)) = parts.iter().find(|(_, of)| accepts(&of.bound, &values)) {
+    if let Some((t, _)) = parts.iter().find(|(_, of)| order.accepts(&of.bound, &values)) {
         return Ok(Arc::clone(t));
     }
     if let Some((t, _)) = parts.iter().find(|(_, of)| of.bound == PartitionBound::Default) {
@@ -568,11 +671,12 @@ pub(crate) fn satisfies_constraint(catalog: &Catalog, table: &TableDef, row: &Ro
         let Some(key) = catalog.partition_key(parent.oid) else { return Ok(true) };
         let prow = remap(&row, &table, parent);
         let values = key_values(&b, parent, key, &prow, ectx)?;
+        let order = KeyOrder::of(&b, parent, key)?;
         let ok = match &of.bound {
             PartitionBound::Default => {
-                !catalog.partitions(parent.oid).iter().any(|(t, o)| t.oid != table.oid && accepts(&o.bound, &values))
+                !catalog.partitions(parent.oid).iter().any(|(t, o)| t.oid != table.oid && order.accepts(&o.bound, &values))
             }
-            bound => accepts(bound, &values),
+            bound => order.accepts(bound, &values),
         };
         if !ok {
             return Ok(false);
@@ -638,9 +742,10 @@ fn check_default_rows(txn: &Txn, parent: &TableDef, bound: &PartitionBound, ectx
     };
     let Some(key) = catalog.partition_key(parent.oid) else { return Ok(()) };
     let b = Binder::new(catalog, &[]);
+    let order = KeyOrder::of(&b, parent, key)?;
     for row in table_rows(txn, &default) {
         let values = key_values(&b, parent, key, &remap(&row, &default, parent), ectx)?;
-        if accepts(bound, &values) {
+        if order.accepts(bound, &values) {
             return Err(SqlError::new(
                 code::CHECK_VIOLATION,
                 format!("updated partition constraint for default partition \"{}\" would be violated by some row", default.name),
@@ -761,7 +866,7 @@ pub(crate) fn create_partition(
     let bound = {
         let ectx = EvalCtx::new(txn, &[], env, state);
         let bound = bind_bound(&b, &parent, &key, spec, &name, &ectx)?;
-        check_overlap(&catalog, &parent, &bound, &name)?;
+        check_overlap(&b, &catalog, &parent, &key, &bound, &name)?;
         check_default_rows(txn, &parent, &bound, &ectx)?;
         bound
     };
@@ -1053,7 +1158,7 @@ pub(crate) fn attach(
     let bound = {
         let ectx = EvalCtx::new(txn, &[], env, state);
         let bound = bind_bound(&b, &parent, &key, spec, &part.name, &ectx)?;
-        check_overlap(&catalog, &parent, &bound, &part.name)?;
+        check_overlap(&b, &catalog, &parent, &key, &bound, &part.name)?;
         check_default_rows(txn, &parent, &bound, &ectx)?;
         bound
     };
@@ -1192,8 +1297,41 @@ struct LeafPolicies<'a> {
     moved: Option<bool>,
 }
 
+/// The parameters of the statement whose rows a partition stores.
+#[derive(Default)]
+struct OuterParams<'a> {
+    types: Vec<Type>,
+    values: &'a [Value],
+}
+
+/// The parameters the ON CONFLICT and RETURNING of `i` need, up to the last one they use: a bulk
+/// INSERT can have thousands for its rows, and each run of rows for one partition copies these.
+fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Value]) -> OuterParams<'a> {
+    if params.is_empty() || (i.on_conflict.is_none() && i.returning.is_empty()) {
+        return OuterParams::default();
+    }
+    let mut types = binder.params.borrow().clone();
+    types.resize(params.len(), Type::Unknown);
+    let clauses = ir::Insert {
+        with: None,
+        table: i.table.clone(),
+        alias: i.alias.clone(),
+        columns: Vec::new(),
+        source: ir::InsertSource::DefaultValues,
+        overriding_system_value: false,
+        overriding_user_value: false,
+        on_conflict: i.on_conflict.clone(),
+        returning: i.returning.clone(),
+    };
+    let probe = Binder::new(binder.catalog, &types);
+    // What does not bind here fails, or not, where the rows are stored.
+    let needed = crate::bind::bind_insert(&probe, &clauses, ctx).map_or(params.len(), |_| probe.params_needed().min(params.len()));
+    types.truncate(needed);
+    OuterParams { types, values: &params[..needed] }
+}
+
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
-/// statement's ON CONFLICT and RETURNING.
+/// statement's ON CONFLICT and RETURNING, which refer to its parameters `outer`.
 #[allow(clippy::too_many_arguments)]
 fn insert_into(
     leaf: &TableDef,
@@ -1202,13 +1340,15 @@ fn insert_into(
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
     policies: LeafPolicies,
+    outer: &OuterParams,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let cols: Vec<(usize, &ColumnDef)> = leaf.live_columns().filter(|(_, c)| c.generated.is_none()).collect();
-    let mut types = Vec::new();
-    let mut params = Vec::new();
+    // The statement's own parameters keep their numbers; those of the rows' values follow.
+    let mut types = outer.types.clone();
+    let mut params = outer.values.to_vec();
     let mut values = Vec::new();
     for row in rows {
         let mut exprs = Vec::new();
@@ -1312,7 +1452,14 @@ pub(crate) fn exec_insert(
             }
         }
     }
+    let mut locked = std::collections::BTreeSet::new();
+    for (leaf, rows) in &groups {
+        if locked.insert(leaf.oid) {
+            lock_route(&catalog, root, leaf, rows, &EvalCtx::new(txn, params, env, state))?;
+        }
+    }
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
+    let outer = outer_params(i, binder, ctx, params);
     let results = triggers::defer_after_rows(txn, env, state, |txn| {
         let mut results = Vec::new();
         let mut stored = 0;
@@ -1322,8 +1469,9 @@ pub(crate) fn exec_insert(
             let on_conflict = i.on_conflict.clone();
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
-            let r =
-                routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, txn, env, state))?;
+            let r = routed(state, leaf.oid, || {
+                insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, &outer, txn, env, state)
+            })?;
             results.push(r);
         }
         Ok(results)
@@ -1384,6 +1532,7 @@ pub(crate) fn exec_update(
         &u.from,
         u.selection.as_ref(),
         binder.bound_params(),
+        &binder.params.borrow(),
     );
     let leaves = crate::partition_prune::dml_leaves(txn.catalog(), root, hint.as_ref(), binder)?;
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1498,6 +1647,43 @@ fn finish_moves(txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &State
     Ok((count, returned))
 }
 
+/// Locks the partition `leaf` that `rows` of `root` go to ([`lock_path`]). A row routed to a default
+/// partition that waited for a new partition covering it is not routed again: Postgres finds that
+/// it breaks the partition constraint now.
+pub(crate) fn lock_route(catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>, rows: &[Row], ctx: &EvalCtx) -> SqlResult<()> {
+    let Err(e) = lock_path(ctx.txn, catalog, root, leaf) else { return Ok(()) };
+    let committed = ctx.txn.committed_catalog();
+    if e.code == code::STATEMENT_RESTART && committed.table_by_oid(leaf.oid).is_some_and(|now| now == leaf) {
+        for row in rows {
+            if !satisfies_constraint(&committed, leaf, row, ctx)? {
+                ctx.txn.take_lock_restart();
+                return Err(constraint_error(leaf, row));
+            }
+        }
+    }
+    Err(e)
+}
+
+/// Routing opens the partition, and the partitioned tables on the way to it, with their indexes
+/// (`ExecFindPartition`).
+fn lock_path(txn: &Txn, catalog: &Catalog, root: &TableDef, leaf: &Arc<TableDef>) -> SqlResult<()> {
+    let locker = txn.locker();
+    let mut path = vec![Arc::clone(leaf)];
+    while let Some(of) = catalog.partition_of(path[path.len() - 1].oid)
+        && of.parent != root.oid
+        && let Some(parent) = catalog.table_by_oid(of.parent)
+    {
+        path.push(Arc::clone(parent));
+    }
+    for t in path.iter().rev() {
+        locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+        for i in &t.indexes {
+            locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
+        }
+    }
+    Ok(())
+}
+
 /// Moves a row an UPDATE of a partitioned table takes out of a partition: deletes it (its BEFORE
 /// DELETE triggers already fired), then inserts it into the partition it now belongs to.
 fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
@@ -1517,22 +1703,7 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
         let ectx = EvalCtx::new(txn, params, env, state);
         route(&catalog, &Binder::new(&catalog, &[]), root, &remap(&m.new, leaf, root), &ectx)?
     };
-    // Routing opens the partition, and the partitioned tables on the way to it, with
-    // their indexes (`ExecFindPartition`): an UPDATE locks the partitions it moves rows to.
-    let locker = txn.locker();
-    let mut path = vec![Arc::clone(&target)];
-    while let Some(of) = catalog.partition_of(path[path.len() - 1].oid)
-        && of.parent != root.oid
-        && let Some(parent) = catalog.table_by_oid(of.parent)
-    {
-        path.push(Arc::clone(parent));
-    }
-    for t in path.iter().rev() {
-        locker.lock(t.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        for i in &t.indexes {
-            locker.lock(i.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
-        }
-    }
+    lock_route(&catalog, root, &target, std::slice::from_ref(&target_row), &EvalCtx::new(txn, params, env, state))?;
     // The inserted row (after the target's BEFORE triggers and generated columns) comes
     // back through the INSERT's RETURNING; the UPDATE's RETURNING is evaluated here.
     let live: Vec<usize> = target.live_columns().map(|(i, _)| i).collect();
@@ -1554,7 +1725,10 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     };
     let policies = LeafPolicies { user, root, moved: Some(m.reads) };
     storing(true);
-    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, txn, env, state));
+    let outer = OuterParams::default();
+    let r = routed(state, target.oid, || {
+        insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, &outer, txn, env, state)
+    });
     storing(false);
     let r = r?;
     triggers::place_after_rows(state, events, m.stayed);
@@ -1610,6 +1784,7 @@ pub(crate) fn exec_delete(
         &d.using,
         d.selection.as_ref(),
         binder.bound_params(),
+        &binder.params.borrow(),
     );
     binder.lock(root.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
     let results = triggers::defer_after_rows(txn, env, state, |txn| {

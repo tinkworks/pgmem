@@ -158,6 +158,7 @@ fn move_member(m: &ExtMember, target: &str, txn: &mut Txn) -> SqlResult<()> {
                 let mut moved = (*f).clone();
                 moved.schema = target.to_owned();
                 txn.catalog_mut().put_function(moved);
+                crate::body_moves::follow_function(txn, &f, target);
             }
             Ok(())
         }

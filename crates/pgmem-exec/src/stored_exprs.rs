@@ -8,7 +8,7 @@ use pgmem_catalog::{
     Catalog, ConstraintKind, FunctionDef, PartitionKey, PartitionKeyPart, PolicyDef, QualName, RuleDef, StatisticsDef, TableDef,
     TriggerDef, TypeDef, TypeDefKind, ViewDef,
 };
-use pgmem_ir::{Expr, Leaf, Query};
+use pgmem_ir::{Expr, Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context::with_search_path;
 use pgmem_types::{SqlResult, Type};
@@ -26,6 +26,12 @@ impl Stored for Expr {
 }
 
 impl Stored for Query {
+    fn leaves(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.walk_leaves_mut(f);
+    }
+}
+
+impl Stored for Statement {
     fn leaves(&mut self, f: &mut dyn FnMut(Leaf)) {
         self.walk_leaves_mut(f);
     }

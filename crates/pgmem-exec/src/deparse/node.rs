@@ -384,6 +384,8 @@ pub(super) struct Analyzer<'a> {
     pub function_items: std::cell::OnceCell<crate::bind::FunctionItems>,
     /// The types of the parameters, where they are known (a statement EXPLAIN shows).
     pub param_types: Vec<Type>,
+    /// The SQL function whose body is printed: its parameters by name.
+    pub arguments: Option<std::rc::Rc<crate::bind::BodyArguments>>,
     /// The number of levels at which a select list keeps its untyped constants: that of the query of
     /// an INSERT, which converts them.
     pub keep_unknown: Option<usize>,
@@ -590,6 +592,13 @@ impl Analyzer<'_> {
                 _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
             };
         }
+        if let Some((i, field)) = self.arguments.as_ref().and_then(|a| a.find(parts)) {
+            let param = Node::Param { n: i + 1, ty: self.param_types.get(i).cloned().unwrap_or(Type::Unknown) };
+            return match field {
+                Some(field) => field_of(param, field),
+                None => param,
+            };
+        }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
     }
 
@@ -602,17 +611,7 @@ impl Analyzer<'_> {
         {
             return self.column(&[item.clone(), field.to_owned()]);
         }
-        let of = |f: &pgmem_types::usertype::Field| (f.ty.clone(), f.typmod);
-        let (ty, typmod) = match (&arg, arg.ty().base()) {
-            (Node::Row(items), _) => {
-                let n = field.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
-                n.and_then(|n| items.get(n)).map(|n| (n.ty(), n.typmod()))
-            }
-            (_, Type::Composite(oid)) => crate::usertypes::composite_fields(oid).iter().find(|f| f.name == field).map(of),
-            _ => None,
-        }
-        .unwrap_or((Type::Unknown, -1));
-        Node::Field { arg: Box::new(arg), field: field.to_owned(), ty, typmod }
+        field_of(arg, field)
     }
 
     fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
@@ -982,6 +981,21 @@ impl Analyzer<'_> {
         let n = self.expr(e);
         if units == ir::FrameUnits::Range { n } else { implicit(n, &Type::Int8) }
     }
+}
+
+/// `(arg).field`.
+fn field_of(arg: Node, field: &str) -> Node {
+    let of = |f: &pgmem_types::usertype::Field| (f.ty.clone(), f.typmod);
+    let (ty, typmod) = match (&arg, arg.ty().base()) {
+        (Node::Row(items), _) => {
+            let n = field.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+            n.and_then(|n| items.get(n)).map(|n| (n.ty(), n.typmod()))
+        }
+        (_, Type::Composite(oid)) => crate::usertypes::composite_fields(oid).iter().find(|f| f.name == field).map(of),
+        _ => None,
+    }
+    .unwrap_or((Type::Unknown, -1));
+    Node::Field { arg: Box::new(arg), field: field.to_owned(), ty, typmod }
 }
 
 /// A call of a user function: its arguments converted to the parameters' types, the ones a

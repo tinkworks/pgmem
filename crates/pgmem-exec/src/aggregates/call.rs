@@ -2,8 +2,10 @@
 //! final function over a group.
 
 use crate::bind::Binder;
+use crate::bind::collate::Collation;
 use crate::bind::expr::{USER_FUNCTION, coerce};
 use crate::cast::CoercionContext;
+use crate::collation::Linguistic;
 use crate::eval::{EvalCtx, eval};
 use crate::funcs;
 use crate::functions::UserCall;
@@ -43,8 +45,9 @@ pub(super) fn initial_state(b: &Binder, initial: &str, ty: &Type) -> SqlResult<V
 }
 
 impl UserAggregate {
-    /// The plain implementation of `aggregate`, for arguments of `types`.
-    pub(crate) fn bind(b: &Binder, aggregate: &AggregateDef, types: &[Type]) -> SqlResult<UserAggregate> {
+    /// The plain implementation of `aggregate`, for arguments of `types` that have `collation`,
+    /// which PostgreSQL's functions among its steps get too (a user-defined one does not).
+    pub(crate) fn bind(b: &Binder, aggregate: &AggregateDef, types: &[Type], collation: Collation) -> SqlResult<UserAggregate> {
         let steps = &aggregate.plain;
         let row: Vec<Bound> = std::iter::once(&steps.state).chain(types).cloned().enumerate().map(|(i, t)| (Expr::Col(i), t)).collect();
         let initial = steps.initial.as_ref().map(|text| initial_state(b, text, &steps.state)).transpose()?;
@@ -55,10 +58,10 @@ impl UserAggregate {
                 if steps.finish_extra {
                     args.extend(types.iter().map(|t| (Expr::Const(Value::Null), t.clone())));
                 }
-                Some(step(b, f, args)?)
+                Some(step(b, f, args, collation)?)
             }
         };
-        Ok(UserAggregate { initial, transition: step(b, steps.transition, row)?, finish })
+        Ok(UserAggregate { initial, transition: step(b, steps.transition, row, collation)?, finish })
     }
 
     /// `advance_transition_function` for each of `inputs`, then `finalize_aggregate`.
@@ -92,7 +95,7 @@ impl UserAggregate {
 }
 
 /// A call of the function `oid`, a user function or a builtin one.
-fn step(b: &Binder, oid: Oid, args: Vec<Bound>) -> SqlResult<Step> {
+fn step(b: &Binder, oid: Oid, args: Vec<Bound>, collation: Collation) -> SqlResult<Step> {
     let convert = |args: Vec<Bound>, to: &[Type]| -> SqlResult<Vec<Expr>> {
         args.into_iter().zip(to).map(|((e, t), to)| coerce(b, e, &t, to, CoercionContext::Implicit)).collect()
     };
@@ -104,7 +107,7 @@ fn step(b: &Binder, oid: Oid, args: Vec<Bound>) -> SqlResult<Step> {
     }
     let p = crate::catalog_views::builtin_proc(oid).ok_or_else(|| SqlError::internal(format!("cache lookup failed for function {oid}")))?;
     let types: Vec<Type> = args.iter().map(|(_, t)| t.clone()).collect();
-    if let Some(call) = special(p.name, &args) {
+    if let Some(call) = special(p.name, &args, collation) {
         return Ok(Step { call, strict: p.is_strict() });
     }
     // pgmem has the functions behind operators only as operators.
@@ -116,16 +119,35 @@ fn step(b: &Binder, oid: Oid, args: Vec<Bound>) -> SqlResult<Step> {
             return Err(SqlError::feature_not_supported(format!("pgmem does not support aggregates that call {shown}")));
         }
     };
-    let call = Expr::Call { func: resolved.func, args: convert(args, &resolved.args)? };
+    let order = Linguistic::of(collation, &resolved.ret).filter(|_| p.name == "array_sort");
+    let args = convert(args, &resolved.args)?;
+    let call = match order {
+        Some(order) => {
+            let func = funcs::strict("array_sort", funcs::array::array_sort_collated);
+            Expr::Call { func, args: order.args().into_iter().chain(args).collect() }
+        }
+        None => Expr::Call { func: resolved.func, args },
+    };
     Ok(Step { call, strict: p.is_strict() })
 }
 
 /// The functions PostgreSQL has for its own aggregates, which nothing else in pgmem needs.
-fn special(name: &str, args: &[Bound]) -> Option<Expr> {
+fn special(name: &str, args: &[Bound], collation: Collation) -> Option<Expr> {
     let exprs = || args.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>();
     let sum = |l: &Bound, r: &Bound| {
         let plus = funcs::resolve_binary("+", &l.1, &r.1).ok()?;
         Some(Expr::Call { func: plus.func, args: vec![l.0.clone(), r.0.clone()] })
+    };
+    let best = |greatest: bool| {
+        let Some(order) = args.first().and_then(|(_, ty)| Linguistic::of(collation, ty)) else {
+            return Expr::MinMax { args: exprs(), greatest };
+        };
+        let func = if greatest {
+            funcs::lenient("greatest", funcs::misc::greatest_collated)
+        } else {
+            funcs::lenient("least", funcs::misc::least_collated)
+        };
+        Expr::Call { func, args: order.args().into_iter().chain(exprs()).collect() }
     };
     Some(match (name, args) {
         ("int8inc", [state]) => sum(state, &(Expr::Const(Value::Int8(1)), Type::Int8))?,
@@ -133,8 +155,8 @@ fn special(name: &str, args: &[Bound]) -> Option<Expr> {
         ("boolor_statefunc", [_, _]) => Expr::Or(exprs()),
         ("float8_accum", [_, _]) => Expr::Call { func: funcs::lenient("float8_accum", float8_accum), args: exprs() },
         ("float8_avg", [_]) => Expr::Call { func: funcs::lenient("float8_avg", float8_avg), args: exprs() },
-        (n, [_, _]) if n.ends_with("larger") => Expr::MinMax { args: exprs(), greatest: true },
-        (n, [_, _]) if n.ends_with("smaller") => Expr::MinMax { args: exprs(), greatest: false },
+        (n, [_, _]) if n.ends_with("larger") => best(true),
+        (n, [_, _]) if n.ends_with("smaller") => best(false),
         _ => return None,
     })
 }

@@ -352,7 +352,9 @@ impl<'a> Merger<'a, '_> {
             return Err(constraint_error(table, row));
         }
         if catalog.is_partitioned(table.oid) {
-            return Ok(route(catalog, &Binder::new(catalog, &[]), table, row, self.ctx)?.0.oid);
+            let (leaf, leaf_row) = route(catalog, &Binder::new(catalog, &[]), table, row, self.ctx)?;
+            crate::partition::lock_route(catalog, table, &leaf, std::slice::from_ref(&leaf_row), self.ctx)?;
+            return Ok(leaf.oid);
         }
         Ok(table.oid)
     }
@@ -362,7 +364,9 @@ impl<'a> Merger<'a, '_> {
         let table = &self.plan.rules.table;
         let catalog = self.ctx.txn.catalog();
         if catalog.is_partitioned(table.oid) {
-            return Ok(route(catalog, &Binder::new(catalog, &[]), table, row, self.ctx)?.0.oid);
+            let (leaf, leaf_row) = route(catalog, &Binder::new(catalog, &[]), table, row, self.ctx)?;
+            crate::partition::lock_route(catalog, table, &leaf, std::slice::from_ref(&leaf_row), self.ctx)?;
+            return Ok(leaf.oid);
         }
         Ok(table.oid)
     }

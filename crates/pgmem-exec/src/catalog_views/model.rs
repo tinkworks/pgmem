@@ -23,7 +23,6 @@ pub const C_COLLATION_OID: Oid = 950;
 // Objects pgmem doesn't store separately get OIDs derived from their table's OID.
 const NOT_NULL_OID_BASE: Oid = 0x4000_0000;
 const ATTRDEF_OID_BASE: Oid = 0x5000_0000;
-const ROWTYPE_OID_BASE: Oid = 0x6000_0000;
 const ROWTYPE_ARRAY_OID_BASE: Oid = 0x6800_0000;
 const PER_TABLE: Oid = 1700;
 
@@ -37,7 +36,7 @@ pub fn attrdef_oid(table: Oid, attnum: usize) -> Oid {
 
 /// The OID of a table's composite row type.
 pub fn rowtype_oid(table: Oid) -> Oid {
-    ROWTYPE_OID_BASE.wrapping_add(table)
+    pgmem_catalog::rowtype_oid(table)
 }
 
 /// The OID of the array type of a relation's row type.
@@ -51,8 +50,8 @@ pub fn rowtype_array_oid(relation: Oid) -> Oid {
 pub fn rowtype_relid(type_oid: Oid) -> Option<(Oid, bool)> {
     if type_oid >= ROWTYPE_ARRAY_OID_BASE {
         Some((type_oid - ROWTYPE_ARRAY_OID_BASE, true))
-    } else if type_oid >= ROWTYPE_OID_BASE {
-        Some((type_oid - ROWTYPE_OID_BASE, false))
+    } else if type_oid >= pgmem_catalog::ROWTYPE_OID_BASE {
+        Some((type_oid - pgmem_catalog::ROWTYPE_OID_BASE, false))
     } else {
         None
     }

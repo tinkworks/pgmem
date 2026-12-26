@@ -140,7 +140,7 @@ pub(crate) fn alter_attributes(
         fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
-        fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Append);
+        fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Append)?;
     }
     let on_tables: Vec<ir::AlterTableAction> = actions.iter().map(table_action).collect();
     crate::typed_tables::follow(txn, def.oid, &on_tables, env, state)?;
@@ -193,12 +193,11 @@ fn drop_attribute(
         txn.catalog_mut().drop_attribute_comment(*relid, attnum);
     }
     txn.catalog_mut().replace_type(&pgmem_catalog::QualName::new(&def.schema, &def.name), def.clone());
-    fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i));
-    Ok(())
+    fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i))
 }
 
 /// What `action` does to a typed table of the type.
-fn table_action(action: &Action) -> ir::AlterTableAction {
+pub(crate) fn table_action(action: &Action) -> ir::AlterTableAction {
     match action {
         Action::Add { name, ty, collation, .. } => {
             let collate = |c: &ir::ObjectName| ir::ColumnConstraint {

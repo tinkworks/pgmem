@@ -181,7 +181,14 @@ fn action_name(action: &A) -> &'static str {
         A::SetUnlogged(true) => "SET UNLOGGED",
         A::RelOptions { reset: false, .. } => "SET",
         A::RelOptions { reset: true, .. } => "RESET",
-        A::EnableTrigger { name, mode } => match (mode, name) {
+        A::EnableTrigger { name: None, internal: false, mode } => {
+            if *mode == 'D' {
+                "DISABLE TRIGGER USER"
+            } else {
+                "ENABLE TRIGGER USER"
+            }
+        }
+        A::EnableTrigger { name, mode, .. } => match (mode, name) {
             ('D', None) => "DISABLE TRIGGER ALL",
             ('D', Some(_)) => "DISABLE TRIGGER",
             ('R', _) => "ENABLE REPLICA TRIGGER",

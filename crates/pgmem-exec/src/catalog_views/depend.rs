@@ -18,6 +18,7 @@ use crate::plan::Row;
 use crate::rls::POLICY_CLASS_OID;
 use crate::rules::RETURN_RULE;
 use crate::statistics::STATISTIC_EXT_CLASS_OID;
+use crate::typeddl::FIRST_UNPINNED_OID;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
     ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, MatView, Oid, PG_CATALOG_NAMESPACE_OID,
@@ -590,7 +591,7 @@ impl<'a> Analyzer<'a> {
             self.call(call, levels);
         }
         for name in &collations {
-            if let Some(o) = crate::collation::find(self.catalog, name).ok().flatten().filter(|o| *o >= FIRST_USER_OID) {
+            if let Some(o) = crate::collation::find(self.catalog, name).ok().flatten().filter(|o| *o >= FIRST_UNPINNED_OID) {
                 push(&mut self.refs.collations, o);
             }
         }
@@ -905,10 +906,10 @@ impl Deps {
         }
     }
 
-    /// The collation of a column, type or index; built-in ones are pinned.
+    /// The collation of a column, type or index; built-in ones are pinned, imported ones are not.
     fn collation(&mut self, from: Addr, o: Oid) {
         let to = (from, Addr(COLLATION_CLASS_OID, o, 0), 'n');
-        if o >= FIRST_USER_OID && !self.0.contains(&to) {
+        if o >= FIRST_UNPINNED_OID && !self.0.contains(&to) {
             self.0.push(to);
         }
     }

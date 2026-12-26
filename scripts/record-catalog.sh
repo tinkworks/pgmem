@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type and pg_attribute from a
-# fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
+# Records the builtin rows of pg_proc, pg_aggregate, pg_operator, pg_type, pg_attribute and pg_collation
+# from a fresh PostgreSQL 18 cluster into crates/pgmem-exec/src/catalog_views/*.tsv. Its arguments are psql's:
 #
 #   scripts/record-catalog.sh -h 127.0.0.1 -U postgres
+#
+# Initdb imports the collations of the machine it runs on: use the postgres:18 image, as CI does.
 #
 # Fields are separated by tabs, with newline, tab and backslash escaped as \n, \t and \\. A field
 # at its usual value is empty, and empty fields at the end of a line are left out. The readers
@@ -56,3 +58,7 @@ record pg_attribute.tsv "
   SELECT attrelid, attname, atttypid, concat(CASE relkind WHEN 'r' THEN 't' END, CASE WHEN attnotnull THEN 'n' END), nullif(attndims, 0), nullif(attcollation, 0)
   FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
   WHERE c.oid < 16384 AND relkind IN ('r', 'v') AND attnum > 0 ORDER BY attrelid, attnum"
+
+# The collations initdb imports from libc and ICU. An ICU one's locale is its name without -x-icu.
+record pg_collation.tsv "
+  SELECT oid, collname, collcollate, collversion FROM pg_collation WHERE oid BETWEEN 12000 AND 16383 ORDER BY oid"

@@ -487,7 +487,21 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
-const BOUND_AWARE: &[&str] = &["array_dims", "array_lower", "array_upper", "=", "<>", "<", "<=", ">", ">=", "array_eq"];
+const BOUND_AWARE: &[&str] = &[
+    "__pgmem_collation_key",
+    "array_dims",
+    "array_eq",
+    "array_lower",
+    "array_upper",
+    "greatest",
+    "least",
+    "=",
+    "<>",
+    "<",
+    "<=",
+    ">",
+    ">=",
+];
 
 /// `x op ANY/ALL (items)` with three-valued logic.
 fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::Func, all: bool, ctx: &EvalCtx) -> SqlResult<Value> {

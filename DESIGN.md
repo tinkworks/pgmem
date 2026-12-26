@@ -138,31 +138,43 @@ of a scan as in a Postgres heap — plus a private catalog copy once it runs DDL
 transactional. COMMIT replays the overlay onto the latest committed state under a short lock.
 Every copy of a catalog shares one OID counter, so open transactions never give different
 objects the same OID (relation locks are keyed by OID); a rollback does not return OIDs, a fork
-gets a counter of its own. If another transaction committed DDL meanwhile (theirs) since this
-one's catalog copy (ours), COMMIT fails with `40001` "concurrent schema change", as it did before
-any merge existed, unless theirs only **added closed tables and sequences** (`Catalog::rebase`,
-`pgmem-catalog/src/merge.rs`; its header is the rule). The catalog does not record what a
-transaction read, so nothing is inferred from what ours or theirs mention: every difference
-between theirs and the base must be an allowed kind (a table with its indexes and constraints,
-in an existing schema or the session's own `pg_temp_N`; a sequence; their array type names,
-owners and grants), and every other field must equal the base. An added table is closed if its
-column types are built in (no enum, domain, composite or row type, `reg*`, extension type), its
-defaults, generated columns, CHECKs and index expressions are literals, its own columns,
-operators, casts to built-in types and calls of built-in functions (`nextval` only of a
-sequence added with it), its foreign keys reference added tables, and it is no partition,
-inheritance child or materialized view. Then ours is replayed onto theirs, provided neither side
-dropped anything, no object was changed by both, ours did not change role members or default
-privileges, and every name is still unique after the merge (relations with indexes, types with
-row and array types, functions by signature, statistics, casts, triggers, policies). Failing too
-often costs a test a retry; committing a catalog or rows no serial order could produce is worse,
-so a new kind of change, catalog field, type or expression does not compile until someone decides
-whether it is allowed. Two unrelated `CREATE TABLE`s (#403) merge; what else fails with `40001`
-although PostgreSQL commits both is listed in #404. Creating a table, view or sequence claims
-its name as an in-flight key (not when the statement's catalog already has it, so `IF NOT
-EXISTS` and `OR REPLACE` do not wait on it), so a second creator of the same name waits and then
-fails with `23505` as Postgres does on the `pg_type` / `pg_class` unique indexes; other kinds
-(types, functions, indexes, implicit serial sequences) meet the name check of the merge and fail
-at COMMIT with `40001` instead of waiting.
+gets a counter of its own.
+
+When other transactions commit DDL meanwhile (theirs), a READ COMMITTED transaction's own catalog
+copy (ours) is replayed onto the new catalog before each of its statements and once more at COMMIT
+(`Txn::refresh_catalog`, `Catalog::rebase` in `pgmem-catalog/src/merge.rs`; its header is the
+rule). So a statement reads the newest catalog, as Postgres' catalog reads do, and what may change
+between it and COMMIT is what the relation locks it took let change. The replay takes each object
+from the side that changed it, and fails with `40001` "concurrent schema change" when both changed
+one (except indexes added to one table, and comments), when one side dropped, renamed or redefined
+something the other's changes mention, or when a name is no longer unique. As a backstop it also fails
+when the transaction wrote rows to a table whose columns, constraints, triggers, rules, referring
+foreign keys, partition bounds, domains or composite types changed: the writers' relation locks keep
+others from changing most of these. A new catalog field does not compile until someone
+decides how it merges.
+
+REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot. The catalog does
+not record what a transaction read, so theirs is merged into their DDL only if every commit since
+the snapshot just **added closed tables and sequences** (`Catalog::only_adds_closed_objects`,
+`DbState::changed_version`): built-in column types, expressions over their own columns and
+built-in functions, foreign keys among themselves. Everything else is `40001`.
+
+DDL also waits where Postgres waits on its system catalogs (`pgmem-exec/src/ddl_claims.rs`). The
+names a statement created (relations with indexes and implicit sequences, types, functions,
+schemas, roles, extensions, statistics, casts, collations, event triggers) are claimed as in-flight
+keys: a second creator waits, then fails with `23505` on the catalog's unique index. The rows it
+updated outside of any relation lock (functions, types, schemas, grants, default privileges, ...)
+are claimed too: the second of two `GRANT`s on one object waits, then fails with `XX000` "tuple
+concurrently updated". `DROP`, `ALTER TYPE` and `COMMENT` of such objects wait first and then start
+over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transaction gave up.
+A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
+names (`t_i_idx`, `t_id_seq`) avoid names in flight.
+
+Differences from Postgres: a statement that uses a function, type, schema or sequence another
+transaction is dropping (or a schema it is renaming) does not wait, and the later COMMIT fails with
+`40001` (Postgres fails the later statement); a new object that refers to a function or collation
+renamed meanwhile, or to a domain, composite or row type redefined meanwhile, fails with `40001`
+where Postgres commits both.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
@@ -213,7 +225,9 @@ at COMMIT with `40001` instead of waiting.
   that conflicts with that waiter's request. Statements take their relation locks while they
   are analyzed, as Postgres does, so READ COMMITTED reruns a statement that waited for one
   (not counted against the restart cap): its catalog and snapshot
-  then start from what the holder committed. `LOCK TABLE` takes no snapshot. Partitions:
+  then start from what the holder committed. So does a statement whose lock keeps writers out
+  (SHARE and above) and that did not wait, when rows of the table were committed after it started.
+  `LOCK TABLE` takes no snapshot. Partitions:
   Postgres locks a partitioned table and the partitions its planner keeps after pruning, so
   a statement on one partition does not wait for DDL on another. pgmem scans every partition
   and has no pruning of its own, but `partition_prune` decides the partitions to lock (and
@@ -297,18 +311,51 @@ at COMMIT with `40001` instead of waiting.
   is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
   match), so it prunes neither table, and pgmem takes varchar as text and prunes both
   (#425 makes these locks equal).
-  Postgres also removes useless outer joins and self-joins on unique keys
-  before it expands partitions, and folds immutable functions other than integer `+`, `-`,
-  `*` and casts; pgmem locks every partition there, and for expression keys, other key types
-  and no WHERE. So a statement that Postgres prunes by those means waits for DDL on a
+  Postgres removes a useless outer join before it expands partitions: its nullable side is one table
+  with a unique index on columns the ON condition fixes, and nothing else names that table.
+  `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still
+  runs, so an error in its condition is still raised. It keeps the join where it cannot tell: with a
+  subquery outside FROM, a LATERAL item, renamed columns of a join, or a subquery as the nullable
+  side. Like Postgres, it keeps every join in an UPDATE, DELETE, MERGE or a query with FOR UPDATE /
+  SHARE. It does so in all their subqueries, also those Postgres plans by themselves
+  (`SET v = (SELECT ...)`), whose useless joins it removes. (Postgres removes no self-join of a partitioned table.) Both fold immutable built-in functions of
+  constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
+  settings and stay), but pgmem folds no user function, and none in an expression of more than 64
+  parts. A comparison prunes only if it is in the operator family and the collation of the key:
+  a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
+  `COLLATE`, and equivalence classes keep their collation. Timestamps are not
+  pruned. An expression key is pruned like a column where the
+  conditions have the expression as the key does, but for casts of a varchar to text
+  (`partition_prune::Keys`), unless a function or
+  type in it shares its name with a user's: the key is stored by names, which `search_path` could
+  turn into others, so such a level is not pruned (`same_on_every_path`). An immutable
+  expression of one table's columns is a member of equivalence classes like a column
+  (`a.x + 1 = b.y`), so constants pass through it. Not through the equality of a `FULL JOIN` when the expression is
+  not strict: PostgreSQL 18 loses rows there (`a FULL JOIN b ON coalesce(a.x, 1) = b.y WHERE
+  coalesce(coalesce(a.x, 1), b.y) = 1` leaves out a `b` row of `y = 1` without a match), and
+  pgmem returns them. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.
   Lock levels (`alter_action_level`) follow `AlterTableGetLockLevel` of
   PostgreSQL 18, checked by running the statements on a server: a level above Postgres' makes
-  a statement wait that does not there. `INSERT` locks the table, not the partition it routes
-  a row to, and `ALTER TABLE` on a partitioned table or an inheritance parent locks only the
-  parent: both can miss a wait Postgres has (#414). Parse and Describe take no locks and
-  never wait.
+  a statement wait that does not there. `INSERT` and `MERGE` lock the partitions
+  they route rows to. `ALTER TABLE` locks the partitions and inheritance children it changes at the
+  level of the parent (`reach`), `CREATE INDEX` on a partitioned table the partitions, a new
+  foreign key the partitions of the table it refers to, and `ATTACH PARTITION` the tables whose rows
+  it checks, with those the parent's foreign keys refer to. `TRUNCATE ... CASCADE` locks the tables it
+  empties, and a foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` the referencing table (ROW
+  EXCLUSIVE). `CREATE SCHEMA` takes the locks of all its elements before it creates the schema, while
+  it can still start over. `CREATE RULE` locks the relations its condition and actions use, as those
+  statements would (ROW EXCLUSIVE to write, ACCESS SHARE to read). A composite or row type that gains or loses a field (`ALTER TYPE ... ADD | DROP
+  ATTRIBUTE`, `ALTER TABLE ... ADD | DROP COLUMN`, `CREATE OR REPLACE VIEW`) has its stored values
+  rewritten here, so it takes SHARE ROW EXCLUSIVE on the tables that store them and waits for their
+  writers, where Postgres does not. When a `CASCADE` drops the attribute (`DROP TYPE`, `DROP
+  COLLATION`), that lock comes too late to start over: if it had to wait for new rows, COMMIT fails
+  with `40001`, as for every rewrite of a table whose rows changed since it read them
+  (`Txn::rewrite`). A row trigger created, dropped, enabled or disabled on a partitioned table
+  has clones on the partitions, which are locked at the same level; `ALTER TRIGGER ... RENAME` locks
+  them for every trigger. `{ENABLE | DISABLE} TRIGGER ALL` counts the triggers PostgreSQL has for
+  foreign keys and deferrable constraints. Parse and Describe take no locks and never wait.
 - One wait-for graph covers relation locks, row locks, in-flight keys and advisory locks. As in Postgres, a
   waiter checks it once per wait, `deadlock_timeout` after the wait started, and fails with `40P01`
   if it is in a cycle that stays after the queue is rearranged (below). A session waits for the
@@ -367,7 +414,11 @@ at COMMIT with `40001` instead of waiting.
   `nextval` calls of the first run happen again. The rerun also gives up the unique keys the
   undone attempt claimed. A statement whose changes the log cannot undo (DDL, TRUNCATE,
   savepoints, writes made by functions it called) fails with `40001`, as does one rerun more
-  than 1000 times (`pgmem.max_statement_restarts`). A row the statement itself replaced or
+  than 1000 times (`pgmem.max_statement_restarts`). A statement in a function takes the same locks
+  and has an undo log of its own (`Txn::begin_nested`): after a wait only that statement runs again,
+  on a new snapshot, and not the one that called the function. A plain query of a volatile function
+  reruns the calling statement while that one can be undone, and otherwise runs on a snapshot of its
+  own; one of a stable or immutable function that waited for a lock keeps the caller's snapshot then. A row the statement itself replaced or
   deleted is skipped, as Postgres skips a self-modified row (before its BEFORE ROW triggers
   and unique checks); it is never taken for a concurrent change.
 - As in Postgres, a data-modifying WITH query that nothing else in the statement reads runs

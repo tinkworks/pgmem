@@ -11,6 +11,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::sync::Arc;
 
 pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -229,6 +230,32 @@ fn direct_columns(cat: &Catalog, oid: Oid) -> Vec<(QualName, usize)> {
     out
 }
 
+/// Domain `oid` and the domains over it, at any depth.
+fn with_domains_over(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut domains = vec![oid];
+    let mut next = 0;
+    while let Some(d) = domains.get(next).copied() {
+        next += 1;
+        let over = cat.types().filter(|t| matches!(&t.kind, TypeDefKind::Domain { base, .. } if *base == Type::Domain(d)));
+        let new: Vec<Oid> = over.map(|t| t.oid).filter(|o| !domains.contains(o)).collect();
+        domains.extend(new);
+    }
+    domains
+}
+
+/// The tables with columns of domain `oid`, or of a domain over it: what Postgres locks in
+/// `get_rels_with_domain` before it checks a new constraint against their rows.
+pub(crate) fn tables_of_domain(cat: &Catalog, oid: Oid) -> Vec<Oid> {
+    let mut tables: Vec<Oid> = with_domains_over(cat, oid)
+        .iter()
+        .flat_map(|d| direct_columns(cat, *d))
+        .filter_map(|(t, _)| cat.table_q(&t).map(|t| t.oid))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
 fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let schema = def.schema.clone();
     let old = def.name.clone();
@@ -279,12 +306,16 @@ pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&st
     });
 }
 
-/// `ALTER SCHEMA old RENAME TO new`: every canonicalized type or collation name in the schema moves, and
+/// `ALTER SCHEMA old RENAME TO new`: every qualified type, collation, relation or function name in the schema moves, and
 /// stored view / matview / policy search paths refer to the new schema name.
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
     rewrite_all_names(txn, &mut |leaf| match leaf {
         ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
-        ir::Leaf::Collation(name) if name.schema() == Some(old_schema) => new_schema.clone_into(&mut name.0[0]),
+        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
+            if name.schema() == Some(old_schema) =>
+        {
+            new_schema.clone_into(&mut name.0[0]);
+        }
         _ => {}
     });
     let replace = |path: &mut Vec<String>| -> bool {
@@ -313,6 +344,12 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
         let mut def = (**v).clone();
         if replace(&mut def.search_path) {
             txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
+        }
+    }
+    for f in snapshot.functions() {
+        let mut def = (**f).clone();
+        if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
+            txn.catalog_mut().put_function(def);
         }
     }
     for p in snapshot.policies() {
@@ -424,6 +461,9 @@ fn rewrite_function_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &
         if let Some(e) = &mut arg.default {
             visit_expr_names(e, f);
         }
+    }
+    if let Some(body) = &mut def.sql_body {
+        Arc::make_mut(body).statements.iter_mut().for_each(|s| s.walk_leaves_mut(f));
     }
     if def != *func {
         txn.catalog_mut().put_function(def);
@@ -723,10 +763,11 @@ fn column_error(code: &'static str, table: &str, column: &str, what: &str) -> Sq
     SqlError::new(code, format!("column \"{column}\" of table \"{table}\" {what}")).with_table(table).with_column(column)
 }
 
-/// Every stored value of a column declared with domain `oid`: (table, slot, value).
+/// Every stored value of a column declared with domain `oid` or a domain over it: (table, slot, value).
 fn domain_values(txn: &Txn, oid: Oid) -> Vec<(QualName, usize, Value)> {
     let mut out = Vec::new();
-    for (table, slot) in direct_columns(txn.catalog(), oid) {
+    let cat = txn.catalog();
+    for (table, slot) in with_domains_over(cat, oid).into_iter().flat_map(|d| direct_columns(cat, d)) {
         let Some(def) = txn.catalog().table_q(&table).cloned() else { continue };
         for (_, row) in padded_rows(txn, &def) {
             out.push((table.clone(), slot, row[slot].clone()));
@@ -960,7 +1001,7 @@ fn row_type_owner(r: &Relation) -> Option<&'static str> {
 
 /// Objects with lower OIDs are part of the system itself (`FirstUnpinnedObjectId`); later ones
 /// were made by initdb's scripts.
-const FIRST_UNPINNED_OID: Oid = 12_000;
+pub(crate) const FIRST_UNPINNED_OID: Oid = 12_000;
 
 /// Why `DROP TYPE name` (or `name[]`, with `array`) cannot drop a type that is no `pg_type`
 /// entry of its own making: a builtin type, a relation's row type, or an array type, which goes
@@ -1284,7 +1325,7 @@ pub(crate) fn drop_dependents(
             Dependent::Attribute { ty, oid, field } => {
                 let users = crate::fielddeps::users(txn.catalog(), oid, &field);
                 dropped.extend(crate::fielddeps::drop_all(txn, users, env, state)?);
-                drop_attribute(txn, &ty, &field);
+                drop_attribute(txn, &ty, &field)?;
             }
         }
     }
@@ -1293,15 +1334,15 @@ pub(crate) fn drop_dependents(
 
 /// Removes attribute `field` of composite type `ty`, from stored values too. What reads it is
 /// gone already.
-pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) {
-    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return };
-    let Some((i, attnum)) = t.kind.drop_field(field) else { return };
-    let TypeDefKind::Composite { relid, .. } = t.kind else { return };
+pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) -> SqlResult<()> {
+    let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return Ok(()) };
+    let Some((i, attnum)) = t.kind.drop_field(field) else { return Ok(()) };
+    let TypeDefKind::Composite { relid, .. } = t.kind else { return Ok(()) };
     let oid = t.oid;
     txn.catalog_mut().replace_type(ty, t);
     // Stored values of the type lose the field, and its comment goes.
     txn.catalog_mut().drop_attribute_comment(relid, attnum);
-    crate::fielddeps::fit_values(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
+    crate::fielddeps::fit_values(txn, oid, crate::rowtype_deps::FieldChange::Remove(i))
 }
 
 /// An error deparsing a stored text leaves the text out, except running out of stack: the

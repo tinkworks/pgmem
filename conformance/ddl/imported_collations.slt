@@ -1,0 +1,258 @@
+# The collations initdb imports from the machine's libc and ICU, on what stores a collation.
+# Their OIDs and versions, and which ones there are, depend on the machine: only common ones are named.
+
+query
+SELECT collname, collnamespace::regnamespace, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collicurules FROM pg_collation WHERE collname IN ('en_US', 'en_US.utf8', 'C.utf8', 'und-x-icu', 'de-x-icu', 'de-AT-x-icu', 'zh-Hant-TW-x-icu') ORDER BY collname COLLATE "C"
+----
+collname:name | collnamespace:regnamespace | collprovider:char | collisdeterministic:bool | collencoding:int4 | collcollate:text | collctype:text | colllocale:text | collicurules:text
+C.utf8 | pg_catalog | c | t | 6 | C.utf8 | C.utf8 | NULL | NULL
+de-AT-x-icu | pg_catalog | i | t | -1 | NULL | NULL | de-AT | NULL
+de-x-icu | pg_catalog | i | t | -1 | NULL | NULL | de | NULL
+en_US | pg_catalog | c | t | 6 | en_US.utf8 | en_US.utf8 | NULL | NULL
+en_US.utf8 | pg_catalog | c | t | 6 | en_US.utf8 | en_US.utf8 | NULL | NULL
+und-x-icu | pg_catalog | i | t | -1 | NULL | NULL | und | NULL
+zh-Hant-TW-x-icu | pg_catalog | i | t | -1 | NULL | NULL | zh-Hant-TW | NULL
+
+query
+SELECT collname, collversion = pg_collation_actual_version(oid) AS current, pg_collation_is_visible(oid) FROM pg_collation WHERE collname IN ('en_US', 'C.utf8', 'de-x-icu') ORDER BY collname COLLATE "C"
+----
+collname:name | current:bool | pg_collation_is_visible:bool
+C.utf8 | NULL | t
+de-x-icu | t | t
+en_US | t | t
+
+query
+SELECT 'pg_catalog."en_US"'::regcollation, to_regcollation('"de-x-icu"'), to_regcollation('"xx-x-icu"'), to_regcollation('en_US')
+----
+regcollation:regcollation | to_regcollation:regcollation | to_regcollation:regcollation | to_regcollation:regcollation
+"en_US" | "de-x-icu" | NULL | NULL
+
+query
+SELECT count(*) > 500 AS many, count(*) = count(DISTINCT collname) AS distinct_names, bool_and(oid < 16384) AS below FROM pg_collation WHERE collprovider = 'i'
+----
+many:bool | distinct_names:bool | below:bool
+t | t | t
+
+# Columns
+statement ok
+CREATE TABLE ic (id int PRIMARY KEY, s text COLLATE "en_US", d varchar(10) COLLATE "de-x-icu", c text COLLATE "C.utf8", a text[] COLLATE "sv-x-icu")
+
+statement ok
+INSERT INTO ic VALUES (1, 'b', 'z', 'b', '{z}'), (2, 'A', 'ö', 'A', '{ö}'), (3, 'a', 'o', 'a', '{o}'), (4, 'B', 'p', 'B', '{p}')
+
+query
+SELECT s FROM ic ORDER BY s
+----
+s:text
+a
+A
+b
+B
+
+query
+SELECT string_agg(s, ',' ORDER BY s) AS s, string_agg(d, ',' ORDER BY d) AS d, string_agg(c, ',' ORDER BY c) AS c, array_agg(a ORDER BY a) AS a, min(s), max(s) FROM ic
+----
+s:text | d:text | c:text | a:_text | min:text | max:text
+a,A,b,B | o,ö,p,z | A,B,a,b | {{o},{p},{z},{ö}} | a | B
+
+query
+SELECT s FROM ic WHERE s < 'B' ORDER BY s DESC
+----
+s:text
+b
+A
+a
+
+query
+SELECT s FROM ic ORDER BY s COLLATE "C"
+----
+s:text
+A
+B
+a
+b
+
+query
+SELECT COLLATION FOR (s) AS s, COLLATION FOR (d) AS d, COLLATION FOR (c) AS c, COLLATION FOR (a) AS a, COLLATION FOR (s COLLATE "sv-x-icu") AS x FROM ic LIMIT 1
+----
+s:text | d:text | c:text | a:text | x:text
+"en_US" | "de-x-icu" | "C.utf8" | "sv-x-icu" | "sv-x-icu"
+
+query
+SELECT column_name, collation_schema, collation_name FROM information_schema.columns WHERE table_name = 'ic' ORDER BY ordinal_position
+----
+column_name:name | collation_schema:name | collation_name:name
+id | NULL | NULL
+s | pg_catalog | en_US
+d | pg_catalog | de-x-icu
+c | pg_catalog | C.utf8
+a | pg_catalog | sv-x-icu
+
+query
+SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'ic'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | attcollation:regcollation
+id | -
+s | "en_US"
+d | "de-x-icu"
+c | "C.utf8"
+a | "sv-x-icu"
+
+# Index keys
+statement ok
+CREATE INDEX ic_s ON ic (s)
+
+statement ok
+CREATE UNIQUE INDEX ic_d ON ic (d COLLATE "sv-x-icu", s COLLATE "en_US")
+
+query
+SELECT pg_get_indexdef('ic_s'::regclass), pg_get_indexdef('ic_d'::regclass)
+----
+pg_get_indexdef:text | pg_get_indexdef:text
+CREATE INDEX ic_s ON public.ic USING btree (s) | CREATE UNIQUE INDEX ic_d ON public.ic USING btree (d COLLATE "sv-x-icu", s)
+
+query
+SELECT s FROM ic WHERE s >= 'A' AND s < 'B' ORDER BY s
+----
+s:text
+A
+b
+
+# Domains, composite types and ranges
+statement ok
+CREATE DOMAIN icd AS text COLLATE "sv-x-icu" CHECK (VALUE > 'a')
+
+statement ok
+CREATE TYPE icc AS (x text COLLATE "en_US.utf8")
+
+statement ok
+ALTER TYPE icc ADD ATTRIBUTE y text COLLATE "de-x-icu"
+
+statement ok
+CREATE TYPE icr AS RANGE (subtype = text, collation = "de-x-icu")
+
+query
+SELECT d FROM (VALUES ('z'::icd), ('ö'), ('o')) v (d) ORDER BY d
+----
+d:text
+o
+z
+ö
+
+query
+SELECT typname, typcollation::regcollation, rngcollation::regcollation FROM pg_type LEFT JOIN pg_range ON rngtypid = oid WHERE typname IN ('icd', 'icr') ORDER BY 1
+----
+typname:name | typcollation:regcollation | rngcollation:regcollation
+icd | "sv-x-icu" | NULL
+icr | - | "de-x-icu"
+
+# Only pinned collations have no pg_depend entries
+query rowsort
+SELECT * FROM (SELECT pg_describe_object(classid, objid, objsubid) AS used_by, refobjid::regcollation, deptype FROM pg_depend WHERE refclassid = 'pg_collation'::regclass AND refobjid < 16384) x
+----
+used_by:text | refobjid:regcollation | deptype:char
+column c of table ic | "C.utf8" | n
+column x of composite type icc | "en_US.utf8" | n
+column s of table ic | "en_US" | n
+index ic_s | "en_US" | n
+index ic_d | "en_US" | n
+column d of table ic | "de-x-icu" | n
+column y of composite type icc | "de-x-icu" | n
+type icr | "de-x-icu" | n
+column a of table ic | "sv-x-icu" | n
+index ic_d | "sv-x-icu" | n
+type icd | "sv-x-icu" | n
+type icd[] | "sv-x-icu" | n
+
+# Range partitions split by the key's collation
+statement ok
+CREATE TABLE icp (k text COLLATE "en_US") PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE icp1 PARTITION OF icp FOR VALUES FROM ('a') TO ('M')
+
+statement ok
+CREATE TABLE icp2 PARTITION OF icp FOR VALUES FROM ('M') TO ('z')
+
+statement ok
+INSERT INTO icp VALUES ('B'), ('n'), ('m'), ('N')
+
+query
+SELECT tableoid::regclass, k FROM icp ORDER BY k
+----
+tableoid:regclass | k:text
+icp1 | B
+icp1 | m
+icp2 | n
+icp2 | N
+
+query
+SELECT tableoid::regclass, k FROM icp WHERE k > 'm' ORDER BY k
+----
+tableoid:regclass | k:text
+icp2 | n
+icp2 | N
+
+# Changing a column's collation
+statement ok
+ALTER TABLE ic ALTER COLUMN c TYPE text COLLATE "de-AT-x-icu"
+
+query
+SELECT string_agg(c, ',' ORDER BY c) FROM ic
+----
+string_agg:text
+a,A,b,B
+
+# Copies
+statement ok
+CREATE COLLATION ic_icu FROM "de-x-icu"
+
+statement ok
+CREATE COLLATION ic_libc FROM "en_US"
+
+query
+SELECT collname, collprovider, collencoding, collcollate, collctype, colllocale, collversion = (SELECT o.collversion FROM pg_collation o WHERE o.collname = 'de-x-icu') AS v FROM pg_collation WHERE collname IN ('ic_icu', 'ic_libc') ORDER BY 1
+----
+collname:name | collprovider:char | collencoding:int4 | collcollate:text | collctype:text | colllocale:text | v:bool
+ic_icu | i | -1 | NULL | NULL | de | t
+ic_libc | c | 6 | en_US.utf8 | en_US.utf8 | NULL | f
+
+# Errors
+statement error 42704 collation "en_us" for encoding "UTF8" does not exist
+CREATE TABLE ice (a text COLLATE "en_us")
+
+statement error 42704 collation "xx-x-icu" for encoding "UTF8" does not exist
+CREATE TABLE ice (a text COLLATE "xx-x-icu")
+
+statement error 42704 collation "xx-x-icu" for encoding "UTF8" does not exist
+SELECT 'a' COLLATE "xx-x-icu"
+
+statement error 42804 collations are not supported by type integer
+CREATE TABLE ice (a int COLLATE "en_US")
+
+statement ok
+CREATE ROLE ic_plain
+
+statement ok
+CREATE STATISTICS "icS" ON id, s FROM ic
+
+statement ok
+SET ROLE ic_plain
+
+statement error 42501 must be owner of collation en_US
+DROP COLLATION "en_US"
+
+statement error 42501 must be owner of collation en_US
+ALTER COLLATION "en_US" RENAME TO x
+
+statement error 42501 must be owner of collation pg_catalog.en_US
+ALTER COLLATION pg_catalog."en_US" REFRESH VERSION
+
+statement error 42501 must be owner of statistics object icS
+DROP STATISTICS "icS"
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP ROLE ic_plain
