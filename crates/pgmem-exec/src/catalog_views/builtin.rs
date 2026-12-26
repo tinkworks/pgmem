@@ -60,6 +60,10 @@ impl BuiltinProc {
         self.has('r')
     }
 
+    pub fn is_strict(&self) -> bool {
+        self.has('s')
+    }
+
     pub fn is_aggregate(&self) -> bool {
         self.flag(0) == 'a'
     }
@@ -69,6 +73,11 @@ impl BuiltinProc {
             "" => INTERNAL_LANGUAGE,
             l => l,
         }
+    }
+
+    /// `prosqlbody`, as `pg_get_function_sqlbody` prints it.
+    pub fn sql_body(&self) -> Option<String> {
+        Some(self.field(18)).filter(|f| !f.is_empty()).map(unescape)
     }
 
     /// The roles `proacl` lists, all with EXECUTE granted by the owner; empty without an ACL.

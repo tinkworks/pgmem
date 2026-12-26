@@ -13,6 +13,7 @@ const SQL_OID: u32 = 14;
 const INTERNAL_OID: u32 = 12;
 const C_OID: u32 = 13;
 const TRIGGER_TYPE_OID: u32 = 2279;
+const EVENT_TRIGGER_TYPE_OID: u32 = 3838;
 
 fn lang_oid(f: &FunctionDef) -> u32 {
     language_oid(&f.language)
@@ -38,6 +39,7 @@ fn ret_type_oid(f: &FunctionDef) -> u32 {
     match &f.ret {
         FuncReturn::Scalar(Type::Unknown) => TRIGGER_TYPE_OID,
         FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => t.oid(),
+        FuncReturn::EventTrigger => EVENT_TRIGGER_TYPE_OID,
         FuncReturn::Table(_) => Type::Record.oid(),
         FuncReturn::None if f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)) => Type::Record.oid(),
         FuncReturn::None => Type::Void.oid(),
@@ -77,7 +79,18 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
             s
         })
         .collect();
-    parts.join(", ")
+    match &f.aggregate {
+        Some(a) if a.kind != 'n' => order_by_arguments(&parts, a.direct_args),
+        _ => parts.join(", "),
+    }
+}
+
+/// The arguments of an ordered-set aggregate, the first `direct` of `printed` before `ORDER BY`. A
+/// VARIADIC argument stands for the direct and the ordered ones.
+fn order_by_arguments(printed: &[String], direct: usize) -> String {
+    let ordered = if printed.len() > direct { &printed[direct..] } else { printed };
+    let before = printed[..direct].join(", ");
+    format!("{before}{}ORDER BY {}", if before.is_empty() { "" } else { " " }, ordered.join(", "))
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
@@ -85,6 +98,7 @@ pub fn function_result(f: &FunctionDef) -> Option<String> {
     Some(match &f.ret {
         FuncReturn::None => return None,
         FuncReturn::Scalar(t) => type_text(t),
+        FuncReturn::EventTrigger => "event_trigger".to_owned(),
         FuncReturn::SetOf(t) => format!("SETOF {}", type_text(t)),
         // OUT parameters of a set-returning function: one gives its type, several a record.
         FuncReturn::Table(cols) if has_out_params(f) => match cols.as_slice() {
@@ -127,21 +141,9 @@ pub fn builtin_arguments(catalog: &Catalog, p: &BuiltinProc, with_defaults: bool
         }
         printed.push(s);
     }
-    let Some(direct) = direct_arguments(p.oid) else { return printed.join(", ") };
-    // An ordered-set aggregate: a VARIADIC argument stands for the direct and the ordered ones.
-    let ordered = if printed.len() > direct { &printed[direct..] } else { &printed[..] };
-    let before = printed[..direct].join(", ");
-    format!("{before}{}ORDER BY {}", if before.is_empty() { "" } else { " " }, ordered.join(", "))
-}
-
-/// `pg_aggregate.aggnumdirectargs` of the ordered-set aggregates; None for other functions.
-fn direct_arguments(proc_oid: u32) -> Option<usize> {
-    match proc_oid {
-        // mode
-        3984 => Some(0),
-        // percentile_disc, percentile_cont, rank, percent_rank, cume_dist, dense_rank
-        3972 | 3974 | 3976 | 3978 | 3980 | 3982 | 3986 | 3988 | 3990 | 3992 => Some(1),
-        _ => None,
+    match super::aggregates::builtin_direct_arguments(p.oid) {
+        Some(direct) => order_by_arguments(&printed, direct),
+        None => printed.join(", "),
     }
 }
 
@@ -210,7 +212,7 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
             ("prorows", Value::Float4(f.rows as f32)),
             ("provariadic", oid(variadic_element(f))),
             ("prosupport", Value::Reg(pgmem_types::RegKind::Proc, 0, "-".into())),
-            ("prokind", ch(if f.procedure { 'p' } else { 'f' })),
+            ("prokind", ch(f.kind())),
             ("prosecdef", boolean(f.security_definer)),
             ("proleakproof", boolean(f.leakproof)),
             ("proisstrict", boolean(f.strict)),
@@ -236,6 +238,10 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 if named { Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect()) } else { Value::Null },
             ),
             ("prosrc", txt(f.body.clone())),
+            (
+                "prosqlbody",
+                f.sql_body.as_ref().map_or(Value::Null, |b| txt(crate::deparse::deparse_sql_body(m.catalog, f, b).unwrap_or_default())),
+            ),
         ])
     });
     rows.extend(user);
@@ -414,6 +420,7 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             let ret = match &f.ret {
                 FuncReturn::None => None,
                 FuncReturn::Scalar(Type::Unknown) => Some((txt("trigger"), "pg_catalog".to_owned(), "trigger".to_owned())),
+                FuncReturn::EventTrigger => Some((txt("event_trigger"), "pg_catalog".to_owned(), "event_trigger".to_owned())),
                 FuncReturn::Table(_) => Some((txt("record"), "pg_catalog".to_owned(), "record".to_owned())),
                 FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => {
                     Some((txt(data_type(t)), super::information_schema::type_schema(t), t.typname()))
@@ -428,7 +435,14 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("routine_catalog", catalog.clone()),
                 ("routine_schema", name(&f.schema)),
                 ("routine_name", name(&f.name)),
-                ("routine_type", txt(if f.procedure { "PROCEDURE" } else { "FUNCTION" })),
+                (
+                    "routine_type",
+                    match f.kind() {
+                        'f' => txt("FUNCTION"),
+                        'p' => txt("PROCEDURE"),
+                        _ => Value::Null,
+                    },
+                ),
                 ("data_type", ret.as_ref().map_or(Value::Null, |r| r.0.clone())),
                 ("type_udt_catalog", if ret.is_some() { catalog } else { Value::Null }),
                 ("type_udt_schema", ret.as_ref().map_or(Value::Null, |r| name(&r.1))),

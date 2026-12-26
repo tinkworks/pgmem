@@ -30,8 +30,8 @@ pub struct Field {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
-    /// `COLLATE name` when not the type's default collation (`attcollation`).
-    pub collation: Option<String>,
+    /// The collation's OID when `COLLATE` names another than the type's default (`attcollation`).
+    pub collation: Option<u32>,
     /// The array dimensions the attribute was declared with (`attndims`).
     pub ndims: i16,
 }

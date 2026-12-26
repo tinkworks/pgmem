@@ -299,7 +299,7 @@ pub fn bind_create_table(
             col.default = Some(nextval_default(&schema, &seq));
             col
         } else {
-            let (ty, typmod) = resolve_type_name(catalog, &c.ty)?;
+            let (ty, typmod) = resolve_type_name(catalog, &c.ty).map_err(|e| pseudo_type_column(&c.name, &c.ty, e))?;
             let mut col = ColumnDef::new(c.name.clone(), ty);
             col.typmod = typmod;
             col.ndims = c.ty.attndims();
@@ -348,7 +348,7 @@ pub fn bind_create_table(
                 ir::ColumnConstraintKind::Compression(method) => {
                     col.compression = crate::ddl_attrs::compression_code(&col.ty, col.typmod, method)?;
                 }
-                ir::ColumnConstraintKind::Collate(n) => col.collation = resolve_column_collation(catalog, &col.ty, n)?,
+                ir::ColumnConstraintKind::Collate(n) => col.collation = crate::collation::resolve_for_column(catalog, &col.ty, n)?,
                 ir::ColumnConstraintKind::Identity { always, options } => {
                     if col.default.is_some() && serial_type(&c.ty.name).is_some() {
                         return Err(SqlError::syntax(format!(
@@ -522,7 +522,30 @@ const NOT_IMMUTABLE: &[&str] = &[
     "inet_server_port",
     "inet_client_addr",
     "inet_client_port",
+    "get_current_ts_config",
 ];
+
+/// Whether an expression, bound in `ctx` as `bound`, is not immutable.
+fn is_not_immutable(b: &Binder, expr: &ir::Expr, bound: &crate::plan::Expr, ctx: &Ctx) -> bool {
+    expr_calls_non_immutable_builtin(expr) || bound_expr_calls_non_immutable(b, bound) || casts_text_to_reg(b, expr, ctx)
+}
+
+/// Whether an expression casts text to a `reg*` type, which looks the name up when it runs. A
+/// constant is looked up once, and an OID needs no lookup.
+fn casts_text_to_reg(b: &Binder, expr: &ir::Expr, ctx: &Ctx) -> bool {
+    let element = |t: Type| t.element().cloned().unwrap_or(t);
+    let mut found = false;
+    expr.walk(&mut |e| {
+        let ir::Expr::Cast { expr: inner, ty } = e else { return };
+        let to_reg = super::resolve_cast_type(b.catalog, ty).is_ok_and(|(t, _)| matches!(element(t.base()), Type::Reg(_)));
+        if found || !to_reg {
+            return;
+        }
+        let Ok((value, from)) = b.quietly(|| b.bind_expr(inner, ctx)) else { return };
+        found = !matches!(value, crate::plan::Expr::Const(_)) && element(from.base()).category() == 'S';
+    });
+    found
+}
 
 fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     let mut non_immutable = false;
@@ -535,13 +558,15 @@ fn expr_calls_non_immutable_builtin(expr: &ir::Expr) -> bool {
     non_immutable
 }
 
-/// Resolved user functions must be IMMUTABLE. PostgreSQL checks after inlining simple SQL functions;
+/// Resolved user functions must be IMMUTABLE, and so must the builtin ones that only some
+/// arguments make so: `to_tsvector(text)` reads a setting. PostgreSQL checks after inlining simple SQL functions;
 /// pgmem does not inline here, so it rejects inlinable STABLE SQL functions PostgreSQL accepts.
-fn bound_expr_calls_non_immutable_user(b: &Binder, expr: &crate::plan::Expr) -> bool {
+fn bound_expr_calls_non_immutable(b: &Binder, expr: &crate::plan::Expr) -> bool {
     let call_scalar: crate::plan::ScalarFn = crate::functions::call_scalar;
     let mut non_immutable = false;
     expr.walk(&mut |e| {
         let crate::plan::Expr::Call { func, args } = e else { return };
+        non_immutable |= crate::funcs::tsearch::uses_default_config(func);
         if func.name != "user function" || !std::ptr::fn_addr_eq(func.f, call_scalar) {
             return;
         }
@@ -573,7 +598,7 @@ pub(crate) fn check_generated(b: &Binder, table: &TableDef, slot: usize) -> SqlR
             .with_detail("A generated column cannot reference another generated column."));
         }
     }
-    if expr_calls_non_immutable_builtin(g) || bound_expr_calls_non_immutable_user(b, &bound) {
+    if is_not_immutable(b, g, &bound, &ctx) {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
     Ok(())
@@ -903,6 +928,23 @@ pub fn add_constraint(
                         rt.name()
                     )));
                 }
+                let collation = |t: &TableDef, slot: usize| column_collation_oid(&t.columns[slot].ty, t.columns[slot].collation);
+                let (lc, rc) = (collation(table, *l), collation(&parent, *r));
+                if lc != rc && [lc, rc].iter().any(|c| catalog.collation_by_oid(*c).is_some_and(|c| !c.deterministic)) {
+                    let shown = |oid| crate::collation::names(catalog, oid).map(|(_, n)| n).unwrap_or_default();
+                    return Err(SqlError::new(
+                        code::COLLATION_MISMATCH,
+                        format!("foreign key constraint \"{name}\" cannot be implemented"),
+                    )
+                    .with_detail(format!(
+                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \
+                         \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                        table.columns[*l].name,
+                        parent.columns[*r].name,
+                        shown(lc),
+                        shown(rc)
+                    )));
+                }
             }
             let delete_set_columns = references
                 .delete_set_columns
@@ -1001,7 +1043,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     let mut key_types = Vec::new();
     let mut key_options = Vec::new();
     let mut keys = Vec::new();
-    let mut bound_keys = Vec::new();
+    let mut immutable = true;
     for key in &ci.columns {
         // `key COLLATE name` is not part of the key: it sets the index's collation for it.
         let (inner, explicit) = split_collate(&key.expr);
@@ -1015,34 +1057,27 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
             }
             e => {
                 let level = Level::new(physical_scope(&table, &table.name));
-                let (bound, ty) = b.bind_expr(e, &Ctx::new(&level).with_clause(Clause::Other))?;
-                if super::expr::contains_agg(&bound) {
-                    return Err(super::agg_misuse(Clause::Other, "aggregate functions"));
-                }
-                bound_keys.push(bound);
+                let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
+                let (bound, ty) = b.bind_expr(e, &ctx)?;
+                immutable &= !is_not_immutable(b, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
                 ty
             }
         };
-        let inherent = key_collation(&table, &ty, inner);
+        let inherent = key_collation(b.catalog, &table, &ty, inner);
         let (collation, shown_collation) = match explicit {
             Some(name) => {
-                column_collation(&ty, name)?;
-                let oid = collation_oid(Some(name));
-                (oid, (oid != inherent).then(|| name.to_owned()))
+                crate::collation::resolve_for_column(b.catalog, &ty, name)?;
+                let oid = crate::collation::lookup(b.catalog, name)?;
+                (oid, oid != inherent)
             }
-            None => (inherent, None),
+            None => (inherent, false),
         };
         key_options.push(IndexKeyOptions { desc: key.desc, nulls_first: key.nulls_first.unwrap_or(key.desc), collation, shown_collation });
         key_types.push(ty);
     }
-    for key in &keys {
-        if !matches!(key, ir::Expr::Column(parts) if parts.len() == 1) && expr_calls_non_immutable_builtin(key) {
-            return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
-        }
-    }
-    if bound_keys.iter().any(|key| bound_expr_calls_non_immutable_user(b, key)) {
+    if !immutable {
         return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index expression must be marked IMMUTABLE"));
     }
     let include = ci
@@ -1063,12 +1098,9 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
     }
     if let Some(p) = &ci.predicate {
         let level = Level::new(physical_scope(&table, &table.name));
-        let ctx = Ctx::new(&level).with_clause(Clause::Where);
+        let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
-        if super::expr::contains_agg(&bound) {
-            return Err(super::agg_misuse(Clause::Where, "aggregate functions"));
-        }
-        if expr_calls_non_immutable_builtin(p) || bound_expr_calls_non_immutable_user(b, &bound) {
+        if is_not_immutable(b, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }
     }
@@ -1392,6 +1424,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::SetIdentity { .. }
         | ir::AlterTableAction::DropIdentity { .. }
         | ir::AlterTableAction::EnableTrigger { .. }
+        | ir::AlterTableAction::EnableRule { .. }
         | ir::AlterTableAction::OwnerTo(_)
         | ir::AlterTableAction::SetStatistics { .. }
         | ir::AlterTableAction::SetStorage { .. }
@@ -1522,7 +1555,7 @@ pub fn bind_alter_table(
         }
         ir::AlterTableAction::AlterType { column, ty, collation, using } => {
             let slot = def.column_index(column).ok_or_else(|| not_found(column))?;
-            let (t, typmod) = resolve_type_name(b.catalog, ty)?;
+            let (t, typmod) = resolve_type_name(b.catalog, ty).map_err(|e| pseudo_type_column(column, ty, e))?;
             if def.columns[slot].identity.is_some() && !matches!(t, Type::Int2 | Type::Int4 | Type::Int8) {
                 return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "identity column type must be smallint, integer, or bigint"));
             }
@@ -1541,7 +1574,7 @@ pub fn bind_alter_table(
                     )));
                 }
             }
-            let collation = collation.as_ref().map(|c| resolve_column_collation(b.catalog, &t, c)).transpose()?.flatten();
+            let collation = collation.as_ref().map(|c| crate::collation::resolve_for_column(b.catalog, &t, c)).transpose()?.flatten();
             let old = &def.columns[slot].ty;
             if using.is_none() && matches!(crate::cast::cast_context(old, &t), None | Some(crate::cast::CoercionContext::Explicit)) {
                 return Err(SqlError::datatype_mismatch(format!("column \"{column}\" cannot be cast automatically to type {}", t.name()))
@@ -1949,12 +1982,23 @@ fn convert_column_default(b: &Binder, col: &mut ColumnDef, new: &Type) -> SqlRes
 
 /// Whether a default calls a volatile function (`contain_volatile_functions`).
 pub(crate) fn expr_is_volatile(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |_| true)
+}
+
+/// Whether it calls a volatile function other than `nextval`
+/// (`contain_volatile_functions_not_nextval`).
+pub(crate) fn expr_is_volatile_not_nextval(catalog: &Catalog, e: &ir::Expr) -> bool {
+    calls_volatile(catalog, e, |name| name != "nextval")
+}
+
+fn calls_volatile(catalog: &Catalog, e: &ir::Expr, counts: impl Fn(&str) -> bool) -> bool {
     let mut volatile = false;
     e.walk(&mut |e| {
         if let ir::Expr::Function(f) = e {
             let name = f.name.base();
-            volatile |= crate::catalog_views::builtin_function_volatile(name)
-                || catalog.functions().any(|def| def.name == name && def.volatility == 'v');
+            volatile |= counts(name)
+                && (crate::catalog_views::builtin_function_volatile(name)
+                    || catalog.functions().any(|def| def.name == name && def.volatility == 'v'));
         }
     });
     volatile
@@ -1969,6 +2013,19 @@ fn is_constant_expr(e: &ir::Expr) -> bool {
         ir::Expr::Array(items) => items.iter().all(is_constant_expr),
         _ => false,
     }
+}
+
+/// The error for column `column` of a type pgmem does not find: `CheckAttributeType`'s when the
+/// name is a trigger pseudo-type.
+fn pseudo_type_column(column: &str, ty: &ir::TypeName, e: SqlError) -> SqlError {
+    if e.code != code::UNDEFINED_OBJECT
+        || ty.schema.is_some()
+        || ty.array_dims != 0
+        || !matches!(ty.name.as_str(), "trigger" | "event_trigger")
+    {
+        return e;
+    }
+    SqlError::new(code::INVALID_TABLE_DEFINITION, format!("column \"{column}\" has pseudo-type {}", ty.name))
 }
 
 /// The collations pgmem knows (Postgres' builtin ones): name and OID.
@@ -1995,46 +2052,42 @@ pub(crate) fn collatable(ty: &Type) -> bool {
     elem.is_string() || elem == Type::CiText || elem == Type::Name
 }
 
-/// `pg_collation.oid` of a collation name; None is the default collation.
-pub fn collation_oid(name: Option<&str>) -> u32 {
-    let name = name.unwrap_or("default");
-    COLLATIONS.iter().find(|(n, _)| *n == name).map_or(DEFAULT_COLLATION, |(_, oid)| *oid)
-}
-
-/// The collation a column or attribute declares, as [`super::ScopeCol::collation`] holds it.
-pub(crate) fn own_collation(name: Option<&str>) -> Option<u32> {
-    name.map(|n| collation_oid(Some(n)))
-}
-
 /// A column's effective collation OID: its own `COLLATE`, else its type's (a domain's
 /// `typcollation`, 100 for plain strings, 0 when the type has none).
-pub fn column_collation_oid(ty: &Type, own: Option<&str>) -> u32 {
-    match own {
-        Some(name) => collation_oid(Some(name)),
-        None => crate::catalog_views::type_storage(ty).4,
-    }
+pub fn column_collation_oid(ty: &Type, own: Option<u32>) -> u32 {
+    own.unwrap_or_else(|| crate::catalog_views::type_storage(ty).4)
 }
 
 /// The collation an index key sorts with when it has no `COLLATE` of its own
-/// (`exprCollation`): that of the column it is, or of the first column with a collation that an
-/// expression reads; 0 for a type without collations.
-fn key_collation(table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
+/// (`exprCollation`): one a `COLLATE` inside the expression gives, else that of the column it is,
+/// or of the first column with a collation that an expression reads; 0 for a type without
+/// collations.
+pub(crate) fn key_collation(cat: &Catalog, table: &TableDef, ty: &Type, key: &ir::Expr) -> u32 {
     if !collatable(ty) {
         return 0;
+    }
+    let mut explicit = None;
+    key.walk(&mut |e| {
+        if let ir::Expr::Collate { collation, .. } = e {
+            explicit = explicit.or_else(|| crate::collation::find(cat, collation).ok().flatten());
+        }
+    });
+    if let Some(oid) = explicit {
+        return oid;
     }
     let column = key.referenced_columns().into_iter().find_map(|n| {
         table.column_index(&n).and_then(|i| {
             let col = &table.columns[i];
-            let oid = column_collation_oid(&col.ty, col.collation.as_deref());
+            let oid = column_collation_oid(&col.ty, col.collation);
             (oid != 0).then_some(oid)
         })
     });
-    column.unwrap_or(DEFAULT_COLLATION)
+    column.unwrap_or(crate::collation::DEFAULT_COLLATION)
 }
 
 /// The key and collation of `expr COLLATE name` (the outermost `COLLATE` wins); `expr` itself
 /// when there is none.
-fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
+fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&ir::ObjectName>) {
     match expr {
         ir::Expr::Collate { expr: inner, collation } => {
             let (inner, _) = split_collate(inner);
@@ -2042,12 +2095,6 @@ fn split_collate(expr: &ir::Expr) -> (&ir::Expr, Option<&str>) {
         }
         e => (e, None),
     }
-}
-
-/// The name `information_schema` shows for a collation OID: None for no collation and for the
-/// database default.
-pub fn collation_name(oid: u32) -> Option<&'static str> {
-    COLLATIONS.iter().find(|(_, o)| *o == oid && *o != DEFAULT_COLLATION).map(|(n, _)| *n)
 }
 
 /// After a column's type or collation changed, its indexes are rebuilt by the type change:
@@ -2063,7 +2110,7 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
             for (k, &c) in idx.columns.iter().enumerate() {
                 if c == slot {
                     let col = &def.columns[slot];
-                    updates.push((i, k, column_collation_oid(&col.ty, col.collation.as_deref()), col.ty.clone()));
+                    updates.push((i, k, column_collation_oid(&col.ty, col.collation), col.ty.clone()));
                 }
             }
             continue;
@@ -2082,66 +2129,26 @@ fn update_index_collations(b: &Binder, def: &mut TableDef, slot: usize) -> SqlRe
                 });
                 let b2 = Binder::new(catalog, &[]);
                 let level = Level::new(physical_scope(def, &def.name));
-                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::Other))?;
+                let (_, ty) = b2.bind_expr(key, &Ctx::new(&level).with_clause(Clause::IndexKey))?;
                 ty
             };
-            let inherent = key_collation(def, &key_ty, key);
+            let inherent = key_collation(b.catalog, def, &key_ty, key);
             updates.push((i, k, inherent, key_ty));
         }
     }
     for (i, k, inherent, key_ty) in updates {
         let Some(options) = def.indexes[i].key_options.get_mut(k) else { continue };
         if inherent == 0 {
-            if options.shown_collation.is_some() {
+            if options.shown_collation {
                 return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", key_ty.name())));
             }
             options.collation = 0;
-            options.shown_collation = None;
-        } else if options.shown_collation.is_some() && options.collation == inherent {
-            options.shown_collation = None;
-        } else if options.shown_collation.is_none() {
+            options.shown_collation = false;
+        } else if options.shown_collation && options.collation == inherent {
+            options.shown_collation = false;
+        } else if !options.shown_collation {
             options.collation = inherent;
         }
     }
     Ok(())
-}
-
-/// Validates `COLLATE schema.name` on a column of type `ty`: None for a plain type's default
-/// collation, Some("default") when an explicit DEFAULT overrides a domain's other collation.
-pub fn resolve_column_collation(cat: &Catalog, ty: &Type, name: &ir::ObjectName) -> SqlResult<Option<String>> {
-    let base = name.base();
-    if let Some(schema) = name.schema() {
-        if !cat.schema_exists(schema) {
-            return Err(pgmem_catalog::undefined_schema(schema));
-        }
-        if schema != "pg_catalog" {
-            return Err(SqlError::new(
-                code::UNDEFINED_OBJECT,
-                format!("collation \"{schema}.{base}\" for encoding \"UTF8\" does not exist"),
-            ));
-        }
-    }
-    check_collation(ty, name.schema(), base)
-}
-
-fn check_collation(ty: &Type, schema: Option<&str>, collation: &str) -> SqlResult<Option<String>> {
-    let shown = match schema {
-        Some(schema) => format!("{schema}.{collation}"),
-        None => collation.to_owned(),
-    };
-    if !COLLATIONS.iter().any(|(n, _)| *n == collation) {
-        return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("collation \"{shown}\" for encoding \"UTF8\" does not exist")));
-    }
-    if !collatable(ty) {
-        return Err(SqlError::datatype_mismatch(format!("collations are not supported by type {}", ty.name())));
-    }
-    if collation == "default" && column_collation_oid(ty, None) != DEFAULT_COLLATION {
-        return Ok(Some("default".to_owned()));
-    }
-    Ok((collation != "default").then(|| collation.to_owned()))
-}
-
-/// Validates an unqualified `COLLATE name` on a column of type `ty`.
-pub fn column_collation(ty: &Type, collation: &str) -> SqlResult<Option<String>> {
-    check_collation(ty, None, collation)
 }

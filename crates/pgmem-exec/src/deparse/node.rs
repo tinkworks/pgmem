@@ -68,6 +68,10 @@ pub(super) enum Bound {
 #[derive(Clone, Debug)]
 pub(super) struct AggCall {
     pub name: String,
+    /// The user-defined aggregate it is, if not one of PostgreSQL.
+    pub user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
+    /// The last argument is a VARIADIC array.
+    pub variadic: bool,
     pub args: Vec<Node>,
     pub star: bool,
     pub distinct: bool,
@@ -190,7 +194,14 @@ pub(super) enum Node {
     },
     Collate {
         arg: Box<Node>,
-        collation: String,
+        collation: ir::ObjectName,
+    },
+    /// `(arg).name` (`FieldSelect`).
+    Field {
+        arg: Box<Node>,
+        name: String,
+        ty: Type,
+        typmod: i32,
     },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
@@ -216,6 +227,7 @@ impl Node {
             | Node::SubLink { ty, .. }
             | Node::SqlValue { ty, .. }
             | Node::Subscript { ty, .. }
+            | Node::Field { ty, .. }
             | Node::Raw { ty, .. } => ty.clone(),
             Node::Agg(a) => a.ty.clone(),
             Node::Collate { arg, .. } => arg.ty(),
@@ -232,7 +244,7 @@ impl Node {
 
     pub fn typmod(&self) -> i32 {
         match self {
-            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } => *typmod,
+            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
             _ => -1,
         }
     }
@@ -251,7 +263,8 @@ impl Node {
             | Node::Not(arg)
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
-            | Node::Collate { arg, .. } => arg.has_vars(),
+            | Node::Collate { arg, .. }
+            | Node::Field { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
             | Node::Or(args)
@@ -371,6 +384,11 @@ pub(super) struct Analyzer<'a> {
     pub function_items: std::cell::OnceCell<crate::bind::FunctionItems>,
     /// The types of the parameters, where they are known (a statement EXPLAIN shows).
     pub param_types: Vec<Type>,
+    /// The SQL function whose body is printed: its parameters by name.
+    pub arguments: Option<std::rc::Rc<crate::bind::BodyArguments>>,
+    /// The number of levels at which a select list keeps its untyped constants: that of the query of
+    /// an INSERT, which converts them.
+    pub keep_unknown: Option<usize>,
 }
 
 impl Analyzer<'_> {
@@ -526,6 +544,10 @@ impl Analyzer<'_> {
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
                 Node::Func { name: "timezone".into(), user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
+            ir::Expr::FieldAccess { expr, field } => {
+                let arg = self.expr(expr);
+                field_of(arg, field)
+            }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
             _ => Node::Raw { text: String::new(), ty: Type::Unknown },
@@ -567,6 +589,13 @@ impl Analyzer<'_> {
                 _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
             };
         }
+        if let Some((i, field)) = self.arguments.as_ref().and_then(|a| a.find(parts)) {
+            let param = Node::Param { n: i + 1, ty: self.param_types.get(i).cloned().unwrap_or(Type::Unknown) };
+            return match field {
+                Some(field) => field_of(param, field),
+                None => param,
+            };
+        }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
     }
 
@@ -577,6 +606,7 @@ impl Analyzer<'_> {
             ir::UnaryOp::BitNot => "~",
             ir::UnaryOp::SquareRoot => "|/",
             ir::UnaryOp::CubeRoot => "||/",
+            ir::UnaryOp::QueryNot => "!!",
             ir::UnaryOp::Abs => "@",
         };
         // The grammar folds a minus sign into a numeric literal (`doNegate`).
@@ -678,6 +708,17 @@ impl Analyzer<'_> {
     fn sublink_test(&mut self, left: &ir::Expr, op: &str, query: &ir::Query, kind: SubLinkKind) -> Node {
         let l = self.expr(left);
         let q = self.subquery(query);
+        // `(a, b) IN (...)` compares column by column.
+        if let Node::Row(items) = l {
+            let column = |i: usize| q.columns.get(i).map_or(Type::Unknown, |c| c.ty.clone());
+            let compared = |(i, n): (usize, Node)| {
+                let (lt, _, _) = pg::resolve_binary(op, &n.ty(), &column(i));
+                implicit(n, &lt)
+            };
+            let test = Node::Row(items.into_iter().enumerate().map(compared).collect());
+            let op = if op == "!=" { "<>" } else { op }.to_owned();
+            return Node::SubLink { kind, test: Some(Box::new(test)), op, query: Box::new(q), ty: Type::Bool };
+        }
         let ct = q.columns.first().map_or(Type::Unknown, |c| c.ty.clone());
         let (lt, _, _) = pg::resolve_binary(op, &l.ty(), &ct);
         let op = if op == "!=" { "<>" } else { op };
@@ -735,6 +776,9 @@ impl Analyzer<'_> {
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {
         let name = f.name.base().to_owned();
         if let Some(n) = self.sql_value(&name, &f.args) {
+            return n;
+        }
+        if let Some(n) = self.user_aggregate(&name, f) {
             return n;
         }
         let builtin_schema = matches!(f.name.0.as_slice(), [_]) || f.name.0.first().is_some_and(|s| s == "pg_catalog");
@@ -803,9 +847,27 @@ impl Analyzer<'_> {
         Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
     }
 
-    /// The user function a call resolves to; a builtin of that name and signature comes first.
+    /// The user function a call resolves to; a builtin of that name and signature comes first,
+    /// except where Postgres prefers the user's.
     fn user_call(&self, f: &ir::FunctionCall, types: &[Type]) -> Option<crate::functions::UserCall> {
         let name = f.name.base();
+        let candidates = self.candidates(f);
+        // Only user functions live in the schemas other than these.
+        let other_schema = matches!(f.name.0.as_slice(), [.., s, _] if s != "pg_catalog" && s != "information_schema");
+        if candidates.is_empty()
+            || !other_schema
+                && !crate::functions::precedes_text_search(name, &candidates, types, f.variadic)
+                && (pg::known_function(name, types).is_some()
+                    || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_)))
+                    || crate::funcs::tsearch::resolve_srf(name, types).is_some())
+        {
+            return None;
+        }
+        crate::functions::resolve(name, &candidates, types, false, f.variadic).ok().flatten()
+    }
+
+    /// The user functions with the name `f` calls.
+    fn candidates(&self, f: &ir::FunctionCall) -> Vec<std::sync::Arc<pgmem_catalog::FunctionDef>> {
         let mut candidates = self.catalog.find_functions(&f.name);
         if let Some(path) = &self.function_path
             && f.name.0.len() == 1
@@ -815,15 +877,7 @@ impl Analyzer<'_> {
                 candidates = stored;
             }
         }
-        // Only user functions live in the schemas other than these.
-        let other_schema = matches!(f.name.0.as_slice(), [.., s, _] if s != "pg_catalog" && s != "information_schema");
-        if candidates.is_empty()
-            || !other_schema
-                && (pg::known_function(name, types).is_some() || matches!(crate::funcs::resolve_function(name, types), Ok(Some(_))))
-        {
-            return None;
-        }
-        crate::functions::resolve(name, &candidates, types, false, f.variadic).ok().flatten()
+        candidates
     }
 
     fn aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Node {
@@ -831,6 +885,34 @@ impl Analyzer<'_> {
         let types: Vec<Type> = args.iter().map(Node::ty).collect();
         let (targets, ty) = pg::window_function(name, &types).unwrap_or_else(|| pg::aggregate(name, &types));
         let args = args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
+        let ty = if name == "count" { Type::Int8 } else { ty };
+        self.agg_call(name, None, args, false, ty, f)
+    }
+
+    /// A call of a user-defined aggregate, if `f` is one.
+    fn user_aggregate(&mut self, name: &str, f: &ir::FunctionCall) -> Option<Node> {
+        let candidates = self.candidates(f);
+        if candidates.iter().all(|c| c.aggregate.is_none()) {
+            return None;
+        }
+        let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
+        let types: Vec<Type> = args.iter().map(Node::ty).collect();
+        let call = crate::aggregates::call::resolve(&f.name, &candidates, &types, f.variadic).ok().flatten()?;
+        match user_function(name, args, &call, f.variadic) {
+            Node::Func { user, args, ty, variadic, .. } => Some(self.agg_call(name, user, args, variadic, ty, f)),
+            _ => None,
+        }
+    }
+
+    fn agg_call(
+        &mut self,
+        name: &str,
+        user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
+        args: Vec<Node>,
+        variadic: bool,
+        ty: Type,
+        f: &ir::FunctionCall,
+    ) -> Node {
         let order_by = f.order_by.iter().map(|o| self.sort(o)).collect();
         let within_group = f.within_group.iter().map(|o| self.sort(o)).collect();
         let filter = f.filter.as_ref().map(|fl| self.boolean(fl));
@@ -840,9 +922,10 @@ impl Analyzer<'_> {
                 _ => Ok(self.window_spec(spec)),
             }
         });
-        let ty = if name == "count" { Type::Int8 } else { ty };
         Node::Agg(Box::new(AggCall {
             name: name.to_owned(),
+            user,
+            variadic,
             args,
             star: f.star,
             distinct: f.distinct,
@@ -880,6 +963,16 @@ impl Analyzer<'_> {
     }
 }
 
+/// `(arg).field`.
+fn field_of(arg: Node, field: &str) -> Node {
+    let fields = match arg.ty().base() {
+        Type::Composite(oid) => crate::usertypes::composite_fields(oid),
+        _ => Vec::new(),
+    };
+    let (ty, typmod) = fields.into_iter().find(|f| f.name == field).map_or((Type::Unknown, -1), |f| (f.ty, f.typmod));
+    Node::Field { arg: Box::new(arg), name: field.to_owned(), ty, typmod }
+}
+
 /// A call of a user function: its arguments converted to the parameters' types, the ones a
 /// VARIADIC parameter collects as `VARIADIC ARRAY[...]`.
 fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall, variadic: bool) -> Node {
@@ -900,6 +993,9 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
     if let Some(sig) = pg::known_function(name, types) {
         return sig;
+    }
+    if let Some((_, targets, _)) = crate::funcs::tsearch::resolve_srf(name, types) {
+        return (targets, Type::Record);
     }
     if let Ok(Some(r)) = crate::funcs::resolve_function(name, types)
         && r.args.len() == types.len()

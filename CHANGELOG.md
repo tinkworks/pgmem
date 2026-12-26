@@ -8,7 +8,30 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
-- `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist; like the others, they do not change how text compares.
+- `CREATE [OR REPLACE] RULE`, `ALTER RULE ... RENAME TO`, `DROP RULE`, `COMMENT ON RULE` and `ALTER TABLE ... {ENABLE [REPLICA | ALWAYS] | DISABLE} RULE` (#159), with PostgreSQL's checks of conditions, actions and `RETURNING` lists.
+  - `pg_rewrite`, the new `pg_rules` and `pg_get_ruledef` (also for the `_RETURN` rule of a view), `pg_class.relhasrules` and psql's `\d` show them. Definitions follow renamed tables, columns, functions, types, enum labels, sequences and schemas.
+  - `pg_depend` lists what a rule uses. Dropping a relation, column, type, function, sequence, collation or schema it uses is refused, and takes the rule along with `CASCADE`; so is changing the type of a column it uses.
+  - Rules are stored, not applied: only `DO NOTHING` and an unconditional `DO INSTEAD NOTHING` take effect. An `INSERT`, `UPDATE` or `DELETE` that would fire any other enabled rule fails with `0A000`.
+- `CREATE [OR REPLACE] AGGREGATE` in both syntaxes, with every option but `serialfunc` / `deserialfunc`, `ALTER AGGREGATE` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`), `DROP AGGREGATE`, `COMMENT ON AGGREGATE` and `ALTER EXTENSION ... ADD | DROP AGGREGATE` (part of #159).
+  - Calls run, with `DISTINCT`, `ORDER BY`, `FILTER` and `OVER`, in grouped queries and views. Transition and final functions are SQL or PL/pgSQL functions, or PostgreSQL's: those behind an operator (`int4pl`, `numeric_add`, `textcat`), `..larger` / `..smaller`, `array_append`, `jsonb_concat`, `int8inc`, `float8_accum` and others.
+  - `pg_aggregate`, also with PostgreSQL's own 161 aggregates; `pg_proc`, `pg_depend`, `pg_get_viewdef`, `pg_get_function_arguments` and psql's `\da` show user aggregates.
+  - Dropping an aggregate or a function it calls lists what depends on it, views included, and takes it along with `CASCADE`.
+  - Not supported (`0A000`): polymorphic arguments (`anyelement`), the state type `internal`, and calls of ordered-set aggregates, which are only stored.
+- `COLLATE` changes how text compares and sorts (#298): with `unicode`, an ICU locale (`"de-x-icu"`) or a libc one (`"en_US"`), `a, A, b, B` is the order of `ORDER BY`, `<` and `BETWEEN`, `ANY` / `ALL`, `min` / `max`, `greatest` / `least`, `array_sort`, ordered and ordered-set aggregates, user-defined aggregates over PostgreSQL's functions (`text_larger`), window functions and range partition bounds. The collation comes from the clause, the column or the domain. Without one, text still compares bytewise, as in a `C.UTF-8` database. ICU collations sort as in PostgreSQL; libc ones may place strings with several punctuation characters differently.
+- `pg_collation` lists the 873 collations `initdb` imports in the `postgres:18` image (#298): ICU's locales (`"de-x-icu"`), `en_US`, `en_US.utf8` and `C.utf8`. Columns, domains, composite and range types, index and partition keys, `CREATE COLLATION ... FROM` and `regcollation` take them; `CREATE TABLE t (s text COLLATE "en_US")` failed with `42704`. They cannot be altered or dropped (`0A000`).
+- `CREATE COLLATION` (libc, ICU and builtin providers, `deterministic`, `rules`, `version`, `IF NOT EXISTS`, `FROM existing`), `ALTER COLLATION` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`, `REFRESH VERSION`), `DROP COLLATION` and `COMMENT ON COLLATION` (part of #159).
+  - Columns, composite type attributes, domains, range types, index keys and `COLLATE` in expressions take them. `pg_collation`, `information_schema`, `pg_get_indexdef`, `pg_get_viewdef` and the other `pg_get_*` functions show them, also after a rename.
+  - `DROP COLLATION` and `DROP SCHEMA` refuse while something uses the collation and list the users as PostgreSQL does; `CASCADE` drops them.
+  - The catalog only: text compares bytewise under these collations, also under a nondeterministic one or a copy of a linguistic one.
+  - New `pg_collation_is_visible`, `pg_collation_actual_version`, `getdatabaseencoding` and `pg_char_to_encoding`, so psql's `\dO` works. `pg_collation` lists `unicode` and the versions of the builtin collations.
+- `CREATE EVENT TRIGGER`, `ALTER EVENT TRIGGER`, `DROP EVENT TRIGGER` and `COMMENT ON EVENT TRIGGER`, functions that return `event_trigger`, and `pg_event_trigger` (part of #159). They are stored, shown by psql's `\dy` and tracked as dependents of their function, but never fire.
+- `pg_depend`, `pg_describe_object` and `pg_identify_object` cover collations, event triggers and extended statistics objects.
+- Full-text search (#160): the types `tsvector` and `tsquery` with their array types, in text and binary format, usable in columns, `GIN` and `GiST` indexes, generated columns, constraints and views.
+  - `to_tsvector` (also of `json` and `jsonb`), `json_to_tsvector`, `jsonb_to_tsvector`, `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`, with PostgreSQL 18's parser and its 30 built-in configurations: `simple`, and stemmers for 29 languages with their stop words.
+  - The operators `@@`, `||`, `&&`, `!!`, `<->`, `@>` and `<@`, and `setweight`, `strip`, `length`, `numnode`, `querytree`, `ts_rank`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_lexize`, `ts_parse`, `ts_token_type`, `tsquery_phrase`, `tsvector_to_array`, `array_to_tsvector`, `unnest(tsvector)` and `get_current_ts_config`.
+  - `default_text_search_config` is `pg_catalog.english`, as `initdb` sets it for an English locale (it was `pg_catalog.simple`), and must name a configuration.
+  - Not there yet: `ts_headline`, `ts_rewrite`, `ts_stat`, `ts_debug`, `tsvector_update_trigger`, the `pg_ts_*` catalogs and `CREATE TEXT SEARCH ...`.
+- `COLLATION FOR (expr)` and `pg_collation_for` (#298), with PostgreSQL's rules for the collation of an expression: a column's or domain's `COLLATE`, an explicit `COLLATE`, the non-default one of several, NULL when they conflict. Views print it as written. The collations `unicode` and `pg_unicode_fast` exist.
 - The types `regoper`, `regoperator`, `regcollation`, `regconfig` and `regdictionary` with their array types, and `to_regoper`, `to_regoperator` and `to_regcollation` (#282). They name PostgreSQL 18's built-in operators, collations and text search objects.
 - Column storage attributes outside `ALTER TABLE ... ALTER COLUMN` (#195):
   - `ALTER INDEX ... ALTER COLUMN {number | name} SET STATISTICS` sets the target of an expression column (`pg_attribute.attstattarget`), also on the partitions of a partitioned index, with PostgreSQL's errors for the other columns.
@@ -20,9 +43,69 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Still a single `Result` node: `ANALYZE`, `VERBOSE`, joins, sorting, limits, aggregates, subqueries, a condition on an indexed column (PostgreSQL chooses the scan by cost), most functions in conditions, and a condition on a partition key that is an expression or not an integer, `numeric`, `text`, `varchar`, `date`, `timestamp` or `timestamptz`, or that compares a `timestamptz` key with `now()`, a `date` or a `timestamp` (PostgreSQL removes those partitions when the plan starts). Costs are placeholders.
   - `Disabled: true` is shown under `SET enable_seqscan = off`.
 - Partition pruning works with `timestamp` and `timestamptz` keys (#142), for relation locks, `UPDATE` and `DELETE` and `EXPLAIN`: `WHERE at >= '2024-02-01' AND at < '2024-03-01'` keeps one monthly partition, reading the constants in the session's time zone.
+- SQL-standard function bodies, `RETURN expr` and `BEGIN ATOMIC ... END`, are kept as in PostgreSQL (#387): `pg_proc.prosrc` is empty, `prosqlbody` is set, and `pg_get_function_sqlbody` and `pg_get_functiondef` print the body, `INSERT`, `UPDATE`, `DELETE` and `MERGE` included.
+  - They are analyzed when the function is created, so an unknown table, column or function is an error there, and their names keep standing for the same objects when `search_path` changes or `SET SCHEMA` moves a table, view, sequence or function. Parameters can be written `function.parameter`, and a column of the same name comes first.
+  - Not there yet: the body does not follow a renamed table or column, and dropping what it uses is not refused.
 
 ### Fixed
 
+- `$n` in the `ON CONFLICT` or `RETURNING` of an `INSERT` into a partitioned table is the statement's parameter. It was the nth value of the rows stored in the partition (#387).
+- Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
+- Concurrent DDL commits where PostgreSQL commits it (#404). A READ COMMITTED transaction that ran DDL now sees what other sessions committed since, in every statement, and its COMMIT no longer fails with `40001` because others changed, dropped, granted or attached anything unrelated: rows written to one table while another gets an index or constraint, two `CREATE INDEX` on one table, drops, role members, default privileges, objects that only share a name.
+  - Two open transactions that create a type, function, index, schema, role, extension or implicit sequence of one name: the second waits, then fails with `23505` as in PostgreSQL. It failed at COMMIT with `40001`.
+  - Two that change one function, or the grants on one object: the second waits, then fails with `XX000` (`tuple concurrently updated`).
+  - REPEATABLE READ and SERIALIZABLE transactions commit their DDL too when others committed DDL on other objects. It failed with `40001` unless they had only added self-contained tables and sequences. It still does when both are about one object, when one changed a type that the other uses, also through a column or another type, or when one creates an object that default privileges the other took away apply to.
+  - `DROP TYPE`, `DROP DOMAIN` and `DROP COLLATION ... CASCADE` wait for transactions that write rows of a type or table that loses an attribute or column. One of the two failed with `40001`.
+  - An `UPDATE` or `DELETE` at REPEATABLE READ or SERIALIZABLE of rows that `ALTER TABLE ... TYPE` rewrote after the snapshot fails with `40001`. It silently undid the rewrite.
+  - `DROP TABLE IF EXISTS`, `REVOKE ... ON ALL TABLES`, `DROP OWNED` and `REASSIGN OWNED` no longer miss objects committed after the transaction's first DDL.
+  - `CREATE TABLE` with a foreign key, `INHERITS`, `PARTITION OF` or `LIKE`, `CREATE STATISTICS` and the policy statements take PostgreSQL's locks on the tables they name.
+  - A new or attached partition waits for rows on their way to the default partition or to a partition of the attached table, and a constraint added to a domain for rows of the tables that use it. Both committed next to rows that break them.
+  - `ALTER TABLE` on a partitioned table or an inheritance parent locks the children it changes, `CREATE INDEX` on a partitioned table its partitions, and a new foreign key the partitions of the table it refers to, as in PostgreSQL (#414). A constraint or unique index added through the parent was committed next to a child's row that breaks it.
+  - `CREATE TRIGGER`, `DROP TRIGGER` and `ALTER TABLE ... {ENABLE | DISABLE} TRIGGER` of a row trigger on a partitioned table lock its partitions, and `ALTER TRIGGER ... RENAME` those of any trigger, as in PostgreSQL (#414). They did not wait for a transaction writing to a partition by its name. `DROP TRIGGER IF EXISTS` of a trigger that does not exist no longer waits for readers and writers of the table.
+  - A foreign key's `CASCADE`, `SET NULL` or `SET DEFAULT` locks the referencing table, `TRUNCATE ... CASCADE` the tables it empties, and a new or attached partition the tables its parent's foreign keys refer to, as in PostgreSQL. A constraint was committed next to a row that breaks it.
+  - `ALTER TYPE ... ADD | DROP ATTRIBUTE`, and a column added to or dropped from a table or view whose row type is stored elsewhere, wait for transactions that write to the tables with such values. A row written meanwhile was lost or read wrong. PostgreSQL does not wait there.
+  - `CREATE RULE` locks the tables its condition and actions use, as in PostgreSQL. It was committed next to a change that dropped or renamed a column the rule names.
+  - Still `40001`: REPEATABLE READ and SERIALIZABLE transactions with DDL when others did more than add unrelated tables and sequences, and an object that uses something dropped, renamed or redefined meanwhile.
+- A query, `UPDATE` or `DELETE` on a table partitioned by a `uuid` or by an expression (`PARTITION BY LIST (lower(name))` with `WHERE lower(name) = 'a'`) locks only the partitions its WHERE clause leaves open, as in PostgreSQL (#414). It waited for `TRUNCATE` or other DDL on every partition.
+- A query, `UPDATE` or `DELETE` waits for DDL on fewer partitions it cannot reach, as in PostgreSQL (#414):
+  - Partition keys of type `boolean` (`WHERE active`, `IS NOT TRUE`), `double precision` and `character(n)`, and text keys with a `COLLATE`.
+  - Immutable built-in functions and operators of constants and parameters: `k = lower($1)`, `k = 7 / 2`, `day = date '2024-12-31' + 1`. A user's function still locks every partition.
+  - A key expression written with a cast that does nothing: `lower(name::text)`.
+  - An error in such a constant (`1 / 0`) is raised even when no row is read.
+  - Partition keys of type `real`.
+  - A constant carried through an equality with an expression: `a JOIN b ON lower(a.name) = b.name WHERE b.name = 'x'` prunes both tables, also below outer joins.
+  - An outer join that changes nothing (`SELECT p.* FROM p LEFT JOIN u ON u.id = p.id`, with a unique index on `u.id`): no partition of `u` is locked. A query with a subquery outside FROM, a user's function and joins to a subquery still lock more than in PostgreSQL.
+- `real` with integers or numerics in one `IN` list, `ARRAY[...]`, `CASE`, `COALESCE`, `GREATEST`, `VALUES`, `UNION` or `JOIN ... USING` gives `real`, as in PostgreSQL. It gave `double precision`, so `r IN (0.1, 7)` did not find a `real` `0.1`.
+- `CREATE TABLE ... PARTITION OF ... FOR VALUES IN ('a  ')` is refused with `42P17` when another partition of the `character(n)` key has `'a'`.
+- `character(n)` partition keys ignore trailing spaces. With `PARTITION BY LIST (k)` and a partition `FOR VALUES IN ('a')`, a `character(3)` `'a'` failed with `23514` or went to the default partition.
+- An `UPDATE` or `DELETE` on a partitioned table no longer misses rows when a `character` parameter with trailing spaces is cast or compared with a constant (`WHERE k = $1::text`, `$1 = 'a'`): the partition of those rows was left out.
+- Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
+  - At READ COMMITTED, one that waited for a lock or a row runs again by itself and sees what was committed meanwhile. The calling statement no longer fails with `40001` because it, or the function, had already written something.
+  - An exception block that fails gives up the locks its statements took.
+  - A test that uses two sessions from one thread now blocks where PostgreSQL would: set `lock_timeout` to find such a wait.
+- `ALTER DOMAIN ... ADD CHECK`, `SET NOT NULL` and `VALIDATE CONSTRAINT` check the columns of domains over the altered one too. Rows that broke the new constraint were accepted (#404).
+- `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
+- `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
+- `SELECT DISTINCT a ... ORDER BY a COLLATE "x"` fails with `42P10`, as in PostgreSQL, unless the select list has the same `COLLATE` (#298).
+- Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
+  - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.
+  - `EXISTS` and `LIMIT` stop at the last row they need, so volatile functions no longer run for the rows after it, errors in those rows are not raised, and `FOR UPDATE` in an `EXISTS` locks one row.
+  - A whole-row reference that is not grouped is reported as `"t.*"`, also when every column is grouped. `count(t.*)`, and any other use of a table's row, is NULL where an outer join has no row for the table; it was a row of NULLs, so `count(t.*)` counted it.
+  - `GROUPING()` belongs to the query its arguments reference. Outside a grouped query it fails with `42803`; it returned 0.
+  - Aggregate, window and set-returning functions in `UPDATE ... SET`, `ON CONFLICT DO UPDATE`, `MERGE ... WHEN`, `LIMIT`, `OFFSET` and index definitions are refused with PostgreSQL's message, which names the clause.
+  - More `42803` and `42P10` errors carry a position: whole rows, `*`, `GROUPING()` arguments, `DISTINCT` and `DISTINCT ON`.
+  - `SELECT DISTINCT ON (a, a) ... ORDER BY a, b` is accepted.
+  - Equal select-list expressions that are different `GROUP BY` keys each read their own: `SELECT v, v ... GROUP BY GROUPING SETS ((1), (2))` gave both the first key's value. An expression that reads no column of the query is not NULL in the grouping sets without the equal key.
+- `COLLATE "xx-x-icu"`, a locale ICU does not have, fails with `42704` in an expression too (#298).
+- `must be owner of collation`, `function`, `aggregate` and `statistics object` errors print a mixed-case name without quotes, as PostgreSQL does.
+- `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
+- `CREATE TABLE (LIKE ...)` copies the columns' collations.
+- `pg_partitioned_table.partcollation` holds the key's collation, and `pg_get_partkeydef` prints a key's `COLLATE` as PostgreSQL does. `pg_depend` lists what a trigger's `WHEN` condition and a partition key expression use.
+- `pg_get_viewdef(view, true)` and psql's `\d` print `COLLATE` without the parentheses PostgreSQL leaves out in pretty mode.
+- A foreign key between columns of different collations, one of them nondeterministic, fails with 42P21.
+- `CREATE TABLE t (a trigger)` fails with 42P16 `column "a" has pseudo-type trigger` instead of 42704.
+- An index expression, index predicate or generated column that casts text to a `reg*` type (`lang::regconfig`, `name::regclass`) is refused with `42P17`, as in PostgreSQL: the cast looks the name up when it runs.
+- A schema-qualified call in `FROM` of a user function named like a set-returning builtin (`util.generate_series(...)`) runs the user's function, and fails with `42883` when the schema has none. It ran the builtin.
 - Partition pruning no longer folds casts that depend on settings (`text::date`, `date::text`), so such a condition locks every partition, as in PostgreSQL (#142).
 - Partition pruning takes a typed literal (`k = date '2024-01-05'`) for the constant it is; it locked and showed every partition. `k <> ALL ('{NULL}')` and `NOT IN` with a NULL lock every partition of a range or hash level, as in PostgreSQL (#142).
 - Type modifiers and defaults (#298):
@@ -179,6 +262,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A column of a partition key cannot be dropped, nor a column of `ONLY` a partitioned table that has partitions (42P16).
 - Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing. Added to a partitioned table, a key takes the matching key that a partition already has.
 - A foreign key keeps the unique index it was created with (`pg_constraint.conindid`), and only that index is protected from being dropped (#271). It moved to another index when a key was added or dropped. A deferrable key cannot be referenced (55000).
+- `pg_get_viewdef` prints a field of a composite value (`(c).x`), `FETCH FIRST ... WITH TIES` and `FOR UPDATE` / `FOR SHARE`; it left them out.
 
 ## [0.2.3] - 2026-12-21
 

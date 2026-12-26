@@ -53,6 +53,7 @@ pub struct MergePlan {
 }
 
 pub fn bind_merge(b: &Binder, m: &ir::Merge, outer: &Ctx) -> SqlResult<MergePlan> {
+    let _marks = b.marking_rows(true);
     match b.catalog.find_relation(&m.table)? {
         Some(Relation::View(v)) => {
             let vt = merge_view::resolve(b, m, v)?;
@@ -105,7 +106,7 @@ fn bind_actions(b: &Binder, m: &ir::Merge, table: &Arc<TableDef>, view: Option<&
     let on = b.bind_predicate(&m.on, "JOIN/ON", &ctx.with_clause(Clause::JoinOn))?;
     let mut clauses = Vec::with_capacity(m.clauses.len());
     for c in &m.clauses {
-        let condition = c.condition.as_ref().map(|e| b.bind_predicate(e, "WHEN", &ctx.with_clause(Clause::Where))).transpose()?;
+        let condition = c.condition.as_ref().map(|e| b.bind_predicate(e, "WHEN", &ctx.with_clause(Clause::MergeWhen))).transpose()?;
         let action = match &c.action {
             ir::MergeAction::Delete => MergeActionPlan::Delete,
             ir::MergeAction::DoNothing => MergeActionPlan::DoNothing,

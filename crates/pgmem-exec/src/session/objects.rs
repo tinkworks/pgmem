@@ -154,7 +154,8 @@ impl Session {
             catalog: shared.as_ref().map(Arc::downgrade).unwrap_or_default(),
             search_path: self.settings.get("search_path").cloned(),
         };
-        (shared.unwrap_or_else(|| self.catalog_snapshot()), checked)
+        let own = || self.txn.as_ref().map_or_else(|| self.catalog_snapshot(), pgmem_storage::Txn::next_own_catalog);
+        (shared.unwrap_or_else(own), checked)
     }
 
     /// `RevalidateCachedQuery` (plancache.c): a prepared query is analyzed again when the
@@ -373,7 +374,7 @@ impl Session {
         if deferred {
             // The query reads the snapshot DECLARE took, as in Postgres.
             let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
-            cursor = cursor.deferred(d.query.clone(), txn.snapshot());
+            cursor = cursor.deferred(d.query.clone(), txn.snapshot()?);
         }
         self.cursors.insert(d.name.clone(), cursor);
         Ok(tag("DECLARE CURSOR"))
@@ -832,7 +833,7 @@ impl Session {
         } else {
             // Even without ANALYZE, EXPLAIN starts an executor and takes the first snapshot.
             if let Some(txn) = self.txn.as_mut() {
-                txn.begin_statement();
+                txn.begin_statement()?;
             }
             plan = match &e.statement {
                 Statement::Execute { name, args } => {

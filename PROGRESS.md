@@ -244,7 +244,7 @@ and what comes next. Updated with every PR.
   `information_schema.element_types`, `pg_policy` / `pg_partitioned_table` (empty),
   `pg_partition_ancestors`, system views' `pg_get_viewdef` (recorded from Postgres 18), `UPDATE
   pg_settings` (Postgres' rule: `set_config`), column `COLLATE` (C, POSIX, ucs_basic,
-  pg_c_utf8, unicode, pg_unicode_fast; `COLLATION FOR`, `attcollation`, information_schema collation columns).
+  pg_c_utf8, unicode, pg_unicode_fast, the ICU locales, `en_US`; `COLLATION FOR`, `attcollation`, information_schema collation columns).
 - **Functions**: string (format with `*` widths, VARIADIC calls, unistr, to_bin/to_oct,
   string_to_table, SIMILAR substring), regex (`~`, regexp_match(es)/replace/count/instr/substr/
   split with Postgres' flags and empty-match rules), LIKE/ILIKE/SIMILAR TO, math (numeric
@@ -275,9 +275,19 @@ and what comes next. Updated with every PR.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
-  inside procedures, no event triggers, no cursors in PL/pgSQL (nor the type `refcursor`);
+  inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
   `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
   carry no CONTEXT field.
+- User-defined aggregates take no polymorphic arguments (no function does) and no `internal` state.
+  Ordered-set and hypothetical-set ones are stored but calls of them fail (0A000), and so do calls
+  of an aggregate over a builtin function that pgmem has neither as a function nor as an operator.
+  `DROP TYPE` does not see the functions and aggregates over the type.
+- Rules are stored but do not rewrite statements. `DO [ALSO | INSTEAD] NOTHING` without a condition is
+  applied; an INSERT, UPDATE or DELETE that would fire another enabled rule fails (0A000). EXPLAIN
+  and foreign key actions leave rules out. `CREATE OR REPLACE RULE "_RETURN"` on a view fails (0A000; `CREATE OR REPLACE VIEW`
+  does the same). `TABLE t` is not accepted as an action, and constants of an INSERT are checked against
+  the length of a `varchar(n)` when the rule is created. Definitions, like those of views, print a field of a
+  composite column (`(new.c).f`) as nothing and leave out `FOR UPDATE`.
 - `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
   and `log_cnt` do not run ahead.
 - `pg_get_functiondef` of a builtin function is NULL.
@@ -290,11 +300,21 @@ and what comes next. Updated with every PR.
 - Functions that build arrays from bounded ones (`||`,
   slices, element assignment) return lower bound 1. Unicode
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an
-  array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
-  database collation does; column collations are recorded and reported but do not change
-  comparison (so `COLLATE unicode` or `"en_US"` does not sort `a, A, b, B`, and conflicting
-  collations are no error), and CREATE TABLE AS does not carry them over. `pg_collation` lists
-  the collations built into PostgreSQL, not those of the machine's libc and ICU locales.
+  array known when the statement is bound.
+- Collations: text compares bytewise, which is what the corpus' `C.UTF-8` database collation does,
+  unless the expression has a linguistic collation (`unicode`, `"de-x-icu"`, `"en_US"`;
+  `pgmem-exec/src/collation/linguistic.rs`). libc names use ICU's data with glibc's treatment of
+  punctuation: strings with several punctuation characters may sort differently. Composite and
+  range values compare their text bytewise, `upper` / `lower` ignore the collation, the body
+  of a user-defined function does not get the collation of its arguments (so neither do such
+  functions as steps of an aggregate), conflicting collations are no error (the comparison is
+  bytewise), and CREATE TABLE AS and views do not carry collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
+  are recorded and reported but do not change comparison; it does not check that the machine has a
+  libc locale nor that ICU rules parse. `pg_collation` lists the libc and ICU locales initdb
+  imports in the `postgres:18` image (`pg_collation.tsv`); they cannot be altered or dropped. Other libc names
+  (`"de_DE"`) are accepted in expressions only. A few ICU locales sort
+  differently (`blo`, `haw`, `kl`, `kok`, `lkt`, `mr`, `se`, `smn`, `yi`, `az-Cyrl`, `hi-Latn`, `pa-Arab`,
+  `uz-Arab`, `uz-Cyrl`, `en-US-u-va-posix`).
 - Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
   modifiers.
 - Partitioning: triggers on a partitioned table are not cloned to its partitions, every
@@ -322,6 +342,6 @@ Hill-climb, ordered by conformance records recovered per unit of work and by wha
 clients. Each item names the corpus area it moves (see CONFORMANCE.md for per-file rates).
 
 1. Known gaps above, by what real test suites hit first: BEFORE row triggers that write,
-   select-list user SRFs, collation-aware comparison, error CONTEXT and
+   select-list user SRFs, error CONTEXT and
    position fields (psql's `LINE n:` markers).
 2. What the pgjdbc suite leaves out: `CALL` with parameters and `INOUT` results, and `refcursor`.

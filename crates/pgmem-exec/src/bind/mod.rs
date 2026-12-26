@@ -5,7 +5,7 @@
 pub(crate) mod collate;
 pub mod ddl;
 pub mod dml;
-mod expr;
+pub(crate) mod expr;
 pub(crate) mod keys;
 pub(crate) mod like;
 
@@ -21,8 +21,9 @@ mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
+pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
-pub(crate) use select::{dml_not_top_level, rename_columns, select_contains_window};
+pub(crate) use select::{dml_not_top_level, rename_columns};
 
 use crate::plan::{Expr, WinCall};
 use pgmem_catalog::{Catalog, Oid};
@@ -57,6 +58,8 @@ pub struct ScopeCol {
     /// For a virtual generated table column: its unbound generation expression, evaluated
     /// where the column is read.
     pub generated: Option<pgmem_ir::Expr>,
+    /// On the side of an outer join that may have no row: every column is NULL then.
+    pub nullable: bool,
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
@@ -82,6 +85,7 @@ impl ScopeCol {
             system: false,
             perm: None,
             generated: None,
+            nullable: false,
             whole_item: false,
         }
     }
@@ -143,7 +147,7 @@ impl Scope {
 #[derive(Clone, Debug)]
 pub struct CteBinding {
     pub name: String,
-    pub id: usize,
+    pub id: crate::plan::BindId,
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
@@ -182,6 +186,16 @@ pub enum Clause {
     WindowArg,
     /// An aggregate's arguments.
     AggArg,
+    /// A value UPDATE (or MERGE, or ON CONFLICT DO UPDATE) sets.
+    UpdateSet,
+    /// The condition of a MERGE's WHEN clause.
+    MergeWhen,
+    Limit,
+    Offset,
+    /// An index key.
+    IndexKey,
+    /// A partial index's WHERE.
+    IndexPredicate,
     Other,
 }
 
@@ -191,7 +205,7 @@ impl Clause {
     }
 
     fn window_allowed(self) -> bool {
-        matches!(self, Clause::SelectList | Clause::OrderBy | Clause::AggArg)
+        matches!(self, Clause::SelectList | Clause::OrderBy)
     }
 
     fn name(self) -> &'static str {
@@ -211,6 +225,12 @@ impl Clause {
             Clause::ExecuteParam => "EXECUTE parameters",
             Clause::CallArg => "CALL arguments",
             Clause::Filter => "FILTER",
+            Clause::UpdateSet => "UPDATE",
+            Clause::MergeWhen => "MERGE WHEN conditions",
+            Clause::Limit => "LIMIT",
+            Clause::Offset => "OFFSET",
+            Clause::IndexKey => "index expressions",
+            Clause::IndexPredicate => "index predicates",
             Clause::SetOperand | Clause::WindowArg | Clause::AggArg | Clause::Other => "this context",
         }
     }
@@ -222,8 +242,8 @@ pub struct Level {
     /// Set when an expression at this level (or deeper) referenced an enclosing level.
     /// Shared between a query's placeholder level and its real FROM-scope level.
     pub correlated: Rc<Cell<bool>>,
-    /// Set when a subquery of this level holds one of its aggregates (`(SELECT sum(t.x))`),
-    /// which makes the level a grouped query.
+    /// Set when a subquery of this level holds one of its aggregates (`(SELECT sum(t.x))`), or
+    /// the level has a GROUPING(), which makes it a grouped query.
     pub sublink_aggs: Cell<bool>,
     /// The clause of this level the subquery being bound sits in (set by [`Ctx::nested`]): it
     /// decides whether an aggregate of this level is allowed there. None for a level that
@@ -365,7 +385,12 @@ pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
+    /// The highest number of a parameter bound so far (0: none).
+    highest_param: Cell<usize>,
     next_id: Cell<usize>,
+    /// The names used by the subquery being bound, and those nested in it (see
+    /// [`Binder::hashing_names`]).
+    names: RefCell<std::hash::DefaultHasher>,
     /// Takes the relation locks parse analysis takes in Postgres (set for executed statements).
     locker: Option<pgmem_storage::Locker>,
     /// While a FROM clause under FOR UPDATE / SHARE binds: the tables it locks (empty: all),
@@ -407,6 +432,9 @@ pub struct Binder<'a> {
     /// Set just before binding a FROM subquery or view the locking clause reaches: every
     /// relation in that query's FROM is locked.
     rls_lock_next: Cell<bool>,
+    /// Whether the statement being bound marks the rows of the tables it reads
+    /// ([`Binder::marking_rows`]).
+    row_marks: Cell<bool>,
     /// The user functions the bound statements call (their EXECUTE privilege is checked
     /// before the statement runs).
     function_use: RefCell<Vec<Oid>>,
@@ -422,8 +450,64 @@ pub struct Binder<'a> {
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
     last_collation: Cell<collate::Collation>,
+    /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
+    /// A name that is no column can be one of them.
+    arguments: Option<Rc<BodyArguments>>,
+    pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+}
+
+/// What a statement is bound for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Run,
+    /// To create a function with it in its body. PostgreSQL analyzes and rewrites it then: the
+    /// checks of its planner and executor wait for a call.
+    Create,
+    /// To look into the body of a function that exists: every view is a target like a table, even
+    /// when the trigger that made it one is gone.
+    Read,
+}
+
+/// The SQL function a statement is in the body of.
+pub(crate) struct BodyArguments {
+    pub function: String,
+    /// The names of its arguments, which are the statement's first parameters in order (`None`:
+    /// unnamed). More follow when a partition stores rows: their values.
+    pub names: Vec<Option<String>>,
+}
+
+impl BodyArguments {
+    /// The parameter `parts` names (`arg` or `function.arg`), and the field of it, if any.
+    pub fn find<'p>(&self, parts: &'p [String]) -> Option<(usize, Option<&'p str>)> {
+        let index = |name: &String| self.names.iter().position(|n| n.as_ref() == Some(name));
+        match parts {
+            [name] => Some((index(name)?, None)),
+            [f, name] if *f == self.function && index(name).is_some() => Some((index(name)?, None)),
+            [name, field] => Some((index(name)?, Some(field))),
+            [f, name, field] if *f == self.function => Some((index(name)?, Some(field))),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    /// The function whose body statement is being bound or run, for every binder made for it.
+    static BODY_ARGUMENTS: RefCell<Option<Rc<BodyArguments>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, which binds a statement of a function body, with that function's `arguments`
+/// (`None` for one that does not refer to them by name).
+pub(crate) fn in_body<T>(arguments: Option<Rc<BodyArguments>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Rc<BodyArguments>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BODY_ARGUMENTS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(BODY_ARGUMENTS.replace(arguments));
+    f()
 }
 
 impl<'a> Binder<'a> {
@@ -432,7 +516,9 @@ impl<'a> Binder<'a> {
             function_items: RefCell::new(None),
             catalog,
             params: RefCell::new(declared.to_vec()),
+            highest_param: Cell::new(0),
             next_id: Cell::new(1),
+            names: RefCell::default(),
             column_use: RefCell::new(None),
             quiet: Cell::new(0),
             target_view: RefCell::new(None),
@@ -442,13 +528,16 @@ impl<'a> Binder<'a> {
             rls_moved: Cell::new(None),
             rls_lock: RefCell::new(None),
             rls_lock_next: Cell::new(false),
+            row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() <= declared.len()),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
+            purpose: Cell::new(Purpose::Run),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
@@ -529,9 +618,10 @@ impl<'a> Binder<'a> {
     ) -> SqlResult<()> {
         if self.locker.is_some() {
             let mut locks = Vec::new();
-            let reachable = hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound)).transpose()?;
+            let reachable =
+                hint.map(|h| crate::partition_prune::reachable(self.catalog, table, h, &self.bound, &self.params.borrow())).transpose()?;
             // Off, the constants are folded as before (with their errors) and nothing is pruned.
-            let reachable = reachable.filter(|_| self.pruning);
+            let reachable = reachable.filter(|_| self.pruning || hint.is_some_and(crate::partition_prune::PruneHint::is_removed));
             crate::lock_levels::table_with_indexes(self.catalog, table, mode, reachable.as_deref(), &mut locks);
             for (oid, m) in locks {
                 self.lock(oid, m)?;
@@ -568,6 +658,24 @@ impl<'a> Binder<'a> {
         let out = f();
         *self.prune.borrow_mut() = saved;
         out
+    }
+
+    /// With `on`, what is bound while the result lives is part of an UPDATE, DELETE, MERGE or a query with
+    /// FOR UPDATE / SHARE. The planner needs the row identity of every table such a statement reads
+    /// (`preprocess_rowmarks`), so it removes no join.
+    pub(crate) fn marking_rows(&self, on: bool) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        Restore(&self.row_marks, self.row_marks.replace(on || self.row_marks.get()))
+    }
+
+    /// Whether what is being bound marks rows ([`Binder::marking_rows`]).
+    pub(crate) fn marks_rows(&self) -> bool {
+        self.row_marks.get()
     }
 
     /// The hint for the relation the FROM clause binds as `qualifier`, taken once.
@@ -670,10 +778,35 @@ impl<'a> Binder<'a> {
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
     }
 
-    pub fn fresh_id(&self) -> usize {
+    /// Notes a use of parameter `i` (from 0).
+    pub(crate) fn note_param(&self, i: usize) {
+        self.highest_param.set(self.highest_param.get().max(i + 1));
+    }
+
+    /// How many of the first parameters what was bound needs: those it uses, and all arguments
+    /// of the function whose body it is in.
+    pub(crate) fn params_needed(&self) -> usize {
+        self.highest_param.get().max(self.arguments.as_ref().map_or(0, |a| a.names.len()))
+    }
+
+    pub fn fresh_id(&self) -> crate::plan::BindId {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        id
+        crate::plan::BindId(id)
+    }
+
+    /// Notes a name the query being bound uses.
+    pub(crate) fn hash_name(&self, name: &(impl std::hash::Hash + ?Sized)) {
+        name.hash(&mut *self.names.borrow_mut());
+    }
+
+    /// Runs `f`, which binds a subquery, and returns a hash of the names the subquery uses.
+    pub(crate) fn hashing_names<T>(&self, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<(T, u64)> {
+        let outer = self.names.take();
+        let bound = f();
+        let names = std::hash::Hasher::finish(&self.names.replace(outer));
+        self.hash_name(&names);
+        Ok((bound?, names))
     }
 
     /// Final parameter types. Parameters whose type could not be inferred are an error, as
@@ -882,15 +1015,24 @@ pub(crate) fn about(e: SqlError, codes: &[&str], subject: impl FnOnce() -> pgmem
 pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
     match pgmem_types::node_key(node) {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
-        None => e,
+        None => at_subquery(e, node),
     }
+}
+
+/// `e` about `node`, too long for a [`pgmem_types::node_key`], when it is a subquery.
+fn at_subquery(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
+    use pgmem_ir::Expr as E;
+    if matches!(node, E::Subquery(_) | E::Exists { .. } | E::ArraySubquery(_)) {
+        return e.about(pgmem_types::ErrorRef::Subquery(format!("{node:?}")));
+    }
+    e
 }
 
 /// `e` about the expression `node` as the clause `clause` of the statement holds it.
 pub(crate) fn at_expr_in_clause(e: SqlError, clause: &'static str, node: &pgmem_ir::Expr) -> SqlError {
     match pgmem_types::node_key(node) {
         Some(key) => e.about(pgmem_types::ErrorRef::InClause(clause, Box::new(pgmem_types::ErrorRef::Expr(key)))),
-        None => e,
+        None => at_subquery(e, node),
     }
 }
 
@@ -935,6 +1077,9 @@ pub(crate) fn agg_misuse(clause: Clause, what: &str) -> SqlError {
 pub(crate) fn window_misuse(clause: Clause) -> SqlError {
     if clause == Clause::WindowArg {
         return SqlError::new(code::WINDOWING_ERROR, "window function calls cannot be nested");
+    }
+    if clause == Clause::AggArg {
+        return SqlError::new(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls");
     }
     SqlError::new(code::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name()))
 }

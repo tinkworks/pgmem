@@ -392,6 +392,12 @@ pub(crate) fn load(
         .collect()
 }
 
+/// Whether a table has a BEFORE INSERT row trigger, enabled or not
+/// (`TriggerDesc.trig_insert_before_row`).
+pub(crate) fn has_before_insert_row(catalog: &pgmem_catalog::Catalog, table: Oid) -> bool {
+    catalog.table_triggers(table).iter().any(|t| t.insert && t.for_each_row && t.timing == TriggerTiming::Before)
+}
+
 fn live(table: &TableDef, row: &Row) -> Row {
     table.live_columns().map(|(i, _)| row.get(i).cloned().unwrap_or(Value::Null)).collect()
 }
@@ -690,9 +696,11 @@ fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Exp
 }
 
 /// INSERT / UPDATE / DELETE on a view with an INSTEAD OF trigger: the trigger runs for each
-/// row instead (Some(result)); None when the statement has no such target.
+/// row instead (Some(result)); None when the statement has no such target. `types` are those of its
+/// parameters.
 pub(crate) fn instead_of(
     stmt: &ir::Statement,
+    types: &[Type],
     txn: &mut Txn,
     params: &[Value],
     env: &crate::session::SessionEnv,
@@ -712,7 +720,7 @@ pub(crate) fn instead_of(
     let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
-    let binder = crate::bind::Binder::new(&catalog, &[]);
+    let binder = crate::bind::Binder::new(&catalog, types);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));

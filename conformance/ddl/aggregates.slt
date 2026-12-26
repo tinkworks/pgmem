@@ -1,0 +1,870 @@
+# CREATE / ALTER / DROP / COMMENT ON AGGREGATE: pg_aggregate, pg_proc, dependencies, calls.
+
+statement ok
+CREATE FUNCTION add_plain(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, 0) + coalesce($2, 0)'
+
+statement ok
+CREATE FUNCTION add_strict(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 + $2'
+
+statement ok
+CREATE FUNCTION add_three(int, int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, 0) + $2 + $3'
+
+statement ok
+CREATE FUNCTION sub_strict(int, int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 - $2'
+
+statement ok
+CREATE FUNCTION twice(int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'total ' || $1 * 2 $$
+
+statement ok
+CREATE FUNCTION twice_extra(int, int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'total ' || $1 * 2 || coalesce(' of ' || $2, '') $$
+
+statement ok
+CREATE FUNCTION strict_extra(int, int) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT 'x' $$
+
+statement ok
+CREATE FUNCTION rows_of(int, int) RETURNS SETOF int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE FUNCTION join_words(text, text, text) RETURNS text LANGUAGE sql AS $$ SELECT CASE WHEN $1 = '' THEN $2 ELSE $1 || $3 || $2 END $$
+
+statement ok
+CREATE TABLE n (id int PRIMARY KEY, g text, v int, w text)
+
+statement ok
+INSERT INTO n VALUES (1, 'a', 1, 'x'), (2, 'a', 2, 'y'), (3, 'b', NULL, 'z'), (4, 'b', 4, NULL), (5, 'b', 2, 'x')
+
+# The new and the old syntax.
+
+statement ok
+CREATE AGGREGATE total(int) (sfunc = add_plain, stype = int, initcond = '0')
+
+statement ok
+CREATE AGGREGATE total_strict(v int) (SFUNC = add_strict, STYPE = int, FINALFUNC = twice)
+
+statement ok
+CREATE AGGREGATE total_old (basetype = int, sfunc1 = add_strict, stype1 = int4, initcond1 = 100)
+
+statement ok
+CREATE AGGREGATE rows_seen (basetype = 'ANY', sfunc = int8inc, stype = int8, initcond = '0')
+
+statement ok
+CREATE AGGREGATE rows_star(*) (sfunc = int8inc, stype = bigint, initcond = '0', combinefunc = int8pl, parallel = safe)
+
+statement ok
+CREATE AGGREGATE words(text, text) (sfunc = join_words, stype = text, initcond = '')
+
+statement ok
+CREATE AGGREGATE moving(int) (sfunc = add_strict, stype = int, msfunc = add_strict, minvfunc = sub_strict, mstype = int, sspace = 16, msspace = 24, minitcond = '0', mfinalfunc_modify = shareable)
+
+statement ok
+CREATE AGGREGATE extra(int) (sfunc = add_plain, stype = int, finalfunc = twice_extra, finalfunc_extra, finalfunc_modify = read_write, initcond = '1')
+
+statement ok
+CREATE AGGREGATE biggest(int) (sfunc = int4larger, stype = int, combinefunc = int4larger, sortop = >, parallel = restricted)
+
+statement ok
+CREATE AGGREGATE collect(int) (sfunc = array_append, stype = int[], initcond = '{}')
+
+statement ok
+CREATE AGGREGATE num_sum(numeric) (sfunc = numeric_add, stype = numeric)
+
+statement ok
+CREATE AGGREGATE cat(text) (sfunc = textcat, stype = text)
+
+query
+SELECT aggfnoid, aggkind, aggnumdirectargs, aggtransfn, aggfinalfn, aggcombinefn, aggserialfn, aggdeserialfn, aggmtransfn, aggminvtransfn, aggmfinalfn FROM pg_aggregate WHERE aggfnoid::oid >= 16384 ORDER BY aggfnoid::text
+----
+aggfnoid:regproc | aggkind:char | aggnumdirectargs:int2 | aggtransfn:regproc | aggfinalfn:regproc | aggcombinefn:regproc | aggserialfn:regproc | aggdeserialfn:regproc | aggmtransfn:regproc | aggminvtransfn:regproc | aggmfinalfn:regproc
+biggest | n | 0 | int4larger | - | int4larger | - | - | - | - | -
+cat | n | 0 | textcat | - | - | - | - | - | - | -
+collect | n | 0 | array_append | - | - | - | - | - | - | -
+extra | n | 0 | add_plain | twice_extra | - | - | - | - | - | -
+moving | n | 0 | add_strict | - | - | - | - | add_strict | sub_strict | -
+num_sum | n | 0 | numeric_add | - | - | - | - | - | - | -
+rows_seen | n | 0 | int8inc | - | - | - | - | - | - | -
+rows_star | n | 0 | int8inc | - | int8pl | - | - | - | - | -
+total | n | 0 | add_plain | - | - | - | - | - | - | -
+total_old | n | 0 | add_strict | - | - | - | - | - | - | -
+total_strict | n | 0 | add_strict | twice | - | - | - | - | - | -
+words | n | 0 | join_words | - | - | - | - | - | - | -
+
+query
+SELECT aggfnoid, aggfinalextra, aggmfinalextra, aggfinalmodify, aggmfinalmodify, aggsortop::regoperator, aggtranstype::regtype, aggtransspace, aggmtranstype, aggmtransspace, agginitval, aggminitval FROM pg_aggregate WHERE aggfnoid::oid >= 16384 ORDER BY aggfnoid::text
+----
+aggfnoid:regproc | aggfinalextra:bool | aggmfinalextra:bool | aggfinalmodify:char | aggmfinalmodify:char | aggsortop:regoperator | aggtranstype:regtype | aggtransspace:int4 | aggmtranstype:oid | aggmtransspace:int4 | agginitval:text | aggminitval:text
+biggest | f | f | r | r | >(integer,integer) | integer | 0 | 0 | 0 | NULL | NULL
+cat | f | f | r | r | 0 | text | 0 | 0 | 0 | NULL | NULL
+collect | f | f | r | r | 0 | integer[] | 0 | 0 | 0 | {} | NULL
+extra | t | f | w | r | 0 | integer | 0 | 0 | 0 | 1 | NULL
+moving | f | f | r | s | 0 | integer | 16 | 23 | 24 | NULL | 0
+num_sum | f | f | r | r | 0 | numeric | 0 | 0 | 0 | NULL | NULL
+rows_seen | f | f | r | r | 0 | bigint | 0 | 0 | 0 | 0 | NULL
+rows_star | f | f | r | r | 0 | bigint | 0 | 0 | 0 | 0 | NULL
+total | f | f | r | r | 0 | integer | 0 | 0 | 0 | 0 | NULL
+total_old | f | f | r | r | 0 | integer | 0 | 0 | 0 | 100 | NULL
+total_strict | f | f | r | r | 0 | integer | 0 | 0 | 0 | NULL | NULL
+words | f | f | r | r | 0 | text | 0 | 0 | 0 | (empty) | NULL
+
+query
+SELECT proname, prokind, prolang, procost, prorows, prosecdef, proisstrict, proretset, provolatile, proparallel, pronargs, prorettype::regtype, proargtypes::regtype[], proargnames, prosrc, pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE prokind = 'a' AND oid >= 16384 ORDER BY 1
+----
+proname:name | prokind:char | prolang:oid | procost:float4 | prorows:float4 | prosecdef:bool | proisstrict:bool | proretset:bool | provolatile:char | proparallel:char | pronargs:int2 | prorettype:regtype | proargtypes:_regtype | proargnames:_text | prosrc:text | pg_get_function_arguments:text | pg_get_function_identity_arguments:text | pg_get_function_result:text
+biggest | a | 12 | 1 | 0 | f | f | f | i | r | 1 | integer | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | integer
+cat | a | 12 | 1 | 0 | f | f | f | i | u | 1 | text | [0:0]={text} | NULL | aggregate_dummy | text | text | text
+collect | a | 12 | 1 | 0 | f | f | f | i | u | 1 | integer[] | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | integer[]
+extra | a | 12 | 1 | 0 | f | f | f | i | u | 1 | text | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | text
+moving | a | 12 | 1 | 0 | f | f | f | i | u | 1 | integer | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | integer
+num_sum | a | 12 | 1 | 0 | f | f | f | i | u | 1 | numeric | [0:0]={numeric} | NULL | aggregate_dummy | numeric | numeric | numeric
+rows_seen | a | 12 | 1 | 0 | f | f | f | i | u | 0 | bigint | {} | NULL | aggregate_dummy | (empty) | (empty) | bigint
+rows_star | a | 12 | 1 | 0 | f | f | f | i | s | 0 | bigint | {} | NULL | aggregate_dummy | (empty) | (empty) | bigint
+total | a | 12 | 1 | 0 | f | f | f | i | u | 1 | integer | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | integer
+total_old | a | 12 | 1 | 0 | f | f | f | i | u | 1 | integer | [0:0]={integer} | NULL | aggregate_dummy | integer | integer | integer
+total_strict | a | 12 | 1 | 0 | f | f | f | i | u | 1 | text | [0:0]={integer} | {v} | aggregate_dummy | v integer | v integer | text
+words | a | 12 | 1 | 0 | f | f | f | i | u | 2 | text | [0:1]={text,text} | NULL | aggregate_dummy | text, text | text, text | text
+
+# The aggregates of PostgreSQL itself.
+
+query
+SELECT count(*), count(*) FILTER (WHERE aggkind = 'o'), count(*) FILTER (WHERE aggkind = 'h') FROM pg_aggregate WHERE aggfnoid::oid < 16384
+----
+count:int8 | count:int8 | count:int8
+161 | 7 | 4
+
+statement ok
+SELECT aggfnoid, aggkind, aggnumdirectargs, aggtransfn, aggfinalfn, aggcombinefn, aggserialfn, aggdeserialfn, aggmtransfn, aggminvtransfn, aggmfinalfn, aggfinalextra, aggfinalmodify, aggmfinalmodify, aggsortop, aggtranstype, aggtransspace, aggmtranstype, aggmtransspace, agginitval, aggminitval FROM pg_aggregate WHERE aggfnoid IN ('sum(int4)'::regprocedure, 'max(text)'::regprocedure, 'avg(int8)'::regprocedure, 'percentile_cont(float8, float8)'::regprocedure, 'count()'::regprocedure, 'rank("any")'::regprocedure) ORDER BY aggfnoid::oid
+
+query
+SELECT count(*) FROM pg_aggregate a JOIN pg_proc p ON p.oid = a.aggfnoid WHERE p.prokind = 'a' AND p.oid < 16384
+----
+count:int8
+161
+
+# Calls.
+
+query
+SELECT total(v), total_strict(v), total_old(v), rows_seen(*), rows_star(*), moving(v), extra(v), biggest(v), collect(v ORDER BY id), num_sum(v), cat(w ORDER BY id) FROM n
+----
+total:int4 | total_strict:text | total_old:int4 | rows_seen:int8 | rows_star:int8 | moving:int4 | extra:text | biggest:int4 | collect:_int4 | num_sum:numeric | cat:text
+9 | total 18 | 109 | 5 | 5 | 9 | total 20 | 4 | {1,2,NULL,4,2} | 9 | xyzx
+
+query
+SELECT g, total(v), total_strict(v), biggest(v), collect(v ORDER BY v DESC), words(w, '+' ORDER BY id) FROM n GROUP BY g ORDER BY g
+----
+g:text | total:int4 | total_strict:text | biggest:int4 | collect:_int4 | words:text
+a | 3 | total 6 | 2 | {2,1} | x+y
+b | 6 | total 12 | 4 | {NULL,4,2} | NULL
+
+query
+SELECT total(v), total_strict(v), total_old(v), rows_star(*), extra(v), biggest(v), collect(v) FROM n WHERE false
+----
+total:int4 | total_strict:text | total_old:int4 | rows_star:int8 | extra:text | biggest:int4 | collect:_int4
+0 | NULL | 100 | 0 | total 2 | NULL | {}
+
+query
+SELECT total(DISTINCT v), total(v) FILTER (WHERE id > 1), public.total(v), collect(DISTINCT v) FROM n
+----
+total:int4 | total:int4 | total:int4 | collect:_int4
+7 | 8 | 9 | {1,2,4,NULL}
+
+query
+SELECT id, total(v) OVER (ORDER BY id), collect(v) OVER (PARTITION BY g ORDER BY id) FROM n ORDER BY id
+----
+id:int4 | total:int4 | collect:_int4
+1 | 1 | {1}
+2 | 3 | {1,2}
+3 | 3 | {NULL}
+4 | 7 | {NULL,4}
+5 | 9 | {NULL,4,2}
+
+query
+SELECT g, total(v) + count(*) AS both FROM n GROUP BY g HAVING total(v) > 3 ORDER BY g
+----
+g:text | both:int8
+b | 9
+
+query
+SELECT total(v::smallint), num_sum(v) FROM n
+----
+total:int4 | num_sum:numeric
+9 | 9
+
+statement error 42883 function total(text) does not exist
+SELECT total('x'::text) FROM n
+
+statement error 42883 function total(integer, integer) does not exist
+SELECT total(v, v) FROM n
+
+statement error 42883 function total() does not exist
+SELECT total(*) FROM n
+
+statement error 42809 rows_star(*) must be used to call a parameterless aggregate function
+SELECT rows_star() FROM n
+
+statement error 42803 aggregate function calls cannot be nested
+SELECT total(total(v)) FROM n
+
+statement error 42803 aggregate functions are not allowed in WHERE
+SELECT id FROM n WHERE total(v) > 1
+
+statement error 42883 function total(integer, integer) does not exist
+SELECT total(v) WITHIN GROUP (ORDER BY v) FROM n
+
+statement ok
+SELECT total(ALL v) FROM n
+
+# Views and their definitions.
+
+statement ok
+CREATE VIEW totals AS SELECT g, total(v) AS t, collect(v ORDER BY id) AS c, total(DISTINCT v) FILTER (WHERE id > 1) AS d, rows_star(*) AS r, words(w, ',') AS w FROM n GROUP BY g
+
+query
+SELECT * FROM totals ORDER BY g
+----
+g:text | t:int4 | c:_int4 | d:int4 | r:int8 | w:text
+a | 3 | {1,2} | 2 | 2 | x,y
+b | 6 | {NULL,4,2} | 6 | 3 | NULL
+
+query
+SELECT pg_get_viewdef('totals'::regclass)
+----
+pg_get_viewdef:text
+ SELECT g,\n    total(v) AS t,\n    collect(v ORDER BY id) AS c,\n    total(DISTINCT v) FILTER (WHERE (id > 1)) AS d,\n    rows_star(*) AS r,\n    words(w, ','::text) AS w\n   FROM n\n  GROUP BY g;
+
+query
+SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = 'totals'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | atttypid:regtype
+g | text
+t | integer
+c | integer[]
+d | integer
+r | bigint
+w | text
+
+statement ok
+CREATE VIEW running AS SELECT id, total(v) OVER (PARTITION BY g ORDER BY id) AS t FROM n
+
+query
+SELECT pg_get_viewdef('running'::regclass)
+----
+pg_get_viewdef:text
+ SELECT id,\n    total(v) OVER (PARTITION BY g ORDER BY id) AS t\n   FROM n;
+
+# Definitions that are refused.
+
+statement error 42P13 aggregate sfunc must be specified
+CREATE AGGREGATE bad(int) (stype = int)
+
+statement error 42P13 aggregate stype must be specified
+CREATE AGGREGATE bad(int) (sfunc = add_plain)
+
+statement error 42P13 aggregate input type must be specified
+CREATE AGGREGATE bad (sfunc = add_plain, stype = int)
+
+statement error 42P13 basetype is redundant with aggregate input type specification
+CREATE AGGREGATE bad(int) (basetype = int, sfunc = add_plain, stype = int)
+
+statement error 42883 function no_such(integer, integer) does not exist
+CREATE AGGREGATE bad(int) (sfunc = no_such, stype = int)
+
+statement error 3F000 schema "no_schema" does not exist
+CREATE AGGREGATE bad(int) (sfunc = no_schema.no_such, stype = int)
+
+statement error 42883 function add_plain(integer, text) does not exist
+CREATE AGGREGATE bad(text) (sfunc = add_plain, stype = int)
+
+statement error 42704 type "no_type" does not exist
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = no_type)
+
+statement error 42704 type no_type does not exist
+CREATE AGGREGATE bad(no_type) (sfunc = add_plain, stype = int)
+
+statement error 42883 function add_plain(bigint, integer) does not exist
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = bigint)
+
+statement error 42804 function add_plain(integer, integer) requires run-time type coercion
+CREATE AGGREGATE bad(smallint) (sfunc = add_plain, stype = int)
+
+statement error 42883 function twice_extra(integer, integer, integer) does not exist
+CREATE AGGREGATE bad(int, int) (sfunc = twice_extra, stype = int)
+
+statement error 42804 return type of transition function twice_extra is not integer
+CREATE AGGREGATE bad(int) (sfunc = twice_extra, stype = int)
+
+statement error 42804 function rows_of(integer, integer) returns a set
+CREATE AGGREGATE bad(int) (sfunc = rows_of, stype = int)
+
+statement error 42883 function total(integer, integer) does not exist
+CREATE AGGREGATE bad(int) (sfunc = total, stype = int)
+
+statement error 42883 function array_append(integer[], text) does not exist
+CREATE AGGREGATE bad(text) (sfunc = array_append, stype = int[])
+
+statement error 42883 function array_append(integer[], integer, text) does not exist
+CREATE AGGREGATE bad(int, text) (sfunc = array_append, stype = int[])
+
+statement error 42883 function concat_ws(text, text, text) does not exist
+CREATE AGGREGATE bad(text, text) (sfunc = concat_ws, stype = text)
+
+statement ok
+CREATE AGGREGATE bad(varchar) (sfunc = textcat, stype = text)
+
+statement ok
+CREATE FUNCTION int_to_text_state(text, int) RETURNS text LANGUAGE sql STRICT AS 'SELECT $1 || $2'
+
+statement error 42P13 must not omit initial value when transition function is strict and transition type is not compatible with input type
+CREATE AGGREGATE bad(int) (sfunc = int_to_text_state, stype = text)
+
+statement error 42883 function no_final(integer) does not exist
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, finalfunc = no_final)
+
+statement error 42P13 final function with extra arguments must not be declared STRICT
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, finalfunc = strict_extra, finalfunc_extra)
+
+statement error 42883 function strict_extra(integer) does not exist
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, finalfunc = strict_extra, finalfunc_extra = false)
+
+statement error 42804 return type of combine function twice_extra is not integer
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, combinefunc = twice_extra)
+
+statement error 42P13 must specify both or neither of serialization and deserialization functions
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, serialfunc = numeric_avg_serialize)
+
+statement error 22P02 invalid input syntax for type integer: "x"
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, initcond = 'x')
+
+statement error 42P13 aggregate minitcond must not be specified without mstype
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, minitcond = '0')
+
+statement error 42P13 aggregate msfunc must not be specified without mstype
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, msfunc = add_plain)
+
+statement error 42P13 aggregate minvfunc must not be specified without mstype
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, minvfunc = sub_strict)
+
+statement error 42P13 aggregate mfinalfunc must not be specified without mstype
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mfinalfunc = twice)
+
+statement error 42P13 aggregate msspace must not be specified without mstype
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, msspace = 4)
+
+statement error 42P13 aggregate msfunc must be specified when mstype is specified
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int)
+
+statement error 42P13 aggregate minvfunc must be specified when mstype is specified
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int, msfunc = add_plain)
+
+statement error 42P13 strictness of aggregate's forward and inverse transition functions must match
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int, msfunc = add_plain, minvfunc = sub_strict)
+
+statement error 42P13 moving-aggregate implementation returns type text, but plain implementation returns type integer
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int, msfunc = add_plain, minvfunc = add_plain, mfinalfunc = twice)
+
+statement error 42804 return type of transition function twice_extra is not integer
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int, msfunc = twice_extra, minvfunc = add_plain)
+
+statement error 42804 return type of inverse transition function twice_extra is not integer
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, mstype = int, msfunc = add_plain, minvfunc = twice_extra)
+
+statement error 42601 parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, parallel = maybe)
+
+statement error 42601 parameter "finalfunc_modify" must be READ_ONLY, SHAREABLE, or READ_WRITE
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, finalfunc_modify = maybe)
+
+statement error 42883 function join_words(integer, integer, integer) does not exist
+CREATE AGGREGATE bad(int, int) (sfunc = join_words, stype = int)
+
+statement error 42883 operator does not exist: integer <<< integer
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, sortop = <<<)
+
+statement error 42P13 sort operator can only be specified for single-argument aggregates
+CREATE AGGREGATE bad(text, text) (sfunc = join_words, stype = text, sortop = <)
+
+statement error 42P13 only ordered-set aggregates can be hypothetical
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = int, hypothetical)
+
+statement error 42P13 aggregate transition data type cannot be trigger
+CREATE AGGREGATE bad(int) (sfunc = add_plain, stype = trigger)
+
+statement error 0A000 aggregates cannot have output arguments
+CREATE AGGREGATE bad(OUT int) (sfunc = add_plain, stype = int)
+
+statement error 42601 syntax error at or near "DEFAULT"
+CREATE AGGREGATE bad(int DEFAULT 1) (sfunc = add_plain, stype = int)
+
+statement error 3F000 schema "no_schema" does not exist
+CREATE AGGREGATE no_schema.bad(int) (sfunc = add_plain, stype = int)
+
+statement error 42723 function "total" already exists with same argument types
+CREATE AGGREGATE total(int) (sfunc = add_plain, stype = int)
+
+statement error 42723 function "add_plain" already exists with same argument types
+CREATE AGGREGATE add_plain(int, int) (sfunc = add_three, stype = int)
+
+statement error 42723 function "total" already exists with same argument types
+CREATE FUNCTION total(int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42809 cannot change routine kind
+CREATE OR REPLACE FUNCTION total(int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42809 cannot change routine kind
+CREATE OR REPLACE PROCEDURE total(int) LANGUAGE sql AS 'SELECT 1'
+
+# An unknown attribute is only a warning.
+
+statement ok
+CREATE AGGREGATE odd(int) (sfunc = add_plain, stype = int, colour = red)
+
+# OR REPLACE keeps the OID, the comment and what depends on it.
+
+statement ok
+COMMENT ON AGGREGATE total(int) IS 'adds up'
+
+statement ok
+CREATE OR REPLACE AGGREGATE total(int) (sfunc = add_plain, stype = int, initcond = '10')
+
+query
+SELECT t FROM totals ORDER BY g
+----
+t:int4
+13
+16
+
+query
+SELECT obj_description('total(int)'::regprocedure, 'pg_proc'), agginitval FROM pg_aggregate WHERE aggfnoid = 'total(int)'::regprocedure
+----
+obj_description:text | agginitval:text
+adds up | 10
+
+statement error 42P13 cannot change return type of existing function
+CREATE OR REPLACE AGGREGATE total(int) (sfunc = add_plain, stype = int, finalfunc = twice)
+
+statement ok
+CREATE OR REPLACE AGGREGATE total(renamed int) (sfunc = add_plain, stype = int, initcond = '0')
+
+statement error 42P13 cannot change name of input parameter "renamed"
+CREATE OR REPLACE AGGREGATE total(other int) (sfunc = add_plain, stype = int)
+
+statement error 42809 cannot change routine kind
+CREATE OR REPLACE AGGREGATE add_plain(int, int) (sfunc = add_three, stype = int)
+
+statement ok
+CREATE OR REPLACE AGGREGATE fresh(int) (sfunc = add_plain, stype = int)
+
+# Object names and addresses.
+
+query
+SELECT 'total(int)'::regprocedure, 'biggest'::regproc, to_regprocedure('total(text)')
+----
+regprocedure:regprocedure | regproc:regproc | to_regprocedure:regprocedure
+total(integer) | biggest | NULL
+
+query
+SELECT pg_describe_object('pg_proc'::regclass, 'total(int)'::regprocedure, 0)
+----
+pg_describe_object:text
+function total(integer)
+
+query
+SELECT * FROM pg_identify_object('pg_proc'::regclass, 'total(int)'::regprocedure, 0)
+----
+type:text | schema:text | name:text | identity:text
+aggregate | public | NULL | public.total(integer)
+
+query
+SELECT * FROM pg_identify_object_as_address('pg_proc'::regclass, 'rows_star()'::regprocedure, 0)
+----
+type:text | object_names:_text | object_args:_text
+aggregate | {public,rows_star} | {}
+
+statement error 42809 "total" is an aggregate function
+SELECT pg_get_functiondef('total(int)'::regprocedure)
+
+query
+SELECT routine_name, routine_type, data_type FROM information_schema.routines WHERE routine_name IN ('total', 'add_plain') ORDER BY 1
+----
+routine_name:name | routine_type:varchar | data_type:varchar
+add_plain | FUNCTION | integer
+total | NULL | integer
+
+query
+SELECT specific_name LIKE 'total%', ordinal_position, data_type FROM information_schema.parameters WHERE specific_name LIKE 'total~_%' ESCAPE '~' ORDER BY 1, 2
+----
+?column?:bool | ordinal_position:int4 | data_type:varchar
+t | 1 | integer
+t | 1 | integer
+t | 1 | integer
+
+# ALTER, COMMENT.
+
+statement ok
+ALTER AGGREGATE fresh(int) RENAME TO fresher
+
+statement error 42723 function total(integer) already exists in schema "public"
+ALTER AGGREGATE fresher(int) RENAME TO total
+
+statement error 42883 aggregate fresh(integer) does not exist
+ALTER AGGREGATE fresh(int) RENAME TO x
+
+statement error 42809 function add_plain(integer, integer) is not an aggregate
+ALTER AGGREGATE add_plain(int, int) RENAME TO x
+
+statement ok
+ALTER AGGREGATE fresher(int) OWNER TO CURRENT_USER
+
+statement error 42704 role "no_role" does not exist
+ALTER AGGREGATE fresher(int) OWNER TO no_role
+
+statement ok
+CREATE SCHEMA agg_s
+
+statement ok
+ALTER AGGREGATE fresher(int) SET SCHEMA agg_s
+
+statement error 3F000 schema "no_schema" does not exist
+ALTER AGGREGATE agg_s.fresher(int) SET SCHEMA no_schema
+
+statement ok
+ALTER FUNCTION agg_s.fresher(int) SET SCHEMA public
+
+statement error 42809 "fresher" is an aggregate function
+ALTER FUNCTION fresher(int) STRICT
+
+statement ok
+ALTER FUNCTION fresher(int) RENAME TO fresh
+
+statement ok
+ALTER ROUTINE fresh(int) SET SCHEMA agg_s
+
+query
+SELECT agg_s.fresh(v) FROM n
+----
+fresh:int4
+9
+
+statement error 42883 function fresh(integer) does not exist
+SELECT fresh(v) FROM n
+
+statement error 42883 aggregate no_agg(integer) does not exist
+COMMENT ON AGGREGATE no_agg(int) IS 'x'
+
+statement error 42809 function add_plain(integer, integer) is not an aggregate
+COMMENT ON AGGREGATE add_plain(int, int) IS 'x'
+
+statement ok
+COMMENT ON AGGREGATE rows_star(*) IS 'rows'
+
+query
+SELECT p.proname, d.description FROM pg_description d JOIN pg_proc p ON p.oid = d.objoid WHERE d.classoid = 'pg_proc'::regclass AND p.prokind = 'a' AND p.oid >= 16384 ORDER BY 1
+----
+proname:name | description:text
+rows_star | rows
+total | adds up
+
+# Dependencies.
+
+query
+SELECT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype FROM pg_depend WHERE objid IN (SELECT oid FROM pg_proc WHERE prokind = 'a' AND oid >= 16384) ORDER BY 1, 2
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+function agg_s.fresh(integer) | function add_plain(integer,integer) | n
+function agg_s.fresh(integer) | schema agg_s | n
+function bad(character varying) | schema public | n
+function biggest(integer) | schema public | n
+function cat(text) | schema public | n
+function collect(integer) | schema public | n
+function extra(integer) | function add_plain(integer,integer) | n
+function extra(integer) | function twice_extra(integer,integer) | n
+function extra(integer) | schema public | n
+function moving(integer) | function add_strict(integer,integer) | n
+function moving(integer) | function sub_strict(integer,integer) | n
+function moving(integer) | schema public | n
+function num_sum(numeric) | schema public | n
+function odd(integer) | function add_plain(integer,integer) | n
+function odd(integer) | schema public | n
+function rows_seen() | schema public | n
+function rows_star() | schema public | n
+function total(integer) | function add_plain(integer,integer) | n
+function total(integer) | schema public | n
+function total_old(integer) | function add_strict(integer,integer) | n
+function total_old(integer) | schema public | n
+function total_strict(integer) | function add_strict(integer,integer) | n
+function total_strict(integer) | function twice(integer) | n
+function total_strict(integer) | schema public | n
+function words(text,text) | function join_words(text,text,text) | n
+function words(text,text) | schema public | n
+
+query
+SELECT DISTINCT pg_describe_object(classid, objid, objsubid) FROM pg_depend WHERE refobjid = 'total(int)'::regprocedure ORDER BY 1
+----
+pg_describe_object:text
+rule _RETURN on view running
+rule _RETURN on view totals
+
+statement error 2BP01 cannot drop function add_strict(integer,integer) because other objects depend on it
+DROP FUNCTION add_strict(int, int)
+
+statement error 2BP01 cannot drop function twice(integer) because other objects depend on it
+DROP FUNCTION twice(int)
+
+statement error 2BP01 cannot drop function total(integer) because other objects depend on it
+DROP AGGREGATE total(int)
+
+statement error 42809 "total" is an aggregate function
+DROP FUNCTION total(int)
+
+statement error 42809 total(integer) is not a procedure
+DROP PROCEDURE total(int)
+
+statement error 42809 function add_plain(integer, integer) is not an aggregate
+DROP AGGREGATE add_plain(int, int)
+
+statement error 42883 aggregate no_agg(integer) does not exist
+DROP AGGREGATE no_agg(int)
+
+statement error 42704 type "no_type" does not exist
+DROP AGGREGATE no_agg(no_type)
+
+statement ok
+DROP AGGREGATE IF EXISTS no_agg(int), no_agg(*)
+
+statement ok
+DROP AGGREGATE IF EXISTS no_schema.no_agg(int)
+
+statement error 2BP01 cannot drop function sum(integer) because it is required by the database system
+DROP AGGREGATE sum(int)
+
+statement error 42809 "sum" is an aggregate function
+DROP FUNCTION sum(int)
+
+statement ok
+DROP AGGREGATE total_old(int), rows_seen(*)
+
+statement ok
+DROP ROUTINE extra(int)
+
+statement ok
+DROP FUNCTION twice(int) CASCADE
+
+query
+SELECT proname FROM pg_proc WHERE prokind = 'a' AND oid >= 16384 ORDER BY 1
+----
+proname:name
+bad
+biggest
+cat
+collect
+fresh
+moving
+num_sum
+odd
+rows_star
+total
+words
+
+statement ok
+DROP AGGREGATE total(int) CASCADE
+
+query
+SELECT relname FROM pg_class WHERE relname IN ('totals', 'running')
+----
+relname:name
+
+query
+SELECT count(*) FROM pg_description WHERE classoid = 'pg_proc'::regclass AND description = 'adds up'
+----
+count:int8
+0
+
+statement ok
+DROP FUNCTION add_strict(int, int) CASCADE
+
+statement error 2BP01 cannot drop schema agg_s because other objects depend on it
+DROP SCHEMA agg_s
+
+statement ok
+DROP SCHEMA agg_s CASCADE
+
+# User types: a composite state.
+
+statement ok
+CREATE TYPE span AS (lo int, hi int)
+
+statement ok
+CREATE FUNCTION widen(span, int) RETURNS span LANGUAGE sql AS 'SELECT ROW(least(($1).lo, $2), greatest(($1).hi, $2))::span'
+
+statement ok
+CREATE FUNCTION span_text(span) RETURNS text LANGUAGE sql AS $$ SELECT ($1).lo || '..' || ($1).hi $$
+
+statement ok
+CREATE AGGREGATE span_of(int) (sfunc = widen, stype = span, finalfunc = span_text)
+
+statement ok
+CREATE AGGREGATE span_raw(int) (sfunc = widen, stype = span)
+
+query
+SELECT span_of(v), span_raw(v), (span_raw(v)).hi FROM n
+----
+span_of:text | span_raw:span | hi:int4
+1..4 | (1,4) | 4
+
+# Dependents outside of a dropped schema.
+
+statement ok
+CREATE SCHEMA agg_s
+
+statement ok
+CREATE FUNCTION agg_s.f(int, int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE AGGREGATE outside(int) (sfunc = agg_s.f, stype = int)
+
+statement ok
+CREATE VIEW uses_outside AS SELECT outside(v) FROM n
+
+statement error 2BP01 cannot drop schema agg_s because other objects depend on it
+DROP SCHEMA agg_s
+
+statement ok
+DROP SCHEMA agg_s CASCADE
+
+query
+SELECT count(*) FROM pg_proc WHERE proname = 'outside'
+----
+count:int8
+0
+
+# Overloads: with a function, with an aggregate of PostgreSQL.
+
+statement ok
+CREATE TYPE money2 AS (amount int)
+
+statement ok
+CREATE FUNCTION add_money(money2, money2) RETURNS money2 LANGUAGE sql AS 'SELECT ROW(coalesce(($1).amount, 0) + ($2).amount)::money2'
+
+statement ok
+CREATE AGGREGATE sum(money2) (sfunc = add_money, stype = money2)
+
+query
+SELECT sum(ROW(v)::money2), sum(v) FROM n WHERE v IS NOT NULL
+----
+sum:money2 | sum:int8
+(9) | 9
+
+statement ok
+CREATE AGGREGATE biggest(int, int) (sfunc = add_three, stype = int)
+
+statement error 42723 function "biggest" already exists with same argument types
+CREATE FUNCTION biggest(int, int) RETURNS int LANGUAGE sql AS 'SELECT greatest($1, $2)'
+
+query
+SELECT biggest(1, 2), biggest(v) FROM n
+----
+biggest:int4 | biggest:int4
+15 | 4
+
+statement ok
+DROP AGGREGATE biggest(int)
+
+query
+SELECT biggest(1, 2)
+----
+biggest:int4
+3
+
+# Ordered-set and hypothetical-set aggregates.
+
+statement ok
+CREATE FUNCTION pick(int, float8) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE AGGREGATE pick_nth(float8 ORDER BY int) (sfunc = add_plain, stype = int, finalfunc = pick)
+
+statement error 42P13 must not omit initial value when transition function is strict and transition type is not compatible with input type
+CREATE AGGREGATE bad(float8 ORDER BY int) (sfunc = int4larger, stype = int)
+
+statement error 42P13 must not omit initial value when transition function is strict and transition type is not compatible with input type
+CREATE AGGREGATE bad(int ORDER BY float8) (sfunc = float8larger, stype = float8)
+
+statement ok
+CREATE AGGREGATE bad(int ORDER BY int) (sfunc = int4larger, stype = int, finalfunc = int4pl)
+
+statement ok
+CREATE AGGREGATE no_direct(ORDER BY int) (sfunc = add_plain, stype = int)
+
+statement ok
+CREATE AGGREGATE place(int ORDER BY int) (sfunc = add_plain, stype = int, hypothetical)
+
+statement error 42P13 a hypothetical-set aggregate must have direct arguments matching its aggregated arguments
+CREATE AGGREGATE place2(text ORDER BY int) (sfunc = add_plain, stype = int, hypothetical = true)
+
+query
+SELECT aggfnoid::regprocedure, aggkind, aggnumdirectargs, aggfinalmodify, pg_get_function_arguments(aggfnoid), pg_get_function_identity_arguments(aggfnoid) FROM pg_aggregate WHERE aggkind <> 'n' AND aggfnoid::oid >= 16384 ORDER BY 1
+----
+aggfnoid:regprocedure | aggkind:char | aggnumdirectargs:int2 | aggfinalmodify:char | pg_get_function_arguments:text | pg_get_function_identity_arguments:text
+pick_nth(double precision,integer) | o | 1 | w | double precision ORDER BY integer | double precision ORDER BY integer
+bad(integer,integer) | o | 1 | w | integer ORDER BY integer | integer ORDER BY integer
+no_direct(integer) | o | 0 | w | ORDER BY integer | ORDER BY integer
+place(integer,integer) | h | 1 | w | integer ORDER BY integer | integer ORDER BY integer
+
+statement error 42809 cannot change routine kind
+CREATE OR REPLACE AGGREGATE place(int, int) (sfunc = add_three, stype = int)
+
+statement error 42809 WITHIN GROUP is required for ordered-set aggregate pick_nth
+SELECT pick_nth(v, 1) FROM n
+
+statement ok
+COMMENT ON AGGREGATE pick_nth(float8 ORDER BY int) IS 'ordered'
+
+statement ok
+DROP AGGREGATE pick_nth(float8 ORDER BY int), no_direct(int)
+
+# A domain and VARIADIC.
+
+statement ok
+CREATE DOMAIN small AS int CHECK (VALUE < 100)
+
+statement ok
+CREATE AGGREGATE dom(small) (sfunc = add_plain, stype = int)
+
+statement ok
+CREATE FUNCTION add_all(int, VARIADIC int[]) RETURNS int LANGUAGE sql AS 'SELECT coalesce($1, 0) + (SELECT sum(x)::int FROM unnest($2) x)'
+
+statement ok
+CREATE AGGREGATE sum_all(VARIADIC nums int[]) (sfunc = add_all, stype = int)
+
+query
+SELECT pg_get_function_arguments('sum_all'::regproc), provariadic::regtype, proargmodes FROM pg_proc WHERE proname = 'sum_all'
+----
+pg_get_function_arguments:text | provariadic:regtype | proargmodes:_char
+VARIADIC nums integer[] | integer | {v}
+
+query
+SELECT sum_all(id, 1, 2) FROM n
+----
+sum_all:int4
+30
+
+statement error 42803 aggregate functions are not allowed in functions in FROM
+SELECT * FROM sum_all(1)
+
+# The functions PostgreSQL has for its own aggregates.
+
+statement ok
+CREATE AGGREGATE mean(float8) (sfunc = float8_accum, stype = float8[], finalfunc = float8_avg, initcond = '{0,0,0}')
+
+statement ok
+CREATE AGGREGATE every_true(bool) (sfunc = booland_statefunc, stype = bool)
+
+statement ok
+CREATE AGGREGATE last_word(text) (sfunc = text_larger, stype = text)
+
+statement ok
+CREATE AGGREGATE merged(jsonb) (sfunc = jsonb_concat, stype = jsonb, initcond = '{}')
+
+query
+SELECT mean(v), every_true(v > 1), last_word(w), merged(jsonb_build_object(w, v) ORDER BY id) FILTER (WHERE w IS NOT NULL) FROM n
+----
+mean:float8 | every_true:bool | last_word:text | merged:jsonb
+2.25 | f | z | {"x": 2, "y": 2, "z": null}

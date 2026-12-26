@@ -1,6 +1,7 @@
 //! Array functions and operators, and the set-returning `unnest` / `generate_series`.
 
 use super::{Resolved, no_function, no_operator, resolved, strict};
+use crate::collation::Linguistic;
 use crate::eval::EvalCtx;
 use crate::plan::{Row, SrfFn};
 use pgmem_types::datetime::add_interval;
@@ -187,20 +188,26 @@ pub fn srf_column_names(name: &str) -> Option<&'static [&'static str]> {
         "pg_partition_ancestors" => Some(&["relid"]),
         "aclexplode" => Some(&["grantor", "grantee", "privilege_type", "is_grantable"]),
         "pg_get_keywords" => Some(&["word", "catcode", "barelabel", "catdesc", "baredesc"]),
-        _ => None,
+        _ => super::tsearch::srf_column_names(name),
     }
 }
 
 /// The name a select-list call keeps so that fields can be taken from its record: the
 /// function's when [`srf_column_names`] has it.
-pub fn srf_record_name(name: &str) -> &'static str {
-    const NAMED: &[&str] = &["aclexplode", "pg_get_keywords", "pg_partition_ancestors", "pg_partition_tree"];
+pub fn srf_record_name(name: &str, args: &[Type]) -> &'static str {
+    if name == "unnest" && args == [Type::TsVector] {
+        return super::tsearch::UNNEST;
+    }
+    const NAMED: &[&str] = &["aclexplode", "pg_get_keywords", "pg_partition_ancestors", "pg_partition_tree", "ts_parse", "ts_token_type"];
     NAMED.iter().find(|n| **n == name).copied().unwrap_or("srf")
 }
 
 /// Resolves a set-returning function in FROM: output column types and implementation, plus
 /// the argument coercion targets.
 pub fn resolve_srf(name: &str, args: &[Type]) -> SqlResult<Option<SrfResolution>> {
+    if let Some(found) = super::tsearch::resolve_srf(name, args) {
+        return Ok(Some(found));
+    }
     match name {
         // unnest(anymultirange): its ranges in order.
         "unnest" if let [m @ Type::Multirange(o)] = args => {
@@ -613,11 +620,22 @@ fn array_reverse(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// `array_sort(a [, descending [, nulls_first]])` (Postgres 18), on the first dimension.
 fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let desc = a.get(1).and_then(Value::as_bool) == Some(true);
-    let nulls_first = a.get(2).and_then(Value::as_bool).unwrap_or(desc);
-    let mut v = items(&a[0]).to_vec();
+    sort_items(items(&a[0]).iter().map(|v| (v.clone(), v.clone())).collect(), &a[1..])
+}
+
+/// `array_sort` in the order of the collation in the first two arguments.
+pub(crate) fn array_sort_collated(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    let Some(([oid, padded, array], flags)) = a.split_first_chunk() else { return Ok(Value::Null) };
+    let Some(order) = Linguistic::from_args(&[oid.clone(), padded.clone()]) else { return Ok(Value::Null) };
+    sort_items(items(array).iter().map(|v| (v.clone(), order.key(v))).collect(), flags)
+}
+
+/// Sorts elements paired with their keys; `flags` are `descending` and `nulls_first`.
+fn sort_items(mut v: Vec<(Value, Value)>, flags: &[Value]) -> SqlResult<Value> {
+    let desc = flags.first().and_then(Value::as_bool) == Some(true);
+    let nulls_first = flags.get(1).and_then(Value::as_bool).unwrap_or(desc);
     let mut err = None;
-    v.sort_by(|x, y| match (x.is_null(), y.is_null()) {
+    v.sort_by(|(_, x), (_, y)| match (x.is_null(), y.is_null()) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => {
             if nulls_first {
@@ -644,7 +662,7 @@ fn array_sort(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if let Some(e) = err {
         return Err(e);
     }
-    Ok(Value::Array(v))
+    Ok(Value::Array(v.into_iter().map(|(v, _)| v).collect()))
 }
 
 fn same(x: &Value, y: &Value) -> bool {

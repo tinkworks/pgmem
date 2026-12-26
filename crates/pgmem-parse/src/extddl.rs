@@ -105,6 +105,9 @@ fn member(p: &mut Parser) -> Result<RawMember, ParserError> {
         RoutineKind::Procedure
     } else if eat(p, "ROUTINE") {
         RoutineKind::Routine
+    } else if eat(p, "AGGREGATE") {
+        let name = p.parse_object_name(false)?;
+        return Ok(RawMember::Function { name, args: Some(crate::aggddl::signature(p)?), kind: RoutineKind::Aggregate });
     } else {
         return p.expected("an object type", p.peek_token());
     };

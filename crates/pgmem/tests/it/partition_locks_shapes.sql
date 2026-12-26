@@ -354,3 +354,68 @@ SELECT s.v FROM s JOIN p ON p.k = s.v WHERE s.k = '2021-01-01'::date::text AND s
 SELECT p.k, kt.v FROM p LEFT JOIN kt ON kt.v = p.k AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01'
 UPDATE kt SET v = 3 FROM p WHERE p.k = kt.v AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01' RETURNING kt.v
 DELETE FROM kt USING p WHERE p.k = kt.v AND kt.k = '2021-01-01'::text::date AND kt.k = '2021-01-01' RETURNING kt.v
+-- uuid keys
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT v FROM ku WHERE k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid
+SELECT v FROM ku WHERE k = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'
+SELECT v FROM ku WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+SELECT v FROM ku WHERE k = ANY ($1) | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, NULL)
+SELECT v FROM ku WHERE k <> 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT v FROM ku WHERE k > 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text::uuid
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT v FROM ku WHERE k::text = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT * FROM ku JOIN hu USING (k) WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+SELECT * FROM ku LEFT JOIN hu ON hu.k = ku.k WHERE ku.k = $1 | b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+UPDATE ku SET v = 5 WHERE k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v
+SELECT v FROM hu WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+SELECT v FROM hu WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')
+SELECT v FROM hu WHERE k IS NULL
+DELETE FROM hu WHERE k = 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v
+-- Expression keys
+SELECT v FROM xl WHERE lower(k) = 'a'
+SELECT v FROM xl x WHERE lower(x.k) = $1 | b
+SELECT v FROM xl WHERE lower(k) IN ('a', 'q')
+SELECT v FROM xl WHERE lower(k) <> 'a'
+SELECT v FROM xl WHERE lower(k) IS NULL
+SELECT v FROM xl WHERE lower(k) IS NOT NULL
+SELECT v FROM xl WHERE k = 'a'
+SELECT v FROM xl WHERE upper(k) = 'A'
+SELECT v FROM xl WHERE NOT (lower(k) <> 'a') OR lower(k) = 'b'
+SELECT v FROM xl WHERE lower(k) = 'a' AND lower(k) = 'b'
+SELECT v FROM xl WHERE lower(k) = 'a' OR v = 3
+SELECT x.v FROM xl AS x (v, k) WHERE lower(x.v) = 'a'
+UPDATE xl SET v = 5 WHERE lower(k) = 'a' RETURNING v
+UPDATE xl SET k = 'b' WHERE lower(k) = 'a' RETURNING v
+DELETE FROM xl WHERE lower(k) = 'a' RETURNING v
+SELECT xl.v FROM xl JOIN p ON p.tx = xl.k WHERE lower(xl.k) = 'a'
+SELECT p.k FROM p LEFT JOIN xl ON lower(xl.k) = 'a' AND xl.k = p.tx
+SELECT p.k FROM p LEFT JOIN xl ON xl.k = p.tx WHERE lower(xl.k) IS NULL
+SELECT v FROM xr WHERE a + b = 5
+SELECT v FROM xr WHERE (a + b) = $1 | 12
+SELECT v FROM xr WHERE b + a = 5
+SELECT v FROM xr WHERE a + b + 0 = 5
+SELECT v FROM xr WHERE a = 1 AND b = 4
+SELECT v FROM xr WHERE a + b BETWEEN 11 AND 12
+SELECT v FROM xr WHERE NOT (a + b >= 10)
+SELECT v FROM xr WHERE a + b = 5 OR a + b = 12
+SELECT v FROM xr WHERE 10 <= a + b
+SELECT v FROM xr WHERE a + b = 5::bigint
+SELECT v FROM xr WHERE a + b = ANY ('{3,5}')
+SELECT v FROM xr AS x (b, a) WHERE x.a + x.b = 5
+DELETE FROM xr WHERE a + b < 10 RETURNING v
+SELECT v FROM xh WHERE lower(k) = 'a'
+SELECT v FROM xh WHERE lower(k) IS NULL
+SELECT v FROM xh WHERE lower(k) > 'a'
+SELECT b FROM xm WHERE a % 4 = 1
+SELECT b FROM xm WHERE a % 4 = 2 AND b < 0
+SELECT b FROM xm WHERE b = 1
+SELECT b FROM xs WHERE a % 4 = 1
+SELECT b FROM xs WHERE a % 4 = 1 AND a / 4 = 0
+SELECT b FROM xs WHERE a / 4 = 3
+SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)
+SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0
+DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b

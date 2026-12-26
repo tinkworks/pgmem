@@ -7,6 +7,7 @@
 //! rows. Builtin data that never changes (builtin types, predefined roles) is recorded from
 //! Postgres 18 in the `*.tsv` files next to this module.
 
+mod aggregates;
 mod builtin;
 pub mod cache;
 mod depend;
@@ -27,8 +28,14 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
-pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn};
-pub(crate) use depend::{columns_seen, matview_reads_column, policy_reads_column, type_name_text, view_reads_column};
+pub(crate) use depend::{
+    COLLATION_CLASS_OID, Dependent, EVENT_TRIGGER_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID, default_column, dependents_of, silent_users,
+};
+pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn, rule_oid, ruledef};
+pub(crate) use depend::{
+    columns_seen, matview_reads_column, policy_reads_column, rule_reads_column, rule_types, type_name_text, view_reads_column,
+};
+pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;
 pub use model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
@@ -209,6 +216,33 @@ pub fn builtin_function_immutable(name: &str) -> bool {
         names
     });
     immutable.get(name).copied().unwrap_or(false)
+}
+
+/// Whether a call of pg_catalog's `name` with arguments of types `args` (`Unknown`: an untyped
+/// literal) is immutable, whichever overload it is resolved to: the one of these very types, or any
+/// they can be coerced to. None when no overload takes them.
+pub fn builtin_call_immutable(name: &str, args: &[Type]) -> Option<bool> {
+    let takes = |p: &&BuiltinProc, fits: &dyn Fn(&Type, u32) -> bool| {
+        p.name == name
+            && p.args.len() == args.len()
+            && args.iter().zip(p.args.iter()).all(|(a, want)| *a == Type::Unknown || fits(a, *want))
+    };
+    let implicit = crate::cast::CoercionContext::Implicit;
+    let coerced = |a: &Type, want: u32| Type::from_oid(want).is_none_or(|t| crate::cast::can_coerce(a, &t, implicit));
+    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &|a, want| a.oid() == want)).map(BuiltinProc::volatility).peekable();
+    if volatility.peek().is_some() {
+        return Some(volatility.all(|v| v == 'i'));
+    }
+    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &coerced)).map(BuiltinProc::volatility).peekable();
+    volatility.peek()?;
+    Some(volatility.all(|v| v == 'i'))
+}
+
+/// Whether pg_catalog has functions `name` of `args` arguments, and all of them are strict
+/// (`proisstrict`).
+pub fn builtin_call_strict(name: &str, args: usize) -> bool {
+    let mut calls = builtin_procs().iter().filter(|p| p.name == name && p.args.len() == args).peekable();
+    calls.peek().is_some() && calls.all(BuiltinProc::is_strict)
 }
 
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).

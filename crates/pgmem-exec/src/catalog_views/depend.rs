@@ -9,12 +9,16 @@ use super::model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, INFORMATION_SCHEMA_NAMESPACE_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID,
     TRIGGER_CLASS_OID, attrdef_oid, rowtype_array_oid, rowtype_oid, rowtype_relid,
 };
-use super::{FromRelation, Spec, ch, name, oid, snapshot, txt};
+use super::{FromRelation, Spec, boolean, ch, name, oid, snapshot, txt};
+use crate::bind::ddl::column_collation_oid;
 use crate::bind::{Binder, FunctionItems, Scope, ScopeCol, expr_key, function_item_key, output_name};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
 use crate::rls::POLICY_CLASS_OID;
+use crate::rules::RETURN_RULE;
+use crate::statistics::STATISTIC_EXT_CLASS_OID;
+use crate::typeddl::FIRST_UNPINNED_OID;
 use crate::usercast::CAST_CLASS_OID;
 use pgmem_catalog::{
     ArgMode, Catalog, ColumnDef, ConstraintKind, FIRST_USER_OID, FuncArg, FuncReturn, MatView, Oid, PG_CATALOG_NAMESPACE_OID,
@@ -28,6 +32,8 @@ pub const TYPE_CLASS_OID: Oid = 1247;
 pub const REWRITE_CLASS_OID: Oid = 2618;
 pub const LANGUAGE_CLASS_OID: Oid = 2612;
 pub const EXTENSION_CLASS_OID: Oid = 3079;
+pub const COLLATION_CLASS_OID: Oid = 3456;
+pub const EVENT_TRIGGER_CLASS_OID: Oid = 3466;
 pub const PLPGSQL_LANGUAGE_OID: Oid = 13_627;
 /// The built-in plpgsql extension's `pg_extension` OID.
 pub const PLPGSQL_EXTENSION_OID: Oid = 13_623;
@@ -79,6 +85,10 @@ struct Refs {
     cols: Vec<(Oid, i32)>,
     funcs: Vec<Oid>,
     types: Vec<Oid>,
+    /// User collations named by COLLATE.
+    collations: Vec<Oid>,
+    /// Constraints named by ON CONFLICT.
+    constraints: Vec<Oid>,
 }
 
 fn push<T: PartialEq>(v: &mut Vec<T>, x: T) {
@@ -139,9 +149,9 @@ impl<'a> Analyzer<'a> {
         Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[], root: None, function_items: OnceCell::new() }
     }
 
-    fn query(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
-        let depth = self.ctes.len();
-        if let Some(w) = &q.with {
+    /// The WITH queries of a statement, which stay in scope.
+    fn with(&mut self, with: Option<&ir::With>, outer: &[Vec<Item>]) {
+        if let Some(w) = with {
             for c in &w.ctes {
                 if w.recursive {
                     let cols = listed(self.seed_names(&c.query, outer), &c.columns);
@@ -154,6 +164,113 @@ impl<'a> Analyzer<'a> {
                 self.ctes.push((c.name.clone(), cols));
             }
         }
+    }
+
+    /// An action of a rule; returns the names of its result columns.
+    fn statement(&mut self, s: &ir::Statement, outer: &[Vec<Item>]) -> Vec<String> {
+        let depth = self.ctes.len();
+        let (with, table, alias, from) = match s {
+            ir::Statement::Query(q) => return self.query(q, outer),
+            ir::Statement::Insert(i) => (&i.with, &i.table, &i.alias, &[][..]),
+            ir::Statement::Update(u) => (&u.with, &u.table, &u.alias, u.from.as_slice()),
+            ir::Statement::Delete(d) => (&d.with, &d.table, &d.alias, d.using.as_slice()),
+            _ => return Vec::new(),
+        };
+        self.with(with.as_ref(), outer);
+        let mut items = Vec::new();
+        let alias = alias.as_ref().map(|a| ir::TableAlias { name: a.clone(), columns: Vec::new(), column_types: Vec::new() });
+        self.table_ref(&ir::TableRef::Table { name: table.clone(), alias, only: false }, outer, &mut items);
+        let Some(target) = items.first().cloned() else { return Vec::new() };
+        from.iter().for_each(|t| self.table_ref(t, outer, &mut items));
+        let mut levels = outer.to_vec();
+        levels.push(items.clone());
+        let returning = match s {
+            ir::Statement::Insert(i) => {
+                self.insert(i, &target, outer, &levels);
+                &i.returning
+            }
+            ir::Statement::Update(u) => {
+                self.assignments(&u.assignments, &target, &levels);
+                u.selection.iter().for_each(|e| self.expr(e, &levels));
+                &u.returning
+            }
+            ir::Statement::Delete(d) => {
+                d.selection.iter().for_each(|e| self.expr(e, &levels));
+                &d.returning
+            }
+            _ => return Vec::new(),
+        };
+        let names = self.projection(returning, &items, &levels);
+        self.ctes.truncate(depth);
+        names
+    }
+
+    fn insert(&mut self, i: &ir::Insert, target: &Item, outer: &[Vec<Item>], levels: &[Vec<Item>]) {
+        i.columns.iter().for_each(|c| self.written(target, c, None));
+        match &i.source {
+            ir::InsertSource::Values(rows) => {
+                for row in rows {
+                    row.iter().for_each(|e| self.expr(e, outer));
+                    i.columns.iter().zip(row).for_each(|(c, e)| self.written(target, c, Some(e)));
+                }
+            }
+            ir::InsertSource::Query(q) => {
+                self.query(q, outer);
+            }
+            ir::InsertSource::DefaultValues => {}
+        }
+        let Some(conflict) = &i.on_conflict else { return };
+        match &conflict.target {
+            ir::ConflictTarget::None => {}
+            ir::ConflictTarget::Columns { columns, exprs, selection } => {
+                columns.iter().for_each(|c| self.written(target, c, None));
+                exprs.iter().chain(selection).for_each(|e| self.expr(e, levels));
+            }
+            ir::ConflictTarget::Constraint(name) => {
+                let table = target.rel.and_then(|o| self.catalog.table_by_oid(o));
+                if let Some(c) = table.and_then(|t| t.constraints.iter().find(|c| c.name == *name)) {
+                    push(&mut self.refs.constraints, c.oid);
+                }
+            }
+        }
+        if let ir::ConflictAction::Update { assignments, selection } = &conflict.action {
+            // `excluded` is a range-table entry with every column.
+            self.all_columns(target);
+            let mut levels = levels.to_vec();
+            if let Some(last) = levels.last_mut() {
+                last.push(Item { alias: "excluded".to_owned(), ..target.clone() });
+            }
+            self.assignments(assignments, target, &levels);
+            selection.iter().for_each(|e| self.expr(e, &levels));
+        }
+    }
+
+    fn assignments(&mut self, list: &[ir::Assignment], target: &Item, levels: &[Vec<Item>]) {
+        for a in list {
+            self.expr(&a.value, levels);
+            for c in &a.columns {
+                let whole = a.columns.len() == 1 && c.len() == 1;
+                c.first().into_iter().for_each(|c| self.written(target, c, whole.then_some(&a.value)));
+            }
+        }
+    }
+
+    /// Column `name` of `target`, which `value` is stored in: an untyped constant takes its type.
+    fn written(&mut self, target: &Item, name: &str, value: Option<&ir::Expr>) {
+        let Some((rel, attnum)) = find_column(std::slice::from_ref(target), name) else { return };
+        push(&mut self.refs.cols, (rel, attnum));
+        let slot = usize::try_from(attnum).ok().and_then(|n| n.checked_sub(1));
+        if matches!(value, Some(ir::Expr::Literal(ir::Literal::String(_))))
+            && let Some(ty) = slot.and_then(|s| self.catalog.table_by_oid(rel)?.columns.get(s)).map(|c| type_oid(self.catalog, &c.ty))
+            && user_type(ty)
+        {
+            push(&mut self.refs.types, ty);
+        }
+    }
+
+    fn query(&mut self, q: &ir::Query, outer: &[Vec<Item>]) -> Vec<String> {
+        let depth = self.ctes.len();
+        self.with(q.with.as_ref(), outer);
         let names = self.set(&q.body, outer, &q.order_by);
         for e in q.limit.iter().chain(q.offset.iter()) {
             self.expr(e, outer);
@@ -192,7 +309,7 @@ impl<'a> Analyzer<'a> {
                 names
             }
             ir::SetExpr::Query(q) => self.query(q, outer),
-            ir::SetExpr::Dml(_) => Vec::new(),
+            ir::SetExpr::Dml(s) => self.statement(s, outer),
         }
     }
 
@@ -203,39 +320,7 @@ impl<'a> Analyzer<'a> {
         }
         let mut levels = outer.to_vec();
         levels.push(items.clone());
-        let mut names: Vec<String> = Vec::new();
-        for p in &sel.projection {
-            match p {
-                ir::SelectItem::Expr { expr, alias } => {
-                    self.expr(expr, &levels);
-                    names.push(alias.clone().unwrap_or_else(|| output_name(expr)));
-                }
-                ir::SelectItem::Wildcard => {
-                    for it in &items {
-                        let mut shown = it.clone();
-                        shown.cols.retain(|c| !c.merged);
-                        names.extend(self.all_columns(&shown));
-                    }
-                }
-                ir::SelectItem::QualifiedWildcard(n) => {
-                    if let Some(it) = self.item_named(&levels, &n.0) {
-                        names.extend(self.all_columns(it));
-                    }
-                }
-                ir::SelectItem::FieldStar(e) => {
-                    self.expr(e, &levels);
-                    // `(t).*` of a FROM item is `t.*`.
-                    if let ir::Expr::Column(parts) = e
-                        && self.resolve_column(&levels, parts).is_none()
-                        && let Some(it) = self.item_named(&levels, parts)
-                    {
-                        names.extend(self.all_columns(it));
-                    } else if let Some(fields) = self.bound_columns().get(&expr_key(e)) {
-                        names.extend(fields.iter().map(|c| c.name.clone()));
-                    }
-                }
-            }
-        }
+        let names = self.projection(&sel.projection, &items, &levels);
         let mut exprs: Vec<&ir::Expr> = sel.selection.iter().chain(sel.having.iter()).collect();
         // A bare name in GROUP BY is a column of FROM, then an output column, then one of an outer query.
         let is_input = |c: &String| levels.last().is_some_and(|items| items.iter().any(|i| i.cols.iter().any(|x| x.name == *c)));
@@ -256,6 +341,44 @@ impl<'a> Analyzer<'a> {
         exprs.extend(order_by.iter().map(|o| &o.expr).filter(|e| !is_output(e)));
         for e in exprs {
             self.expr(e, &levels);
+        }
+        names
+    }
+
+    /// A select list or RETURNING list over `items`, the last of `levels`; returns its names.
+    fn projection(&mut self, list: &[ir::SelectItem], items: &[Item], levels: &[Vec<Item>]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for p in list {
+            match p {
+                ir::SelectItem::Expr { expr, alias } => {
+                    self.expr(expr, levels);
+                    names.push(alias.clone().unwrap_or_else(|| output_name(expr)));
+                }
+                ir::SelectItem::Wildcard => {
+                    for it in items {
+                        let mut shown = it.clone();
+                        shown.cols.retain(|c| !c.merged);
+                        names.extend(self.all_columns(&shown));
+                    }
+                }
+                ir::SelectItem::QualifiedWildcard(n) => {
+                    if let Some(it) = self.item_named(levels, &n.0) {
+                        names.extend(self.all_columns(it));
+                    }
+                }
+                ir::SelectItem::FieldStar(e) => {
+                    self.expr(e, levels);
+                    // `(t).*` of a FROM item is `t.*`.
+                    if let ir::Expr::Column(parts) = e
+                        && self.resolve_column(levels, parts).is_none()
+                        && let Some(it) = self.item_named(levels, parts)
+                    {
+                        names.extend(self.all_columns(it));
+                    } else if let Some(fields) = self.bound_columns().get(&expr_key(e)) {
+                        names.extend(fields.iter().map(|c| c.name.clone()));
+                    }
+                }
+            }
         }
         names
     }
@@ -424,6 +547,7 @@ impl<'a> Analyzer<'a> {
         let mut fields: Vec<(Vec<String>, String)> = Vec::new();
         let mut calls: Vec<ir::FunctionCall> = Vec::new();
         let mut casts: Vec<(ir::TypeName, Option<String>)> = Vec::new();
+        let mut collations: Vec<ir::ObjectName> = Vec::new();
         e.walk(&mut |x| match x {
             ir::Expr::Column(parts) => columns.push(parts.clone()),
             ir::Expr::FieldAccess { expr, field } => {
@@ -434,6 +558,7 @@ impl<'a> Analyzer<'a> {
             ir::Expr::Function(call) => calls.push((**call).clone()),
             ir::Expr::Cast { expr, ty } => casts.push((ty.clone(), string_literal(expr).map(str::to_owned))),
             ir::Expr::TypedString { ty, value } => casts.push((ty.clone(), Some(value.clone()))),
+            ir::Expr::Collate { collation, .. } => collations.push(collation.clone()),
             _ => {}
         });
         // `(t).c` of a FROM item is `t.c`.
@@ -464,6 +589,11 @@ impl<'a> Analyzer<'a> {
         }
         for call in &calls {
             self.call(call, levels);
+        }
+        for name in &collations {
+            if let Some(o) = crate::collation::find(self.catalog, name).ok().flatten().filter(|o| *o >= FIRST_UNPINNED_OID) {
+                push(&mut self.refs.collations, o);
+            }
         }
     }
 
@@ -624,6 +754,24 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     })
 }
 
+/// What the `WHEN` condition of a trigger on relation `rel` references (through `NEW` and `OLD`).
+fn trigger_when_refs(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Refs {
+    let Some(relation) = catalog.relation_by_oid(rel) else { return Refs::default() };
+    let column = |i: usize, name: &str| ItemColumn::new(name, Some((rel, attnum(i))));
+    let cols: Vec<ItemColumn> = match &relation {
+        Relation::Table(t) => t.live_columns().map(|(i, c)| column(i, &c.name)).collect(),
+        Relation::View(v) => v.columns.iter().enumerate().map(|(i, c)| column(i, c)).collect(),
+        _ => Vec::new(),
+    };
+    let row = |alias: &str| Item { alias: alias.to_owned(), rel: Some(rel), cols: cols.clone() };
+    let path = [relation.schema().to_owned(), "public".to_owned()];
+    pgmem_types::context::with_search_path(&path, || {
+        let mut a = Analyzer::new(catalog);
+        a.expr(when, &[vec![row("new"), row("old")]]);
+        a.refs
+    })
+}
+
 /// What a policy's expression references. The functions are those it was analyzed with.
 fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> Refs {
     e.in_context(|| {
@@ -634,6 +782,48 @@ fn policy_expr_refs(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::Poli
         e.pins.functions.iter().for_each(|(_, f)| push(&mut a.refs.funcs, *f));
         a.refs
     })
+}
+
+/// What the actions of a rule reference, and what its condition does (`InsertRule` records them one
+/// after the other).
+fn rule_refs(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> (Refs, Refs) {
+    let Some(table) = crate::rules::event_table(catalog, r.table) else { return Default::default() };
+    let cols: Vec<ItemColumn> = table.live_columns().map(|(i, c)| ItemColumn::new(&c.name, Some((table.oid, attnum(i))))).collect();
+    let row = |alias: &str| Item { alias: alias.to_owned(), rel: Some(table.oid), cols: cols.clone() };
+    let levels = [vec![row("new"), row("old")]];
+    r.in_context(|| {
+        let mut a = Analyzer::new(catalog);
+        for action in &r.actions {
+            a.statement(action, &levels);
+        }
+        // The rows are range-table entries of every query, `NOTHING` included.
+        if r.actions.is_empty() || r.actions.iter().any(|s| !matches!(s, ir::Statement::Notify { .. })) {
+            push(&mut a.refs.rels, table.oid);
+        }
+        for o in &r.constants {
+            if catalog.function_by_oid(*o).is_some() {
+                push(&mut a.refs.funcs, *o);
+            } else if catalog.type_by_oid(*o).is_some() {
+                push(&mut a.refs.types, *o);
+            }
+        }
+        let actions = std::mem::take(&mut a.refs);
+        r.condition.iter().for_each(|e| a.expr(e, &levels));
+        (actions, a.refs)
+    })
+}
+
+/// Whether rule `r` reads or writes the column in `slot` of relation `rel`.
+pub(crate) fn rule_reads_column(catalog: &Catalog, r: &pgmem_catalog::RuleDef, rel: Oid, slot: usize) -> bool {
+    let (actions, condition) = rule_refs(catalog, r);
+    [actions, condition].iter().any(|refs| refs.cols.contains(&(rel, attnum(slot))))
+}
+
+/// The types rule `r` names or has constants of.
+pub(crate) fn rule_types(catalog: &Catalog, r: &pgmem_catalog::RuleDef) -> Vec<Oid> {
+    let (mut actions, condition) = rule_refs(catalog, r);
+    condition.types.into_iter().for_each(|t| push(&mut actions.types, t));
+    actions.types
 }
 
 /// Whether policy `p` reads the column in `slot` of relation `rel`.
@@ -687,6 +877,12 @@ impl Deps {
         for t in &refs.types {
             push(&mut targets, (Addr(TYPE_CLASS_OID, *t, 0), deptype));
         }
+        for c in &refs.collations {
+            push(&mut targets, (Addr(COLLATION_CLASS_OID, *c, 0), deptype));
+        }
+        for c in &refs.constraints {
+            push(&mut targets, (Addr(CONSTRAINT_CLASS_OID, *c, 0), deptype));
+        }
         for (to, d) in targets {
             self.add(from, to, d);
         }
@@ -707,6 +903,14 @@ impl Deps {
     fn column_type(&mut self, rel: Oid, a: i32, o: Oid) {
         if user_type(o) {
             self.add(Addr(CLASS_CLASS_OID, rel, a), Addr(TYPE_CLASS_OID, o, 0), 'n');
+        }
+    }
+
+    /// The collation of a column, type or index; built-in ones are pinned, imported ones are not.
+    fn collation(&mut self, from: Addr, o: Oid) {
+        let to = (from, Addr(COLLATION_CLASS_OID, o, 0), 'n');
+        if o >= FIRST_UNPINNED_OID && !self.0.contains(&to) {
+            self.0.push(to);
         }
     }
 
@@ -757,10 +961,19 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             d.add(me, Addr(CLASS_CLASS_OID, *parent, 0), 'n');
         }
         if let Some(key) = catalog.partition_key(t.oid) {
+            let binder = crate::bind::Binder::new(catalog, &[]);
             for part in &key.parts {
+                d.collation(me, crate::partition::part_collation(&binder, t, part).unwrap_or_default());
                 let cols: Vec<i32> = match part {
                     PartitionKeyPart::Column(i) => vec![attnum(*i)],
-                    PartitionKeyPart::Expr(e) => table_expr_refs(catalog, t, &[e]).cols.iter().map(|(_, a)| *a).collect(),
+                    PartitionKeyPart::Expr(e) => {
+                        // `key COLLATE name` is a key with a collation, recorded above.
+                        let key = if let ir::Expr::Collate { expr, .. } = e { expr } else { e };
+                        let mut refs = table_expr_refs(catalog, t, &[key]);
+                        let cols = std::mem::take(&mut refs.cols);
+                        d.add_refs(me, &refs, Some(t.oid), 'n', 'n');
+                        cols.iter().map(|(_, a)| *a).collect()
+                    }
                 };
                 for a in cols {
                     d.add(Addr(CLASS_CLASS_OID, t.oid, a), me, 'i');
@@ -769,6 +982,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         }
         for (i, c) in t.live_columns() {
             d.column_type(t.oid, attnum(i), type_oid(catalog, &c.ty));
+            d.collation(Addr(CLASS_CLASS_OID, t.oid, attnum(i)), column_collation_oid(&c.ty, c.collation));
             let (expr, own) = match (&c.generated, &c.default) {
                 (Some(g), _) => (g, 'i'),
                 (None, Some(e)) if has_attrdef(catalog, t, c) => (e, 'a'),
@@ -782,6 +996,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             let me = Addr(CLASS_CLASS_OID, idx.oid, 0);
             if let Some(parent) = catalog.index_parent(idx.oid) {
                 d.partition(me, Addr(CLASS_CLASS_OID, parent, 0), t.oid);
+            }
+            for o in super::index_collations(t, idx) {
+                d.collation(me, o);
             }
             // An index enforcing a constraint depends on the constraint only.
             if let Some(con) =
@@ -856,16 +1073,23 @@ fn type_deps(m: &Model, d: &mut Deps) {
                 d.add(Addr(CLASS_CLASS_OID, *relid, 0), me, 'i');
                 for (i, f) in fields.iter().enumerate() {
                     d.column_type(*relid, attnum(i), type_oid(catalog, &f.ty));
+                    d.collation(Addr(CLASS_CLASS_OID, *relid, attnum(i)), column_collation_oid(&f.ty, f.collation));
                 }
             }
-            TypeDefKind::Domain { base, default, checks, .. } => {
+            TypeDefKind::Domain { base, default, checks, collation, .. } => {
+                d.collation(me, *collation);
+                d.collation(Addr(TYPE_CLASS_OID, ty.array_oid, 0), *collation);
                 let b = type_oid(catalog, base);
                 if user_type(b) {
                     d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
+                }
+                if let Some(e) = default {
+                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e]);
                     // A constant default is cooked to a constant of the base type.
-                    if default.as_ref().is_some_and(|e| string_literal(e).is_some()) {
-                        d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
+                    if string_literal(e).is_some() && user_type(b) {
+                        push(&mut refs.types, b);
                     }
+                    d.add_refs(me, &refs, None, 'n', 'n');
                 }
                 for con in super::domain_constraints(catalog, ty) {
                     let ca = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
@@ -875,7 +1099,8 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     }
                 }
             }
-            TypeDefKind::Range { subtype, subdiff, .. } => {
+            TypeDefKind::Range { subtype, subdiff, collation, .. } => {
+                d.collation(me, *collation);
                 let sub = type_oid(catalog, subtype);
                 if user_type(sub) {
                     d.add(me, Addr(TYPE_CLASS_OID, sub, 0), 'n');
@@ -905,13 +1130,16 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         match &f.ret {
             FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => push(&mut types, type_oid(catalog, t)),
             FuncReturn::Table(cols) => cols.iter().for_each(|(_, t)| push(&mut types, type_oid(catalog, t))),
-            FuncReturn::None => {}
+            FuncReturn::EventTrigger | FuncReturn::None => {}
         }
         for a in &f.args {
             push(&mut types, type_oid(catalog, &a.ty));
         }
         for t in types.into_iter().filter(|t| user_type(*t)) {
             d.add(me, Addr(TYPE_CLASS_OID, t, 0), 'n');
+        }
+        for used in f.aggregate.iter().flat_map(|a| a.functions()).filter(|o| *o >= FIRST_USER_OID) {
+            d.add(me, Addr(PROC_CLASS_OID, used, 0), 'n');
         }
         // Argument defaults are recorded separately, cooked to the parameter types.
         let defaults: Vec<&ir::Expr> = f.args.iter().filter_map(|a| a.default.as_ref()).collect();
@@ -955,6 +1183,22 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 }
             }
         }
+        if let Some(when) = &tr.when {
+            d.add_refs(me, &trigger_when_refs(catalog, tr.table, when), None, 'n', 'n');
+        }
+    }
+    for r in catalog.rules() {
+        let me = Addr(REWRITE_CLASS_OID, r.oid, 0);
+        d.add(me, Addr(CLASS_CLASS_OID, r.table, 0), 'a');
+        let (actions, condition) = rule_refs(catalog, r);
+        d.add_refs(me, &actions, None, 'n', 'n');
+        d.add_refs(me, &condition, None, 'n', 'n');
+    }
+    for t in catalog.event_triggers() {
+        d.add(Addr(EVENT_TRIGGER_CLASS_OID, t.oid, 0), Addr(PROC_CLASS_OID, t.function, 0), 'n');
+    }
+    for c in catalog.collations() {
+        d.namespace(Addr(COLLATION_CLASS_OID, c.oid, 0), m.namespace(&c.schema));
     }
     for e in catalog.extensions() {
         d.namespace(Addr(EXTENSION_CLASS_OID, e.oid, 0), m.namespace(&e.schema));
@@ -972,13 +1216,174 @@ fn policy_deps(m: &Model, d: &mut Deps) {
     }
 }
 
+fn statistics_deps(m: &Model, d: &mut Deps) {
+    for st in m.catalog.statistics() {
+        let Some(table) = m.catalog.table_by_oid(st.table) else { continue };
+        let me = Addr(STATISTIC_EXT_CLASS_OID, st.oid, 0);
+        for c in &st.columns {
+            d.add(me, Addr(CLASS_CLASS_OID, table.oid, attnum(*c)), 'a');
+        }
+        if st.columns.is_empty() {
+            d.add(me, Addr(CLASS_CLASS_OID, table.oid, 0), 'a');
+        }
+        let mut refs = table_expr_refs(m.catalog, table, &st.exprs.iter().collect::<Vec<_>>());
+        refs.cols.retain(|(r, a)| *r != table.oid || !st.columns.iter().any(|c| attnum(*c) == *a));
+        d.add_refs(me, &refs, Some(table.oid), 'a', 'n');
+        d.namespace(me, m.namespace(&st.schema));
+    }
+}
+
 fn dependencies(m: &Model) -> Vec<(Addr, Addr, char)> {
     let mut d = Deps(Vec::new());
     relation_deps(m, &mut d);
     type_deps(m, &mut d);
     routine_deps(m, &mut d);
     policy_deps(m, &mut d);
+    statistics_deps(m, &mut d);
     d.0
+}
+
+/// An object that depends, directly or not, on one being dropped.
+#[derive(Clone, Debug)]
+pub(crate) struct Dependent {
+    pub class: Oid,
+    pub oid: Oid,
+    pub sub: i32,
+    /// `pg_describe_object`'s text.
+    pub label: String,
+    /// What it depends on.
+    on: String,
+}
+
+impl Dependent {
+    /// Its DETAIL line in the error of a DROP without CASCADE.
+    pub fn line(&self) -> String {
+        format!("{} depends on {}", self.label, self.on)
+    }
+}
+
+/// What dropping `objects` of class `class` together takes along, in the order Postgres reports
+/// it: the last object's dependents first, one that depends on several with the first of them.
+/// Objects that go silently with another one (a column's index, a view's rule) are left out.
+pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
+    let m = Model::new(catalog, env);
+    let mut walk = Walk { edges: dependencies(&m), path: Vec::new(), found: Vec::new() };
+    for object in objects {
+        walk.dependents(Addr(class, *object, 0));
+    }
+    let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
+    let describe = |a: Addr| describe_object(&m, a.0, a.1, a.2).unwrap_or_default();
+    // A partition's index or constraint goes silently with the parent's, when that is dropped too.
+    let with_parent = |a: Addr| {
+        let mut parents = walk.edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
+        parents.any(|p| walk.found.iter().any(|f| f.object == p))
+    };
+    let shown = walk.found.iter().rev().filter(|f| !f.silent && !whole(f.object) && !with_parent(f.object));
+    shown
+        .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
+        .collect()
+}
+
+/// Those of `users` that go silently with one of `listed` (both as OID and column number): a
+/// column with its relation, an index or a constraint with a column or domain it is on.
+pub(crate) fn silent_users<'a>(
+    catalog: &Catalog,
+    env: &crate::session::SessionEnv,
+    users: impl IntoIterator<Item = &'a Dependent>,
+    listed: &[(Oid, i32)],
+) -> Vec<(Oid, i32)> {
+    let mut users = users.into_iter().peekable();
+    if users.peek().is_none() || listed.is_empty() {
+        return Vec::new();
+    }
+    let edges = dependencies(&Model::new(catalog, env));
+    let goes = |a: &Addr| listed.contains(&(a.1, a.2)) || listed.contains(&(a.1, 0));
+    let silent = |u: &&Dependent| {
+        let mut wholes = vec![Addr(u.class, u.oid, u.sub)];
+        if u.sub != 0 {
+            wholes.push(Addr(u.class, u.oid, 0));
+        }
+        let mut next = 0;
+        while let Some(part) = wholes.get(next).copied() {
+            for (from, to, deptype) in &edges {
+                if *from == part && matches!(deptype, 'a' | 'i') && !wholes.contains(to) {
+                    wholes.push(*to);
+                }
+            }
+            next += 1;
+        }
+        // The user itself can be in `listed`.
+        wholes.iter().skip(1).any(goes)
+    };
+    users.filter(silent).map(|u| (u.oid, u.sub)).collect()
+}
+
+struct Found {
+    object: Addr,
+    on: Addr,
+    /// It goes with another dropped object.
+    silent: bool,
+}
+
+/// `findDependentObjects`: an object is added after what depends on it, the newest dependent
+/// first, and is said to depend on the object it was first reached from.
+struct Walk {
+    edges: Vec<(Addr, Addr, char)>,
+    /// The objects being visited, for dependency loops.
+    path: Vec<Addr>,
+    found: Vec<Found>,
+}
+
+impl Walk {
+    /// The object `a` is an internal part of, if any: it cannot be dropped without that one.
+    fn owner(&self, a: Addr) -> Option<Addr> {
+        self.edges.iter().find(|(from, _, d)| *from == a && *d == 'i').map(|(_, to, _)| *to)
+    }
+
+    fn visit(&mut self, object: Addr, on: Addr, silent: bool) {
+        if let Some(f) = self.found.iter_mut().find(|f| f.object == object) {
+            f.silent |= silent;
+        } else if !self.path.contains(&object) {
+            self.dependents(object);
+            self.found.push(Found { object, on, silent });
+        }
+    }
+
+    fn dependents(&mut self, on: Addr) {
+        let mut next: Vec<(Addr, bool)> = Vec::new();
+        for (from, to, deptype) in &self.edges {
+            let same = to.0 == on.0 && to.1 == on.1 && (on.2 == 0 || to.2 == on.2);
+            // A partition's index goes with its table, which depends on the parent anyway.
+            if !same || matches!(deptype, 'P' | 'S') {
+                continue;
+            }
+            match self.owner(*from) {
+                // Reached from outside its owner: the owner goes.
+                Some(owner) if *deptype != 'i' => next.push((owner, false)),
+                _ => next.push((*from, matches!(deptype, 'a' | 'i'))),
+            }
+        }
+        // Another column of the same relation (a generated one) goes on its own.
+        next.retain(|(a, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
+        next.sort_by_key(|(a, _)| (std::cmp::Reverse(a.1), a.0, a.2));
+        self.path.push(on);
+        for (object, silent) in next {
+            self.visit(object, on, silent);
+        }
+        self.path.pop();
+    }
+}
+
+/// The table and column whose default is `pg_attrdef` row `attrdef`.
+pub(crate) fn default_column(
+    catalog: &Catalog,
+    env: &crate::session::SessionEnv,
+    attrdef: Oid,
+) -> Option<(pgmem_catalog::QualName, String)> {
+    let (table, column) = attrdef_info(&Model::new(catalog, env), attrdef)?;
+    let table = catalog.table_by_oid(table)?;
+    let slot = usize::try_from(column).ok()?.checked_sub(1)?;
+    Some((table.qualified(), table.columns.get(slot)?.name.clone()))
 }
 
 pub(super) fn pg_depend(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -1019,12 +1424,74 @@ pub(super) fn pg_rewrite(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_REWRITE);
     // Postgres stores the query's node tree; pgmem keeps the view's SQL text there.
-    Ok(rule_relations(&m)
-        .into_iter()
-        .map(|(o, action)| {
-            s.row(vec![("oid", oid(rule_oid(o))), ("rulename", name("_RETURN")), ("ev_class", oid(o)), ("ev_action", txt(action))])
-        })
-        .collect())
+    let views = rule_relations(&m).into_iter().map(|(o, action)| {
+        s.row(vec![("oid", oid(rule_oid(o))), ("rulename", name(RETURN_RULE)), ("ev_class", oid(o)), ("ev_action", txt(action))])
+    });
+    let rules = m.catalog.rules().map(|r| {
+        let (condition, actions) = crate::deparse::deparse_rule_parts(m.catalog, r).unwrap_or_default();
+        s.row(vec![
+            ("oid", oid(r.oid)),
+            ("rulename", name(&r.name)),
+            ("ev_class", oid(r.table)),
+            ("ev_type", ch(crate::rules::event_code(r.event))),
+            ("ev_enabled", ch(r.enabled)),
+            ("is_instead", boolean(r.instead)),
+            ("ev_qual", txt(condition.unwrap_or_else(|| "<>".to_owned()))),
+            ("ev_action", txt(actions)),
+        ])
+    });
+    Ok(views.chain(rules).collect())
+}
+
+pub(super) const PG_RULES: &str = "schemaname:name, tablename:name, rulename:name, definition:text";
+
+/// The rules PostgreSQL itself has, as `pg_rules` shows them.
+const SYSTEM_RULES: [(&str, &str); 2] = [
+    ("pg_settings_u", "\n   WHERE (new.name = old.name) DO  SELECT set_config(old.name, new.setting, false) AS set_config;"),
+    ("pg_settings_n", " DO INSTEAD NOTHING;"),
+];
+
+pub(super) fn pg_rules(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    let s = Spec::parse(PG_RULES);
+    let system = SYSTEM_RULES.iter().map(|(rule, rest)| {
+        let definition = format!("CREATE RULE {rule} AS\n    ON UPDATE TO pg_catalog.pg_settings{rest}");
+        s.row(vec![
+            ("schemaname", name("pg_catalog")),
+            ("tablename", name("pg_settings")),
+            ("rulename", name(rule)),
+            ("definition", txt(definition)),
+        ])
+    });
+    let mut rows: Vec<Row> = system.collect();
+    for r in m.catalog.rules() {
+        let Some(rel) = m.catalog.relation_by_oid(r.table) else { continue };
+        rows.push(s.row(vec![
+            ("schemaname", name(rel.schema())),
+            ("tablename", name(rel.name())),
+            ("rulename", name(&r.name)),
+            ("definition", txt(crate::deparse::deparse_rule(m.catalog, r, false)?)),
+        ]));
+    }
+    Ok(rows)
+}
+
+/// `pg_get_ruledef(oid)` of a user's rule, or of the rule that is a view's query.
+pub fn ruledef(catalog: &Catalog, o: Oid, pretty: bool) -> SqlResult<Option<String>> {
+    if let Some(r) = catalog.rule_by_oid(o) {
+        return crate::deparse::deparse_rule(catalog, r, pretty).map(Some);
+    }
+    let relation = o.checked_sub(RULE_OID_BASE).and_then(|rel| catalog.relation_by_oid(rel));
+    let (schema, relname, query) = match &relation {
+        Some(Relation::View(v)) => (&v.schema, &v.name, crate::deparse::deparse_view(catalog, v)?),
+        Some(Relation::Table(t)) => match crate::deparse::deparse_matview(catalog, t) {
+            Some(query) => (&t.schema, &t.name, query?),
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let on = if pretty { crate::deparse::relation_name(catalog, schema, relname) } else { qualified(schema, relname) };
+    Ok(Some(format!("CREATE RULE \"{RETURN_RULE}\" AS\n    ON SELECT TO {on} DO INSTEAD {query}")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1216,7 +1683,11 @@ fn proc_info(m: &Model, o: Oid) -> Option<ProcInfo> {
             name: f.name.clone(),
             visible: m.catalog.function_visible(f, &super::builtin_function_exists),
             args,
-            kind: if f.procedure { "procedure" } else { "function" },
+            kind: match f.kind() {
+                'a' => "aggregate",
+                'p' => "procedure",
+                _ => "function",
+            },
         });
     }
     let p = super::builtin_proc(o)?;
@@ -1288,9 +1759,16 @@ fn attrdef_info(m: &Model, o: Oid) -> Option<(Oid, i32)> {
     })
 }
 
-fn rule_info(m: &Model, o: Oid) -> Option<Oid> {
+/// A rule's name and the relation it is on.
+fn rule_info(m: &Model, o: Oid) -> Option<(String, Oid)> {
+    if let Some(r) = m.catalog.rule_by_oid(o) {
+        return Some((r.name.clone(), r.table));
+    }
     let views = m.views().into_iter().map(|v| v.oid);
-    views.chain(m.tables().into_iter().filter(|t| t.matview.is_some()).map(|t| t.oid)).find(|v| rule_oid(*v) == o)
+    views
+        .chain(m.tables().into_iter().filter(|t| t.matview.is_some()).map(|t| t.oid))
+        .find(|v| rule_oid(*v) == o)
+        .map(|v| (RETURN_RULE.to_owned(), v))
 }
 
 /// A cast's (source, target) type OIDs, builtin or `CREATE CAST`.
@@ -1336,7 +1814,10 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
             let (t, a) = attrdef_info(m, o)?;
             Some(format!("default value for {}", rel_description(m, t, a)?))
         }
-        REWRITE_CLASS_OID => Some(format!("rule _RETURN on {}", rel_description(m, rule_info(m, o)?, 0)?)),
+        REWRITE_CLASS_OID => {
+            let (rule, relation) = rule_info(m, o)?;
+            Some(format!("rule {rule} on {}", rel_description(m, relation, 0)?))
+        }
         TRIGGER_CLASS_OID => {
             let t = m.catalog.triggers().find(|t| t.oid == o)?;
             Some(format!("trigger {} on {}", t.name, rel_description(m, t.table, 0)?))
@@ -1348,6 +1829,14 @@ fn describe_object(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<String> {
         CAST_CLASS_OID => {
             let (s, t) = cast_info(m, o)?;
             Some(format!("cast from {} to {}", type_text(catalog, s, false), type_text(catalog, t, false)))
+        }
+        COLLATION_CLASS_OID => crate::collation::display(catalog, o).map(|n| format!("collation {n}")),
+        EVENT_TRIGGER_CLASS_OID => catalog.event_trigger_by_oid(o).map(|t| crate::event_triggers::describe(t)),
+        STATISTIC_EXT_CLASS_OID => {
+            let st = catalog.statistics_by_oid(o)?;
+            let found = crate::statistics::lookup(catalog, &ir::ObjectName(vec![st.name.clone()])).ok().flatten();
+            let visible = found.is_some_and(|f| f.oid == o);
+            Some(format!("statistics object {}", if visible { quote_ident(&st.name) } else { qualified(&st.schema, &st.name) }))
         }
         _ => None,
     }
@@ -1378,6 +1867,9 @@ fn class_kind(class: Oid) -> Option<&'static str> {
         TRIGGER_CLASS_OID => "trigger",
         POLICY_CLASS_OID => "policy",
         CAST_CLASS_OID => "cast",
+        COLLATION_CLASS_OID => "collation",
+        EVENT_TRIGGER_CLASS_OID => "event trigger",
+        STATISTIC_EXT_CLASS_OID => "statistics object",
         _ => return None,
     })
 }
@@ -1386,7 +1878,12 @@ fn ident(kind: &str, schema: Option<String>, name: Option<String>, identity: Str
     Identity { kind: kind.to_owned(), schema, name, identity, names, args }
 }
 
-/// A named object outside any schema (schema, language, extension).
+/// A named object in a schema (collation, statistics object).
+fn in_schema(kind: &str, schema: String, n: String) -> Identity {
+    ident(kind, Some(quote_ident(&schema)), Some(quote_ident(&n)), qualified(&schema, &n), vec![schema, n], vec![])
+}
+
+/// A named object outside any schema (schema, language, extension, event trigger).
 fn global(kind: &str, n: String) -> Identity {
     ident(kind, None, Some(quote_ident(&n)), quote_ident(&n), vec![n], vec![])
 }
@@ -1437,9 +1934,10 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             Some(ident("default value", None, None, identity, vec![r.schema, r.name, col], vec![]))
         }
         REWRITE_CLASS_OID => {
-            let r = rel_info(catalog, rule_info(m, o)?)?;
-            let identity = format!("{} on {}", quote_ident("_RETURN"), r.identity());
-            Some(ident("rule", None, None, identity, vec![r.schema, r.name, "_RETURN".to_owned()], vec![]))
+            let (rule, relation) = rule_info(m, o)?;
+            let r = rel_info(catalog, relation)?;
+            let identity = format!("{} on {}", quote_ident(&rule), r.identity());
+            Some(ident("rule", None, None, identity, vec![r.schema, r.name, rule], vec![]))
         }
         TRIGGER_CLASS_OID => {
             let t = m.catalog.triggers().find(|t| t.oid == o)?;
@@ -1457,6 +1955,11 @@ fn identify(m: &Model, class: Oid, o: Oid, sub: i32) -> Option<Identity> {
             let (s, t) = cast_info(m, o)?;
             let (s, t) = (type_text(catalog, s, true), type_text(catalog, t, true));
             Some(ident("cast", None, None, format!("({s} AS {t})"), vec![s], vec![t]))
+        }
+        COLLATION_CLASS_OID => crate::collation::names(catalog, o).map(|(schema, n)| in_schema("collation", schema, n)),
+        EVENT_TRIGGER_CLASS_OID => catalog.event_trigger_by_oid(o).map(|t| global("event trigger", t.name.clone())),
+        STATISTIC_EXT_CLASS_OID => {
+            catalog.statistics_by_oid(o).map(|st| in_schema("statistics object", st.schema.clone(), st.name.clone()))
         }
         _ => None,
     }

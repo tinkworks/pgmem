@@ -90,6 +90,20 @@ fn address_function(name: &str) -> SqlResult<Option<Resolved>> {
     resolved(f, vec![Type::Oid, Type::Oid, Type::Int4], ret)
 }
 
+/// `pg_get_ruledef` / `pg_get_viewdef`.
+fn query_text_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
+    let n = args.len();
+    if !matches!(n, 1 | 2) {
+        return Ok(None);
+    }
+    let by_name = args[0] == Type::Unknown || args[0].is_string();
+    let (f, first) = match name {
+        "pg_get_ruledef" => (strict("pg_get_ruledef", ruledef_fn), Type::Oid),
+        _ => (strict("pg_get_viewdef", viewdef_fn), if by_name { Type::Text } else { Type::Oid }),
+    };
+    resolved(f, [first, Type::Bool][..n].to_vec(), Type::Text)
+}
+
 /// `pg_get_function_*` / `pg_get_functiondef` / `pg_get_triggerdef`.
 fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Oid, Text};
@@ -117,6 +131,7 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
                     strict("pg_get_function_identity_arguments", |a, c| function_text(a, c, FnText::Identity))
                 }
                 "pg_get_function_result" => strict("pg_get_function_result", |a, c| function_text(a, c, FnText::Result)),
+                "pg_get_function_sqlbody" => strict("pg_get_function_sqlbody", |a, c| function_text(a, c, FnText::SqlBody)),
                 _ => strict("pg_get_functiondef", |a, c| function_text(a, c, FnText::Definition)),
             };
             resolved(f, vec![Oid], Text)
@@ -395,6 +410,7 @@ enum FnText {
     Identity,
     Result,
     Definition,
+    SqlBody,
 }
 
 /// `pg_get_function_arguments` and friends (NULL for unknown OIDs, and for the definition of a
@@ -408,7 +424,11 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
             FnText::Arguments => Value::Text(builtin_arguments(cat, p, true)),
             FnText::Identity => Value::Text(builtin_arguments(cat, p, false)),
             FnText::Result => Value::Text(builtin_result(cat, p)),
+            FnText::Definition if p.is_aggregate() => {
+                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
+            }
             FnText::Definition => Value::Null,
+            FnText::SqlBody => p.sql_body().map_or(Value::Null, Value::Text),
         });
     }
     let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
@@ -416,6 +436,9 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
         FnText::Arguments => Value::Text(function_arguments(cat, f, true)),
         FnText::Identity => Value::Text(function_arguments(cat, f, false)),
         FnText::Result => function_result(f).map_or(Value::Null, Value::Text),
+        FnText::Definition if f.aggregate.is_some() => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
+        }
         FnText::Definition => {
             let kind = if f.procedure { "PROCEDURE" } else { "FUNCTION" };
             let mut s = format!(
@@ -475,10 +498,18 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
                 };
                 s.push_str(&format!(" SET {} TO {shown}\n", quote_ident(name)));
             }
-            let dq = if f.procedure { "$procedure$" } else { "$function$" };
-            s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            if let Some(body) = &f.sql_body {
+                s.push_str(&format!("{}\n", crate::deparse::deparse_sql_body(cat, f, body)?));
+            } else {
+                let dq = if f.procedure { "$procedure$" } else { "$function$" };
+                s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            }
             Value::Text(s)
         }
+        FnText::SqlBody => match &f.sql_body {
+            Some(body) => Value::Text(crate::deparse::deparse_sql_body(cat, f, body)?),
+            None => Value::Null,
+        },
     })
 }
 
@@ -551,6 +582,12 @@ fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relati
         pgmem_catalog::Relation::Table(t) => crate::deparse::deparse_matview(catalog, t),
         _ => None,
     }
+}
+
+fn ruledef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::catalog_views::ruledef(ctx.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
 }
 
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -760,6 +797,28 @@ fn function_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
     Ok(crate::reg::function_visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
 }
 
+/// `pg_collation_is_visible`: NULL when no collation has the OID.
+fn collation_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
+}
+
+fn collation_actual_version(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::actual_version_by_oid(c.txn.catalog(), o)?.map_or(Value::Null, Value::Text))
+}
+
+/// The number of an encoding, by its name or alias (case and punctuation ignored): those a
+/// client asks for; -1 for others.
+fn encoding_number(name: &str) -> i32 {
+    match name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase().as_str() {
+        "sqlascii" => 0,
+        "utf8" | "unicode" => 6,
+        "latin1" | "iso88591" => 8,
+        _ => -1,
+    }
+}
+
 fn row_security_active_fn() -> SqlResult<Option<Resolved>> {
     resolved(
         strict("row_security_active", |a, c| {
@@ -791,6 +850,24 @@ fn reg_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     resolved(strict(fname, to_reg_fn(kind)), vec![Type::Text], Type::Reg(kind))
 }
 
+/// Collations and encodings.
+fn collation_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
+    use Type::{Bool, Int4, Oid, Text};
+    match name {
+        "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
+        "pg_collation_actual_version" if n == 1 => {
+            resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
+        }
+        "getdatabaseencoding" if n == 0 => {
+            resolved(strict("getdatabaseencoding", |_, _| Ok(Value::Text("UTF8".to_owned()))), vec![], Type::Name)
+        }
+        "pg_char_to_encoding" if n == 1 => {
+            resolved(strict("pg_char_to_encoding", |a, _| Ok(Value::Int4(encoding_number(text_arg(&a[0]))))), vec![Type::Name], Int4)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Int4, Oid, Text};
     let n = args.len();
@@ -801,22 +878,23 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     if let Some(r) = reg_function(name, n)? {
         return Ok(Some(r));
     }
+    if let Some(r) = collation_function(name, n)? {
+        return Ok(Some(r));
+    }
     match name {
         "format_type" if n == 2 => resolved(lenient("format_type", format_type_fn), vec![Oid, Int4], Text),
         "pg_describe_object" | "pg_identify_object" | "pg_identify_object_as_address" if n == 3 => address_function(name),
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
         "pg_get_constraintdef" if n == 1 || n == 2 => {
             resolved(strict("pg_get_constraintdef", constraintdef_fn), [Oid, Bool][..n].to_vec(), Text)
         }
         "pg_get_indexdef" if n == 1 || n == 3 => resolved(strict("pg_get_indexdef", indexdef_fn), [Oid, Int4, Bool][..n].to_vec(), Text),
-        "pg_get_viewdef" if n == 1 || n == 2 => {
-            let first = if args[0] == Type::Unknown || args[0].is_string() { Text } else { Oid };
-            resolved(strict("pg_get_viewdef", viewdef_fn), [first, Bool][..n].to_vec(), Text)
-        }
+        "pg_get_ruledef" | "pg_get_viewdef" => query_text_function(name, args),
         // pgmem stores the deparsed expression as the node tree, so printing it is the identity.
         "pg_get_expr" if n == 2 || n == 3 => {
             resolved(strict("pg_get_expr", |a, _| Ok(a[0].clone())), [Text, Oid, Bool][..n].to_vec(), Text)

@@ -90,7 +90,10 @@ pub fn resolve(method: &str, ty: &Type, explicit: Option<&str>, lenient: bool) -
     let Some(name) = explicit else {
         return match default {
             Some(d) => Ok(IndexOpclass { oid: d.oid, shown: None }),
-            None if lenient || (matches!(method, "btree" | "hash") && !matches!(ty.base(), Type::Json | Type::AclItem)) => {
+            None if lenient
+                || (matches!(method, "btree" | "hash")
+                    && !matches!(ty.base(), Type::Json | Type::AclItem | Type::TsVector | Type::TsQuery)) =>
+            {
                 Ok(IndexOpclass { oid: 0, shown: None })
             }
             None => Err(SqlError::new(

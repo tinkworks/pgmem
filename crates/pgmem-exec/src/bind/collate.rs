@@ -1,16 +1,12 @@
 //! Which collation an expression has (Postgres' `parse_collate.c`): derived from its parts while
-//! it is bound, for `COLLATION FOR`. Comparison does not use it: text compares bytewise, as in a
-//! database with the `C.UTF-8` locale.
+//! it is bound, for `COLLATION FOR` and for comparison and sorting (`crate::collation`).
 
-use super::ddl::{COLLATIONS, DEFAULT_COLLATION, collatable, column_collation_oid, own_collation};
+use super::ddl::{DEFAULT_COLLATION, collatable, column_collation_oid};
 use super::{Binder, ScopeCol, feature};
 use crate::plan::{Expr, Func, OutCol};
 use pgmem_catalog::Oid;
 use pgmem_ir as ir;
 use pgmem_types::{SqlError, SqlResult, Type, Value};
-
-/// A `COLLATE` name pgmem accepts but does not list (`"en_US"`, `"de-x-icu"`).
-const UNLISTED: Oid = Oid::MAX;
 
 /// `CollateStrength` with its collation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,8 +80,8 @@ impl Binder<'_> {
     fn node_collation(&self, e: &ir::Expr, ty: &Type, inner: Collation) -> Collation {
         match e {
             ir::Expr::Collate { collation, .. } => {
-                let name = collation.strip_prefix("pg_catalog.").unwrap_or(collation);
-                Collation::Explicit(COLLATIONS.iter().find(|(n, _)| *n == name).map_or(UNLISTED, |(_, oid)| *oid))
+                let found = crate::collation::find(self.catalog, collation).ok().flatten();
+                Collation::Explicit(found.unwrap_or_else(|| crate::collation::unlisted_oid(collation.base())))
             }
             // A Var, a SubLink or a FieldSelect: the children do not count.
             ir::Expr::Column(_) | ir::Expr::Subquery(_) | ir::Expr::ArraySubquery(_) | ir::Expr::FieldAccess { .. } => {
@@ -115,7 +111,7 @@ impl Binder<'_> {
     pub(super) fn note_field_collation(&self, ty: &Type, field: &str) {
         let Type::Composite(oid) = ty.base() else { return self.collation.set(Collation::None) };
         let found = crate::usertypes::composite_fields(oid).into_iter().find(|f| f.name == field);
-        let own = |f: pgmem_types::usertype::Field| Collation::of_column(own_collation(f.collation.as_deref()), &f.ty);
+        let own = |f: pgmem_types::usertype::Field| Collation::of_column(f.collation, &f.ty);
         self.collation.set(found.map_or(Collation::None, own));
     }
 
@@ -133,16 +129,23 @@ impl Binder<'_> {
         self.collation.set(Collation::of_column(c.collation, &c.ty));
     }
 
+    /// A reference by name to an argument of type `ty`: its type's collation is the node's.
+    pub(super) fn note_argument_collation(&self, ty: &Type) {
+        self.collation.set(Collation::of_column(None, ty));
+    }
+
     /// `pg_collation_for(arg)`, whose argument was just bound. The argument stays in the tree
     /// (it may hold an aggregate).
     pub(super) fn bind_collation_for(&self, arg: Expr, ty: &Type) -> SqlResult<super::expr::Bound> {
         let supported = *ty == Type::Unknown || type_collation(ty) != 0;
         let name = match self.collation.get() {
             _ if !supported => Value::Text(ty.name()),
-            Collation::Explicit(UNLISTED) | Collation::Implicit(UNLISTED) => {
+            Collation::Explicit(oid) | Collation::Implicit(oid) if crate::collation::is_unlisted(oid) => {
                 return Err(feature("COLLATION FOR a collation that is not in pg_collation"));
             }
-            Collation::Implicit(oid) | Collation::Explicit(oid) => Value::Text(crate::reg::collation_display(oid)),
+            Collation::Implicit(oid) | Collation::Explicit(oid) => {
+                crate::collation::display(self.catalog, oid).map_or(Value::Null, Value::Text)
+            }
             Collation::None | Collation::Conflict => Value::Null,
         };
         let f = if supported { |a: &[Value], _: &crate::eval::EvalCtx| Ok(a[1].clone()) } else { not_collatable };

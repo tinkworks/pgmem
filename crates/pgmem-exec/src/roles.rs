@@ -35,7 +35,7 @@ fn missing_role(name: &str) -> SqlError {
 }
 
 /// Resolves CURRENT_USER / SESSION_USER / CURRENT_ROLE and checks the role exists.
-fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<String> {
+pub(crate) fn resolve_role(catalog: &Catalog, env: &SessionEnv, name: &str) -> SqlResult<String> {
     let n = match name {
         "current_user" | "current_role" => current_role(env),
         "session_user" => env.user.clone(),
@@ -628,6 +628,12 @@ fn object_description(catalog: &Catalog, oid: Oid) -> Option<String> {
         let visible = catalog.function_visible(f, &crate::catalog_views::builtin_function_exists);
         let schema = if visible { String::new() } else { format!("{}.", crate::funcs::string::quote_ident(&f.schema)) };
         return Some(format!("function {schema}{signature}"));
+    }
+    if let Some(t) = catalog.event_trigger_by_oid(oid) {
+        return Some(crate::event_triggers::describe(t));
+    }
+    if catalog.collation_by_oid(oid).is_some() {
+        return crate::collation::display(catalog, oid).map(|n| format!("collation {n}"));
     }
     let ty = pgmem_types::Type::from_oid(oid)?;
     Some(format!("type {}", crate::catalog_views::type_name_text(catalog, &ty, false)))
@@ -1249,6 +1255,11 @@ pub(crate) fn drop_owned(
                 }
                 // Types are dropped below, after the owned objects that use them.
                 _ if catalog.types().any(|t| t.oid == oid) => continue,
+                // So are collations.
+                _ if catalog.collation_by_oid(oid).is_some() => continue,
+                _ if catalog.event_trigger_by_oid(oid).is_some() => {
+                    cat.drop_event_trigger(oid);
+                }
                 _ => {
                     cat.drop_function(oid);
                 }
@@ -1262,6 +1273,38 @@ pub(crate) fn drop_owned(
     if !cascade {
         blockers.push((first_type, crate::typeddl::outside_dependents(txn.catalog(), &types)));
     }
+    // What the roles own is gone by now, but for the types and the schemas. What goes with these
+    // is left to them, and so is what depends on the types.
+    let mut listed = Vec::new();
+    for oid in &types {
+        crate::typeddl::listed_objects(txn.catalog(), *oid, &[], &mut listed);
+    }
+    let mut collations: Vec<Oid> =
+        roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.collation_by_oid(*o).is_some()).collect();
+    collations.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
+    for oid in collations {
+        use crate::catalog_views::{COLLATION_CLASS_OID, PROC_CLASS_OID, dependents_of};
+        let users = dependents_of(txn.catalog(), env, COLLATION_CLASS_OID, &[oid]);
+        // Functions and statistics objects can have the name of a type.
+        let names_type = |class: Oid| class != PROC_CLASS_OID && class != crate::statistics::STATISTIC_EXT_CLASS_OID;
+        let goes = |u: &crate::catalog_views::Dependent| {
+            crate::ddl::container(txn.catalog(), env, u)
+                .is_some_and(|c| schemas.contains(&c.schema.as_str()) || names_type(u.class) && dropping.contains(&c))
+        };
+        let mut others: Vec<_> = users.into_iter().filter(|u| !goes(u) && !listed.contains(&(u.oid, u.sub))).collect();
+        let silent = crate::catalog_views::silent_users(txn.catalog(), env, &others, &listed);
+        others.retain(|u| !silent.contains(&(u.oid, u.sub)));
+        listed.extend(others.iter().map(|u| (u.oid, u.sub)));
+        if cascade {
+            cascaded.push((oid, others.iter().map(|u| u.label.clone()).collect()));
+        } else {
+            blockers.push((oid, others.iter().map(crate::catalog_views::Dependent::line).collect()));
+        }
+        // With users left and no CASCADE, the statement fails below.
+        if cascade || others.is_empty() {
+            crate::collation::drop_with_users(&[oid], &others, txn, env, state)?;
+        }
+    }
     if blockers.iter().all(|(_, lines)| lines.is_empty()) {
         let mut lines = Vec::new();
         crate::typeddl::drop_together(txn, types.clone(), &mut lines, env, state)?;
@@ -1271,7 +1314,7 @@ pub(crate) fn drop_owned(
             if cascade {
                 cascaded.push((oid, crate::ddl::drop_schema_cascade(txn, schema, &dropping, env, state)?));
             } else {
-                blockers.push((oid, crate::ddl::schema_lines(txn.catalog(), schema, &dropping)));
+                blockers.push((oid, crate::ddl::schema_lines(txn.catalog(), env, schema, &dropping)));
             }
             txn.catalog_mut().drop_schema(schema);
         }
@@ -1286,10 +1329,12 @@ pub(crate) fn drop_owned(
         let owned = roles.iter().map(|r| catalog.owned_by(r).len()).sum::<usize>()
             + schemas.len()
             + catalog.default_privileges().iter().filter(|d| roles.contains(&d.role)).count();
+        let collation = roles.iter().flat_map(|r| catalog.owned_by(r)).find_map(|o| catalog.collation_by_oid(o));
         let (what, name) = match (types.first(), schemas.first()) {
             _ if let Some(r) = relations.first() => (r.kind_name(), r.name().to_owned()),
             (Some(t), _) => ("type", pgmem_types::Type::from_oid(*t).map(|t| t.name()).unwrap_or_default()),
-            (None, s) => ("schema", s.copied().unwrap_or_default().to_owned()),
+            (None, Some(s)) => ("schema", (*s).to_owned()),
+            (None, None) => ("collation", collation.and_then(|c| crate::collation::display(&catalog, c.oid)).unwrap_or_default()),
         };
         let mut e = crate::ddl::dependents_error(what, &name, blockers.join("\n"));
         if owned > 1 {
