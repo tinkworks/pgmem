@@ -10,7 +10,7 @@
 //! A view's `reg*` constants are found the same way when it is created ([`store_reg_constants`]).
 
 use crate::bind::dml::physical_scope;
-use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use crate::bind::{self, Binder, Clause, Ctx, Level, Purpose, Scope};
 use crate::plan::{self, Rel};
 use crate::policy_refs::RuleBody;
 use pgmem_catalog::{Catalog, ConstraintKind, FIRST_USER_OID, Oid, PartitionKeyPart, QualName, TableDef, TypeDefKind};
@@ -171,7 +171,7 @@ pub(crate) fn store_reg_constants(catalog: &Catalog, q: &mut Query) -> SqlResult
 
 /// [`store_reg_constants`] for a statement of a function body with these parameters.
 pub(crate) fn store_body_constants(catalog: &Catalog, s: &mut Statement, params: &[Type]) -> SqlResult<()> {
-    store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s)).map(drop)
+    store_constants(catalog, s, params, |b: &Binder, s: &Statement| crate::functions::bind_statement(b, s, Purpose::Read)).map(drop)
 }
 
 /// [`store_reg_constants`] for a rule on `table`.

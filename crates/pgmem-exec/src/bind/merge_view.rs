@@ -4,7 +4,7 @@
 //! an INSTEAD OF trigger for every action is the target itself; its rows come from its query.
 
 use super::dml::{physical_scope, target_scope};
-use super::{Binder, Clause, Ctx, Level, Scope};
+use super::{Binder, Clause, Ctx, Level, Purpose, Scope};
 use crate::plan::{Expr, Rel};
 use pgmem_catalog::{ColumnDef, Oid, Relation, TableDef, TriggerTiming, ViewDef};
 use pgmem_ir as ir;
@@ -149,7 +149,7 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
     let (table, only, scan) = loop {
         b.lock(view.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
         let mut actions = m.clauses.iter().map(|c| &c.action).filter(|a| !matches!(a, ir::MergeAction::DoNothing));
-        if actions.clone().all(|a| has_trigger(b, view.oid, a)) {
+        if b.purpose.get() == Purpose::Read || actions.clone().all(|a| has_trigger(b, view.oid, a)) {
             let item = ir::TableRef::Table { name: ir::ObjectName(vec![view.schema.clone(), view.name.clone()]), alias: None, only: false };
             let top = Level::new(Scope::default());
             let (rel, _) = as_owners(b, &chain, || b.quietly(|| b.bind_from(std::slice::from_ref(&item), &Ctx::new(&top))))?;

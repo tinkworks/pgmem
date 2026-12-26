@@ -7,7 +7,7 @@
 //! are called (from a query they write through [`pgmem_storage::Txn::with_side`]); stable and
 //! immutable ones run read-only, as in Postgres.
 
-use crate::bind::{Binder, BodyArguments, Ctx, Level, Scope};
+use crate::bind::{Binder, BodyArguments, Ctx, Level, Purpose, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
@@ -347,7 +347,7 @@ fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()
         return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
     }
     let binder = Binder::new(catalog, types);
-    match bind_statement(&binder, s) {
+    match bind_statement(&binder, s, Purpose::Create) {
         // What only pgmem cannot do fails when the function runs.
         Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),
         _ => {}
@@ -358,8 +358,9 @@ fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()
     }
 }
 
-/// Binds a query or data-modifying statement for its errors.
-pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement) -> SqlResult<()> {
+/// Binds a query or data-modifying statement of a function body for its errors.
+pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement, purpose: Purpose) -> SqlResult<()> {
+    binder.purpose.set(purpose);
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
     match s {

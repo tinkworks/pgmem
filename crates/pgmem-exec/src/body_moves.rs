@@ -1,7 +1,7 @@
 //! `ALTER ... SET SCHEMA` and SQL-standard function bodies. PostgreSQL stores a body with the OIDs
 //! of what it uses; pgmem stores schema-qualified names, which have to follow a moved object.
 
-use crate::bind::{Binder, in_body};
+use crate::bind::{Binder, Purpose, in_body};
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SqlBody};
 use pgmem_ir::{Leaf, ObjectName, Statement};
 use pgmem_storage::Txn;
@@ -105,7 +105,7 @@ fn calls_of(
         context::with_pins(path, &pins, || {
             let binder = Binder::new(catalog, &types);
             // What was bound before an error counts: the body may use something dropped since.
-            let _ = crate::functions::bind_statement(&binder, &numbered);
+            let _ = crate::functions::bind_statement(&binder, &numbered, Purpose::Read);
             binder.function_names()
         })
     });

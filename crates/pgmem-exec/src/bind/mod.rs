@@ -448,8 +448,21 @@ pub struct Binder<'a> {
     /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
+    pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+}
+
+/// What a statement is bound for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Run,
+    /// To create a function with it in its body. PostgreSQL analyzes and rewrites it then: the
+    /// checks of its planner and executor wait for a call.
+    Create,
+    /// To look into the body of a function that exists: every view is a target like a table, even
+    /// when the trigger that made it one is gone.
+    Read,
 }
 
 /// The SQL function a statement is in the body of.
@@ -516,6 +529,7 @@ impl<'a> Binder<'a> {
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
+            purpose: Cell::new(Purpose::Run),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),
