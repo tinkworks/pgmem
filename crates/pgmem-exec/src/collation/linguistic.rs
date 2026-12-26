@@ -6,6 +6,7 @@
 //! strings are equal only when the strings are, as PostgreSQL's deterministic collations break
 //! ties bytewise; so `=`, DISTINCT, GROUP BY, hashing and unique indexes need no key.
 
+use super::imported;
 use crate::bind::collate::Collation;
 use crate::eval::EvalCtx;
 use crate::plan::{Expr, Func};
@@ -14,14 +15,14 @@ use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
 use pgmem_catalog::Oid;
 use pgmem_types::{SqlResult, Type, Value};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{LazyLock, OnceLock, PoisonError, RwLock};
 
 /// `pg_collation.oid` of `unicode`, the root locale of ICU.
 const UNICODE: Oid = 963;
 /// A `COLLATE` name that is accepted, not listed in `pg_collation` and compared bytewise.
 pub(crate) const UNLISTED: Oid = Oid::MAX;
-/// The locales of the machine PostgreSQL runs on have no fixed OID, and pgmem does not list
-/// them: the one named `n`th in this process gets `FIRST_NAMED + n`.
+/// The libc locales a machine may have beyond those of [`imported`] have no fixed OID, and pgmem
+/// does not list them: the one named `n`th in this process gets `FIRST_NAMED + n`.
 const FIRST_NAMED: Oid = Oid::MAX - 0xFFFF;
 
 struct Rules {
@@ -31,9 +32,11 @@ struct Rules {
 }
 
 static NAMED: RwLock<Vec<(String, Rules)>> = RwLock::new(Vec::new());
-static ROOT: std::sync::LazyLock<Option<Rules>> = std::sync::LazyLock::new(|| rules("und-x-icu"));
+static ROOT: LazyLock<Option<Rules>> = LazyLock::new(|| rules("und-x-icu"));
+/// The rules of each of [`imported::all`], made when first used.
+static IMPORTED: LazyLock<Vec<OnceLock<Option<Rules>>>> = LazyLock::new(|| imported::all().iter().map(|_| OnceLock::new()).collect());
 
-/// The rules of a collation `initdb` imports from ICU (`de-x-icu`, `de-u-co-phonebk-x-icu`) or
+/// The rules of a collation `initdb` imports from ICU (`de-x-icu`, `zh-Hant-TW-x-icu`) or
 /// from libc (`de_DE`, `de_DE.utf8`, `de_DE.utf8@euro`). None for any other name.
 fn rules(name: &str) -> Option<Rules> {
     let mut options = CollatorOptions::default();
@@ -92,7 +95,10 @@ impl Linguistic {
     /// does.
     pub(crate) fn of(collation: Collation, ty: &Type) -> Option<Linguistic> {
         let (Collation::Implicit(oid) | Collation::Explicit(oid)) = collation else { return None };
-        if oid != UNICODE && !(FIRST_NAMED..UNLISTED).contains(&oid) || !crate::bind::ddl::collatable(ty) {
+        let linguistic = oid == UNICODE
+            || (FIRST_NAMED..UNLISTED).contains(&oid)
+            || imported::by_oid(oid).is_some_and(imported::Imported::is_linguistic);
+        if !linguistic || !crate::bind::ddl::collatable(ty) {
             return None;
         }
         let base = ty.base();
@@ -116,6 +122,10 @@ impl Linguistic {
         let s = if self.padded { s.trim_end_matches(' ') } else { s };
         if self.oid == UNICODE {
             return ROOT.as_ref().map_or_else(|| s.as_bytes().to_vec(), |r| r.key(s));
+        }
+        if let Some(i) = imported::position(self.oid) {
+            let rules = IMPORTED.get(i).and_then(|r| r.get_or_init(|| rules(imported::all().get(i)?.name)).as_ref());
+            return rules.map_or_else(|| s.as_bytes().to_vec(), |r| r.key(s));
         }
         let named = NAMED.read().unwrap_or_else(PoisonError::into_inner);
         let rules = self.oid.checked_sub(FIRST_NAMED).and_then(|n| named.get(usize::try_from(n).ok()?));
