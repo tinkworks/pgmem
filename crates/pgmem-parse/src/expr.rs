@@ -2,7 +2,7 @@
 
 use crate::query::{lower_order_by_expr, lower_query, lower_window_spec};
 use crate::{ident, note_ref, object_name, token_location, unsupported};
-use pgmem_ir::{AnyAllRight, Expr, FunctionCall, Literal, Subscript, TypeName, UnaryOp};
+use pgmem_ir::{AnyAllRight, CallForm, Expr, FunctionCall, Literal, Subscript, TypeName, UnaryOp};
 use pgmem_types::{ErrorRef, SqlError, SqlResult};
 use sqlparser::ast as sq;
 use sqlparser::ast::Spanned;
@@ -215,15 +215,14 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
         E::UnaryOp { op, expr } => lower_unary(op, *expr)?,
         E::Cast { expr, data_type, .. } => Expr::Cast { expr: b(lower_expr(*expr)?), ty: lower_type(&data_type)? },
         E::AtTimeZone { timestamp, time_zone } => Expr::AtTimeZone { expr: b(lower_expr(*timestamp)?), zone: b(lower_expr(*time_zone)?) },
-        E::Extract { field, expr, .. } => Expr::Function(Box::new(FunctionCall::new(
-            "extract",
-            vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?],
-        ))),
+        E::Extract { field, expr, .. } => {
+            sql_syntax_call("extract", vec![Expr::Literal(Literal::String(datetime_field(&field))), lower_expr(*expr)?])
+        }
         E::Ceil { expr, field } => lower_ceil_floor("ceil", *expr, field)?,
         E::Floor { expr, field } => lower_ceil_floor("floor", *expr, field)?,
         E::Position { expr, r#in } => {
             // POSITION(sub IN str) is position(str, sub) in Postgres' catalog.
-            Expr::Function(Box::new(FunctionCall::new("position", vec![lower_expr(*r#in)?, lower_expr(*expr)?])))
+            sql_syntax_call("position", vec![lower_expr(*r#in)?, lower_expr(*expr)?])
         }
         // `x IS [NOT] [form] NORMALIZED` → is_normalized(x, 'form').
         E::IsNormalized { expr, form, negated } => {
@@ -234,7 +233,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             )));
             if negated { Expr::Not(b(call)) } else { call }
         }
-        E::Substring { expr, substring_from, substring_for, shorthand, .. } => {
+        E::Substring { expr, substring_from, substring_for, shorthand, special } => {
             let mut args = vec![lower_expr(*expr)?];
             match (substring_from, substring_for) {
                 (Some(from), Some(len)) => {
@@ -248,7 +247,12 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                 }
                 (None, None) => {}
             }
-            Expr::Function(Box::new(FunctionCall::new(if shorthand { "substr" } else { "substring" }, args)))
+            // `special`: the arguments are separated by commas, an ordinary call.
+            if shorthand || special {
+                Expr::Function(Box::new(FunctionCall::new(if shorthand { "substr" } else { "substring" }, args)))
+            } else {
+                sql_syntax_call("substring", args)
+            }
         }
         E::Trim { trim_where, trim_what, expr, trim_characters } => {
             let name = match trim_where {
@@ -262,14 +266,14 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             } else if let Some(chars) = trim_characters {
                 args.extend(lower_exprs(chars)?);
             }
-            Expr::Function(Box::new(FunctionCall::new(name, args)))
+            sql_syntax_call(name, args)
         }
         E::Overlay { expr, overlay_what, overlay_from, overlay_for } => {
             let mut args = vec![lower_expr(*expr)?, lower_expr(*overlay_what)?, lower_expr(*overlay_from)?];
             if let Some(f) = overlay_for {
                 args.push(lower_expr(*f)?);
             }
-            Expr::Function(Box::new(FunctionCall::new("overlay", args)))
+            sql_syntax_call("overlay", args)
         }
         E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)? },
         E::TypedString(ts) => {
@@ -777,18 +781,16 @@ fn unreachable_expr() -> SqlResult<AnyAllRight> {
 
 fn lower_unary(op: sq::UnaryOperator, expr: sq::Expr) -> SqlResult<Expr> {
     use sq::UnaryOperator as U;
-    // Postgres folds a minus sign into a numeric constant so `-2147483648` is an int4.
-    if let (U::Minus, sq::Expr::Value(v)) = (&op, &expr)
-        && let sq::Value::Number(n, _) = &v.value
-    {
-        return Ok(match lower_value(sq::Value::Number(n.clone(), false))? {
-            Expr::Literal(Literal::Integer(s)) => Expr::Literal(Literal::Integer(format!("-{s}"))),
-            Expr::Literal(Literal::Decimal(s)) => Expr::Literal(Literal::Decimal(format!("-{s}"))),
-            other => Expr::Unary { op: UnaryOp::Minus, expr: b(other) },
-        });
-    }
     let inner = lower_expr(expr)?;
+    // Postgres folds a minus sign into a numeric constant (`doNegate`), so `-2147483648` is an
+    // int4 and `- (-5)` is 5.
+    let negated = |s: String| s.strip_prefix('-').map(str::to_owned).unwrap_or_else(|| format!("-{s}"));
     Ok(match op {
+        U::Minus if matches!(inner, Expr::Literal(Literal::Integer(_) | Literal::Decimal(_))) => match inner {
+            Expr::Literal(Literal::Integer(s)) => Expr::Literal(Literal::Integer(negated(s))),
+            Expr::Literal(Literal::Decimal(s)) => Expr::Literal(Literal::Decimal(negated(s))),
+            other => other,
+        },
         U::Not => Expr::Not(b(inner)),
         U::Minus => Expr::Unary { op: UnaryOp::Minus, expr: b(inner) },
         U::Plus => Expr::Unary { op: UnaryOp::Plus, expr: b(inner) },
@@ -799,6 +801,11 @@ fn lower_unary(op: sq::UnaryOperator, expr: sq::Expr) -> SqlResult<Expr> {
         U::PGAbs => Expr::Unary { op: UnaryOp::Abs, expr: b(inner) },
         other => return Err(unsupported(&format!("unary operator {other}"))),
     })
+}
+
+/// A call the grammar makes for SQL's own syntax (`TRIM(x)`, `SUBSTRING(x FROM 1)`).
+fn sql_syntax_call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Box::new(FunctionCall { form: CallForm::SqlSyntax, ..FunctionCall::new(name, args) }))
 }
 
 fn lower_ceil_floor(name: &str, expr: sq::Expr, field: sq::CeilFloorKind) -> SqlResult<Expr> {

@@ -92,7 +92,8 @@ fn type_literal_columns(tree: &mut SetTree, body: &ir::SetExpr) {
         if types.is_empty() {
             continue;
         }
-        let ty = super::pg::common_type(&types);
+        // An untyped literal is not of the others' domain: the column has the base type.
+        let ty = super::pg::common_type(&types).base();
         for (q, _) in all.iter_mut().filter(|(_, b)| is_literal(b, i)) {
             if let Body::Select(s) = &mut q.body
                 && let Some(Target { expr, .. }) = s.targets.get_mut(i)
@@ -701,7 +702,7 @@ impl Analyzer<'_> {
             }
             _ => {}
         }
-        self.expr(e)
+        self.as_target(e, targets)
     }
 
     /// An ORDER BY / DISTINCT ON item: a select-list position or output name, else an expression.
@@ -719,7 +720,17 @@ impl Analyzer<'_> {
             }
             _ => {}
         }
-        self.expr(e)
+        self.as_target(e, targets)
+    }
+
+    /// A key that repeats a target is that target, printed as it was written there:
+    /// `SELECT SUBSTRING(s FROM 2) ... GROUP BY substring(s, 2)`.
+    fn as_target(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
+        let n = self.expr(e);
+        let Node::Func { name, args, .. } = &n else { return n };
+        let text = |args: &[Node]| args.iter().map(|a| super::print::expr_text(self.catalog, a)).collect::<Vec<_>>();
+        let same = |t: &&Target| matches!(&t.expr, Node::Func { name: n, args: a, .. } if n == name && a.len() == args.len() && text(a) == text(args));
+        targets.iter().find(same).map(|t| t.expr.clone()).unwrap_or(n)
     }
 }
 

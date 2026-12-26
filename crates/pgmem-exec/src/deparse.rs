@@ -113,6 +113,28 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
+/// `pg_get_expr(expr, relid, true)`: `text`, an expression this module printed under the current
+/// search path (or a list of them, `pg_index.indexprs`), printed again with only the parentheses
+/// pretty mode keeps. `None` for a text that is no expression (a partition bound).
+pub fn pretty_expr(catalog: &Catalog, table: &TableDef, text: &str) -> SqlResult<Option<String>> {
+    let Ok(stmts) = pgmem_parse::parse(&format!("SELECT {text}")) else { return Ok(None) };
+    let [ir::Statement::Query(q)] = stmts.as_slice() else { return Ok(None) };
+    let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        // The text names functions as the current path finds them.
+        a.function_path = None;
+        let mut print = |item: &ir::SelectItem| match item {
+            ir::SelectItem::Expr { expr, alias: None } => {
+                let n = a.expr(expr);
+                Some(with_pretty(true, || expr_text(catalog, &n)))
+            }
+            _ => None,
+        };
+        Ok(s.projection.iter().map(&mut print).collect::<Option<Vec<_>>>().map(|items| items.join(", ")))
+    })
+}
+
 /// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
 /// names its relations and functions have now.
 pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {

@@ -230,7 +230,7 @@ impl Node {
             | Node::BoolTest { .. }
             | Node::Distinct { .. }
             | Node::ScalarArrayOp { .. } => Type::Bool,
-            Node::Row(_) => Type::Unknown,
+            Node::Row(_) => Type::Record,
         }
     }
 
@@ -293,6 +293,15 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
         return n;
     }
     let from = n.ty();
+    // An untyped literal is read as the domain's base type, then checked (`CoerceToDomain`).
+    if let Type::Domain(oid) = to
+        && matches!(n, Node::Const { ty: Type::Unknown, .. } | Node::Param { ty: Type::Unknown, .. })
+        && let Some((base, base_typmod)) = pgmem_types::usertype::domain_base(*oid)
+    {
+        let typmod = if base == Type::Interval { base_typmod } else { -1 };
+        let arg = Box::new(coerce(n, &base, typmod, false));
+        return Node::Coerce { arg, ty: to.clone(), typmod: -1, implicit: !explicit };
+    }
     let n = match n {
         Node::Const { ty: Type::Unknown, value, .. } => {
             // Interval input applies the typmod itself; other types get a length coercion.
@@ -413,9 +422,7 @@ impl Analyzer<'_> {
                 Node::BoolTest { arg: Box::new(self.boolean(expr)), test }
             }
             ir::Expr::IsDistinctFrom { left, right, negated } => {
-                let (l, r) = (self.expr(left), self.expr(right));
-                let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
-                let d = Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) };
+                let d = make_distinct(self.expr(left), self.expr(right));
                 if *negated { Node::Not(Box::new(d)) } else { d }
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => self.between(expr, low, high, *negated, *symmetric),
@@ -504,7 +511,7 @@ impl Analyzer<'_> {
             }
             ir::Expr::Subscript { expr, index } => {
                 let arg = self.expr(expr);
-                let at = arg.ty();
+                let at = arg.ty().base();
                 let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
                 match index {
                     ir::Subscript::Index(i) => {
@@ -523,8 +530,8 @@ impl Analyzer<'_> {
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
                 let z = self.expr(zone);
-                let zt = if z.ty() == Type::Interval { Type::Interval } else { Type::Text };
-                let (src, ret) = match ts.ty() {
+                let zt = if z.ty().base() == Type::Interval { Type::Interval } else { Type::Text };
+                let (src, ret) = match ts.ty().base() {
                     Type::Timestamp => (Type::Timestamp, Type::Timestamptz),
                     Type::Time => (Type::Time, Type::TimeTz),
                     Type::TimeTz => (Type::TimeTz, Type::TimeTz),
@@ -587,15 +594,6 @@ impl Analyzer<'_> {
             ir::UnaryOp::QueryNot => "!!",
             ir::UnaryOp::Abs => "@",
         };
-        // The grammar folds a minus sign into a numeric literal (`doNegate`).
-        if let (ir::UnaryOp::Minus, ir::Expr::Literal(l @ (ir::Literal::Integer(_) | ir::Literal::Decimal(_)))) = (op, expr) {
-            let negated = match l {
-                ir::Literal::Integer(s) => ir::Literal::Integer(format!("-{s}")),
-                ir::Literal::Decimal(s) => ir::Literal::Decimal(format!("-{s}")),
-                other => other.clone(),
-            };
-            return literal(&negated);
-        }
         let arg = self.expr(expr);
         let (at, ret) = pg::resolve_unary(name, &arg.ty());
         Node::Op { op: name.to_owned(), left: None, right: Box::new(implicit(arg, &at)), ty: ret }
@@ -649,10 +647,9 @@ impl Analyzer<'_> {
         let items: Vec<Node> = list.iter().map(|i| self.expr(i)).collect();
         let nonvars: Vec<&Node> = items.iter().filter(|n| !n.has_vars()).collect();
         let mut result: Option<Node> = None;
-        let rest = if nonvars.len() > 1 {
-            let mut types = vec![lexpr.ty()];
-            types.extend(nonvars.iter().map(|n| n.ty()));
-            let t = pg::common_type(&types);
+        let t = pg::common_type(&std::iter::once(lexpr.ty()).chain(nonvars.iter().map(|n| n.ty())).collect::<Vec<_>>());
+        // Rows are compared one by one, field by field.
+        let rest = if nonvars.len() > 1 && t != Type::Record {
             let (vars, nonvars): (Vec<Node>, Vec<Node>) = items.into_iter().partition(Node::has_vars);
             let elems = nonvars.into_iter().map(|n| implicit(n, &t)).collect();
             let array = Node::Array { elems, ty: Type::array_of(t) };
@@ -813,10 +810,13 @@ impl Analyzer<'_> {
         let args: Vec<Node> =
             args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
         let syntax = match (name, args.len()) {
+            _ if matches!(f.form, ir::CallForm::Call) && name != "pg_collation_for" => Syntax::Call,
             ("extract", 2) if matches!(&args[0], Node::Const { ty: Type::Text, value: Some(_), .. }) => Syntax::Extract,
             ("position", 2) => Syntax::Position,
             ("substring", 2 | 3) => Syntax::Substring,
             ("btrim", 1 | 2) => Syntax::Trim("BOTH"),
+            ("ltrim", 1 | 2) => Syntax::Trim("LEADING"),
+            ("rtrim", 1 | 2) => Syntax::Trim("TRAILING"),
             ("overlay", 3 | 4) => Syntax::Overlay,
             // The grammar qualifies the name; a plain call prints as one.
             ("pg_collation_for", 1) if f.name.schema() == Some("pg_catalog") => Syntax::CollationFor,
@@ -959,6 +959,9 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 
 /// Argument coercion targets and result type of a plain function call.
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
+    // A domain over an array is no array itself: `anyarray` parameters take its base type.
+    let unwrapped = |t: &Type| if t.is_domain() && matches!(t.base(), Type::Array(_)) { t.base() } else { t.clone() };
+    let types = &types.iter().map(unwrapped).collect::<Vec<_>>();
     if let Some(sig) = pg::known_function(name, types) {
         return sig;
     }
@@ -1012,14 +1015,56 @@ fn typed_string(catalog: &Catalog, ty: &ir::TypeName, value: &str) -> Node {
 /// `make_op`: resolves the operator and coerces both operands to its argument types.
 pub(super) fn make_op(op: &str, l: Node, r: Node) -> Node {
     let op = if op == "!=" { "<>" } else { op };
+    let (l, r) = match (l, r) {
+        (Node::Row(l), Node::Row(r)) if l.len() == r.len() && matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") => {
+            return row_comparison(op, l, r);
+        }
+        other => other,
+    };
     let (lt, rt, ret) = pg::resolve_binary(op, &l.ty(), &r.ty());
     Node::Op { op: op.to_owned(), left: Some(Box::new(implicit(l, &lt))), right: Box::new(implicit(r, &rt)), ty: ret }
+}
+
+/// `make_row_comparison_op`: rows are equal when all their fields are, different when any is;
+/// the ordering operators compare them as wholes (`RowCompareExpr`).
+fn row_comparison(op: &str, l: Vec<Node>, r: Vec<Node>) -> Node {
+    let single = l.len() == 1;
+    let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| make_op(op, l, r)).collect();
+    match op {
+        _ if single => fields.remove(0),
+        "=" => Node::And(fields),
+        "<>" => Node::Or(fields),
+        _ => {
+            let (l, r) = fields
+                .into_iter()
+                .filter_map(|f| match f {
+                    Node::Op { left: Some(l), right, .. } => Some((*l, *right)),
+                    _ => None,
+                })
+                .unzip();
+            Node::Op { op: op.to_owned(), left: Some(Box::new(Node::Row(l))), right: Box::new(Node::Row(r)), ty: Type::Bool }
+        }
+    }
+}
+
+/// `make_distinct_op`, and `make_row_distinct_op` for two rows: distinct when any field is.
+fn make_distinct(l: Node, r: Node) -> Node {
+    match (l, r) {
+        (Node::Row(l), Node::Row(r)) if l.len() == r.len() && !l.is_empty() => {
+            let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| make_distinct(l, r)).collect();
+            if fields.len() == 1 { fields.remove(0) } else { Node::Or(fields) }
+        }
+        (l, r) => {
+            let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
+            Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) }
+        }
+    }
 }
 
 /// `make_scalar_array_op`: `left op ANY|ALL (array)`.
 fn scalar_array_op(op: &str, any: bool, left: Node, array: Node) -> Node {
     let op = if op == "!=" { "<>" } else { op };
-    let at = array.ty();
+    let at = array.ty().base();
     let elem = match &at {
         Type::Array(e) => (**e).clone(),
         _ => left.ty(),

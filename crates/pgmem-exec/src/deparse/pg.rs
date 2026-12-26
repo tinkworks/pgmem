@@ -208,6 +208,8 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// Argument and result types of the binary operator Postgres resolves `l op r` to. Unknown
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    // Domains have no operators of their own.
+    let (l, r) = (&l.base(), &r.base());
     if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
         return types;
     }
@@ -246,7 +248,7 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
 
 /// Argument and result type of a prefix operator.
 pub fn resolve_unary(op: &str, t: &Type) -> (Type, Type) {
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.clone() };
+    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     match op {
         "|/" | "||/" => (Type::Float8, Type::Float8),
         "!!" => (Type::TsQuery, Type::TsQuery),
@@ -304,6 +306,8 @@ fn datetime_source(t: &Type) -> Type {
 pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
     use Type::*;
     let first = args.first().cloned().unwrap_or(Unknown);
+    // Only the polymorphic aggregates see a domain.
+    let first = if matches!(name, "array_agg" | "jsonb_agg" | "json_agg") { first } else { first.base() };
     let resolved = |t: &Type| if *t == Unknown { Text } else { t.clone() };
     match name {
         "count" => (args.to_vec(), Int8),
@@ -415,10 +419,17 @@ pub fn window_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
 }
 
 /// The common type of a set of expressions (`select_common_type`): unknowns defer to the
-/// others, all-unknown resolves to text.
+/// others, all-unknown resolves to text. A domain survives only when every type is that domain.
 pub fn common_type(types: &[Type]) -> Type {
+    if let [first, rest @ ..] = types
+        && first.is_domain()
+        && rest.iter().all(|t| t == first)
+    {
+        return first.clone();
+    }
+    let types: Vec<Type> = types.iter().map(Type::base).collect();
     let mut acc = Type::Unknown;
-    for t in types {
+    for t in &types {
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),

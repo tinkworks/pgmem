@@ -432,7 +432,7 @@ impl<'a> Printer<'a> {
                 self.push(&s);
             }
             // A row and its type are one node in Postgres.
-            Node::Row(_) => self.expr(arg, false),
+            Node::Row(_) if matches!(ty, Type::Composite(_)) => self.expr(arg, false),
             _ => {
                 self.open();
                 self.paren(arg, false, node, true);

@@ -14,6 +14,7 @@ mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
+mod dialect;
 mod dml;
 mod expr;
 mod extddl;
@@ -835,8 +836,7 @@ enum Parsed {
 /// `ALTER TYPE`) parsed by [`typeddl`].
 fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
     use sqlparser::tokenizer::Token;
-    let dialect = PostgreSqlDialect {};
-    let mut p = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut p = Parser::new(&dialect::PgDialect).try_with_sql(sql)?;
     let parsed = (|| -> Result<Vec<Parsed>, ParserError> {
         let mut out = Vec::new();
         let mut expecting_delimiter = false;

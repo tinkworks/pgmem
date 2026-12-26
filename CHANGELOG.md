@@ -44,6 +44,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Printed definitions follow PostgreSQL in more places (part of #413); a tool that compares them saw false changes:
+  - `- (-5)` prints `5` (it printed `'--5'::numeric`, which does not run), and `ROW(a, b)::text` keeps its cast.
+  - A value of a domain prints the cast to its base type where an operator or function takes that type (`((d)::text = 'x'::text)`), a literal cast to a domain prints both types (`('x'::text)::dtext`), and a domain column's default prints the base type (`'x'::text`).
+  - `(a, b) = (1, 2)`, `<>`, `IN` and `IS DISTINCT FROM` on rows expand to `AND` / `OR` of their fields.
+  - `substring(s, 1, 2)` and `SUBSTRING(s FROM 1 FOR 2)`, `btrim(s)` and `TRIM(s)`, `overlay` likewise, print as they were written; `TRIM(LEADING ...)` and `TRIM(TRAILING ...)` no longer print as `ltrim` and `rtrim`.
+  - `pg_get_expr(expr, relation, true)` drops the parentheses pretty mode leaves out.
+- Operators bind as in PostgreSQL's grammar (part of #413), which changes results: `- 2 ^ 2` is `4` (it was `-4`) and `~ 1 + 1` is `-3` (it was `-1`), likewise `@`, `|/`, `||/` and `!!`. `a = b = c` and other chained comparisons are a syntax error.
 - Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
