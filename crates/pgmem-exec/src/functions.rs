@@ -1111,7 +1111,7 @@ fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
         last = match columns {
             Ok(columns) => columns,
             // What only pgmem cannot do fails when the function runs.
-            Err(e) if unsupported(&e, simplified) => return Ok(()),
+            Err(e) if unsupported(&e, simplified, catalog) => return Ok(()),
             Err(e) => return Err(in_body(n, e)),
         };
     }
@@ -1119,23 +1119,36 @@ fn check_sql_body(def: &FunctionDef, catalog: &Catalog) -> SqlResult<()> {
 }
 
 /// Whether `e` may be about something PostgreSQL has and pgmem does not. `simplified`: the
-/// statement reads a catalog column whose type pgmem simplifies.
-fn unsupported(e: &SqlError, simplified: bool) -> bool {
-    use crate::catalog_views::{builtin_relation_named, builtin_type_named};
-    use pgmem_types::ErrorRef;
+/// statement reads a catalog column whose type pgmem simplifies. The error's message says what
+/// is missing.
+fn unsupported(e: &SqlError, simplified: bool, catalog: &Catalog) -> bool {
+    use crate::catalog_views::{builtin_function_named, builtin_relation_named, builtin_type_named};
+    use crate::extensions::{provides, provides_operator};
     // The name in `<kind> "name" does not exist`.
     let missing = |kind: &str| e.message.strip_prefix(kind)?.strip_prefix(" \"")?.strip_suffix("\" does not exist");
-    match e.subject() {
-        _ if matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => true,
-        _ if e.code == code::UNDEFINED_TABLE => missing("relation").is_some_and(builtin_relation_named),
-        _ if e.code == code::UNDEFINED_OBJECT => missing("type").is_some_and(builtin_type_named),
-        _ if simplified
-            && matches!(e.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION | code::DATATYPE_MISMATCH | code::CANNOT_COERCE) =>
-        {
-            true
+    match e.code {
+        code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR => true,
+        code::UNDEFINED_TABLE => missing("relation").is_some_and(|n| builtin_relation_named(n) || provides(catalog, "relation", n)),
+        code::UNDEFINED_OBJECT => {
+            missing("type").is_some_and(|n| builtin_type_named(n) || provides(catalog, "type", n.trim_end_matches("[]")))
+                || missing("text search dictionary").is_some_and(|n| provides(catalog, "dictionary", n))
         }
-        Some(ErrorRef::Keyed(node, _)) if e.code == code::UNDEFINED_FUNCTION => {
-            matches!(node.as_ref(), ErrorRef::Function(name) if crate::catalog_views::builtin_function_named(name))
+        code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION | code::DATATYPE_MISMATCH | code::CANNOT_COERCE if simplified => true,
+        code::UNDEFINED_FUNCTION => {
+            if let Some(operator) = e.message.strip_prefix("operator does not exist: ") {
+                return crate::reg::written_operator(operator).is_some_and(|(op, l, r)| {
+                    crate::reg::operator_taking(op, l.as_ref(), &r) || provides_operator(catalog, op, l.as_ref(), &r)
+                });
+            }
+            // `function name(types) does not exist`, or a `regproc` / `regprocedure` constant.
+            let called = missing("function").or_else(|| e.message.strip_prefix("function "));
+            called.and_then(|c| c.split('(').next()).is_some_and(|n| builtin_function_named(n) || provides(catalog, "function", n))
+        }
+        code::CANNOT_COERCE => {
+            let types = e.message.strip_prefix("cannot cast type ").and_then(|t| t.split_once(" to "));
+            types
+                .and_then(|(from, to)| Some((crate::reg::written_type(from)?, crate::reg::written_type(to)?)))
+                .is_some_and(|(from, to)| crate::catalog_views::builtin_cast_exists(from.base().oid(), to.base().oid()))
         }
         _ => false,
     }
@@ -1211,11 +1224,17 @@ fn check_returned(def: &FunctionDef, catalog: &Catalog, columns: Option<&[Type]>
             _ => mismatch("Final statement must return exactly one column.".into()),
         },
         Some(row) => {
-            // One column holding the whole row.
-            if let ([from], Some(to)) = (columns, single)
-                && (from == to || matches!((from, to), (Type::Record, _)))
-            {
-                return Ok(());
+            // One column holding the whole row: of the declared type, or any row for `record`
+            // (and any `record` for a row type), as `can_coerce_type` has it.
+            if let [from] = columns {
+                let (from, to) = (from.base(), single.map_or(Type::Record, Type::base));
+                let is_row = |t: &Type| matches!(t, Type::Record | Type::Composite(_));
+                if from == to
+                    || (is_row(&from) && is_row(&to) && (from == Type::Record || to == Type::Record))
+                    || crate::usercast::find(catalog, &from, &to, crate::cast::CoercionContext::Assignment).is_some()
+                {
+                    return Ok(());
+                }
             }
             for (n, to) in row.iter().enumerate() {
                 match columns.get(n) {
@@ -1285,6 +1304,23 @@ pub fn in_function_env<R>(def: &FunctionDef, exec: &mut Exec, f: impl FnOnce(&mu
     }
 }
 
+/// The `columns` values of a result row that may hold them all in one composite value.
+fn whole_row(mut row: Row, columns: usize) -> SqlResult<Row> {
+    if columns < 2 || row.len() != 1 {
+        return Ok(row);
+    }
+    match row.pop() {
+        Some(Value::Record(_, fields)) if fields.len() == columns => Ok(fields),
+        Some(Value::Record(_, fields)) => {
+            let (n, s) = (fields.len(), if fields.len() == 1 { "" } else { "s" });
+            Err(SqlError::new(code::DATATYPE_MISMATCH, "function return row and query-specified return row do not match")
+                .with_detail(format!("Returned row contains {n} attribute{s}, but query expects {columns}.")))
+        }
+        Some(Value::Null) => Ok(vec![Value::Null; columns]),
+        other => Ok(other.into_iter().collect()),
+    }
+}
+
 fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
     let _guard = enter_call()?;
     if def.strict && args.iter().any(Value::is_null) {
@@ -1307,8 +1343,10 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
     Ok(match &def.ret {
         FuncReturn::Scalar(Type::Void) => vec![vec![Value::Text(String::new())]],
         FuncReturn::Scalar(Type::Record) => {
+            let outs = def.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).count();
             vec![vec![rows.into_iter().next().map_or(Value::Null, |r| match r.as_slice() {
                 [v @ Value::Record(..)] => v.clone(),
+                [Value::Null] if outs > 1 => Value::Null,
                 _ => Value::Record(pgmem_types::usertype::RECORD_OID, r),
             })]]
         }
@@ -1321,7 +1359,7 @@ fn run_function_in(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRes
         }
         FuncReturn::Table(cols) => {
             let types: Vec<Type> = cols.iter().map(|(_, t)| t.clone()).collect();
-            rows.into_iter().map(|r| coerce_row(r, &types)).collect::<SqlResult<_>>()?
+            rows.into_iter().map(|r| coerce_row(whole_row(r, types.len())?, &types)).collect::<SqlResult<_>>()?
         }
         // A procedure's output arguments, as its CALL returns them.
         FuncReturn::EventTrigger | FuncReturn::None => rows,

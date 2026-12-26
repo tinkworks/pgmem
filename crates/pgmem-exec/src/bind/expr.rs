@@ -585,7 +585,7 @@ impl Binder<'_> {
         }
         match e {
             ir::Expr::Literal(l) => literal(l),
-            ir::Expr::Column(parts) => self.bind_column(parts, ctx).or_else(|e| self.bind_argument(parts).unwrap_or(Err(e))).map_err(|e| {
+            ir::Expr::Column(parts) => self.bind_column_or_argument(parts, ctx).map_err(|e| {
                 super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
                     ErrorRef::Column(parts.join("."))
                 })
@@ -794,6 +794,15 @@ impl Binder<'_> {
             });
         }
         coerce(self, x, &t, &Type::Bool, CoercionContext::Implicit)
+    }
+
+    /// The column `parts` names, or the argument when there is no such column (an ambiguous one
+    /// is still an error).
+    fn bind_column_or_argument(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {
+        self.bind_column(parts, ctx).or_else(|e| match e.code {
+            code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE => self.bind_argument(parts).unwrap_or(Err(e)),
+            _ => Err(e),
+        })
     }
 
     /// The argument of the SQL function being bound that `parts` names when it is no column

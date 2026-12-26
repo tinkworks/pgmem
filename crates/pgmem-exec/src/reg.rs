@@ -55,6 +55,45 @@ pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> 
     operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)
 }
 
+/// Whether PostgreSQL has a built-in operator `name` that takes operands of these types, as they
+/// are or implicitly cast. Operators on polymorphic types are left out: pgmem has those.
+pub(crate) fn operator_taking(name: &str, left: Option<&Type>, right: &Type) -> bool {
+    operators_named(name).any(|o| {
+        let left = match left {
+            None => o.left == 0,
+            Some(t) => Type::from_oid(o.left).is_some_and(|to| takes(&to, t)),
+        };
+        left && Type::from_oid(o.right).is_some_and(|to| takes(&to, right))
+    })
+}
+
+/// Whether an operand of type `to` can be given as `from`.
+pub(crate) fn takes(to: &Type, from: &Type) -> bool {
+    crate::cast::cast_context(from, to) == Some(crate::cast::CoercionContext::Implicit)
+}
+
+/// The operator and operand types in `integer + text` or `- text`, as errors write them.
+pub(crate) fn written_operator(text: &str) -> Option<(&str, Option<Type>, Type)> {
+    let is_operator = |w: &&str| !w.is_empty() && w.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
+    let op = text.split(' ').find(is_operator)?;
+    let (left, right) = match text.strip_prefix(op) {
+        Some(right) => (None, right),
+        None => {
+            let (left, right) = text.split_once(&format!(" {op} "))?;
+            (Some(written_type(left)?), right)
+        }
+    };
+    Some((op, left, written_type(right.trim_start())?))
+}
+
+/// The built-in type (or `citext`, `hstore`) an error names `text`.
+pub(crate) fn written_type(text: &str) -> Option<Type> {
+    match crate::catalog_views::builtin_type_shown_as(text) {
+        Some(oid) => Type::from_oid(oid),
+        None => Type::from_sql_name(text),
+    }
+}
+
 /// The binary operator that runs `function`.
 pub(crate) fn operator_calling(function: &str) -> Option<&'static str> {
     operators().iter().find(|o| o.function == function && o.left != 0).map(|o| o.name)

@@ -226,8 +226,9 @@ pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
 }
 
-/// Whether PostgreSQL has a built-in function named `name`, whatever its arguments.
+/// Whether PostgreSQL has a built-in function `name` (as written), whatever its arguments.
 pub fn builtin_function_named(name: &str) -> bool {
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     builtin_procs().iter().any(|p| p.name == name)
 }
 
@@ -262,6 +263,15 @@ pub fn builtin_type_name(f: impl Fn(u32, &str) -> bool) -> Option<(u32, &'static
         let name = it.next()?;
         let formatted = it.next()?;
         f(oid, name).then_some((oid, name, formatted))
+    })
+}
+
+/// The OID of the builtin type `format_type` shows as `text`.
+pub fn builtin_type_shown_as(text: &str) -> Option<u32> {
+    PG_TYPE_NAMES.lines().find_map(|l| {
+        let mut it = l.split('\t');
+        let oid = it.next()?.parse().ok()?;
+        (it.nth(1)? == text).then_some(oid)
     })
 }
 

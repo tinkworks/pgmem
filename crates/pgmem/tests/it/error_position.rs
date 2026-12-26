@@ -743,6 +743,61 @@ fn sql_function_bodies_can_use_system_relations_and_types_pgmem_lacks() {
 }
 
 #[test]
+fn sql_function_bodies_can_use_functions_operators_and_casts_pgmem_lacks() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute(
+        "CREATE EXTENSION unaccent; CREATE EXTENSION fuzzystrmatch; CREATE EXTENSION tablefunc; CREATE EXTENSION ltree;
+         CREATE EXTENSION intarray; CREATE EXTENSION pg_stat_statements;
+         CREATE SCHEMA ext; CREATE EXTENSION cube SCHEMA ext; CREATE DOMAIN addr AS inet",
+    )
+    .expect("extensions");
+    let bodies = [
+        // Extensions: functions, text search dictionaries, types, operators, relations.
+        ("text", "text", "SELECT unaccent($1)"),
+        ("text", "text", "SELECT public.unaccent('public.unaccent', lower($1))"),
+        ("text", "text", "SELECT public.unaccent('public.unaccent'::regdictionary, $1)"),
+        ("text", "oid", "SELECT 'unaccent(text)'::regprocedure::oid"),
+        ("text", "int", "SELECT levenshtein(lower($1), upper($1)) + 1"),
+        ("", "TABLE (a text, b text)", "SELECT * FROM crosstab('SELECT 1') AS ct (a text, b text)"),
+        ("text", "int", "SELECT nlevel($1::ltree)"),
+        ("text", "bool", "SELECT '{}'::public.ltree[] @> $1::ltree"),
+        ("", "int", "SELECT ext.cube_dim('1'::ext.cube)"),
+        ("int[]", "int[]", "SELECT $1 + 1"),
+        ("int[]", "int[]", "SELECT $1 & $1"),
+        ("", "bigint", "SELECT calls FROM pg_stat_statements LIMIT 1"),
+        // Built-in operators.
+        ("inet", "inet", "SELECT $1 + 1"),
+        ("inet, inet", "bigint", "SELECT $1 - $2"),
+        ("addr", "inet", "SELECT ~ $1"),
+        ("text", "bool", "SELECT $1 ~<~ 'a'"),
+        ("bytea", "bool", "SELECT $1 LIKE 'a'::bytea"),
+        ("time, date", "timestamptz", "SELECT $2 + $1::timetz"),
+        // Built-in functions: in a long call, and with a schema.
+        ("text", "bigint", "SELECT hashtextextended(lower($1), 0)"),
+        ("text", "text", "SELECT pg_catalog.casefold($1)"),
+        // Built-in casts.
+        ("int", "bytea", "SELECT $1::bytea"),
+    ];
+    for (n, (args, returns, body)) in bodies.iter().enumerate() {
+        let sql = format!("CREATE FUNCTION lacks{n}({args}) RETURNS {returns} LANGUAGE sql AS $${body}$$");
+        c.batch_execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut refused = |args: &str, returns: &str, body: &str, code: &str| {
+        expect_code(c.batch_execute(&format!("CREATE FUNCTION f({args}) RETURNS {returns} LANGUAGE sql AS $${body}$$")), code);
+    };
+    refused("text", "text", "SELECT unacent($1)", "42883");
+    refused("text", "text", "SELECT ext.unaccent($1)", "42883");
+    refused("text", "bool", "SELECT $1 = 1", "42883");
+    refused("text", "text", "SELECT $1 + 1", "42883");
+    refused("int[]", "int[]", "SELECT $1 * 1", "42883");
+    refused("date", "date", "SELECT $1 + $1", "42883");
+    refused("int", "uuid", "SELECT $1::uuid", "42846");
+    // Of extensions that are not installed.
+    refused("text", "int", "SELECT '1'::seg::int", "42704");
+    refused("", "bigint", "SELECT count(*) FROM pg_buffercache", "42P01");
+}
+
+#[test]
 fn errors_of_statements_analyzed_when_they_run_are_located_in_the_extended_protocol_too() {
     let (_db, mut c) = with_tables();
     let e = expect_code(c.execute("CREATE TABLE t (a varchar(0))", &[]), "22023");
