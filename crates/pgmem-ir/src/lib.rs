@@ -857,8 +857,6 @@ impl TypeName {
 /// What `walk_leaves_mut` visits.
 pub enum Leaf<'a> {
     Type(&'a mut TypeName),
-    /// The type in the cast of a NULL, visited as [`Leaf::Type`] next.
-    NullOf(&'a TypeName),
     /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
     String(&'a mut String),
     /// The collation of an [`Expr::Collate`].
@@ -2324,15 +2322,6 @@ pub struct Truncate {
 }
 
 impl Expr {
-    /// NULL, with or without casts.
-    pub fn is_null(&self) -> bool {
-        match self {
-            Expr::Literal(Literal::Null) => true,
-            Expr::Cast { expr, .. } => expr.is_null(),
-            _ => false,
-        }
-    }
-
     /// Pre-order traversal of this expression and its sub-expressions (not into subqueries).
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
@@ -2543,9 +2532,6 @@ impl Expr {
                 f(Leaf::String(value));
             }
             Expr::Cast { expr, ty } => {
-                if expr.is_null() {
-                    f(Leaf::NullOf(ty));
-                }
                 f(Leaf::Type(ty));
                 expr.walk_leaves_mut(f);
             }

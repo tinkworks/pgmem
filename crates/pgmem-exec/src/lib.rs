@@ -52,6 +52,7 @@ pub mod portal;
 mod privilege_uses;
 mod rangeddl;
 mod readers;
+mod rebind;
 pub mod reg;
 mod reindex;
 mod reloptions;

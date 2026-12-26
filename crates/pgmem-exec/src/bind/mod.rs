@@ -16,7 +16,7 @@ pub mod merge;
 pub mod merge_view;
 pub(crate) mod own_type;
 mod rls;
-mod select;
+pub(crate) mod select;
 mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
@@ -456,6 +456,9 @@ pub struct Binder<'a> {
     pub(crate) purpose: Cell<Purpose>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+    /// Set to have the constants among the rows of a set operation converted while it binds, to learn
+    /// whether they are valid. Otherwise that happens when it runs.
+    pub(crate) checks_constants: bool,
 }
 
 /// What a statement is bound for.
@@ -537,6 +540,7 @@ impl<'a> Binder<'a> {
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
+            checks_constants: false,
             purpose: Cell::new(Purpose::Run),
             locker: None,
             row_share: RefCell::new(None),

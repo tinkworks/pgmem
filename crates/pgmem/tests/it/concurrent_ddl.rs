@@ -1227,8 +1227,12 @@ fn an_unrelated_object_with_the_name_of_a_changed_one_commits() {
 /// attributes: a NULL has none, `(x).*` has those there are, and strings beside it are no values of it.
 #[test]
 fn uses_a_changed_type_does_not_break_both_commit() {
-    let setup = format!("{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a')");
+    let setup = format!(
+        "{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a'); \
+        CREATE FUNCTION ft(k text) RETURNS t LANGUAGE sql AS 'SELECT i, $1 FROM (VALUES (1)) v(i)'"
+    );
     let (add_column, add_attribute) = ("ALTER TABLE t ADD COLUMN k int", "ALTER TYPE comp ADD ATTRIBUTE c int");
+    let (drop_column, rename_value) = ("ALTER TABLE t DROP COLUMN j", "ALTER TYPE en RENAME VALUE 'a' TO 'z'");
     for (alter, create, check, expected) in [
         (add_column, "CREATE VIEW n AS SELECT r.i FROM jsonb_populate_record(NULL::t, '{\"i\":1}') r", "SELECT i FROM n", "1"),
         (add_column, "CREATE VIEW n AS SELECT r.i FROM jsonb_populate_recordset(NULL::t, '[{\"i\":1}]') r", "SELECT i FROM n", "1"),
@@ -1249,11 +1253,50 @@ fn uses_a_changed_type_does_not_break_both_commit() {
         (add_column, "CREATE VIEW n AS SELECT r, v FROM tr, string_to_table('a', ',') v", "SELECT r FROM n", "(1,a,)"),
         (add_column, "CREATE FUNCTION n(r t DEFAULT NULL) RETURNS int LANGUAGE sql AS 'SELECT 1'", "SELECT n()", "1"),
         (add_attribute, "CREATE DOMAIN n AS comp DEFAULT NULL", "SELECT count(*) FROM pg_type WHERE typname = 'n'", "1"),
+        // A string argument has the type the function declares, not that of its result.
+        (add_attribute, "CREATE VIEW n AS SELECT x, ft('a') IS NULL AS r FROM tc", "SELECT count(*) FROM n", "0"),
+        (drop_column, "CREATE VIEW n AS SELECT ft('a') IS NULL AS r", "SELECT count(*) FROM pg_class WHERE relname = 'n'", "1"),
+        // Constants beside `*`, where the columns merge or the rows of two queries do.
+        (
+            add_column,
+            "CREATE VIEW n AS SELECT * FROM tr LEFT JOIN (SELECT s, 'q' AS z FROM tr) v USING (s)",
+            "SELECT r::text || s || z FROM n",
+            "(1,a,)aq",
+        ),
+        (
+            add_column,
+            "CREATE VIEW n AS SELECT tr.*, 'x' AS y FROM tr UNION ALL SELECT tr.*, 'z' FROM tr",
+            "SELECT string_agg(r::text || y, ' ' ORDER BY y) FROM n",
+            "(1,a,)x (1,a,)z",
+        ),
+        // Something else has the name of the lost label, attribute or column.
+        (rename_value, "CREATE VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (rename_value, "CREATE VIEW n AS SELECT e, 'a' AS a FROM tc WHERE 'a' <> 'b'", "SELECT count(a) FROM n", "0"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT (x).a AS b FROM tc", "SELECT count(b) FROM n", "0"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT (x).a FROM tc WHERE e = 'b'", "SELECT count(a) FROM n", "0"),
+        (drop_column, "CREATE VIEW n AS SELECT (r).i FROM tr WHERE s = 'a' OR s = 'j'", "SELECT i FROM n", "1"),
+        // The constant is one of a type that did not change.
+        (add_attribute, "CREATE VIEW n AS SELECT x, COALESCE(e, 'a') AS y FROM tc", "SELECT count(*) FROM n", "0"),
+        (add_attribute, "CREATE FUNCTION n() RETURNS text LANGUAGE sql RETURN '(1,2)'", "SELECT n()", "(1,2)"),
     ] {
         for (a, b) in [(alter, create), (create, alter)] {
             let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
             assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
             assert_eq!(texts(&mut c, check), [expected], "A `{a}`, B `{b}`");
+        }
+    }
+    // Nor does the string break a function's own row, wherever that goes.
+    for create in [
+        "CREATE VIEW n AS SELECT fn('a') AS r",
+        "CREATE VIEW n AS SELECT f AS r FROM fn('a') f",
+        "CREATE FUNCTION n() RETURNS t LANGUAGE sql RETURN fn('a')",
+    ] {
+        let setup = format!("{setup}; CREATE FUNCTION fn(k text) RETURNS t LANGUAGE sql AS 'SELECT r FROM tr WHERE s = $1'");
+        for (a, b) in [(add_column, create), (create, add_column)] {
+            let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            let read = if create.contains("VIEW") { "SELECT r FROM n" } else { "SELECT n()" };
+            assert_eq!(texts(&mut c, read), ["(1,a,)"], "A `{a}`, B `{b}`");
         }
     }
     // The other way round pgmem refuses it: the new table may get rows before the ALTER commits.
@@ -1331,6 +1374,24 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ARRAY[x] || '{\"(1,2)\"}' AS y FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (x) VALUES ('(1,2)'); END"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x = '(1,2)'; END"),
+        // It need not be what the query returns.
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc WHERE COALESCE(x, '(1,2)') IS NOT NULL"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc ORDER BY COALESCE(x, '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT DISTINCT ON (COALESCE(x, '(1,2)')) x FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE x = '(1,2)'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (i int CHECK ('(1,2)'::comp IS NOT NULL))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE INDEX n ON u ((('(1,2)'::comp).a + i))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE POLICY n ON u USING (i > ('(1,2)'::comp).a)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(x comp DEFAULT '(1,2)') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS comp LANGUAGE sql RETURN ROW(1, 2)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE DOMAIN n AS comp DEFAULT '(1,2)'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE RULE n AS ON INSERT TO u WHERE NEW.i > ('(1,2)'::comp).a DO ALSO NOTHING"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc"),
         // A NULL has no attributes, but this one is named; `(x).*` is all of them.
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc"),

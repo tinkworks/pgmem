@@ -382,6 +382,7 @@ fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) ->
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
         db.session_started();
+        db.set_definition_check(crate::rebind::still_valid);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();

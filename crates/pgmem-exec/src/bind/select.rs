@@ -1701,6 +1701,28 @@ pub(crate) fn rename_columns(columns: &mut [(String, Type)], names: &[String], c
     Ok(())
 }
 
+/// Whether the strings and rows without a type of their own that `rel`, with columns of the types `from`,
+/// returns are valid as the types `to`.
+pub(crate) fn check_constants(b: &Binder, rel: &Rel, from: &[Type], to: &[Type]) -> SqlResult<()> {
+    let row = |exprs: &[Expr]| {
+        let untyped = exprs.iter().zip(from.iter().zip(to)).filter(|(_, (f, _))| matches!(f, Type::Unknown | Type::Record));
+        for (e, (f, t)) in untyped {
+            super::coerce(b, e.clone(), f, t, CoercionContext::Assignment)?;
+        }
+        Ok(())
+    };
+    match rel {
+        Rel::Project { exprs, .. } => row(exprs),
+        Rel::Values { rows } => rows.iter().try_for_each(|r| row(r)),
+        Rel::Sort { input, .. } | Rel::Limit { input, .. } | Rel::Distinct { input, .. } => check_constants(b, input, from, to),
+        Rel::SetOp { left, right, .. } => {
+            check_constants(b, left, from, to)?;
+            check_constants(b, right, from, to)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Wraps a plan in a projection that casts columns to the target types where they differ.
 fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult<Rel> {
     if from == to {
@@ -1708,6 +1730,9 @@ fn coerce_columns(b: &Binder, rel: Rel, from: &[Type], to: &[Type]) -> SqlResult
     }
     for (n, (_, t)) in from.iter().zip(to).enumerate().filter(|(_, (f, _))| **f == Type::Unknown) {
         b.note_column_constants(&rel, n, t);
+    }
+    if b.checks_constants {
+        check_constants(b, &rel, from, to)?;
     }
     // VALUES rows can be coerced in place (so literals are parsed into the right type).
     if let Rel::Values { rows } = rel {
