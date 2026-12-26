@@ -788,8 +788,14 @@ impl Binder<'_> {
         let ty = self.param_type(i);
         match field {
             // With no such field, the name is reported as the column it is not.
-            Some(field) => select_field(Expr::Param(i), &ty, field).ok(),
-            None => Some((Expr::Param(i), ty)),
+            Some(field) => {
+                self.note_field_collation(&ty, field);
+                select_field(Expr::Param(i), &ty, field).ok()
+            }
+            None => {
+                self.note_argument_collation(&ty);
+                Some((Expr::Param(i), ty))
+            }
         }
     }
 

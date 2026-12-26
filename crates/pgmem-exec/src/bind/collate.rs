@@ -129,6 +129,11 @@ impl Binder<'_> {
         self.collation.set(Collation::of_column(c.collation, &c.ty));
     }
 
+    /// A reference by name to an argument of type `ty`: its type's collation is the node's.
+    pub(super) fn note_argument_collation(&self, ty: &Type) {
+        self.collation.set(Collation::of_column(None, ty));
+    }
+
     /// `pg_collation_for(arg)`, whose argument was just bound. The argument stays in the tree
     /// (it may hold an aggregate).
     pub(super) fn bind_collation_for(&self, arg: Expr, ty: &Type) -> SqlResult<super::expr::Bound> {

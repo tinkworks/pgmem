@@ -299,3 +299,52 @@ CREATE FUNCTION into_matview() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INT
 
 statement error 42809 cannot change materialized view "stored"
 SELECT into_matview()
+
+# A view that is not updatable does not stand for the view it reads, whose trigger or rule is not used.
+statement ok
+CREATE VIEW watched AS SELECT sum(a) AS total FROM base
+
+statement ok
+CREATE FUNCTION watched_write() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'
+
+statement ok
+CREATE TRIGGER write INSTEAD OF INSERT OR UPDATE OR DELETE ON watched FOR EACH ROW EXECUTE FUNCTION watched_write()
+
+statement ok
+CREATE VIEW watched_same AS SELECT total FROM watched
+
+statement ok
+CREATE VIEW watched_count AS SELECT count(*) AS n FROM watched
+
+statement ok
+CREATE VIEW watched_first AS SELECT total FROM watched LIMIT 1
+
+statement ok
+CREATE FUNCTION same_ins() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO watched_same VALUES (1); END
+
+statement error 55000 cannot insert into view "watched_count"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO watched_count VALUES (1); END
+
+statement error 55000 cannot update view "watched_first"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE watched_first SET total = 1; END
+
+statement error 55000 cannot delete from view "watched_first"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM watched_first; END
+
+statement ok
+CREATE VIEW ruled AS SELECT sum(a) AS total FROM base
+
+statement ok
+CREATE RULE nothing AS ON INSERT TO ruled DO INSTEAD NOTHING
+
+statement ok
+CREATE VIEW ruled_count AS SELECT count(*) AS n FROM ruled
+
+statement ok
+INSERT INTO ruled VALUES (1)
+
+statement error 55000 cannot insert into view "ruled_count"
+INSERT INTO ruled_count VALUES (1)
+
+statement error 55000 cannot insert into view "ruled_count"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO ruled_count VALUES (1); END

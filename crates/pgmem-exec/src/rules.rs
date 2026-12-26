@@ -502,6 +502,9 @@ fn written_relation(cat: &Catalog, mut rel: Relation, event: RuleEvent) -> Relat
         if has_instead_trigger(cat, v.oid, event) || cat.table_rules(v.oid).iter().any(|r| r.event == event) {
             break;
         }
+        if crate::views::not_updatable_reason(v).is_some() {
+            break;
+        }
         let ir::SetExpr::Select(s) = &v.query.body else { break };
         let [ir::TableRef::Table { name, .. }] = s.from.as_slice() else { break };
         let base = pgmem_types::context::with_search_path(&v.search_path, || cat.find_relation(name));
