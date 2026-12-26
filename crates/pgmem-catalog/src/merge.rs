@@ -29,8 +29,8 @@
 //! table the other attached a partition to, the owner of an object the other granted something on, or
 //! default privileges for objects like one the other created (unless it only added some), neither took
 //! a child or partition from a table that the other changed or refers to with a foreign key, and they
-//! did not both change role members or the grants of one object. Everything else is `40001`. Failing too often costs a test a
-//! retry; committing a catalog or rows no serial order could produce is worse.
+//! did not both change role members or the grants of one object. Everything else is `40001`. Failing
+//! too often costs a test a retry; committing a catalog or rows no serial order could produce is worse.
 //!
 //! Independent of all but changed default privileges is a theirs that only added objects that refer to
 //! nothing outside themselves, and nothing else (every other field must be equal to the base):
