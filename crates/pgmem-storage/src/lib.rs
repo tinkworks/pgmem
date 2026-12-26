@@ -1110,7 +1110,15 @@ impl Txn {
         let strict = self.isolation != Isolation::ReadCommitted;
         // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
-        let merged = if stale_rows() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
+        // Rows in new columns whose type the other side changed. Those in ours are checked against their
+        // definition; theirs may get more until COMMIT, so ours must not have changed it at all.
+        let has_rows =
+            |t: &Oid| self.changes.get(t).is_some_and(|c| !c.inserted.is_empty()) || cur.tables.get(t).is_some_and(|d| !d.rows.is_empty());
+        let other_types = || {
+            cur.catalog.new_columns_of_changed_types(base, ours).iter().any(has_rows)
+                || !ours.new_columns_of_changed_types(base, &cur.catalog).is_empty()
+        };
+        let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
         merged
             .map(Some)
             .ok_or_else(|| SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"))

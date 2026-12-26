@@ -23,6 +23,7 @@ mod merge;
 mod names;
 mod partitions;
 mod policies;
+mod rewrite;
 mod roles;
 mod rules;
 pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};

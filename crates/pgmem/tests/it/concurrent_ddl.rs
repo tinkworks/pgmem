@@ -1072,6 +1072,153 @@ fn independent_changes_both_commit() {
     }
 }
 
+/// What the pairs of [`uses_of_a_changed_type_both_commit`] and the tests after it are about.
+const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b'); CREATE TYPE comp AS (a int, b int); CREATE SCHEMA sc; \
+    CREATE COLLATION co FROM \"C\"; CREATE TABLE t (i int, j text); CREATE TABLE tc (x comp, e en, d dom); \
+    CREATE VIEW vw AS SELECT e AS y FROM tc";
+
+/// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
+/// says. Both must commit.
+fn after_both(a: &str, b: &'static str, check: &str) -> Vec<String> {
+    let (stmt, commit, _db, mut c) = race(TYPES, a, b, "CREATE TABLE zz_b (i int)");
+    assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+    texts(&mut c, check)
+}
+
+/// PostgreSQL does not lock a domain or enum that is renamed, moved or redefined against new objects
+/// that use it: they hold its OID, and follow.
+#[test]
+fn uses_of_a_changed_type_both_commit() {
+    for (alter, create, check, expected) in [
+        (
+            "ALTER DOMAIN dom RENAME TO dom2",
+            "CREATE TABLE n (x dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)::text || x",
+            "dom21",
+        ),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE VIEW n AS SELECT 1::dom AS x", "SELECT pg_get_viewdef('n')", " SELECT (1)::dom2 AS x;"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "ALTER TABLE t ADD CHECK (i::dom > 0)", "INSERT INTO t VALUES (1) RETURNING i::dom2", "1"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN n AS dom CHECK (value <> 0::dom)", "SELECT 1::n", "1"),
+        (
+            "ALTER DOMAIN dom RENAME TO dom2",
+            "CREATE FUNCTION n(x dom DEFAULT 4::dom) RETURNS dom LANGUAGE sql AS 'SELECT x'",
+            "SELECT pg_typeof(n())::text || n()",
+            "dom24",
+        ),
+        (
+            "ALTER DOMAIN dom SET SCHEMA sc",
+            "CREATE TABLE n (x dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)",
+            "sc.dom",
+        ),
+        ("ALTER TYPE en RENAME TO en2", "CREATE VIEW n AS SELECT 'a'::en AS x", "SELECT pg_get_viewdef('n')", " SELECT 'a'::en2 AS x;"),
+        ("ALTER TYPE en RENAME TO en2", "CREATE VIEW n AS SELECT '{a}'::en[] AS x", "SELECT x::text || pg_typeof(x) FROM n", "{a}en2[]"),
+        ("ALTER DOMAIN dom SET SCHEMA sc", "CREATE INDEX n ON t ((i::dom))", "INSERT INTO t VALUES (1, 'a') RETURNING i", "1"),
+        // The old name is another type's by the time both have committed.
+        (
+            "ALTER TYPE en RENAME TO en2; ALTER DOMAIN dom RENAME TO en; ALTER TYPE en2 RENAME TO dom",
+            "CREATE TABLE n (x en DEFAULT 'a'::en, y dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)::text || x || pg_typeof(y) || y",
+            "domaen1",
+        ),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom)", "INSERT INTO n VALUES (2) RETURNING x", "2"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE VIEW n AS SELECT 1::dom AS x", "SELECT x FROM n", "1"),
+        (
+            "ALTER DOMAIN dom ADD CHECK (value > 0)",
+            "ALTER TABLE t ADD COLUMN x dom DEFAULT 3",
+            "INSERT INTO t DEFAULT VALUES RETURNING x",
+            "3",
+        ),
+        ("ALTER DOMAIN dom SET DEFAULT 7", "CREATE TABLE n (x dom)", "INSERT INTO n DEFAULT VALUES RETURNING x", "7"),
+        ("ALTER DOMAIN dom SET DEFAULT 7", "CREATE TABLE n (x dom); INSERT INTO n VALUES (1)", "SELECT x FROM n", "1"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en)", "INSERT INTO n VALUES ('z') RETURNING x", "z"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en); INSERT INTO n VALUES ('a')", "SELECT x FROM n", "z"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS x FROM tc WHERE e = 'b'", "SELECT count(*) FROM n", "0"),
+    ] {
+        assert_eq!(after_both(alter, create, check), [expected], "A `{alter}`, B `{create}`");
+        // In the other order, a constraint that is added while the new table is not committed yet is
+        // refused in pgmem: rows may be added to the table before the constraint is committed.
+        if !alter.contains("CHECK") || create.contains("VIEW") || self::setup().0.is_real_postgres() {
+            assert_eq!(after_both(create, alter, check), [expected], "A `{create}`, B `{alter}`");
+        }
+    }
+}
+
+/// A composite type or collation that changes next to a new object that uses it. In PostgreSQL the second
+/// statement may wait for the other transaction.
+#[test]
+fn a_changed_composite_type_or_collation_and_its_new_user_both_commit() {
+    for (a, b, check, expected) in [
+        ("CREATE TABLE n (x comp)", "ALTER TYPE comp RENAME TO comp2", "INSERT INTO n VALUES ((1, 2)) RETURNING pg_typeof(x)", "comp2"),
+        (
+            "CREATE VIEW n AS SELECT (row(1, 2)::comp).b AS x",
+            "ALTER TYPE comp RENAME TO comp2",
+            "SELECT x::text || (pg_get_viewdef('n') LIKE '%::comp2)%')::text FROM n",
+            "2true",
+        ),
+        // pgmem refuses this one the other way round: it cannot tell it from DROP and ADD ATTRIBUTE.
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE TABLE n (x comp)", "INSERT INTO n VALUES ((1, 2)) RETURNING (x).z", "1"),
+        ("CREATE VIEW n AS SELECT (x).a AS y FROM tc", "ALTER TYPE comp RENAME ATTRIBUTE b TO z", "SELECT count(y) FROM n", "0"),
+        (
+            "CREATE VIEW n AS SELECT j COLLATE co AS x FROM t",
+            "ALTER COLLATION co RENAME TO co2",
+            "SELECT pg_get_viewdef('n')",
+            " SELECT (j COLLATE co2) AS x\n   FROM t;",
+        ),
+        (
+            "CREATE INDEX n ON t ((j COLLATE co || 'x'))",
+            "ALTER COLLATION co SET SCHEMA sc",
+            "INSERT INTO t VALUES (1, 'a') RETURNING i",
+            "1",
+        ),
+    ] {
+        assert_eq!(after_both(a, b, check), [expected], "A `{a}`, B `{b}`");
+    }
+}
+
+/// pgmem only (PostgreSQL's change waits, or follows with the new object): what was made for a type as it
+/// was, and would be wrong for what it is now, is refused in either order.
+#[test]
+fn uses_a_changed_type_breaks_are_refused() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    for (alter, create) in [
+        // Rows of the new table are not among those the change looked at.
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom); INSERT INTO n VALUES (-1)"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n AS SELECT (-1)::dom AS x"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x tc); INSERT INTO n VALUES (ROW(NULL, 'a', -1))"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TYPE o AS (x dom); CREATE TABLE n (x o[]); INSERT INTO n VALUES ('{(-1)}')"),
+        ("ALTER DOMAIN dom SET NOT NULL", "CREATE TABLE n (x dom); INSERT INTO n VALUES (NULL)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        ("ALTER TABLE t DROP COLUMN j", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        ("ALTER TABLE t DROP COLUMN j; ALTER TABLE t ADD COLUMN k text", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        // An expression has the old name.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW n AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE e = 'a'"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')"),
+        ("ALTER TABLE t RENAME COLUMN i TO k", "CREATE TABLE n (r t CHECK ((r).i > 0))"),
+        // The new name is taken.
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom"),
+        ("ALTER COLLATION co RENAME TO co2", "CREATE COLLATION co2 FROM \"C\"; CREATE VIEW n AS SELECT j COLLATE co2 AS x FROM t"),
+    ] {
+        for (a, b) in [(alter, create), (create, alter)] {
+            let (stmt, commit, _db, mut c) = race(TYPES, a, b, "CREATE TABLE zz_b (i int)");
+            let got = stmt.and(commit);
+            let name_taken = b.contains("2") && got == Err("23505".to_owned());
+            assert!(got == Err("40001".to_owned()) || name_taken, "A `{a}`, B `{b}`: {got:?}");
+            holds(&mut c, "SELECT (to_regclass('zz_b') IS NULL)::int");
+        }
+    }
+}
+
 /// Of [`independent_changes_both_commit`], those where pgmem answers 40001 at the stricter levels: both
 /// sides are about one object.
 const SHARED: [(&str, &str); 3] = [
