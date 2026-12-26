@@ -102,6 +102,10 @@ fn comment_target(
             }
             (TYPE_CLASS_OID, ty.oid, 0)
         }
+        T::Aggregate(args) => {
+            let f = crate::functions::find_aggregate(catalog, name, args)?;
+            (crate::catalog_views::PROC_CLASS_OID, f.oid, 0)
+        }
         T::Function(args) => {
             let f = crate::functions::find_routine(catalog, name, args.as_deref())?;
             (crate::catalog_views::PROC_CLASS_OID, f.oid, 0)
@@ -254,6 +258,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::ReassignOwned { roles, to } => crate::roles::reassign_owned(roles, to, txn, env),
         Statement::AlterOwner { object, name, owner } => crate::roles::alter_owner(*object, name, owner, txn, env),
         Statement::CreateFunction(cf) => crate::functions::create_function(cf, txn, env),
+        Statement::CreateAggregate(ca) => crate::aggregates::create_aggregate(ca, txn, env),
         Statement::AlterFunction { name, types, kind, actions } => {
             crate::functions::alter_function(name, types.as_deref(), *kind, actions, txn, env)
         }
@@ -1485,6 +1490,8 @@ pub(crate) fn drop_schema_cascade(
         dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
         if txn.catalog().collation_by_oid(oid).is_some() {
             crate::collation::drop_with_users(&[oid], &users, txn, env, state)?;
+        } else if crate::aggregates::involved(txn.catalog(), oid) {
+            crate::collation::drop_with_users(&[], &users, txn, env, state)?;
         }
         groups.push(dropped);
     }
@@ -1492,8 +1499,8 @@ pub(crate) fn drop_schema_cascade(
     Ok(groups.into_iter().rev().flatten().collect())
 }
 
-/// What outside `schema` and `dropping` uses its member `oid`, when that is a collation or an
-/// event trigger's function.
+/// What outside `schema` and `dropping` uses its member `oid`, when that is a collation, an
+/// aggregate or the function of an aggregate or event trigger.
 fn outside_users(
     cat: &Catalog,
     env: &SessionEnv,
@@ -1502,8 +1509,12 @@ fn outside_users(
     dropping: &[QualName],
 ) -> Vec<crate::catalog_views::Dependent> {
     use crate::catalog_views::{COLLATION_CLASS_OID, EVENT_TRIGGER_CLASS_OID, PROC_CLASS_OID, dependents_of};
-    if cat.collation_by_oid(oid).is_some() {
-        let mut users = dependents_of(cat, env, COLLATION_CLASS_OID, &[oid]);
+    let class = match cat.collation_by_oid(oid) {
+        Some(_) => Some(COLLATION_CLASS_OID),
+        None => crate::aggregates::involved(cat, oid).then_some(PROC_CLASS_OID),
+    };
+    if let Some(class) = class {
+        let mut users = dependents_of(cat, env, class, &[oid]);
         users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
         return users;
     }

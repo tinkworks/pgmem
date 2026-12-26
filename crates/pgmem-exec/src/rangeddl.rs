@@ -198,6 +198,7 @@ fn constructor(oid: u32, schema: &str, name: &str, args: Vec<(ArgMode, Type)>, r
         rows: 0.0,
         config: Vec::new(),
         extensions: Vec::new(),
+        aggregate: None,
     }
 }
 

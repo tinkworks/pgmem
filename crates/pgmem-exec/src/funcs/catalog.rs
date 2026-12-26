@@ -408,6 +408,9 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
             FnText::Arguments => Value::Text(builtin_arguments(cat, p, true)),
             FnText::Identity => Value::Text(builtin_arguments(cat, p, false)),
             FnText::Result => Value::Text(builtin_result(cat, p)),
+            FnText::Definition if p.is_aggregate() => {
+                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
+            }
             FnText::Definition => Value::Null,
         });
     }
@@ -416,6 +419,9 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
         FnText::Arguments => Value::Text(function_arguments(cat, f, true)),
         FnText::Identity => Value::Text(function_arguments(cat, f, false)),
         FnText::Result => function_result(f).map_or(Value::Null, Value::Text),
+        FnText::Definition if f.aggregate.is_some() => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
+        }
         FnText::Definition => {
             let kind = if f.procedure { "PROCEDURE" } else { "FUNCTION" };
             let mut s = format!(

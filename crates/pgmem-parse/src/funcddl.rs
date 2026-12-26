@@ -462,6 +462,13 @@ fn arg_mode(p: &mut Parser) -> FunctionArgMode {
 
 /// `[mode] [name] type [{DEFAULT | =} expr]`: a name is present when a type follows it.
 pub(crate) fn function_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq::Ident>, sq::DataType, Option<sq::Expr>), ParserError> {
+    let (mode, name, ty) = bare_arg(p)?;
+    let default = if eat(p, "DEFAULT") || p.consume_token(&Token::Eq) { Some(p.parse_expr()?) } else { None };
+    Ok((mode, name, ty, default))
+}
+
+/// `[mode] [name] type`.
+pub(crate) fn bare_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq::Ident>, sq::DataType), ParserError> {
     let mode = arg_mode(p);
     // `name type`: the second token starts a type (a word, not `,` `)` `DEFAULT` `=` `[` `(`).
     let named = matches!(p.peek_token().token, Token::Word(_))
@@ -469,12 +476,12 @@ pub(crate) fn function_arg(p: &mut Parser) -> Result<(FunctionArgMode, Option<sq
         && !(word_at(p, 0, "double") && word_at(p, 1, "precision"))
         && !(word_at(p, 0, "character") && word_at(p, 1, "varying"))
         && !(word_at(p, 0, "bit") && word_at(p, 1, "varying"))
+        // The arguments of an ordered-set aggregate: `(float8 ORDER BY int)`.
+        && !(word_at(p, 1, "order") && word_at(p, 2, "by"))
         && !((word_at(p, 0, "timestamp") || word_at(p, 0, "time")) && (word_at(p, 1, "with") || word_at(p, 1, "without")))
         && !matches!(p.peek_nth_token(1).token, Token::Period);
     let name = if named { Some(p.parse_identifier()?) } else { None };
-    let ty = p.parse_data_type()?;
-    let default = if eat(p, "DEFAULT") || p.consume_token(&Token::Eq) { Some(p.parse_expr()?) } else { None };
-    Ok((mode, name, ty, default))
+    Ok((mode, name, p.parse_data_type()?))
 }
 
 fn create_function(p: &mut Parser, or_replace: bool, procedure: bool) -> Result<RawFunction, ParserError> {
@@ -784,7 +791,7 @@ fn create_trigger(p: &mut Parser, or_replace: bool) -> Result<RawTrigger, Parser
 
 /// The argument types naming an existing function (`DROP FUNCTION f(int)`); Postgres gives
 /// an unknown one no position.
-fn signature_types(types: Vec<sq::DataType>) -> SqlResult<Vec<pgmem_ir::TypeName>> {
+pub(crate) fn signature_types(types: Vec<sq::DataType>) -> SqlResult<Vec<pgmem_ir::TypeName>> {
     crate::quietly(crate::QUIET_TYPES, || types.iter().map(lower_type).collect())
 }
 
