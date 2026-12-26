@@ -5,6 +5,7 @@
 //! are stored rather than derived.
 
 use crate::{Catalog, MAX_IDENTIFIER_LEN, Oid, QualName, clip};
+use pgmem_types::{SqlError, SqlResult, code};
 
 impl Catalog {
     /// The name of the array type of `owner`'s type (`base`): the recorded one, else `_base`.
@@ -32,6 +33,17 @@ impl Catalog {
             || self.tables.contains_key(&key)
             || self.views.contains_key(&key)
             || self.array_owners(schema).any(|(o, n)| n == name && Some(o) != except)
+    }
+
+    /// Fails like `AlterTypeNamespaceInternal` when moving the type `name` of `owner` (a
+    /// relation's row type or a user type) to `schema` would collide with a type there: the
+    /// type itself, or its array type, which keeps its name.
+    pub fn ensure_type_movable(&self, owner: Oid, name: &str, schema: &str) -> SqlResult<()> {
+        let array = self.array_type_name(owner, name);
+        match [name, array.as_str()].into_iter().find(|n| self.type_name_taken(schema, n, None)) {
+            Some(n) => Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{n}\" already exists in schema \"{schema}\""))),
+            None => Ok(()),
+        }
     }
 
     /// `makeArrayTypeName`: `_base`, or `_base_1`, `_base_2`, ... until the name is free.
@@ -69,6 +81,11 @@ impl Catalog {
         }
         self.name_array_type(owner, schema, new);
     }
+}
+
+/// The array type name a type `base` gets when it is free.
+pub fn default_array_name(base: &str) -> String {
+    array_name(base, None)
 }
 
 /// `makeObjectName("", base, suffix)`: `_base[_suffix]`, `base` cut to fit 63 bytes.

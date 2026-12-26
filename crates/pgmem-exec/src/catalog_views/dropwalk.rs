@@ -2,10 +2,12 @@
 //! cascades to one drops the whole extension: the dependency graph is walked the way Postgres'
 //! `findDependentObjects` walks `pg_depend`, and reported as `reportDependentObjects` does.
 
-use super::depend::{Addr, EXTENSION_CLASS_OID, PLPGSQL_EXTENSION_OID, TYPE_CLASS_OID, dependencies, describe_object};
+use super::PLPGSQL_EXTENSION_OID;
+use super::depend::{Addr, EVENT_TRIGGER_CLASS_OID, EXTENSION_CLASS_OID, REWRITE_CLASS_OID, TYPE_CLASS_OID, dependencies, describe_object};
 use super::model::{
     ATTRDEF_CLASS_OID, CLASS_CLASS_OID, CONSTRAINT_CLASS_OID, Model, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TRIGGER_CLASS_OID, attrdef_oid,
 };
+
 use crate::rls::POLICY_CLASS_OID;
 use crate::session::SessionEnv;
 use crate::statistics::STATISTIC_EXT_CLASS_OID;
@@ -214,6 +216,9 @@ pub(crate) struct ExtensionUsers {
     pub triggers: Vec<Oid>,
     pub policies: Vec<Oid>,
     pub statistics: Vec<Oid>,
+    /// Rules of `CREATE RULE`, and those of views, which go with their view.
+    pub rules: Vec<Oid>,
+    pub event_triggers: Vec<Oid>,
     /// The objects the cascade notice reports.
     pub reported: Vec<String>,
 }
@@ -245,6 +250,8 @@ pub(crate) fn extension_users(catalog: &Catalog, env: &SessionEnv, ext: Oid) -> 
         triggers: of_class(TRIGGER_CLASS_OID),
         policies: of_class(POLICY_CLASS_OID),
         statistics: of_class(STATISTIC_EXT_CLASS_OID),
+        rules: of_class(REWRITE_CLASS_OID),
+        event_triggers: of_class(EVENT_TRIGGER_CLASS_OID),
         reported: walk.reported().map(|f| walk.describe(&m, f.addr)).collect(),
     }
 }

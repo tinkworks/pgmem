@@ -1,0 +1,86 @@
+# ALTER ... SET SCHEMA refuses to move a type, a relation's row type or either's array type
+# onto a type of the target schema (#286)
+statement ok
+CREATE SCHEMA s1
+
+statement ok
+CREATE SCHEMA s2
+
+statement ok
+CREATE TABLE s1.zq (a int)
+
+statement ok
+CREATE TYPE s2._zq AS ENUM ('a')
+
+statement error 42710 type "_zq" already exists in schema "s2"
+ALTER TABLE s1.zq SET SCHEMA s2
+
+statement ok
+DROP TYPE s2._zq
+
+statement ok
+CREATE VIEW s2._zq AS SELECT 1 AS a
+
+statement error 42710 type "_zq" already exists in schema "s2"
+ALTER TABLE s1.zq SET SCHEMA s2
+
+statement ok
+DROP VIEW s2._zq
+
+statement ok
+CREATE DOMAIN s2.zq AS int
+
+statement error 42710 type "zq" already exists in schema "s2"
+ALTER TABLE s1.zq SET SCHEMA s2
+
+statement ok
+DROP DOMAIN s2.zq
+
+# The other table's array type is in the way
+statement ok
+CREATE TABLE s2.arr (a int)
+
+statement ok
+CREATE TABLE s1._arr (a int)
+
+statement error 42710 type "_arr" already exists in schema "s2"
+ALTER TABLE s1._arr SET SCHEMA s2
+
+# Views and types
+statement ok
+CREATE VIEW s1.vq AS SELECT 1 AS a
+
+statement ok
+CREATE TYPE s2._vq AS ENUM ('a')
+
+statement error 42710 type "_vq" already exists in schema "s2"
+ALTER VIEW s1.vq SET SCHEMA s2
+
+statement ok
+CREATE TYPE s1.eq AS ENUM ('a')
+
+statement ok
+CREATE TYPE s2._eq AS ENUM ('a')
+
+statement error 42710 type "_eq" already exists in schema "s2"
+ALTER TYPE s1.eq SET SCHEMA s2
+
+statement ok
+CREATE DOMAIN s1.dq AS int
+
+statement ok
+CREATE TYPE s2._dq AS (a int)
+
+statement error 42710 type "_dq" already exists in schema "s2"
+ALTER DOMAIN s1.dq SET SCHEMA s2
+
+# Free again, the array type moves along
+statement ok
+ALTER TABLE s1.zq SET SCHEMA s2
+
+query
+SELECT typname, typnamespace::regnamespace::text FROM pg_type WHERE typname IN ('zq', '_zq') ORDER BY 1
+----
+typname:name | typnamespace:text
+_zq | s2
+zq | s2

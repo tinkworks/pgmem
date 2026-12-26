@@ -219,25 +219,34 @@ fn rename_when_column(when: &mut ir::Expr, table: &str, old: &str, new: &str) {
     });
 }
 
-/// Trigger WHEN expressions reading a dropped column (ALTER TABLE DROP COLUMN's dependents).
+/// Triggers whose WHEN expression reads a column, or whose `UPDATE OF` lists it (ALTER TABLE DROP
+/// COLUMN's dependents).
 pub(crate) fn column_dependents(catalog: &Catalog, table: &TableDef, column: &str) -> Vec<Arc<TriggerDef>> {
     let mut out: Vec<Arc<TriggerDef>> = catalog
         .triggers()
-        .filter(|t| t.table == table.oid && t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column)))
+        .filter(|t| t.table == table.oid)
+        .filter(|t| {
+            t.when.as_ref().is_some_and(|w| when_uses_column(w, &table.name, column))
+                || t.update.as_ref().is_some_and(|columns| columns.iter().any(|c| c == column))
+        })
         .cloned()
         .collect();
     out.sort_by_key(|t| t.oid);
     out
 }
 
-/// Keeps trigger WHEN expressions pointing at a renamed column (Postgres stores attnums).
+/// Keeps trigger WHEN expressions and `UPDATE OF` lists pointing at a renamed column (Postgres
+/// stores attnums).
 pub(crate) fn rename_column(catalog: &mut Catalog, table: Oid, table_name: &str, old: &str, new: &str) {
     let triggers: Vec<TriggerDef> = catalog.triggers().filter(|t| t.table == table).map(|t| (**t).clone()).collect();
     for mut def in triggers {
         if let Some(when) = &mut def.when {
             rename_when_column(when, table_name, old, new);
-            catalog.put_trigger(def);
         }
+        for column in def.update.iter_mut().flatten().filter(|c| *c == old) {
+            new.clone_into(column);
+        }
+        catalog.put_trigger(def);
     }
 }
 
@@ -391,6 +400,12 @@ pub(crate) fn load(
         .collect()
 }
 
+/// Whether a table has a BEFORE INSERT row trigger, enabled or not
+/// (`TriggerDesc.trig_insert_before_row`).
+pub(crate) fn has_before_insert_row(catalog: &pgmem_catalog::Catalog, table: Oid) -> bool {
+    catalog.table_triggers(table).iter().any(|t| t.insert && t.for_each_row && t.timing == TriggerTiming::Before)
+}
+
 fn live(table: &TableDef, row: &Row) -> Row {
     table.live_columns().map(|(i, _)| row.get(i).cloned().unwrap_or(Value::Null)).collect()
 }
@@ -452,6 +467,7 @@ pub(crate) fn fire_row(
             when: timing_word(t.timing),
             op: event.name(),
             level: "ROW",
+            row_type: crate::catalog_views::rowtype_oid_of(table.oid),
             columns: columns.clone(),
             new: current.clone(),
             old: old_live.clone(),
@@ -650,6 +666,7 @@ pub(crate) fn fire_statement(
             when: timing_word(t.timing),
             op: event.name(),
             level: "STATEMENT",
+            row_type: crate::catalog_views::rowtype_oid_of(table.oid),
             columns: columns.clone(),
             new: None,
             old: None,
@@ -670,39 +687,8 @@ fn instead_of_triggers(
     event: Event,
     env: &crate::session::SessionEnv,
 ) -> Vec<(Arc<TriggerDef>, Arc<FunctionDef>)> {
-    let pseudo = view_table(txn, view);
+    let pseudo = crate::bind::merge_view::view_table(view);
     load(txn, &pseudo, event, TriggerTiming::InsteadOf, true, None, env)
-}
-
-/// A view as a table definition (its columns typed by its query), for trigger calls.
-fn view_table(txn: &Txn, view: &pgmem_catalog::ViewDef) -> TableDef {
-    let catalog = txn.catalog().clone();
-    let binder = crate::bind::Binder::new(&catalog, &[]);
-    let top = crate::bind::Level::new(crate::bind::Scope::default());
-    let types: Vec<Type> = pgmem_types::context::with_search_path(&view.search_path, || {
-        binder.bind_query(&view.query, &crate::bind::Ctx::new(&top)).map(|b| b.columns.into_iter().map(|c| c.ty).collect())
-    })
-    .unwrap_or_default();
-    let columns = view
-        .columns
-        .iter()
-        .zip(types.into_iter().chain(std::iter::repeat(Type::Text)))
-        .map(|(n, t)| pgmem_catalog::ColumnDef::new(n.clone(), t))
-        .collect();
-    TableDef {
-        oid: view.oid,
-        schema: view.schema.clone(),
-        name: view.name.clone(),
-        columns,
-        constraints: Vec::new(),
-        indexes: Vec::new(),
-        matview: None,
-        unlogged: false,
-        replident: 'd',
-        reloptions: Vec::new(),
-        toast_reloptions: Vec::new(),
-        has_toast_relation: false,
-    }
 }
 
 fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Expr>, selection: Option<ir::Expr>) -> ir::Query {
@@ -718,9 +704,11 @@ fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Exp
 }
 
 /// INSERT / UPDATE / DELETE on a view with an INSTEAD OF trigger: the trigger runs for each
-/// row instead (Some(result)); None when the statement has no such target.
+/// row instead (Some(result)); None when the statement has no such target. `types` are those of its
+/// parameters.
 pub(crate) fn instead_of(
     stmt: &ir::Statement,
+    types: &[Type],
     txn: &mut Txn,
     params: &[Value],
     env: &crate::session::SessionEnv,
@@ -737,10 +725,10 @@ pub(crate) fn instead_of(
     if trigs.is_empty() {
         return Ok(None);
     }
-    let table = view_table(txn, &view);
+    let table = crate::bind::merge_view::view_table(&view);
     let width = table.columns.len();
     let catalog = txn.catalog().clone();
-    let binder = crate::bind::Binder::new(&catalog, &[]);
+    let binder = crate::bind::Binder::new(&catalog, types);
     // The rows the trigger sees, and what INSERT ... SELECT and subqueries read, go through
     // row-level security like the statement would (the view's owner's policies inside it).
     binder.set_rls(crate::rls::RlsUser::from_env(&catalog, env));

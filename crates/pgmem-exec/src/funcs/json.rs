@@ -1368,7 +1368,9 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
         (J::Null, _) => Value::Null,
         (_, Type::Json) => Value::Json(Jsonb::from_value(v.clone())?.to_string()),
         (_, Type::Jsonb) => Value::Jsonb(Jsonb::from_value(v.clone())?),
-        (J::Array(items), Type::Array(elem)) => Value::Array(items.iter().map(|i| json_to_field(i, elem, -1)).collect::<SqlResult<_>>()?),
+        (J::Array(items), Type::Array(elem)) => {
+            Value::Array(items.iter().map(|i| json_to_field(i, elem, typmod)).collect::<SqlResult<_>>()?)
+        }
         (J::Object(m), Type::Composite(oid)) => {
             let fields = usertype::lookup(*oid).map(|t| t.fields().to_vec()).unwrap_or_default();
             Value::Record(
@@ -1385,8 +1387,8 @@ fn json_to_field(v: &J, ty: &Type, typmod: i32) -> SqlResult<Value> {
                 format!("expected JSON array or object for a value of type {}", t.name()),
             ));
         }
-        (J::String(s), t) => crate::cast::cast_value(Value::Text(s.clone()), t, typmod)?,
-        (other, t) => crate::cast::cast_value(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod)?,
+        (J::String(s), t) => crate::cast::cast_value_ctx(Value::Text(s.clone()), t, typmod, false)?,
+        (other, t) => crate::cast::cast_value_ctx(Value::Text(Jsonb::from_value(other.clone())?.to_string()), t, typmod, false)?,
     })
 }
 

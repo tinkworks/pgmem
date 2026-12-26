@@ -1,7 +1,7 @@
 //! Expression evaluation.
 
 use crate::catalog_views::cache::CatalogCache;
-use crate::plan::{Expr, Row, SubqueryKind};
+use crate::plan::{Expr, Row, StoreStep, SubqueryKind};
 use crate::run::run;
 use crate::session::SessionEnv;
 use pgmem_catalog::{Oid, TableDef};
@@ -49,6 +49,9 @@ pub struct StatementState {
     pub keep_on_error: std::cell::Cell<bool>,
     /// While an ALTER TABLE runs: the checks on existing rows its actions queued.
     pub row_checks: RefCell<Option<crate::row_checks::RowChecks>>,
+    /// The input of the COPY FROM whose rows the next INSERT stores; that INSERT takes it, so
+    /// statements its triggers run do not see it.
+    pub(crate) copy_rows: RefCell<Option<crate::copy_rows::CopyRows>>,
 }
 
 /// The row movement of an UPDATE of a partitioned table.
@@ -60,6 +63,8 @@ pub struct Moves {
     pub horizon: pgmem_storage::RowId,
     /// The partitioned table the UPDATE names: moved rows are routed from it.
     pub root: Arc<TableDef>,
+    /// Whose policies check the moved rows (None: nobody's).
+    pub rls: Option<crate::rls::RlsUser>,
     /// The name RETURNING knows it by.
     pub alias: Rc<str>,
     /// The UPDATE's RETURNING list, bound over `root`.
@@ -94,6 +99,8 @@ pub struct MovedRow {
     /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
     /// scan order, moved or not).
     pub pos: usize,
+    /// The UPDATE reads its target's columns: SELECT policies check the row too.
+    pub reads: bool,
     /// How many rows scanned before it stay in the partition.
     pub stayed: usize,
 }
@@ -359,22 +366,26 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             };
             quantified(&l, items.into_iter(), cmp, *all, ctx)?
         }
-        Expr::Subquery { id, plan, kind, correlated } => {
+        Expr::Subquery { id, plan, kind, correlated, .. } => {
+            // EXISTS reads no further than the first row.
+            let run = |plan: &crate::plan::Rel, ctx: &EvalCtx| {
+                if matches!(kind, SubqueryKind::Exists { .. }) { crate::run::first_row(plan, ctx) } else { run(plan, ctx) }
+            };
             let rows = if *correlated {
                 Rc::new(run(plan, &ctx.child(row))?)
             } else {
-                let cached = ctx.state.subqueries.borrow().get(id).cloned();
+                let cached = ctx.state.subqueries.borrow().get(&id.0).cloned();
                 match cached {
                     Some(r) => r,
                     None => {
                         let r = Rc::new(run(plan, &ctx.child(row))?);
-                        ctx.state.subqueries.borrow_mut().insert(*id, Rc::clone(&r));
+                        ctx.state.subqueries.borrow_mut().insert(id.0, Rc::clone(&r));
                         r
                     }
                 }
             };
             match kind {
-                SubqueryKind::Exists => Value::Bool(!rows.is_empty()),
+                SubqueryKind::Exists { .. } => Value::Bool(!rows.is_empty()),
                 SubqueryKind::Scalar => match rows.len() {
                     0 => Value::Null,
                     1 => rows[0].first().cloned().unwrap_or(Value::Null),
@@ -448,25 +459,23 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             }
             if *slice { array_slice(&items, &bounds) } else { array_element(&items, &bounds) }
         }
-        Expr::Row { fields, type_oid, .. } => {
+        Expr::Row { fields, type_oid, whole, .. } => {
+            if let Some(present) = whole.as_ref().and_then(|w| w.present.as_ref())
+                && eval(present, row, ctx)?.is_null()
+            {
+                return Ok(Value::Null);
+            }
             Value::Record(*type_oid, fields.iter().map(|e| eval(e, row, ctx)).collect::<SqlResult<Vec<_>>>()?)
         }
-        Expr::Grouping { col, values, args } => grouping(*col, values, args, row, ctx)?,
+        Expr::Grouping { col, values, args, .. } => grouping(*col, values, args, row, ctx)?,
         Expr::Field { expr, idx } => match eval(expr, row, ctx)? {
             Value::Record(_, mut fields) if *idx < fields.len() => fields.swap_remove(*idx),
             Value::Null => Value::Null,
             other => return Err(SqlError::internal(format!("field selection from {}", other.kind()))),
         },
-        Expr::FieldStore { expr, idx, value, type_oid, width } => {
-            let mut fields = match eval(expr, row, ctx)? {
-                Value::Record(_, fields) => fields,
-                _ => vec![Value::Null; *width],
-            };
-            let v = eval(value, row, ctx)?;
-            if let Some(slot) = fields.get_mut(*idx) {
-                *slot = v;
-            }
-            Value::Record(*type_oid, fields)
+        Expr::Store { expr, steps, value } => {
+            let old = eval(expr, row, ctx)?;
+            store(old, steps, value, row, ctx)?
         }
         Expr::CoerceToDomain(d) => {
             let v = eval(&d.expr, row, ctx)?;
@@ -478,7 +487,21 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// Functions that see arrays' lower bounds (the rest see bounded arrays as plain ones).
-const BOUND_AWARE: &[&str] = &["array_dims", "array_lower", "array_upper", "=", "<>", "<", "<=", ">", ">=", "array_eq"];
+const BOUND_AWARE: &[&str] = &[
+    "__pgmem_collation_key",
+    "array_dims",
+    "array_eq",
+    "array_lower",
+    "array_upper",
+    "greatest",
+    "least",
+    "=",
+    "<>",
+    "<",
+    "<=",
+    ">",
+    ">=",
+];
 
 /// `x op ANY/ALL (items)` with three-valued logic.
 fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::Func, all: bool, ctx: &EvalCtx) -> SqlResult<Value> {
@@ -502,6 +525,45 @@ fn quantified(l: &Value, items: impl Iterator<Item = Value>, cmp: &crate::plan::
         return Ok(Value::Bool(all));
     }
     if saw_null { Ok(Value::Null) } else { Ok(Value::Bool(all)) }
+}
+
+/// `old` with what `steps` lead to replaced by `value` ([`Expr::Store`]).
+fn store(old: Value, steps: &[StoreStep], value: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let Some((step, rest)) = steps.split_first() else { return eval(value, row, ctx) };
+    match step {
+        StoreStep::Field { idx, type_oid, width } => {
+            let mut fields = match old {
+                Value::Record(_, fields) => fields,
+                _ => vec![Value::Null; *width],
+            };
+            if let Some(slot) = fields.get_mut(*idx) {
+                let field = std::mem::replace(slot, Value::Null);
+                *slot = store(field, rest, value, row, ctx)?;
+            }
+            Ok(Value::Record(*type_oid, fields))
+        }
+        StoreStep::Subscripts(parts) => {
+            let mut subs = Vec::with_capacity(parts.len());
+            for part in parts {
+                let bound = |e: &Option<Expr>| -> SqlResult<Option<i64>> {
+                    let Some(e) = e else { return Ok(None) };
+                    let v = eval(e, row, ctx)?;
+                    if v.is_null() {
+                        return Err(SqlError::new(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null"));
+                    }
+                    Ok(v.as_i64())
+                };
+                subs.push((bound(&part.lower)?, bound(&part.upper)?, part.range));
+            }
+            // A slice is replaced whole: only an element is stored into further.
+            let element = match &old {
+                Value::Array(items) | Value::BoundedArray(_, items) if !rest.is_empty() => array_element(items, &subs),
+                _ => Value::Null,
+            };
+            let new = store(element, rest, value, row, ctx)?;
+            crate::funcs::array::store(&old, &subs, new)
+        }
+    }
 }
 
 /// `arr[i][j]...`: NULL unless there is exactly one subscript per dimension, all in range.

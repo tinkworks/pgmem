@@ -17,6 +17,7 @@ pub mod range;
 pub mod sqljson;
 pub mod string;
 pub mod trgm;
+pub mod tsearch;
 
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::EvalCtx;
@@ -36,6 +37,9 @@ pub struct Resolved {
 /// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
 /// functions and names absent from that data are not considered immutable.
 pub fn is_immutable(func: &Func) -> bool {
+    if let Some(immutable) = tsearch::is_immutable(func) {
+        return immutable;
+    }
     if func.name.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
         crate::catalog_views::builtin_function_immutable(func.name)
     } else {
@@ -44,10 +48,11 @@ pub fn is_immutable(func: &Func) -> bool {
 }
 
 /// Whether a builtin returns a value for every argument of the types it is resolved for, and
-/// depends on nothing else: the comparisons, a few text functions, and the `to_reg*` lookups,
-/// which answer NULL for a name they cannot resolve and read only the catalog and the session,
-/// which a query cannot change while it runs ([`crate::catalog_views::cache`]). (Comparing
-/// records of different shapes does fail; Postgres' planner moves that comparison too.)
+/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
+/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
+/// catalog and the session, which a query cannot change while it runs
+/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
+/// planner moves that comparison too.)
 pub fn cannot_fail(func: &Func) -> bool {
     matches!(
         func.name,
@@ -56,6 +61,7 @@ pub fn cannot_fail(func: &Func) -> bool {
             | "<="
             | ">"
             | ">="
+            | "__pgmem_collation_key"
             | "left"
             | "right"
             | "lower"
@@ -127,6 +133,9 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         return Ok(Some(r));
     }
     if let Some(r) = hstore::resolve(name, args)? {
+        return Ok(Some(r));
+    }
+    if let Some(r) = tsearch::resolve(name, args)? {
         return Ok(Some(r));
     }
     if let Some(r) = math::resolve(name, args)? {
@@ -232,14 +241,28 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
     }
 }
 
+/// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
+/// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
+/// about, compare and compute with both as double precision.
+pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    match (l.base(), r.base()) {
+        (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        _ => common_type(l, r),
+    }
+}
+
 /// The type the operands of a comparison operator are compared as. A `reg*` type has no
 /// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
-/// (`r = 'name'` fails, `r = 'name'::regclass` does not).
+/// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types are
+/// compared as records, though they have no common type.
 pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
     let (lb, rb) = (l.base(), r.base());
     let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_) | Type::Unknown) || t.is_integer();
     if (matches!(lb, Type::Reg(_)) || matches!(rb, Type::Reg(_))) && oid(&lb) && oid(&rb) {
         return Some(Type::Oid);
+    }
+    if lb != rb && matches!((&lb, &rb), (Type::Composite(_), Type::Composite(_))) {
+        return Some(Type::Record);
     }
     common_type(l, r)
 }
@@ -488,6 +511,9 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// Resolves a unary (prefix) operator.
 pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
+    if op == "!!" {
+        return tsearch::resolve_not(&t.base());
+    }
     let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
@@ -538,6 +564,9 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         return Ok(r);
     }
     if let Some(r) = hstore::resolve_operator(op, l, r)? {
+        return Ok(r);
+    }
+    if let Some(r) = tsearch::resolve_operator(op, l, r)? {
         return Ok(r);
     }
     if let Some(r) = trgm::resolve_operator(op, l, r)? {

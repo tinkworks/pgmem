@@ -1,0 +1,314 @@
+# The rows initdb makes in pg_proc, pg_type and pg_attribute, and what names them (#292).
+
+query
+SELECT count(*), count(DISTINCT oid), min(oid), max(oid) FROM pg_proc WHERE oid < 10000
+----
+count:int8 | count:int8 | min:oid | max:oid
+3398 | 3398 | 3 | 6430
+
+query
+SELECT proname, prokind, proisstrict, proretset, provolatile, proparallel, proleakproof, procost, prorows, pronargs, pronargdefaults, prorettype::regtype, proargtypes, prosrc FROM pg_proc WHERE oid IN (1242, 1716, 2100, 2768, 3984, 879, 1215, 6212) ORDER BY oid
+----
+proname:name | prokind:char | proisstrict:bool | proretset:bool | provolatile:char | proparallel:char | proleakproof:bool | procost:float4 | prorows:float4 | pronargs:int2 | pronargdefaults:int2 | prorettype:regtype | proargtypes:oidvector | prosrc:text
+lpad | f | t | f | i | s | f | 1 | 0 | 2 | 0 | text | 25 23 | (empty)
+obj_description | f | t | f | s | s | f | 100 | 0 | 2 | 0 | text | 26 19 | (empty)
+boolin | f | t | f | i | s | f | 1 | 0 | 1 | 0 | boolean | 2275 | boolin
+pg_get_expr | f | t | f | s | s | f | 1 | 0 | 2 | 0 | text | 194 26 | pg_get_expr
+avg | a | f | f | i | s | f | 1 | 0 | 1 | 0 | numeric | 20 | aggregate_dummy
+regexp_split_to_array | f | t | f | i | s | f | 1 | 0 | 3 | 0 | text[] | 25 25 25 | regexp_split_to_array
+mode | a | f | f | i | s | f | 1 | 0 | 1 | 0 | anyelement | 2283 | aggregate_dummy
+random_normal | f | t | f | v | r | f | 1 | 0 | 2 | 2 | double precision | 701 701 | drandom_normal
+
+query
+SELECT proallargtypes, proargmodes, proargnames, prosupport, provariadic::regtype, pg_get_expr(proargdefaults, 0) FROM pg_proc WHERE oid IN (1689, 1068, 3058, 5304, 6212, 3839) ORDER BY oid
+----
+proallargtypes:_oid | proargmodes:_char | proargnames:_text | prosupport:regproc | provariadic:regtype | pg_get_expr:text
+NULL | NULL | NULL | generate_series_int8_support | - | NULL
+{1034,26,26,25,16} | {i,o,o,o,o} | {acl,grantor,grantee,privilege_type,is_grantable} | - | - | NULL
+{2276} | {v} | NULL | - | "any" | NULL
+{26,26,23,25,25,25,25} | {i,i,i,o,o,o,o} | {classid,objid,objsubid,type,schema,name,identity} | - | - | NULL
+NULL | NULL | {mean,stddev} | - | - | 0, 1
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, proname, pronamespace, proowner, prolang, prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel), ',' ORDER BY oid)) FROM pg_proc WHERE oid < 10000
+----
+md5:text
+f628c5a508abed1562aa6bd28425754a
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, procost, prorows, provariadic, prosupport::text, pronargs, pronargdefaults, prorettype, proargtypes::text), ',' ORDER BY oid)) FROM pg_proc WHERE oid < 10000
+----
+md5:text
+479ba5038fa3dc09d988bd9a4756694c
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, proallargtypes::text, proargmodes::text, proargnames::text, prosrc, probin, proconfig::text, pg_get_expr(proargdefaults, 0)), ',' ORDER BY oid)) FROM pg_proc WHERE oid < 10000
+----
+md5:text
+510996119bbf5e1c81d109fce8195fec
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, oid::regproc::text, oid::regprocedure::text, pg_function_is_visible(oid)), ',' ORDER BY oid)) FROM pg_proc WHERE oid < 10000
+----
+md5:text
+4af9cb6df1f13466f55ea54b9643ece4
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, pg_get_function_result(oid), pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid)), ',' ORDER BY oid)) FROM pg_proc WHERE oid < 10000
+----
+md5:text
+3ced9e61f059048eaa6db33a4385a0ab
+
+query
+SELECT oid, pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname IN ('percentile_cont', 'rank', 'mode', 'make_interval', 'pg_identify_object', 'json_each', 'concat_ws') ORDER BY oid
+----
+oid:oid | pg_get_function_arguments:text | pg_get_function_result:text
+3059 | text, VARIADIC "any" | text
+3101 | (empty) | bigint
+3464 | years integer DEFAULT 0, months integer DEFAULT 0, weeks integer DEFAULT 0, days integer DEFAULT 0, hours integer DEFAULT 0, mins integer DEFAULT 0, secs double precision DEFAULT 0.0 | interval
+3839 | classid oid, objid oid, objsubid integer, OUT type text, OUT schema text, OUT name text, OUT identity text | record
+3958 | from_json json, OUT key text, OUT value json | SETOF record
+3974 | double precision ORDER BY double precision | double precision
+3976 | double precision ORDER BY interval | interval
+3980 | double precision[] ORDER BY double precision | double precision[]
+3982 | double precision[] ORDER BY interval | interval[]
+3984 | ORDER BY anyelement | anyelement
+3986 | VARIADIC "any" ORDER BY VARIADIC "any" | bigint
+
+query
+SELECT count(*), count(DISTINCT array_length(proacl, 1)), bool_and(proacl[1]::text = current_user || '=X/' || current_user) FROM pg_proc WHERE oid < 10000 AND proacl IS NOT NULL
+----
+count:int8 | count:int8 | bool_and:bool
+66 | 2 | t
+
+query
+SELECT p.proname, x.grantee::regrole, x.privilege_type FROM pg_proc p, aclexplode(p.proacl) x WHERE p.proname IN ('pg_ls_waldir', 'pg_show_all_file_settings') AND x.grantee <> p.proowner ORDER BY 1, 2::text
+----
+proname:name | grantee:regrole | privilege_type:text
+pg_ls_waldir | pg_monitor | EXECUTE
+
+query
+SELECT DISTINCT castfunc::regprocedure::text, p.proname, p.prosrc FROM pg_cast c JOIN pg_proc p ON p.oid = c.castfunc WHERE c.castsource = 'int8'::regtype ORDER BY 1
+----
+castfunc:text | proname:name | prosrc:text
+"bit"(bigint,integer) | bit | bitfromint8
+"numeric"(bigint) | numeric | int8_numeric
+bytea(bigint) | bytea | int8_bytea
+float4(bigint) | float4 | i8tof
+float8(bigint) | float8 | i8tod
+int2(bigint) | int2 | int82
+int4(bigint) | int4 | int84
+money(bigint) | money | int8_cash
+oid(bigint) | oid | i8tooid
+
+query
+SELECT count(*) FROM pg_cast c LEFT JOIN pg_proc p ON p.oid = c.castfunc WHERE c.castfunc <> 0 AND c.oid < 16384 AND p.oid IS NULL
+----
+count:int8
+0
+
+query
+SELECT proname, pronargs FROM pg_proc WHERE oid = 'pg_catalog.lower(text)'::regprocedure
+----
+proname:name | pronargs:int2
+lower | 1
+
+query
+SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'information_schema' ORDER BY 1
+----
+proname:name
+_pg_char_max_length
+_pg_char_octet_length
+_pg_datetime_precision
+_pg_expandarray
+_pg_index_position
+_pg_interval_type
+_pg_numeric_precision
+_pg_numeric_precision_radix
+_pg_numeric_scale
+_pg_truetypid
+_pg_truetypmod
+
+query
+SELECT count(*) FROM pg_type WHERE oid < 10000
+----
+count:int8
+198
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, typname, typnamespace, typowner, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid), ',' ORDER BY oid)) FROM pg_type WHERE oid < 10000
+----
+md5:text
+64fc1c4fd726463c9f294456d644acea
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, typelem, typarray, typsubscript::text, typinput::text, typoutput::text, typreceive::text, typsend::text, typmodin::text, typmodout::text, typanalyze::text), ',' ORDER BY oid)) FROM pg_type WHERE oid < 10000
+----
+md5:text
+029c6ba7e0cd1adbf3ad98f27b53cb18
+
+query
+SELECT md5(string_agg(concat_ws(' ', oid, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefault, format_type(oid, NULL), pg_type_is_visible(oid)), ',' ORDER BY oid)) FROM pg_type WHERE oid < 10000
+----
+md5:text
+944ac34934a217e3b930f3dc6d1d5d85
+
+query
+SELECT typname, typtype, typcategory, typlen, typdelim, typarray::regtype FROM pg_type WHERE typname IN ('anyelement', 'box', 'tsvector', 'pg_lsn', 'trigger', 'xid8', 'int8range', 'any') ORDER BY oid
+----
+typname:name | typtype:char | typcategory:char | typlen:int2 | typdelim:char | typarray:regtype
+box | b | G | 32 | ; | box[]
+any | p | P | 4 | , | -
+trigger | p | P | 4 | , | -
+anyelement | p | P | 4 | , | -
+pg_lsn | b | U | 8 | , | pg_lsn[]
+tsvector | b | U | -1 | , | tsvector[]
+int8range | r | R | -1 | , | int8range[]
+xid8 | b | U | 8 | , | xid8[]
+
+query
+SELECT typname, format_type(typbasetype, typtypmod), typcollation, typdefault, pg_type_is_visible(oid) FROM pg_type WHERE typnamespace = 'information_schema'::regnamespace AND typtype = 'd' ORDER BY 1
+----
+typname:name | format_type:text | typcollation:oid | typdefault:text | pg_type_is_visible:bool
+cardinal_number | integer | 0 | NULL | f
+character_data | character varying | 950 | NULL | f
+sql_identifier | name | 950 | NULL | f
+time_stamp | timestamp(2) with time zone | 0 | CURRENT_TIMESTAMP(2) | f
+yes_or_no | character varying(3) | 950 | NULL | f
+
+query
+SELECT c.relname, t.typname, t.typtype, t.typrelid = c.oid FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.oid IN ('pg_cast'::regclass, 'pg_class'::regclass, 'information_schema.tables'::regclass) ORDER BY 1
+----
+relname:name | typname:name | typtype:char | ?column?:bool
+pg_cast | pg_cast | c | t
+pg_class | pg_class | c | t
+tables | tables | c | t
+
+query
+SELECT attname, atttypid::regtype, attlen, attnum, attndims, attbyval, attalign, attstorage, attnotnull, attcollation FROM pg_attribute WHERE attrelid = 'pg_cast'::regclass ORDER BY attnum
+----
+attname:name | atttypid:regtype | attlen:int2 | attnum:int2 | attndims:int2 | attbyval:bool | attalign:char | attstorage:char | attnotnull:bool | attcollation:oid
+tableoid | oid | 4 | -6 | 0 | t | i | p | t | 0
+cmax | cid | 4 | -5 | 0 | t | i | p | t | 0
+xmax | xid | 4 | -4 | 0 | t | i | p | t | 0
+cmin | cid | 4 | -3 | 0 | t | i | p | t | 0
+xmin | xid | 4 | -2 | 0 | t | i | p | t | 0
+ctid | tid | 6 | -1 | 0 | f | s | p | t | 0
+oid | oid | 4 | 1 | 0 | t | i | p | t | 0
+castsource | oid | 4 | 2 | 0 | t | i | p | t | 0
+casttarget | oid | 4 | 3 | 0 | t | i | p | t | 0
+castfunc | oid | 4 | 4 | 0 | t | i | p | t | 0
+castcontext | "char" | 1 | 5 | 0 | t | c | p | t | 0
+castmethod | "char" | 1 | 6 | 0 | t | c | p | t | 0
+
+query
+SELECT attname, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute WHERE attrelid = 'pg_class'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name | format_type:text | attnotnull:bool
+oid | oid | t
+relname | name | t
+relnamespace | oid | t
+reltype | oid | t
+reloftype | oid | t
+relowner | oid | t
+relam | oid | t
+relfilenode | oid | t
+reltablespace | oid | t
+relpages | integer | t
+reltuples | real | t
+relallvisible | integer | t
+relallfrozen | integer | t
+reltoastrelid | oid | t
+relhasindex | boolean | t
+relisshared | boolean | t
+relpersistence | "char" | t
+relkind | "char" | t
+relnatts | smallint | t
+relchecks | smallint | t
+relhasrules | boolean | t
+relhastriggers | boolean | t
+relhassubclass | boolean | t
+relrowsecurity | boolean | t
+relforcerowsecurity | boolean | t
+relispopulated | boolean | t
+relreplident | "char" | t
+relispartition | boolean | t
+relrewrite | oid | t
+relfrozenxid | xid | t
+relminmxid | xid | t
+relacl | aclitem[] | f
+reloptions | text[] | f
+relpartbound | pg_node_tree | f
+
+query
+SELECT a.attname, t.typname, a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = 'information_schema.schemata'::regclass ORDER BY a.attnum
+----
+attname:name | typname:name | attnum:int2
+catalog_name | sql_identifier | 1
+schema_name | sql_identifier | 2
+schema_owner | sql_identifier | 3
+default_character_set_catalog | sql_identifier | 4
+default_character_set_schema | sql_identifier | 5
+default_character_set_name | sql_identifier | 6
+sql_path | character_data | 7
+
+query
+SELECT md5(string_agg(concat_ws(' ', attrelid, attname, atttypid, attlen, attnum, atttypmod, attndims, attbyval, attalign, attstorage, attnotnull, attislocal, attinhcount, attcollation), ',' ORDER BY attrelid, attnum)) FROM pg_attribute WHERE attrelid IN (SELECT typrelid FROM pg_type WHERE typrelid < 10000 AND typrelid <> 0)
+----
+md5:text
+0502687b932ea2a51b61301372ef52af
+
+query
+SELECT (i).type, (i).identity FROM (SELECT pg_identify_object('pg_proc'::regclass, oid, 0) AS i FROM pg_proc WHERE oid IN (1242, 2100, 3984)) s ORDER BY 2
+----
+type:text | identity:text
+aggregate | pg_catalog.avg(bigint)
+function | pg_catalog.boolin(pg_catalog.cstring)
+aggregate | pg_catalog.mode(pg_catalog.anyelement)
+
+statement ok
+CREATE FUNCTION params_f(a int, b text[], OUT c numeric) LANGUAGE sql AS 'SELECT 1.0'
+
+query
+SELECT * FROM information_schema.parameters WHERE specific_schema = 'public' AND specific_name LIKE 'params_f%' AND parameter_name = 'nope'
+----
+specific_catalog:name | specific_schema:name | specific_name:name | ordinal_position:int4 | parameter_mode:varchar | is_result:varchar | as_locator:varchar | parameter_name:name | data_type:varchar | character_maximum_length:int4 | character_octet_length:int4 | character_set_catalog:name | character_set_schema:name | character_set_name:name | collation_catalog:name | collation_schema:name | collation_name:name | numeric_precision:int4 | numeric_precision_radix:int4 | numeric_scale:int4 | datetime_precision:int4 | interval_type:varchar | interval_precision:int4 | udt_catalog:name | udt_schema:name | udt_name:name | scope_catalog:name | scope_schema:name | scope_name:name | maximum_cardinality:int4 | dtd_identifier:name | parameter_default:varchar
+
+query
+SELECT ordinal_position, parameter_mode, parameter_name, data_type, udt_catalog = current_database() AS here, udt_schema, udt_name, dtd_identifier, numeric_precision, maximum_cardinality FROM information_schema.parameters WHERE specific_schema = 'public' AND specific_name LIKE 'params_f%' ORDER BY ordinal_position
+----
+ordinal_position:int4 | parameter_mode:varchar | parameter_name:name | data_type:varchar | here:bool | udt_schema:name | udt_name:name | dtd_identifier:name | numeric_precision:int4 | maximum_cardinality:int4
+1 | IN | a | integer | t | pg_catalog | int4 | 1 | NULL | NULL
+2 | IN | b | ARRAY | t | pg_catalog | _text | 2 | NULL | NULL
+3 | OUT | c | numeric | t | pg_catalog | numeric | 3 | NULL | NULL
+
+# The domains of information_schema are not found by a bare name.
+statement error 42704 type "cardinal_number" does not exist
+SELECT 'lower(cardinal_number)'::regprocedure
+
+statement error 42704 type "cardinal_number" does not exist
+SELECT '=(cardinal_number,int4)'::regoperator
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE DOMAIN small AS int
+
+statement ok
+CREATE FUNCTION params_g(a mood[], b text[], c mood, d small) RETURNS mood[] LANGUAGE sql AS 'SELECT $1'
+
+query
+SELECT ordinal_position, data_type, udt_schema, udt_name FROM information_schema.parameters WHERE specific_name LIKE 'params_g%' ORDER BY 1
+----
+ordinal_position:int4 | data_type:varchar | udt_schema:name | udt_name:name
+1 | ARRAY | public | _mood
+2 | ARRAY | pg_catalog | _text
+3 | USER-DEFINED | public | mood
+4 | USER-DEFINED | public | small
+
+query
+SELECT data_type, type_udt_schema, type_udt_name FROM information_schema.routines WHERE routine_name = 'params_g'
+----
+data_type:varchar | type_udt_schema:name | type_udt_name:name
+ARRAY | public | _mood

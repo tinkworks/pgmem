@@ -2,8 +2,28 @@
 //! `relrowsecurity` / `relforcerowsecurity` flags, by table OID.
 
 use crate::{Catalog, Oid};
-use pgmem_ir::{Expr, ObjectName};
+use pgmem_ir::Expr;
+use pgmem_types::context::{Pins, with_pins};
 use std::sync::Arc;
+
+/// A policy's expression. Postgres stores it analyzed; pgmem stores the text's tree with what
+/// its names resolved to, so it keeps meaning the same whatever the querying session's
+/// search_path and whatever the objects are called later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyExpr {
+    pub expr: Expr,
+    /// The search_path it was analyzed with.
+    pub search_path: Vec<String>,
+    /// The relations and functions it uses, which cannot be dropped without the policy.
+    pub pins: Arc<Pins>,
+}
+
+impl PolicyExpr {
+    /// Runs `f`, which analyzes the expression, with its names resolved as when it was stored.
+    pub fn in_context<R>(&self, f: impl FnOnce() -> R) -> R {
+        with_pins(&self.search_path, &self.pins, f)
+    }
+}
 
 /// A row-level security policy (`pg_policy`).
 #[derive(Clone, Debug, PartialEq)]
@@ -18,22 +38,33 @@ pub struct PolicyDef {
     /// The roles the policy applies to; empty for PUBLIC.
     pub roles: Vec<String>,
     /// `USING`: which existing rows are visible (`polqual`).
-    pub using: Option<Expr>,
+    pub using: Option<PolicyExpr>,
     /// `WITH CHECK`: which new rows may be written (`polwithcheck`).
-    pub with_check: Option<Expr>,
-    /// The search_path the expressions were analyzed with (Postgres stores resolved OIDs):
-    /// they bind with it, whatever the querying session's search_path.
-    pub search_path: Vec<String>,
-    /// The relations the expressions' subqueries read, as written and as resolved when the
-    /// expressions were set: they keep binding to those relations when renamed, and the
-    /// relations cannot be dropped without the policy (`pg_depend`).
-    pub relations: Vec<(ObjectName, Oid)>,
+    pub with_check: Option<PolicyExpr>,
 }
 
 impl PolicyDef {
     /// Whether the policy applies to statements of command `cmd` (`r`, `a`, `w`, `d`).
     pub fn applies_to(&self, cmd: char) -> bool {
         self.command == '*' || self.command == cmd
+    }
+
+    pub fn exprs(&self) -> impl Iterator<Item = &PolicyExpr> {
+        self.using.iter().chain(&self.with_check)
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut PolicyExpr> {
+        self.using.iter_mut().chain(&mut self.with_check)
+    }
+
+    /// Whether an expression reads relation `oid`.
+    pub fn reads(&self, oid: Oid) -> bool {
+        self.exprs().any(|e| e.pins.relations.iter().any(|(_, r)| *r == oid))
+    }
+
+    /// Whether an expression calls function `oid`.
+    pub fn calls(&self, oid: Oid) -> bool {
+        self.exprs().any(|e| e.pins.functions.iter().any(|(_, f)| *f == oid))
     }
 }
 
@@ -89,10 +120,14 @@ impl Catalog {
 
     /// The policies on other tables whose expressions read relation `oid`, by OID.
     pub fn policies_reading(&self, oid: Oid) -> Vec<Arc<PolicyDef>> {
-        let mut out: Vec<Arc<PolicyDef>> =
-            self.policies.values().filter(|p| p.table != oid && p.relations.iter().any(|(_, r)| *r == oid)).cloned().collect();
+        let mut out: Vec<Arc<PolicyDef>> = self.policies.values().filter(|p| p.table != oid && p.reads(oid)).cloned().collect();
         out.sort_by_key(|p| p.oid);
         out
+    }
+
+    /// The policies whose expressions call function `oid`, by OID.
+    pub fn policies_calling(&self, oid: Oid) -> Vec<Arc<PolicyDef>> {
+        self.policies.values().filter(|p| p.calls(oid)).cloned().collect()
     }
 
     /// Keeps policy role lists pointing at a renamed role.

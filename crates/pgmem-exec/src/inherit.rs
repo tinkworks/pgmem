@@ -70,8 +70,9 @@ fn type_text(catalog: &Catalog, c: &ColumnDef) -> String {
     crate::funcs::catalog::format_type(c.ty.oid(), c.typmod, catalog).unwrap_or_else(|| c.ty.to_string())
 }
 
-fn collation_text(c: &ColumnDef) -> String {
-    format!("\"{}\"", c.collation.as_deref().unwrap_or("default"))
+fn collation_text(catalog: &Catalog, c: &ColumnDef) -> String {
+    let name = c.collation.and_then(|oid| crate::collation::names(catalog, oid)).map_or_else(|| "default".to_owned(), |(_, n)| n);
+    format!("\"{name}\"")
 }
 
 fn is_temp(t: &TableDef) -> bool {
@@ -154,7 +155,7 @@ fn add_parent_column(
 ) -> SqlResult<()> {
     let inheritable_nn = pc.not_null && !pc.not_null_no_inherit;
     let Some(e) = inh.iter_mut().find(|e| e.col.name == pc.name) else {
-        let mut col = pc.clone();
+        let mut col = ColumnDef { ndims: 0, ..pc.clone() };
         if col.identity.take().is_some() {
             col.default = None;
         }
@@ -185,7 +186,7 @@ fn add_parent_column(
     }
     if e.col.collation != pc.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("inherited column \"{}\" has a collation conflict", pc.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(pc))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, pc))));
     }
     let kind = |c: &ColumnDef| c.generated.is_some().then_some(c.generated_kind);
     if kind(&e.col) != kind(pc) {
@@ -242,7 +243,7 @@ fn merge_local_column(catalog: &Catalog, e: &mut InhCol, local: ColumnDef) -> Sq
     }
     if local.collation.is_some() && e.col.collation != local.collation {
         return Err(SqlError::new(code::COLLATION_MISMATCH, format!("column \"{}\" has a collation conflict", local.name))
-            .with_detail(format!("{} versus {}", collation_text(&e.col), collation_text(&local))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, &e.col), collation_text(catalog, &local))));
     }
     e.local = true;
     if local.not_null {
@@ -618,34 +619,6 @@ pub(crate) fn exec_delete(
 }
 
 // ---------------------------------------------------------------------------------------------
-// DROP TABLE
-
-/// The tables that must go with `table` (its inheritance descendants), each with the parent it
-/// depends on, for DROP's dependency report.
-pub(crate) fn dependents(catalog: &Catalog, table: &TableDef) -> Vec<(Arc<TableDef>, String)> {
-    let mut seen = vec![table.oid];
-    let mut out: Vec<(Arc<TableDef>, String)> = Vec::new();
-    let mut i = 0;
-    let mut queue = vec![table.oid];
-    while i < queue.len() {
-        let parent = queue[i];
-        let pname = catalog.table_by_oid(parent).map(|t| t.name.clone()).unwrap_or_default();
-        for c in catalog.inherit_children(parent) {
-            if seen.contains(&c) {
-                continue;
-            }
-            seen.push(c);
-            queue.push(c);
-            if let Some(t) = catalog.table_by_oid(c) {
-                out.push((Arc::clone(t), pname.clone()));
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------------------------
 // ALTER TABLE
 
 /// One ALTER TABLE action on the named table and, unless `only`, on its inheritance children.
@@ -745,11 +718,14 @@ pub(crate) fn alter(
             }
         }
     }
+    if let A::DropColumn { name, cascade, .. } = action {
+        crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
+    }
     alter_tree(txn, current, action, !only, env, state)
 }
 
 /// Whether renaming constraint `name` renames its copies on the children too.
-fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
+pub(crate) fn renames_children(catalog: &Catalog, table: &TableDef, name: &str) -> bool {
     inheritable_checks(catalog, table).any(|c| c.name == name)
         || table.live_columns().any(|(_, c)| c.not_null && !c.not_null_no_inherit && not_null_name(table, c) == name)
 }
@@ -1087,7 +1063,7 @@ fn add_column(txn: &mut Txn, s: &Step, column: &ir::ColumnDef, env: &SessionEnv,
                 code::COLLATION_MISMATCH,
                 format!("child table \"{}\" has different collation for column \"{}\"", s.child.name, column.name),
             )
-            .with_detail(format!("{} versus {}", collation_text(added), collation_text(existing))));
+            .with_detail(format!("{} versus {}", collation_text(catalog, added), collation_text(catalog, existing))));
         }
         let mut inh = catalog.column_inheritance(s.child.oid, slot);
         inh.count += 1;

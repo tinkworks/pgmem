@@ -102,11 +102,15 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
     if def.returns_set() {
         return Ok(std::mem::take(&mut it.set));
     }
+    let out_row = |it: &Interp| -> Row {
+        outs.iter().map(|a| a.name.as_ref().and_then(|n| it.var(n)).map_or(Value::Null, |v| v.value.clone())).collect()
+    };
     match &def.ret {
-        FuncReturn::None => Ok(Vec::new()),
+        FuncReturn::None if outs.is_empty() => Ok(Vec::new()),
+        FuncReturn::None => Ok(vec![out_row(&it)]),
         _ if !outs.is_empty() && it.result.is_none() => {
             // OUT parameters are the result.
-            let row: Row = outs.iter().map(|a| a.name.as_ref().and_then(|n| it.var(n)).map_or(Value::Null, |v| v.value.clone())).collect();
+            let row = out_row(&it);
             Ok(vec![if row.len() == 1 { row } else { vec![Value::Record(pgmem_types::usertype::RECORD_OID, row)] }])
         }
         FuncReturn::Scalar(Type::Void) => Ok(vec![vec![Value::Text(String::new())]]),
@@ -136,6 +140,8 @@ pub struct TriggerCall<'t> {
     pub op: &'static str,
     /// `ROW` / `STATEMENT`.
     pub level: &'static str,
+    /// The table's row type.
+    pub row_type: u32,
     pub columns: Vec<(String, Type)>,
     pub new: Option<Row>,
     pub old: Option<Row>,
@@ -145,8 +151,8 @@ pub struct TriggerCall<'t> {
 fn trigger_vars(call: &TriggerCall) -> Vec<Var> {
     let text = |v: &str| Value::Text(v.to_owned());
     vec![
-        Var::row("new", call.columns.clone(), call.new.clone()),
-        Var::row("old", call.columns.clone(), call.old.clone()),
+        Var { row_type: Some(call.row_type), ..Var::row("new", call.columns.clone(), call.new.clone()) },
+        Var { row_type: Some(call.row_type), ..Var::row("old", call.columns.clone(), call.old.clone()) },
         Var::scalar("tg_name", Type::Name, text(call.name)),
         Var::scalar("tg_when", Type::Text, text(call.when)),
         Var::scalar("tg_level", Type::Text, text(call.level)),

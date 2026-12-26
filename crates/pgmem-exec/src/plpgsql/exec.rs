@@ -6,9 +6,11 @@ use super::parse::{Block, Decl, Query, Raise, Stmt};
 use crate::functions::Exec;
 use crate::plan::Row;
 use crate::session::Notice;
+use pgmem_ir as ir;
 use pgmem_parse::token_sql;
-use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use pgmem_types::{SqlError, SqlResult, Type, Value, code, usertype};
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 /// A variable: a scalar, or a row (record / `%ROWTYPE` / NEW / OLD) with named fields.
@@ -22,16 +24,47 @@ pub struct Var {
     pub not_null: bool,
     /// Row variables: field names and types (empty until a record is assigned).
     pub fields: Option<Vec<(String, Type)>>,
+    /// Row variables: the table row type the fields are of (None: `record`).
+    pub row_type: Option<u32>,
 }
 
 impl Var {
     pub fn scalar(name: &str, ty: Type, value: Value) -> Var {
-        Var { name: name.to_owned(), ty, typmod: -1, value, constant: false, not_null: false, fields: None }
+        Var { name: name.to_owned(), ty, typmod: -1, value, constant: false, not_null: false, fields: None, row_type: None }
     }
 
     pub fn row(name: &str, fields: Vec<(String, Type)>, values: Option<Row>) -> Var {
         let value = values.map_or(Value::Null, |v| Value::Record(pgmem_types::usertype::RECORD_OID, v));
-        Var { name: name.to_owned(), ty: Type::Record, typmod: -1, value, constant: false, not_null: false, fields: Some(fields) }
+        Var {
+            name: name.to_owned(),
+            ty: Type::Record,
+            typmod: -1,
+            value,
+            constant: false,
+            not_null: false,
+            fields: Some(fields),
+            row_type: None,
+        }
+    }
+
+    /// A row variable as one value (`to_jsonb(NEW)`): of its table's row type, or a `record`
+    /// that keeps its field names. NULL while the variable holds no row, as NEW does in a
+    /// DELETE trigger.
+    fn whole_row(&self) -> (Type, Value) {
+        let (ty, oid) = match self.row_type {
+            Some(oid) => (Type::Composite(oid), oid),
+            None => {
+                let fields = self.fields.iter().flatten().map(|(name, ty)| usertype::Field {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    typmod: -1,
+                    collation: None,
+                    ndims: 0,
+                });
+                (Type::Record, usertype::bless(fields.collect()))
+            }
+        };
+        (ty, self.row_values().map_or(Value::Null, |v| Value::Record(oid, v.clone())))
     }
 
     fn row_values(&self) -> Option<&Vec<Value>> {
@@ -61,6 +94,448 @@ pub struct Interp<'x, 'b, 'a> {
     /// The exception a handler is running for (SQLSTATE / SQLERRM, re-raise).
     current_error: Vec<SqlError>,
     savepoints: usize,
+}
+
+/// Whether a value can come right after `before`: after an operator, a bracket, a comma or one of
+/// these keywords. After anything else (`1 r`, `r.id r`, `x::int r`, `ADD COLUMN r`) a word is a
+/// name, and a row variable of that name is left alone.
+fn value_follows(before: &[&Token]) -> bool {
+    match before {
+        [.., Token::Period | Token::DoubleColon, Token::Word(_)] => false,
+        [.., Token::Word(w)] => matches!(
+            w.keyword,
+            Keyword::ALL
+                | Keyword::AND
+                | Keyword::ANY
+                | Keyword::BETWEEN
+                | Keyword::BY
+                | Keyword::CASE
+                | Keyword::DISTINCT
+                | Keyword::ELSE
+                | Keyword::ESCAPE
+                | Keyword::FOR
+                | Keyword::FROM
+                | Keyword::HAVING
+                | Keyword::ILIKE
+                | Keyword::IN
+                | Keyword::LIKE
+                | Keyword::LIMIT
+                | Keyword::NOT
+                | Keyword::OFFSET
+                | Keyword::ON
+                | Keyword::OR
+                | Keyword::RETURNING
+                | Keyword::SELECT
+                | Keyword::SOME
+                | Keyword::SYMMETRIC
+                | Keyword::THEN
+                | Keyword::TO
+                | Keyword::USING
+                | Keyword::VARIADIC
+                | Keyword::WHEN
+                | Keyword::WHERE
+                | Keyword::ZONE
+        ),
+        [.., last] => !ends_literal(last) && !matches!(last, Token::RParen | Token::RBracket | Token::Placeholder(_)),
+        [] => true,
+    }
+}
+
+/// Whether `tok` is a constant, after which a word can only be an alias.
+fn ends_literal(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::HexStringLiteral(_)
+    )
+}
+
+/// What a word of a statement stands for, where that is not up to the variables in scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Anything: a variable, if there is one of that name.
+    Value,
+    /// Always a name: a relation or alias of a `FROM` list, a column of an `INSERT` list, a `SET`
+    /// target, a `USING` column, a `WITH` query, a window, an alias, the type of a cast or constant, the name of
+    /// a named argument, any word of a utility statement.
+    Name,
+    /// A whole `ORDER BY` or `GROUP BY` element, which can name an output column: no row variable.
+    Sorted,
+    /// A column of `ON CONFLICT (...)`, which Postgres resolves like a column in an expression.
+    Inferred,
+}
+
+/// One level of parentheses (or a `CASE ... END`) of the statement [`positions`] walks.
+#[derive(Clone, Copy, Default)]
+struct Level {
+    case: bool,
+    /// Holds a query or statement, so that `FROM` starts a `FROM` list (not so in
+    /// `extract(year FROM r)`).
+    query: bool,
+    /// In a list of relations: `FROM a, b JOIN c`, `UPDATE a`, `INSERT INTO a`, `FOR UPDATE OF a`.
+    from: bool,
+    /// In the `ON` condition of a join in that list.
+    on: bool,
+    /// In an `ORDER BY` or `GROUP BY` list.
+    by: bool,
+}
+
+impl Level {
+    /// Moves to the clause that `keyword` (after the keyword `previous`) starts, if it does.
+    fn enter(&mut self, keyword: Keyword, previous: Option<Keyword>) {
+        self.query |= matches!(keyword, Keyword::SELECT | Keyword::UPDATE | Keyword::DELETE);
+        match keyword {
+            Keyword::BY => self.by = true,
+            Keyword::FROM if self.query && previous != Some(Keyword::DISTINCT) => {
+                (self.from, self.on, self.by) = (true, false, false);
+            }
+            Keyword::INTO | Keyword::UPDATE | Keyword::JOIN | Keyword::TABLE => (self.from, self.on) = (true, false),
+            Keyword::OF if matches!(previous, Some(Keyword::UPDATE | Keyword::SHARE)) => (self.from, self.on) = (true, false),
+            Keyword::ON => self.on = true,
+            Keyword::SELECT
+            | Keyword::SET
+            | Keyword::VALUES
+            | Keyword::WHERE
+            | Keyword::GROUP
+            | Keyword::HAVING
+            | Keyword::WINDOW
+            | Keyword::UNION
+            | Keyword::INTERSECT
+            | Keyword::EXCEPT
+            | Keyword::ORDER
+            | Keyword::LIMIT
+            | Keyword::OFFSET
+            | Keyword::FETCH
+            | Keyword::FOR
+            | Keyword::RETURNING
+            | Keyword::WHEN => (self.from, self.on, self.by) = (false, false, false),
+            _ => {}
+        }
+    }
+}
+
+/// How many of `toks` belong to a utility statement, where Postgres replaces no variable: all of
+/// them, or those before the query of a `CREATE TABLE ... AS`.
+fn utility_prefix(toks: &[&Token]) -> usize {
+    let keyword = |k: usize| if let Some(Token::Word(w)) = toks.get(k) { Some(w.keyword) } else { None };
+    match keyword(0) {
+        None
+        | Some(
+            Keyword::SELECT
+            | Keyword::VALUES
+            | Keyword::TABLE
+            | Keyword::WITH
+            | Keyword::INSERT
+            | Keyword::UPDATE
+            | Keyword::DELETE
+            | Keyword::MERGE
+            | Keyword::CALL
+            | Keyword::EXPLAIN,
+        ) => 0,
+        Some(Keyword::CREATE) => {
+            let kind = (1..toks.len()).find(|&k| {
+                !matches!(keyword(k), Some(Keyword::GLOBAL | Keyword::LOCAL | Keyword::TEMP | Keyword::TEMPORARY | Keyword::UNLOGGED))
+            });
+            if kind.and_then(keyword) != Some(Keyword::TABLE) {
+                return toks.len();
+            }
+            let mut depth = 0usize;
+            for (k, tok) in toks.iter().enumerate() {
+                match tok {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && keyword(k) == Some(Keyword::AS) => return k + 1,
+                    _ => {}
+                }
+            }
+            toks.len()
+        }
+        Some(_) => toks.len(),
+    }
+}
+
+/// The clauses of one level of parentheses (or a `CASE ... END`) that [`keywords`] walks.
+#[derive(Clone, Copy, Default)]
+struct Clauses {
+    case: bool,
+    /// Before the statement that a `WITH` (or `EXPLAIN`) list ends in.
+    with: bool,
+    /// Holds a query or statement, so that `FOR UPDATE` can follow.
+    statement: bool,
+    /// After `UPDATE`, before its `SET`: where the word after `UPDATE` stands, which is a table
+    /// even when it is spelled `set`.
+    update: Option<usize>,
+}
+
+/// The keyword each of `toks` (a statement without its whitespace) stands for: `NoKeyword` for a
+/// name that is only spelled like one, as Postgres allows after `.` and `AS` (`NEW.set`,
+/// `id AS from`), for an alias, and anywhere for words it doesn't reserve (`WHERE update = 1`).
+fn keywords(toks: &[&Token]) -> Vec<Keyword> {
+    let raw = |k: usize| if let Some(Token::Word(w)) = toks.get(k) { w.keyword } else { Keyword::NoKeyword };
+    let is = |k: usize, t: &Token| toks.get(k).is_some_and(|x| *x == t);
+    let word = |k: usize| matches!(toks.get(k), Some(Token::Word(_)));
+    let query = utility_prefix(toks);
+    let mut out: Vec<Keyword> = Vec::with_capacity(toks.len());
+    let mut levels = vec![Clauses { with: raw(0) == Keyword::EXPLAIN, ..Clauses::default() }];
+    for (k, tok) in toks.iter().enumerate() {
+        let before = |n: usize| k.checked_sub(n).map_or(Keyword::NoKeyword, |j| out[j]);
+        let after = |t: &Token| k > 0 && is(k - 1, t);
+        // `AS (` or `MATERIALIZED (`: the only parentheses that hold a data-modifying statement.
+        let opens_with_query = after(&Token::LParen) && matches!(before(2), Keyword::AS | Keyword::MATERIALIZED);
+        let depth = levels.len() - 1;
+        let level = &mut levels[depth];
+        let starts_statement =
+            k == 0 || opens_with_query || (level.with && !after(&Token::Comma) && !matches!(before(1), Keyword::WITH | Keyword::RECURSIVE));
+        // A name or an opening parenthesis follows, not the end of a select list's element.
+        let continues = is(k + 1, &Token::LParen) || (word(k + 1) && raw(k + 1) != Keyword::FROM);
+        let keyword = raw(k);
+        let stands = match keyword {
+            _ if after(&Token::Period) || after(&Token::DoubleColon) => false,
+            _ if before(1) == Keyword::AS && k != query => {
+                keyword == Keyword::NOT || (keyword == Keyword::MATERIALIZED && is(k + 1, &Token::LParen))
+            }
+            Keyword::SET => level.update.is_some_and(|table| table != k),
+            Keyword::UPDATE => {
+                (starts_statement && word(k + 1))
+                    || (level.statement && matches!(before(1), Keyword::FOR | Keyword::KEY))
+                    || (matches!(before(1), Keyword::DO | Keyword::THEN) && raw(k + 1) == Keyword::SET)
+            }
+            Keyword::SHARE => level.statement && matches!(before(1), Keyword::FOR | Keyword::KEY),
+            Keyword::DELETE => (starts_statement && word(k + 1)) || (before(1) == Keyword::THEN && !level.case),
+            Keyword::INSERT => raw(k + 1) == Keyword::INTO || (before(1) == Keyword::THEN && !level.case),
+            Keyword::BY => matches!(before(1), Keyword::ORDER | Keyword::GROUP | Keyword::PARTITION),
+            Keyword::OF => matches!(before(1), Keyword::UPDATE | Keyword::SHARE),
+            Keyword::VALUES | Keyword::CONFLICT => is(k + 1, &Token::LParen),
+            Keyword::OVER => after(&Token::RParen),
+            Keyword::TABLE | Keyword::JOIN => continues,
+            Keyword::CASE => !matches!(toks.get(k + 1), None | Some(Token::Comma | Token::RParen)) && raw(k + 1) != Keyword::FROM,
+            // `a IS DISTINCT FROM b`, not `SELECT a distinct FROM t`.
+            Keyword::DISTINCT if raw(k + 1) == Keyword::FROM => matches!(before(1), Keyword::IS | Keyword::NOT),
+            _ => true,
+        };
+        let keyword = if stands { keyword } else { Keyword::NoKeyword };
+        let doing = matches!(before(1), Keyword::DO | Keyword::THEN);
+        let locking = matches!(before(1), Keyword::FOR | Keyword::KEY);
+        match (tok, keyword) {
+            (Token::LParen | Token::LBracket, _) => levels.push(Clauses::default()),
+            (Token::RParen | Token::RBracket, _) => while levels.len() > 1 && levels.pop().is_some_and(|l| l.case) {},
+            (_, Keyword::WITH) => level.with |= k == 0 || k == query || after(&Token::LParen),
+            (_, Keyword::SET) => level.update = None,
+            (_, Keyword::UPDATE) if !locking => {
+                // `DO UPDATE SET` names no table.
+                let table = if doing { k } else { k + 1 + usize::from(raw(k + 1) == Keyword::ONLY) };
+                (level.with, level.statement, level.update) = (false, true, Some(table));
+            }
+            (_, Keyword::SELECT | Keyword::VALUES | Keyword::INSERT | Keyword::DELETE | Keyword::MERGE | Keyword::TABLE) => {
+                (level.with, level.statement) = (false, true);
+            }
+            (_, Keyword::CASE) => levels.push(Clauses { case: true, ..Clauses::default() }),
+            (_, Keyword::END) if level.case => drop(levels.pop()),
+            _ => {}
+        }
+        out.push(keyword);
+    }
+    out
+}
+
+/// The [`Position`] of each of `toks` (a statement without its whitespace).
+fn positions(toks: &[&Token]) -> Vec<Position> {
+    let keywords = keywords(toks);
+    let keyword = |k: usize| keywords.get(k).copied().filter(|w| *w != Keyword::NoKeyword);
+    let is = |k: usize, t: &Token| toks.get(k).is_some_and(|x| *x == t);
+    let word = |k: usize| matches!(toks.get(k), Some(Token::Word(_)));
+    let subquery = |open: usize| {
+        is(open + 1, &Token::LParen)
+            || matches!(keyword(open + 1), Some(Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE))
+    };
+    // Whether the parentheses at `open` hold a query or a data-modifying statement, not a list of
+    // columns (whose first may be named `update`).
+    let holds_statement = |open: usize| {
+        let modifies = matches!(keyword(open + 1), Some(Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE | Keyword::MERGE));
+        (subquery(open) || modifies) && !is(open + 2, &Token::Comma) && !is(open + 2, &Token::RParen)
+    };
+    // The end of the parentheses opened at `open`, and the first word of each of its elements.
+    let elements = |open: usize| {
+        let (mut depth, mut first) = (0usize, Vec::new());
+        for (k, tok) in toks.iter().enumerate().skip(open) {
+            match tok {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return (k, first);
+            }
+            if depth == 1 && (k == open || is(k, &Token::Comma)) && word(k + 1) {
+                first.push(k + 1);
+            }
+        }
+        (toks.len(), first)
+    };
+    // Whether the query of a WITH query starts after `AS` at `k`.
+    let with_query = |k: usize| {
+        let mut k = k + 1;
+        while matches!(keyword(k), Some(Keyword::NOT | Keyword::MATERIALIZED)) {
+            k += 1;
+        }
+        is(k, &Token::LParen) && holds_statement(k)
+    };
+    let mut out = vec![Position::Value; toks.len()];
+    let utility = utility_prefix(toks);
+    out[..utility].fill(Position::Name);
+    let mut levels = vec![Level { query: true, ..Level::default() }];
+    // The depth of the SET clause the walk is in, and whether a target comes next.
+    let mut set: Option<usize> = None;
+    let mut target = false;
+    for (k, tok) in toks.iter().enumerate().skip(utility) {
+        let mut names: Vec<usize> = Vec::new();
+        let depth = levels.len();
+        let level = levels[depth - 1];
+        let previous = k.checked_sub(1).and_then(keyword);
+        // Whether an item of the list of relations starts at `k`.
+        let starts_item = |k: usize| {
+            k > 0
+                && (is(k - 1, &Token::Comma)
+                    || is(k - 1, &Token::LParen)
+                    || matches!(keyword(k - 1), Some(Keyword::FROM | Keyword::JOIN | Keyword::LATERAL | Keyword::USING)))
+        };
+        match tok {
+            Token::LParen | Token::LBracket => {
+                if std::mem::take(&mut target) {
+                    names = elements(k).1;
+                }
+                let listed = level.from && !level.on;
+                // `FROM s t(a, b)`: the columns of an alias, not the arguments of a function or a
+                // subquery (`x FROM (SELECT 1, v)`).
+                if listed
+                    && !starts_item(k)
+                    && !holds_statement(k)
+                    && k > 1
+                    && word(k - 1)
+                    && !starts_item(k - 1)
+                    && (is(k - 2, &Token::RParen) || (word(k - 2) && keyword(k - 2) != Some(Keyword::TABLESAMPLE)))
+                    && previous != Some(Keyword::REPEATABLE)
+                {
+                    names.extend(elements(k).1);
+                }
+                // `FROM (a JOIN b ON ...)`.
+                levels.push(Level { from: listed && starts_item(k), ..Level::default() });
+            }
+            Token::RParen | Token::RBracket => {
+                while levels.len() > 1 && levels.pop().is_some_and(|l| l.case) {}
+                set = set.filter(|d| *d <= levels.len());
+            }
+            Token::Comma => {
+                target = set == Some(depth);
+                levels[depth - 1].on = false;
+            }
+            Token::Word(_) => {
+                let current = keywords[k];
+                if std::mem::take(&mut target) {
+                    names.push(k);
+                }
+                let ends_element =
+                    |k: usize| toks.get(k).is_none_or(|t| matches!(t, Token::Comma | Token::RParen | Token::SemiColon) || word(k));
+                if level.from && !level.on {
+                    names.push(k);
+                } else if level.by && (previous == Some(Keyword::BY) || is(k - 1, &Token::Comma)) && ends_element(k + 1) {
+                    out[k] = Position::Sorted;
+                } else if k > 0 && (previous == Some(Keyword::AS) || ends_literal(toks[k - 1]))
+                    // `x::t`, `t 'x'`.
+                    || is(k.wrapping_sub(1), &Token::DoubleColon)
+                    || toks.get(k + 1).is_some_and(|t| ends_literal(t))
+                    // `f(a => 1)`.
+                    || matches!(toks.get(k + 1), Some(Token::RArrow | Token::Assignment))
+                {
+                    names.push(k);
+                }
+                levels[depth - 1].enter(current, previous);
+                match current {
+                    Keyword::CASE => levels.push(Level { case: true, ..Level::default() }),
+                    Keyword::END if level.case => drop(levels.pop()),
+                    Keyword::SET => (set, target) = (Some(depth), true),
+                    Keyword::FROM if k > 0 && keyword(k - 1) == Some(Keyword::DISTINCT) => {}
+                    Keyword::FROM | Keyword::WHERE | Keyword::RETURNING | Keyword::WHEN if set == Some(depth) => set = None,
+                    Keyword::INSERT => {
+                        // `INSERT INTO a.b AS c (...)`, or MERGE's `INSERT (...)`.
+                        let mut open = k + 1;
+                        if keyword(open) == Some(Keyword::INTO) {
+                            open += 2;
+                            while is(open, &Token::Period) {
+                                open += 2;
+                            }
+                            if keyword(open) == Some(Keyword::AS) {
+                                open += 2;
+                            }
+                        }
+                        if is(open, &Token::LParen) && !subquery(open) {
+                            names = elements(open).1;
+                        }
+                    }
+                    Keyword::CONFLICT if is(k + 1, &Token::LParen) => {
+                        for e in elements(k + 1).1 {
+                            if !is(e + 1, &Token::LParen) && !is(e + 1, &Token::Period) {
+                                out[e] = Position::Inferred;
+                            }
+                        }
+                    }
+                    Keyword::USING if is(k + 1, &Token::LParen) => {
+                        let (end, columns) = elements(k + 1);
+                        if (k + 2..end).all(|i| word(i) || is(i, &Token::Comma)) && !subquery(k + 1) {
+                            names = columns;
+                        }
+                    }
+                    // `AS t(a, b)`.
+                    Keyword::AS if word(k + 1) && is(k + 2, &Token::LParen) && !holds_statement(k + 2) => names = elements(k + 2).1,
+                    // `OVER w`, `OVER (w ORDER BY a)`.
+                    Keyword::OVER => names.push(if is(k + 1, &Token::LParen) { k + 2 } else { k + 1 }),
+                    // `WINDOW w AS (...), w2 AS (w ORDER BY a)`.
+                    _ if keyword(k + 1) == Some(Keyword::AS) && is(k + 2, &Token::LParen) && !holds_statement(k + 2) => {
+                        names.extend([k, k + 3]);
+                    }
+                    // `WITH q AS (...)`, `WITH q(a, b) AS (...)`.
+                    _ if keyword(k + 1) == Some(Keyword::AS) && with_query(k + 1) => names.push(k),
+                    _ if is(k + 1, &Token::LParen) => {
+                        let (end, columns) = elements(k + 1);
+                        if keyword(end + 1) == Some(Keyword::AS) && with_query(end + 1) {
+                            names = columns;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        names.into_iter().filter(|n| *n < toks.len()).for_each(|n| out[n] = Position::Name);
+    }
+    out
+}
+
+/// Whether `r.*` between `before` and `after` stands for the row's fields, one by one
+/// (`SELECT r.*`, `VALUES (r.*)`), rather than for the row (`f(r.*)`, `r.* IS NULL`).
+fn expands_to_fields(before: &[&Token], after: Option<&Token>) -> bool {
+    let keyword = |t: &Token| if let Token::Word(w) = t { Some(w.keyword) } else { None };
+    let listed = match before {
+        [.., call, Token::LParen] => !matches!(call, Token::Word(_)) || matches!(keyword(call), Some(Keyword::VALUES | Keyword::ROW)),
+        [.., last] => **last == Token::Comma || keyword(last) == Some(Keyword::SELECT),
+        [] => false,
+    };
+    listed
+        && match after {
+            None | Some(Token::Comma | Token::RParen | Token::SemiColon) => true,
+            Some(t) => matches!(keyword(t), Some(Keyword::FROM | Keyword::WHERE | Keyword::ON | Keyword::RETURNING)),
+        }
+}
+
+fn is_call(text: &str) -> bool {
+    text.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("call"))
+        && !text.trim_start()[4..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 fn tokens(text: &str) -> SqlResult<Vec<Token>> {
@@ -97,6 +572,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
     fn substitute(&self, text: &str) -> SqlResult<(String, Vec<Type>, Vec<Value>)> {
         let toks = tokens(text)?;
         let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
+        let positions = positions(&sig.iter().map(|&i| &toks[i]).collect::<Vec<_>>());
         let mut out = String::new();
         let mut types: Vec<Type> = Vec::new();
         let mut values: Vec<Value> = Vec::new();
@@ -125,6 +601,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             }
             let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
             let next = |o: usize| sig.get(k + o).map(|&j| &toks[j]);
+            let before = || sig[..k].iter().rev().take(2).rev().map(|&j| &toks[j]).collect::<Vec<_>>();
             match &toks[i] {
                 Token::Placeholder(p) if p.starts_with('$') => {
                     let n: usize = p[1..].parse().unwrap_or(0);
@@ -140,6 +617,26 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 Token::Word(w) if !prev_dot && next(1) != Some(&Token::LParen) => {
                     let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
                     match self.var(&name) {
+                        Some(_) if positions[k] == Position::Name => out.push_str(&token_sql(&toks[i])),
+                        Some(_) if positions[k] == Position::Inferred => {
+                            return Err(SqlError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{name}\" is ambiguous"))
+                                .with_detail("It could refer to either a PL/pgSQL variable or a table column."));
+                        }
+                        // `row.*`.
+                        Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) && next(2) == Some(&Token::Mul) => {
+                            if expands_to_fields(&before(), next(3)) {
+                                let mut list = Vec::new();
+                                for (pos, (field, ty)) in v.fields.iter().flatten().enumerate() {
+                                    let value = v.row_values().and_then(|vals| vals.get(pos).cloned()).unwrap_or(Value::Null);
+                                    list.push(param(format!("{name}.{field}"), ty.clone(), value, &mut types, &mut values));
+                                }
+                                out.push_str(&list.join(", "));
+                            } else {
+                                let (ty, value) = v.whole_row();
+                                out.push_str(&param(name, ty, value, &mut types, &mut values));
+                            }
+                            skip_until = sig[k + 2] + 1;
+                        }
                         // `row.field`.
                         Some(v) if v.fields.is_some() && next(1) == Some(&Token::Period) => {
                             let Some(Token::Word(f)) = next(2) else {
@@ -147,6 +644,13 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                                 continue;
                             };
                             let field = if f.quote_style.is_some() { f.value.clone() } else { f.value.to_lowercase() };
+                            if v.row_values().is_none() && v.row_type.is_none() {
+                                return Err(SqlError::new(
+                                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                    format!("record \"{}\" is not assigned yet", v.name),
+                                )
+                                .with_detail("The tuple structure of a not-yet-assigned record is indeterminate."));
+                            }
                             let fields = v.fields.clone().unwrap_or_default();
                             let Some(pos) = fields.iter().position(|(n, _)| *n == field) else {
                                 return Err(SqlError::new(
@@ -154,23 +658,19 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                                     format!("record \"{}\" has no field \"{field}\"", v.name),
                                 ));
                             };
-                            let value = match v.row_values() {
-                                Some(vals) => vals.get(pos).cloned().unwrap_or(Value::Null),
-                                None if v.name == "new" || v.name == "old" => Value::Null,
-                                None => {
-                                    return Err(SqlError::new(
-                                        code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                                        format!("record \"{}\" is not assigned yet", v.name),
-                                    )
-                                    .with_detail("The tuple structure of a not-yet-assigned record is indeterminate."));
-                                }
-                            };
+                            // A variable of a row type that holds no row has NULL fields.
+                            let value = v.row_values().and_then(|vals| vals.get(pos).cloned()).unwrap_or(Value::Null);
                             let s = param(format!("{name}.{field}"), fields[pos].1.clone(), value, &mut types, &mut values);
                             out.push_str(&s);
                             skip_until = sig[k + 2] + 1;
                         }
                         Some(v) if v.fields.is_none() => {
                             let s = param(name, v.ty.clone(), v.value.clone(), &mut types, &mut values);
+                            out.push_str(&s);
+                        }
+                        Some(v) if positions[k] != Position::Sorted && value_follows(&before()) => {
+                            let (ty, value) = v.whole_row();
+                            let s = param(name, ty, value, &mut types, &mut values);
                             out.push_str(&s);
                         }
                         _ => out.push_str(&token_sql(&toks[i])),
@@ -193,6 +693,38 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         let r = self.exec.statement(&stmt, &types, &values)?;
         self.row_count = row_count(&r);
         Ok(r)
+    }
+
+    /// CALL: the procedure's output arguments are assigned to the variables passed for them.
+    fn call(&mut self, text: &str) -> SqlResult<()> {
+        let ir::Statement::Call { name, args } = parse_one(text)? else { return self.run_sql(text).map(drop) };
+        let (sql, types, _) = self.substitute(text)?;
+        let ir::Statement::Call { args: passed, .. } = parse_one(&sql)? else { return self.run_sql(text).map(drop) };
+        let outputs = {
+            let catalog = self.exec.txn().catalog();
+            crate::functions::call_outputs(&name, &passed, &crate::bind::Binder::new(catalog, &types))?
+        };
+        let mut targets = Vec::with_capacity(outputs.len());
+        for o in &outputs {
+            let target = match args.get(o.position) {
+                Some(ir::Expr::Column(parts)) => Some(parts.join(".")),
+                Some(ir::Expr::Param(n)) => Some(format!("${n}")),
+                _ => None,
+            };
+            let root = target.as_ref().and_then(|t| self.var(t.split('.').next().unwrap_or(t)));
+            let Some(target) = target.filter(|_| root.is_some_and(|v| !v.constant)) else {
+                return Err(SqlError::syntax(format!(
+                    "procedure parameter \"{}\" is an output parameter but corresponding argument is not writable",
+                    o.name
+                )));
+            };
+            targets.push(target);
+        }
+        let r = self.run_sql(text)?;
+        for (t, v) in targets.iter().zip(r.rows.into_iter().next().unwrap_or_default()) {
+            self.assign(t, v)?;
+        }
+        Ok(())
     }
 
     /// Evaluates an expression: its value and type.
@@ -244,7 +776,15 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             None if v.fields.is_some() => {
                 // A whole row: a record value.
                 match value {
-                    Value::Record(_, vals) => v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vals),
+                    Value::Record(oid, vals) => {
+                        // A record takes the shape of the row; a variable of a row type keeps its own.
+                        if v.row_type.is_none()
+                            && let Some(ty) = usertype::lookup(oid)
+                        {
+                            v.fields = Some(ty.fields().iter().map(|f| (f.name.clone(), f.ty.clone())).collect());
+                        }
+                        v.value = Value::Record(pgmem_types::usertype::RECORD_OID, vals);
+                    }
                     Value::Null => v.value = Value::Null,
                     _ => return Err(SqlError::datatype_mismatch("cannot assign non-composite value to a record variable".to_owned())),
                 }
@@ -271,8 +811,9 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             && self.vars[i].fields.is_some()
         {
             let v = &mut self.vars[i];
-            if v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record {
+            if (v.fields.as_ref().is_some_and(Vec::is_empty) || v.ty == Type::Record) && v.fields.as_deref() != Some(cols) {
                 v.fields = Some(cols.to_vec());
+                v.row_type = None;
             }
             v.value = row.map_or(Value::Null, |r| Value::Record(pgmem_types::usertype::RECORD_OID, r));
             return Ok(());
@@ -300,7 +841,8 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         } else if let Some(table) = lower.strip_suffix("%rowtype") {
             let t = self.exec.txn().catalog().lookup_table(&ir_name(table))?;
             let fields = t.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
-            Var::row(&d.name, fields, None)
+            let row_type = Some(crate::catalog_views::rowtype_oid_of(t.oid));
+            Var { row_type, ..Var::row(&d.name, fields, None) }
         } else if let Some(src) = lower.strip_suffix("%type") {
             let (ty, typmod) = self.type_of_reference(src)?;
             Var { typmod, ..Var::scalar(&d.name, ty, Value::Null) }
@@ -618,6 +1160,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let r = self.run_sql(&format!("SELECT {q}"))?;
                 self.set_found(!r.rows.is_empty());
             }
+            Stmt::Sql { text, into: None } if is_call(text) => self.call(text)?,
             Stmt::Sql { text, into } => {
                 let r = self.run_sql(text)?;
                 match into {
@@ -866,4 +1409,65 @@ fn split_top_level(e: &str) -> Vec<String> {
     }
     out.push(cur);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every keyword that `keywords`, `positions` or `Level::enter` gives a meaning.
+    const KEYWORDS: &str = "all and as by case conflict cross delete distinct do else end except explain fetch for from \
+        group having insert intersect into is join key lateral limit materialized merge not of offset on only or order over \
+        partition recursive repeatable returning select set share table tablesample then union update using values when \
+        where window with";
+
+    /// Asserts that each `v` in `sql` can be a variable, and each `n` can't.
+    fn check(sql: &str) {
+        let all = tokens(sql).expect("the statement tokenizes");
+        let toks: Vec<&Token> = all.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+        for (tok, position) in toks.iter().zip(positions(&toks)) {
+            match tok.to_string().as_str() {
+                "v" => assert!(position != Position::Name, "a variable is taken for a name in: {sql}"),
+                "n" => assert!(position == Position::Name, "a name is taken for a variable in: {sql}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn columns_and_aliases_spelled_like_keywords_start_no_clause() {
+        for k in KEYWORDS.split_whitespace() {
+            for form in [
+                "SELECT w.@ > v",
+                "SELECT w.@, v",
+                "SELECT abs(w.@) + v, (w.@, v)",
+                "SELECT 1 AS @, v FROM s, n WHERE id = v",
+                "SELECT w.@, v FROM s, n JOIN n ON w.@ = v AND v = 1 WHERE w.@ = v",
+                "SELECT 1 FROM s AS @, n WHERE id = v",
+                "UPDATE s SET a = w.@, n = v FROM s2, n WHERE w.@ = v",
+                "WITH u AS (UPDATE s SET n = w.@ + v FROM s2, n WHERE w.@ = v RETURNING w.@, v) SELECT v FROM u, n",
+                "SELECT CASE WHEN w.@ = v THEN w.@ ELSE v END, v FROM s, n",
+            ] {
+                check(&form.replace('@', k));
+            }
+        }
+    }
+
+    #[test]
+    fn unreserved_words_are_columns_where_no_clause_starts() {
+        for k in ["by", "conflict", "delete", "insert", "key", "materialized", "of", "over", "set", "share", "update", "values"] {
+            for form in [
+                "SELECT @ = v, @, v FROM s, n WHERE @ = v AND (@, 1) = (v, 1)",
+                "UPDATE s SET @ = v, n = @ + v WHERE @ = v",
+                "INSERT INTO s (@, n) VALUES (v, v) ON CONFLICT (id) DO UPDATE SET @ = v, n = v WHERE @ = v",
+                "MERGE INTO s USING n ON @ = v WHEN MATCHED AND @ = v THEN UPDATE SET @ = v, n = v \
+                 WHEN NOT MATCHED THEN INSERT (@, n) VALUES (v, v)",
+                "UPDATE @ SET n = v",
+                "SELECT v FROM @, n WHERE id = v FOR UPDATE OF @, n",
+                "WITH @ AS (SELECT a, v), n AS (SELECT v) UPDATE s SET n = v FROM @, n WHERE id = v",
+            ] {
+                check(&form.replace('@', k));
+            }
+        }
+    }
 }

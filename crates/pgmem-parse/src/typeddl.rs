@@ -1,4 +1,4 @@
-//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`, `ALTER TYPE` and `CREATE TYPE ... AS RANGE`,
+//! `CREATE DOMAIN`, `ALTER DOMAIN`, `DROP DOMAIN`, `DROP TYPE`, `ALTER TYPE` and `CREATE TYPE ... AS RANGE`,
 //! parsed here because
 //! sqlparser covers them only partly (no `NOT NULL` domain constraints, no `ALTER DOMAIN`, no
 //! `ALTER TYPE ... ATTRIBUTE`). The statement structure follows Postgres' grammar (gram.y
@@ -41,8 +41,10 @@ pub(crate) enum TypeDdl {
         name: sq::ObjectName,
         action: DomainAction,
     },
-    DropDomain {
-        names: Vec<sq::ObjectName>,
+    /// `DROP {TYPE|DOMAIN}`: each name, and whether it is written as an array type.
+    Drop {
+        object_type: ObjectType,
+        names: Vec<(sq::ObjectName, bool)>,
         if_exists: bool,
         cascade: bool,
     },
@@ -262,7 +264,11 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<TypeDdl>, ParserError> 
     } else if is_word(p, 0, Keyword::DROP) && domain {
         p.next_token();
         p.next_token();
-        drop_domain(p)?
+        drop_types(p, ObjectType::Domain)?
+    } else if is_word(p, 0, Keyword::DROP) && is_word(p, 1, Keyword::TYPE) {
+        p.next_token();
+        p.next_token();
+        drop_types(p, ObjectType::Type)?
     } else if is_word(p, 0, Keyword::ALTER) && is_word(p, 1, Keyword::TYPE) {
         p.next_token();
         p.next_token();
@@ -421,11 +427,23 @@ fn alter_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
     Ok(TypeDdl::AlterDomain { name, action })
 }
 
-fn drop_domain(p: &mut Parser) -> Result<TypeDdl, ParserError> {
+fn drop_types(p: &mut Parser, object_type: ObjectType) -> Result<TypeDdl, ParserError> {
     let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
-    let names = p.parse_comma_separated(|p| p.parse_object_name(false))?;
+    let names = p.parse_comma_separated(|p| {
+        let name = p.parse_object_name(false)?;
+        // `[]`, `[3]`, `[][]` and `ARRAY` all name the one array type.
+        let mut array = p.parse_keyword(Keyword::ARRAY);
+        while p.consume_token(&Token::LBracket) {
+            if !p.consume_token(&Token::RBracket) {
+                p.parse_literal_uint()?;
+                p.expect_token(&Token::RBracket)?;
+            }
+            array = true;
+        }
+        Ok((name, array))
+    })?;
     let cascade = matches!(p.parse_one_of_keywords(&[Keyword::RESTRICT, Keyword::CASCADE]), Some(Keyword::CASCADE));
-    Ok(TypeDdl::DropDomain { names, if_exists, cascade })
+    Ok(TypeDdl::Drop { object_type, names, if_exists, cascade })
 }
 
 fn alter_type(p: &mut Parser) -> Result<TypeDdl, ParserError> {
@@ -565,9 +583,10 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
             };
             Statement::AlterDomain(Box::new(AlterDomain { name: object_name(&name)?, action }))
         }
-        TypeDdl::DropDomain { names, if_exists, cascade } => Statement::Drop(Box::new(Drop {
-            object_type: ObjectType::Domain,
-            names: names.iter().map(object_name).collect::<SqlResult<Vec<_>>>()?,
+        TypeDdl::Drop { object_type, names, if_exists, cascade } => Statement::Drop(Box::new(Drop {
+            object_type,
+            arrays: if names.iter().any(|(_, array)| *array) { names.iter().map(|(_, array)| *array).collect() } else { Vec::new() },
+            names: names.iter().map(|(name, _)| object_name(name)).collect::<SqlResult<Vec<_>>>()?,
             if_exists,
             cascade,
             concurrently: false,

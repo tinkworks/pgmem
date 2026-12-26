@@ -53,6 +53,19 @@ PGMEM_TEST_DSN="host=127.0.0.1 port=5432 user=postgres" cargo nextest run -p pgm
 
 After any change: `cargo c && cargo lint && cargo t`.
 
+Only the crates the change touches (`cargo binstall one-unit@0.2.0`, or
+`cargo install one-unit --version 0.2.0 --locked`):
+
+```bash
+one-unit affected origin/main --ignore CHANGELOG.md --ignore CONFORMANCE.md --ignore PROGRESS.md --ignore conformance
+```
+
+It lints those crates and the crates that use them, and runs the tests of the changed crates only, with
+`cargo test`; CI still runs everything. When `crates/pgmem` itself changed, its integration tests run too,
+and that is no faster than the whole workspace. Exit code 125 is "can't tell", never "passed": a
+changed file that no crate covers, such as this one, ends in it. The corpus and `clients/` aren't covered:
+also run `cargo run -p pgmem-conformance`.
+
 CI is `.github/workflows/ci.yml` (`ci` is the one check to require): `rust` runs fmt, clippy and the
 workspace tests; `policy` runs cargo-deny, repo-rules (`repo-rules.toml`), lock-rules, cargo-shear,
 actionlint, zizmor, shellcheck and typos; `pgx-examples`, `clients`, `postgres-fidelity`,
@@ -71,6 +84,13 @@ until you find the one that broke it, then fix forward:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
+```
+
+Or on your machine: `one-unit` finds the commit in the range, in a worktree of its own. The test's name is
+the one nextest prints (`pgmem::it transactions::some_test`):
+
+```bash
+one-unit test <crate>::<target> <test name> --range <last green sha>..<red sha>
 ```
 
 ## Releasing
@@ -97,10 +117,11 @@ under the released version. Merging a pull request never releases anything.
 - `crates/pgmem-storage` — committed state + per-transaction row overlays, snapshots, savepoints,
   sequences.
 - `crates/pgmem-exec` — binder (`bind/`), executor (`run.rs`, `agg.rs`, `window.rs`), DML/DDL,
-  builtins (`funcs/`), `Session` (transaction state machine, settings), virtual
+  builtins (`funcs/`), text search (`tsearch/`: parser, dictionaries, and the Snowball stemmers as
+  upstream sources with an interpreter), `Session` (transaction state machine, settings), virtual
   `pg_catalog`/`information_schema` relations (`catalog_views/`, builtin data recorded from
-  Postgres in `*.tsv`), and `deparse/` (ruleutils-compatible SQL for defaults, CHECKs, indexes,
-  views).
+  Postgres in `*.tsv`, some of it by `scripts/record-catalog.sh`), and `deparse/`
+  (ruleutils-compatible SQL for defaults, CHECKs, indexes, views).
 - `crates/pgmem-wire` — protocol v3 server (startup, simple and extended query).
 - `crates/pgmem` — public `Server` API, the `pgmem` binary, integration tests.
 - `crates/pgmem-conformance` — corpus runner (records from Postgres, ratchets pgmem's pass rate).

@@ -23,7 +23,7 @@ const PG_CLASS: &str = "oid:oid, relname:name, relnamespace:oid, reltype:oid=0, 
     relchecks:int2=0, relhasrules:bool=f, relhastriggers:bool=f, relhassubclass:bool=f, relrowsecurity:bool=f, \
     relforcerowsecurity:bool=f, relispopulated:bool=t, relreplident:\"char\"=n, relispartition:bool=f, relrewrite:oid=0, \
     relfrozenxid:xid=0, relminmxid:xid=0, relacl:aclitem[], reloptions:text[], relpartbound:pg_node_tree";
-const PG_ATTRIBUTE: &str = "attrelid:oid, attname:name, atttypid:oid, attlen:int2, attnum:int2, atttypmod:int4=-1, attndims:int2=0, \
+pub(super) const PG_ATTRIBUTE: &str = "attrelid:oid, attname:name, atttypid:oid, attlen:int2, attnum:int2, atttypmod:int4=-1, attndims:int2=0, \
     attbyval:bool, attalign:\"char\", attstorage:\"char\", attcompression:\"char\"=~, attnotnull:bool=f, atthasdef:bool=f, \
     atthasmissing:bool=f, attidentity:\"char\"=~, attgenerated:\"char\"=~, attisdropped:bool=f, attislocal:bool=t, \
     attinhcount:int2=0, attcollation:oid=0, attstattarget:int2, attacl:aclitem[], attoptions:text[], attfdwoptions:text[], \
@@ -85,6 +85,7 @@ pub(super) const PG_PROC: &str = "oid:oid, proname:name, pronamespace:oid, proow
 const PG_ENUM: &str = "oid:oid, enumtypid:oid, enumsortorder:float4, enumlabel:name";
 pub(super) const PG_DEPEND: &str =
     "classid:oid, objid:oid, objsubid:int4, refclassid:oid, refobjid:oid, refobjsubid:int4, deptype:\"char\"";
+const PG_PARAMETER_ACL: &str = "oid:oid, parname:text, paracl:aclitem[]";
 const PG_DB_ROLE_SETTING: &str = "setdatabase:oid, setrole:oid, setconfig:text[]";
 const PG_DEFAULT_ACL: &str = "oid:oid, defaclrole:oid, defaclnamespace:oid, defaclobjtype:\"char\", defaclacl:aclitem[]";
 const PG_PARTITIONED_TABLE: &str = "partrelid:oid, partstrat:\"char\", partnatts:int2, partdefid:oid, partattrs:int2vector, \
@@ -93,6 +94,7 @@ const PG_STATISTIC_EXT: &str = "oid:oid, stxrelid:oid, stxname:name, stxnamespac
     stxstattarget:int2, stxkind:\"char\"[], stxexprs:pg_node_tree";
 const PG_CAST: &str = "oid:oid, castsource:oid, casttarget:oid, castfunc:oid, castcontext:\"char\", castmethod:\"char\"";
 const PG_CAST_DATA: &str = include_str!("pg_cast.tsv");
+const PG_EVENT_TRIGGER: &str = "oid:oid, evtname:name, evtevent:name, evtowner:oid, evtfoid:oid, evtenabled:\"char\", evttags:text[]";
 const PG_PUBLICATION: &str = "oid:oid, pubname:name, pubowner:oid, puballtables:bool, pubinsert:bool, pubupdate:bool, pubdelete:bool, \
     pubtruncate:bool, pubviaroot:bool, pubgencols:\"char\"";
 const PG_PUBLICATION_NAMESPACE: &str = "oid:oid, pnpubid:oid, pnnspid:oid";
@@ -135,7 +137,7 @@ macro_rules! live {
 pub static DEFS: &[Def] = &[
     def!("pg_namespace", 2615, 'r', PG_NAMESPACE, pg_namespace),
     def!("pg_class", 1259, 'r', PG_CLASS, pg_class, keyed: pg_class_keyed),
-    def!("pg_attribute", 1249, 'r', PG_ATTRIBUTE, pg_attribute),
+    def!("pg_attribute", 1249, 'r', PG_ATTRIBUTE, pg_attribute, keyed: pg_attribute_keyed),
     def!("pg_type", 1247, 'r', PG_TYPE, pg_type),
     def!("pg_index", 2610, 'r', PG_INDEX, pg_index),
     def!("pg_constraint", 2606, 'r', PG_CONSTRAINT, pg_constraint),
@@ -148,16 +150,19 @@ pub static DEFS: &[Def] = &[
     def!("pg_tablespace", 1213, 'r', PG_TABLESPACE, pg_tablespace),
     def!("pg_language", 2612, 'r', PG_LANGUAGE, pg_language),
     def!("pg_extension", 3079, 'r', PG_EXTENSION, pg_extension),
-    def!("pg_proc", 1255, 'r', PG_PROC, super::routines::pg_proc),
+    def!("pg_proc", 1255, 'r', PG_PROC, super::routines::pg_proc, keyed: super::routines::pg_proc_keyed),
     def!("pg_enum", 3501, 'r', PG_ENUM, pg_enum),
     def!("pg_depend", 2608, 'r', PG_DEPEND, super::depend::pg_depend),
     def!("pg_rewrite", 2618, 'r', super::depend::PG_REWRITE, super::depend::pg_rewrite),
     def!("pg_inherits", 2611, 'r', PG_INHERITS, pg_inherits),
     def!("pg_default_acl", 826, 'r', PG_DEFAULT_ACL, pg_default_acl),
     live!("pg_db_role_setting", 2964, 'r', PG_DB_ROLE_SETTING, pg_db_role_setting),
+    def!("pg_parameter_acl", 6243, 'r', PG_PARAMETER_ACL, pg_parameter_acl),
     def!("pg_policy", 3256, 'r', super::policies::PG_POLICY, super::policies::pg_policy),
     def!("pg_statistic_ext", 3381, 'r', PG_STATISTIC_EXT, pg_statistic_ext),
     def!("pg_cast", 2605, 'r', PG_CAST, pg_cast),
+    def!("pg_aggregate", 2600, 'r', super::aggregates::PG_AGGREGATE, super::aggregates::pg_aggregate),
+    def!("pg_event_trigger", 3466, 'r', PG_EVENT_TRIGGER, pg_event_trigger),
     def!("pg_publication", 6104, 'r', PG_PUBLICATION, empty),
     def!("pg_publication_namespace", 6237, 'r', PG_PUBLICATION_NAMESPACE, empty),
     def!("pg_publication_rel", 6106, 'r', PG_PUBLICATION_REL, empty),
@@ -165,21 +170,22 @@ pub static DEFS: &[Def] = &[
     def!("pg_trigger", 2620, 'r', PG_TRIGGER, super::routines::pg_trigger),
     def!("pg_range", 3541, 'r', PG_RANGE, pg_range),
     def!("pg_sequence", 2224, 'r', PG_SEQUENCE, pg_sequence),
-    def!("pg_roles", 12_001, 'v', PG_ROLES, pg_roles),
-    def!("pg_user", 12_002, 'v', PG_USER, pg_user),
-    def!("pg_tables", 12_003, 'v', PG_TABLES, pg_tables),
-    def!("pg_views", 12_004, 'v', PG_VIEWS, pg_views),
-    def!("pg_matviews", 12_005, 'v', PG_MATVIEWS, pg_matviews),
-    def!("pg_indexes", 12_006, 'v', PG_INDEXES, pg_indexes),
-    live!("pg_sequences", 12_007, 'v', PG_SEQUENCES, pg_sequences),
-    live!("pg_settings", 12_008, 'v', PG_SETTINGS, pg_settings),
-    def!("pg_available_extensions", 12_009, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
-    def!("pg_available_extension_versions", 12_015, 'v', PG_AVAILABLE_EXTENSION_VERSIONS, pg_available_extension_versions),
-    live!("pg_prepared_statements", 12_010, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
-    live!("pg_cursors", 12_011, 'v', PG_CURSORS, pg_cursors),
-    live!("pg_locks", 12_012, 'v', PG_LOCKS, pg_locks),
-    live!("pg_stat_activity", 12_013, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
-    def!("pg_policies", 12_014, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
+    def!("pg_roles", 12_000, 'v', PG_ROLES, pg_roles),
+    def!("pg_user", 12_014, 'v', PG_USER, pg_user),
+    def!("pg_tables", 12_033, 'v', PG_TABLES, pg_tables),
+    def!("pg_views", 12_028, 'v', PG_VIEWS, pg_views),
+    def!("pg_matviews", 12_038, 'v', PG_MATVIEWS, pg_matviews),
+    def!("pg_indexes", 12_043, 'v', PG_INDEXES, pg_indexes),
+    live!("pg_sequences", 12_048, 'v', PG_SEQUENCES, pg_sequences),
+    live!("pg_settings", 12_104, 'v', PG_SETTINGS, pg_settings),
+    def!("pg_available_extensions", 12_081, 'v', PG_AVAILABLE_EXTENSIONS, pg_available_extensions),
+    def!("pg_available_extension_versions", 12_085, 'v', PG_AVAILABLE_EXTENSION_VERSIONS, pg_available_extension_versions),
+    live!("pg_prepared_statements", 12_095, 'v', PG_PREPARED_STATEMENTS, pg_prepared_statements),
+    live!("pg_cursors", 12_077, 'v', PG_CURSORS, pg_cursors),
+    live!("pg_locks", 12_073, 'v', PG_LOCKS, pg_locks),
+    live!("pg_stat_activity", 12_226, 'v', PG_STAT_ACTIVITY, pg_stat_activity),
+    def!("pg_rules", 12_023, 'v', super::depend::PG_RULES, super::depend::pg_rules),
+    def!("pg_policies", 12_018, 'v', super::policies::PG_POLICIES, super::policies::pg_policies),
 ];
 
 fn pg_inherits(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
@@ -218,7 +224,7 @@ pub(crate) fn index_opclasses(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::
 pub(crate) fn index_collations(t: &pgmem_catalog::TableDef, idx: &pgmem_catalog::IndexDef) -> Vec<Oid> {
     let column = |attnum: &usize| {
         let col = attnum.checked_sub(1).and_then(|c| t.columns.get(c));
-        col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation.as_deref()))
+        col.map_or(0, |col| crate::bind::ddl::column_collation_oid(&col.ty, col.collation))
     };
     idx.key_attnums(t).iter().enumerate().map(|(k, a)| idx.key_options.get(k).map_or_else(|| column(a), |o| o.collation)).collect()
 }
@@ -258,11 +264,8 @@ fn pg_partitioned_table(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 .iter()
                 .map(|ty| Value::Oid(default_opclass(method, ty)))
                 .collect();
-            let collations: Vec<Value> = crate::partition::key_types(&binder, t, key)
-                .unwrap_or_default()
-                .iter()
-                .map(|ty| Value::Oid(if ty.base().is_string() { model::DEFAULT_COLLATION_OID } else { 0 }))
-                .collect();
+            let collations: Vec<Value> =
+                key.parts.iter().map(|p| oid(crate::partition::part_collation(&binder, t, p).unwrap_or_default())).collect();
             rows.push(s.row(vec![
                 ("partrelid", oid(t.oid)),
                 ("partstrat", ch(key.strategy.code())),
@@ -302,6 +305,29 @@ fn pg_db_role_setting(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ]))
             })
             .collect()
+    }))
+}
+
+/// The parameters `GRANT ... ON PARAMETER` gave privileges on.
+fn pg_parameter_acl(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    let mut names: Vec<&str> = Vec::new();
+    for g in m.catalog.grants() {
+        if let GrantObject::Parameter(p) = &g.object
+            && !names.contains(&p.as_str())
+        {
+            names.push(p);
+        }
+    }
+    Ok(rows_of(PG_PARAMETER_ACL, |s| {
+        let row = |(i, p): (usize, &&str)| {
+            s.row(vec![
+                ("oid", oid(u32::try_from(75_000 + i).unwrap_or(75_000))),
+                ("parname", txt(*p)),
+                ("paracl", crate::roles::acl_value(m.catalog, ctx.env, &GrantObject::Parameter((*p).to_owned()))),
+            ])
+        };
+        names.iter().enumerate().map(row).collect()
     }))
 }
 
@@ -350,7 +376,8 @@ fn empty(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(Vec::new())
 }
 
-/// Builtin type facts recorded from Postgres 18 (`pg_type.tsv`).
+/// Builtin type facts recorded from Postgres 18 (`pg_type.tsv`, by `scripts/record-catalog.sh`):
+/// `pg_catalog`'s types and the domains of `information_schema`, without the row types.
 pub struct BuiltinType<'a> {
     pub fields: Vec<&'a str>,
 }
@@ -404,8 +431,9 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
         }
         Type::Array(e) if builtin_type(e.oid()).is_none() => {
             let align = if type_storage(e).2 == 'd' { 'd' } else { 'i' };
-            return (-1, false, align, 'x', 0);
+            return (-1, false, align, 'x', type_storage(e).4);
         }
+        Type::CiText => return (-1, false, 'i', 'x', DEFAULT_COLLATION_OID),
         _ => {}
     }
     match builtin_type(t.oid()) {
@@ -414,7 +442,7 @@ pub fn type_storage(t: &Type) -> (i16, bool, char, char, u32) {
     }
 }
 
-fn regproc(name: &str) -> Value {
+pub(super) fn regproc(name: &str) -> Value {
     Value::Reg(RegKind::Proc, super::builtin_proc_oid(name).unwrap_or(0), name.to_owned())
 }
 
@@ -526,7 +554,7 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                     ("relispartition", boolean(bound.is_some())),
                     ("relpartbound", bound.map_or(Value::Null, txt)),
                     ("relhasindex", boolean(!t.indexes.is_empty())),
-                    ("relhasrules", boolean(t.matview.is_some())),
+                    ("relhasrules", boolean(t.matview.is_some() || m.catalog.rules().any(|r| r.table == t.oid))),
                     ("relispopulated", boolean(t.matview.as_ref().is_none_or(|mv| mv.populated))),
                     ("relchecks", int2(checks)),
                     ("relhassubclass", boolean(m.catalog.had_inherit_children(t.oid))),
@@ -615,7 +643,10 @@ fn class_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     for d in super::defs().filter(|d| want(d.oid)) {
         let ns = if d.schema == "pg_catalog" { PG_CATALOG_NAMESPACE_OID } else { INFORMATION_SCHEMA_NAMESPACE_OID };
         let natts = Spec::parse(d.spec).columns().len();
-        let extra = if d.kind == 'r' { vec![("relam", oid(2)), ("relfilenode", oid(d.oid))] } else { vec![] };
+        let mut extra = vec![("reltype", oid(super::rowtypes::row_type_of(d)))];
+        if d.kind == 'r' {
+            extra.extend([("relam", oid(2)), ("relfilenode", oid(d.oid))]);
+        }
         rows.push(class_row(&s, d.oid, d.name, ns, d.kind, natts, extra));
     }
     // Owners other than the session user.
@@ -650,11 +681,11 @@ fn fk_tables(m: &Model) -> std::collections::HashSet<u32> {
 }
 
 fn att_row(s: &Spec, relid: u32, a: &Att) -> Row {
-    att_row_collated(s, relid, a, a.column.and_then(|c| c.collation.as_deref()))
+    att_row_collated(s, relid, a, a.column.and_then(|c| c.collation))
 }
 
 /// [`att_row`] with the attribute's own `COLLATE` (None: its type's collation).
-fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) -> Row {
+fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<u32>) -> Row {
     let (len, byval, align, storage, _) = type_storage(&a.ty);
     let column = a.column;
     let collation = crate::bind::ddl::column_collation_oid(&a.ty, own_collation);
@@ -665,7 +696,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) 
         ("attlen", Value::Int2(len)),
         ("attnum", int2(a.attnum)),
         ("atttypmod", Value::Int4(a.typmod)),
-        ("attndims", int2(usize::from(matches!(a.ty, Type::Array(_))))),
+        ("attndims", Value::Int2(a.ndims)),
         ("attbyval", boolean(byval)),
         ("attalign", ch(align)),
         ("attstorage", ch(column.and_then(|c| c.storage).unwrap_or(storage))),
@@ -685,7 +716,7 @@ fn att_row_collated(s: &Spec, relid: u32, a: &Att, own_collation: Option<&str>) 
 }
 
 /// The system columns every table has (`ctid`, `xmin`, ...), with Postgres' attributes.
-fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
+pub(super) fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
     [("tableoid", -6, 26, 4, true, 'i'), ("cmax", -5, 29, 4, true, 'i'), ("xmax", -4, 28, 4, true, 'i')]
         .into_iter()
         .chain([("cmin", -3, 29, 4, true, 'i'), ("xmin", -2, 28, 4, true, 'i'), ("ctid", -1, 27, 6, false, 's')])
@@ -706,9 +737,20 @@ fn system_att_rows(s: &Spec, relid: u32) -> Vec<Row> {
 }
 
 fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    Ok(attribute_rows(ctx, |_| true))
+}
+
+/// The columns of the relations `oids`: a schema tool reads them one relation at a time, and the
+/// system relations alone have thousands.
+fn pg_attribute_keyed(ctx: &EvalCtx, oids: &[u32]) -> SqlResult<Vec<Row>> {
+    Ok(attribute_rows(ctx, |o| oids.contains(&o)))
+}
+
+/// The rows of `pg_attribute` whose relation `want` accepts, in the order of the whole relation.
+fn attribute_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_ATTRIBUTE);
-    let mut rows = Vec::new();
+    let mut rows = super::builtin::attribute_rows(&want);
     // Column privileges (`attacl`) of table and view columns.
     let attacl = s.columns().iter().position(|(n, _)| n == "attacl");
     let with_acl = |relid: u32, a: &Att| {
@@ -723,7 +765,7 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let stattarget = s.columns().iter().position(|(n, _)| n == "attstattarget");
     let local = s.columns().iter().position(|(n, _)| n == "attislocal");
     let inhcount = s.columns().iter().position(|(n, _)| n == "attinhcount");
-    for t in m.tables() {
+    for t in m.tables().into_iter().filter(|t| want(t.oid)) {
         rows.extend(system_att_rows(&s, t.oid));
         rows.extend(Model::table_atts(t).iter().map(|a| {
             let mut row = with_acl(t.oid, a);
@@ -735,29 +777,32 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             row
         }));
     }
-    for v in m.views() {
+    for v in m.views().into_iter().filter(|v| want(v.oid)) {
         rows.extend(m.view_atts(v).iter().map(|a| with_acl(v.oid, a)));
     }
-    for seq in m.sequences() {
+    for seq in m.sequences().into_iter().filter(|seq| want(seq.oid)) {
         rows.extend(Model::sequence_atts(seq).iter().map(|a| att_row(&s, seq.oid, a)));
     }
     for t in m.catalog.types() {
-        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind {
+        if let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+            && want(*relid)
+        {
             for (i, f) in fields.iter().enumerate() {
                 let a = Att {
                     attnum: i + 1,
                     name: f.name.clone(),
                     ty: f.ty.clone(),
                     typmod: f.typmod,
+                    ndims: f.ndims,
                     not_null: false,
                     dropped: false,
                     column: None,
                 };
-                rows.push(att_row_collated(&s, *relid, &a, f.collation.as_deref()));
+                rows.push(att_row_collated(&s, *relid, &a, f.collation));
             }
         }
     }
-    for (t, idx) in m.indexes() {
+    for (t, idx) in m.indexes().into_iter().filter(|(_, idx)| want(idx.oid)) {
         rows.extend(Model::index_atts(t, idx).iter().map(|a| {
             let mut row = att_row(&s, idx.oid, a);
             if let (Some(i), Some(Some(target))) = (stattarget, idx.stattargets.get(a.attnum - 1)) {
@@ -766,12 +811,13 @@ fn pg_attribute(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             row
         }));
     }
-    Ok(rows)
+    rows
 }
 
 fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(PG_TYPE);
+    let default = |b: &BuiltinType| if b.field(24).is_empty() { Value::Null } else { txt(b.field(24)) };
     let mut rows: Vec<Row> = builtin_types()
         .iter()
         .map(|b| {
@@ -785,7 +831,12 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("typtype", ch(b.field(4).chars().next().unwrap_or('b'))),
                 ("typcategory", ch(b.field(5).chars().next().unwrap_or('U'))),
                 ("typispreferred", boolean(b.field(6) == "t")),
-                ("typdelim", ch(',')),
+                ("typdelim", ch(b.field(20).chars().next().unwrap_or(','))),
+                ("typnamespace", oid(super::builtin::namespace(b.field(21)))),
+                ("typbasetype", o(22)),
+                ("typtypmod", Value::Int4(b.field(23).parse().unwrap_or(-1))),
+                ("typdefaultbin", default(b)),
+                ("typdefault", default(b)),
                 ("typelem", o(7)),
                 ("typarray", o(8)),
                 ("typinput", regproc(&f(9))),
@@ -803,15 +854,19 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         })
         .collect();
     // Every table and view has a composite row type of the same name.
-    let rels: Vec<(u32, &str, &str)> = m
+    let user = m
         .tables()
         .into_iter()
         .map(|t| (t.oid, t.name.as_str(), t.schema.as_str()))
         .chain(m.views().into_iter().map(|v| (v.oid, v.name.as_str(), v.schema.as_str())))
-        .collect();
-    for (relid, relname, schema) in rels {
+        .map(|(o, name, schema)| (o, name, schema, rowtype_oid(o), super::model::rowtype_array_oid(o), m.catalog.array_type_name(o, name)));
+    let system = super::system_row_types().iter().map(|t| {
+        let relid = if let pgmem_types::usertype::UserKind::Composite { relid, .. } = &t.kind { *relid } else { 0 };
+        (relid, t.name.as_str(), t.schema.as_str(), t.oid, t.array_oid, pgmem_catalog::default_array_name(&t.name))
+    });
+    for (relid, relname, schema, row_type, array_type, array_name) in system.chain(user) {
         rows.push(s.row(vec![
-            ("oid", oid(rowtype_oid(relid))),
+            ("oid", oid(row_type)),
             ("typname", name(relname)),
             ("typnamespace", oid(m.namespace(schema))),
             ("typlen", Value::Int2(-1)),
@@ -820,7 +875,7 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ("typcategory", ch('C')),
             ("typdelim", ch(',')),
             ("typrelid", oid(relid)),
-            ("typarray", oid(super::model::rowtype_array_oid(relid))),
+            ("typarray", oid(array_type)),
             ("typinput", regproc("record_in")),
             ("typoutput", regproc("record_out")),
             ("typreceive", regproc("record_recv")),
@@ -834,14 +889,14 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         ]));
         // ... and its array type.
         rows.push(s.row(vec![
-            ("oid", oid(super::model::rowtype_array_oid(relid))),
-            ("typname", name(&m.catalog.array_type_name(relid, relname))),
+            ("oid", oid(array_type)),
+            ("typname", name(&array_name)),
             ("typnamespace", oid(m.namespace(schema))),
             ("typlen", Value::Int2(-1)),
             ("typbyval", boolean(false)),
             ("typcategory", ch('A')),
             ("typdelim", ch(',')),
-            ("typelem", oid(rowtype_oid(relid))),
+            ("typelem", oid(row_type)),
             ("typinput", regproc("array_in")),
             ("typoutput", regproc("array_out")),
             ("typreceive", regproc("array_recv")),
@@ -857,7 +912,6 @@ fn pg_type(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     for t in m.catalog.types() {
         rows.extend(user_type_rows(&s, ctx, m.catalog, t));
     }
-    rows.extend(range_type_rows(&s));
     rows.extend(extension_type_rows(&s, &m));
     set_type_owners(ctx, &m, &s, &mut rows);
     Ok(rows)
@@ -918,21 +972,6 @@ fn varlena_type_row(
         ("typalign", ch(align)),
         ("typstorage", ch('x')),
     ])
-}
-
-/// The builtin range and multirange types and their arrays.
-fn range_type_rows(s: &Spec) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (sub, r, m, ra, ma, rname, mname) in pgmem_types::range::RANGES {
-        // A range is aligned like its subtype, at least int ('i').
-        let align = if matches!(sub, Type::Int8 | Type::Timestamp | Type::Timestamptz) { 'd' } else { 'i' };
-        let ns = PG_CATALOG_NAMESPACE_OID;
-        rows.push(varlena_type_row(s, *r, rname, ns, 'r', 'R', 0, *ra, "range", align));
-        rows.push(varlena_type_row(s, *m, mname, ns, 'm', 'R', 0, *ma, "multirange", align));
-        rows.push(varlena_type_row(s, *ra, &format!("_{rname}"), ns, 'b', 'A', *r, 0, "array", align));
-        rows.push(varlena_type_row(s, *ma, &format!("_{mname}"), ns, 'b', 'A', *m, 0, "array", align));
-    }
-    rows
 }
 
 /// citext / hstore, once their extension is installed (in its schema).
@@ -1418,26 +1457,78 @@ fn pg_am(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     }))
 }
 
-fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
-    let rows = [
-        (DEFAULT_COLLATION_OID, "default", 'd', -1, None, None, None),
-        (811, "pg_c_utf8", 'b', 6, None, None, Some("C.UTF-8")),
-        (C_COLLATION_OID, "C", 'c', -1, Some("C"), Some("C"), None),
-        (951, "POSIX", 'c', -1, Some("POSIX"), Some("POSIX"), None),
-        (962, "ucs_basic", 'b', 6, None, None, Some("C")),
+fn pg_collation(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    let builtin = [
+        (DEFAULT_COLLATION_OID, "default", 'd', -1, None, None),
+        (811, "pg_c_utf8", 'b', 6, None, Some("C.UTF-8")),
+        (C_COLLATION_OID, "C", 'c', -1, Some("C"), None),
+        (951, "POSIX", 'c', -1, Some("POSIX"), None),
+        (962, "ucs_basic", 'b', 6, None, Some("C")),
+        (963, "unicode", 'i', -1, None, Some("und")),
+        (6411, "pg_unicode_fast", 'b', 6, None, Some("PG_UNICODE_FAST")),
     ];
-    Ok(rows_of(PG_COLLATION, |s| {
-        rows.into_iter()
-            .map(|(o, n, p, enc, collate, ctype, locale)| {
-                let opt = |v: Option<&str>| v.map_or(Value::Null, txt);
+    let opt = |v: Option<&str>| v.map_or(Value::Null, txt);
+    let mut rows = Vec::new();
+    let s = Spec::parse(PG_COLLATION);
+    for (o, n, provider, encoding, libc, locale) in builtin {
+        rows.push(s.row(vec![
+            ("oid", oid(o)),
+            ("collname", name(n)),
+            ("collprovider", ch(provider)),
+            ("collencoding", Value::Int4(encoding)),
+            ("collcollate", opt(libc)),
+            ("collctype", opt(libc)),
+            ("colllocale", opt(locale)),
+            ("collversion", opt(crate::collation::actual_version_by_oid(m.catalog, o)?.as_deref())),
+        ]));
+    }
+    rows.extend(crate::collation::imported::all().iter().map(|c| {
+        s.row(vec![
+            ("oid", oid(c.oid)),
+            ("collname", name(c.name)),
+            ("collprovider", ch(if c.libc.is_some() { 'c' } else { 'i' })),
+            ("collencoding", Value::Int4(if c.libc.is_some() { 6 } else { -1 })),
+            ("collcollate", opt(c.libc)),
+            ("collctype", opt(c.libc)),
+            ("colllocale", opt(c.icu())),
+            ("collversion", opt(c.version)),
+        ])
+    }));
+    rows.extend(m.catalog.collations().map(|c| {
+        s.row(vec![
+            ("oid", oid(c.oid)),
+            ("collname", name(&c.name)),
+            ("collnamespace", oid(m.namespace(&c.schema))),
+            ("collowner", oid(super::routines::owner_oid(ctx, m.catalog, c.oid))),
+            ("collprovider", ch(c.provider)),
+            ("collisdeterministic", boolean(c.deterministic)),
+            ("collencoding", Value::Int4(c.encoding)),
+            ("collcollate", opt(c.collate.as_deref())),
+            ("collctype", opt(c.ctype.as_deref())),
+            ("colllocale", opt(c.locale.as_deref())),
+            ("collicurules", opt(c.rules.as_deref())),
+            ("collversion", opt(c.version.as_deref())),
+        ])
+    }));
+    Ok(rows)
+}
+
+fn pg_event_trigger(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let m = snapshot(ctx);
+    Ok(rows_of(PG_EVENT_TRIGGER, |s| {
+        m.catalog
+            .event_triggers()
+            .map(|t| {
+                let tags = if t.tags.is_empty() { Value::Null } else { Value::Array(t.tags.iter().cloned().map(Value::Text).collect()) };
                 s.row(vec![
-                    ("oid", oid(o)),
-                    ("collname", name(n)),
-                    ("collprovider", ch(p)),
-                    ("collencoding", Value::Int4(enc)),
-                    ("collcollate", opt(collate)),
-                    ("collctype", opt(ctype)),
-                    ("colllocale", opt(locale)),
+                    ("oid", oid(t.oid)),
+                    ("evtname", name(&t.name)),
+                    ("evtevent", name(&t.event)),
+                    ("evtowner", oid(super::routines::owner_oid(ctx, m.catalog, t.oid))),
+                    ("evtfoid", oid(t.function)),
+                    ("evtenabled", ch(t.enabled)),
+                    ("evttags", tags),
                 ])
             })
             .collect()
@@ -1446,12 +1537,16 @@ fn pg_collation(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_database(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let dbs = ctx.txn.database().database_names();
+    let catalog = ctx.txn.catalog();
+    let owner =
+        |db: &str| catalog.database_owner(db).and_then(|o| crate::reg::role_oid(catalog, &ctx.env.user, o)).unwrap_or(SUPERUSER_OID);
     Ok(rows_of(PG_DATABASE, |s| {
         dbs.into_iter()
             .map(|(o, n, template)| {
                 s.row(vec![
                     ("oid", oid(o)),
                     ("datname", name(&n)),
+                    ("datdba", oid(owner(&n))),
                     ("datistemplate", boolean(template)),
                     ("datallowconn", boolean(o != 4)),
                     ("datcollate", txt("C.UTF-8")),
@@ -1572,12 +1667,17 @@ fn pg_tablespace(_: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 fn pg_language(_: &EvalCtx) -> SqlResult<Vec<Row>> {
     Ok(rows_of(PG_LANGUAGE, |s| {
-        [(12, "internal", false, false), (13, "c", false, false), (14, "sql", false, true), (13_562, "plpgsql", true, true)]
-            .into_iter()
-            .map(|(o, n, pl, trusted)| {
-                s.row(vec![("oid", oid(o)), ("lanname", name(n)), ("lanispl", boolean(pl)), ("lanpltrusted", boolean(trusted))])
-            })
-            .collect()
+        [
+            (12, "internal", false, false),
+            (13, "c", false, false),
+            (14, "sql", false, true),
+            (super::depend::PLPGSQL_LANGUAGE_OID, "plpgsql", true, true),
+        ]
+        .into_iter()
+        .map(|(o, n, pl, trusted)| {
+            s.row(vec![("oid", oid(o)), ("lanname", name(n)), ("lanispl", boolean(pl)), ("lanpltrusted", boolean(trusted))])
+        })
+        .collect()
     }))
 }
 

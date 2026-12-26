@@ -703,3 +703,75 @@ fn a_drop_from_another_search_path_finds_the_callers_of_the_right_function() {
         c.batch_execute("SET search_path = a; INSERT INTO t (k) VALUES (1)").expect(member);
     }
 }
+
+/// A stored call means the function it was created with, also when the schema of its table has
+/// another one of the same signature.
+#[test]
+fn a_drop_finds_the_callers_of_a_function_the_tables_schema_hides() {
+    let functions = "CREATE SCHEMA app; CREATE FUNCTION public.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+         CREATE FUNCTION app.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';";
+
+    let (_db, mut c) = setup();
+    c.batch_execute(&format!("{functions} CREATE TABLE app.t (k int, d int DEFAULT g(1))")).expect("setup");
+    expect_code(c.batch_execute("DROP FUNCTION g(int)"), "2BP01");
+    c.batch_execute("INSERT INTO app.t (k) VALUES (1); DROP FUNCTION app.g(int); INSERT INTO app.t (k) VALUES (2)")
+        .expect("app.g has no callers");
+    c.batch_execute("DROP FUNCTION g(int) CASCADE; INSERT INTO app.t (k) VALUES (3)").expect("the default goes with public.g");
+    assert_eq!(rows(&mut c, "SELECT k, d FROM app.t WHERE d IS NOT NULL ORDER BY k"), [["1", "1"], ["2", "1"]]);
+
+    for (member, left) in [("public", "0"), ("app", "1")] {
+        for path in ["public", "app", "app, public"] {
+            let (_db, mut c) = setup();
+            c.batch_execute(&format!(
+                "{functions} CREATE EXTENSION hstore;
+                 CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+                 CREATE DOMAIN app.dd AS int DEFAULT g(1); CREATE DOMAIN app.dc AS int CHECK (g(VALUE) > 0);
+                 CREATE TABLE app.t (k int CONSTRAINT t_check CHECK (g(k) > 0), d int DEFAULT g(1), e int GENERATED ALWAYS AS (g(k)) STORED,
+                                     CONSTRAINT t_ex EXCLUDE USING btree (g(k) WITH =));
+                 CREATE INDEX t_expr ON app.t (g(k)); CREATE STATISTICS app.st ON g(k), (k + 1) FROM app.t;
+                 CREATE TRIGGER tr BEFORE INSERT ON app.t FOR EACH ROW WHEN (g(NEW.k) > 0) EXECUTE FUNCTION app.tf();
+                 CREATE TABLE app.p (k int) PARTITION BY LIST (g(k)); CREATE TABLE app.p1 PARTITION OF app.p DEFAULT;
+                 CREATE TABLE app.log (k int); CREATE RULE r AS ON UPDATE TO app.t WHERE g(NEW.k) > 5 DO ALSO DELETE FROM app.log;
+                 ALTER EXTENSION hstore ADD FUNCTION {member}.g(int); SET search_path = {path};
+                 DROP EXTENSION hstore CASCADE; SET search_path = public"
+            ))
+            .expect(member);
+            for query in [
+                "SELECT count(*) FROM pg_constraint WHERE conname = 't_check'",
+                "SELECT count(*) FROM pg_constraint WHERE conname = 't_ex'",
+                "SELECT count(*) FROM pg_constraint WHERE contypid <> 0 AND connamespace = 'app'::regnamespace",
+                "SELECT count(*) FROM pg_class WHERE relname = 't_expr'",
+                "SELECT count(*) FROM pg_class WHERE relname = 'p'",
+                "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'e'",
+                "SELECT count(*) FROM pg_attrdef a JOIN pg_attribute t ON attrelid = adrelid AND attnum = adnum WHERE attname = 'd'",
+                "SELECT count(*) FROM pg_type WHERE typname = 'dd'",
+                "SELECT count(*) FROM pg_trigger WHERE tgname = 'tr'",
+                "SELECT count(*) FROM pg_statistic_ext",
+                "SELECT count(*) FROM pg_rewrite WHERE rulename = 'r'",
+            ] {
+                assert_eq!(rows(&mut c, query), [[left]], "{member}, path {path}: {query}");
+            }
+            c.batch_execute("INSERT INTO app.t (k) VALUES (1)").expect(member);
+        }
+    }
+}
+
+/// An overload that fits a stored call better does not take it over when it is added, but does
+/// when the call is analyzed again for a column's new type.
+#[test]
+fn a_stored_call_keeps_its_overload_until_its_column_changes_type() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION g(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+         CREATE TABLE t (k bigint CHECK (g(k) > 0), d int DEFAULT g(1)); CREATE TABLE u (LIKE t INCLUDING ALL); CREATE TABLE c () INHERITS (t);
+         CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'",
+    )
+    .expect("setup");
+    let users = "SELECT refobjid::regprocedure::text, count(*) FROM pg_depend
+         WHERE refclassid = 'pg_proc'::regclass AND classid IN ('pg_constraint'::regclass, 'pg_attrdef'::regclass)
+         AND refobjid IN ('g(int)'::regprocedure, 'g(bigint)'::regprocedure) GROUP BY 1 ORDER BY 1";
+    assert_eq!(rows(&mut c, users), [["g(bigint)", "6"]]);
+    expect_code(c.batch_execute("DROP FUNCTION g(bigint)"), "2BP01");
+    c.batch_execute("ALTER TABLE t ALTER COLUMN k TYPE int").expect("a new type");
+    assert_eq!(rows(&mut c, users), [["g(bigint)", "4"], ["g(integer)", "2"]]);
+}

@@ -15,6 +15,9 @@ fn b(e: Expr) -> Box<Expr> {
 pub(crate) fn whole_row(name: &sq::ObjectName) -> SqlResult<Expr> {
     let mut parts = object_name(name)?.0;
     parts.push("*".into());
+    if let Some(at) = crate::name_start(name) {
+        crate::note_column(&parts, at);
+    }
     Ok(Expr::Column(parts))
 }
 
@@ -268,7 +271,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
             }
             Expr::Function(Box::new(FunctionCall::new("overlay", args)))
         }
-        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)?.to_string() },
+        E::Collate { expr, collation } => Expr::Collate { expr: b(lower_expr(*expr)?), collation: object_name(&collation)? },
         E::TypedString(ts) => {
             let ty = lower_type(&ts.data_type)?;
             match string_value(&ts.value.value) {
@@ -472,6 +475,18 @@ pub(crate) fn binary_op_name(op: &sq::BinaryOperator) -> SqlResult<String> {
 pub(crate) fn row_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
     let star = |e: &Expr| matches!(e, Expr::Column(parts) if parts.last().is_some_and(|p| p == "*"));
     if items.iter().any(star) { Err(unsupported("row expansion with \"*\" in a row constructor")) } else { Ok(items) }
+}
+
+/// [`row_items`] of a `VALUES` row, where a rule can have `new.*` and `old.*`: they are expanded when
+/// the rule is created.
+pub(crate) fn values_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
+    let row =
+        |e: &Expr| matches!(e, Expr::Column(parts) if matches!(parts.as_slice(), [r, star] if star == "*" && (r == "new" || r == "old")));
+    if crate::rules::lowering() && items.iter().any(row) {
+        row_items(items.iter().filter(|e| !row(e)).cloned().collect())?;
+        return Ok(items);
+    }
+    row_items(items)
 }
 
 /// Parameter names (and defaults) of the built-in functions that take named arguments.
@@ -780,6 +795,7 @@ fn lower_unary(op: sq::UnaryOperator, expr: sq::Expr) -> SqlResult<Expr> {
         U::BitwiseNot => Expr::Unary { op: UnaryOp::BitNot, expr: b(inner) },
         U::PGSquareRoot => Expr::Unary { op: UnaryOp::SquareRoot, expr: b(inner) },
         U::PGCubeRoot => Expr::Unary { op: UnaryOp::CubeRoot, expr: b(inner) },
+        U::PGPrefixFactorial => Expr::Unary { op: UnaryOp::QueryNot, expr: b(inner) },
         U::PGAbs => Expr::Unary { op: UnaryOp::Abs, expr: b(inner) },
         other => return Err(unsupported(&format!("unary operator {other}"))),
     })
@@ -913,7 +929,9 @@ fn lower_function(f: sq::Function) -> SqlResult<Expr> {
         && let (Some(at), Expr::Function(call)) = (at, &e)
         && let Some(key) = pgmem_types::node_key(call.as_ref())
     {
-        note_ref(ErrorRef::Keyed(Box::new(ErrorRef::Function(written)), key), at);
+        let this = ErrorRef::Keyed(Box::new(ErrorRef::Function(written)), key);
+        crate::note_in_clauses(at, |clause| ErrorRef::InClause(clause, Box::new(this.clone())));
+        note_ref(this, at);
     }
     Ok(e)
 }
@@ -1071,6 +1089,8 @@ pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
         D::JSON => simple("json"),
         D::JSONB => simple("jsonb"),
         D::Regclass => simple("regclass"),
+        D::TsVector => simple("tsvector"),
+        D::TsQuery => simple("tsquery"),
         D::Trigger => simple("trigger"),
         // A bare `bit` is `bit(1)`; `bit varying` has no limit.
         D::Bit(n) => TypeName { modifiers: vec![n.map_or(1, |n| i64::try_from(n).unwrap_or(i64::MAX))], ..simple("bit") },

@@ -9,6 +9,8 @@
 //! migration tools routinely send (`SET` variants, `COMMENT ON`, `CREATE EXTENSION`, ...) are
 //! recognized by prefix as a fallback and become no-ops, so connection setup never fails.
 
+mod aggddl;
+mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
@@ -22,6 +24,7 @@ mod positions;
 mod query;
 mod relopts;
 mod roles;
+mod rules;
 mod search_cycle;
 mod sqljson;
 mod tokens;
@@ -332,6 +335,16 @@ pub(crate) fn token_location(after: sqlparser::tokenizer::Location, text: &str) 
             .find(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column))
             .filter(|t| t.token.to_string() == text)
             .map(|t| t.span.start)
+    })
+}
+
+/// The location of the first unquoted `word` after `after` in the text being lowered.
+pub(crate) fn keyword_location(after: sqlparser::tokenizer::Location, word: &str) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+    with_tokens(|tokens| {
+        let is_word = |t: &Token| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
+        let later = tokens.iter().filter(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column));
+        later.filter(|t| is_word(&t.token)).map(|t| t.span.start).next()
     })
 }
 
@@ -757,6 +770,8 @@ fn lower_parsed(p: Parsed) -> SqlResult<Statement> {
         Parsed::FuncDdl(f) => funcddl::lower(*f),
         Parsed::Role(r) => roles::lower(*r),
         Parsed::ObjDdl(o) => objddl::lower(*o),
+        Parsed::AggDdl(a) => aggddl::lower(*a),
+        Parsed::CatalogDdl(s) => Ok(*s),
         Parsed::ExtDdl(e) => extddl::lower(*e),
         Parsed::Utility(u) => utility::lower(*u),
         Parsed::Schema(s, elements) => {
@@ -808,6 +823,8 @@ enum Parsed {
     FuncDdl(Box<funcddl::FuncDdl>),
     Role(Box<roles::RoleStmt>),
     ObjDdl(Box<objddl::ObjDdl>),
+    AggDdl(Box<aggddl::AggDdl>),
+    CatalogDdl(Box<Statement>),
     ExtDdl(Box<extddl::ExtDdl>),
     Utility(Box<utility::Utility>),
     /// `CREATE SCHEMA ...` followed by its schema elements.
@@ -840,6 +857,16 @@ fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
             }
             if let Some(f) = funcddl::try_parse(&mut p)? {
                 out.push(Parsed::FuncDdl(Box::new(f)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(a) = aggddl::try_parse(&mut p)? {
+                out.push(Parsed::AggDdl(Box::new(a)));
+                expecting_delimiter = true;
+                continue;
+            }
+            if let Some(s) = catalogddl::try_parse(&mut p)? {
+                out.push(Parsed::CatalogDdl(Box::new(s)));
                 expecting_delimiter = true;
                 continue;
             }
@@ -902,7 +929,8 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
 /// Rewrites Postgres syntax that sqlparser does not accept into equivalent syntax it does,
 /// for constructs pgmem treats identically: `FOR NO KEY UPDATE` / `FOR KEY SHARE` row locks
 /// (row locks are no-ops), `DROP INDEX CONCURRENTLY` / `REINDEX`-style modifiers, `AT LOCAL`
-/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), the `TABLE t`
+/// (`AT TIME ZONE current_setting('TimeZone')`, as Postgres defines it), `COLLATION FOR (x)`
+/// (`pg_catalog.pg_collation_for(x)`), the `TABLE t`
 /// statement (`SELECT * FROM t`) and `BETWEEN [A]SYMMETRIC` (the low bound wrapped in
 /// [`SYMMETRIC_MARKER`]). Works on tokens, so string literals and identifiers are never
 /// touched. Returns None if nothing changed.
@@ -929,6 +957,25 @@ fn matching_paren(tokens: &[sqlparser::tokenizer::Token], sig: &[usize], k: usiz
 }
 
 type Tokens = [sqlparser::tokenizer::Token];
+
+/// Whether `sig[k]` opens parentheses around one expression.
+fn one_argument(tokens: &Tokens, sig: &[usize], k: usize) -> bool {
+    use sqlparser::tokenizer::Token;
+    if sig.get(k).is_none_or(|&j| tokens[j] != Token::LParen) {
+        return false;
+    }
+    let Some(close) = matching_paren(tokens, sig, k) else { return false };
+    let mut depth = 0usize;
+    let list = sig[k + 1..close].iter().any(|&j| {
+        match tokens[j] {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && tokens[j] == Token::Comma
+    });
+    close > k + 1 && !list
+}
 
 fn is_word(tokens: &Tokens, sig: &[usize], k: usize, w: &str) -> bool {
     use sqlparser::tokenizer::Token;
@@ -1612,7 +1659,7 @@ fn rewrite_operator_any(tokens: &Tokens, sig: &[usize], k: usize, drop: &mut [bo
 
 fn rewrite_unsupported(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
-    let assigned = rewrite_array_assignments(sql);
+    let assigned = rewrite_subscripted_targets(sql);
     let sql = assigned.as_deref().unwrap_or(sql);
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
@@ -1768,6 +1815,9 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
                 drop[sig[k + 2]] = true;
             }
             DROP_CONCURRENTLY.with(|c| c.borrow_mut().push_back(concurrently));
+        } else if word(&tokens[i], "COLLATION") && at(1, "FOR") && one_argument(&tokens, &sig, k + 2) {
+            replace[i] = Some("pg_catalog.pg_collation_for");
+            drop[sig[k + 1]] = true;
         } else if word(&tokens[i], "AT") && at(1, "LOCAL") {
             replace[sig[k + 1]] = Some("TIME ZONE current_setting('TimeZone')");
         } else if word(&tokens[i], "TABLE") && (k == 0 || tokens[sig[k - 1]] == Token::SemiColon) {
@@ -1988,96 +2038,146 @@ fn rewrite_drop_database_force(tokens: &[sqlparser::tokenizer::Token], sig: &[us
     DROP_DATABASE_FORCE.with(|q| q.borrow_mut().push_back(force.is_some()));
 }
 
-/// `UPDATE t SET col[i] = v, col[lo:hi][...] = w`: subscripted assignment targets become
-/// `col = __pgmem_array_set(col, (v), 'flags', bounds...)`, where each flag is `i` (an index,
-/// one bound follows) or `r` (a range, lower and upper follow; NULL for an omitted bound).
-fn rewrite_array_assignments(sql: &str) -> Option<String> {
+/// `UPDATE t SET col[i] = v, col[i].f = w`: a subscripted assignment target becomes
+/// `col = store('i', (i), '.', 'f', w)` ([`pgmem_ir::STORE_FUNCTION`]).
+fn rewrite_subscripted_targets(sql: &str) -> Option<String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
-    let next_sig = |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
     let mut out = String::new();
-    let mut in_set = false;
+    // Whether the next significant token starts a target of a SET list.
+    let mut at_target = false;
     let mut changed = false;
+    let mut depth = 0usize;
+    let mut set_depth = None;
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
-        if word(t, "SET") {
-            in_set = true;
-        } else if word(t, "WHERE") || word(t, "FROM") || word(t, "RETURNING") || *t == Token::SemiColon {
-            in_set = false;
-        }
-        let starts_target =
-            in_set && matches!(t, Token::Word(_)) && !word(t, "SET") && next_sig(i + 1).is_some_and(|j| tokens[j] == Token::LBracket);
-        if !starts_target {
-            out.push_str(&token_sql(t));
-            i += 1;
+        if at_target
+            && matches!(t, Token::Word(_))
+            && let Some((eq, path)) = subscripted_target(&tokens, i)
+        {
+            let end = set_value_end(&tokens, eq + 1);
+            let value = tokens_sql(&tokens[eq + 1..end]);
+            let (column, path) = path;
+            out.push_str(&format!("{column} = {}({path}{}) ", pgmem_ir::STORE_FUNCTION, value.trim()));
+            changed = true;
+            at_target = false;
+            i = end;
             continue;
         }
-        // Subscripts: [a] or [a:b] (either side optional), possibly several.
-        let col = token_sql(t);
-        let mut j = next_sig(i + 1)?;
-        let mut flags = String::new();
-        let mut bounds: Vec<String> = Vec::new();
-        while tokens.get(j) == Some(&Token::LBracket) {
-            let mut depth = 0usize;
-            let mut k = j + 1;
-            let mut colon = None;
-            while k < tokens.len() {
-                match &tokens[k] {
-                    Token::LBracket | Token::LParen => depth += 1,
-                    Token::RBracket if depth == 0 => break,
-                    Token::RBracket | Token::RParen => depth -= 1,
-                    Token::Colon if depth == 0 => colon = Some(k),
-                    _ => {}
-                }
-                k += 1;
+        match t {
+            Token::Whitespace(_) => {}
+            Token::LParen | Token::LBracket => {
+                depth += 1;
+                at_target = false;
             }
-            let text = |a: usize, b: usize| -> String {
-                let s = tokens_sql(&tokens[a..b]);
-                if s.trim().is_empty() { "NULL".to_owned() } else { format!("({})", s.trim()) }
-            };
-            match colon {
-                Some(c) => {
-                    flags.push('r');
-                    bounds.push(text(j + 1, c));
-                    bounds.push(text(c + 1, k));
-                }
-                None => {
-                    flags.push('i');
-                    bounds.push(text(j + 1, k));
-                }
+            Token::RParen | Token::RBracket => {
+                depth = depth.saturating_sub(1);
+                at_target = false;
             }
-            j = next_sig(k + 1)?;
-        }
-        if tokens.get(j) != Some(&Token::Eq) {
-            out.push_str(&token_sql(t));
-            i += 1;
-            continue;
-        }
-        // The value: up to a top-level comma or the end of the SET list.
-        let start = j + 1;
-        let mut depth = 0usize;
-        let mut k = start;
-        while k < tokens.len() {
-            match &tokens[k] {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-                Token::Comma if depth == 0 => break,
-                Token::SemiColon => break,
-                t if depth == 0 && (word(t, "WHERE") || word(t, "FROM") || word(t, "RETURNING")) => break,
-                _ => {}
+            Token::Comma => at_target = set_depth == Some(depth),
+            t if word(t, "SET") => {
+                set_depth = Some(depth);
+                at_target = true;
             }
-            k += 1;
+            t if set_depth == Some(depth)
+                && (*t == Token::SemiColon || ["WHERE", "FROM", "RETURNING", "WHEN"].iter().any(|w| word(t, w))) =>
+            {
+                set_depth = None;
+                at_target = false;
+            }
+            _ => at_target = false,
         }
-        let value = tokens_sql(&tokens[start..k]);
-        let func = if flags.contains('r') { "__pgmem_array_set_slice" } else { "__pgmem_array_set" };
-        out.push_str(&format!("{col} = {func}({col}, ({}), '{flags}', {})", value.trim(), bounds.join(", ")));
-        out.push(' ');
-        changed = true;
-        i = k;
+        out.push_str(&token_sql(t));
+        i += 1;
     }
     changed.then_some(out)
+}
+
+/// The assignment target starting at token `start` when it has a subscript and `=` follows it:
+/// where the `=` is, the text up to the first subscript, and the rest as leading arguments of
+/// [`pgmem_ir::STORE_FUNCTION`].
+fn subscripted_target(tokens: &[sqlparser::tokenizer::Token], start: usize) -> Option<(usize, (String, String))> {
+    use sqlparser::tokenizer::Token;
+    let next_sig = |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
+    let mut column = token_sql(&tokens[start]);
+    let mut path = String::new();
+    let mut j = next_sig(start + 1)?;
+    loop {
+        match &tokens[j] {
+            Token::Eq if !path.is_empty() => return Some((j, (column, path))),
+            Token::Period => {
+                j = next_sig(j + 1)?;
+                let Token::Word(field) = &tokens[j] else { return None };
+                if path.is_empty() {
+                    column.push('.');
+                    column.push_str(&token_sql(&tokens[j]));
+                } else {
+                    let name = if field.quote_style.is_some() { field.value.clone() } else { field.value.to_lowercase() };
+                    path.push_str(&format!("'.', '{}', ", name.replace('\'', "''")));
+                }
+            }
+            Token::LBracket => {
+                let (close, colon) = subscript_end(tokens, j)?;
+                let bound = |a: usize, b: usize| -> String {
+                    let s = tokens_sql(&tokens[a..b]);
+                    if s.trim().is_empty() { "NULL".to_owned() } else { format!("({})", s.trim()) }
+                };
+                match colon {
+                    Some(c) => path.push_str(&format!("'r', {}, {}, ", bound(j + 1, c), bound(c + 1, close))),
+                    None => path.push_str(&format!("'i', {}, ", bound(j + 1, close))),
+                }
+                j = close;
+            }
+            _ => return None,
+        }
+        j = next_sig(j + 1)?;
+    }
+}
+
+/// The `]` closing the `[` at `open`, and the `:` between a slice's bounds.
+fn subscript_end(tokens: &[sqlparser::tokenizer::Token], open: usize) -> Option<(usize, Option<usize>)> {
+    use sqlparser::tokenizer::Token;
+    let mut depth = 0usize;
+    let mut colon = None;
+    for (k, t) in tokens.iter().enumerate().skip(open + 1) {
+        match t {
+            Token::LBracket | Token::LParen => depth += 1,
+            Token::RBracket if depth == 0 => return Some((k, colon)),
+            Token::RBracket | Token::RParen => depth = depth.checked_sub(1)?,
+            Token::Colon if depth == 0 => colon = Some(k),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the value of a SET item starting at token `start` ends: at a top-level comma or the
+/// end of the SET list.
+fn set_value_end(tokens: &[sqlparser::tokenizer::Token], start: usize) -> usize {
+    use sqlparser::tokenizer::Token;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let mut depth = 0usize;
+    let mut after_distinct = false;
+    for (k, t) in tokens.iter().enumerate().skip(start) {
+        match t {
+            Token::Whitespace(_) => continue,
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket if depth == 0 => return k,
+            Token::RParen | Token::RBracket => depth -= 1,
+            // CASE ... END has its own WHEN.
+            t if word(t, "CASE") => depth += 1,
+            t if word(t, "END") => depth = depth.saturating_sub(1),
+            Token::Comma | Token::SemiColon if depth == 0 => return k,
+            // `a IS DISTINCT FROM b` is part of the value.
+            t if depth == 0 && word(t, "FROM") && !after_distinct => return k,
+            t if depth == 0 && ["WHERE", "RETURNING", "WHEN"].iter().any(|w| word(t, w)) => return k,
+            _ => {}
+        }
+        after_distinct = word(t, "DISTINCT");
+    }
+    tokens.len()
 }
 
 /// Prefix recognition for utility statements sqlparser can't parse.
@@ -2399,6 +2499,8 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             Statement::AlterRelOptions { object: ObjectType::Table, name: object_name(&at.name)?, if_exists: at.if_exists, reset, options }
         }
         S::AlterTable(at) => Statement::AlterTable(Box::new(ddl::lower_alter_table(at)?)),
+        S::CreateRule(r) => rules::lower_create(r)?,
+        S::DropRule(r) => rules::lower_drop(&r)?,
         S::CreatePolicy(p) => policy::lower_create(p)?,
         S::AlterPolicy(p) => policy::lower_alter(p)?,
         S::DropPolicy(p) => policy::lower_drop(&p)?,
@@ -2422,7 +2524,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             };
             let names = names.iter().map(object_name).collect::<SqlResult<Vec<_>>>()?;
             let concurrently = object_type == ObjectType::Index && take_drop_concurrently();
-            Statement::Drop(Box::new(pgmem_ir::Drop { object_type, names, if_exists, cascade, concurrently }))
+            Statement::Drop(Box::new(pgmem_ir::Drop { object_type, names, if_exists, cascade, concurrently, arrays: Vec::new() }))
         }
         S::CreateType { name, representation } => {
             use pgmem_ir::CreateTypeKind as K;
@@ -2448,6 +2550,7 @@ pub(crate) fn lower_statement(stmt: sq::Statement) -> SqlResult<Statement> {
             if_exists: d.if_exists,
             cascade: matches!(d.drop_behavior, Some(sq::DropBehavior::Cascade)),
             concurrently: false,
+            arrays: Vec::new(),
         })),
         S::Truncate(t) => Statement::Truncate(Box::new(pgmem_ir::Truncate {
             tables: t.table_names.iter().map(|tt| object_name(&tt.name)).collect::<SqlResult<Vec<_>>>()?,
@@ -2699,11 +2802,32 @@ fn set_value(e: &sq::Expr) -> String {
         sq::Expr::Identifier(i) => ident(i),
         sq::Expr::Value(v) => match &v.value {
             sq::Value::SingleQuotedString(s) | sq::Value::EscapedStringLiteral(s) => s.clone(),
-            sq::Value::Number(n, _) => n.clone(),
-            sq::Value::Boolean(b) => if *b { "on" } else { "off" }.to_owned(),
+            sq::Value::Number(n, _) => set_number(n, false),
+            sq::Value::Boolean(b) => b.to_string(),
             other => other.to_string(),
         },
+        sq::Expr::UnaryOp { op: op @ (sq::UnaryOperator::Minus | sq::UnaryOperator::Plus), expr } => match expr.as_ref() {
+            sq::Expr::Value(sq::ValueWithSpan { value: sq::Value::Number(n, _), .. }) => set_number(n, *op == sq::UnaryOperator::Minus),
+            _ => e.to_string(),
+        },
         other => other.to_string(),
+    }
+}
+
+/// A number in a SET value (`flatten_set_variable_args`): an integer constant prints as the
+/// integer (`0x10` is `16`), any other number as written.
+pub(crate) fn set_number(n: &str, negative: bool) -> String {
+    let digits = n.replace('_', "");
+    let radix = |r: u32| digits.get(2..).and_then(|d| i64::from_str_radix(d, r).ok());
+    let integer = match digits.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => radix(16),
+        Some("0o") => radix(8),
+        Some("0b") => radix(2),
+        _ => digits.parse().ok(),
+    };
+    match integer.filter(|i| i32::try_from(*i).is_ok()) {
+        Some(i) => if negative { -i } else { i }.to_string(),
+        None => format!("{}{n}", if negative { "-" } else { "" }),
     }
 }
 
@@ -2721,7 +2845,7 @@ fn show_name(parts: &[String]) -> String {
 pub(crate) fn lower_set(set: sq::Set) -> SqlResult<Statement> {
     Ok(match set {
         sq::Set::SingleAssignment { scope, variable, values, .. } => Statement::Set {
-            name: object_name(&variable)?.to_string().to_ascii_lowercase(),
+            name: object_name(&variable)?.to_string(),
             value: values.iter().map(set_value).collect(),
             local: matches!(scope, Some(sq::ContextModifier::Local)),
         },

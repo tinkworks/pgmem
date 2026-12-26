@@ -508,6 +508,9 @@ fn set_config(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let raw = a[1].as_str().map(str::to_owned);
     let local = a[2].as_bool().unwrap_or(false);
     let current = ctx.state.setting(ctx.env, &name);
+    if let Some(def) = crate::settings::lookup(&name) {
+        crate::roles::check_set_parameter(ctx.txn.catalog(), ctx.env, def)?;
+    }
     let stored = match raw {
         Some(raw) => crate::session::validate_setting(&name, &raw, current.as_deref())?,
         // A NULL value resets the parameter.
@@ -605,6 +608,12 @@ fn sequence_by_oid(ctx: &EvalCtx, v: &Value) -> SqlResult<std::sync::Arc<pgmem_c
 pub fn sequence_last_value(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let seq = sequence_by_oid(ctx, &a[0])?;
     Ok(Value::Int8(ctx.txn.database().sequence_state(&seq).0))
+}
+
+/// `SELECT log_cnt FROM seq`.
+pub fn sequence_log_count(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let seq = sequence_by_oid(ctx, &a[0])?;
+    Ok(Value::Int8(ctx.txn.database().sequence_log_count(&seq)))
 }
 
 /// `SELECT is_called FROM seq`.
@@ -706,4 +715,31 @@ fn sleep_for(secs: f64, ctx: &EvalCtx) -> SqlResult<Value> {
         return Err(SqlError::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));
     }
     Ok(Value::Text(String::new()))
+}
+
+/// GREATEST in the order of the collation in the first two arguments, ignoring NULLs.
+pub(crate) fn greatest_collated(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_collated(args, std::cmp::Ordering::Greater)
+}
+
+/// LEAST in the order of the collation in the first two arguments, ignoring NULLs.
+pub(crate) fn least_collated(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    best_collated(args, std::cmp::Ordering::Less)
+}
+
+fn best_collated(args: &[Value], wanted: std::cmp::Ordering) -> SqlResult<Value> {
+    let Some((collation, values)) = args.split_at_checked(2) else { return Ok(Value::Null) };
+    let Some(order) = crate::collation::Linguistic::from_args(collation) else { return Ok(Value::Null) };
+    let mut best: Option<(&Value, Value)> = None;
+    for v in values.iter().filter(|v| !v.is_null()) {
+        let key = order.key(v);
+        let better = match &best {
+            None => true,
+            Some((_, b)) => pgmem_types::compare_values(&key, b)? == wanted,
+        };
+        if better {
+            best = Some((v, key));
+        }
+    }
+    Ok(best.map_or(Value::Null, |(v, _)| v.clone()))
 }

@@ -64,11 +64,21 @@ pub(crate) fn alter_sequence(
         Some(None) => def.owned_by = None,
         None => {}
     }
-    if let Some(at) = restart {
-        txn.restart_sequence(&def, Some(at));
-    }
+    alter_state(txn, &seq, options, restart);
     txn.catalog_mut().replace_sequence(&old, def);
     Ok(tag("ALTER SEQUENCE"))
+}
+
+/// What ALTER SEQUENCE `options` do to the state of `seq` (its definition before them):
+/// `AlterSequence` rewrites it for any option but OWNED BY, and only START keeps `log_cnt`.
+fn alter_state(txn: &mut Txn, seq: &SequenceDef, options: &ir::SequenceOptions, restart: Option<i64>) {
+    let ir::SequenceOptions { data_type, start, increment, min, max, cycle, cache, restart: _, owned_by: _ } = options;
+    let relog = data_type.is_some() || increment.is_some() || min.is_some() || max.is_some() || cycle.is_some() || cache.is_some();
+    if restart.is_some() {
+        txn.restart_sequence(seq, restart);
+    } else if relog || start.is_some() {
+        txn.alter_sequence(seq, relog);
+    }
 }
 
 /// The sequence behind identity column `column` of `table`.
@@ -212,9 +222,7 @@ pub(crate) fn alter_identity(
                     crate::sequences::check_restart(&new, txn.database().sequence_state(&seq).0)?;
                 }
                 check_whole_tree(txn, table, recurse, "change identity column")?;
-                if let Some(at) = restart {
-                    txn.restart_sequence(&new, Some(at));
-                }
+                alter_state(txn, &seq, options, restart);
                 txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), new);
             }
             check_whole_tree(txn, table, recurse, "change identity column")?;
@@ -262,6 +270,7 @@ pub(crate) fn retype_identity(txn: &mut Txn, table: &TableDef, column: &str) -> 
     }
     let mut new = (*seq).clone();
     crate::sequences::retype(&mut new, col.ty.clone(), txn.database().sequence_state(&seq).0)?;
+    txn.alter_sequence(&seq, true);
     txn.catalog_mut().replace_sequence(&QualName::new(&seq.schema, &seq.name), new);
     Ok(())
 }
@@ -277,55 +286,12 @@ fn owner_column_exists(catalog: &pgmem_catalog::Catalog, s: &SequenceDef) -> boo
 
 /// After ALTER TABLE ... DROP COLUMN: drops the sequences in `before` whose owning column is gone
 /// (Postgres' auto dependency of an owned sequence on its column), including those of inheritance
-/// children and partitions the drop recursed into. Defaults elsewhere drawing from such a sequence
-/// block the drop (2BP01) unless CASCADE, which drops those defaults.
-pub(crate) fn drop_orphaned(
-    txn: &mut Txn,
-    before: &[Arc<SequenceDef>],
-    column: &str,
-    table: &QualName,
-    cascade: bool,
-    notices: &mut Vec<Notice>,
-) -> SqlResult<()> {
+/// children and partitions the drop recursed into. `column_drop` has seen to the defaults elsewhere
+/// drawing from them.
+pub(crate) fn drop_orphaned(txn: &mut Txn, before: &[Arc<SequenceDef>]) {
     let gone: Vec<&Arc<SequenceDef>> =
         before.iter().filter(|s| txn.catalog().sequence(&s.schema, &s.name).is_some() && !owner_column_exists(txn.catalog(), s)).collect();
-    let describe = |cat: &pgmem_catalog::Catalog, (t, slot): &(QualName, usize)| {
-        let col = cat.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
-        format!("default value for column {col} of table {}", crate::ddl::display_name(cat, t))
-    };
-    let mut users = Vec::new();
-    let mut lines = Vec::new();
-    for s in &gone {
-        let name = crate::ddl::display_name(txn.catalog(), &QualName::new(&s.schema, &s.name));
-        for d in crate::deps::defaults_using_sequence(txn.catalog(), s.oid) {
-            lines.push(format!("{} depends on sequence {name}", describe(txn.catalog(), &d)));
-            if !users.contains(&d) {
-                users.push(d);
-            }
-        }
-    }
-    let gone_owned: Vec<Arc<SequenceDef>> = gone.iter().map(|s| Arc::clone(s)).collect();
-    let views = crate::deps::owned_sequence_views(txn.catalog(), &gone_owned, &[]);
-    lines.extend(views.iter().map(|(_, line)| line.clone()));
-    if !lines.is_empty() && !cascade {
-        let what = format!("{column} of table {}", crate::ddl::display_name(txn.catalog(), table));
-        return Err(crate::ddl::dependents_error("column", &what, lines.join("\n")));
-    }
-    if !users.is_empty() {
-        let members: Vec<String> = users.iter().map(|d| describe(txn.catalog(), d)).collect();
-        notices.push(crate::ddl::cascade_notice(&members));
-    }
-    for d in &users {
-        if let Some(t) = txn.catalog().table_q(&d.0).cloned() {
-            let mut def = (*t).clone();
-            def.columns[d.1].default = None;
-            txn.catalog_mut().replace_table(&d.0, def);
-        }
-    }
-    let views: Vec<_> = views.into_iter().map(|(v, _)| v).collect();
-    crate::ddl::drop_views_cascade(txn, &views, notices);
     for s in gone {
         txn.catalog_mut().drop_sequence(&QualName::new(&s.schema, &s.name));
     }
-    Ok(())
 }

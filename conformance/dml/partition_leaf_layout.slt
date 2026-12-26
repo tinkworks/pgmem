@@ -1,0 +1,109 @@
+# Partitions with constraints and a column order of their own
+statement ok
+CREATE TABLE p (id int, k int, v int, CONSTRAINT not7 CHECK (v <> 7)) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p (CONSTRAINT c1 CHECK (v < 10)) FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE p2 (v int NOT NULL, k int, id int, CONSTRAINT c2 CHECK (v < 20), CONSTRAINT not7 CHECK (v <> 7))
+
+statement ok
+ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2)
+
+# RETURNING through the partitioned table has that one's column order
+query
+INSERT INTO p VALUES (1, 1, 1), (2, 2, 2) RETURNING *, p, new.*
+----
+id:int4 | k:int4 | v:int4 | p:p | id:int4 | k:int4 | v:int4
+1 | 1 | 1 | (1,1,1) | 1 | 1 | 1
+2 | 2 | 2 | (2,2,2) | 2 | 2 | 2
+
+query
+UPDATE p SET v = v + 1 RETURNING *, p.*, old.*, p, old, tableoid::regclass::text
+----
+id:int4 | k:int4 | v:int4 | id:int4 | k:int4 | v:int4 | id:int4 | k:int4 | v:int4 | p:p | old:p | tableoid:text
+1 | 1 | 2 | 1 | 1 | 2 | 1 | 1 | 1 | (1,1,2) | (1,1,1) | p1
+2 | 2 | 3 | 2 | 2 | 3 | 2 | 2 | 2 | (2,2,3) | (2,2,2) | p2
+
+query
+UPDATE p SET v = s.n FROM (VALUES (2, 9)) AS s (i, n) WHERE id = i RETURNING *, new.v - old.v AS d
+----
+id:int4 | k:int4 | v:int4 | i:int4 | n:int4 | d:int4
+2 | 2 | 9 | 2 | 9 | 6
+
+query
+DELETE FROM p USING (VALUES (2)) AS s (i) WHERE id = i RETURNING *, old
+----
+id:int4 | k:int4 | v:int4 | i:int4 | old:p
+2 | 2 | 9 | 2 | (2,2,9)
+
+statement ok
+INSERT INTO p VALUES (2, 2, 2)
+
+query
+UPDATE p2 SET v = 3 RETURNING *
+----
+v:int4 | k:int4 | id:int4
+3 | 2 | 2
+
+# MERGE through the partitioned table checks the partition's own constraints
+statement error 23514 new row for relation "p1" violates check constraint "c1"
+MERGE INTO p USING (VALUES (1)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET v = 15
+
+statement error 23514 new row for relation "p1" violates check constraint "not7"
+MERGE INTO p USING (VALUES (1)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET v = 7
+
+statement error 23514 new row for relation "p1" violates check constraint "c1"
+MERGE INTO p USING (VALUES (9)) AS s (i) ON id = i WHEN NOT MATCHED THEN INSERT VALUES (i, 1, 15)
+
+statement error 23514 new row for relation "p2" violates check constraint "c2"
+MERGE INTO p USING (VALUES (9)) AS s (i) ON id = i WHEN NOT MATCHED THEN INSERT VALUES (i, 2, 25)
+
+statement error 23502 null value in column "v" of relation "p2" violates not-null constraint
+MERGE INTO p USING (VALUES (9)) AS s (i) ON id = i WHEN NOT MATCHED THEN INSERT VALUES (i, 2, NULL)
+
+statement ok
+MERGE INTO p USING (VALUES (9)) AS s (i) ON id = i WHEN NOT MATCHED THEN INSERT VALUES (i, 2, 15)
+
+statement error 23514 new row for relation "p1" violates check constraint "c1"
+MERGE INTO p USING (VALUES (9)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET k = 1
+
+statement error 23502 null value in column "v" of relation "p2" violates not-null constraint
+MERGE INTO p USING (VALUES (1)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET k = 2, v = NULL
+
+query
+MERGE INTO p USING (VALUES (1)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET k = 2, v = 18 RETURNING *
+----
+i:int4 | id:int4 | k:int4 | v:int4
+1 | 1 | 2 | 18
+
+# A partition may generate a column differently
+statement ok
+CREATE TABLE g (id int, k int, x int GENERATED ALWAYS AS (id * 2) STORED) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE g2 PARTITION OF g (x GENERATED ALWAYS AS (id * 100) STORED) FOR VALUES IN (2)
+
+query rowsort
+MERGE INTO g USING (VALUES (1, 1), (2, 2)) AS s (i, n) ON id = i WHEN NOT MATCHED THEN INSERT (id, k) VALUES (i, n) RETURNING g.*
+----
+id:int4 | k:int4 | x:int4
+2 | 2 | 200
+1 | 1 | 2
+
+query
+MERGE INTO g USING (VALUES (1)) AS s (i) ON id = i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING g.*, old.x
+----
+id:int4 | k:int4 | x:int4 | x:int4
+1 | 2 | 100 | 2
+
+query
+SELECT tableoid::regclass::text, * FROM g ORDER BY id
+----
+tableoid:text | id:int4 | k:int4 | x:int4
+g2 | 1 | 2 | 100
+g2 | 2 | 2 | 200
