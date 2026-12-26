@@ -320,6 +320,8 @@ pub struct TableDef {
     pub indexes: Vec<IndexDef>,
     /// Set for a materialized view (stored like a table, refreshed from its query).
     pub matview: Option<Box<MatView>>,
+    /// The composite type of a typed table (`reloftype`).
+    pub of_type: Option<Oid>,
     /// `CREATE UNLOGGED TABLE` (`relpersistence = 'u'`).
     pub unlogged: bool,
     /// `REPLICA IDENTITY` (`relreplident`): `d`efault, `n`othing, `f`ull or `i` (an index,
@@ -345,6 +347,7 @@ impl TableDef {
             constraints: Vec::new(),
             indexes: Vec::new(),
             matview: None,
+            of_type: None,
             unlogged: false,
             replident: 'd',
             reloptions: Vec::new(),
@@ -678,8 +681,9 @@ pub enum TypeDefKind {
     /// Labels in sort order.
     Enum { labels: Vec<EnumLabel> },
     /// `relid` is the composite type's own `pg_class` entry (relkind `c`), which clients read
-    /// the fields from through `typrelid`.
-    Composite { fields: Vec<Field>, relid: Oid },
+    /// the fields from through `typrelid`. `dropped` are the attributes dropped since, each with
+    /// its `attnum`, in that order; the fields have the other numbers.
+    Composite { fields: Vec<Field>, relid: Oid, dropped: Vec<(i32, Field)> },
     Domain {
         base: Type,
         typmod: i32,
@@ -736,7 +740,7 @@ impl TypeDef {
     pub fn user_type(&self) -> UserType {
         let kind = match &self.kind {
             TypeDefKind::Enum { labels } => UserKind::Enum { labels: labels.clone() },
-            TypeDefKind::Composite { fields, relid } => UserKind::Composite { fields: fields.clone(), relid: *relid },
+            TypeDefKind::Composite { fields, relid, .. } => UserKind::Composite { fields: fields.clone(), relid: *relid },
             TypeDefKind::Domain { base, typmod, not_null, collation, .. } => {
                 UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: not_null.is_some(), collation: *collation }
             }
@@ -772,6 +776,43 @@ impl TypeDef {
             TypeDefKind::Domain { .. } => "domain",
             _ => "type",
         }
+    }
+}
+
+impl TypeDefKind {
+    /// The attributes of a composite type by `attnum`, from 1: each with whether it is dropped.
+    pub fn attributes(&self) -> Vec<(&Field, bool)> {
+        let TypeDefKind::Composite { fields, dropped, .. } = self else { return Vec::new() };
+        let (mut live, mut gone) = (fields.iter(), dropped.iter().peekable());
+        let mut out = Vec::with_capacity(fields.len() + dropped.len());
+        for attnum in 1.. {
+            let next = match gone.next_if(|(n, _)| *n == attnum) {
+                Some((_, f)) => Some((f, true)),
+                None => live.next().map(|f| (f, false)),
+            };
+            let Some(next) = next else { break };
+            out.push(next);
+        }
+        out
+    }
+
+    /// The `attnum` of field `name` of a composite type.
+    pub fn attnum(&self, name: &str) -> Option<i32> {
+        let i = self.attributes().iter().position(|(f, dropped)| !dropped && f.name == name)?;
+        i32::try_from(i + 1).ok()
+    }
+
+    /// Drops field `name` of a composite type, whose number stays taken. Returns its position
+    /// among the fields and its `attnum`.
+    pub fn drop_field(&mut self, name: &str) -> Option<(usize, i32)> {
+        let attnum = self.attnum(name)?;
+        let TypeDefKind::Composite { fields, dropped, .. } = self else { return None };
+        let i = fields.iter().position(|f| f.name == name)?;
+        let mut field = fields.remove(i);
+        field.name = format!("........pg.dropped.{attnum}........");
+        let at = dropped.partition_point(|(n, _)| *n < attnum);
+        dropped.insert(at, (attnum, field));
+        Some((i, attnum))
     }
 }
 
@@ -1306,7 +1347,17 @@ impl Catalog {
         match self.lookup_relation(name)? {
             Some(Relation::Table(t)) => Ok(t),
             Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", other.name()))),
-            None => Err(SqlError::undefined_table(&name.to_string())),
+            None => Err(self.missing_relation(name)),
+        }
+    }
+
+    /// The error for `name`, which is to be opened as a table and names no relation this catalog
+    /// has as one: a composite type's relation cannot be opened (`relation_open`).
+    pub fn missing_relation(&self, name: &pgmem_ir::ObjectName) -> SqlError {
+        match self.find_composite_relation(name) {
+            Ok(Some(t)) => SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", t.name))
+                .with_detail("This operation is not supported for composite types."),
+            _ => SqlError::undefined_table(&name.to_string()),
         }
     }
 
@@ -1449,19 +1500,9 @@ impl Catalog {
         self.comments.get(&(classoid, objoid, subid)).map(String::as_str)
     }
 
-    /// Drops the comment on attribute `attnum` of relation `relid`, and renumbers the comments
-    /// on the attributes after it (pgmem numbers a composite type's attributes by position).
+    /// Drops the comment on attribute `attnum` of relation `relid`.
     pub fn drop_attribute_comment(&mut self, relid: Oid, attnum: i32) {
-        let moved: Vec<((Oid, Oid, i32), String)> =
-            self.comments.iter().filter(|((_, o, n), _)| *o == relid && *n >= attnum).map(|(k, v)| (*k, v.clone())).collect();
-        for (k, _) in &moved {
-            self.comments.remove(k);
-        }
-        for ((class, oid, n), text) in moved {
-            if n > attnum {
-                self.comments.insert((class, oid, n - 1), text);
-            }
-        }
+        self.comments.retain(|(_, o, n), _| *o != relid || *n != attnum);
     }
 
     /// Drops the comments on an object and its columns (when the object is dropped).
@@ -1965,6 +2006,7 @@ mod tests {
             constraints: vec![],
             indexes: vec![],
             matview: None,
+            of_type: None,
             unlogged: false,
             replident: 'd',
             reloptions: Vec::new(),

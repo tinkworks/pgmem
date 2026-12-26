@@ -80,10 +80,16 @@ pub(crate) fn alter_attributes(
     // Parse analysis and the prepare phase (all before anything changes): the types and
     // collations resolve and the attributes to retype exist.
     let mut resolved: Vec<Option<Resolved>> = Vec::with_capacity(actions.len());
+    let typed = |action: &Action, cascade: bool| {
+        crate::typed_tables::check_cascade(binder.catalog, env, (def.oid, &ty_name), &table_action(action), cascade)
+    };
     for a in actions {
+        if let Action::Add { cascade, .. } | Action::Drop { cascade, .. } = a {
+            typed(a, *cascade)?;
+        }
         resolved.push(match a {
             Action::Add { ty, collation, .. } => Some(attribute_type(binder.catalog, &def, ty, collation.as_ref())?),
-            Action::AlterType { name: attr, ty, collation } => {
+            Action::AlterType { name: attr, ty, collation, .. } => {
                 if !fields_of(&def).iter().any(|f| f.name == *attr) {
                     return Err(missing_column(attr, &ty_name));
                 }
@@ -92,15 +98,18 @@ pub(crate) fn alter_attributes(
             Action::Drop { .. } => None,
         });
     }
-    // A type change would have to rewrite the values stored in other tables' columns, which
-    // Postgres does not do for composite types.
+    // A type change would have to rewrite the values stored in other tables' columns and in stored
+    // expressions, which Postgres does not do for composite types.
     if actions.iter().any(|a| matches!(a, Action::AlterType { .. }))
-        && let Some((table, column)) = crate::rowtype_deps::first_user(binder.catalog, def.oid)
+        && let Some(user) = crate::rowtype_deps::first_user(binder.catalog, def.oid)
     {
-        return Err(SqlError::new(
-            code::FEATURE_NOT_SUPPORTED,
-            format!("cannot alter type \"{ty_name}\" because column \"{table}.{column}\" uses it"),
-        ));
+        return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type \"{ty_name}\" because {user} uses it")));
+    }
+
+    for a in actions {
+        if let Action::AlterType { cascade, .. } = a {
+            typed(a, *cascade)?;
+        }
     }
 
     // Execution: Postgres' passes.
@@ -131,8 +140,10 @@ pub(crate) fn alter_attributes(
         fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
-        crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Append);
+        fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Append);
     }
+    let on_tables: Vec<ir::AlterTableAction> = actions.iter().map(table_action).collect();
+    crate::typed_tables::follow(txn, def.oid, &on_tables, env, state)?;
     Ok(QueryResult { tag: "ALTER TYPE".into(), notices, ..Default::default() })
 }
 
@@ -170,31 +181,67 @@ fn drop_attribute(
     if !users.is_empty() {
         if !cascade {
             let on = format!("column {attr} of composite type {ty_name}");
-            let mut seen = Vec::new();
-            let groups: Vec<_> = users.iter().rev().map(|u| u.lines(txn.catalog(), &on, &mut seen)).collect();
-            let lines: Vec<String> = groups.into_iter().rev().flatten().collect();
+            let lines = fielddeps::lines(txn.catalog(), &users, &on);
             return Err(crate::ddl::dependents_error("column", &format!("{attr} of composite type {ty_name}"), lines.join("\n")));
         }
-        // What reads several of the users is listed with the last of them.
-        let groups = users.into_iter().rev().map(|u| fielddeps::drop_user(txn, u, env, state)).collect::<SqlResult<Vec<_>>>()?;
-        let described: Vec<String> = groups.into_iter().rev().flatten().collect();
+        let described = fielddeps::drop_all(txn, users, env, state)?;
         notices.push(crate::ddl::cascade_notice(&described));
     }
     let mut def = composite(txn.catalog(), name)?;
-    let mut fields = fields_of(&def).to_vec();
-    let Some(i) = fields.iter().position(|f| f.name == attr) else { return Ok(()) };
-    fields.remove(i);
-    put_fields(txn, &mut def, fields);
+    let Some((i, attnum)) = def.kind.drop_field(attr) else { return Ok(()) };
     if let TypeDefKind::Composite { relid, .. } = &def.kind {
-        txn.catalog_mut().drop_attribute_comment(*relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
+        txn.catalog_mut().drop_attribute_comment(*relid, attnum);
     }
-    crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i));
+    txn.catalog_mut().replace_type(&pgmem_catalog::QualName::new(&def.schema, &def.name), def.clone());
+    fielddeps::fit_values(txn, def.oid, crate::rowtype_deps::FieldChange::Remove(i));
     Ok(())
 }
 
-/// `ALTER TYPE name RENAME ATTRIBUTE from TO to`.
-pub(crate) fn rename_attribute(name: &ir::ObjectName, from: &str, to: &str, txn: &mut Txn) -> SqlResult<QueryResult> {
+/// What `action` does to a typed table of the type.
+fn table_action(action: &Action) -> ir::AlterTableAction {
+    match action {
+        Action::Add { name, ty, collation, .. } => {
+            let collate = |c: &ir::ObjectName| ir::ColumnConstraint {
+                name: None,
+                kind: ir::ColumnConstraintKind::Collate(c.clone()),
+                timing: ir::ConstraintTiming::default(),
+                reloptions: Vec::new(),
+            };
+            let constraints = collation.iter().map(collate).collect();
+            ir::AlterTableAction::AddColumn {
+                if_not_exists: false,
+                column: ir::ColumnDef { name: name.clone(), ty: ty.clone(), constraints },
+            }
+        }
+        Action::Drop { name, if_exists, .. } => {
+            ir::AlterTableAction::DropColumn { name: name.clone(), if_exists: *if_exists, cascade: true }
+        }
+        Action::AlterType { name, ty, collation, .. } => {
+            ir::AlterTableAction::AlterType { column: name.clone(), ty: ty.clone(), collation: collation.clone(), using: None }
+        }
+    }
+}
+
+/// `ALTER TYPE name RENAME ATTRIBUTE from TO to [CASCADE]`: of a table, view or other relation it
+/// is `ALTER TABLE ... RENAME COLUMN`.
+pub(crate) fn rename_attribute(
+    name: &ir::ObjectName,
+    from: &str,
+    to: &str,
+    cascade: bool,
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<QueryResult> {
+    let tag = || "ALTER TYPE".to_owned();
+    let rename = ir::AlterTableAction::RenameColumn { old: from.to_owned(), new: to.to_owned() };
+    if txn.catalog().lookup_relation(name)?.is_some() {
+        let object = ir::ObjectType::Table;
+        let at = ir::AlterTable { object, name: name.clone(), if_exists: false, only: false, actions: vec![rename] };
+        return Ok(QueryResult { tag: tag(), ..crate::alter_table::alter_table(&at, txn, env, state)? });
+    }
     let mut def = composite(txn.catalog(), name)?;
+    crate::typed_tables::check_cascade(txn.catalog(), env, (def.oid, &def.name), &rename, cascade)?;
     let mut fields = fields_of(&def).to_vec();
     let Some(i) = fields.iter().position(|f| f.name == from) else {
         return Err(SqlError::undefined_column(&format!("\"{from}\"")));
@@ -205,5 +252,6 @@ pub(crate) fn rename_attribute(name: &ir::ObjectName, from: &str, to: &str, txn:
     to.clone_into(&mut fields[i].name);
     fielddeps::rename(txn, def.oid, from, to);
     put_fields(txn, &mut def, fields);
-    Ok(QueryResult { tag: "ALTER TYPE".into(), ..Default::default() })
+    crate::typed_tables::follow(txn, def.oid, &[rename], env, state)?;
+    Ok(QueryResult { tag: tag(), ..Default::default() })
 }

@@ -198,7 +198,13 @@ impl Binder<'_> {
         let pgmem_catalog::TypeDefKind::Domain { base, typmod: dmod, not_null, checks, .. } = &def.kind else {
             return Err(SqlError::internal(format!("type {} is not a domain", def.name)));
         };
-        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit)?;
+        let inner = coerce_inner(self, e, from, base, if typmod >= 0 { typmod } else { *dmod }, context, explicit).map_err(|mut e| {
+            // A row that does not fit the composite type under the domain does not fit the domain.
+            if *from == Type::Record && e.message == SqlError::cannot_coerce("record", &base.name()).message {
+                e.message = SqlError::cannot_coerce("record", &Type::Domain(oid).name()).message;
+            }
+            e
+        })?;
         let checks = checks.iter().map(|c| Ok((c.name.clone(), self.bind_domain_check(&c.expr, base)?))).collect::<SqlResult<Vec<_>>>()?;
         Ok(Expr::CoerceToDomain(Box::new(crate::plan::DomainCoercion {
             expr: inner,
@@ -219,11 +225,15 @@ impl Binder<'_> {
     fn coerce_record(&self, e: Expr, oid: u32, context: CoercionContext, explicit: bool) -> SqlResult<Expr> {
         let fields = crate::usertypes::composite_fields(oid);
         let target = Type::Composite(oid);
+        let cannot = || SqlError::cannot_coerce("record", &target.name());
+        // The columns of a record that a subquery computes are not known.
+        if matches!(e, Expr::Col(_)) {
+            return Err(cannot());
+        }
         let Expr::Row { fields: items, types, .. } = e else {
             // A record computed at run time is converted when the statement runs.
             return Ok(Expr::Cast { expr: Box::new(e), to: target, typmod: -1, explicit: true, total: false });
         };
-        let cannot = || SqlError::cannot_coerce("record", &target.name());
         if items.len() < fields.len() {
             return Err(cannot().with_detail("Input has too few columns."));
         }
@@ -656,15 +666,7 @@ impl Binder<'_> {
                 Ok((Expr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, Type::Bool))
             }
             ir::Expr::Between { expr, low, high, negated, symmetric } => {
-                let ge = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: low.clone() };
-                let le = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: high.clone() };
-                let mut combined = ir::Expr::And(Box::new(ge), Box::new(le));
-                if *symmetric {
-                    let ge2 = ir::Expr::Binary { op: ">=".into(), left: expr.clone(), right: high.clone() };
-                    let le2 = ir::Expr::Binary { op: "<=".into(), left: expr.clone(), right: low.clone() };
-                    combined = ir::Expr::Or(Box::new(combined), Box::new(ir::Expr::And(Box::new(ge2), Box::new(le2))));
-                }
-                let (b, _) = self.bind_expr(&combined, ctx)?;
+                let b = self.bind_between(expr, low, high, *symmetric, ctx)?;
                 Ok((if *negated { Expr::Not(Box::new(b)) } else { b }, Type::Bool))
             }
             ir::Expr::InList { expr, list, negated } => self.bind_in_list(expr, list, *negated, ctx),
@@ -726,6 +728,7 @@ impl Binder<'_> {
             }
             ir::Expr::FieldAccess { expr, field } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
+                self.note_field(&t, field);
                 self.note_field_collation(&t, field);
                 select_field(e, &t, field)
             }
@@ -956,6 +959,25 @@ impl Binder<'_> {
         let (oid, _) = cols.first()?.perm?;
         let ordered = cols.iter().zip(1i16..).all(|(c, n)| c.perm == Some((oid, n)));
         self.catalog.views().find(|v| v.oid == oid && v.columns.len() == cols.len() && ordered).map(|v| v.oid)
+    }
+
+    /// Notes, for [`Self::field_reads`], that `field` is one of the composite type `ty`.
+    pub(super) fn note_field(&self, ty: &Type, field: &str) {
+        if let (0, Some(reads), Type::Composite(oid)) = (self.quiet.get(), self.field_reads.borrow_mut().as_mut(), ty.base()) {
+            reads.insert(super::name_key(field), oid);
+        }
+    }
+
+    /// `expr BETWEEN low AND high` as the comparisons it stands for. The operands are bound where
+    /// they are, not on copies: `field_reads` knows a field by its address.
+    fn bind_between(&self, expr: &ir::Expr, low: &ir::Expr, high: &ir::Expr, symmetric: bool, ctx: &Ctx) -> SqlResult<Expr> {
+        let within = |low: &ir::Expr, high: &ir::Expr| {
+            let (ge, _) = self.apart(|| self.bind_binary(">=", expr, low, ctx))?;
+            let (le, _) = self.apart(|| self.bind_binary("<=", expr, high, ctx))?;
+            Ok::<_, SqlError>(flatten(Expr::And(vec![ge, le])))
+        };
+        let between = within(low, high)?;
+        if symmetric { Ok(flatten(Expr::Or(vec![between, within(high, low)?]))) } else { Ok(between) }
     }
 
     fn bind_binary(&self, op: &str, left: &ir::Expr, right: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
@@ -1788,7 +1810,7 @@ impl Binder<'_> {
         if !ctx.clause.window_allowed() {
             return Err(window_misuse(ctx.clause));
         }
-        let spec = resolve_window_spec(over, &ctx.windows)?;
+        let spec = resolve_window_spec(over, ctx.windows)?;
         let inner = ctx.with_clause(Clause::WindowArg);
         let agg_call = match agg {
             Some(k) => Some(self.make_agg(name, k, f, &inner)?),
@@ -1838,13 +1860,32 @@ impl Binder<'_> {
                 })
             })
             .collect::<SqlResult<Vec<_>>>()?;
-        let frame = match &spec.frame {
+        let frame = match spec.frame {
             None => Frame::default_frame(),
-            Some(fr) => self.bind_frame(fr, &spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
+            Some(fr) => self.bind_frame(fr, spec.order_by, &order_by, &ctx.with_clause(Clause::Other))?,
         };
         let call = WinCall { kind, args, partition_by, order_by, frame, ty: ty.clone(), agg: agg_call };
         ctx.current().windows.borrow_mut().push(call.clone());
         Ok((Expr::WindowCall(Box::new(call)), ty))
+    }
+
+    /// Notes the fields the named windows `ctx` has read, while [`Self::field_reads`] collects them:
+    /// a window no call uses is not bound otherwise.
+    pub(super) fn note_window_reads(&self, ctx: &Ctx) {
+        if self.field_reads.borrow().is_none() {
+            return;
+        }
+        let ctx = ctx.with_clause(Clause::WindowArg);
+        for ir::NamedWindow { spec, .. } in ctx.windows {
+            let frame = spec.frame.iter().flat_map(|f| [&f.start, &f.end]).filter_map(|b| match b {
+                ir::FrameBound::Preceding(e) | ir::FrameBound::Following(e) => Some(&**e),
+                _ => None,
+            });
+            for e in spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr)).chain(frame) {
+                // What does not bind is reported where the window is used.
+                let _ = self.apart(|| self.bind_expr(e, &ctx));
+            }
+        }
     }
 
     /// A window frame. ROWS / GROUPS offsets are counts; a RANGE offset becomes the bound
@@ -2279,19 +2320,26 @@ fn cast_plan_column(plan: crate::plan::Rel, from: &Type, to: &Type) -> crate::pl
     }
 }
 
+/// The parts of an OVER spec, where the query has them: `field_reads` knows a field by its address.
+struct WindowParts<'s> {
+    partition_by: &'s [ir::Expr],
+    order_by: &'s [ir::OrderByExpr],
+    frame: Option<&'s ir::WindowFrame>,
+}
+
 /// Merges a named window into an OVER spec (`OVER (w ORDER BY x)`).
-fn resolve_window_spec(spec: &ir::WindowSpec, named: &[ir::NamedWindow]) -> SqlResult<ir::WindowSpec> {
-    let Some(base) = &spec.base else { return Ok(spec.clone()) };
+fn resolve_window_spec<'s>(spec: &'s ir::WindowSpec, named: &'s [ir::NamedWindow]) -> SqlResult<WindowParts<'s>> {
+    let own = WindowParts { partition_by: &spec.partition_by, order_by: &spec.order_by, frame: spec.frame.as_ref() };
+    let Some(base) = &spec.base else { return Ok(own) };
     let parent = named
         .iter()
         .find(|w| &w.name == base)
         .ok_or_else(|| SqlError::new(code::UNDEFINED_OBJECT, format!("window \"{base}\" does not exist")))?;
     let parent = resolve_window_spec(&parent.spec, named)?;
-    Ok(ir::WindowSpec {
-        base: None,
-        partition_by: if spec.partition_by.is_empty() { parent.partition_by } else { spec.partition_by.clone() },
-        order_by: if spec.order_by.is_empty() { parent.order_by } else { spec.order_by.clone() },
-        frame: spec.frame.clone().or(parent.frame),
+    Ok(WindowParts {
+        partition_by: if own.partition_by.is_empty() { parent.partition_by } else { own.partition_by },
+        order_by: if own.order_by.is_empty() { parent.order_by } else { own.order_by },
+        frame: own.frame.or(parent.frame),
     })
 }
 

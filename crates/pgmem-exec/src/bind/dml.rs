@@ -269,7 +269,7 @@ pub(crate) fn lookup_table(b: &Binder, name: &ir::ObjectName) -> SqlResult<Arc<T
         Some(pgmem_catalog::Relation::View(_)) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify view \"{base}\""))
             .with_detail("Views that do not select from a single table or view are not automatically updatable.")),
         Some(other) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("cannot modify {} \"{base}\"", other.kind_name()))),
-        None => Err(SqlError::undefined_table(&name.to_string()).about(pgmem_types::ErrorRef::Relation(name.0.join(".")))),
+        None => Err(b.catalog.missing_relation(name).about(pgmem_types::ErrorRef::Relation(name.0.join(".")))),
     }
 }
 
@@ -450,7 +450,12 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &rctx)?;
-                    for (fe, name, ty) in super::expr::expand_fields(e, &t)? {
+                    let fields = super::expr::expand_fields(e, &t)?;
+                    if let Some(items) = self.function_items.borrow_mut().as_mut() {
+                        let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
+                        items.insert(super::expr_key(expr), cols.collect());
+                    }
+                    for (fe, name, ty) in fields {
                         exprs.push(fe);
                         cols.push(OutCol::new(name, ty));
                     }
@@ -644,7 +649,8 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
                         continue;
                     }
                     let (x, t) = b.bind_expr(e, &vctx)?;
-                    bound.push(Some(coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name)?));
+                    let cast = coerce_assignment(b, x, &t, &col.ty, col.typmod, &col.name);
+                    bound.push(Some(cast.map_err(|err| super::at_uncastable(err, e))?));
                 }
                 out.push(bound);
             }
@@ -826,7 +832,8 @@ fn bind_one_assignment(
     }
     if steps.is_empty() {
         let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::UpdateSet))?;
-        out.push((slot, Some(coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name)?)));
+        let cast = coerce_assignment(b, e, &t, &col.ty, col.typmod, &col.name);
+        out.push((slot, Some(cast.map_err(|err| super::at_uncastable(err, value))?)));
         return Ok(());
     }
     // `SET c.a = x, c.b = y`: each changes what the ones before it made.
@@ -905,6 +912,7 @@ fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], valu
                     .iter()
                     .position(|f| f.name == *field)
                     .ok_or_else(|| cannot(code::UNDEFINED_COLUMN, format!("there is no such column in data type {}", ty.name())))?;
+                b.note_field(&ty, field);
                 (ty, typmod) = (fields[idx].ty.clone(), fields[idx].typmod);
                 bound.push(StoreStep::Field { idx, type_oid: oid, width: fields.len() });
             }

@@ -71,13 +71,13 @@ fn comment_target(
             };
             if catalog.lookup_relation(&table)?.is_none()
                 && let Some(t) = catalog.find_composite_relation(&table)?
-                && let pgmem_catalog::TypeDefKind::Composite { fields, relid } = &t.kind
+                && let pgmem_catalog::TypeDefKind::Composite { relid, .. } = &t.kind
             {
-                let i = fields
-                    .iter()
-                    .position(|f| f.name == column)
+                let attnum = t
+                    .kind
+                    .attnum(&column)
                     .ok_or_else(|| SqlError::undefined_column(&format!("\"{column}\" of relation \"{}\"", t.name)))?;
-                return Ok(Some((CLASS_CLASS_OID, *relid, i32::try_from(i + 1).unwrap_or(i32::MAX))));
+                return Ok(Some((CLASS_CLASS_OID, *relid, attnum)));
             }
             let r = relation(&table)?;
             let attnum = match &r {
@@ -1059,6 +1059,13 @@ pub(crate) fn drop_objects(d: &ir::Drop, txn: &mut Txn, env: &SessionEnv, state:
             }
             other => other?,
         };
+        if rel.is_none()
+            && let Some(t) = txn.catalog().find_composite_relation(name)?
+        {
+            let article = if d.object_type == ObjectType::Index { "an" } else { "a" };
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not {article} {}", t.name, kind.to_lowercase()))
+                .with_hint("Use DROP TYPE to remove a type."));
+        }
         let missing = |what: &str| -> SqlResult<()> {
             if d.if_exists { Ok(()) } else { Err(SqlError::new(code::UNDEFINED_TABLE, format!("{what} \"{base}\" does not exist"))) }
         };
@@ -1263,6 +1270,9 @@ fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out
 fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut tables: Vec<Arc<TableDef>> = Vec::new();
     for (i, n) in t.tables.iter().enumerate() {
+        if txn.catalog().lookup_relation(n)?.is_none() && txn.catalog().find_composite_relation(n)?.is_some() {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", n.base())));
+        }
         let table = txn.catalog().lookup_table(n)?;
         let only = t.only.get(i).copied().unwrap_or(false);
         if only && txn.catalog().is_partitioned(table.oid) {
@@ -1718,6 +1728,9 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     let Some(rel) = txn.catalog().lookup_relation(name)? else {
         if if_exists {
             return Ok(notice(tag_name, format!("relation \"{}\" does not exist, skipping", name.base())));
+        }
+        if let Some(t) = txn.catalog().find_composite_relation(name)? {
+            return Err(crate::alter_table::is_composite(&t.name));
         }
         return Err(SqlError::undefined_table(&name.to_string()));
     };

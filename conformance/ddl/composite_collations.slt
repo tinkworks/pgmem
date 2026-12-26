@@ -1,0 +1,178 @@
+# Attributes with a collation of their own: their numbers, typed tables, and what reads them when
+# the collation is dropped.
+
+statement ok
+CREATE COLLATION c1 (locale = 'C', provider = 'libc'); CREATE COLLATION c2 (locale = 'C', provider = 'libc')
+
+statement ok
+CREATE TYPE p AS (w int, x text COLLATE c1, y text COLLATE c2, z int)
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE w
+
+statement ok
+CREATE TABLE typed OF p
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attisdropped, CASE WHEN NOT attisdropped THEN attcollation::regcollation::text END AS coll FROM pg_attribute WHERE attnum > 0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('c', 'r')) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attisdropped:bool | coll:text
+p | 1 | ........pg.dropped.1........ | t | NULL
+p | 2 | x | f | c1
+p | 3 | y | f | c2
+p | 4 | z | f | -
+typed | 1 | x | f | c1
+typed | 2 | y | f | c2
+typed | 3 | z | f | -
+
+query
+SELECT a.attname, d.refobjid::regcollation::text FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.objid AND a.attnum = d.objsubid WHERE d.refclassid = 'pg_collation'::regclass AND a.attrelid = 'p'::regclass ORDER BY 1
+----
+attname:name | refobjid:text
+x | c1
+y | c2
+
+statement ok
+CREATE TABLE plain (x text COLLATE c1, y text COLLATE c2, z int); ALTER TABLE plain OF p
+
+statement ok
+CREATE TABLE other (x text, y text COLLATE c2, z int)
+
+statement error 42804 table "other" has different type for column "x"
+ALTER TABLE other OF p
+
+statement ok
+ALTER TABLE plain NOT OF; DROP TABLE plain, other
+
+statement ok
+CREATE TABLE t (c p, k int, CHECK ((c).x <> 'bad'), CONSTRAINT keep CHECK ((c).y <> 'bad'))
+
+statement ok
+CREATE INDEX ix ON t (((c).x))
+
+statement ok
+CREATE INDEX iy ON t (((c).y))
+
+statement ok
+CREATE VIEW vx AS SELECT (c).x FROM t
+
+statement ok
+CREATE VIEW vy AS SELECT (c).y FROM t
+
+statement ok
+CREATE VIEW vvx AS SELECT * FROM vx
+
+statement ok
+CREATE TABLE part (c p, k int) PARTITION BY RANGE (((c).x)); CREATE VIEW pv AS SELECT (c).x FROM part
+
+statement ok
+CREATE TABLE gen (c p, g int GENERATED ALWAYS AS (length((c).x)) STORED, h int)
+
+statement ok
+CREATE DOMAIN dx AS p CHECK ((VALUE).x <> 'bad') CONSTRAINT dy CHECK ((VALUE).y <> 'bad')
+
+statement error 2BP01 cannot drop collation c1 because other objects depend on it
+DROP COLLATION c1
+
+statement ok
+DROP COLLATION c1 CASCADE
+
+query
+SELECT relname, relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1
+----
+relname:name | relkind:char
+gen | r
+iy | i
+p | c
+t | r
+typed | r
+vy | v
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attisdropped, CASE WHEN NOT attisdropped THEN attcollation::regcollation::text END AS coll FROM pg_attribute WHERE attnum > 0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('c', 'r')) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attisdropped:bool | coll:text
+gen | 1 | c | f | -
+gen | 2 | ........pg.dropped.2........ | t | NULL
+gen | 3 | h | f | -
+p | 1 | ........pg.dropped.1........ | t | NULL
+p | 2 | ........pg.dropped.2........ | t | NULL
+p | 3 | y | f | c2
+p | 4 | z | f | -
+t | 1 | c | f | -
+t | 2 | k | f | -
+typed | 1 | ........pg.dropped.1........ | t | NULL
+typed | 2 | y | f | c2
+typed | 3 | z | f | -
+
+query
+SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass OR contypid = 'dx'::regtype ORDER BY 1
+----
+conname:name
+dy
+keep
+
+statement ok
+INSERT INTO t VALUES (ROW('b', 2), 3)
+
+query
+SELECT * FROM vy
+----
+y:text
+b
+
+statement ok
+ALTER COLLATION c2 RENAME TO c3
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attisdropped, CASE WHEN NOT attisdropped THEN attcollation::regcollation::text END AS coll FROM pg_attribute WHERE attnum > 0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('c', 'r')) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attisdropped:bool | coll:text
+gen | 1 | c | f | -
+gen | 2 | ........pg.dropped.2........ | t | NULL
+gen | 3 | h | f | -
+p | 1 | ........pg.dropped.1........ | t | NULL
+p | 2 | ........pg.dropped.2........ | t | NULL
+p | 3 | y | f | c3
+p | 4 | z | f | -
+t | 1 | c | f | -
+t | 2 | k | f | -
+typed | 1 | ........pg.dropped.1........ | t | NULL
+typed | 2 | y | f | c3
+typed | 3 | z | f | -
+
+statement ok
+CREATE SCHEMA s; ALTER COLLATION c3 SET SCHEMA s
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT relname, relkind FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1
+----
+relname:name | relkind:char
+gen | r
+p | c
+t | r
+typed | r
+
+query
+SELECT attrelid::regclass::text, attnum, attname, attisdropped, CASE WHEN NOT attisdropped THEN attcollation::regcollation::text END AS coll FROM pg_attribute WHERE attnum > 0 AND attrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('c', 'r')) ORDER BY 1, 2
+----
+attrelid:text | attnum:int2 | attname:name | attisdropped:bool | coll:text
+gen | 1 | c | f | -
+gen | 2 | ........pg.dropped.2........ | t | NULL
+gen | 3 | h | f | -
+p | 1 | ........pg.dropped.1........ | t | NULL
+p | 2 | ........pg.dropped.2........ | t | NULL
+p | 3 | ........pg.dropped.3........ | t | NULL
+p | 4 | z | f | -
+t | 1 | c | f | -
+t | 2 | k | f | -
+typed | 1 | ........pg.dropped.1........ | t | NULL
+typed | 2 | ........pg.dropped.2........ | t | NULL
+typed | 3 | z | f | -
+

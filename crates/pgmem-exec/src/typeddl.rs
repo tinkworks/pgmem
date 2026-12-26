@@ -2,6 +2,7 @@
 //! `pg_enum.c`), with the dependency checks of `DROP TYPE` (`dependency.c`).
 
 use crate::bind::{Binder, Clause, Ctx, Level, Scope, resolve_type_name};
+use crate::column_drop::Node;
 use crate::ddl::{alter_table_action, padded_rows};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::session::{Notice, QueryResult, SessionEnv};
@@ -63,7 +64,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                 };
                 fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
             }
-            TypeDefKind::Composite { fields, relid: 0 }
+            TypeDefKind::Composite { fields, relid: 0, dropped: Vec::new() }
         }
     };
     // Array type OID first, as AssignTypeArrayOid does.
@@ -86,7 +87,7 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
             }
             TypeDefKind::Enum { labels: out }
         }
-        (TypeDefKind::Composite { fields, .. }, _) => TypeDefKind::Composite { fields, relid: cat.alloc_oid() },
+        (TypeDefKind::Composite { fields, dropped, .. }, _) => TypeDefKind::Composite { fields, relid: cat.alloc_oid(), dropped },
         (other, _) => other,
     };
     let is_enum = matches!(kind, TypeDefKind::Enum { .. });
@@ -499,7 +500,9 @@ fn rewrite_all_names(txn: &mut Txn, f: &mut dyn FnMut(ir::Leaf)) {
 pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     match &at.action {
         ir::AlterTypeAction::Attributes(actions) => return crate::typeattrs::alter_attributes(&at.name, actions, txn, binder, env, state),
-        ir::AlterTypeAction::RenameAttribute { from, to } => return crate::typeattrs::rename_attribute(&at.name, from, to, txn),
+        ir::AlterTypeAction::RenameAttribute { from, to, cascade } => {
+            return crate::typeattrs::rename_attribute(&at.name, from, to, *cascade, txn, env, state);
+        }
         _ => {}
     }
     let mut def = user_type(binder.catalog, &at.name)?;
@@ -761,6 +764,10 @@ pub(crate) enum Dependent {
     Attribute { ty: QualName, oid: Oid, field: String },
     /// A user-defined cast from or to the type.
     Cast { oid: Oid, label: String },
+    /// A typed table of the type.
+    Table { name: QualName, oid: Oid },
+    /// A view or materialized view whose query names the type.
+    View { name: QualName, node: Node },
     /// A rule on `relation` with a constant of the type or a cast to it.
     Rule { relation: QualName, oid: Oid, label: String },
 }
@@ -773,6 +780,8 @@ impl Dependent {
             Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
             Dependent::Cast { label, .. } | Dependent::Rule { label, .. } => label.clone(),
+            Dependent::Table { name, .. } => format!("table {}", name.name),
+            Dependent::View { name, .. } => format!("view {}", name.name),
         }
     }
 
@@ -780,9 +789,12 @@ impl Dependent {
     fn order(&self) -> (Oid, usize) {
         match self {
             Dependent::Column { table_oid, slot, .. } | Dependent::Default { table_oid, slot, .. } => (*table_oid, *slot),
-            Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } | Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => {
-                (*oid, 0)
-            }
+            Dependent::Type { oid, .. }
+            | Dependent::Attribute { oid, .. }
+            | Dependent::Cast { oid, .. }
+            | Dependent::Table { oid, .. }
+            | Dependent::Rule { oid, .. } => (*oid, 0),
+            Dependent::View { node, .. } => node.order(),
         }
     }
 }
@@ -843,7 +855,40 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
             _ => None,
         }
     };
+    // How a stored query names the type: through its array type, itself or not at all.
+    let query_mentions = |q: &ir::Query, constants: &[Oid]| -> Option<bool> {
+        let mut found = None;
+        q.clone().walk_types_mut(&mut |ty| {
+            if ty.schema.is_some()
+                && let Ok((named, _)) = crate::bind::resolve_type_name(cat, ty)
+            {
+                found = found.or_else(|| mentions(&named));
+            }
+        });
+        found.or_else(|| constants.contains(&oid).then_some(false))
+    };
+    for v in cat.views() {
+        if let Some(arr) = query_mentions(&v.query, &v.constants) {
+            let d = Dependent::View { name: QualName::new(&v.schema, &v.name), node: Node::View(v.oid) };
+            if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
+        }
+    }
     for t in cat.tables() {
+        // The view depends on the type as a whole, not only its columns.
+        if let Some(mv) = &t.matview
+            && let Some(arr) = query_mentions(&mv.query, &mv.constants)
+        {
+            let d = Dependent::View { name: t.qualified(), node: Node::MatView(t.oid) };
+            if arr {
+                via_array.push((d, Via::Array))
+            } else {
+                direct.push((d, Via::Direct))
+            }
+            continue;
+        }
+        if t.of_type == Some(oid) {
+            direct.push((Dependent::Table { name: t.qualified(), oid: t.oid }, Via::Direct));
+        }
         for (slot, c) in t.live_columns() {
             if let Some(arr) = mentions(&c.ty) {
                 let d = Dependent::Column { table: t.qualified(), table_oid: t.oid, slot, column: c.name.clone() };
@@ -1030,6 +1075,8 @@ fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
         Dependent::Column { table: name, .. }
         | Dependent::Default { table: name, .. }
         | Dependent::Type { name, .. }
+        | Dependent::View { name, .. }
+        | Dependent::Table { name, .. }
         | Dependent::Rule { relation: name, .. }
         | Dependent::Attribute { ty: name, .. } => dropping.contains(name),
         Dependent::Cast { .. } => false,
@@ -1113,9 +1160,22 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
             Via::Array => format!("type {name}[]"),
             Via::Member(m) => m.clone(),
         };
+        if let Dependent::View { node, .. } = dep {
+            let mut listed = Vec::new();
+            out.extend(crate::column_drop::object_lines(cat, *node, &target, &dropping, &mut listed));
+            dropping.extend(crate::column_drop::views(cat, &listed));
+            continue;
+        }
         out.push(format!("{} depends on {target}", dep.describe()));
         if let Dependent::Type { name: over, oid } = dep {
             dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
+        }
+        if let Dependent::Table { oid, .. } = dep {
+            out.extend(crate::readers::user_lines(cat, *oid, &dropping));
+        }
+        if let Dependent::Attribute { ty, oid, field } = dep {
+            let on = format!("column {field} of composite type {}", ty.name);
+            out.extend(crate::fielddeps::lines(cat, &crate::fielddeps::users(cat, *oid, field), &on));
         }
         if let Dependent::Column { table_oid, column, .. } = dep {
             let (lines, views) = crate::column_drop::lines(cat, *table_oid, column, &columns, &dropping);
@@ -1147,11 +1207,17 @@ pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out
                 listed_objects(cat, oid, dropping, out);
             }
             Dependent::Attribute { oid, field, .. } => {
-                if let Some(TypeDefKind::Composite { fields, relid }) = cat.type_by_oid(oid).map(|t| &t.kind)
-                    && let Some(i) = fields.iter().position(|f| f.name == field)
+                if let Some(kind @ TypeDefKind::Composite { relid, .. }) = cat.type_by_oid(oid).map(|t| &t.kind)
+                    && let Some(attnum) = kind.attnum(&field)
                 {
-                    out.push((*relid, i32::try_from(i + 1).unwrap_or(0)));
+                    out.push((*relid, attnum));
                 }
+                crate::fielddeps::listed_objects(cat, &crate::fielddeps::users(cat, oid, &field), out);
+            }
+            Dependent::View { node, .. } => crate::column_drop::listed_with(cat, node, dropping, out),
+            Dependent::Table { oid, .. } => {
+                out.push((oid, 0));
+                crate::readers::listed_objects(cat, oid, dropping, out);
             }
             Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => out.push((oid, 0)),
         }
@@ -1181,13 +1247,23 @@ pub(crate) fn drop_dependents(
     }
     for (dep, _) in all {
         // An earlier dependent's cascade may have taken the table already.
-        let gone =
-            matches!(&dep, Dependent::Column { table, .. } | Dependent::Default { table, .. } if txn.catalog().table_q(table).is_none());
+        let gone = match &dep {
+            Dependent::Column { table, .. } | Dependent::Default { table, .. } | Dependent::Table { name: table, .. } => {
+                txn.catalog().table_q(table).is_none()
+            }
+            _ => false,
+        };
         if gone || is_dropped(&dep, dropping) {
+            continue;
+        }
+        if let Dependent::View { node, .. } = dep {
+            dropped.extend(crate::column_drop::drop_object(txn, node, dropping, env, state)?);
             continue;
         }
         dropped.push(dep.describe());
         match dep {
+            Dependent::View { .. } => {}
+            Dependent::Table { name, oid } => crate::fielddeps::drop_table(txn, name, oid, dropped, env, state)?,
             Dependent::Column { table, column, .. } => {
                 dropped.extend(crate::column_drop::cascade(txn, &table, &column, &columns, dropping, env, state)?);
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
@@ -1205,23 +1281,27 @@ pub(crate) fn drop_dependents(
                 txn.catalog_mut().drop_cast(oid);
             }
             Dependent::Rule { .. } => {}
-            Dependent::Attribute { ty, field, .. } => drop_attribute(txn, &ty, &field),
+            Dependent::Attribute { ty, oid, field } => {
+                let users = crate::fielddeps::users(txn.catalog(), oid, &field);
+                dropped.extend(crate::fielddeps::drop_all(txn, users, env, state)?);
+                drop_attribute(txn, &ty, &field);
+            }
         }
     }
     Ok(())
 }
 
-/// Removes attribute `field` of composite type `ty`, from stored values too.
+/// Removes attribute `field` of composite type `ty`, from stored values too. What reads it is
+/// gone already.
 pub(crate) fn drop_attribute(txn: &mut Txn, ty: &QualName, field: &str) {
     let Some(mut t) = txn.catalog().type_by_name(&ty.schema, &ty.name).map(|t| (**t).clone()) else { return };
-    let TypeDefKind::Composite { fields, relid } = &mut t.kind else { return };
-    let Some(i) = fields.iter().position(|f| f.name == field) else { return };
-    fields.remove(i);
-    let (oid, relid) = (t.oid, *relid);
+    let Some((i, attnum)) = t.kind.drop_field(field) else { return };
+    let TypeDefKind::Composite { relid, .. } = t.kind else { return };
+    let oid = t.oid;
     txn.catalog_mut().replace_type(ty, t);
     // Stored values of the type lose the field, and its comment goes.
-    txn.catalog_mut().drop_attribute_comment(relid, i32::try_from(i + 1).unwrap_or(i32::MAX));
-    crate::rowtype_deps::rewrite_stored(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
+    txn.catalog_mut().drop_attribute_comment(relid, attnum);
+    crate::fielddeps::fit_values(txn, oid, crate::rowtype_deps::FieldChange::Remove(i));
 }
 
 /// An error deparsing a stored text leaves the text out, except running out of stack: the

@@ -590,12 +590,10 @@ pub(crate) fn drop_with_users(
     state: &StatementState,
 ) -> SqlResult<()> {
     let notices = state.notices.borrow().len();
-    // Attribute numbers are looked up first: dropping an attribute moves the later ones down.
-    let attributes: Vec<Option<(QualName, String)>> = users.iter().map(|u| attribute(txn.catalog(), u)).collect();
     // What depends on an object is listed after it.
-    for (user, attribute) in users.iter().zip(&attributes).rev() {
-        match attribute {
-            Some((ty, field)) => crate::typeddl::drop_attribute(txn, ty, field),
+    for user in users.iter().rev() {
+        match attribute(txn.catalog(), user) {
+            Some((ty, field)) => crate::typeddl::drop_attribute(txn, &ty, &field),
             None => drop_user(user, txn, env, state)?,
         }
     }
@@ -609,8 +607,8 @@ pub(crate) fn drop_with_users(
 /// The composite type and name of the attribute `user` is, if it is one.
 fn attribute(cat: &Catalog, user: &Dependent) -> Option<(QualName, String)> {
     let ty = cat.composite_by_relid(user.oid).filter(|_| user.class == views::CLASS_CLASS_OID)?;
-    let TypeDefKind::Composite { fields, .. } = &ty.kind else { return None };
-    let field = fields.get(usize::try_from(user.sub).ok()?.checked_sub(1)?)?;
+    let attributes = ty.kind.attributes();
+    let (field, _) = attributes.get(usize::try_from(user.sub).ok()?.checked_sub(1)?).filter(|(_, dropped)| !dropped)?;
     Some((QualName::new(&ty.schema, &ty.name), field.name.clone()))
 }
 

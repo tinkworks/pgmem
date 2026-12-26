@@ -654,7 +654,7 @@ fn partitioned_parent(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<(Ar
     let parent = match catalog.lookup_relation(name)? {
         Some(Relation::Table(t)) => t,
         Some(r) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", r.name()))),
-        None => return Err(SqlError::undefined_table(&name.to_string())),
+        None => return Err(catalog.missing_relation(name)),
     };
     let key =
         catalog.partition_key(parent.oid).cloned().ok_or_else(|| bad_definition(format!("\"{}\" is not partitioned", parent.name)))?;
@@ -814,6 +814,7 @@ pub(crate) fn create_partition(
             .collect(),
         indexes: Vec::new(),
         matview: None,
+        of_type: None,
         unlogged: ct.options.unlogged,
         replident: 'd',
         reloptions,
@@ -1038,6 +1039,9 @@ pub(crate) fn attach(
     };
     if catalog.partition_of(part.oid).is_some() {
         return Err(bad_definition(format!("\"{}\" is already a partition", part.name)));
+    }
+    if part.of_type.is_some() {
+        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot attach a typed table as partition"));
     }
     if part.oid == parent.oid || catalog.partition_ancestors(parent.oid).contains(&part.oid) {
         return Err(SqlError::new(code::DUPLICATE_TABLE, "circular inheritance not allowed")

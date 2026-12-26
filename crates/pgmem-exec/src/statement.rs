@@ -27,15 +27,21 @@ pub(crate) fn leading_with(stmt: &Statement) -> Option<&ir::With> {
     }
 }
 
+fn with_of(stmt: &mut Statement) -> Option<&mut Option<ir::With>> {
+    Some(match stmt {
+        Statement::Query(q) => &mut q.with,
+        Statement::Insert(i) => &mut i.with,
+        Statement::Update(u) => &mut u.with,
+        Statement::Delete(d) => &mut d.with,
+        Statement::Merge(m) => &mut m.with,
+        _ => return None,
+    })
+}
+
 fn without_with(stmt: &Statement) -> Statement {
     let mut s = stmt.clone();
-    match &mut s {
-        Statement::Query(q) => q.with = None,
-        Statement::Insert(i) => i.with = None,
-        Statement::Update(u) => u.with = None,
-        Statement::Delete(d) => d.with = None,
-        Statement::Merge(m) => m.with = None,
-        _ => {}
+    if let Some(with) = with_of(&mut s) {
+        *with = None;
     }
     s
 }
@@ -138,6 +144,24 @@ fn cte_is_read(name: &str, later: &[ir::Cte], body: &Statement) -> bool {
 /// The result columns of a statement with a leading WITH, binding without running it.
 pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> SqlResult<Option<Vec<crate::plan::OutCol>>> {
     let Some(with) = leading_with(stmt) else { return Ok(None) };
+    describe_parts(with, &without_with(stmt), binder, ctx)
+}
+
+/// [`describe_with`] that binds `stmt` itself, not a copy of a part of it: the binder notes some
+/// expressions and names by their address.
+pub(crate) fn describe_in_place(stmt: &mut Statement, binder: &Binder, ctx: &Ctx) -> SqlResult<Option<Vec<crate::plan::OutCol>>> {
+    if leading_with(stmt).is_none() {
+        return Ok(None);
+    }
+    let Some(with) = with_of(stmt).and_then(Option::take) else { return Ok(None) };
+    let columns = describe_parts(&with, stmt, binder, ctx);
+    if let Some(place) = with_of(stmt) {
+        *place = Some(with);
+    }
+    columns
+}
+
+fn describe_parts(with: &ir::With, body: &Statement, binder: &Binder, ctx: &Ctx) -> SqlResult<Option<Vec<crate::plan::OutCol>>> {
     let mut ctx = ctx.fresh(ctx.clause);
     for cte in &with.ctes {
         let binding = match &cte.query.body {
@@ -161,15 +185,15 @@ pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> Sql
         };
         ctx.ctes.push(binding);
     }
-    let cols = match without_with(stmt) {
-        Statement::Query(q) => binder.bind_query(&q, &ctx)?.columns,
-        Statement::Insert(i) => bind::bind_insert(binder, &i, &ctx)?.returning_cols,
-        Statement::Update(u) => bind::bind_update(binder, &u, &ctx)?.returning_cols,
-        Statement::Delete(d) => bind::bind_delete(binder, &d, &ctx)?.returning_cols,
-        Statement::Merge(m) => bind::merge::bind_merge(binder, &m, &ctx)?.returning_cols,
+    let cols = match body {
+        Statement::Query(q) => binder.bind_query(q, &ctx)?.columns,
+        Statement::Insert(i) => bind::bind_insert(binder, i, &ctx)?.returning_cols,
+        Statement::Update(u) => bind::bind_update(binder, u, &ctx)?.returning_cols,
+        Statement::Delete(d) => bind::bind_delete(binder, d, &ctx)?.returning_cols,
+        Statement::Merge(m) => bind::merge::bind_merge(binder, m, &ctx)?.returning_cols,
         _ => Vec::new(),
     };
-    Ok(match stmt {
+    Ok(match body {
         Statement::Query(_) => Some(cols),
         _ if cols.is_empty() => None,
         _ => Some(cols),

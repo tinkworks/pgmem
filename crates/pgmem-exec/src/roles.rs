@@ -737,7 +737,11 @@ pub(crate) fn drop_role(names: &[String], if_exists: bool, txn: &mut Txn, env: &
 /// The objects a GRANT target names: (object, is sequence).
 fn target_objects(catalog: &Catalog, target: &ir::GrantTarget) -> SqlResult<Vec<(GrantObject, bool)>> {
     let rel = |n: &ir::ObjectName, want_seq: Option<bool>| -> SqlResult<(GrantObject, bool)> {
-        let r = catalog.lookup_relation(n)?.ok_or_else(|| SqlError::undefined_table(&n.to_string()))?;
+        let r = match (catalog.lookup_relation(n)?, catalog.find_composite_relation(n)?) {
+            (Some(r), _) => r,
+            (None, Some(t)) => return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is a composite type", t.name))),
+            (None, None) => return Err(SqlError::undefined_table(&n.to_string())),
+        };
         let seq = matches!(r, Relation::Sequence(_));
         if want_seq == Some(true) && !seq {
             return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a sequence", n.base())));

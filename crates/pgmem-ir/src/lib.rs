@@ -859,6 +859,15 @@ pub enum Leaf<'a> {
     Type(&'a mut TypeName),
     /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
     String(&'a mut String),
+    /// The field name of an [`Expr::FieldAccess`], before the leaves of the expression it is of.
+    Field(&'a mut String),
+    /// The items of a `ROW(...)` cast to a type, before their leaves.
+    Row(&'a mut TypeName, &'a mut Vec<Expr>),
+    /// A SET target below a column (`c.x` in `SET c.x = 1`), before the leaves of its value. The
+    /// fields after a subscript are strings among those ([`STORE_FUNCTION`]).
+    Target(&'a mut Vec<String>),
+    /// The select list of a [`Select`] or a RETURNING list, before the leaves of its items.
+    Projection(&'a mut Vec<SelectItem>),
     /// The collation of an [`Expr::Collate`].
     Collation(&'a mut ObjectName),
 }
@@ -1267,6 +1276,8 @@ pub struct CreateTableOptions {
     pub partition_by: Option<PartitionSpec>,
     /// `PARTITION OF parent FOR VALUES ... | DEFAULT`.
     pub partition_of: Option<(ObjectName, PartitionBoundSpec)>,
+    /// `OF composite_type`: a typed table, whose `columns` are only options of the type's.
+    pub of_type: Option<TypeName>,
     /// `WITH (storage_parameter [= value], ...)`.
     pub reloptions: Vec<RelOption>,
     /// `INHERITS (parent, ...)`.
@@ -1315,6 +1326,7 @@ impl Default for CreateTableOptions {
             column_names: Vec::new(),
             partition_by: None,
             partition_of: None,
+            of_type: None,
             reloptions: Vec::new(),
             inherits: Vec::new(),
         }
@@ -1952,6 +1964,8 @@ pub enum AlterTableAction {
     Inherit(ObjectName),
     /// `NO INHERIT parent`.
     NoInherit(ObjectName),
+    /// `OF composite_type`, or `NOT OF`.
+    OfType(Option<TypeName>),
     /// `SET (storage_parameter, ...)` / `RESET (storage_parameter, ...)` among other actions.
     RelOptions {
         reset: bool,
@@ -2166,23 +2180,23 @@ pub enum AlterTypeAction {
     RenameAttribute {
         from: String,
         to: String,
+        cascade: bool,
     },
     /// `OWNER TO`, `SET SCHEMA public`: accepted without effect.
     NoOp,
 }
 
 /// One `ALTER TYPE ... {ADD | DROP | ALTER} ATTRIBUTE` action of a composite type. A trailing
-/// `RESTRICT` / `CASCADE` is parsed for all of them but only matters to `DROP` (CASCADE also
-/// drops the objects using the attribute); pgmem has no typed tables, the other thing it
-/// would extend to.
+/// `CASCADE` changes the typed tables of the type too, and lets `DROP` take the objects using the
+/// attribute along.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeAttributeAction {
     /// `ADD ATTRIBUTE name type [COLLATE collation]`.
-    Add { name: String, ty: TypeName, collation: Option<ObjectName> },
+    Add { name: String, ty: TypeName, collation: Option<ObjectName>, cascade: bool },
     /// `DROP ATTRIBUTE [IF EXISTS] name [CASCADE]`.
     Drop { name: String, if_exists: bool, cascade: bool },
     /// `ALTER ATTRIBUTE name [SET DATA] TYPE type [COLLATE collation]`.
-    AlterType { name: String, ty: TypeName, collation: Option<ObjectName> },
+    AlterType { name: String, ty: TypeName, collation: Option<ObjectName>, cascade: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2504,17 +2518,20 @@ impl Expr {
             }
             Expr::Cast { expr, ty } => {
                 f(Leaf::Type(ty));
+                if let Expr::Row(items) = &mut **expr {
+                    f(Leaf::Row(ty, items));
+                }
                 expr.walk_leaves_mut(f);
             }
             Expr::Collate { expr, collation } => {
                 f(Leaf::Collation(collation));
                 expr.walk_leaves_mut(f);
             }
-            Expr::Unary { expr, .. }
-            | Expr::Not(expr)
-            | Expr::IsNull { expr, .. }
-            | Expr::IsBool { expr, .. }
-            | Expr::FieldAccess { expr, .. } => expr.walk_leaves_mut(f),
+            Expr::Unary { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => expr.walk_leaves_mut(f),
+            Expr::FieldAccess { expr, field } => {
+                f(Leaf::Field(field));
+                expr.walk_leaves_mut(f);
+            }
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)
             | Expr::Or(left, right)
@@ -2680,6 +2697,7 @@ impl Select {
         if let Distinct::On(exprs) = &mut self.distinct {
             exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         }
+        f(Leaf::Projection(&mut self.projection));
         self.projection.iter_mut().for_each(|item| item.walk_leaves_mut(f));
         self.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
         if let Some(e) = &mut self.selection {
@@ -2735,10 +2753,14 @@ impl SetExpr {
 }
 
 fn assignments_walk_leaves_mut(sets: &mut [Assignment], f: &mut dyn FnMut(Leaf)) {
-    sets.iter_mut().for_each(|a| a.value.walk_leaves_mut(f));
+    for a in sets {
+        a.columns.iter_mut().filter(|path| path.len() > 1).for_each(|path| f(Leaf::Target(path)));
+        a.value.walk_leaves_mut(f);
+    }
 }
 
-fn returning_walk_leaves_mut(items: &mut [SelectItem], f: &mut dyn FnMut(Leaf)) {
+fn returning_walk_leaves_mut(items: &mut Vec<SelectItem>, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Projection(items));
     items.iter_mut().for_each(|i| i.walk_leaves_mut(f));
 }
 
@@ -2802,7 +2824,7 @@ fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(oc) = &mut ins.on_conflict {
         on_conflict_walk_leaves_mut(oc, f);
     }
-    ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    returning_walk_leaves_mut(&mut ins.returning, f);
 }
 
 fn on_conflict_walk_leaves_mut(oc: &mut OnConflict, f: &mut dyn FnMut(Leaf)) {
@@ -2870,6 +2892,9 @@ fn create_table_walk_leaves_mut(ct: &mut CreateTable, f: &mut dyn FnMut(Leaf)) {
     }
     if let Some(part) = &mut ct.options.partition_by {
         part.keys.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+    }
+    if let Some(ty) = &mut ct.options.of_type {
+        f(Leaf::Type(ty));
     }
     if let Some((_, bound)) = &mut ct.options.partition_of {
         partition_bound_walk_leaves_mut(bound, f);

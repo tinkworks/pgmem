@@ -280,7 +280,7 @@ pub struct Ctx<'l> {
     pub ctes: Vec<CteBinding>,
     pub clause: Clause,
     /// Named windows of the current SELECT.
-    pub windows: Vec<pgmem_ir::NamedWindow>,
+    pub windows: &'l [pgmem_ir::NamedWindow],
     /// Query levels dropped from `levels` while binding one of their FROM items, with the
     /// position they held: a reference from inside the item to a level below that position
     /// leaves the query, which makes it correlated too.
@@ -289,7 +289,7 @@ pub struct Ctx<'l> {
 
 impl<'l> Ctx<'l> {
     pub fn new(level: &'l Level) -> Ctx<'l> {
-        Ctx { levels: vec![level], ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() }
+        Ctx { levels: vec![level], ctes: Vec::new(), clause: Clause::Other, windows: &[], hidden: Vec::new() }
     }
 
     pub fn current(&self) -> &'l Level {
@@ -297,12 +297,12 @@ impl<'l> Ctx<'l> {
     }
 
     pub fn with_clause(&self, clause: Clause) -> Ctx<'l> {
-        Ctx { levels: self.levels.clone(), ctes: self.ctes.clone(), clause, windows: self.windows.clone(), hidden: self.hidden.clone() }
+        Ctx { levels: self.levels.clone(), ctes: self.ctes.clone(), clause, windows: self.windows, hidden: self.hidden.clone() }
     }
 
     /// The same levels and CTEs for a new query body: no named windows.
     pub fn fresh(&self, clause: Clause) -> Ctx<'l> {
-        Ctx { windows: Vec::new(), ..self.with_clause(clause) }
+        Ctx { windows: &[], ..self.with_clause(clause) }
     }
 
     /// Records a reference `depth` levels out from the current one: every query level it
@@ -333,7 +333,7 @@ impl<'l> Ctx<'l> {
         }
         let mut levels: Vec<&'m Level> = self.levels.clone();
         levels.push(level);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: Vec::new(), hidden: self.hidden.clone() }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: &[], hidden: self.hidden.clone() }
     }
 
     /// A context for an item of this level's FROM clause: the current (not yet populated)
@@ -348,7 +348,7 @@ impl<'l> Ctx<'l> {
             hidden.push((levels.len(), current));
         }
         levels.extend_from_slice(extra);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: Vec::new(), hidden }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: &[], hidden }
     }
 
     /// The same query level with its FROM scope filled in.
@@ -359,7 +359,7 @@ impl<'l> Ctx<'l> {
         let mut levels: Vec<&'m Level> = self.levels.clone();
         levels.pop();
         levels.push(level);
-        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: self.windows.clone(), hidden: self.hidden.clone() }
+        Ctx { levels, ctes: self.ctes.clone(), clause: Clause::Other, windows: self.windows, hidden: self.hidden.clone() }
     }
 }
 
@@ -377,10 +377,15 @@ pub fn expr_key(expr: &pgmem_ir::Expr) -> usize {
     std::ptr::from_ref(expr) as usize
 }
 
+/// Identifies a name of a parsed statement by the address of its text.
+pub(crate) fn name_key(name: &str) -> usize {
+    name.as_ptr() as usize
+}
+
 /// Statement-wide binder state.
 pub struct Binder<'a> {
     /// The scope columns of each function item bound, when they are asked for.
-    function_items: RefCell<Option<FunctionItems>>,
+    pub(crate) function_items: RefCell<Option<FunctionItems>>,
     pub catalog: &'a Catalog,
     /// Parameter types: declared by the client or inferred; `Unknown` until resolved.
     pub params: RefCell<Vec<Type>>,
@@ -440,6 +445,9 @@ pub struct Binder<'a> {
     /// constant its conversion rejects stays unconverted, so the error comes with the row
     /// that needs the value (see [`Binder::deferring_conversions`]).
     defer_conversions: Cell<bool>,
+    /// When recording: the composite type of each field that an `(expr).field` or a SET target
+    /// outside views names, by [`name_key`] of its name.
+    pub(crate) field_reads: RefCell<Option<std::collections::HashMap<usize, Oid>>>,
     /// While an expression binds: the collation its children bound so far merge to.
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
@@ -469,6 +477,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            field_reads: RefCell::new(None),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
@@ -921,6 +930,11 @@ pub(crate) fn at_expr(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
         Some(key) => e.about(pgmem_types::ErrorRef::Expr(key)),
         None => at_subquery(e, node),
     }
+}
+
+/// `e` about the row constructor `node` when it does not fit a composite type.
+pub(crate) fn at_uncastable(e: SqlError, node: &pgmem_ir::Expr) -> SqlError {
+    if e.code == code::CANNOT_COERCE && matches!(node, pgmem_ir::Expr::Row(_)) { at_expr(e, node) } else { e }
 }
 
 /// `e` about `node`, too long for a [`pgmem_types::node_key`], when it is a subquery.

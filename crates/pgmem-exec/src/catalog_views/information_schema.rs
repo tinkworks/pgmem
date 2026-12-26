@@ -288,22 +288,31 @@ fn view_updatable(catalog: &pgmem_catalog::Catalog, v: &ViewDef) -> bool {
 fn tables(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(TABLES);
-    let row = |schema: &str, n: &str, kind: &str, insertable: bool| {
-        s.row(vec![
+    let row = |schema: &str, n: &str, kind: &str, insertable: bool, of_type: Option<u32>| {
+        let mut vals = vec![
             ("table_catalog", catalog_name(ctx)),
             ("table_schema", name(schema)),
             ("table_name", name(n)),
             ("table_type", txt(kind)),
             ("is_insertable_into", yes_no(insertable)),
-        ])
+        ];
+        if let Some(t) = of_type.and_then(|o| m.catalog.type_by_oid(o)) {
+            vals.extend([
+                ("user_defined_type_catalog", catalog_name(ctx)),
+                ("user_defined_type_schema", name(&t.schema)),
+                ("user_defined_type_name", name(&t.name)),
+                ("is_typed", yes_no(true)),
+            ]);
+        }
+        s.row(vals)
     };
     let mut rows: Vec<Row> = m
         .tables()
         .into_iter()
         .filter(|t| t.matview.is_none())
-        .map(|t| row(&t.schema, &t.name, if t.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "BASE TABLE" }, true))
+        .map(|t| row(&t.schema, &t.name, if t.schema.starts_with("pg_temp_") { "LOCAL TEMPORARY" } else { "BASE TABLE" }, true, t.of_type))
         .collect();
-    rows.extend(m.views().into_iter().map(|v| row(&v.schema, &v.name, "VIEW", view_updatable(m.catalog, v))));
+    rows.extend(m.views().into_iter().map(|v| row(&v.schema, &v.name, "VIEW", view_updatable(m.catalog, v), None)));
     Ok(rows)
 }
 

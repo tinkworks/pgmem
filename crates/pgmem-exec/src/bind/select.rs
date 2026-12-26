@@ -369,7 +369,8 @@ impl Binder<'_> {
         }
         let level = Level::sharing(scope, ctx.current());
         let mut sctx = ctx.nested_same_level(&level);
-        sctx.windows = s.windows.clone();
+        sctx.windows = &s.windows;
+        self.note_window_reads(&sctx);
         // WHERE
         if let Some(w) = &s.selection {
             let pred = self.bind_predicate(w, "WHERE", &sctx.with_clause(Clause::Where))?;
@@ -770,9 +771,9 @@ impl Binder<'_> {
     fn bind_table_ref(&self, item: &ir::TableRef, ctx: &Ctx, left: &Scope) -> SqlResult<(Rel, Scope, bool)> {
         match item {
             ir::TableRef::Table { name, alias, only } => {
-                let (rel, scope) = self
-                    .bind_relation(name, alias.as_ref(), *only, ctx)
-                    .map_err(|e| super::about(e, &[code::UNDEFINED_TABLE], || pgmem_types::ErrorRef::Relation(name.0.join("."))))?;
+                let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
+                    super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || pgmem_types::ErrorRef::Relation(name.0.join(".")))
+                })?;
                 Ok((rel, scope, false))
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
@@ -1154,7 +1155,7 @@ impl Binder<'_> {
         left: &Scope,
     ) -> SqlResult<Vec<ScopeCol>> {
         let levels: Vec<Level> = outer.into_iter().chain([Scope::default()]).map(Level::new).collect();
-        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: Vec::new(), hidden: Vec::new() };
+        let ctx = Ctx { levels: levels.iter().collect(), ctes: Vec::new(), clause: Clause::Other, windows: &[], hidden: Vec::new() };
         let (_, scope, _) = self.bind_function_scan(call, alias, ordinality, &ctx, left)?;
         Ok(scope.cols)
     }
@@ -1395,7 +1396,7 @@ impl Binder<'_> {
                 Ok((Rel::Values { rows: vec![row] }, Scope::from_cols(cols)))
             }
             Some(Relation::Index { .. }) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", name.base()))),
-            None => Err(SqlError::undefined_table(&name.to_string())),
+            None => Err(self.catalog.missing_relation(name)),
         }
     }
 

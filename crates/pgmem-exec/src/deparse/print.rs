@@ -78,6 +78,7 @@ fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
         | Node::Agg(_)
         | Node::Subscript { .. }
         | Node::Case { .. } => true,
+        Node::Field { .. } => !matches!(parent, Node::Field { .. }),
         // A hidden implicit coercion prints as its argument; a shown one as `x::type`.
         Node::Coerce { arg, implicit: true, .. } if !showimplicit => is_simple(arg, parent, first, showimplicit),
         Node::Coerce { .. } => true,
@@ -393,7 +394,7 @@ impl<'a> Printer<'a> {
             }
             Node::Agg(a) => self.agg(a),
             Node::Subscript { arg, lower, upper, slice, .. } => {
-                let parens = !matches!(arg.as_ref(), Node::Var { .. });
+                let parens = !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
                 if parens {
                     self.push("(");
                 }
@@ -412,6 +413,17 @@ impl<'a> Printer<'a> {
                     self.expr(u, false);
                 }
                 self.push("]");
+            }
+            Node::Field { arg, field, .. } => {
+                let parens = !matches!(arg.as_ref(), Node::Subscript { .. } | Node::Field { .. });
+                if parens {
+                    self.push("(");
+                }
+                self.expr(arg, true);
+                if parens {
+                    self.push(")");
+                }
+                self.push(&format!(".{}", quote_ident(field)));
             }
             Node::Collate { arg, collation } => {
                 self.open();

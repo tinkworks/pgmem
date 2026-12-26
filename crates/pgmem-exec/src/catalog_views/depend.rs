@@ -254,12 +254,12 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Column `name` of `target`, which `value` is stored in: an untyped constant takes its type.
+    /// Column `name` of `target`, which `value` is stored in: an untyped constant or `ROW(...)` takes its type.
     fn written(&mut self, target: &Item, name: &str, value: Option<&ir::Expr>) {
         let Some((rel, attnum)) = find_column(std::slice::from_ref(target), name) else { return };
         push(&mut self.refs.cols, (rel, attnum));
         let slot = usize::try_from(attnum).ok().and_then(|n| n.checked_sub(1));
-        if matches!(value, Some(ir::Expr::Literal(ir::Literal::String(_))))
+        if matches!(value, Some(ir::Expr::Literal(ir::Literal::String(_)) | ir::Expr::Row(_)))
             && let Some(ty) = slot.and_then(|s| self.catalog.table_by_oid(rel)?.columns.get(s)).map(|c| type_oid(self.catalog, &c.ty))
             && user_type(ty)
         {
@@ -956,6 +956,9 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         if let Some(of) = catalog.partition_of(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, of.parent, 0), 'a');
         }
+        if let Some(ty) = t.of_type {
+            d.add(me, Addr(TYPE_CLASS_OID, ty, 0), 'n');
+        }
         for parent in catalog.inherit_parents(t.oid) {
             d.add(me, Addr(CLASS_CLASS_OID, *parent, 0), 'n');
         }
@@ -1068,9 +1071,9 @@ fn type_deps(m: &Model, d: &mut Deps) {
         d.namespace(me, m.namespace(&ty.schema));
         d.add(Addr(TYPE_CLASS_OID, ty.array_oid, 0), me, 'i');
         match &ty.kind {
-            TypeDefKind::Composite { fields, relid } => {
+            TypeDefKind::Composite { relid, .. } => {
                 d.add(Addr(CLASS_CLASS_OID, *relid, 0), me, 'i');
-                for (i, f) in fields.iter().enumerate() {
+                for (i, (f, _)) in ty.kind.attributes().into_iter().enumerate().filter(|(_, (_, dropped))| !dropped) {
                     d.column_type(*relid, attnum(i), type_oid(catalog, &f.ty));
                     d.collation(Addr(CLASS_CLASS_OID, *relid, attnum(i)), column_collation_oid(&f.ty, f.collation));
                 }
@@ -1266,7 +1269,9 @@ impl Dependent {
 /// Objects that go silently with another one (a column's index, a view's rule) are left out.
 pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
     let m = Model::new(catalog, env);
-    let mut walk = Walk { edges: dependencies(&m), path: Vec::new(), found: Vec::new() };
+    let mut edges = dependencies(&m);
+    edges.extend(attribute_readers(catalog));
+    let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
     for object in objects {
         walk.dependents(Addr(class, *object, 0));
     }
@@ -1281,6 +1286,37 @@ pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv,
     shown
         .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
         .collect()
+}
+
+/// What reads the attributes of composite types that have a collation of their own, with that
+/// collation, which Postgres records as used by each reader. `pg_depend` does not list these yet.
+fn attribute_readers(catalog: &Catalog) -> Vec<(Addr, Addr, char)> {
+    use crate::column_drop::Node;
+    use crate::fielddeps::FieldUser as U;
+    let mut out = Vec::new();
+    for ty in catalog.types() {
+        let TypeDefKind::Composite { fields, .. } = &ty.kind else { continue };
+        for f in fields {
+            let collation = column_collation_oid(&f.ty, f.collation);
+            if collation < FIRST_USER_OID {
+                continue;
+            }
+            for user in crate::fielddeps::users(catalog, ty.oid, &f.name) {
+                let class = match &user {
+                    U::Check { .. } | U::DomainCheck { .. } => CONSTRAINT_CLASS_OID,
+                    U::Statistics { .. } => STATISTIC_EXT_CLASS_OID,
+                    U::Object(Node::Default(_)) => ATTRDEF_CLASS_OID,
+                    U::Object(Node::Policy(_)) => POLICY_CLASS_OID,
+                    U::Object(Node::Rule(_)) => REWRITE_CLASS_OID,
+                    U::Object(Node::Trigger(_)) => TRIGGER_CLASS_OID,
+                    U::Index { .. } | U::Generated { .. } | U::Partitioned { .. } | U::Object(_) => CLASS_CLASS_OID,
+                };
+                let (oid, sub) = user.object(catalog);
+                out.push((Addr(class, oid, sub), Addr(COLLATION_CLASS_OID, collation, 0), 'n'));
+            }
+        }
+    }
+    out
 }
 
 /// Those of `users` that go silently with one of `listed` (both as OID and column number): a
@@ -1532,7 +1568,7 @@ fn rel_info(catalog: &Catalog, o: Oid) -> Option<Rel> {
         });
     }
     for t in catalog.types() {
-        if let TypeDefKind::Composite { fields, relid } = &t.kind
+        if let TypeDefKind::Composite { relid, .. } = &t.kind
             && *relid == o
         {
             return Some(Rel {
@@ -1540,7 +1576,7 @@ fn rel_info(catalog: &Catalog, o: Oid) -> Option<Rel> {
                 name: t.name.clone(),
                 kind: "composite type",
                 visible: catalog.type_visible(&t.schema, &t.name),
-                columns: fields.iter().map(|f| f.name.clone()).collect(),
+                columns: t.kind.attributes().into_iter().map(|(f, _)| f.name.clone()).collect(),
             });
         }
     }

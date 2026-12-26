@@ -95,14 +95,14 @@ pub(crate) enum TypeAction {
     RenameValue { from: String, to: String },
     Rename(sq::Ident),
     Attributes(Vec<AttributeAction>),
-    RenameAttribute { from: sq::Ident, to: sq::Ident },
+    RenameAttribute { from: sq::Ident, to: sq::Ident, cascade: bool },
     NoOp,
 }
 
 pub(crate) enum AttributeAction {
-    Add { name: sq::Ident, ty: sq::DataType, collation: Option<sq::ObjectName> },
+    Add { name: sq::Ident, ty: sq::DataType, collation: Option<sq::ObjectName>, cascade: bool },
     Drop { name: sq::Ident, if_exists: bool, cascade: bool },
-    AlterType { name: sq::Ident, ty: sq::DataType, collation: Option<sq::ObjectName> },
+    AlterType { name: sq::Ident, ty: sq::DataType, collation: Option<sq::ObjectName>, cascade: bool },
 }
 
 fn is_word(p: &Parser, n: usize, kw: Keyword) -> bool {
@@ -128,19 +128,20 @@ fn is_attribute_action(p: &Parser) -> bool {
     })
 }
 
+/// `[RESTRICT | CASCADE]`: whether it is CASCADE.
+fn cascade(p: &mut Parser) -> bool {
+    matches!(p.parse_one_of_keywords(&[Keyword::RESTRICT, Keyword::CASCADE]), Some(Keyword::CASCADE))
+}
+
 fn attribute_action(p: &mut Parser) -> Result<AttributeAction, ParserError> {
     fn collate(p: &mut Parser) -> Result<Option<sq::ObjectName>, ParserError> {
         if p.parse_keyword(Keyword::COLLATE) { p.parse_object_name(false).map(Some) } else { Ok(None) }
-    }
-    fn cascade(p: &mut Parser) -> bool {
-        matches!(p.parse_one_of_keywords(&[Keyword::RESTRICT, Keyword::CASCADE]), Some(Keyword::CASCADE))
     }
     if parse_attribute_action(p, Keyword::ADD) {
         let name = p.parse_identifier()?;
         let ty = p.parse_data_type()?;
         let collation = collate(p)?;
-        cascade(p);
-        Ok(AttributeAction::Add { name, ty, collation })
+        Ok(AttributeAction::Add { name, ty, collation, cascade: cascade(p) })
     } else if parse_attribute_action(p, Keyword::DROP) {
         let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         let name = p.parse_identifier()?;
@@ -152,8 +153,7 @@ fn attribute_action(p: &mut Parser) -> Result<AttributeAction, ParserError> {
         p.expect_keyword(Keyword::TYPE)?;
         let ty = p.parse_data_type()?;
         let collation = collate(p)?;
-        cascade(p);
-        Ok(AttributeAction::AlterType { name, ty, collation })
+        Ok(AttributeAction::AlterType { name, ty, collation, cascade: cascade(p) })
     }
 }
 
@@ -469,8 +469,7 @@ fn alter_type(p: &mut Parser) -> Result<TypeDdl, ParserError> {
         let from = p.parse_identifier()?;
         p.expect_keyword(Keyword::TO)?;
         let to = p.parse_identifier()?;
-        let _ = p.parse_one_of_keywords(&[Keyword::RESTRICT, Keyword::CASCADE]);
-        TypeAction::RenameAttribute { from, to }
+        TypeAction::RenameAttribute { from, to, cascade: cascade(p) }
     } else if is_attribute_action(p) {
         // gram.y `alter_type_cmds`: comma-separated, each with its own RESTRICT / CASCADE.
         let mut actions = Vec::new();
@@ -602,20 +601,25 @@ pub(crate) fn lower(stmt: TypeDdl) -> SqlResult<Statement> {
                         .map(|a| {
                             let collation = |c: Option<sq::ObjectName>| c.map(|c| object_name(&c)).transpose();
                             Ok(match a {
-                                AttributeAction::Add { name, ty, collation: c } => {
-                                    TypeAttributeAction::Add { name: ident(&name), ty: lower_type(&ty)?, collation: collation(c)? }
+                                AttributeAction::Add { name, ty, collation: c, cascade } => {
+                                    TypeAttributeAction::Add { name: ident(&name), ty: lower_type(&ty)?, collation: collation(c)?, cascade }
                                 }
                                 AttributeAction::Drop { name, if_exists, cascade } => {
                                     TypeAttributeAction::Drop { name: ident(&name), if_exists, cascade }
                                 }
-                                AttributeAction::AlterType { name, ty, collation: c } => {
-                                    TypeAttributeAction::AlterType { name: ident(&name), ty: lower_type(&ty)?, collation: collation(c)? }
-                                }
+                                AttributeAction::AlterType { name, ty, collation: c, cascade } => TypeAttributeAction::AlterType {
+                                    name: ident(&name),
+                                    ty: lower_type(&ty)?,
+                                    collation: collation(c)?,
+                                    cascade,
+                                },
                             })
                         })
                         .collect::<SqlResult<Vec<_>>>()?,
                 ),
-                TypeAction::RenameAttribute { from, to } => AlterTypeAction::RenameAttribute { from: ident(&from), to: ident(&to) },
+                TypeAction::RenameAttribute { from, to, cascade } => {
+                    AlterTypeAction::RenameAttribute { from: ident(&from), to: ident(&to), cascade }
+                }
                 TypeAction::NoOp => AlterTypeAction::NoOp,
             };
             Statement::AlterType(Box::new(AlterType { name: object_name(&name)?, action }))

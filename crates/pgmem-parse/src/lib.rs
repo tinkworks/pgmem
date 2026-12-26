@@ -483,6 +483,64 @@ fn rewrite_like(sql: &str) -> Option<String> {
     Some(tokens.iter().enumerate().filter(|(i, _)| !drop[*i]).map(|(i, t)| replace.remove(&i).unwrap_or_else(|| token_sql(t))).collect())
 }
 
+/// The first part of the name [`rewrite_typed_table`] gives the type of a typed table.
+pub(crate) const OF_TYPE_MARKER: &str = "__pgmem_of_type";
+
+/// `CREATE TABLE t OF type [(options)]` → `CREATE TABLE t PARTITION OF "__pgmem_of_type".type
+/// [(options)] DEFAULT`: sqlparser has no typed tables, and gram.y has the same options for both.
+fn rewrite_typed_table(
+    tokens: &Tokens,
+    sig: &[usize],
+    k: usize,
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    use sqlparser::tokenizer::Token;
+    let created = (1..=3).any(|o| k >= o && is_word(tokens, sig, k - o, "CREATE"));
+    if !is_word(tokens, sig, k, "TABLE") || !created {
+        return;
+    }
+    // The token after the name starting at token `n`.
+    let after_name = |mut n: usize| {
+        while sig.get(n + 1).is_some_and(|&j| tokens[j] == Token::Period) {
+            n += 2;
+        }
+        n + 1
+    };
+    let mut name = k + 1;
+    if is_word(tokens, sig, name, "IF") && is_word(tokens, sig, name + 1, "NOT") && is_word(tokens, sig, name + 2, "EXISTS") {
+        name += 3;
+    }
+    let of = after_name(name);
+    if !is_word(tokens, sig, of, "OF") || !sig.get(of + 1).is_some_and(|&j| matches!(tokens[j], Token::Word(_))) {
+        return;
+    }
+    let mut end = after_name(of + 1);
+    if sig.get(end).is_some_and(|&j| tokens[j] == Token::LParen) {
+        let Some(close) = matching_paren(tokens, sig, end) else { return };
+        // The list of options is not empty.
+        if close == end + 1 {
+            return;
+        }
+        end = close + 1;
+    }
+    let Some(&last) = sig.get(end - 1) else { return };
+    replace[sig[of]] = Some("PARTITION OF \"__pgmem_of_type\".");
+    insert_after.entry(last).or_default().push_str(" DEFAULT");
+}
+
+/// [`rewrite_typed_table`] at every token.
+fn rewrite_typed_tables(
+    tokens: &Tokens,
+    sig: &[usize],
+    replace: &mut [Option<&str>],
+    insert_after: &mut std::collections::HashMap<usize, String>,
+) {
+    for k in 0..sig.len() {
+        rewrite_typed_table(tokens, sig, k, replace, insert_after);
+    }
+}
+
 /// Whether the key over `columns` was written `WITHOUT OVERLAPS` (the record is consumed).
 pub(crate) fn take_temporal_key(columns: &[String]) -> bool {
     TEMPORAL_KEYS.with(|t| {
@@ -1847,6 +1905,7 @@ fn rewrite_unsupported(sql: &str) -> Option<String> {
         }
     }
     rewrite_not_null_constraints(&tokens, &sig, &mut drop, &mut replace, &mut insert_after);
+    rewrite_typed_tables(&tokens, &sig, &mut replace, &mut insert_after);
     if !drop.contains(&true) && replace.iter().all(Option::is_none) && insert_after.is_empty() {
         return assigned;
     }

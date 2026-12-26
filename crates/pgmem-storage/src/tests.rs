@@ -33,6 +33,7 @@ fn db_with_tables(names: &[&str], seed: &[(i32, &str)]) -> (Arc<Database>, Vec<O
                 constraints: vec![],
                 indexes: vec![],
                 matview: None,
+                of_type: None,
                 unlogged: false,
                 replident: 'd',
                 reloptions: Vec::new(),

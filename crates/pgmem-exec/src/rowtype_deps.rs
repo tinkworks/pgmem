@@ -4,6 +4,8 @@
 //! follow ADD / DROP COLUMN in the values stored with the row type.
 
 use crate::catalog_views::rowtype_oid_of;
+use crate::column_drop::Node;
+use crate::ddl::display_name;
 use crate::typeddl::{Dependent, dependents};
 use pgmem_catalog::{Catalog, Oid, QualName, TableDef, TypeDefKind};
 use pgmem_ir as ir;
@@ -25,9 +27,9 @@ pub(crate) fn check_alter(cat: &Catalog, table: &TableDef, action: &ir::AlterTab
         return Ok(());
     }
     match first_user(cat, rowtype_oid_of(table.oid)) {
-        Some((user, column)) => Err(SqlError::new(
+        Some(user) => Err(SqlError::new(
             code::FEATURE_NOT_SUPPORTED,
-            format!("cannot alter table \"{}\" because column \"{user}.{column}\" uses its row type", table.name),
+            format!("cannot alter table \"{}\" because {user} uses its row type", table.name),
         )),
         None => Ok(()),
     }
@@ -56,14 +58,33 @@ fn domain_has_constraints(cat: &Catalog, ty: &Type) -> bool {
     }
 }
 
-/// The first table column (table name, column name) storing type `oid`, through its array
-/// type, domains and composite types, in `pg_depend` order.
-pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<(String, String)> {
+/// What keeps type `oid` from changing (`column "t.c"`, `rule _RETURN on view v`): the first
+/// table column storing it, or view or column default naming it, through its array type,
+/// domains and composite types, in `pg_depend` order.
+pub(crate) fn first_user(cat: &Catalog, oid: Oid) -> Option<String> {
     dependents(cat, oid).into_iter().find_map(|(dep, _)| match dep {
-        Dependent::Column { table, column, .. } => Some((table.name, column)),
+        Dependent::Column { table, column, .. } => Some(format!("column \"{}.{column}\"", table.name)),
         Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } => first_user(cat, oid),
-        Dependent::Default { .. } | Dependent::Cast { .. } | Dependent::Rule { .. } => None,
+        Dependent::Default { table, column, .. } => {
+            Some(format!("default value for column {column} of table {}", display_name(cat, &table)))
+        }
+        Dependent::Rule { label, .. } => Some(label),
+        Dependent::View { name, node } => Some(view_user(cat, oid, &name, node)),
+        Dependent::Cast { .. } | Dependent::Table { .. } => None,
     })
+}
+
+/// How [`first_user`] names a view whose query names type `oid`: a materialized view that stores
+/// the type by its column, any other by its rule.
+fn view_user(cat: &Catalog, oid: Oid, name: &QualName, node: Node) -> String {
+    let Node::MatView(relid) = node else {
+        return format!("rule _RETURN on view {}", display_name(cat, name));
+    };
+    let stored = cat.table_by_oid(relid).and_then(|t| {
+        let (_, column) = t.live_columns().find(|(_, c)| contains(cat, &c.ty, oid, 0))?;
+        Some(format!("column \"{}.{}\"", t.name, column.name))
+    });
+    stored.unwrap_or_else(|| format!("rule _RETURN on materialized view {}", display_name(cat, name)))
 }
 
 /// DETAIL lines for DROP of the relation `oid` called `name`: the objects using its row type,

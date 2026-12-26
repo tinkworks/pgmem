@@ -88,13 +88,6 @@ fn of_relation(cat: &Catalog, rel: &Relation, on: &str, dropping: &[QualName]) -
     out
 }
 
-/// View `oid`, which reads `on`, with its own readers.
-pub(crate) fn of_view(cat: &Catalog, oid: Oid, on: &str) -> Readers {
-    let mut out = Vec::new();
-    add(cat, cat.views().filter(|v| v.oid == oid).cloned().map(Reader::View).collect(), on, &[], &mut out);
-    reported(out)
-}
-
 /// The readers of the relations `roots`, each an OID and its description.
 pub(crate) fn of_relations(cat: &Catalog, roots: &[(Oid, String)], dropping: &[QualName]) -> Readers {
     let mut out = Vec::new();
@@ -245,6 +238,21 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
     out
 }
 
+/// Adds the objects [`user_lines`] lists for relation `oid` to `out`, as OID and column number.
+pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    let Some(rel) = cat.relation_by_oid(oid) else { return };
+    let mut rowtypes = vec![rowtype_oid_of(oid)];
+    for (r, _) in of_relation(cat, &rel, "", dropping) {
+        if !out.contains(&(r.oid(), 0)) {
+            out.push((r.oid(), 0));
+            rowtypes.extend(r.relation().map(|_| rowtype_oid_of(r.oid())));
+        }
+    }
+    for ty in rowtypes {
+        crate::typeddl::listed_objects(cat, ty, dropping, out);
+    }
+}
+
 /// Drops what [`user_lines`] lists for `oid` (`CASCADE`), not the object itself.
 pub(crate) fn drop_users(
     txn: &mut Txn,
@@ -262,8 +270,8 @@ pub(crate) fn drop_users(
         return crate::typeddl::drop_dependents(txn, oid, dropping, dropped, env, state);
     };
     let readers = of_relation(txn.catalog(), &rel, "", dropping);
-    let children = readers.iter().filter_map(|(r, _)| if let Reader::Child(t) = r { Some(t.qualified()) } else { None });
-    let going: Vec<QualName> = dropping.iter().cloned().chain(children).collect();
+    // Each reader goes below, a child with its columns.
+    let going: Vec<QualName> = dropping.iter().cloned().chain(readers.iter().filter_map(|(r, _)| r.relation())).collect();
     crate::typeddl::drop_dependents(txn, rowtype_oid_of(oid), &going, dropped, env, state)?;
     drop_all(txn, &readers, dropping, dropped, env, state)
 }

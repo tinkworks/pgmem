@@ -779,7 +779,7 @@ fn rel_options_at(p: &Parser) -> bool {
 
 /// Whether the action at token `n` is a column / table attribute one (`SET STATISTICS |
 /// STORAGE | COMPRESSION`, `REPLICA IDENTITY`, `CLUSTER ON`, `SET WITHOUT CLUSTER`,
-/// `SET [UN]LOGGED`).
+/// `SET [UN]LOGGED`, `[NOT] OF`).
 fn attr_action_at(p: &Parser, mut n: usize) -> bool {
     if word_at(p, n, "ALTER") {
         n += 1;
@@ -794,6 +794,8 @@ fn attr_action_at(p: &Parser, mut n: usize) -> bool {
         return word_at(p, n, "SET") && ["STATISTICS", "STORAGE", "COMPRESSION"].iter().any(|w| word_at(p, n + 1, w));
     }
     word_at(p, n, "REPLICA")
+        || word_at(p, n, "OF")
+        || (word_at(p, n, "NOT") && word_at(p, n + 1, "OF"))
         || (word_at(p, n, "CLUSTER") && word_at(p, n + 1, "ON"))
         || (word_at(p, n, "SET")
             && (word_at(p, n + 1, "LOGGED")
@@ -863,6 +865,14 @@ fn attr_action(p: &mut Parser) -> Result<pgmem_ir::AlterTableAction, ParserError
             return p.expected("DEFAULT, FULL, NOTHING or USING INDEX", p.peek_token());
         };
         return Ok(A::ReplicaIdentity { kind, index: None });
+    }
+    if eat_word(p, "OF") {
+        let name = p.parse_object_name(false)?;
+        return crate::ddl::of_type(&name).map(|ty| A::OfType(Some(ty))).map_err(|e| ParserError::ParserError(e.message));
+    }
+    if eat_word(p, "NOT") {
+        p.next_token();
+        return Ok(A::OfType(None));
     }
     if eat_word(p, "CLUSTER") {
         if !eat_word(p, "ON") {
