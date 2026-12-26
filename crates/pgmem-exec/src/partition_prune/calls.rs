@@ -16,6 +16,7 @@ use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, FuncReturn, FunctionDef, PartitionKey, PartitionKeyPart, TableDef};
 use pgmem_ir::{self as ir, Expr, Statement};
 use pgmem_storage::{Database, Isolation};
+use pgmem_types::context::Context;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -24,14 +25,19 @@ use std::sync::Arc;
 /// How deep inlined functions may call others.
 const MAX_INLINED: usize = 8;
 
-/// The values found so far of the statement's calls (None: not known before it runs).
-pub(crate) type Memo = RefCell<Vec<(Expr, Option<(Value, Type)>)>>;
+/// The values found so far of the statement's calls (None: not known before it runs). They are kept by
+/// the bound expression: the same text calls another function in a view, which has a `search_path` of
+/// its own.
+pub(crate) type Memo = RefCell<Vec<(plan::Expr, Option<(Value, Type)>)>>;
 
 /// What running a user function needs. Its value is asked for by every part of the planner that
 /// looks at the condition: `memo` keeps it.
 #[derive(Clone, Copy)]
 pub(crate) struct Calls<'a> {
     pub(crate) env: &'a SessionEnv,
+    /// What the names in the functions' bodies are resolved by when the statement runs, also those of
+    /// functions a view calls.
+    pub(crate) context: &'a Context,
     pub(crate) memo: &'a Memo,
 }
 
@@ -126,14 +132,13 @@ pub(super) fn calls_user_function(e: &plan::Expr) -> bool {
 }
 
 impl Fold<'_> {
-    /// The value kept of `e`, if it was looked for.
-    pub(super) fn remembered(&self, e: &Expr) -> Option<Option<(Value, Type)>> {
-        self.calls?.memo.borrow().iter().find(|(x, _)| x == e).map(|(_, v)| v.clone())
-    }
-
-    /// The value of `bound`, the expression `e` of type `ty`, which calls immutable user functions.
-    pub(super) fn run_calls(&self, e: &Expr, bound: &plan::Expr, ty: Type) -> SqlResult<Option<(Value, Type)>> {
+    /// The value of `bound`, an expression of type `ty` which calls immutable user functions.
+    pub(super) fn run_calls(&self, bound: &plan::Expr, ty: Type) -> SqlResult<Option<(Value, Type)>> {
         let Some(calls) = self.calls else { return Ok(None) };
+        if let Some((_, known)) = calls.memo.borrow().iter().find(|(x, _)| x == bound) {
+            return Ok(known.clone());
+        }
+        let _context = pgmem_types::context::enter(calls.context.clone());
         let mut txn = Arc::new(Database::new()).begin(Isolation::ReadCommitted);
         *txn.catalog_mut() = self.catalog.clone();
         let (value, pure) = {
@@ -146,7 +151,7 @@ impl Fold<'_> {
             Err(e) if pure && e.code != code::FEATURE_NOT_SUPPORTED => return Err(e),
             _ => None,
         };
-        calls.memo.borrow_mut().push((e.clone(), known.clone()));
+        calls.memo.borrow_mut().push((bound.clone(), known.clone()));
         Ok(known)
     }
 
@@ -186,6 +191,16 @@ impl Fold<'_> {
         }
         let mut body = single_expression(&def)?;
         numbered(&def, &mut body)?;
+        // What it calls is the same function here and when the statement runs, whatever the path.
+        let mut fixed = true;
+        body.walk(&mut |x| {
+            if let Expr::Function(g) = x {
+                fixed &= known(self.catalog, &g.name).is_some() || !self.catalog.functions().any(|u| u.name == g.name.base());
+            }
+        });
+        if !fixed {
+            return None;
+        }
         // Its type is the function's, and it is immutable: else PostgreSQL may leave the call.
         let binder = Binder::new(self.catalog, &types);
         let level = Level::new(Scope::default());

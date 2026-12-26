@@ -59,9 +59,6 @@ impl Fold<'_> {
         if !self.may_fold(e) {
             return Ok(None);
         }
-        if let Some(known) = self.remembered(e) {
-            return Ok(known);
-        }
         // A `character` value is told from a text by its parameter's type only.
         if self.types.len() < self.params.len() {
             return Ok(None);
@@ -75,7 +72,7 @@ impl Fold<'_> {
             return Ok(None);
         }
         if super::calls::calls_user_function(&bound) {
-            return self.run_calls(e, &bound, ty);
+            return self.run_calls(&bound, ty);
         }
         let value = NOWHERE.with(|(txn, env)| eval(&bound, &[], &EvalCtx::new(txn, self.params, env, &StatementState::default())));
         match value {

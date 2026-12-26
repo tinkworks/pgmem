@@ -407,7 +407,7 @@ pub struct Binder<'a> {
     pruning: bool,
     /// The session, for the user functions whose values prune partitions (None: none is run), and
     /// the values found.
-    env: Option<&'a crate::session::SessionEnv>,
+    env: Option<(&'a crate::session::SessionEnv, pgmem_types::context::Context)>,
     plan_time_calls: crate::partition_prune::Memo,
     /// When recording: the columns the statement uses, as (relation, attnum, privilege
     /// letter): `r` read, `a` inserted, `w` updated (Postgres' selectedCols / insertedCols /
@@ -600,13 +600,13 @@ impl<'a> Binder<'a> {
     /// A binder that runs immutable functions of constants for the partitions they decide, in the
     /// session `env`.
     pub(crate) fn with_env(mut self, env: &'a crate::session::SessionEnv) -> Binder<'a> {
-        self.env = Some(env);
+        self.env = Some((env, pgmem_types::context::current()));
         self
     }
 
     /// What folds the statement's constants; `types`: those of its parameters.
     pub(crate) fn fold<'b>(&'b self, types: &'b [Type]) -> crate::partition_prune::Fold<'b> {
-        let calls = self.env.map(|env| crate::partition_prune::Calls { env, memo: &self.plan_time_calls });
+        let calls = self.env.as_ref().map(|(env, context)| crate::partition_prune::Calls { env, context, memo: &self.plan_time_calls });
         crate::partition_prune::Fold { catalog: self.catalog, params: &self.bound, types, calls }
     }
 

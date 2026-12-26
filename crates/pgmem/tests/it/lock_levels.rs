@@ -1506,6 +1506,41 @@ fn functions_that_read_more_than_their_arguments_prune_nothing() {
     assert_eq!(ints(&mut c, "DELETE FROM u WHERE k = one_or_so() RETURNING v"), [1]);
 }
 
+/// A view calls the functions its own `search_path` had, and the statement around it those of its
+/// path: the value of one is not the other's.
+#[test]
+fn functions_of_one_name_in_a_view_and_around_it_keep_their_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION public.g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2'; \
+         CREATE FUNCTION app.calls_g() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT g()'; \
+         CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1, 1), (2, 2); \
+         SET search_path = app, public; CREATE VIEW public.w AS SELECT * FROM public.i WHERE k = g(); \
+         CREATE VIEW public.x AS SELECT * FROM public.i WHERE k = calls_g(); SET search_path = public",
+    )
+    .expect("setup");
+    let locked = "SELECT string_agg(DISTINCT c.relname, ' ') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+        WHERE l.pid = pg_backend_pid() AND c.relname IN ('i1', 'i2')";
+    // The function a view calls is fixed, not what is called in its body. (PostgreSQL does not plan a WITH
+    // query nothing reads, pgmem does: the locks of that statement are not compared.)
+    for (query, row, locks) in [
+        ("SELECT v FROM w", 1, "i1"),
+        ("SELECT v FROM x", 2, "i2"),
+        ("WITH x AS (SELECT * FROM w) DELETE FROM i WHERE k = g() RETURNING k", 2, ""),
+        ("WITH x AS (SELECT * FROM w) UPDATE i SET v = 9 WHERE k = g() AND v IN (SELECT 2 FROM x) RETURNING k", 2, "i1 i2"),
+        ("SELECT i.k FROM i, w WHERE i.k = g()", 2, "i1 i2"),
+    ] {
+        c.batch_execute("BEGIN").expect("BEGIN");
+        assert_eq!(ints(&mut c, query), [row], "{query}");
+        let held: String = c.query_one(locked, &[]).expect("pg_locks").get(0);
+        assert!(locks.is_empty() || held == locks, "{query}: {held}");
+        c.batch_execute("ROLLBACK").expect("ROLLBACK");
+    }
+}
+
 /// An outer join is also useless when the query has subqueries, when it joins a view or subquery, and
 /// when it is read through an alias with column names (#414).
 #[test]
