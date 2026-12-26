@@ -289,6 +289,7 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("length" | "char_length" | "character_length" | "octet_length", 1) if first == Bpchar => keep(Int4),
         ("array_length", 2) => Some((vec![first, Int4], Int4)),
         ("cardinality" | "array_ndims", 1) => keep(Int4),
+        ("pg_typeof", 1) => keep(Reg(pgmem_types::RegKind::Type)),
         ("to_jsonb", 1) => keep(Jsonb),
         ("to_json", 1) => keep(Json),
         _ => None,

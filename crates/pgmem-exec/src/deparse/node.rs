@@ -970,7 +970,10 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
 /// Argument coercion targets and result type of a plain function call.
 fn function_signature(name: &str, types: &[Type]) -> (Vec<Type>, Type) {
     // A domain over an array is no array itself: `anyarray` parameters take its base type.
-    let unwrapped = |t: &Type| if t.is_domain() && matches!(t.base(), Type::Array(_)) { t.base() } else { t.clone() };
+    // `pg_typeof` takes `"any"`, so it sees the domain.
+    let unwrapped = |t: &Type| {
+        if name != "pg_typeof" && t.is_domain() && matches!(t.base(), Type::Array(_)) { t.base() } else { t.clone() }
+    };
     let types = &types.iter().map(unwrapped).collect::<Vec<_>>();
     if let Some(sig) = pg::known_function(name, types) {
         return sig;

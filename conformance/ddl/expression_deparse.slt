@@ -378,3 +378,22 @@ SELECT pg_get_viewdef('ed_row_nested'::regclass)
 ----
 pg_get_viewdef:text
  SELECT ((ROW(a, b) = ROW(1, 2)) AND (b = 3)) AS a1,\n    ((ROW(a, b) <> ROW(1, 2)) OR (b <> 3)) AS a2,\n    ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3)) AS a3,\n    (NOT ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3))) AS a4,\n    (ROW(a, b) = ROW(1, 2)) AS a5,\n    (((ROW(a, b) = ROW(1, 2)) AND (b = 3)) OR ((ROW(a, b) = ROW(3, 4)) AND (b = 5))) AS a6,\n    (ROW(ROW(a, b), b) < ROW(ROW(1, 2), 3)) AS a7\n   FROM t;
+
+# pg_typeof takes its argument as it is, and returns regtype.
+statement ok
+CREATE VIEW ed_typeof AS SELECT pg_typeof(ROW(a, b)) a1, pg_typeof(ROW(a, s)::ed_pair) a2, pg_typeof(a) a3, pg_typeof(vc) a4, pg_typeof(e) a5, pg_typeof(ar) a6, pg_typeof(ARRAY[a, b]) a7, pg_typeof('x') a8, pg_typeof(1.5) a9, pg_typeof(a)::text b1, pg_typeof(a) = 'int'::regtype b2 FROM t
+
+query
+SELECT pg_get_viewdef('ed_typeof'::regclass)
+----
+pg_get_viewdef:text
+ SELECT pg_typeof(ROW(a, b)) AS a1,\n    pg_typeof(ROW(a, s)::ed_pair) AS a2,\n    pg_typeof(a) AS a3,\n    pg_typeof(vc) AS a4,\n    pg_typeof(e) AS a5,\n    pg_typeof(ar) AS a6,\n    pg_typeof(ARRAY[a, b]) AS a7,\n    pg_typeof('x') AS a8,\n    pg_typeof(1.5) AS a9,\n    (pg_typeof(a))::text AS b1,\n    ((pg_typeof(a))::oid = ('integer'::regtype)::oid) AS b2\n   FROM t;
+
+statement ok
+INSERT INTO t (a, b) VALUES (1, 2)
+
+query
+SELECT * FROM ed_typeof
+----
+a1:regtype | a2:regtype | a3:regtype | a4:regtype | a5:regtype | a6:regtype | a7:regtype | a8:regtype | a9:regtype | b1:text | b2:bool
+record | ed_pair | integer | character varying | dint | darr | integer[] | unknown | numeric | integer | t
