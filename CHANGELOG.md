@@ -18,6 +18,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - Dropping an aggregate or a function it calls lists what depends on it, views included, and takes it along with `CASCADE`.
   - Not supported (`0A000`): polymorphic arguments (`anyelement`), the state type `internal`, and calls of ordered-set aggregates, which are only stored.
 - `COLLATE` changes how text compares and sorts (#298): with `unicode`, an ICU locale (`"de-x-icu"`) or a libc one (`"en_US"`), `a, A, b, B` is the order of `ORDER BY`, `<` and `BETWEEN`, `ANY` / `ALL`, `min` / `max`, `greatest` / `least`, `array_sort`, ordered and ordered-set aggregates, user-defined aggregates over PostgreSQL's functions (`text_larger`), window functions and range partition bounds. The collation comes from the clause, the column or the domain. Without one, text still compares bytewise, as in a `C.UTF-8` database. ICU collations sort as in PostgreSQL; libc ones may place strings with several punctuation characters differently.
+- `pg_collation` lists the 873 collations `initdb` imports in the `postgres:18` image (#298): ICU's locales (`"de-x-icu"`), `en_US`, `en_US.utf8` and `C.utf8`. Columns, domains, composite and range types, index and partition keys, `CREATE COLLATION ... FROM` and `regcollation` take them; `CREATE TABLE t (s text COLLATE "en_US")` failed with `42704`. They cannot be altered or dropped (`0A000`).
 - `CREATE COLLATION` (libc, ICU and builtin providers, `deterministic`, `rules`, `version`, `IF NOT EXISTS`, `FROM existing`), `ALTER COLLATION` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`, `REFRESH VERSION`), `DROP COLLATION` and `COMMENT ON COLLATION` (part of #159).
   - Columns, composite type attributes, domains, range types, index keys and `COLLATE` in expressions take them. `pg_collation`, `information_schema`, `pg_get_indexdef`, `pg_get_viewdef` and the other `pg_get_*` functions show them, also after a rename.
   - `DROP COLLATION` and `DROP SCHEMA` refuse while something uses the collation and list the users as PostgreSQL does; `CASCADE` drops them.
@@ -59,6 +60,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - More `42803` and `42P10` errors carry a position: whole rows, `*`, `GROUPING()` arguments, `DISTINCT` and `DISTINCT ON`.
   - `SELECT DISTINCT ON (a, a) ... ORDER BY a, b` is accepted.
   - Equal select-list expressions that are different `GROUP BY` keys each read their own: `SELECT v, v ... GROUP BY GROUPING SETS ((1), (2))` gave both the first key's value. An expression that reads no column of the query is not NULL in the grouping sets without the equal key.
+- `COLLATE "xx-x-icu"`, a locale ICU does not have, fails with `42704` in an expression too (#298).
+- `must be owner of collation`, `function`, `aggregate` and `statistics object` errors print a mixed-case name without quotes, as PostgreSQL does.
 - `COLLATE` in an expression reports a collation that does not exist (42704) and a type without collations (42804); it was ignored.
 - `CREATE TABLE (LIKE ...)` copies the columns' collations.
 - `pg_partitioned_table.partcollation` holds the key's collation, and `pg_get_partkeydef` prints a key's `COLLATE` as PostgreSQL does. `pg_depend` lists what a trigger's `WHEN` condition and a partition key expression use.

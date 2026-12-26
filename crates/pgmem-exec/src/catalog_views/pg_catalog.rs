@@ -1480,6 +1480,18 @@ fn pg_collation(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             ("collversion", opt(crate::collation::actual_version_by_oid(m.catalog, o)?.as_deref())),
         ]));
     }
+    rows.extend(crate::collation::imported::all().iter().map(|c| {
+        s.row(vec![
+            ("oid", oid(c.oid)),
+            ("collname", name(c.name)),
+            ("collprovider", ch(if c.libc.is_some() { 'c' } else { 'i' })),
+            ("collencoding", Value::Int4(if c.libc.is_some() { 6 } else { -1 })),
+            ("collcollate", opt(c.libc)),
+            ("collctype", opt(c.libc)),
+            ("colllocale", opt(c.icu())),
+            ("collversion", opt(c.version)),
+        ])
+    }));
     rows.extend(m.catalog.collations().map(|c| {
         s.row(vec![
             ("oid", oid(c.oid)),
