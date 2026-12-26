@@ -1541,6 +1541,39 @@ fn functions_of_one_name_in_a_view_and_around_it_keep_their_values() {
     }
 }
 
+/// `-0` equals `0`, but a function can tell them apart: the value of one call is not the other's.
+#[test]
+fn functions_of_negative_zero_and_zero_keep_their_values() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION sign_of(a float8) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '-0' then 1 else 2 end; end$$; \
+         CREATE FUNCTION sign_of4(a float4) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '-0' then 1 else 2 end; end$$; \
+         CREATE FUNCTION sign_in(a float8[]) RETURNS int IMMUTABLE LANGUAGE plpgsql \
+             AS $$begin return case when a::text = '{-0}' then 1 else 2 end; end$$; \
+         CREATE TABLE i (k int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); INSERT INTO i VALUES (1), (2)",
+    )
+    .expect("setup");
+    for (call, zero, negative) in [
+        ("sign_of", "'0'::float8", "'-0'::float8"),
+        ("sign_of4", "'0'::float4", "'-0'::float4"),
+        ("sign_in", "'{0}'::float8[]", "'{-0}'::float8[]"),
+    ] {
+        for (a, b) in [(zero, negative), (negative, zero)] {
+            for statement in ["DELETE FROM i", "UPDATE i SET k = k"] {
+                let query = format!("{statement} WHERE k = {call}({a}) OR k = {call}({b}) RETURNING k");
+                c.batch_execute("BEGIN").expect("BEGIN");
+                let mut rows = ints(&mut c, &query);
+                rows.sort_unstable();
+                assert_eq!(rows, [1, 2], "{query}");
+                c.batch_execute("ROLLBACK").expect("ROLLBACK");
+            }
+        }
+    }
+}
+
 /// A SQL function is not replaced by its body inside that body: planning a condition that calls a
 /// recursive one ends.
 #[test]

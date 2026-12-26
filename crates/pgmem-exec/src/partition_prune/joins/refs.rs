@@ -139,10 +139,10 @@ impl Walk<'_> {
         match body {
             ir::SetExpr::Select(s) => {
                 s.from.iter().try_for_each(|t| self.references(t))?;
+                s.from.iter().try_for_each(|t| self.conditions(t))?;
                 let mut items = Vec::new();
                 s.from.iter().for_each(|t| self.items(t, &mut items));
                 self.scopes.push(items);
-                s.from.iter().try_for_each(|t| self.conditions(t))?;
                 self.clauses(s)?;
                 self.ordering(order_by)?;
                 self.scopes.pop();
@@ -178,11 +178,17 @@ impl Walk<'_> {
         }
     }
 
-    /// The join conditions of a subquery's FROM item.
+    /// The join conditions of a subquery's FROM item. One sees the two sides of its join and the queries
+    /// around, not the other items: a name only those have is one from outside.
     fn conditions(&mut self, t: &ir::TableRef) -> Option<()> {
         let ir::TableRef::Join { left, right, constraint, .. } = t else { return Some(()) };
         if let ir::JoinConstraint::On(e) = constraint {
+            let mut sides = Vec::new();
+            self.items(left, &mut sides);
+            self.items(right, &mut sides);
+            self.scopes.push(sides);
             self.expr(e)?;
+            self.scopes.pop();
         }
         self.conditions(left)?;
         self.conditions(right)

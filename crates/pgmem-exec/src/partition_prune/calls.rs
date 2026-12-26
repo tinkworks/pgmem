@@ -131,11 +131,17 @@ pub(super) fn calls_user_function(e: &plan::Expr) -> bool {
     found
 }
 
+/// Whether two bound calls have the same value. `==` is not enough: `-0` equals `0`, also inside an array
+/// or a row, and a function can tell them apart. They are written differently.
+fn same_call(a: &plan::Expr, b: &plan::Expr) -> bool {
+    a == b && format!("{a:?}") == format!("{b:?}")
+}
+
 impl Fold<'_> {
     /// The value of `bound`, an expression of type `ty` which calls immutable user functions.
     pub(super) fn run_calls(&self, bound: &plan::Expr, ty: Type) -> SqlResult<Option<(Value, Type)>> {
         let Some(calls) = self.calls else { return Ok(None) };
-        if let Some((_, known)) = calls.memo.borrow().iter().find(|(x, _)| x == bound) {
+        if let Some((_, known)) = calls.memo.borrow().iter().find(|(x, _)| same_call(x, bound)) {
             return Ok(known.clone());
         }
         let _context = pgmem_types::context::enter(calls.context.clone());

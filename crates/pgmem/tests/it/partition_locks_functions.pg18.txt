@@ -264,3 +264,8 @@ SELECT t1.k, (SELECT count(*) FROM p WHERE k = 2) FROM p t0 LEFT JOIN u t1 ON t1
 SELECT t1.k, t0.k FROM i t0 RIGHT JOIN gv2 t1 ON t1.v = t0.k AND (t1.k = t1.v OR t1.k = 2) LEFT JOIN (SELECT k, v FROM p) t2 ON t2.v = t1.v AND EXISTS (SELECT 1 FROM p x WHERE x.k = k)	rows 2	i1,id
 SELECT t1.v, (SELECT max(x.v) FROM p x WHERE x.k = t0.k) FROM p t0 LEFT JOIN (SELECT DISTINCT ON (k) k, v FROM u ORDER BY k, v) t1 ON t1.k = t0.k WHERE t0.v > stricts(t0.k)	rows 0	u1,ud
 SELECT t2.k, (SELECT max(x.v) FROM i x WHERE x.k = t2.v) FROM p t0 RIGHT JOIN (SELECT max(k) AS k, min(v) AS v FROM u) t1 ON t1.k = t0.k AND EXISTS (SELECT 1 FROM p x WHERE x.k = 1) FULL JOIN p t2 ON t2.k = t0.k WHERE t0.v = t0.k	rows 1	i1,id,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = k, p z) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = u.k, p u) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = k JOIN p z ON z.k = x.a) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM p z, mix x JOIN mix y ON y.a = k) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
+SELECT gv.g, (SELECT count(*) FROM p x JOIN mix y ON y.a = k, mix z) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2
