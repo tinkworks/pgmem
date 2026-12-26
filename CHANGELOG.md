@@ -35,6 +35,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - Calls of `VARIADIC` SQL and PL/pgSQL functions and procedures: `f(1, 2)` and `CALL p(1, 2)` collect their last arguments into the array, and `f(VARIADIC array)` passes any array expression. They failed with `42883`. `pg_proc.provariadic` holds the element type.
 - `EXPLAIN` shows partition pruning (#142). A `SELECT`, `UPDATE` or `DELETE` on one table has PostgreSQL's plan: `Seq Scan on pt1 pt` with its `Filter`, an `Append` of the partitions the planner keeps, `One-Time Filter: false` when none is left, and `Subplans Removed` for `EXPLAIN EXECUTE` of a generic plan. It follows `enable_partition_pruning`, bound parameters and `EXPLAIN EXECUTE` arguments, in the text, JSON, YAML and XML formats, and `COSTS OFF` is honoured.
   - Still a single `Result` node: `ANALYZE`, `VERBOSE`, joins, sorting, limits, aggregates, subqueries, a condition on an indexed column (PostgreSQL chooses the scan by cost), most functions in conditions, and a condition on a partition key that is an expression or not an integer, `numeric`, `text`, `varchar` or `date`. Costs are placeholders.
+- SQL-standard function bodies, `RETURN expr` and `BEGIN ATOMIC ... END`, are kept as in PostgreSQL (#387): `pg_proc.prosrc` is empty, `prosqlbody` is set, and `pg_get_function_sqlbody` and `pg_get_functiondef` print the body, `INSERT`, `UPDATE`, `DELETE` and `MERGE` included.
+  - They are analyzed when the function is created, so an unknown table, column or function is an error there, and their names keep standing for the same objects when `search_path` changes. Parameters can be written `function.parameter`, and a column of the same name comes first.
+  - Not there yet: the body does not follow a renamed table or column, and dropping what it uses is not refused.
 
 ### Fixed
 
@@ -210,6 +213,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - A column of a partition key cannot be dropped, nor a column of `ONLY` a partitioned table that has partitions (42P16).
 - Keys written in one table or column definition that would get the same index are one key, as in PostgreSQL (#271): `id int PRIMARY KEY, UNIQUE (id)` has the primary key alone. The primary key is created first. `ALTER TABLE ... ADD UNIQUE` on columns that have a unique constraint adds another; it did nothing. Added to a partitioned table, a key takes the matching key that a partition already has.
 - A foreign key keeps the unique index it was created with (`pg_constraint.conindid`), and only that index is protected from being dropped (#271). It moved to another index when a key was added or dropped. A deferrable key cannot be referenced (55000).
+- `pg_get_viewdef` prints a field of a composite value (`(c).x`), `FETCH FIRST ... WITH TIES` and `FOR UPDATE` / `FOR SHARE`; it left them out.
 
 ## [0.2.3] - 2026-12-21
 

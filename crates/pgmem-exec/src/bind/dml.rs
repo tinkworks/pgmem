@@ -842,7 +842,7 @@ fn bind_one_assignment(
 }
 
 /// A step of a SET target below its column, as written.
-enum TargetStep<'a> {
+pub(crate) enum TargetStep<'a> {
     Field(&'a str),
     /// Lower and upper bound of each subscript, and whether it is a range.
     Subscripts(Vec<(Option<&'a ir::Expr>, Option<&'a ir::Expr>, bool)>),
@@ -851,7 +851,7 @@ enum TargetStep<'a> {
 /// The steps of the SET target `target` below its column, and the value stored there: the
 /// parser hands over the part from the first subscript on with the value
 /// ([`ir::STORE_FUNCTION`]).
-fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> SqlResult<(Vec<TargetStep<'a>>, &'a ir::Expr)> {
+pub(crate) fn target_steps<'a>(target: &'a [String], value: &'a ir::Expr) -> SqlResult<(Vec<TargetStep<'a>>, &'a ir::Expr)> {
     let mut steps: Vec<TargetStep> = target.iter().skip(1).map(|f| TargetStep::Field(f)).collect();
     let ir::Expr::Function(f) = value else { return Ok((steps, value)) };
     if f.name.base() != ir::STORE_FUNCTION {

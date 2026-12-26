@@ -75,6 +75,11 @@ impl BuiltinProc {
         }
     }
 
+    /// `prosqlbody`, as `pg_get_function_sqlbody` prints it.
+    pub fn sql_body(&self) -> Option<String> {
+        Some(self.field(18)).filter(|f| !f.is_empty()).map(unescape)
+    }
+
     /// The roles `proacl` lists, all with EXECUTE granted by the owner; empty without an ACL.
     fn grantees(&self) -> impl Iterator<Item = &'static str> {
         self.field(16).split(' ').filter(|r| !r.is_empty())

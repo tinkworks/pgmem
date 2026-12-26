@@ -21,6 +21,7 @@ mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
+pub(crate) use dml::{TargetStep, target_steps};
 pub use select::BoundQuery;
 pub(crate) use select::{dml_not_top_level, rename_columns};
 
@@ -444,8 +445,50 @@ pub struct Binder<'a> {
     collation: Cell<collate::Collation>,
     /// The collation of the expression bound last.
     last_collation: Cell<collate::Collation>,
+    /// The SQL function whose body is bound: its name and its arguments' names (`None`: unnamed).
+    /// A name that is no column can be one of them.
+    arguments: Option<Rc<BodyArguments>>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
+}
+
+/// The SQL function a statement is in the body of.
+pub(crate) struct BodyArguments {
+    pub function: String,
+    /// The names of its arguments, which are the statement's parameters in order (`None`: unnamed).
+    pub names: Vec<Option<String>>,
+}
+
+impl BodyArguments {
+    /// The parameter `parts` names (`arg` or `function.arg`), and the field of it, if any.
+    pub fn find<'p>(&self, parts: &'p [String]) -> Option<(usize, Option<&'p str>)> {
+        let index = |name: &String| self.names.iter().position(|n| n.as_ref() == Some(name));
+        match parts {
+            [name] => Some((index(name)?, None)),
+            [f, name] if *f == self.function && index(name).is_some() => Some((index(name)?, None)),
+            [name, field] => Some((index(name)?, Some(field))),
+            [f, name, field] if *f == self.function => Some((index(name)?, Some(field))),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    /// The function whose body statement is being bound or run, for every binder made for it.
+    static BODY_ARGUMENTS: RefCell<Option<Rc<BodyArguments>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, which binds a statement of a function body, with that function's `arguments`
+/// (`None` for one that does not refer to them by name).
+pub(crate) fn in_body<T>(arguments: Option<Rc<BodyArguments>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Rc<BodyArguments>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BODY_ARGUMENTS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(BODY_ARGUMENTS.replace(arguments));
+    f()
 }
 
 impl<'a> Binder<'a> {
@@ -469,6 +512,7 @@ impl<'a> Binder<'a> {
             function_names: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
+            arguments: BODY_ARGUMENTS.with_borrow(Clone::clone).filter(|a| a.names.len() == declared.len()),
             collation: Cell::new(collate::Collation::None),
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,

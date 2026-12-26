@@ -1,0 +1,404 @@
+# SQL-standard function bodies (RETURN expr, BEGIN ATOMIC ... END): pg_proc, how PostgreSQL prints
+# them, and calls.
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, a int, name text, n numeric(10,2) DEFAULT 0, tags int[])
+
+statement ok
+CREATE UNIQUE INDEX t_lower ON t (lower(name))
+
+statement ok
+CREATE VIEW v AS SELECT id, name FROM t
+
+statement ok
+CREATE TYPE comp AS (x int, y text)
+
+statement ok
+CREATE TABLE tc (c comp, cs comp[], ts int[])
+
+# The body in pg_proc; parameters print qualified where a query has relations.
+
+statement ok
+CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT a + 1; END
+
+statement ok
+CREATE FUNCTION ret(a int, b text) RETURNS text IMMUTABLE LANGUAGE sql RETURN b || a || CASE WHEN a > 1 THEN 'x' ELSE 'y' END
+
+statement ok
+CREATE FUNCTION ret_sub(a int) RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM t WHERE t.id = a)
+
+statement ok
+CREATE FUNCTION ret_nested(a int) RETURNS int LANGUAGE sql RETURN CASE WHEN a > 1 THEN (SELECT id FROM t UNION ALL SELECT 2 EXCEPT SELECT 3 ORDER BY 1 LIMIT 1) ELSE (WITH q AS (SELECT 1 AS x, 2 AS y), w AS (SELECT 2) SELECT x FROM q, w, t LEFT JOIN t tt USING (id) WHERE x IN (VALUES (1), (2))) END
+
+statement ok
+CREATE FUNCTION ret_null() RETURNS text LANGUAGE sql RETURN NULL
+
+statement ok
+CREATE FUNCTION ret_field(p comp) RETURNS text LANGUAGE sql RETURN p.y || (p).x
+
+statement ok
+CREATE FUNCTION ret_array(p int[]) RETURNS int LANGUAGE sql RETURN p[1]
+
+statement ok
+CREATE FUNCTION ret_bool(p int, q text) RETURNS bool LANGUAGE sql RETURN p IN (1, 2) AND p BETWEEN 1 AND 3 OR NOT (q LIKE 'a%' AND q IS NOT NULL)
+
+statement ok
+CREATE FUNCTION ret_exists(p int) RETURNS bool LANGUAGE sql RETURN EXISTS (SELECT 1 FROM t WHERE t.id = p AND t.name = 'a')
+
+statement ok
+CREATE FUNCTION unnamed(int, text) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT $1 + 1; END
+
+statement ok
+CREATE FUNCTION partly_named(int, b int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT $1 + b; END
+
+statement ok
+CREATE FUNCTION out_first(OUT x int, y int, z int) LANGUAGE sql BEGIN ATOMIC SELECT y + $2; END
+
+statement ok
+CREATE FUNCTION "We Ird"("P Q" int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT "P Q" FROM t; END
+
+statement ok
+CREATE FUNCTION empty_body() RETURNS void LANGUAGE sql BEGIN ATOMIC  END
+
+statement ok
+CREATE FUNCTION several(p int, q int DEFAULT 2) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT p; ; SELECT 2; END
+
+query
+SELECT proname, prosrc, prosqlbody IS NULL AS string, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname IN ('f', 'ret', 'ret_sub', 'ret_nested', 'ret_null', 'ret_field', 'ret_array', 'ret_bool', 'ret_exists', 'unnamed', 'partly_named', 'out_first', 'We Ird', 'empty_body', 'several') AND pronamespace = 'public'::regnamespace ORDER BY oid
+----
+proname:name | prosrc:text | string:bool | pg_get_function_sqlbody:text
+f | (empty) | f | BEGIN ATOMIC\n SELECT (a + 1);\nEND
+ret | (empty) | f | RETURN ((b || a) || CASE WHEN (a > 1) THEN 'x'::text ELSE 'y'::text END)
+ret_sub | (empty) | f | RETURN (SELECT count(*) AS count FROM t WHERE (t.id = t.a))
+ret_nested | (empty) | f | RETURN CASE WHEN (a > 1) THEN ((SELECT t.id FROM t UNION ALL SELECT 2) EXCEPT SELECT 3 ORDER BY 1 LIMIT 1) ELSE (WITH q AS (SELECT 1 AS x, 2 AS y), w AS (SELECT 2 AS "?column?") SELECT q.x FROM q, w, (t LEFT JOIN t tt USING (id)) WHERE (q.x IN (VALUES (1), (2)))) END
+ret_null | (empty) | f | RETURN NULL::text
+ret_field | (empty) | f | RETURN ((p).y || (p).x)
+ret_array | (empty) | f | RETURN (p)[1]
+ret_bool | (empty) | f | RETURN (((p = ANY (ARRAY[1, 2])) AND ((p >= 1) AND (p <= 3))) OR (NOT ((q ~~ 'a%'::text) AND (q IS NOT NULL))))
+ret_exists | (empty) | f | RETURN (EXISTS (SELECT 1 FROM t WHERE ((t.id = ret_exists.p) AND (t.name = 'a'::text))))
+unnamed | (empty) | f | BEGIN ATOMIC\n SELECT ($1 + 1);\nEND
+partly_named | (empty) | f | BEGIN ATOMIC\n SELECT ("" + b);\nEND
+out_first | (empty) | f | BEGIN ATOMIC\n SELECT (y + y);\nEND
+We Ird | (empty) | f | BEGIN ATOMIC\n SELECT "We Ird"."P Q" AS "P Q"\n    FROM t;\nEND
+empty_body | (empty) | f | BEGIN ATOMIC\nEND
+several | (empty) | f | BEGIN ATOMIC\n SELECT p AS p;\n SELECT 2;\nEND
+
+# Queries.
+
+statement ok
+CREATE FUNCTION shadowed(id int) RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT name FROM t WHERE id = shadowed.id; END
+
+statement ok
+CREATE FUNCTION ordered(p int) RETURNS TABLE (i int, nm text) LANGUAGE sql BEGIN ATOMIC SELECT id, name FROM t WHERE a > p ORDER BY id LIMIT p; END
+
+statement ok
+CREATE FUNCTION from_items(p int) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(x) FROM (SELECT p AS x) s, generate_series(1, p) g WHERE s.x > g; END
+
+statement ok
+CREATE FUNCTION lateral_item(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT t.id FROM t LEFT JOIN LATERAL (SELECT p + t.id AS s) l ON true; END
+
+statement ok
+CREATE FUNCTION sets(p int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT p UNION ALL SELECT id FROM t ORDER BY 1; END
+
+statement ok
+CREATE FUNCTION vals(p int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC VALUES (p), (2); END
+
+statement ok
+CREATE FUNCTION grouped(p int) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) OVER (PARTITION BY a ORDER BY id) FROM t GROUP BY a, id HAVING a > p; END
+
+statement ok
+CREATE FUNCTION case_item(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE p WHEN 1 THEN 2 END FROM t; END
+
+statement ok
+CREATE FUNCTION locked(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT x.id FROM t x, t y, (SELECT 1) z FOR NO KEY UPDATE OF y SKIP LOCKED FOR SHARE OF x; SELECT id FROM t FOR UPDATE; END
+
+statement ok
+CREATE FUNCTION ties() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT id FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES; END
+
+statement ok
+CREATE FUNCTION whole(p int) RETURNS SETOF t LANGUAGE sql BEGIN ATOMIC SELECT * FROM t; END
+
+query
+SELECT proname, prosrc, prosqlbody IS NULL AS string, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname IN ('shadowed', 'ordered', 'from_items', 'lateral_item', 'sets', 'vals', 'grouped', 'case_item', 'locked', 'ties', 'whole') AND pronamespace = 'public'::regnamespace ORDER BY oid
+----
+proname:name | prosrc:text | string:bool | pg_get_function_sqlbody:text
+shadowed | (empty) | f | BEGIN ATOMIC\n SELECT t.name\n    FROM t\n   WHERE (t.id = shadowed.id);\nEND
+ordered | (empty) | f | BEGIN ATOMIC\n SELECT t.id,\n     t.name\n    FROM t\n   WHERE (t.a > ordered.p)\n   ORDER BY t.id\n  LIMIT ordered.p;\nEND
+from_items | (empty) | f | BEGIN ATOMIC\n SELECT sum(s.x) AS sum\n    FROM ( SELECT from_items.p AS x) s,\n     generate_series(1, from_items.p) g(g)\n   WHERE (s.x > g.g);\nEND
+lateral_item | (empty) | f | BEGIN ATOMIC\n SELECT t.id\n    FROM (t\n      LEFT JOIN LATERAL ( SELECT (lateral_item.p + t.id) AS s) l ON (true));\nEND
+sets | (empty) | f | BEGIN ATOMIC\n SELECT sets.p AS p\n UNION ALL\n  SELECT t.id\n    FROM t\n  ORDER BY 1;\nEND
+vals | (empty) | f | BEGIN ATOMIC\n VALUES (vals.p), (2);\nEND
+grouped | (empty) | f | BEGIN ATOMIC\n SELECT count(*) OVER (PARTITION BY t.a ORDER BY t.id) AS count\n    FROM t\n   GROUP BY t.a, t.id\n  HAVING (t.a > grouped.p);\nEND
+case_item | (empty) | f | BEGIN ATOMIC\n SELECT\n         CASE case_item.p\n             WHEN 1 THEN 2\n             ELSE NULL::integer\n         END AS "case"\n    FROM t;\nEND
+locked | (empty) | f | BEGIN ATOMIC\n SELECT x.id\n    FROM t x,\n     t y,\n     ( SELECT 1 AS "?column?") z\n  FOR NO KEY UPDATE OF y SKIP LOCKED\n  FOR SHARE OF x;\n SELECT t.id\n    FROM t\n  FOR UPDATE OF t;\nEND
+ties | (empty) | f | BEGIN ATOMIC\n SELECT t.id\n    FROM t\n   ORDER BY t.a\n  FETCH FIRST (2) ROWS WITH TIES;\nEND
+whole | (empty) | f | BEGIN ATOMIC\n SELECT t.id,\n     t.a,\n     t.name,\n     t.n,\n     t.tags\n    FROM t;\nEND
+
+# INSERT, UPDATE, DELETE and MERGE.
+
+statement ok
+CREATE FUNCTION ins(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC INSERT INTO t (id, name) VALUES (p, 'x'); INSERT INTO t VALUES (p, 2); INSERT INTO t (name, id) VALUES (DEFAULT, 1), ('x', p + 1); INSERT INTO t (id, tags) VALUES (1, NULL), (2, '{1}'); INSERT INTO t DEFAULT VALUES RETURNING id; END
+
+statement ok
+CREATE FUNCTION ins_select(p int) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO t (id, name) SELECT 1, 'x'; INSERT INTO t SELECT * FROM t WHERE id = p; INSERT INTO t (id, name) SELECT 1, 'x' UNION SELECT 2, 'y'; END
+
+statement ok
+CREATE FUNCTION ins_conflict(p int) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO t (id, a) SELECT g, p FROM generate_series(1, p) g ON CONFLICT (id) DO UPDATE SET a = excluded.a + t.a WHERE t.id > 3; INSERT INTO t (id) VALUES (p) ON CONFLICT DO NOTHING; INSERT INTO t AS x (id, name) VALUES (p, DEFAULT) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET name = DEFAULT, (a, n) = (p, 2); INSERT INTO t (id) VALUES (1) ON CONFLICT (lower(name)) DO NOTHING; INSERT INTO t (id) VALUES (p) ON CONFLICT (id) WHERE a > 2 DO NOTHING; END
+
+statement ok
+CREATE FUNCTION upd(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC UPDATE t SET name = 'z', a = a + p WHERE id = p; UPDATE ONLY t AS x SET (a, name) = (p, 'q') FROM v WHERE v.id = x.id AND x.a IS NULL RETURNING x.id AS zed; END
+
+statement ok
+CREATE FUNCTION upd_sub(p int) RETURNS TABLE (i int, n text) LANGUAGE sql BEGIN ATOMIC UPDATE t SET (a, name) = (SELECT v.id, v.name FROM v WHERE v.id = p), n = '3' WHERE id = p RETURNING id, name || 'q'; END
+
+statement ok
+CREATE FUNCTION upd_part(p int) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE tc SET cs[p].y = 'q', c.x = p, ts[1:2] = '{1,2}', cs[1] = ROW(1, 2); END
+
+statement ok
+CREATE FUNCTION del(p int) RETURNS SETOF t LANGUAGE sql BEGIN ATOMIC DELETE FROM t WHERE id IN (SELECT id FROM v); DELETE FROM ONLY t AS q USING tc, (SELECT 1) s WHERE q.id = p RETURNING q.*; END
+
+statement ok
+CREATE FUNCTION with_dml(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC WITH q AS (INSERT INTO t (id) VALUES (1), (2) RETURNING id), z AS (UPDATE t SET a = 1 WHERE id = p RETURNING a) INSERT INTO t (id) SELECT id FROM q; WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < p) UPDATE t SET a = r.n FROM r WHERE t.id = r.n; WITH d AS (DELETE FROM t WHERE id = p RETURNING id) SELECT id FROM d; END
+
+statement ok
+CREATE FUNCTION mrg(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC MERGE INTO t USING v ON t.id = v.id WHEN MATCHED AND v.id > p THEN UPDATE SET name = v.name, a = p WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, name) VALUES (v.id, 'm'); MERGE INTO t AS x USING (SELECT 1 AS k) s ON x.id = s.k WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED AND s.k > 2 THEN DO NOTHING WHEN NOT MATCHED THEN INSERT DEFAULT VALUES RETURNING x.id; END
+
+query
+SELECT proname, prosrc, prosqlbody IS NULL AS string, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname IN ('ins', 'ins_select', 'ins_conflict', 'upd', 'upd_sub', 'upd_part', 'del', 'with_dml', 'mrg') AND pronamespace = 'public'::regnamespace ORDER BY oid
+----
+proname:name | prosrc:text | string:bool | pg_get_function_sqlbody:text
+ins | (empty) | f | BEGIN ATOMIC\n INSERT INTO t (id, name)\n   VALUES (ins.p, 'x'::text);\n INSERT INTO t (id, a)\n   VALUES (ins.p, 2);\n INSERT INTO t (name, id) VALUES (DEFAULT,1), ('x'::text,(ins.p + 1));\n INSERT INTO t (id, tags) VALUES (1,NULL::integer[]), (2,'{1}'::integer[]);\n INSERT INTO t DEFAULT VALUES\n   RETURNING t.id;\nEND
+ins_select | (empty) | f | BEGIN ATOMIC\n INSERT INTO t (id, name)  SELECT 1,\n             'x';\n INSERT INTO t (id, a, name, n, tags)  SELECT t_1.id,\n             t_1.a,\n             t_1.name,\n             t_1.n,\n             t_1.tags\n            FROM t t_1\n           WHERE (t_1.id = ins_select.p);\n INSERT INTO t (id, name)  SELECT 1,\n             'x'::text\n         UNION\n          SELECT 2,\n             'y'::text;\nEND
+ins_conflict | (empty) | f | BEGIN ATOMIC\n INSERT INTO t (id, a)  SELECT g.g,\n             ins_conflict.p AS p\n            FROM generate_series(1, ins_conflict.p) g(g) ON CONFLICT(id) DO UPDATE SET a = (excluded.a + t.a)\n   WHERE (t.id > 3);\n INSERT INTO t (id)\n   VALUES (ins_conflict.p) ON CONFLICT DO NOTHING;\n INSERT INTO t AS x (id, name)\n   VALUES (ins_conflict.p, DEFAULT) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET name = DEFAULT, a = ins_conflict.p, n = 2;\n INSERT INTO t (id)\n   VALUES (1) ON CONFLICT(lower(name)) DO NOTHING;\n INSERT INTO t (id)\n   VALUES (ins_conflict.p) ON CONFLICT(id)\n   WHERE (a > 2) DO NOTHING;\nEND
+upd | (empty) | f | BEGIN ATOMIC\n UPDATE t SET name = 'z'::text, a = (t.a + upd.p)\n   WHERE (t.id = upd.p);\n UPDATE ONLY t AS x SET a = upd.p, name = 'q'::text\n    FROM v\n   WHERE ((v.id = x.id) AND (x.a IS NULL))\n   RETURNING x.id AS zed;\nEND
+upd_sub | (empty) | f | BEGIN ATOMIC\n UPDATE t SET (a, name) = ( SELECT v.id,\n             v.name\n            FROM v\n           WHERE (v.id = upd_sub.p)), n = '3'::numeric\n   WHERE (t.id = upd_sub.p)\n   RETURNING t.id,\n     (t.name || 'q'::text);\nEND
+upd_part | (empty) | f | BEGIN ATOMIC\n UPDATE tc SET cs[upd_part.p].y = 'q'::text, c.x = upd_part.p, ts[1:2] = '{1,2}'::integer[], cs[1] = ROW(1, (2)::text);\nEND
+del | (empty) | f | BEGIN ATOMIC\n DELETE FROM t\n   WHERE (t.id IN ( SELECT v.id\n            FROM v));\n DELETE FROM ONLY t AS q\n    USING tc,\n     ( SELECT 1 AS "?column?") s\n   WHERE (q.id = del.p)\n   RETURNING q.id,\n     q.a,\n     q.name,\n     q.n,\n     q.tags;\nEND
+with_dml | (empty) | f | BEGIN ATOMIC\n WITH q AS (\n          INSERT INTO t AS t_1 (id) VALUES (1), (2)\n           RETURNING t_1.id\n         ), z AS (\n          UPDATE t AS t_1 SET a = 1\n           WHERE (t_1.id = with_dml.p)\n           RETURNING t_1.a\n         )\n  INSERT INTO t (id)  SELECT q.id\n            FROM q;\n WITH RECURSIVE r AS (\n          SELECT 1 AS n\n         UNION ALL\n          SELECT (r_1.n + 1)\n            FROM r r_1\n           WHERE (r_1.n < with_dml.p)\n         )\n  UPDATE t SET a = r.n\n    FROM r\n   WHERE (t.id = r.n);\n WITH d AS (\n          DELETE FROM t\n           WHERE (t.id = with_dml.p)\n           RETURNING t.id\n         )\n  SELECT d.id\n    FROM d;\nEND
+mrg | (empty) | f | BEGIN ATOMIC\n MERGE INTO t\n    USING v\n    ON (t.id = v.id)\n    WHEN MATCHED\n     AND (v.id > mrg.p)\n     THEN UPDATE SET name = v.name, a = mrg.p\n    WHEN MATCHED\n     THEN DELETE\n    WHEN NOT MATCHED\n     THEN INSERT (id, name)\n      VALUES (v.id, 'm'::text);\n MERGE INTO t AS x\n    USING ( SELECT 1 AS k) s\n    ON (x.id = s.k)\n    WHEN NOT MATCHED BY SOURCE\n     THEN DELETE\n    WHEN NOT MATCHED BY TARGET\n     AND (s.k > 2)\n     THEN DO NOTHING\n    WHEN NOT MATCHED BY TARGET\n     THEN INSERT DEFAULT VALUES\n   RETURNING x.id;\nEND
+
+# Each function can be created again from its definition.
+
+query
+SELECT count(*), md5(string_agg(pg_get_functiondef(oid), '' ORDER BY oid)) FROM pg_proc WHERE prosqlbody IS NOT NULL AND pronamespace = 'public'::regnamespace AND proname <> 'partly_named'
+----
+count:int8 | md5:text
+34 | 33f29a556991652e950c47efe2dee020
+
+statement ok
+DO $$ DECLARE r record; BEGIN FOR r IN SELECT pg_get_functiondef(oid) AS def FROM pg_proc WHERE prosqlbody IS NOT NULL AND pronamespace = 'public'::regnamespace AND proname NOT IN ('partly_named', 'out_first', 'ret_nested', 'ties') LOOP EXECUTE r.def; END LOOP; END $$
+
+query
+SELECT count(*), md5(string_agg(pg_get_functiondef(oid), '' ORDER BY oid)) FROM pg_proc WHERE prosqlbody IS NOT NULL AND pronamespace = 'public'::regnamespace AND proname <> 'partly_named'
+----
+count:int8 | md5:text
+34 | 9b9853ce2e4f529e4ca455e4bd4ce9b5
+
+# Only SQL-standard bodies have one.
+
+statement ok
+CREATE FUNCTION in_string(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'
+
+query
+SELECT prosrc, prosqlbody IS NULL, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname = 'in_string'
+----
+prosrc:text | ?column?:bool | pg_get_function_sqlbody:text
+SELECT a + 1 | t | NULL
+
+query
+SELECT pg_get_function_sqlbody('f(int)'::regprocedure), pg_get_function_sqlbody('lpad(text, int)'::regprocedure), pg_get_function_sqlbody('now()'::regprocedure), pg_get_function_sqlbody(0), pg_get_function_sqlbody(NULL)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+BEGIN ATOMIC\n SELECT (a + 1);\nEND | RETURN lpad($1, $2, ' '::text) | NULL | NULL | NULL
+
+query
+SELECT pg_get_functiondef('f'::regproc), pg_get_functiondef('ret'::regproc)
+----
+pg_get_functiondef:text | pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f(a integer)\n RETURNS integer\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT (a + 1);\nEND\n | CREATE OR REPLACE FUNCTION public.ret(a integer, b text)\n RETURNS text\n LANGUAGE sql\n IMMUTABLE\nRETURN ((b || a) || CASE WHEN (a > 1) THEN 'x'::text ELSE 'y'::text END)\n
+
+query
+SELECT routine_definition, routine_body FROM information_schema.routines WHERE routine_name = 'f'
+----
+routine_definition:varchar | routine_body:varchar
+(empty) | SQL
+
+# Names not on the search path print qualified; the body keeps what they stood for.
+
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.only_here (i int)
+
+statement ok
+SET search_path = s, public
+
+statement ok
+CREATE FUNCTION s.put(p int) RETURNS int BEGIN ATOMIC INSERT INTO only_here VALUES (p) RETURNING i; END
+
+query
+SELECT pg_get_function_sqlbody('put'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO only_here (i)\n   VALUES (put.p)\n   RETURNING only_here.i;\nEND
+
+statement ok
+SET search_path = public
+
+query
+SELECT pg_get_function_sqlbody('s.put'::regproc), s.put(3)
+----
+pg_get_function_sqlbody:text | put:int4
+BEGIN ATOMIC\n INSERT INTO s.only_here (i)\n   VALUES (put.p)\n   RETURNING only_here.i;\nEND | 3
+
+statement ok
+ALTER SCHEMA s RENAME TO s2
+
+query
+SELECT pg_get_function_sqlbody('s2.put'::regproc), s2.put(4)
+----
+pg_get_function_sqlbody:text | put:int4
+BEGIN ATOMIC\n INSERT INTO s2.only_here (i)\n   VALUES (put.p)\n   RETURNING only_here.i;\nEND | 4
+
+query
+SELECT * FROM s2.only_here
+----
+i:int4
+3
+4
+
+# Calls. A name that is a column is not the parameter.
+
+statement ok
+INSERT INTO t (id, a, name) VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')
+
+query
+SELECT f(1), ret(2, 'q'), shadowed(2), ret_field(ROW(3, 'z')), partly_named(1, 2), out_first(3, 4), several(1)
+----
+f:int4 | ret:text | shadowed:text | ret_field:text | partly_named:int4 | out_first:int4 | several:int4
+2 | q2x | two | z3 | 3 | 8 | 2
+
+query
+SELECT * FROM ordered(15)
+----
+i:int4 | nm:text
+2 | two
+3 | three
+
+statement ok
+CREATE FUNCTION quoted("end" int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN "end" > 1 THEN f("end") ELSE 0 END; END
+
+query
+SELECT quoted(5), pg_get_function_sqlbody('quoted'::regproc)
+----
+quoted:int4 | pg_get_function_sqlbody:text
+6 | BEGIN ATOMIC\n SELECT\n         CASE\n             WHEN ("end" > 1) THEN f("end")\n             ELSE 0\n         END AS "case";\nEND
+
+statement ok
+CREATE FUNCTION upsert(id int, name text) RETURNS text LANGUAGE sql BEGIN ATOMIC INSERT INTO t (id, name) VALUES (upsert.id, upsert.name) ON CONFLICT (id) DO UPDATE SET name = excluded.name || t.name; SELECT name FROM t WHERE id = upsert.id; END
+
+query
+SELECT upsert(1, 'x'), upsert(9, 'nine')
+----
+upsert:text | upsert:text
+xone | nine
+
+query
+SELECT id, name FROM t ORDER BY id
+----
+id:int4 | name:text
+1 | xone
+2 | two
+3 | three
+9 | nine
+
+statement ok
+CREATE PROCEDURE bump(p int, INOUT r int) LANGUAGE sql BEGIN ATOMIC UPDATE t SET a = a + p; SELECT r + p; END
+
+query
+CALL bump(5, 1)
+----
+r:int4
+6
+
+query
+SELECT id, a FROM t ORDER BY id
+----
+id:int4 | a:int4
+1 | 15
+2 | 25
+3 | 35
+9 | NULL
+
+# CREATE OR REPLACE changes the kind of body.
+
+statement ok
+CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 7'
+
+query
+SELECT f(1), prosrc, prosqlbody IS NULL FROM pg_proc WHERE proname = 'f'
+----
+f:int4 | prosrc:text | ?column?:bool
+7 | SELECT 7 | t
+
+statement ok
+CREATE OR REPLACE FUNCTION f(a int) RETURNS int RETURN 8
+
+query
+SELECT f(1), prosrc, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname = 'f'
+----
+f:int4 | prosrc:text | pg_get_function_sqlbody:text
+8 | (empty) | RETURN 8
+
+# The body is analyzed when the function is created.
+
+statement error 42P13 duplicate function body specified
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql AS 'SELECT 1' RETURN 1
+
+statement error 42P13 inline SQL function body only valid for language SQL
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE plpgsql RETURN 1
+
+statement error 42601 syntax error at or near "STRICT"
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql RETURN 1 STRICT
+
+statement error 42703 column "nope" does not exist
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql RETURN nope
+
+statement error 42P01 missing FROM-clause entry for table "a"
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql RETURN a.b
+
+statement error 42P02 there is no parameter $2
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql RETURN $2
+
+statement error 42883 function bad(integer) does not exist
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql RETURN bad(1)
+
+statement error 42P01 relation "nope" does not exist
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT * FROM nope; END
+
+statement error 0A000 CREATE TABLE is not yet supported in unquoted SQL function body
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC CREATE TABLE zz (a int); END
+
+statement error 0A000 COMMIT is not yet supported in unquoted SQL function body
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; COMMIT; END
+
+statement error 42P13 no function body specified
+CREATE FUNCTION bad(a int) RETURNS int LANGUAGE sql
+
+# Views print the same clauses.
+
+statement ok
+CREATE VIEW fields AS SELECT (c).x, (cs[1]).y FROM tc
+
+statement ok
+CREATE VIEW ties_view AS SELECT id FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES
+
+statement ok
+CREATE VIEW locked_view AS SELECT t.id FROM t, tc FOR SHARE
+
+query
+SELECT pg_get_viewdef('fields'), pg_get_viewdef('ties_view'), pg_get_viewdef('locked_view')
+----
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT (c).x AS x,\n    cs[1].y AS y\n   FROM tc; |  SELECT id\n   FROM t\n  ORDER BY a\n FETCH FIRST (2) ROWS WITH TIES; |  SELECT t.id\n   FROM t,\n    tc\n FOR SHARE OF t\n FOR SHARE OF tc;

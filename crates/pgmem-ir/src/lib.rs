@@ -1645,9 +1645,10 @@ pub struct CreateFunction {
     pub args: Vec<FunctionArg>,
     pub returns: Option<FunctionReturns>,
     pub language: Option<String>,
-    /// The body text: `AS '...'` / `AS $$...$$`, or a SQL-standard `RETURN expr` as
-    /// `SELECT expr` / `BEGIN ATOMIC ... END` as its statements.
+    /// The body text: `AS '...'` / `AS $$...$$`.
     pub body: Option<String>,
+    /// The SQL-standard body (`RETURN expr` / `BEGIN ATOMIC ... END`).
+    pub standard_body: Option<StandardBody>,
     pub volatility: Option<char>,
     pub strict: bool,
     pub security_definer: bool,
@@ -1658,6 +1659,15 @@ pub struct CreateFunction {
     pub rows: Option<f64>,
     /// `SET` / `RESET` options in the order written.
     pub config: Vec<FunctionConfig>,
+}
+
+/// The text of a SQL-standard function body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandardBody {
+    /// `RETURN expr`, as `SELECT expr`.
+    Return(String),
+    /// The statements between `BEGIN ATOMIC` and `END`.
+    Atomic(String),
 }
 
 /// A `SET name {TO | =} value | FROM CURRENT | DEFAULT` / `RESET name | ALL` function option.

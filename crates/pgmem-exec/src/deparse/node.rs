@@ -196,6 +196,13 @@ pub(super) enum Node {
         arg: Box<Node>,
         collation: ir::ObjectName,
     },
+    /// `(arg).name` (`FieldSelect`).
+    Field {
+        arg: Box<Node>,
+        name: String,
+        ty: Type,
+        typmod: i32,
+    },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
         text: String,
@@ -220,6 +227,7 @@ impl Node {
             | Node::SubLink { ty, .. }
             | Node::SqlValue { ty, .. }
             | Node::Subscript { ty, .. }
+            | Node::Field { ty, .. }
             | Node::Raw { ty, .. } => ty.clone(),
             Node::Agg(a) => a.ty.clone(),
             Node::Collate { arg, .. } => arg.ty(),
@@ -236,7 +244,7 @@ impl Node {
 
     pub fn typmod(&self) -> i32 {
         match self {
-            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } => *typmod,
+            Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
             _ => -1,
         }
     }
@@ -255,7 +263,8 @@ impl Node {
             | Node::Not(arg)
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
-            | Node::Collate { arg, .. } => arg.has_vars(),
+            | Node::Collate { arg, .. }
+            | Node::Field { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
             | Node::Or(args)
@@ -375,6 +384,8 @@ pub(super) struct Analyzer<'a> {
     pub function_items: std::cell::OnceCell<crate::bind::FunctionItems>,
     /// The types of the parameters, where they are known (a statement EXPLAIN shows).
     pub param_types: Vec<Type>,
+    /// The SQL function whose body is printed: its parameters by name.
+    pub arguments: Option<std::rc::Rc<crate::bind::BodyArguments>>,
 }
 
 impl Analyzer<'_> {
@@ -530,6 +541,10 @@ impl Analyzer<'_> {
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
                 Node::Func { name: "timezone".into(), user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
+            ir::Expr::FieldAccess { expr, field } => {
+                let arg = self.expr(expr);
+                field_of(arg, field)
+            }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
             _ => Node::Raw { text: String::new(), ty: Type::Unknown },
@@ -569,6 +584,13 @@ impl Analyzer<'_> {
             return match rte.cols.as_slice() {
                 [c] if rte.is_value => Node::Var { refname: rte.refname.clone(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
                 _ => Node::Var { refname: rte.refname.clone(), name: super::WHOLE_ROW.to_owned(), ty: rte.row_type.clone(), typmod: -1 },
+            };
+        }
+        if let Some((i, field)) = self.arguments.as_ref().and_then(|a| a.find(parts)) {
+            let param = Node::Param { n: i + 1, ty: self.param_types.get(i).cloned().unwrap_or(Type::Unknown) };
+            return match field {
+                Some(field) => field_of(param, field),
+                None => param,
             };
         }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
@@ -925,6 +947,16 @@ impl Analyzer<'_> {
         let n = self.expr(e);
         if units == ir::FrameUnits::Range { n } else { implicit(n, &Type::Int8) }
     }
+}
+
+/// `(arg).field`.
+fn field_of(arg: Node, field: &str) -> Node {
+    let fields = match arg.ty().base() {
+        Type::Composite(oid) => crate::usertypes::composite_fields(oid),
+        _ => Vec::new(),
+    };
+    let (ty, typmod) = fields.into_iter().find(|f| f.name == field).map_or((Type::Unknown, -1), |f| (f.ty, f.typmod));
+    Node::Field { arg: Box::new(arg), name: field.to_owned(), ty, typmod }
 }
 
 /// A call of a user function: its arguments converted to the parameters' types, the ones a

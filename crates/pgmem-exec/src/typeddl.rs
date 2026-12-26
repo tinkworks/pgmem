@@ -10,6 +10,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::sync::Arc;
 
 pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -312,6 +313,12 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
         let mut def = (**v).clone();
         if replace(&mut def.search_path) {
             txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
+        }
+    }
+    for f in snapshot.functions() {
+        let mut def = (**f).clone();
+        if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
+            txn.catalog_mut().put_function(def);
         }
     }
     for p in snapshot.policies() {

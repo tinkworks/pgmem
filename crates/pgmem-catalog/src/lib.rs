@@ -541,6 +541,17 @@ pub enum FuncReturn {
 /// The language of the constructor functions of range types (users cannot create functions in it).
 pub const INTERNAL_LANGUAGE: &str = "internal";
 
+/// A SQL-standard function body: parsed when the function is created, unlike a body in a string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlBody {
+    /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`.
+    pub statements: Vec<pgmem_ir::Statement>,
+    /// Whether it was written `RETURN expr`.
+    pub is_return: bool,
+    /// The effective search path when the function was created (as [`ViewDef::search_path`]).
+    pub search_path: Vec<String>,
+}
+
 /// A user function or procedure (`pg_proc`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionDef {
@@ -552,8 +563,10 @@ pub struct FunctionDef {
     pub ret: FuncReturn,
     /// `sql` or `plpgsql`, or `internal` for the constructors of a range type.
     pub language: String,
-    /// The function body as written (`prosrc`).
+    /// The function body as written (`prosrc`); empty with a SQL-standard body.
     pub body: String,
+    /// The SQL-standard body (`prosqlbody`).
+    pub sql_body: Option<Arc<SqlBody>>,
     /// `i`, `s` or `v`.
     pub volatility: char,
     pub strict: bool,

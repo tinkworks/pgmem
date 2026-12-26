@@ -33,13 +33,49 @@ pub(super) struct Query {
     pub body: Body,
     pub order_by: Vec<Sort>,
     pub limit: Option<Node>,
+    /// `FETCH FIRST n ROWS WITH TIES`.
+    pub with_ties: bool,
     pub offset: Option<Node>,
+    pub locks: Vec<Lock>,
     /// Whether column references print qualified (`ruleutils`' `varprefix`).
     pub varprefix: bool,
     pub columns: Vec<OutCol>,
 }
 
+/// `FOR UPDATE OF refname` and the like.
+#[derive(Clone, Debug)]
+pub(super) struct Lock {
+    pub refname: String,
+    pub strength: ir::LockStrength,
+    pub nowait: bool,
+    pub skip_locked: bool,
+}
+
 impl Query {
+    pub fn new(body: Body) -> Query {
+        Query {
+            ctes: Vec::new(),
+            recursive: false,
+            body,
+            order_by: Vec::new(),
+            limit: None,
+            with_ties: false,
+            offset: None,
+            locks: Vec::new(),
+            varprefix: false,
+            columns: Vec::new(),
+        }
+    }
+
+    /// Whether the query has range-table entries, which references to a function's arguments
+    /// inside it could be mistaken for.
+    pub fn has_relations(&self) -> bool {
+        match &self.body {
+            Body::Select(s) => !s.from.is_empty() || !s.group_by.is_empty(),
+            Body::SetOp(_) | Body::Values(_) | Body::Dml(_) => true,
+        }
+    }
+
     /// True when a set-operation leaf needs parentheses (it has its own WITH / ORDER BY / LIMIT).
     pub fn needs_parens_as_leaf(&self) -> bool {
         !self.ctes.is_empty()
@@ -55,6 +91,7 @@ pub(super) enum Body {
     Select(Box<Select>),
     SetOp(Box<SetTree>),
     Values(Vec<Vec<Node>>),
+    Dml(Box<super::dml::Dml>),
 }
 
 #[derive(Clone, Debug)]
@@ -169,9 +206,9 @@ pub(super) enum FromItem {
 
 /// A FROM item's analysis result: the item, its `*` columns (rte index, column index) and the
 /// number of range-table entries it adds (joins count too).
-struct Built {
-    item: FromItem,
-    star: Vec<(usize, usize)>,
+pub(super) struct Built {
+    pub item: FromItem,
+    pub star: Vec<(usize, usize)>,
     rtes: usize,
 }
 
@@ -190,28 +227,29 @@ fn base_refname(t: &ir::TableRef, out: &mut Vec<String>) {
 }
 
 impl Analyzer<'_> {
-    fn level(&mut self) -> &mut Level {
+    pub(super) fn level(&mut self) -> &mut Level {
         let n = self.levels.len();
         &mut self.levels[n - 1]
     }
 
     /// Assigns this level's range-table names, unique across all enclosing levels.
-    fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
+    pub(super) fn assign_names(&mut self, from: &[ir::TableRef]) -> VecDeque<String> {
         let mut bases = Vec::new();
         from.iter().for_each(|t| base_refname(t, &mut bases));
-        let mut out = VecDeque::new();
-        for base in bases {
-            let taken = |n: &str, a: &Self| a.levels.iter().any(|l| l.names.iter().any(|x| x == n));
-            let mut name = base.clone();
-            let mut i = 1;
-            while taken(&name, self) {
-                name = format!("{base}_{i}");
-                i += 1;
-            }
-            self.level().names.push(name.clone());
-            out.push_back(name);
+        bases.iter().map(|base| self.unique_name(base)).collect()
+    }
+
+    /// Adds the range-table name `base` to this level, made unique across all enclosing levels.
+    pub(super) fn unique_name(&mut self, base: &str) -> String {
+        let taken = |n: &str, a: &Self| a.levels.iter().any(|l| l.names.iter().any(|x| x == n));
+        let mut name = base.to_owned();
+        let mut i = 1;
+        while taken(&name, self) {
+            name = format!("{base}_{i}");
+            i += 1;
         }
-        out
+        self.level().names.push(name.clone());
+        name
     }
 
     /// A subquery (sublink) of the current level.
@@ -223,6 +261,10 @@ impl Analyzer<'_> {
         if super::out_of_stack() {
             return self.values_query(&[]);
         }
+        // A data-modifying WITH query (only a function body has one).
+        if let ir::SetExpr::Dml(stmt) = &q.body {
+            return self.dml(stmt);
+        }
         self.levels.push(Level::default());
         let names = match &q.body {
             ir::SetExpr::Select(s) => self.assign_names(&s.from),
@@ -233,7 +275,7 @@ impl Analyzer<'_> {
             ir::SetExpr::Select(s) => self.select_query(s, q, names),
             ir::SetExpr::SetOp { .. } => self.setop_query(&q.body, q),
             ir::SetExpr::Values(rows) => self.values_query(rows),
-            // Views cannot contain data-modifying WITH queries (rejected when bound).
+            // Handled above.
             ir::SetExpr::Dml(_) => self.values_query(&[]),
             ir::SetExpr::Query(inner) => {
                 self.levels.pop();
@@ -252,7 +294,7 @@ impl Analyzer<'_> {
         out
     }
 
-    fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
+    pub(super) fn ctes(&mut self, with: Option<&ir::With>) -> (Vec<Cte>, bool) {
         let Some(with) = with else { return (Vec::new(), false) };
         let mut out = Vec::new();
         for cte in &with.ctes {
@@ -282,7 +324,71 @@ impl Analyzer<'_> {
         coerce(n, &Type::Int8, -1, false)
     }
 
+    /// The row locks `q` takes: one for each table and subquery of its FROM that a locking clause
+    /// names (or all of them), as strong as the strongest (`transformLockingClause`).
+    fn locks(&self, s: &ir::Select, q: &ir::Query, names: &VecDeque<String>) -> Vec<Lock> {
+        if q.locking.is_empty() {
+            return Vec::new();
+        }
+        let mut lockable = Vec::new();
+        s.from.iter().for_each(|t| self.lockable(t, &mut lockable));
+        let mut out: Vec<Lock> = Vec::new();
+        for clause in &q.locking {
+            for (item, refname) in lockable.iter().zip(names) {
+                let Some(name) = item else { continue };
+                if !clause.of.is_empty() && !clause.of.iter().any(|o| o.base() == name) {
+                    continue;
+                }
+                let rank = |s| match s {
+                    ir::LockStrength::KeyShare => 0,
+                    ir::LockStrength::Share => 1,
+                    ir::LockStrength::NoKeyUpdate => 2,
+                    ir::LockStrength::Update => 3,
+                };
+                match out.iter_mut().find(|l| l.refname == *refname) {
+                    Some(l) => {
+                        if rank(clause.strength) > rank(l.strength) {
+                            l.strength = clause.strength;
+                        }
+                        l.nowait |= clause.nowait;
+                        l.skip_locked |= clause.skip_locked;
+                    }
+                    None => out.push(Lock {
+                        refname: refname.clone(),
+                        strength: clause.strength,
+                        nowait: clause.nowait,
+                        skip_locked: clause.skip_locked,
+                    }),
+                }
+            }
+        }
+        out
+    }
+
+    /// The names of the FROM items in `t`, in the order of [`base_refname`]; `None` for one that
+    /// is not locked.
+    fn lockable(&self, t: &ir::TableRef, out: &mut Vec<Option<String>>) {
+        match t {
+            ir::TableRef::Table { name, .. } if self.is_cte(name) => out.push(None),
+            ir::TableRef::Function { .. } => out.push(None),
+            ir::TableRef::Join { left, right, .. } => {
+                self.lockable(left, out);
+                self.lockable(right, out);
+            }
+            _ => {
+                let mut name = Vec::new();
+                base_refname(t, &mut name);
+                out.extend(name.into_iter().map(Some));
+            }
+        }
+    }
+
+    fn is_cte(&self, name: &ir::ObjectName) -> bool {
+        name.0.len() == 1 && self.levels.iter().any(|l| l.ctes.iter().any(|c| c.name == name.base()))
+    }
+
     fn select_query(&mut self, s: &ir::Select, q: &ir::Query, mut names: VecDeque<String>) -> Query {
+        let locks = self.locks(s, q, &names);
         let mut from = Vec::new();
         let mut star = Vec::new();
         let mut rtes = 0;
@@ -309,16 +415,8 @@ impl Analyzer<'_> {
         let offset = q.offset.as_ref().map(|o| self.limit_expr(o));
         let columns = targets.iter().map(|t| OutCol { name: t.resname.clone(), ty: t.expr.ty(), typmod: t.expr.typmod() }).collect();
         let select = Select { distinct, targets, from, selection, group_by, having, windows };
-        Query {
-            ctes: Vec::new(),
-            recursive: false,
-            body: Body::Select(Box::new(select)),
-            order_by,
-            limit,
-            offset,
-            varprefix: rtes != 1,
-            columns,
-        }
+        let body = Body::Select(Box::new(select));
+        Query { order_by, limit, with_ties: q.with_ties, offset, locks, varprefix: rtes != 1, columns, ..Query::new(body) }
     }
 
     fn setop_query(&mut self, body: &ir::SetExpr, q: &ir::Query) -> Query {
@@ -348,7 +446,8 @@ impl Analyzer<'_> {
             .collect();
         let limit = q.limit.as_ref().map(|l| self.limit_expr(l));
         let offset = q.offset.as_ref().map(|o| self.limit_expr(o));
-        Query { ctes: Vec::new(), recursive: false, body: Body::SetOp(Box::new(tree)), order_by, limit, offset, varprefix: true, columns }
+        let body = Body::SetOp(Box::new(tree));
+        Query { order_by, limit, with_ties: q.with_ties, offset, varprefix: true, columns, ..Query::new(body) }
     }
 
     fn set_tree(&mut self, body: &ir::SetExpr) -> SetTree {
@@ -379,19 +478,10 @@ impl Analyzer<'_> {
             }
             columns.push(OutCol { name: format!("column{}", i + 1), ty: t, typmod: -1 });
         }
-        Query {
-            ctes: Vec::new(),
-            recursive: false,
-            body: Body::Values(rows),
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            varprefix: false,
-            columns,
-        }
+        Query { columns, ..Query::new(Body::Values(rows)) }
     }
 
-    fn push_rte(&mut self, qualifier: String, refname: String, cols: Vec<ScopeCol>) -> (usize, Vec<(usize, usize)>) {
+    pub(super) fn push_rte(&mut self, qualifier: String, refname: String, cols: Vec<ScopeCol>) -> (usize, Vec<(usize, usize)>) {
         let level = self.level();
         let idx = level.rtes.len();
         let star = (0..cols.len()).map(|c| (idx, c)).collect();
@@ -402,7 +492,7 @@ impl Analyzer<'_> {
     /// The columns of a function item as the binder has them, with the type of its whole row, and
     /// whether that is its only column.
     fn function_columns(&self, call: &ir::FunctionCall, alias: Option<&ir::TableAlias>, ordinality: bool) -> (Vec<ScopeCol>, Type, bool) {
-        let binder = || crate::bind::Binder::new(self.catalog, &[]);
+        let binder = || crate::bind::Binder::new(self.catalog, &self.param_types);
         let items = self.function_items.get_or_init(|| self.root.map(|q| binder().function_items(q)).unwrap_or_default());
         let bound = items.get(&crate::bind::function_item_key(call)).cloned().or_else(|| {
             // A query inside another expression (a policy's) has only the scopes known here.
@@ -418,7 +508,7 @@ impl Analyzer<'_> {
         (cols, row_type, is_value)
     }
 
-    fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {
+    pub(super) fn build_from_item(&mut self, t: &ir::TableRef, names: &mut VecDeque<String>) -> Built {
         match t {
             ir::TableRef::Table { name, alias, only } => {
                 let refname = names.pop_front().unwrap_or_default();
@@ -571,8 +661,8 @@ impl Analyzer<'_> {
 
     /// The schema a FROM relation prints with, if the display search path doesn't find it by
     /// name alone (CTEs and system relations never print qualified).
-    fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
-        if name.0.len() == 1 && self.levels.iter().any(|l| l.ctes.iter().any(|c| c.name == name.base())) {
+    pub(super) fn relation_schema(&self, name: &ir::ObjectName) -> Option<String> {
+        if self.is_cte(name) {
             return None;
         }
         let rel = self.catalog.lookup_relation(name).ok().flatten()?;
@@ -585,8 +675,8 @@ impl Analyzer<'_> {
     }
 
     /// The row type of a table or view; `record` for a CTE.
-    fn relation_row_type(&self, name: &ir::ObjectName) -> Type {
-        let cte = name.0.len() == 1 && self.levels.iter().any(|l| l.ctes.iter().any(|c| c.name == name.base()));
+    pub(super) fn relation_row_type(&self, name: &ir::ObjectName) -> Type {
+        let cte = self.is_cte(name);
         match self.catalog.lookup_relation(name).ok().flatten() {
             Some(rel) if !cte => Type::Composite(crate::catalog_views::rowtype_oid_of(rel.oid())),
             _ => Type::Record,
@@ -594,7 +684,7 @@ impl Analyzer<'_> {
     }
 
     /// Columns of a relation named in FROM: a CTE, a table or a view.
-    fn relation_columns(&self, name: &ir::ObjectName) -> Vec<ScopeCol> {
+    pub(super) fn relation_columns(&self, name: &ir::ObjectName) -> Vec<ScopeCol> {
         if name.0.len() == 1
             && let Some(cte) = self.levels.iter().rev().find_map(|l| l.ctes.iter().find(|c| c.name == name.base()))
         {
@@ -624,7 +714,7 @@ impl Analyzer<'_> {
         Vec::new()
     }
 
-    fn targets(&mut self, items: &[ir::SelectItem], star: &[(usize, usize)]) -> Vec<Target> {
+    pub(super) fn targets(&mut self, items: &[ir::SelectItem], star: &[(usize, usize)]) -> Vec<Target> {
         let mut out = Vec::new();
         for item in items {
             match item {
