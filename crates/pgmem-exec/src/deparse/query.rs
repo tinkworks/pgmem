@@ -727,9 +727,15 @@ impl Analyzer<'_> {
     /// `SELECT SUBSTRING(s FROM 2) ... GROUP BY substring(s, 2)`.
     fn as_target(&mut self, e: &ir::Expr, targets: &[Target]) -> Node {
         let n = self.expr(e);
-        let Node::Func { name, args, .. } = &n else { return n };
+        let Node::Func { name, user, args, variadic, .. } = &n else { return n };
         let text = |args: &[Node]| args.iter().map(|a| super::print::expr_text(self.catalog, a)).collect::<Vec<_>>();
-        let same = |t: &&Target| matches!(&t.expr, Node::Func { name: n, args: a, .. } if n == name && a.len() == args.len() && text(a) == text(args));
+        let oid = |user: &Option<std::sync::Arc<pgmem_catalog::FunctionDef>>| user.as_ref().map(|f| f.oid);
+        let same = |t: &&Target| match &t.expr {
+            Node::Func { name: n, user: u, args: a, variadic: v, .. } => {
+                n == name && oid(u) == oid(user) && v == variadic && a.len() == args.len() && text(a) == text(args)
+            }
+            _ => false,
+        };
         targets.iter().find(same).map(|t| t.expr.clone()).unwrap_or(n)
     }
 }

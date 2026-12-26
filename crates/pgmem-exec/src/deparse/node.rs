@@ -302,6 +302,24 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
         let arg = Box::new(coerce(n, &base, typmod, false));
         return Node::Coerce { arg, ty: to.clone(), typmod: -1, implicit: !explicit };
     }
+    // `coerce_record_to_complex`: a row converts field by field, then its domain is checked.
+    let n = match (n, to.base()) {
+        (Node::Row(items), base @ Type::Composite(oid)) => {
+            let fields = crate::usertypes::composite_fields(oid);
+            let field = |(i, n): (usize, Node)| match fields.get(i) {
+                Some(f) => coerce(n, &f.ty, f.typmod, false),
+                None => n,
+            };
+            let row = Node::Row(items.into_iter().enumerate().map(field).collect());
+            let is_base = base == *to;
+            let row = Node::Coerce { arg: Box::new(row), ty: base, typmod: -1, implicit: !(explicit && is_base) };
+            if is_base {
+                return row;
+            }
+            row
+        }
+        (n, _) => n,
+    };
     let n = match n {
         Node::Const { ty: Type::Unknown, value, .. } => {
             // Interval input applies the typmod itself; other types get a length coercion.
@@ -737,15 +755,7 @@ impl Analyzer<'_> {
             let elems = items.iter().map(|i| coerce(self.expr(i), elem, -1, true)).collect();
             return Node::Array { elems, ty: t.clone() };
         }
-        let inner = self.expr(expr);
-        // `ROW(...)::type` converts each field.
-        if let (Node::Row(items), Type::Composite(oid)) = (&inner, &t) {
-            let fields = crate::usertypes::composite_fields(*oid);
-            let field = |(i, n): (usize, &Node)| fields.get(i).map_or_else(|| n.clone(), |f| coerce(n.clone(), &f.ty, f.typmod, true));
-            let row = Node::Row(items.iter().enumerate().map(field).collect());
-            return Node::Coerce { arg: Box::new(row), ty: t, typmod, implicit: false };
-        }
-        coerce(inner, &t, typmod, true)
+        coerce(self.expr(expr), &t, typmod, true)
     }
 
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {
@@ -1015,21 +1025,26 @@ fn typed_string(catalog: &Catalog, ty: &ir::TypeName, value: &str) -> Node {
 /// `make_op`: resolves the operator and coerces both operands to its argument types.
 pub(super) fn make_op(op: &str, l: Node, r: Node) -> Node {
     let op = if op == "!=" { "<>" } else { op };
-    let (l, r) = match (l, r) {
+    match (l, r) {
         (Node::Row(l), Node::Row(r)) if l.len() == r.len() && matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") => {
-            return row_comparison(op, l, r);
+            row_comparison(op, l, r)
         }
-        other => other,
-    };
+        (l, r) => plain_op(op, l, r),
+    }
+}
+
+/// An operator on two values, rows among them compared as records.
+fn plain_op(op: &str, l: Node, r: Node) -> Node {
     let (lt, rt, ret) = pg::resolve_binary(op, &l.ty(), &r.ty());
     Node::Op { op: op.to_owned(), left: Some(Box::new(implicit(l, &lt))), right: Box::new(implicit(r, &rt)), ty: ret }
 }
 
 /// `make_row_comparison_op`: rows are equal when all their fields are, different when any is;
-/// the ordering operators compare them as wholes (`RowCompareExpr`).
+/// the ordering operators compare them as wholes (`RowCompareExpr`). A row that is a field is
+/// not expanded.
 fn row_comparison(op: &str, l: Vec<Node>, r: Vec<Node>) -> Node {
     let single = l.len() == 1;
-    let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| make_op(op, l, r)).collect();
+    let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| plain_op(op, l, r)).collect();
     match op {
         _ if single => fields.remove(0),
         "=" => Node::And(fields),
@@ -1047,18 +1062,21 @@ fn row_comparison(op: &str, l: Vec<Node>, r: Vec<Node>) -> Node {
     }
 }
 
-/// `make_distinct_op`, and `make_row_distinct_op` for two rows: distinct when any field is.
+/// `make_distinct_op`, and `make_row_distinct_op` for two rows: distinct when any field is, a
+/// field that is a row compared as a record.
 fn make_distinct(l: Node, r: Node) -> Node {
     match (l, r) {
         (Node::Row(l), Node::Row(r)) if l.len() == r.len() && !l.is_empty() => {
-            let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| make_distinct(l, r)).collect();
+            let mut fields: Vec<Node> = l.into_iter().zip(r).map(|(l, r)| plain_distinct(l, r)).collect();
             if fields.len() == 1 { fields.remove(0) } else { Node::Or(fields) }
         }
-        (l, r) => {
-            let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
-            Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) }
-        }
+        (l, r) => plain_distinct(l, r),
     }
+}
+
+fn plain_distinct(l: Node, r: Node) -> Node {
+    let (lt, rt, _) = pg::resolve_binary("=", &l.ty(), &r.ty());
+    Node::Distinct { left: Box::new(implicit(l, &lt)), right: Box::new(implicit(r, &rt)) }
 }
 
 /// `make_scalar_array_op`: `left op ANY|ALL (array)`.

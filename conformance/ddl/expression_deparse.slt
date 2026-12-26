@@ -291,3 +291,90 @@ SELECT pg_get_expr(indpred, indrelid, true), pg_get_expr(indexprs, indrelid, tru
 ----
 pg_get_expr:text | pg_get_expr:text
 b::integer > 1 AND (o + 1) > 2 | a::text || 'x'::text, b::integer + 1
+
+# A sort or group key is a target only when it calls the same function.
+statement ok
+CREATE FUNCTION ed2.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select -$1'
+
+statement ok
+CREATE FUNCTION ed2.upper(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'select $1'
+
+statement ok
+CREATE SCHEMA ed3
+
+statement ok
+CREATE FUNCTION ed3.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select $1'
+
+statement ok
+CREATE VIEW ed_key_order AS SELECT ed2.f(a) x, ed2.upper(s) y FROM t ORDER BY ed3.f(a), upper(s), ed2.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_order'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ed2.f(a) AS x,\n    ed2.upper(s) AS y\n   FROM t\n  ORDER BY (ed3.f(a)), (upper(s)), (ed2.f(a));
+
+statement ok
+CREATE VIEW ed_key_group AS SELECT ed2.f(a) x, ed3.f(a) y FROM t GROUP BY ed2.f(a), ed3.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_group'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ed2.f(a) AS x,\n    ed3.f(a) AS y\n   FROM t\n  GROUP BY (ed2.f(a)), (ed3.f(a));
+
+statement ok
+CREATE VIEW ed_key_distinct AS SELECT DISTINCT ON (ed3.f(a)) ed2.f(a) x, ed3.f(a) y FROM t ORDER BY ed3.f(a), ed2.f(a)
+
+query
+SELECT pg_get_viewdef('ed_key_distinct'::regclass)
+----
+pg_get_viewdef:text
+ SELECT DISTINCT ON ((ed3.f(a))) ed2.f(a) AS x,\n    ed3.f(a) AS y\n   FROM t\n  ORDER BY (ed3.f(a)), (ed2.f(a));
+
+# A row converted to a composite type names the type of an explicit cast only.
+statement ok
+CREATE TYPE ed_pair AS (a int, s text)
+
+statement ok
+CREATE TYPE ed_nest AS (p ed_pair, n int)
+
+statement ok
+CREATE DOMAIN ed_dpair AS ed_pair
+
+statement ok
+CREATE FUNCTION ed2.fp(ed_pair) RETURNS int LANGUAGE sql IMMUTABLE AS 'select 1'
+
+statement ok
+CREATE FUNCTION ed2.fd(ed_dpair) RETURNS int LANGUAGE sql IMMUTABLE AS 'select 1'
+
+statement ok
+CREATE VIEW ed_row_arg AS SELECT ed2.fp(ROW(a, s)) a1, ed2.fp((1, 'x')) a2, ed2.fp(ROW(a, vc)) a3, ed2.fp(ROW(a, s)::ed_pair) a4, ed2.fd(ROW(a, s)) a5, ROW(a, s)::ed_dpair a6, ROW(ROW(a, s), 1)::ed_nest a7, ROW(ROW(a, s)::ed_pair, 1)::ed_nest a8 FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_arg'::regclass), pg_get_viewdef('ed_row_arg'::regclass, true)
+----
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT ed2.fp(ROW(a, s)) AS a1,\n    ed2.fp(ROW(1, 'x'::text)) AS a2,\n    ed2.fp(ROW(a, (vc)::text)) AS a3,\n    ed2.fp(ROW(a, s)::ed_pair) AS a4,\n    ed2.fd((ROW(a, s))::ed_dpair) AS a5,\n    (ROW(a, s))::ed_dpair AS a6,\n    ROW(ROW(a, s), 1)::ed_nest AS a7,\n    ROW(ROW(a, s)::ed_pair, 1)::ed_nest AS a8\n   FROM t; |  SELECT ed2.fp(ROW(a, s)) AS a1,\n    ed2.fp(ROW(1, 'x'::text)) AS a2,\n    ed2.fp(ROW(a, vc::text)) AS a3,\n    ed2.fp(ROW(a, s)::ed_pair) AS a4,\n    ed2.fd(ROW(a, s)::ed_dpair) AS a5,\n    ROW(a, s)::ed_dpair AS a6,\n    ROW(ROW(a, s), 1)::ed_nest AS a7,\n    ROW(ROW(a, s)::ed_pair, 1)::ed_nest AS a8\n   FROM t;
+
+statement ok
+CREATE TABLE ed_row_default (a ed_pair DEFAULT ROW(1, 'x'), b ed_dpair DEFAULT ROW(1, 'x'), c ed_pair DEFAULT ROW(1, 'x')::ed_pair, d ed_nest DEFAULT ROW(ROW(1, 'x'), 2))
+
+query
+SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = 'ed_row_default'::regclass ORDER BY a.attnum
+----
+attname:name | pg_get_expr:text
+a | ROW(1, 'x'::text)
+b | ROW(1, 'x'::text)
+c | ROW(1, 'x'::text)::ed_pair
+d | ROW(ROW(1, 'x'::text), 2)
+
+# Rows inside compared rows are compared as records.
+statement ok
+CREATE VIEW ed_row_nested AS SELECT ROW(ROW(a, b), b) = ROW(ROW(1, 2), 3) a1, ROW(ROW(a, b), b) <> ROW(ROW(1, 2), 3) a2, ROW(ROW(a, b), b) IS DISTINCT FROM ROW(ROW(1, 2), 3) a3, ROW(ROW(a, b), b) IS NOT DISTINCT FROM ROW(ROW(1, 2), 3) a4, ROW(ROW(a, b)) = ROW(ROW(1, 2)) a5, (ROW(a, b), b) IN ((ROW(1, 2), 3), (ROW(3, 4), 5)) a6, ROW(ROW(a, b), b) < ROW(ROW(1, 2), 3) a7 FROM t
+
+query
+SELECT pg_get_viewdef('ed_row_nested'::regclass)
+----
+pg_get_viewdef:text
+ SELECT ((ROW(a, b) = ROW(1, 2)) AND (b = 3)) AS a1,\n    ((ROW(a, b) <> ROW(1, 2)) OR (b <> 3)) AS a2,\n    ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3)) AS a3,\n    (NOT ((ROW(a, b) IS DISTINCT FROM ROW(1, 2)) OR (b IS DISTINCT FROM 3))) AS a4,\n    (ROW(a, b) = ROW(1, 2)) AS a5,\n    (((ROW(a, b) = ROW(1, 2)) AND (b = 3)) OR ((ROW(a, b) = ROW(3, 4)) AND (b = 5))) AS a6,\n    (ROW(ROW(a, b), b) < ROW(ROW(1, 2), 3)) AS a7\n   FROM t;

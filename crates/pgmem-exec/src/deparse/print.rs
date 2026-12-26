@@ -288,7 +288,9 @@ impl<'a> Printer<'a> {
             }
             Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
-                if *implicit && !showimplicit {
+                // A row and its type are one node in Postgres, which names the type of an explicit cast only.
+                let row = matches!((arg.as_ref(), ty), (Node::Row(_), Type::Composite(_)));
+                if *implicit && (!showimplicit || row) {
                     self.paren(arg, false, n, true);
                 } else {
                     self.coercion(arg, ty, *typmod, n);
