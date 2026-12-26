@@ -582,13 +582,20 @@ impl Binder<'_> {
         }
         match e {
             ir::Expr::Literal(l) => literal(l),
-            ir::Expr::Column(parts) => self.bind_column(parts, ctx).map_err(|e| {
-                super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
-                    ErrorRef::Column(parts.join("."))
+            ir::Expr::Column(parts) => self
+                .bind_column(parts, ctx)
+                .or_else(|e| match e.code {
+                    code::AMBIGUOUS_COLUMN => Err(e),
+                    _ => self.bind_argument(parts).ok_or(e),
                 })
-            }),
+                .map_err(|e| {
+                    super::about(e, &[code::UNDEFINED_COLUMN, code::AMBIGUOUS_COLUMN, code::UNDEFINED_TABLE], || {
+                        ErrorRef::Column(parts.join("."))
+                    })
+                }),
             ir::Expr::Param(n) => {
                 let idx = n - 1;
+                self.note_param(idx);
                 Ok((Expr::Param(idx), self.param_type(idx)))
             }
             ir::Expr::TypedString { ty, value } => {
@@ -773,6 +780,25 @@ impl Binder<'_> {
             });
         }
         coerce(self, x, &t, &Type::Bool, CoercionContext::Implicit)
+    }
+
+    /// The argument of the SQL function being bound that `parts` names when it is no column
+    /// (`sql_fn_post_column_ref`): `arg`, `function.arg`, or a field of either.
+    fn bind_argument(&self, parts: &[String]) -> Option<Bound> {
+        let (i, field) = self.arguments.as_deref()?.find(parts)?;
+        self.note_param(i);
+        let ty = self.param_type(i);
+        match field {
+            // With no such field, the name is reported as the column it is not.
+            Some(field) => {
+                self.note_field_collation(&ty, field);
+                select_field(Expr::Param(i), &ty, field).ok()
+            }
+            None => {
+                self.note_argument_collation(&ty);
+                Some((Expr::Param(i), ty))
+            }
+        }
     }
 
     fn bind_column(&self, parts: &[String], ctx: &Ctx) -> SqlResult<Bound> {

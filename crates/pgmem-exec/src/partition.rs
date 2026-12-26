@@ -1263,8 +1263,41 @@ struct LeafPolicies<'a> {
     moved: Option<bool>,
 }
 
+/// The parameters of the statement whose rows a partition stores.
+#[derive(Default)]
+struct OuterParams<'a> {
+    types: Vec<Type>,
+    values: &'a [Value],
+}
+
+/// The parameters the ON CONFLICT and RETURNING of `i` need, up to the last one they use: a bulk
+/// INSERT can have thousands for its rows, and each run of rows for one partition copies these.
+fn outer_params<'a>(i: &ir::Insert, binder: &Binder, ctx: &Ctx, params: &'a [Value]) -> OuterParams<'a> {
+    if params.is_empty() || (i.on_conflict.is_none() && i.returning.is_empty()) {
+        return OuterParams::default();
+    }
+    let mut types = binder.params.borrow().clone();
+    types.resize(params.len(), Type::Unknown);
+    let clauses = ir::Insert {
+        with: None,
+        table: i.table.clone(),
+        alias: i.alias.clone(),
+        columns: Vec::new(),
+        source: ir::InsertSource::DefaultValues,
+        overriding_system_value: false,
+        overriding_user_value: false,
+        on_conflict: i.on_conflict.clone(),
+        returning: i.returning.clone(),
+    };
+    let probe = Binder::new(binder.catalog, &types);
+    // What does not bind here fails, or not, where the rows are stored.
+    let needed = crate::bind::bind_insert(&probe, &clauses, ctx).map_or(params.len(), |_| probe.params_needed().min(params.len()));
+    types.truncate(needed);
+    OuterParams { types, values: &params[..needed] }
+}
+
 /// INSERT of concrete rows (in `leaf`'s layout) into a partition, with the original
-/// statement's ON CONFLICT and RETURNING.
+/// statement's ON CONFLICT and RETURNING, which refer to its parameters `outer`.
 #[allow(clippy::too_many_arguments)]
 fn insert_into(
     leaf: &TableDef,
@@ -1273,13 +1306,15 @@ fn insert_into(
     on_conflict: Option<ir::OnConflict>,
     returning: Vec<ir::SelectItem>,
     policies: LeafPolicies,
+    outer: &OuterParams,
     txn: &mut Txn,
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let cols: Vec<(usize, &ColumnDef)> = leaf.live_columns().filter(|(_, c)| c.generated.is_none()).collect();
-    let mut types = Vec::new();
-    let mut params = Vec::new();
+    // The statement's own parameters keep their numbers; those of the rows' values follow.
+    let mut types = outer.types.clone();
+    let mut params = outer.values.to_vec();
     let mut values = Vec::new();
     for row in rows {
         let mut exprs = Vec::new();
@@ -1384,6 +1419,7 @@ pub(crate) fn exec_insert(
         }
     }
     let alias = i.alias.clone().unwrap_or_else(|| root.name.clone());
+    let outer = outer_params(i, binder, ctx, params);
     let results = triggers::defer_after_rows(txn, env, state, |txn| {
         let mut results = Vec::new();
         let mut stored = 0;
@@ -1393,8 +1429,9 @@ pub(crate) fn exec_insert(
             let on_conflict = i.on_conflict.clone();
             // The policies check each row where it is stored, after that partition's BEFORE triggers.
             let policies = LeafPolicies { user: binder.rls_user(), root, moved: None };
-            let r =
-                routed(state, leaf.oid, || insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, txn, env, state))?;
+            let r = routed(state, leaf.oid, || {
+                insert_into(&leaf, rows, &alias, on_conflict, i.returning.clone(), policies, &outer, txn, env, state)
+            })?;
             results.push(r);
         }
         Ok(results)
@@ -1625,7 +1662,10 @@ fn move_row(m: MovedRow, txn: &mut Txn, params: &[Value], env: &SessionEnv, stat
     };
     let policies = LeafPolicies { user, root, moved: Some(m.reads) };
     storing(true);
-    let r = routed(state, target.oid, || insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, txn, env, state));
+    let outer = OuterParams::default();
+    let r = routed(state, target.oid, || {
+        insert_into(&target, vec![target_row], &alias, None, inserted_cols, policies, &outer, txn, env, state)
+    });
     storing(false);
     let r = r?;
     triggers::place_after_rows(state, events, m.stayed);

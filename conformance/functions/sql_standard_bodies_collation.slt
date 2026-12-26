@@ -1,0 +1,118 @@
+# An argument used by name in a SQL-standard function body has its type's collation, as $1 does.
+statement ok
+CREATE DOMAIN d AS text COLLATE unicode
+
+statement ok
+CREATE DOMAIN plain AS text
+
+statement ok
+CREATE TYPE pair AS (u text COLLATE unicode, c text COLLATE "C", t text, n int)
+
+statement ok
+CREATE FUNCTION lt(a d, b d) RETURNS boolean LANGUAGE sql RETURN a < b
+
+statement ok
+CREATE FUNCTION lt_number(a d, b d) RETURNS boolean LANGUAGE sql RETURN $1 < $2
+
+statement ok
+CREATE FUNCTION lt_qualified(a d, b d) RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT lt_qualified.a < lt_qualified.b; END
+
+statement ok
+CREATE FUNCTION lt_c(a d, b d) RETURNS boolean LANGUAGE sql RETURN a < b COLLATE "C"
+
+query
+SELECT lt('a', 'B'), lt_number('a', 'B'), lt_qualified('a', 'B'), lt_c('a', 'B')
+----
+lt:bool | lt_number:bool | lt_qualified:bool | lt_c:bool
+t | t | t | f
+
+query
+SELECT lt('B', 'a'), lt_number('B', 'a'), lt_qualified('B', 'a'), lt_c('B', 'a')
+----
+lt:bool | lt_number:bool | lt_qualified:bool | lt_c:bool
+f | f | f | t
+
+statement ok
+CREATE FUNCTION of_text(a text) RETURNS text LANGUAGE sql RETURN COLLATION FOR (a)
+
+statement ok
+CREATE FUNCTION of_varchar(a varchar) RETURNS text LANGUAGE sql RETURN COLLATION FOR (of_varchar.a)
+
+statement ok
+CREATE FUNCTION of_domain(a d) RETURNS text LANGUAGE sql RETURN COLLATION FOR (a)
+
+statement ok
+CREATE FUNCTION of_plain(a plain) RETURNS text LANGUAGE sql RETURN COLLATION FOR (a)
+
+statement ok
+CREATE FUNCTION of_array(a text[]) RETURNS text LANGUAGE sql RETURN COLLATION FOR (a)
+
+statement ok
+CREATE FUNCTION of_joined(a d, b text) RETURNS text LANGUAGE sql RETURN COLLATION FOR (b || a)
+
+query
+SELECT of_text('x'), of_varchar('x'), of_domain('x'), of_plain('x'), of_array('{x}'), of_joined('x', 'y')
+----
+of_text:text | of_varchar:text | of_domain:text | of_plain:text | of_array:text | of_joined:text
+"default" | "default" | unicode | "default" | "default" | unicode
+
+statement ok
+CREATE FUNCTION of_int(a int) RETURNS text LANGUAGE sql RETURN COLLATION FOR (a)
+
+statement error 42804 collations are not supported by type integer
+SELECT of_int(1)
+
+# Fields of a composite argument.
+statement ok
+CREATE FUNCTION of_fields(p pair) RETURNS text[] LANGUAGE sql RETURN ARRAY[COLLATION FOR (p.u), COLLATION FOR (p.c), COLLATION FOR (p.t), COLLATION FOR ((p).u), COLLATION FOR (of_fields.p.c)]
+
+query
+SELECT of_fields(ROW('a', 'b', 'c', 1))
+----
+of_fields:_text
+{unicode,"\"C\"","\"default\"",unicode,"\"C\""}
+
+statement ok
+CREATE FUNCTION lt_fields(p pair, q pair) RETURNS boolean[] LANGUAGE sql RETURN ARRAY[p.u < q.u, (p).u < (q).u, p.c < q.c]
+
+query
+SELECT lt_fields(ROW('a', 'a', 'a', 1), ROW('B', 'B', 'B', 1))
+----
+lt_fields:_bool
+{t,t,f}
+
+# In a query of the body: compared with a column, sorted by, and inside a subquery.
+statement ok
+CREATE TABLE words (w text COLLATE "C")
+
+statement ok
+INSERT INTO words VALUES ('a'), ('B'), ('c')
+
+statement ok
+CREATE FUNCTION after(a text) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT w FROM words WHERE w > a ORDER BY w; END
+
+query
+SELECT * FROM after('B')
+----
+after:text
+a
+c
+
+statement ok
+CREATE FUNCTION sorted(a d, b d) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC SELECT x FROM (SELECT a UNION ALL SELECT b) s(x) ORDER BY x; END
+
+query
+SELECT * FROM sorted('B', 'a')
+----
+sorted:text
+a
+B
+
+statement ok
+CREATE FUNCTION inner_lt(a d, b d) RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT EXISTS (SELECT 1 FROM words WHERE a < b); END
+
+query
+SELECT inner_lt('a', 'B'), inner_lt('B', 'a')
+----
+inner_lt:bool | inner_lt:bool
+t | f

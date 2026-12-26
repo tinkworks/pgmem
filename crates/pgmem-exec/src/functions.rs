@@ -7,15 +7,16 @@
 //! are called (from a query they write through [`pgmem_storage::Txn::with_side`]); stable and
 //! immutable ones run read-only, as in Postgres.
 
-use crate::bind::{Binder, Ctx, Level, Scope};
+use crate::bind::{Binder, BodyArguments, Ctx, Level, Purpose, Scope};
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn tag(t: &str) -> QueryResult {
@@ -179,7 +180,13 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     if !matches!(language.as_str(), "sql" | "plpgsql") {
         return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("language \"{language}\" does not exist")));
     }
-    let body = cf.body.clone().ok_or_else(|| SqlError::new(code::INVALID_FUNCTION_DEFINITION, "no function body specified"))?;
+    let invalid = |message: &str| SqlError::new(code::INVALID_FUNCTION_DEFINITION, message);
+    let body = match (&cf.body, &cf.standard_body) {
+        (Some(_), Some(_)) => return Err(invalid("duplicate function body specified")),
+        (None, None) => return Err(invalid("no function body specified")),
+        (None, Some(_)) if language != "sql" => return Err(invalid("inline SQL function body only valid for language SQL")),
+        (body, _) => body.clone().unwrap_or_default(),
+    };
     let mut args = Vec::with_capacity(cf.args.len());
     for a in &cf.args {
         if is_event_trigger(&a.ty) {
@@ -237,6 +244,7 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         ret,
         language,
         body,
+        sql_body: None,
         volatility: cf.volatility.unwrap_or('v'),
         strict: cf.strict,
         security_definer: cf.security_definer,
@@ -260,6 +268,8 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     for c in &cf.config {
         apply_config(&mut def.config, c, txn.catalog(), env)?;
     }
+    // Unlike a body in a string, a standard one is analyzed before the function exists.
+    def.sql_body = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?.map(Arc::new);
     let inputs = def.input_types();
     let existing = catalog.functions().find(|f| f.schema == schema && f.name == name && f.input_types() == inputs).cloned();
     let new = existing.is_none();
@@ -280,7 +290,9 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     // SQL bodies are checked when created (check_function_bodies): they must parse.
     // Positions inside the body are not positions in the CREATE FUNCTION text.
-    if def.language == "sql" {
+    if def.sql_body.is_some() {
+        // Analyzed above.
+    } else if def.language == "sql" {
         pgmem_parse::parse(&def.body).map_err(SqlError::without_position)?;
     } else {
         crate::plpgsql::parse(&def.body).map_err(SqlError::without_position)?;
@@ -293,6 +305,82 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         crate::roles::apply_defaults(txn, env, &pgmem_catalog::GrantObject::Function(oid), Some(&schema), 'f');
     }
     Ok(tag(if cf.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
+}
+
+/// Parses and analyzes the SQL-standard body of `def` (`interpret_AS_clause`).
+fn standard_body(body: &ir::StandardBody, def: &FunctionDef, catalog: &Catalog) -> SqlResult<SqlBody> {
+    let (text, is_return) = match body {
+        ir::StandardBody::Return(text) => (text, true),
+        ir::StandardBody::Atomic(text) => (text, false),
+    };
+    let mut statements = pgmem_parse::parse(text).map_err(SqlError::without_position)?;
+    statements.retain(|s| !matches!(s, ir::Statement::Empty));
+    let (arguments, types) = standard_arguments(def);
+    for s in &mut statements {
+        crate::usertypes::canonicalize_type_names(s, catalog);
+        crate::bind::in_body(Some(Rc::clone(&arguments)), || {
+            analyze(s, &types, catalog)?;
+            crate::usertypes::qualify_names(s, catalog);
+            crate::enum_labels::store_body_constants(catalog, s, &types)
+        })
+        .map_err(SqlError::without_position)?;
+    }
+    Ok(SqlBody { statements, is_return, search_path: catalog.resolved_search_path() })
+}
+
+/// Checks that statement `s` of a SQL-standard body, whose parameters have these `types`, can be bound.
+fn analyze(s: &ir::Statement, types: &[Type], catalog: &Catalog) -> SqlResult<()> {
+    use ir::TransactionStmt as T;
+    let utility = match s {
+        ir::Statement::Query(_)
+        | ir::Statement::Insert(_)
+        | ir::Statement::Update(_)
+        | ir::Statement::Delete(_)
+        | ir::Statement::Merge(_) => None,
+        ir::Statement::Transaction(T::Commit { .. }) => Some("COMMIT"),
+        ir::Statement::Transaction(T::Rollback { .. } | T::RollbackTo(_)) => Some("ROLLBACK"),
+        ir::Statement::Transaction(T::Savepoint(_)) => Some("SAVEPOINT"),
+        ir::Statement::Transaction(T::Release(_)) => Some("RELEASE"),
+        other => Some(crate::session::command_name(other).unwrap_or("this statement")),
+    };
+    if let Some(what) = utility {
+        return Err(SqlError::feature_not_supported(format!("{what} is not yet supported in unquoted SQL function body")));
+    }
+    let binder = Binder::new(catalog, types);
+    match bind_statement(&binder, s, Purpose::Create) {
+        // What only pgmem cannot do fails when the function runs.
+        Err(e) if !matches!(e.code, code::FEATURE_NOT_SUPPORTED | code::INTERNAL_ERROR) => return Err(e),
+        _ => {}
+    }
+    match binder.params.borrow().len() {
+        n if n > types.len() => Err(SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Binds a query or data-modifying statement of a function body for its errors.
+pub(crate) fn bind_statement(binder: &Binder, s: &ir::Statement, purpose: Purpose) -> SqlResult<()> {
+    binder.purpose.set(purpose);
+    let top = Level::new(Scope::default());
+    let ctx = Ctx::new(&top);
+    match s {
+        _ if crate::statement::leading_with(s).is_some() => crate::statement::describe_with(s, binder, &ctx).map(drop),
+        ir::Statement::Query(q) => binder.bind_query(q, &ctx).map(drop),
+        ir::Statement::Insert(i) => crate::bind::bind_insert(binder, i, &ctx).map(drop),
+        ir::Statement::Update(u) => crate::bind::bind_update(binder, u, &ctx).map(drop),
+        ir::Statement::Delete(d) => crate::bind::bind_delete(binder, d, &ctx).map(drop),
+        ir::Statement::Merge(m) => crate::bind::merge::bind_merge(binder, m, &ctx).map(drop),
+        _ => Ok(()),
+    }
+}
+
+/// The arguments the SQL-standard body of `def` can name, and the types of its parameters.
+/// PostgreSQL numbers the names over all arguments and the parameters over the input ones, so
+/// after an OUT argument a name stands for a later parameter, or none.
+pub(crate) fn standard_arguments(def: &FunctionDef) -> (Rc<BodyArguments>, Vec<Type>) {
+    let types = def.input_types();
+    let names = def.args.iter().take(types.len()).map(|a| a.name.clone()).collect();
+    (Rc::new(BodyArguments { function: def.name.clone(), names }), types)
 }
 
 fn procedure_attribute() -> SqlError {
@@ -479,7 +567,11 @@ pub(crate) fn alter_function(
         }
     }
     let oid = def.oid;
+    let schema = def.schema.clone();
     txn.catalog_mut().put_function(def);
+    if schema != f.schema {
+        crate::body_moves::follow_function(txn, &f, &schema);
+    }
     if let Some(role) = owner {
         crate::roles::set_owner(txn, env, oid, role)?;
     }
@@ -981,9 +1073,20 @@ impl Exec<'_, '_> {
     /// subqueries, and collects its own partition row movement and AFTER ROW events: the calling statement's are
     /// set aside (CTE and subquery ids come from another binder).
     pub fn statement(&mut self, stmt: &ir::Statement, types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        self.body_statement(None, stmt, types, params)
+    }
+
+    /// [`Self::statement`] of the body of a SQL function, which names its `arguments`.
+    fn body_statement(
+        &mut self,
+        arguments: Option<Rc<BodyArguments>>,
+        stmt: &ir::Statement,
+        types: &[Type],
+        params: &[Value],
+    ) -> SqlResult<QueryResult> {
         let state = self.state();
         let saved = (state.ctes.take(), state.subqueries.take(), state.moved_rows.take(), state.after_rows.take());
-        let result = self.statement_inner(stmt, types, params);
+        let result = crate::bind::in_body(arguments, || self.statement_inner(stmt, types, params));
         let state = self.state();
         *state.ctes.borrow_mut() = saved.0;
         *state.subqueries.borrow_mut() = saved.1;
@@ -1078,6 +1181,14 @@ fn input_names(def: &FunctionDef) -> Vec<(String, Type)> {
 
 /// Runs a SQL function body; the rows of its last statement.
 fn run_sql(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlResult<Vec<Row>> {
+    if let Some(body) = &def.sql_body {
+        let (arguments, types) = standard_arguments(def);
+        let mut last = Vec::new();
+        for s in &body.statements {
+            last = exec.body_statement(Some(Rc::clone(&arguments)), s, &types, args)?.rows;
+        }
+        return Ok(last);
+    }
     let names = input_names(def);
     let text = crate::plpgsql::substitute(&def.body, &names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
     let stmts = pgmem_parse::parse(&text)?;

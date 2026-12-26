@@ -1,0 +1,350 @@
+# SQL-standard function bodies that write to a view that is not updatable by itself, or to anything else
+# PostgreSQL checks when it rewrites, plans or runs a statement. Creating the function rewrites its body.
+statement ok
+CREATE TABLE orders (who text, amount int)
+
+statement ok
+INSERT INTO orders VALUES ('amy', 1), ('amy', 2), ('bob', 4)
+
+statement ok
+CREATE VIEW totals AS SELECT who, sum(amount) AS total FROM orders GROUP BY who
+
+# Without a trigger or rule.
+statement error 55000 cannot insert into view "totals"
+CREATE FUNCTION ins(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO totals VALUES (w, n); END
+
+statement error 55000 cannot update view "totals"
+CREATE FUNCTION upd(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = n WHERE who = w; END
+
+statement error 55000 cannot delete from view "totals"
+CREATE FUNCTION del(w text) RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM totals t WHERE t.who = w; END
+
+statement error 55000 cannot delete from view "totals"
+CREATE FUNCTION mrg(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO totals t USING (SELECT w AS k, n AS v) s ON t.who = s.k WHEN MATCHED AND s.v = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET total = s.v WHEN NOT MATCHED THEN INSERT (who, total) VALUES (s.k, s.v); END
+
+statement ok
+CREATE FUNCTION totals_write() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF TG_OP <> ''INSERT'' THEN DELETE FROM orders WHERE who = OLD.who; END IF; IF TG_OP = ''DELETE'' THEN RETURN OLD; END IF; INSERT INTO orders VALUES (NEW.who, NEW.total); RETURN NEW; END'
+
+statement ok
+CREATE TRIGGER write_ins INSTEAD OF INSERT ON totals FOR EACH ROW EXECUTE FUNCTION totals_write()
+
+# A trigger for INSERT only.
+statement ok
+CREATE FUNCTION ins(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO totals VALUES (w, n); END
+
+statement error 55000 cannot update view "totals"
+CREATE FUNCTION upd(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = n WHERE who = w; END
+
+statement error 55000 cannot delete from view "totals"
+CREATE FUNCTION del(w text) RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM totals t WHERE t.who = w; END
+
+statement ok
+CREATE TRIGGER write_rest INSTEAD OF UPDATE OR DELETE ON totals FOR EACH ROW EXECUTE FUNCTION totals_write()
+
+statement ok
+CREATE FUNCTION upd(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = n WHERE who = w; END
+
+statement ok
+CREATE FUNCTION del(w text) RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM totals t WHERE t.who = w; END
+
+statement ok
+CREATE FUNCTION mrg(w text, n bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO totals t USING (SELECT w AS k, n AS v) s ON t.who = s.k WHEN MATCHED AND s.v = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET total = s.v WHEN NOT MATCHED THEN INSERT (who, total) VALUES (s.k, s.v); END
+
+statement ok
+SELECT ins('zed', 5)
+
+statement ok
+SELECT upd('amy', 30)
+
+statement ok
+SELECT del('bob')
+
+query rowsort
+SELECT who, amount FROM orders
+----
+who:text | amount:int4
+zed | 5
+amy | 30
+
+statement ok
+SELECT mrg('zed', 0), mrg('amy', 31), mrg('cat', 9)
+
+query rowsort
+SELECT who, amount FROM orders
+----
+who:text | amount:int4
+amy | 31
+cat | 9
+
+statement ok
+CREATE FUNCTION all_three() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO totals (total, who) SELECT 7, 'dan'; UPDATE totals SET (who, total) = (who || '!', total + 1) WHERE who = 'dan'; DELETE FROM totals WHERE who IN (SELECT 'cat'); SELECT sum(amount) FROM orders; END
+
+query
+SELECT all_three()
+----
+all_three:int8
+39
+
+query rowsort
+SELECT who, amount FROM orders
+----
+who:text | amount:int4
+amy | 31
+dan! | 8
+
+query
+SELECT pg_get_function_sqlbody('ins'::regproc), pg_get_function_sqlbody('upd'::regproc), pg_get_function_sqlbody('del'::regproc)
+----
+pg_get_function_sqlbody:text | pg_get_function_sqlbody:text | pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO totals (who, total)\n   VALUES (ins.w, ins.n);\nEND | BEGIN ATOMIC\n UPDATE totals SET total = upd.n\n   WHERE (totals.who = upd.w);\nEND | BEGIN ATOMIC\n DELETE FROM totals AS t\n   WHERE (t.who = del.w);\nEND
+
+query
+SELECT pg_get_function_sqlbody('mrg'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n MERGE INTO totals AS t\n    USING ( SELECT mrg.w AS k,\n             mrg.n AS v) s\n    ON (t.who = s.k)\n    WHEN MATCHED\n     AND (s.v = 0)\n     THEN DELETE\n    WHEN MATCHED\n     THEN UPDATE SET total = s.v\n    WHEN NOT MATCHED\n     THEN INSERT (who, total)\n      VALUES (s.k, s.v);\nEND
+
+query
+SELECT pg_get_function_sqlbody('all_three'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO totals (total, who)  SELECT 7,\n             'dan';\n UPDATE totals SET who = (totals.who || '!'::text), total = (totals.total + 1)\n   WHERE (totals.who = 'dan'::text);\n DELETE FROM totals\n   WHERE (totals.who IN ( SELECT 'cat'::text));\n SELECT sum(orders.amount) AS sum\n    FROM orders;\nEND
+
+# The names and types are still checked.
+statement error 42703 column "nope" of relation "totals" does not exist
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO totals (nope) VALUES ('x'); END
+
+statement error 42601 INSERT has more expressions than target columns
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO totals VALUES ('x', 1, 2); END
+
+statement error 42703 column "nope" of relation "totals" does not exist
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET nope = 1; END
+
+statement error 22P02 invalid input syntax for type bigint: "x"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = 'x'; END
+
+statement error 42804 column "total" is of type bigint but expression is of type boolean
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = true; END
+
+statement error 42703 column "nope" does not exist
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM totals WHERE nope = 1; END
+
+statement error 42703 column "ctid" does not exist
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM totals WHERE ctid IS NULL; END
+
+statement error 42703 column "ctid" does not exist
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE totals SET total = 1 WHERE ctid IS NULL; END
+
+# What the body uses is still found when the trigger is gone.
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE FUNCTION g(int) RETURNS bigint LANGUAGE sql RETURN 100
+
+statement ok
+CREATE FUNCTION g(text) RETURNS bigint LANGUAGE sql RETURN 200
+
+statement ok
+CREATE FUNCTION calls() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO totals VALUES ('eve', g(1) + g('x')); END
+
+statement ok
+DROP TRIGGER write_ins ON totals
+
+statement error 55000 cannot insert into view "totals"
+SELECT ins('zed', 5)
+
+statement ok
+ALTER FUNCTION g(int) SET SCHEMA app
+
+statement ok
+ALTER VIEW totals SET SCHEMA app
+
+query
+SELECT pg_get_function_sqlbody('calls'::regproc)
+----
+pg_get_function_sqlbody:text
+BEGIN ATOMIC\n INSERT INTO app.totals (who, total)\n   VALUES ('eve'::text, (app.g(1) + g('x'::text)));\nEND
+
+statement ok
+CREATE TRIGGER write_ins INSTEAD OF INSERT ON app.totals FOR EACH ROW EXECUTE FUNCTION totals_write()
+
+statement ok
+SELECT calls()
+
+query rowsort
+SELECT who, amount FROM orders
+----
+who:text | amount:int4
+amy | 31
+dan! | 8
+eve | 300
+
+# Rules that do nothing instead.
+statement ok
+CREATE VIEW quiet AS SELECT count(*) AS n FROM orders
+
+statement ok
+CREATE VIEW over_quiet AS SELECT n AS m FROM quiet
+
+statement ok
+CREATE RULE no_ins AS ON INSERT TO quiet WHERE new.n > 0 DO INSTEAD NOTHING
+
+statement error 55000 cannot insert into view "quiet"
+CREATE FUNCTION quiet_ins() RETURNS int LANGUAGE sql BEGIN ATOMIC INSERT INTO quiet VALUES (1); SELECT 1; END
+
+statement ok
+CREATE RULE no_inss AS ON INSERT TO quiet DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE no_upds AS ON UPDATE TO quiet DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE no_dels AS ON DELETE TO quiet DO INSTEAD NOTHING
+
+statement ok
+DROP RULE no_ins ON quiet
+
+statement ok
+CREATE FUNCTION quiet_ins() RETURNS int LANGUAGE sql BEGIN ATOMIC INSERT INTO quiet VALUES (1); SELECT 1; END
+
+query
+SELECT quiet_ins()
+----
+quiet_ins:int4
+1
+
+statement ok
+CREATE FUNCTION quietly() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO quiet VALUES (1); UPDATE quiet SET n = 2; DELETE FROM quiet WHERE n > 0; SELECT n FROM quiet; END
+
+query
+SELECT quietly()
+----
+quietly:int8
+3
+
+statement ok
+CREATE FUNCTION over() RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO over_quiet VALUES (1); UPDATE over_quiet SET m = 2; DELETE FROM over_quiet; SELECT m FROM over_quiet; END
+
+query
+SELECT over()
+----
+over:int8
+3
+
+# Generated and identity columns, by themselves and through an updatable view.
+statement ok
+CREATE TABLE base (id int GENERATED ALWAYS AS IDENTITY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)
+
+statement ok
+INSERT INTO base (a) VALUES (1), (2)
+
+statement ok
+CREATE VIEW shown AS SELECT id, a, b FROM base
+
+statement ok
+CREATE FUNCTION through(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC INSERT INTO shown (a) VALUES (x); UPDATE shown SET a = a + 10 WHERE a = x RETURNING b; END
+
+query
+SELECT through(5)
+----
+through:int4
+30
+
+statement error 428C9 column "b" can only be updated to DEFAULT
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE base SET b = 1; END
+
+statement error 428C9 column "id" can only be updated to DEFAULT
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE base SET id = 1; END
+
+statement error 428C9 column "b" can only be updated to DEFAULT
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE shown SET b = 1; END
+
+statement error 42601 multiple assignments to same column "a"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE base SET a = 1, a = 2; END
+
+statement error 428C9 column "b" can only be updated to DEFAULT
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO base USING (SELECT 1 AS k) s ON a = k WHEN MATCHED THEN UPDATE SET b = 1; END
+
+# The index for ON CONFLICT is looked for when the statement is planned.
+statement ok
+CREATE FUNCTION upsert(x int) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO base (a) VALUES (x) ON CONFLICT (a) DO UPDATE SET a = excluded.a + 100; END
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+SELECT upsert(1)
+
+statement ok
+CREATE UNIQUE INDEX ON base (a)
+
+statement ok
+SELECT upsert(1)
+
+query rowsort
+SELECT a, b FROM base
+----
+a:int4 | b:int4
+2 | 4
+15 | 30
+101 | 202
+
+statement error 42601 ON CONFLICT DO UPDATE requires inference specification or constraint name
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO base (a) VALUES (1) ON CONFLICT DO UPDATE SET a = 1; END
+
+# A materialized view is refused when the statement runs.
+statement ok
+CREATE MATERIALIZED VIEW stored AS SELECT 1 AS i
+
+statement ok
+CREATE FUNCTION into_matview() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO stored VALUES (2); END
+
+statement error 42809 cannot change materialized view "stored"
+SELECT into_matview()
+
+# A view that is not updatable does not stand for the view it reads, whose trigger or rule is not used.
+statement ok
+CREATE VIEW watched AS SELECT sum(a) AS total FROM base
+
+statement ok
+CREATE FUNCTION watched_write() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'
+
+statement ok
+CREATE TRIGGER write INSTEAD OF INSERT OR UPDATE OR DELETE ON watched FOR EACH ROW EXECUTE FUNCTION watched_write()
+
+statement ok
+CREATE VIEW watched_same AS SELECT total FROM watched
+
+statement ok
+CREATE VIEW watched_count AS SELECT count(*) AS n FROM watched
+
+statement ok
+CREATE VIEW watched_first AS SELECT total FROM watched LIMIT 1
+
+statement ok
+CREATE FUNCTION same_ins() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO watched_same VALUES (1); END
+
+statement error 55000 cannot insert into view "watched_count"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO watched_count VALUES (1); END
+
+statement error 55000 cannot update view "watched_first"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE watched_first SET total = 1; END
+
+statement error 55000 cannot delete from view "watched_first"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC DELETE FROM watched_first; END
+
+statement ok
+CREATE VIEW ruled AS SELECT sum(a) AS total FROM base
+
+statement ok
+CREATE RULE nothing AS ON INSERT TO ruled DO INSTEAD NOTHING
+
+statement ok
+CREATE VIEW ruled_count AS SELECT count(*) AS n FROM ruled
+
+statement ok
+INSERT INTO ruled VALUES (1)
+
+statement error 55000 cannot insert into view "ruled_count"
+INSERT INTO ruled_count VALUES (1)
+
+statement error 55000 cannot insert into view "ruled_count"
+CREATE FUNCTION bad() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO ruled_count VALUES (1); END
