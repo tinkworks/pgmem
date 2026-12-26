@@ -158,39 +158,44 @@ impl Fold<'_> {
     /// `e` with the calls of SQL functions PostgreSQL inlines replaced by their bodies.
     /// `column`: the type of a column reference.
     pub(super) fn inlined<'e>(&self, e: &'e Expr, column: &dyn Fn(&[String]) -> Option<Type>) -> Cow<'e, Expr> {
-        let mut out = Cow::Borrowed(e);
-        for _ in 0..MAX_INLINED {
-            let mut found = false;
-            out.walk(&mut |x| found |= matches!(x, Expr::Function(f) if self.body(f, column).is_some()));
-            if !found {
-                break;
-            }
-            out.to_mut().walk_mut(&mut |x| {
-                if let Expr::Function(f) = x
-                    && let Some(body) = self.body(f, column)
-                {
-                    *x = body;
-                }
-            });
+        if !names_user_function(self.catalog, e) {
+            return Cow::Borrowed(e);
         }
-        out
+        let mut out = e.clone();
+        self.inline(&mut out, column, &mut Vec::new());
+        Cow::Owned(out)
     }
 
-    /// The expression that `inline_function` (clauses.c) puts in the place of the call `f`.
-    fn body(&self, f: &ir::FunctionCall, column: &dyn Fn(&[String]) -> Option<Type>) -> Option<Expr> {
+    /// Inlines the calls in `e`, arguments first. `active`: the functions whose bodies `e` is in. As in
+    /// PostgreSQL (`active_fns`) a function is not inlined in its own body, which would never end.
+    fn inline(&self, e: &mut Expr, column: &dyn Fn(&[String]) -> Option<Type>, active: &mut Vec<u32>) {
+        e.children_mut(&mut |x| self.inline(x, column, active));
+        if active.len() < MAX_INLINED
+            && let Expr::Function(f) = &*e
+            && let Some(def) = known(self.catalog, &f.name).filter(|d| !active.contains(&d.oid))
+            && let Some(body) = self.body(f, &def, column)
+        {
+            *e = body;
+            active.push(def.oid);
+            self.inline(e, column, active);
+            active.pop();
+        }
+    }
+
+    /// The expression that `inline_function` (clauses.c) puts in the place of the call `f` of `def`.
+    fn body(&self, f: &ir::FunctionCall, def: &FunctionDef, column: &dyn Fn(&[String]) -> Option<Type>) -> Option<Expr> {
         let bare = !f.star && !f.distinct && !f.variadic && f.filter.is_none() && f.over.is_none();
         if !bare || !f.order_by.is_empty() || !f.within_group.is_empty() {
             return None;
         }
-        let def = known(self.catalog, &f.name)?;
         let FuncReturn::Scalar(ret) = &def.ret else { return None };
         let types = def.input_types();
         let plain = def.language == "sql" && !def.procedure && def.aggregate.is_none() && !def.security_definer && def.config.is_empty();
         if !plain || def.args.len() != types.len() || f.args.len() != types.len() || self.catalog.find_functions(&f.name).is_empty() {
             return None;
         }
-        let mut body = single_expression(&def)?;
-        numbered(&def, &mut body)?;
+        let mut body = single_expression(def)?;
+        numbered(def, &mut body)?;
         // What it calls is the same function here and when the statement runs, whatever the path.
         let mut fixed = true;
         body.walk(&mut |x| {

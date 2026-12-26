@@ -1541,6 +1541,36 @@ fn functions_of_one_name_in_a_view_and_around_it_keep_their_values() {
     }
 }
 
+/// A SQL function is not replaced by its body inside that body: planning a condition that calls a
+/// recursive one ends.
+#[test]
+fn recursive_functions_are_not_inlined_without_end() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE i (k int, v int) PARTITION BY LIST (k); CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+         CREATE TABLE i2 PARTITION OF i DEFAULT; INSERT INTO i VALUES (1, 1), (0, 2); \
+         CREATE FUNCTION inf(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT inf(a) + 1'; \
+         CREATE FUNCTION pong(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
+         CREATE FUNCTION ping(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT pong(a) + 1'; \
+         CREATE OR REPLACE FUNCTION pong(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT ping(a) + 1'; \
+         CREATE FUNCTION same(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a'; \
+         CREATE FUNCTION or_zero(a int) RETURNS int IMMUTABLE LANGUAGE sql \
+             AS 'SELECT CASE WHEN a IS NULL THEN or_zero(0) ELSE a END'",
+    )
+    .expect("setup");
+    for query in ["SELECT v FROM i WHERE k = inf(1)", "SELECT v FROM i WHERE k = ping(1)", "DELETE FROM i WHERE k = inf(1) RETURNING v"] {
+        let err = c.query(query, &[]).expect_err(query);
+        assert_eq!(err.code().map(|c| c.code()), Some("54001"), "{query}: {err}");
+    }
+    // Its own argument is not its body.
+    assert_eq!(ints(&mut c, "SELECT v FROM i WHERE same(same(k)) = same(same(1))"), [1]);
+    // PostgreSQL inlines `or_zero(0)` with its constant and fails; pgmem runs it, which ends.
+    if !db.is_real_postgres() {
+        assert_eq!(ints(&mut c, "SELECT v FROM i WHERE or_zero(k) = 0"), [2]);
+        assert_eq!(ints(&mut c, "SELECT v FROM i WHERE k = or_zero(NULL)"), [2]);
+    }
+}
+
 /// An outer join is also useless when the query has subqueries, when it joins a view or subquery, and
 /// when it is read through an alias with column names (#414).
 #[test]
