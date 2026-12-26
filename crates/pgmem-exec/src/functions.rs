@@ -570,6 +570,8 @@ pub(crate) struct FunctionDependents {
     event_triggers: Vec<String>,
     /// Row-level security policies whose expressions call it.
     policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
+    /// Rules whose condition or actions call it.
+    rules: Vec<Arc<pgmem_catalog::RuleDef>>,
     /// Range types whose `subtype_diff` it is.
     types: Vec<Arc<pgmem_catalog::TypeDef>>,
 }
@@ -597,6 +599,8 @@ impl FunctionDependents {
         lines.extend(event_triggers.iter().map(|t| format!("{t} depends on function {sig}")));
         let policies = catalog.policies_calling(f.oid);
         lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
+        let rules = catalog.rules_calling(f.oid);
+        lines.extend(rules.iter().map(|r| format!("{} depends on function {sig}", crate::rules::describe(catalog, r))));
         let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
         let mut types: Vec<_> = catalog.types().filter(|t| uses(t)).cloned().collect();
         types.sort_by_key(|t| t.oid);
@@ -604,7 +608,7 @@ impl FunctionDependents {
             lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
             crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
         }
-        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, types }
+        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, rules, types }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -619,6 +623,7 @@ impl FunctionDependents {
         self.casts.extend(other.casts);
         self.event_triggers.extend(other.event_triggers);
         self.policies.extend(other.policies);
+        self.rules.extend(other.rules);
         self.types.extend(other.types);
     }
 
@@ -656,6 +661,12 @@ impl FunctionDependents {
             if txn.catalog().policy_by_oid(p.oid).is_some() {
                 dropped.push(crate::rls::describe(txn.catalog(), &p));
                 txn.catalog_mut().drop_policy(p.oid);
+            }
+        }
+        for r in self.rules {
+            if txn.catalog().rule_by_oid(r.oid).is_some() {
+                dropped.push(crate::rules::describe(txn.catalog(), &r));
+                txn.catalog_mut().drop_rule(r.oid);
             }
         }
         for t in self.types {

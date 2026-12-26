@@ -55,3 +55,12 @@ COMMENT ON AGGREGATE total(int) IS 'adds up';
 \da+ total
 \df total
 \dfa+ pick
+
+CREATE RULE keep_customers AS ON DELETE TO customers DO INSTEAD NOTHING;
+CREATE RULE log_day AS ON UPDATE TO reporting.daily WHERE new.n > old.n DO ALSO (INSERT INTO reporting.daily VALUES (new.day + 1, 0); NOTIFY daily, 'grown';);
+CREATE RULE log_never AS ON INSERT TO reporting.daily DO ALSO NOTHING;
+ALTER TABLE reporting.daily DISABLE RULE log_never;
+CREATE RULE add_big AS ON INSERT TO big_orders DO INSTEAD INSERT INTO orders (id, total) VALUES (new.id, new.total);
+\d customers
+\d reporting.daily
+\d+ big_orders

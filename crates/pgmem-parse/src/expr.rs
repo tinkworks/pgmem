@@ -499,6 +499,18 @@ pub(crate) fn row_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
     if items.iter().any(star) { Err(unsupported("row expansion with \"*\" in a row constructor")) } else { Ok(items) }
 }
 
+/// [`row_items`] of a `VALUES` row, where a rule can have `new.*` and `old.*`: they are expanded when
+/// the rule is created.
+pub(crate) fn values_items(items: Vec<Expr>) -> SqlResult<Vec<Expr>> {
+    let row =
+        |e: &Expr| matches!(e, Expr::Column(parts) if matches!(parts.as_slice(), [r, star] if star == "*" && (r == "new" || r == "old")));
+    if crate::rules::lowering() && items.iter().any(row) {
+        row_items(items.iter().filter(|e| !row(e)).cloned().collect())?;
+        return Ok(items);
+    }
+    row_items(items)
+}
+
 /// Parameter names (and defaults) of the built-in functions that take named arguments.
 fn builtin_params(name: &str) -> Option<&'static [(&'static str, Option<Literal>)]> {
     use Literal as L;

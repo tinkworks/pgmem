@@ -130,7 +130,7 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
             let rows: Vec<Vec<Expr>> = v
                 .rows
                 .into_iter()
-                .map(|row| in_clause("VALUES", || crate::expr::row_items(lower_exprs(row.content)?)))
+                .map(|row| in_clause("VALUES", || crate::expr::values_items(lower_exprs(row.content)?)))
                 .collect::<SqlResult<_>>()?;
             if crate::collecting() {
                 let hash = pgmem_types::node_hash(&rows);

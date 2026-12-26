@@ -8,6 +8,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Added
 
+- `CREATE [OR REPLACE] RULE`, `ALTER RULE ... RENAME TO`, `DROP RULE`, `COMMENT ON RULE` and `ALTER TABLE ... {ENABLE [REPLICA | ALWAYS] | DISABLE} RULE` (#159), with PostgreSQL's checks of conditions, actions and `RETURNING` lists.
+  - `pg_rewrite`, the new `pg_rules` and `pg_get_ruledef` (also for the `_RETURN` rule of a view), `pg_class.relhasrules` and psql's `\d` show them. Definitions follow renamed tables, columns, functions, types, enum labels, sequences and schemas.
+  - `pg_depend` lists what a rule uses. Dropping a relation, column, type, function, sequence, collation or schema it uses is refused, and takes the rule along with `CASCADE`; so is changing the type of a column it uses.
+  - Rules are stored, not applied: only `DO NOTHING` and an unconditional `DO INSTEAD NOTHING` take effect. An `INSERT`, `UPDATE` or `DELETE` that would fire any other enabled rule fails with `0A000`.
 - `CREATE [OR REPLACE] AGGREGATE` in both syntaxes, with every option but `serialfunc` / `deserialfunc`, `ALTER AGGREGATE` (`RENAME TO`, `SET SCHEMA`, `OWNER TO`), `DROP AGGREGATE`, `COMMENT ON AGGREGATE` and `ALTER EXTENSION ... ADD | DROP AGGREGATE` (part of #159).
   - Calls run, with `DISTINCT`, `ORDER BY`, `FILTER` and `OVER`, in grouped queries and views. Transition and final functions are SQL or PL/pgSQL functions, or PostgreSQL's: those behind an operator (`int4pl`, `numeric_add`, `textcat`), `..larger` / `..smaller`, `array_append`, `jsonb_concat`, `int8inc`, `float8_accum` and others.
   - `pg_aggregate`, also with PostgreSQL's own 161 aggregates; `pg_proc`, `pg_depend`, `pg_get_viewdef`, `pg_get_function_arguments` and psql's `\da` show user aggregates.
@@ -47,6 +51,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 - `-'1'`, `~'1'` and `-NULL` fail with `42725` (`operator is not unique`), and `+'1'` is a `double precision`, as in PostgreSQL.
 - An invalid length or precision, such as `varchar(0)`, `numeric(1001)` or `varchar(10485761)`, fails with `22023`, and a modifier on a type without one (`int4(5)`) with `42601`. Several were accepted or had the wrong code.
 - A `DEFAULT` that calls `nextval` on a sequence that does not exist is refused when it is defined.
+- `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
   - Two copies of the same subquery are one expression to `DISTINCT`, `DISTINCT ON`, `ORDER BY` and `GROUP BY`. `SELECT DISTINCT (SELECT ...) ... ORDER BY (SELECT ...)` and grouping by a subquery failed.

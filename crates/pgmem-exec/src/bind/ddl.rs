@@ -1455,6 +1455,7 @@ pub fn bind_alter_table(
         | ir::AlterTableAction::SetIdentity { .. }
         | ir::AlterTableAction::DropIdentity { .. }
         | ir::AlterTableAction::EnableTrigger { .. }
+        | ir::AlterTableAction::EnableRule { .. }
         | ir::AlterTableAction::OwnerTo(_)
         | ir::AlterTableAction::SetStatistics { .. }
         | ir::AlterTableAction::SetStorage { .. }

@@ -1,4 +1,5 @@
-//! `CREATE / ALTER / DROP COLLATION` and `... EVENT TRIGGER` (plus `COMMENT ON` them), parsed here
+//! `CREATE / ALTER / DROP COLLATION` and `... EVENT TRIGGER` (plus `COMMENT ON` them), `ALTER RULE`
+//! and `COMMENT ON RULE`, parsed here
 //! following Postgres' grammar (gram.y `DefineStmt`, `AlterCollationStmt`,
 //! `CreateEventTrigStmt`, `AlterEventTrigStmt`); names come from sqlparser's parser.
 
@@ -97,6 +98,18 @@ pub(crate) fn try_parse(p: &mut Parser) -> Result<Option<Statement>, ParserError
         create_event_trigger(p)?
     } else if eat(p, "ALTER EVENT TRIGGER") {
         alter_event_trigger(p)?
+    } else if eat(p, "ALTER RULE") {
+        let rule = name(p)?;
+        expect(p, "ON")?;
+        let table = any_name(p)?;
+        expect(p, "RENAME")?;
+        expect(p, "TO")?;
+        Statement::RenameRule { name: rule, table, new_name: name(p)? }
+    } else if eat(p, "COMMENT ON RULE") {
+        let rule = ObjectName(vec![name(p)?]);
+        expect(p, "ON")?;
+        let table = any_name(p)?;
+        comment(p, CommentTarget::Rule(table), rule)?
     } else if eat(p, "DROP EVENT TRIGGER") {
         let if_exists = eat(p, "IF EXISTS");
         let names = list(p, name)?;
