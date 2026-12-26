@@ -34,40 +34,19 @@ fn spread_ranges(src: &str) -> String {
 }
 
 fn parse_src(body: &str) -> SqlResult<parse::Block> {
-    parse::parse_body(&spread_ranges(body))
+    let spread = spread_ranges(body);
+    parse::parse_body(&spread).map_err(|e| match e.position() {
+        Some(p) if spread != body => match pgmem_parse::position_before_rewrite(body, &spread, p) {
+            Some(p) => e.with_position(p),
+            None => e.without_position(),
+        },
+        _ => e,
+    })
 }
 
 /// Checks a function body parses (`plpgsql_validator`).
 pub fn parse(body: &str) -> SqlResult<()> {
     parse_src(body).map(|_| ())
-}
-
-/// Replaces references to `names` (function arguments) in a SQL function body with `$n`.
-pub fn substitute(body: &str, names: &[String]) -> String {
-    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, body).tokenize() else { return body.to_owned() };
-    let sig: Vec<usize> = toks.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
-    let mut out = String::new();
-    let mut pos_of = std::collections::HashMap::new();
-    for (k, &i) in sig.iter().enumerate() {
-        pos_of.insert(i, k);
-    }
-    for (i, t) in toks.iter().enumerate() {
-        let replaced = match (t, pos_of.get(&i)) {
-            (Token::Word(w), Some(&k)) => {
-                let prev_dot = k > 0 && toks[sig[k - 1]] == Token::Period;
-                let next = sig.get(k + 1).map(|&j| &toks[j]);
-                let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_lowercase() };
-                if prev_dot || next == Some(&Token::LParen) || next == Some(&Token::Period) {
-                    None
-                } else {
-                    names.iter().position(|n| *n == name).map(|p| format!("${}", p + 1))
-                }
-            }
-            _ => None,
-        };
-        out.push_str(&replaced.unwrap_or_else(|| pgmem_parse::token_sql(t)));
-    }
-    out
 }
 
 /// The variables a function body starts with: its arguments by name and as `$n`.
@@ -123,9 +102,16 @@ pub fn run_function(def: &FunctionDef, args: &[Value], exec: &mut Exec) -> SqlRe
 
 /// Runs a DO block.
 pub fn run_block(body: &str, exec: &mut Exec) -> SqlResult<()> {
-    let block = parse_src(body)?;
+    let block = parse_src(body).map_err(|e| e.in_query(body, true))?;
     let mut it = Interp::new(exec, Vec::new());
-    it.run_block(&block)?;
+    it.run_block(&block).map_err(|e| match e.internal_query() {
+        // Postgres parses the block's SQL before it runs any: a syntax error points into the block.
+        Some(q) if e.code == code::SYNTAX_ERROR && !q.in_statement => match pgmem_parse::position_of_piece(body, q) {
+            Some(p) => e.moved_to_statement(p).in_query(body, true),
+            None => e,
+        },
+        _ => e,
+    })?;
     Ok(())
 }
 

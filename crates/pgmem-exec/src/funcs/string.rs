@@ -213,6 +213,10 @@ fn resolve_more(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         ),
         "starts_with" => text_fn(strict("starts_with", |a, _| Ok(Value::Bool(s(&a[0]).starts_with(s(&a[1]))))), 2, Type::Bool),
         "translate" => text_fn(strict("translate", translate), 3, Type::Text),
+        "overlay" if matches!(n, 3 | 4) && args[0] == Type::Bytea => {
+            let types = [Type::Bytea, Type::Bytea, Type::Int4, Type::Int4];
+            resolved(strict("overlay", overlay), types[..n].to_vec(), Type::Bytea)
+        }
         "overlay" => match n {
             3 => resolved(strict("overlay", overlay), vec![Type::Text, Type::Text, Type::Int4], Type::Text),
             4 => resolved(strict("overlay", overlay), vec![Type::Text, Type::Text, Type::Int4, Type::Int4], Type::Text),
@@ -514,18 +518,20 @@ fn initcap(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// `substring(text, start[, count])` with Postgres' handling of out-of-range starts.
 /// `substring(text|bytea, start [, count])`: characters of text, bytes of bytea.
-fn substring(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+pub(super) fn substring(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let start = int(&a[1]);
     let (lo, hi) = substring_range(
         start,
         a.get(2).map(int),
         match &a[0] {
             Value::Bytea(b) => b.len(),
+            Value::Bit(b) => b.len(),
             v => s(v).chars().count(),
         },
     )?;
     Ok(match &a[0] {
         Value::Bytea(b) => Value::Bytea(b[lo..hi].to_vec()),
+        Value::Bit(b) => Value::Bit(b[lo..hi].to_owned()),
         v => Value::Text(s(v).chars().skip(lo).take(hi - lo).collect()),
     })
 }
@@ -979,19 +985,22 @@ fn translate(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Text(out))
 }
 
-fn overlay(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let src: Vec<char> = s(&a[0]).chars().collect();
-    let repl = s(&a[1]);
-    let start = usize::try_from(int(&a[2]).max(1) - 1).unwrap_or(0).min(src.len());
-    let count = match a.get(3) {
-        Some(c) => usize::try_from(int(c).max(0)).unwrap_or(0),
-        None => repl.chars().count(),
-    };
-    let end = (start + count).min(src.len());
-    let mut out: String = src[..start].iter().collect();
-    out.push_str(repl);
-    out.extend(src[end..].iter());
-    Ok(Value::Text(out))
+pub(super) fn overlay(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    fn replaced<T: Copy>(src: &[T], repl: &[T], a: &[Value]) -> Vec<T> {
+        let start = usize::try_from(int(&a[2]).max(1) - 1).unwrap_or(0).min(src.len());
+        let count = match a.get(3) {
+            Some(c) => usize::try_from(int(c).max(0)).unwrap_or(0),
+            None => repl.len(),
+        };
+        let end = (start + count).min(src.len());
+        [&src[..start], repl, &src[end..]].concat()
+    }
+    let chars = |text: &str| text.chars().collect::<Vec<char>>();
+    Ok(match (&a[0], &a[1]) {
+        (Value::Bytea(src), Value::Bytea(repl)) => Value::Bytea(replaced(src, repl, a)),
+        (Value::Bit(src), Value::Bit(repl)) => Value::Bit(replaced(&chars(src), &chars(repl), a).into_iter().collect()),
+        (src, repl) => Value::Text(replaced(&chars(s(src)), &chars(s(repl)), a).into_iter().collect()),
+    })
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

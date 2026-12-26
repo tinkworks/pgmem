@@ -630,7 +630,9 @@ impl<'a> Walk<'a> {
         let scalar = || Some(vec![base.to_owned()]);
         // The columns, and whether an alias names a single one: not when an OUT parameter does.
         let of_user = |def: &FunctionDef| match &def.ret {
-            FuncReturn::Table(cols) => Some((cols.iter().map(|(n, _)| n.clone()).collect(), true)),
+            FuncReturn::Table(cols) if !matches!(cols.as_slice(), [(_, t)] if is_row(t)) => {
+                Some((cols.iter().map(|(n, _)| n.clone()).collect(), true))
+            }
             FuncReturn::Scalar(t) if !is_row(t) => {
                 let out = def.args.iter().find(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut)).and_then(|a| a.name.clone());
                 let renamed = out.is_none();

@@ -10,6 +10,7 @@
 //! recognized by prefix as a fallback and become no-ops, so connection setup never fails.
 
 mod aggddl;
+mod body;
 mod catalogddl;
 mod copy;
 mod ddl;
@@ -31,6 +32,7 @@ mod tokens;
 mod typeddl;
 mod utility;
 
+pub use body::position_of_piece;
 use pgmem_ir::{IsolationLevel, ObjectName, ObjectType, Statement, TransactionStmt};
 use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, code};
 use positions::Positions;
@@ -52,6 +54,13 @@ pub fn parse(sql: &str) -> SqlResult<Vec<Statement>> {
 /// the things an error can point at start, which keeps that bookkeeping off the path of
 /// every statement that parses and runs without error.
 pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
+    if let Some(q) = e.internal_query() {
+        // In the body of the routine the statement defines (or of a DO block).
+        return match q.in_statement.then(|| body::position_in_statement(sql, q)).flatten() {
+            Some(p) => e.moved_to_statement(p),
+            None => e,
+        };
+    }
     if e.position().is_some() || !e.fields().is_some_and(|f| f.subject.is_some()) {
         return e;
     }
@@ -65,6 +74,28 @@ pub fn locate_error(sql: &str, statement: usize, e: SqlError) -> SqlError {
         },
         Err(_) => e,
     }
+}
+
+/// [`locate_error`] for an error of statement number `statement` of `text`, made from the SQL
+/// `written` by replacing tokens (variables by parameters): the position goes to the internal
+/// position fields, as an offset into `written`.
+pub fn locate_internal(written: &str, text: &str, statement: usize, e: SqlError) -> SqlError {
+    let e = locate_error(text, statement, e);
+    match e.position() {
+        Some(p) => match position_before_rewrite(written, text, p) {
+            Some(p) => e.without_position().with_position(p).in_query(written, false),
+            None => e.without_position(),
+        },
+        None => e,
+    }
+}
+
+/// The position in `original` of what is at `position` of `rewritten`, made from it by replacing
+/// tokens.
+pub fn position_before_rewrite(original: &str, rewritten: &str, position: u32) -> Option<u32> {
+    let positions = Positions::new(original, rewritten);
+    let offset = position.checked_sub(1)?;
+    if usize::try_from(offset).ok()? >= rewritten.chars().count() { Some(positions.end()) } else { positions.at_offset(offset) }
 }
 
 /// [`parse`], with (when `collect`) each statement's [`SourceRefs`]: where its column,
@@ -86,6 +117,19 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
     if sql.trim().trim_matches(';').trim().is_empty() {
         return Ok(vec![(Statement::Empty, SourceRefs::default())]);
     }
+    REWRITTEN_REFS.with(|c| c.borrow_mut().clear());
+    if collect {
+        ORIGINAL_TEXT.with(|t| original.clone_into(&mut t.borrow_mut()));
+    }
+    // References in text a rewrite takes out, placed in the query string as sent.
+    let mut stripped: Vec<(ErrorRef, u32)> = Vec::new();
+    let mut place = |rewritten: &str| {
+        let refs = REWRITTEN_REFS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        if collect && !refs.is_empty() {
+            let positions = Positions::new(original, rewritten);
+            stripped.extend(refs.into_iter().filter_map(|(r, at)| Some((r, positions.at(at)?))));
+        }
+    };
     relopts::precheck(sql)?;
     precheck_column_attrs(original, sql)?;
     // SQL/JSON query functions are rewritten up front (sqlparser can't parse their clauses).
@@ -93,6 +137,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
     let sql = json_rewritten.as_deref().unwrap_or(sql);
     // So are CREATE TABLE's LIKE elements (sqlparser keeps one, without its position).
     let like_rewritten = rewrite_like(sql);
+    place(sql);
     let sql = like_rewritten.as_deref().unwrap_or(sql);
     // And `ALTER COLUMN ... TYPE t COLLATE c`, which sqlparser does not parse.
     let collate_rewritten = match rewrite_alter_column_collate(sql) {
@@ -105,6 +150,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
             });
         }
     };
+    place(sql);
     let sql = collate_rewritten.as_deref().unwrap_or(sql);
     depth::precheck(sql)?;
     let first = parse_statements(sql);
@@ -123,6 +169,7 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
             for p in stmts {
                 REFS.with(|r| *r.borrow_mut() = collect.then(Vec::new));
                 QUIET.with(|q| q.set(0));
+                PLACED_REFS.with(|r| r.borrow_mut().clear());
                 let stmt = lower_parsed(p);
                 let refs = REFS.with(|r| r.borrow_mut().take()).unwrap_or_default();
                 let mut stmt = stmt?;
@@ -133,6 +180,8 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
                     _ => {}
                 }
                 let mut refs: Vec<(ErrorRef, u32)> = refs.into_iter().filter_map(|(r, at)| Some((r, position_in_parsed(at)?))).collect();
+                refs.extend(PLACED_REFS.with(|r| std::mem::take(&mut *r.borrow_mut())));
+                refs.extend(stripped.iter().cloned());
                 refs.sort_by_key(|(_, p)| *p);
                 refs.dedup();
                 lowered.push((stmt, SourceRefs(refs)));
@@ -159,7 +208,8 @@ pub(crate) fn note_ref(r: ErrorRef, at: sqlparser::tokenizer::Location) {
         return;
     }
     let quiet = QUIET.with(std::cell::Cell::get);
-    if quiet & if matches!(r, ErrorRef::Type(_)) { QUIET_TYPES } else { QUIET_EXPRS } != 0 {
+    let of_type = matches!(r, ErrorRef::Type(_) | ErrorRef::TypeModifiers(..) | ErrorRef::Part("collate", _));
+    if quiet & if of_type { QUIET_TYPES } else { QUIET_EXPRS } != 0 {
         return;
     }
     REFS.with(|refs| {
@@ -171,7 +221,7 @@ pub(crate) fn note_ref(r: ErrorRef, at: sqlparser::tokenizer::Location) {
 
 /// Quiet: no references to expressions, columns, relations and the like are noted.
 pub(crate) const QUIET_EXPRS: u8 = 1;
-/// Quiet: no references to type names are noted.
+/// Quiet: no references to type names (and the collations after them) are noted.
 pub(crate) const QUIET_TYPES: u8 = 2;
 
 /// Runs `f` (lowering part of a statement) without noting the kinds of reference in `quiet`,
@@ -275,12 +325,11 @@ pub(crate) fn element_start(at: sqlparser::tokenizer::Location, nested: usize) -
         return None;
     }
     with_tokens(|tokens| {
-        let sig: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF)).collect();
-        let here = sig.iter().position(|t| (t.span.start.line, t.span.start.column) >= (at.line, at.column))?;
+        let here = tokens.partition_point(|t| starts_before(t, at));
         let mut depth = nested;
         let mut start = here;
         while start > 0 {
-            match &sig[start - 1].token {
+            match &tokens.get(start - 1)?.token {
                 Token::RParen => depth += 1,
                 Token::LParen if depth > 0 => depth -= 1,
                 Token::LParen => break,
@@ -289,62 +338,213 @@ pub(crate) fn element_start(at: sqlparser::tokenizer::Location, nested: usize) -
             }
             start -= 1;
         }
-        sig.get(start).map(|t| t.span.start)
+        tokens.get(start).map(|t| t.span.start)
     })
+}
+
+/// Whether a token starts before `at`.
+fn starts_before(t: &sqlparser::tokenizer::TokenWithSpan, at: sqlparser::tokenizer::Location) -> bool {
+    (t.span.start.line, t.span.start.column) < (at.line, at.column)
 }
 
 /// Where the token before the one at `at` starts (a prefix operator, given its operand).
 pub(crate) fn token_before(at: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
-    use sqlparser::tokenizer::Token;
-    if !collecting() || at.line == 0 {
+    if collecting() { token_before_failing(at) } else { None }
+}
+
+/// [`token_before`] for an error the lowering itself raises, whether or not references are
+/// collected.
+pub(crate) fn token_before_failing(at: sqlparser::tokenizer::Location) -> Option<sqlparser::tokenizer::Location> {
+    if at.line == 0 {
         return None;
     }
     with_tokens(|tokens| {
-        tokens
-            .iter()
-            .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
-            .take_while(|t| (t.span.start.line, t.span.start.column) < (at.line, at.column))
-            .last()
-            .map(|t| t.span.start)
+        let here = tokens.partition_point(|t| starts_before(t, at));
+        tokens.get(here.checked_sub(1)?).map(|t| t.span.start)
     })
 }
 
-/// Runs `f` over the tokens of the text being lowered (tokenized once per statement).
+/// Runs `f` over the significant tokens (no whitespace or comments, no end of input) of the
+/// text being lowered, tokenized once per query string.
 fn with_tokens<T>(f: impl FnOnce(&[sqlparser::tokenizer::TokenWithSpan]) -> Option<T>) -> Option<T> {
-    use sqlparser::tokenizer::Tokenizer;
+    use sqlparser::tokenizer::{Token, Tokenizer};
     PARSED_TOKENS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.is_none() {
-            *cache = Some(PARSED_TEXT.with(|t| Tokenizer::new(&PostgreSqlDialect {}, &t.borrow()).tokenize_with_location()).ok()?);
+            let mut tokens = PARSED_TEXT.with(|t| Tokenizer::new(&PostgreSqlDialect {}, &t.borrow()).tokenize_with_location()).ok()?;
+            tokens.retain(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF));
+            *cache = Some(tokens);
         }
         f(cache.as_ref()?)
     })
 }
 
-/// The location of the first token at or after `after` in the text being lowered, when it is
-/// spelled `text` (an operator between two operands).
-pub(crate) fn token_location(after: sqlparser::tokenizer::Location, text: &str) -> Option<sqlparser::tokenizer::Location> {
+/// The location of the binary operator spelled `text` whose left operand ends at or after
+/// `left_end` and whose right one starts at `right`. sqlparser's spans leave out closing
+/// parentheses, the type of a `::` cast and the keyword of `CAST(...)`, so when the token after
+/// the left operand is not the operator, the one before the right operand is tried.
+pub(crate) fn operator_location(
+    left_end: sqlparser::tokenizer::Location,
+    right: sqlparser::tokenizer::Location,
+    text: &str,
+) -> Option<sqlparser::tokenizer::Location> {
     use sqlparser::tokenizer::Token;
-    if !collecting() || after.line == 0 {
+    if !collecting() || left_end.line == 0 {
         return None;
     }
     with_tokens(|tokens| {
-        tokens
-            .iter()
-            .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
-            .find(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column))
-            .filter(|t| t.token.to_string() == text)
-            .map(|t| t.span.start)
+        let after = tokens.partition_point(|t| starts_before(t, left_end));
+        if let Some(t) = tokens.get(after..)?.iter().find(|t| t.token != Token::RParen).filter(|t| t.token.to_string() == text) {
+            return Some(t.span.start);
+        }
+        if right.line == 0 {
+            return None;
+        }
+        let mut k = tokens.partition_point(|t| starts_before(t, right));
+        while k > after {
+            k -= 1;
+            match &tokens[k].token {
+                Token::LParen => {}
+                Token::Word(_) if tokens.get(k + 1).is_some_and(|t| t.token == Token::LParen) => {}
+                t => return (t.to_string() == text).then(|| tokens[k].span.start),
+            }
+        }
+        None
     })
+}
+
+/// The location of the last of the keywords `words` before `at`, or of the `NOT` in front of it
+/// (`NOT IN`, `NOT LIKE`).
+pub(crate) fn keyword_before(at: sqlparser::tokenizer::Location, words: &[&str]) -> Option<sqlparser::tokenizer::Location> {
+    if !collecting() || at.line == 0 {
+        return None;
+    }
+    with_tokens(|tokens| {
+        let end = tokens.partition_point(|t| starts_before(t, at));
+        let k = tokens[..end].iter().rposition(|t| words.iter().any(|w| is_keyword(&t.token, w)))?;
+        match k.checked_sub(1).and_then(|p| tokens.get(p)) {
+            Some(not) if is_keyword(&not.token, "NOT") => Some(not.span.start),
+            _ => Some(tokens[k].span.start),
+        }
+    })
+}
+
+/// Whether `t` is the unquoted word `word`, in any case.
+pub(crate) fn is_keyword(t: &sqlparser::tokenizer::Token, word: &str) -> bool {
+    matches!(t, sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+}
+
+/// Notes a type lowered to the internal name `name` with `modifiers`, at the first place it is
+/// written so (sqlparser does not say where a built-in type is).
+pub(crate) fn note_type_modifiers(name: &str, modifiers: &[i64]) {
+    use sqlparser::tokenizer::Token;
+    if modifiers.is_empty() || !collecting() {
+        return;
+    }
+    let at = with_tokens(|tokens| {
+        (0..tokens.len()).find_map(|k| {
+            let Token::Word(w) = &tokens[k].token else { return None };
+            if tokens.get(k + 1)?.token != Token::LParen {
+                return None;
+            }
+            let mut rest = tokens[k + 2..].iter().map(|t| &t.token);
+            for (i, m) in modifiers.iter().enumerate() {
+                if i > 0 && rest.next()? != &Token::Comma {
+                    return None;
+                }
+                let mut token = rest.next()?;
+                if *m < 0 && *token == Token::Minus {
+                    token = rest.next()?;
+                }
+                match token {
+                    Token::Number(n, _) if n.parse() == Ok(m.abs()) => {}
+                    _ => return None,
+                }
+            }
+            if rest.next()? != &Token::RParen {
+                return None;
+            }
+            let before = |n: usize| k.checked_sub(n).map(|p| &tokens[p]);
+            let varying = w.quote_style.is_none() && w.value.eq_ignore_ascii_case("varying");
+            let first = if varying { before(1)? } else { &tokens[k] };
+            let Token::Word(start) = &first.token else { return None };
+            let folded = if start.quote_style.is_some() { start.value.clone() } else { start.value.to_ascii_lowercase() };
+            let internal = match (folded.as_str(), varying) {
+                ("character" | "char" | "nchar", true) => "varchar",
+                ("bit", true) => "varbit",
+                ("character" | "char" | "nchar", false) => "bpchar",
+                ("decimal" | "dec", _) => "numeric",
+                (other, _) => other,
+            };
+            // `timestamp(3) with time zone` names the type after the modifier.
+            if internal != name && name.strip_suffix("tz") != Some(internal) {
+                return None;
+            }
+            // `schema.type(...)` starts at the schema.
+            match (before(1), before(2)) {
+                (Some(dot), Some(schema)) if !varying && dot.token == Token::Period => Some(schema.span.start),
+                _ => Some(first.span.start),
+            }
+        })
+    });
+    if let Some(at) = at {
+        note_ref(ErrorRef::TypeModifiers(name.to_owned(), modifiers.to_vec()), at);
+    }
+}
+
+/// Lowers the `ON CONFLICT` target element `text`, which a rewrite took out of the statement,
+/// with `lower`: what that notes is placed by finding the element in the query string as sent.
+pub(crate) fn lower_apart<T>(text: &str, lower: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    if !collecting() {
+        return lower();
+    }
+    let tokenize = |text: &str| {
+        let mut tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location().unwrap_or_default();
+        tokens.retain(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF));
+        tokens
+    };
+    let own = tokenize(text);
+    let refs = REFS.with(|r| r.replace(Some(Vec::new())));
+    let parsed_text = PARSED_TEXT.with(|t| t.replace(text.to_owned()));
+    let parsed_tokens = PARSED_TOKENS.with(|t| t.replace(Some(own.clone())));
+    let positions = POSITIONS.with(|p| p.replace(Positions::default()));
+    let out = lower();
+    let noted = REFS.with(|r| r.replace(refs)).unwrap_or_default();
+    PARSED_TEXT.with(|t| t.replace(parsed_text));
+    PARSED_TOKENS.with(|t| t.replace(parsed_tokens));
+    POSITIONS.with(|p| p.replace(positions));
+    ORIGINAL_TEXT.with(|t| {
+        let original = t.borrow();
+        let sent = tokenize(&original);
+        let same = |from: usize| own.iter().enumerate().all(|(i, t)| sent.get(from + i).is_some_and(|s| s.token == t.token));
+        let Some(conflict) = sent.iter().position(|t| is_keyword(&t.token, "CONFLICT")) else { return };
+        let Some(from) = (conflict..sent.len()).find(|&from| same(from)) else { return };
+        let positions = Positions::new(&original, &original);
+        PLACED_REFS.with(|placed| {
+            placed.borrow_mut().extend(noted.into_iter().filter_map(|(r, at)| {
+                let i = own.iter().position(|t| t.span.start == at)?;
+                Some((r, positions.at(sent[from + i].span.start)?))
+            }));
+        });
+    });
+    out
+}
+
+/// Notes the piece `part` of `node` (see [`ErrorRef::Part`]) at `at`, when it is known.
+pub(crate) fn note_part(part: &'static str, node: &dyn std::fmt::Debug, at: Option<sqlparser::tokenizer::Location>) {
+    if let Some(at) = at
+        && collecting()
+    {
+        note_ref(ErrorRef::Part(part, pgmem_types::node_hash(node)), at);
+    }
 }
 
 /// The location of the first unquoted `word` after `after` in the text being lowered.
 pub(crate) fn keyword_location(after: sqlparser::tokenizer::Location, word: &str) -> Option<sqlparser::tokenizer::Location> {
-    use sqlparser::tokenizer::Token;
     with_tokens(|tokens| {
-        let is_word = |t: &Token| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word));
         let later = tokens.iter().filter(|t| (t.span.start.line, t.span.start.column) >= (after.line, after.column));
-        later.filter(|t| is_word(&t.token)).map(|t| t.span.start).next()
+        later.filter(|t| is_keyword(&t.token, word)).map(|t| t.span.start).next()
     })
 }
 
@@ -384,6 +584,12 @@ thread_local! {
     static AGG_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The references noted while lowering one statement (`None`: not recording).
     static REFS: std::cell::RefCell<Option<Vec<(ErrorRef, sqlparser::tokenizer::Location)>>> = const { std::cell::RefCell::new(None) };
+    /// References in text a rewrite is taking out, located in the text it was given.
+    static REWRITTEN_REFS: std::cell::RefCell<Vec<(ErrorRef, sqlparser::tokenizer::Location)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// References noted while lowering one statement whose position in the query string is known.
+    static PLACED_REFS: std::cell::RefCell<Vec<(ErrorRef, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The query string as sent (set when references are collected).
+    static ORIGINAL_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// `PARSED_TEXT`'s tokens, for locating operators.
     static PARSED_TOKENS: std::cell::RefCell<Option<Vec<sqlparser::tokenizer::TokenWithSpan>>> = const { std::cell::RefCell::new(None) };
 }
@@ -434,7 +640,8 @@ fn rewrite_like(sql: &str) -> Option<String> {
     if !sql.to_ascii_lowercase().contains("like") {
         return None;
     }
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let located = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().ok()?;
+    let (starts, tokens): (Vec<_>, Vec<Token>) = located.into_iter().map(|t| (t.span.start, t.token)).unzip();
     let sig: Vec<usize> = tokens.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Whitespace(_))).map(|(i, _)| i).collect();
     let mut replace: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     let mut drop = vec![false; tokens.len()];
@@ -471,6 +678,9 @@ fn rewrite_like(sql: &str) -> Option<String> {
                     }
                     drop[j] = true;
                     n += 1;
+                }
+                if let (Some(source), Some(&at)) = (spec.split(' ').next(), sig.get(k + 1)) {
+                    REWRITTEN_REFS.with(|r| r.borrow_mut().push((ErrorRef::Relation(source.to_owned()), starts[at])));
                 }
                 replace.insert(i, format!("\"{LIKE_MARKER}{}\" int", spec.replace('"', "\"\"")));
             }
@@ -661,7 +871,7 @@ fn rewrite_alter_column_collate(sql: &str) -> Result<Option<String>, (String, sq
             if word(p, "COLUMN") {
                 p += 1;
             }
-            let Some((_, after_name)) = ident_at(p) else {
+            let Some((column, after_name)) = ident_at(p) else {
                 k += 1;
                 continue;
             };
@@ -719,7 +929,10 @@ fn rewrite_alter_column_collate(sql: &str) -> Result<Option<String>, (String, sq
                     for &j in &sig[c..after] {
                         drop[j] = true;
                     }
-                    recorded.push(Some(ObjectName(parts)));
+                    let collation = ObjectName(parts);
+                    let part = ErrorRef::Part("collate", pgmem_types::node_hash(&(&column, &collation)));
+                    REWRITTEN_REFS.with(|r| r.borrow_mut().push((part, starts[sig[c]])));
+                    recorded.push(Some(collation));
                     stripped = true;
                     k = action_end(&tokens, &sig, after);
                     continue;
@@ -2232,6 +2445,9 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         let what = if text.contains("found: DEFERRABLE") { "DEFERRABLE" } else { "INITIALLY" };
         return SqlError::syntax(format!("misplaced {what} clause"));
     }
+    if let Some(e) = grammar_error(sql, error_location(&text), positions) {
+        return e;
+    }
     let found = text.split("found: ").nth(1).map(|rest| rest.split(" at Line:").next().unwrap_or(rest).trim().to_owned());
     let location = error_location(&text).or_else(|| failed_at.and_then(|i| failed_token(sql, i, found.as_deref()?)));
     let at = location.and_then(|at| positions.at(at));
@@ -2254,6 +2470,118 @@ fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_
         Some(p) => e.with_position(p),
         None => e,
     }
+}
+
+/// Words that never start an expression or a list item in Postgres' grammar.
+const CLAUSE_WORDS: [&str; 26] = [
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "WINDOW",
+    "FETCH",
+    "FOR",
+    "INTO",
+    "RETURNING",
+    "USING",
+    "ON",
+    "AS",
+    "AND",
+    "OR",
+    "ASC",
+    "DESC",
+    "THEN",
+    "ELSE",
+    "WHEN",
+    "END",
+];
+
+/// The syntax error Postgres reports for text sqlparser failed on at `reported`, where that is a
+/// token next to one it cannot follow (`SELECT a, FROM t`, `CASE WHEN a THEN END`,
+/// `OVER (PARTITION a)`). sqlparser goes on past some of these, and takes others back to the start
+/// of the construct they are in; an error it reports before that construct came first.
+fn grammar_error(sql: &str, reported: Option<sqlparser::tokenizer::Location>, positions: &Positions) -> Option<SqlError> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let mut tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().ok()?;
+    tokens.retain(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF));
+    let word = |k: usize, w: &str| tokens.get(k).is_some_and(|t| is_keyword(&t.token, w));
+    let any = |k: usize, words: &[&str]| words.iter().any(|w| word(k, w));
+    // The open parentheses and CASEs around the token being looked at.
+    let mut open: Vec<usize> = Vec::new();
+    let mut failed = None;
+    for (k, t) in tokens.iter().enumerate() {
+        let next = k + 1;
+        let ends = tokens.get(next).is_none_or(|t| matches!(t.token, Token::SemiColon));
+        let before = |words: &[&str]| k.checked_sub(1).is_some_and(|p| any(p, words));
+        let closes = tokens.get(next).is_some_and(|t| matches!(t.token, Token::RParen | Token::Comma));
+        let bad = match &t.token {
+            Token::Comma => ends || closes || any(next, &CLAUSE_WORDS),
+            // `trim(FROM x)`, `OVER (ORDER BY x)`, `FILTER (WHERE x)`.
+            Token::LParen => {
+                ends || any(next, &["GROUP", "HAVING", "LIMIT", "UNION", "THEN", "ELSE", "WHEN", "END", "AND", "OR"])
+                    || word(next, "FROM") && !before(&["TRIM"])
+                    || before(&["FILTER"]) && !word(next, "WHERE")
+            }
+            Token::Eq | Token::Plus | Token::Minus | Token::Div | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::Neq => {
+                ends || closes || any(next, &CLAUSE_WORDS)
+            }
+            Token::Word(w) if w.quote_style.is_none() && !before_dot(&tokens, k) => match w.value.to_ascii_uppercase().as_str() {
+                "THEN" | "ELSE" => any(next, &["THEN", "ELSE", "WHEN", "END"]),
+                "WHEN" => any(next, &["THEN", "ELSE", "WHEN", "END"]),
+                "PARTITION" => k.checked_sub(2).is_some_and(|p| word(p, "OVER")) && !word(next, "BY"),
+                "ORDER" => !word(next, "BY"),
+                "GROUP" => {
+                    !word(next, "BY")
+                        && !before(&["WITHIN", "CREATE", "ALTER", "DROP", "TO", "FROM", "EXCLUDE"])
+                        && !tokens.get(next).is_some_and(|t| t.token == Token::LParen)
+                }
+                "DELETE" => (k == 0 || tokens[k - 1].token == Token::SemiColon) && !word(next, "FROM"),
+                _ => false,
+            },
+            _ => false,
+        };
+        match &t.token {
+            Token::LParen => open.push(k),
+            _ if word(k, "CASE") => open.push(k),
+            Token::RParen => drop(open.pop()),
+            _ if word(k, "END") && open.last().is_some_and(|o| word(*o, "CASE")) => drop(open.pop()),
+            _ => {}
+        }
+        if bad {
+            failed = Some(next);
+            break;
+        }
+    }
+    let failed = failed?;
+    let at = |k: usize| tokens.get(k).map(|t| (t.span.start.line, t.span.start.column));
+    if let Some(reported) = reported.map(|r| (r.line, r.column))
+        && at(failed).is_none_or(|f| reported < f)
+        && open.last().is_none_or(|o| at(*o).is_some_and(|o| reported < o))
+        && at(failed - 1).is_some_and(|last| reported < last)
+    {
+        return None;
+    }
+    Some(match tokens.get(failed) {
+        Some(t) => {
+            let e = SqlError::syntax(format!("syntax error at or near \"{}\"", t.token));
+            match positions.at(t.span.start) {
+                Some(p) => e.with_position(p),
+                None => e,
+            }
+        }
+        None => SqlError::syntax("syntax error at end of input").with_position(positions.end()),
+    })
+}
+
+/// Whether token `k` is a part of a qualified name after its first.
+fn before_dot(tokens: &[sqlparser::tokenizer::TokenWithSpan], k: usize) -> bool {
+    k.checked_sub(1).is_some_and(|p| tokens[p].token == sqlparser::tokenizer::Token::Period)
 }
 
 /// Where the token `found` is, for a sqlparser error that does not say: the one at or just

@@ -44,6 +44,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Errors point at the place in the statement PostgreSQL reports in more cases (#308): the operator of `IN`, `LIKE`, `SIMILAR TO`, `BETWEEN`, `IS DISTINCT FROM` and `ANY` / `ALL`; column counts and types in set operations, subqueries, `INSERT` and `UPDATE`; missing windows; `ON CONFLICT`; `COLLATE` and `LIKE` in `CREATE TABLE`; type modifiers; and the relation named by `nextval('x')` or `regclass 'x'`. Syntax errors such as `SELECT a, FROM t`, `CASE WHEN a THEN END` and `OVER (PARTITION a)` name the token PostgreSQL does.
+- Errors inside SQL and PL/pgSQL function bodies and `DO` blocks carry the failing statement and the position in it (the `q` and `p` fields).
+- `CREATE FUNCTION` and `CREATE PROCEDURE` analyze a SQL body, as PostgreSQL does unless `check_function_bodies` is off: undefined tables and columns, and a last statement that does not return the declared type (`42P13`), fail there. They failed at the first call. An argument can be written `function.argument`, and a column goes before an argument of the same name. A body that uses something PostgreSQL or an installed extension has and pgmem lacks (`unaccent($1)`, `inet + 1`) is still created, and fails when it is called.
+- A SQL function with several `OUT` parameters or `RETURNS TABLE` columns can return them as one composite value: `SELECT u FROM users u`, `SELECT ROW(1, 'x'::text)`.
+- A SQL function whose result is one row type (`RETURNS users`, `SETOF users`, `TABLE (u users)`) can return the row's fields: `SELECT * FROM users`. Calls failed with `42846`. In `FROM`, a set-returning function of a row type yields the type's columns; it yielded one composite column.
+- A data-modifying `WITH` query can write to a view that only an `INSTEAD OF` trigger or a `DO INSTEAD NOTHING` rule makes writable. It failed with `55000`.
+- A call of an aggregate function pgmem lacks (`any_value`) fails with `0A000`, not as an unknown or a plain function.
+- `overlay` of `bytea` and bit strings and `substring` of bit strings return `bytea` and `bit`. They returned `text`.
+- An untyped constant or parameter in the select list of `INSERT ... SELECT` takes the column's type: `INSERT INTO t SELECT '7'` works for an integer column, and `'x'` fails with `22P02`. It was `42804`.
+- `-'1'`, `~'1'` and `-NULL` fail with `42725` (`operator is not unique`), and `+'1'` is a `double precision`, as in PostgreSQL.
+- An invalid length or precision, such as `varchar(0)`, `numeric(1001)` or `varchar(10485761)`, fails with `22023`, and a modifier on a type without one (`int4(5)`) with `42601`. Several were accepted or had the wrong code.
+- A `DEFAULT` that calls `nextval` on a sequence that does not exist is refused when it is defined.
 - Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.

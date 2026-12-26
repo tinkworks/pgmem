@@ -4,7 +4,7 @@
 
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::ExtensionDef;
+use pgmem_catalog::{Catalog, ExtensionDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
@@ -20,6 +20,33 @@ fn extension_types(name: &str) -> &'static [Type] {
         "hstore" => &[Type::HStore],
         _ => &[],
     }
+}
+
+/// What the extensions PostgreSQL ships provide (`scripts/record-catalog.sh`), of the ones
+/// installed: the extension, then the fields of the line after its name.
+fn provided<'a>(catalog: &'a Catalog, kind: &'a str) -> impl Iterator<Item = (&'a ExtensionDef, &'static str)> {
+    include_str!("catalog_views/pg_extension_objects.tsv").lines().filter_map(move |l| {
+        let (extension, rest) = l.split_once('\t')?;
+        let rest = rest.strip_prefix(kind)?.strip_prefix('\t')?;
+        Some((catalog.extension(extension)?, rest))
+    })
+}
+
+/// Whether an installed extension provides the `kind` (`function`, `aggregate`, `type`, `relation`,
+/// `dictionary`) `name`, as written, whether or not pgmem has it.
+pub(crate) fn provides(catalog: &Catalog, kind: &str, name: &str) -> bool {
+    let (schema, name) = name.rsplit_once('.').map_or((None, name), |(s, n)| (Some(s), n));
+    provided(catalog, kind).any(|(e, names)| schema.is_none_or(|s| s == e.schema) && names.split(' ').any(|n| n == name))
+}
+
+/// Whether an installed extension provides an operator `name` for operands of these types.
+pub(crate) fn provides_operator(catalog: &Catalog, name: &str, left: Option<&Type>, right: &Type) -> bool {
+    let takes = |to: &str, from: &Type| crate::reg::written_type(to).is_some_and(|to| crate::reg::takes(&to, from));
+    provided(catalog, "operator").any(|(_, line)| {
+        let mut fields = line.split('\t');
+        let (Some(n), Some(l), Some(r)) = (fields.next(), fields.next(), fields.next()) else { return false };
+        n == name && takes(r, right) && left.map_or(l.is_empty(), |left| takes(l, left))
+    })
 }
 
 pub(crate) fn create_extension(

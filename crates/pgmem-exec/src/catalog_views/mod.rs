@@ -24,7 +24,7 @@ use crate::eval::EvalCtx;
 use crate::plan::{KeyedRowsFn, Row, VirtualRows, VirtualRowsFn};
 use pgmem_catalog::{Catalog, PG_CATALOG, Relation};
 use pgmem_types::{SqlResult, Type, Value, code, text};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub use builtin::{BuiltinProc, builtin_proc, builtin_procs};
@@ -62,18 +62,27 @@ pub(crate) fn index_column_names(table: &pgmem_catalog::TableDef, index: &pgmem_
 /// A relation's columns with the value each takes when a row doesn't set it.
 pub struct Spec(Vec<(String, Type, Value)>);
 
-/// Types the spec strings use that pgmem stores as something simpler.
-fn spec_type(name: &str) -> Type {
+/// For each column of `spec`, whether pgmem gives it a simpler type than Postgres does.
+pub fn simplified_columns(spec: &str) -> impl Iterator<Item = bool> + '_ {
+    spec.split(',').map(|col| {
+        let decl = col.split_once('=').map_or(col, |(d, _)| d);
+        decl.split_once(':').is_some_and(|(_, ty)| spec_type(ty.trim()).1)
+    })
+}
+
+/// The type pgmem gives a column the spec strings declare as `name`, and whether it is something
+/// simpler than the type Postgres has there.
+fn spec_type(name: &str) -> (Type, bool) {
     let (base, array) = match name.strip_suffix("[]") {
         Some(b) => (b, true),
         None => (name, false),
     };
-    let t = match base {
-        "pg_node_tree" | "anyarray" | "inet" | "pg_lsn" => Type::Text,
-        "xid" | "cid" => Type::Oid,
-        other => Type::from_sql_name(other).unwrap_or(Type::Text),
+    let (t, simplified) = match base {
+        "pg_node_tree" | "anyarray" | "inet" | "pg_lsn" => (Type::Text, true),
+        "xid" | "cid" => (Type::Oid, true),
+        other => Type::from_sql_name(other).map_or((Type::Text, true), |t| (t, false)),
     };
-    if array { Type::array_of(t) } else { t }
+    (if array { Type::array_of(t) } else { t }, simplified)
 }
 
 impl Spec {
@@ -87,7 +96,7 @@ impl Spec {
                         None => (col, None),
                     };
                     let (name, ty) = decl.split_once(':').unwrap_or((decl, "text"));
-                    let ty = spec_type(ty.trim());
+                    let ty = spec_type(ty.trim()).0;
                     let value = match default {
                         Some("~") => Value::Text(String::new()),
                         Some(v) => text::decode(v, &ty).unwrap_or(Value::Null),
@@ -199,9 +208,37 @@ pub fn defs() -> impl Iterator<Item = &'static Def> {
     all_defs()
 }
 
+/// Whether Postgres has the system relation `name` (as written, parts joined with `.`), modeled
+/// here or not.
+pub fn builtin_relation_named(name: &str) -> bool {
+    let (schema, relation) = name.split_once('.').unwrap_or((PG_CATALOG, name));
+    system_row_types().iter().any(|t| t.schema == schema && t.name == relation)
+}
+
+/// Whether Postgres has the builtin type `name` (as written, perhaps an array of it), modeled
+/// here or not.
+pub fn builtin_type_named(name: &str) -> bool {
+    let name = name.trim_end_matches("[]");
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    builtin_type_name(|_, n| n == name).is_some()
+}
+
 /// Whether pg_catalog has a builtin function `name` taking exactly these argument types.
 pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
+}
+
+/// Whether PostgreSQL has a built-in function `name` (as written), whatever its arguments.
+pub fn builtin_function_named(name: &str) -> bool {
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    builtin_procs().iter().any(|p| p.name == name)
+}
+
+/// Whether PostgreSQL has a built-in aggregate function `name` (as written).
+pub fn builtin_aggregate_named(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| builtin_procs().iter().filter(|p| p.is_aggregate()).map(|p| p.name).collect());
+    names.contains(name.strip_prefix("pg_catalog.").unwrap_or(name))
 }
 
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
@@ -235,6 +272,15 @@ pub fn builtin_type_name(f: impl Fn(u32, &str) -> bool) -> Option<(u32, &'static
         let name = it.next()?;
         let formatted = it.next()?;
         f(oid, name).then_some((oid, name, formatted))
+    })
+}
+
+/// The OID of the builtin type `format_type` shows as `text`.
+pub fn builtin_type_shown_as(text: &str) -> Option<u32> {
+    PG_TYPE_NAMES.lines().find_map(|l| {
+        let mut it = l.split('\t');
+        let oid = it.next()?.parse().ok()?;
+        (it.nth(1)? == text).then_some(oid)
     })
 }
 

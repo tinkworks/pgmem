@@ -9,7 +9,6 @@ use pgmem_ir::{
 };
 use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::ast as sq;
-use sqlparser::ast::Spanned;
 
 pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
     let _depth = crate::depth::Deeper::enter(1)?;
@@ -109,6 +108,7 @@ fn lower_with(w: sq::With) -> SqlResult<With> {
                 query: Box::new(lower_query(*cte.query)?),
                 materialized: cte.materialized.map(|m| matches!(m, sq::CteAsMaterialized::Materialized)),
             };
+            crate::note_ref(pgmem_types::ErrorRef::Cte(c.name.clone()), cte.alias.name.span.start);
             crate::search_cycle::apply(&mut c)?;
             Ok(c)
         })
@@ -121,20 +121,27 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
     Ok(match body {
         sq::SetExpr::Select(s) => SetExpr::Select(Box::new(lower_select(*s)?)),
         sq::SetExpr::Query(q) => SetExpr::Query(Box::new(lower_query(*q)?)),
-        sq::SetExpr::Values(v) => SetExpr::Values(
-            v.rows
+        sq::SetExpr::Values(v) => {
+            let starts: Vec<Vec<_>> = if crate::collecting() {
+                v.rows.iter().map(|row| row.content.iter().map(crate::expr::expr_start).collect()).collect()
+            } else {
+                Vec::new()
+            };
+            let rows: Vec<Vec<Expr>> = v
+                .rows
                 .into_iter()
-                .enumerate()
-                .map(|(n, row)| {
-                    if crate::collecting() {
-                        for (i, e) in row.content.iter().enumerate() {
-                            crate::note_ref(pgmem_types::ErrorRef::ValuesItem(n, i), e.span().start);
-                        }
+                .map(|row| in_clause("VALUES", || crate::expr::values_items(lower_exprs(row.content)?)))
+                .collect::<SqlResult<_>>()?;
+            if crate::collecting() {
+                let hash = pgmem_types::node_hash(&rows);
+                for (n, row) in starts.into_iter().enumerate() {
+                    for (i, at) in row.into_iter().enumerate() {
+                        crate::note_part("value", &(hash, n, i), Some(at));
                     }
-                    in_clause("VALUES", || crate::expr::values_items(lower_exprs(row.content)?))
-                })
-                .collect::<SqlResult<Vec<_>>>()?,
-        ),
+                }
+            }
+            SetExpr::Values(rows)
+        }
         sq::SetExpr::Insert(st) | sq::SetExpr::Update(st) | sq::SetExpr::Delete(st) | sq::SetExpr::Merge(st) => {
             SetExpr::Dml(Box::new(crate::lower_statement(st)?))
         }
@@ -182,6 +189,7 @@ fn lower_select(s: sq::Select) -> SqlResult<Select> {
         Some(sq::Distinct::Distinct) => Distinct::Distinct,
         Some(sq::Distinct::On(exprs)) => Distinct::On(lower_exprs(exprs)?),
     };
+    let starts: Vec<_> = if crate::collecting() { s.projection.iter().map(select_item_start).collect() } else { Vec::new() };
     let projection = s.projection.into_iter().map(lower_select_item).collect::<SqlResult<Vec<_>>>()?;
     let from = s.from.into_iter().map(lower_table_with_joins).collect::<SqlResult<Vec<_>>>()?;
     let selection = s.selection.map(|e| in_clause("WHERE", || lower_expr(e))).transpose()?;
@@ -206,7 +214,24 @@ fn lower_select(s: sq::Select) -> SqlResult<Select> {
             Ok(NamedWindow { name: ident(&w.0), spec })
         })
         .collect::<SqlResult<Vec<_>>>()?;
-    Ok(Select { distinct, projection, from, selection, group_by, grouping_sets, having, windows })
+    let select = Select { distinct, projection, from, selection, group_by, grouping_sets, having, windows };
+    if crate::collecting() {
+        let hash = pgmem_types::node_hash(&select);
+        for (i, at) in starts.into_iter().enumerate() {
+            crate::note_part("output", &(hash, i), at);
+        }
+    }
+    Ok(select)
+}
+
+/// Where a select-list item starts.
+fn select_item_start(item: &sq::SelectItem) -> Option<sqlparser::tokenizer::Location> {
+    match item {
+        sq::SelectItem::UnnamedExpr(e) | sq::SelectItem::ExprWithAlias { expr: e, .. } => Some(crate::expr::expr_start(e)),
+        sq::SelectItem::Wildcard(w) => Some(w.wildcard_token.0.span.start),
+        sq::SelectItem::QualifiedWildcard(sq::SelectItemQualifiedWildcardKind::ObjectName(n), _) => crate::name_start(n),
+        _ => None,
+    }
 }
 
 /// A GROUP BY list: plain expressions, or (with GROUPING SETS / ROLLUP / CUBE) the distinct
@@ -515,10 +540,14 @@ pub(crate) fn lower_window_spec(spec: sq::WindowSpec) -> SqlResult<WindowSpec> {
             _ => FrameExclude::NoOthers,
         };
     }
-    Ok(WindowSpec {
+    // `(w ...)`: errors about the window it refers to point at the parenthesis.
+    let at = spec.window_name.as_ref().and_then(|n| crate::token_before(n.span.start));
+    let lowered = WindowSpec {
         base: spec.window_name.as_ref().map(ident),
         partition_by,
         order_by: spec.order_by.into_iter().map(lower_order_by_expr).collect::<SqlResult<Vec<_>>>()?,
         frame,
-    })
+    };
+    crate::note_part("window", &lowered, at);
+    Ok(lowered)
 }

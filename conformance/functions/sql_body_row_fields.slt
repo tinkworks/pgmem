@@ -1,0 +1,160 @@
+# A SQL function of one row type whose last statement returns the row's fields.
+
+statement ok
+CREATE TABLE sbf_users (id int, name text)
+
+statement ok
+INSERT INTO sbf_users VALUES (1, 'one'), (2, 'two')
+
+statement ok
+CREATE TYPE sbf_one AS (x int)
+
+statement ok
+CREATE TYPE sbf_nested AS (u sbf_users)
+
+statement ok
+CREATE FUNCTION sbf_table() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT * FROM sbf_users ORDER BY id'
+
+query
+SELECT * FROM sbf_table()
+----
+id:int4 | name:text
+1 | one
+2 | two
+
+query
+SELECT z, z.name, (z).id FROM sbf_table() z
+----
+z:sbf_users | name:text | id:int4
+(1,one) | one | 1
+(2,two) | two | 2
+
+query
+SELECT * FROM sbf_table() WITH ORDINALITY AS z (a, b, c)
+----
+a:int4 | b:text | c:int8
+1 | one | 1
+2 | two | 2
+
+statement error 42703 column "u" does not exist
+SELECT u FROM sbf_table()
+
+statement ok
+CREATE FUNCTION sbf_table_whole() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT u FROM sbf_users u ORDER BY u.id'
+
+query
+SELECT * FROM sbf_table_whole()
+----
+id:int4 | name:text
+1 | one
+2 | two
+
+statement ok
+CREATE FUNCTION sbf_setof() RETURNS SETOF sbf_users LANGUAGE sql AS 'SELECT * FROM sbf_users ORDER BY id'
+
+query
+SELECT * FROM sbf_setof()
+----
+id:int4 | name:text
+1 | one
+2 | two
+
+query
+SELECT u.name, to_jsonb(s) FROM sbf_users u JOIN sbf_setof() s USING (id) ORDER BY 1
+----
+name:text | to_jsonb:jsonb
+one | {"id": 1, "name": "one"}
+two | {"id": 2, "name": "two"}
+
+statement ok
+CREATE FUNCTION sbf_row() RETURNS sbf_users LANGUAGE sql AS 'SELECT 7::smallint, ''seven''::varchar'
+
+query
+SELECT * FROM sbf_row()
+----
+id:int4 | name:text
+7 | seven
+
+query
+SELECT sbf_row()
+----
+sbf_row:sbf_users
+(7,seven)
+
+statement ok
+CREATE FUNCTION sbf_out(OUT u sbf_users) LANGUAGE sql AS 'SELECT * FROM sbf_users ORDER BY id'
+
+query
+SELECT * FROM sbf_out()
+----
+id:int4 | name:text
+1 | one
+
+statement ok
+CREATE FUNCTION sbf_none() RETURNS sbf_users LANGUAGE sql AS 'SELECT * FROM sbf_users WHERE false'
+
+query
+SELECT * FROM sbf_none()
+----
+id:int4 | name:text
+NULL | NULL
+
+statement ok
+CREATE FUNCTION sbf_null() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT NULL::sbf_users'
+
+query
+SELECT * FROM sbf_null()
+----
+id:int4 | name:text
+NULL | NULL
+
+statement ok
+CREATE FUNCTION sbf_one() RETURNS TABLE (o sbf_one) LANGUAGE sql AS 'SELECT 5'
+
+query
+SELECT * FROM sbf_one()
+----
+x:int4
+5
+
+statement ok
+CREATE FUNCTION sbf_nested() RETURNS SETOF sbf_nested LANGUAGE sql AS 'SELECT u FROM sbf_users u ORDER BY u.id'
+
+query
+SELECT * FROM sbf_nested()
+----
+u:sbf_users
+(1,one)
+(2,two)
+
+statement ok
+CREATE FUNCTION sbf_update() RETURNS SETOF sbf_users LANGUAGE sql AS 'UPDATE sbf_users SET name = upper(name) WHERE id = 1 RETURNING *'
+
+query
+SELECT * FROM sbf_update()
+----
+id:int4 | name:text
+1 | ONE
+
+statement ok
+CREATE VIEW sbf_view AS SELECT z.name, z FROM sbf_table() z
+
+query
+SELECT pg_get_viewdef('sbf_view')
+----
+pg_get_viewdef:text
+ SELECT name,\n    z.*::sbf_users AS z\n   FROM sbf_table() z(id, name);
+
+statement error 42P13 return type mismatch in function declared to return sbf_users
+CREATE FUNCTION sbf_few() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT 1'
+
+statement error 42P13 return type mismatch in function declared to return sbf_users
+CREATE FUNCTION sbf_other() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT ''a''::text, 1'
+
+statement error 42P13 return type mismatch in function declared to return sbf_users
+CREATE FUNCTION sbf_many() RETURNS TABLE (u sbf_users) LANGUAGE sql AS 'SELECT 1, ''a''::text, 1'
+
+# overlay without arguments.
+
+statement error 42883 function overlay() does not exist
+SELECT "overlay"()

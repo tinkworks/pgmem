@@ -307,6 +307,11 @@ impl Writer {
         if let Some(p) = &position {
             extra.push((b'P', p.as_str()));
         }
+        let internal = e.internal_query().filter(|_| position.is_none()).map(|q| (q.position.to_string(), q.query.as_str()));
+        if let Some((position, query)) = &internal {
+            extra.push((b'p', position.as_str()));
+            extra.push((b'q', query));
+        }
         if let Some(f) = e.fields() {
             for (k, v) in [(b's', &f.schema), (b't', &f.table), (b'c', &f.column), (b'n', &f.constraint)] {
                 if let Some(v) = v {
