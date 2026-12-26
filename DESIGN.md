@@ -311,14 +311,19 @@ where Postgres commits both.
   is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
   match), so it prunes neither table, and pgmem takes varchar as text and prunes both
   (#425 makes these locks equal).
-  Postgres also removes useless outer joins and self-joins on unique keys
-  before it expands partitions, and folds immutable functions other than integer `+`, `-`,
-  `*` and casts; pgmem locks every partition there, and for other key types (`bool`, `float8`,
-  `char(n)`, timestamps) and no WHERE. An expression key is pruned like a column where the
-  conditions have the expression as the key does (`partition_prune::Keys`), unless a function or
+  Postgres also removes useless outer joins and self-joins on unique keys before it expands
+  partitions; pgmem locks every partition there. Both fold immutable built-in functions of
+  constants (`partition_prune/fold.rs` binds and runs them; `date` to text and the like depend on
+  settings and stay), but pgmem folds no user function, and none in an expression of more than 64
+  parts. A comparison prunes only if it is in the operator family and the collation of the key:
+  a `character(n)` key is not pruned by a `text` value, nor a key by a value with another
+  `COLLATE`, and equivalence classes keep their collation. `real` and the time types are not
+  pruned. An expression key is pruned like a column where the
+  conditions have the expression as the key does, but for casts of a varchar to text
+  (`partition_prune::Keys`), unless a function or
   type in it shares its name with a user's: the key is stored by names, which `search_path` could
-  turn into others, so such a level is not pruned (`same_on_every_path`). PostgreSQL also sees
-  through a cast it does not need (`lower(s::text)`) and carries a constant from one table's
+  turn into others, so such a level is not pruned (`same_on_every_path`). PostgreSQL also
+  carries a constant from one table's
   expression to another's (`a.x + 1 = b.y`), where pgmem locks every partition. So a statement that Postgres prunes by those means waits for DDL on a
   partition it cannot read (a known difference, #414); a wait on a partition the statement
   can read is right and pinned.

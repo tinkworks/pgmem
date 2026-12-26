@@ -1022,9 +1022,9 @@ const SHAPES: Fixture = Fixture {
 /// bound to the parameters, separated by `;`.
 const SHAPE_STATEMENTS: &str = include_str!("partition_locks_shapes.sql");
 
-fn shape_statements() -> Vec<Stmt> {
-    SHAPE_STATEMENTS
-        .lines()
+/// The statements of a list: one per line, ` | ` then the values bound to its parameters.
+fn listed_statements(list: &str) -> Vec<Stmt> {
+    list.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("--"))
         .map(|l| match l.rsplit_once(" | ") {
@@ -1036,7 +1036,203 @@ fn shape_statements() -> Vec<Stmt> {
 
 #[test]
 fn partition_locks_match_postgres_on_reviewed_shapes() {
-    differential(&SHAPES, &shape_statements());
+    differential(&SHAPES, &listed_statements(SHAPE_STATEMENTS));
+}
+
+/// Tables by the types and forms of their keys: int, text and varchar for functions of constants
+/// (`i`, `j`, `tx`, `vc`, `dt`, `hi`, `m2`), boolean (`b`, `bd`, `bh`, `br`, `bx`), double precision (`f`,
+/// `fr`), character (`c`, `cr`, `ch`), with a collation (`co`, `de`, `ck`, `lc`) and by an expression on a
+/// varchar or a cast one (`lv`, `lx`).
+const KEYS: Fixture = Fixture {
+    name: "keys",
+    setup: "CREATE FUNCTION my_one() RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN 1; END'; \
+        CREATE TABLE i (k int, v int) PARTITION BY LIST (k); \
+        CREATE TABLE i1 PARTITION OF i FOR VALUES IN (1); \
+        CREATE TABLE i2 PARTITION OF i FOR VALUES IN (2); \
+        CREATE TABLE id PARTITION OF i DEFAULT; \
+        INSERT INTO i VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE j (k int, v int) PARTITION BY LIST (k); \
+        CREATE TABLE j1 PARTITION OF j FOR VALUES IN (1); \
+        CREATE TABLE j2 PARTITION OF j FOR VALUES IN (2); \
+        CREATE TABLE jd PARTITION OF j DEFAULT; \
+        INSERT INTO j SELECT * FROM i; \
+        CREATE TABLE tx (k text, v int) PARTITION BY LIST (k); \
+        CREATE TABLE tx1 PARTITION OF tx FOR VALUES IN ('a'); \
+        CREATE TABLE tx2 PARTITION OF tx FOR VALUES IN ('b'); \
+        CREATE TABLE txd PARTITION OF tx DEFAULT; \
+        INSERT INTO tx VALUES ('a', 1), ('b', 2), ('z', 7), ('a  ', 3), (NULL, 0); \
+        CREATE TABLE vc (k varchar(9), v int) PARTITION BY LIST (k); \
+        CREATE TABLE vc1 PARTITION OF vc FOR VALUES IN ('a'); \
+        CREATE TABLE vc2 PARTITION OF vc FOR VALUES IN ('b'); \
+        CREATE TABLE vcd PARTITION OF vc DEFAULT; \
+        INSERT INTO vc SELECT * FROM tx; \
+        CREATE TABLE dt (k date, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE dt1 PARTITION OF dt FOR VALUES FROM ('2024-01-01') TO ('2025-01-01'); \
+        CREATE TABLE dt2 PARTITION OF dt FOR VALUES FROM ('2025-01-01') TO ('2026-01-01'); \
+        CREATE TABLE dtd PARTITION OF dt DEFAULT; \
+        INSERT INTO dt VALUES ('2024-01-01', 1), ('2025-01-01', 2), (NULL, 0); \
+        CREATE TABLE hi (k int, v int) PARTITION BY HASH (k); \
+        CREATE TABLE hi0 PARTITION OF hi FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+        CREATE TABLE hi1 PARTITION OF hi FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+        CREATE TABLE hi2 PARTITION OF hi FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+        INSERT INTO hi SELECT k, k FROM generate_series(0, 5) k; \
+        CREATE TABLE m2 (a int, b text, v int) PARTITION BY RANGE (a, b); \
+        CREATE TABLE m21 PARTITION OF m2 FOR VALUES FROM (0, 'a') TO (1, 'm'); \
+        CREATE TABLE m22 PARTITION OF m2 FOR VALUES FROM (1, 'm') TO (2, 'a'); \
+        CREATE TABLE m2d PARTITION OF m2 DEFAULT; \
+        INSERT INTO m2 VALUES (1, 'n', 1), (1, 'c', 2), (5, 'z', 3); \
+        CREATE TABLE b (k bool, v int) PARTITION BY LIST (k); \
+        CREATE TABLE bt PARTITION OF b FOR VALUES IN (true); \
+        CREATE TABLE bf PARTITION OF b FOR VALUES IN (false); \
+        CREATE TABLE bn PARTITION OF b FOR VALUES IN (NULL); \
+        INSERT INTO b VALUES (true, 1), (false, 2), (NULL, 0); \
+        CREATE TABLE bd (k bool, v int) PARTITION BY LIST (k); \
+        CREATE TABLE bd1 PARTITION OF bd FOR VALUES IN (true); \
+        CREATE TABLE bdd PARTITION OF bd DEFAULT; \
+        INSERT INTO bd SELECT * FROM b; \
+        CREATE TABLE bh (k bool, v int) PARTITION BY HASH (k); \
+        CREATE TABLE bh0 PARTITION OF bh FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+        CREATE TABLE bh1 PARTITION OF bh FOR VALUES WITH (MODULUS 2, REMAINDER 1); \
+        INSERT INTO bh SELECT * FROM b; \
+        CREATE TABLE br (k bool, n int, v int) PARTITION BY RANGE (k, n); \
+        CREATE TABLE br1 PARTITION OF br FOR VALUES FROM (false, 0) TO (false, 9); \
+        CREATE TABLE br2 PARTITION OF br FOR VALUES FROM (true, 0) TO (true, 9); \
+        CREATE TABLE brd PARTITION OF br DEFAULT; \
+        INSERT INTO br VALUES (true, 1, 1), (false, 6, 2), (NULL, 1, 3), (true, 99, 4); \
+        CREATE TABLE bx (a int) PARTITION BY LIST ((a > 5)); \
+        CREATE TABLE bx1 PARTITION OF bx FOR VALUES IN (true); \
+        CREATE TABLE bx2 PARTITION OF bx FOR VALUES IN (false); \
+        CREATE TABLE bxd PARTITION OF bx DEFAULT; \
+        INSERT INTO bx VALUES (1), (9), (NULL); \
+        CREATE TABLE f (k float8, v int) PARTITION BY LIST (k); \
+        CREATE TABLE f1 PARTITION OF f FOR VALUES IN (0, 1); \
+        CREATE TABLE f2 PARTITION OF f FOR VALUES IN (2.5); \
+        CREATE TABLE fd PARTITION OF f DEFAULT; \
+        INSERT INTO f VALUES (0, 0), (1, 1), (2.5, 2), (2, 3), ('NaN', 4), (NULL, 5); \
+        CREATE TABLE fr (k float8, v int) PARTITION BY RANGE (k); \
+        CREATE TABLE fr1 PARTITION OF fr FOR VALUES FROM (MINVALUE) TO (1.5); \
+        CREATE TABLE fr2 PARTITION OF fr FOR VALUES FROM (1.5) TO (10); \
+        CREATE TABLE fr3 PARTITION OF fr FOR VALUES FROM (10) TO (MAXVALUE); \
+        INSERT INTO fr VALUES (0.1::float8 + 0.2::float8, 1), (0.3, 1), (1, 1), (1.5, 2), (2.5, 2), (1e300, 3); \
+        CREATE TABLE c (k char(3), v int) PARTITION BY LIST (k); \
+        CREATE TABLE c1 PARTITION OF c FOR VALUES IN ('a'); \
+        CREATE TABLE c2 PARTITION OF c FOR VALUES IN ('b'); \
+        CREATE TABLE cd PARTITION OF c DEFAULT; \
+        INSERT INTO c VALUES ('a', 1), ('b', 2), ('z', 7), (NULL, 0); \
+        CREATE TABLE cr (k char(3), v int) PARTITION BY RANGE (k); \
+        CREATE TABLE cr1 PARTITION OF cr FOR VALUES FROM (MINVALUE) TO ('m'); \
+        CREATE TABLE cr2 PARTITION OF cr FOR VALUES FROM ('m') TO (MAXVALUE); \
+        INSERT INTO cr VALUES ('a', 1), ('m', 2), (E'm\\t', 3), ('z', 4); \
+        CREATE TABLE ch (k char(3), v int) PARTITION BY HASH (k); \
+        CREATE TABLE ch0 PARTITION OF ch FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+        CREATE TABLE ch1 PARTITION OF ch FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+        CREATE TABLE ch2 PARTITION OF ch FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+        INSERT INTO ch SELECT * FROM c; \
+        CREATE TABLE co (k text COLLATE \"C\", v int) PARTITION BY RANGE (k); \
+        CREATE TABLE co1 PARTITION OF co FOR VALUES FROM ('a') TO ('m'); \
+        CREATE TABLE co2 PARTITION OF co FOR VALUES FROM ('m') TO ('z'); \
+        CREATE TABLE cod PARTITION OF co DEFAULT; \
+        INSERT INTO co VALUES ('b', 1), ('n', 2), ('B', 3), (NULL, 0); \
+        CREATE TABLE de (k text COLLATE \"de-x-icu\", v int) PARTITION BY RANGE (k); \
+        CREATE TABLE de1 PARTITION OF de FOR VALUES FROM ('a') TO ('b'); \
+        CREATE TABLE de2 PARTITION OF de FOR VALUES FROM ('b') TO ('c'); \
+        CREATE TABLE ded PARTITION OF de DEFAULT; \
+        INSERT INTO de VALUES ('a', 1), ('A', 2), ('b', 3), ('B', 4), ('z', 5); \
+        CREATE TABLE ck (k text, v int) PARTITION BY LIST (k COLLATE \"C\"); \
+        CREATE TABLE ck1 PARTITION OF ck FOR VALUES IN ('a'); \
+        CREATE TABLE ck2 PARTITION OF ck FOR VALUES IN ('b'); \
+        CREATE TABLE ckd PARTITION OF ck DEFAULT; \
+        INSERT INTO ck SELECT * FROM tx; \
+        CREATE TABLE lc (k text COLLATE \"C\", v int) PARTITION BY LIST (lower(k)); \
+        CREATE TABLE lc1 PARTITION OF lc FOR VALUES IN ('a'); \
+        CREATE TABLE lc2 PARTITION OF lc FOR VALUES IN ('b'); \
+        CREATE TABLE lcd PARTITION OF lc DEFAULT; \
+        INSERT INTO lc VALUES ('A', 1), ('b', 2); \
+        CREATE TABLE lv (k varchar, v int) PARTITION BY LIST (lower(k)); \
+        CREATE TABLE lv1 PARTITION OF lv FOR VALUES IN ('a'); \
+        CREATE TABLE lv2 PARTITION OF lv FOR VALUES IN ('b'); \
+        CREATE TABLE lvd PARTITION OF lv DEFAULT; \
+        INSERT INTO lv VALUES ('A', 1), ('b', 2), ('z', 3); \
+        CREATE TABLE lx (k text, v int) PARTITION BY LIST (lower(k::text)); \
+        CREATE TABLE lx1 PARTITION OF lx FOR VALUES IN ('a'); \
+        CREATE TABLE lx2 PARTITION OF lx FOR VALUES IN ('b'); \
+        CREATE TABLE lxd PARTITION OF lx DEFAULT; \
+        INSERT INTO lx VALUES ('A', 1), ('b', 2), ('z', 3)",
+    leaves: &[
+        ("i1", "i"),
+        ("i2", "i"),
+        ("id", "i"),
+        ("j1", "j"),
+        ("j2", "j"),
+        ("jd", "j"),
+        ("tx1", "tx"),
+        ("tx2", "tx"),
+        ("txd", "tx"),
+        ("vc1", "vc"),
+        ("vc2", "vc"),
+        ("vcd", "vc"),
+        ("dt1", "dt"),
+        ("dt2", "dt"),
+        ("dtd", "dt"),
+        ("hi0", "hi"),
+        ("hi1", "hi"),
+        ("hi2", "hi"),
+        ("m21", "m2"),
+        ("m22", "m2"),
+        ("m2d", "m2"),
+        ("bt", "b"),
+        ("bf", "b"),
+        ("bn", "b"),
+        ("bd1", "bd"),
+        ("bdd", "bd"),
+        ("bh0", "bh"),
+        ("bh1", "bh"),
+        ("br1", "br"),
+        ("br2", "br"),
+        ("brd", "br"),
+        ("bx1", "bx"),
+        ("bx2", "bx"),
+        ("bxd", "bx"),
+        ("f1", "f"),
+        ("f2", "f"),
+        ("fd", "f"),
+        ("fr1", "fr"),
+        ("fr2", "fr"),
+        ("fr3", "fr"),
+        ("c1", "c"),
+        ("c2", "c"),
+        ("cd", "c"),
+        ("cr1", "cr"),
+        ("cr2", "cr"),
+        ("ch0", "ch"),
+        ("ch1", "ch"),
+        ("ch2", "ch"),
+        ("co1", "co"),
+        ("co2", "co"),
+        ("cod", "co"),
+        ("de1", "de"),
+        ("de2", "de"),
+        ("ded", "de"),
+        ("ck1", "ck"),
+        ("ck2", "ck"),
+        ("ckd", "ck"),
+        ("lc1", "lc"),
+        ("lc2", "lc"),
+        ("lcd", "lc"),
+        ("lv1", "lv"),
+        ("lv2", "lv"),
+        ("lvd", "lv"),
+        ("lx1", "lx"),
+        ("lx2", "lx"),
+        ("lxd", "lx"),
+    ],
+    snapshot: include_str!("partition_locks_keys.pg18.txt"),
+    path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_keys.pg18.txt"),
+};
+
+#[test]
+fn partition_locks_match_postgres_on_key_types() {
+    differential(&KEYS, &listed_statements(include_str!("partition_locks_keys.sql")));
 }
 
 /// The generated joins' tables: `t` by list with a NULL partition, `u` by range, `s` by list

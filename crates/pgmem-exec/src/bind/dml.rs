@@ -1016,8 +1016,15 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
     // Rows of the partitions the WHERE clause rules out are not read or written; a row moved
     // to another partition locks that one when it is routed there.
     let qualifier = upd.alias.clone().unwrap_or_else(|| table.name.clone());
-    let (hint, from_hints) =
-        crate::partition_prune::dml_hints(b.catalog, &upd.table, upd.alias.as_deref(), &upd.from, upd.selection.as_ref(), b.bound_params());
+    let (hint, from_hints) = crate::partition_prune::dml_hints(
+        b.catalog,
+        &upd.table,
+        upd.alias.as_deref(),
+        &upd.from,
+        upd.selection.as_ref(),
+        b.bound_params(),
+        &b.params.borrow(),
+    );
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !upd.only {
         b.lock_inherit_children(&table, crate::lock_levels::ROW_EXCLUSIVE)?;
@@ -1092,6 +1099,7 @@ pub(crate) fn bind_delete_on(b: &Binder, del: &ir::Delete, outer: &Ctx, child: O
         &del.using,
         del.selection.as_ref(),
         b.bound_params(),
+        &b.params.borrow(),
     );
     b.lock_table_pruned(&table, crate::lock_levels::ROW_EXCLUSIVE, hint.as_ref())?;
     if !del.only {

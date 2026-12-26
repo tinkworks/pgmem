@@ -62,6 +62,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `CREATE RULE` locks the tables its condition and actions use, as in PostgreSQL. It was committed next to a change that dropped or renamed a column the rule names.
   - Still `40001`: REPEATABLE READ and SERIALIZABLE transactions with DDL when others did more than add unrelated tables and sequences, and an object that uses something dropped, renamed or redefined meanwhile.
 - A query, `UPDATE` or `DELETE` on a table partitioned by a `uuid` or by an expression (`PARTITION BY LIST (lower(name))` with `WHERE lower(name) = 'a'`) locks only the partitions its WHERE clause leaves open, as in PostgreSQL (#414). It waited for `TRUNCATE` or other DDL on every partition.
+- A query, `UPDATE` or `DELETE` waits for DDL on fewer partitions it cannot reach, as in PostgreSQL (#414):
+  - Partition keys of type `boolean` (`WHERE active`, `IS NOT TRUE`), `double precision` and `character(n)`, and text keys with a `COLLATE`.
+  - Immutable built-in functions and operators of constants and parameters: `k = lower($1)`, `k = 7 / 2`, `day = date '2024-12-31' + 1`. A user's function still locks every partition.
+  - A key expression written with a cast that does nothing: `lower(name::text)`.
+  - An error in such a constant (`1 / 0`) is raised even when no row is read.
+- `character(n)` partition keys ignore trailing spaces. With `PARTITION BY LIST (k)` and a partition `FOR VALUES IN ('a')`, a `character(3)` `'a'` failed with `23514` or went to the default partition.
+- An `UPDATE` or `DELETE` on a partitioned table no longer misses rows when a `character` parameter with trailing spaces is cast or compared with a constant (`WHERE k = $1::text`, `$1 = 'a'`): the partition of those rows was left out.
 - Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
   - At READ COMMITTED, one that waited for a lock or a row runs again by itself and sees what was committed meanwhile. The calling statement no longer fails with `40001` because it, or the function, had already written something.
   - An exception block that fails gives up the locks its statements took.
