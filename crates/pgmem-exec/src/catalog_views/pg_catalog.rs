@@ -1131,7 +1131,7 @@ fn user_type_rows(s: &Spec, ctx: &EvalCtx, catalog: &pgmem_catalog::Catalog, t: 
                 ("typndims", Value::Int4(*ndims)),
                 ("typcollation", oid(collation)),
                 // `pg_get_expr(typdefaultbin, 0)` deparses under the reading search_path
-                // (pgmem's node trees are their deparsed text, as `pg_attrdef.adbin` is);
+                // (pgmem's node trees are their deparsed text);
                 // `typdefault` is the text stored when the default was set.
                 ("typdefaultbin", default_text.map_or(Value::Null, Value::Text)),
                 ("typdefault", typdefault.clone().map_or(Value::Null, Value::Text)),
@@ -1398,18 +1398,13 @@ fn pg_attrdef(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let mut rows = Vec::new();
     for t in m.tables() {
         for (i, c) in t.live_columns() {
-            let text = if c.generated.is_some() {
-                crate::deparse::deparse_generated(m.catalog, t, c)
-            } else {
-                crate::deparse::deparse_default(m.catalog, t, c)
-            };
-            let Some(text) = text.ok().flatten() else { continue };
+            let Some(text) = crate::deparse::deparse_column_expr(m.catalog, t, c).ok().flatten() else { continue };
             rows.push(s.row(vec![
                 ("oid", oid(attrdef_oid(t.oid, i + 1))),
                 ("adrelid", oid(t.oid)),
                 ("adnum", int2(i + 1)),
-                // pgmem keeps the deparsed text here; pg_get_expr returns it.
-                ("adbin", txt(text)),
+                // pgmem keeps the deparsed text here, with the column's number; pg_get_expr returns it.
+                ("adbin", txt(crate::deparse::column_expr_tree(i + 1, &text))),
             ]));
         }
     }
@@ -2102,6 +2097,15 @@ pub fn builtin_cast_oid(source: u32, target: u32) -> Option<u32> {
         let s = f.next()?.parse::<u32>().ok()?;
         let t = f.next()?.parse::<u32>().ok()?;
         (s == source && t == target).then_some(oid)
+    })
+}
+
+/// `castmethod` of the builtin cast from type OID `source` to `target`.
+pub fn builtin_cast_method(source: u32, target: u32) -> Option<char> {
+    PG_CAST_DATA.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let [_, s, t, _, _, method] = f[..] else { return None };
+        (s.parse() == Ok(source) && t.parse() == Ok(target)).then(|| method.chars().next())?
     })
 }
 
