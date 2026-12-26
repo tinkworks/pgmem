@@ -44,6 +44,47 @@ pub(crate) struct Inheritance {
     no_inherit: BTreeSet<Oid>,
 }
 
+impl Inheritance {
+    /// The children whose parents differ from `base`'s, with their parents.
+    pub(crate) fn changed_parents<'a>(&'a self, base: &'a Inheritance) -> impl Iterator<Item = (&'a Oid, &'a Vec<Oid>)> {
+        self.parents.iter().filter(|(child, parents)| base.parents.get(child) != Some(parents))
+    }
+
+    /// Replays `ours`' changes since `base` onto this state, entry by entry. False if both changed
+    /// one entry differently.
+    pub(crate) fn merge(&mut self, base: &Inheritance, ours: &Inheritance) -> bool {
+        fn map<K: Ord + Clone, V: PartialEq + Clone>(base: &BTreeMap<K, V>, ours: &BTreeMap<K, V>, out: &mut BTreeMap<K, V>) -> bool {
+            for k in base.keys().chain(ours.keys()) {
+                let (b, o, c) = (base.get(k), ours.get(k), out.get(k));
+                if o == b || o == c {
+                    continue;
+                }
+                if c != b {
+                    return false;
+                }
+                match o {
+                    Some(o) => out.insert(k.clone(), o.clone()),
+                    None => out.remove(k),
+                };
+            }
+            true
+        }
+        fn set(base: &BTreeSet<Oid>, ours: &BTreeSet<Oid>, out: &mut BTreeSet<Oid>) {
+            out.extend(ours.difference(base));
+            base.difference(ours).for_each(|gone| {
+                out.remove(gone);
+            });
+        }
+        let Inheritance { parents, had_children, columns, not_nulls, constraints, no_inherit } = self;
+        set(&base.had_children, &ours.had_children, had_children);
+        set(&base.no_inherit, &ours.no_inherit, no_inherit);
+        map(&base.parents, &ours.parents, parents)
+            && map(&base.columns, &ours.columns, columns)
+            && map(&base.not_nulls, &ours.not_nulls, not_nulls)
+            && map(&base.constraints, &ours.constraints, constraints)
+    }
+}
+
 /// Whether the partition's `c` can stand for the parent's foreign key `p`: the same columns (by
 /// name), referenced table and columns, actions and deferrability.
 fn same_foreign_key(parent: &TableDef, p: &Constraint, child: &TableDef, c: &Constraint) -> bool {

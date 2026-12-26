@@ -153,6 +153,11 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
     let mut l = Locks { catalog, out: Vec::new() };
     match stmt {
         Statement::AlterTable(at) => l.alter_table(at),
+        Statement::CreateTable(ct) => l.create_table(ct),
+        Statement::CreateStatistics(cs) => cs.tables.iter().for_each(|t| l.on(t, SHARE_UPDATE_EXCLUSIVE)),
+        Statement::CreatePolicy(cp) => l.on(&cp.table, ACCESS_EXCLUSIVE),
+        Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
+        Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::CreateIndex(ci) => l.on(&ci.table, if ci.concurrently { SHARE_UPDATE_EXCLUSIVE } else { SHARE }),
         Statement::CreateTrigger(ct) => l.on(&ct.table, SHARE_ROW_EXCLUSIVE),
         Statement::DropTrigger { table, .. } => {
@@ -247,6 +252,26 @@ impl Locks<'_> {
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
+        }
+    }
+
+    /// The tables a new one refers to: foreign keys, parents and `LIKE`.
+    fn create_table(&mut self, ct: &ir::CreateTable) {
+        let columns = ct.columns.iter().flat_map(|c| &c.constraints).filter_map(|c| match &c.kind {
+            ir::ColumnConstraintKind::References(r) => Some(&r.table),
+            _ => None,
+        });
+        for t in columns.chain(ct.constraints.iter().filter_map(foreign_table)) {
+            self.on(t, SHARE_ROW_EXCLUSIVE);
+        }
+        for t in &ct.options.inherits {
+            self.on(t, SHARE_UPDATE_EXCLUSIVE);
+        }
+        if let Some((parent, _)) = &ct.options.partition_of {
+            self.on(parent, SHARE_UPDATE_EXCLUSIVE);
+        }
+        for l in &ct.options.likes {
+            self.on(&l.table, ACCESS_SHARE);
         }
     }
 

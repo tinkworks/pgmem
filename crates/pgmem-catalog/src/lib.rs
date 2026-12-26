@@ -9,7 +9,7 @@ use pgmem_ir::Expr;
 pub use pgmem_ir::GeneratedKind;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,6 +20,7 @@ mod event_triggers;
 mod extmembers;
 mod inherit;
 mod merge;
+mod names;
 mod partitions;
 mod policies;
 mod roles;
@@ -30,6 +31,7 @@ pub use collations::CollationDef;
 pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
+pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
 pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
@@ -926,6 +928,9 @@ pub struct Catalog {
     constraint_parents: BTreeMap<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
     array_names: BTreeMap<Oid, String>,
+    /// Relation names other open transactions are creating, which a generated name avoids
+    /// ([`Catalog::set_names_in_flight`]). Never part of a committed catalog.
+    names_in_flight: Arc<BTreeSet<QualName>>,
     /// The next OID to hand out, shared by every copy of the catalog (transactions' working
     /// copies included) so two open transactions never give different objects the same OID.
     /// A rollback does not give its OIDs back, as in Postgres.
@@ -994,6 +999,7 @@ impl Catalog {
             index_parents: BTreeMap::new(),
             constraint_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
+            names_in_flight: Arc::default(),
             next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
         };
         // initdb lets everyone use the public schema.
@@ -1840,7 +1846,18 @@ impl Catalog {
     /// joins the label, so long names are truncated further to fit it). `taken` holds names
     /// already claimed by the statement being analyzed.
     pub fn choose_relation_name(&self, schema: &str, name1: &str, columns: &[&str], label: &str, taken: &[String]) -> String {
-        choose_object_name(name1, columns, label, |n| self.relation(schema, n).is_none() && !taken.iter().any(|t| t == n))
+        choose_object_name(name1, columns, label, |n| {
+            self.relation(schema, n).is_none()
+                && !taken.iter().any(|t| t == n)
+                && (self.names_in_flight.is_empty() || !self.names_in_flight.contains(&QualName::new(schema, n)))
+        })
+    }
+
+    /// Makes [`Catalog::choose_relation_name`] on this copy avoid `names`: Postgres'
+    /// `ChooseRelationName` looks for a name with a dirty snapshot, which shows what other
+    /// transactions have not committed yet.
+    pub fn set_names_in_flight(&mut self, names: BTreeSet<QualName>) {
+        self.names_in_flight = Arc::new(names);
     }
 }
 

@@ -43,6 +43,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - Errors of the rows `COPY FROM` inserts carry PostgreSQL's CONTEXT (#392): `COPY t, line N: "<line>"` for NOT NULL, CHECK, default, generated column, BEFORE ROW trigger and partition routing errors, `COPY t, line N` for unique and exclusion constraints (with the line's text when PostgreSQL inserts row by row: BEFORE ROW triggers, volatile defaults or `WHERE`) and for binary input, `COPY t, line N, column c: "value"` for domain constraints and type modifiers. Foreign keys, AFTER triggers and deferrable constraints have none, as in PostgreSQL.
+- Concurrent DDL commits where PostgreSQL commits it (#404). A READ COMMITTED transaction that ran DDL now sees what other sessions committed since, in every statement, and its COMMIT no longer fails with `40001` because others changed, dropped, granted or attached anything unrelated: rows written to one table while another gets an index or constraint, two `CREATE INDEX` on one table, drops, role members, default privileges, objects that only share a name.
+  - Two open transactions that create a type, function, index, schema, role, extension or implicit sequence of one name: the second waits, then fails with `23505` as in PostgreSQL. It failed at COMMIT with `40001`.
+  - Two that change one function, or the grants on one object: the second waits, then fails with `XX000` (`tuple concurrently updated`).
+  - `DROP TABLE IF EXISTS`, `REVOKE ... ON ALL TABLES`, `DROP OWNED` and `REASSIGN OWNED` no longer miss objects committed after the transaction's first DDL.
+  - `CREATE TABLE` with a foreign key, `INHERITS`, `PARTITION OF` or `LIKE`, `CREATE STATISTICS` and the policy statements take PostgreSQL's locks on the tables they name.
+  - Still `40001`: REPEATABLE READ and SERIALIZABLE transactions with DDL when others did more than add unrelated tables and sequences, and an object that uses something dropped, renamed or redefined meanwhile.
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - Subqueries, grouping and aggregates follow PostgreSQL more closely (#296):
