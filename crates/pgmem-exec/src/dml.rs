@@ -6,6 +6,7 @@
 
 use crate::bind::dml::{RowRules, UniqueCheck};
 use crate::bind::{Binder, DeletePlan, InsertPlan, InsertRows, SYSTEM_COLUMNS, UpdatePlan};
+use crate::copy_rows::{Progress, Stage};
 use crate::eval::{EvalCtx, StatementState, eval, eval_pred};
 use crate::plan::Row;
 use crate::run::run;
@@ -793,12 +794,17 @@ fn source_row(plan: &InsertPlan, table: &TableDef, src: Vec<Option<Value>>, ctx:
     Ok(row)
 }
 
-fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx) -> SqlResult<Vec<Vec<Option<Value>>>> {
+fn insert_sources(plan: &InsertPlan, ctx: &EvalCtx, at: &Progress) -> SqlResult<Vec<Vec<Option<Value>>>> {
+    let value = |row: usize, pos: usize, e: &Option<crate::plan::Expr>| {
+        at.set(Stage::Value { row, slot: plan.columns[pos] });
+        e.as_ref().map(|e| eval(e, &[], ctx)).transpose()
+    };
     Ok(match &plan.rows {
         InsertRows::DefaultValues => vec![vec![]],
         InsertRows::Values(rows) => rows
             .iter()
-            .map(|r| r.iter().map(|e| e.as_ref().map(|e| eval(e, &[], ctx)).transpose()).collect::<SqlResult<Vec<_>>>())
+            .enumerate()
+            .map(|(n, r)| r.iter().enumerate().map(|(pos, e)| value(n, pos, e)).collect::<SqlResult<Vec<_>>>())
             .collect::<SqlResult<Vec<_>>>()?,
         InsertRows::Query(rel) => run(rel, ctx)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
     })
@@ -812,11 +818,13 @@ pub(crate) fn insert_preview(
     params: &[Value],
     env: &SessionEnv,
     state: &StatementState,
+    at: &Progress,
 ) -> SqlResult<Vec<Row>> {
     let ctx = EvalCtx::new(txn, params, env, state);
     let table = Arc::clone(&plan.rules.table);
     let mut rows = Vec::new();
-    for src in insert_sources(plan, &ctx)? {
+    for (n, src) in insert_sources(plan, &ctx, at)?.into_iter().enumerate() {
+        at.set(Stage::Row(n));
         // CHECKs are evaluated against the partition the row routes to, which names itself.
         rows.push(source_row(plan, &table, src, &ctx)?);
     }
@@ -824,6 +832,25 @@ pub(crate) fn insert_preview(
 }
 
 pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &SessionEnv, state: &StatementState) -> SqlResult<DmlResult> {
+    let copy = state.copy_rows.take();
+    let at = Progress::default();
+    insert(plan, txn, params, env, state, &at).map_err(|e| match &copy {
+        Some(copy) => {
+            let table = &plan.rules.table;
+            copy.locate(e, at.get(), table, triggers::has_before_insert_row(txn.catalog(), table.oid))
+        }
+        None => e,
+    })
+}
+
+fn insert(
+    plan: &InsertPlan,
+    txn: &mut Txn,
+    params: &[Value],
+    env: &SessionEnv,
+    state: &StatementState,
+    at: &Progress,
+) -> SqlResult<DmlResult> {
     let table = Arc::clone(&plan.rules.table);
     let width = table.columns.len();
     let routed = state.routed_leaf.get();
@@ -849,12 +876,13 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        let sources = insert_sources(plan, &ctx)?;
+        let sources = insert_sources(plan, &ctx, at)?;
         let mut inserter = Inserter::new(&plan.rules, plan.on_conflict.is_some());
         // The new versions of the rows ON CONFLICT DO UPDATE updated.
         let mut updated: BTreeMap<RowId, Row> = BTreeMap::new();
         let mut pending: Vec<Row> = Vec::new();
-        for src in sources {
+        for (n, src) in sources.into_iter().enumerate() {
+            at.set(Stage::Row(n));
             let mut row = source_row(plan, &table, src, &ctx)?;
             if !trig.before_row.is_empty() {
                 let mut exec = Exec::Read(&ctx);
@@ -989,10 +1017,12 @@ pub fn exec_insert(plan: &InsertPlan, txn: &mut Txn, params: &[Value], env: &Ses
                 let r = target_returning_row(&table, plan.returning_root.as_ref(), &current, None, new);
                 returning_rows.push(plan.returning.iter().map(|e| eval(e, &r, &ctx)).collect::<SqlResult<Vec<_>>>()?);
             }
+            at.set(Stage::Index(n));
             inserter.add(None, &row, &ctx)?;
             pending.push(row.clone());
             effects.push(Effect::Insert(row));
         }
+        at.set(Stage::Statement);
         let new_rows: Vec<&Row> = effects
             .iter()
             .map(|e| match e {

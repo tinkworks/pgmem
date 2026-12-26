@@ -13,6 +13,7 @@ mod cluster;
 mod collation;
 mod column_drop;
 pub mod copy;
+mod copy_rows;
 pub mod ddl;
 mod ddl_attrs;
 mod ddl_sequences;
