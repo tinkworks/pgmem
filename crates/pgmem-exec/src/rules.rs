@@ -5,6 +5,7 @@
 
 use crate::bind::dml::physical_scope;
 use crate::bind::{self, Binder, Clause, Ctx, Level, Scope};
+use crate::eval::StatementState;
 use crate::plan::OutCol;
 use crate::policy_refs::{self, RuleBody, RuleRow};
 use crate::session::{Notice, QueryResult, SessionEnv};
@@ -517,10 +518,26 @@ pub(crate) fn ignoring<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Binds an INSERT, UPDATE or DELETE for its errors.
+fn analyze(stmt: &ir::Statement, b: &Binder, ctx: &Ctx) -> SqlResult<()> {
+    match stmt {
+        ir::Statement::Insert(i) => bind::bind_insert(b, i, ctx).map(drop),
+        ir::Statement::Update(u) => bind::bind_update(b, u, ctx).map(drop),
+        ir::Statement::Delete(d) => bind::bind_delete(b, d, ctx).map(drop),
+        _ => Ok(()),
+    }
+}
+
 /// What the rules on the target of an INSERT, UPDATE, DELETE or MERGE do to it (`RewriteQuery`). None
 /// when no rule fires, or only ones that add nothing. A statement whose rules replace it by nothing
 /// is analyzed, but does not run. Any other rule would have to rewrite the statement: refused.
-pub(crate) fn apply(stmt: &ir::Statement, binder: &Binder, ctx: &Ctx, env: &SessionEnv) -> SqlResult<Option<QueryResult>> {
+pub(crate) fn apply(
+    stmt: &ir::Statement,
+    binder: &Binder,
+    ctx: &Ctx,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Option<QueryResult>> {
     let (target, event) = match stmt {
         ir::Statement::Insert(i) => (&i.table, RuleEvent::Insert),
         ir::Statement::Update(u) => (&u.table, RuleEvent::Update),
@@ -533,16 +550,20 @@ pub(crate) fn apply(stmt: &ir::Statement, binder: &Binder, ctx: &Ctx, env: &Sess
         return Ok(None);
     }
     let Some(rel) = cat.find_relation(target)? else { return Ok(None) };
+    // Its part of a statement on the partitioned table: only the rules of the relation named apply.
+    if state.routed_leaf.get() == Some(rel.oid()) {
+        return Ok(None);
+    }
     let rel = if matches!(stmt, ir::Statement::Merge(_)) { rel } else { written_relation(cat, rel, event) };
     let replica = env.setting("session_replication_role").is_some_and(|r| r.eq_ignore_ascii_case("replica"));
     let mut enabled = cat.table_rules(rel.oid());
+    // An ON UPDATE rule, enabled or not, is reason enough to refuse ON CONFLICT (`matchLocks`).
+    let updates = enabled.iter().any(|r| r.event == RuleEvent::Update);
     enabled.retain(|r| r.enabled == 'A' || r.enabled == if replica { 'R' } else { 'O' });
     if matches!(stmt, ir::Statement::Merge(_)) && !enabled.is_empty() {
         return Err(SqlError::feature_not_supported(format!("cannot execute MERGE on relation \"{}\"", rel.name()))
             .with_detail("MERGE is not supported for relations with rules."));
     }
-    // One that UPDATE fires is reason enough to refuse ON CONFLICT.
-    let updates = enabled.iter().any(|r| r.event == RuleEvent::Update);
     enabled.retain(|r| r.event == event);
     let name = event_name(event);
     let acts = |r: &Arc<RuleDef>| !r.actions.is_empty();
@@ -572,14 +593,17 @@ pub(crate) fn apply(stmt: &ir::Statement, binder: &Binder, ctx: &Ctx, env: &Sess
         return Err(SqlError::feature_not_supported(format!("cannot perform {name} RETURNING on relation \"{}\"", rel.name()))
             .with_hint(format!("You need an unconditional ON {name} DO INSTEAD rule with a RETURNING clause.")));
     }
-    // A view a rule makes writable need not be updatable on its own.
-    if !matches!(rel, Relation::View(_)) {
-        match stmt {
-            ir::Statement::Insert(i) => bind::bind_insert(binder, i, ctx).map(drop)?,
-            ir::Statement::Update(u) => bind::bind_update(binder, u, ctx).map(drop)?,
-            ir::Statement::Delete(d) => bind::bind_delete(binder, d, ctx).map(drop)?,
-            _ => {}
-        }
+    if let Relation::View(v) = &rel {
+        // A view a rule makes writable need not be updatable on its own: analyzed as a table.
+        let mut catalog = cat.clone();
+        catalog.drop_view(&pgmem_catalog::QualName::new(&v.schema, &v.name));
+        let table = bind::merge_view::view_table(v);
+        catalog.replace_table(&table.qualified(), table);
+        let b = Binder::new(&catalog, &[]);
+        *b.params.borrow_mut() = binder.params.borrow().clone();
+        analyze(stmt, &b, ctx)?;
+    } else {
+        analyze(stmt, binder, ctx)?;
     }
     Ok(Some(tag(match event {
         RuleEvent::Insert => "INSERT 0 0",

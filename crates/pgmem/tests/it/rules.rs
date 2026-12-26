@@ -103,6 +103,33 @@ fn copy_fires_no_rules() {
     assert_eq!(texts(&mut c, "SELECT a FROM n ORDER BY a"), [[Some("5".to_owned())], [Some("6".to_owned())]]);
 }
 
+/// COPY fires neither the rules of the partitioned table it names nor those of the partitions the
+/// rows go to, and a rule with an action on a partition does not stop a statement on its parent.
+#[test]
+fn rules_of_partitions_do_not_apply_to_their_parent() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE p (a int) PARTITION BY LIST (a);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2, 3);
+         CREATE TABLE log (a int);
+         CREATE RULE r1 AS ON INSERT TO p1 DO INSTEAD NOTHING;
+         CREATE RULE r2 AS ON INSERT TO p2 DO ALSO INSERT INTO log VALUES (new.a);
+         CREATE RULE r3 AS ON UPDATE TO p2 DO ALSO INSERT INTO log VALUES (new.a);
+         CREATE RULE r4 AS ON DELETE TO p2 DO ALSO INSERT INTO log VALUES (old.a)",
+    )
+    .expect("setup");
+    let mut w = c.copy_in("COPY p FROM STDIN").expect("copy");
+    w.write_all(b"1\n1\n2\n").expect("rows");
+    assert_eq!(w.finish().expect("finish"), 3);
+    assert_eq!(c.execute("INSERT INTO p VALUES (1), (2)", &[]).expect("insert"), 2);
+    // Two rows move from p1 to p2.
+    assert_eq!(c.execute("UPDATE p SET a = 3 WHERE a = 1 AND ctid <> '(0,1)'", &[]).expect("update"), 2);
+    assert_eq!(c.execute("DELETE FROM p WHERE a = 2", &[]).expect("delete"), 2);
+    let rows: Vec<Option<String>> = texts(&mut c, "SELECT a FROM p ORDER BY a").into_iter().flatten().collect();
+    assert_eq!(rows, ["1", "3", "3"].map(|v| Some(v.to_owned())));
+    assert_eq!(text_value(&mut c, "SELECT count(*) FROM log").as_deref(), Some("0"));
+}
+
 /// pgmem does not rewrite statements: silently leaving a rule out would be worse than an error.
 #[test]
 fn statements_a_rule_would_rewrite_are_refused() {

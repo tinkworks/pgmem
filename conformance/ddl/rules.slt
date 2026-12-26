@@ -869,6 +869,160 @@ a:int4
 3
 5
 
+statement error 42703 column "nosuch" of relation "nv" does not exist
+INSERT INTO nv (nosuch) VALUES (1)
+
+statement error 22P02 invalid input syntax for type bigint: "x"
+INSERT INTO nv VALUES ('x')
+
+statement ok
+INSERT INTO nv SELECT a FROM n
+
+statement ok
+CREATE RULE nvu AS ON UPDATE TO nv DO INSTEAD NOTHING
+
+statement error 42703 column "nosuch" of relation "nv" does not exist
+UPDATE nv SET nosuch = 1
+
+statement ok
+UPDATE nv SET c = 1 WHERE c > 0
+
+statement ok
+CREATE TABLE oc (a int PRIMARY KEY)
+
+statement ok
+CREATE RULE ocu AS ON UPDATE TO oc DO NOTHING
+
+statement ok
+ALTER TABLE oc DISABLE RULE ocu
+
+statement error 0A000 INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+INSERT INTO oc VALUES (1) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO oc VALUES (1)
+
+# Only the rules of the relation a statement names apply, not those of its partitions or children
+
+statement ok
+CREATE TABLE p (a int, b int) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2, 3) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE p2a PARTITION OF p2 FOR VALUES IN (2, 3)
+
+statement ok
+CREATE RULE p1_insert AS ON INSERT TO p1 DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE p1_update AS ON UPDATE TO p1 DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE p1_delete AS ON DELETE TO p1 DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE p2a_insert AS ON INSERT TO p2a DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE p2a_update AS ON UPDATE TO p2a DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE p2a_delete AS ON DELETE TO p2a DO INSTEAD NOTHING
+
+statement ok
+INSERT INTO p VALUES (1, 1), (1, 2), (2, 3)
+
+query
+SELECT tableoid::regclass, * FROM p ORDER BY b
+----
+tableoid:regclass | a:int4 | b:int4
+p1 | 1 | 1
+p1 | 1 | 2
+p2a | 2 | 3
+
+statement ok
+UPDATE p SET b = b + 10
+
+query
+UPDATE p SET a = 3 WHERE b = 11 RETURNING a, b
+----
+a:int4 | b:int4
+3 | 11
+
+statement ok
+DELETE FROM p WHERE b = 12
+
+query
+SELECT tableoid::regclass, * FROM p ORDER BY b
+----
+tableoid:regclass | a:int4 | b:int4
+p2a | 3 | 11
+p2a | 2 | 13
+
+statement ok
+INSERT INTO p1 VALUES (1, 9)
+
+statement ok
+UPDATE p2a SET b = 0
+
+statement ok
+DELETE FROM p2a
+
+statement ok
+CREATE RULE p2_insert AS ON INSERT TO p2 DO INSTEAD NOTHING
+
+statement ok
+INSERT INTO p2 VALUES (2, 9)
+
+statement ok
+INSERT INTO p VALUES (2, 20)
+
+statement ok
+CREATE RULE p_insert AS ON INSERT TO p DO INSTEAD NOTHING
+
+statement ok
+INSERT INTO p VALUES (1, 30)
+
+query
+SELECT tableoid::regclass, * FROM p ORDER BY b
+----
+tableoid:regclass | a:int4 | b:int4
+p2a | 3 | 11
+p2a | 2 | 13
+p2a | 2 | 20
+
+statement ok
+CREATE TABLE par (a int)
+
+statement ok
+CREATE TABLE chi () INHERITS (par)
+
+statement ok
+INSERT INTO chi VALUES (1), (2)
+
+statement ok
+CREATE RULE chu AS ON UPDATE TO chi DO INSTEAD NOTHING
+
+statement ok
+CREATE RULE chd AS ON DELETE TO chi DO INSTEAD NOTHING
+
+statement ok
+UPDATE par SET a = a + 1
+
+statement ok
+DELETE FROM par WHERE a = 2
+
+query
+SELECT * FROM par
+----
+a:int4
+3
+
 # Renames
 
 statement ok
