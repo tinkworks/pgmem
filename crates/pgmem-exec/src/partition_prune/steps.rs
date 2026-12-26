@@ -577,7 +577,7 @@ impl Fold<'_> {
     }
 
     /// An expression of constants and bound parameters as a value, as the planner folds it:
-    /// literals, casts to integer, text and date types and their arrays, `ARRAY[...]`, unary
+    /// literals, casts to integer, text, date and uuid types and their arrays, `ARRAY[...]`, unary
     /// minus, `+`, `-` and `*` on integers (typed as PostgreSQL types them, with its overflow
     /// errors). NULL propagates (the operators are strict). None for anything else.
     pub(super) fn scalar(&self, e: &Expr) -> SqlResult<Option<Value>> {
@@ -603,7 +603,7 @@ impl Fold<'_> {
                     Type::Array(t) => &**t,
                     t => t,
                 };
-                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date) {
+                if !matches!(base, Type::Int2 | Type::Int4 | Type::Int8 | Type::Text | Type::Varchar | Type::Date | Type::Uuid) {
                     return Ok(None);
                 }
                 if v.is_null() { Some(Value::Null) } else { Some(crate::cast::cast_value(v, &target, typmod)?) }

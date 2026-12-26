@@ -180,9 +180,31 @@ fn reach(catalog: &Catalog, table: &TableDef, a: &AlterTableAction) -> Reach {
         A::ValidateConstraint { name } if is_validated(table, name) => Reach::Table,
         A::ValidateConstraint { name } if crate::inherit::renames_children(catalog, table, name) => Reach::Children,
         A::ValidateConstraint { .. } => Reach::Partitions,
+        A::EnableTrigger { name, internal, .. } if toggles_row_trigger(catalog, table, name.as_deref(), *internal) => Reach::Partitions,
         A::AlterConstraint { .. } | A::AddIdentity { .. } | A::SetIdentity { .. } | A::DropIdentity { .. } => Reach::Partitions,
         _ => Reach::Table,
     }
+}
+
+/// Whether `{ENABLE | DISABLE} TRIGGER {name | ALL | USER}` changes a row trigger, whose clones on
+/// the partitions follow (`EnableDisableTrigger`). `ALL` (`internal`) includes those of foreign keys,
+/// on both tables, and of deferrable unique and exclusion constraints.
+fn toggles_row_trigger(catalog: &Catalog, table: &TableDef, name: Option<&str>, internal: bool) -> bool {
+    use pgmem_catalog::ConstraintKind as K;
+    catalog.table_triggers(table.oid).iter().any(|t| t.for_each_row && name.is_none_or(|n| n == t.name))
+        || internal
+            && (table.constraints.iter().any(|c| match c.kind {
+                K::ForeignKey { .. } => true,
+                K::Check { .. } => false,
+                _ => c.deferrable,
+            }) || is_referenced(catalog, table))
+}
+
+/// Whether a foreign key refers to `table`.
+fn is_referenced(catalog: &Catalog, table: &TableDef) -> bool {
+    let name = table.qualified();
+    let refers = |c: &pgmem_catalog::Constraint| matches!(&c.kind, pgmem_catalog::ConstraintKind::ForeignKey { ref_table, .. } if *ref_table == name);
+    catalog.tables().any(|t| t.constraints.iter().any(refers))
 }
 
 /// Whether the constraint `name` of `table` holds for every row already.
@@ -227,12 +249,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::AlterPolicy(ap) => l.on(&ap.table, ACCESS_EXCLUSIVE),
         Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::CreateIndex(ci) => l.create_index(ci),
-        Statement::CreateTrigger(ct) => l.on(&ct.table, SHARE_ROW_EXCLUSIVE),
-        Statement::DropTrigger { table, .. } => {
-            l.on(table, ACCESS_EXCLUSIVE);
-            l.on(table, ACCESS_SHARE);
-        }
-        Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
+        // A row trigger is cloned to the partitions (`CreateTriggerFiringOn`).
+        Statement::CreateTrigger(ct) => l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row),
+        Statement::DropTrigger { name, table, .. } => l.drop_trigger(name, table),
+        // `renametrig` locks every partition, also for a statement trigger, which has no clones.
+        Statement::RenameTrigger { table, .. } => l.trigger(table, ACCESS_EXCLUSIVE, true),
+        Statement::RenameRule { table, .. } | Statement::DropRule { table, .. } => {
             l.on(table, ACCESS_EXCLUSIVE);
         }
         Statement::CreateRule(cr) => l.create_rule(cr),
@@ -299,6 +321,23 @@ impl Locks<'_> {
         if let Some(oid) = relation_oid(self.catalog, name) {
             self.out.push((oid, mode));
         }
+    }
+
+    /// The table of a trigger, with its partitions when they have clones of the trigger.
+    fn trigger(&mut self, table: &ir::ObjectName, mode: TableLockMode, cloned: bool) {
+        self.on(table, mode);
+        if let (true, Some(t)) = (cloned, table_of(self.catalog, table)) {
+            self.partitions(t.oid, mode);
+        }
+    }
+
+    /// The table is opened to look for the trigger; only one that exists takes the stronger lock.
+    fn drop_trigger(&mut self, name: &str, table: &ir::ObjectName) {
+        let triggers = relation_oid(self.catalog, table).map(|t| self.catalog.table_triggers(t)).unwrap_or_default();
+        if let Some(t) = triggers.iter().find(|t| t.name == name) {
+            self.trigger(table, ACCESS_EXCLUSIVE, t.for_each_row);
+        }
+        self.on(table, ACCESS_SHARE);
     }
 
     /// The strongest subcommand's level on the table, plus the other tables subcommands lock.

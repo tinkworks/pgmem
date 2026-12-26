@@ -2040,9 +2040,10 @@ pub enum AlterTableAction {
     ForceRowSecurity(bool),
     /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {name | ALL | USER}` (None: all);
     /// `mode` is the `pg_trigger.tgenabled` letter: 'O' origin, 'D' disabled, 'R' replica,
-    /// 'A' always.
+    /// 'A' always. `internal`: `ALL`, which includes the triggers constraints have.
     EnableTrigger {
         name: Option<String>,
+        internal: bool,
         mode: char,
     },
     /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} RULE name`; `mode` as in `EnableTrigger`

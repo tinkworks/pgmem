@@ -1221,6 +1221,111 @@ fn ddl_on_a_parent_leaves_the_children_it_does_not_change() {
     }
 }
 
+/// A row trigger on a partitioned table has a clone on every partition, whose table the DDL locks at
+/// the level of the partitioned one.
+#[test]
+fn trigger_ddl_locks_the_partitions_with_clones() {
+    let setup = "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+        CREATE TABLE q (k int, v int) PARTITION BY LIST (k); CREATE TABLE q1 PARTITION OF q DEFAULT PARTITION BY LIST (v); \
+        CREATE TABLE q2 PARTITION OF q1 DEFAULT; CREATE TRIGGER r AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f(); \
+        CREATE TRIGGER s AFTER INSERT ON q FOR EACH STATEMENT EXECUTE FUNCTION f(); \
+        CREATE TABLE st (k int) PARTITION BY LIST (k); CREATE TABLE st1 PARTITION OF st DEFAULT; \
+        CREATE TRIGGER s AFTER INSERT ON st FOR EACH STATEMENT EXECUTE FUNCTION f(); \
+        CREATE TABLE pk (k int PRIMARY KEY) PARTITION BY LIST (k); CREATE TABLE pk1 PARTITION OF pk DEFAULT; \
+        CREATE TABLE fk (k int REFERENCES pk) PARTITION BY LIST (k); CREATE TABLE fk1 PARTITION OF fk DEFAULT; \
+        CREATE TABLE du (k int UNIQUE DEFERRABLE) PARTITION BY LIST (k); CREATE TABLE du1 PARTITION OF du DEFAULT; \
+        CREATE TABLE p (k int); CREATE TABLE c () INHERITS (p); CREATE TRIGGER r AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()";
+    let tables = ["q", "q1", "q2", "st1", "pk1", "fk1", "du1", "p", "c"];
+    let all = |mode: &str| format!("q:{mode} q1:{mode} q2:{mode}");
+    let (sre, ae) = (all("ShareRowExclusive"), all("AccessExclusive"));
+    let (table, below) = ("q:ShareRowExclusive", "q1:ShareRowExclusive q2:ShareRowExclusive");
+    for (ddl, locks) in [
+        ("CREATE TRIGGER n AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f()", sre.as_str()),
+        ("CREATE OR REPLACE TRIGGER r AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION f()", &sre),
+        ("CREATE TRIGGER n AFTER INSERT ON q FOR EACH STATEMENT EXECUTE FUNCTION f()", table),
+        ("CREATE TRIGGER n AFTER INSERT ON q1 FOR EACH ROW EXECUTE FUNCTION f()", below),
+        ("DROP TRIGGER r ON q", &ae),
+        ("DROP TRIGGER IF EXISTS r ON q", &ae),
+        ("DROP TRIGGER s ON q", "q:AccessExclusive"),
+        ("DROP TRIGGER IF EXISTS nope ON q", ""),
+        ("ALTER TRIGGER r ON q RENAME TO r2", &ae),
+        ("ALTER TRIGGER s ON q RENAME TO s2", &ae),
+        ("ALTER TABLE q DISABLE TRIGGER r", &sre),
+        ("ALTER TABLE q ENABLE TRIGGER r", &sre),
+        ("ALTER TABLE q ENABLE ALWAYS TRIGGER r", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER USER", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER ALL", &sre),
+        ("ALTER TABLE q DISABLE TRIGGER s", table),
+        ("ALTER TABLE ONLY q DISABLE TRIGGER r", table),
+        ("ALTER TABLE st DISABLE TRIGGER ALL", ""),
+        // ALL reaches the triggers constraints have, USER does not.
+        ("ALTER TABLE pk DISABLE TRIGGER ALL", "pk1:ShareRowExclusive"),
+        ("ALTER TABLE pk DISABLE TRIGGER USER", ""),
+        ("ALTER TABLE fk ENABLE TRIGGER ALL", "fk1:ShareRowExclusive"),
+        ("ALTER TABLE fk ENABLE TRIGGER USER", ""),
+        ("ALTER TABLE du DISABLE TRIGGER ALL", "du1:ShareRowExclusive"),
+        ("ALTER TABLE du DISABLE TRIGGER USER", ""),
+        // Inheritance children have no clones.
+        ("CREATE TRIGGER n AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()", "p:ShareRowExclusive"),
+        ("ALTER TRIGGER r ON p RENAME TO r2", "p:AccessExclusive"),
+        ("ALTER TABLE p DISABLE TRIGGER ALL", "p:ShareRowExclusive"),
+    ] {
+        assert_eq!(locks_on(&tables, setup, ddl), locks, "{ddl}");
+    }
+}
+
+fn with_triggers(c: &mut Client) {
+    partitioned(c);
+    c.batch_execute(
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+         CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f(); \
+         CREATE TRIGGER s AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
+    )
+    .expect("setup");
+}
+
+/// A writer that names the partition holds at most ACCESS SHARE on the partitioned table (PostgreSQL
+/// reads the partition's constraint from it).
+#[test]
+fn row_trigger_ddl_waits_for_a_writer_of_a_partition() {
+    let writer = "INSERT INTO t1 VALUES (1, 11)";
+    for ddl in [
+        "CREATE TRIGGER n AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        "DROP TRIGGER r ON t",
+        "ALTER TRIGGER s ON t RENAME TO s2",
+        "ALTER TABLE t DISABLE TRIGGER r",
+    ] {
+        run_pair_waits(with_triggers, writer, ddl);
+    }
+    run_pair_free(with_triggers, writer, "CREATE TRIGGER n AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f()");
+    run_pair_free(with_triggers, "INSERT INTO t VALUES (1, 11)", "DROP TRIGGER IF EXISTS nope ON t");
+}
+
+fn by_expression(c: &mut Client) {
+    c.batch_execute(
+        "CREATE TABLE e (s text, u uuid, v int) PARTITION BY LIST (lower(s)); \
+         CREATE TABLE ea PARTITION OF e FOR VALUES IN ('a'); \
+         CREATE TABLE eb PARTITION OF e FOR VALUES IN ('b') PARTITION BY LIST (u); \
+         CREATE TABLE eb1 PARTITION OF eb FOR VALUES IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'); \
+         CREATE TABLE eb2 PARTITION OF eb DEFAULT",
+    )
+    .expect("setup");
+}
+
+#[test]
+fn pruning_works_for_expression_and_uuid_keys() {
+    for query in [
+        "SELECT v FROM e WHERE lower(s) = 'a'",
+        "UPDATE e SET v = 1 WHERE lower(s) = 'a'",
+        "SELECT v FROM e WHERE lower(s) = 'b' AND u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+    ] {
+        run_pair_free(by_expression, "TRUNCATE eb2", query);
+    }
+    for query in ["SELECT v FROM e WHERE lower(s) = 'b'", "SELECT v FROM e WHERE upper(s) = 'A'", "SELECT v FROM e WHERE s = 'a'"] {
+        run_pair_waits(by_expression, "TRUNCATE eb2", query);
+    }
+}
+
 /// Tables a statement does not name, whose rows it changes or checks.
 #[test]
 fn ddl_locks_the_other_tables_it_works_on() {

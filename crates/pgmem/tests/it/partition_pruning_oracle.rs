@@ -862,7 +862,8 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// default; plain tables over a domain over int (`d`) and over text (`x`), numeric (`n`) and
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
 /// list tables over numeric (`kn`), date (`kt`) and a domain over int (`km`), and `sp` by list
-/// with a sub-partition by range.
+/// with a sub-partition by range; uuid keys by list (`ku`) and hash (`hu`); expression keys by list
+/// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -922,7 +923,31 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE sp1 PARTITION OF sp FOR VALUES IN (1) PARTITION BY RANGE (k); \
         CREATE TABLE sp11 PARTITION OF sp1 FOR VALUES FROM (MINVALUE) TO (3); CREATE TABLE sp1d PARTITION OF sp1 DEFAULT; \
         CREATE TABLE sp2 PARTITION OF sp FOR VALUES IN (2); CREATE TABLE spd PARTITION OF sp DEFAULT; \
-        INSERT INTO sp SELECT a, k FROM (VALUES (1), (2), (3), (NULL)) x(a), (VALUES (1), (5), (NULL)) y(k)",
+        INSERT INTO sp SELECT a, k FROM (VALUES (1), (2), (3), (NULL)) x(a), (VALUES (1), (5), (NULL)) y(k); \
+        CREATE TABLE ku (k uuid, v int) PARTITION BY LIST (k); \
+        CREATE TABLE ku1 PARTITION OF ku FOR VALUES IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'); \
+        CREATE TABLE ku2 PARTITION OF ku FOR VALUES IN ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'); CREATE TABLE kud PARTITION OF ku DEFAULT; \
+        INSERT INTO ku VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1), ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 2), \
+        ('c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 7), (NULL, 0); \
+        CREATE TABLE hu (k uuid, v int) PARTITION BY HASH (k); \
+        CREATE TABLE hu0 PARTITION OF hu FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+        CREATE TABLE hu1 PARTITION OF hu FOR VALUES WITH (MODULUS 2, REMAINDER 1); INSERT INTO hu SELECT * FROM ku; \
+        CREATE TABLE xl (k text, v int) PARTITION BY LIST (lower(k)); CREATE TABLE xl1 PARTITION OF xl FOR VALUES IN ('a'); \
+        CREATE TABLE xl2 PARTITION OF xl FOR VALUES IN ('b'); CREATE TABLE xld PARTITION OF xl DEFAULT; \
+        INSERT INTO xl VALUES ('A', 1), ('a', 2), ('B', 3), ('z', 7), (NULL, 0); \
+        CREATE TABLE xr (a int, b int, v int) PARTITION BY RANGE ((a + b)); \
+        CREATE TABLE xr1 PARTITION OF xr FOR VALUES FROM (0) TO (10); CREATE TABLE xr2 PARTITION OF xr FOR VALUES FROM (10) TO (20); \
+        CREATE TABLE xrd PARTITION OF xr DEFAULT; INSERT INTO xr VALUES (1, 4, 1), (6, 6, 2), (20, 20, 3), (NULL, 1, 0); \
+        CREATE TABLE xh (k text, v int) PARTITION BY HASH (lower(k)); \
+        CREATE TABLE xh0 PARTITION OF xh FOR VALUES WITH (MODULUS 2, REMAINDER 0); \
+        CREATE TABLE xh1 PARTITION OF xh FOR VALUES WITH (MODULUS 2, REMAINDER 1); INSERT INTO xh SELECT * FROM xl; \
+        CREATE TABLE xm (a int, b int) PARTITION BY RANGE ((a % 4), b); \
+        CREATE TABLE xm1 PARTITION OF xm FOR VALUES FROM (0, 0) TO (2, 0); CREATE TABLE xm2 PARTITION OF xm FOR VALUES FROM (2, 0) TO (4, 0); \
+        INSERT INTO xm VALUES (1, 5), (5, 1), (6, 1), (3, 2); \
+        CREATE TABLE xs (a int, b int) PARTITION BY LIST ((a % 4)); \
+        CREATE TABLE xs1 PARTITION OF xs FOR VALUES IN (1) PARTITION BY RANGE ((a / 4)); \
+        CREATE TABLE xs11 PARTITION OF xs1 FOR VALUES FROM (0) TO (2); CREATE TABLE xs1d PARTITION OF xs1 DEFAULT; \
+        CREATE TABLE xs2 PARTITION OF xs DEFAULT; INSERT INTO xs VALUES (1, 1), (5, 2), (13, 3), (2, 4), (NULL, 5)",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -970,6 +995,24 @@ const SHAPES: Fixture = Fixture {
         ("sp1d", "sp"),
         ("sp2", "sp"),
         ("spd", "sp"),
+        ("ku1", "ku"),
+        ("ku2", "ku"),
+        ("kud", "ku"),
+        ("hu0", "hu"),
+        ("hu1", "hu"),
+        ("xl1", "xl"),
+        ("xl2", "xl"),
+        ("xld", "xl"),
+        ("xr1", "xr"),
+        ("xr2", "xr"),
+        ("xrd", "xr"),
+        ("xh0", "xh"),
+        ("xh1", "xh"),
+        ("xm1", "xm"),
+        ("xm2", "xm"),
+        ("xs11", "xs"),
+        ("xs1d", "xs"),
+        ("xs2", "xs"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),

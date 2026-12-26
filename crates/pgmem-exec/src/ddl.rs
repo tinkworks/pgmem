@@ -362,7 +362,7 @@ pub(crate) fn alter_table_action(
     if crate::rls::alter_row_security(txn, env, &table, action)? {
         return Ok(current.clone());
     }
-    if let ir::AlterTableAction::EnableTrigger { name, mode } = action {
+    if let ir::AlterTableAction::EnableTrigger { name, mode, .. } = action {
         crate::triggers::set_enabled(&table, name.as_deref(), *mode, recurse, txn)?;
         return Ok(current.clone());
     }

@@ -18,17 +18,19 @@
 //! The rule is a superset of what the statement reads: a partition is left out only when no
 //! row of it can satisfy the conditions (`partition_pruning_oracle` checks this on generated
 //! clauses). Everything else reaches every partition: functions other than integer `+`, `-`,
-//! `*` and casts, subqueries, expression keys, and a value that is not an integer for an
-//! integer key, a string for a text key or a date for a date key.
+//! `*` and casts, subqueries, a key expression written another way than in the key, and a value
+//! that is not an integer for an integer key, a string for a text key, a date for a date key or a
+//! uuid for a uuid key.
 
 mod joins;
 mod multi;
 mod steps;
 
 use crate::partition::KeyOrder;
-use pgmem_catalog::{Catalog, TableDef};
+use pgmem_catalog::{Catalog, ColumnDef, PartitionKey, PartitionKeyPart, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
 use pgmem_types::{SqlResult, Type, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Most key value combinations tried (`k1 IN (...) AND k2 IN (...)`); more locks everything.
@@ -102,6 +104,7 @@ fn value_as(ty: &Type, v: Value) -> Option<Value> {
         (Type::Numeric, Value::Numeric(_)) => Some(v),
         (Type::Numeric, _) => integer(&v).map(|n| Value::Numeric(pgmem_types::Numeric::from_i64(n))),
         (Type::Date, Value::Date(_)) => Some(v),
+        (Type::Uuid, Value::Uuid(_)) => Some(v),
         _ => None,
     }
 }
@@ -136,6 +139,7 @@ fn constant_as(ty: &Type, e: &Expr) -> Option<Value> {
             pgmem_types::Numeric::parse(s.trim()).ok().map(Value::Numeric)
         }
         (Type::Date, Expr::Literal(Literal::String(s))) => pgmem_types::datetime::parse_date(s).ok().map(Value::Date),
+        (Type::Uuid, Expr::Literal(Literal::String(s))) => pgmem_types::text::parse_uuid(s).ok().map(Value::Uuid),
         _ => None,
     }
 }
@@ -165,6 +169,63 @@ pub(crate) fn reachable(catalog: &Catalog, table: &TableDef, hint: &PruneHint, p
 /// values (empty when they are not known before it runs), for `steps`.
 type Bound<'a> = (&'a str, &'a Expr, &'a [Value]);
 
+/// The key of one level as columns, and the conditions on them. An expression of the key is a column
+/// of its own here, which stands in the conditions wherever they have that expression as written
+/// (`match_clause_to_partition_key` compares the trees), so the steps prune by it like by any other.
+struct Keys<'a> {
+    cols: Vec<Cow<'a, ColumnDef>>,
+    selection: Cow<'a, Expr>,
+}
+
+impl<'a> Keys<'a> {
+    fn of(catalog: &Catalog, parent: &'a TableDef, key: &PartitionKey, qualifier: &str, selection: &'a Expr) -> SqlResult<Keys<'a>> {
+        let binder = crate::bind::Binder::new(catalog, &[]);
+        let mut keys = Keys { cols: Vec::new(), selection: Cow::Borrowed(selection) };
+        let mut types = None;
+        for (i, part) in key.parts.iter().enumerate() {
+            let e = match part {
+                PartitionKeyPart::Column(slot) => {
+                    keys.cols.push(Cow::Borrowed(&parent.columns[*slot]));
+                    continue;
+                }
+                PartitionKeyPart::Expr(e) => e,
+            };
+            if types.is_none() {
+                types = Some(crate::partition::key_types(&binder, parent, key)?);
+            }
+            let ty = types.as_ref().and_then(|t| t.get(i)).cloned().unwrap_or(Type::Unknown);
+            // No column has this name, nor has the key of another level: a condition of this level
+            // may be tried on those above it (`refutes`).
+            let mut col = ColumnDef::new(format!("\0{}.{i}", parent.oid), ty);
+            let collation = crate::partition::part_collation(&binder, parent, part)?;
+            col.collation = Some(collation).filter(|c| *c != crate::bind::ddl::column_collation_oid(&col.ty, None));
+            let own = |x: &Expr| {
+                let mut x = x.clone();
+                x.walk_mut(&mut |c| {
+                    if let Expr::Column(path) = c
+                        && let [q, name] = path.as_slice()
+                        && q == qualifier
+                    {
+                        *path = vec![name.clone()];
+                    }
+                });
+                x
+            };
+            keys.selection.to_mut().walk_mut(&mut |x| {
+                if std::mem::discriminant(x) == std::mem::discriminant(e) && own(x) == *e {
+                    *x = Expr::Column(vec![qualifier.to_owned(), col.name.clone()]);
+                }
+            });
+            keys.cols.push(Cow::Owned(col));
+        }
+        Ok(keys)
+    }
+
+    fn columns(&self) -> Vec<&ColumnDef> {
+        self.cols.iter().map(|c| &**c).collect()
+    }
+}
+
 /// The partitions of one level `parent` that rows satisfying `selection` can be in (None: it
 /// is not pruned).
 fn level_reached(
@@ -177,14 +238,8 @@ fn level_reached(
     let Some(key) = catalog.partition_key(parent.oid) else { return Ok(None) };
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
-    let mut cols = Vec::new();
-    for part in &key.parts {
-        match part {
-            pgmem_catalog::PartitionKeyPart::Column(slot) if let Some(col) = parent.columns.get(*slot) => cols.push(col),
-            // An expression key is not pruned.
-            _ => return Ok(None),
-        }
-    }
+    let keys = Keys::of(catalog, parent, key, qualifier, selection)?;
+    let (cols, selection) = (keys.columns(), &*keys.selection);
     let fold = steps::Fold { catalog, params };
     let order = KeyOrder::of(&crate::bind::Binder::new(catalog, &[]), parent, key)?;
     let reached = match (key.strategy, cols.as_slice()) {
@@ -269,17 +324,8 @@ fn descend(
     let (qualifier, selection, params) = bound;
     let parts = catalog.partitions(parent.oid);
     let bounds: Vec<&pgmem_catalog::PartitionBound> = parts.iter().map(|(_, of)| &of.bound).collect();
-    let mut cols = Vec::new();
-    for part in &key.parts {
-        match part {
-            pgmem_catalog::PartitionKeyPart::Column(slot) if let Some(col) = parent.columns.get(*slot) => cols.push(col),
-            // An expression key is not pruned.
-            _ => {
-                out.extend(catalog.partition_descendants(parent.oid));
-                return Ok(());
-            }
-        }
-    }
+    let keys = Keys::of(catalog, parent, key, qualifier, selection)?;
+    let cols = keys.columns();
     // A partition that is partitioned: an OR argument without a step for its key is left out
     // when it refutes the partition's constraint (`gen_partprune_steps_internal`), and with a
     // default partition the whole clause refuting it prunes everything.
@@ -296,9 +342,9 @@ fn descend(
         }
         (pgmem_catalog::PartitionStrategy::List | pgmem_catalog::PartitionStrategy::Range, [col]) => {
             steps::Level::new(fold, qualifier, key.strategy, col, &bounds, order)
-                .map(|l| l.with_refute(refute).reached(selection, parts.len()))
+                .map(|l| l.with_refute(refute).reached(&keys.selection, parts.len()))
         }
-        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds, order).map(|m| m.reached(selection, parts.len())),
+        _ => multi::Multi::new(fold, qualifier, key.strategy, cols, &bounds, order).map(|m| m.reached(&keys.selection, parts.len())),
     };
     let reached = match reached {
         Some(r) => r?,
