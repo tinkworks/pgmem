@@ -1141,3 +1141,21 @@ fn domain_no_inherit_errors() {
         ]
     );
 }
+
+/// A new constraint of a domain is checked against the columns of the domains over it too.
+#[test]
+fn a_domain_constraint_is_checked_through_domains_over_it() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE DOMAIN d AS int; CREATE DOMAIN d2 AS d; CREATE DOMAIN d3 AS d2; CREATE TABLE t (x d3); INSERT INTO t VALUES (-1), (NULL)",
+    )
+    .expect("setup");
+    let violates = "column \"x\" of table \"t\" contains values that violate the new constraint";
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d ADD CONSTRAINT pos CHECK (VALUE > 0)"), "23514");
+    assert_eq!(message(&e), violates);
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d2 SET NOT NULL"), "23502");
+    assert_eq!(message(&e), "column \"x\" of table \"t\" contains null values");
+    c.batch_execute("ALTER DOMAIN d ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID").expect("not checked");
+    let e = expect_code(c.batch_execute("ALTER DOMAIN d VALIDATE CONSTRAINT pos"), "23514");
+    assert_eq!(message(&e), violates);
+}

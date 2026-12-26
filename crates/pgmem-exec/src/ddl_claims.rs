@@ -130,3 +130,25 @@ pub fn claim_created_name(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> Sql
     let base = txn.catalog_base().cloned().unwrap_or_else(|| std::sync::Arc::new(catalog.clone()));
     Catalog::taken_since(&names, &base, &committed).map_or_else(|| txn.restart_after_wait(), |n| Err(exists(n)))
 }
+
+/// The locks and names a DDL statement takes before it runs. One that had to wait is restarted.
+pub fn lock_before(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<()> {
+    let locker = txn.locker();
+    for (oid, mode) in crate::lock_levels::locks_before_name(stmt, catalog) {
+        locker.lock(oid, mode)?;
+    }
+    claim_created_name(stmt, catalog, txn)?;
+    lock_objects(stmt, catalog, txn)?;
+    for (oid, mode) in crate::lock_levels::ddl_locks(stmt, catalog) {
+        locker.lock(oid, mode)?;
+    }
+    Ok(())
+}
+
+/// The locks a DDL statement that ran on `before` keeps on what it created.
+pub fn lock_created(stmt: &Statement, before: &Catalog, txn: &Txn) -> SqlResult<()> {
+    for (oid, mode) in crate::lock_levels::created_locks(stmt, before, txn.catalog()) {
+        txn.lock_relation(oid, mode)?;
+    }
+    Ok(())
+}

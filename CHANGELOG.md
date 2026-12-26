@@ -60,6 +60,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ALTER TYPE ... ADD | DROP ATTRIBUTE`, and a column added to or dropped from a table or view whose row type is stored elsewhere, wait for transactions that write to the tables with such values. A row written meanwhile was lost or read wrong. PostgreSQL does not wait there.
   - `CREATE RULE` locks the tables its condition and actions use, as in PostgreSQL. It was committed next to a change that dropped or renamed a column the rule names.
   - Still `40001`: REPEATABLE READ and SERIALIZABLE transactions with DDL when others did more than add unrelated tables and sequences, and an object that uses something dropped, renamed or redefined meanwhile.
+- Statements inside functions, procedures, triggers and `DO` blocks take relation locks and wait for others', as in PostgreSQL (#404). They took none, so `ALTER TABLE ... ADD CHECK` could commit over a row a function was writing, and break the constraint.
+  - At READ COMMITTED, one that waited for a lock or a row runs again by itself and sees what was committed meanwhile. The calling statement no longer fails with `40001` because it, or the function, had already written something.
+  - An exception block that fails gives up the locks its statements took.
+  - A test that uses two sessions from one thread now blocks where PostgreSQL would: set `lock_timeout` to find such a wait.
+- `ALTER DOMAIN ... ADD CHECK`, `SET NOT NULL` and `VALIDATE CONSTRAINT` check the columns of domains over the altered one too. Rows that broke the new constraint were accepted (#404).
 - `pg_get_viewdef` prints `(a, b) IN (SELECT ...)` without `ROW`, with the casts of its columns, and in pretty mode the parentheses around an operand of an implicit cast.
 - `DROP FUNCTION` and `DROP PROCEDURE` of a function of PostgreSQL fail with PostgreSQL's errors (`2BP01` required by the database system, `42809`) instead of `42883`. `pg_get_functiondef` of an aggregate fails with `42809`; it returned NULL.
 - `SELECT DISTINCT a ... ORDER BY a COLLATE "x"` fails with `42P10`, as in PostgreSQL, unless the select list has the same `COLLATE` (#298).

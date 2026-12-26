@@ -504,7 +504,7 @@ impl Database {
             side: std::cell::RefCell::new(None),
             forked: false,
             outer_savepoints: 0,
-            side_savepoints: std::cell::Cell::new(0),
+            side_savepoints: std::cell::RefCell::new(Vec::new()),
             uncommitted_enum_types: HashSet::new(),
             uncommitted_enum_values: HashSet::new(),
             cache_resets: Vec::new(),
@@ -738,6 +738,15 @@ struct Undone {
     started_over: bool,
 }
 
+/// What [`Txn::begin_nested`] set aside of the calling statement.
+#[derive(Debug)]
+pub struct OuterStatement {
+    undo: Option<Vec<Undo>>,
+    dirty: bool,
+    claims: usize,
+    repeated: HashSet<Claim>,
+}
+
 /// A transaction. Dropping it without committing rolls it back.
 #[derive(Debug)]
 pub struct Txn {
@@ -796,8 +805,9 @@ pub struct Txn {
     /// Savepoints open in the transaction a [`Txn::with_side`] copy was made from.
     outer_savepoints: usize,
     /// PL/pgSQL exception blocks opened on this transaction before a [`Txn::with_side`]
-    /// copy existed (see [`Txn::side_savepoint`]); they count as subtransaction nesting.
-    side_savepoints: std::cell::Cell<usize>,
+    /// copy existed (see [`Txn::side_savepoint`]), each with the number of relation locks held
+    /// then; they count as subtransaction nesting.
+    side_savepoints: std::cell::RefCell<Vec<usize>>,
     /// Enum types this transaction created outside any savepoint (`uncommitted_enum_types`):
     /// labels added to them outside a savepoint are usable at once.
     uncommitted_enum_types: HashSet<Oid>,
@@ -858,8 +868,8 @@ impl Txn {
                 seq_undo: SeqUndo { db: Arc::clone(&self.db), entries: Vec::new() },
                 side: std::cell::RefCell::new(None),
                 forked: true,
-                outer_savepoints: self.outer_savepoints + self.savepoints.len() + self.side_savepoints.get(),
-                side_savepoints: std::cell::Cell::new(0),
+                outer_savepoints: self.outer_savepoints + self.savepoints.len() + self.side_savepoints.borrow().len(),
+                side_savepoints: std::cell::RefCell::new(Vec::new()),
                 uncommitted_enum_types: self.uncommitted_enum_types.clone(),
                 uncommitted_enum_values: self.uncommitted_enum_values.clone(),
                 cache_resets: Vec::new(),
@@ -892,7 +902,7 @@ impl Txn {
                 true
             }
             None => {
-                self.side_savepoints.set(self.side_savepoints.get() + 1);
+                self.side_savepoints.borrow_mut().push(self.db.locks.table_lock_count(self.id));
                 false
             }
         })
@@ -911,13 +921,16 @@ impl Txn {
             }
             return Ok(());
         }
-        self.side_savepoints.set(self.side_savepoints.get().saturating_sub(1));
+        let table_locks = self.side_savepoints.borrow_mut().pop();
         if rollback {
             // The copy, if any, was made inside the block: all of it is the block's.
             if let Some(mut fork) = side.take() {
                 fork.settle();
                 self.db.locks.release_rows(self.id, fork.held_rows.get_mut(), &self.db.waits);
                 self.db.locks.release_claims(self.id, fork.claims.get_mut(), &self.db.waits);
+            }
+            if let Some(held) = table_locks {
+                self.db.locks.release_tables_from(self.id, held, &self.db.waits);
             }
             return Ok(());
         }
@@ -1034,7 +1047,7 @@ impl Txn {
     /// How many subtransactions below the top-level transaction this is (Postgres'
     /// `GetCurrentTransactionNestLevel() - 1`).
     fn subtransaction_depth(&self) -> usize {
-        self.outer_savepoints + self.savepoints.len() + self.side_savepoints.get()
+        self.outer_savepoints + self.savepoints.len() + self.side_savepoints.borrow().len()
     }
 
     /// Whether a savepoint (subtransaction) is currently open.
@@ -1092,7 +1105,7 @@ impl Txn {
         let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
         // The stricter levels keep their snapshot's catalog: nothing they read may have changed.
         let strict = self.isolation != Isolation::ReadCommitted;
-        // Rows written through a function's statement, which takes no relation lock.
+        // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
         let merged = if (strict && cur.changed_version > self.catalog_base_version) || stale_rows() {
             None
@@ -1651,7 +1664,7 @@ impl Txn {
     /// Restarts a statement that waited, at READ COMMITTED and while it can still be undone: its
     /// snapshot is from before the wait.
     pub fn restart_after_wait(&self) -> SqlResult<()> {
-        if self.stmt_undo.is_some() && !self.stmt_dirty {
+        if self.can_restart() {
             self.lock_restart.store(true, Ordering::SeqCst);
             return Err(SqlError::new(code::STATEMENT_RESTART, "statement restart after a lock wait"));
         }
@@ -1918,8 +1931,56 @@ impl Txn {
         let left: HashSet<Claim> = claims.difference(&repeated).cloned().collect();
         if !left.is_empty() {
             self.claims.get_mut().retain(|c| !left.contains(c));
+            if let Some(fork) = self.side.get_mut() {
+                fork.claims.get_mut().retain(|c| !left.contains(c));
+            }
             self.db.locks.release_claims(self.id, &left.into_iter().collect::<Vec<_>>(), &self.db.waits);
         }
+    }
+
+    /// Starts a statement of a function inside the current statement: it is undone and rerun on its
+    /// own ([`Txn::undo_nested`]), as Postgres gives it a snapshot of its own once it has its locks.
+    /// READ COMMITTED only, as [`Txn::begin_restartable`]. End it with [`Txn::end_nested`].
+    pub fn begin_nested(&mut self) -> OuterStatement {
+        let restartable = self.isolation == Isolation::ReadCommitted && self.cursor_read.is_none();
+        OuterStatement {
+            undo: std::mem::replace(&mut self.stmt_undo, restartable.then(Vec::new)),
+            dirty: std::mem::take(&mut self.stmt_dirty),
+            claims: std::mem::replace(&mut self.stmt_claims, self.claims.borrow().len()),
+            repeated: lock(&self.undone).repeated.clone(),
+        }
+    }
+
+    /// Undoes the function statement begun with [`Txn::begin_nested`], keeping its locks, and
+    /// starts it again. False when it cannot be undone ([`Txn::undo_statement`]).
+    pub fn undo_nested(&mut self, outer: &OuterStatement) -> bool {
+        // The calling statement's reads stay frozen.
+        let frozen = self.frozen.take();
+        let undone = self.undo_statement();
+        self.frozen = frozen;
+        if undone {
+            self.stmt_undo = Some(Vec::new());
+            self.stmt_claims = self.claims.get_mut().len();
+            lock(&self.undone).repeated.clone_from(&outer.repeated);
+        }
+        undone
+    }
+
+    /// Ends a function's statement, whether it failed or not: its changes are now part of the
+    /// calling statement's, which can be undone if both can.
+    pub fn end_nested(&mut self, outer: OuterStatement) {
+        let inner = self.stmt_undo.take();
+        self.stmt_dirty |= outer.dirty || inner.is_none();
+        self.stmt_undo = outer.undo;
+        self.stmt_claims = outer.claims;
+        if let (Some(log), Some(mut more)) = (&mut self.stmt_undo, inner) {
+            log.append(&mut more);
+        }
+    }
+
+    /// Whether a statement that meets a concurrent change now can be undone and rerun.
+    pub fn can_restart(&self) -> bool {
+        self.stmt_undo.is_some() && !self.stmt_dirty
     }
 
     /// Undoes the current statement's row changes so it can rerun after a concurrent change,
@@ -2017,10 +2078,17 @@ impl Txn {
             owner: self.id,
             pid: self.pid,
             wait: self.wait,
-            restartable: self.stmt_undo.is_some() && !self.stmt_dirty,
+            restartable: self.can_restart(),
             base: self.cursor_read.is_none().then(|| Arc::clone(&self.base)),
             restarted: Arc::clone(&self.lock_restart),
         }
+    }
+
+    /// [`Txn::locker`] for a query of a volatile function that reads this transaction: it is told to
+    /// restart although the calling statement cannot, to run on a new snapshot instead.
+    pub fn query_locker(&self) -> Locker {
+        let restartable = self.isolation == Isolation::ReadCommitted && self.cursor_read.is_none();
+        Locker { restartable: restartable || self.can_restart(), ..self.locker() }
     }
 
     /// Whether the statement just restarted did so because it waited for a relation lock

@@ -345,6 +345,21 @@ struct Mark {
 /// Postgres).
 const MAX_RESTARTS: u32 = 1000;
 
+/// The restart cap under the setting's value.
+pub(crate) fn max_restarts(setting: Option<&str>) -> u32 {
+    setting.and_then(|v| v.trim().parse().ok()).unwrap_or(MAX_RESTARTS)
+}
+
+/// The error of a statement that met a concurrent change and does not run again, after `reruns` of them
+/// (None: it could not be undone).
+pub(crate) fn gave_up(reruns: Option<u32>) -> SqlError {
+    let err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
+    match reruns {
+        Some(n) => err.with_detail(format!("pgmem reran the statement {n} times after concurrent changes and gave up.")),
+        None => err,
+    }
+}
+
 /// Records in `db`'s catalog who owns the database `name`: nobody (None) once it is dropped. A
 /// role `db` does not have, such as the bootstrap superuser, is not recorded.
 fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) -> SqlResult<()> {
@@ -948,8 +963,7 @@ impl Session {
     /// (DESIGN.md, "Storage and transactions").
     fn run_in_txn(&mut self, stmt: &Statement, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
         let limits = self.wait_limits();
-        let max_restarts =
-            self.settings.get("pgmem.max_statement_restarts").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(MAX_RESTARTS);
+        let max_restarts = max_restarts(self.settings.get("pgmem.max_statement_restarts").map(String::as_str));
         let mut restarts = 0;
         loop {
             if let Some(txn) = self.txn.as_mut() {
@@ -967,14 +981,8 @@ impl Session {
                         restarts += 1;
                     }
                     if !undone || restarts > max_restarts {
-                        let mut err = SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update");
-                        if undone {
-                            err = err.with_detail(format!(
-                                "pgmem reran the statement {max_restarts} times after concurrent changes and gave up."
-                            ));
-                        }
                         txn.end_restartable();
-                        return Err(err);
+                        return Err(gave_up(undone.then_some(max_restarts)));
                     }
                     if let Err(e) = txn.start_over() {
                         txn.end_restartable();
@@ -1094,23 +1102,13 @@ impl Session {
         let ctx = Ctx::new(&top);
         crate::roles::check_statement(stmt, &catalog, &env, param_types)?;
         // Waiting for a lock a concurrent DDL holds restarts the statement on what it committed.
-        let locker = txn.locker();
-        for (oid, mode) in crate::lock_levels::locks_before_name(stmt, &catalog) {
-            locker.lock(oid, mode)?;
-        }
-        crate::ddl_claims::claim_created_name(stmt, &catalog, txn)?;
-        crate::ddl_claims::lock_objects(stmt, &catalog, txn)?;
-        for (oid, mode) in crate::lock_levels::ddl_locks(stmt, &catalog) {
-            locker.lock(oid, mode)?;
-        }
+        crate::ddl_claims::lock_before(stmt, &catalog, txn)?;
         let result = crate::detail_privileges::as_viewer(&catalog, &env, stmt, || {
             crate::statement::exec_statement(stmt, &binder, &ctx, txn, params, &env, state)
         });
         self.keep_on_error = result.is_err() && state.keep_on_error.get();
         let result = result?;
-        for (oid, mode) in crate::lock_levels::created_locks(stmt, &catalog, txn.catalog()) {
-            txn.lock_relation(oid, mode)?;
-        }
+        crate::ddl_claims::lock_created(stmt, &catalog, txn)?;
         // New objects: their owner and default privileges.
         crate::roles::record_new_relation(stmt, &catalog, txn, &env);
         record_new_owner(stmt, &catalog, txn, &env);
