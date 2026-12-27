@@ -65,21 +65,35 @@ fn locked_objects(stmt: &Statement, catalog: &Catalog) -> Vec<Oid> {
 /// waited is restarted, to start from what they committed.
 pub fn lock_objects(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> SqlResult<()> {
     let objects = locked_objects(stmt, catalog);
-    if objects.is_empty() {
-        return Ok(());
+    if !objects.is_empty() {
+        txn.claim_keys_or_restart(objects.into_iter().map(|o| row_key(&CatalogRow::Object(o))).collect())?;
     }
-    txn.claim_keys_or_restart(objects.into_iter().map(|o| row_key(&CatalogRow::Object(o))).collect())
+    let locker = txn.locker();
+    crate::object_locks::before(stmt, catalog).into_iter().try_for_each(|(oid, mode)| locker.lock(oid, mode))
+}
+
+/// The rows that differ. Renaming a schema updates its own, not those of the objects in it.
+fn updated_rows(before: &Catalog, after: &Catalog) -> BTreeSet<CatalogRow> {
+    match before.with_schemas_of(after, crate::ddl::rename_schema) {
+        None => after.updated_rows(before),
+        Some((followed, schemas)) => {
+            let mut rows = after.updated_rows(&followed);
+            rows.extend(schemas.into_iter().map(CatalogRow::Object));
+            rows
+        }
+    }
 }
 
 /// After the statement ran on `before`: waits for the transactions that created a name it created
-/// or changed a catalog row it changed, and fails if they committed.
+/// or changed a catalog row it changed, or dropped an object it uses, and fails if they committed.
 pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     if txn.catalog_base().is_none() {
         return Ok(());
     }
+    crate::object_locks::after(before, txn)?;
     let after = txn.catalog();
     let names = after.new_names(before);
-    let rows = after.updated_rows(before);
+    let rows = updated_rows(before, after);
     if names.is_empty() && rows.is_empty() {
         return Ok(());
     }
@@ -94,7 +108,7 @@ pub fn claim_changes(before: &Catalog, txn: &Txn) -> SqlResult<()> {
     if let Some(name) = Catalog::taken_since(&names, base, &committed) {
         return Err(exists(name));
     }
-    let theirs = committed.updated_rows(base);
+    let theirs = updated_rows(base, &committed);
     match rows.intersection(&theirs).next() {
         None => Ok(()),
         Some(row) => match after.default_privileges_name(row) {
@@ -116,6 +130,10 @@ pub fn claim_created_name(stmt: &Statement, catalog: &Catalog, txn: &Txn) -> Sql
     let Some((schema, name, has_type)) = crate::lock_levels::created_name(stmt, catalog) else { return Ok(()) };
     if catalog.relation(&schema, &name).is_some() {
         return Ok(());
+    }
+    // `RangeVarGetAndCheckCreationNamespace`: the schema is not dropped or renamed until the end.
+    if let Some(oid) = crate::object_locks::shared_schema(catalog, &schema) {
+        txn.locker().lock(oid, crate::object_locks::CREATE_IN)?;
     }
     // The type is inserted first, so a table or view meets another one's name on its type.
     let mut names = Vec::new();

@@ -204,11 +204,18 @@ over, as does a `CREATE TABLE`, `VIEW` or `SEQUENCE` whose name another transact
 A `CREATE TABLE` locks its parents and `LIKE` tables before it waits for its name. Generated
 names (`t_i_idx`, `t_id_seq`) avoid names in flight.
 
-Differences from Postgres: a statement that uses a function, type, schema or sequence another
-transaction is dropping (or a schema it is renaming) does not wait, and the later COMMIT fails with
-`40001` (Postgres fails the later statement); a new object that refers to a function or collation
-renamed meanwhile, or to a domain, composite or row type redefined meanwhile, fails with `40001`
-where Postgres commits both.
+Schemas, types and functions are locked like relations, by OID (`pgmem-exec/src/object_locks.rs`): a
+new definition keeps others from dropping what it uses, and waits for one that is dropping it, then
+fails with `42704`; the `DROP` waits, starts over and is refused, or with CASCADE takes the new object
+along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their schema. Everything else
+follows a renamed schema, at READ COMMITTED: before the merge each side's catalog gets the schema
+names the other gave (`Catalog::follow_schemas`).
+
+Differences from Postgres: only uses that `DROP` finds are locked. A function in a view, CHECK
+constraint, index or function body, a type in a function's arguments, a CHECK constraint, an index or
+a policy, and a sequence in a default are not: when another transaction drops one meanwhile, the
+later COMMIT fails with `40001`. So it does for a new object that refers to a function or sequence
+renamed meanwhile, or names a sequence in a renamed schema, where Postgres commits both.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the
   snapshot of their first statement.
