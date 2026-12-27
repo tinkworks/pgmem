@@ -1084,3 +1084,26 @@ fn regression_a_catalog_column_too_deep_to_deparse_is_54001_not_a_wrong_answer()
         .join()
         .expect("no stack overflow or failed assertion");
 }
+
+/// Pretty mode looks through the rest of a chain of casts at each of its casts, so it looks up
+/// tens of thousands of casts here. When each lookup scanned the text of `pg_cast`, this test ran
+/// past the test runner's limit.
+#[test]
+fn cast_chains_print_quickly() {
+    use pgmem_types::stack;
+    std::thread::Builder::new()
+        .stack_size(stack::SERVER_THREAD_STACK)
+        .spawn(|| {
+            stack::set_budget(stack::SERVER_BUDGET);
+            let chain = "::text::int".repeat(100);
+            let cat = catalog(&format!("CREATE TABLE t (a int); CREATE VIEW v AS SELECT (a + 1){chain} AS x FROM t"));
+            let view = cat.view("public", "v").expect("view");
+            let expected = format!(" SELECT {}a + 1{} AS x\n   FROM t;", "(".repeat(200), ")::text)::integer".repeat(100));
+            for _ in 0..20 {
+                assert_eq!(with_pretty(true, || deparse_view(&cat, view)).expect("deparse"), expected);
+            }
+        })
+        .expect("spawn")
+        .join()
+        .expect("no failed assertion");
+}

@@ -73,7 +73,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
             }
             s.push_str(&type_text(&a.ty));
             if with_defaults && let Some(d) = &a.default {
-                let text = crate::deparse::deparse_domain_check(catalog, &f.schema, &a.ty, -1, d).unwrap_or_default();
+                let text = crate::deparse::deparse_argument_default(catalog, f, &a.ty, d).unwrap_or_default();
                 s.push_str(&format!(" DEFAULT {text}"));
             }
             s
@@ -91,6 +91,15 @@ fn order_by_arguments(printed: &[String], direct: usize) -> String {
     let ordered = if printed.len() > direct { &printed[direct..] } else { printed };
     let before = printed[..direct].join(", ");
     format!("{before}{}ORDER BY {}", if before.is_empty() { "" } else { " " }, ordered.join(", "))
+}
+
+/// `pg_proc.proargdefaults`: the parameters' defaults, NULL without any.
+fn argument_defaults(catalog: &Catalog, f: &FunctionDef) -> Value {
+    if f.args.iter().all(|a| a.default.is_none()) {
+        return Value::Null;
+    }
+    let text = crate::deparse::deparse_argument_defaults(catalog, f).unwrap_or_default().unwrap_or_default();
+    txt(crate::deparse::argument_defaults_tree(f.oid, &text))
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
@@ -237,6 +246,7 @@ fn proc_rows(ctx: &EvalCtx, want: impl Fn(u32) -> bool) -> Vec<Row> {
                 "proargnames",
                 if named { Value::Array(all.iter().map(|(_, _, name)| Value::Text((*name).to_owned())).collect()) } else { Value::Null },
             ),
+            ("proargdefaults", argument_defaults(m.catalog, f)),
             ("prosrc", txt(f.body.clone())),
             (
                 "prosqlbody",
