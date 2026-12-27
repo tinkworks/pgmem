@@ -356,7 +356,7 @@ jobs:
           save-if: false
       - run: cargo run --locked --profile ci -p pgmem-conformance
 
-  # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv).
+  # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv), and PROGRESS.md's metrics are current.
 
   parity:
     needs: scope
@@ -367,7 +367,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
       - run: python3 scripts/parity.py check
+      # PROGRESS.md's metrics. Not on main: two pull requests that each add a test can merge with the same
+      # count, and a number in a document is no reason for a red main. The next pull request that changes
+      # something the metrics count corrects it; one that doesn't (Dependabot's) is not held up.
+      - if: github.event_name != 'push'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- PROGRESS.md CONFORMANCE.md scripts/progress.py parity \
+              crates/pgmem/tests 'clients/*/tests/*' clients/jdbc/src 'clients/psql/*.sql' 'examples/*_test.go'; then
+            echo "nothing PROGRESS.md counts changed"
+          else
+            python3 scripts/progress.py check
+          fi
 
 
   build:

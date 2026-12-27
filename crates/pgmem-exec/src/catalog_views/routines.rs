@@ -54,7 +54,8 @@ fn type_text(t: &Type) -> String {
 }
 
 /// `pg_get_function_arguments`: `a integer, b text DEFAULT 'x'::text` (the identity form
-/// leaves out the defaults).
+/// leaves out the defaults). Procedures spell out `IN` on plain input parameters, so that the
+/// text cannot be mistaken for the SQL syntax of `DROP PROCEDURE` (`print_function_arguments`).
 pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: bool) -> String {
     let parts: Vec<String> = f
         .args
@@ -65,6 +66,7 @@ pub fn function_arguments(catalog: &Catalog, f: &FunctionDef, with_defaults: boo
                 ArgMode::Out => s.push_str("OUT "),
                 ArgMode::InOut => s.push_str("INOUT "),
                 ArgMode::Variadic => s.push_str("VARIADIC "),
+                ArgMode::In if f.procedure => s.push_str("IN "),
                 ArgMode::In => {}
             }
             if let Some(n) = &a.name {
@@ -100,6 +102,30 @@ fn argument_defaults(catalog: &Catalog, f: &FunctionDef) -> Value {
     }
     let text = crate::deparse::deparse_argument_defaults(catalog, f).unwrap_or_default().unwrap_or_default();
     txt(crate::deparse::argument_defaults_tree(f.oid, &text))
+}
+
+/// `pg_get_function_arg_default`: the default of the `n`th (1-based, output arguments counted)
+/// argument, `None` for an argument without one, an output argument and an `n` out of range.
+pub fn function_arg_default(catalog: &Catalog, f: &FunctionDef, n: i32) -> SqlResult<Option<String>> {
+    let index = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+    let arg = index.and_then(|i| f.args.get(i)).filter(|a| a.mode.is_input());
+    let Some((ty, default)) = arg.and_then(|a| Some((&a.ty, a.default.as_ref()?))) else { return Ok(None) };
+    crate::deparse::deparse_argument_default(catalog, f, ty, default).map(Some)
+}
+
+/// `pg_get_function_arg_default` of a builtin function, with [`function_arg_default`]'s numbering.
+pub fn builtin_arg_default(p: &BuiltinProc, n: i32) -> Option<String> {
+    let index = usize::try_from(n).ok()?.checked_sub(1)?;
+    let input = |mode: char| !matches!(mode, 'o' | 't');
+    let all = p.all_args();
+    if !input(all.get(index)?.0) {
+        return None;
+    }
+    let nth_input = all[..index].iter().filter(|(mode, ..)| input(*mode)).count();
+    // The defaults belong to the last input arguments.
+    let defaults = p.defaults();
+    let first_default = p.args.len().checked_sub(defaults.len())?;
+    defaults.get(nth_input.checked_sub(first_default)?).map(ToString::to_string)
 }
 
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
@@ -501,10 +527,18 @@ pub(super) fn is_routines(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(super::information_schema::PARAMETERS);
+    let me = crate::roles::current_role(ctx.env);
+    let superuser = crate::roles::is_superuser(m.catalog, ctx.env, &me);
     let mut out = Vec::new();
     for f in m.catalog.functions() {
         let specific = format!("{}_{}", f.name, f.oid);
+        // Only the owner's roles see the defaults.
+        let owned = superuser || m.catalog.roles_of(&me).contains(&crate::roles::owner_of(m.catalog, ctx.env, f.oid));
         for (i, (mode, ty, arg_name)) in all_args(f).into_iter().enumerate() {
+            let default = match i32::try_from(i + 1) {
+                Ok(n) if owned => function_arg_default(m.catalog, f, n)?,
+                _ => None,
+            };
             out.push(s.row(vec![
                 ("specific_catalog", super::information_schema::catalog_name(ctx)),
                 ("specific_schema", name(&f.schema)),
@@ -526,6 +560,7 @@ pub(super) fn is_parameters(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                 ("udt_schema", name(&super::information_schema::type_schema(ty))),
                 ("udt_name", name(&ty.typname())),
                 ("dtd_identifier", name(&(i + 1).to_string())),
+                ("parameter_default", default.map_or(Value::Null, txt)),
             ]));
         }
     }

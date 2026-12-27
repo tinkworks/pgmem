@@ -1,6 +1,46 @@
 //! The printer: a transcription of `ruleutils.c`'s `get_rule_expr` / `get_query_def` for the
 //! `PRETTYFLAG_INDENT` mode that `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`
-//! and `pg_get_viewdef` use (indentation and line breaks on, minimal parentheses off).
+//! and `pg_get_viewdef` use (indentation and line breaks on, minimal parentheses off), with
+//! `PRETTYFLAG_PAREN` on top when the caller asks for pretty output, and with neither flag for
+//! `deparse_expression(expr, NIL, false, false)` (function argument defaults).
+//!
+//! # When ruleutils adds parentheses
+//!
+//! Without `PRETTYFLAG_PAREN` every operator-like node prints its own parentheses: an
+//! `OpExpr`, `DistinctExpr`, `NullTest`, `BooleanTest`, `BoolExpr`, `ScalarArrayOpExpr` and a
+//! `CollateExpr` all print `(`...`)`, so `id + 1` reads back as `(id + 1)`, and a view's
+//! `ON` condition and a join are wrapped once more. Nodes that read like a call or a literal
+//! (`Var`, `Const`, `Param`, function calls, `ARRAY[]`, `ROW()`, `COALESCE`, `CASE`,
+//! subscripts, sub-selects as a whole) never get any.
+//!
+//! With `PRETTYFLAG_PAREN` the nodes above print bare and the *parent* decides, through
+//! `get_rule_expr_paren`, whether an operand needs parentheses: they are added unless
+//! `isSimpleNode(operand, parent)` says the operand is unambiguous. That test is [`is_simple`].
+//! Its rules, in the order `isSimpleNode` applies them:
+//!
+//! 1. Words and call-like nodes (`Var`, `Const`, `Param`, calls, `ARRAY`, `ROW`, `COALESCE`,
+//!    `GREATEST`/`LEAST`, `NULLIF`, aggregates, window calls, subscripts, `CASE`) are simple.
+//! 2. A cast that calls a conversion or length function (a `FuncExpr`) is simple, like any call.
+//!    The other coercion nodes (`RelabelType`, `CoerceViaIO`, `ArrayCoerceExpr`) are simple when
+//!    their own operand is, judged with the coercion as the parent; so `(a + b)::text` is wrapped
+//!    inside an operator but `a::text` is not. A cast to `varchar(5)` over such a conversion
+//!    is a length call around a hidden coercion, and its operand is wrapped twice.
+//! 3. An arithmetic `OpExpr` (`+ - * / %`) under another arithmetic `OpExpr` is simple when it
+//!    binds tighter than the parent, not simple when it binds looser, and for equal priority
+//!    only as the parent's left operand. Any other operator under an `OpExpr` is not simple.
+//! 4. `OpExpr` (not under an `OpExpr`), `SubLink`, `NullTest`, `BooleanTest` and `DistinctExpr`
+//!    are simple only when the parent separates its operands: a call, `AND`/`OR`/`NOT`, `ARRAY`,
+//!    `ROW`, `COALESCE`, `GREATEST`/`LEAST`, `NULLIF`, an aggregate, a subscript or a `CASE`.
+//!    Under a cast or a `SQL_SYNTAX` call (`AT TIME ZONE`) they are not.
+//! 5. A `BoolExpr` under a `BoolExpr` is simple when it binds tighter than its parent (`NOT` and
+//!    `AND` under `AND`/`OR`, `OR` under `OR`); under a separating parent as in rule 4.
+//! 6. Everything else (`CollateExpr`, `RowCompareExpr`, `ScalarArrayOpExpr`, ...) is not simple.
+//!
+//! The clauses that are not operands have their own rules: a sort or group key is wrapped in
+//! parentheses unless it is a column or a constant (`get_rule_sortgroupclause`, always in
+//! pretty mode, for call-like keys otherwise), a `JOIN`'s `ON` condition is wrapped when not
+//! pretty, a join is wrapped in parentheses when not pretty or when it has an alias, and a
+//! join on the right of a join is wrapped in pretty mode.
 
 use super::node::{AggCall, Bound, Frame, Node, Sort, SubLinkKind, Syntax, WinSpec};
 use super::pg::{format_type, quote_ident, quote_literal};
@@ -143,6 +183,8 @@ fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
             steps(catalog, arg, ty, *typmod).contains(&Step::Function) || is_simple(catalog, arg, n, first)
         }
         Node::Field { .. } => !matches!(parent, Node::Field { .. }),
+        // A row comparison prints its own parentheses and is never an operand without them.
+        Node::Op { op, left: Some(l), right, .. } if is_row_compare(op, l, right) => false,
         Node::Op { op, left: Some(_), .. } => match parent {
             Node::Op { op: pop, left: Some(_), .. } => {
                 let (lo, hi) = (low(op), high(op));
@@ -172,6 +214,12 @@ fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
         },
         _ => false,
     }
+}
+
+/// `x < y` and friends over two row constructors: Postgres builds a `RowCompareExpr`, which
+/// prints as `(ROW(..) < ROW(..))` whatever the pretty flags.
+fn is_row_compare(op: &str, left: &Node, right: &Node) -> bool {
+    matches!(op, "<" | "<=" | ">" | ">=") && matches!(left, Node::Row(_)) && matches!(right, Node::Row(_))
 }
 
 /// Prints an expression on its own (top level: implicit coercions hidden).
@@ -411,6 +459,13 @@ impl<'a> Printer<'a> {
                 self.push(&quote_ident(name));
             }
             Node::Param { n, .. } => self.param(*n),
+            Node::Op { op, left: Some(l), right, .. } if is_row_compare(op, l, right) => {
+                self.push("(");
+                self.expr(l, true);
+                self.push(&format!(" {op} "));
+                self.expr(right, true);
+                self.push(")");
+            }
             Node::Op { op, left, right, .. } => {
                 self.open();
                 if let Some(l) = left {
@@ -529,7 +584,7 @@ impl<'a> Printer<'a> {
                 self.list_toplevel(items, true);
                 self.push(")");
             }
-            Node::SubLink { kind, test, op, query, .. } => self.sublink(*kind, test.as_deref(), op, query),
+            Node::SubLink { kind, test, op, query, .. } => self.sublink(n, *kind, test.as_deref(), op, query),
             Node::SqlValue { keyword, precision, .. } => {
                 self.push(keyword);
                 if let Some(p) = precision {
@@ -702,7 +757,7 @@ impl<'a> Printer<'a> {
         self.keyword("END", -INDENT_VAR, 0, 0);
     }
 
-    fn sublink(&mut self, kind: SubLinkKind, test: Option<&Node>, op: &str, query: &Query) {
+    fn sublink(&mut self, node: &Node, kind: SubLinkKind, test: Option<&Node>, op: &str, query: &Query) {
         self.push(if kind == SubLinkKind::Array { "ARRAY(" } else { "(" });
         match test {
             // `(a, b) IN (...)`: not a ROW constructor.
@@ -711,7 +766,7 @@ impl<'a> Printer<'a> {
                 self.list(items, true);
                 self.push(")");
             }
-            Some(t) => self.expr(t, true),
+            Some(t) => self.paren(t, true, node, true),
             None => {}
         }
         let need_paren = match kind {
@@ -777,7 +832,8 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// `get_rule_sortgroupclause`: constants are labelled, function-like keys parenthesized.
+    /// `get_rule_sortgroupclause`: constants are labelled; every key but a column is
+    /// parenthesized in pretty mode, and a function-like one always (it would read as a call).
     fn sortgroup(&mut self, n: &Node) {
         match n {
             Node::Const { ty, typmod, value } => {
@@ -785,12 +841,18 @@ impl<'a> Printer<'a> {
                 self.push(&s);
             }
             Node::Var { .. } | Node::Raw { .. } => self.expr(n, false),
-            Node::Func { .. } | Node::Agg(_) => {
-                self.push("(");
+            _ => {
+                let wrap = self.pretty
+                    || matches!(n, Node::Func { .. } | Node::Agg(_))
+                    || matches!(n, Node::Coerce { arg, ty, typmod, .. } if steps(self.catalog, arg, ty, *typmod).first() == Some(&Step::Function));
+                if wrap {
+                    self.push("(");
+                }
                 self.expr(n, true);
-                self.push(")");
+                if wrap {
+                    self.push(")");
+                }
             }
-            _ => self.expr(n, true),
         }
     }
 
@@ -1144,7 +1206,11 @@ impl<'a> Printer<'a> {
                 self.column_aliases(colnames);
             }
             FromItem::Join { left, right, kind, on, using, using_alias, alias } => {
-                self.push("(");
+                let paren_join = !self.pretty || alias.is_some();
+                let paren_right = self.pretty && matches!(right.as_ref(), FromItem::Join { alias: None, .. });
+                if paren_join {
+                    self.push("(");
+                }
                 self.print_from_item(left);
                 let kw = match kind {
                     ir::JoinKind::Inner => " JOIN ",
@@ -1154,7 +1220,13 @@ impl<'a> Printer<'a> {
                     ir::JoinKind::Full => " FULL JOIN ",
                 };
                 self.keyword(kw, -INDENT_STD, INDENT_STD, INDENT_JOIN);
+                if paren_right {
+                    self.push("(");
+                }
                 self.print_from_item(right);
+                if paren_right {
+                    self.push(")");
+                }
                 if !using.is_empty() {
                     let names: Vec<String> = using.iter().map(|c| quote_ident(c)).collect();
                     self.push(&format!(" USING ({})", names.join(", ")));
@@ -1162,13 +1234,16 @@ impl<'a> Printer<'a> {
                         self.push(&format!(" AS {}", quote_ident(a)));
                     }
                 } else if let Some(on) = on {
-                    self.push(" ON (");
+                    self.push(" ON ");
+                    self.open();
                     self.expr(on, false);
-                    self.push(")");
+                    self.close();
                 } else if *kind != ir::JoinKind::Cross && *kind != ir::JoinKind::Inner {
                     self.push(" ON TRUE");
                 }
-                self.push(")");
+                if paren_join {
+                    self.push(")");
+                }
                 if let Some((name, cols)) = alias {
                     self.push(" ");
                     self.push(&quote_ident(name));
