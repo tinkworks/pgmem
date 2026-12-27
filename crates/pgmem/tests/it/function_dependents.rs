@@ -128,6 +128,26 @@ fn drop_owned_lists_users_of_functions() {
     assert_dependents(setup, "DROP OWNED BY fd_role", &[("default value for column i of table u", own), ("view v", "table ot")]);
 }
 
+/// What uses several objects of the role is listed once, with the newest of them.
+#[test]
+fn drop_owned_lists_an_object_once() {
+    let role = "DROP ROLE IF EXISTS fd_role2; CREATE ROLE fd_role2";
+    let function = "CREATE FUNCTION own() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own() OWNER TO fd_role2";
+    let ty = "CREATE TYPE kind AS ENUM ('a'); ALTER TYPE kind OWNER TO fd_role2";
+    let collation = "CREATE COLLATION coll FROM \"C\"; ALTER COLLATION coll OWNER TO fd_role2";
+    let with_type = "CREATE VIEW w AS SELECT own(), 'a'::kind; CREATE VIEW x AS SELECT 'a'::kind";
+    let with_collation = "CREATE VIEW w AS SELECT own(), 'a' COLLATE coll AS c";
+    let (own, drop) = ("function own()", "DROP OWNED BY fd_role2");
+    for (setup, lines) in [
+        ([function, ty, with_type], &[("view w", "type kind"), ("view x", "type kind")][..]),
+        ([ty, function, with_type], &[("view x", "type kind"), ("view w", own)]),
+        ([function, collation, with_collation], &[("view w", "collation coll")]),
+        ([collation, function, with_collation], &[("view w", own)]),
+    ] {
+        assert_dependents(&format!("{role}; {}", setup.join("; ")), drop, lines);
+    }
+}
+
 /// Functions marked `DEPENDS ON EXTENSION` go with it, and what uses them needs CASCADE.
 #[test]
 fn drop_extension_lists_users_of_marked_functions() {

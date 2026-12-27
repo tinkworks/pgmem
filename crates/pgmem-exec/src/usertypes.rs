@@ -163,14 +163,10 @@ pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
 }
 
 /// Schema-qualifies an unqualified name of user functions. A name PostgreSQL or an extension has too
-/// stays as it is: the arguments tell which one is called.
+/// stays as it is: the arguments tell which one is called ([`qualify_shared_functions`]).
 fn qualify_function(name: &mut pgmem_ir::ObjectName, added: &mut pgmem_ir::SchemaAdded, catalog: &Catalog) {
-    let shared = |n: &str| {
-        crate::catalog_views::builtin_procs().iter().any(|p| p.name == n)
-            || crate::extensions::extension_procs().iter().any(|p| p.name == n)
-    };
     if name.0.len() == 1
-        && !shared(name.base())
+        && !is_shared(name.base())
         && let Some(f) = catalog.find_functions(name).first()
     {
         *name = pgmem_ir::ObjectName(vec![f.schema.clone(), f.name.clone()]);
@@ -178,24 +174,92 @@ fn qualify_function(name: &mut pgmem_ir::ObjectName, added: &mut pgmem_ir::Schem
     }
 }
 
+/// Whether PostgreSQL or an extension has a function called `name`.
+fn is_shared(name: &str) -> bool {
+    crate::catalog_views::builtin_procs().iter().any(|p| p.name == name)
+        || crate::extensions::extension_procs().iter().any(|p| p.name == name)
+}
+
+/// Whether the expressions `stmt` stores in a table, index, domain, statistics object or argument default
+/// may call a user function by a name that PostgreSQL or an extension has too.
+pub(crate) fn calls_shared_function(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) -> bool {
+    let mut found = false;
+    if stores_expressions(stmt) {
+        stmt.walk_leaves_mut(&mut |leaf| {
+            if let pgmem_ir::Leaf::Function(name, _) = leaf {
+                found |= name.0.len() == 1 && is_shared(name.base()) && !catalog.find_functions(name).is_empty();
+            }
+        });
+    }
+    found
+}
+
+/// Schema-qualifies the user functions with such names in the expressions just stored, as
+/// [`qualify_stored_functions`] does those with names of their own: once stored, an expression can be
+/// bound where it is used, which tells whose function each call is of.
+pub(crate) fn qualify_shared_functions(txn: &mut pgmem_storage::Txn) {
+    use crate::stored_exprs::Change;
+    let catalog = txn.catalog().clone();
+    let mut changes = crate::stored_exprs::changes(&catalog, &QualifyShared { catalog: &catalog });
+    changes.retain(|c| match c {
+        Change::Table(_, def) => def.matview.is_none(),
+        Change::PartitionKey(..) | Change::Type(..) | Change::Function(_) | Change::Statistics(_) => true,
+        // These keep the search path or the functions they were made with.
+        Change::View(..) | Change::Policy(_) | Change::Rule(_) | Change::Trigger(_) => false,
+    });
+    crate::stored_exprs::store(txn, changes);
+}
+
+struct QualifyShared<'a> {
+    catalog: &'a Catalog,
+}
+
+impl crate::stored_exprs::Rewriter for QualifyShared<'_> {
+    fn apply<S: crate::stored_exprs::Stored>(&self, stored: &mut S, bind: impl Fn(&crate::bind::Binder, &S) -> pgmem_types::SqlResult<()>) {
+        use pgmem_ir::Leaf;
+        let mut holds = false;
+        stored.leaves(&mut |leaf| {
+            holds |= matches!(leaf, Leaf::Function(name, _) if name.0.len() == 1 && !self.catalog.find_functions(name).is_empty());
+        });
+        if !holds {
+            return;
+        }
+        let b = crate::bind::Binder::new(self.catalog, &[]);
+        // What was bound before an error counts.
+        let _ = b.deferring_conversions(|| bind(&b, stored));
+        stored.leaves(&mut |leaf| {
+            if let Leaf::Function(name, added) = leaf
+                && name.0.len() == 1
+                && let Some(f) = b.function_called_at(name).and_then(|oid| self.catalog.function_by_oid(oid))
+            {
+                name.0.insert(0, f.schema.clone());
+                added.0 = true;
+            }
+        });
+    }
+}
+
 /// Schema-qualifies the user functions called by the expressions `stmt` stores in a table, index,
 /// domain, statistics object or argument default, as PostgreSQL stores their OIDs. Views, policies and
 /// rules keep the search path they were made with instead.
 pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
-    use pgmem_ir::Statement as S;
-    let stores = match stmt {
-        S::CreateTable(ct) => ct.as_query.is_none(),
-        S::AlterTable(_) | S::CreateIndex(_) | S::CreateDomain(_) | S::AlterDomain(_) | S::CreateStatistics(_) | S::CreateFunction(_) => {
-            true
-        }
-        _ => false,
-    };
-    if stores {
+    if stores_expressions(stmt) {
         stmt.walk_leaves_mut(&mut |leaf| {
             if let pgmem_ir::Leaf::Function(name, added) = leaf {
                 qualify_function(name, added, catalog);
             }
         });
+    }
+}
+
+fn stores_expressions(stmt: &pgmem_ir::Statement) -> bool {
+    use pgmem_ir::Statement as S;
+    match stmt {
+        S::CreateTable(ct) => ct.as_query.is_none(),
+        S::AlterTable(_) | S::CreateIndex(_) | S::CreateDomain(_) | S::AlterDomain(_) | S::CreateStatistics(_) | S::CreateFunction(_) => {
+            true
+        }
+        _ => false,
     }
 }
 

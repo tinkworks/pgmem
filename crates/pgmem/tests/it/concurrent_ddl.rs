@@ -2945,6 +2945,7 @@ fn an_extension_function_in_a_default_is_not_built_in_for_the_merge() {
 const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (id int PRIMARY KEY, s serial); INSERT INTO sc.tab VALUES (1); \
     CREATE TYPE sc.kind AS ENUM ('q', 'r'); CREATE DOMAIN sc.pos AS int CHECK (value > 0); CREATE COLLATION sc.coll FROM \"C\"; \
     CREATE FUNCTION sc.twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'; \
+    CREATE FUNCTION sc.reverse(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'; \
     CREATE TYPE en AS ENUM ('a', 'b'); CREATE DOMAIN dom AS en; CREATE TABLE other (i int, j int); \
     CREATE FUNCTION func(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'; \
     CREATE FUNCTION func(bigint) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2'; \
@@ -3019,6 +3020,9 @@ fn a_function_drop_and_a_new_use_wait_for_each_other() {
         (FUNC, "CREATE FUNCTION n(i int DEFAULT func(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
         (FUNC, "CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN func(1)"),
         (FUNC, "CREATE AGGREGATE n(int) (SFUNC = add, STYPE = int, FINALFUNC = func)"),
+        // PostgreSQL has a function of this name too.
+        ("DROP FUNCTION sc.reverse(int)", "SET LOCAL search_path = public, sc; CREATE TABLE n (i int DEFAULT reverse(1))"),
+        ("DROP FUNCTION sc.reverse(int)", "SET LOCAL search_path = public, sc; CREATE INDEX n ON other (reverse(i))"),
         // The default is of the overload that takes a bigint.
         ("DROP FUNCTION func(bigint)", "CREATE TABLE n (i int DEFAULT func(1::bigint))"),
     ] {

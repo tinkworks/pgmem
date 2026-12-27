@@ -181,6 +181,15 @@ fn comment_target(
 }
 
 pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    let shared = crate::usertypes::calls_shared_function(&mut stmt.clone(), binder.catalog);
+    let result = run_ddl(stmt, txn, binder, env, state)?;
+    if shared {
+        crate::usertypes::qualify_shared_functions(txn);
+    }
+    Ok(result)
+}
+
+fn run_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     let mut canonical = stmt.clone();
     if let Statement::CreateTable(ct) = &mut canonical {
         bind::own_type::canonicalize(ct, binder.catalog);

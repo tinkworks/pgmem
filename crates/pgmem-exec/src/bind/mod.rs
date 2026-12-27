@@ -445,6 +445,8 @@ pub struct Binder<'a> {
     function_use: RefCell<Vec<Oid>>,
     /// The user functions called outside views, with the names they are called by.
     function_names: RefCell<Vec<(Vec<String>, Oid)>>,
+    /// The same calls by the address of the name in the statement.
+    call_sites: RefCell<Vec<(usize, Oid)>>,
     /// The functions of the `CREATE CAST` casts applied outside views.
     cast_functions: RefCell<Vec<Oid>>,
     /// The policy expressions the bound statements apply, while column uses are recorded.
@@ -552,6 +554,7 @@ impl<'a> Binder<'a> {
             row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
+            call_sites: RefCell::new(Vec::new()),
             cast_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
@@ -582,6 +585,12 @@ impl<'a> Binder<'a> {
         self.function_names.borrow().clone()
     }
 
+    /// The user function that the call with this very `name`, a part of the bound statement, is of.
+    pub(crate) fn function_called_at(&self, name: &pgmem_ir::ObjectName) -> Option<Oid> {
+        let at = std::ptr::from_ref(name).addr();
+        self.call_sites.borrow().iter().find(|(site, _)| *site == at).map(|(_, oid)| *oid)
+    }
+
     /// The user functions called outside views, by name or through a cast.
     pub(crate) fn functions_called(&self) -> Vec<Oid> {
         let named = self.function_names.borrow();
@@ -597,6 +606,9 @@ impl<'a> Binder<'a> {
     }
 
     pub(crate) fn note_function(&self, name: &pgmem_ir::ObjectName, oid: Oid) {
+        if self.quiet.get() == 0 {
+            self.call_sites.borrow_mut().push((std::ptr::from_ref(name).addr(), oid));
+        }
         let mut names = self.function_names.borrow_mut();
         if self.quiet.get() == 0 && !names.iter().any(|(n, o)| *n == name.0 && *o == oid) {
             names.push((name.0.clone(), oid));
