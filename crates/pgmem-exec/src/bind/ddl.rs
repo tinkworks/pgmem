@@ -1208,6 +1208,7 @@ pub fn identity_sequence(
     let mut seq = SequenceDef::new(schema, name, ty.clone());
     crate::sequences::apply_options(catalog, &mut seq, options, true)?;
     seq.owned_by = Some((table.to_owned(), column.to_owned()));
+    seq.identity = true;
     Ok(seq)
 }
 

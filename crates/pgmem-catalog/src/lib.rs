@@ -484,6 +484,9 @@ pub struct SequenceDef {
     /// The table (in the sequence's schema) and column this sequence is OWNED BY (serial /
     /// identity columns).
     pub owned_by: Option<(String, String)>,
+    /// Made by the identity of the column in `owned_by` (`pg_depend.deptype` `i`), not tied to it
+    /// by serial or OWNED BY (`a`).
+    pub identity: bool,
     pub cycle: bool,
     /// `AS smallint | integer | bigint`.
     pub data_type: Type,
@@ -507,6 +510,7 @@ impl SequenceDef {
             min: 1,
             max,
             owned_by: None,
+            identity: false,
             cycle: false,
             data_type,
             cache: 1,
@@ -1514,6 +1518,12 @@ impl Catalog {
     /// Sequences OWNED BY a column of `table`.
     pub fn owned_sequences<'a>(&'a self, table: &'a TableDef) -> impl Iterator<Item = &'a Arc<SequenceDef>> {
         self.sequences.values().filter(move |s| s.schema == table.schema && s.owned_by.as_ref().is_some_and(|(t, _)| *t == table.name))
+    }
+
+    /// The sequence that the identity of `column` of `table` made. Others can be OWNED BY the
+    /// same column.
+    pub fn identity_sequence<'a>(&'a self, table: &'a TableDef, column: &str) -> Option<&'a Arc<SequenceDef>> {
+        self.owned_sequences(table).find(|s| s.identity && s.owned_by.as_ref().is_some_and(|(_, c)| c == column))
     }
 
     /// Looks up any relation (table, view, sequence or index) in a schema; they share one

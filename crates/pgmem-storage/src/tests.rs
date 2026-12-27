@@ -368,6 +368,7 @@ fn sequences_are_not_transactional() {
         data_type: pgmem_types::Type::Int8,
         cache: 1,
         owned_by: None,
+        identity: false,
     };
     assert_eq!(db.nextval(&seq).ok(), Some(1));
     assert_eq!(db.nextval(&seq).ok(), Some(2));
@@ -392,6 +393,7 @@ fn log_cnt_counts_down_from_32() {
         data_type: pgmem_types::Type::Int8,
         cache: 1,
         owned_by: None,
+        identity: false,
     };
     let draw = |seq: &SequenceDef, n: usize| -> Vec<i64> {
         (0..n)

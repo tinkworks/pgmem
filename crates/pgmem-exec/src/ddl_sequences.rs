@@ -59,10 +59,13 @@ pub(crate) fn alter_sequence(
     if restart.is_none() {
         crate::sequences::check_restart(&def, txn.database().sequence_state(&seq).0)?;
     }
-    match &options.owned_by {
-        Some(Some(owner)) => def.owned_by = Some(crate::sequences::resolve_owner(txn.catalog(), &def.schema, owner)?),
-        Some(None) => def.owned_by = None,
-        None => {}
+    if let Some(owner) = &options.owned_by {
+        let owner = owner.as_ref().map(|o| crate::sequences::resolve_owner(txn.catalog(), &def.schema, o)).transpose()?;
+        if let Some((table, _)) = def.owned_by.as_ref().filter(|_| def.identity) {
+            return Err(SqlError::feature_not_supported("cannot change ownership of identity sequence")
+                .with_detail(format!("Sequence \"{}\" is linked to table \"{table}\".", def.name)));
+        }
+        def.owned_by = owner;
     }
     alter_state(txn, &seq, options, restart);
     txn.catalog_mut().replace_sequence(&old, def);
@@ -83,19 +86,17 @@ fn alter_state(txn: &mut Txn, seq: &SequenceDef, options: &ir::SequenceOptions, 
 
 /// The sequence behind identity column `column` of `table`.
 fn identity_sequence_of(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
-    let owner = Some((table.name.clone(), column.to_owned()));
-    txn.catalog().sequences().find(|s| s.schema == table.schema && s.owned_by == owner).cloned()
+    txn.catalog().identity_sequence(table, column).cloned()
 }
 
 /// The sequence identity column `column` of `table` draws from: a partition's is the one of the
 /// partitioned table at the top.
-fn shared_identity_sequence(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
-    let cat = txn.catalog();
+pub(crate) fn shared_identity_sequence(cat: &pgmem_catalog::Catalog, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
     let mut top = Arc::new(table.clone());
     while let Some(parent) = cat.partition_of(top.oid).and_then(|of| cat.table_by_oid(of.parent)) {
         top = Arc::clone(parent);
     }
-    identity_sequence_of(txn, &top, column)
+    cat.identity_sequence(&top, column).cloned()
 }
 
 fn not_ready(message: String) -> SqlError {
@@ -214,7 +215,7 @@ pub(crate) fn alter_identity(
         ir::AlterTableAction::SetIdentity { column, always, options } => {
             let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
             if col.identity.is_some()
-                && let Some(seq) = shared_identity_sequence(txn, table, column)
+                && let Some(seq) = shared_identity_sequence(txn.catalog(), table, column)
             {
                 let mut new = (*seq).clone();
                 let restart = crate::sequences::apply_options(txn.catalog(), &mut new, options, false)?;
