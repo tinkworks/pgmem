@@ -546,7 +546,8 @@ fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 }
 
 /// `pg_get_expr`: pgmem stores the deparsed expression as the node tree, so printing it is the
-/// identity except in pretty mode. `pg_attrdef.adbin` also has the number of its column.
+/// identity except in pretty mode. `pg_attrdef.adbin` also has the number of its column, and
+/// `pg_proc.proargdefaults` the OID of its function.
 fn get_expr_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if let Value::Text(tree) = &a[0]
         && let Some((attnum, text)) = crate::deparse::parse_column_expr_tree(tree)
@@ -558,6 +559,18 @@ fn get_expr_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             {
                 return Ok(Value::Text(pretty));
             }
+        }
+        return Ok(Value::Text(text.to_owned()));
+    }
+    if let Value::Text(tree) = &a[0]
+        && let Some((function, text)) = crate::deparse::parse_argument_defaults_tree(tree)
+    {
+        let catalog = ctx.txn.catalog();
+        if a.get(2).and_then(Value::as_bool) == Some(true)
+            && let Some(f) = catalog.function_by_oid(function)
+            && let Some(pretty) = crate::deparse::with_pretty(true, || crate::deparse::deparse_argument_defaults(catalog, f))?
+        {
+            return Ok(Value::Text(pretty));
         }
         return Ok(Value::Text(text.to_owned()));
     }
