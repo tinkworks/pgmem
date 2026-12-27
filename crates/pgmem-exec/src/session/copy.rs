@@ -207,7 +207,7 @@ impl Session {
     /// The table to copy (outer error: no such relation; inner: one COPY cannot use).
     fn copy_table(&self, name: &ir::ObjectName, from: bool) -> SqlResult<SqlResult<TableDef>> {
         let catalog = self.catalog_snapshot();
-        let rel = catalog.find_relation(name)?.ok_or_else(|| SqlError::undefined_table(&name.to_string()))?;
+        let rel = catalog.find_relation(name)?.ok_or_else(|| catalog.missing_relation(name))?;
         let base = name.base();
         Ok(match rel {
             Relation::Table(t) if !from && catalog.is_partitioned(t.oid) => {

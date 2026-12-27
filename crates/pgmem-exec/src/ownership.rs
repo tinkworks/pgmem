@@ -134,6 +134,11 @@ impl Checker<'_> {
         crate::bind::resolve_type_name(self.catalog, t).map_or(Ok(()), |(ty, _)| self.resolved_type_privilege(&ty))
     }
 
+    /// The same for the type of a typed table. One that cannot be is refused as such first.
+    fn of_type_privilege(&self, t: &ir::TypeName) -> SqlResult<()> {
+        crate::typed_tables::of_type(self.catalog, t).map_or(Ok(()), |_| self.type_privilege(t))
+    }
+
     fn resolved_type_privilege(&self, ty: &pgmem_types::Type) -> SqlResult<()> {
         let elem = match ty {
             pgmem_types::Type::Array(e) => e,
@@ -212,6 +217,15 @@ impl Checker<'_> {
             return Err(not_owner("type", &self.type_display(&t.as_type())));
         }
         Ok(Some(t.oid))
+    }
+
+    /// Ownership of the composite type `name` names, for what alters it as a relation: Postgres
+    /// calls it a table then.
+    fn require_composite(&self, name: &ir::ObjectName) -> SqlResult<()> {
+        match self.catalog.find_composite_relation(name) {
+            Ok(Some(t)) if !self.owns(&self.owner(t.oid)) => Err(not_owner("table", &t.name)),
+            _ => Ok(()),
+        }
     }
 
     fn require_schema(&self, schema: &str) -> SqlResult<()> {
@@ -365,6 +379,7 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             if let Some((parent, _)) = &ct.options.partition_of {
                 ck.relation_named(parent, Label::Kind, |_| true)?;
             }
+            ct.options.of_type.iter().try_for_each(|ty| ck.of_type_privilege(ty))?;
             ct.columns.iter().try_for_each(|c| ck.type_privilege(&c.ty))
         }
         Statement::AlterTable(at) => check_alter_table(&ck, at),
@@ -465,7 +480,17 @@ pub(crate) fn check_ddl(stmt: &Statement, catalog: &Catalog, env: &SessionEnv) -
             }
             Ok(())
         }
-        Statement::AlterType(at) => ck.require_type(&at.name).map(drop),
+        Statement::AlterType(at) => {
+            if let ir::AlterTypeAction::RenameAttribute { .. } | ir::AlterTypeAction::Attributes(_) = &at.action {
+                // `RENAME ATTRIBUTE` renames the column of a table too.
+                if let (ir::AlterTypeAction::RenameAttribute { .. }, Some(rel)) = (&at.action, ck.relation(&at.name)?) {
+                    return ck.require_relation(&rel, Label::Kind);
+                }
+                ck.usage(&at.name)?;
+                ck.require_composite(&at.name)?;
+            }
+            ck.require_type(&at.name).map(drop)
+        }
         Statement::AlterDomain(ad) => ck.require_type(&ad.name).map(drop),
         Statement::AlterSchema { name, rename_to, .. } => {
             ck.require_schema(name)?;
@@ -617,7 +642,7 @@ pub(crate) fn check_replace_function(catalog: &Catalog, env: &SessionEnv, old: &
 }
 
 fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
-    let Some(rel) = ck.relation(&at.name)? else { return Ok(()) };
+    let Some(rel) = ck.relation(&at.name)? else { return ck.require_composite(&at.name) };
     for a in &at.actions {
         if let ir::AlterTableAction::OwnerTo(new) = a {
             return ck.owner_to(&ck.relation_owner(&rel), new, Some(rel.schema()), not_owner(relation_kind(&rel), rel.name()));
@@ -632,6 +657,7 @@ fn check_alter_table(ck: &Checker, at: &ir::AlterTable) -> SqlResult<()> {
             match action {
                 ir::AlterTableAction::AddColumn { column, .. } => ck.type_privilege(&column.ty)?,
                 ir::AlterTableAction::AlterType { ty, .. } => ck.type_privilege(ty)?,
+                ir::AlterTableAction::OfType(Some(ty)) => ck.of_type_privilege(ty)?,
                 ir::AlterTableAction::Inherit(name) => {
                     if ck.catalog.partition_of(table.oid).is_some() {
                         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change inheritance of a partition"));
@@ -747,6 +773,28 @@ fn check_owned_children(ck: &Checker, parent: Oid, action: &ir::AlterTableAction
         }
         ck.require_relation(&Relation::Table(std::sync::Arc::clone(child)), Label::Kind)?;
         check_owned_children(ck, oid, action)?;
+    }
+    Ok(())
+}
+
+/// `ALTER TYPE ... CASCADE` does `action` to `tables`, the typed tables of the type: each has to be
+/// the current role's, with the children the action reaches (`ATTypedTableRecursion`).
+pub(crate) fn check_typed_tables(
+    catalog: &Catalog,
+    env: &SessionEnv,
+    tables: &[std::sync::Arc<TableDef>],
+    action: &ir::AlterTableAction,
+) -> SqlResult<()> {
+    let role = current_role(env);
+    if is_superuser(catalog, env, &role) {
+        return Ok(());
+    }
+    let ck = Checker { catalog, env, role };
+    for t in tables {
+        ck.require_relation(&Relation::Table(std::sync::Arc::clone(t)), Label::Kind)?;
+        if alter_reaches_children(catalog, t, action) {
+            check_owned_children(&ck, t.oid, action)?;
+        }
     }
     Ok(())
 }

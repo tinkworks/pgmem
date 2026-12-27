@@ -1,0 +1,276 @@
+# A row constructor without a cast, converted to a composite type by where it is stored: it follows the
+# attributes added to and dropped from the type.
+
+statement ok
+CREATE TYPE p AS (x int, y int); CREATE TYPE o AS (a p, n int); CREATE DOMAIN dp AS p
+
+statement ok
+CREATE TABLE d1 (id int, c p DEFAULT ROW(1, 2))
+
+statement ok
+CREATE TABLE d2 (id int, c o DEFAULT ROW(ROW(1, 2), 3))
+
+statement ok
+CREATE TABLE d3 (id int, c dp DEFAULT ROW(1, 2))
+
+statement ok
+CREATE TABLE d4 (id int, c p DEFAULT (1, 2))
+
+statement ok
+CREATE TABLE d5 (id int, c p GENERATED ALWAYS AS (ROW(id, id + 1)) STORED)
+
+statement ok
+CREATE TABLE d6 (id int, c o DEFAULT ROW(ROW(1, 2)::p, 3))
+
+statement ok
+CREATE TABLE d8 (id int, c p DEFAULT ROW(1, 2)::p)
+
+statement ok
+CREATE DOMAIN dd AS p DEFAULT ROW(5, 6); CREATE TABLE d7 (id int, c dd)
+
+statement ok
+CREATE FUNCTION f(a int, c p DEFAULT ROW(7, 8)) RETURNS text LANGUAGE sql AS $$ SELECT c::text $$
+
+query
+SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace) ORDER BY 1, adnum
+----
+adrelid:text | pg_get_expr:text
+d1 | ROW(1, 2)
+d2 | ROW(ROW(1, 2), 3)
+d3 | ROW(1, 2)
+d4 | ROW(1, 2)
+d5 | ROW(id, (id + 1))
+d6 | ROW(ROW(1, 2)::p, 3)
+d8 | ROW(1, 2)::p
+
+statement ok
+ALTER TYPE p ADD ATTRIBUTE k int
+
+query
+SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace) ORDER BY 1, adnum
+----
+adrelid:text | pg_get_expr:text
+d1 | ROW(1, 2, NULL)
+d2 | ROW(ROW(1, 2, NULL), 3)
+d3 | ROW(1, 2, NULL)
+d4 | ROW(1, 2, NULL)
+d5 | ROW(id, (id + 1), NULL)
+d6 | ROW(ROW(1, 2, NULL)::p, 3)
+d8 | ROW(1, 2, NULL)::p
+
+statement ok
+INSERT INTO d1 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d1
+----
+id:int4 | c:text
+1 | (1,2,)
+
+statement ok
+INSERT INTO d2 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d2
+----
+id:int4 | c:text
+1 | ("(1,2,)",3)
+
+statement ok
+INSERT INTO d3 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d3
+----
+id:int4 | c:text
+1 | (1,2,)
+
+statement ok
+INSERT INTO d4 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d4
+----
+id:int4 | c:text
+1 | (1,2,)
+
+statement ok
+INSERT INTO d5 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d5
+----
+id:int4 | c:text
+1 | (1,2,)
+
+statement ok
+INSERT INTO d6 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d6
+----
+id:int4 | c:text
+1 | ("(1,2,)",3)
+
+statement ok
+INSERT INTO d7 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d7
+----
+id:int4 | c:text
+1 | (5,6,)
+
+statement ok
+INSERT INTO d8 (id) VALUES (1)
+
+query
+SELECT id, c::text FROM d8
+----
+id:int4 | c:text
+1 | (1,2,)
+
+query
+SELECT f(1)
+----
+f:text
+(7,8,)
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE x
+
+query
+SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace) ORDER BY 1, adnum
+----
+adrelid:text | pg_get_expr:text
+d1 | ROW(2, NULL)
+d2 | ROW(ROW(2, NULL), 3)
+d3 | ROW(2, NULL)
+d4 | ROW(2, NULL)
+d5 | ROW((id + 1), NULL)
+d6 | ROW(ROW(2, NULL)::p, 3)
+d8 | ROW(2, NULL)::p
+
+statement ok
+INSERT INTO d1 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d1 ORDER BY id
+----
+id:int4 | c:text
+1 | (2,)
+2 | (2,)
+
+statement ok
+INSERT INTO d2 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d2 ORDER BY id
+----
+id:int4 | c:text
+1 | ("(2,)",3)
+2 | ("(2,)",3)
+
+statement ok
+INSERT INTO d3 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d3 ORDER BY id
+----
+id:int4 | c:text
+1 | (2,)
+2 | (2,)
+
+statement ok
+INSERT INTO d4 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d4 ORDER BY id
+----
+id:int4 | c:text
+1 | (2,)
+2 | (2,)
+
+statement ok
+INSERT INTO d5 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d5 ORDER BY id
+----
+id:int4 | c:text
+1 | (2,)
+2 | (3,)
+
+statement ok
+INSERT INTO d6 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d6 ORDER BY id
+----
+id:int4 | c:text
+1 | ("(2,)",3)
+2 | ("(2,)",3)
+
+statement ok
+INSERT INTO d7 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d7 ORDER BY id
+----
+id:int4 | c:text
+1 | (6,)
+2 | (6,)
+
+statement ok
+INSERT INTO d8 (id) VALUES (2)
+
+query
+SELECT id, c::text FROM d8 ORDER BY id
+----
+id:int4 | c:text
+1 | (2,)
+2 | (2,)
+
+query
+SELECT f(1)
+----
+f:text
+(8,)
+
+statement ok
+ALTER TYPE o DROP ATTRIBUTE n
+
+statement ok
+INSERT INTO d2 (id) VALUES (3)
+
+query
+SELECT id, c::text FROM d2 ORDER BY id
+----
+id:int4 | c:text
+1 | ("(2,)")
+2 | ("(2,)")
+3 | ("(2,)")
+
+statement ok
+INSERT INTO d6 (id) VALUES (3)
+
+query
+SELECT id, c::text FROM d6 ORDER BY id
+----
+id:int4 | c:text
+1 | ("(2,)")
+2 | ("(2,)")
+3 | ("(2,)")
+
+query
+SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace) ORDER BY 1, adnum
+----
+adrelid:text | pg_get_expr:text
+d1 | ROW(2, NULL)
+d2 | ROW(ROW(2, NULL))
+d3 | ROW(2, NULL)
+d4 | ROW(2, NULL)
+d5 | ROW((id + 1), NULL)
+d6 | ROW(ROW(2, NULL)::p)
+d8 | ROW(2, NULL)::p
+
