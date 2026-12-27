@@ -32,15 +32,17 @@ const BYTES_PER_TOKEN: usize = 128;
 /// about 1 KB a level of a chain in a release build.
 const BYTES_PER_SPANNED_TOKEN: usize = 4096;
 
-/// Stack allowed per level sqlparser counts: a debug build takes up to 84 KB (measured on
-/// nested `row(`, `abs(`, `(1*` and subqueries, x86-64 Linux, 2026-12-27).
-const BYTES_PER_PARSE_LEVEL: usize = 96 << 10;
+/// Stack allowed per level sqlparser counts. Of 80 nested shapes, `a join (b join (...` takes the
+/// most in a debug build, 160 KB, and `a join (select * from a join (...` in a release build,
+/// 26 KB (x86-64 Linux, 2026-12-27).
+const BYTES_PER_PARSE_LEVEL: usize = if cfg!(debug_assertions) { 176 << 10 } else { 32 << 10 };
 
 /// The least number of levels sqlparser may recurse, its own default.
 const MIN_PARSE_DEPTH: usize = 50;
 
-/// How deep sqlparser may recurse from here: 512 levels at the top of a server thread's stack,
-/// fewer in a function or trigger, whose callers are already on it.
+/// How deep sqlparser may recurse from here: over 2,200 levels at the top of a server thread's
+/// stack, fewer in a function or trigger, whose callers are already on it. It counts one level
+/// for `(`, `NOT` or `CASE`, and two for `(1 + (`, `NOT (` or a subquery.
 fn max_parse_depth() -> usize {
     (stack::budget().saturating_sub(stack::used()) / BYTES_PER_PARSE_LEVEL).max(MIN_PARSE_DEPTH)
 }
@@ -50,8 +52,8 @@ pub(crate) fn parser() -> sqlparser::parser::Parser<'static> {
     sqlparser::parser::Parser::new(&crate::dialect::PgDialect).with_recursion_limit(max_parse_depth())
 }
 
-/// How deep a lowered expression may nest on this thread: 12288 levels on the server's
-/// threads, 256 on a thread with the default budget.
+/// How deep a lowered expression may nest on this thread: 18432 levels on the server's
+/// threads in a release build, 256 on a thread with the default budget.
 pub(crate) fn max_expr_depth() -> usize {
     stack::budget() / BYTES_PER_EXPR_LEVEL
 }

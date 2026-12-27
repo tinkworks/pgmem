@@ -5,6 +5,8 @@
 //! - Any other prefix operator binds like a generic operator (`qual_Op a_expr %prec Op`), looser
 //!   than arithmetic: `~ a + 1` is `~ (a + 1)`.
 //! - Comparisons do not associate (`%nonassoc '<' '>' '=' ...`): `a = b = c` is a syntax error.
+//! - `NOT` and `CASE` are reserved words, never the name of a column. sqlparser tries them as one
+//!   when what follows does not parse, which turned its recursion limit into a syntax error.
 
 use sqlparser::ast::{BinaryOperator, ColumnOption, DataType, Expr, GranteesType, Ident, ObjectNamePart, Statement, UnaryOperator};
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, Precedence};
@@ -44,6 +46,10 @@ impl Dialect for PgDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        // sqlparser's limit is sized by measured frames; a build with larger ones ends here.
+        if pgmem_types::stack::exceeded() {
+            return Some(Err(ParserError::RecursionLimitExceeded));
+        }
         let (op, prec) = match parser.peek_token_ref().token {
             Token::Minus => (UnaryOperator::Minus, SIGN_PREC),
             Token::Plus => (UnaryOperator::Plus, SIGN_PREC),
@@ -52,6 +58,14 @@ impl Dialect for PgDialect {
             Token::PGSquareRoot => (UnaryOperator::PGSquareRoot, self.prec_value(Precedence::PgOther)),
             Token::PGCubeRoot => (UnaryOperator::PGCubeRoot, self.prec_value(Precedence::PgOther)),
             Token::AtSign => (UnaryOperator::PGAbs, self.prec_value(Precedence::PgOther)),
+            Token::Word(ref w) if w.quote_style.is_none() && w.keyword == Keyword::NOT => {
+                parser.advance_token();
+                return Some(parser.parse_not());
+            }
+            Token::Word(ref w) if w.quote_style.is_none() && w.keyword == Keyword::CASE => {
+                parser.advance_token();
+                return Some(parser.parse_case_expr());
+            }
             _ => return BASE.parse_prefix(parser),
         };
         parser.advance_token();

@@ -27,6 +27,9 @@ pub struct EnumLabel {
 /// One attribute of a composite type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
+    /// Tells the attribute from every other one its type has or had, whatever they are called (what
+    /// `attnum` does in PostgreSQL). 0 in a record.
+    pub id: u32,
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
@@ -507,8 +510,8 @@ mod tests {
             schema: "public".into(),
             kind: UserKind::Composite {
                 fields: vec![
-                    Field { name: "street".into(), ty: Type::Text, typmod: -1, collation: None, ndims: 0 },
-                    Field { name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None, ndims: 0 },
+                    Field { id: 1, name: "street".into(), ty: Type::Text, typmod: -1, collation: None, ndims: 0 },
+                    Field { id: 2, name: "zip".into(), ty: Type::Int4, typmod: -1, collation: None, ndims: 0 },
                 ],
                 relid: 0,
             },
