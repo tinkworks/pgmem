@@ -60,6 +60,19 @@ impl BuiltinProc {
         self.has('r')
     }
 
+    /// The argument types of a call with `n` arguments, the VARIADIC one written out.
+    pub fn args_for(&self, n: usize) -> Vec<u32> {
+        let mut args = self.args.clone();
+        if self.field(11).ends_with('v')
+            && let Some(last) = args.pop()
+        {
+            // `VARIADIC "any"` is not an array.
+            let element = pgmem_types::Type::from_oid(last).and_then(|t| t.element().map(pgmem_types::Type::oid)).unwrap_or(last);
+            args.resize(n.max(self.args.len()), element);
+        }
+        args
+    }
+
     pub fn is_strict(&self) -> bool {
         self.has('s')
     }

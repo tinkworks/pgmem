@@ -50,6 +50,11 @@ fn operators_named(name: &str) -> impl Iterator<Item = &'static Operator> {
     operators().iter().filter(move |o| o.name == name)
 }
 
+/// The operand types of the built-in operators `name` (left 0: a prefix operator).
+pub(crate) fn operator_operands(name: &str) -> impl Iterator<Item = (u32, u32)> {
+    operators_named(name).map(|o| (o.left, o.right))
+}
+
 /// The binary operator on types `left` and `right`.
 pub(crate) fn binary_operator(name: &str, left: u32, right: u32) -> Option<u32> {
     operators_named(name).find(|o| o.left == left && o.right == right).map(|o| o.oid)
