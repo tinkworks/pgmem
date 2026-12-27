@@ -279,8 +279,8 @@ fn regression_stored_and_indirect_expressions_answer_as_deep_as_on_a_server() {
 
 #[test]
 fn regression_altering_an_object_with_a_deep_stored_tree_is_not_a_crash() {
-    // A release build makes these objects at 6,000 terms; ALTER TABLE, ALTER VIEW, LIKE and
-    // pg_get_viewdef on the materialized view cloned the tree on a 2 MiB thread and aborted.
+    // ALTER TABLE, ALTER VIEW, LIKE and pg_get_viewdef on the materialized view cloned the tree on
+    // a 2 MiB thread and aborted, in a debug build too.
     on_thread(2, || {
         let e = Embedded::new();
         let mut s = e.session();
@@ -320,7 +320,7 @@ fn regression_altering_an_object_with_a_deep_stored_tree_is_not_a_crash() {
             }
             assert_eq!(answer(&mut s, "select 1"), Ok(vec![vec![Some("1".into())]]));
         }
-        assert!(made.contains(&1_500), "{made:?}");
+        assert_eq!(made, [1_500, 6_000], "too shallow a tree would not have aborted");
         // The database, with its deep trees, is dropped here, on the small stack.
         drop(s);
         drop(e);
@@ -554,4 +554,32 @@ fn regression_memory_grows_linearly_with_the_depth_of_a_nested_row() {
         let used = peak_memory(&statements(n)).saturating_sub(shallow);
         assert!(used < 1_000 * u64::try_from(n).expect("small"), "{n} levels took {used} kB more than 2");
     }
+}
+
+/// Gives `f` a client of `pgmem_wire::serve` on a runtime of the caller's.
+fn on_own_runtime(runtime: &mut tokio::runtime::Builder, f: impl FnOnce(&mut postgres::Client)) {
+    let runtime = runtime.enable_all().build().expect("runtime");
+    let shared = pgmem_wire::Shared::new(std::sync::Arc::default(), std::sync::Arc::default());
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let server = runtime.spawn(pgmem_wire::serve(listener, std::sync::Arc::new(shared), stopped));
+    let dsn = format!("host=127.0.0.1 port={port} user=pgmem dbname=pgmem sslmode=disable");
+    f(&mut postgres::Client::connect(&dsn, postgres::NoTls).expect("connect"));
+    stop.send(true).expect("stop");
+    runtime.block_on(server).expect("the server ended");
+}
+
+#[test]
+fn serve_on_a_callers_runtime_nests_as_deep_as_its_threads_allow() {
+    let sum = |n: usize| format!("select {}", chain("1", "+", n));
+    // Threads of a size pgmem can't know: an error, not an abort.
+    on_own_runtime(&mut tokio::runtime::Builder::new_multi_thread(), |c| {
+        assert_eq!(text_value(c, &sum(20)).as_deref(), Some("20"));
+        too_deep(c, &sum(1_500));
+    });
+    on_own_runtime(pgmem_wire::statement_threads(&mut tokio::runtime::Builder::new_multi_thread()), |c| {
+        assert_eq!(text_value(c, &sum(1_500)).as_deref(), Some("1500"));
+        too_deep(c, &sum(50_000));
+    });
 }

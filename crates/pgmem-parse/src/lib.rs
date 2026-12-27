@@ -123,7 +123,11 @@ fn parse_impl(sql: &str, collect: bool) -> SqlResult<Vec<(Statement, SourceRefs)
             let mut lowered = Vec::with_capacity(stmts.len());
             for p in stmts {
                 REFS.with(|r| *r.borrow_mut() = collect.then(Vec::new));
-                QUIET.with(|q| q.set(0));
+                // A statement whose lowering panicked on this thread may have left these set.
+                QUIET.set(0);
+                AGG_DEPTH.set(0);
+                CLAUSES.with(|c| c.borrow_mut().clear());
+                rules::clear();
                 let stmt = lower_parsed(p);
                 let refs = REFS.with(|r| r.borrow_mut().take()).unwrap_or_default();
                 let mut stmt = stmt?;
