@@ -321,14 +321,7 @@ fn run_batch(session: &mut Session, sql: &str, stmts: &[pgmem_ir::Statement]) ->
     for stmt in stmts {
         let outcome = match session.execute(stmt, &[], &[]) {
             Ok(r) => finish(session, r).map_err(DbError::from),
-            Err(e) => {
-                let notices = session
-                    .take_notices()
-                    .into_iter()
-                    .map(|n| Notice { severity: n.severity.to_owned(), code: n.code.to_owned(), message: n.message })
-                    .collect();
-                Err(DbError::from(e).with_notices(notices))
-            }
+            Err(e) => Err(DbError::from(e).with_notices(take_notices(session))),
         };
         failed = outcome.is_err();
         results.push(outcome);
@@ -336,10 +329,23 @@ fn run_batch(session: &mut Session, sql: &str, stmts: &[pgmem_ir::Statement]) ->
             break;
         }
     }
-    if let Err(e) = session.end_implicit_block(failed) {
-        results.push(Err(e.into()));
+    let ended = session.end_implicit_block(failed);
+    // Those of the deferred triggers the commit fired.
+    let notices = take_notices(session);
+    match ended {
+        Ok(()) => {
+            if let Some(Ok(last)) = results.last_mut() {
+                last.notices.extend(notices);
+            }
+        }
+        Err(e) => results.push(Err(DbError::from(e).with_notices(notices))),
     }
     results
+}
+
+fn take_notices(session: &mut Session) -> Vec<Notice> {
+    let notices = session.take_notices().into_iter();
+    notices.map(|n| Notice { severity: n.severity.to_owned(), code: n.code.to_owned(), message: n.message }).collect()
 }
 
 /// Turns an executed statement's result into its client-visible outcome.
