@@ -356,6 +356,43 @@ fn alter_table_expressions_and_domain_checks_carry_no_position() {
 }
 
 #[test]
+fn wrong_calls_of_user_functions_in_ddl_show_the_name_as_written() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute("CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)'").expect("function");
+    let mut wrong = |sql: &str, name: &str, position: Option<u32>| {
+        let e = expect_code(c.simple_query(sql), "42883");
+        assert_eq!(crate::support::message(&e), format!("function {name}(integer) does not exist"), "{sql}");
+        assert_eq!(original(&e), position, "{sql}");
+    };
+    wrong("CREATE TABLE t (a int, CHECK (norm(a) <> 'x'))", "norm", Some(31));
+    wrong("CREATE TABLE t (a int, CHECK (public.norm(a) <> 'x'))", "public.norm", Some(31));
+    wrong("CREATE TABLE t (a text CHECK (norm(a) <> 'x'), b text DEFAULT norm(1))", "norm", Some(63));
+    wrong("CREATE TABLE t (a int, b text GENERATED ALWAYS AS (norm(a)) STORED)", "norm", Some(52));
+    wrong("CREATE INDEX ON pt (norm(b), norm(a))", "norm", Some(30));
+    wrong("CREATE INDEX ON pt (b) WHERE norm(a) = 'x'", "norm", Some(30));
+    wrong("CREATE DOMAIN d AS text DEFAULT norm(1)", "norm", Some(33));
+    wrong("ALTER TABLE pt ALTER COLUMN a TYPE text USING norm(a)", "norm", Some(47));
+    wrong("ALTER TABLE pt ADD CHECK (norm(a) <> 'x')", "norm", None);
+    wrong("ALTER TABLE pt ALTER COLUMN b SET DEFAULT norm(1)", "norm", None);
+}
+
+#[test]
+fn errors_around_user_functions_and_types_in_ddl_keep_their_position() {
+    let (_db, mut c) = with_tables();
+    c.batch_execute(
+        "CREATE EXTENSION IF NOT EXISTS citext;
+         CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)'",
+    )
+    .expect("function");
+    at(&mut c, "CREATE TABLE t (a text, CHECK (CASE WHEN norm(a) THEN true END))", "42804", Some(42));
+    at(&mut c, "CREATE TABLE t (a text, CHECK (CASE WHEN a::citext THEN true END))", "42804", Some(42));
+    at(&mut c, "CREATE TABLE t (a text, CHECK (COALESCE(norm(a), 1) = 'x'))", "42804", Some(50));
+    // A function that is no aggregate or window function is refused as in a query.
+    expect_code(c.batch_execute("CREATE TABLE t (a text, CHECK (norm(DISTINCT a) <> 'x'))"), "42809");
+    expect_code(c.batch_execute("CREATE TABLE t (a text, CHECK (norm(a) OVER () <> 'x'))"), "42809");
+}
+
+#[test]
 fn alter_column_type_using_carries_positions() {
     let (_db, mut c) = with_tables();
     at(&mut c, "ALTER TABLE pt ALTER COLUMN a TYPE int USING 'x'", "22P02", Some(46));

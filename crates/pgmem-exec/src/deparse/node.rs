@@ -113,6 +113,8 @@ pub(super) enum Node {
     },
     Func {
         name: String,
+        /// Set when the function is not visible on the search path (an extension's function).
+        schema: Option<String>,
         /// The user function called; `None` for a built-in one.
         user: Option<std::sync::Arc<pgmem_catalog::FunctionDef>>,
         args: Vec<Node>,
@@ -538,6 +540,7 @@ impl Analyzer<'_> {
                         let esc = self.expr(esc);
                         Node::Func {
                             name: "like_escape".into(),
+                            schema: None,
                             user: None,
                             args: vec![implicit(p, &Type::Text), implicit(esc, &Type::Text)],
                             ty: Type::Text,
@@ -557,6 +560,7 @@ impl Analyzer<'_> {
                 }
                 let p = Node::Func {
                     name: "similar_to_escape".into(),
+                    schema: None,
                     user: None,
                     args,
                     ty: Type::Text,
@@ -636,7 +640,7 @@ impl Analyzer<'_> {
                     _ => (Type::Timestamptz, Type::Timestamp),
                 };
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
-                Node::Func { name: "timezone".into(), user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
+                Node::Func { name: "timezone".into(), schema: None, user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
             }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
@@ -890,7 +894,7 @@ impl Analyzer<'_> {
         match name.as_str() {
             "grouping" if f.name.0.len() == 1 => {
                 let args = f.args.iter().map(|a| self.expr(a)).collect();
-                Node::Func { name, user: None, args, ty: Type::Int4, syntax: Syntax::Grouping, variadic: false }
+                Node::Func { name, schema: None, user: None, args, ty: Type::Int4, syntax: Syntax::Grouping, variadic: false }
             }
             "coalesce" | "greatest" | "least" => {
                 let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
@@ -953,7 +957,8 @@ impl Analyzer<'_> {
             ("pg_collation_for", 1) if f.name.schema() == Some("pg_catalog") => Syntax::CollationFor,
             _ => Syntax::Call,
         };
-        Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
+        let schema = crate::extensions::hidden_function_schema(self.catalog, name, &types);
+        Node::Func { name: name.to_owned(), schema, user: None, args, ty: ret, syntax, variadic: f.variadic }
     }
 
     /// The user function a call resolves to; a builtin of that name and signature comes first,
@@ -1100,7 +1105,15 @@ fn user_function(name: &str, args: Vec<Node>, call: &crate::functions::UserCall,
         _ => Type::Record,
     };
     let user = Some(std::sync::Arc::clone(&call.def));
-    Node::Func { name: name.to_owned(), user, args, ty, syntax: Syntax::Call, variadic: variadic || call.variadic_from.is_some() }
+    Node::Func {
+        name: name.to_owned(),
+        schema: None,
+        user,
+        args,
+        ty,
+        syntax: Syntax::Call,
+        variadic: variadic || call.variadic_from.is_some(),
+    }
 }
 
 /// Argument coercion targets and result type of a plain function call.

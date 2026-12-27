@@ -517,6 +517,10 @@ fn sort_operator(op: &ir::ObjectName, args: &[Type]) -> SqlResult<Oid> {
 fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env: &SessionEnv) -> SqlResult<()> {
     let inputs = def.input_types();
     let old = cat.functions().find(|f| f.schema == def.schema && f.name == def.name && f.input_types() == inputs);
+    if let Some(p) = crate::extensions::provided_function(cat, &def.schema, &def.name, &inputs) {
+        let provided = p.definition(&def.schema);
+        return Err(if replace { crate::functions::wrong_kind(&def.name, p.kind) } else { crate::functions::already_exists(&provided) });
+    }
     let Some(old) = old else {
         def.oid = txn.catalog_mut().alloc_oid();
         let (oid, schema) = (def.oid, def.schema.clone());
@@ -529,7 +533,9 @@ fn store(mut def: FunctionDef, replace: bool, cat: &Catalog, txn: &mut Txn, env:
         return Err(crate::functions::already_exists(old));
     }
     crate::ownership::check_replace_function(cat, env, old)?;
-    let (Some(before), Some(after)) = (&old.aggregate, &def.aggregate) else { return Err(crate::functions::wrong_kind(old)) };
+    let (Some(before), Some(after)) = (&old.aggregate, &def.aggregate) else {
+        return Err(crate::functions::wrong_kind(&old.name, old.kind()));
+    };
     crate::functions::check_replacement(old, &def)?;
     if before.kind != after.kind {
         let kind = match before.kind {

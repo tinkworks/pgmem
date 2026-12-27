@@ -2855,6 +2855,93 @@ fn a_handler_keeps_what_it_claims_again_after_a_rerun() {
     }
 }
 
+#[test]
+fn extension_type_and_a_table_of_one_name_do_not_commit_twice() {
+    // A creates the table public.citext (and its row type) and commits while B installs citext
+    // in public.
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE TABLE public.citext (i int)",
+        "CREATE EXTENSION citext SCHEMA public",
+        "23505",
+        "SELECT (count(*) <= 1)::int FROM pg_type WHERE typname = 'citext' AND typnamespace = 'public'::regnamespace",
+    );
+}
+
+#[test]
+fn extension_function_and_a_user_function_of_one_signature_do_not_commit_twice() {
+    duplicates_never_commit(
+        "SELECT 1",
+        "CREATE FUNCTION public.digest(text, text) RETURNS bytea LANGUAGE sql AS 'SELECT NULL::bytea'",
+        "CREATE EXTENSION pgcrypto SCHEMA public",
+        "23505",
+        "SELECT (count(*) <= 1)::int FROM pg_proc WHERE proname = 'digest' AND pronargs = 2 AND proargtypes = '25 25'",
+    );
+}
+
+/// What PostgreSQL lets a user name or define like an extension's own does not keep unrelated
+/// transactions from committing.
+#[test]
+fn names_shared_with_an_extension_do_not_get_in_the_way_of_other_ddl() {
+    let (stmt, commit, _db, mut c) = race(
+        "CREATE EXTENSION citext; CREATE EXTENSION pgcrypto; CREATE TABLE _citext (i int);
+         CREATE OR REPLACE FUNCTION gen_salt(text) RETURNS text LANGUAGE sql AS 'SELECT $1'",
+        "CREATE TABLE a1 (i int)",
+        "CREATE TABLE b1 (i int)",
+        "CREATE TABLE zz_b (i int)",
+    );
+    assert_eq!((stmt, commit), (Ok(()), Ok(())));
+    holds(&mut c, "SELECT (to_regclass('a1') IS NOT NULL AND to_regclass('b1') IS NOT NULL)::int");
+}
+
+/// PostgreSQL commits both transactions (nothing of B depends on A's table); pgmem refuses B's
+/// COMMIT with 40001 because A's table calls an extension function by name, and B moved it. On either, A's table is there and B's change is there iff
+/// B committed.
+#[test]
+fn set_schema_and_a_new_table_defaulting_to_an_extension_function_end_in_a_consistent_state() {
+    let (stmt, commit, _db, mut c) = race(
+        "CREATE SCHEMA s1; CREATE EXTENSION pgcrypto",
+        "CREATE TABLE d (token bytea DEFAULT public.digest('x', 'sha256'))",
+        "ALTER EXTENSION pgcrypto SET SCHEMA s1",
+        "CREATE TABLE zz_b (i int)",
+    );
+    assert!(stmt.is_ok(), "{stmt:?}");
+    assert!(commit.is_ok() || commit == Err("40001".to_owned()), "{commit:?}");
+    holds(&mut c, "SELECT (to_regclass('d') IS NOT NULL)::int");
+    let moved = commit.is_ok();
+    // The default follows the function (PostgreSQL stores it by OID).
+    let default = c.query_one("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'd'::regclass", &[]).expect("default");
+    let default: String = default.get(0);
+    assert_eq!(default, if moved { "s1.digest('x'::text, 'sha256'::text)" } else { "digest('x'::text, 'sha256'::text)" });
+}
+
+#[test]
+fn a_default_follows_its_extension_function_through_set_schema() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE SCHEMA s1; CREATE EXTENSION pgcrypto; CREATE TABLE d (token bytea DEFAULT public.digest('x', 'sha256'))")
+        .expect("setup");
+    c.batch_execute("ALTER EXTENSION pgcrypto SET SCHEMA s1").expect("move");
+    let default = c.query_one("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'd'::regclass", &[]).expect("default");
+    assert_eq!(default.get::<_, String>(0), "s1.digest('x'::text, 'sha256'::text)");
+    // Not checked: running the default. PostgreSQL resolves it by OID; pgmem stores the call as
+    // written (`public.digest`), so an INSERT using it fails with 42883 (listed in the changelog).
+}
+
+/// The function of a new table's default need not be built in: nothing B did changes it.
+#[test]
+fn an_extension_function_in_a_default_is_not_built_in_for_the_merge() {
+    let (stmt, commit, _db, mut c) = race(
+        "CREATE EXTENSION pgcrypto",
+        "CREATE TABLE a1 (token bytea DEFAULT digest('x', 'sha256'))",
+        "CREATE TABLE b1 (i int)",
+        "CREATE TABLE zz_b (i int)",
+    );
+    assert!(stmt.is_ok(), "{stmt:?}");
+    assert!(commit.is_ok() || commit == Err("40001".to_owned()), "{commit:?}");
+    holds(&mut c, "SELECT (to_regclass('a1') IS NOT NULL)::int");
+    holds(&mut c, &format!("SELECT ((to_regclass('b1') IS NOT NULL) = {})::int", commit.is_ok()));
+}
+
 const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (id int PRIMARY KEY, s serial); INSERT INTO sc.tab VALUES (1); \
     CREATE TYPE sc.kind AS ENUM ('q', 'r'); CREATE DOMAIN sc.pos AS int CHECK (value > 0); CREATE COLLATION sc.coll FROM \"C\"; \
     CREATE FUNCTION sc.twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'; \

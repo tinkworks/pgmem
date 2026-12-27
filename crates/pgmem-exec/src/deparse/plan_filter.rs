@@ -518,12 +518,14 @@ impl Planner<'_> {
                 Some(Node::Coerce { arg: Box::new(arg), ty, typmod, implicit })
             }
             Node::Op { op, left: Some(left), right, ty } => self.operator(op, self.scalar(*left)?, self.scalar(*right)?, ty),
-            Node::Func { name, user: None, args, ty, syntax, variadic: false } if PLAIN_FUNCTIONS.contains(&name.as_str()) => {
+            Node::Func { name, schema: None, user: None, args, ty, syntax, variadic: false }
+                if PLAIN_FUNCTIONS.contains(&name.as_str()) =>
+            {
                 let args = args.into_iter().map(|a| self.scalar(a)).collect::<Option<Vec<_>>>()?;
                 if args.iter().any(is_null) || !args.iter().any(Node::has_vars) {
                     return None;
                 }
-                Some(Node::Func { name, user: None, args, ty, syntax, variadic: false })
+                Some(Node::Func { name, schema: None, user: None, args, ty, syntax, variadic: false })
             }
             Node::Coalesce { args, ty } => {
                 let args = args.into_iter().map(|a| self.scalar(a)).collect::<Option<Vec<_>>>()?;

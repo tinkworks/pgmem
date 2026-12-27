@@ -20,6 +20,7 @@ mod event_triggers;
 mod extmembers;
 mod inherit;
 mod merge;
+pub use merge::{EXTENSION_PROC_OID_BASE, EXTENSION_PROCS, EXTENSION_TYPE_NAMES};
 mod names;
 mod partitions;
 mod policies;
@@ -877,6 +878,7 @@ pub fn type_mentions(ty: &Type, oid: Oid) -> bool {
     match ty {
         Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => *o == oid,
         Type::Array(e) => type_mentions(e, oid),
+        Type::CiText | Type::HStore => ty.oid() == oid,
         _ => false,
     }
 }
@@ -1189,6 +1191,12 @@ impl Catalog {
                     set(&mut v);
                     map.insert(QualName::new(new, &k.name), Arc::new(v));
                 }
+            }
+        }
+        // An extension installed in the schema follows it.
+        for e in self.extensions.values_mut() {
+            if e.schema == old {
+                e.schema = new.to_owned();
             }
         }
         moved(&mut self.tables, old, new, |t: &mut TableDef| t.schema = new.to_owned());
@@ -1786,10 +1794,14 @@ impl Catalog {
     /// (an array type). Types share `pg_type`'s namespace with the row types of tables and views.
     pub fn type_exists(&self, schema: &str, name: &str) -> bool {
         let key = QualName::new(schema, name);
-        self.types.contains_key(&key) || self.tables.contains_key(&key) || self.views.contains_key(&key)
+        self.types.contains_key(&key)
+            || self.tables.contains_key(&key)
+            || self.views.contains_key(&key)
+            || self.extension_has_type(schema, name)
     }
 
-    fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+    /// 42710 when a type cannot be created as, or renamed to, `schema.name`.
+    pub fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
         if self.type_exists(schema, name) {
             return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists")));
         }
@@ -1845,7 +1857,7 @@ impl Catalog {
 
     /// Fails like Postgres when a new relation's row type would collide with a type.
     fn ensure_rowtype_free(&self, schema: &str, name: &str) -> SqlResult<()> {
-        if self.types.contains_key(&QualName::new(schema, name)) {
+        if self.types.contains_key(&QualName::new(schema, name)) || self.extension_has_type(schema, name) {
             return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists")).with_hint(
                 "A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type.",
             ));
