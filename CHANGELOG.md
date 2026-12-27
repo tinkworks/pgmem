@@ -48,7 +48,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - Nested `ROW(...)` (#423): a record whose text would pass PostgreSQL's 1 GB string limit fails at once with PostgreSQL's error (`54000`, or `XX000` in an array); 34 levels took more than 2 GB of memory. PostgreSQL's text of a nested record doubles with each level.
-- Rows, function calls, parentheses, `CASE` and subqueries nest several hundred levels deep; a statement deeper than about 50 failed with `54001`.
+- Parentheses, `NOT`, `CASE`, subqueries, rows and function calls nest over 1,000 levels deep (#424); a statement deeper than about 50 failed with `54001`, or with a syntax error (`42601`) in `NOT` and `CASE`. Deeper than pgmem's stack allows is always `54001`. For this a server or `EmbeddedSession` thread reserves 96 MiB of address space for its stack, 448 MiB in a debug build (64 MiB before); only what a statement uses is committed.
+- Several hundred nested joins (`a JOIN (b JOIN (...))`) no longer overflow the stack of a debug build, which aborted the process.
 - Printed definitions follow PostgreSQL in more places (#413); a tool that compares them saw false changes:
   - `- (-5)` prints `5` (it printed `'--5'::numeric`, which does not run), and `ROW(a, b)::text` keeps its cast.
   - A value of a domain prints the cast to its base type where an operator or function takes that type (`((d)::text = 'x'::text)`), a literal cast to a domain prints both types (`('x'::text)::dtext`), and a domain column's default prints the base type (`'x'::text`).
