@@ -285,6 +285,9 @@ Each gap was run against `main` on 2026-12-27, except the list of ICU locales. I
   (*no issue yet*). PL/pgSQL has no cursors, nor is there a type `refcursor` (*no issue yet*). COMMIT and
   ROLLBACK in a procedure fail with 2D000 (*no issue yet*). Polymorphic arguments and results
   (`anyelement`) do not exist (*no issue yet*).
+- **Triggers**: a trigger function cannot read the transition tables of `REFERENCING OLD / NEW TABLE` (42P01)
+  (#407). A `DEFERRABLE INITIALLY DEFERRED` constraint trigger fires at the end of the statement, not at COMMIT,
+  and `SET CONSTRAINTS` does not find it by name (42704) (#406).
 - **Event triggers** are stored but never fire (*no issue yet*).
 - **Aggregates**: user-defined ones take no polymorphic arguments and no `internal` state, ordered-set and
   hypothetical-set ones are stored but calls of them fail (0A000), and so do calls of an aggregate over a
