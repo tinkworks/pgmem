@@ -19,8 +19,14 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
         .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
         .chain(catalog.inherit_links().into_iter().map(|(child, parent, _)| (child, parent)))
         .map(|(child, parent)| (rowtype_oid_of(child), rowtype_oid_of(parent)));
+    let extension_types = crate::extensions::EXTENSION_TYPES
+        .iter()
+        .filter_map(|(ext, typname, _)| catalog.extension(ext).map(|e| (*typname, e.schema.clone())));
     Arc::new(
-        Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()).with_row_parents(parents),
+        Registry::new(user.chain(rows))
+            .with_uncommitted_enum_values(uncommitted_enum_values.iter().copied())
+            .with_row_parents(parents)
+            .with_extension_types(extension_types),
     )
 }
 
@@ -82,6 +88,9 @@ pub fn lookup_type(catalog: &Catalog, name: &pgmem_ir::ObjectName) -> SqlResult<
 }
 
 fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
+    if let Some(t) = crate::extensions::type_in_schema(catalog, schema, name) {
+        return Some(t);
+    }
     if let Some(t) = catalog.type_by_name(schema, name) {
         return Some(t.as_type());
     }
@@ -148,13 +157,54 @@ pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
         Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        // A name PostgreSQL has too stays as it is: the arguments tell which one is called.
-        Leaf::Function(name) if name.0.len() == 1 && !crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) => {
-            if let Some(f) = catalog.find_functions(name).first() {
-                *name = ObjectName(vec![f.schema.clone(), f.name.clone()]);
-            }
-        }
+        Leaf::Function(name, added) => qualify_function(name, added, catalog),
         _ => {}
+    });
+}
+
+/// Schema-qualifies an unqualified name of user functions. A name PostgreSQL or an extension has too
+/// stays as it is: the arguments tell which one is called.
+fn qualify_function(name: &mut pgmem_ir::ObjectName, added: &mut pgmem_ir::SchemaAdded, catalog: &Catalog) {
+    let shared = |n: &str| {
+        crate::catalog_views::builtin_procs().iter().any(|p| p.name == n)
+            || crate::extensions::extension_procs().iter().any(|p| p.name == n)
+    };
+    if name.0.len() == 1
+        && !shared(name.base())
+        && let Some(f) = catalog.find_functions(name).first()
+    {
+        *name = pgmem_ir::ObjectName(vec![f.schema.clone(), f.name.clone()]);
+        added.0 = true;
+    }
+}
+
+/// Schema-qualifies the user functions called by the expressions `stmt` stores in a table, index,
+/// domain, statistics object or argument default, as PostgreSQL stores their OIDs. Views, policies and
+/// rules keep the search path they were made with instead.
+pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    use pgmem_ir::Statement as S;
+    let stores = match stmt {
+        S::CreateTable(ct) => ct.as_query.is_none(),
+        S::AlterTable(_) | S::CreateIndex(_) | S::CreateDomain(_) | S::AlterDomain(_) | S::CreateStatistics(_) | S::CreateFunction(_) => {
+            true
+        }
+        _ => false,
+    };
+    if stores {
+        stmt.walk_leaves_mut(&mut |leaf| {
+            if let pgmem_ir::Leaf::Function(name, added) = leaf {
+                qualify_function(name, added, catalog);
+            }
+        });
+    }
+}
+
+/// [`qualify_stored_functions`] of one expression.
+pub(crate) fn qualify_expr_functions(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
+    expr.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Function(name, added) = leaf {
+            qualify_function(name, added, catalog);
+        }
     });
 }
 
@@ -165,6 +215,7 @@ pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &
 fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
     let Ok((resolved, _)) = crate::bind::resolve_type_name(catalog, ty) else { return };
     let Some(schema) = user_type_schema(catalog, &resolved) else { return };
+    ty.schema_added.0 |= ty.schema.is_none();
     ty.schema = Some(schema);
 }
 
@@ -185,6 +236,7 @@ pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::Typ
 /// The schema owning a user type or a relation's row type (through arrays).
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
+        Type::CiText | Type::HStore => crate::extensions::type_by_oid(catalog, ty.oid()).map(|(_, schema, _)| schema),
         Type::Array(elem) => user_type_schema(catalog, elem),
         Type::Enum(oid) | Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => {
             catalog.type_by_oid(*oid).map(|t| t.schema.clone())

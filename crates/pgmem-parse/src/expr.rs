@@ -1120,6 +1120,7 @@ pub(crate) fn lower_type(dt: &sq::DataType) -> SqlResult<TypeName> {
                 modifiers: mods.iter().filter_map(|m| m.to_string().parse().ok()).collect(),
                 array_dims: 0,
                 schema: n.schema().map(str::to_owned),
+                schema_added: pgmem_ir::SchemaAdded(false),
             }
         }
         D::Array(elem) => {

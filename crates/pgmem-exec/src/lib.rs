@@ -33,6 +33,7 @@ mod extensions;
 mod fielddeps;
 mod fk_deps;
 pub mod funcs;
+mod function_deps;
 pub mod functions;
 mod hashorder;
 mod inherit;

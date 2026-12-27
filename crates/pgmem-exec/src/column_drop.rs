@@ -394,19 +394,19 @@ impl Node {
     }
 
     /// The relation it is or belongs to.
-    fn relation(self, cat: &Catalog) -> Option<QualName> {
+    pub(crate) fn relation(self, cat: &Catalog) -> Option<QualName> {
         let table = match self {
             Node::View(_) | Node::MatView(_) => return self.view(cat),
             Node::Column((table, _)) | Node::Default((table, _)) | Node::ForeignKey { table, .. } => table,
             Node::Policy(oid) => cat.policies().find(|p| p.oid == oid)?.table,
-            Node::Rule(oid) => return cat.relation_by_oid(cat.rule_by_oid(oid)?.table).map(|r| QualName::new(r.schema(), r.name())),
+            Node::Rule(oid) => cat.rule_by_oid(oid)?.table,
             Node::Trigger(oid) => cat.triggers().find(|t| t.oid == oid)?.table,
             Node::Sequence(_) | Node::Index(_) => return None,
         };
-        cat.table_by_oid(table).map(|t| t.qualified())
+        cat.relation_by_oid(table).map(|r| QualName::new(r.schema(), r.name()))
     }
 
-    fn exists(self, cat: &Catalog) -> bool {
+    pub(crate) fn exists(self, cat: &Catalog) -> bool {
         let column = |(table, slot): Column| cat.table_by_oid(table).and_then(|t| t.columns.get(slot)).filter(|c| !c.dropped);
         match self {
             Node::Column(c) => column(c).is_some(),
@@ -421,7 +421,7 @@ impl Node {
     }
 
     /// The object as DROP names it.
-    fn describe(self, cat: &Catalog) -> String {
+    pub(crate) fn describe(self, cat: &Catalog) -> String {
         let shown = |q: Option<QualName>| q.map(|q| display_name(cat, &q)).unwrap_or_default();
         let table = |oid: Oid| shown(cat.table_by_oid(oid).map(|t| t.qualified()));
         let column = |(t, slot): Column| {
@@ -442,7 +442,8 @@ impl Node {
             }
             Node::Rule(oid) => cat.rule_by_oid(oid).map(|r| crate::rules::describe(cat, r)).unwrap_or_default(),
             Node::Trigger(oid) => {
-                cat.triggers().find(|t| t.oid == oid).map(|t| format!("trigger {} on table {}", t.name, table(t.table))).unwrap_or_default()
+                let name = cat.triggers().find(|t| t.oid == oid).map(|t| t.name.clone()).unwrap_or_default();
+                format!("trigger {name} on table {}", shown(self.relation(cat)))
             }
             Node::ForeignKey { table: t, oid } => {
                 foreign_key(cat, t, oid).map(|(_, con)| format!("constraint {} on table {}", con.name, table(t))).unwrap_or_default()

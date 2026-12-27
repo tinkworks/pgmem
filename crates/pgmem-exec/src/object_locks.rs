@@ -2,9 +2,9 @@
 //! something use a type, function or schema keeps others from dropping it until the transaction ends, and
 //! waits for one that is dropping it. They are kept with the relation locks, by OID.
 //!
-//! Only uses that `DROP` itself finds are locked, so that a `DROP` that waited is refused as one that
-//! runs afterwards. For the others (a function in a view, a CHECK constraint or an index, an argument's
-//! type) COMMIT still refuses the merge (`pgmem_catalog`'s `merge.rs`).
+//! Every use locked is one that `DROP` itself finds, so that a `DROP` that waited is refused as one that
+//! runs afterwards. Not locked yet are a function in a view, a CHECK constraint or an index, and an
+//! argument's type: COMMIT still refuses the merge (`pgmem_catalog`'s `merge.rs`).
 
 use crate::catalog_views::{NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_types, trigger_when_users};
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
