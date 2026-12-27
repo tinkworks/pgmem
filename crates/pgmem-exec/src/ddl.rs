@@ -656,7 +656,7 @@ fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
 
 /// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
 pub(crate) fn rows_to_check(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
-    padded(txn.scan_to_check(def.oid), def)
+    txn.scan_to_check(&[def.oid]).into_iter().flat_map(|rows| padded(rows, def)).collect()
 }
 
 fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
@@ -1838,34 +1838,38 @@ fn unused(_: Scope) {}
 /// PostgreSQL checks the newest rows then.
 pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint, new: bool) -> SqlResult<Option<(u64, SqlError)>> {
     let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
-    let rows = |t: &TableDef| {
-        if txn.isolation() != pgmem_storage::Isolation::ReadCommitted {
-            return if new { rows_to_check(txn, t) } else { padded_rows(txn, t) };
-        }
-        let mut rows = txn.scan_current(t.oid);
-        rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, t));
-        rows
-    };
     let parent = if *ref_table == def.qualified() {
         Arc::new(def.clone())
     } else {
         txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
     };
     let ref_table = &ref_table.name;
-    let parents = if txn.catalog().is_partitioned(parent.oid) {
-        let leaves = txn.catalog().partition_leaves(parent.oid);
-        leaves.iter().flat_map(|l| rows(l).into_iter().map(|(id, r)| (id, crate::partition::remap(&r, l, &parent)))).collect()
+    // The child, the parent, and the partitions that hold the parent's rows.
+    let mut tables = vec![Arc::new(def.clone()), Arc::clone(&parent)];
+    if txn.catalog().is_partitioned(parent.oid) {
+        tables.extend(txn.catalog().partition_leaves(parent.oid));
+    }
+    let oids: Vec<u32> = tables.iter().map(|t| t.oid).collect();
+    let scanned = if txn.isolation() == pgmem_storage::Isolation::ReadCommitted {
+        oids.iter().map(|t| txn.scan_current(*t)).collect()
+    } else if new {
+        txn.scan_to_check(&oids)
     } else {
-        rows(&parent)
+        oids.iter().map(|t| txn.scan(*t)).collect()
     };
-    for (id, row) in rows(def) {
+    let mut scanned = tables.iter().zip(scanned).map(|(t, rows)| (t, padded(rows, t)));
+    let children = scanned.next().map(|(_, rows)| rows).unwrap_or_default();
+    let parents: Vec<Vec<Value>> = scanned
+        .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
+        .collect();
+    for (id, row) in children {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {
             continue;
         }
         let found = parents
             .iter()
-            .any(|(_, p)| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
+            .any(|p| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
         if !found {
             let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
             let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {

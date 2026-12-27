@@ -1625,17 +1625,23 @@ impl Catalog {
                 .filter(|(b, now)| now.is_some_and(|v| v.oid == b.oid && v.column_types != b.column_types))
                 .map(|(b, _)| super::rowtype_oid(b.oid)),
         );
+        user.is_built_over(table, changed)
+    }
+
+    /// Whether a column of `table` is of one of the types `changed`, or of a type made of one.
+    fn is_built_over(&self, table: &TableDef, mut changed: Vec<Oid>) -> bool {
         if changed.is_empty() {
             return false;
         }
+        let fields = |t: &TableDef| t.live_columns().map(|(slot, c)| (slot, c.ty.clone(), c.typmod)).collect::<Vec<_>>();
         let uses = |shown: &str, changed: &[Oid]| changed.iter().any(|o| mentions(shown, &o.to_string()));
         // Types over a changed one count too, and the row types of relations with such a column.
         let mut before = 0;
         while before != changed.len() {
             before = changed.len();
-            let types = user.types.values().map(|t| (t.oid, format!("{:?}", t.kind)));
-            let tables = user.tables.values().map(|t| (super::rowtype_oid(t.oid), format!("{:?}", fields(t))));
-            let views = user.views.values().map(|v| (super::rowtype_oid(v.oid), format!("{:?}", v.column_types)));
+            let types = self.types.values().map(|t| (t.oid, format!("{:?}", t.kind)));
+            let tables = self.tables.values().map(|t| (super::rowtype_oid(t.oid), format!("{:?}", fields(t))));
+            let views = self.views.values().map(|v| (super::rowtype_oid(v.oid), format!("{:?}", v.column_types)));
             let over = types.chain(tables).chain(views).filter(|(oid, shown)| !changed.contains(oid) && uses(shown, &changed));
             let over: Vec<Oid> = over.map(|(oid, _)| oid).collect();
             changed.extend(over);
@@ -1680,13 +1686,26 @@ impl Catalog {
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
-    /// Whether rows of the table `oid` are laid out in another way than `base` says: it is gone, or its
-    /// columns or the values of their types are others.
+    /// Whether an enum that a column of `table` is of, or is made of, has other labels than in `base`.
+    fn enum_labels_changed(&self, base: &Catalog, table: &TableDef) -> bool {
+        let other = replaced(&base.types, &self.types)
+            .filter(|(b, _)| matches!(b.kind, super::TypeDefKind::Enum { .. }))
+            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| t.kind != b.kind));
+        self.is_built_over(table, other.map(|(b, _)| b.oid).collect())
+    }
+
+    /// Whether rows of the table `oid` are laid out in another way than `base` says: it is gone, its
+    /// columns or the values of their types are others (`base` cannot compare or show a new enum label),
+    /// or its rows are in other partitions.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
         let Some(now) = self.table_by_oid(oid) else { return true };
         let columns = |t: &TableDef| t.columns.iter().map(|c| (c.ty.clone(), c.typmod, c.dropped)).collect::<Vec<_>>();
-        (!Arc::ptr_eq(before, now) && columns(before) != columns(now)) || self.types_changed(base, now, stored_values_break)
+        let partitions = |c: &Catalog| c.partition_descendants(oid).iter().map(|t| t.oid).collect::<BTreeSet<_>>();
+        (!Arc::ptr_eq(before, now) && columns(before) != columns(now))
+            || self.types_changed(base, now, stored_values_break)
+            || self.enum_labels_changed(base, now)
+            || partitions(self) != partitions(base)
     }
 
     /// Whether every name is still unique in its namespace: relations (with indexes), types

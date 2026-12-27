@@ -722,10 +722,17 @@ fn table_rows(txn: &Txn, table: &TableDef) -> Vec<Row> {
     if !catalog.is_partitioned(table.oid) {
         return crate::ddl::rows_to_check(txn, table).into_iter().map(|(_, r)| r).collect();
     }
+    let leaves = catalog.partition_leaves(table.oid);
+    leaves.iter().for_each(|leaf| txn.note_read(leaf.oid));
+    // The table itself, which has no rows, tells whether a leaf came or went.
+    let oids: Vec<pgmem_catalog::Oid> = std::iter::once(table.oid).chain(leaves.iter().map(|l| l.oid)).collect();
+    let rows = txn.scan_to_check(&oids).into_iter().skip(1);
     let mut out = Vec::new();
-    for leaf in catalog.partition_leaves(table.oid) {
-        txn.note_read(leaf.oid);
-        out.extend(crate::ddl::rows_to_check(txn, &leaf).iter().map(|(_, r)| remap(r, &leaf, table)));
+    for (leaf, rows) in leaves.iter().zip(rows) {
+        for (_, mut row) in rows {
+            crate::dml::pad(&mut row, leaf);
+            out.push(remap(&row, leaf, table));
+        }
     }
     out
 }

@@ -1889,7 +1889,10 @@ const CHECKED: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (1, 1
     CREATE TABLE c (p int); INSERT INTO c VALUES (1); CREATE DOMAIN dom AS int; CREATE DOMAIN dom2 AS dom; CREATE TABLE d (x dom2); \
     CREATE TYPE comp AS (a int, b int); CREATE TABLE e (x comp); \
     CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt_rest PARTITION OF pt DEFAULT; CREATE TABLE att (k int); \
-    CREATE TABLE pp (k int) PARTITION BY RANGE (k); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10)";
+    CREATE TABLE pp (k int) PARTITION BY RANGE (k); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10); \
+    CREATE TYPE mood AS ENUM ('a', 'b', 'c'); CREATE DOMAIN dmood AS mood; CREATE TABLE m (x mood); CREATE TABLE md (x dmood[]); \
+    CREATE TABLE q (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+    INSERT INTO q VALUES (1); CREATE TABLE cq (p int); INSERT INTO cq VALUES (1)";
 
 /// How `b_sql` ends in B's transaction at `level`, whose snapshot is older than the commit of `a_sql`. A
 /// commits before B's statement, or while that waits for it (`waits`).
@@ -1988,6 +1991,92 @@ fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_another_layout() {
             let (got, _db, _c) = after_snapshot("REPEATABLE READ", a, b, false);
             assert_eq!(got, Err("40001".to_owned()), "A `{a}`, B `{b}`");
         }
+    }
+}
+
+/// pgmem only, as above: rows of several tables are read from one state, so a new foreign key finds no
+/// orphan that neither the snapshot nor the newest state has.
+#[test]
+fn a_foreign_key_of_an_older_snapshot_does_not_mix_states() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let to_p = "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)";
+    let to_q = "ALTER TABLE cq ADD FOREIGN KEY (p) REFERENCES q (id)";
+    for (a, b) in [
+        // Only the parent's layout changed, then only the child's.
+        ("ALTER TABLE p ADD COLUMN k int; INSERT INTO p VALUES (3, 0); INSERT INTO c VALUES (3)", to_p),
+        ("ALTER TABLE c ADD COLUMN k int; DELETE FROM c; DELETE FROM p WHERE id = 1", to_p),
+        ("ALTER TABLE q ADD COLUMN k int; INSERT INTO q VALUES (3, 0); INSERT INTO cq VALUES (3)", to_q),
+        ("ALTER TABLE cq ADD COLUMN k int; DELETE FROM cq; DELETE FROM q", to_q),
+        // The parent's rows are in a partition the snapshot does not have.
+        ("CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO q VALUES (15); INSERT INTO cq VALUES (15)", to_q),
+        // Nor is a row of a table that is no partition any more in the way of a new bound.
+        (
+            "ALTER TABLE pp DETACH PARTITION pp1; INSERT INTO pp1 VALUES (5)",
+            "ALTER TABLE pt ATTACH PARTITION pp FOR VALUES FROM (0) TO (3)",
+        ),
+        // A real orphan does not get through either.
+        ("ALTER TABLE p ADD COLUMN k int; INSERT INTO c VALUES (9)", to_p),
+        ("CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO cq VALUES (15)", to_q),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (got, _db, _c) = after_snapshot(level, a, b, false);
+            assert_eq!(got, Err("40001".to_owned()), "{level}, A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// pgmem only, as above: B's catalog does not have a label A added or renamed, so it cannot compare or
+/// show the newest rows.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_new_enum_labels() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let add = "ALTER TYPE mood ADD VALUE 'new' BEFORE 'a'";
+    for (a, b) in [
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x < 'c')"),
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x::text <> 'z')"),
+        ("INSERT INTO m VALUES ('new')", "CREATE UNIQUE INDEX ix ON m ((x::text))"),
+        ("INSERT INTO md VALUES ('{new}')", "ALTER TABLE md ADD CHECK (x[1] < 'c')"),
+        // Rows that do break the constraint do not get through either.
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x >= 'a')"),
+        ("INSERT INTO m VALUES ('new'), ('new')", "CREATE UNIQUE INDEX ix ON m (x)"),
+        ("INSERT INTO md VALUES ('{new}')", "ALTER DOMAIN dmood ADD CHECK (value >= 'a')"),
+    ] {
+        let (db, mut one) = setup();
+        let mut two = db.connect();
+        one.batch_execute(CHECKED).expect("setup");
+        two.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        one.batch_execute(add).expect("A's label");
+        one.batch_execute(a).expect("A's rows");
+        let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, Err("40001".to_owned()), "A `{a}`, B `{b}`");
+    }
+}
+
+/// pgmem only, as above: a check that is rolled back to a savepoint does not stand in the way of COMMIT, and
+/// a new label alone, without new rows, stops no constraint.
+#[test]
+fn a_check_of_an_older_snapshot_that_is_undone_or_missed_nothing_commits() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let check = "ALTER TABLE md ADD CHECK (x[1] < 'c')";
+    for (rows, b, expected) in [
+        ("INSERT INTO md VALUES ('{new}')", format!("SAVEPOINT s; {check}; ROLLBACK TO s; CREATE TABLE zz_b (i int)"), Ok(())),
+        ("INSERT INTO md VALUES ('{new}')", format!("SAVEPOINT s; {check}; RELEASE s"), Err("40001".to_owned())),
+        ("SELECT 1", check.to_owned(), Ok(())),
+    ] {
+        let (db, mut one) = setup();
+        let mut two = db.connect();
+        one.batch_execute(CHECKED).expect("setup");
+        two.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        one.batch_execute("ALTER TYPE mood ADD VALUE 'new' BEFORE 'a'").expect("A's label");
+        one.batch_execute(rows).expect("A's rows");
+        let got = two.batch_execute(&b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, expected, "A `{rows}`, B `{b}`");
     }
 }
 
