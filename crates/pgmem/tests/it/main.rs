@@ -50,6 +50,7 @@ mod datetime_fidelity;
 mod datetime_funcs;
 mod ddl_fidelity;
 mod delete;
+mod deparse_shapes;
 mod derived_table;
 mod distinct;
 mod distinct_on;

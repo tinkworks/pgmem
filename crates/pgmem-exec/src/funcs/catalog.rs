@@ -123,6 +123,20 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             Text,
         ),
         "pg_get_triggerdef" => Ok(None),
+        "pg_get_function_arg_default" if n == 2 => resolved(
+            strict("pg_get_function_arg_default", |a, c| {
+                let cat = c.txn.catalog();
+                let (Some(o), Value::Int4(nth)) = (oid_arg(&a[0]), &a[1]) else { return Ok(Value::Null) };
+                if let Some(p) = crate::catalog_views::builtin_proc(o) {
+                    return Ok(crate::catalog_views::routines::builtin_arg_default(p, *nth).map_or(Value::Null, Value::Text));
+                }
+                let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
+                Ok(crate::catalog_views::routines::function_arg_default(cat, f, *nth)?.map_or(Value::Null, Value::Text))
+            }),
+            vec![Oid, Type::Int4],
+            Text,
+        ),
+        "pg_get_function_arg_default" => Ok(None),
         _ if n != 1 => Ok(None),
         _ => {
             let f = match name {
@@ -938,6 +952,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_arg_default"
         | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
