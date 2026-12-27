@@ -55,7 +55,23 @@ impl Shared {
     }
 }
 
+/// Gives a runtime's threads the stack statements need to nest as deep as on `pgmem::Server`, and
+/// tells pgmem so. It sets the builder's `thread_stack_size` and `on_thread_start`.
+///
+/// The size is address space, 96 MiB a thread in a release build and 448 MiB in a debug build:
+/// only what a statement touches is committed. A runtime has a thread for each worker and for each
+/// statement that runs, not for each connection.
+pub fn statement_threads(runtime: &mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder {
+    use pgmem_types::stack;
+    runtime.thread_stack_size(stack::SERVER_THREAD_STACK).on_thread_start(|| stack::set_budget(stack::SERVER_BUDGET))
+}
+
 /// Accepts connections until `shutdown` turns true.
+///
+/// A connection's statements run on the threads of the runtime this is called on. pgmem can't
+/// read their stack size, so unless the runtime was built with [`statement_threads`] it takes them
+/// for 2 MiB ones, and a statement that needs more than 1 MiB fails with `54001`. A current-thread
+/// runtime runs them on the thread that blocks on it, which [`statement_threads`] doesn't change.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut tasks = tokio::task::JoinSet::new();
     loop {

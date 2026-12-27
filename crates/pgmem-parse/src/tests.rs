@@ -348,3 +348,13 @@ fn a_star_in_a_row_is_refused() {
         assert_eq!(crate::parse(sql).expect_err(sql).code, "0A000", "{sql}");
     }
 }
+
+/// The thread parses other statements after a caught panic: what it was in the middle of is over.
+#[test]
+fn regression_a_panic_while_lowering_leaves_nothing_to_the_next_statement() {
+    let refs = |sql: &str| format!("{:?}", parse_impl(sql, true).expect(sql));
+    let sql = "SELECT a, f(b) FROM t";
+    let before = refs(sql);
+    std::panic::catch_unwind(|| in_clause("WHERE", || in_aggregate(|| panic!("boom")))).expect_err("a panic");
+    assert_eq!(refs(sql), before);
+}
