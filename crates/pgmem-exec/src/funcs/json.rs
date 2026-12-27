@@ -769,12 +769,20 @@ fn path_values(v: &Value) -> Vec<Value> {
     }
 }
 
+/// `->` with an integer reads a scalar as the array of one element it is stored as.
+fn element_or_field(doc: &J, key: &Value) -> Option<J> {
+    match (doc, key) {
+        (J::Array(_) | J::Object(_), _) | (_, Value::Text(_)) => step(doc, key),
+        _ => matches!(key.as_i64(), Some(0 | -1)).then(|| doc.clone()),
+    }
+}
+
 fn op_arrow(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), wrap)
+    element_or_field(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), wrap)
 }
 
 fn op_arrow_text(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    step(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), as_text_value)
+    element_or_field(jsonb(&a[0])?.as_value(), &a[1]).map_or(Ok(Value::Null), as_text_value)
 }
 
 fn op_path(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {

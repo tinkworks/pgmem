@@ -515,3 +515,10 @@ SELECT body FROM docs WHERE id = 1
 ----
 body:jsonb
 {"n": 11, "tags": ["a", "b"]}
+
+# an integer key reads a jsonb scalar as an array of one element
+query
+SELECT '5'::jsonb -> 0, '5'::jsonb -> -1, '"a"'::jsonb ->> 0, 'null'::jsonb -> 0, 'null'::jsonb ->> 0, '5'::jsonb -> 1, '5'::jsonb -> '0', '5'::jsonb #> '{0}', ('5'::jsonb)[0], '5'::json -> 0, '{"a": 1}'::jsonb -> 0
+----
+?column?:jsonb | ?column?:jsonb | ?column?:text | ?column?:jsonb | ?column?:text | ?column?:jsonb | ?column?:jsonb | ?column?:jsonb | jsonb:jsonb | ?column?:json | ?column?:jsonb
+5 | 5 | a | null | NULL | NULL | NULL | NULL | NULL | NULL | NULL

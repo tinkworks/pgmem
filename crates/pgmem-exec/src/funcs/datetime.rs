@@ -5,8 +5,8 @@ use crate::cast::{date_to_micros, micros_to_date};
 use crate::eval::EvalCtx;
 use pgmem_types::calendar::{self, Tm};
 use pgmem_types::datetime::{
-    self as dt, Interval, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC, add_interval,
-    sub_timestamps,
+    self as dt, DATE_INFINITY, DATE_NEG_INFINITY, Interval, TS_INFINITY, TS_NEG_INFINITY, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE,
+    USECS_PER_SEC, add_interval, sub_timestamps,
 };
 use pgmem_types::zone::{self, Zone};
 use pgmem_types::{Numeric, SqlError, SqlResult, Type, Value, code};
@@ -300,25 +300,38 @@ fn tm(micros: i64) -> SqlResult<Tm> {
     dt::to_tm(micros).ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))
 }
 
-/// Normalizes a timestamp-ish value to (micros, is_date).
-fn ts_micros(v: &Value) -> Option<i64> {
+/// The microseconds of a timestamp, or of a date's midnight.
+fn ts_micros(v: &Value) -> SqlResult<i64> {
     match v {
-        Value::Timestamptz(t) | Value::Timestamp(t) => Some(*t),
-        Value::Date(d) => Some(date_to_micros(*d)),
-        _ => None,
+        Value::Timestamptz(t) | Value::Timestamp(t) => Ok(*t),
+        Value::Date(d) => date_to_micros(*d),
+        other => Err(SqlError::internal(format!("{} is not a timestamp", other.kind()))),
     }
 }
 
+/// A field of an infinite value: infinite if it only grows with time, else unknown (None).
+/// `finite` answers for a finite value, and so says which fields the type has.
+fn extract_infinite(f: &str, up: bool, finite: SqlResult<Option<Numeric>>) -> SqlResult<Option<Numeric>> {
+    finite?;
+    let grows = matches!(f, "year" | "years" | "decade" | "century" | "millennium" | "julian" | "isoyear" | "epoch");
+    Ok(grows.then_some(if up { Numeric::PosInf } else { Numeric::NegInf }))
+}
+
 /// Postgres field value for EXTRACT, as a numeric with the scale Postgres uses.
-fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
+fn extract_numeric(field: &str, v: &Value) -> SqlResult<Option<Numeric>> {
     let f = field.to_ascii_lowercase();
     let f = f.trim();
     if let Value::Interval(i) = v {
-        return extract_interval(f, i);
+        if i.is_infinite() {
+            extract_interval(f, &Interval::ZERO)?;
+            let grows = matches!(f, "hour" | "hours" | "day" | "days" | "year" | "years" | "decade" | "century" | "millennium" | "epoch");
+            return Ok(grows.then_some(if *i == Interval::INFINITY { Numeric::PosInf } else { Numeric::NegInf }));
+        }
+        return extract_interval(f, i).map(Some);
     }
     if let Value::Time(t) | Value::TimeTz(t, _) = v {
         let t = *t;
-        return Ok(match f {
+        return Ok(Some(match f {
             "hour" | "hours" => Numeric::from_i64(t / USECS_PER_HOUR),
             "minute" | "minutes" => Numeric::from_i64((t % USECS_PER_HOUR) / USECS_PER_MINUTE),
             "second" | "seconds" => micros_numeric(t % USECS_PER_MINUTE, 6),
@@ -330,21 +343,39 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
                 _ => return Err(unit_not_supported(f, "time without time zone")),
             }),
             _ => return Err(unit_not_supported(f, "time without time zone")),
-        });
+        }));
     }
-    let utc = ts_micros(v).ok_or_else(|| SqlError::internal("extract from non-datetime"))?;
+    match v {
+        Value::Date(DATE_INFINITY | DATE_NEG_INFINITY) => {
+            return extract_infinite(f, *v == Value::Date(DATE_INFINITY), extract_numeric(f, &Value::Date(0)));
+        }
+        Value::Timestamptz(t @ (TS_INFINITY | TS_NEG_INFINITY)) => {
+            return extract_infinite(f, *t == TS_INFINITY, extract_numeric(f, &Value::Timestamptz(0)));
+        }
+        Value::Timestamp(t @ (TS_INFINITY | TS_NEG_INFINITY)) => {
+            // Only a finite timestamp minds that it has no time zone.
+            let zoned = matches!(f, "timezone" | "timezone_hour" | "timezone_minute");
+            return if zoned { Ok(None) } else { extract_infinite(f, *t == TS_INFINITY, extract_numeric(f, &Value::Timestamp(0))) };
+        }
+        _ => {}
+    }
+    // A date's fields come from its days: it can lie past the last timestamp.
+    let utc = if matches!(v, Value::Date(_)) { 0 } else { ts_micros(v)? };
     let is_date = matches!(v, Value::Date(_));
     let is_tz = matches!(v, Value::Timestamptz(_));
     // Fields of a timestamptz are those of its local time in the session zone.
     let micros = if is_tz { zone::to_local(utc) } else { utc };
-    if micros == TS_INFINITY || micros == TS_NEG_INFINITY {
-        return Err(SqlError::feature_not_supported("extract from infinite timestamps is not supported by pgmem"));
-    }
-    let d = tm(micros)?;
+    let d = match v {
+        Value::Date(days) => {
+            let (year, month, day) = calendar::ymd_from_days(i64::from(*days));
+            Tm { year, month, day, hour: 0, minute: 0, second: 0, micros: 0 }
+        }
+        _ => tm(micros)?,
+    };
     let date_unit = |n: i64| Numeric::from_i64(n);
     let sec_micros = i64::from(d.second) * USECS_PER_SEC + i64::from(d.micros);
     let year = i64::from(d.year);
-    Ok(match f {
+    Ok(Some(match f {
         "year" | "years" => date_unit(if year <= 0 { year - 1 } else { year }),
         "month" | "months" => date_unit(i64::from(d.month)),
         "day" | "days" => date_unit(i64::from(d.day)),
@@ -375,8 +406,11 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
             }
         }
         "epoch" => {
-            let unix = utc + dt::PG_EPOCH_UNIX_SECS * USECS_PER_SEC;
-            if is_date { Numeric::from_i64(unix / USECS_PER_SEC) } else { micros_numeric(unix, 6) }
+            if let Value::Date(days) = v {
+                Numeric::from_i64(i64::from(*days) * 86_400 + dt::PG_EPOCH_UNIX_SECS)
+            } else {
+                micros_numeric(utc + dt::PG_EPOCH_UNIX_SECS * USECS_PER_SEC, 6)
+            }
         }
         "timezone" | "timezone_hour" | "timezone_minute" if is_tz => {
             let off = i64::from(zone::session_offset(utc));
@@ -398,7 +432,7 @@ fn extract_numeric(field: &str, v: &Value) -> SqlResult<Numeric> {
                 },
             ));
         }
-    })
+    }))
 }
 
 /// Known units that don't apply to the type get 0A000 "not supported"; unknown words get
@@ -457,6 +491,7 @@ fn extract_interval(f: &str, i: &Interval) -> SqlResult<Numeric> {
         "second" | "seconds" => micros_numeric(time % USECS_PER_MINUTE, 6),
         "milliseconds" => micros_numeric((time % USECS_PER_MINUTE) * 1000, 9).round(3),
         "microseconds" => Numeric::from_i64(time % USECS_PER_MINUTE),
+        "week" => Numeric::from_i64(i64::from(i.days / 7)),
         "quarter" => Numeric::from_i64(i64::from((i.months % 12) / 3 + 1)),
         "decade" => Numeric::from_i64(i64::from(i.months / 120)),
         "century" => Numeric::from_i64(i64::from(i.months / 1200)),
@@ -473,14 +508,18 @@ fn extract_interval(f: &str, i: &Interval) -> SqlResult<Numeric> {
 }
 
 fn extract_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Numeric(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?))
+    Ok(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.map_or(Value::Null, Value::Numeric))
 }
 
 fn date_part_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    Ok(Value::Float8(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.to_f64()))
+    Ok(extract_numeric(a[0].as_str().unwrap_or(""), &a[1])?.map_or(Value::Null, |n| Value::Float8(n.to_f64())))
 }
 
 fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
+    truncate(a)
+}
+
+fn truncate(a: &[Value]) -> SqlResult<Value> {
     let field = a[0].as_str().unwrap_or("").to_ascii_lowercase();
     if let Value::Interval(i) = &a[1] {
         let mut out = *i;
@@ -505,10 +544,13 @@ fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             "millennium" => out = Interval::new(i.months - i.months % 12000, 0, 0),
             other => return Err(unit_not_supported(other, "interval")),
         }
-        return Ok(Value::Interval(out));
+        return Ok(Value::Interval(if i.is_infinite() { *i } else { out }));
     }
-    let micros = ts_micros(&a[1]).ok_or_else(|| SqlError::internal("date_trunc of non-timestamp"))?;
+    let micros = ts_micros(&a[1])?;
     if micros == TS_INFINITY || micros == TS_NEG_INFINITY {
+        // The field is checked all the same.
+        let finite = if matches!(a[1], Value::Timestamp(_)) { Value::Timestamp(0) } else { Value::Timestamptz(0) };
+        truncate(&[&[a[0].clone(), finite], &a[2..]].concat())?;
         return Ok(a[1].clone());
     }
     // A timestamptz is truncated in its local time (the session zone or the given one).
@@ -540,7 +582,11 @@ fn date_trunc_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         "millennium" => day_start((d.year - 1).div_euclid(1000) * 1000 + 1, 1, 1),
         other => {
             let ty = if matches!(a[1], Value::Timestamp(_)) { "timestamp without time zone" } else { "timestamp with time zone" };
-            return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{other}\" not recognized for type {ty}")));
+            return Err(if matches!(other, "timezone" | "timezone_hour" | "timezone_minute") {
+                unit_not_supported(other, ty)
+            } else {
+                SqlError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{other}\" not recognized for type {ty}"))
+            });
         }
     };
     let t = dt::from_tm(&truncated)?;
@@ -562,7 +608,7 @@ fn date_bin_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if stride_us <= 0 {
         return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "stride must be greater than zero"));
     }
-    let (Some(src), Some(origin)) = (ts_micros(&a[1]), ts_micros(&a[2])) else { return Err(SqlError::internal("date_bin arguments")) };
+    let (src, origin) = (ts_micros(&a[1])?, ts_micros(&a[2])?);
     if [src, origin].iter().any(|t| *t == TS_INFINITY || *t == TS_NEG_INFINITY) {
         return Err(SqlError::feature_not_supported("timestamps cannot be binned into infinite intervals"));
     }
@@ -640,7 +686,7 @@ fn age(t1: i64, t2: i64) -> SqlResult<Interval> {
 fn local_micros(v: &Value) -> Option<i64> {
     match v {
         Value::Timestamptz(t) => Some(zone::to_local(*t)),
-        other => ts_micros(other),
+        other => ts_micros(other).ok(),
     }
 }
 
@@ -654,7 +700,7 @@ fn age1_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if a[0].is_null() {
         return Ok(Value::Null);
     }
-    let today = date_to_micros(micros_to_date(zone::to_local(ctx.env.txn_start)));
+    let today = date_to_micros(micros_to_date(zone::to_local(ctx.env.txn_start)))?;
     let x = local_micros(&a[0]).ok_or_else(|| SqlError::internal("age of non-timestamp"))?;
     Ok(Value::Interval(age(today, x)?))
 }
@@ -693,7 +739,7 @@ fn make_time_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 fn make_ts(a: &[Value]) -> SqlResult<i64> {
     let d = make_date(i32_arg(&a[0]), i32_arg(&a[1]), i32_arg(&a[2]))?;
     let t = make_time(i32_arg(&a[3]), i32_arg(&a[4]), a[5].as_f64().unwrap_or(0.0))?;
-    Ok(date_to_micros(d) + t)
+    Ok(date_to_micros(d)? + t)
 }
 
 fn make_timestamp_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -942,6 +988,8 @@ fn format_template_tz(t: &Tm, fmt: &str, tz: Option<(i32, String)>) -> String {
 fn to_char_fn(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     let fmt = a[1].as_str().unwrap_or("");
     match &a[0] {
+        Value::Timestamp(TS_INFINITY | TS_NEG_INFINITY) | Value::Timestamptz(TS_INFINITY | TS_NEG_INFINITY) => Ok(Value::Null),
+        Value::Interval(i) if i.is_infinite() => Ok(Value::Null),
         Value::Timestamp(t) => Ok(Value::Text(format_template(&tm(*t)?, fmt))),
         Value::Timestamptz(t) => {
             let info = pgmem_types::context::with_zone(|z| (z.offset_at(*t), z.abbrev_at(*t)));
@@ -1417,7 +1465,7 @@ fn ts_plus_interval(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     Ok(match ts {
         Value::Timestamptz(t) => Value::Timestamptz(tstz_add_interval(*t, &i)?),
         Value::Timestamp(t) => Value::Timestamp(add_interval(*t, &i)?),
-        Value::Date(d) => Value::Timestamp(add_interval(date_to_micros(*d), &i)?),
+        Value::Date(d) => Value::Timestamp(add_interval(date_to_micros(*d)?, &i)?),
         Value::Time(t) => Value::Time((t + i.micros).rem_euclid(USECS_PER_DAY)),
         other => return Err(SqlError::internal(format!("{} + interval", other.kind()))),
     })
@@ -1500,10 +1548,7 @@ fn ts_minus_interval(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 fn ts_minus_ts(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
         (Value::Time(x), Value::Time(y)) => Ok(Value::Interval(Interval::from_micros(x - y))),
-        (x, y) => {
-            let (Some(x), Some(y)) = (ts_micros(x), ts_micros(y)) else { return Err(SqlError::internal("timestamp - timestamp")) };
-            Ok(Value::Interval(sub_timestamps(x, y)?))
-        }
+        (x, y) => Ok(Value::Interval(sub_timestamps(ts_micros(x)?, ts_micros(y)?)?)),
     }
 }
 
@@ -1512,29 +1557,48 @@ fn date_plus_int(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         (Value::Date(d), n) | (n, Value::Date(d)) => (*d, n.as_i64().unwrap_or(0)),
         _ => return Err(SqlError::internal("date + integer")),
     };
-    Ok(Value::Date(
-        d.checked_add(i32::try_from(n).map_err(|_| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?)
-            .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?,
-    ))
+    shift_date(d, n)
+}
+
+/// A date `n` days later (`date_pli`); an infinite one stays.
+fn shift_date(d: i32, n: i64) -> SqlResult<Value> {
+    if matches!(d, DATE_INFINITY | DATE_NEG_INFINITY) {
+        return Ok(Value::Date(d));
+    }
+    // `IS_VALID_DATE`: from Julian day 0 to the end of the year 5874897.
+    let valid = -calendar::POSTGRES_EPOCH_JDATE..2_147_483_494 - calendar::POSTGRES_EPOCH_JDATE;
+    i64::from(d)
+        .checked_add(n)
+        .filter(|days| valid.contains(days))
+        .and_then(|days| i32::try_from(days).ok())
+        .map(Value::Date)
+        .ok_or_else(|| SqlError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))
 }
 
 fn date_minus_int(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(d), n) => Ok(Value::Date(d - i32::try_from(n.as_i64().unwrap_or(0)).unwrap_or(0))),
+        (Value::Date(d), n) => shift_date(*d, -n.as_i64().unwrap_or(0)),
         _ => Err(SqlError::internal("date - integer")),
     }
 }
 
 fn date_minus_date(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(x), Value::Date(y)) => Ok(Value::Int4(x - y)),
+        (Value::Date(DATE_INFINITY | DATE_NEG_INFINITY), Value::Date(_))
+        | (Value::Date(_), Value::Date(DATE_INFINITY | DATE_NEG_INFINITY)) => {
+            Err(SqlError::new(code::DATETIME_FIELD_OVERFLOW, "cannot subtract infinite dates"))
+        }
+        // Two valid dates are less than 2^31 days apart, but for the last ones (`date_mi` wraps).
+        (Value::Date(x), Value::Date(y)) => Ok(Value::Int4(x.wrapping_sub(*y))),
         _ => Err(SqlError::internal("date - date")),
     }
 }
 
 fn date_plus_time(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     match (&a[0], &a[1]) {
-        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) => Ok(Value::Timestamp(date_to_micros(*d) + t)),
+        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) => {
+            add_interval(date_to_micros(*d)?, &Interval::from_micros(*t)).map(Value::Timestamp)
+        }
         _ => Err(SqlError::internal("date + time")),
     }
 }

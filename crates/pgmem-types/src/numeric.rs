@@ -484,10 +484,7 @@ impl Numeric {
         if self.signum() < 0 {
             return Err(SqlError::new("2201F", "cannot take square root of a negative number"));
         }
-        if self.is_zero() {
-            return Ok(Numeric::Value { mantissa: BigInt::zero(), scale: self.scale().max(16) });
-        }
-        let (weight, _) = self.weight_and_first_digit();
+        let weight = if self.is_zero() { 0 } else { self.weight_and_first_digit().0 };
         // sweight = (weight + 1) * DEC_DIGITS / 2 - 1; rscale = NUMERIC_MIN_SIG_DIGITS - sweight
         let sweight = (weight + 1) * 4 / 2 - 1;
         let rscale = u32::try_from((NUMERIC_MIN_SIG_DIGITS - sweight).max(i64::from(self.scale())).clamp(0, NUMERIC_MAX_DISPLAY_SCALE))

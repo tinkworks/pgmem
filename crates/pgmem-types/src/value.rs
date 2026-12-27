@@ -306,8 +306,7 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
             }
             Ordering::Equal
         }
-        (Array(x), Array(y)) => compare_elements(x, y)?,
-        // Bounds only break ties between equal contents (`array_cmp`).
+        // Dimensions, then bounds, only break ties between equal contents (`array_cmp`).
         (Array(x) | BoundedArray(_, x), Array(y) | BoundedArray(_, y)) => {
             let o = compare_elements(x, y)?;
             if o != Ordering::Equal {
@@ -320,7 +319,11 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
             let (lx, ly) = (bounds(a), bounds(b));
             let n = lx.len().max(ly.len());
             let pad = |l: Vec<i32>| (0..n).map(|i| l.get(i).copied().unwrap_or(1)).collect::<Vec<_>>();
-            pad(lx).cmp(&pad(ly))
+            let shape = |items: &[Value]| {
+                let dims = crate::binary::array_dims(items);
+                (dims.len(), dims)
+            };
+            shape(x).cmp(&shape(y)).then_with(|| pad(lx).cmp(&pad(ly)))
         }
         _ => {
             return Err(SqlError::new(crate::code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", a.kind(), b.kind())));
@@ -329,8 +332,10 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
     Ok(ord)
 }
 
+/// The elements in storage order, whatever the dimensions; then their number.
 fn compare_elements(x: &[Value], y: &[Value]) -> SqlResult<Ordering> {
-    for (l, r) in x.iter().zip(y.iter()) {
+    let (x, y) = (crate::binary::array_flatten(x), crate::binary::array_flatten(y));
+    for (l, r) in x.iter().zip(&y) {
         let o = compare_values(l, r)?;
         if o != Ordering::Equal {
             return Ok(o);
