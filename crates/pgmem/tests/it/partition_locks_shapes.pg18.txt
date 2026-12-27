@@ -552,3 +552,116 @@ SELECT * FROM yo WHERE k::int = 2	rows 1	yo1,yo2,yod
 SELECT * FROM yo WHERE k::text::int = 2	rows 1	yo2
 SELECT * FROM yp WHERE coalesce(k, 9) = 2	rows 1	yp2
 SELECT * FROM yp WHERE coalesce(k::int, 9) = 2	rows 1	yp2
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY (ARRAY[true])	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ($1) | {t}	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t,f}')	rows 3	za1,za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> ALL ('{t}')	rows 2	za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) = ANY ('{t}')	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, true)	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, false)	rows 3	za1,za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true, true)	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, NULL)	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) > false	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) >= true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) < true	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) <= false	rows 2	za2,zad
+SELECT * FROM za WHERE false < (a > 1 AND b > 1)	rows 1	za1,zad
+SELECT * FROM za WHERE true > (a > 1 AND b > 1)	rows 2	za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) > false	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) > $1 | f	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN true AND true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT BETWEEN true AND true	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN SYMMETRIC true AND false	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL AND (a > 1 AND b > 1) > false	rows 0	-
+SELECT * FROM za WHERE (a > 1 AND b > 1)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1)	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = true	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = false	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> true	rows 2	za1,za2,zad
+SELECT * FROM za WHERE true = (a > 1 AND b > 1)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = $1 | t	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true)	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS TRUE	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT TRUE	rows 4	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS FALSE	rows 2	za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL	rows 2	zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT NULL	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS UNKNOWN	rows 2	zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT UNKNOWN	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = NULL	rows 0	-
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT DISTINCT FROM true	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true) AND (a > 1 AND b > 1) >= true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}') OR (a > 1 AND b > 1) IS NULL	rows 3	za1,zad
+DELETE FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 0	za1
+UPDATE za SET b = b WHERE (a > 1 AND b > 1) > false	rows 0	za1,zad
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY (ARRAY[true])	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ($1) | {t}	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t,f}')	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> ALL ('{t}')	rows 1	zo2
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) = ANY ('{t}')	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, true)	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, false)	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true, true)	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, NULL)	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > false	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) >= true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) < true	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <= false	rows 1	zo2
+SELECT * FROM zo WHERE false < (a > 1 OR b > 1)	rows 4	zo1
+SELECT * FROM zo WHERE true > (a > 1 OR b > 1)	rows 1	zo2
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) > false	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > $1 | f	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN true AND true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT BETWEEN true AND true	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN SYMMETRIC true AND false	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL AND (a > 1 OR b > 1) > false	rows 0	-
+SELECT * FROM zo WHERE (a > 1 OR b > 1)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1)	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = true	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = false	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> true	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE true = (a > 1 OR b > 1)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = $1 | t	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true)	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS TRUE	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT TRUE	rows 2	zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS FALSE	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL	rows 1	zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT NULL	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS UNKNOWN	rows 1	zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT UNKNOWN	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = NULL	rows 0	-
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT DISTINCT FROM true	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true) AND (a > 1 OR b > 1) >= true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}') OR (a > 1 OR b > 1) IS NULL	rows 5	zo1,zon
+DELETE FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 0	zo1
+UPDATE zo SET b = b WHERE (a > 1 OR b > 1) > false	rows 0	zo1
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true, true)	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) > false	rows 1	zr1,zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) < true	rows 2	zr1,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) BETWEEN true AND true	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = true	rows 1	zr1,zr2,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true)	rows 1	zr1,zr2,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS TRUE	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS NULL	rows 2	zrd
+DELETE FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 0	zr2
+UPDATE zr SET b = b WHERE (a > 1 AND b > 1) > false	rows 0	zr1,zr2
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true, true)	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) > false	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) < true	rows 1	zm1,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) BETWEEN true AND true	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = true	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true)	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS TRUE	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS NULL	rows 0	zmd
+DELETE FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 0	zm2,zmd
+UPDATE zm SET b = b WHERE (a > 1 OR b > 1) > false	rows 0	zm1,zm2,zmd
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = true	rows 4	za1,za2,zad,zo1,zo2,zon
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = ANY ('{t}')	rows 4	za1,zo1,zo2,zon
+SELECT * FROM za x JOIN zo y ON x.a = y.a WHERE (x.a > 1 AND x.b > 1) >= true AND (y.a > 1 OR y.b > 1) IN (true, true)	rows 3	za1,zad,zo1

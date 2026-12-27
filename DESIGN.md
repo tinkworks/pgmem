@@ -316,6 +316,9 @@ where Postgres commits both.
   (`partition_prune/casts.rs`, with PostgreSQL's overload resolution over the recorded `pg_proc`,
   `pg_operator` and `pg_cast`): `k % 4` relabels a domain over int as `k::int % 4` does, but
   `floor(k)` converts the domain itself, so it is not `floor(k::int)`.
+  A key that is an `AND` or `OR` is matched only where the planner leaves it whole: under `IS NULL` and
+  `IS TRUE`, and as an operand of `<`, `<=`, `>`, `>=`, `BETWEEN`, `op ANY / ALL` and `IN` with several
+  values. By itself, or with `=` or `<>` to a constant, it becomes conditions on its arms.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, and nothing else names that table.
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still

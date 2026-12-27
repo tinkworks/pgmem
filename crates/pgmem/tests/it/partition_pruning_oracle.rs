@@ -842,8 +842,9 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// or varchar to text (`vk`), a domain over text to text (`xk`, `xe`), or a column to its own type
 /// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`); keys with a type modifier (`na` to `no`, `va` to `vh`)
 /// and a NULL test and `coalesce` of a domain (`di`, `dc`),
-/// and text to varchar (`tv`); and casts within expressions, which matter or not by the type the operator,
-/// function or common type takes (`ya` to `yp`).
+/// and text to varchar (`tv`); casts within expressions, which matter or not by the type the operator,
+/// function or common type takes (`ya` to `yp`); and keys that are an AND (`za`, `zr`) or an OR (`zo`,
+/// and `zm` beside a column).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -1022,7 +1023,17 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE yo (k varchar, v int) PARTITION BY LIST (((k::text::int))); CREATE TABLE yo1 PARTITION OF yo FOR VALUES IN (1); \
         CREATE TABLE yo2 PARTITION OF yo FOR VALUES IN (2); CREATE TABLE yod PARTITION OF yo DEFAULT; INSERT INTO yo (k, v) SELECT v::text, v FROM t; \
         CREATE TABLE yp (k dint, v int) PARTITION BY LIST (coalesce(k::int, 9)); CREATE TABLE yp1 PARTITION OF yp FOR VALUES IN (1); \
-        CREATE TABLE yp2 PARTITION OF yp FOR VALUES IN (2); CREATE TABLE ypd PARTITION OF yp DEFAULT; INSERT INTO yp (k, v) SELECT * FROM t",
+        CREATE TABLE yp2 PARTITION OF yp FOR VALUES IN (2); CREATE TABLE ypd PARTITION OF yp DEFAULT; INSERT INTO yp (k, v) SELECT * FROM t; \
+        CREATE TABLE za (a int, b int) PARTITION BY LIST ((a > 1 AND b > 1)); CREATE TABLE za1 PARTITION OF za FOR VALUES IN (true); \
+        CREATE TABLE za2 PARTITION OF za FOR VALUES IN (false); CREATE TABLE zad PARTITION OF za DEFAULT; \
+        INSERT INTO za VALUES (2, 2), (2, 0), (0, 0), (NULL, 2), (2, NULL); \
+        CREATE TABLE zo (a int, b int) PARTITION BY LIST ((a > 1 OR b > 1)); CREATE TABLE zo1 PARTITION OF zo FOR VALUES IN (true); \
+        CREATE TABLE zo2 PARTITION OF zo FOR VALUES IN (false); CREATE TABLE zon PARTITION OF zo FOR VALUES IN (NULL); \
+        INSERT INTO zo SELECT * FROM za UNION ALL SELECT NULL, 0; \
+        CREATE TABLE zr (a int, b int) PARTITION BY RANGE ((a > 1 AND b > 1)); CREATE TABLE zr1 PARTITION OF zr FOR VALUES FROM (false) TO (true); \
+        CREATE TABLE zr2 PARTITION OF zr FOR VALUES FROM (true) TO (MAXVALUE); CREATE TABLE zrd PARTITION OF zr DEFAULT; INSERT INTO zr SELECT * FROM za; \
+        CREATE TABLE zm (a int, b int) PARTITION BY RANGE ((a > 1 OR b > 1), a); CREATE TABLE zm1 PARTITION OF zm FOR VALUES FROM (false, MINVALUE) TO (true, MINVALUE); \
+        CREATE TABLE zm2 PARTITION OF zm FOR VALUES FROM (true, MINVALUE) TO (true, MAXVALUE); CREATE TABLE zmd PARTITION OF zm DEFAULT; INSERT INTO zm SELECT * FROM za",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -1226,6 +1237,18 @@ const SHAPES: Fixture = Fixture {
         ("yp1", "yp"),
         ("yp2", "yp"),
         ("ypd", "yp"),
+        ("za1", "za"),
+        ("za2", "za"),
+        ("zad", "za"),
+        ("zo1", "zo"),
+        ("zo2", "zo"),
+        ("zon", "zo"),
+        ("zr1", "zr"),
+        ("zr2", "zr"),
+        ("zrd", "zr"),
+        ("zm1", "zm"),
+        ("zm2", "zm"),
+        ("zmd", "zm"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),

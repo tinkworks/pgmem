@@ -299,6 +299,19 @@ fn relabel((from, from_mod): (&Type, i32), (to, to_mod): (&Type, i32)) -> Option
     (base == *to || (text(&base) && text(to))).then_some(Relabel::Implied)
 }
 
+/// The operands of a condition that stay whole when they are an `AND` or `OR`. Those of `=` and `<>`
+/// do not: compared with a constant they become conditions themselves (`simplify_boolean_equality`),
+/// and `x IN (y)` is `x = y`.
+fn whole_operands(condition: &mut Expr) -> [Option<&mut Expr>; 2] {
+    match condition {
+        Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::Between { expr, .. } => [Some(&mut **expr), None],
+        Expr::InList { expr, list, .. } if list.len() > 1 => [Some(&mut **expr), None],
+        Expr::AnyAll { left, .. } => [Some(&mut **left), None],
+        Expr::Binary { op, left, right } if matches!(op.as_str(), "<" | "<=" | ">" | ">=") => [Some(&mut **left), Some(&mut **right)],
+        _ => [None, None],
+    }
+}
+
 impl<'a> Keys<'a> {
     /// None: the level is not pruned, for a key expression another `search_path` could change.
     fn of(
@@ -380,13 +393,14 @@ impl<'a> Keys<'a> {
                 continue;
             }
             // `(a AND b) = true` is the two conditions `a` and `b` to the planner, and an OR its arms.
+            // It is the key only where the planner leaves it whole.
             let taken_apart = matches!(e, Expr::And(..) | Expr::Or(..));
             keys.selection.to_mut().walk_mut(&mut |x| {
                 if taken_apart {
-                    if let Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } = x
-                        && own(expr) == e
-                    {
-                        **expr = Expr::Column(vec![qualifier.to_owned(), col.name.clone()]);
+                    for operand in whole_operands(x).into_iter().flatten() {
+                        if own(operand) == e {
+                            *operand = Expr::Column(vec![qualifier.to_owned(), col.name.clone()]);
+                        }
                     }
                     return;
                 }

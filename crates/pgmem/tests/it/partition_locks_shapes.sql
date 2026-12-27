@@ -572,3 +572,118 @@ SELECT * FROM yo WHERE k::int = 2
 SELECT * FROM yo WHERE k::text::int = 2
 SELECT * FROM yp WHERE coalesce(k, 9) = 2
 SELECT * FROM yp WHERE coalesce(k::int, 9) = 2
+-- Keys that are an AND or OR: whole as an operand of =ANY, IN with several values, <, <=, >, >= and BETWEEN,
+-- taken apart as a condition, = and <> with a constant and IN with one value included
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY (ARRAY[true])
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ($1) | {t}
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t,f}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> ALL ('{t}')
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, false)
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true, true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, NULL)
+SELECT * FROM za WHERE (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1) >= true
+SELECT * FROM za WHERE (a > 1 AND b > 1) < true
+SELECT * FROM za WHERE (a > 1 AND b > 1) <= false
+SELECT * FROM za WHERE false < (a > 1 AND b > 1)
+SELECT * FROM za WHERE true > (a > 1 AND b > 1)
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1) > $1 | f
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN true AND true
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT BETWEEN true AND true
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN SYMMETRIC true AND false
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL AND (a > 1 AND b > 1) > false
+SELECT * FROM za WHERE (a > 1 AND b > 1)
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1)
+SELECT * FROM za WHERE (a > 1 AND b > 1) = true
+SELECT * FROM za WHERE (a > 1 AND b > 1) = false
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> true
+SELECT * FROM za WHERE true = (a > 1 AND b > 1)
+SELECT * FROM za WHERE (a > 1 AND b > 1) = $1 | t
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true)
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS TRUE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT TRUE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS FALSE
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS UNKNOWN
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT UNKNOWN
+SELECT * FROM za WHERE (a > 1 AND b > 1) = NULL
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT DISTINCT FROM true
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true) AND (a > 1 AND b > 1) >= true
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}') OR (a > 1 AND b > 1) IS NULL
+DELETE FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')
+UPDATE za SET b = b WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY (ARRAY[true])
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ($1) | {t}
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t,f}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> ALL ('{t}')
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, false)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true, true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, NULL)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) >= true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) < true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <= false
+SELECT * FROM zo WHERE false < (a > 1 OR b > 1)
+SELECT * FROM zo WHERE true > (a > 1 OR b > 1)
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > $1 | f
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN true AND true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT BETWEEN true AND true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN SYMMETRIC true AND false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL AND (a > 1 OR b > 1) > false
+SELECT * FROM zo WHERE (a > 1 OR b > 1)
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = false
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> true
+SELECT * FROM zo WHERE true = (a > 1 OR b > 1)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = $1 | t
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true)
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS TRUE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT TRUE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS FALSE
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS UNKNOWN
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT UNKNOWN
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = NULL
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT DISTINCT FROM true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true) AND (a > 1 OR b > 1) >= true
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}') OR (a > 1 OR b > 1) IS NULL
+DELETE FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')
+UPDATE zo SET b = b WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true, true)
+SELECT * FROM zr WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zr WHERE (a > 1 AND b > 1) < true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) BETWEEN true AND true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = true
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true)
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS TRUE
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS NULL
+DELETE FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')
+UPDATE zr SET b = b WHERE (a > 1 AND b > 1) > false
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true, true)
+SELECT * FROM zm WHERE (a > 1 OR b > 1) > false
+SELECT * FROM zm WHERE (a > 1 OR b > 1) < true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) BETWEEN true AND true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = true
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true)
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS TRUE
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS NULL
+DELETE FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')
+UPDATE zm SET b = b WHERE (a > 1 OR b > 1) > false
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = true
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = ANY ('{t}')
+SELECT * FROM za x JOIN zo y ON x.a = y.a WHERE (x.a > 1 AND x.b > 1) >= true AND (y.a > 1 OR y.b > 1) IN (true, true)
