@@ -289,6 +289,17 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         return Err(SqlError::syntax("syntax error at or near \"INHERITS\""));
     }
     let name = object_name(&ct.name)?;
+    // `OF type` arrives as a partition of a marked parent (see `rewrite_typed_table`).
+    let typed = match &ct.partition_of {
+        Some(sq::ObjectName(parts)) => match parts.split_first() {
+            Some((sq::ObjectNamePart::Identifier(first), rest)) if first.value == crate::OF_TYPE_MARKER => {
+                Some(of_type(&sq::ObjectName(rest.to_vec()))?)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let untyped_columns = ct.partition_of.is_some();
     let mut options = pgmem_ir::CreateTableOptions {
         with_data: ct.with_data.is_none_or(|w| w.data),
         unlogged: ct.unlogged,
@@ -302,10 +313,12 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         partition_by: ct.partition_by.map(|e| partition_spec(*e)).transpose()?,
         reloptions: with_options(&ct.table_options)?,
         partition_of: match (&ct.partition_of, ct.for_values) {
+            _ if typed.is_some() => None,
             (Some(parent), Some(bound)) => Some((object_name(parent)?, partition_bound(bound)?)),
             (Some(_), None) => return Err(SqlError::syntax("syntax error at end of input")),
             _ => None,
         },
+        of_type: typed,
         inherits: ct.inherits.iter().flatten().map(object_name).collect::<SqlResult<Vec<_>>>()?,
     };
     if let Some(sq::CreateTableLikeKind::Parenthesized(l) | sq::CreateTableLikeKind::Plain(l)) = &ct.like {
@@ -318,7 +331,7 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         if let Some(spec) = c.name.value.strip_prefix(crate::LIKE_MARKER) {
             options.likes.push(like_clause(spec, columns.len())?);
         } else {
-            columns.push(lower_column_def(c, options.partition_of.is_some())?);
+            columns.push(lower_column_def(c, untyped_columns)?);
         }
     }
     if ct.on_commit.is_some() && !ct.temporary {
@@ -333,6 +346,13 @@ pub(crate) fn lower_create_table(ct: sq::CreateTable) -> SqlResult<CreateTable> 
         as_query: ct.query.map(|q| lower_query(*q).map(Box::new)).transpose()?,
         options,
     })
+}
+
+/// The type `[NOT] OF` names.
+pub(crate) fn of_type(name: &sq::ObjectName) -> SqlResult<pgmem_ir::TypeName> {
+    let lowered = object_name(name)?;
+    crate::note_name(pgmem_types::ErrorRef::Type, name, &lowered);
+    Ok(pgmem_ir::TypeName { schema: lowered.schema().map(str::to_owned), ..pgmem_ir::TypeName::simple(lowered.base()) })
 }
 
 /// A `LIKE` element: "source [INCLUDING | EXCLUDING option] ..." as the rewrite recorded it.

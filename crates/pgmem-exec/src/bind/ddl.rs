@@ -266,6 +266,8 @@ pub fn bind_create_table(
         }
         return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
     }
+    let typed = crate::typed_tables::expand(catalog, ct)?;
+    let (ct, of_type, fields) = typed.as_ref().map_or((ct, None, &[][..]), |(ct, oid, fields)| (ct, Some(*oid), fields.as_slice()));
     let (reloptions, toast_reloptions) = crate::reloptions::table(&ct.options.reloptions, ct.options.partition_by.is_some())?;
     let mut table = TableDef {
         oid: 0,
@@ -275,6 +277,7 @@ pub fn bind_create_table(
         constraints: Vec::new(),
         indexes: Vec::new(),
         matview: None,
+        of_type,
         unlogged: ct.options.unlogged,
         replident: 'd',
         reloptions,
@@ -288,7 +291,12 @@ pub fn bind_create_table(
         if table.columns.iter().any(|x| x.name == c.name) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{}\" specified more than once", c.name)));
         }
-        let mut col = if let Some((ty, _)) = serial_type(&c.ty.name).filter(|_| c.ty.array_dims == 0) {
+        let mut col = if let Some(f) = fields.iter().find(|f| f.name == c.name) {
+            let mut col = ColumnDef::new(c.name.clone(), f.ty.clone());
+            col.typmod = f.typmod;
+            col.collation.clone_from(&f.collation);
+            col
+        } else if let Some((ty, _)) = serial_type(&c.ty.name).filter(|_| c.ty.array_dims == 0) {
             let seq = choose_name(catalog, &schema, &taken, &name, &[&c.name], "seq");
             taken.push(seq.clone());
             let mut def = SequenceDef::new(schema.clone(), seq.clone(), ty.clone());
@@ -1010,6 +1018,7 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let column_types = bound.columns.iter().map(column_type).collect();
     let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
+    crate::fielddeps::expand_stars(b.catalog, &mut query);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
     let def =
         ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
@@ -1382,6 +1391,7 @@ pub fn bind_alter_table(
         ir::AlterTableAction::AttachPartition { .. }
         | ir::AlterTableAction::DetachPartition { .. }
         | ir::AlterTableAction::Inherit(_)
+        | ir::AlterTableAction::OfType(_)
         | ir::AlterTableAction::NoInherit(_)
         | ir::AlterTableAction::RelOptions { .. } => {
             Err(SqlError::internal("ATTACH / DETACH PARTITION, [NO] INHERIT and SET / RESET are applied by the executor"))
@@ -1413,7 +1423,7 @@ pub fn bind_alter_table(
             Ok(AlterOutcome::Replace { def: Box::new(def), rename_from: None, sequences: vec![], validate: Validation::None })
         }
         ir::AlterTableAction::RenameColumn { old, new } => {
-            let slot = def.column_index(old).ok_or_else(|| not_found(old))?;
+            let slot = def.column_index(old).ok_or_else(|| SqlError::undefined_column(&format!("\"{old}\"")))?;
             if def.column_index(new).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{new}\" of relation \"{tname}\" already exists")));
             }

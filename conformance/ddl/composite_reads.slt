@@ -1,0 +1,635 @@
+# Reads of an attribute in every place an expression has: a rename follows them, a drop sees them.
+
+statement ok
+CREATE TYPE p AS (x int, y text, z int)
+
+statement ok
+CREATE TABLE t (c p, k int)
+
+statement ok
+INSERT INTO t VALUES (ROW(1, 'a', 3), 5)
+
+statement ok
+CREATE VIEW e01 AS SELECT (c).x BETWEEN 1 AND 10 AS a FROM t
+
+statement ok
+CREATE VIEW e02 AS SELECT k NOT BETWEEN SYMMETRIC 9 + (c).x AND (c).x AS a FROM t
+
+statement ok
+CREATE VIEW e03 AS SELECT ROW((c).x, 1) BETWEEN ROW(0, 0) AND ROW((c).x, 2) AS a FROM t
+
+statement ok
+CREATE VIEW e04 AS SELECT (c).x IN (1, 2) AS a FROM t
+
+statement ok
+CREATE VIEW e05 AS SELECT 1 IN (1, (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW e06 AS SELECT CASE (c).x WHEN 1 THEN true ELSE false END AS a FROM t
+
+statement ok
+CREATE VIEW e07 AS SELECT CASE WHEN true THEN (c).x > 1 END AS a FROM t
+
+statement ok
+CREATE VIEW e08 AS SELECT coalesce((c).x, 1) = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e09 AS SELECT nullif((c).x, 1) = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e10 AS SELECT greatest((c).x, 1) = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e11 AS SELECT (c).y LIKE 'a%' AS a FROM t
+
+statement ok
+CREATE VIEW e12 AS SELECT (c).x = ANY (ARRAY[1, (c).x]) AS a FROM t
+
+statement ok
+CREATE VIEW e13 AS SELECT (ARRAY[1, 2])[(c).x] = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e14 AS SELECT (ARRAY[(c).x, 2])[1:(c).x] = '{1}' AS a FROM t
+
+statement ok
+CREATE VIEW e15 AS SELECT ROW((c).x, 1) = ROW(1, 1) AS a FROM t
+
+statement ok
+CREATE VIEW e16 AS SELECT ROW((c).x, 1) < ROW(1, 1) AS a FROM t
+
+statement ok
+CREATE VIEW e17 AS SELECT ROW((c).x, 1) IN (ROW(1, 1)) AS a FROM t
+
+statement ok
+CREATE VIEW e18 AS SELECT (c).x IS NOT NULL AS a FROM t
+
+statement ok
+CREATE VIEW e19 AS SELECT (c).x IS DISTINCT FROM 1 AS a FROM t
+
+statement ok
+CREATE VIEW e20 AS SELECT ((c).x = 1) IS NOT TRUE AS a FROM t
+
+statement ok
+CREATE VIEW e21 AS SELECT extract(year FROM '2020-01-01'::date + (c).x) = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e22 AS SELECT substring((c).y FROM (c).x) = 'a' AS a FROM t
+
+statement ok
+CREATE VIEW e23 AS SELECT ((c).x)::text = '1' AS a FROM t
+
+statement ok
+CREATE VIEW e24 AS SELECT NOT ((c).x = 1 OR (c).x = 2) AS a FROM t
+
+statement ok
+CREATE VIEW e25 AS SELECT - (c).x = 1 AS a FROM t
+
+statement ok
+CREATE VIEW e26 AS SELECT to_jsonb((c).x) = '1' AS a FROM t
+
+statement ok
+CREATE VIEW e27 AS SELECT ('2020-01-01'::timestamptz + (c).x * interval '1 day') AT TIME ZONE 'UTC' > '2020-01-01' AS a FROM t
+
+statement ok
+CREATE VIEW q01 AS SELECT row_number() OVER (ORDER BY (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW q02 AS SELECT row_number() OVER (PARTITION BY (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW q03 AS SELECT sum(1) OVER w AS a FROM t WINDOW w AS (ORDER BY (c).x)
+
+statement ok
+CREATE VIEW q04 AS SELECT sum(1) OVER (w ORDER BY k) AS a FROM t WINDOW w AS (PARTITION BY (c).x)
+
+statement ok
+CREATE VIEW q05 AS SELECT sum(1) OVER (ORDER BY (c).x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS a FROM t
+
+statement ok
+CREATE VIEW q06 AS SELECT lag((c).x) OVER () AS a FROM t
+
+statement ok
+CREATE VIEW q07 AS SELECT sum((c).x) FILTER (WHERE (c).x BETWEEN 1 AND 2) OVER () AS a FROM t
+
+statement ok
+CREATE VIEW q08 AS SELECT 1 AS a FROM t WINDOW w AS (ORDER BY (c).x)
+
+statement ok
+CREATE VIEW q09 AS SELECT a FROM t, abs((c).x) a
+
+statement ok
+CREATE VIEW q10 AS SELECT a FROM t, generate_series(1, (c).x) a
+
+statement ok
+CREATE VIEW q11 AS SELECT a FROM t, coalesce((c).x, 1) a
+
+statement ok
+CREATE VIEW q12 AS SELECT a FROM t, LATERAL (SELECT (c).x AS a) s
+
+statement ok
+CREATE VIEW q13 AS SELECT (c).x AS a, count(*) AS n FROM t GROUP BY (c).x HAVING (c).x > 1
+
+statement ok
+CREATE VIEW q14 AS SELECT 1 AS a FROM t GROUP BY GROUPING SETS (((c).x), ())
+
+statement ok
+CREATE VIEW q15 AS SELECT DISTINCT ON ((c).x) k AS a FROM t ORDER BY (c).x
+
+statement ok
+CREATE VIEW q16 AS SELECT k AS a FROM t ORDER BY (c).x
+
+statement ok
+CREATE VIEW q17 AS SELECT count(DISTINCT (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW q18 AS SELECT array_agg(k ORDER BY (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW q19 AS SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (c).x) AS a FROM t
+
+statement ok
+CREATE VIEW q20 AS SELECT count(*) FILTER (WHERE (c).x = 1) AS a FROM t
+
+statement ok
+CREATE VIEW q21 AS SELECT 1 AS a FROM t JOIN t u ON (t.c).x = u.k
+
+statement ok
+CREATE VIEW q22 AS SELECT 1 AS a FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE (u.c).x = t.k)
+
+statement ok
+CREATE VIEW q23 AS SELECT 1 AS a FROM t WHERE k IN (SELECT (c).x FROM t)
+
+statement ok
+CREATE VIEW q24 AS SELECT 1 AS a FROM t WHERE (c).x IN (SELECT k FROM t)
+
+statement ok
+CREATE VIEW q25 AS SELECT 1 AS a FROM t WHERE ((c).x, 1) IN (SELECT k, 1 FROM t)
+
+statement ok
+CREATE VIEW q26 AS SELECT 1 AS a FROM t WHERE (c).x = ANY (SELECT k FROM t)
+
+statement ok
+CREATE VIEW q27 AS SELECT ARRAY(SELECT (c).x FROM t) AS a
+
+statement ok
+CREATE VIEW q28 AS SELECT (SELECT (c).x FROM t LIMIT 1) AS a
+
+statement ok
+CREATE VIEW q29 AS SELECT k AS a FROM t UNION SELECT (c).x FROM t
+
+statement ok
+CREATE VIEW q30 AS SELECT a FROM (VALUES ((ROW(1, 'a', 3)::p).x)) v(a)
+
+statement ok
+CREATE VIEW q31 AS SELECT k AS a FROM t LIMIT (ROW(1, 'a', 3)::p).x
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE x TO w
+
+# Only the views that read just y keep their definition.
+query
+SELECT viewname FROM pg_views WHERE schemaname = 'public' AND (definition ~ '\.x\M' OR definition !~ '\.w\M') ORDER BY 1
+----
+viewname:name
+e11
+
+query
+SELECT * FROM e01
+----
+a:bool
+t
+
+query
+SELECT * FROM e02
+----
+a:bool
+f
+
+query
+SELECT * FROM e03
+----
+a:bool
+t
+
+query
+SELECT * FROM e04
+----
+a:bool
+t
+
+query
+SELECT * FROM e05
+----
+a:bool
+t
+
+query
+SELECT * FROM e06
+----
+a:bool
+t
+
+query
+SELECT * FROM e07
+----
+a:bool
+f
+
+query
+SELECT * FROM e08
+----
+a:bool
+t
+
+query
+SELECT * FROM e09
+----
+a:bool
+NULL
+
+query
+SELECT * FROM e10
+----
+a:bool
+t
+
+query
+SELECT * FROM e11
+----
+a:bool
+t
+
+query
+SELECT * FROM e12
+----
+a:bool
+t
+
+query
+SELECT * FROM e13
+----
+a:bool
+t
+
+query
+SELECT * FROM e14
+----
+a:bool
+t
+
+query
+SELECT * FROM e15
+----
+a:bool
+t
+
+query
+SELECT * FROM e16
+----
+a:bool
+f
+
+query
+SELECT * FROM e17
+----
+a:bool
+t
+
+query
+SELECT * FROM e18
+----
+a:bool
+t
+
+query
+SELECT * FROM e19
+----
+a:bool
+f
+
+query
+SELECT * FROM e20
+----
+a:bool
+f
+
+query
+SELECT * FROM e21
+----
+a:bool
+f
+
+query
+SELECT * FROM e22
+----
+a:bool
+t
+
+query
+SELECT * FROM e23
+----
+a:bool
+t
+
+query
+SELECT * FROM e24
+----
+a:bool
+f
+
+query
+SELECT * FROM e25
+----
+a:bool
+f
+
+query
+SELECT * FROM e26
+----
+a:bool
+t
+
+query
+SELECT * FROM e27
+----
+a:bool
+t
+
+query
+SELECT * FROM q01
+----
+a:int8
+1
+
+query
+SELECT * FROM q02
+----
+a:int8
+1
+
+query
+SELECT * FROM q03
+----
+a:int8
+1
+
+query
+SELECT * FROM q04
+----
+a:int8
+1
+
+query
+SELECT * FROM q05
+----
+a:int8
+1
+
+query
+SELECT * FROM q06
+----
+a:int4
+NULL
+
+query
+SELECT * FROM q07
+----
+a:int8
+1
+
+query
+SELECT * FROM q08
+----
+a:int4
+1
+
+query
+SELECT * FROM q09
+----
+a:int4
+1
+
+query
+SELECT * FROM q10
+----
+a:int4
+1
+
+query
+SELECT * FROM q11
+----
+a:int4
+1
+
+query
+SELECT * FROM q12
+----
+a:int4
+1
+
+query
+SELECT * FROM q13
+----
+a:int4 | n:int8
+
+query
+SELECT * FROM q14
+----
+a:int4
+1
+1
+
+query
+SELECT * FROM q15
+----
+a:int4
+5
+
+query
+SELECT * FROM q16
+----
+a:int4
+5
+
+query
+SELECT * FROM q17
+----
+a:int8
+1
+
+query
+SELECT * FROM q18
+----
+a:_int4
+{5}
+
+query
+SELECT * FROM q19
+----
+a:float8
+1
+
+query
+SELECT * FROM q20
+----
+a:int8
+1
+
+query
+SELECT * FROM q21
+----
+a:int4
+
+query
+SELECT * FROM q22
+----
+a:int4
+
+query
+SELECT * FROM q23
+----
+a:int4
+
+query
+SELECT * FROM q24
+----
+a:int4
+
+query
+SELECT * FROM q25
+----
+a:int4
+
+query
+SELECT * FROM q26
+----
+a:int4
+
+query
+SELECT * FROM q27
+----
+a:_int4
+{1}
+
+query
+SELECT * FROM q28
+----
+a:int4
+1
+
+query
+SELECT * FROM q29
+----
+a:int4
+5
+1
+
+query
+SELECT * FROM q30
+----
+a:int4
+1
+
+query
+SELECT * FROM q31
+----
+a:int4
+5
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE w CASCADE
+
+query
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+----
+viewname:name
+e11
+
+statement ok
+DROP TABLE t CASCADE; DROP TYPE p
+
+# The same in what a table and a domain hold.
+statement ok
+CREATE TYPE p AS (x int, y text)
+
+statement ok
+CREATE DOMAIN d AS p CONSTRAINT dc CHECK ((VALUE).x BETWEEN 0 AND 10)
+
+statement ok
+CREATE TABLE t (c p, g bool GENERATED ALWAYS AS ((c).x BETWEEN 1 AND 5) STORED, CONSTRAINT k CHECK ((c).x BETWEEN 1 AND 10), CONSTRAINT s CHECK ((c).x NOT BETWEEN SYMMETRIC 30 AND 20))
+
+statement ok
+CREATE INDEX i ON t (((c).x BETWEEN 1 AND 2)) WHERE (c).x NOT BETWEEN 7 AND 8
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE x TO w
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('dc', 'k', 's') ORDER BY 1
+----
+conname:name | pg_get_constraintdef:text
+dc | CHECK ((((VALUE).w >= 0) AND ((VALUE).w <= 10)))
+k | CHECK ((((c).w >= 1) AND ((c).w <= 10)))
+s | CHECK (((((c).w < 30) OR ((c).w > 20)) AND (((c).w < 20) OR ((c).w > 30))))
+
+query
+SELECT pg_get_indexdef('i'::regclass), pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass
+----
+pg_get_indexdef:text | pg_get_expr:text
+CREATE INDEX i ON public.t USING btree (((((c).w >= 1) AND ((c).w <= 2)))) WHERE (((c).w < 7) OR ((c).w > 8)) | (((c).w >= 1) AND ((c).w <= 5))
+
+statement ok
+INSERT INTO t VALUES (ROW(1, 'a'))
+
+statement error 23514 new row for relation "t" violates check constraint "k"
+INSERT INTO t VALUES (ROW(11, 'a'))
+
+statement error 23514 value for domain d violates check constraint "dc"
+SELECT ROW(11, 'a')::p::d
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE w CASCADE
+
+query
+SELECT conname FROM pg_constraint WHERE conname IN ('dc', 'k', 's')
+----
+conname:name
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped
+----
+attname:name
+c
+
+# A table partitioned by the attribute goes with all its parts.
+statement ok
+CREATE TYPE pp AS (x int, y text)
+
+statement ok
+CREATE TABLE old_part (c pp, g int GENERATED ALWAYS AS ((c).x) STORED, CONSTRAINT own CHECK ((c).x > 0))
+
+statement ok
+CREATE TABLE parted (c pp, g int GENERATED ALWAYS AS ((c).x) STORED, CONSTRAINT pk CHECK ((c).x < 100)) PARTITION BY RANGE (((c).x))
+
+statement ok
+CREATE INDEX parted_i ON parted (((c).x)); CREATE STATISTICS parted_s ON g, ((c).x) FROM parted
+
+statement ok
+ALTER TABLE old_part ADD CONSTRAINT pk CHECK ((c).x < 100); ALTER TABLE parted ATTACH PARTITION old_part FOR VALUES FROM (0) TO (50)
+
+statement error 2BP01 cannot drop column x of composite type pp because other objects depend on it
+ALTER TYPE pp DROP ATTRIBUTE x
+
+statement ok
+ALTER TYPE pp DROP ATTRIBUTE x CASCADE
+
+query
+SELECT relname FROM pg_class WHERE relname IN ('parted', 'old_part', 'parted_i')
+----
+relname:name

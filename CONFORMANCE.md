@@ -7,17 +7,17 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **10852 / 10852 records (100.0%)**.
+pgmem passes **11479 / 11479 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 825 | 825 | 100.0% |
 | constraints | 331 | 331 | 100.0% |
-| ddl | 3337 | 3337 | 100.0% |
+| ddl | 3909 | 3909 | 100.0% |
 | dml | 580 | 580 | 100.0% |
 | functions | 1206 | 1206 | 100.0% |
 | queries | 1110 | 1110 | 100.0% |
-| session | 1885 | 1885 | 100.0% |
+| session | 1940 | 1940 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
 | types | 1002 | 1002 | 100.0% |
@@ -65,6 +65,14 @@ pgmem passes **10852 / 10852 records (100.0%)**.
 | ddl/casts.slt | 39 | 39 | 100.0% |
 | ddl/cluster.slt | 36 | 36 | 100.0% |
 | ddl/collations.slt | 155 | 155 | 100.0% |
+| ddl/composite_collations.slt | 33 | 33 | 100.0% |
+| ddl/composite_defaults.slt | 55 | 55 | 100.0% |
+| ddl/composite_dependents.slt | 72 | 72 | 100.0% |
+| ddl/composite_dropped_attributes.slt | 22 | 22 | 100.0% |
+| ddl/composite_field_deparse.slt | 51 | 51 | 100.0% |
+| ddl/composite_reads.slt | 147 | 147 | 100.0% |
+| ddl/composite_relations.slt | 51 | 51 | 100.0% |
+| ddl/composite_rules.slt | 86 | 86 | 100.0% |
 | ddl/composite_type_attributes.slt | 75 | 75 | 100.0% |
 | ddl/concurrent_index.slt | 94 | 94 | 100.0% |
 | ddl/create_table.slt | 40 | 40 | 100.0% |
@@ -105,6 +113,7 @@ pgmem passes **10852 / 10852 records (100.0%)**.
 | ddl/trigger_metadata.slt | 139 | 139 | 100.0% |
 | ddl/triggers.slt | 32 | 32 | 100.0% |
 | ddl/truncate_comment.slt | 14 | 14 | 100.0% |
+| ddl/typed_tables.slt | 55 | 55 | 100.0% |
 | ddl/view_row_types.slt | 50 | 50 | 100.0% |
 | ddl/views.slt | 33 | 33 | 100.0% |
 | dml/delete.slt | 32 | 32 | 100.0% |
@@ -165,6 +174,7 @@ pgmem passes **10852 / 10852 records (100.0%)**.
 | queries/windows.slt | 39 | 39 | 100.0% |
 | session/alter_extension.slt | 29 | 29 | 100.0% |
 | session/column_privileges.slt | 63 | 63 | 100.0% |
+| session/composite_ownership.slt | 55 | 55 | 100.0% |
 | session/config_functions.slt | 45 | 45 | 100.0% |
 | session/connection_info.slt | 6 | 6 | 100.0% |
 | session/dml_privileges.slt | 53 | 53 | 100.0% |

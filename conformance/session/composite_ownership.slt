@@ -1,0 +1,179 @@
+# Who may alter a composite type's attributes, also through ALTER TABLE, and with CASCADE its
+# typed tables.
+
+statement ok
+DROP ROLE IF EXISTS conf_ct_a
+
+statement ok
+DROP ROLE IF EXISTS conf_ct_b
+
+statement ok
+CREATE ROLE conf_ct_a; CREATE ROLE conf_ct_b; GRANT CREATE ON SCHEMA public TO conf_ct_a, conf_ct_b
+
+statement ok
+SET ROLE conf_ct_a
+
+statement ok
+CREATE TYPE o AS (x int, y int)
+
+statement ok
+SET ROLE conf_ct_b
+
+statement error 42501 must be owner of table o
+ALTER TABLE o RENAME COLUMN x TO z
+
+statement error 42501 must be owner of table o
+ALTER TABLE o RENAME COLUMN nope TO z
+
+statement error 42501 must be owner of table o
+ALTER TABLE public.o RENAME COLUMN x TO z
+
+statement error 42501 must be owner of table o
+ALTER TABLE o ADD COLUMN q int
+
+statement error 42501 must be owner of table o
+ALTER TYPE o RENAME ATTRIBUTE x TO z
+
+statement error 42501 must be owner of table o
+ALTER TYPE o ADD ATTRIBUTE q int
+
+statement error 42501 must be owner of table o
+ALTER TYPE o DROP ATTRIBUTE x CASCADE
+
+statement error 42501 must be owner of type o
+ALTER TYPE o RENAME TO oo
+
+statement ok
+CREATE TABLE tt OF o
+
+statement ok
+RESET ROLE
+
+statement ok
+SET ROLE conf_ct_a
+
+statement error 2BP01 cannot alter type "o" because it is the type of a typed table
+ALTER TYPE o DROP ATTRIBUTE x
+
+statement error 42501 must be owner of table tt
+ALTER TYPE o DROP ATTRIBUTE x CASCADE
+
+statement error 42501 must be owner of table tt
+ALTER TYPE o DROP ATTRIBUTE nope CASCADE
+
+statement error 42501 must be owner of table tt
+ALTER TYPE o ADD ATTRIBUTE q int CASCADE
+
+statement error 42501 must be owner of table tt
+ALTER TYPE o ALTER ATTRIBUTE x TYPE text CASCADE
+
+statement error 42703 column "nope" of relation "o" does not exist
+ALTER TYPE o ALTER ATTRIBUTE nope TYPE text CASCADE
+
+statement error 42501 must be owner of table tt
+ALTER TYPE o RENAME ATTRIBUTE x TO z CASCADE
+
+statement ok
+RESET ROLE
+
+query
+SELECT attrelid::regclass::text, attname FROM pg_attribute WHERE attrelid IN ('o'::regclass, 'tt'::regclass) AND attnum > 0 ORDER BY 1, attnum
+----
+attrelid:text | attname:name
+o | x
+o | y
+tt | x
+tt | y
+
+# A child of the typed table counts too.
+statement ok
+ALTER TABLE tt OWNER TO conf_ct_a; CREATE TABLE ch () INHERITS (tt); ALTER TABLE ch OWNER TO conf_ct_b
+
+statement ok
+SET ROLE conf_ct_a
+
+statement error 42501 must be owner of table ch
+ALTER TYPE o RENAME ATTRIBUTE x TO z CASCADE
+
+statement error 42501 must be owner of table ch
+ALTER TYPE o DROP ATTRIBUTE x CASCADE
+
+statement error 42501 must be owner of table ch
+ALTER TYPE o ADD ATTRIBUTE q int CASCADE
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER TABLE ch OWNER TO conf_ct_a
+
+statement ok
+SET ROLE conf_ct_a
+
+statement ok
+ALTER TYPE o RENAME ATTRIBUTE x TO z CASCADE
+
+statement error 2BP01 cannot alter type "o" because it is the type of a typed table
+ALTER TABLE o RENAME COLUMN y TO w
+
+statement ok
+DROP TABLE ch, tt
+
+statement ok
+ALTER TABLE o RENAME COLUMN y TO w
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'o'::regclass AND attnum > 0 ORDER BY attnum
+----
+attname:name
+z
+w
+
+statement ok
+RESET ROLE
+
+# ALTER TABLE ... OF needs USAGE on the type, as CREATE TABLE ... OF does.
+statement ok
+SET ROLE conf_ct_a; CREATE TYPE u AS (x int, y text); CREATE DOMAIN ud AS int; REVOKE USAGE ON TYPE u, ud FROM PUBLIC; RESET ROLE
+
+statement ok
+SET ROLE conf_ct_b; CREATE TABLE t2 (x int, y text); CREATE TABLE t3 (x int)
+
+statement error 42501 permission denied for type u
+CREATE TABLE t4 OF u
+
+statement error 42809 type ud is not a composite type
+CREATE TABLE t4 OF ud
+
+statement error 42501 permission denied for type u
+ALTER TABLE t2 OF u
+
+statement error 42501 permission denied for type u
+ALTER TABLE t2 OF public.u
+
+statement error 42501 permission denied for type u
+ALTER TABLE t3 OF u
+
+statement error 42809 type ud is not a composite type
+ALTER TABLE t3 OF ud
+
+statement error 42704 type "nosuch" does not exist
+ALTER TABLE t3 OF nosuch
+
+statement ok
+RESET ROLE; ALTER TYPE u ADD ATTRIBUTE z int; ALTER TYPE u DROP ATTRIBUTE z; GRANT USAGE ON TYPE u TO conf_ct_b; SET ROLE conf_ct_b
+
+statement ok
+ALTER TABLE t2 OF u
+
+statement ok
+RESET ROLE; REVOKE USAGE ON TYPE u FROM conf_ct_b; SET ROLE conf_ct_b
+
+statement ok
+ALTER TABLE t2 NOT OF
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP OWNED BY conf_ct_a, conf_ct_b; DROP ROLE conf_ct_a; DROP ROLE conf_ct_b
