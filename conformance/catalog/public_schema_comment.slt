@@ -1,4 +1,36 @@
-# initdb comments the public schema; the comment behaves like any other.
+# initdb comments its schemas; the comments behave like any other.
+
+query
+SELECT objoid::regnamespace, objsubid, description FROM pg_description WHERE classoid = 'pg_namespace'::regclass ORDER BY objoid
+----
+objoid:regnamespace | objsubid:int4 | description:text
+pg_catalog | 0 | system catalog schema
+pg_toast | 0 | reserved schema for TOAST tables
+public | 0 | standard public schema
+
+query
+SELECT obj_description('pg_catalog'::regnamespace, 'pg_namespace'), obj_description('pg_toast'::regnamespace), obj_description('information_schema'::regnamespace, 'pg_namespace')
+----
+obj_description:text | obj_description:text | obj_description:text
+system catalog schema | reserved schema for TOAST tables | NULL
+
+statement ok
+COMMENT ON SCHEMA pg_catalog IS 'mine'
+
+query
+SELECT obj_description('pg_catalog'::regnamespace, 'pg_namespace')
+----
+obj_description:text
+mine
+
+statement ok
+COMMENT ON SCHEMA pg_catalog IS NULL
+
+query
+SELECT obj_description('pg_catalog'::regnamespace, 'pg_namespace')
+----
+obj_description:text
+NULL
 
 query
 SELECT obj_description('public'::regnamespace, 'pg_namespace'), obj_description('public'::regnamespace)

@@ -251,7 +251,7 @@ pub(crate) fn rewrite_partition_with(
         return;
     }
     let Some(wclose) = matching_paren(tokens, sig, close + 2) else { return };
-    let text: Vec<String> = sig[close + 1..=wclose].iter().map(|&j| tokens[j].to_string()).collect();
+    let text: Vec<String> = sig[close + 1..=wclose].iter().map(|&j| crate::tokens::token_sql(&tokens[j])).collect();
     for &j in &sig[close + 1..=wclose] {
         drop[j] = true;
     }

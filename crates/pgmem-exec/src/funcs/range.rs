@@ -15,8 +15,17 @@ fn is_multi(t: &Type) -> bool {
 
 fn subtype(t: &Type) -> Type {
     match t {
-        Type::Range(s) | Type::Multirange(s) => (**s).clone(),
+        Type::Range(o) | Type::Multirange(o) => range::subtype(*o),
         other => other.clone(),
+    }
+}
+
+/// The range type a range or multirange type is over.
+fn range_type(t: &Type) -> Option<u32> {
+    match t {
+        Type::Range(o) => Some(*o),
+        Type::Multirange(o) => Some(range::range_of(*o)),
+        _ => None,
     }
 }
 
@@ -43,18 +52,18 @@ fn bounds_flags(flags: &str) -> SqlResult<(bool, bool)> {
     }
 }
 
-/// `int4range(lower, upper [, flags])` and the other constructors.
-fn construct(sub: &Type, a: &[Value]) -> SqlResult<Value> {
+/// `int4range(lower, upper [, flags])` and the other constructors, of range type `ty`.
+fn construct(ty: u32, a: &[Value]) -> SqlResult<Value> {
     let (li, ui) = match a.get(2) {
         Some(Value::Null) => return Err(SqlError::new(code::DATA_EXCEPTION, "range constructor flags argument must not be null")),
         Some(f) => bounds_flags(f.as_str().unwrap_or(""))?,
         None => (true, false),
     };
-    Ok(range_value(range::make(sub, Some(a[0].clone()), Some(a[1].clone()), li, ui)?))
+    Ok(range_value(range::make(ty, Some(a[0].clone()), Some(a[1].clone()), li, ui)?))
 }
 
-/// `int4multirange(range, ...)`.
-fn construct_multi(sub: &Type, a: &[Value]) -> SqlResult<Value> {
+/// `int4multirange(range, ...)`, of multirange type `ty`.
+fn construct_multi(ty: u32, a: &[Value]) -> SqlResult<Value> {
     let mut rs = Vec::new();
     for v in a {
         match v {
@@ -70,34 +79,43 @@ fn construct_multi(sub: &Type, a: &[Value]) -> SqlResult<Value> {
             other => rs.push(rng(other)?.clone()),
         }
     }
-    Ok(Value::Multirange(sub.clone(), range::normalize(rs)?))
+    Ok(Value::Multirange(ty, range::normalize(rs)?))
+}
+
+/// Runs a constructor function of a user-defined range type (`range_constructor2`,
+/// `multirange_constructor2`, ...), which `ret` tells apart.
+pub(crate) fn run_constructor(ret: &Type, a: &[Value]) -> SqlResult<Value> {
+    match ret {
+        Type::Range(o) => construct(*o, a),
+        Type::Multirange(o) => construct_multi(*o, a),
+        _ => Err(SqlError::internal("not a range constructor")),
+    }
 }
 
 macro_rules! constructors {
-    ($($range:ident, $multi:ident, $sub:expr;)*) => {
+    ($($range:ident, $multi:ident, $oid:expr;)*) => {
         $(
             fn $range(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-                construct(&$sub, a)
+                construct($oid, a)
             }
             fn $multi(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-                construct_multi(&$sub, a)
+                construct_multi(range::multirange_of($oid), a)
             }
         )*
     };
 }
 constructors! {
-    int4range, int4multirange, Type::Int4;
-    int8range, int8multirange, Type::Int8;
-    numrange, nummultirange, Type::Numeric;
-    daterange, datemultirange, Type::Date;
-    tsrange, tsmultirange, Type::Timestamp;
-    tstzrange, tstzmultirange, Type::Timestamptz;
+    int4range, int4multirange, range::INT4RANGE;
+    int8range, int8multirange, range::INT8RANGE;
+    numrange, nummultirange, range::NUMRANGE;
+    daterange, datemultirange, range::DATERANGE;
+    tsrange, tsmultirange, range::TSRANGE;
+    tstzrange, tstzmultirange, range::TSTZRANGE;
 }
 
 /// `multirange(range)`.
 fn to_multirange(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let sub = rng(&a[0])?.sub.clone();
-    construct_multi(&sub, a)
+    construct_multi(range::multirange_of(rng(&a[0])?.ty), a)
 }
 
 fn lower(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
@@ -152,8 +170,7 @@ fn op_intersect(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 }
 
 fn op_minus(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let (x, y) = (rng(&a[0])?, rng(&a[1])?);
-    Ok(range_value(range::canonical(&x.sub, range::minus(x, y)?)?))
+    Ok(range_value(range::canonical(range::minus(rng(&a[0])?, rng(&a[1])?)?)?))
 }
 
 macro_rules! range_pred {
@@ -212,7 +229,7 @@ fn ranges_of(v: &Value) -> SqlResult<Vec<Range>> {
 /// The smallest range containing a range or multirange operand.
 fn hull_of(v: &Value) -> SqlResult<Range> {
     match v {
-        Value::Multirange(sub, rs) => range::hull(rs, sub),
+        Value::Multirange(o, rs) => range::hull(rs, range::range_of(*o)),
         other => Ok(rng(other)?.clone()),
     }
 }
@@ -238,8 +255,8 @@ multi_pred!(elem_contained_multi, |a, b| any_range(multi(b)?, |r| range::contain
 macro_rules! multi_setop {
     ($name:ident, $f:path) => {
         fn $name(args: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-            let Value::Multirange(sub, a) = &args[0] else { return Err(SqlError::internal("multirange value expected")) };
-            Ok(Value::Multirange(sub.clone(), $f(a, multi(&args[1])?)?))
+            let Value::Multirange(ty, a) = &args[0] else { return Err(SqlError::internal("multirange value expected")) };
+            Ok(Value::Multirange(*ty, $f(a, multi(&args[1])?)?))
         }
     };
 }
@@ -268,7 +285,7 @@ fn resolve_multi_operator(op: &str, l: Type, r: Type) -> SqlResult<Option<Resolv
         }
         return bool_op(strict("<@", elem_contained_multi), sub, r);
     }
-    if !ranged(&l) || !ranged(&r) || subtype(&l) != subtype(&r) {
+    if !ranged(&l) || !ranged(&r) || range_type(&l) != range_type(&r) {
         return Err(no_operator(op, Some(&l), &r));
     }
     let f = match op {
@@ -307,22 +324,19 @@ fn multi_isempty(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// `range_merge(multirange)`: the smallest range containing it.
 fn multi_merge(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
-    let Value::Multirange(sub, rs) = &a[0] else { return Err(SqlError::internal("multirange value expected")) };
-    Ok(range_value(match (rs.first(), rs.last()) {
-        (Some(f), Some(l)) => range::union(f, l, false)?,
-        _ => Range::empty(sub),
-    }))
+    let Value::Multirange(ty, rs) = &a[0] else { return Err(SqlError::internal("multirange value expected")) };
+    Ok(range_value(range::hull(rs, range::range_of(*ty))?))
 }
 
-type Ctor = (&'static str, Type, crate::plan::ScalarFn, crate::plan::ScalarFn);
+type Ctor = (&'static str, u32, crate::plan::ScalarFn, crate::plan::ScalarFn);
 
 const CONSTRUCTORS: &[Ctor] = &[
-    ("int4range", Type::Int4, int4range, int4multirange),
-    ("int8range", Type::Int8, int8range, int8multirange),
-    ("numrange", Type::Numeric, numrange, nummultirange),
-    ("daterange", Type::Date, daterange, datemultirange),
-    ("tsrange", Type::Timestamp, tsrange, tsmultirange),
-    ("tstzrange", Type::Timestamptz, tstzrange, tstzmultirange),
+    ("int4range", range::INT4RANGE, int4range, int4multirange),
+    ("int8range", range::INT8RANGE, int8range, int8multirange),
+    ("numrange", range::NUMRANGE, numrange, nummultirange),
+    ("daterange", range::DATERANGE, daterange, datemultirange),
+    ("tsrange", range::TSRANGE, tsrange, tsmultirange),
+    ("tstzrange", range::TSTZRANGE, tstzrange, tstzmultirange),
 ];
 
 /// The type an argument of a range function resolves to: itself, or (for an unknown literal)
@@ -333,21 +347,21 @@ fn the_range(args: &[Type]) -> Option<Type> {
 
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     let n = args.len();
-    if let Some((_, sub, f, _)) = CONSTRUCTORS.iter().find(|(c, ..)| *c == name) {
+    if let Some((_, ty, f, _)) = CONSTRUCTORS.iter().find(|(c, ..)| *c == name) {
+        let sub = range::subtype(*ty);
         // The bounds take implicit casts only (int4range(numeric, ...) does not exist).
-        if (n == 2 || n == 3) && args[..2].iter().all(|a| *a == Type::Unknown || super::implicit_ok(a, sub)) {
+        if (n == 2 || n == 3) && args[..2].iter().all(|a| *a == Type::Unknown || super::implicit_ok(a, &sub)) {
             let mut types = vec![sub.clone(), sub.clone()];
             if n == 3 {
                 types.push(Type::Text);
             }
             // Not strict: NULL bounds mean unbounded.
-            return resolved(super::lenient("range constructor", *f), types, Type::Range(Box::new(sub.clone())));
+            return resolved(super::lenient("range constructor", *f), types, Type::Range(*ty));
         }
         return Err(no_function(name, args));
     }
-    if let Some((_, sub, _, f)) = CONSTRUCTORS.iter().find(|(c, ..)| c.replace("range", "multirange") == name) {
-        let r = Type::Range(Box::new(sub.clone()));
-        return resolved(super::lenient("multirange", *f), vec![r; n], Type::Multirange(Box::new(sub.clone())));
+    if let Some((_, ty, _, f)) = CONSTRUCTORS.iter().find(|(c, ..)| c.replace("range", "multirange") == name) {
+        return resolved(super::lenient("multirange", *f), vec![Type::Range(*ty); n], Type::Multirange(range::multirange_of(*ty)));
     }
     if n == 2 && (name == "range_cmp" || name == "multirange_cmp") {
         let want: fn(&Type) -> bool = if name == "range_cmp" { is_range } else { is_multi };
@@ -363,20 +377,18 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         }
         return Ok(None);
     };
-    if is_multi(arg) {
+    if let Type::Multirange(multi) = arg {
         let sub = subtype(arg);
         let f = match name {
             "lower" => return resolved(strict("lower", multi_lower), vec![arg.clone()], sub),
             "upper" => return resolved(strict("upper", multi_upper), vec![arg.clone()], sub),
             "isempty" => strict("isempty", multi_isempty),
-            "range_merge" => return resolved(strict("range_merge", multi_merge), vec![arg.clone()], Type::Range(Box::new(sub))),
+            "range_merge" => return resolved(strict("range_merge", multi_merge), vec![arg.clone()], Type::Range(range::range_of(*multi))),
             _ => return Ok(None),
         };
         return resolved(f, vec![arg.clone()], Type::Bool);
     }
-    if !is_range(arg) {
-        return Ok(None);
-    }
+    let Type::Range(range_oid) = arg else { return Ok(None) };
     let f = match name {
         "lower" => return resolved(strict("lower", lower), vec![arg.clone()], subtype(arg)),
         "upper" => return resolved(strict("upper", upper), vec![arg.clone()], subtype(arg)),
@@ -386,7 +398,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "lower_inf" => strict("lower_inf", lower_inf),
         "upper_inf" => strict("upper_inf", upper_inf),
         "multirange" => {
-            let m = Type::Multirange(Box::new(subtype(arg)));
+            let m = Type::Multirange(range::multirange_of(*range_oid));
             return resolved(strict("multirange", to_multirange), vec![arg.clone()], m);
         }
         _ => return Ok(None),

@@ -70,6 +70,8 @@ on in a crate your program also uses changes that crate for your whole program.
 - `jiff`: `std`, `tzdb-bundle-always` and `tz-fat` (the bundled time zone database).
 - `tokio` (only with the default `server` feature): `rt-multi-thread`, `macros`, `net`, `io-util`,
   `time`, `sync`. Use `default-features = false` to leave it out.
+- `icu_collator`: `compiled_data` (Unicode's collation tables, for `COLLATE`), which turns it on in
+  `icu_normalizer` and other `icu_*` crates too. `icu_locale_core`: none.
 - `regex`: `std`, `unicode-perl`, `unicode-case`. `uuid`, `getrandom`, `num-*` and `sqlparser`: `std`
   only; `blowfish`: `bcrypt`; `md-5` and `sha2`: none.
 
@@ -99,3 +101,11 @@ Architecture: [DESIGN.md](DESIGN.md).
 
 See [AGENTS.md](AGENTS.md). Integration tests run against pgmem by default; set
 `PGMEM_TEST_DSN="host=... port=... user=..."` to run the same tests against real PostgreSQL.
+
+## License
+
+Licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE-FSL.md)
+(FSL-1.1-ALv2): the source is available, you may use it for anything except a competing service, and
+each version becomes Apache-2.0 two years after its release. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in this project by you is licensed the same way.
+Versions already on crates.io (0.1.0 to 0.2.2) keep their MIT license.

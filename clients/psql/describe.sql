@@ -36,3 +36,31 @@ ALTER STATISTICS customers_expr_stat SET STATISTICS 50;
 \dT
 \dD
 \d+ customers
+
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+COMMENT ON COLLATION ci IS 'case-insensitive';
+\dO
+\dO+ ci
+\dOS "C"
+CREATE FUNCTION on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END';
+CREATE EVENT TRIGGER watch_tables ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE') EXECUTE FUNCTION on_ddl();
+\df on_ddl
+\dy
+\dy+
+
+CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int, initcond = '0');
+CREATE AGGREGATE pick(float8 ORDER BY v int) (sfunc = int4larger, stype = int, initcond = '0');
+COMMENT ON AGGREGATE total(int) IS 'adds up';
+\da
+\da+ total
+\df total
+\dfa+ pick
+
+CREATE RULE keep_customers AS ON DELETE TO customers DO INSTEAD NOTHING;
+CREATE RULE log_day AS ON UPDATE TO reporting.daily WHERE new.n > old.n DO ALSO (INSERT INTO reporting.daily VALUES (new.day + 1, 0); NOTIFY daily, 'grown';);
+CREATE RULE log_never AS ON INSERT TO reporting.daily DO ALSO NOTHING;
+ALTER TABLE reporting.daily DISABLE RULE log_never;
+CREATE RULE add_big AS ON INSERT TO big_orders DO INSTEAD INSERT INTO orders (id, total) VALUES (new.id, new.total);
+\d customers
+\d reporting.daily
+\d+ big_orders

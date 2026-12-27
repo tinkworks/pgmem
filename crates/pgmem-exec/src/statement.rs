@@ -94,7 +94,8 @@ fn run_with(
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns }
+                let collations = cols.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
             }
             ir::SetExpr::Dml(inner) => {
                 if leading_with(inner).is_some() {
@@ -106,13 +107,14 @@ fn run_with(
                 if r.returns_rows {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                state.ctes.borrow_mut().insert(id, Rc::new(r.rows));
-                CteBinding { name: cte.name.clone(), id, columns, no_returning: !r.returns_rows }
+                state.ctes.borrow_mut().insert(id.0, Rc::new(r.rows));
+                let collations = r.columns.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: !r.returns_rows }
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
                 let rows = crate::run::materialize_cte(&plan, &EvalCtx::new(txn, params, env, state))?;
-                state.ctes.borrow_mut().insert(plan.id, Rc::new(rows));
+                state.ctes.borrow_mut().insert(plan.id.0, Rc::new(rows));
                 binding
             }
         };
@@ -152,7 +154,8 @@ pub(crate) fn describe_with(stmt: &Statement, binder: &Binder, ctx: &Ctx) -> Sql
                 if !columns.is_empty() {
                     bind::rename_columns(&mut columns, &cte.columns, &cte.name)?;
                 }
-                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns }
+                let collations = cols.iter().map(|c| c.collation).collect();
+                CteBinding { name: cte.name.clone(), id: binder.fresh_id(), no_returning: columns.is_empty(), columns, collations }
             }
             _ => binder.bind_cte(cte, with.recursive, &ctx)?.1,
         };
@@ -186,7 +189,11 @@ pub(crate) fn exec_statement(
     if let Some(with) = leading_with(stmt) {
         return exec_with(stmt, with, binder, ctx, txn, params, env, state);
     }
-    if let Some(r) = crate::triggers::instead_of(stmt, txn, params, env, state)? {
+    if let Some(r) = crate::rules::apply(stmt, binder, ctx, env, state)? {
+        return Ok(r);
+    }
+    let types = binder.params.borrow().clone();
+    if let Some(r) = crate::triggers::instead_of(stmt, &types, txn, params, env, state)? {
         return Ok(r);
     }
     Ok(match stmt {
@@ -205,16 +212,10 @@ pub(crate) fn exec_statement(
         Statement::Delete(d) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &d.table) => {
             crate::partition::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
         }
-        Statement::Update(u)
-            if !u.only
-                && let Some(root) = crate::inherit::target(txn.catalog(), &u.table) =>
-        {
+        Statement::Update(u) if let Some(root) = crate::inherit::target(txn.catalog(), &u.table, u.only) => {
             crate::inherit::exec_update(u, &root, binder, ctx, txn, params, env, state)?
         }
-        Statement::Delete(d)
-            if !d.only
-                && let Some(root) = crate::inherit::target(txn.catalog(), &d.table) =>
-        {
+        Statement::Delete(d) if let Some(root) = crate::inherit::target(txn.catalog(), &d.table, d.only) => {
             crate::inherit::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
         }
         Statement::Insert(i) => {
@@ -237,11 +238,12 @@ pub(crate) fn exec_statement(
             let r = crate::dml::exec_merge(&plan, txn, params, env, state)?;
             dml_result(format!("MERGE {}", r.count), plan.returning_cols, r)
         }
+        Statement::Call { name, args } => crate::functions::call(name, args, binder, txn, params, env, state)?,
         other => crate::ddl::execute_ddl(other, txn, binder, env, state)?,
     })
 }
 
-fn dml_result(tag: String, cols: Vec<crate::plan::OutCol>, r: crate::dml::DmlResult) -> QueryResult {
+pub(crate) fn dml_result(tag: String, cols: Vec<crate::plan::OutCol>, r: crate::dml::DmlResult) -> QueryResult {
     let returns_rows = !cols.is_empty();
     QueryResult { tag, columns: cols, returns_rows, rows: r.rows, ..Default::default() }
 }

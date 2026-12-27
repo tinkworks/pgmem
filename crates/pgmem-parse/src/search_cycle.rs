@@ -7,7 +7,6 @@
 use crate::expr::lower_expr;
 use pgmem_ir::{AnyAllRight, Cte, Expr, FunctionCall, Literal, SelectItem, SetExpr, SetOperator, TableRef, TypeName};
 use pgmem_types::{SqlError, SqlResult, code};
-use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::Token;
 use std::cell::RefCell;
 
@@ -75,8 +74,8 @@ pub(crate) fn strip(tokens: &[Token], sig: &[usize], k: usize, name: &str) -> Op
         o += 2;
         let (mut to, mut default) = (None, None);
         if word(o, "TO") && word(o + 2, "DEFAULT") {
-            to = Some(tok(o + 1)?.to_string());
-            default = Some(tok(o + 3)?.to_string());
+            to = Some(crate::tokens::token_sql(tok(o + 1)?));
+            default = Some(crate::tokens::token_sql(tok(o + 3)?));
             o += 4;
         }
         if !word(o, "USING") {
@@ -96,10 +95,7 @@ fn column(q: &str, c: &str) -> Expr {
 
 fn literal(text: Option<&str>, fallback: bool) -> SqlResult<Expr> {
     let Some(text) = text else { return Ok(Expr::Literal(Literal::Bool(fallback))) };
-    let e = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
-        .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| SqlError::syntax(e.to_string()))?;
+    let e = crate::depth::parser().try_with_sql(text).and_then(|mut p| p.parse_expr()).map_err(|e| SqlError::syntax(e.to_string()))?;
     lower_expr(e)
 }
 

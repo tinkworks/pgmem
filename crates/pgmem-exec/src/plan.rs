@@ -5,6 +5,7 @@ use crate::eval::EvalCtx;
 use pgmem_catalog::Oid;
 use pgmem_types::{SqlResult, Type, Value};
 use std::fmt;
+use std::sync::Arc;
 
 pub type Row = Vec<Value>;
 
@@ -17,11 +18,13 @@ pub struct OutCol {
     pub table_oid: Oid,
     pub attnum: i16,
     pub typmod: i32,
+    /// See `ScopeCol::collation`.
+    pub collation: Option<Oid>,
 }
 
 impl OutCol {
     pub fn new(name: impl Into<String>, ty: Type) -> OutCol {
-        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1 }
+        OutCol { name: name.into(), ty, table_oid: 0, attnum: 0, typmod: -1, collation: None }
     }
 }
 
@@ -32,14 +35,45 @@ pub type SrfFn = fn(&[Value], &EvalCtx) -> SqlResult<Vec<Row>>;
 /// Produces the rows of a virtual catalog relation from the running transaction's catalog
 /// and the session.
 pub type VirtualRowsFn = fn(&EvalCtx) -> SqlResult<Vec<Row>>;
+/// The rows of a virtual relation whose first column (its `oid`) is one of the given OIDs: those
+/// rows of its [`VirtualRowsFn`], in the same order, without making the others.
+pub type KeyedRowsFn = fn(&EvalCtx, &[u32]) -> SqlResult<Vec<Row>>;
 
 /// A virtual relation's row source (compared by function address, like [`Srf`]).
 #[derive(Clone, Copy)]
-pub struct VirtualRows(pub VirtualRowsFn);
+pub struct VirtualRows {
+    pub rows: VirtualRowsFn,
+    /// The rows cannot change while a query runs ([`crate::catalog_views::Def::fixed`]).
+    pub fixed: bool,
+    /// The rows by OID, for a relation that has many and is often read for one (`pg_class`).
+    pub keyed: Option<KeyedRowsFn>,
+}
 
 impl PartialEq for VirtualRows {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::fn_addr_eq(self.0, other.0)
+        std::ptr::fn_addr_eq(self.rows, other.rows)
+    }
+}
+
+impl VirtualRows {
+    /// The relation's rows. A catalog row that deparses an expression too deep for the stack
+    /// fails the query with 54001 (as ruleutils' `check_stack_depth` does) rather than giving a
+    /// missing row, a NULL or an empty text in its place.
+    pub fn compute(&self, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+        let rows = crate::deparse::guarded(|| (self.rows)(ctx));
+        #[cfg(test)]
+        crate::catalog_views::keyed::count(&rows);
+        rows
+    }
+
+    /// The rows whose OID is one of `oids` ([`KeyedRowsFn`]); None when the relation has no such
+    /// function.
+    pub fn compute_keyed(&self, ctx: &EvalCtx, oids: &[u32]) -> Option<SqlResult<Vec<Row>>> {
+        let keyed = self.keyed?;
+        let rows = crate::deparse::guarded(|| keyed(ctx, oids));
+        #[cfg(test)]
+        crate::catalog_views::keyed::count(&rows);
+        Some(rows)
     }
 }
 
@@ -92,14 +126,47 @@ impl fmt::Debug for Srf {
 pub enum SubqueryKind {
     /// `(SELECT x ...)`: at most one row, one column.
     Scalar,
-    /// `EXISTS (...)`.
-    Exists,
+    /// `EXISTS (...)`. `written`: the query as written, when the plan leaves out parts that
+    /// cannot change the result (they still tell `EXISTS (SELECT 1 ...)` from
+    /// `EXISTS (SELECT 2 ...)` when the two are compared).
+    Exists { written: Option<Arc<Rel>> },
     /// `probe op ANY/ALL (SELECT ...)` (IN is `= ANY`).
     Quantified { probe: Box<Expr>, cmp: Func, all: bool },
     /// `ARRAY(SELECT ...)`.
     Array,
     /// `SET (a, b) = (SELECT x, y ...)`: at most one row, as a record (NULL without rows).
     Row,
+}
+
+/// An identifier the binder hands out: of a subquery (its rows are cached under it) or a CTE.
+/// Any two compare equal, so that two copies of the same subquery text do, as in Postgres. What
+/// an id stands for is compared elsewhere: a subquery by its plan and the names it uses, which
+/// include those of the CTEs it reads ([`Expr::Subquery`]).
+#[derive(Clone, Copy, Debug)]
+pub struct BindId(pub usize);
+
+impl PartialEq for BindId {
+    fn eq(&self, _: &BindId) -> bool {
+        true
+    }
+}
+
+/// What makes an [`Expr::Row`] a whole-row reference (`t`, `t.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeRow {
+    /// The FROM item's name.
+    pub item: String,
+    /// For a table an outer join may give no row: a system column, NULL when there is none
+    /// (the reference is NULL then, not a row of NULLs).
+    pub present: Option<Expr>,
+}
+
+impl WholeRow {
+    /// Applies `f` to the presence column.
+    pub fn try_map(mut self: Box<Self>, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<Box<WholeRow>> {
+        self.present = self.present.map(f).transpose()?;
+        Ok(self)
+    }
 }
 
 /// One dimension of a subscript: `[i]` (`lower` only) or `[lo:hi]` (either bound optional).
@@ -110,6 +177,44 @@ pub struct SubscriptPart {
     pub range: bool,
 }
 
+impl SubscriptPart {
+    fn bounds(&self) -> impl Iterator<Item = &Expr> {
+        self.lower.iter().chain(&self.upper)
+    }
+
+    pub fn try_map(self, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<SubscriptPart> {
+        Ok(SubscriptPart { lower: self.lower.map(&mut *f).transpose()?, upper: self.upper.map(&mut *f).transpose()?, range: self.range })
+    }
+}
+
+/// One step into the value an [`Expr::Store`] changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoreStep {
+    /// Field `idx` of a composite of type `type_oid` with `width` fields; a NULL composite
+    /// becomes a row of NULLs first, as in Postgres.
+    Field {
+        idx: usize,
+        type_oid: u32,
+        width: usize,
+    },
+    Subscripts(Vec<SubscriptPart>),
+}
+
+impl StoreStep {
+    fn bounds(&self) -> impl Iterator<Item = &Expr> {
+        let parts: &[SubscriptPart] = if let StoreStep::Subscripts(parts) = self { parts } else { &[] };
+        parts.iter().flat_map(SubscriptPart::bounds)
+    }
+
+    /// Applies `f` to the subscripts.
+    pub fn try_map(self, f: &mut dyn FnMut(Expr) -> SqlResult<Expr>) -> SqlResult<StoreStep> {
+        Ok(match self {
+            StoreStep::Subscripts(parts) => StoreStep::Subscripts(parts.into_iter().map(|p| p.try_map(f)).collect::<SqlResult<_>>()?),
+            field @ StoreStep::Field { .. } => field,
+        })
+    }
+}
+
 /// [`Expr::Grouping`]'s `col` when the grouping-set index is the value of its one argument
 /// (an outer reference to the grouped row, from a subquery) rather than a column of the row.
 pub const GROUPING_SET_ARG: usize = usize::MAX - 1;
@@ -117,9 +222,12 @@ pub const GROUPING_SET_ARG: usize = usize::MAX - 1;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     /// `GROUPING(args)`: bound with its arguments, then (after aggregation) the value for
-    /// each grouping set, read through the aggregate's set-index column `col`.
+    /// each grouping set, read through the aggregate's set-index column `col`. `levels_up` as
+    /// for [`AggCall`], until then. `at`: where each argument is, for the errors about it.
     Grouping {
         args: Vec<Expr>,
+        levels_up: usize,
+        at: Vec<Option<pgmem_types::ErrorRef>>,
         col: usize,
         values: Vec<i32>,
     },
@@ -144,6 +252,8 @@ pub enum Expr {
         /// An explicit cast (truncates to the typmod); otherwise an assignment coercion,
         /// which rejects a too-long string.
         explicit: bool,
+        /// No value of the type converted from can fail to convert.
+        total: bool,
     },
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -183,8 +293,11 @@ pub enum Expr {
         cmp: Func,
         all: bool,
     },
+    /// `names` is a hash of the names the query uses that its plan does not show (aliases,
+    /// output columns): Postgres tells subqueries apart by them.
     Subquery {
-        id: usize,
+        id: BindId,
+        names: u64,
         plan: Box<Rel>,
         kind: SubqueryKind,
         correlated: bool,
@@ -212,20 +325,19 @@ pub enum Expr {
         fields: Vec<Expr>,
         types: Vec<Type>,
         type_oid: u32,
+        whole: Option<Box<WholeRow>>,
     },
     /// `(composite).field`, by field position.
     Field {
         expr: Box<Expr>,
         idx: usize,
     },
-    /// The composite `expr` with field `idx` replaced by `value` (`UPDATE ... SET col.f = v`);
-    /// a NULL composite becomes a row of NULLs first, as in Postgres.
-    FieldStore {
+    /// The composite or array `expr` with what `steps` lead to replaced by `value`
+    /// (`UPDATE ... SET col.f = v`, `SET col[i].f = v`).
+    Store {
         expr: Box<Expr>,
-        idx: usize,
+        steps: Vec<StoreStep>,
         value: Box<Expr>,
-        type_oid: u32,
-        width: usize,
     },
     /// Coercion to a domain (`CoerceToDomain`): the value passes through after the domain's
     /// NOT NULL and CHECK constraints accept it.
@@ -282,9 +394,12 @@ impl Expr {
                 args.iter().for_each(|a| a.walk(f));
             }
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => expr.walk(f),
-            Expr::Row { fields, .. } => fields.iter().for_each(|a| a.walk(f)),
-            Expr::FieldStore { expr, value, .. } => {
+            Expr::Row { fields, whole, .. } => {
+                fields.iter().chain(whole.iter().filter_map(|w| w.present.as_ref())).for_each(|a| a.walk(f));
+            }
+            Expr::Store { expr, steps, value } => {
                 expr.walk(f);
+                steps.iter().flat_map(StoreStep::bounds).for_each(|b| b.walk(f));
                 value.walk(f);
             }
             // The CHECK expressions run against their own one-column row.
@@ -353,9 +468,10 @@ impl Expr {
             | Expr::Array(args)
             | Expr::MinMax { args, .. } => out.extend(args),
             Expr::Cast { expr, .. } | Expr::Not(expr) | Expr::IsNull { expr, .. } | Expr::Field { expr, .. } => out.push(expr),
-            Expr::Row { fields, .. } => out.extend(fields),
-            Expr::FieldStore { expr, value, .. } => {
+            Expr::Row { fields, whole, .. } => out.extend(fields.iter().chain(whole.iter().filter_map(|w| w.present.as_ref()))),
+            Expr::Store { expr, steps, value } => {
                 out.push(expr);
+                out.extend(steps.iter().flat_map(StoreStep::bounds));
                 out.push(value);
             }
             Expr::CoerceToDomain(d) => out.push(&d.expr),
@@ -420,7 +536,7 @@ impl Expr {
         let node = match self {
             e @ (Expr::Const(_) | Expr::Col(_) | Expr::Outer { .. } | Expr::Param(_) | Expr::AggCall(_) | Expr::WindowCall(_)) => e,
             Expr::Call { func, args } => Expr::Call { func, args: vec(args, f)? },
-            Expr::Cast { expr, to, typmod, explicit } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit },
+            Expr::Cast { expr, to, typmod, explicit, total } => Expr::Cast { expr: boxed(expr, f)?, to, typmod, explicit, total },
             Expr::And(v) => Expr::And(vec(v, f)?),
             Expr::Or(v) => Expr::Or(vec(v, f)?),
             Expr::Not(e) => Expr::Not(boxed(e, f)?),
@@ -432,17 +548,20 @@ impl Expr {
                 else_result: else_result.map(|e| boxed(e, f)).transpose()?,
             },
             Expr::Coalesce(v) => Expr::Coalesce(vec(v, f)?),
-            Expr::Grouping { args, col, values } => Expr::Grouping { args: vec(args, f)?, col, values },
+            Expr::Grouping { args, levels_up, at, col, values } => {
+                let args = if levels_up == 0 { vec(args, f)? } else { args };
+                Expr::Grouping { args, levels_up, at, col, values }
+            }
             Expr::MinMax { args, greatest } => Expr::MinMax { args: vec(args, f)?, greatest },
             Expr::NullIf(a, b) => Expr::NullIf(boxed(a, f)?, boxed(b, f)?),
             Expr::InList { probe, list, cmp, negated } => Expr::InList { probe: boxed(probe, f)?, list: vec(list, f)?, cmp, negated },
             Expr::AnyAll { left, array, cmp, all } => Expr::AnyAll { left: boxed(left, f)?, array: boxed(array, f)?, cmp, all },
-            Expr::Subquery { id, plan, kind, correlated } => {
+            Expr::Subquery { id, names, plan, kind, correlated } => {
                 let kind = match kind {
                     SubqueryKind::Quantified { probe, cmp, all } => SubqueryKind::Quantified { probe: boxed(probe, f)?, cmp, all },
                     k => k,
                 };
-                Expr::Subquery { id, plan, kind, correlated }
+                Expr::Subquery { id, names, plan, kind, correlated }
             }
             Expr::Array(v) => Expr::Array(vec(v, f)?),
             Expr::SrfCall { srf, args, cols } => Expr::SrfCall { srf, args: vec(args, f)?, cols },
@@ -460,11 +579,16 @@ impl Expr {
                     .collect::<SqlResult<Vec<_>>>()?,
                 slice,
             },
-            Expr::Row { fields, types, type_oid } => Expr::Row { fields: vec(fields, f)?, types, type_oid },
-            Expr::Field { expr, idx } => Expr::Field { expr: boxed(expr, f)?, idx },
-            Expr::FieldStore { expr, idx, value, type_oid, width } => {
-                Expr::FieldStore { expr: boxed(expr, f)?, idx, value: boxed(value, f)?, type_oid, width }
+            Expr::Row { fields, types, type_oid, whole } => {
+                let whole = whole.map(|w| w.try_map(&mut |e| e.transform(f))).transpose()?;
+                Expr::Row { fields: vec(fields, f)?, types, type_oid, whole }
             }
+            Expr::Field { expr, idx } => Expr::Field { expr: boxed(expr, f)?, idx },
+            Expr::Store { expr, steps, value } => Expr::Store {
+                expr: boxed(expr, f)?,
+                steps: steps.into_iter().map(|s| s.try_map(&mut |e| e.transform(f))).collect::<SqlResult<_>>()?,
+                value: boxed(value, f)?,
+            },
             Expr::CoerceToDomain(mut d) => {
                 d.expr = d.expr.transform(f)?;
                 Expr::CoerceToDomain(d)
@@ -476,6 +600,8 @@ impl Expr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
+    /// A user-defined aggregate ([`AggCall::user`]).
+    User,
     /// `range_agg` / `range_intersect_agg`.
     RangeAgg,
     RangeIntersectAgg,
@@ -544,6 +670,8 @@ pub struct AggCall {
     /// arguments reference only an enclosing query is that query's aggregate (Postgres'
     /// `agglevelsup`), its arguments rebased to that level. Zero for the query's own.
     pub levels_up: usize,
+    /// What [`AggKind::User`] runs.
+    pub user: Option<std::sync::Arc<crate::aggregates::call::UserAggregate>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,7 +858,7 @@ pub enum Rel {
     /// Rows of a CTE materialized earlier in the statement (or the working table of a
     /// recursive CTE while it iterates).
     CteScan {
-        id: usize,
+        id: BindId,
     },
     /// SELECT ... FOR UPDATE / SHARE: locks the rows of each target (`(tableoid, ctid)`
     /// column pairs), then applies OFFSET / LIMIT to the rows it locked; outputs the first
@@ -752,7 +880,7 @@ pub enum Rel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CtePlan {
-    pub id: usize,
+    pub id: BindId,
     pub plan: Rel,
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.

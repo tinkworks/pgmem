@@ -207,7 +207,13 @@ pub enum Statement {
     Explain(Box<Explain>),
     /// `REINDEX [(options)] {INDEX | TABLE | SCHEMA | DATABASE | SYSTEM} [CONCURRENTLY] [name]`.
     Reindex(Box<Reindex>),
-    /// `VACUUM` / `ANALYZE` / `CLUSTER` naming tables (checked to exist).
+    /// `CLUSTER table [USING index]`.
+    Cluster {
+        table: ObjectName,
+        /// None: the index the table was last clustered on.
+        index: Option<String>,
+    },
+    /// `VACUUM` / `ANALYZE` naming tables (checked to exist), and `CLUSTER` without one.
     /// `in_block_ok` is false for the commands that refuse to run inside a transaction block.
     Maintenance {
         tag: String,
@@ -300,14 +306,15 @@ pub enum Statement {
         action: AlterExtensionAction,
     },
     CreateFunction(Box<CreateFunction>),
-    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE} name [(types)] action ...` (not `OWNER TO`).
+    CreateAggregate(Box<CreateAggregate>),
+    /// `ALTER {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} name [(types)] action ...` (not `OWNER TO`).
     AlterFunction {
         name: ObjectName,
         types: Option<Vec<TypeName>>,
         kind: RoutineKind,
         actions: Vec<AlterFunctionAction>,
     },
-    /// `DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name [(types)], ... [CASCADE]`.
+    /// `DROP {FUNCTION | PROCEDURE | ROUTINE | AGGREGATE} [IF EXISTS] name [(types)], ... [CASCADE]`.
     DropFunction {
         items: Vec<(ObjectName, Option<Vec<TypeName>>)>,
         if_exists: bool,
@@ -348,11 +355,50 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    /// `CREATE COLLATION [IF NOT EXISTS] name (options)` or `FROM existing`.
+    CreateCollation(Box<CreateCollation>),
+    /// `ALTER COLLATION name REFRESH VERSION | RENAME TO | SET SCHEMA | OWNER TO`.
+    AlterCollation {
+        name: ObjectName,
+        action: AlterCollationAction,
+    },
+    /// `DROP COLLATION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropCollation {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// `CREATE EVENT TRIGGER name ON event [WHEN ...] EXECUTE FUNCTION function()`.
+    CreateEventTrigger(Box<CreateEventTrigger>),
+    /// `ALTER EVENT TRIGGER name DISABLE | ENABLE [REPLICA | ALWAYS] | RENAME TO | OWNER TO`.
+    AlterEventTrigger {
+        name: String,
+        action: AlterEventTriggerAction,
+    },
+    /// `DROP EVENT TRIGGER [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    DropEventTrigger {
+        names: Vec<String>,
+        if_exists: bool,
+    },
     DropTrigger {
         name: String,
         table: ObjectName,
         if_exists: bool,
         cascade: bool,
+    },
+    /// `CREATE [OR REPLACE] RULE name AS ON event TO table ...`.
+    CreateRule(Box<CreateRule>),
+    /// `ALTER RULE name ON table RENAME TO new_name`.
+    RenameRule {
+        name: String,
+        table: ObjectName,
+        new_name: String,
+    },
+    /// `DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]`.
+    DropRule {
+        name: String,
+        table: ObjectName,
+        if_exists: bool,
     },
     /// `CREATE POLICY name ON table ...`.
     CreatePolicy(Box<CreatePolicy>),
@@ -467,6 +513,9 @@ pub enum ExplainFormat {
 pub struct Explain {
     pub statement: Statement,
     pub analyze: bool,
+    pub verbose: bool,
+    /// `COSTS`, on by default.
+    pub costs: bool,
     pub format: ExplainFormat,
 }
 
@@ -495,6 +544,8 @@ pub enum CommentTarget {
     Domain,
     /// A function or procedure, with its argument types when given.
     Function(Option<Vec<TypeName>>),
+    /// An aggregate, with its argument types.
+    Aggregate(Vec<TypeName>),
     /// `CONSTRAINT name ON table`.
     Constraint(ObjectName),
     /// `CONSTRAINT name ON DOMAIN domain`.
@@ -503,10 +554,16 @@ pub enum CommentTarget {
     Trigger(ObjectName),
     /// `POLICY name ON table`.
     Policy(ObjectName),
+    /// `RULE name ON table`.
+    Rule(ObjectName),
     /// `STATISTICS name`.
     Statistics,
     /// `CAST (source AS target)`; the comment's name is empty.
     Cast(TypeName, TypeName),
+    /// `COLLATION name`.
+    Collation,
+    /// `EVENT TRIGGER name`.
+    EventTrigger,
     /// Object kinds pgmem has no catalog entry for (extensions, roles, databases, ...):
     /// accepted without effect.
     Other,
@@ -790,6 +847,31 @@ impl TypeName {
     pub fn simple(name: impl Into<String>) -> TypeName {
         TypeName { name: name.into(), modifiers: Vec::new(), array_dims: 0, schema: None }
     }
+
+    /// `pg_attribute.attndims` of a column declared with this type.
+    pub fn attndims(&self) -> i16 {
+        i16::try_from(self.array_dims).unwrap_or(i16::MAX)
+    }
+}
+
+/// What `walk_leaves_mut` visits.
+pub enum Leaf<'a> {
+    Type(&'a mut TypeName),
+    /// A string constant's text (of a [`Literal::String`] or an [`Expr::TypedString`]).
+    String(&'a mut String),
+    /// The collation of an [`Expr::Collate`].
+    Collation(&'a mut ObjectName),
+    /// A relation in FROM: a WITH query when it is a bare name one in scope has (see [`Leaf::Cte`]).
+    Relation(&'a mut ObjectName),
+    /// The table a data-modifying statement writes, never a WITH query.
+    Target(&'a mut ObjectName),
+    Function(&'a mut ObjectName),
+    /// The schema and table a column reference (`s.t.c`) or `s.t.*` is qualified with.
+    ColumnTable(&'a mut [String]),
+    /// From here on this WITH query is in scope.
+    Cte(&'a str),
+    /// The last so many WITH queries go out of scope.
+    EndCtes(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -900,7 +982,8 @@ pub enum Expr {
     /// `expr COLLATE "C"` (collations are accepted and ignored: pgmem compares bytewise).
     Collate {
         expr: Box<Expr>,
-        collation: String,
+        /// As written; in a stored expression, qualified when it is a user collation.
+        collation: ObjectName,
     },
     /// `expr AT TIME ZONE zone`.
     AtTimeZone {
@@ -937,6 +1020,8 @@ pub enum UnaryOp {
     /// `|/` square root, `||/` cube root, `@` absolute value.
     SquareRoot,
     CubeRoot,
+    /// `!!`: the negation of a `tsquery`.
+    QueryNot,
     Abs,
 }
 
@@ -949,6 +1034,7 @@ impl UnaryOp {
             UnaryOp::BitNot => "~",
             UnaryOp::SquareRoot => "|/",
             UnaryOp::CubeRoot => "||/",
+            UnaryOp::QueryNot => "!!",
             UnaryOp::Abs => "@",
         }
     }
@@ -969,6 +1055,25 @@ pub struct FunctionCall {
     pub within_group: Vec<OrderByExpr>,
     /// `VARIADIC` on the last argument.
     pub variadic: bool,
+    pub form: CallForm,
+}
+
+/// How a call was written, for printing it back.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CallForm {
+    /// `name(args)`.
+    #[default]
+    Call,
+    /// The syntax SQL has for the function: `TRIM(LEADING 'x' FROM s)`, `SUBSTRING(s FROM 2)`.
+    SqlSyntax,
+}
+
+/// Two calls are the same however they are written (PostgreSQL's `equal` skips `CoercionForm`):
+/// `GROUP BY substring(s, 1, 2)` covers `SUBSTRING(s FROM 1 FOR 2)`.
+impl PartialEq for CallForm {
+    fn eq(&self, _: &CallForm) -> bool {
+        true
+    }
 }
 
 impl FunctionCall {
@@ -983,6 +1088,7 @@ impl FunctionCall {
             over: None,
             within_group: Vec::new(),
             variadic: false,
+            form: CallForm::Call,
         }
     }
 }
@@ -1078,6 +1184,11 @@ pub enum ConflictAction {
     Update { assignments: Vec<Assignment>, selection: Option<Expr> },
 }
 
+/// The function call standing for the value of a subscripted SET target: `SET c.f[i].g = v` is
+/// parsed as `SET c.f = store('i', i, '.', 'g', v)`. After an `i` comes a subscript, after an
+/// `r` the bounds of a slice (NULL when omitted), after a `.` a field name.
+pub const STORE_FUNCTION: &str = "__pgmem_store";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assignment {
     /// One target, or several for `SET (a, b) = (x, y)`. A target is a column name followed
@@ -1117,6 +1228,8 @@ pub struct Merge {
     pub with: Option<With>,
     pub table: ObjectName,
     pub alias: Option<String>,
+    /// `MERGE INTO ONLY t`: not its inheritance children.
+    pub only: bool,
     pub source: TableRef,
     pub on: Expr,
     pub clauses: Vec<MergeWhen>,
@@ -1261,6 +1374,7 @@ pub struct LikeClause {
     pub comments: bool,
     pub storage: bool,
     pub compression: bool,
+    pub statistics: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1483,6 +1597,8 @@ pub enum ConfigAction {
     /// `SET name {TO | =} value [, ...]`, the values as a SET statement holds them
     /// (`["default"]` for `TO DEFAULT`).
     Set { name: String, value: Vec<String> },
+    /// `SET name FROM CURRENT`.
+    FromCurrent(String),
     /// `RESET name` / `RESET ALL` (None).
     Reset(Option<String>),
 }
@@ -1499,6 +1615,9 @@ pub enum GrantTarget {
     Functions(Vec<(ObjectName, Option<Vec<TypeName>>)>),
     AllFunctionsInSchema(Vec<String>),
     Types(Vec<ObjectName>),
+    Domains(Vec<ObjectName>),
+    /// `ON PARAMETER name, ...` (`pg_parameter_acl`).
+    Parameters(Vec<String>),
     /// Object kinds pgmem keeps no privileges for (languages, foreign servers, ...).
     Other,
 }
@@ -1537,6 +1656,7 @@ pub enum RoutineKind {
     Function,
     Procedure,
     Routine,
+    Aggregate,
 }
 
 /// `[IN | OUT | INOUT | VARIADIC] [name] type [DEFAULT expr]`.
@@ -1572,9 +1692,10 @@ pub struct CreateFunction {
     pub args: Vec<FunctionArg>,
     pub returns: Option<FunctionReturns>,
     pub language: Option<String>,
-    /// The body text: `AS '...'` / `AS $$...$$`, or a SQL-standard `RETURN expr` as
-    /// `SELECT expr` / `BEGIN ATOMIC ... END` as its statements.
+    /// The body text: `AS '...'` / `AS $$...$$`.
     pub body: Option<String>,
+    /// The SQL-standard body (`RETURN expr` / `BEGIN ATOMIC ... END`).
+    pub standard_body: Option<StandardBody>,
     pub volatility: Option<char>,
     pub strict: bool,
     pub security_definer: bool,
@@ -1585,6 +1706,15 @@ pub struct CreateFunction {
     pub rows: Option<f64>,
     /// `SET` / `RESET` options in the order written.
     pub config: Vec<FunctionConfig>,
+}
+
+/// The text of a SQL-standard function body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandardBody {
+    /// `RETURN expr`, as `SELECT expr`.
+    Return(String),
+    /// The statements between `BEGIN ATOMIC` and `END`.
+    Atomic(String),
 }
 
 /// A `SET name {TO | =} value | FROM CURRENT | DEFAULT` / `RESET name | ALL` function option.
@@ -1712,6 +1842,102 @@ pub enum AlterStatisticsAction {
     OwnerTo(String),
 }
 
+/// `CREATE COLLATION`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateCollation {
+    pub name: ObjectName,
+    pub if_not_exists: bool,
+    /// The options as written, names lower-cased; `FROM existing` is the option `from`.
+    pub options: Vec<(String, Option<CollationValue>)>,
+}
+
+/// The value of a `CREATE COLLATION` option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollationValue {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name.
+    Name(ObjectName),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterCollationAction {
+    RefreshVersion,
+    RenameTo(String),
+    SetSchema(String),
+    OwnerTo(String),
+}
+
+/// `CREATE [OR REPLACE] AGGREGATE name (arguments) (options)`, or the old syntax
+/// `CREATE AGGREGATE name (options)`, whose `basetype` is the argument.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateAggregate {
+    pub name: ObjectName,
+    pub or_replace: bool,
+    /// None in the old syntax.
+    pub args: Option<AggregateArgs>,
+    /// In the order given, the names lowercase unless quoted.
+    pub options: Vec<(String, Option<AggregateOption>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateArgs {
+    pub args: Vec<FunctionArg>,
+    /// With `ORDER BY`: how many of `args` are before it.
+    pub direct: Option<usize>,
+}
+
+/// The value of an option of `CREATE AGGREGATE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggregateOption {
+    /// A string or number.
+    Text(String),
+    /// A bare or qualified name, of a function or an operator, or a keyword.
+    Name(ObjectName),
+    /// The type `stype`, `mstype` or `basetype` names.
+    Type(TypeName),
+}
+
+/// The command a rule is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleEvent {
+    Select,
+    Update,
+    Insert,
+    Delete,
+}
+
+/// `CREATE [OR REPLACE] RULE name AS ON event TO table [WHERE condition] DO [ALSO | INSTEAD] ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRule {
+    pub name: String,
+    pub or_replace: bool,
+    pub event: RuleEvent,
+    pub table: ObjectName,
+    pub condition: Option<Expr>,
+    pub instead: bool,
+    /// Queries, INSERT, UPDATE, DELETE and NOTIFY; empty for `NOTHING`.
+    pub actions: Vec<Statement>,
+}
+
+/// `CREATE EVENT TRIGGER`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateEventTrigger {
+    pub name: String,
+    pub event: String,
+    /// `WHEN variable IN (values) AND ...`.
+    pub filters: Vec<(String, Vec<String>)>,
+    pub function: ObjectName,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterEventTriggerAction {
+    /// The new `evtenabled`: `O`, `D`, `R` or `A`.
+    SetEnabled(char),
+    RenameTo(String),
+    OwnerTo(String),
+}
+
 /// `CREATE CAST (source AS target) ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateCast {
@@ -1743,11 +1969,22 @@ pub struct SequenceOptions {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlterTable {
+    /// The kind of relation the statement names: `ALTER {TABLE | INDEX | VIEW |
+    /// MATERIALIZED VIEW}` share these actions.
+    pub object: ObjectType,
     pub name: ObjectName,
     pub if_exists: bool,
     /// `ALTER TABLE ONLY t`: the actions do not recurse to inheritance children.
     pub only: bool,
     pub actions: Vec<AlterTableAction>,
+}
+
+/// The column of `ALTER COLUMN ... SET STATISTICS`: only an index's may be given by number.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatisticsColumn {
+    Name(String),
+    /// 1 to 32767.
+    Number(i16),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1823,9 +2060,16 @@ pub enum AlterTableAction {
     ForceRowSecurity(bool),
     /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} TRIGGER {name | ALL | USER}` (None: all);
     /// `mode` is the `pg_trigger.tgenabled` letter: 'O' origin, 'D' disabled, 'R' replica,
-    /// 'A' always.
+    /// 'A' always. `internal`: `ALL`, which includes the triggers constraints have.
     EnableTrigger {
         name: Option<String>,
+        internal: bool,
+        mode: char,
+    },
+    /// `{ENABLE [REPLICA | ALWAYS] | DISABLE} RULE name`; `mode` as in `EnableTrigger`
+    /// (`pg_rewrite.ev_enabled`).
+    EnableRule {
+        name: String,
         mode: char,
     },
     SetNotNull {
@@ -1863,9 +2107,9 @@ pub enum AlterTableAction {
         name: String,
         timing: ConstraintTiming,
     },
-    /// `ALTER COLUMN c SET STATISTICS n`.
+    /// `ALTER COLUMN {c | number} SET STATISTICS {n | DEFAULT}` (-1 is the default).
     SetStatistics {
-        column: String,
+        column: StatisticsColumn,
         target: i64,
     },
     /// `ALTER COLUMN c SET STORAGE {PLAIN | EXTERNAL | EXTENDED | MAIN | DEFAULT}` (the name
@@ -1903,6 +2147,21 @@ pub enum CreateTypeKind {
     Enum(Vec<String>),
     /// `AS (field type [COLLATE collation], ...)`.
     Composite(Vec<(String, TypeName, Option<ObjectName>)>),
+    /// `AS RANGE (name = value, ...)`: the attributes as written, in order.
+    Range(Vec<(String, RangeAttribute)>),
+}
+
+/// The value of an attribute of `CREATE TYPE ... AS RANGE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeAttribute {
+    /// `subtype = type`.
+    Type(TypeName),
+    /// An operator class, collation, function or type name.
+    Name(ObjectName),
+    /// A number, which names nothing.
+    Number,
+    /// The attribute has no value.
+    Missing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1912,9 +2171,17 @@ pub struct CreateDomain {
     pub default: Option<Expr>,
     /// `COLLATE name`.
     pub collation: Option<ObjectName>,
-    pub not_null: bool,
+    pub not_null: Option<DomainNotNull>,
     /// CHECK constraints (optional name, expression over `VALUE`), in declaration order.
     pub checks: Vec<(Option<String>, Expr)>,
+}
+
+/// The NOT NULL constraint of a `CREATE DOMAIN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainNotNull {
+    pub name: Option<String>,
+    /// How many of the CHECK constraints are written before it.
+    pub after_checks: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1970,11 +2237,24 @@ pub struct AlterDomain {
 pub enum AlterDomainAction {
     SetDefault(Expr),
     DropDefault,
-    SetNotNull,
+    /// `SET NOT NULL` or `ADD [CONSTRAINT name] NOT NULL`.
+    SetNotNull {
+        name: Option<String>,
+    },
     DropNotNull,
-    AddCheck { name: Option<String>, expr: Expr, not_valid: bool },
-    DropConstraint { name: String, if_exists: bool },
-    RenameConstraint { from: String, to: String },
+    AddCheck {
+        name: Option<String>,
+        expr: Expr,
+        not_valid: bool,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    RenameConstraint {
+        from: String,
+        to: String,
+    },
     ValidateConstraint(String),
     Rename(String),
     NoOp,
@@ -2029,6 +2309,8 @@ pub struct Drop {
     pub cascade: bool,
     /// `DROP INDEX CONCURRENTLY`.
     pub concurrently: bool,
+    /// `DROP TYPE name[]`: which of `names` are written as array types; empty when none is.
+    pub arrays: Vec<bool>,
 }
 
 /// What a `REINDEX` names.
@@ -2245,82 +2527,106 @@ impl Expr {
 
     /// Visits every type name in this expression, including nested subqueries.
     pub fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
-        match self {
-            Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) | Expr::Default => {}
-            Expr::TypedString { ty, .. } => f(ty),
-            Expr::Cast { expr, ty } => {
+        self.walk_leaves_mut(&mut |leaf| {
+            if let Leaf::Type(ty) = leaf {
                 f(ty);
-                expr.walk_types_mut(f);
+            }
+        });
+    }
+
+    /// Visits every type name and string constant in this expression, including nested
+    /// subqueries.
+    pub fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        match self {
+            Expr::Literal(Literal::String(s)) => f(Leaf::String(s)),
+            Expr::Column(parts) => {
+                if let [table @ .., _] = parts.as_mut_slice()
+                    && table.len() == 2
+                {
+                    f(Leaf::ColumnTable(table));
+                }
+            }
+            Expr::Literal(_) | Expr::Param(_) | Expr::Default => {}
+            Expr::TypedString { ty, value } => {
+                f(Leaf::Type(ty));
+                f(Leaf::String(value));
+            }
+            Expr::Cast { expr, ty } => {
+                f(Leaf::Type(ty));
+                expr.walk_leaves_mut(f);
+            }
+            Expr::Collate { expr, collation } => {
+                f(Leaf::Collation(collation));
+                expr.walk_leaves_mut(f);
             }
             Expr::Unary { expr, .. }
             | Expr::Not(expr)
             | Expr::IsNull { expr, .. }
             | Expr::IsBool { expr, .. }
-            | Expr::Collate { expr, .. }
-            | Expr::FieldAccess { expr, .. } => expr.walk_types_mut(f),
+            | Expr::FieldAccess { expr, .. } => expr.walk_leaves_mut(f),
             Expr::Binary { left, right, .. }
             | Expr::And(left, right)
             | Expr::Or(left, right)
             | Expr::IsDistinctFrom { left, right, .. } => {
-                left.walk_types_mut(f);
-                right.walk_types_mut(f);
+                left.walk_leaves_mut(f);
+                right.walk_leaves_mut(f);
             }
             Expr::AtTimeZone { expr, zone } => {
-                expr.walk_types_mut(f);
-                zone.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
+                zone.walk_leaves_mut(f);
             }
             Expr::Between { expr, low, high, .. } => {
-                expr.walk_types_mut(f);
-                low.walk_types_mut(f);
-                high.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
+                low.walk_leaves_mut(f);
+                high.walk_leaves_mut(f);
             }
             Expr::InList { expr, list, .. } => {
-                expr.walk_types_mut(f);
-                list.iter_mut().for_each(|e| e.walk_types_mut(f));
+                expr.walk_leaves_mut(f);
+                list.iter_mut().for_each(|e| e.walk_leaves_mut(f));
             }
             Expr::InSubquery { expr, query, .. } => {
-                expr.walk_types_mut(f);
-                query.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
+                query.walk_leaves_mut(f);
             }
-            Expr::Exists { query, .. } | Expr::Subquery(query) | Expr::ArraySubquery(query) => query.walk_types_mut(f),
+            Expr::Exists { query, .. } | Expr::Subquery(query) | Expr::ArraySubquery(query) => query.walk_leaves_mut(f),
             Expr::AnyAll { left, right, .. } => {
-                left.walk_types_mut(f);
+                left.walk_leaves_mut(f);
                 match right {
-                    AnyAllRight::Array(a) => a.walk_types_mut(f),
-                    AnyAllRight::Subquery(q) => q.walk_types_mut(f),
+                    AnyAllRight::Array(a) => a.walk_leaves_mut(f),
+                    AnyAllRight::Subquery(q) => q.walk_leaves_mut(f),
                 }
             }
             Expr::Like { expr, pattern, escape, .. } | Expr::SimilarTo { expr, pattern, escape, .. } => {
-                expr.walk_types_mut(f);
-                pattern.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
+                pattern.walk_leaves_mut(f);
                 if let Some(e) = escape {
-                    e.walk_types_mut(f);
+                    e.walk_leaves_mut(f);
                 }
             }
             Expr::Case { operand, whens, else_result } => {
                 if let Some(o) = operand {
-                    o.walk_types_mut(f);
+                    o.walk_leaves_mut(f);
                 }
                 for (w, t) in whens {
-                    w.walk_types_mut(f);
-                    t.walk_types_mut(f);
+                    w.walk_leaves_mut(f);
+                    t.walk_leaves_mut(f);
                 }
                 if let Some(e) = else_result {
-                    e.walk_types_mut(f);
+                    e.walk_leaves_mut(f);
                 }
             }
-            Expr::Function(call) => call.walk_types_mut(f),
-            Expr::Array(items) | Expr::Row(items) => items.iter_mut().for_each(|e| e.walk_types_mut(f)),
+            Expr::Function(call) => call.walk_leaves_mut(f),
+            Expr::Array(items) | Expr::Row(items) => items.iter_mut().for_each(|e| e.walk_leaves_mut(f)),
             Expr::Subscript { expr, index } => {
-                expr.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
                 match index {
-                    Subscript::Index(i) => i.walk_types_mut(f),
+                    Subscript::Index(i) => i.walk_leaves_mut(f),
                     Subscript::Slice { lower, upper } => {
                         if let Some(l) = lower {
-                            l.walk_types_mut(f);
+                            l.walk_leaves_mut(f);
                         }
                         if let Some(u) = upper {
-                            u.walk_types_mut(f);
+                            u.walk_leaves_mut(f);
                         }
                     }
                 }
@@ -2330,73 +2636,75 @@ impl Expr {
 }
 
 impl FunctionCall {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
-        self.args.iter_mut().for_each(|e| e.walk_types_mut(f));
-        self.order_by.iter_mut().for_each(|o| o.expr.walk_types_mut(f));
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        f(Leaf::Function(&mut self.name));
+        self.args.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+        self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(filter) = &mut self.filter {
-            filter.walk_types_mut(f);
+            filter.walk_leaves_mut(f);
         }
         if let Some(over) = &mut self.over {
-            over.walk_types_mut(f);
+            over.walk_leaves_mut(f);
         }
-        self.within_group.iter_mut().for_each(|o| o.expr.walk_types_mut(f));
+        self.within_group.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
     }
 }
 
 impl WindowSpec {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
-        self.partition_by.iter_mut().for_each(|e| e.walk_types_mut(f));
-        self.order_by.iter_mut().for_each(|o| o.expr.walk_types_mut(f));
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.partition_by.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+        self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(frame) = &mut self.frame {
-            frame.start.walk_types_mut(f);
-            frame.end.walk_types_mut(f);
+            frame.start.walk_leaves_mut(f);
+            frame.end.walk_leaves_mut(f);
         }
     }
 }
 
 impl FrameBound {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            FrameBound::Preceding(e) | FrameBound::Following(e) => e.walk_types_mut(f),
+            FrameBound::Preceding(e) | FrameBound::Following(e) => e.walk_leaves_mut(f),
             FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => {}
         }
     }
 }
 
 impl TableAlias {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
-        self.column_types.iter_mut().for_each(f);
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        self.column_types.iter_mut().for_each(|ty| f(Leaf::Type(ty)));
     }
 }
 
 impl TableRef {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            TableRef::Table { alias, .. } => {
+            TableRef::Table { name, alias, .. } => {
+                f(Leaf::Relation(name));
                 if let Some(a) = alias {
-                    a.walk_types_mut(f);
+                    a.walk_leaves_mut(f);
                 }
             }
             TableRef::Subquery { query, alias, .. } => {
-                query.walk_types_mut(f);
+                query.walk_leaves_mut(f);
                 if let Some(a) = alias {
-                    a.walk_types_mut(f);
+                    a.walk_leaves_mut(f);
                 }
             }
             TableRef::Function { call, alias, .. } => {
-                call.walk_types_mut(f);
+                call.walk_leaves_mut(f);
                 if let Some(a) = alias {
-                    a.walk_types_mut(f);
+                    a.walk_leaves_mut(f);
                 }
             }
             TableRef::Join { left, right, constraint, alias, .. } => {
-                left.walk_types_mut(f);
-                right.walk_types_mut(f);
+                left.walk_leaves_mut(f);
+                right.walk_leaves_mut(f);
                 if let JoinConstraint::On(e) = constraint {
-                    e.walk_types_mut(f);
+                    e.walk_leaves_mut(f);
                 }
                 if let Some(a) = alias {
-                    a.walk_types_mut(f);
+                    a.walk_leaves_mut(f);
                 }
             }
         }
@@ -2404,356 +2712,401 @@ impl TableRef {
 }
 
 impl SelectItem {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            SelectItem::Expr { expr, .. } | SelectItem::FieldStar(expr) => expr.walk_types_mut(f),
+            SelectItem::Expr { expr, .. } | SelectItem::FieldStar(expr) => expr.walk_leaves_mut(f),
+            SelectItem::QualifiedWildcard(table) if table.0.len() == 2 => f(Leaf::ColumnTable(&mut table.0)),
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
         }
     }
 }
 
 impl With {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
-        self.ctes.iter_mut().for_each(|cte| cte.query.walk_types_mut(f));
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
+        // Under RECURSIVE every one of the queries sees all of them.
+        if self.recursive {
+            self.ctes.iter().for_each(|cte| f(Leaf::Cte(&cte.name)));
+        }
+        for cte in &mut self.ctes {
+            cte.query.walk_leaves_mut(f);
+            if !self.recursive {
+                f(Leaf::Cte(&cte.name));
+            }
+        }
     }
 }
 
 impl Select {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         if let Distinct::On(exprs) = &mut self.distinct {
-            exprs.iter_mut().for_each(|e| e.walk_types_mut(f));
+            exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         }
-        self.projection.iter_mut().for_each(|item| item.walk_types_mut(f));
-        self.from.iter_mut().for_each(|r| r.walk_types_mut(f));
+        self.projection.iter_mut().for_each(|item| item.walk_leaves_mut(f));
+        self.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
         if let Some(e) = &mut self.selection {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
-        self.group_by.iter_mut().for_each(|e| e.walk_types_mut(f));
+        self.group_by.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         if let Some(e) = &mut self.having {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
-        self.windows.iter_mut().for_each(|w| w.spec.walk_types_mut(f));
+        self.windows.iter_mut().for_each(|w| w.spec.walk_leaves_mut(f));
     }
 }
 
 impl Query {
-    /// Visits every type name in this query and any nested queries.
+    /// Visits every type name in this query, including nested subqueries.
     pub fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+        self.walk_leaves_mut(&mut |leaf| {
+            if let Leaf::Type(ty) = leaf {
+                f(ty);
+            }
+        });
+    }
+
+    /// Visits every type name and string constant in this query and any nested queries.
+    pub fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         if let Some(with) = &mut self.with {
-            with.walk_types_mut(f);
+            with.walk_leaves_mut(f);
         }
-        self.body.walk_types_mut(f);
-        self.order_by.iter_mut().for_each(|o| o.expr.walk_types_mut(f));
+        self.body.walk_leaves_mut(f);
+        self.order_by.iter_mut().for_each(|o| o.expr.walk_leaves_mut(f));
         if let Some(e) = &mut self.limit {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
         if let Some(e) = &mut self.offset {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
+        end_with(self.with.as_ref(), f);
+    }
+}
+
+fn end_with(with: Option<&With>, f: &mut dyn FnMut(Leaf)) {
+    if let Some(with) = with {
+        f(Leaf::EndCtes(with.ctes.len()));
     }
 }
 
 impl SetExpr {
-    fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            SetExpr::Select(s) => s.walk_types_mut(f),
-            SetExpr::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_types_mut(f))),
-            SetExpr::Dml(stmt) => stmt.walk_types_mut(f),
+            SetExpr::Select(s) => s.walk_leaves_mut(f),
+            SetExpr::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_leaves_mut(f))),
+            SetExpr::Dml(stmt) => stmt.walk_leaves_mut(f),
             SetExpr::SetOp { left, right, .. } => {
-                left.walk_types_mut(f);
-                right.walk_types_mut(f);
+                left.walk_leaves_mut(f);
+                right.walk_leaves_mut(f);
             }
-            SetExpr::Query(q) => q.walk_types_mut(f),
+            SetExpr::Query(q) => q.walk_leaves_mut(f),
         }
     }
 }
 
-fn assignments_walk_types_mut(sets: &mut [Assignment], f: &mut dyn FnMut(&mut TypeName)) {
-    sets.iter_mut().for_each(|a| a.value.walk_types_mut(f));
+fn assignments_walk_leaves_mut(sets: &mut [Assignment], f: &mut dyn FnMut(Leaf)) {
+    sets.iter_mut().for_each(|a| a.value.walk_leaves_mut(f));
 }
 
-fn returning_walk_types_mut(items: &mut [SelectItem], f: &mut dyn FnMut(&mut TypeName)) {
-    items.iter_mut().for_each(|i| i.walk_types_mut(f));
+fn returning_walk_leaves_mut(items: &mut [SelectItem], f: &mut dyn FnMut(Leaf)) {
+    items.iter_mut().for_each(|i| i.walk_leaves_mut(f));
 }
 
-fn sequence_options_walk_types_mut(options: &mut SequenceOptions, f: &mut dyn FnMut(&mut TypeName)) {
+fn sequence_options_walk_leaves_mut(options: &mut SequenceOptions, f: &mut dyn FnMut(Leaf)) {
     if let Some(ty) = &mut options.data_type {
-        f(ty);
+        f(Leaf::Type(ty));
     }
 }
 
-fn column_def_walk_types_mut(col: &mut ColumnDef, f: &mut dyn FnMut(&mut TypeName)) {
-    f(&mut col.ty);
+fn column_def_walk_leaves_mut(col: &mut ColumnDef, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Type(&mut col.ty));
     for con in &mut col.constraints {
         match &mut con.kind {
             ColumnConstraintKind::Check(expr) | ColumnConstraintKind::Default(expr) | ColumnConstraintKind::Generated { expr, .. } => {
-                expr.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
             }
-            ColumnConstraintKind::Identity { options, .. } => sequence_options_walk_types_mut(options, f),
+            ColumnConstraintKind::Identity { options, .. } => sequence_options_walk_leaves_mut(options, f),
             _ => {}
         }
     }
 }
 
-fn table_constraint_walk_types_mut(con: &mut TableConstraint, f: &mut dyn FnMut(&mut TypeName)) {
+fn table_constraint_walk_leaves_mut(con: &mut TableConstraint, f: &mut dyn FnMut(Leaf)) {
     match &mut con.kind {
-        TableConstraintKind::Check(expr) => expr.walk_types_mut(f),
+        TableConstraintKind::Check(expr) => expr.walk_leaves_mut(f),
         TableConstraintKind::Exclude { elements, predicate, .. } => {
             for (expr, _) in elements {
-                expr.walk_types_mut(f);
+                expr.walk_leaves_mut(f);
             }
             if let Some(pred) = predicate {
-                pred.walk_types_mut(f);
+                pred.walk_leaves_mut(f);
             }
         }
         _ => {}
     }
 }
 
-fn partition_bound_walk_types_mut(bound: &mut PartitionBoundSpec, f: &mut dyn FnMut(&mut TypeName)) {
+fn partition_bound_walk_leaves_mut(bound: &mut PartitionBoundSpec, f: &mut dyn FnMut(Leaf)) {
     match bound {
         PartitionBoundSpec::Default | PartitionBoundSpec::Hash { .. } => {}
-        PartitionBoundSpec::In(exprs) => exprs.iter_mut().for_each(|e| e.walk_types_mut(f)),
+        PartitionBoundSpec::In(exprs) => exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f)),
         PartitionBoundSpec::Range { from, to } => {
             for bound in from.iter_mut().chain(to.iter_mut()) {
                 if let RangeBoundSpec::Expr(expr) = bound {
-                    expr.walk_types_mut(f);
+                    expr.walk_leaves_mut(f);
                 }
             }
         }
     }
 }
 
-fn insert_walk_types_mut(ins: &mut Insert, f: &mut dyn FnMut(&mut TypeName)) {
+fn insert_walk_leaves_mut(ins: &mut Insert, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut ins.with {
-        with.walk_types_mut(f);
+        with.walk_leaves_mut(f);
     }
+    f(Leaf::Target(&mut ins.table));
     match &mut ins.source {
-        InsertSource::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_types_mut(f))),
-        InsertSource::Query(q) => q.walk_types_mut(f),
+        InsertSource::Values(rows) => rows.iter_mut().for_each(|r| r.iter_mut().for_each(|e| e.walk_leaves_mut(f))),
+        InsertSource::Query(q) => q.walk_leaves_mut(f),
         InsertSource::DefaultValues => {}
     }
     if let Some(oc) = &mut ins.on_conflict {
-        on_conflict_walk_types_mut(oc, f);
+        on_conflict_walk_leaves_mut(oc, f);
     }
-    ins.returning.iter_mut().for_each(|i| i.walk_types_mut(f));
+    ins.returning.iter_mut().for_each(|i| i.walk_leaves_mut(f));
+    end_with(ins.with.as_ref(), f);
 }
 
-fn on_conflict_walk_types_mut(oc: &mut OnConflict, f: &mut dyn FnMut(&mut TypeName)) {
+fn on_conflict_walk_leaves_mut(oc: &mut OnConflict, f: &mut dyn FnMut(Leaf)) {
     if let ConflictTarget::Columns { exprs, selection, .. } = &mut oc.target {
-        exprs.iter_mut().for_each(|e| e.walk_types_mut(f));
+        exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));
         if let Some(e) = selection {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
     }
     if let ConflictAction::Update { assignments, selection } = &mut oc.action {
-        assignments_walk_types_mut(assignments, f);
+        assignments_walk_leaves_mut(assignments, f);
         if let Some(e) = selection {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
     }
 }
 
-fn update_walk_types_mut(upd: &mut Update, f: &mut dyn FnMut(&mut TypeName)) {
+fn update_walk_leaves_mut(upd: &mut Update, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut upd.with {
-        with.walk_types_mut(f);
+        with.walk_leaves_mut(f);
     }
-    assignments_walk_types_mut(&mut upd.assignments, f);
-    upd.from.iter_mut().for_each(|r| r.walk_types_mut(f));
+    f(Leaf::Target(&mut upd.table));
+    assignments_walk_leaves_mut(&mut upd.assignments, f);
+    upd.from.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut upd.selection {
-        e.walk_types_mut(f);
+        e.walk_leaves_mut(f);
     }
-    returning_walk_types_mut(&mut upd.returning, f);
+    returning_walk_leaves_mut(&mut upd.returning, f);
+    end_with(upd.with.as_ref(), f);
 }
 
-fn delete_walk_types_mut(del: &mut Delete, f: &mut dyn FnMut(&mut TypeName)) {
+fn delete_walk_leaves_mut(del: &mut Delete, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut del.with {
-        with.walk_types_mut(f);
+        with.walk_leaves_mut(f);
     }
-    del.using.iter_mut().for_each(|r| r.walk_types_mut(f));
+    f(Leaf::Target(&mut del.table));
+    del.using.iter_mut().for_each(|r| r.walk_leaves_mut(f));
     if let Some(e) = &mut del.selection {
-        e.walk_types_mut(f);
+        e.walk_leaves_mut(f);
     }
-    returning_walk_types_mut(&mut del.returning, f);
+    returning_walk_leaves_mut(&mut del.returning, f);
+    end_with(del.with.as_ref(), f);
 }
 
-fn merge_walk_types_mut(m: &mut Merge, f: &mut dyn FnMut(&mut TypeName)) {
+fn merge_walk_leaves_mut(m: &mut Merge, f: &mut dyn FnMut(Leaf)) {
     if let Some(with) = &mut m.with {
-        with.walk_types_mut(f);
+        with.walk_leaves_mut(f);
     }
-    m.source.walk_types_mut(f);
-    m.on.walk_types_mut(f);
+    f(Leaf::Target(&mut m.table));
+    m.source.walk_leaves_mut(f);
+    m.on.walk_leaves_mut(f);
     for when in &mut m.clauses {
         if let Some(e) = &mut when.condition {
-            e.walk_types_mut(f);
+            e.walk_leaves_mut(f);
         }
         match &mut when.action {
-            MergeAction::Update(sets) => assignments_walk_types_mut(sets, f),
-            MergeAction::Insert { values: Some(vals), .. } => vals.iter_mut().for_each(|e| e.walk_types_mut(f)),
+            MergeAction::Update(sets) => assignments_walk_leaves_mut(sets, f),
+            MergeAction::Insert { values: Some(vals), .. } => vals.iter_mut().for_each(|e| e.walk_leaves_mut(f)),
             MergeAction::Insert { values: None, .. } | MergeAction::Delete | MergeAction::DoNothing => {}
         }
     }
-    returning_walk_types_mut(&mut m.returning, f);
+    returning_walk_leaves_mut(&mut m.returning, f);
+    end_with(m.with.as_ref(), f);
 }
 
-fn create_table_walk_types_mut(ct: &mut CreateTable, f: &mut dyn FnMut(&mut TypeName)) {
-    ct.columns.iter_mut().for_each(|c| column_def_walk_types_mut(c, f));
-    ct.constraints.iter_mut().for_each(|c| table_constraint_walk_types_mut(c, f));
+fn create_table_walk_leaves_mut(ct: &mut CreateTable, f: &mut dyn FnMut(Leaf)) {
+    ct.columns.iter_mut().for_each(|c| column_def_walk_leaves_mut(c, f));
+    ct.constraints.iter_mut().for_each(|c| table_constraint_walk_leaves_mut(c, f));
     if let Some(q) = &mut ct.as_query {
-        q.walk_types_mut(f);
+        q.walk_leaves_mut(f);
     }
     if let Some(part) = &mut ct.options.partition_by {
-        part.keys.iter_mut().for_each(|e| e.walk_types_mut(f));
+        part.keys.iter_mut().for_each(|e| e.walk_leaves_mut(f));
     }
     if let Some((_, bound)) = &mut ct.options.partition_of {
-        partition_bound_walk_types_mut(bound, f);
+        partition_bound_walk_leaves_mut(bound, f);
     }
 }
 
-fn create_index_walk_types_mut(ci: &mut CreateIndex, f: &mut dyn FnMut(&mut TypeName)) {
-    ci.columns.iter_mut().for_each(|c| c.expr.walk_types_mut(f));
+fn create_index_walk_leaves_mut(ci: &mut CreateIndex, f: &mut dyn FnMut(Leaf)) {
+    ci.columns.iter_mut().for_each(|c| c.expr.walk_leaves_mut(f));
     if let Some(pred) = &mut ci.predicate {
-        pred.walk_types_mut(f);
+        pred.walk_leaves_mut(f);
     }
 }
 
-fn alter_table_walk_types_mut(at: &mut AlterTable, f: &mut dyn FnMut(&mut TypeName)) {
+fn alter_table_walk_leaves_mut(at: &mut AlterTable, f: &mut dyn FnMut(Leaf)) {
     for action in &mut at.actions {
         match action {
-            AlterTableAction::AttachPartition { bound, .. } => partition_bound_walk_types_mut(bound, f),
-            AlterTableAction::AddColumn { column, .. } => column_def_walk_types_mut(column, f),
+            AlterTableAction::AttachPartition { bound, .. } => partition_bound_walk_leaves_mut(bound, f),
+            AlterTableAction::AddColumn { column, .. } => column_def_walk_leaves_mut(column, f),
             AlterTableAction::AddIdentity { options, .. } | AlterTableAction::SetIdentity { options, .. } => {
-                sequence_options_walk_types_mut(options, f)
+                sequence_options_walk_leaves_mut(options, f)
             }
-            AlterTableAction::SetExpression { expr, .. } | AlterTableAction::SetDefault { expr, .. } => expr.walk_types_mut(f),
+            AlterTableAction::SetExpression { expr, .. } | AlterTableAction::SetDefault { expr, .. } => expr.walk_leaves_mut(f),
             AlterTableAction::AlterType { ty, using, .. } => {
-                f(ty);
+                f(Leaf::Type(ty));
                 if let Some(expr) = using {
-                    expr.walk_types_mut(f);
+                    expr.walk_leaves_mut(f);
                 }
             }
-            AlterTableAction::AddConstraint(con) => table_constraint_walk_types_mut(con, f),
+            AlterTableAction::AddConstraint(con) => table_constraint_walk_leaves_mut(con, f),
             _ => {}
         }
     }
 }
 
-fn create_type_walk_types_mut(ct: &mut CreateType, f: &mut dyn FnMut(&mut TypeName)) {
+fn create_type_walk_leaves_mut(ct: &mut CreateType, f: &mut dyn FnMut(Leaf)) {
     if let CreateTypeKind::Composite(fields) = &mut ct.kind {
         for (_, ty, _) in fields {
-            f(ty);
+            f(Leaf::Type(ty));
+        }
+    }
+    if let CreateTypeKind::Range(attributes) = &mut ct.kind {
+        for (_, a) in attributes {
+            if let RangeAttribute::Type(ty) = a {
+                f(Leaf::Type(ty));
+            }
         }
     }
 }
 
-fn create_domain_walk_types_mut(cd: &mut CreateDomain, f: &mut dyn FnMut(&mut TypeName)) {
-    f(&mut cd.ty);
+fn create_domain_walk_leaves_mut(cd: &mut CreateDomain, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Type(&mut cd.ty));
     if let Some(default) = &mut cd.default {
-        default.walk_types_mut(f);
+        default.walk_leaves_mut(f);
     }
     for (_, expr) in &mut cd.checks {
-        expr.walk_types_mut(f);
+        expr.walk_leaves_mut(f);
     }
 }
 
-fn alter_type_walk_types_mut(at: &mut AlterType, f: &mut dyn FnMut(&mut TypeName)) {
+fn alter_type_walk_leaves_mut(at: &mut AlterType, f: &mut dyn FnMut(Leaf)) {
     if let AlterTypeAction::Attributes(actions) = &mut at.action {
         for action in actions {
             match action {
-                TypeAttributeAction::Add { ty, .. } | TypeAttributeAction::AlterType { ty, .. } => f(ty),
+                TypeAttributeAction::Add { ty, .. } | TypeAttributeAction::AlterType { ty, .. } => f(Leaf::Type(ty)),
                 TypeAttributeAction::Drop { .. } => {}
             }
         }
     }
 }
 
-fn alter_domain_walk_types_mut(ad: &mut AlterDomain, f: &mut dyn FnMut(&mut TypeName)) {
+fn alter_domain_walk_leaves_mut(ad: &mut AlterDomain, f: &mut dyn FnMut(Leaf)) {
     match &mut ad.action {
-        AlterDomainAction::SetDefault(expr) | AlterDomainAction::AddCheck { expr, .. } => expr.walk_types_mut(f),
+        AlterDomainAction::SetDefault(expr) | AlterDomainAction::AddCheck { expr, .. } => expr.walk_leaves_mut(f),
         _ => {}
     }
 }
 
-fn create_function_walk_types_mut(cf: &mut CreateFunction, f: &mut dyn FnMut(&mut TypeName)) {
+fn create_function_walk_leaves_mut(cf: &mut CreateFunction, f: &mut dyn FnMut(Leaf)) {
     for arg in &mut cf.args {
-        f(&mut arg.ty);
+        f(Leaf::Type(&mut arg.ty));
         if let Some(default) = &mut arg.default {
-            default.walk_types_mut(f);
+            default.walk_leaves_mut(f);
         }
     }
     if let Some(ret) = &mut cf.returns {
         match ret {
-            FunctionReturns::Type(ty) | FunctionReturns::SetOf(ty) => f(ty),
-            FunctionReturns::Table(cols) => cols.iter_mut().for_each(|(_, ty)| f(ty)),
+            FunctionReturns::Type(ty) | FunctionReturns::SetOf(ty) => f(Leaf::Type(ty)),
+            FunctionReturns::Table(cols) => cols.iter_mut().for_each(|(_, ty)| f(Leaf::Type(ty))),
         }
     }
 }
 
-fn policy_exprs_walk_types_mut(using: &mut Option<Expr>, with_check: &mut Option<Expr>, f: &mut dyn FnMut(&mut TypeName)) {
+fn policy_exprs_walk_leaves_mut(using: &mut Option<Expr>, with_check: &mut Option<Expr>, f: &mut dyn FnMut(Leaf)) {
     if let Some(expr) = using {
-        expr.walk_types_mut(f);
+        expr.walk_leaves_mut(f);
     }
     if let Some(expr) = with_check {
-        expr.walk_types_mut(f);
+        expr.walk_leaves_mut(f);
     }
 }
 
-fn create_statistics_walk_types_mut(cs: &mut CreateStatistics, f: &mut dyn FnMut(&mut TypeName)) {
+fn create_statistics_walk_leaves_mut(cs: &mut CreateStatistics, f: &mut dyn FnMut(Leaf)) {
     for key in &mut cs.keys {
         if let StatisticsKey::Expr(expr) = key {
-            expr.walk_types_mut(f);
+            expr.walk_leaves_mut(f);
         }
     }
 }
 
-fn create_cast_walk_types_mut(cc: &mut CreateCast, f: &mut dyn FnMut(&mut TypeName)) {
-    f(&mut cc.source);
-    f(&mut cc.target);
+fn create_cast_walk_leaves_mut(cc: &mut CreateCast, f: &mut dyn FnMut(Leaf)) {
+    f(Leaf::Type(&mut cc.source));
+    f(Leaf::Type(&mut cc.target));
     if let Some((_, args)) = &mut cc.function {
         for ty in args {
-            f(ty);
+            f(Leaf::Type(ty));
         }
     }
 }
 
-fn prepare_walk_types_mut(p: &mut Prepare, f: &mut dyn FnMut(&mut TypeName)) {
+fn prepare_walk_leaves_mut(p: &mut Prepare, f: &mut dyn FnMut(Leaf)) {
     for ty in &mut p.param_types {
-        f(ty);
+        f(Leaf::Type(ty));
     }
-    p.statement.walk_types_mut(f);
+    p.statement.walk_leaves_mut(f);
 }
 
 impl Statement {
     /// Visits every type name in this statement and its nested queries/statements.
-    pub fn walk_types_mut(&mut self, f: &mut dyn FnMut(&mut TypeName)) {
+    pub fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            Statement::Query(q) => q.walk_types_mut(f),
-            Statement::Insert(ins) => insert_walk_types_mut(ins, f),
-            Statement::Update(upd) => update_walk_types_mut(upd, f),
-            Statement::Delete(del) => delete_walk_types_mut(del, f),
-            Statement::Merge(m) => merge_walk_types_mut(m, f),
-            Statement::CreateTable(ct) => create_table_walk_types_mut(ct, f),
-            Statement::CreateView(cv) => cv.query.walk_types_mut(f),
-            Statement::CreateIndex(ci) => create_index_walk_types_mut(ci, f),
-            Statement::CreateSequence(cs) => sequence_options_walk_types_mut(&mut cs.options, f),
-            Statement::AlterTable(at) => alter_table_walk_types_mut(at, f),
-            Statement::CreateType(ct) => create_type_walk_types_mut(ct, f),
-            Statement::CreateDomain(cd) => create_domain_walk_types_mut(cd, f),
-            Statement::AlterType(at) => alter_type_walk_types_mut(at, f),
-            Statement::AlterDomain(ad) => alter_domain_walk_types_mut(ad, f),
-            Statement::CreateFunction(cf) => create_function_walk_types_mut(cf, f),
-            Statement::CreatePolicy(cp) => policy_exprs_walk_types_mut(&mut cp.using, &mut cp.with_check, f),
-            Statement::AlterPolicy(ap) => policy_exprs_walk_types_mut(&mut ap.using, &mut ap.with_check, f),
-            Statement::CreateStatistics(cs) => create_statistics_walk_types_mut(cs, f),
-            Statement::CreateCast(cc) => create_cast_walk_types_mut(cc, f),
-            Statement::DropCast { source, target, .. } => {
-                f(source);
-                f(target);
+            Statement::Query(q) => q.walk_leaves_mut(f),
+            Statement::Insert(ins) => insert_walk_leaves_mut(ins, f),
+            Statement::Update(upd) => update_walk_leaves_mut(upd, f),
+            Statement::Delete(del) => delete_walk_leaves_mut(del, f),
+            Statement::Merge(m) => merge_walk_leaves_mut(m, f),
+            Statement::CreateTable(ct) => create_table_walk_leaves_mut(ct, f),
+            Statement::CreateView(cv) => cv.query.walk_leaves_mut(f),
+            Statement::CreateIndex(ci) => create_index_walk_leaves_mut(ci, f),
+            Statement::CreateSequence(cs) => sequence_options_walk_leaves_mut(&mut cs.options, f),
+            Statement::AlterTable(at) => alter_table_walk_leaves_mut(at, f),
+            Statement::CreateType(ct) => create_type_walk_leaves_mut(ct, f),
+            Statement::CreateDomain(cd) => create_domain_walk_leaves_mut(cd, f),
+            Statement::AlterType(at) => alter_type_walk_leaves_mut(at, f),
+            Statement::AlterDomain(ad) => alter_domain_walk_leaves_mut(ad, f),
+            Statement::CreateFunction(cf) => create_function_walk_leaves_mut(cf, f),
+            Statement::CreateRule(cr) => {
+                cr.condition.iter_mut().for_each(|e| e.walk_leaves_mut(f));
+                cr.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
             }
-            Statement::CreateSchema(cs) => cs.elements.iter_mut().for_each(|s| s.walk_types_mut(f)),
-            Statement::Prepare(p) => prepare_walk_types_mut(p, f),
-            Statement::Explain(e) => e.statement.walk_types_mut(f),
-            Statement::DeclareCursor(d) => d.query.walk_types_mut(f),
+            Statement::CreatePolicy(cp) => policy_exprs_walk_leaves_mut(&mut cp.using, &mut cp.with_check, f),
+            Statement::AlterPolicy(ap) => policy_exprs_walk_leaves_mut(&mut ap.using, &mut ap.with_check, f),
+            Statement::CreateStatistics(cs) => create_statistics_walk_leaves_mut(cs, f),
+            Statement::CreateCast(cc) => create_cast_walk_leaves_mut(cc, f),
+            Statement::DropCast { source, target, .. } => {
+                f(Leaf::Type(source));
+                f(Leaf::Type(target));
+            }
+            Statement::CreateSchema(cs) => cs.elements.iter_mut().for_each(|s| s.walk_leaves_mut(f)),
+            Statement::Prepare(p) => prepare_walk_leaves_mut(p, f),
+            Statement::Explain(e) => e.statement.walk_leaves_mut(f),
+            Statement::DeclareCursor(d) => d.query.walk_leaves_mut(f),
             _ => {}
         }
     }

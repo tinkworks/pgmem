@@ -101,9 +101,9 @@ fn behave(code: i64, default: &Value, target: &Type, err: SqlError) -> SqlResult
     match code {
         ON_ERROR_RAISE => Err(err),
         ON_DEFAULT => Ok(default.clone()),
-        ON_EMPTY_ARRAY => crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))), target, -1),
+        ON_EMPTY_ARRAY => crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Array(vec![]))?), target, -1),
         ON_EMPTY_OBJECT => {
-            crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Object(pgmem_types::jsonval::Map::new()))), target, -1)
+            crate::cast::cast_value(Value::Jsonb(Jsonb::from_value(J::Object(pgmem_types::jsonval::Map::new()))?), target, -1)
         }
         ON_TRUE => Ok(Value::Bool(true)),
         ON_FALSE => Ok(Value::Bool(false)),
@@ -205,10 +205,10 @@ fn json_query_impl(a: &[Value]) -> SqlResult<Value> {
     let value = match (&result, omit_quotes) {
         (J::String(s), true) if !matches!(target, Type::Jsonb | Type::Json) => Value::Text(s.clone()),
         (J::String(s), true) => match pgmem_types::json::parse_json(s) {
-            Ok(j) => Value::Jsonb(Jsonb::from_value(j)),
+            Ok(j) => Value::Jsonb(Jsonb::from_value(j)?),
             Err(e) => return behave(error_code, error_default, &target, e),
         },
-        _ => Value::Jsonb(Jsonb::from_value(result)),
+        _ => Value::Jsonb(Jsonb::from_value(result)?),
     };
     match crate::cast::cast_value(value, &target, -1) {
         Ok(v) => Ok(v),
@@ -284,7 +284,7 @@ fn table_rows(item: &J, cols: &[J], fields: &[pgmem_types::usertype::Field], sta
                 let inner = col.get("c").and_then(J::as_array).cloned().unwrap_or_default();
                 let n = count_fields(&inner);
                 let path = col.get("p").and_then(J::as_str).unwrap_or("$");
-                let doc = Value::Jsonb(Jsonb::from_value(item.clone()));
+                let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
                 let items = super::json::run_path(&doc, &Value::Text(path.to_owned()), None, true)?.unwrap_or_default();
                 let mut rows = Vec::new();
                 for (j, sub) in items.iter().enumerate() {
@@ -337,7 +337,7 @@ fn count_fields(cols: &[J]) -> usize {
 
 fn column_value(item: &J, col: &J, kind: &str, ty: &Type) -> SqlResult<Value> {
     let path = col.get("p").and_then(J::as_str).unwrap_or("$");
-    let doc = Value::Jsonb(Jsonb::from_value(item.clone()));
+    let doc = Value::Jsonb(Jsonb::from_value(item.clone())?);
     let pathv = Value::Text(path.to_owned());
     let code = |k: &str, default: i64| col.get(k).and_then(J::as_i64).unwrap_or(default);
     let oid = Value::Oid(ty.oid());

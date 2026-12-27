@@ -1,0 +1,110 @@
+# GROUPING() belongs to the query its arguments reference, as an aggregate does (#296).
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int, w int)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3), (4, NULL, 4)
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2)
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT grouping(v) FROM t
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(t.v)) FROM t
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(t.v) FROM u LIMIT 1) FROM t
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT (SELECT grouping(t.v))) FROM t
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT v FROM t ORDER BY (SELECT grouping(t.v))
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT v FROM t ORDER BY grouping(v)
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(1)) FROM t
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(t.v)), count(*) FROM t GROUP BY id
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(t.v, u.a) FROM u GROUP BY u.a LIMIT 1) FROM t GROUP BY v
+
+statement error 42803 arguments to GROUPING must be grouping expressions of the associated query level
+SELECT (SELECT grouping(t.v + 1)) FROM t GROUP BY v + 1
+
+query
+SELECT (SELECT grouping(t.v)) FROM t GROUP BY ROLLUP (v) ORDER BY 1
+----
+grouping:int4
+0
+0
+0
+1
+
+query
+SELECT (SELECT (SELECT grouping(t.v))) FROM t GROUP BY ROLLUP (v) ORDER BY 1
+----
+grouping:int4
+0
+0
+0
+1
+
+query
+SELECT (SELECT sum(u.a) FROM u WHERE grouping(t.v) = 0) FROM t GROUP BY ROLLUP (v) ORDER BY 1
+----
+sum:int8
+3
+3
+3
+NULL
+
+query
+SELECT grouping(v + 1) FROM t GROUP BY ROLLUP (v + 1) ORDER BY 1
+----
+grouping:int4
+0
+0
+0
+1
+
+query
+SELECT (SELECT grouping(u.a) FROM u GROUP BY u.a LIMIT 1) FROM t
+----
+grouping:int4
+0
+0
+0
+0
+
+# Clauses.
+statement error 42803 grouping operations are not allowed in WHERE
+SELECT v FROM t WHERE (SELECT grouping(t.v)) = 0 GROUP BY v
+
+statement error 42803 grouping operations are not allowed in JOIN conditions
+SELECT 1 FROM t JOIN u ON (SELECT grouping(t.v)) = 0
+
+statement error 42803 grouping operations are not allowed in UPDATE
+UPDATE t SET w = grouping(w)
+
+statement error 42803 grouping operations are not allowed in UPDATE
+UPDATE t SET w = (SELECT grouping(t.v))
+
+statement error 42803 grouping operations are not allowed in VALUES
+VALUES (grouping(1))
+
+statement error 42803 aggregate function calls cannot be nested
+SELECT sum(grouping(v)) FROM t GROUP BY v
+
+statement error 42803 aggregate function calls cannot be nested
+SELECT grouping(sum(v)) FROM t GROUP BY v

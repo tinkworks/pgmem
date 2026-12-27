@@ -73,7 +73,7 @@ impl Viewer {
         attnum > 0 && self.role.as_ref().is_none_or(|r| has_privilege(&self.catalog, &self.env, r, &GrantObject::Column(rel, attnum), 'r'))
     }
 
-    /// The statement's target `table` is, or a partition of (rows routed into a partition
+    /// The statement's target `table` is, or a partition or inheritance child of (their rows
     /// are described as the target's).
     fn root(&self, table: Oid) -> Option<(Oid, &[String])> {
         let mut cur = table;
@@ -81,8 +81,13 @@ impl Viewer {
             if let Some((oid, names)) = self.written.iter().find(|(o, _)| *o == cur) {
                 return Some((*oid, names));
             }
-            cur = self.catalog.partition_of(cur)?.parent;
+            match self.catalog.partition_of(cur) {
+                Some(of) => cur = of.parent,
+                None => break,
+            }
         }
+        let (oid, names) = self.written.iter().find(|(o, _)| self.catalog.inherits_from(table, *o))?;
+        Some((*oid, names))
     }
 }
 

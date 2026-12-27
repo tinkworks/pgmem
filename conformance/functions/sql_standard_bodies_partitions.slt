@@ -1,0 +1,156 @@
+# ON CONFLICT and RETURNING of an INSERT into a partitioned table refer to the function's arguments,
+# by name or by number, not to the values of the row a partition stores.
+statement ok
+CREATE TABLE part (k int PRIMARY KEY, v text, note text) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE part_1 PARTITION OF part FOR VALUES FROM (0) TO (100)
+
+statement ok
+CREATE TABLE part_2 PARTITION OF part FOR VALUES FROM (100) TO (200)
+
+# Fewer arguments than the table has columns, in the columns' order.
+statement ok
+CREATE FUNCTION put(p_k int, p_v text) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO part (k, v) VALUES (p_k, p_v) ON CONFLICT (k) DO UPDATE SET v = p_v || '!'; END
+
+statement ok
+SELECT put(1, 'a')
+
+statement ok
+SELECT put(1, 'b')
+
+query
+SELECT * FROM part ORDER BY k
+----
+k:int4 | v:text | note:text
+1 | b! | NULL
+
+# As many arguments as columns, in another order.
+statement ok
+CREATE FUNCTION put_named(p_note text, p_v text, p_k int) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO part VALUES (p_k, p_v, p_note) ON CONFLICT (k) DO UPDATE SET v = p_v || '+', note = put_named.p_note || '+' WHERE part.k = p_k RETURNING p_note || '/' || p_v || '/' || p_k || '/' || v || '/' || note; END
+
+statement ok
+CREATE FUNCTION put_numbered(text, text, int) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO part VALUES ($3, $2, $1) ON CONFLICT (k) DO UPDATE SET v = $2 || '+', note = $1 || '+' WHERE part.k = $3 RETURNING $1 || '/' || $2 || '/' || $3 || '/' || v || '/' || note; END
+
+query
+SELECT * FROM put_named('n1', 'v1', 2)
+----
+put_named:text
+n1/v1/2/v1/n1
+
+query
+SELECT * FROM put_named('n2', 'v2', 2)
+----
+put_named:text
+n2/v2/2/v2+/n2+
+
+query
+SELECT * FROM put_numbered('n1', 'v1', 3)
+----
+put_numbered:text
+n1/v1/3/v1/n1
+
+query
+SELECT * FROM put_numbered('n2', 'v2', 3)
+----
+put_numbered:text
+n2/v2/3/v2+/n2+
+
+# The same numbers in a body kept as a string.
+statement ok
+CREATE FUNCTION put_string(text, text, int) RETURNS SETOF text LANGUAGE sql AS $$ INSERT INTO part VALUES ($3, $2, $1) ON CONFLICT (k) DO UPDATE SET v = $2 || '+', note = $1 || '+' WHERE part.k = $3 RETURNING $1 || '/' || $2 || '/' || $3 || '/' || v || '/' || note $$
+
+query
+SELECT * FROM put_string('n1', 'v1', 4)
+----
+put_string:text
+n1/v1/4/v1/n1
+
+query
+SELECT * FROM put_string('n2', 'v2', 4)
+----
+put_string:text
+n2/v2/4/v2+/n2+
+
+# More arguments than columns, and rows for several partitions.
+statement ok
+CREATE FUNCTION put_all(p_a int, p_b int, p_c int, p_v text, p_note text) RETURNS TABLE (key int, val text, arg text) LANGUAGE sql BEGIN ATOMIC INSERT INTO part (note, k) VALUES (p_note, p_c), (p_note, p_a), (p_note, p_b) ON CONFLICT (k) DO UPDATE SET v = p_v, note = excluded.note || p_a RETURNING k, note, p_v; END
+
+query
+SELECT * FROM put_all(10, 110, 11, 'v', 'n')
+----
+key:int4 | val:text | arg:text
+11 | n | v
+10 | n | v
+110 | n | v
+
+query
+SELECT * FROM put_all(10, 110, 12, 'w', 'm')
+----
+key:int4 | val:text | arg:text
+12 | m | w
+10 | m10 | w
+110 | m10 | w
+
+# RETURNING alone, with a subquery that uses an argument.
+statement ok
+CREATE FUNCTION put_returning(p_v text, p_k int) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC INSERT INTO part (k, v) VALUES (p_k, upper(p_v)) RETURNING (SELECT max(o.v) FROM part o WHERE o.v < p_v) || '/' || p_v || '/' || v; END
+
+query
+SELECT * FROM put_returning('x', 120)
+----
+put_returning:text
+w/x/X
+
+query
+SELECT * FROM part ORDER BY k
+----
+k:int4 | v:text | note:text
+1 | b! | NULL
+2 | v2+ | n2+
+3 | v2+ | n2+
+4 | v2+ | n2+
+10 | w | m10
+11 | NULL | n
+12 | NULL | m
+110 | w | m10
+120 | X | NULL
+
+# A row an UPDATE moves to another partition.
+statement ok
+CREATE FUNCTION move(p_note text, p_from int, p_to int) RETURNS SETOF text LANGUAGE sql BEGIN ATOMIC UPDATE part SET k = p_to, note = p_note WHERE k = p_from RETURNING p_note || '/' || p_from || '/' || p_to || '/' || k; END
+
+query
+SELECT * FROM move('moved', 10, 150)
+----
+move:text
+moved/10/150/150
+
+# A trigger of the partition does not see the arguments.
+statement ok
+CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.note := (SELECT p_v FROM (SELECT 1) s); RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER t BEFORE INSERT ON part_2 FOR EACH ROW EXECUTE FUNCTION trig()
+
+statement error 42703 column "p_v" does not exist
+SELECT put(160, 'a')
+
+statement ok
+DROP TRIGGER t ON part_2
+
+# A prepared statement's parameters.
+statement ok
+PREPARE ins(text, int, text) AS INSERT INTO part (k, v) VALUES ($2, $1) ON CONFLICT (k) DO UPDATE SET v = $3 RETURNING v, $3 AS third, $1 AS first
+
+query
+EXECUTE ins('one', 170, 'three')
+----
+v:text | third:text | first:text
+one | three | one
+
+query
+EXECUTE ins('one', 170, 'three')
+----
+v:text | third:text | first:text
+three | three | one

@@ -1,0 +1,369 @@
+# EXISTS and LIMIT stop at the last row they need: how often volatile functions run and which
+# errors are met (#296).
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, v int, w int)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3), (4, NULL, 4)
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2)
+
+statement ok
+CREATE SEQUENCE s
+
+query
+SELECT setval('s', 1)
+----
+setval:int8
+1
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t OFFSET 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+2
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t OFFSET 1)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+4
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t LIMIT 3 OFFSET 1)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+6
+
+query
+SELECT EXISTS (SELECT generate_series(1, nextval('s')::int) FROM t)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+7
+
+query
+SELECT EXISTS (SELECT count(*) FROM t GROUP BY v HAVING nextval('s') > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+8
+
+query
+SELECT EXISTS (SELECT sum(nextval('s')) FROM t)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+12
+
+query
+SELECT EXISTS (SELECT 1 FROM t WHERE nextval('s') > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+13
+
+query
+SELECT EXISTS (SELECT 1 FROM t WHERE nextval('s') > 0 OFFSET 1)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+15
+
+query
+SELECT EXISTS (SELECT 1 FROM t, u WHERE nextval('s') > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+16
+
+query
+SELECT EXISTS (SELECT 1 FROM (SELECT nextval('s') AS n FROM t OFFSET 0) q WHERE n > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+17
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t UNION ALL SELECT nextval('s') FROM t)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+18
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t UNION SELECT nextval('s') FROM t)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+26
+
+query
+SELECT EXISTS (SELECT nextval('s') FROM t ORDER BY 1 OFFSET 1)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+30
+
+query
+SELECT EXISTS (SELECT 1 FROM (VALUES (nextval('s')), (nextval('s'))) q (n) WHERE n > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+31
+
+query
+SELECT EXISTS (SELECT 1 FROM generate_series(1, 5) WHERE nextval('s') > 0)
+----
+exists:bool
+t
+
+query
+SELECT currval('s')
+----
+currval:int8
+32
+
+# Once per outer row.
+query
+SELECT count(*) FROM t WHERE EXISTS (SELECT nextval('s') FROM u WHERE u.b > 0 AND t.id > 0 OFFSET 0)
+----
+count:int8
+4
+
+query
+SELECT currval('s')
+----
+currval:int8
+36
+
+query
+SELECT EXISTS (SELECT 1 FROM t WHERE 1 / (id - 2) < 0)
+----
+exists:bool
+t
+
+query
+SELECT EXISTS (SELECT 1 FROM t LIMIT 0) AS a, EXISTS (SELECT 1 FROM t OFFSET 4) AS b, EXISTS (SELECT 1 FROM t OFFSET 3) AS c
+----
+a:bool | b:bool | c:bool
+f | f | t
+
+query
+SELECT EXISTS ((SELECT 1 FROM t LIMIT 0) UNION ALL (SELECT 2 FROM t LIMIT 1) OFFSET 0) AS a, EXISTS (SELECT 1 FROM (SELECT 1 FROM t LIMIT 1) q OFFSET 1) AS b
+----
+a:bool | b:bool
+t | f
+
+query
+SELECT EXISTS (SELECT 1 FROM (SELECT id FROM t ORDER BY v FETCH FIRST 1 ROWS WITH TIES) q OFFSET 1) AS a, EXISTS (SELECT 1 FROM (SELECT id FROM t ORDER BY v FETCH FIRST 1 ROWS WITH TIES) q OFFSET 2) AS b
+----
+a:bool | b:bool
+t | f
+
+query
+SELECT EXISTS (SELECT 1 FROM t FOR UPDATE OFFSET 4) AS a, EXISTS (SELECT 1 FROM t FOR UPDATE OFFSET 3) AS b
+----
+a:bool | b:bool
+f | t
+
+# LIMIT.
+query
+SELECT setval('s', 1)
+----
+setval:int8
+1
+
+query
+SELECT nextval('s') FROM t LIMIT 1
+----
+nextval:int8
+2
+
+query
+SELECT currval('s')
+----
+currval:int8
+2
+
+query
+SELECT nextval('s') FROM t LIMIT 1 OFFSET 1
+----
+nextval:int8
+4
+
+query
+SELECT currval('s')
+----
+currval:int8
+4
+
+query
+SELECT nextval('s') FROM t LIMIT 0
+----
+nextval:int8
+
+query
+SELECT currval('s')
+----
+currval:int8
+4
+
+query
+SELECT 1 / (2 - id) AS q FROM t LIMIT 1
+----
+q:int4
+1
+
+query
+SELECT v FROM t ORDER BY v FETCH FIRST 1 ROWS WITH TIES
+----
+v:int4
+10
+10
+
+query
+SELECT v FROM t ORDER BY v DESC NULLS LAST OFFSET 1 FETCH FIRST 1 ROWS WITH TIES
+----
+v:int4
+10
+10
+
+query
+SELECT id FROM t ORDER BY id OFFSET 1 LIMIT 1 FOR UPDATE
+----
+id:int4
+2
+
+statement error 2201W LIMIT must not be negative
+SELECT id FROM t LIMIT -1
+
+statement error 2201X OFFSET must not be negative
+SELECT id FROM t OFFSET -1
+
+# A limit that its last row fills passes on that the query around it wants no more.
+
+statement ok
+CREATE SEQUENCE nested_limit
+
+query
+(SELECT 1 LIMIT 1) UNION ALL (SELECT 2) LIMIT 1
+----
+?column?:int4
+1
+
+query
+(SELECT 1 LIMIT 1) UNION ALL (SELECT 2) UNION ALL (SELECT 3) LIMIT 2
+----
+?column?:int4
+1
+2
+
+query
+(SELECT id FROM t ORDER BY id LIMIT 2) UNION ALL (SELECT nextval('nested_limit')) LIMIT 2
+----
+id:int8
+1
+2
+
+query
+SELECT EXISTS ((SELECT 1 LIMIT 1) UNION ALL (SELECT nextval('nested_limit')))
+----
+exists:bool
+t
+
+query
+SELECT EXISTS ((SELECT id FROM t LIMIT 1) UNION ALL (SELECT 1 / (id - id) FROM t))
+----
+exists:bool
+t
+
+query
+SELECT * FROM (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE) x UNION ALL (SELECT nextval('nested_limit')) LIMIT 1
+----
+id:int8
+1
+
+query
+SELECT nextval('nested_limit')
+----
+nextval:int8
+1

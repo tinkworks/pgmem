@@ -17,6 +17,7 @@ pub mod range;
 pub mod sqljson;
 pub mod string;
 pub mod trgm;
+pub mod tsearch;
 
 use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::EvalCtx;
@@ -36,11 +37,43 @@ pub struct Resolved {
 /// are immutable; named functions use `pg_proc.provolatile` recorded from Postgres 18. User
 /// functions and names absent from that data are not considered immutable.
 pub fn is_immutable(func: &Func) -> bool {
+    if let Some(immutable) = tsearch::is_immutable(func) {
+        return immutable;
+    }
     if func.name.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
         crate::catalog_views::builtin_function_immutable(func.name)
     } else {
         true
     }
+}
+
+/// Whether a builtin returns a value for every argument of the types it is resolved for, and
+/// depends on nothing else: the comparisons, a collation's sort keys, a few text functions, and
+/// the `to_reg*` lookups, which answer NULL for a name they cannot resolve and read only the
+/// catalog and the session, which a query cannot change while it runs
+/// ([`crate::catalog_views::cache`]). (Comparing records of different shapes does fail; Postgres'
+/// planner moves that comparison too.)
+pub fn cannot_fail(func: &Func) -> bool {
+    matches!(
+        func.name,
+        "=" | "<>"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "__pgmem_collation_key"
+            | "left"
+            | "right"
+            | "lower"
+            | "upper"
+            | "length"
+            | "to_regclass"
+            | "to_regtype"
+            | "to_regnamespace"
+            | "to_regrole"
+            | "to_regproc"
+            | "to_regprocedure"
+    )
 }
 
 pub(crate) const fn strict(name: &'static str, f: crate::plan::ScalarFn) -> Func {
@@ -100,6 +133,9 @@ pub fn resolve_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>
         return Ok(Some(r));
     }
     if let Some(r) = hstore::resolve(name, args)? {
+        return Ok(Some(r));
+    }
+    if let Some(r) = tsearch::resolve(name, args)? {
         return Ok(Some(r));
     }
     if let Some(r) = math::resolve(name, args)? {
@@ -189,8 +225,11 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
                 // Different string types meet at text, their preferred type (citext too).
                 _ if l.is_string() && r.is_string() => Some(Type::Text),
                 (Type::CiText, t) | (t, Type::CiText) if t.is_string() => Some(Type::Text),
-                (Type::Oid | Type::Reg(_), Type::Oid | Type::Reg(_)) => Some(Type::Oid),
-                (Type::Oid | Type::Reg(_), t) | (t, Type::Oid | Type::Reg(_)) if t.is_integer() => Some(Type::Oid),
+                // oid and each reg* type convert to the other implicitly, so the first stays. Two
+                // reg* types do not, unless they name the same kind of object.
+                (Type::Oid, Type::Reg(_)) | (Type::Reg(_), Type::Oid) => Some(l.clone()),
+                (Type::Reg(_), Type::Reg(_)) => can_coerce(l, r, CoercionContext::Implicit).then(|| l.clone()),
+                (o @ (Type::Oid | Type::Reg(_)), t) | (t, o @ (Type::Oid | Type::Reg(_))) if t.is_integer() => Some(o.clone()),
                 (Type::Time, Type::TimeTz) | (Type::TimeTz, Type::Time) => Some(Type::TimeTz),
                 (Type::Array(a), Type::Array(b)) => common_type(a, b).map(Type::array_of),
                 // A row constructor meets a named composite at the composite.
@@ -200,6 +239,32 @@ pub fn common_type(l: &Type, r: &Type) -> Option<Type> {
             }
         }
     }
+}
+
+/// The type two expressions of one set have in common (`select_common_type`). `real` takes integers
+/// and numerics, which convert to it implicitly and not back; the operators, which [`common_type`] is
+/// about, compare and compute with both as double precision.
+pub fn selected_type(l: &Type, r: &Type) -> Option<Type> {
+    match (l.base(), r.base()) {
+        (Type::Float4, t) | (t, Type::Float4) if t.is_integer() || t == Type::Numeric => Some(Type::Float4),
+        _ => common_type(l, r),
+    }
+}
+
+/// The type the operands of a comparison operator are compared as. A `reg*` type has no
+/// comparison operators, so it is compared as an `oid`: an untyped literal opposite it is one too
+/// (`r = 'name'` fails, `r = 'name'::regclass` does not). Rows of two different composite types are
+/// compared as records, though they have no common type.
+pub fn comparison_type(l: &Type, r: &Type) -> Option<Type> {
+    let (lb, rb) = (l.base(), r.base());
+    let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_) | Type::Unknown) || t.is_integer();
+    if (matches!(lb, Type::Reg(_)) || matches!(rb, Type::Reg(_))) && oid(&lb) && oid(&rb) {
+        return Some(Type::Oid);
+    }
+    if lb != rb && matches!((&lb, &rb), (Type::Composite(_), Type::Composite(_))) {
+        return Some(Type::Record);
+    }
+    common_type(l, r)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -250,9 +315,9 @@ pub fn comparison_for(op: &str, t: &Type) -> Option<Func> {
     if *t == Type::Bpchar { bpchar_comparison(op) } else { comparison(op) }
 }
 
-fn comparable(t: &Type) -> bool {
-    // json has no equality or ordering operators (jsonb does).
-    !matches!(t, Type::Unknown | Type::Json)
+fn comparable(t: &Type, op: &str) -> bool {
+    // json has no equality or ordering operators (jsonb does); aclitem has `=` alone.
+    !matches!(t, Type::Unknown | Type::Json) && (*t != Type::AclItem || op == "=")
 }
 
 /// bpchar comparisons ignore trailing spaces (`bpchareq`, `bpcharlt`, ...).
@@ -446,6 +511,9 @@ fn op_concat(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
 
 /// Resolves a unary (prefix) operator.
 pub fn resolve_unary(op: &str, t: &Type) -> SqlResult<Resolved> {
+    if op == "!!" {
+        return tsearch::resolve_not(&t.base());
+    }
     let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     let ok = |func: Func| Ok(Resolved { func, args: vec![t.clone()], ret: t.clone() });
     match op {
@@ -469,8 +537,8 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         if matches!(op, "=" | "<>" | "!=") && matches!((l, r), (Xid | Cid, Int4 | Int2) | (Int4 | Int2, Xid | Cid)) {
             return res(func, l.clone(), r.clone(), Bool);
         }
-        if let Some(t) = common_type(l, r)
-            && comparable(&t)
+        if let Some(t) = comparison_type(l, r)
+            && comparable(&t, op)
         {
             let func = if t == Bpchar { bpchar_comparison(op).unwrap_or(func) } else { func };
             return res(func, t.clone(), t, Bool);
@@ -490,11 +558,15 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             return resolve_binary(ci, &Type::Text, &Type::Text);
         }
     }
+    let (declared_l, declared_r) = (l.base(), r.base());
     let (l, r) = (&lookup_type(l), &lookup_type(r));
     if let Some(r) = range::resolve_operator(op, l, r)? {
         return Ok(r);
     }
     if let Some(r) = hstore::resolve_operator(op, l, r)? {
+        return Ok(r);
+    }
+    if let Some(r) = tsearch::resolve_operator(op, l, r)? {
         return Ok(r);
     }
     if let Some(r) = trgm::resolve_operator(op, l, r)? {
@@ -567,6 +639,10 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
             };
             res(func, t.clone(), t.clone(), t)
         }
+        "||" if concat_is_ambiguous(&declared_l, &declared_r) => {
+            Err(SqlError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} || {}", declared_l.name(), declared_r.name()))
+                .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts."))
+        }
         "||" => match (l, r) {
             (Bytea, Bytea) => res(strict("||", op_concat), Bytea, Bytea, Bytea),
             (Array(_), _) | (_, Array(_)) => Err(no_operator(op, Some(l), r)),
@@ -577,6 +653,15 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> SqlResult<Resolved> {
         },
         _ => Err(no_operator(op, Some(l), r)),
     }
+}
+
+/// `||` with a `"char"` operand and a string, `"char"` or unknown operand. `"char"` casts implicitly
+/// to `text`, so `textcat` and `textanycat` (or `anytextcat`) both fit, and `"char"` belongs to no
+/// category with a preferred type to break the tie (`func_select_candidate`). Another type with an
+/// implicit cast to `text` (`name`, `varchar`) is in the string category, where `text` is preferred.
+fn concat_is_ambiguous(l: &Type, r: &Type) -> bool {
+    let fits = |t: &Type| matches!(t, Type::Char | Type::Unknown | Type::Text | Type::Varchar | Type::Bpchar | Type::Name);
+    (*l == Type::Char && fits(r)) || (*r == Type::Char && fits(l))
 }
 
 /// True if a value of type `from` may be passed where `to` is expected without a cast.

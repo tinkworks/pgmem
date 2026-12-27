@@ -1,34 +1,82 @@
 //! The bridge between catalog type definitions and the I/O-level [`Registry`] that the
-//! session installs for each statement: user types plus the row types of tables.
+//! session installs for each statement: user types plus the row types of tables and views.
 
 use crate::catalog_views::{rowtype_array_oid_of, rowtype_oid_of};
-use pgmem_catalog::{Catalog, TypeDef, TypeDefKind};
+use pgmem_catalog::{Catalog, TableDef, TypeDef, TypeDefKind, ViewDef};
 use pgmem_types::usertype::{Field, Registry, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, code};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// The user types visible in `catalog`, including every table's composite row type, with the
-/// enum labels the running transaction may not use yet.
+/// The user types visible in `catalog`, including every table's and view's composite row type,
+/// with the enum labels the running transaction may not use yet.
 pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Arc<Registry> {
+    pgmem_types::usertype::init_system_types(crate::catalog_views::system_row_types());
     let user = catalog.types().map(|t| Arc::new(t.user_type()));
-    let rows = catalog.tables().map(|t| {
-        let fields = t
-            .live_columns()
-            .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation.clone() })
-            .collect();
-        Arc::new(UserType {
-            oid: rowtype_oid_of(t.oid),
-            array_oid: rowtype_array_oid_of(t.oid),
-            name: t.name.clone(),
-            schema: t.schema.clone(),
-            kind: UserKind::Composite { fields, relid: t.oid },
-        })
-    });
-    Arc::new(Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()))
+    let rows = catalog.tables().map(|t| Arc::new(row_type(t))).chain(catalog.views().map(|v| Arc::new(view_row_type(v))));
+    let parents = catalog
+        .tables()
+        .filter_map(|t| catalog.partition_of(t.oid).map(|of| (t.oid, of.parent)))
+        .chain(catalog.inherit_links().into_iter().map(|(child, parent, _)| (child, parent)))
+        .map(|(child, parent)| (rowtype_oid_of(child), rowtype_oid_of(parent)));
+    Arc::new(
+        Registry::new(user.chain(rows)).with_uncommitted_enum_values(uncommitted_enum_values.iter().copied()).with_row_parents(parents),
+    )
 }
 
-/// A user type (or a table's row type) by possibly qualified name, through the search path.
+/// The number of the column in place `i` (from 0) of a relation.
+fn number(i: usize) -> u32 {
+    u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+/// The composite row type of `t`.
+pub(crate) fn row_type(t: &TableDef) -> UserType {
+    let fields = t
+        .live_columns()
+        .map(|(slot, c)| Field {
+            id: number(slot),
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            typmod: c.typmod,
+            collation: c.collation,
+            ndims: c.ndims,
+        })
+        .collect();
+    UserType {
+        oid: rowtype_oid_of(t.oid),
+        array_oid: rowtype_array_oid_of(t.oid),
+        name: t.name.clone(),
+        schema: t.schema.clone(),
+        kind: UserKind::Composite { fields, relid: t.oid },
+    }
+}
+
+/// The composite row type of view `v`.
+fn view_row_type(v: &ViewDef) -> UserType {
+    let fields = v
+        .columns
+        .iter()
+        .zip(&v.column_types)
+        .enumerate()
+        .map(|(i, (name, (ty, typmod)))| Field {
+            id: number(i),
+            name: name.clone(),
+            ty: ty.clone(),
+            typmod: *typmod,
+            collation: None,
+            ndims: 0,
+        })
+        .collect();
+    UserType {
+        oid: rowtype_oid_of(v.oid),
+        array_oid: rowtype_array_oid_of(v.oid),
+        name: v.name.clone(),
+        schema: v.schema.clone(),
+        kind: UserKind::Composite { fields, relid: v.oid },
+    }
+}
+
+/// A user type (or a relation's row type) by possibly qualified name, through the search path.
 pub fn lookup_type(catalog: &Catalog, name: &pgmem_ir::ObjectName) -> SqlResult<Option<Type>> {
     catalog.resolve(name, |schema, n| type_in(catalog, schema, n))
 }
@@ -40,11 +88,19 @@ fn type_in(catalog: &Catalog, schema: &str, name: &str) -> Option<Type> {
     if let Some(t) = catalog.table(schema, name) {
         return Some(Type::Composite(rowtype_oid_of(t.oid)));
     }
-    // The array type of a user type or table row type, by its pg_type name (`_name`).
+    if let Some(v) = catalog.view(schema, name) {
+        return Some(Type::Composite(rowtype_oid_of(v.oid)));
+    }
+    if pgmem_catalog::is_system_schema(schema) {
+        let find = |name: &str| crate::catalog_views::system_row_types().iter().find(|t| t.schema == schema && t.name == name);
+        let element = || find(name.strip_prefix('_')?);
+        return find(name).map(|t| t.as_type()).or_else(|| element().map(|t| Type::array_of(t.as_type())));
+    }
+    // The array type of a user type or row type, by its pg_type name (`_name`).
     let owner = catalog.array_type_owner(schema, name)?;
-    let elem = match catalog.table_by_oid(owner) {
-        Some(t) => Type::Composite(rowtype_oid_of(t.oid)),
-        None => catalog.type_by_oid(owner)?.as_type(),
+    let elem = match catalog.type_by_oid(owner) {
+        Some(t) => t.as_type(),
+        None => Type::Composite(rowtype_oid_of(owner)),
     };
     Some(Type::array_of(elem))
 }
@@ -59,16 +115,51 @@ pub fn composite_fields(oid: u32) -> Vec<Field> {
     pgmem_types::usertype::lookup(oid).map(|t| t.fields().to_vec()).unwrap_or_default()
 }
 
-/// Schema-qualifies every user-type `TypeName` in `stmt` against `catalog` and the current
+/// Schema-qualifies every user-type `TypeName` and user collation in `stmt` against `catalog` and the current
 /// search path. Postgres stores expressions with resolved type OIDs, so later renames and
 /// search_path changes do not alter what a stored expression refers to; pgmem's IR keeps type
 /// names, so canonicalize them when a statement's expressions are about to be stored.
 pub(crate) fn canonicalize_type_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
-    stmt.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+    stmt.walk_leaves_mut(&mut |leaf| {
+        canonicalize_leaf(leaf, catalog);
+    });
+}
+
+fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
+    match leaf {
+        pgmem_ir::Leaf::Type(ty) => canonicalize_type_name(ty, catalog),
+        pgmem_ir::Leaf::Collation(name) => crate::collation::canonicalize_name(name, catalog),
+        _ => {}
+    }
+}
+
+/// Schema-qualifies the relations and user functions `stmt` names, as the current search path
+/// finds them: a stored statement keeps meaning them whatever the path is when it runs.
+pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    use pgmem_ir::{Leaf, ObjectName};
+    let mut ctes: Vec<String> = Vec::new();
+    let qualify = |name: &mut ObjectName| {
+        if let ([base], Ok(Some(rel))) = (name.0.as_slice(), catalog.find_relation(name)) {
+            *name = ObjectName(vec![rel.schema().to_owned(), base.clone()]);
+        }
+    };
+    stmt.walk_leaves_mut(&mut |leaf| match leaf {
+        Leaf::Cte(name) => ctes.push(name.to_owned()),
+        Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
+        Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
+        Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
+        // A name PostgreSQL has too stays as it is: the arguments tell which one is called.
+        Leaf::Function(name) if name.0.len() == 1 && !crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) => {
+            if let Some(f) = catalog.find_functions(name).first() {
+                *name = ObjectName(vec![f.schema.clone(), f.name.clone()]);
+            }
+        }
+        _ => {}
+    });
 }
 
 pub(crate) fn canonicalize_expr_type_names(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
-    expr.walk_types_mut(&mut |ty| canonicalize_type_name(ty, catalog));
+    expr.walk_leaves_mut(&mut |leaf| canonicalize_leaf(leaf, catalog));
 }
 
 fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
@@ -77,16 +168,33 @@ fn canonicalize_type_name(ty: &mut pgmem_ir::TypeName, catalog: &Catalog) {
     ty.schema = Some(schema);
 }
 
-/// The schema owning a user type or a table's row type (through arrays).
+/// A type name that resolves to `ty` whatever the search path; `None` when there is none.
+pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::TypeName> {
+    let element = match ty {
+        Type::Array(elem) => elem,
+        other => other,
+    };
+    let name = pgmem_ir::TypeName {
+        array_dims: usize::from(matches!(ty, Type::Array(_))),
+        schema: user_type_schema(catalog, element),
+        ..pgmem_ir::TypeName::simple(if *element == Type::Char { "\"char\"".to_owned() } else { element.typname() })
+    };
+    crate::bind::resolve_type_name(catalog, &name).is_ok_and(|(t, _)| t == *ty).then_some(name)
+}
+
+/// The schema owning a user type or a relation's row type (through arrays).
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
         Type::Array(elem) => user_type_schema(catalog, elem),
-        Type::Enum(oid) | Type::Domain(oid) => catalog.type_by_oid(*oid).map(|t| t.schema.clone()),
+        Type::Enum(oid) | Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => {
+            catalog.type_by_oid(*oid).map(|t| t.schema.clone())
+        }
         Type::Composite(oid) => {
             if let Some(def) = catalog.type_by_oid(*oid) {
                 return Some(def.schema.clone());
             }
-            catalog.tables().find(|t| rowtype_oid_of(t.oid) == *oid).map(|t| t.schema.clone())
+            let table = catalog.tables().find(|t| rowtype_oid_of(t.oid) == *oid).map(|t| &t.schema);
+            table.or_else(|| catalog.views().find(|v| rowtype_oid_of(v.oid) == *oid).map(|v| &v.schema)).cloned()
         }
         _ => None,
     }

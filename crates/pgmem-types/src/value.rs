@@ -36,8 +36,8 @@ pub enum Value {
     Oid(u32),
     /// A `tid`: block number and item (line pointer) number.
     Tid(u32, u16),
-    /// A `reg*` value: the OID and the name it prints as (resolved when the value was made,
-    /// so output needs no catalog).
+    /// A `reg*` value: the OID and the name it had when the value was made. In a session the
+    /// output functions print the name the OID has then ([`crate::context::RegNames`]).
     Reg(crate::RegKind, u32, String),
     /// A one-dimensional array; elements may be `Null`.
     Array(Vec<Value>),
@@ -63,8 +63,11 @@ pub enum Value {
     /// `macaddr` (6 bytes) / `macaddr8` (8 bytes).
     MacAddr(Vec<u8>),
     Range(Box<crate::range::Range>),
-    /// A multirange: canonical (sorted, non-overlapping, no empty ranges).
-    Multirange(Type, Vec<crate::range::Range>),
+    /// A multirange: its type's OID and its ranges, canonical (sorted, non-overlapping, no
+    /// empty ranges).
+    Multirange(u32, Vec<crate::range::Range>),
+    TsVector(crate::tsvector::TsVector),
+    TsQuery(crate::tsquery::TsQuery),
 }
 
 impl Value {
@@ -161,6 +164,8 @@ impl Value {
             Value::Inet(..) => "inet",
             Value::MacAddr(_) => "macaddr",
             Value::Multirange(..) => "multirange",
+            Value::TsVector(_) => "tsvector",
+            Value::TsQuery(_) => "tsquery",
         }
     }
 
@@ -215,6 +220,9 @@ impl Value {
             Value::Inet(ip, bits) => GroupKey::Text(format!("{ip}/{bits}")),
             Value::MacAddr(b) => GroupKey::Bytes(b.clone()),
             Value::Multirange(_, rs) => GroupKey::Array(rs.iter().map(range_key).collect()),
+            Value::TsVector(v) => GroupKey::Bytes(v.to_binary()),
+            // Queries that differ only in weights or prefix flags are equal (`QTNodeCompare`).
+            Value::TsQuery(q) => GroupKey::Bytes(q.without_modifiers().to_binary()),
         }
     }
 }
@@ -281,6 +289,8 @@ pub fn compare_values(a: &Value, b: &Value) -> SqlResult<Ordering> {
         (Money(x), Money(y)) => x.cmp(y),
         (Inet(x, xb), Inet(y, yb)) => crate::netbits::compare_inet((x, *xb), (y, *yb)),
         (MacAddr(x), MacAddr(y)) => x.cmp(y),
+        (TsVector(x), TsVector(y)) => x.total_cmp(y),
+        (TsQuery(x), TsQuery(y)) => x.total_cmp(y),
         (Multirange(_, x), Multirange(_, y)) => crate::range::compare_multi(x, y)?,
         // Composite values compare field by field; two NULL fields are equal and NULL sorts
         // above non-NULL (btree record_cmp semantics).
@@ -374,7 +384,7 @@ impl Value {
             Value::Record(crate::usertype::RECORD_OID, _) => Type::Record,
             Value::Record(t, _) if crate::usertype::is_blessed(*t) => Type::Record,
             Value::Record(t, _) => Type::Composite(*t),
-            Value::Range(r) => Type::Range(Box::new(r.sub.clone())),
+            Value::Range(r) => Type::Range(r.ty),
             Value::Bit(_) => Type::VarBit,
             Value::CiText(_) => Type::CiText,
             Value::HStore(_) => Type::HStore,
@@ -387,7 +397,9 @@ impl Value {
                     Type::MacAddr
                 }
             }
-            Value::Multirange(sub, _) => Type::Multirange(Box::new(sub.clone())),
+            Value::Multirange(t, _) => Type::Multirange(*t),
+            Value::TsVector(_) => Type::TsVector,
+            Value::TsQuery(_) => Type::TsQuery,
         }
     }
 }

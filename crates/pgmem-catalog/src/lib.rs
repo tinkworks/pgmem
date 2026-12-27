@@ -9,22 +9,44 @@ use pgmem_ir::Expr;
 pub use pgmem_ir::GeneratedKind;
 use pgmem_types::usertype::{EnumLabel, Field, UserKind, UserType};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+mod aggregates;
 mod arraynames;
+mod collations;
+mod event_triggers;
 mod extmembers;
 mod inherit;
+mod merge;
+mod names;
 mod partitions;
 mod policies;
+mod rewrite;
 mod roles;
+mod rules;
+pub use aggregates::{AggregateDef, AggregateSteps, MovingAggregate};
+pub use arraynames::default_array_name;
+pub use collations::CollationDef;
+pub use event_triggers::EventTriggerDef;
 pub use extmembers::{ExtMember, ExtMemberClass};
 pub use inherit::Inherited;
+pub use names::{CLASS_NAME_INDEX, CatalogName, CatalogRow};
 pub use partitions::{PartitionBound, PartitionKey, PartitionKeyPart, PartitionOf, PartitionStrategy, RangeDatum};
-pub use policies::PolicyDef;
+pub use policies::{PolicyDef, PolicyExpr};
 pub use roles::{DefaultItem, DefaultPrivilege, ExtensionDef, Grant, GrantObject, RoleDef};
+pub use rules::RuleDef;
 
 pub type Oid = u32;
+
+/// Where the OIDs of row types start.
+pub const ROWTYPE_OID_BASE: Oid = 0x6000_0000;
+
+/// The OID of a relation's composite row type.
+pub fn rowtype_oid(relation: Oid) -> Oid {
+    ROWTYPE_OID_BASE.wrapping_add(relation)
+}
 
 /// The schema every database starts with, first on the default `search_path` after `$user`.
 pub const PUBLIC_SCHEMA: &str = "public";
@@ -33,7 +55,7 @@ pub const PG_CATALOG: &str = "pg_catalog";
 pub const PG_CATALOG_NAMESPACE_OID: Oid = 11;
 pub const INFORMATION_SCHEMA: &str = "information_schema";
 /// `pg_namespace.oid` of information_schema in a fresh PostgreSQL 18 cluster.
-pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_336;
+pub const INFORMATION_SCHEMA_NAMESPACE_OID: Oid = 13_273;
 pub const PG_TOAST_NAMESPACE_OID: Oid = 99;
 /// First OID handed to user objects (Postgres' `FirstNormalObjectId`).
 pub const FIRST_USER_OID: Oid = 16384;
@@ -64,14 +86,17 @@ pub struct ColumnDef {
     /// Value rows created before this column was added read back as (Postgres'
     /// `attmissingval`): NULL, or the ADD COLUMN ... DEFAULT constant.
     pub missing: Value,
-    /// `COLLATE name` when not the type's default collation.
-    pub collation: Option<String>,
+    /// The collation's OID when `COLLATE` names another than the type's default.
+    pub collation: Option<Oid>,
     /// `SET STATISTICS n` (`attstattarget`); None is the default (NULL in Postgres 17+).
     pub stattarget: Option<i16>,
     /// `SET STORAGE` (`attstorage`); None is the type's default.
     pub storage: Option<char>,
     /// `SET COMPRESSION` (`attcompression`: `p`glz or `l`z4); None is the default (empty).
     pub compression: Option<char>,
+    /// The array dimensions the column was declared with (`attndims`): 2 for `int[][]`, 0 for
+    /// `_int4` and for a column that got its type from elsewhere (a parent, a query, LIKE).
+    pub ndims: i16,
 }
 
 impl ColumnDef {
@@ -94,6 +119,7 @@ impl ColumnDef {
             stattarget: None,
             storage: None,
             compression: None,
+            ndims: 0,
         }
     }
 }
@@ -148,6 +174,9 @@ pub enum ConstraintKind {
         match_full: bool,
         /// `ON DELETE SET NULL / SET DEFAULT (cols)`: the referencing columns set (empty = all).
         delete_set_columns: Vec<usize>,
+        /// The unique index of the referenced key (`pg_constraint.conindid`), chosen when the
+        /// foreign key is created. 0 until a new table's own index has its OID.
+        ref_index: Oid,
     },
     /// An exclusion constraint: no two rows (where `predicate` holds) for which every
     /// `key op key` is true. Temporal keys (`WITHOUT OVERLAPS`) are exclusions too, reported
@@ -210,7 +239,7 @@ pub struct IndexKeyOptions {
     pub collation: u32,
     /// The name `pg_get_indexdef` prints: set only when the key's `COLLATE` differs from the
     /// collation of the column or expression it applies to.
-    pub shown_collation: Option<String>,
+    pub shown_collation: bool,
 }
 
 impl IndexKeyOptions {
@@ -248,6 +277,9 @@ pub struct IndexDef {
     pub clustered: bool,
     /// `REPLICA IDENTITY USING INDEX` (`indisreplident`).
     pub replica: bool,
+    /// `ALTER INDEX ... ALTER COLUMN n SET STATISTICS` per index column (`attstattarget`);
+    /// None, and every column past the end, is the default.
+    pub stattargets: Vec<Option<i16>>,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
     pub reloptions: Vec<String>,
     /// `pg_index.indisvalid`: false for a failed `CREATE INDEX CONCURRENTLY` (until REINDEX or
@@ -314,6 +346,24 @@ pub struct TableDef {
 }
 
 impl TableDef {
+    /// A table without columns, not in the catalog yet (OID 0).
+    pub fn empty(schema: &str, name: &str) -> TableDef {
+        TableDef {
+            oid: 0,
+            schema: schema.to_owned(),
+            name: name.to_owned(),
+            columns: Vec::new(),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            matview: None,
+            unlogged: false,
+            replident: 'd',
+            reloptions: Vec::new(),
+            toast_reloptions: Vec::new(),
+            has_toast_relation: false,
+        }
+    }
+
     /// Live (not dropped) columns as (physical index, def), in attnum order.
     pub fn live_columns(&self) -> impl Iterator<Item = (usize, &ColumnDef)> {
         self.columns.iter().enumerate().filter(|(_, c)| !c.dropped)
@@ -338,18 +388,42 @@ impl TableDef {
         self.constraints.iter().any(|c| c.name == name)
     }
 
-    /// The unique index a foreign key referencing `ref_columns` of this table uses
-    /// (`pg_constraint.conindid`): the primary key when it has exactly those columns, else the
-    /// first plain, non-partial unique index on that set of columns.
-    pub fn fk_index(&self, ref_columns: &[usize]) -> Option<&IndexDef> {
-        let same = |i: &IndexDef| {
-            i.exprs.is_empty()
+    /// The unique index a new foreign key referencing `ref_columns` of this table uses: the primary
+    /// key's when the REFERENCES names no columns (`primary`), else the oldest plain, non-partial
+    /// unique index on that set of columns whose constraint is not deferrable.
+    pub fn fk_index(&self, ref_columns: &[usize], primary: bool) -> Option<&IndexDef> {
+        self.fk_candidates(ref_columns, primary)
+            .filter(|i| !self.is_deferrable(i))
+            .min_by_key(|i| if i.oid == 0 { Oid::MAX } else { i.oid })
+    }
+
+    /// Whether only deferrable constraints cover `ref_columns`, which no foreign key can use.
+    pub fn fk_key_deferrable(&self, ref_columns: &[usize], primary: bool) -> bool {
+        self.fk_index(ref_columns, primary).is_none() && self.fk_candidates(ref_columns, primary).next().is_some()
+    }
+
+    fn fk_candidates(&self, ref_columns: &[usize], primary: bool) -> impl Iterator<Item = &IndexDef> {
+        self.indexes.iter().filter(move |i| {
+            i.valid
+                && i.unique
+                && (i.primary || !primary)
+                && i.exprs.is_empty()
                 && i.predicate.is_none()
                 && i.columns.len() == ref_columns.len()
                 && ref_columns.iter().all(|c| i.columns.contains(c))
-        };
-        let usable = |i: &&IndexDef| i.valid && same(i);
-        self.indexes.iter().filter(usable).find(|i| i.primary).or_else(|| self.indexes.iter().filter(usable).find(|i| i.unique))
+        })
+    }
+
+    /// The unique indexes that prove two rows differ in their columns: valid, checked at once, on
+    /// columns only and of every row.
+    pub fn usable_unique_indexes(&self) -> impl Iterator<Item = &IndexDef> {
+        self.indexes.iter().filter(|i| {
+            i.valid && i.unique && i.exprs.is_empty() && i.predicate.is_none() && !i.columns.is_empty() && !self.is_deferrable(i)
+        })
+    }
+
+    fn is_deferrable(&self, index: &IndexDef) -> bool {
+        self.constraints.iter().any(|c| c.name == index.name && c.deferrable)
     }
 
     pub fn qualified(&self) -> QualName {
@@ -364,10 +438,19 @@ pub struct ViewDef {
     pub name: String,
     /// Output column names (from the column list or the query's select list).
     pub columns: Vec<String>,
+    /// The type and typmod of each output column, fixed when the view is created (they are
+    /// the fields of its row type).
+    pub column_types: Vec<(Type, i32)>,
+    /// Its `reg*` constants are OIDs (`'16384'::regclass`), as Postgres stores them.
     pub query: pgmem_ir::Query,
+    /// The user objects those constants name: the view depends on them.
+    pub constants: Vec<Oid>,
     /// The effective search path when the view was created: its names resolve against it,
     /// as Postgres binds a view's relations at creation.
     pub search_path: Vec<String>,
+    /// How many columns (dropped ones included) each relation it reads had when the view was
+    /// created: a `*` stands for no column added since.
+    pub columns_seen: Vec<(Oid, usize)>,
     /// `WITH CHECK OPTION`: rows written through the view must stay visible in it.
     pub check_option: bool,
     /// `pg_class.reloptions` (`name=value`, in Postgres' order); empty means NULL.
@@ -378,7 +461,11 @@ pub struct ViewDef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatView {
     pub query: pgmem_ir::Query,
+    /// As [`ViewDef::constants`].
+    pub constants: Vec<Oid>,
     pub search_path: Vec<String>,
+    /// As in [`ViewDef`].
+    pub columns_seen: Vec<(Oid, usize)>,
     pub populated: bool,
 }
 
@@ -466,8 +553,26 @@ pub enum FuncReturn {
     SetOf(Type),
     /// `RETURNS TABLE (...)`, or OUT parameters of a set-returning function.
     Table(Vec<(String, Type)>),
+    /// `RETURNS event_trigger`.
+    EventTrigger,
     /// A procedure.
     None,
+}
+
+/// The language of the constructor functions of range types (users cannot create functions in it).
+pub const INTERNAL_LANGUAGE: &str = "internal";
+
+/// A SQL-standard function body: parsed when the function is created, unlike a body in a string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlBody {
+    /// The statements of `BEGIN ATOMIC ... END`, or the one `SELECT expr` of `RETURN expr`, their
+    /// relations and user functions schema-qualified.
+    pub statements: Vec<pgmem_ir::Statement>,
+    /// Whether it was written `RETURN expr`.
+    pub is_return: bool,
+    /// The effective search path when the function was created. The body prints from it and does
+    /// not run under it.
+    pub search_path: Vec<String>,
 }
 
 /// A user function or procedure (`pg_proc`).
@@ -479,10 +584,12 @@ pub struct FunctionDef {
     pub procedure: bool,
     pub args: Vec<FuncArg>,
     pub ret: FuncReturn,
-    /// `sql` or `plpgsql`.
+    /// `sql` or `plpgsql`, or `internal` for the constructors of a range type.
     pub language: String,
-    /// The function body as written (`prosrc`).
+    /// The function body as written (`prosrc`); empty with a SQL-standard body.
     pub body: String,
+    /// The SQL-standard body (`prosqlbody`).
+    pub sql_body: Option<Arc<SqlBody>>,
     /// `i`, `s` or `v`.
     pub volatility: char,
     pub strict: bool,
@@ -498,9 +605,20 @@ pub struct FunctionDef {
     /// Extensions the function depends on (`ALTER FUNCTION ... DEPENDS ON EXTENSION`):
     /// dropping one drops the function.
     pub extensions: Vec<String>,
+    /// What makes it an aggregate, if it is one.
+    pub aggregate: Option<Arc<AggregateDef>>,
 }
 
 impl FunctionDef {
+    /// `pg_proc.prokind`: `f` (function), `p` (procedure) or `a` (aggregate).
+    pub fn kind(&self) -> char {
+        match (&self.aggregate, self.procedure) {
+            (Some(_), _) => 'a',
+            (None, true) => 'p',
+            (None, false) => 'f',
+        }
+    }
+
     /// The input argument types (what overload resolution matches).
     pub fn input_types(&self) -> Vec<Type> {
         self.args.iter().filter(|a| a.mode.is_input()).map(|a| a.ty.clone()).collect()
@@ -511,7 +629,7 @@ impl FunctionDef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TriggerTiming {
     Before,
     After,
@@ -599,7 +717,8 @@ pub enum TypeDefKind {
     Domain {
         base: Type,
         typmod: i32,
-        not_null: bool,
+        /// The name of its NOT NULL constraint, if it has one.
+        not_null: Option<String>,
         default: Option<Expr>,
         /// `typdefault`: the default's text as written by the statement that set it (under
         /// that statement's search_path); renames and later search_path changes do not alter
@@ -612,6 +731,28 @@ pub enum TypeDefKind {
         /// `typndims`: the `[]` dimensions declared on the base type (0 for a non-array).
         ndims: i32,
     },
+    /// `AS RANGE`. Its constructor functions and the cast to its multirange type are ordinary
+    /// [`FunctionDef`]s (language `internal`) and a [`CastDef`], created and dropped with it.
+    Range {
+        subtype: Type,
+        /// The btree operator class of the subtype (`rngsubopc`).
+        opclass: Oid,
+        /// `rngcollation` (0 for a subtype without collations).
+        collation: u32,
+        subdiff: Option<SubtypeDiff>,
+        /// The multirange type's OID.
+        multirange: Oid,
+    },
+    /// The multirange type created with range type `range`.
+    Multirange { subtype: Type, range: Oid },
+}
+
+/// A range type's `subtype_diff` function (`rngsubdiff`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubtypeDiff {
+    /// A builtin function, by name.
+    Builtin(String),
+    User(Oid),
 }
 
 /// A user-defined type (`CREATE TYPE`, `CREATE DOMAIN`).
@@ -631,8 +772,10 @@ impl TypeDef {
             TypeDefKind::Enum { labels } => UserKind::Enum { labels: labels.clone() },
             TypeDefKind::Composite { fields, relid } => UserKind::Composite { fields: fields.clone(), relid: *relid },
             TypeDefKind::Domain { base, typmod, not_null, collation, .. } => {
-                UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: *not_null, collation: *collation }
+                UserKind::Domain { base: base.clone(), typmod: *typmod, not_null: not_null.is_some(), collation: *collation }
             }
+            TypeDefKind::Range { subtype, multirange, .. } => UserKind::Range { subtype: subtype.clone(), multirange: *multirange },
+            TypeDefKind::Multirange { subtype, range } => UserKind::Multirange { subtype: subtype.clone(), range: *range },
         };
         UserType { oid: self.oid, array_oid: self.array_oid, name: self.name.clone(), schema: self.schema.clone(), kind }
     }
@@ -642,15 +785,19 @@ impl TypeDef {
             TypeDefKind::Enum { .. } => Type::Enum(self.oid),
             TypeDefKind::Composite { .. } => Type::Composite(self.oid),
             TypeDefKind::Domain { .. } => Type::Domain(self.oid),
+            TypeDefKind::Range { .. } => Type::Range(self.oid),
+            TypeDefKind::Multirange { .. } => Type::Multirange(self.oid),
         }
     }
 
-    /// `typtype`: e(num), c(omposite), d(omain).
+    /// `typtype`: e(num), c(omposite), d(omain), r(ange), m(ultirange).
     pub fn typtype(&self) -> char {
         match self.kind {
             TypeDefKind::Enum { .. } => 'e',
             TypeDefKind::Composite { .. } => 'c',
             TypeDefKind::Domain { .. } => 'd',
+            TypeDefKind::Range { .. } => 'r',
+            TypeDefKind::Multirange { .. } => 'm',
         }
     }
 
@@ -665,14 +812,14 @@ impl TypeDef {
 /// True if `ty` is, or is an array of, the user type `oid`.
 pub fn type_mentions(ty: &Type, oid: Oid) -> bool {
     match ty {
-        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) => *o == oid,
+        Type::Enum(o) | Type::Domain(o) | Type::Composite(o) | Type::Range(o) | Type::Multirange(o) => *o == oid,
         Type::Array(e) => type_mentions(e, oid),
         _ => false,
     }
 }
 
 /// What a relation name refers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Relation {
     Table(Arc<TableDef>),
     View(Arc<ViewDef>),
@@ -770,6 +917,12 @@ pub struct Catalog {
     statistics: BTreeMap<Oid, Arc<StatisticsDef>>,
     /// User-defined casts by OID.
     casts: BTreeMap<Oid, Arc<CastDef>>,
+    /// Collations made by CREATE COLLATION, by OID.
+    collations: BTreeMap<Oid, Arc<CollationDef>>,
+    /// Event triggers by OID.
+    event_triggers: BTreeMap<Oid, Arc<EventTriggerDef>>,
+    /// Rules made by CREATE RULE, by OID.
+    rules: BTreeMap<Oid, Arc<RuleDef>>,
     /// Roles created with CREATE ROLE (the session user and predefined roles are implicit).
     roles: BTreeMap<String, Arc<RoleDef>>,
     /// (role, member, admin option).
@@ -779,7 +932,10 @@ pub struct Catalog {
     /// `pg_db_role_setting`: `name=value` entries of ALTER ROLE / ALTER DATABASE ... SET, by
     /// (database name, "" for all; role OID, 0 for all).
     db_role_settings: BTreeMap<(String, Oid), Vec<String>>,
-    /// Object owners other than the bootstrap superuser, by OID.
+    /// The owners of databases (`pg_database.datdba`), by database name; the bootstrap superuser's
+    /// are left out.
+    database_owners: BTreeMap<String, String>,
+    /// The owners of created objects, by OID.
     owners: BTreeMap<Oid, String>,
     /// Installed extensions (plpgsql is implicit).
     extensions: BTreeMap<String, ExtensionDef>,
@@ -799,9 +955,18 @@ pub struct Catalog {
     row_security: BTreeMap<Oid, (bool, bool)>,
     /// Partition indexes' parent indexes (`pg_inherits` of indexes), by child index OID.
     index_parents: BTreeMap<Oid, Oid>,
+    /// Partitions' foreign keys: the parent's foreign key each was cloned from or attached to
+    /// (`pg_constraint.conparentid`), by constraint OID.
+    constraint_parents: BTreeMap<Oid, Oid>,
     /// Array type names of tables, views and user types, by owner OID (see `arraynames`).
     array_names: BTreeMap<Oid, String>,
-    next_oid: Oid,
+    /// Relation names other open transactions are creating, which a generated name avoids
+    /// ([`Catalog::set_names_in_flight`]). Never part of a committed catalog.
+    names_in_flight: Arc<BTreeSet<QualName>>,
+    /// The next OID to hand out, shared by every copy of the catalog (transactions' working
+    /// copies included) so two open transactions never give different objects the same OID.
+    /// A rollback does not give its OIDs back, as in Postgres.
+    next_oid: Arc<AtomicU32>,
 }
 
 impl Default for Catalog {
@@ -813,6 +978,9 @@ impl Default for Catalog {
 /// `pg_class.oid` of `pg_namespace` (`pg_description.classoid` of schema comments).
 const NAMESPACE_CLASS_OID: Oid = 2615;
 
+/// The predefined role that owns the public schema.
+const PUBLIC_SCHEMA_OWNER: &str = "pg_database_owner";
+
 /// Schemas the catalog knows without them being created: their objects are virtual.
 pub fn is_system_schema(name: &str) -> bool {
     name == PG_CATALOG || name == INFORMATION_SCHEMA
@@ -823,11 +991,16 @@ impl Catalog {
         let mut schemas = BTreeMap::new();
         schemas.insert(
             PUBLIC_SCHEMA.to_owned(),
-            SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: "pg_database_owner".to_owned() },
+            SchemaDef { oid: PUBLIC_NAMESPACE_OID, name: PUBLIC_SCHEMA.to_owned(), owner: PUBLIC_SCHEMA_OWNER.to_owned() },
         );
-        // initdb comments the public schema (pg_description, classoid pg_namespace).
-        let comments = BTreeMap::from([((NAMESPACE_CLASS_OID, PUBLIC_NAMESPACE_OID, 0), "standard public schema".to_owned())]);
-        Catalog {
+        // initdb comments its schemas (pg_description, classoid pg_namespace).
+        let comments = [
+            (PG_CATALOG_NAMESPACE_OID, "system catalog schema"),
+            (PG_TOAST_NAMESPACE_OID, "reserved schema for TOAST tables"),
+            (PUBLIC_NAMESPACE_OID, "standard public schema"),
+        ];
+        let comments = comments.into_iter().map(|(schema, text)| ((NAMESPACE_CLASS_OID, schema, 0), text.to_owned())).collect();
+        let mut catalog = Catalog {
             schemas,
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -837,11 +1010,15 @@ impl Catalog {
             triggers: BTreeMap::new(),
             statistics: BTreeMap::new(),
             casts: BTreeMap::new(),
+            collations: BTreeMap::new(),
+            event_triggers: BTreeMap::new(),
+            rules: BTreeMap::new(),
             roles: BTreeMap::new(),
             members: Vec::new(),
             grants: Vec::new(),
             default_privileges: Vec::new(),
             db_role_settings: BTreeMap::new(),
+            database_owners: BTreeMap::new(),
             owners: BTreeMap::new(),
             extensions: BTreeMap::new(),
             ext_members: BTreeMap::new(),
@@ -852,18 +1029,28 @@ impl Catalog {
             policies: BTreeMap::new(),
             row_security: BTreeMap::new(),
             index_parents: BTreeMap::new(),
+            constraint_parents: BTreeMap::new(),
             array_names: BTreeMap::new(),
-            next_oid: FIRST_USER_OID,
-        }
+            names_in_flight: Arc::default(),
+            next_oid: Arc::new(AtomicU32::new(FIRST_USER_OID)),
+        };
+        // initdb lets everyone use the public schema.
+        let entry =
+            |grantee: &str, p: &str| DefaultItem { grantee: grantee.to_owned(), privileges: p.chars().collect(), grantable: vec![] };
+        let public = vec![entry(PUBLIC_SCHEMA_OWNER, "UC"), entry("", "U")];
+        catalog.set_acl(&GrantObject::Schema(PUBLIC_SCHEMA.to_owned()), PUBLIC_SCHEMA_OWNER, public);
+        catalog
     }
 
-    pub fn alloc_oid(&mut self) -> Oid {
-        if self.next_oid < FIRST_USER_OID {
-            self.next_oid = FIRST_USER_OID;
-        }
-        let oid = self.next_oid;
-        self.next_oid += 1;
-        oid
+    pub fn alloc_oid(&self) -> Oid {
+        self.next_oid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A copy whose OID counter is independent of the original's (a forked database).
+    pub fn with_own_oid_counter(&self) -> Catalog {
+        let mut copy = self.clone();
+        copy.next_oid = Arc::new(AtomicU32::new(self.next_oid.load(Ordering::Relaxed)));
+        copy
     }
 
     // -----------------------------------------------------------------------------------------
@@ -908,6 +1095,8 @@ impl Catalog {
 
     /// Removes a schema (its objects must already be gone).
     pub fn drop_schema(&mut self, name: &str) -> Option<SchemaDef> {
+        self.grants.retain(|g| !matches!(&g.object, GrantObject::Schema(s) if s == name));
+        self.default_privileges.retain(|d| d.schema.as_deref() != Some(name));
         self.schemas.remove(name)
     }
 
@@ -919,6 +1108,16 @@ impl Catalog {
         let mut def = self.schemas.remove(old).ok_or_else(|| undefined_schema(old))?;
         def.name = new.to_owned();
         self.schemas.insert(new.to_owned(), def);
+        for g in &mut self.grants {
+            if matches!(&g.object, GrantObject::Schema(s) if s == old) {
+                g.object = GrantObject::Schema(new.to_owned());
+            }
+        }
+        for d in &mut self.default_privileges {
+            if d.schema.as_deref() == Some(old) {
+                d.schema = Some(new.to_owned());
+            }
+        }
         fn moved<T: Clone>(map: &mut BTreeMap<QualName, Arc<T>>, old: &str, new: &str, set: impl Fn(&mut T)) {
             let keys: Vec<QualName> = map.keys().filter(|k| k.schema == old).cloned().collect();
             for k in keys {
@@ -941,6 +1140,11 @@ impl Catalog {
         for s in self.statistics.values_mut() {
             if s.schema == old {
                 Arc::make_mut(s).schema = new.to_owned();
+            }
+        }
+        for c in self.collations.values_mut() {
+            if c.schema == old {
+                Arc::make_mut(c).schema = new.to_owned();
             }
         }
         // Foreign keys name their referenced table by schema.
@@ -1113,8 +1317,16 @@ impl Catalog {
         }
     }
 
+    /// The relation a name in the stored expression being analyzed is pinned to.
+    pub fn pinned_relation(&self, name: &pgmem_ir::ObjectName) -> Option<Relation> {
+        self.relation_by_oid(pgmem_types::context::pinned_relation(&name.0)?)
+    }
+
     /// Looks up a relation by possibly qualified name through the search path.
     pub fn lookup_relation(&self, name: &pgmem_ir::ObjectName) -> SqlResult<Option<Relation>> {
+        if let Some(rel) = self.pinned_relation(name) {
+            return Ok(Some(rel));
+        }
         self.resolve(name, |schema, n| self.relation(schema, n))
     }
 
@@ -1359,6 +1571,10 @@ impl Catalog {
     /// Functions named `name` (schema-qualified, or the first schema on the search path that
     /// has any).
     pub fn find_functions(&self, name: &pgmem_ir::ObjectName) -> Vec<Arc<FunctionDef>> {
+        let pinned = pgmem_types::context::pinned_functions(&name.0);
+        if !pinned.is_empty() {
+            return pinned.iter().filter_map(|oid| self.functions.get(oid).cloned()).collect();
+        }
         let base = name.base();
         let in_schema =
             |s: &str| -> Vec<Arc<FunctionDef>> { self.functions.values().filter(|f| f.schema == s && f.name == base).cloned().collect() };
@@ -1387,10 +1603,19 @@ impl Catalog {
 
     pub fn drop_function(&mut self, oid: Oid) -> Option<Arc<FunctionDef>> {
         self.triggers.retain(|_, t| t.function != oid);
+        self.drop_event_triggers_of(oid);
         self.casts.retain(|_, c| c.function != Some(oid));
         self.grants.retain(|g| g.object != GrantObject::Function(oid));
         self.owners.remove(&oid);
-        self.functions.remove(&oid)
+        let dropped = self.functions.remove(&oid);
+        // So do the aggregates that call it.
+        let calls = |f: &FunctionDef| f.aggregate.as_ref().is_some_and(|a| a.functions().contains(&oid));
+        let aggregates: Vec<Oid> = self.functions.values().filter(|f| calls(f)).map(|f| f.oid).collect();
+        for aggregate in aggregates {
+            self.drop_comments(aggregate);
+            self.drop_function(aggregate);
+        }
+        dropped
     }
 
     pub fn triggers(&self) -> impl Iterator<Item = &Arc<TriggerDef>> {
@@ -1454,12 +1679,37 @@ impl Catalog {
         self.casts.remove(&oid)
     }
 
-    /// Types share `pg_type`'s namespace with the row types of tables and views.
-    fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+    /// The constructor functions of range type `range` and of its multirange type.
+    pub fn range_functions(&self, range: Oid) -> impl Iterator<Item = &Arc<FunctionDef>> {
+        let multirange = match self.type_by_oid(range).map(|t| &t.kind) {
+            Some(TypeDefKind::Range { multirange, .. }) => *multirange,
+            _ => 0,
+        };
+        self.functions.values().filter(move |f| {
+            f.language == INTERNAL_LANGUAGE
+                && matches!(&f.ret, FuncReturn::Scalar(Type::Range(o)) if *o == range)
+                    | matches!(&f.ret, FuncReturn::Scalar(Type::Multirange(o)) if *o == multirange)
+        })
+    }
+
+    /// The range or multirange type that function `function` is a constructor of.
+    pub fn range_constructor(&self, function: Oid) -> Option<Type> {
+        let f = self.functions.get(&function).filter(|f| f.language == INTERNAL_LANGUAGE)?;
+        match &f.ret {
+            FuncReturn::Scalar(t @ (Type::Range(_) | Type::Multirange(_))) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a type of that name exists, one that `create_type` would not move out of the way
+    /// (an array type). Types share `pg_type`'s namespace with the row types of tables and views.
+    pub fn type_exists(&self, schema: &str, name: &str) -> bool {
         let key = QualName::new(schema, name);
-        // An array type of that name is renamed out of the way (by `create_type`).
-        let taken = self.types.contains_key(&key) || self.tables.contains_key(&key) || self.views.contains_key(&key);
-        if taken {
+        self.types.contains_key(&key) || self.tables.contains_key(&key) || self.views.contains_key(&key)
+    }
+
+    fn ensure_type_name_free(&self, schema: &str, name: &str) -> SqlResult<()> {
+        if self.type_exists(schema, name) {
             return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists")));
         }
         Ok(())
@@ -1482,9 +1732,32 @@ impl Catalog {
         self.types.insert(QualName::new(&def.schema, &def.name), Arc::new(def));
     }
 
+    /// Drops a type. A range type and its multirange type go together, with their constructor
+    /// functions.
     pub fn drop_type(&mut self, name: &QualName) -> Option<Arc<TypeDef>> {
+        let key_of = |t: &Arc<TypeDef>| QualName::new(&t.schema, &t.name);
+        let partner = match &self.types.get(name)?.kind {
+            TypeDefKind::Range { multirange: other, .. } | TypeDefKind::Multirange { range: other, .. } => {
+                self.type_by_oid(*other).map(|t| (key_of(t), t.oid))
+            }
+            _ => None,
+        };
+        if let Some((key, other)) = partner {
+            let range = self.types.get(name).filter(|t| matches!(t.kind, TypeDefKind::Range { .. })).map_or(other, |t| t.oid);
+            let functions: Vec<Oid> = self.range_functions(range).map(|f| f.oid).collect();
+            for f in functions {
+                self.drop_function(f);
+            }
+            self.forget_type(&key);
+        }
+        self.forget_type(name)
+    }
+
+    fn forget_type(&mut self, name: &QualName) -> Option<Arc<TypeDef>> {
         let dropped = self.types.remove(name)?;
         self.array_names.remove(&dropped.oid);
+        self.grants.retain(|g| g.object != GrantObject::Type(dropped.oid));
+        self.owners.remove(&dropped.oid);
         self.casts.retain(|_, c| !type_mentions(&c.source, dropped.oid) && !type_mentions(&c.target, dropped.oid));
         Some(dropped)
     }
@@ -1516,7 +1789,11 @@ impl Catalog {
         if old.schema == def.schema && old.name != def.name {
             self.rename_array_type(def.oid, &def.schema, &def.name);
         }
-        self.tables.remove(old);
+        if let Some(before) = self.tables.remove(old) {
+            for c in before.constraints.iter().filter(|c| def.constraints.iter().all(|n| n.oid != c.oid)) {
+                self.constraint_parents.remove(&c.oid);
+            }
+        }
         self.tables.insert(def.qualified(), Arc::new(def));
     }
 
@@ -1529,8 +1806,12 @@ impl Catalog {
         for idx in &dropped.indexes {
             self.forget_index(idx.oid);
         }
+        for c in &dropped.constraints {
+            self.constraint_parents.remove(&c.oid);
+        }
         self.triggers.retain(|_, t| t.table != dropped.oid);
         self.drop_table_policies(dropped.oid);
+        self.drop_table_rules(dropped.oid);
         let gone: Vec<Oid> = self.statistics.values().filter(|s| s.table == dropped.oid).map(|s| s.oid).collect();
         for oid in gone {
             self.drop_statistics(oid);
@@ -1570,6 +1851,7 @@ impl Catalog {
         let dropped = self.views.remove(name)?;
         self.array_names.remove(&dropped.oid);
         self.triggers.retain(|_, t| t.table != dropped.oid);
+        self.drop_table_rules(dropped.oid);
         self.grants.retain(|g| g.object.relation_oid() != Some(dropped.oid));
         self.owners.remove(&dropped.oid);
         Some(dropped)
@@ -1596,7 +1878,18 @@ impl Catalog {
     /// joins the label, so long names are truncated further to fit it). `taken` holds names
     /// already claimed by the statement being analyzed.
     pub fn choose_relation_name(&self, schema: &str, name1: &str, columns: &[&str], label: &str, taken: &[String]) -> String {
-        choose_object_name(name1, columns, label, |n| self.relation(schema, n).is_none() && !taken.iter().any(|t| t == n))
+        choose_object_name(name1, columns, label, |n| {
+            self.relation(schema, n).is_none()
+                && !taken.iter().any(|t| t == n)
+                && (self.names_in_flight.is_empty() || !self.names_in_flight.contains(&QualName::new(schema, n)))
+        })
+    }
+
+    /// Makes [`Catalog::choose_relation_name`] on this copy avoid `names`: Postgres'
+    /// `ChooseRelationName` looks for a name with a dirty snapshot, which shows what other
+    /// transactions have not committed yet.
+    pub fn set_names_in_flight(&mut self, names: BTreeSet<QualName>) {
+        self.names_in_flight = Arc::new(names);
     }
 }
 
@@ -1674,6 +1967,23 @@ pub fn choose_object_name(name1: &str, columns: &[&str], label: &str, mut free: 
     name
 }
 
+/// `ChooseIndexColumnNames`: each repeat of a name gets the first free number (`a`, `a1`), the
+/// name clipped so that both fit an identifier.
+pub fn choose_index_column_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for original in names {
+        let mut name = original.clone();
+        let mut n = 0;
+        while out.contains(&name) {
+            n += 1;
+            let number = n.to_string();
+            name = format!("{}{number}", clip(&original, MAX_IDENTIFIER_LEN - number.len()));
+        }
+        out.push(name);
+    }
+    out
+}
+
 /// The longest prefix of `s` of at most `len` bytes that ends on a character boundary
 /// (`pg_mbcliplen`).
 pub(crate) fn clip(s: &str, len: usize) -> &str {
@@ -1727,6 +2037,17 @@ mod tests {
         assert_eq!(default_constraint_name("users", &["email"], "key"), "users_email_key");
         assert_eq!(default_constraint_name("t", &[], "pkey"), "t_pkey");
         assert_eq!(truncate_identifier("x".repeat(70)).len(), 63);
+    }
+
+    #[test]
+    fn repeated_index_columns_are_numbered_within_an_identifier() {
+        let names = |s: &str, n: usize| choose_index_column_names(std::iter::repeat_n(s.to_owned(), n));
+        assert_eq!(names("a", 3), ["a", "a1", "a2"]);
+        let long = names(&"c".repeat(63), 11);
+        assert_eq!(long[1], format!("{}1", "c".repeat(62)));
+        assert_eq!(long[10], format!("{}10", "c".repeat(61)));
+        // Never inside a character: 59 + 2 + 2 bytes leave room for 62.
+        assert_eq!(names(&format!("{}éé", "e".repeat(59)), 2)[1], format!("{}é1", "e".repeat(59)));
     }
 
     #[test]

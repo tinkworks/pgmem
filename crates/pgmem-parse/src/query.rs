@@ -12,6 +12,7 @@ use sqlparser::ast as sq;
 use sqlparser::ast::Spanned;
 
 pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
+    let _depth = crate::depth::Deeper::enter(1)?;
     if !q.pipe_operators.is_empty() || q.settings.is_some() || q.format_clause.is_some() || q.for_clause.is_some() {
         return Err(unsupported("this query syntax"));
     }
@@ -33,8 +34,8 @@ pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
             if !limit_by.is_empty() {
                 return Err(unsupported("LIMIT BY"));
             }
-            limit = l.map(lower_limit).transpose()?.flatten();
-            offset = o.map(|o| lower_expr(o.value)).transpose()?;
+            limit = l.map(|l| in_clause("LIMIT", || lower_limit(l))).transpose()?.flatten();
+            offset = o.map(|o| in_clause("OFFSET", || lower_expr(o.value))).transpose()?;
         }
         Some(sq::LimitClause::OffsetCommaLimit { .. }) => return Err(SqlError::syntax("LIMIT #,# syntax is not supported")),
     }
@@ -116,6 +117,7 @@ fn lower_with(w: sq::With) -> SqlResult<With> {
 }
 
 fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
+    let _depth = crate::depth::Deeper::enter(1)?;
     Ok(match body {
         sq::SetExpr::Select(s) => SetExpr::Select(Box::new(lower_select(*s)?)),
         sq::SetExpr::Query(q) => SetExpr::Query(Box::new(lower_query(*q)?)),
@@ -129,7 +131,7 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
                             crate::note_ref(pgmem_types::ErrorRef::ValuesItem(n, i), e.span().start);
                         }
                     }
-                    in_clause("VALUES", || lower_exprs(row.content))
+                    in_clause("VALUES", || crate::expr::values_items(lower_exprs(row.content)?))
                 })
                 .collect::<SqlResult<Vec<_>>>()?,
         ),
@@ -305,13 +307,16 @@ fn lower_select_item(item: sq::SelectItem) -> SqlResult<SelectItem> {
             expr => SelectItem::Expr { expr, alias: None },
         },
         sq::SelectItem::ExprWithAlias { expr, alias } => SelectItem::Expr { expr: lower_expr(expr)?, alias: Some(ident(&alias)) },
-        sq::SelectItem::Wildcard(_) => SelectItem::Wildcard,
+        sq::SelectItem::Wildcard(w) => {
+            crate::note_ref(pgmem_types::ErrorRef::Ungrouped("*".into()), w.wildcard_token.0.span.start);
+            SelectItem::Wildcard
+        }
         sq::SelectItem::QualifiedWildcard(sq::SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
             let name = object_name(&n)?;
             if crate::collecting()
                 && let Some(at) = crate::name_start(&n)
             {
-                crate::note_ref(pgmem_types::ErrorRef::Column(format!("{name}.*")), at);
+                crate::note_column(&[name.to_string(), "*".into()], at);
             }
             SelectItem::QualifiedWildcard(name)
         }
@@ -373,6 +378,17 @@ fn lower_alias(a: Option<sq::TableAlias>) -> Option<TableAlias> {
     Some(TableAlias { name: ident(&a.name), columns: a.columns.iter().map(|c| ident(&c.name)).collect(), column_types })
 }
 
+/// The arguments of a function in `FROM`; `t.*` is the whole row of `t`.
+fn lower_table_function_args(args: Vec<sq::FunctionArg>) -> SqlResult<Vec<Expr>> {
+    args.into_iter()
+        .map(|a| match a {
+            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => in_clause("functions in FROM", || lower_expr(e)),
+            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::QualifiedWildcard(n)) => crate::expr::whole_row(&n),
+            _ => Err(unsupported("this table function argument")),
+        })
+        .collect()
+}
+
 pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
     Ok(match f {
         sq::TableFactor::Table { name: written, alias, args, with_ordinality, inheritance, .. } => {
@@ -387,14 +403,7 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
                     let mut call = FunctionCall::new(name.base(), Vec::new());
                     call.name = name;
                     crate::note_function(&written, &call.name);
-                    for a in args.args {
-                        match a {
-                            sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => {
-                                call.args.push(in_clause("functions in FROM", || lower_expr(e))?)
-                            }
-                            _ => return Err(unsupported("this table function argument")),
-                        }
-                    }
+                    call.args = lower_table_function_args(args.args)?;
                     crate::expr::note_keyed_call(&written, &call);
                     TableRef::Function { call, alias: lower_alias(alias), lateral: false, with_ordinality }
                 }
@@ -409,14 +418,7 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
             let mut call = FunctionCall::new(name.base(), Vec::new());
             call.name = name;
             crate::note_function(&written, &call.name);
-            for a in args {
-                match a {
-                    sq::FunctionArg::Unnamed(sq::FunctionArgExpr::Expr(e)) => {
-                        call.args.push(in_clause("functions in FROM", || lower_expr(e))?)
-                    }
-                    _ => return Err(unsupported("this table function argument")),
-                }
-            }
+            call.args = lower_table_function_args(args)?;
             crate::expr::note_keyed_call(&written, &call);
             TableRef::Function { call, alias: lower_alias(alias), lateral, with_ordinality }
         }

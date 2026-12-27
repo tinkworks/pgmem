@@ -1,0 +1,94 @@
+# The defaults of function parameters, printed coerced to the parameter's type (#413).
+
+statement ok
+CREATE SCHEMA ad_other
+
+statement ok
+CREATE FUNCTION ad_other.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE DOMAIN ad_text AS text
+
+statement ok
+CREATE DOMAIN ad_nested AS ad_text
+
+statement ok
+CREATE DOMAIN ad_num AS numeric(6,2)
+
+statement ok
+CREATE DOMAIN ad_ints AS int[]
+
+statement ok
+CREATE TYPE ad_pair AS (a int, b text)
+
+statement ok
+CREATE TYPE ad_mood AS ENUM ('ok', 'bad')
+
+# A default of a domain parameter prints as the base type; an explicit cast to a domain stays.
+statement ok
+CREATE FUNCTION ad_domains(a text DEFAULT 'x', b ad_text DEFAULT 'y', c ad_num DEFAULT 1, d ad_nested DEFAULT 'z'::ad_text, e ad_ints DEFAULT '{1}') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE FUNCTION ad_casts(a varchar DEFAULT 'v', b bigint DEFAULT 1 + 2, c numeric DEFAULT 5, d bool DEFAULT true, e varchar DEFAULT 'x'::varchar(4), f numeric DEFAULT 1.5::numeric(10,1), g json DEFAULT '{}', h interval DEFAULT '1 day', i float8 DEFAULT 1, j timestamp DEFAULT now(), k text DEFAULT 5::int::text, l int DEFAULT CAST(1.5 AS int), m int DEFAULT - (-5)) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+# CASE takes lines of its own in pg_get_expr, and none in pg_get_function_arguments.
+statement ok
+CREATE FUNCTION ad_shapes(a int, b int DEFAULT ad_other.g(1), c text DEFAULT NULL, d date DEFAULT current_date, e int DEFAULT CASE WHEN 1 > 2 THEN 1 ELSE 2 END, f ad_mood DEFAULT 'ok', g ad_pair DEFAULT ROW(1, 'x'), h int[] DEFAULT ARRAY[1, 2], i text DEFAULT 'a' || 'b', j int DEFAULT -5, k regclass DEFAULT 'pg_class') RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE FUNCTION ad_modes(a int, OUT b int, c int DEFAULT 3, INOUT d text DEFAULT 'q', VARIADIC v int[] DEFAULT '{}') LANGUAGE sql AS 'SELECT 1, $3'
+
+statement ok
+CREATE FUNCTION ad_case_first(a int DEFAULT CASE WHEN true THEN 1 END) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE FUNCTION ad_none(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+query
+SELECT proname, pronargdefaults, proargdefaults IS NULL AS none, pg_get_function_arguments(oid) FROM pg_proc WHERE proname LIKE 'ad\_%' ORDER BY proname
+----
+proname:name | pronargdefaults:int2 | none:bool | pg_get_function_arguments:text
+ad_case_first | 1 | f | a integer DEFAULT CASE WHEN true THEN 1 ELSE NULL::integer END
+ad_casts | 13 | f | a character varying DEFAULT 'v'::character varying, b bigint DEFAULT (1 + 2), c numeric DEFAULT 5, d boolean DEFAULT true, e character varying DEFAULT 'x'::character varying(4), f numeric DEFAULT 1.5::numeric(10,1), g json DEFAULT '{}'::json, h interval DEFAULT '1 day'::interval, i double precision DEFAULT 1, j timestamp without time zone DEFAULT now(), k text DEFAULT (5)::text, l integer DEFAULT (1.5)::integer, m integer DEFAULT 5
+ad_domains | 5 | f | a text DEFAULT 'x'::text, b ad_text DEFAULT 'y'::text, c ad_num DEFAULT 1, d ad_nested DEFAULT ('z'::text)::ad_text, e ad_ints DEFAULT '{1}'::integer[]
+ad_modes | 3 | f | a integer, OUT b integer, c integer DEFAULT 3, INOUT d text DEFAULT 'q'::text, VARIADIC v integer[] DEFAULT '{}'::integer[]
+ad_none | 0 | t | a integer
+ad_shapes | 10 | f | a integer, b integer DEFAULT ad_other.g(1), c text DEFAULT NULL::text, d date DEFAULT CURRENT_DATE, e integer DEFAULT CASE WHEN (1 > 2) THEN 1 ELSE 2 END, f ad_mood DEFAULT 'ok'::ad_mood, g ad_pair DEFAULT ROW(1, 'x'::text), h integer[] DEFAULT ARRAY[1, 2], i text DEFAULT ('a'::text || 'b'::text), j integer DEFAULT '-5'::integer, k regclass DEFAULT 'pg_class'::regclass
+
+query
+SELECT proname, pg_get_expr(proargdefaults, 0) AS plain, pg_get_expr(proargdefaults, 0, true) AS pretty FROM pg_proc WHERE proname LIKE 'ad\_%' ORDER BY proname
+----
+proname:name | plain:text | pretty:text
+ad_case_first | \nCASE\n    WHEN true THEN 1\n    ELSE NULL::integer\nEND | \nCASE\n    WHEN true THEN 1\n    ELSE NULL::integer\nEND
+ad_casts | 'v'::character varying, (1 + 2), 5, true, 'x'::character varying(4), 1.5::numeric(10,1), '{}'::json, '1 day'::interval, 1, now(), (5)::text, (1.5)::integer, 5 | 'v'::character varying, (1 + 2), 5, true, 'x'::character varying(4), 1.5::numeric(10,1), '{}'::json, '1 day'::interval, 1, now(), 5::text, 1.5::integer, 5
+ad_domains | 'x'::text, 'y'::text, 1, ('z'::text)::ad_text, '{1}'::integer[] | 'x'::text, 'y'::text, 1, 'z'::text::ad_text, '{1}'::integer[]
+ad_modes | 3, 'q'::text, '{}'::integer[] | 3, 'q'::text, '{}'::integer[]
+ad_none | NULL | NULL
+ad_shapes | ad_other.g(1), NULL::text, CURRENT_DATE,\nCASE\n    WHEN (1 > 2) THEN 1\n    ELSE 2\nEND, 'ok'::ad_mood, ROW(1, 'x'::text), ARRAY[1, 2], ('a'::text || 'b'::text), '-5'::integer, 'pg_class'::regclass | ad_other.g(1), NULL::text, CURRENT_DATE,\nCASE\n    WHEN 1 > 2 THEN 1\n    ELSE 2\nEND, 'ok'::ad_mood, ROW(1, 'x'::text), ARRAY[1, 2], 'a'::text || 'b'::text, '-5'::integer, 'pg_class'::regclass
+
+query
+SELECT pg_get_functiondef('ad_domains'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.ad_domains(a text DEFAULT 'x'::text, b ad_text DEFAULT 'y'::text, c ad_num DEFAULT 1, d ad_nested DEFAULT ('z'::text)::ad_text, e ad_ints DEFAULT '{1}'::integer[])\n RETURNS integer\n LANGUAGE sql\nAS $function$SELECT 1$function$\n
+
+# A function prints with its schema unless the search path finds it.
+statement ok
+SET search_path = ad_other, public
+
+query
+SELECT pg_get_function_arguments(oid), pg_get_expr(proargdefaults, 0) FROM pg_proc WHERE proname = 'ad_shapes'
+----
+pg_get_function_arguments:text | pg_get_expr:text
+a integer, b integer DEFAULT g(1), c text DEFAULT NULL::text, d date DEFAULT CURRENT_DATE, e integer DEFAULT CASE WHEN (1 > 2) THEN 1 ELSE 2 END, f ad_mood DEFAULT 'ok'::ad_mood, g ad_pair DEFAULT ROW(1, 'x'::text), h integer[] DEFAULT ARRAY[1, 2], i text DEFAULT ('a'::text || 'b'::text), j integer DEFAULT '-5'::integer, k regclass DEFAULT 'pg_class'::regclass | g(1), NULL::text, CURRENT_DATE,\nCASE\n    WHEN (1 > 2) THEN 1\n    ELSE 2\nEND, 'ok'::ad_mood, ROW(1, 'x'::text), ARRAY[1, 2], ('a'::text || 'b'::text), '-5'::integer, 'pg_class'::regclass
+
+statement ok
+RESET search_path
+
+# Built-in functions.
+query
+SELECT oid::regprocedure, pg_get_expr(proargdefaults, 0) AS plain, pg_get_expr(proargdefaults, 0, true) AS pretty FROM pg_proc WHERE proname IN ('parse_ident', 'jsonb_path_exists_tz') ORDER BY oid
+----
+oid:regprocedure | plain:text | pretty:text
+jsonb_path_exists_tz(jsonb,jsonpath,jsonb,boolean) | '{}'::jsonb, false | '{}'::jsonb, false
+parse_ident(text,boolean) | true | true

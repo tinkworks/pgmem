@@ -49,7 +49,7 @@ use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::Type;
 
-const INDENT_STD: i32 = 8;
+pub(super) const INDENT_STD: i32 = 8;
 const INDENT_JOIN: i32 = 4;
 const INDENT_VAR: i32 = 4;
 const INDENT_LIMIT: i32 = 40;
@@ -61,15 +61,26 @@ pub(super) struct Printer<'a> {
     /// `PRETTYFLAG_PAREN` (`pg_get_viewdef(v, true)` and friends): parentheses only where
     /// precedence needs them.
     pretty: bool,
-    /// Neither `PRETTYFLAG_INDENT` nor `PRETTYFLAG_PAREN`: keywords are separated by single
-    /// spaces, never by line breaks (`deparse_expression`).
-    flat: bool,
     /// Resolves `reg*` constants, which Postgres stores as OIDs and prints by name.
     catalog: &'a Catalog,
     /// The search path the printed definition was written under, when it is not the
     /// session's (a view's creation path): `reg*` constants resolve under it and print
     /// under the session's.
     def_path: Option<&'a [String]>,
+    /// `PRETTYFLAG_INDENT`: line breaks and indentation.
+    lines: bool,
+    /// The SQL function whose body is printed.
+    function: Option<FunctionNames<'a>>,
+    /// Whether each query being printed, outermost first, has range-table entries.
+    relations: Vec<bool>,
+}
+
+/// What a function's parameters print as.
+#[derive(Clone)]
+pub(super) struct FunctionNames<'a> {
+    pub name: &'a str,
+    /// `proargnames`: empty when no argument has a name.
+    pub arguments: Vec<&'a str>,
 }
 
 thread_local! {
@@ -84,19 +95,63 @@ pub fn with_pretty<T>(on: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `castmethod` of the cast between two types: `f` calls a function, `b` leaves the value as it is.
+pub(super) fn cast_method(catalog: &Catalog, from: &Type, to: &Type) -> Option<char> {
+    match catalog.find_cast(from, to) {
+        Some(cast) => Some(cast.method),
+        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid()),
+    }
+}
+
+/// A node Postgres has for a part of a conversion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A function call: simple whatever its argument.
+    Function,
+    /// A relabeling or a conversion through text or by element: as simple as its argument.
+    Transparent,
+    /// `CoerceToDomain`: as simple as its argument, and no parentheses of its own when implicit.
+    Domain,
+}
+
+/// The nodes a [`Node::Coerce`] of `arg` stands for, outermost first: the domain's check, the
+/// conversion to the length and the one to the (base) type.
+fn steps(catalog: &Catalog, arg: &Node, ty: &Type, typmod: i32) -> Vec<Step> {
+    let from = arg.ty();
+    let (base, typmod) = match ty {
+        Type::Domain(oid) => pgmem_types::usertype::domain_base(*oid).unwrap_or((ty.base(), -1)),
+        _ => (ty.clone(), typmod),
+    };
+    let mut steps = Vec::with_capacity(3);
+    if ty.is_domain() {
+        steps.push(Step::Domain);
+    }
+    let method = if from.base() == base { Some('b') } else { cast_method(catalog, &from.base(), &base) };
+    // A value stored as the domain's base type isn't relabeled first.
+    let converts = if ty.is_domain() { method != Some('b') } else { from != base };
+    let is_array = matches!(base, Type::Array(_));
+    // An array's conversion by element applies the length too.
+    let with_length = converts && is_array && matches!(from.base(), Type::Array(_));
+    if typmod >= 0 && !with_length && (converts || typmod != arg.typmod()) {
+        steps.push(if is_array { Step::Transparent } else { Step::Function });
+    }
+    if converts {
+        steps.push(if method == Some('f') && !is_array { Step::Function } else { Step::Transparent });
+    }
+    steps
+}
+
 /// `isSimpleNode`: whether `n`, an argument of `parent`, prints unambiguously without
 /// parentheses in pretty mode. `first` tells whether it is the parent operator's left operand.
-fn is_simple(cat: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
+fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
     let low = |op: &str| op == "+" || op == "-";
     let high = |op: &str| op == "*" || op == "/" || op == "%";
-    // Function-like parents and lists separate their arguments; casts do not.
+    // Function-like parents and lists separate their arguments; casts and calls in SQL syntax do not.
     let separated = |parent: &Node| {
         matches!(
             parent,
-            Node::Func {
-                syntax: Syntax::Call | Syntax::Extract | Syntax::Position | Syntax::Substring | Syntax::Trim(_) | Syntax::Overlay,
-                ..
-            } | Node::And(_)
+            Node::Func { syntax: Syntax::Call, .. }
+                | Node::And(_)
                 | Node::Or(_)
                 | Node::Not(_)
                 | Node::Array { .. }
@@ -123,10 +178,11 @@ fn is_simple(cat: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
         | Node::Agg(_)
         | Node::Subscript { .. }
         | Node::Case { .. } => true,
-        // A cast implemented by a function is a `FuncExpr`, simple whether it is printed or
-        // hidden; the other coercions (binary, I/O, array) are as simple as their operand,
-        // which is judged with the coercion as the parent.
-        Node::Coerce { arg, ty, typmod, .. } => cast_is_call(cat, &arg.ty(), ty, *typmod) || is_simple(cat, arg, n, first),
+        // Only a conversion that calls a function is simple whatever it converts.
+        Node::Coerce { arg, ty, typmod, .. } => {
+            steps(catalog, arg, ty, *typmod).contains(&Step::Function) || is_simple(catalog, arg, n, first)
+        }
+        Node::Field { .. } => !matches!(parent, Node::Field { .. }),
         // A row comparison prints its own parentheses and is never an operand without them.
         Node::Op { op, left: Some(l), right, .. } if is_row_compare(op, l, right) => false,
         Node::Op { op, left: Some(_), .. } => match parent {
@@ -164,32 +220,6 @@ fn is_simple(cat: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
 /// prints as `(ROW(..) < ROW(..))` whatever the pretty flags.
 fn is_row_compare(op: &str, left: &Node, right: &Node) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=") && matches!(left, Node::Row(_)) && matches!(right, Node::Row(_))
-}
-
-/// Whether the type conversion from `from` to `to` is a call of a conversion function
-/// (`pg_cast.castmethod` `f`) rather than a binary (`RelabelType`) or I/O (`CoerceViaIO`) cast.
-fn conversion_is_call(cat: &Catalog, from: &Type, to: &Type) -> bool {
-    if from.base() == to.base() {
-        return true;
-    }
-    let method = match cat.find_cast(from, to) {
-        Some(c) => Some(c.method),
-        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid()),
-    };
-    method == Some('f')
-}
-
-/// Whether the cast to `to` (with `typmod`) is a `FuncExpr`: a conversion function, or the
-/// length-coercion function a type modifier adds on top of any conversion.
-fn cast_is_call(cat: &Catalog, from: &Type, to: &Type, typmod: i32) -> bool {
-    typmod >= 0 || conversion_is_call(cat, from, to)
-}
-
-/// A cast to a type with a modifier (`varchar(5)`) over a binary or I/O conversion is a length
-/// function applied to a coercion node hidden inside it: `get_coercion_expr` then wraps the
-/// operand twice, once for each of the two nodes.
-fn hides_conversion(cat: &Catalog, from: &Type, to: &Type, typmod: i32) -> bool {
-    typmod >= 0 && !conversion_is_call(cat, from, to)
 }
 
 /// Prints an expression on its own (top level: implicit coercions hidden).
@@ -232,21 +262,67 @@ pub(super) fn looks_like_function(n: &Node) -> bool {
 }
 
 impl<'a> Printer<'a> {
-    /// A printer with neither `PRETTYFLAG_INDENT` nor `PRETTYFLAG_PAREN`: `deparse_expression`.
-    pub fn flat(catalog: &'a Catalog) -> Printer<'a> {
-        Printer { flat: true, pretty: false, ..Printer::new(false, catalog, None) }
+    pub fn new(varprefix: bool, catalog: &'a Catalog, def_path: Option<&'a [String]>) -> Printer<'a> {
+        Printer {
+            buf: String::new(),
+            indent: 0,
+            varprefix,
+            pretty: PRETTY.with(std::cell::Cell::get),
+            catalog,
+            def_path,
+            lines: true,
+            function: None,
+            relations: Vec::new(),
+        }
     }
 
-    pub fn new(varprefix: bool, catalog: &'a Catalog, def_path: Option<&'a [String]>) -> Printer<'a> {
-        Printer { buf: String::new(), indent: 0, varprefix, pretty: PRETTY.with(std::cell::Cell::get), flat: false, catalog, def_path }
+    /// The same printer without line breaks and indentation.
+    pub fn on_one_line(self) -> Printer<'a> {
+        Printer { lines: false, ..self }
+    }
+
+    /// A printer for the SQL-standard body of `function`, on one line unless `lines`.
+    pub fn for_body(catalog: &'a Catalog, def_path: &'a [String], function: FunctionNames<'a>, lines: bool) -> Printer<'a> {
+        Printer { lines, pretty: false, function: Some(function), ..Printer::new(true, catalog, Some(def_path)) }
+    }
+
+    /// `get_parameter`: a function's parameter prints by name, qualified where a query's columns
+    /// could be meant.
+    fn param(&mut self, n: usize) {
+        let name = self.function.as_ref().and_then(|f| Some((f.name, *f.arguments.get(n.checked_sub(1)?)?)));
+        let Some((function, name)) = name else { return self.push(&format!("${n}")) };
+        if self.relations.contains(&true) {
+            self.push(&format!("{}.", quote_ident(function)));
+        }
+        self.push(&quote_ident(name));
+    }
+
+    /// Starts a query's first clause: one level in, after a space.
+    pub(super) fn start_clause(&mut self) {
+        if self.lines {
+            self.indent += INDENT_STD;
+            self.push(" ");
+        }
+    }
+
+    /// Runs `f` with column references unqualified.
+    pub(super) fn unqualified(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = std::mem::replace(&mut self.varprefix, false);
+        f(self);
+        self.varprefix = saved;
+    }
+
+    pub(super) fn nested_query(&mut self, q: &Query) {
+        let indent = self.indent;
+        self.query_def(q, None, false, indent);
     }
 
     /// `get_const_expr` for the constant `value` of type `ty`: a `reg*` constant prints the
     /// name its OID has under the session's search path (`regclassout`).
     fn const_text(&self, ty: &Type, typmod: i32, value: Option<&str>, showtype: i32) -> String {
-        if let (Type::Reg(kind), Some(v)) = (ty, value) {
+        if let (true, Some(v)) = (super::pg::is_reg(ty), value) {
             let user = pgmem_types::context::search_path().user;
-            if let Some(name) = crate::reg::const_display(*kind, v, self.catalog, &user, self.def_path) {
+            if let Some(name) = crate::reg::const_display(ty, v, self.catalog, &user, self.def_path) {
                 return const_text(ty, typmod, Some(&name), showtype);
             }
         }
@@ -265,6 +341,26 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The argument of the conversion `n`, with the parentheses each of its nodes adds in pretty
+    /// mode. `hidden`: the conversion itself isn't printed.
+    fn converted(&mut self, arg: &Node, ty: &Type, typmod: i32, n: &Node, hidden: bool) {
+        let mut parens = 0;
+        if self.pretty && !is_simple(self.catalog, arg, n, true) {
+            for step in steps(self.catalog, arg, ty, typmod).into_iter().rev() {
+                if !(hidden && step == Step::Domain) {
+                    parens += 1;
+                }
+                // What is around a function call needs no more of them.
+                if step == Step::Function {
+                    break;
+                }
+            }
+        }
+        self.push(&"(".repeat(parens));
+        self.expr(arg, false);
+        self.push(&")".repeat(parens));
+    }
+
     /// The opening / closing parenthesis non-pretty mode prints around operators.
     fn open(&mut self) {
         if !self.pretty {
@@ -278,7 +374,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn push(&mut self, s: &str) {
+    pub(super) fn push(&mut self, s: &str) {
         self.buf.push_str(s);
     }
 
@@ -288,14 +384,9 @@ impl<'a> Printer<'a> {
     }
 
     /// `appendContextKeyword`.
-    fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
-        if self.flat {
-            // `CASE` opens the expression; its `WHEN` / `ELSE` / `END` follow a space.
-            if s != "CASE" {
-                self.buf.push(' ');
-            }
-            self.buf.push_str(s);
-            return;
+    pub(super) fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        if !self.lines {
+            return self.push(s);
         }
         self.indent += before;
         self.trim_trailing_spaces();
@@ -326,8 +417,32 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `get_rule_list_toplevel`.
+    pub(super) fn list_toplevel(&mut self, items: &[Node], showimplicit: bool) {
+        for (i, n) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.expr_toplevel(n, showimplicit);
+        }
+    }
+
+    /// `get_rule_expr_toplevel`: where `t.*` would be read as the item's columns, a whole row
+    /// prints with its type.
+    fn expr_toplevel(&mut self, n: &Node, showimplicit: bool) {
+        self.expr(n, showimplicit);
+        if let Node::Var { name, ty, .. } = n
+            && name == super::WHOLE_ROW
+        {
+            self.push(&format!("::{}", format_type(ty, -1)));
+        }
+    }
+
     /// `get_rule_expr`.
     pub fn expr(&mut self, n: &Node, showimplicit: bool) {
+        if super::out_of_stack() {
+            return;
+        }
         match n {
             Node::Const { ty, typmod, value } => {
                 let s = self.const_text(ty, *typmod, value.as_deref(), 0);
@@ -335,6 +450,7 @@ impl<'a> Printer<'a> {
             }
             // A domain constraint's placeholder (`CoerceToDomainValue`).
             Node::Var { refname, .. } if refname == super::DOMAIN_VALUE_REF => self.push("VALUE"),
+            Node::Var { refname, name, .. } if name == super::WHOLE_ROW => self.push(&format!("{}.*", quote_ident(refname))),
             Node::Var { refname, name, .. } => {
                 if self.varprefix && !refname.is_empty() {
                     self.push(&quote_ident(refname));
@@ -342,12 +458,12 @@ impl<'a> Printer<'a> {
                 }
                 self.push(&quote_ident(name));
             }
-            Node::Param { n, .. } => self.push(&format!("${n}")),
+            Node::Param { n, .. } => self.param(*n),
             Node::Op { op, left: Some(l), right, .. } if is_row_compare(op, l, right) => {
                 self.push("(");
-                self.paren(l, true, n, true);
+                self.expr(l, true);
                 self.push(&format!(" {op} "));
-                self.paren(right, true, n, false);
+                self.expr(right, true);
                 self.push(")");
             }
             Node::Op { op, left, right, .. } => {
@@ -361,11 +477,19 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
-            Node::Func { name, args, syntax, variadic, .. } => self.func(n, name, args, *syntax, *variadic),
+            Node::Func { args, syntax: Syntax::AtTimeZone, .. } if args.len() == 2 => {
+                self.push("(");
+                self.paren(&args[1], false, n, true);
+                self.push(" AT TIME ZONE ");
+                self.paren(&args[0], false, n, false);
+                self.push(")");
+            }
+            Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
-                if *implicit && !showimplicit {
-                    // "Don't show the implicit cast": its operand, wrapped as for any cast.
-                    self.paren(arg, false, n, true);
+                // A row and its type are one node in Postgres, which names the type of an explicit cast only.
+                let row = matches!((arg.as_ref(), ty), (Node::Row(_), Type::Composite(_)));
+                if *implicit && (!showimplicit || row) {
+                    self.converted(arg, ty, *typmod, n, true);
                 } else {
                     self.coercion(arg, ty, *typmod, n);
                 }
@@ -457,7 +581,7 @@ impl<'a> Printer<'a> {
         match n {
             Node::Row(items) => {
                 self.push("ROW(");
-                self.list(items, true);
+                self.list_toplevel(items, true);
                 self.push(")");
             }
             Node::SubLink { kind, test, op, query, .. } => self.sublink(n, *kind, test.as_deref(), op, query),
@@ -492,8 +616,15 @@ impl<'a> Printer<'a> {
             Node::Collate { arg, collation } => {
                 self.open();
                 self.paren(arg, true, n, true);
-                self.push(&format!(" COLLATE {}", quote_ident(collation)));
+                self.push(&format!(" COLLATE {}", crate::collation::display_name(self.catalog, collation)));
                 self.close();
+            }
+            Node::Field { arg, name, .. } => {
+                let parens = !matches!(arg.as_ref(), Node::Subscript { .. } | Node::Field { .. });
+                self.push(if parens { "(" } else { "" });
+                self.expr(arg, true);
+                self.push(if parens { ")." } else { "." });
+                self.push(&quote_ident(name));
             }
             Node::Raw { text, .. } => self.push(text),
             _ => {}
@@ -507,23 +638,36 @@ impl<'a> Printer<'a> {
                 let s = self.const_text(cty, -1, value.as_deref(), -1);
                 self.push(&s);
             }
+            // A row and its type are one node in Postgres.
+            Node::Row(_) if matches!(ty, Type::Composite(_)) => self.expr(arg, false),
             _ => {
                 self.open();
-                if hides_conversion(self.catalog, &arg.ty(), ty, typmod) {
-                    let wrap = self.pretty && !is_simple(self.catalog, arg, node, true);
-                    self.push(if wrap { "((" } else { "" });
-                    self.expr(arg, false);
-                    self.push(if wrap { "))" } else { "" });
-                } else {
-                    self.paren(arg, false, node, true);
-                }
+                self.converted(arg, ty, typmod, node, false);
                 self.close();
             }
         }
         self.push(&format!("::{}", format_type(ty, typmod)));
     }
 
-    fn func(&mut self, node: &Node, name: &str, args: &[Node], syntax: Syntax, variadic: bool) {
+    fn call_name(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node]) {
+        let types: Vec<Type> = args.iter().map(Node::ty).collect();
+        self.push(&crate::reg::call_name(self.catalog, user, name, &types));
+    }
+
+    /// The arguments of a call, `VARIADIC` before the last if it is an array of such arguments.
+    fn arguments(&mut self, args: &[Node], variadic: bool) {
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            if variadic && i + 1 == args.len() {
+                self.push("VARIADIC ");
+            }
+            self.expr(a, true);
+        }
+    }
+
+    fn func(&mut self, name: &str, user: Option<&pgmem_catalog::FunctionDef>, args: &[Node], syntax: Syntax, variadic: bool) {
         match (syntax, args) {
             (Syntax::Extract, [Node::Const { value: Some(field), .. }, src]) => {
                 self.push(&format!("EXTRACT({} FROM ", quote_ident(field)));
@@ -558,6 +702,11 @@ impl<'a> Printer<'a> {
                 self.expr(s, false);
                 self.push(")");
             }
+            (Syntax::CollationFor, [x]) => {
+                self.push("COLLATION FOR (");
+                self.expr(x, false);
+                self.push(")");
+            }
             (Syntax::Overlay, [s, placing, from, rest @ ..]) => {
                 self.push("OVERLAY(");
                 self.expr(s, false);
@@ -571,24 +720,13 @@ impl<'a> Printer<'a> {
                 }
                 self.push(")");
             }
-            (Syntax::AtTimeZone, [zone, ts]) => {
-                self.push("(");
-                self.paren(ts, false, node, true);
-                self.push(" AT TIME ZONE ");
-                self.paren(zone, false, node, false);
-                self.push(")");
-            }
             _ => {
-                self.push(&format!("{}(", quote_ident(name)));
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    if variadic && i + 1 == args.len() {
-                        self.push("VARIADIC ");
-                    }
-                    self.expr(a, true);
+                if name == crate::funcs::array::EXPAND_ARRAY {
+                    self.push("information_schema.");
                 }
+                self.call_name(name, user, args);
+                self.push("(");
+                self.arguments(args, variadic);
                 self.push(")");
             }
         }
@@ -600,21 +738,32 @@ impl<'a> Printer<'a> {
             self.push(" ");
             self.expr(a, true);
         }
+        let space = if self.lines { "" } else { " " };
         for (w, t) in whens {
+            self.push(space);
             self.keyword("WHEN ", 0, 0, 0);
             self.expr(w, false);
             self.push(" THEN ");
             self.expr(t, true);
         }
+        self.push(space);
         self.keyword("ELSE ", 0, 0, 0);
         self.expr(default, true);
+        self.push(space);
         self.keyword("END", -INDENT_VAR, 0, 0);
     }
 
     fn sublink(&mut self, node: &Node, kind: SubLinkKind, test: Option<&Node>, op: &str, query: &Query) {
         self.push(if kind == SubLinkKind::Array { "ARRAY(" } else { "(" });
-        if let Some(t) = test {
-            self.paren(t, true, node, true);
+        match test {
+            // `(a, b) IN (...)`: not a ROW constructor.
+            Some(Node::Row(items)) => {
+                self.push("(");
+                self.list(items, true);
+                self.push(")");
+            }
+            Some(t) => self.paren(t, true, node, true),
+            None => {}
         }
         let need_paren = match kind {
             SubLinkKind::Exists => {
@@ -644,7 +793,11 @@ impl<'a> Printer<'a> {
     }
 
     fn agg(&mut self, a: &AggCall) {
-        self.push(&format!("{}({}", quote_ident(&a.name), if a.distinct { "DISTINCT " } else { "" }));
+        match &a.user {
+            Some(user) => self.call_name(&a.name, Some(user), &a.args),
+            None => self.push(&quote_ident(&a.name)),
+        }
+        self.push(if a.distinct { "(DISTINCT " } else { "(" });
         if !a.within_group.is_empty() {
             self.list(&a.args, true);
             self.push(") WITHIN GROUP (ORDER BY ");
@@ -653,7 +806,7 @@ impl<'a> Printer<'a> {
             if a.star {
                 self.push("*");
             } else {
-                self.list(&a.args, true);
+                self.arguments(&a.args, a.variadic);
             }
             if !a.order_by.is_empty() {
                 self.push(" ORDER BY ");
@@ -687,7 +840,7 @@ impl<'a> Printer<'a> {
             _ => {
                 let wrap = self.pretty
                     || matches!(n, Node::Func { .. } | Node::Agg(_))
-                    || matches!(n, Node::Coerce { arg, ty, typmod, .. } if cast_is_call(self.catalog, &arg.ty(), ty, *typmod));
+                    || matches!(n, Node::Coerce { arg, ty, typmod, .. } if steps(self.catalog, arg, ty, *typmod).first() == Some(&Step::Function));
                 if wrap {
                     self.push("(");
                 }
@@ -793,30 +946,22 @@ impl<'a> Printer<'a> {
 
     /// `get_query_def`: prints `q` with its own indentation and qualification settings.
     pub fn query_def(&mut self, q: &Query, result_desc: Option<&[String]>, colnames_visible: bool, start_indent: i32) {
+        if super::out_of_stack() {
+            return;
+        }
         let saved = (self.indent, self.varprefix);
         self.indent = start_indent;
         self.varprefix = q.varprefix;
+        self.relations.push(q.has_relations());
         self.with_clause(q);
         match &q.body {
             Body::Select(s) => self.basic_select(s, result_desc, colnames_visible),
             Body::SetOp(tree) => self.setop(tree, result_desc, colnames_visible),
             Body::Values(rows) => {
-                self.indent += INDENT_STD;
-                self.push(" VALUES ");
-                for (i, r) in rows.iter().enumerate() {
-                    if i > 0 {
-                        self.push(", ");
-                    }
-                    self.push("(");
-                    for (j, n) in r.iter().enumerate() {
-                        if j > 0 {
-                            self.push(",");
-                        }
-                        self.expr(n, false);
-                    }
-                    self.push(")");
-                }
+                self.start_clause();
+                self.values(rows);
             }
+            Body::Dml(d) => self.dml(d, colnames_visible),
         }
         if !q.order_by.is_empty() {
             self.keyword(" ORDER BY ", -INDENT_STD, INDENT_STD, 1);
@@ -827,18 +972,56 @@ impl<'a> Printer<'a> {
             self.expr(o, false);
         }
         if let Some(l) = &q.limit {
-            self.keyword(" LIMIT ", -INDENT_STD, INDENT_STD, 0);
+            self.keyword(if q.with_ties { " FETCH FIRST (" } else { " LIMIT " }, -INDENT_STD, INDENT_STD, 0);
             self.expr(l, false);
+            self.push(if q.with_ties { ") ROWS WITH TIES" } else { "" });
         }
+        for l in &q.locks {
+            let clause = match l.strength {
+                ir::LockStrength::Update => " FOR UPDATE",
+                ir::LockStrength::NoKeyUpdate => " FOR NO KEY UPDATE",
+                ir::LockStrength::Share => " FOR SHARE",
+                ir::LockStrength::KeyShare => " FOR KEY SHARE",
+            };
+            self.keyword(clause, -INDENT_STD, INDENT_STD, 0);
+            self.push(&format!(" OF {}", quote_ident(&l.refname)));
+            if l.nowait {
+                self.push(" NOWAIT");
+            } else if l.skip_locked {
+                self.push(" SKIP LOCKED");
+            }
+        }
+        self.relations.pop();
         (self.indent, self.varprefix) = saved;
+    }
+
+    pub(super) fn shift(&mut self, by: i32) {
+        self.indent += by;
+    }
+
+    /// `get_values_def`.
+    pub(super) fn values(&mut self, rows: &[Vec<Node>]) {
+        self.push("VALUES ");
+        for (i, r) in rows.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.push("(");
+            for (j, n) in r.iter().enumerate() {
+                if j > 0 {
+                    self.push(",");
+                }
+                self.expr_toplevel(n, false);
+            }
+            self.push(")");
+        }
     }
 
     fn with_clause(&mut self, q: &Query) {
         if q.ctes.is_empty() {
             return;
         }
-        self.indent += INDENT_STD;
-        self.push(" ");
+        self.start_clause();
         for (i, cte) in q.ctes.iter().enumerate() {
             self.push(if i > 0 {
                 ", "
@@ -865,13 +1048,16 @@ impl<'a> Printer<'a> {
             self.keyword("", 0, 0, 0);
             self.push(")");
         }
+        if !self.lines {
+            return self.push(" ");
+        }
         self.indent -= INDENT_STD;
         self.keyword("", 0, 0, 0);
     }
 
     fn basic_select(&mut self, s: &Select, result_desc: Option<&[String]>, colnames_visible: bool) {
-        self.indent += INDENT_STD;
-        self.push(" SELECT");
+        self.start_clause();
+        self.push("SELECT");
         match &s.distinct {
             DistinctKind::None => {}
             DistinctKind::All => self.push(" DISTINCT"),
@@ -887,7 +1073,7 @@ impl<'a> Printer<'a> {
             }
         }
         self.target_list(&s.targets, result_desc, colnames_visible);
-        self.print_from_clause(&s.from);
+        self.print_from_clause(" FROM ", &s.from);
         if let Some(w) = &s.selection {
             self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
             self.expr(w, false);
@@ -917,13 +1103,17 @@ impl<'a> Printer<'a> {
     }
 
     /// `get_target_list`, including its line-wrapping rules (wrap column 0: one column per line).
-    fn target_list(&mut self, targets: &[Target], result_desc: Option<&[String]>, colnames_visible: bool) {
+    pub(super) fn target_list(&mut self, targets: &[Target], result_desc: Option<&[String]>, colnames_visible: bool) {
         let mut sep = " ";
         for (i, t) in targets.iter().enumerate() {
             self.push(sep);
             sep = ", ";
             let item = self.capture(|p| {
                 let attname = match &t.expr {
+                    Node::Var { name, .. } if name == super::WHOLE_ROW => {
+                        p.expr_toplevel(&t.expr, false);
+                        None
+                    }
                     Node::Var { name, .. } => {
                         p.expr(&t.expr, false);
                         Some(name.as_str())
@@ -938,7 +1128,8 @@ impl<'a> Printer<'a> {
                     p.push(&format!(" AS {}", quote_ident(colname)));
                 }
             });
-            if item.starts_with('\n') {
+            if !self.lines {
+            } else if item.starts_with('\n') {
                 self.trim_trailing_spaces();
             } else if i > 0 {
                 self.keyword("", -INDENT_STD, INDENT_STD, INDENT_VAR);
@@ -947,10 +1138,11 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn print_from_clause(&mut self, from: &[FromItem]) {
+    /// `get_from_clause`, starting with ` FROM ` or ` USING `.
+    pub(super) fn print_from_clause(&mut self, prefix: &str, from: &[FromItem]) {
         for (i, item) in from.iter().enumerate() {
             if i == 0 {
-                self.keyword(" FROM ", -INDENT_STD, INDENT_STD, 2);
+                self.keyword(prefix, -INDENT_STD, INDENT_STD, 2);
                 self.print_from_item(item);
                 continue;
             }
@@ -1062,6 +1254,9 @@ impl<'a> Printer<'a> {
 
     /// `get_setop_query`.
     fn setop(&mut self, tree: &SetTree, result_desc: Option<&[String]>, colnames_visible: bool) {
+        if super::out_of_stack() {
+            return;
+        }
         match tree {
             SetTree::Leaf(q) => {
                 let paren = q.needs_parens_as_leaf();
@@ -1086,6 +1281,8 @@ impl<'a> Printer<'a> {
                 self.setop(left, result_desc, colnames_visible);
                 if need_paren {
                     self.keyword(") ", -sub, 0, 0);
+                } else if !self.lines {
+                    self.push(" ");
                 } else {
                     self.keyword("", -sub, 0, 0);
                 }

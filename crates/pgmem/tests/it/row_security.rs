@@ -580,3 +580,114 @@ fn refresh_materialized_view_applies_the_owners_policies() {
     c.batch_execute("DROP MATERIALIZED VIEW mmv; DROP TABLE mt").expect("drop");
     drop_roles(&mut c, &roles);
 }
+
+#[test]
+fn policies_depend_on_the_functions_and_columns_they_use() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA rlsdep;
+         CREATE FUNCTION allowed(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0';
+         CREATE FUNCTION allowed(text) RETURNS bool LANGUAGE sql AS 'SELECT true';
+         CREATE FUNCTION rlsdep.lim() RETURNS int LANGUAGE sql AS 'SELECT 9';
+         CREATE TABLE lk (uid int, who text);
+         CREATE TABLE dt (id int, n int);
+         CREATE POLICY p1 ON dt USING (allowed(id));
+         CREATE POLICY p2 ON dt USING (id IN (SELECT uid FROM lk WHERE allowed(lk.uid) AND n < rlsdep.lim()))",
+    )
+    .expect("setup");
+    // The overload no policy calls is free to go.
+    c.batch_execute("DROP FUNCTION allowed(text)").expect("unused overload");
+    let e = expect_code(c.batch_execute("DROP FUNCTION allowed(int)"), "2BP01");
+    assert_eq!(message(&e), "cannot drop function allowed(integer) because other objects depend on it");
+    assert_eq!(
+        detail(&e).as_deref(),
+        Some("policy p1 on table dt depends on function allowed(integer)\npolicy p2 on table dt depends on function allowed(integer)")
+    );
+    assert_eq!(hint(&e).as_deref(), Some("Use DROP ... CASCADE to drop the dependent objects too."));
+    let e = expect_code(c.batch_execute("DROP SCHEMA rlsdep"), "2BP01");
+    assert_eq!(
+        detail(&e).as_deref(),
+        Some("function rlsdep.lim() depends on schema rlsdep\npolicy p2 on table dt depends on function rlsdep.lim()")
+    );
+    // A column another table's policy reads.
+    let e = expect_code(c.batch_execute("ALTER TABLE lk DROP COLUMN uid"), "2BP01");
+    assert_eq!(detail(&e).as_deref(), Some("policy p2 on table dt depends on column uid of table lk"));
+    c.batch_execute("ALTER TABLE lk DROP COLUMN who").expect("a column no policy reads");
+    let e = expect_code(c.batch_execute("ALTER TABLE lk ALTER COLUMN uid TYPE bigint"), "0A000");
+    assert_eq!(message(&e), "cannot alter type of a column used in a policy definition");
+    assert_eq!(detail(&e).as_deref(), Some("policy p2 on table dt depends on column \"uid\""));
+
+    let mut raw = crate::support::RawConn::connect(&db, &mut c);
+    let r = raw.query("BEGIN; DROP SCHEMA rlsdep CASCADE");
+    assert_eq!(
+        r.notices,
+        ["drop cascades to 2 other objects\ndrop cascades to function rlsdep.lim()\ndrop cascades to policy p2 on table dt"]
+    );
+    raw.query("ROLLBACK");
+    let r = raw.query("BEGIN; ALTER TABLE lk DROP COLUMN uid CASCADE");
+    assert_eq!(r.notices, ["drop cascades to policy p2 on table dt"]);
+    raw.query("ROLLBACK");
+    let r = raw.query("DROP FUNCTION allowed(int) CASCADE");
+    assert_eq!(
+        r.notices,
+        ["drop cascades to 2 other objects\ndrop cascades to policy p1 on table dt\ndrop cascades to policy p2 on table dt"]
+    );
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM pg_policies"), [["0"]]);
+}
+
+#[test]
+fn policy_tables_need_the_querying_roles_privileges() {
+    let (_db, mut c) = setup();
+    let roles = ["rls_prv_a"];
+    create_roles(&mut c, &roles);
+    c.batch_execute(
+        "CREATE TABLE sec (uid int, x int);
+         INSERT INTO sec VALUES (1, 1);
+         CREATE TABLE pt (id int);
+         INSERT INTO pt VALUES (1), (2);
+         GRANT ALL ON pt TO rls_prv_a;
+         ALTER TABLE pt ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON pt USING (id IN (SELECT uid FROM sec));
+         SET ROLE rls_prv_a",
+    )
+    .expect("setup");
+    // Through the extended protocol too.
+    let e = c.query("SELECT id FROM pt WHERE id = $1", &[&1i32]).expect_err("no privilege on sec");
+    assert_eq!(message(&e), "permission denied for table sec");
+    c.batch_execute("RESET ROLE; GRANT SELECT (uid) ON sec TO rls_prv_a; SET ROLE rls_prv_a").expect("grant");
+    assert_eq!(c.query("SELECT id FROM pt WHERE id < $1", &[&9i32]).expect("column privilege").len(), 1);
+    c.batch_execute("RESET ROLE; DROP TABLE pt, sec").expect("drop");
+    drop_roles(&mut c, &roles);
+}
+
+#[test]
+fn upsert_and_merge_bind_parameters_under_policies() {
+    let (_db, mut c) = setup();
+    let roles = ["rls_ups_a"];
+    create_roles(&mut c, &roles);
+    c.batch_execute(
+        "CREATE TABLE ut (id int PRIMARY KEY, who name, v int);
+         INSERT INTO ut VALUES (1, 'rls_ups_a', 1), (2, 'other', 2);
+         GRANT ALL ON ut TO rls_ups_a;
+         ALTER TABLE ut ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY seen ON ut FOR SELECT USING (true);
+         CREATE POLICY own ON ut USING (who = current_user);
+         SET ROLE rls_ups_a",
+    )
+    .expect("setup");
+    let upsert = "INSERT INTO ut VALUES ($1, current_user, $2) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING v";
+    assert_eq!(c.query_one(upsert, &[&1i32, &10i32]).expect("own row").get::<_, i32>(0), 10);
+    assert_eq!(c.query_one(upsert, &[&3i32, &30i32]).expect("new row").get::<_, i32>(0), 30);
+    let e = c.query(upsert, &[&2i32, &20i32]).expect_err("another's row");
+    assert_eq!(message(&e), "new row violates row-level security policy (USING expression) for table \"ut\"");
+    let merge = "MERGE INTO ut USING (SELECT $1::int AS id, $2::int AS v) s ON ut.id = s.id \
+                 WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, current_user, s.v)";
+    assert_eq!(c.execute(merge, &[&1i32, &11i32]).expect("own row"), 1);
+    assert_eq!(c.execute(merge, &[&4i32, &40i32]).expect("new row"), 1);
+    let e = c.execute(merge, &[&2i32, &20i32]).expect_err("another's row");
+    assert_eq!(message(&e), "target row violates row-level security policy (USING expression) for table \"ut\"");
+    c.batch_execute("RESET ROLE").expect("reset");
+    assert_eq!(rows(&mut c, "SELECT id, v FROM ut ORDER BY id"), [["1", "11"], ["2", "2"], ["3", "30"], ["4", "40"]]);
+    c.batch_execute("DROP TABLE ut").expect("drop");
+    drop_roles(&mut c, &roles);
+}

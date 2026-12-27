@@ -1,0 +1,213 @@
+pg_catalog	pg_type	1247	71	210	
+pg_catalog	pg_attribute	1249	75	270	
+pg_catalog	pg_proc	1255	81	272	
+pg_catalog	pg_class	1259	83	273	
+pg_catalog	pg_database	1262	1248	10052	
+pg_catalog	pg_authid	1260	2842	10057	
+pg_catalog	pg_auth_members	1261	2843	10058	oid:oid,roleid:oid,member:oid,grantor:oid,admin_option:boolean,inherit_option:boolean,set_option:boolean
+pg_catalog	pg_shseclabel	3592	4066	10093	objoid:oid,classoid:oid,provider:text,label:text
+pg_catalog	pg_subscription	6100	6101	10112	oid:oid,subdbid:oid,subskiplsn:pg_lsn,subname:name,subowner:oid,subenabled:boolean,subbinary:boolean,substream:"char",subtwophasestate:"char",subdisableonerr:boolean,subpasswordrequired:boolean,subrunasowner:boolean,subfailover:boolean,subconninfo:text,subslotname:name,subsynccommit:text,subpublications:text[],suborigin:text
+pg_catalog	pg_attrdef	2604	10001	10000	
+pg_catalog	pg_constraint	2606	10003	10002	
+pg_catalog	pg_inherits	2611	10005	10004	
+pg_catalog	pg_index	2610	10007	10006	
+pg_catalog	pg_operator	2617	10009	10008	oid:oid,oprname:name,oprnamespace:oid,oprowner:oid,oprkind:"char",oprcanmerge:boolean,oprcanhash:boolean,oprleft:oid,oprright:oid,oprresult:oid,oprcom:oid,oprnegate:oid,oprcode:regproc,oprrest:regproc,oprjoin:regproc
+pg_catalog	pg_opfamily	2753	10011	10010	oid:oid,opfmethod:oid,opfname:name,opfnamespace:oid,opfowner:oid
+pg_catalog	pg_opclass	2616	10013	10012	oid:oid,opcmethod:oid,opcname:name,opcnamespace:oid,opcowner:oid,opcfamily:oid,opcintype:oid,opcdefault:boolean,opckeytype:oid
+pg_catalog	pg_am	2601	10015	10014	
+pg_catalog	pg_amop	2602	10017	10016	oid:oid,amopfamily:oid,amoplefttype:oid,amoprighttype:oid,amopstrategy:smallint,amoppurpose:"char",amopopr:oid,amopmethod:oid,amopsortfamily:oid
+pg_catalog	pg_amproc	2603	10019	10018	oid:oid,amprocfamily:oid,amproclefttype:oid,amprocrighttype:oid,amprocnum:smallint,amproc:regproc
+pg_catalog	pg_language	2612	10021	10020	
+pg_catalog	pg_largeobject_metadata	2995	10023	10022	oid:oid,lomowner:oid,lomacl:aclitem[]
+pg_catalog	pg_largeobject	2613	10025	10024	loid:oid,pageno:integer,data:bytea
+pg_catalog	pg_aggregate	2600	10027	10026	aggfnoid:regproc,aggkind:"char",aggnumdirectargs:smallint,aggtransfn:regproc,aggfinalfn:regproc,aggcombinefn:regproc,aggserialfn:regproc,aggdeserialfn:regproc,aggmtransfn:regproc,aggminvtransfn:regproc,aggmfinalfn:regproc,aggfinalextra:boolean,aggmfinalextra:boolean,aggfinalmodify:"char",aggmfinalmodify:"char",aggsortop:oid,aggtranstype:oid,aggtransspace:integer,aggmtranstype:oid,aggmtransspace:integer,agginitval:text,aggminitval:text
+pg_catalog	pg_statistic	2619	10029	10028	starelid:oid,staattnum:smallint,stainherit:boolean,stanullfrac:real,stawidth:integer,stadistinct:real,stakind1:smallint,stakind2:smallint,stakind3:smallint,stakind4:smallint,stakind5:smallint,staop1:oid,staop2:oid,staop3:oid,staop4:oid,staop5:oid,stacoll1:oid,stacoll2:oid,stacoll3:oid,stacoll4:oid,stacoll5:oid,stanumbers1:real[],stanumbers2:real[],stanumbers3:real[],stanumbers4:real[],stanumbers5:real[],stavalues1:anyarray,stavalues2:anyarray,stavalues3:anyarray,stavalues4:anyarray,stavalues5:anyarray
+pg_catalog	pg_statistic_ext	3381	10031	10030	
+pg_catalog	pg_statistic_ext_data	3429	10033	10032	stxoid:oid,stxdinherit:boolean,stxdndistinct:pg_ndistinct,stxddependencies:pg_dependencies,stxdmcv:pg_mcv_list,stxdexpr:pg_statistic[]
+pg_catalog	pg_rewrite	2618	10035	10034	
+pg_catalog	pg_trigger	2620	10037	10036	
+pg_catalog	pg_event_trigger	3466	10039	10038	oid:oid,evtname:name,evtevent:name,evtowner:oid,evtfoid:oid,evtenabled:"char",evttags:text[]
+pg_catalog	pg_description	2609	10041	10040	
+pg_catalog	pg_cast	2605	10043	10042	
+pg_catalog	pg_enum	3501	10045	10044	
+pg_catalog	pg_namespace	2615	10047	10046	
+pg_catalog	pg_conversion	2607	10049	10048	oid:oid,conname:name,connamespace:oid,conowner:oid,conforencoding:integer,contoencoding:integer,conproc:regproc,condefault:boolean
+pg_catalog	pg_depend	2608	10051	10050	
+pg_catalog	pg_db_role_setting	2964	10054	10053	
+pg_catalog	pg_tablespace	1213	10056	10055	
+pg_catalog	pg_shdepend	1214	10060	10059	dbid:oid,classid:oid,objid:oid,objsubid:integer,refclassid:oid,refobjid:oid,deptype:"char"
+pg_catalog	pg_shdescription	2396	10062	10061	objoid:oid,classoid:oid,description:text
+pg_catalog	pg_ts_config	3602	10064	10063	oid:oid,cfgname:name,cfgnamespace:oid,cfgowner:oid,cfgparser:oid
+pg_catalog	pg_ts_config_map	3603	10066	10065	mapcfg:oid,maptokentype:integer,mapseqno:integer,mapdict:oid
+pg_catalog	pg_ts_dict	3600	10068	10067	oid:oid,dictname:name,dictnamespace:oid,dictowner:oid,dicttemplate:oid,dictinitoption:text
+pg_catalog	pg_ts_parser	3601	10070	10069	oid:oid,prsname:name,prsnamespace:oid,prsstart:regproc,prstoken:regproc,prsend:regproc,prsheadline:regproc,prslextype:regproc
+pg_catalog	pg_ts_template	3764	10072	10071	oid:oid,tmplname:name,tmplnamespace:oid,tmplinit:regproc,tmpllexize:regproc
+pg_catalog	pg_extension	3079	10074	10073	
+pg_catalog	pg_foreign_data_wrapper	2328	10076	10075	oid:oid,fdwname:name,fdwowner:oid,fdwhandler:oid,fdwvalidator:oid,fdwacl:aclitem[],fdwoptions:text[]
+pg_catalog	pg_foreign_server	1417	10078	10077	oid:oid,srvname:name,srvowner:oid,srvfdw:oid,srvtype:text,srvversion:text,srvacl:aclitem[],srvoptions:text[]
+pg_catalog	pg_user_mapping	1418	10080	10079	oid:oid,umuser:oid,umserver:oid,umoptions:text[]
+pg_catalog	pg_foreign_table	3118	10082	10081	ftrelid:oid,ftserver:oid,ftoptions:text[]
+pg_catalog	pg_policy	3256	10084	10083	
+pg_catalog	pg_replication_origin	6000	10086	10085	roident:oid,roname:text
+pg_catalog	pg_default_acl	826	10088	10087	
+pg_catalog	pg_init_privs	3394	10090	10089	objoid:oid,classoid:oid,objsubid:integer,privtype:"char",initprivs:aclitem[]
+pg_catalog	pg_seclabel	3596	10092	10091	objoid:oid,classoid:oid,objsubid:integer,provider:text,label:text
+pg_catalog	pg_collation	3456	10095	10094	
+pg_catalog	pg_parameter_acl	6243	10097	10096	oid:oid,parname:text,paracl:aclitem[]
+pg_catalog	pg_partitioned_table	3350	10099	10098	
+pg_catalog	pg_range	3541	10101	10100	
+pg_catalog	pg_transform	3576	10103	10102	oid:oid,trftype:oid,trflang:oid,trffromsql:regproc,trftosql:regproc
+pg_catalog	pg_sequence	2224	10105	10104	
+pg_catalog	pg_publication	6104	10107	10106	
+pg_catalog	pg_publication_namespace	6237	10109	10108	
+pg_catalog	pg_publication_rel	6106	10111	10110	
+pg_catalog	pg_subscription_rel	6102	10114	10113	srsubid:oid,srrelid:oid,srsubstate:"char",srsublsn:pg_lsn
+pg_catalog	pg_roles	12000	12002	12001	
+pg_catalog	pg_shadow	12005	12007	12006	usename:name,usesysid:oid,usecreatedb:boolean,usesuper:boolean,userepl:boolean,usebypassrls:boolean,passwd:text,valuntil:timestamp with time zone,useconfig:text[]
+pg_catalog	pg_group	12010	12012	12011	groname:name,grosysid:oid,grolist:oid[]
+pg_catalog	pg_user	12014	12016	12015	
+pg_catalog	pg_policies	12018	12020	12019	
+pg_catalog	pg_rules	12023	12025	12024	schemaname:name,tablename:name,rulename:name,definition:text
+pg_catalog	pg_views	12028	12030	12029	
+pg_catalog	pg_tables	12033	12035	12034	
+pg_catalog	pg_matviews	12038	12040	12039	
+pg_catalog	pg_indexes	12043	12045	12044	
+pg_catalog	pg_sequences	12048	12050	12049	
+pg_catalog	pg_stats	12053	12055	12054	schemaname:name,tablename:name,attname:name,inherited:boolean,null_frac:real,avg_width:integer,n_distinct:real,most_common_vals:anyarray,most_common_freqs:real[],histogram_bounds:anyarray,correlation:real,most_common_elems:anyarray,most_common_elem_freqs:real[],elem_count_histogram:real[],range_length_histogram:anyarray,range_empty_frac:real,range_bounds_histogram:anyarray
+pg_catalog	pg_stats_ext	12058	12060	12059	schemaname:name,tablename:name,statistics_schemaname:name,statistics_name:name,statistics_owner:name,attnames:name[],exprs:text[],kinds:"char"[],inherited:boolean,n_distinct:pg_ndistinct,dependencies:pg_dependencies,most_common_vals:text[],most_common_val_nulls:boolean[],most_common_freqs:double precision[],most_common_base_freqs:double precision[]
+pg_catalog	pg_stats_ext_exprs	12063	12065	12064	schemaname:name,tablename:name,statistics_schemaname:name,statistics_name:name,statistics_owner:name,expr:text,inherited:boolean,null_frac:real,avg_width:integer,n_distinct:real,most_common_vals:anyarray,most_common_freqs:real[],histogram_bounds:anyarray,correlation:real,most_common_elems:anyarray,most_common_elem_freqs:real[],elem_count_histogram:real[]
+pg_catalog	pg_publication_tables	12068	12070	12069	pubname:name,schemaname:name,tablename:name,attnames:name[],rowfilter:text
+pg_catalog	pg_locks	12073	12075	12074	
+pg_catalog	pg_cursors	12077	12079	12078	
+pg_catalog	pg_available_extensions	12081	12083	12082	
+pg_catalog	pg_available_extension_versions	12085	12087	12086	name:name,version:text,installed:boolean,superuser:boolean,trusted:boolean,relocatable:boolean,schema:name,requires:name[],comment:text
+pg_catalog	pg_prepared_xacts	12090	12092	12091	transaction:xid,gid:text,prepared:timestamp with time zone,owner:name,database:name
+pg_catalog	pg_prepared_statements	12095	12097	12096	
+pg_catalog	pg_seclabels	12099	12101	12100	objoid:oid,classoid:oid,objsubid:integer,objtype:text,objnamespace:oid,objname:text,provider:text,label:text
+pg_catalog	pg_settings	12104	12106	12105	
+pg_catalog	pg_file_settings	12110	12112	12111	sourcefile:text,sourceline:integer,seqno:integer,name:text,setting:text,applied:boolean,error:text
+pg_catalog	pg_hba_file_rules	12114	12116	12115	rule_number:integer,file_name:text,line_number:integer,type:text,database:text[],user_name:text[],address:text,netmask:text,auth_method:text,options:text[],error:text
+pg_catalog	pg_ident_file_mappings	12118	12120	12119	map_number:integer,file_name:text,line_number:integer,map_name:text,sys_name:text,pg_username:text,error:text
+pg_catalog	pg_timezone_abbrevs	12122	12124	12123	abbrev:text,utc_offset:interval,is_dst:boolean
+pg_catalog	pg_timezone_names	12126	12128	12127	name:text,abbrev:text,utc_offset:interval,is_dst:boolean
+pg_catalog	pg_config	12130	12132	12131	name:text,setting:text
+pg_catalog	pg_shmem_allocations	12134	12136	12135	name:text,off:bigint,size:bigint,allocated_size:bigint
+pg_catalog	pg_shmem_allocations_numa	12138	12140	12139	name:text,numa_node:integer,size:bigint
+pg_catalog	pg_backend_memory_contexts	12142	12144	12143	name:text,ident:text,type:text,level:integer,path:integer[],total_bytes:bigint,total_nblocks:bigint,free_bytes:bigint,free_chunks:bigint,used_bytes:bigint
+pg_catalog	pg_stat_all_tables	12146	12148	12147	relid:oid,schemaname:name,relname:name,seq_scan:bigint,last_seq_scan:timestamp with time zone,seq_tup_read:bigint,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint,n_live_tup:bigint,n_dead_tup:bigint,n_mod_since_analyze:bigint,n_ins_since_vacuum:bigint,last_vacuum:timestamp with time zone,last_autovacuum:timestamp with time zone,last_analyze:timestamp with time zone,last_autoanalyze:timestamp with time zone,vacuum_count:bigint,autovacuum_count:bigint,analyze_count:bigint,autoanalyze_count:bigint,total_vacuum_time:double precision,total_autovacuum_time:double precision,total_analyze_time:double precision,total_autoanalyze_time:double precision
+pg_catalog	pg_stat_xact_all_tables	12151	12153	12152	relid:oid,schemaname:name,relname:name,seq_scan:bigint,seq_tup_read:bigint,idx_scan:bigint,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint
+pg_catalog	pg_stat_sys_tables	12156	12158	12157	relid:oid,schemaname:name,relname:name,seq_scan:bigint,last_seq_scan:timestamp with time zone,seq_tup_read:bigint,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint,n_live_tup:bigint,n_dead_tup:bigint,n_mod_since_analyze:bigint,n_ins_since_vacuum:bigint,last_vacuum:timestamp with time zone,last_autovacuum:timestamp with time zone,last_analyze:timestamp with time zone,last_autoanalyze:timestamp with time zone,vacuum_count:bigint,autovacuum_count:bigint,analyze_count:bigint,autoanalyze_count:bigint,total_vacuum_time:double precision,total_autovacuum_time:double precision,total_analyze_time:double precision,total_autoanalyze_time:double precision
+pg_catalog	pg_stat_xact_sys_tables	12161	12163	12162	relid:oid,schemaname:name,relname:name,seq_scan:bigint,seq_tup_read:bigint,idx_scan:bigint,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint
+pg_catalog	pg_stat_user_tables	12165	12167	12166	relid:oid,schemaname:name,relname:name,seq_scan:bigint,last_seq_scan:timestamp with time zone,seq_tup_read:bigint,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint,n_live_tup:bigint,n_dead_tup:bigint,n_mod_since_analyze:bigint,n_ins_since_vacuum:bigint,last_vacuum:timestamp with time zone,last_autovacuum:timestamp with time zone,last_analyze:timestamp with time zone,last_autoanalyze:timestamp with time zone,vacuum_count:bigint,autovacuum_count:bigint,analyze_count:bigint,autoanalyze_count:bigint,total_vacuum_time:double precision,total_autovacuum_time:double precision,total_analyze_time:double precision,total_autoanalyze_time:double precision
+pg_catalog	pg_stat_xact_user_tables	12170	12172	12171	relid:oid,schemaname:name,relname:name,seq_scan:bigint,seq_tup_read:bigint,idx_scan:bigint,idx_tup_fetch:bigint,n_tup_ins:bigint,n_tup_upd:bigint,n_tup_del:bigint,n_tup_hot_upd:bigint,n_tup_newpage_upd:bigint
+pg_catalog	pg_statio_all_tables	12174	12176	12175	relid:oid,schemaname:name,relname:name,heap_blks_read:bigint,heap_blks_hit:bigint,idx_blks_read:bigint,idx_blks_hit:bigint,toast_blks_read:bigint,toast_blks_hit:bigint,tidx_blks_read:bigint,tidx_blks_hit:bigint
+pg_catalog	pg_statio_sys_tables	12179	12181	12180	relid:oid,schemaname:name,relname:name,heap_blks_read:bigint,heap_blks_hit:bigint,idx_blks_read:bigint,idx_blks_hit:bigint,toast_blks_read:bigint,toast_blks_hit:bigint,tidx_blks_read:bigint,tidx_blks_hit:bigint
+pg_catalog	pg_statio_user_tables	12183	12185	12184	relid:oid,schemaname:name,relname:name,heap_blks_read:bigint,heap_blks_hit:bigint,idx_blks_read:bigint,idx_blks_hit:bigint,toast_blks_read:bigint,toast_blks_hit:bigint,tidx_blks_read:bigint,tidx_blks_hit:bigint
+pg_catalog	pg_stat_all_indexes	12187	12189	12188	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_read:bigint,idx_tup_fetch:bigint
+pg_catalog	pg_stat_sys_indexes	12192	12194	12193	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_read:bigint,idx_tup_fetch:bigint
+pg_catalog	pg_stat_user_indexes	12196	12198	12197	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_scan:bigint,last_idx_scan:timestamp with time zone,idx_tup_read:bigint,idx_tup_fetch:bigint
+pg_catalog	pg_statio_all_indexes	12200	12202	12201	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_blks_read:bigint,idx_blks_hit:bigint
+pg_catalog	pg_statio_sys_indexes	12205	12207	12206	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_blks_read:bigint,idx_blks_hit:bigint
+pg_catalog	pg_statio_user_indexes	12209	12211	12210	relid:oid,indexrelid:oid,schemaname:name,relname:name,indexrelname:name,idx_blks_read:bigint,idx_blks_hit:bigint
+pg_catalog	pg_statio_all_sequences	12213	12215	12214	relid:oid,schemaname:name,relname:name,blks_read:bigint,blks_hit:bigint
+pg_catalog	pg_statio_sys_sequences	12218	12220	12219	relid:oid,schemaname:name,relname:name,blks_read:bigint,blks_hit:bigint
+pg_catalog	pg_statio_user_sequences	12222	12224	12223	relid:oid,schemaname:name,relname:name,blks_read:bigint,blks_hit:bigint
+pg_catalog	pg_stat_activity	12226	12228	12227	
+pg_catalog	pg_stat_replication	12231	12233	12232	pid:integer,usesysid:oid,usename:name,application_name:text,client_addr:inet,client_hostname:text,client_port:integer,backend_start:timestamp with time zone,backend_xmin:xid,state:text,sent_lsn:pg_lsn,write_lsn:pg_lsn,flush_lsn:pg_lsn,replay_lsn:pg_lsn,write_lag:interval,flush_lag:interval,replay_lag:interval,sync_priority:integer,sync_state:text,reply_time:timestamp with time zone
+pg_catalog	pg_stat_slru	12236	12238	12237	name:text,blks_zeroed:bigint,blks_hit:bigint,blks_read:bigint,blks_written:bigint,blks_exists:bigint,flushes:bigint,truncates:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_wal_receiver	12240	12242	12241	pid:integer,status:text,receive_start_lsn:pg_lsn,receive_start_tli:integer,written_lsn:pg_lsn,flushed_lsn:pg_lsn,received_tli:integer,last_msg_send_time:timestamp with time zone,last_msg_receipt_time:timestamp with time zone,latest_end_lsn:pg_lsn,latest_end_time:timestamp with time zone,slot_name:text,sender_host:text,sender_port:integer,conninfo:text
+pg_catalog	pg_stat_recovery_prefetch	12244	12246	12245	stats_reset:timestamp with time zone,prefetch:bigint,hit:bigint,skip_init:bigint,skip_new:bigint,skip_fpw:bigint,skip_rep:bigint,wal_distance:integer,block_distance:integer,io_depth:integer
+pg_catalog	pg_stat_subscription	12248	12250	12249	subid:oid,subname:name,worker_type:text,pid:integer,leader_pid:integer,relid:oid,received_lsn:pg_lsn,last_msg_send_time:timestamp with time zone,last_msg_receipt_time:timestamp with time zone,latest_end_lsn:pg_lsn,latest_end_time:timestamp with time zone
+pg_catalog	pg_stat_ssl	12253	12255	12254	pid:integer,ssl:boolean,version:text,cipher:text,bits:integer,client_dn:text,client_serial:numeric,issuer_dn:text
+pg_catalog	pg_stat_gssapi	12257	12259	12258	pid:integer,gss_authenticated:boolean,principal:text,encrypted:boolean,credentials_delegated:boolean
+pg_catalog	pg_replication_slots	12261	12263	12262	slot_name:name,plugin:name,slot_type:text,datoid:oid,database:name,temporary:boolean,active:boolean,active_pid:integer,xmin:xid,catalog_xmin:xid,restart_lsn:pg_lsn,confirmed_flush_lsn:pg_lsn,wal_status:text,safe_wal_size:bigint,two_phase:boolean,two_phase_at:pg_lsn,inactive_since:timestamp with time zone,conflicting:boolean,invalidation_reason:text,failover:boolean,synced:boolean
+pg_catalog	pg_stat_replication_slots	12266	12268	12267	slot_name:text,spill_txns:bigint,spill_count:bigint,spill_bytes:bigint,stream_txns:bigint,stream_count:bigint,stream_bytes:bigint,total_txns:bigint,total_bytes:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_database	12270	12272	12271	datid:oid,datname:name,numbackends:integer,xact_commit:bigint,xact_rollback:bigint,blks_read:bigint,blks_hit:bigint,tup_returned:bigint,tup_fetched:bigint,tup_inserted:bigint,tup_updated:bigint,tup_deleted:bigint,conflicts:bigint,temp_files:bigint,temp_bytes:bigint,deadlocks:bigint,checksum_failures:bigint,checksum_last_failure:timestamp with time zone,blk_read_time:double precision,blk_write_time:double precision,session_time:double precision,active_time:double precision,idle_in_transaction_time:double precision,sessions:bigint,sessions_abandoned:bigint,sessions_fatal:bigint,sessions_killed:bigint,parallel_workers_to_launch:bigint,parallel_workers_launched:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_database_conflicts	12275	12277	12276	datid:oid,datname:name,confl_tablespace:bigint,confl_lock:bigint,confl_snapshot:bigint,confl_bufferpin:bigint,confl_deadlock:bigint,confl_active_logicalslot:bigint
+pg_catalog	pg_stat_user_functions	12279	12281	12280	funcid:oid,schemaname:name,funcname:name,calls:bigint,total_time:double precision,self_time:double precision
+pg_catalog	pg_stat_xact_user_functions	12284	12286	12285	funcid:oid,schemaname:name,funcname:name,calls:bigint,total_time:double precision,self_time:double precision
+pg_catalog	pg_stat_archiver	12289	12291	12290	archived_count:bigint,last_archived_wal:text,last_archived_time:timestamp with time zone,failed_count:bigint,last_failed_wal:text,last_failed_time:timestamp with time zone,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_bgwriter	12293	12295	12294	buffers_clean:bigint,maxwritten_clean:bigint,buffers_alloc:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_checkpointer	12297	12299	12298	num_timed:bigint,num_requested:bigint,num_done:bigint,restartpoints_timed:bigint,restartpoints_req:bigint,restartpoints_done:bigint,write_time:double precision,sync_time:double precision,buffers_written:bigint,slru_written:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_io	12301	12303	12302	backend_type:text,object:text,context:text,reads:bigint,read_bytes:numeric,read_time:double precision,writes:bigint,write_bytes:numeric,write_time:double precision,writebacks:bigint,writeback_time:double precision,extends:bigint,extend_bytes:numeric,extend_time:double precision,hits:bigint,evictions:bigint,reuses:bigint,fsyncs:bigint,fsync_time:double precision,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_wal	12305	12307	12306	wal_records:bigint,wal_fpi:bigint,wal_bytes:numeric,wal_buffers_full:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_stat_progress_analyze	12309	12311	12310	pid:integer,datid:oid,datname:name,relid:oid,phase:text,sample_blks_total:bigint,sample_blks_scanned:bigint,ext_stats_total:bigint,ext_stats_computed:bigint,child_tables_total:bigint,child_tables_done:bigint,current_child_table_relid:oid,delay_time:double precision
+pg_catalog	pg_stat_progress_vacuum	12314	12316	12315	pid:integer,datid:oid,datname:name,relid:oid,phase:text,heap_blks_total:bigint,heap_blks_scanned:bigint,heap_blks_vacuumed:bigint,index_vacuum_count:bigint,max_dead_tuple_bytes:bigint,dead_tuple_bytes:bigint,num_dead_item_ids:bigint,indexes_total:bigint,indexes_processed:bigint,delay_time:double precision
+pg_catalog	pg_stat_progress_cluster	12319	12321	12320	pid:integer,datid:oid,datname:name,relid:oid,command:text,phase:text,cluster_index_relid:oid,heap_tuples_scanned:bigint,heap_tuples_written:bigint,heap_blks_total:bigint,heap_blks_scanned:bigint,index_rebuild_count:bigint
+pg_catalog	pg_stat_progress_create_index	12324	12326	12325	pid:integer,datid:oid,datname:name,relid:oid,index_relid:oid,command:text,phase:text,lockers_total:bigint,lockers_done:bigint,current_locker_pid:bigint,blocks_total:bigint,blocks_done:bigint,tuples_total:bigint,tuples_done:bigint,partitions_total:bigint,partitions_done:bigint
+pg_catalog	pg_stat_progress_basebackup	12329	12331	12330	pid:integer,phase:text,backup_total:bigint,backup_streamed:bigint,tablespaces_total:bigint,tablespaces_streamed:bigint
+pg_catalog	pg_stat_progress_copy	12333	12335	12334	pid:integer,datid:oid,datname:name,relid:oid,command:text,type:text,bytes_processed:bigint,bytes_total:bigint,tuples_processed:bigint,tuples_excluded:bigint,tuples_skipped:bigint
+pg_catalog	pg_user_mappings	12338	12340	12339	umid:oid,srvid:oid,srvname:name,umuser:oid,usename:name,umoptions:text[]
+pg_catalog	pg_replication_origin_status	12343	12345	12344	local_id:oid,external_id:text,remote_lsn:pg_lsn,local_lsn:pg_lsn
+pg_catalog	pg_stat_subscription_stats	12347	12349	12348	subid:oid,subname:name,apply_error_count:bigint,sync_error_count:bigint,confl_insert_exists:bigint,confl_update_origin_differs:bigint,confl_update_exists:bigint,confl_update_missing:bigint,confl_delete_origin_differs:bigint,confl_delete_missing:bigint,confl_multiple_unique_conflicts:bigint,stats_reset:timestamp with time zone
+pg_catalog	pg_wait_events	12351	12353	12352	type:text,name:text,description:text
+pg_catalog	pg_aios	12355	12357	12356	pid:integer,io_id:integer,io_generation:bigint,state:text,operation:text,off:bigint,length:bigint,target:text,handle_data_len:smallint,raw_result:integer,result:text,target_desc:text,f_sync:boolean,f_localmem:boolean,f_buffered:boolean
+information_schema	information_schema_catalog_name	13293	13295	13294	catalog_name:name
+information_schema	applicable_roles	13302	13304	13303	
+information_schema	administrable_role_authorizations	13307	13309	13308	grantee:name,role_name:name,is_grantable:character varying
+information_schema	attributes	13311	13313	13312	udt_catalog:name,udt_schema:name,udt_name:name,attribute_name:name,ordinal_position:integer,attribute_default:character varying,is_nullable:character varying,data_type:character varying,character_maximum_length:integer,character_octet_length:integer,character_set_catalog:name,character_set_schema:name,character_set_name:name,collation_catalog:name,collation_schema:name,collation_name:name,numeric_precision:integer,numeric_precision_radix:integer,numeric_scale:integer,datetime_precision:integer,interval_type:character varying,interval_precision:integer,attribute_udt_catalog:name,attribute_udt_schema:name,attribute_udt_name:name,scope_catalog:name,scope_schema:name,scope_name:name,maximum_cardinality:integer,dtd_identifier:name,is_derived_reference_attribute:character varying
+information_schema	character_sets	13316	13318	13317	character_set_catalog:name,character_set_schema:name,character_set_name:name,character_repertoire:name,form_of_use:name,default_collate_catalog:name,default_collate_schema:name,default_collate_name:name
+information_schema	check_constraint_routine_usage	13321	13323	13322	constraint_catalog:name,constraint_schema:name,constraint_name:name,specific_catalog:name,specific_schema:name,specific_name:name
+information_schema	check_constraints	13326	13328	13327	
+information_schema	collations	13331	13333	13332	collation_catalog:name,collation_schema:name,collation_name:name,pad_attribute:character varying
+information_schema	collation_character_set_applicability	13336	13338	13337	collation_catalog:name,collation_schema:name,collation_name:name,character_set_catalog:name,character_set_schema:name,character_set_name:name
+information_schema	column_column_usage	13341	13343	13342	table_catalog:name,table_schema:name,table_name:name,column_name:name,dependent_column:name
+information_schema	column_domain_usage	13346	13348	13347	domain_catalog:name,domain_schema:name,domain_name:name,table_catalog:name,table_schema:name,table_name:name,column_name:name
+information_schema	column_privileges	13351	13353	13352	
+information_schema	column_udt_usage	13356	13358	13357	udt_catalog:name,udt_schema:name,udt_name:name,table_catalog:name,table_schema:name,table_name:name,column_name:name
+information_schema	columns	13361	13363	13362	
+information_schema	constraint_column_usage	13366	13368	13367	
+information_schema	constraint_table_usage	13371	13373	13372	table_catalog:name,table_schema:name,table_name:name,constraint_catalog:name,constraint_schema:name,constraint_name:name
+information_schema	domain_constraints	13376	13378	13377	
+information_schema	domain_udt_usage	13381	13383	13382	udt_catalog:name,udt_schema:name,udt_name:name,domain_catalog:name,domain_schema:name,domain_name:name
+information_schema	domains	13385	13387	13386	
+information_schema	enabled_roles	13390	13392	13391	
+information_schema	key_column_usage	13394	13396	13395	
+information_schema	parameters	13399	13401	13400	
+information_schema	referential_constraints	13404	13406	13405	
+information_schema	role_column_grants	13409	13411	13410	
+information_schema	routine_column_usage	13413	13415	13414	specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name,table_catalog:name,table_schema:name,table_name:name,column_name:name
+information_schema	routine_privileges	13418	13420	13419	grantor:name,grantee:name,specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name,privilege_type:character varying,is_grantable:character varying
+information_schema	role_routine_grants	13423	13425	13424	grantor:name,grantee:name,specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name,privilege_type:character varying,is_grantable:character varying
+information_schema	routine_routine_usage	13427	13429	13428	specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name
+information_schema	routine_sequence_usage	13432	13434	13433	specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name,sequence_catalog:name,sequence_schema:name,sequence_name:name
+information_schema	routine_table_usage	13437	13439	13438	specific_catalog:name,specific_schema:name,specific_name:name,routine_catalog:name,routine_schema:name,routine_name:name,table_catalog:name,table_schema:name,table_name:name
+information_schema	routines	13442	13444	13443	
+information_schema	schemata	13447	13449	13448	
+information_schema	sequences	13451	13453	13452	
+information_schema	sql_features	13456	13458	13457	feature_id:character varying,feature_name:character varying,sub_feature_id:character varying,sub_feature_name:character varying,is_supported:character varying,is_verified_by:character varying,comments:character varying
+information_schema	sql_implementation_info	13461	13463	13462	implementation_info_id:character varying,implementation_info_name:character varying,integer_value:integer,character_value:character varying,comments:character varying
+information_schema	sql_parts	13466	13468	13467	feature_id:character varying,feature_name:character varying,is_supported:character varying,is_verified_by:character varying,comments:character varying
+information_schema	sql_sizing	13471	13473	13472	sizing_id:integer,sizing_name:character varying,supported_value:integer,comments:character varying
+information_schema	table_constraints	13476	13478	13477	
+information_schema	table_privileges	13481	13483	13482	
+information_schema	role_table_grants	13486	13488	13487	
+information_schema	tables	13490	13492	13491	
+information_schema	transforms	13495	13497	13496	udt_catalog:name,udt_schema:name,udt_name:name,specific_catalog:name,specific_schema:name,specific_name:name,group_name:name,transform_type:character varying
+information_schema	triggered_update_columns	13500	13502	13501	trigger_catalog:name,trigger_schema:name,trigger_name:name,event_object_catalog:name,event_object_schema:name,event_object_table:name,event_object_column:name
+information_schema	triggers	13505	13507	13506	
+information_schema	udt_privileges	13510	13512	13511	grantor:name,grantee:name,udt_catalog:name,udt_schema:name,udt_name:name,privilege_type:character varying,is_grantable:character varying
+information_schema	role_udt_grants	13515	13517	13516	grantor:name,grantee:name,udt_catalog:name,udt_schema:name,udt_name:name,privilege_type:character varying,is_grantable:character varying
+information_schema	usage_privileges	13519	13521	13520	grantor:name,grantee:name,object_catalog:name,object_schema:name,object_name:name,object_type:character varying,privilege_type:character varying,is_grantable:character varying
+information_schema	role_usage_grants	13524	13526	13525	grantor:name,grantee:name,object_catalog:name,object_schema:name,object_name:name,object_type:character varying,privilege_type:character varying,is_grantable:character varying
+information_schema	user_defined_types	13528	13530	13529	user_defined_type_catalog:name,user_defined_type_schema:name,user_defined_type_name:name,user_defined_type_category:character varying,is_instantiable:character varying,is_final:character varying,ordering_form:character varying,ordering_category:character varying,ordering_routine_catalog:name,ordering_routine_schema:name,ordering_routine_name:name,reference_type:character varying,data_type:character varying,character_maximum_length:integer,character_octet_length:integer,character_set_catalog:name,character_set_schema:name,character_set_name:name,collation_catalog:name,collation_schema:name,collation_name:name,numeric_precision:integer,numeric_precision_radix:integer,numeric_scale:integer,datetime_precision:integer,interval_type:character varying,interval_precision:integer,source_dtd_identifier:name,ref_dtd_identifier:name
+information_schema	view_column_usage	13533	13535	13534	view_catalog:name,view_schema:name,view_name:name,table_catalog:name,table_schema:name,table_name:name,column_name:name
+information_schema	view_routine_usage	13538	13540	13539	table_catalog:name,table_schema:name,table_name:name,specific_catalog:name,specific_schema:name,specific_name:name
+information_schema	view_table_usage	13543	13545	13544	view_catalog:name,view_schema:name,view_name:name,table_catalog:name,table_schema:name,table_name:name
+information_schema	views	13548	13550	13549	
+information_schema	data_type_privileges	13553	13555	13554	object_catalog:name,object_schema:name,object_name:name,object_type:character varying,dtd_identifier:name
+information_schema	element_types	13558	13560	13559	
+information_schema	_pg_foreign_table_columns	13563	13565	13564	nspname:name,relname:name,attname:name,attfdwoptions:text[]
+information_schema	column_options	13568	13570	13569	table_catalog:name,table_schema:name,table_name:name,column_name:name,option_name:name,option_value:character varying
+information_schema	_pg_foreign_data_wrappers	13572	13574	13573	oid:oid,fdwowner:oid,fdwoptions:text[],foreign_data_wrapper_catalog:name,foreign_data_wrapper_name:name,authorization_identifier:name,foreign_data_wrapper_language:character varying
+information_schema	foreign_data_wrapper_options	13576	13578	13577	foreign_data_wrapper_catalog:name,foreign_data_wrapper_name:name,option_name:name,option_value:character varying
+information_schema	foreign_data_wrappers	13580	13582	13581	foreign_data_wrapper_catalog:name,foreign_data_wrapper_name:name,authorization_identifier:name,library_name:character varying,foreign_data_wrapper_language:character varying
+information_schema	_pg_foreign_servers	13584	13586	13585	oid:oid,srvoptions:text[],foreign_server_catalog:name,foreign_server_name:name,foreign_data_wrapper_catalog:name,foreign_data_wrapper_name:name,foreign_server_type:character varying,foreign_server_version:character varying,authorization_identifier:name
+information_schema	foreign_server_options	13588	13590	13589	foreign_server_catalog:name,foreign_server_name:name,option_name:name,option_value:character varying
+information_schema	foreign_servers	13592	13594	13593	foreign_server_catalog:name,foreign_server_name:name,foreign_data_wrapper_catalog:name,foreign_data_wrapper_name:name,foreign_server_type:character varying,foreign_server_version:character varying,authorization_identifier:name
+information_schema	_pg_foreign_tables	13596	13598	13597	foreign_table_catalog:name,foreign_table_schema:name,foreign_table_name:name,ftoptions:text[],foreign_server_catalog:name,foreign_server_name:name,authorization_identifier:name
+information_schema	foreign_table_options	13601	13603	13602	foreign_table_catalog:name,foreign_table_schema:name,foreign_table_name:name,option_name:name,option_value:character varying
+information_schema	foreign_tables	13605	13607	13606	foreign_table_catalog:name,foreign_table_schema:name,foreign_table_name:name,foreign_server_catalog:name,foreign_server_name:name
+information_schema	_pg_user_mappings	13609	13611	13610	oid:oid,umoptions:text[],umuser:oid,authorization_identifier:name,foreign_server_catalog:name,foreign_server_name:name,srvowner:name
+information_schema	user_mapping_options	13614	13616	13615	authorization_identifier:name,foreign_server_catalog:name,foreign_server_name:name,option_name:name,option_value:character varying
+information_schema	user_mappings	13619	13621	13620	authorization_identifier:name,foreign_server_catalog:name,foreign_server_name:name

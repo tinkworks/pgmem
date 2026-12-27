@@ -2,7 +2,7 @@
 //! (names, types and NOT NULL always; defaults, generation expressions, identity, CHECKs,
 //! indexes and comments on request), as Postgres' `transformTableLikeClause` does.
 
-use super::{Binder, Ctx, Level, Scope};
+use super::Binder;
 use crate::catalog_views::{CLASS_CLASS_OID, not_null_constraint_name};
 use pgmem_catalog::{ColumnDef, ConstraintKind, IndexDef, Relation, SequenceDef, TableDef};
 use pgmem_ir as ir;
@@ -19,7 +19,13 @@ pub struct LikeExtras {
     pub indexes: Vec<LikeIndex>,
     /// Column comments: (column name, text).
     pub comments: Vec<(String, String)>,
+    /// `INCLUDING STATISTICS`: the source's statistics objects, each with its comment when
+    /// comments are copied too.
+    pub statistics: Vec<ClonedStatistics>,
 }
+
+/// An extended statistics object to copy, by column name, and its comment.
+pub type ClonedStatistics = (ir::CreateStatistics, Option<String>);
 
 pub struct LikeIndex {
     pub columns: Vec<String>,
@@ -58,18 +64,11 @@ fn source(b: &Binder, name: &ir::ObjectName) -> SqlResult<TableDef> {
     match b.catalog.lookup_relation(name)? {
         Some(Relation::Table(t)) => Ok((*t).clone()),
         Some(Relation::View(v)) => {
-            // A view's columns, typed by binding its query.
-            let top = Level::new(Scope::default());
-            let bound = pgmem_types::context::with_search_path(&v.search_path, || b.bind_query(&v.query, &Ctx::new(&top)))?;
-            let columns = bound
+            let columns = v
                 .columns
                 .iter()
-                .zip(&v.columns)
-                .map(|(c, n)| {
-                    let mut col = ColumnDef::new(n.clone(), c.ty.clone());
-                    col.typmod = c.typmod;
-                    col
-                })
+                .zip(&v.column_types)
+                .map(|(n, (ty, typmod))| ColumnDef { typmod: *typmod, ..ColumnDef::new(n.clone(), ty.clone()) })
                 .collect();
             let def = TableDef {
                 oid: v.oid,
@@ -114,6 +113,7 @@ fn copy_columns(
     for (_, c) in src.live_columns() {
         let mut col = ColumnDef::new(c.name.clone(), c.ty.clone());
         col.typmod = c.typmod;
+        col.collation = c.collation;
         if c.not_null {
             col.not_null = true;
             col.not_null_name = Some(c.not_null_name.clone().unwrap_or_else(|| not_null_constraint_name(&src.name, &c.name)));
@@ -190,6 +190,12 @@ fn copy_columns(
             }
         }
     }
+    if like.statistics {
+        for st in b.catalog.statistics().filter(|s| s.table == src.oid) {
+            let comment = like.comments.then(|| b.catalog.comment(crate::statistics::STATISTIC_EXT_CLASS_OID, st.oid, 0)).flatten();
+            extras.statistics.push((crate::statistics::clone_statement(st, &src), comment.map(str::to_owned)));
+        }
+    }
     Ok(out)
 }
 
@@ -260,6 +266,7 @@ pub fn build_index(b: &Binder, table: &TableDef, li: &LikeIndex, taken: &mut Vec
         nulls_not_distinct: li.nulls_not_distinct,
         predicate: li.predicate.clone(),
         clustered: false,
+        stattargets: Vec::new(),
         replica: false,
         reloptions: li.reloptions.clone(),
         valid: true,
