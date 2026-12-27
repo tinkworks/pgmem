@@ -1402,8 +1402,6 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')"),
         ("ALTER TABLE t RENAME COLUMN i TO k", "CREATE TABLE n (r t CHECK ((r).i > 0))"),
         // So does a dropped type whose name another one got.
-        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x old)"),
-        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE VIEW n AS SELECT 1 AS one WHERE 'o'::old IS NOT NULL"),
         ("ALTER TYPE cv ALTER ATTRIBUTE a TYPE varchar(3)", "CREATE TABLE n (x cv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
         ("ALTER TABLE tv ALTER v TYPE varchar(3)", "CREATE TABLE n (x tv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
         // A value written with the old number of attributes.
@@ -1501,9 +1499,6 @@ fn uses_a_changed_type_breaks_are_refused() {
         // The name is in a string.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)"),
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom')"),
-        // It is moved into a schema that is dropped.
-        ("ALTER DOMAIN dom SET SCHEMA sc", "DROP SCHEMA sc"),
-        ("ALTER COLLATION co SET SCHEMA sc", "DROP SCHEMA sc"),
         // The new name is taken.
         ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom"),
         ("ALTER COLLATION co RENAME TO co2", "CREATE COLLATION co2 FROM \"C\"; CREATE VIEW n AS SELECT j COLLATE co2 AS x FROM t"),
@@ -2858,4 +2853,222 @@ fn a_handler_keeps_what_it_claims_again_after_a_rerun() {
             assert_eq!(c.outcome(), expected, "`{other}` after `{call}`");
         }
     }
+}
+
+const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (id int PRIMARY KEY, s serial); INSERT INTO sc.tab VALUES (1); \
+    CREATE TYPE sc.kind AS ENUM ('q', 'r'); CREATE DOMAIN sc.pos AS int CHECK (value > 0); CREATE COLLATION sc.coll FROM \"C\"; \
+    CREATE FUNCTION sc.twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'; \
+    CREATE TYPE en AS ENUM ('a', 'b'); CREATE DOMAIN dom AS en; CREATE TABLE other (i int, j int); \
+    CREATE FUNCTION func(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'; \
+    CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
+
+/// How B's statement ends when it runs while A's transaction is open, and whether it waited for A.
+fn outcome_and_wait(level: &str, a_sql: &str, b_sql: &'static str) -> (Result<(), String>, bool) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(OBJECTS).expect("setup");
+    b.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; CREATE TABLE zz_b (i int)")).expect("B begins");
+    a.batch_execute("BEGIN").expect("A begins");
+    a.batch_execute(a_sql).expect("A");
+    let w = spawn(b, b_sql);
+    let early = w.outcome_within(Duration::from_millis(150));
+    a.batch_execute("COMMIT").expect("A commits");
+    let waited = early.is_none();
+    let stmt = early.unwrap_or_else(|| w.outcome()).map(|_| ());
+    let commit = w.join().batch_execute("COMMIT").map_err(|e| crate::support::sqlstate(&e));
+    (stmt.and(commit), waited)
+}
+
+/// A new use of an object waits for the transaction that drops it, and fails; `DROP` waits for a new
+/// use, and is refused.
+#[test]
+fn a_drop_and_a_new_use_wait_for_each_other() {
+    for (drop, create, gone) in [
+        ("DROP SCHEMA se", "CREATE TABLE se.n (i int)", "3F000"),
+        ("DROP SCHEMA se", "CREATE VIEW se.n AS SELECT 1 AS one", "3F000"),
+        ("DROP SCHEMA se", "CREATE SEQUENCE se.n", "3F000"),
+        ("DROP SCHEMA se", "ALTER TABLE other SET SCHEMA se", "3F000"),
+        ("DROP SCHEMA se", "CREATE FUNCTION se.n() RETURNS int LANGUAGE sql AS 'SELECT 1'", "42704"),
+        ("DROP SCHEMA se", "CREATE TYPE se.n AS ENUM ('a')", "42704"),
+        ("DROP DOMAIN dom", "CREATE TABLE n (d dom)", "42704"),
+        ("DROP DOMAIN dom", "CREATE TABLE n (d dom[])", "42704"),
+        ("DROP DOMAIN dom", "ALTER TABLE other ADD COLUMN d dom", "42704"),
+        ("DROP DOMAIN dom", "CREATE TYPE n AS (d dom)", "42704"),
+        ("DROP DOMAIN dom", "CREATE DOMAIN n AS dom", "42704"),
+        ("DROP DOMAIN dom", "CREATE VIEW n AS SELECT 'a'::dom AS d", "42704"),
+        ("DROP FUNCTION trig()", "CREATE TRIGGER n BEFORE INSERT ON other FOR EACH ROW EXECUTE FUNCTION trig()", "42704"),
+        ("DROP FUNCTION func(int)", "CREATE TABLE n (i int DEFAULT func(1))", "42704"),
+        ("DROP FUNCTION func(int)", "ALTER TABLE other ALTER i SET DEFAULT func(1)", "42704"),
+        ("DROP FUNCTION func(int)", "CREATE POLICY n ON other USING (func(i) > 0)", "42704"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err(gone.into()), true), "A `{drop}`, B `{create}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
+    }
+    let (drop, create) = ("DROP DOMAIN dom", "CREATE TABLE n (d dom)");
+    assert_eq!(outcome_and_wait("REPEATABLE READ", drop, create), (Err("42704".into()), true), "REPEATABLE READ");
+}
+
+/// So do a move into a schema and its drop, and a use of a type whose name another one has by then.
+#[test]
+fn a_drop_and_a_move_or_a_reused_name() {
+    for (drop, other) in [
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x old)"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE VIEW n AS SELECT 1 AS one WHERE 'o'::old IS NOT NULL"),
+        ("DROP SCHEMA sc", "ALTER DOMAIN dom SET SCHEMA sc"),
+        ("DROP SCHEMA sc", "ALTER COLLATION co SET SCHEMA sc"),
+    ] {
+        assert_eq!(outcome(TYPES, drop, other), Err("42704".into()), "A `{drop}`, B `{other}`");
+        assert_eq!(outcome(TYPES, other, drop), Err("2BP01".into()), "A `{other}`, B `{drop}`");
+    }
+}
+
+/// `CASCADE` takes along what was committed while it waited.
+#[test]
+fn a_cascading_drop_waits_for_new_uses() {
+    let columns = "SELECT count(*)::text FROM pg_attribute WHERE attrelid = to_regclass('n') AND attnum > 0 AND NOT attisdropped";
+    for (create, drop) in [
+        ("CREATE TABLE n (i int, d dom)", "DROP TYPE en CASCADE"),
+        ("CREATE TABLE n (i int, k sc.kind)", "DROP SCHEMA sc CASCADE"),
+        ("CREATE TABLE n (i int); CREATE TABLE sc.n (i int)", "DROP SCHEMA sc CASCADE"),
+    ] {
+        let (stmt, commit, _db, mut c) = race(OBJECTS, create, drop, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{drop}`");
+        assert_eq!(texts(&mut c, columns), ["1"], "A `{create}`, B `{drop}`");
+    }
+    for (drop, create, code) in [
+        ("DROP TYPE en CASCADE", "CREATE TABLE n (d dom)", "42704"),
+        ("DROP SCHEMA sc CASCADE", "CREATE TABLE n (k sc.kind)", "42704"),
+        ("DROP SCHEMA sc CASCADE", "INSERT INTO sc.tab VALUES (2)", "42P01"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err(code.into()), true), "A `{drop}`, B `{create}`");
+    }
+}
+
+/// Users of one object do not wait for each other, nor for a drop that is rolled back.
+#[test]
+fn uses_of_one_object_do_not_wait() {
+    for (a, b) in [
+        ("CREATE TABLE sc.n1 (k sc.kind, d dom)", "CREATE TABLE sc.n2 (k sc.kind, d dom)"),
+        ("CREATE TABLE sc.n1 (i int DEFAULT func(1))", "CREATE FUNCTION sc.n2() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP SCHEMA se", "CREATE TABLE sc.n (k sc.kind)"),
+        ("DROP FUNCTION trig()", "CREATE TABLE n (i int DEFAULT func(1))"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", a, b), (Ok(()), false), "A `{a}`, B `{b}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", b, a), (Ok(()), false), "A `{b}`, B `{a}`");
+    }
+    let (db, mut a) = setup();
+    a.batch_execute(OBJECTS).expect("setup");
+    a.batch_execute("BEGIN; DROP DOMAIN dom").expect("A");
+    let w = spawn(db.connect(), "CREATE TABLE n (d dom)");
+    assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "B waits");
+    a.batch_execute("ROLLBACK").expect("A rolls back");
+    w.outcome().expect("B goes on");
+    drop(w.join());
+}
+
+/// PostgreSQL's objects hold the OID of what they use: they follow a schema renamed meanwhile, whichever
+/// commits first.
+#[test]
+fn objects_follow_a_schema_renamed_meanwhile() {
+    const RENAME: &str = "ALTER SCHEMA sc RENAME TO sd";
+    let schema_of = |catalog: &str, prefix: &str| {
+        format!("SELECT n.nspname::text FROM {catalog} c JOIN pg_namespace n ON n.oid = c.{prefix}namespace WHERE c.{prefix}name = 'n'")
+    };
+    for (create, check, expected) in [
+        ("CREATE VIEW n AS SELECT id, sc.twice(id) AS f, 'q'::sc.kind AS k FROM sc.tab", "SELECT concat(id, f, k) FROM n".into(), "12q"),
+        ("CREATE VIEW n AS SELECT id FROM sc.tab", "SELECT pg_get_viewdef('n')".into(), " SELECT id\n   FROM sd.tab;"),
+        (
+            "CREATE MATERIALIZED VIEW n AS SELECT sc.twice(id) AS f FROM sc.tab",
+            "REFRESH MATERIALIZED VIEW n; SELECT f::text FROM n".into(),
+            "2",
+        ),
+        (
+            "CREATE TABLE n (k sc.kind DEFAULT 'q'::sc.kind, p sc.pos, c text COLLATE sc.coll); INSERT INTO n VALUES (DEFAULT, 3, 'x')",
+            "SELECT concat(k, p, c) FROM n".into(),
+            "q3x",
+        ),
+        (
+            "CREATE TABLE n (id int REFERENCES sc.tab)",
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'n'::regclass AND contype = 'f'".into(),
+            "FOREIGN KEY (id) REFERENCES sd.tab(id)",
+        ),
+        (
+            "CREATE POLICY n ON other USING (i IN (SELECT id FROM sc.tab) AND sc.twice(i) > 0)",
+            "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy".into(),
+            "((i IN ( SELECT tab.id\n   FROM sd.tab)) AND (sd.twice(i) > 0))",
+        ),
+        (
+            "CREATE RULE n AS ON INSERT TO other DO ALSO INSERT INTO sc.tab VALUES (new.i)",
+            "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n'".into(),
+            "CREATE RULE n AS\n    ON INSERT TO public.other DO  INSERT INTO sd.tab (id)\n  VALUES (new.i);",
+        ),
+        ("CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN sc.twice(4)", "SELECT n()::text".into(), "8"),
+        ("CREATE FUNCTION sc.n() RETURNS int LANGUAGE sql AS 'SELECT 1'", schema_of("pg_proc", "pro"), "sd"),
+        ("CREATE TYPE sc.n AS ENUM ('a')", schema_of("pg_type", "typ"), "sd"),
+        ("CREATE INDEX n ON sc.tab (sc.twice(id)); INSERT INTO sc.tab VALUES (9)", "SELECT count(*)::text FROM sd.tab".into(), "2"),
+        ("ALTER TABLE sc.tab ADD COLUMN n sc.kind DEFAULT 'r'", "SELECT n::text FROM sd.tab".into(), "r"),
+        ("ALTER TYPE sc.kind RENAME TO n", schema_of("pg_type", "typ"), "sd"),
+        ("DROP TYPE sc.kind", "SELECT count(*)::text FROM pg_type WHERE typname = 'kind'".into(), "0"),
+        ("DROP TABLE sc.tab", "SELECT count(*)::text FROM pg_class WHERE relname = 'tab'".into(), "0"),
+    ] {
+        let check: String = check;
+        for (a, b) in [(RENAME, create), (create, RENAME)] {
+            let (stmt, commit, _db, mut c) = race(OBJECTS, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            let (first, last) = check.rsplit_once("; ").unwrap_or(("", &check));
+            c.batch_execute(first).unwrap_or_else(|e| panic!("A `{a}`, B `{b}`, {first}: {e}"));
+            assert_eq!(texts(&mut c, last), [expected], "A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// The name may be another schema's by then, and a new relation in the schema looks for it again.
+#[test]
+fn a_renamed_schema_and_its_name() {
+    let view = "SELECT pg_get_viewdef('n')";
+    for (a, b, check, expected) in [
+        ("ALTER SCHEMA sc RENAME TO sd; CREATE SCHEMA sc", "CREATE VIEW n AS SELECT id FROM sc.tab", view, " SELECT id\n   FROM sd.tab;"),
+        (
+            "ALTER SCHEMA sc RENAME TO old; ALTER SCHEMA se RENAME TO sc",
+            "CREATE VIEW n AS SELECT id FROM sc.tab",
+            view,
+            " SELECT id\n   FROM old.tab;",
+        ),
+        (
+            "ALTER SCHEMA sc RENAME TO tmp; ALTER SCHEMA se RENAME TO sc; ALTER SCHEMA tmp RENAME TO se",
+            "CREATE VIEW n AS SELECT id FROM sc.tab",
+            view,
+            " SELECT id\n   FROM se.tab;",
+        ),
+        ("CREATE TABLE sc.n (i serial)", "ALTER SCHEMA sc RENAME TO sd", "INSERT INTO sd.n DEFAULT VALUES RETURNING i::text", "1"),
+    ] {
+        let (stmt, commit, _db, mut c) = race(OBJECTS, a, b, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+        assert_eq!(texts(&mut c, check), [expected], "A `{a}`, B `{b}`");
+    }
+    for create in ["CREATE TABLE sc.n (i int)", "CREATE TYPE sc.n AS (i int)", "ALTER TABLE other SET SCHEMA sc"] {
+        let got = outcome_and_wait("READ COMMITTED", "ALTER SCHEMA sc RENAME TO sd", create);
+        assert_eq!(got, (Err("3F000".into()), true), "{create}");
+    }
+}
+
+/// The locks on schemas, types and functions are not on relations.
+#[test]
+fn pg_locks_lists_object_locks() {
+    let (_db, mut c) = setup();
+    c.batch_execute(OBJECTS).expect("setup");
+    c.batch_execute("BEGIN; CREATE TABLE sc.n (d dom, i int DEFAULT func(1)); DROP FUNCTION trig()").expect("DDL");
+    let locks = "SELECT l FROM (SELECT concat(classid::regclass, ' ', coalesce(n.nspname, t.typname, 'function'), ' ', mode, ' ', granted, ' ', relation) AS l \
+        FROM pg_locks l LEFT JOIN pg_namespace n ON n.oid = objid AND classid = 'pg_namespace'::regclass \
+        LEFT JOIN pg_type t ON t.oid = objid AND classid = 'pg_type'::regclass WHERE locktype = 'object' AND pid = pg_backend_pid() \
+        AND (n.nspname = 'sc' OR t.typname = 'dom' OR classid = 'pg_proc'::regclass)) x ORDER BY l COLLATE \"C\"";
+    assert_eq!(
+        texts(&mut c, locks),
+        [
+            "pg_namespace sc AccessShareLock t ",
+            "pg_proc function AccessExclusiveLock t ",
+            "pg_proc function AccessShareLock t ",
+            "pg_type dom AccessShareLock t ",
+        ]
+    );
 }

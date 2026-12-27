@@ -11,7 +11,6 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::sync::Arc;
 
 pub(crate) fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
@@ -281,60 +280,6 @@ pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str,
 /// `ALTER COLLATION ... RENAME` / `SET SCHEMA` (`old` and `new` are schema and name).
 pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&str, &str)) {
     txn.catalog_mut().rewrite_collation_refs(&[(QualName::new(old.0, old.1), QualName::new(new.0, new.1))]);
-}
-
-/// `ALTER SCHEMA old RENAME TO new`: every qualified type, collation, relation or function name in the schema moves, and
-/// stored view / matview / policy search paths refer to the new schema name.
-pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
-    txn.catalog_mut().rewrite_names(&mut |leaf| match leaf {
-        ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
-        ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
-            if name.schema() == Some(old_schema) =>
-        {
-            new_schema.clone_into(&mut name.0[0]);
-        }
-        _ => {}
-    });
-    let replace = |path: &mut Vec<String>| -> bool {
-        let mut changed = false;
-        for s in path.iter_mut() {
-            if s == old_schema {
-                *s = new_schema.to_owned();
-                changed = true;
-            }
-        }
-        changed
-    };
-    let snapshot = txn.catalog().clone();
-    for t in snapshot.tables() {
-        let mut def = (**t).clone();
-        let mut changed = false;
-        if let Some(mv) = &mut def.matview {
-            changed |= replace(&mut mv.search_path);
-        }
-        if changed {
-            let key = def.qualified();
-            txn.catalog_mut().replace_table(&key, def);
-        }
-    }
-    for v in snapshot.views() {
-        let mut def = (**v).clone();
-        if replace(&mut def.search_path) {
-            txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
-        }
-    }
-    for f in snapshot.functions() {
-        let mut def = (**f).clone();
-        if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
-            txn.catalog_mut().put_function(def);
-        }
-    }
-    for p in snapshot.policies() {
-        let mut def = (**p).clone();
-        if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
-            txn.catalog_mut().put_policy(def);
-        }
-    }
 }
 
 pub fn alter_type(at: &ir::AlterType, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
@@ -616,6 +561,11 @@ pub(crate) enum Dependent {
 }
 
 impl Dependent {
+    /// The type, if it is a whole one.
+    pub(crate) fn type_oid(&self) -> Option<Oid> {
+        if let Dependent::Type { oid, .. } = self { Some(*oid) } else { None }
+    }
+
     fn describe(&self) -> String {
         match self {
             Dependent::Column { table, column, .. } => format!("column {column} of table {}", table.name),
