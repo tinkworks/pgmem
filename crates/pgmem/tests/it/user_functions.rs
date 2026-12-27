@@ -787,6 +787,29 @@ fn stored_expressions_follow_a_renamed_or_moved_function() {
     expect_code(c.batch_execute("INSERT INTO t1.users (email) VALUES ('ROOT')"), "23514");
 }
 
+/// PostgreSQL has a function, an aggregate and a window function of the new names, and pgcrypto one.
+#[test]
+fn stored_expressions_follow_a_function_renamed_to_a_name_postgres_has() {
+    for name in ["lower", "max", "rank", "digest"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(&format!(
+            "CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT upper(btrim($1))';
+             CREATE TABLE users (email text, g text GENERATED ALWAYS AS (norm(email)) STORED, CONSTRAINT ck CHECK (norm(email) <> 'ROOT'));
+             CREATE UNIQUE INDEX ix ON users (norm(email));
+             ALTER FUNCTION norm(text) RENAME TO {name};
+             INSERT INTO users VALUES (' a')"
+        ))
+        .expect(name);
+        assert_eq!(texts(&mut c, "SELECT g FROM users"), [[Some("A".to_owned())]], "{name}");
+        expect_code(c.batch_execute("INSERT INTO users VALUES (' root')"), "23514");
+        expect_code(c.batch_execute("INSERT INTO users VALUES ('A ')"), "23505");
+        expect_code(c.batch_execute(&format!("DROP FUNCTION public.{name}(text)")), "2BP01");
+        c.batch_execute(&format!("DROP FUNCTION public.{name}(text) CASCADE; INSERT INTO users VALUES (' root'), (' root')")).expect(name);
+        let left = "SELECT attname::text FROM pg_attribute WHERE attrelid = 'users'::regclass AND attnum > 0 AND NOT attisdropped";
+        assert_eq!(texts(&mut c, left), [[Some("email".to_owned())]], "{name}");
+    }
+}
+
 #[test]
 fn drop_function_leaves_what_calls_a_namesake_postgres_has_too() {
     let (_db, mut c) = setup();

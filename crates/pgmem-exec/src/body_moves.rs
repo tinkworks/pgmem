@@ -104,11 +104,13 @@ impl Rewriter for Follow<'_> {
         });
         let mut n = 0;
         stored.leaves(&mut |leaf| {
-            if let Leaf::Function(name, _) = leaf
+            if let Leaf::Function(name, added) = leaf
                 && is_old(name)
             {
                 if called.as_ref().is_none_or(|c| c.iter().any(|(s, oid)| *s == stand_ins[n] && *oid == self.oid)) {
                     *name = ObjectName(vec![self.new.schema.clone(), self.new.name.clone()]);
+                    // PostgreSQL may have the new name too: the call is no longer bound without its schema.
+                    added.0 = false;
                 }
                 n += 1;
             }
