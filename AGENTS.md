@@ -41,6 +41,7 @@ cargo fmt --all
 cargo deny check
 python3 scripts/parity.py check
 cargo bench -p pgmem                # time and peak memory (DESIGN.md, Benchmarks; -- --short: the CI check)
+python3 scripts/progress.py check    # PROGRESS.md's metrics (`update` after adding a test or corpus record)
 cargo run -p pgmem-conformance       # corpus vs pgmem (--update after fixes; -v shows failures)
 cargo run -p pgmem-conformance -- --dsn "host=127.0.0.1 port=5432 user=postgres" [--record] [area/]
 (cd examples && go test ./...)       # pgx suites against target/release/pgmem
