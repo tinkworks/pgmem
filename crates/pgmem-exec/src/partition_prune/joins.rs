@@ -176,7 +176,7 @@ struct Planner<'a> {
     /// Useless joins are removed.
     removes: bool,
     /// The WITH queries the FROM list can name.
-    ctes: Vec<String>,
+    ctes: &'a [String],
     leaves: Vec<Leaf>,
     domains: usize,
     pushed: Vec<Pushed>,
@@ -510,7 +510,9 @@ impl<'a> Planner<'a> {
     fn build(&mut self, t: &ir::TableRef) -> Option<Node> {
         Some(match t {
             ir::TableRef::Table { name, alias, only } => {
-                let real = (self.columns)(name);
+                // A WITH query hides a table or view of its name.
+                let cte = refs::names_cte(self.ctes, name);
+                let real = if cte { None } else { (self.columns)(name) };
                 let renamed = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
                 let cols = real
                     .unwrap_or_default()
@@ -520,6 +522,9 @@ impl<'a> Planner<'a> {
                     .collect();
                 let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
                 let node = self.leaf(qualifier, cols, true);
+                if cte {
+                    return Some(node);
+                }
                 if let Some(t) = removal::indexed(self.fold.catalog, name, *only)
                     && let Some(leaf) = self.leaves.last_mut()
                 {
@@ -533,8 +538,8 @@ impl<'a> Planner<'a> {
             }
             ir::TableRef::Subquery { query, alias, lateral } => {
                 let node = self.leaf(alias.as_ref().map_or_else(String::new, |a| a.name.clone()), Vec::new(), false);
-                if self.removes && !lateral {
-                    self.shape(alias.as_ref(), shape::of_query(self.fold, &self.ctes, query, 0));
+                if self.removes && !lateral && !refs::reads_cte(self.fold, self.ctes, query) {
+                    self.shape(alias.as_ref(), shape::of_query(self.fold, query, 0));
                 }
                 node
             }
@@ -1312,12 +1317,13 @@ fn reads_partitioned(catalog: &Catalog, t: &ir::TableRef, removes: bool) -> bool
 
 /// The hints of the tables a FROM list reads (with `target`, the table an UPDATE or DELETE
 /// changes, joined to them), under WHERE clause `selection`. `uses`: what else of the query names
-/// their columns, when its useless outer joins are removed.
+/// their columns, when its useless outer joins are removed. `ctes`: the WITH queries the list can name.
 pub(super) fn for_from(
     from: &[ir::TableRef],
     selection: Option<&Expr>,
     target: Option<&ir::TableRef>,
     uses: Option<&Uses>,
+    ctes: &[String],
     columns: Columns,
     fold: Fold,
 ) -> Vec<PruneHint> {
@@ -1330,7 +1336,7 @@ pub(super) fn for_from(
         fold,
         params,
         removes: uses.is_some(),
-        ctes: uses.map(|u| u.ctes.clone()).unwrap_or_default(),
+        ctes,
         leaves: Vec::new(),
         domains: 1,
         pushed: Vec::new(),

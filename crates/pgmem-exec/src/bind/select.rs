@@ -347,7 +347,8 @@ impl Binder<'_> {
         if self.marks_rows() {
             return PruneHint::for_from(&s.from, s.selection.as_ref(), self.fold(&types));
         }
-        PruneHint::for_select(s, order_by, ctx.ctes.iter().map(|c| c.name.clone()).collect(), self.fold(&types))
+        let ctes: Vec<String> = ctx.ctes.iter().map(|c| c.name.clone()).collect();
+        PruneHint::for_select(s, order_by, &ctes, self.fold(&types))
     }
 
     /// A SELECT, with its FOR UPDATE / SHARE clauses: the rows of each locked table's

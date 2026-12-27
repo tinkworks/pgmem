@@ -286,3 +286,15 @@ SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND p.v IN (SELECT v FROM i)
 SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v + p.v IN (SELECT v FROM i)
 SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND 1 IN (SELECT v FROM i)
 SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND EXISTS (SELECT 1 FROM i)
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN gv ON gv.g = u.v
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN public.gv ON gv.g = u.v
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN gv x ON x.g = u.v
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v, (SELECT count(*) FROM p q LEFT JOIN u ON u.k = q.k LEFT JOIN gv ON gv.g = u.v) FROM p
+WITH u AS (SELECT v AS k FROM p) SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k LEFT JOIN u ON u.k = uv.v
+WITH n AS (SELECT k AS id, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT n.*, u.k AS uk FROM n, u) s ON s.id = p.k AND s.uk = p.k
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT ak.*, u.k AS uk FROM ak, u) s ON s.k = p.k AND s.v = p.v AND s.uk = p.k
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT q.*, u.k AS uk FROM (SELECT * FROM ak) q, u) s ON s.k = p.k AND s.v = p.v AND s.uk = p.k
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT DISTINCT i.k, u.k AS uk FROM i, u) s ON s.k = p.k AND s.uk = p.k
+WITH ak AS (SELECT k, v, v AS x FROM p) SELECT p.v FROM p LEFT JOIN (SELECT k FROM u GROUP BY k) s ON s.k = p.k
+WITH gv AS (SELECT v AS g FROM p) SELECT p.v FROM p LEFT JOIN u ON u.k = p.k LEFT JOIN (SELECT * FROM gv) s ON s.g = u.v

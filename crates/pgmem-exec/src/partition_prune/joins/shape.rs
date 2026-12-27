@@ -38,14 +38,15 @@ pub(super) fn unique_sets(table: &TableDef) -> Vec<Vec<String>> {
     table.usable_unique_indexes().map(|i| i.columns.iter().map(|c| table.columns[*c].name.clone()).collect()).collect()
 }
 
-/// The shape of a subquery; `ctes`: the WITH queries it can name.
-pub(super) fn of_query(fold: Fold, ctes: &[String], q: &ir::Query, depth: usize) -> Option<Shape> {
+/// The shape of a subquery, which names no WITH query of the queries around it (`refs::reads_cte`): it
+/// is bound without them, and a table or view of that name would be taken for one.
+pub(super) fn of_query(fold: Fold, q: &ir::Query, depth: usize) -> Option<Shape> {
     if depth > MAX_DEPTH || q.with.is_some() || !q.locking.is_empty() {
         return None;
     }
     let binder = Binder::new(fold.catalog, fold.types);
     let level = Level::new(Scope::default());
-    // One that names a WITH query, or a table outside, does not bind.
+    // One that names a table outside does not bind.
     let columns = binder.bind_query(q, &Ctx::new(&level)).ok()?.columns;
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
@@ -61,13 +62,13 @@ pub(super) fn of_query(fold: Fold, ctes: &[String], q: &ir::Query, depth: usize)
         return None;
     }
     let [from] = s.from.as_slice() else { return None };
-    let (qualifier, inner) = of_item(fold, ctes, from, depth)?;
+    let (qualifier, inner) = of_item(fold, from, depth)?;
     pulled_up(s, &qualifier, inner, names)
 }
 
 /// The shape of a view, whose columns have names of their own.
 pub(super) fn of_view(fold: Fold, view: &ViewDef, depth: usize) -> Option<Shape> {
-    let shape = pgmem_types::context::with_search_path(&view.search_path, || of_query(fold, &[], &view.query, depth + 1))?;
+    let shape = pgmem_types::context::with_search_path(&view.search_path, || of_query(fold, &view.query, depth + 1))?;
     // PostgreSQL does not pull up a security barrier.
     let barrier = view.reloptions.iter().any(|o| o == "security_barrier=true");
     if shape.names.len() != view.columns.len() || (barrier && !shape.alone) {
@@ -86,9 +87,8 @@ pub(super) fn of_view(fold: Fold, view: &ViewDef, depth: usize) -> Option<Shape>
 }
 
 /// The one item of a simple subquery's FROM list: its name and shape.
-fn of_item(fold: Fold, ctes: &[String], t: &ir::TableRef, depth: usize) -> Option<(String, Shape)> {
+fn of_item(fold: Fold, t: &ir::TableRef, depth: usize) -> Option<(String, Shape)> {
     let (alias, shape) = match t {
-        ir::TableRef::Table { name, .. } if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => return None,
         ir::TableRef::Table { name, alias, only } => {
             let shape = match super::removal::indexed(fold.catalog, name, *only) {
                 Some(t) => of_table(&t),
@@ -98,7 +98,7 @@ fn of_item(fold: Fold, ctes: &[String], t: &ir::TableRef, depth: usize) -> Optio
                 alias.clone().unwrap_or(ir::TableAlias { name: name.base().to_owned(), columns: Vec::new(), column_types: Vec::new() });
             (alias, shape)
         }
-        ir::TableRef::Subquery { query, alias: Some(alias), lateral: false } => (alias.clone(), of_query(fold, ctes, query, depth + 1)?),
+        ir::TableRef::Subquery { query, alias: Some(alias), lateral: false } => (alias.clone(), of_query(fold, query, depth + 1)?),
         _ => return None,
     };
     // Other names of some columns.

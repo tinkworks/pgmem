@@ -320,7 +320,9 @@ where Postgres commits both.
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table, or of any table in
   the subquery; the join still runs, so an error in it is still raised. What the query names is
   collected through its subqueries and LATERAL items (`joins/refs.rs`), and a subquery's columns are
-  those its binding gives (`joins/shape.rs`). It keeps the join where it cannot tell: when a LATERAL
+  those its binding gives (`joins/shape.rs`). A WITH query hides a table or view of its name; what it
+  gives is not looked into, so a join to one, or to a subquery that reads one, stays (an extra wait where
+  Postgres removes it). It also keeps the join where it cannot tell: when a LATERAL
   item names the table, even if nothing uses that item, and for a computed column of a simple subquery or one of
   another type family than the column it is compared with. Like Postgres, it keeps every join in an UPDATE,
   DELETE, MERGE or a query with FOR UPDATE / SHARE, but not in their scalar and `ARRAY` subqueries,

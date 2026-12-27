@@ -11,8 +11,6 @@ pub(in super::super) struct Uses {
     pub(super) columns: Vec<Vec<String>>,
     /// The tables of `t.*` items.
     pub(super) tables: Vec<String>,
-    /// The WITH queries it can name.
-    pub(super) ctes: Vec<String>,
 }
 
 /// An item of a subquery's FROM list: its name and its columns (None: not known).
@@ -27,18 +25,34 @@ struct Walk<'a> {
     scopes: Vec<Vec<Item>>,
     /// In a subquery, whose own subqueries can name the tables outside.
     nested: bool,
+    /// The tables and WITH queries that the subqueries read, by the names without a schema.
+    read: Vec<String>,
     out: Uses,
+}
+
+/// Whether `name`, in a FROM list, is one of the WITH queries `ctes` and not a table or view.
+pub(super) fn names_cte(ctes: &[String], name: &ir::ObjectName) -> bool {
+    name.0.len() == 1 && ctes.iter().any(|c| c == name.base())
+}
+
+/// Whether a subquery reads one of the WITH queries `ctes` of the queries around it, at any depth.
+/// Also true when it cannot tell, and when a WITH query of its own hides that one.
+pub(super) fn reads_cte(fold: Fold, ctes: &[String], q: &ir::Query) -> bool {
+    if ctes.is_empty() {
+        return false;
+    }
+    let mut walk = Walk::new(fold, Vec::new());
+    walk.query(q).is_none() || walk.read.iter().any(|name| ctes.contains(name))
 }
 
 impl Uses {
     /// None when it cannot tell: the query has a `*`, or a data-modifying WITH query in a subquery.
     /// `ctes`: the WITH queries it can name.
-    pub(in super::super) fn of(s: &ir::Select, order_by: &[ir::OrderByExpr], ctes: Vec<String>, fold: Fold) -> Option<Uses> {
+    pub(in super::super) fn of(s: &ir::Select, order_by: &[ir::OrderByExpr], ctes: &[String], fold: Fold) -> Option<Uses> {
         if !s.from.iter().any(has_outer_join) {
             return None;
         }
-        let out = Uses { columns: Vec::new(), tables: Vec::new(), ctes: ctes.clone() };
-        let mut walk = Walk { fold, ctes, scopes: Vec::new(), nested: false, out };
+        let mut walk = Walk::new(fold, ctes.to_vec());
         s.from.iter().try_for_each(|t| walk.references(t))?;
         if s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard)) {
             return None;
@@ -49,7 +63,12 @@ impl Uses {
     }
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(fold: Fold<'a>, ctes: Vec<String>) -> Self {
+        let out = Uses { columns: Vec::new(), tables: Vec::new() };
+        Walk { fold, ctes, scopes: Vec::new(), nested: false, read: Vec::new(), out }
+    }
+
     /// Everything in `s` but its FROM list.
     fn clauses(&mut self, s: &ir::Select) -> Option<()> {
         for item in &s.projection {
@@ -162,7 +181,12 @@ impl Walk<'_> {
     /// subqueries in the join conditions of the query itself do.
     fn references(&mut self, t: &ir::TableRef) -> Option<()> {
         match t {
-            ir::TableRef::Table { .. } => Some(()),
+            ir::TableRef::Table { name, .. } => {
+                if let [name] = name.0.as_slice() {
+                    self.read.push(name.clone());
+                }
+                Some(())
+            }
             ir::TableRef::Subquery { lateral: false, .. } if !self.nested => Some(()),
             ir::TableRef::Subquery { query, .. } => self.query(query),
             ir::TableRef::Function { call, .. } => call.args.iter().try_for_each(|a| self.expr(a)),
@@ -200,8 +224,7 @@ impl Walk<'_> {
     fn items(&self, t: &ir::TableRef, out: &mut Vec<Item>) {
         match t {
             ir::TableRef::Table { name, alias, .. } => {
-                let cte = name.0.len() == 1 && self.ctes.iter().any(|c| c == name.base());
-                let known = if cte { None } else { super::super::columns_of(self.fold.catalog, name) };
+                let known = if names_cte(&self.ctes, name) { None } else { super::super::columns_of(self.fold.catalog, name) };
                 let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
                 let cols = known.filter(|_| !renamed).map(|c| c.into_iter().map(|c| c.0).collect());
                 out.push((alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone()), cols));
