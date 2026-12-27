@@ -355,6 +355,9 @@ jobs:
           cache-on-failure: true
           save-if: false
       - run: cargo run --locked --profile ci -p pgmem-conformance
+      # Mutated input (a fixed seed) to the wire protocol, the parser and execute_batch: none may
+      # abort the process. The Fuzz workflow runs more.
+      - run: cargo run --locked --profile ci -p pgmem-conformance -- --fuzz
 
   # Every pgmem-go test has a Rust counterpart (parity/go_tests.tsv), and PROGRESS.md's metrics are current.
 

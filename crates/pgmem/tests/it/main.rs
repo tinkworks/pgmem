@@ -119,6 +119,7 @@ mod limit_all;
 mod lock_levels;
 mod locking;
 mod m2;
+mod malformed_input;
 mod math_funcs;
 mod math_text_funcs;
 mod migration_noops;
