@@ -421,7 +421,7 @@ impl Node {
     }
 
     /// The object as DROP names it.
-    fn describe(self, cat: &Catalog) -> String {
+    pub(crate) fn describe(self, cat: &Catalog) -> String {
         let shown = |q: Option<QualName>| q.map(|q| display_name(cat, &q)).unwrap_or_default();
         let table = |oid: Oid| shown(cat.table_by_oid(oid).map(|t| t.qualified()));
         let column = |(t, slot): Column| {

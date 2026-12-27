@@ -9,13 +9,14 @@ use crate::policy_refs::RuleBody;
 use crate::rowtype_deps::FieldChange;
 use crate::session::SessionEnv;
 use crate::stored_exprs::{self, Change, Rewriter, Stored};
-use pgmem_catalog::{Catalog, Oid, QualName, Relation, TableDef, TypeDefKind};
+use pgmem_catalog::{Catalog, ConstraintKind, Oid, PartitionKeyPart, QualName, Relation, TableDef, TypeDefKind};
 use pgmem_ir::{self as ir, Leaf, SelectItem};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlResult, Type};
 use std::collections::HashMap;
 
-/// An object depending on an attribute of a composite type.
+/// An object depending on an attribute of a composite type, or on a type its expressions name.
+#[derive(Clone, Debug)]
 pub(crate) enum FieldUser {
     /// A CHECK constraint of a table.
     Check { table: QualName, name: String, oid: Oid },
@@ -36,14 +37,15 @@ pub(crate) enum FieldUser {
 impl FieldUser {
     /// How `pg_depend` reporting names the object (one [`column_drop`](crate::column_drop)
     /// does not describe).
-    fn describe(&self, cat: &Catalog) -> String {
+    pub(crate) fn describe(&self, cat: &Catalog) -> String {
+        let shown = |name: &QualName| crate::ddl::display_name(cat, name);
         match self {
             FieldUser::Object(_) => String::new(),
-            FieldUser::Statistics { name, .. } => format!("statistics object {}", name.name),
-            FieldUser::Partitioned { table, .. } => format!("table {}", crate::ddl::display_name(cat, table)),
-            FieldUser::Check { table, name, .. } => format!("constraint {name} on table {}", table.name),
-            FieldUser::Index { name, .. } => format!("index {name}"),
-            FieldUser::Generated { table, column, .. } => format!("column {column} of table {}", table.name),
+            FieldUser::Statistics { name, .. } => format!("statistics object {}", crate::statistics::display_name(cat, name)),
+            FieldUser::Partitioned { table, .. } => format!("table {}", shown(table)),
+            FieldUser::Check { table, name, .. } => format!("constraint {name} on table {}", shown(table)),
+            FieldUser::Index { table, name, .. } => format!("index {}", shown(&QualName::new(&table.schema, name))),
+            FieldUser::Generated { table, column, .. } => format!("column {column} of table {}", shown(table)),
             FieldUser::DomainCheck { name, .. } => format!("constraint {name}"),
         }
     }
@@ -82,7 +84,7 @@ impl FieldUser {
     }
 
     /// The table or view the object is part of.
-    fn table(&self, cat: &Catalog) -> Option<Oid> {
+    pub(crate) fn table(&self, cat: &Catalog) -> Option<Oid> {
         match self {
             FieldUser::Check { table, .. } | FieldUser::Index { table, .. } => cat.table_q(table).map(|t| t.oid),
             FieldUser::Generated { table_oid, .. } => Some(*table_oid),
@@ -95,8 +97,34 @@ impl FieldUser {
         }
     }
 
+    /// The table or domain the object is part of.
+    pub(crate) fn owner(&self, cat: &Catalog) -> Option<QualName> {
+        if let FieldUser::DomainCheck { domain, .. } = self {
+            return Some(domain.clone());
+        }
+        cat.table_by_oid(self.table(cat)?).map(|t| t.qualified())
+    }
+
+    /// Whether the drop of `column` takes the object along without reporting it.
+    pub(crate) fn goes_with(&self, cat: &Catalog, column: crate::column_drop::Column) -> bool {
+        let (table, slot) = column;
+        if self.table(cat) != Some(table) {
+            return false;
+        }
+        let Some(t) = cat.table_by_oid(table) else { return false };
+        let name = &t.columns[slot].name;
+        match self {
+            FieldUser::Check { oid, .. } => t.constraints.iter().any(|c| c.oid == *oid && crate::bind::ddl::constraint_uses(c, slot, name)),
+            FieldUser::Index { oid, .. } => t.indexes.iter().any(|i| i.oid == *oid && crate::bind::ddl::index_uses(i, slot, name)),
+            FieldUser::Statistics { oid, .. } => cat
+                .statistics()
+                .any(|s| s.oid == *oid && (s.columns.contains(&slot) || s.exprs.iter().any(|e| e.referenced_columns().contains(name)))),
+            _ => false,
+        }
+    }
+
     /// Creation order, the order the dependencies were recorded in.
-    fn order(&self) -> Oid {
+    pub(crate) fn order(&self) -> Oid {
         match self {
             FieldUser::Check { oid, .. }
             | FieldUser::Index { oid, .. }
@@ -231,6 +259,55 @@ pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
     out
 }
 
+/// The parts of tables and domains whose expressions `names` finds something in, with what it
+/// returned: CHECK and exclusion constraints, indexes, generated columns, partition keys,
+/// statistics, policies and domain constraints. A partition's index goes with its parent.
+pub(crate) fn expression_users<T: Ord>(cat: &Catalog, names: impl Fn(&ir::Expr) -> Option<T>) -> Vec<(FieldUser, T)> {
+    let mut out = Vec::new();
+    for t in cat.tables() {
+        let table = || t.qualified();
+        for c in &t.constraints {
+            let found = match &c.kind {
+                ConstraintKind::Check { expr } => names(expr),
+                ConstraintKind::Exclude { elements, predicate, .. } => {
+                    elements.iter().map(|(e, _)| e).chain(predicate).filter_map(&names).min()
+                }
+                _ => None,
+            };
+            out.extend(found.map(|f| (FieldUser::Check { table: table(), name: c.name.clone(), oid: c.oid }, f)));
+        }
+        // The index of a constraint goes with it.
+        for i in t.indexes.iter().filter(|i| !t.has_constraint(&i.name) && cat.index_parent(i.oid).is_none()) {
+            let found = i.exprs.iter().chain(&i.predicate).filter_map(&names).min();
+            out.extend(found.map(|f| (FieldUser::Index { table: table(), name: i.name.clone(), oid: i.oid }, f)));
+        }
+        for (_, c) in t.live_columns() {
+            let found = c.generated.as_ref().and_then(&names);
+            out.extend(found.map(|f| (FieldUser::Generated { table: table(), column: c.name.clone(), table_oid: t.oid }, f)));
+        }
+        if let Some(key) = cat.partition_key(t.oid) {
+            let exprs = key.parts.iter().filter_map(|p| if let PartitionKeyPart::Expr(e) = p { Some(e) } else { None });
+            out.extend(exprs.filter_map(&names).min().map(|f| (FieldUser::Partitioned { table: table(), oid: t.oid }, f)));
+        }
+    }
+    for s in cat.statistics() {
+        let found = s.exprs.iter().filter_map(&names).min();
+        out.extend(found.map(|f| (FieldUser::Statistics { name: QualName::new(&s.schema, &s.name), oid: s.oid }, f)));
+    }
+    for p in cat.policies() {
+        let found = p.exprs().filter_map(|x| names(&x.expr)).min();
+        out.extend(found.map(|f| (FieldUser::Object(Node::Policy(p.oid)), f)));
+    }
+    for t in cat.types() {
+        let TypeDefKind::Domain { checks, .. } = &t.kind else { continue };
+        for c in checks {
+            let domain = QualName::new(&t.schema, &t.name);
+            out.extend(names(&c.expr).map(|f| (FieldUser::DomainCheck { domain, name: c.name.clone(), oid: c.oid }, f)));
+        }
+    }
+    out
+}
+
 /// Leaves out what goes with a table that is itself in `users` (partitioned by the attribute), its
 /// partitions and their parts, and the rules on a view in it, which Postgres does not report either.
 fn drop_parts_of_going(cat: &Catalog, users: &mut Vec<FieldUser>) {
@@ -331,7 +408,7 @@ pub(crate) fn drop_all(txn: &mut Txn, users: Vec<FieldUser>, env: &SessionEnv, s
 
 /// Drops one of the objects `users` found (`DROP ... CASCADE` of it); returns the descriptions
 /// of what went: the object and its own dependents.
-fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
+pub(crate) fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
     let mut dropped = Vec::new();
     if !matches!(user, FieldUser::Object(_)) {
         dropped.push(user.describe(txn.catalog()));

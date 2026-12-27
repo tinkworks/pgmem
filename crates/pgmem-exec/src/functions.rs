@@ -715,6 +715,11 @@ impl FunctionDependents {
         self.lines.is_empty()
     }
 
+    /// The DETAIL lines.
+    pub(crate) fn into_lines(self) -> Vec<String> {
+        self.lines
+    }
+
     /// Appends another function's dependents.
     pub(crate) fn extend(&mut self, other: FunctionDependents) {
         self.lines.extend(other.lines);

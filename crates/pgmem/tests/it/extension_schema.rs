@@ -516,3 +516,136 @@ fn stored_expressions_follow_the_type_to_another_schema() {
         [["'x'::s1.citext"], ["('{x}'::s1.citext[])::text"]]
     );
 }
+
+/// What `DROP EXTENSION citext` without CASCADE lists.
+fn drop_detail(c: &mut Client) -> String {
+    let e = expect_code(c.batch_execute("DROP EXTENSION citext"), "2BP01");
+    assert_eq!(message(&e), "cannot drop extension citext because other objects depend on it");
+    detail(&e)
+}
+
+#[test]
+fn a_table_works_after_the_type_its_check_and_index_cast_to_is_dropped() {
+    let (_db, mut c) = setup();
+    let table = "CREATE TABLE users (id int, email text)";
+    for part in ["ALTER TABLE users ADD CHECK (email::citext <> 'root')", "CREATE UNIQUE INDEX ON users ((email::citext))"] {
+        c.batch_execute(&format!("CREATE EXTENSION citext; DROP TABLE IF EXISTS users; {table}; {part}")).expect("setup");
+        drop_detail(&mut c);
+        c.batch_execute("DROP EXTENSION citext CASCADE; INSERT INTO users VALUES (1, 'root'), (2, 'ROOT'), (3, 'root')").expect(part);
+    }
+    c.batch_execute(
+        "DROP TABLE users; CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext;
+         CREATE TABLE users (id int, email text CONSTRAINT ck CHECK (email::ext.citext::text <> 'root'));
+         CREATE UNIQUE INDEX ui ON users ((email::ext.citext::text))",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "extension citext depends on schema ext\nconstraint ck on table users depends on type ext.citext\n\
+         index ui depends on type ext.citext"
+    );
+    c.batch_execute("DROP SCHEMA ext CASCADE; INSERT INTO users VALUES (1, 'root'), (2, 'root')").expect("insert");
+}
+
+#[test]
+fn drop_extension_takes_every_expression_that_names_its_type() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext; CREATE SCHEMA o;
+         CREATE DOMAIN d AS text CONSTRAINT dc CHECK (VALUE::citext::text <> 'x');
+         CREATE DOMAIN dd AS text DEFAULT 'x'::citext;
+         CREATE TABLE users (id int, email text, c citext,
+             g text GENERATED ALWAYS AS (email::citext::text) STORED,
+             CONSTRAINT ck CHECK (email::citext::text <> 'root'),
+             CONSTRAINT arr CHECK (email::citext[] IS NOT NULL),
+             CONSTRAINT with_c CHECK (c IS NOT NULL OR email::citext IS NOT NULL),
+             CONSTRAINT with_g CHECK (g::citext::text <> 'x'),
+             CONSTRAINT ex EXCLUDE USING btree (id WITH =) WHERE (email::citext::text = 'x'));
+         CREATE INDEX ie ON users ((email::citext::text));
+         CREATE INDEX ip ON users (id) WHERE email::citext::text = 'a';
+         CREATE STATISTICS o.st ON (email::citext::text), id FROM users;
+         CREATE POLICY p ON users USING (c IS NOT NULL AND email::citext::text = 'a');
+         CREATE VIEW vg AS SELECT g FROM users;
+         CREATE TABLE parent (a text CONSTRAINT pc CHECK (a::citext::text <> 'x'));
+         CREATE TABLE kid () INHERITS (parent);
+         CREATE TABLE part (k int, a text CONSTRAINT tc CHECK (a::citext::text <> 'x')) PARTITION BY LIST (k);
+         CREATE TABLE part1 PARTITION OF part DEFAULT;
+         CREATE INDEX pi ON part ((a::citext::text));
+         CREATE TABLE key (a citext, b text) PARTITION BY LIST ((b::citext::text));
+         CREATE TABLE key1 PARTITION OF key DEFAULT",
+    )
+    .expect("setup");
+    let objects = [
+        ("constraint arr on table users", "type citext[]"),
+        ("constraint dc", "type citext"),
+        ("type dd", "type citext"),
+        ("column c of table users", "type citext"),
+        ("column g of table users", "type citext"),
+        ("view vg", "column g of table users"),
+        ("constraint ck on table users", "type citext"),
+        ("constraint ex on table users", "type citext"),
+        ("index ie", "type citext"),
+        ("index ip", "type citext"),
+        ("statistics object o.st", "type citext"),
+        ("policy p on table users", "type citext"),
+        ("constraint pc on table parent", "type citext"),
+        ("constraint pc on table kid", "type citext"),
+        ("constraint tc on table part", "type citext"),
+        ("constraint tc on table part1", "type citext"),
+        ("index pi", "type citext"),
+        ("table key", "type citext"),
+    ];
+    let lines: Vec<String> = objects.iter().map(|(o, on)| format!("{o} depends on {on}")).collect();
+    assert_eq!(drop_detail(&mut c), lines.join("\n"));
+
+    let names: Vec<&str> = objects.iter().map(|(o, _)| *o).collect();
+    assert_eq!(RawConn::connect(&db, &mut c).query("DROP EXTENSION citext CASCADE").notices, [cascades(&names)]);
+    c.batch_execute(
+        "INSERT INTO users VALUES (1, 'root'), (1, 'root'); INSERT INTO parent VALUES ('x'); INSERT INTO kid VALUES ('x');
+         INSERT INTO part VALUES (1, 'x'); CREATE TABLE uses (d d); INSERT INTO uses VALUES ('x')",
+    )
+    .expect("everything left still works");
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT attname::text FROM pg_attribute WHERE attrelid = 'users'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+        ),
+        [["id"], ["email"]]
+    );
+    assert_eq!(
+        one(&mut c, "SELECT count(*) FROM pg_constraint WHERE conname IN ('ck', 'arr', 'with_c', 'with_g', 'ex', 'pc', 'tc', 'dc')"),
+        "0"
+    );
+}
+
+#[test]
+fn drop_extension_takes_the_functions_that_use_its_type() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext;
+         CREATE FUNCTION with_default(a text DEFAULT 'a'::citext::text) RETURNS text LANGUAGE sql AS 'SELECT a';
+         CREATE FUNCTION with_body(a text) RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT a::citext::text; END;
+         CREATE FUNCTION takes(citext) RETURNS text LANGUAGE sql AS 'SELECT 1::text';
+         CREATE FUNCTION takes(citext[]) RETURNS text LANGUAGE sql AS 'SELECT 1::text';
+         CREATE FUNCTION gives() RETURNS citext LANGUAGE sql AS $$ SELECT 'a'::text::public.citext $$;
+         CREATE FUNCTION other(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+         CREATE TABLE t (a text DEFAULT with_default('q'))",
+    )
+    .expect("setup");
+    let objects = [
+        ("function takes(citext[])", "type citext[]"),
+        ("function with_default(text)", "type citext"),
+        ("default value for column a of table t", "function with_default(text)"),
+        ("function with_body(text)", "type citext"),
+        ("function takes(citext)", "type citext"),
+        ("function gives()", "type citext"),
+    ];
+    let lines: Vec<String> = objects.iter().map(|(o, on)| format!("{o} depends on {on}")).collect();
+    assert_eq!(drop_detail(&mut c), lines.join("\n"));
+    let names: Vec<&str> = objects.iter().map(|(o, _)| *o).collect();
+    assert_eq!(RawConn::connect(&db, &mut c).query("DROP EXTENSION citext CASCADE").notices, [cascades(&names)]);
+    c.batch_execute("INSERT INTO t DEFAULT VALUES").expect("the default is gone");
+    assert_eq!(rows(&mut c, "SELECT a IS NULL, other('b') FROM t"), [["t", "b"]]);
+    expect_code(c.batch_execute("SELECT with_default()"), "42883");
+}

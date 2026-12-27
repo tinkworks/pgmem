@@ -1828,7 +1828,8 @@ pub(crate) fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
     i.columns.contains(&slot) || i.include.contains(&slot) || i.exprs.iter().chain(i.predicate.iter()).any(|e| expr_mentions(e, name))
 }
 
-fn constraint_uses(c: &Constraint, slot: usize, name: &str) -> bool {
+/// Whether a constraint reads the column.
+pub(crate) fn constraint_uses(c: &Constraint, slot: usize, name: &str) -> bool {
     match &c.kind {
         ConstraintKind::PrimaryKey { columns } | ConstraintKind::Unique { columns, .. } | ConstraintKind::ForeignKey { columns, .. } => {
             columns.contains(&slot)
