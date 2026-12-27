@@ -172,6 +172,7 @@ pub(crate) fn create_index(
     let Some((tname, idx)) = bind::bind_create_index(binder, ci)? else {
         return Ok(crate::ddl::notice(
             "CREATE INDEX",
+            code::DUPLICATE_TABLE,
             format!("relation \"{}\" already exists, skipping", ci.name.clone().unwrap_or_default()),
         ));
     };

@@ -917,7 +917,7 @@ impl Session {
                 if if_exists {
                     result.notices.push(Notice {
                         severity: "NOTICE",
-                        code: "42P06",
+                        code: "00000",
                         message: format!("database \"{name}\" does not exist, skipping"),
                     });
                     continue;

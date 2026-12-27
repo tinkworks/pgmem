@@ -170,6 +170,7 @@ mod server;
 mod session_statements;
 mod setnow;
 mod settings_fidelity;
+mod skip_notices;
 mod smoke;
 mod stack_depth;
 mod startup_settings;
