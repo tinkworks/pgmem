@@ -8,7 +8,7 @@
 //! at COMMIT, so what a statement reads is as new as in PostgreSQL, whose catalog reads always see
 //! the latest commit. What may change between a statement and the next replay is what PostgreSQL's
 //! locks let change, provided ours holds the relation locks PostgreSQL takes. Where pgmem takes no
-//! such lock (functions, types, schemas and roles that new objects refer to), the replay itself
+//! such lock (roles, and the uses of functions and types that `object_locks.rs` leaves out), the replay itself
 //! refuses, with `40001`, except that new objects of one side follow a type or collation that the
 //! other renamed or moved ([`Renames`]), as PostgreSQL's do, which hold its OID:
 //!
@@ -27,6 +27,9 @@
 //! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
 //! - a merge in which a name is no longer unique in its namespace (the types and functions of installed
 //!   extensions count, under the extension's schema), or a type contains itself.
+//!
+//! Before that, at READ COMMITTED, each side's catalog gets the schema names the other side gave
+//! ([`Catalog::follow_schemas`]), so a renamed schema is not a change here.
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
@@ -72,7 +75,7 @@
 use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
 use crate::names::{not_in, unlike};
 use crate::rewrite::Renamed;
-use pgmem_ir::{Expr, FunctionCall, Literal, TypeName};
+use pgmem_ir::{Expr, FunctionCall, Leaf, Literal, TypeName};
 use pgmem_types::Type;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -656,6 +659,9 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
         });
     owners_ok && array_names_ok && grants_ok
 }
+
+/// `ALTER SCHEMA ... RENAME` on a catalog: the old name and the new one.
+pub type SchemaRename = fn(&mut Catalog, &str, &str) -> pgmem_types::SqlResult<()>;
 
 /// What a side changed that the other's changes may have been made for as it was.
 #[derive(Default)]
@@ -1436,7 +1442,80 @@ impl Refs {
 }
 
 impl Catalog {
-    /// The definitions with stored expressions that are not as in `base`, in a catalog of their own.
+    /// `base`, `self` (changed since `base`) and `cur` (changed since `base` by others), each with the
+    /// schema names the other side gave, as if `rename` had run on them: what a side has in, or refers to
+    /// in, a schema follows it. None if neither side renamed a schema, and `Some(None)` if one cannot
+    /// follow: its new name is taken, or a string that may name an object in it is left.
+    pub fn follow_schemas(&self, base: &Catalog, cur: &Catalog, rename: SchemaRename) -> Option<Option<[Catalog; 3]>> {
+        let (ours, theirs) = (self.renamed_schemas(base), cur.renamed_schemas(base));
+        if ours.is_empty() && theirs.is_empty() {
+            return None;
+        }
+        let follow = || {
+            let new_base = base.with_schemas(&theirs, rename)?.with_schemas(&ours, rename)?;
+            let (mine, cur) = (self.with_schemas(&theirs, rename)?, cur.with_schemas(&ours, rename)?);
+            // Sequence and `reg*` names are strings.
+            let left = |side: &Catalog, renamed: &[(Oid, Renamed)]| {
+                let mut found = false;
+                if !renamed.is_empty() {
+                    side.definitions_since(&new_base).rewrite_names(&mut |leaf| {
+                        if let Leaf::String(s) = leaf {
+                            found |= renamed.iter().any(|(_, (old, _))| mentions(s, &old.name));
+                        }
+                    });
+                }
+                found
+            };
+            (!left(&mine, &theirs) && !left(&cur, &ours)).then_some([new_base, mine, cur])
+        };
+        Some(follow())
+    }
+
+    /// This catalog with the schemas that have another name in `later` under that name, if there are any,
+    /// and those schemas.
+    pub fn with_schemas_of(&self, later: &Catalog, rename: SchemaRename) -> Option<(Catalog, Vec<Oid>)> {
+        let renamed = later.renamed_schemas(self);
+        if renamed.is_empty() {
+            return None;
+        }
+        Some((self.with_schemas(&renamed, rename)?, renamed.into_iter().map(|(oid, _)| oid).collect()))
+    }
+
+    /// The schemas of `base` with another name here.
+    fn renamed_schemas(&self, base: &Catalog) -> Vec<(Oid, Renamed)> {
+        let now = |b: &super::SchemaDef| self.schema_by_oid(b.oid).filter(|n| n.name != b.name);
+        let name = |s: &super::SchemaDef| QualName::new("", &s.name);
+        base.schemas.values().filter_map(|b| now(b).map(|n| (b.oid, (name(b), name(n))))).collect()
+    }
+
+    /// A copy with the schemas renamed, or None if it does not have one under its old name or has another
+    /// of a new name.
+    fn with_schemas(&self, renamed: &[(Oid, Renamed)], rename: SchemaRename) -> Option<Catalog> {
+        let mut out = self.clone();
+        if renamed.iter().any(|(oid, (old, _))| out.schema(&old.name).is_none_or(|s| s.oid != *oid)) {
+            return None;
+        }
+        // All of them leave before the first arrives: names may be swapped. No user can take this name.
+        let between = |oid: &Oid| format!("pg_renamed_{oid}");
+        let swapped = renamed.iter().any(|(_, (_, new))| renamed.iter().any(|(_, (old, _))| old == new));
+        for (oid, (old, new)) in renamed {
+            rename(&mut out, &old.name, &if swapped { between(oid) } else { new.name.clone() }).ok()?;
+        }
+        for (oid, (_, new)) in renamed.iter().filter(|_| swapped) {
+            rename(&mut out, &between(oid), &new.name).ok()?;
+        }
+        Some(out)
+    }
+
+    /// The types, functions and schemas of `before` that are gone here.
+    pub fn lost_objects(&self, before: &Catalog) -> Vec<Oid> {
+        let types = replaced(&before.types, &self.types).map(|(b, _)| b.oid).filter(|oid| self.type_by_oid(*oid).is_none());
+        let functions = replaced(&before.functions, &self.functions).filter(|(_, now)| now.is_none()).map(|(b, _)| b.oid);
+        let schemas = replaced(&before.schemas, &self.schemas).map(|(b, _)| b.oid).filter(|oid| self.schema_by_oid(*oid).is_none());
+        types.chain(functions).chain(schemas).collect()
+    }
+
+    /// The definitions, but for sequences and roles, that are not as in `base`, in a catalog of their own.
     pub fn definitions_since(&self, base: &Catalog) -> Catalog {
         fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
             changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -1448,6 +1527,9 @@ impl Catalog {
         only.functions = new(&base.functions, &self.functions);
         only.triggers = new(&base.triggers, &self.triggers);
         only.statistics = new(&base.statistics, &self.statistics);
+        only.casts = new(&base.casts, &self.casts);
+        only.collations = new(&base.collations, &self.collations);
+        only.event_triggers = new(&base.event_triggers, &self.event_triggers);
         only.rules = new(&base.rules, &self.rules);
         only.policies = new(&base.policies, &self.policies);
         only.partition_keys = new(&base.partition_keys, &self.partition_keys);

@@ -1769,10 +1769,17 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
         return Err(SqlError::new(code::RESERVED_NAME, format!("unacceptable schema name \"{rename_to}\""))
             .with_detail("The prefix \"pg_\" is reserved for system schemas."));
     }
-    txn.catalog_mut().rename_schema(name, rename_to)?;
-    crate::typeddl::rewrite_schema_refs(txn, name, rename_to);
+    rename_schema(txn.catalog_mut(), name, rename_to)?;
+    Ok(tag("ALTER SCHEMA"))
+}
+
+/// Renames a schema, with what refers to it. Also run on the catalog of a transaction that goes on
+/// next to the rename (`Database::set_schema_rename`).
+pub(crate) fn rename_schema(cat: &mut Catalog, name: &str, rename_to: &str) -> SqlResult<()> {
+    cat.rename_schema(name, rename_to)?;
+    cat.rewrite_schema_refs(name, rename_to);
     // Stored references (serial defaults) name the schema.
-    let tables: Vec<TableDef> = txn.catalog().tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
+    let tables: Vec<TableDef> = cat.tables().filter(|t| t.schema == rename_to).map(|t| (**t).clone()).collect();
     for mut t in tables {
         for c in &mut t.columns {
             if let Some(ir::Expr::Function(f)) = &mut c.default
@@ -1786,9 +1793,9 @@ pub(crate) fn alter_schema(name: &str, rename_to: &str, txn: &mut Txn) -> SqlRes
             }
         }
         let key = t.qualified();
-        txn.catalog_mut().replace_table(&key, t);
+        cat.replace_table(&key, t);
     }
-    Ok(tag("ALTER SCHEMA"))
+    Ok(())
 }
 
 /// `ALTER ... SET SCHEMA`: moves a relation or type (a table takes its indexes, row type and

@@ -52,6 +52,52 @@ impl Catalog {
         });
     }
 
+    /// `ALTER SCHEMA old RENAME TO new`: the schema of every qualified type, collation, relation and
+    /// function name, and the stored search paths.
+    pub fn rewrite_schema_refs(&mut self, old: &str, new: &str) {
+        self.rewrite_names(&mut |leaf| match leaf {
+            Leaf::Type(ty) if ty.schema.as_deref() == Some(old) => ty.schema = Some(new.to_owned()),
+            Leaf::Collation(name) | Leaf::Relation(name) | Leaf::Target(name) | Leaf::Function(name, _) if name.schema() == Some(old) => {
+                new.clone_into(&mut name.0[0]);
+            }
+            _ => {}
+        });
+        let replace = |path: &mut Vec<String>| -> bool {
+            let mut changed = false;
+            for s in path.iter_mut().filter(|s| *s == old) {
+                new.clone_into(s);
+                changed = true;
+            }
+            changed
+        };
+        let snapshot = self.clone();
+        for t in snapshot.tables() {
+            let mut def = (**t).clone();
+            if def.matview.as_mut().is_some_and(|mv| replace(&mut mv.search_path)) {
+                let key = def.qualified();
+                self.replace_table(&key, def);
+            }
+        }
+        for v in snapshot.views() {
+            let mut def = (**v).clone();
+            if replace(&mut def.search_path) {
+                self.replace_view(&QualName::new(&def.schema, &def.name), def);
+            }
+        }
+        for f in snapshot.functions() {
+            let mut def = (**f).clone();
+            if def.sql_body.as_mut().is_some_and(|b| replace(&mut Arc::make_mut(b).search_path)) {
+                self.put_function(def);
+            }
+        }
+        for p in snapshot.policies() {
+            let mut def = (**p).clone();
+            if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
+                self.put_policy(def);
+            }
+        }
+    }
+
     /// Visits the names in every stored expression, and stores the definitions `f` changed.
     pub fn rewrite_names(&mut self, f: &mut dyn FnMut(Leaf)) {
         let snapshot = self.clone();

@@ -28,7 +28,7 @@ pub use locks::Claim;
 pub use notify::{Notification, NotifyHub};
 pub use wait::WaitLimits;
 
-use pgmem_catalog::{Catalog, Oid, SequenceDef, TableDef};
+use pgmem_catalog::{Catalog, Oid, SchemaRename, SequenceDef, TableDef};
 use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -243,6 +243,8 @@ pub struct Database {
     next_backend_pid: AtomicI32,
     /// See [`Database::set_definition_check`].
     definition_check: OnceLock<DefinitionCheck>,
+    /// See [`Database::set_schema_rename`].
+    schema_rename: OnceLock<SchemaRename>,
 }
 
 /// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`. It may give
@@ -305,6 +307,7 @@ impl Database {
             ssi: Mutex::new(Ssi::default()),
             next_backend_pid: AtomicI32::new(FIRST_BACKEND_PID),
             definition_check: OnceLock::new(),
+            schema_rename: OnceLock::new(),
         }
     }
 
@@ -312,6 +315,11 @@ impl Database {
     /// storage cannot bind itself. The first one set stays.
     pub fn set_definition_check(&self, check: DefinitionCheck) {
         let _ = self.definition_check.set(check);
+    }
+
+    /// Sets how a schema is renamed in the catalog of a transaction that goes on next to the rename.
+    pub fn set_schema_rename(&self, rename: SchemaRename) {
+        let _ = self.schema_rename.set(rename);
     }
 
     /// Registers a database name, allocating a stable server-local OID.
@@ -1130,26 +1138,31 @@ impl Txn {
             return Ok(None);
         }
         let db = &self.db;
-        let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
         // The stricter levels keep their snapshot's catalog, and commit as if they came first.
         let strict = self.isolation != Isolation::ReadCommitted;
+        // At READ COMMITTED, each side goes on in the schemas the other renamed.
+        let followed = db.schema_rename.get().filter(|_| !strict).and_then(|rename| ours.follow_schemas(base, &cur.catalog, *rename));
+        let (base, ours, theirs): (&Catalog, &Catalog, &Catalog) = match &followed {
+            None => (base, ours, &cur.catalog),
+            Some(Some([base, ours, theirs])) => (base, ours, theirs),
+            Some(None) => return Err(concurrent_schema_change()),
+        };
+        let is_current = |name: &str| db.database_by_name(name).is_some_and(|(_, d)| Arc::ptr_eq(&d, db));
         // A backstop: the writers' relation locks keep others from changing these.
-        let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
+        let stale_rows = || self.changes.keys().any(|t| theirs.row_rules_changed(base, *t));
         // Rows in new columns whose type the other side changed. Those in ours are checked against their
         // definition; theirs may get more until COMMIT, so ours must not have changed it at all.
         let has_rows =
             |t: &Oid| self.changes.get(t).is_some_and(|c| !c.inserted.is_empty()) || cur.tables.get(t).is_some_and(|d| !d.rows.is_empty());
         let other_types = || {
-            cur.catalog.new_columns_of_changed_types(base, ours).iter().any(has_rows)
-                || !ours.new_columns_of_changed_types(base, &cur.catalog).is_empty()
+            theirs.new_columns_of_changed_types(base, ours).iter().any(has_rows)
+                || !ours.new_columns_of_changed_types(base, theirs).is_empty()
         };
-        let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
+        let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, theirs, strict, &is_current) };
         // What one side defined is bound again when the other redefined types.
         let valid = |merged: &mut Catalog| {
             let Some(check) = db.definition_check.get() else { return true };
-            [(ours, &*cur.catalog), (&*cur.catalog, ours)]
-                .into_iter()
-                .all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
+            [(ours, theirs), (theirs, ours)].into_iter().all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
         };
         merged.and_then(|mut merged| valid(&mut merged).then_some(merged)).map(Some).ok_or_else(concurrent_schema_change)
     }

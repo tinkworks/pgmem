@@ -40,6 +40,7 @@ mod inherit;
 mod join;
 mod keyscan;
 pub mod lock_levels;
+mod object_locks;
 pub mod opclass;
 mod ownership;
 pub mod partition;
