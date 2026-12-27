@@ -157,13 +157,53 @@ pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
         Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        // A name PostgreSQL has too stays as it is: the arguments tell which one is called.
-        Leaf::Function(name) if name.0.len() == 1 && !crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) => {
-            if let Some(f) = catalog.find_functions(name).first() {
-                *name = ObjectName(vec![f.schema.clone(), f.name.clone()]);
-            }
-        }
+        Leaf::Function(name) => qualify_function(name, catalog),
         _ => {}
+    });
+}
+
+/// Schema-qualifies an unqualified name of user functions. A name PostgreSQL or an extension has too
+/// stays as it is: the arguments tell which one is called.
+fn qualify_function(name: &mut pgmem_ir::ObjectName, catalog: &Catalog) {
+    let shared = |n: &str| {
+        crate::catalog_views::builtin_procs().iter().any(|p| p.name == n)
+            || crate::extensions::extension_procs().iter().any(|p| p.name == n)
+    };
+    if name.0.len() == 1
+        && !shared(name.base())
+        && let Some(f) = catalog.find_functions(name).first()
+    {
+        *name = pgmem_ir::ObjectName(vec![f.schema.clone(), f.name.clone()]);
+    }
+}
+
+/// Schema-qualifies the user functions called by the expressions `stmt` stores in a table, index,
+/// domain, statistics object or argument default, as PostgreSQL stores their OIDs. Views, policies and
+/// rules keep the search path they were made with instead.
+pub(crate) fn qualify_stored_functions(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
+    use pgmem_ir::Statement as S;
+    let stores = match stmt {
+        S::CreateTable(ct) => ct.as_query.is_none(),
+        S::AlterTable(_) | S::CreateIndex(_) | S::CreateDomain(_) | S::AlterDomain(_) | S::CreateStatistics(_) | S::CreateFunction(_) => {
+            true
+        }
+        _ => false,
+    };
+    if stores {
+        stmt.walk_leaves_mut(&mut |leaf| {
+            if let pgmem_ir::Leaf::Function(name) = leaf {
+                qualify_function(name, catalog);
+            }
+        });
+    }
+}
+
+/// [`qualify_stored_functions`] of one expression.
+pub(crate) fn qualify_expr_functions(expr: &mut pgmem_ir::Expr, catalog: &Catalog) {
+    expr.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Function(name) = leaf {
+            qualify_function(name, catalog);
+        }
     });
 }
 

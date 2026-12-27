@@ -795,3 +795,41 @@ fn a_trigger_condition_that_casts_to_an_array_of_the_type_goes_with_it() {
     c.batch_execute("INSERT INTO t VALUES (1, '{a}'); INSERT INTO p VALUES (1, '{a}')").expect("insert");
     assert_eq!(rows(&mut c, "SELECT id::text FROM t UNION ALL SELECT id::text FROM p"), [["1"], ["1"]]);
 }
+
+#[test]
+fn drop_extension_takes_the_functions_that_use_a_type_over_its_type() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext;
+         CREATE DOMAIN addr AS citext; CREATE DOMAIN sub AS addr; CREATE DOMAIN other AS text;
+         CREATE FUNCTION norm(text) RETURNS addr LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::public.addr';
+         CREATE FUNCTION deep(text) RETURNS text LANGUAGE sql IMMUTABLE RETURN $1::sub::text;
+         CREATE FUNCTION many(addr[]) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+         CREATE FUNCTION kept(text) RETURNS other LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::public.other';
+         CREATE TABLE users (id int, email text, CONSTRAINT ck CHECK (norm(email) <> 'root'),
+             CONSTRAINT keep CHECK (kept(email) <> 'x'));
+         CREATE UNIQUE INDEX ui ON users (deep(email))",
+    )
+    .expect("setup");
+    // What each is reported to depend on can differ: PostgreSQL may name one of citext's operators.
+    let detail = drop_detail(&mut c);
+    let mut objects: Vec<&str> = detail.lines().filter_map(|l| l.split(" depends on ").next()).collect();
+    objects.sort_unstable();
+    assert_eq!(
+        objects,
+        [
+            "constraint ck on table users",
+            "function deep(text)",
+            "function many(addr[])",
+            "function norm(text)",
+            "index ui",
+            "type addr",
+            "type sub",
+        ]
+    );
+    let notices = RawConn::connect(&db, &mut c).query("DROP EXTENSION citext CASCADE").notices;
+    assert!(notices[0].starts_with("drop cascades to 7 other objects"), "{notices:?}");
+    c.batch_execute("INSERT INTO users VALUES (1, 'root'), (1, 'root')").expect("the table still works");
+    assert_eq!(rows(&mut c, "SELECT conname::text FROM pg_constraint WHERE conrelid = 'users'::regclass AND contype = 'c'"), [["keep"]]);
+    assert_eq!(rows(&mut c, "SELECT proname::text FROM pg_proc WHERE proname IN ('norm', 'deep', 'many', 'kept')"), [["kept"]]);
+}

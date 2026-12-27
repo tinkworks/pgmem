@@ -186,6 +186,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         bind::own_type::canonicalize(ct, binder.catalog);
     }
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
+    crate::usertypes::qualify_stored_functions(&mut canonical, binder.catalog);
     let stmt = &canonical;
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
@@ -1516,8 +1517,12 @@ fn schema_users(
     for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
         crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
     }
-    for ty in members.iter().flat_map(|(oid, _)| crate::extensions::types_of(cat, *oid)) {
-        crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
+    for (oid, _) in &members {
+        crate::typeddl::with_extension(*oid, || {
+            for ty in crate::extensions::types_of(cat, *oid) {
+                crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
+            }
+        });
     }
     for (oid, member) in members.into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];

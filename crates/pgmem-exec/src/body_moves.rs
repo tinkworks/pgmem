@@ -1,10 +1,13 @@
-//! `ALTER ... SET SCHEMA` and SQL-standard function bodies. PostgreSQL stores a body with the OIDs
-//! of what it uses; pgmem stores schema-qualified names, which have to follow a moved object.
+//! `ALTER ... SET SCHEMA`, SQL-standard function bodies and the functions that stored expressions
+//! call. PostgreSQL stores the OIDs of what they use; pgmem stores schema-qualified names, which have
+//! to follow a moved object.
 
 use crate::bind::{Binder, Purpose, in_body};
+use crate::stored_exprs::{self, Change, Rewriter, Stored};
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SqlBody};
 use pgmem_ir::{Leaf, ObjectName, Statement};
 use pgmem_storage::Txn;
+use pgmem_types::SqlResult;
 use pgmem_types::context::{self, Pins};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -42,6 +45,75 @@ pub(crate) fn follow_function(txn: &mut Txn, moved: &FunctionDef, schema: &str) 
             });
         }
     });
+}
+
+/// Makes the expressions of tables, indexes, domains, statistics objects, triggers and argument
+/// defaults that call function `moved`, given as it was before, call it by its name now, `new`.
+pub(crate) fn follow_in_expressions(txn: &mut Txn, moved: &FunctionDef, new: &QualName) {
+    let catalog = txn.catalog().clone();
+    let old = QualName::new(&moved.schema, &moved.name);
+    let staying = catalog.functions().filter(|f| f.oid != moved.oid && f.schema == old.schema && f.name == old.name);
+    let staying: Vec<Oid> = staying.map(|f| f.oid).collect();
+    let mut changes = stored_exprs::changes(&catalog, &Follow { catalog: &catalog, oid: moved.oid, old: &old, new, staying: &staying });
+    changes.retain(|c| match c {
+        Change::Table(old, _) => old.matview.is_none(),
+        Change::PartitionKey(..) | Change::Type(..) | Change::Function(_) | Change::Statistics(_) | Change::Trigger(_) => true,
+        // Their names are looked up with the search path or the OIDs stored with them.
+        Change::View(..) | Change::Policy(_) | Change::Rule(_) => false,
+    });
+    stored_exprs::store(txn, changes);
+}
+
+/// Renames the calls of function `oid`, written `old`, to `new`, but not those of `staying`, the
+/// others of that name.
+struct Follow<'a> {
+    catalog: &'a Catalog,
+    oid: Oid,
+    old: &'a QualName,
+    new: &'a QualName,
+    staying: &'a [Oid],
+}
+
+impl Rewriter for Follow<'_> {
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let is_old = |name: &ObjectName| matches!(name.0.as_slice(), [s, base] if *s == self.old.schema && *base == self.old.name);
+        // Each call is bound under a name of its own that stands for all of them.
+        let mut numbered = stored.clone();
+        let mut stand_ins: Vec<Vec<String>> = Vec::new();
+        numbered.leaves(&mut |leaf| {
+            if let Leaf::Function(name) = leaf
+                && is_old(name)
+            {
+                name.0[0] = format!("\u{1}{}", stand_ins.len());
+                stand_ins.push(name.0.clone());
+            }
+        });
+        if stand_ins.is_empty() {
+            return;
+        }
+        let called = (!self.staying.is_empty()).then(|| {
+            let overloads = || self.staying.iter().copied().chain([self.oid]);
+            let functions = stand_ins.iter().flat_map(|n| overloads().map(|oid| (n.clone(), oid))).collect();
+            let pins = Arc::new(Pins { relations: Vec::new(), functions });
+            context::with_pins(&context::search_path().entries, &pins, || {
+                let b = Binder::new(self.catalog, &[]);
+                // What was bound before an error counts.
+                let _ = b.deferring_conversions(|| bind(&b, &numbered));
+                b.function_names()
+            })
+        });
+        let mut n = 0;
+        stored.leaves(&mut |leaf| {
+            if let Leaf::Function(name) = leaf
+                && is_old(name)
+            {
+                if called.as_ref().is_none_or(|c| c.iter().any(|(s, oid)| *s == stand_ins[n] && *oid == self.oid)) {
+                    *name = ObjectName(vec![self.new.schema.clone(), self.new.name.clone()]);
+                }
+                n += 1;
+            }
+        });
+    }
 }
 
 /// The functions with a body that calls `f`.

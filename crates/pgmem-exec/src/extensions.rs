@@ -345,6 +345,18 @@ pub(crate) fn drop_one(
     state: &StatementState,
 ) -> SqlResult<Vec<String>> {
     let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) else { return Ok(Vec::new()) };
+    crate::typeddl::with_extension(oid, || drop_with_dependents(name, oid, cascade, dropping, txn, env, state))
+}
+
+fn drop_with_dependents(
+    name: &str,
+    oid: Oid,
+    cascade: bool,
+    dropping: &[QualName],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
     // Its member relations and types go with it.
     let cat = txn.catalog();
     let mut dropping = dropping.to_vec();

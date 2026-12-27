@@ -13,6 +13,7 @@ use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::usertype::{EnumLabel, Field};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
+use std::cell::Cell;
 use std::sync::Arc;
 
 pub(crate) fn tag(t: &str) -> QueryResult {
@@ -818,8 +819,9 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         });
         found.into_iter().min()
     };
-    if crate::extensions::type_by_oid(cat, oid).is_some() {
-        for (d, arr) in function_dependents(cat, oid, mentions, expression_mentions, statement_mentions) {
+    let own_type = |e: &pgmem_catalog::ExtensionDef| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid);
+    if let Some(ext) = GOING.get().or_else(|| cat.extensions().find(|e| own_type(e)).map(|e| e.oid)) {
+        for (d, arr) in function_dependents(cat, ext, mentions, expression_mentions, statement_mentions) {
             if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
         }
     }
@@ -852,20 +854,37 @@ fn trigger_dependents(
     }
 }
 
-/// The functions using type `oid` of an extension, and whether each does through its array type.
-/// Functions depend on every type they use in PostgreSQL. Here only an extension's types take them
-/// along: `DROP TYPE` and `DROP TABLE` do not look at functions yet.
+thread_local! {
+    /// The extension being dropped (see [`with_extension`]).
+    static GOING: Cell<Option<Oid>> = const { Cell::new(None) };
+}
+
+/// Runs `f`, which lists or drops what depends on extension `ext`. In it every type that goes, such
+/// as a domain over one of the extension's types, takes along the functions that use it.
+pub(crate) fn with_extension<R>(ext: Oid, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Oid>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GOING.set(self.0);
+        }
+    }
+    let _restore = Restore(GOING.replace(Some(ext)));
+    f()
+}
+
+/// The functions using a type that goes with extension `ext`, and whether each does through its array
+/// type. Functions depend on every type they use in PostgreSQL. Here only the drop of an extension
+/// takes them along: `DROP TYPE` and `DROP TABLE` do not look at functions yet.
 fn function_dependents(
     cat: &Catalog,
-    oid: Oid,
+    ext: Oid,
     mentions: impl Fn(&Type) -> Option<bool>,
     expression_mentions: impl Fn(&ir::Expr) -> Option<bool>,
     statement_mentions: impl Fn(&ir::Statement) -> Option<bool>,
 ) -> Vec<(Dependent, bool)> {
-    // Its own functions go with the extension.
-    let ext = cat.extensions().find(|e| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid));
-    let members = ext.map(|e| cat.members_of_extension(e.oid)).unwrap_or_default();
-    let own = |f: Oid| members.iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f);
+    // Its own functions go with the extension, and a range type's constructors with the type.
+    let members = cat.members_of_extension(ext);
+    let own = |f: Oid| members.iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f) || cat.range_constructor(f).is_some();
     let mut out = Vec::new();
     for f in cat.functions().filter(|f| !own(f.oid)) {
         let returns: Vec<&Type> = match &f.ret {

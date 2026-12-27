@@ -127,7 +127,7 @@ impl FunctionDependents {
                         self.collect(cat, caller, known);
                     }
                 }
-                Part::Type(t) => crate::typeddl::dependent_lines(cat, t.oid, &t.name, &known.dropping, &mut lines),
+                Part::Type(t) => crate::typeddl::dependent_lines(cat, t.oid, &t.as_type().name(), &known.dropping, &mut lines),
                 Part::WithFunction => {}
             }
             if matches!(part, Part::User(FieldUser::Object(Node::Policy(_) | Node::Rule(_) | Node::Trigger(_)))) {

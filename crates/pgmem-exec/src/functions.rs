@@ -12,7 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, SqlBody};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -576,7 +576,11 @@ pub(crate) fn alter_function(
     }
     let oid = def.oid;
     let schema = def.schema.clone();
+    let new = QualName::new(&def.schema, &def.name);
     txn.catalog_mut().put_function(def);
+    if new != QualName::new(&f.schema, &f.name) {
+        crate::body_moves::follow_in_expressions(txn, &f, &new);
+    }
     if schema != f.schema {
         crate::body_moves::follow_function(txn, &f, &schema);
     }

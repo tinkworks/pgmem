@@ -694,3 +694,96 @@ fn drop_function_takes_what_calls_that_overload() {
     c.batch_execute("DROP FUNCTION f(text) CASCADE; INSERT INTO t (id) VALUES (1); INSERT INTO dt VALUES (1)").expect("cascade");
     assert_eq!(texts(&mut c, "SELECT t.a, t.b, v.a FROM t, v"), [[None, Some("1".to_owned()), Some("1".to_owned())]]);
 }
+
+/// Two schemas with a function `norm(text)`, and one with what calls it by its bare name.
+const TENANTS: &str = "CREATE SCHEMA t1; CREATE SCHEMA t2; SET search_path = t1;
+     CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)';
+     CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+     CREATE DOMAIN dom AS text DEFAULT norm('D') CONSTRAINT dck CHECK (norm(VALUE) <> 'root');
+     CREATE TABLE users (email text DEFAULT norm('X'), g text GENERATED ALWAYS AS (norm(email)) STORED, d dom,
+         CONSTRAINT ck CHECK (norm(email) <> 'root'));
+     ALTER TABLE users ADD CONSTRAINT ck2 CHECK (norm(email) <> 'admin');
+     CREATE UNIQUE INDEX ui ON users (norm(email));
+     CREATE STATISTICS st ON norm(email), upper(email) FROM users;
+     CREATE TRIGGER tr BEFORE INSERT ON users FOR EACH ROW WHEN (norm(NEW.email) <> 'y') EXECUTE FUNCTION trg();
+     CREATE TABLE part (a text) PARTITION BY LIST (norm(a)); CREATE TABLE part1 PARTITION OF part DEFAULT;
+     CREATE FUNCTION def(a text DEFAULT norm('Q')) RETURNS text LANGUAGE sql AS 'SELECT $1';
+     SET search_path = t2;
+     CREATE FUNCTION norm(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''other''';";
+
+#[test]
+fn drop_function_leaves_what_calls_its_namesake_in_another_schema() {
+    for path in ["t2", "public", "t2, t1", "t1, t2"] {
+        let (_db, mut c) = setup();
+        c.batch_execute(TENANTS).expect("setup");
+        c.batch_execute(&format!("SET search_path = {path}; DROP FUNCTION t2.norm(text)")).expect(path);
+        let e = expect_code(c.batch_execute("DROP FUNCTION t1.norm(text)"), "2BP01");
+        let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default().to_owned();
+        for user in [
+            "type ",
+            "default value for column email",
+            "column g",
+            "constraint ck ",
+            "constraint ck2 ",
+            "index ",
+            "statistics object ",
+            "column d of table t1.users depends on type t1.dom",
+            "trigger tr ",
+            "table ",
+            "function ",
+        ] {
+            assert!(detail.lines().any(|l| l.starts_with(user)), "{path}: no {user}in {detail}");
+        }
+        c.batch_execute("DROP FUNCTION t1.norm(text) CASCADE; INSERT INTO t1.users VALUES ('root'), ('root')").expect("insert");
+    }
+}
+
+#[test]
+fn stored_expressions_call_the_function_they_were_made_with() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TENANTS).expect("setup");
+    c.batch_execute("INSERT INTO t1.users (email, d) VALUES (DEFAULT, DEFAULT), ('A', 'B'); INSERT INTO t1.part VALUES ('A')")
+        .expect("insert");
+    assert_eq!(
+        texts(&mut c, "SELECT email, g, d::text FROM t1.users ORDER BY 1 DESC"),
+        [["x", "x", "d"], ["A", "a", "B"]].map(|r| r.map(|v| Some(v.to_owned())))
+    );
+    expect_code(c.batch_execute("INSERT INTO t1.users (email) VALUES ('ROOT')"), "23514");
+    assert_eq!(texts(&mut c, "SELECT t1.def()"), [[Some("q".to_owned())]]);
+    let def = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck'";
+    assert_eq!(texts(&mut c, def), [[Some("CHECK ((t1.norm(email) <> 'root'::text))".to_owned())]]);
+    c.batch_execute("SET search_path = t1").expect("path");
+    assert_eq!(texts(&mut c, def), [[Some("CHECK ((norm(email) <> 'root'::text))".to_owned())]]);
+    // The index is found for ON CONFLICT, and an inherited constraint written the same way merges.
+    c.batch_execute(
+        "INSERT INTO users (email) VALUES ('a') ON CONFLICT (norm(email)) DO NOTHING;
+         CREATE TABLE base (email text, CONSTRAINT bc CHECK (norm(email) <> 'b'));
+         CREATE TABLE child (CONSTRAINT bc CHECK (norm(email) <> 'b')) INHERITS (base)",
+    )
+    .expect("same expressions");
+}
+
+#[test]
+fn stored_expressions_follow_a_renamed_or_moved_function() {
+    let (_db, mut c) = setup();
+    c.batch_execute(TENANTS).expect("setup");
+    // Another overload in the same expression stays where it is.
+    c.batch_execute(
+        "CREATE FUNCTION t1.norm(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text';
+         CREATE TABLE t1.both (a text, i int, CONSTRAINT bo CHECK (t1.norm(t1.norm(a)) <> t1.norm(i)));
+         ALTER FUNCTION t1.norm(text) RENAME TO tidy; ALTER FUNCTION t1.tidy(text) SET SCHEMA public;
+         SET search_path = pg_catalog",
+    )
+    .expect("move");
+    let def = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('ck', 'bo') ORDER BY conname DESC";
+    assert_eq!(
+        texts(&mut c, def),
+        [["CHECK ((public.tidy(email) <> 'root'::text))"], ["CHECK ((public.tidy(public.tidy(a)) <> t1.norm(i)))"]]
+            .map(|r| r.map(|v| Some(v.to_owned())))
+    );
+    c.batch_execute("INSERT INTO t1.users (email) VALUES ('A'); INSERT INTO t1.both VALUES ('A', 1); INSERT INTO t1.part VALUES ('A')")
+        .expect("insert");
+    assert_eq!(texts(&mut c, "SELECT g, t1.def() FROM t1.users"), [["a", "q"].map(|v| Some(v.to_owned()))]);
+    c.batch_execute("DROP FUNCTION t1.norm(int) CASCADE; DROP FUNCTION t2.norm(text)").expect("drop the others");
+    expect_code(c.batch_execute("INSERT INTO t1.users (email) VALUES ('ROOT')"), "23514");
+}
