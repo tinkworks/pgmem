@@ -1364,7 +1364,7 @@ impl Session {
         let failed = self.status == TxStatus::Failed;
         let isolation = self.settings.get("transaction_isolation").cloned().unwrap_or_default();
         let read_only = self.txn_read_only;
-        // The transaction's SET LOCALs still hold for the deferred triggers.
+        // What the transaction set with SET LOCAL still holds for the deferred triggers.
         self.txn = Some(txn);
         let owed = if commit && !failed { self.run_owed() } else { Ok(Vec::new()) };
         let Some(txn) = self.txn.take() else { return Err(SqlError::internal("no transaction")) };
