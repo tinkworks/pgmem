@@ -106,6 +106,28 @@ columns, a foreign key to the table before it and an index), with
 What a lookup still costs is the statement's: building the session's type registry, which grows
 with the tables, as the `CREATE` statements do.
 
+### Benchmarks
+
+`cargo bench -p pgmem` (`crates/pgmem/benches/suite.rs`) measures start-up, the primary-key lookup of
+#421, the `inspect` of #427 (its 26 queries and a sequence lookup per table) and single-row `INSERT`s
+in one transaction (#218), on fixed inputs. Each case has a process of its own; the peak memory is that
+process's, set-up included, and is read on Linux only. The `rust` CI job runs it with `--short` (small inputs,
+an unoptimized build), which checks that it works and not how long it takes.
+
+Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz, Linux), nothing else running:
+
+| Case | One run | Runs | First | Median | Peak memory |
+| --- | --- | --: | --: | --: | --: |
+| `server_start` | `Server::start` | 200 | 318.7 µs | 85.6 µs | 9.8 MiB |
+| `server_first_query` | `Server::start`, connect, `SELECT 1` | 200 | 2.62 ms | 581.9 µs | 23.4 MiB |
+| `embedded_new` | `Embedded::new` | 200 | 63.7 µs | 2.1 µs | 8.2 MiB |
+| `embedded_first_query` | `Embedded::new`, `session`, `SELECT 1` | 200 | 1.36 ms | 151.8 µs | 21.3 MiB |
+| `select_by_key_1000` | one `SELECT` by primary key, 1000 rows | 2000 | 222.1 µs | 87.5 µs | 25.7 MiB |
+| `select_by_key_16000` | one `SELECT` by primary key, 16000 rows | 2000 | 425.2 µs | 101.6 µs | 40.5 MiB |
+| `inspect_100` | pgmig's inspect, 100 tables | 5 | 234 ms | 223 ms | 68.6 MiB |
+| `inspect_1000` | pgmig's inspect, 1000 tables | 5 | 4887 ms | 4653 ms | 222.9 MiB |
+| `insert_10000` | 10000 single-row `INSERT`s in one transaction | 5 | 912 ms | 912 ms | 72.8 MiB |
+
 ### DML row order
 
 SQL leaves the order of `RETURNING` rows unspecified; Postgres returns them in the order its
