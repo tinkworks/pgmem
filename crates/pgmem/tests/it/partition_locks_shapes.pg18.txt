@@ -319,3 +319,32 @@ SELECT b FROM xs WHERE a / 4 = 3	rows 1	xs1d,xs2
 SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)	rows 1	xs11
 SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0	rows 2	xs11,xs2
 DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b	rows 1	xs1d
+SELECT * FROM de WHERE k::int % 4 = 2	rows 1	de2
+SELECT * FROM de WHERE k % 4 = 2	rows 1	de2
+SELECT * FROM de WHERE k::int % 4 = $1 | 2	rows 1	de2
+UPDATE de SET v = 9 WHERE k::int % 4 = 2	rows 0	de2
+DELETE FROM de WHERE k::int % 4 = 2	rows 0	de2
+SELECT * FROM t JOIN de ON t.k = de.k::int % 4 WHERE t.k = 2	rows 1	de2,t2
+SELECT * FROM dr WHERE abs(k::int) = 2	rows 1	dr2
+SELECT * FROM dr WHERE abs(k) = 2	rows 1	dr2
+SELECT * FROM dr WHERE abs(k::int) < 2	rows 1	dr1,drd
+DELETE FROM dr WHERE abs(k::int) = 2	rows 0	dr2
+SELECT * FROM dk WHERE k::int = 2	rows 1	dk1,dk2,dkd
+SELECT * FROM dk WHERE k = 2	rows 1	dk1,dk2,dkd
+SELECT * FROM dk WHERE k::int > 1	rows 2	dk1,dk2,dkd
+SELECT * FROM dk WHERE k > 1	rows 2	dk1,dk2,dkd
+SELECT * FROM dk WHERE k::int IN (1, 2)	rows 2	dk1,dk2,dkd
+DELETE FROM dk WHERE k::int = 2	rows 0	dk1,dk2,dkd
+SELECT * FROM t JOIN dk ON t.k = dk.k WHERE t.k = 2	rows 1	dk1,dk2,dkd,t2
+SELECT * FROM t JOIN dk ON t.k = dk.k::int WHERE t.k = 2	rows 1	dk1,dk2,dkd,t2
+SELECT * FROM km WHERE k::int = 2	rows 1	km2
+SELECT * FROM km WHERE k::int > 1	rows 2	km2,kmd
+SELECT * FROM km WHERE k::int = $1 | 2	rows 1	km2
+DELETE FROM km WHERE k::int = 2	rows 0	km2
+SELECT * FROM t JOIN km ON t.k = km.k::int WHERE t.k = 2	rows 1	km2,t2
+SELECT * FROM dk WHERE k IS NULL	rows 1	dk1,dk2,dkd
+SELECT * FROM vk WHERE k = 'a'	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text = 'a'	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text = $1 | a	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text IS NULL	rows 1	vk1,vk2,vkd
+DELETE FROM vk WHERE k::text = 'a'	rows 0	vk1,vk2,vkd

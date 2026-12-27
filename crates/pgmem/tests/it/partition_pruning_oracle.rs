@@ -837,7 +837,9 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// `p` with an array; `h` hashed, `m` by range of two columns, `rg` by range with MINVALUE;
 /// list tables over numeric (`kn`), date (`kt`) and a domain over int (`km`), and `sp` by list
 /// with a sub-partition by range; uuid keys by list (`ku`) and hash (`hu`); expression keys by list
-/// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`).
+/// (`xl`), range (`xr`), hash (`xh`), beside a column (`xm`) and on two levels (`xs`); keys that cast a domain
+/// over int to int (`de`, `dr`, `dk`)
+/// or varchar to text (`vk`).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -921,7 +923,18 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE xs (a int, b int) PARTITION BY LIST ((a % 4)); \
         CREATE TABLE xs1 PARTITION OF xs FOR VALUES IN (1) PARTITION BY RANGE ((a / 4)); \
         CREATE TABLE xs11 PARTITION OF xs1 FOR VALUES FROM (0) TO (2); CREATE TABLE xs1d PARTITION OF xs1 DEFAULT; \
-        CREATE TABLE xs2 PARTITION OF xs DEFAULT; INSERT INTO xs VALUES (1, 1), (5, 2), (13, 3), (2, 4), (NULL, 5)",
+        CREATE TABLE xs2 PARTITION OF xs DEFAULT; INSERT INTO xs VALUES (1, 1), (5, 2), (13, 3), (2, 4), (NULL, 5); \
+        CREATE TABLE de (k dint, v int) PARTITION BY LIST (((k::int) % 4)); CREATE TABLE de1 PARTITION OF de FOR VALUES IN (1); \
+        CREATE TABLE de2 PARTITION OF de FOR VALUES IN (2); CREATE TABLE ded PARTITION OF de DEFAULT; \
+        INSERT INTO de VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE dr (k dint, v int) PARTITION BY RANGE ((abs(k::int))); CREATE TABLE dr1 PARTITION OF dr FOR VALUES FROM (0) TO (2); \
+        CREATE TABLE dr2 PARTITION OF dr FOR VALUES FROM (2) TO (4); CREATE TABLE drd PARTITION OF dr DEFAULT; \
+        INSERT INTO dr VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE dk (k dint, v int) PARTITION BY LIST ((k::int)); CREATE TABLE dk1 PARTITION OF dk FOR VALUES IN (1); \
+        CREATE TABLE dk2 PARTITION OF dk FOR VALUES IN (2); CREATE TABLE dkd PARTITION OF dk DEFAULT; \
+        INSERT INTO dk VALUES (1, 1), (2, 2), (7, 7), (NULL, 0); \
+        CREATE TABLE vk (k varchar, v int) PARTITION BY LIST ((k::text)); CREATE TABLE vk1 PARTITION OF vk FOR VALUES IN ('a'); \
+        CREATE TABLE vk2 PARTITION OF vk FOR VALUES IN ('b'); CREATE TABLE vkd PARTITION OF vk DEFAULT; INSERT INTO vk SELECT * FROM v",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -987,6 +1000,18 @@ const SHAPES: Fixture = Fixture {
         ("xs11", "xs"),
         ("xs1d", "xs"),
         ("xs2", "xs"),
+        ("de1", "de"),
+        ("de2", "de"),
+        ("ded", "de"),
+        ("dr1", "dr"),
+        ("dr2", "dr"),
+        ("drd", "dr"),
+        ("dk1", "dk"),
+        ("dk2", "dk"),
+        ("dkd", "dk"),
+        ("vk1", "vk"),
+        ("vk2", "vk"),
+        ("vkd", "vk"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),

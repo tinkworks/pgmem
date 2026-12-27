@@ -267,24 +267,26 @@ fn same_on_every_path(catalog: &Catalog, e: &Expr) -> bool {
     same
 }
 
-/// Takes the casts to text of `parent`'s text and varchar columns off, read as `qualifier` or
-/// without one: they do nothing (a `RelabelType`, which pruning looks through).
-fn without_text_casts(catalog: &Catalog, parent: &TableDef, qualifier: &str, e: &mut Expr) {
+/// Whether a cast from `from` to `to` does nothing (a `RelabelType`, which pruning looks through):
+/// varchar to text, or a domain to the type it is over.
+fn relabels(from: &Type, to: &Type, typmod: i32) -> bool {
+    let text = *to == Type::Text && matches!(from.base(), Type::Text | Type::Varchar);
+    text || (from != to && from.base() == *to && typmod == -1)
+}
+
+/// Takes the casts of `parent`'s columns that do nothing ([`relabels`]) off, the columns read as
+/// `qualifier` or without one.
+fn without_relabels(catalog: &Catalog, parent: &TableDef, qualifier: &str, e: &mut Expr) {
     e.walk_mut(&mut |x| {
-        let column = match &*x {
-            Expr::Cast { expr, ty } if matches!(crate::bind::resolve_type_name(catalog, ty), Ok((Type::Text, _))) => match &**expr {
-                Expr::Column(path) => path,
-                _ => return,
-            },
-            _ => return,
-        };
+        let Expr::Cast { expr, ty } = &*x else { return };
+        let Expr::Column(column) = &**expr else { return };
         let (own, name) = match column.as_slice() {
             [name] => (true, name),
             [q, name] => (q == qualifier, name),
             _ => return,
         };
-        let text = |c: &ColumnDef| !c.dropped && c.name == *name && matches!(c.ty.base(), Type::Text | Type::Varchar);
-        if own && parent.columns.iter().any(text) {
+        let Some(c) = parent.columns.iter().find(|c| own && !c.dropped && c.name == *name) else { return };
+        if crate::bind::resolve_type_name(catalog, ty).is_ok_and(|(to, typmod)| relabels(&c.ty, &to, typmod)) {
             *x = Expr::Column(column.clone());
         }
     });
@@ -307,7 +309,7 @@ impl<'a> Keys<'a> {
         let mut casts = false;
         selection.walk(&mut |x| casts |= matches!(x, Expr::Cast { expr, .. } if matches!(**expr, Expr::Column(_))));
         if casts {
-            without_text_casts(catalog, parent, qualifier, keys.selection.to_mut());
+            without_relabels(catalog, parent, qualifier, keys.selection.to_mut());
         }
         let mut types = None;
         for (i, part) in key.parts.iter().enumerate() {
@@ -318,7 +320,7 @@ impl<'a> Keys<'a> {
                 }
                 PartitionKeyPart::Expr(e) => {
                     let mut e = e.clone();
-                    without_text_casts(catalog, parent, qualifier, &mut e);
+                    without_relabels(catalog, parent, qualifier, &mut e);
                     e
                 }
             };
@@ -352,6 +354,12 @@ impl<'a> Keys<'a> {
             };
             // Whether `k` is NULL has nothing to do with the collation of the key `k COLLATE "C"`.
             let uncollated = if let Expr::Collate { expr, .. } = &e { Some(&**expr) } else { None };
+            // A key that is only such a cast, `((k::int))` over a domain, matches no condition:
+            // `match_clause_to_partition_key` takes the cast off the condition, not off the key.
+            if matches!(e, Expr::Column(_)) {
+                keys.cols.push(Cow::Owned(col));
+                continue;
+            }
             keys.selection.to_mut().walk_mut(&mut |x| {
                 if let Expr::IsNull { expr, .. } = x
                     && uncollated.is_some_and(|e| own(expr) == *e)

@@ -761,7 +761,7 @@ impl<'a> Planner<'a> {
         });
         let leaf = leaf.filter(|_| one)?;
         let mut expr = self.qualify(scope, e);
-        // The cast of a varchar to text does nothing, in the key's expression either.
+        // Casts that do nothing are taken off the key's expression too (`without_relabels`).
         expr.walk_mut(&mut |x| {
             if let Expr::Cast { expr, .. } = &*x
                 && matches!(**expr, Expr::Column(_))
@@ -786,9 +786,7 @@ impl<'a> Planner<'a> {
                 let (to, typmod) = crate::bind::resolve_type_name(self.fold.catalog, ty).ok()?;
                 let (m, from) = self.own_member(scope, expr)?;
                 let from = from?;
-                let text = to == Type::Text && matches!(from.base(), Type::Text | Type::Varchar);
-                let undomained = from != to && from.base() == to && typmod == -1;
-                (text || undomained).then_some((m, Some(to)))
+                super::relabels(&from, &to, typmod).then_some((m, Some(to)))
             }
             Expr::Function(f) if f.name.base() == "coalesce" && f.args.len() == 2 => {
                 let ((a, at), (b, bt)) = (self.typed_member(scope, &f.args[0])?, self.typed_member(scope, &f.args[1])?);

@@ -334,3 +334,33 @@ SELECT b FROM xs WHERE a / 4 = 3
 SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)
 SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0
 DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b
+-- Keys that cast a domain to its base type
+SELECT * FROM de WHERE k::int % 4 = 2
+SELECT * FROM de WHERE k % 4 = 2
+SELECT * FROM de WHERE k::int % 4 = $1 | 2
+UPDATE de SET v = 9 WHERE k::int % 4 = 2
+DELETE FROM de WHERE k::int % 4 = 2
+SELECT * FROM t JOIN de ON t.k = de.k::int % 4 WHERE t.k = 2
+SELECT * FROM dr WHERE abs(k::int) = 2
+SELECT * FROM dr WHERE abs(k) = 2
+SELECT * FROM dr WHERE abs(k::int) < 2
+DELETE FROM dr WHERE abs(k::int) = 2
+SELECT * FROM dk WHERE k::int = 2
+SELECT * FROM dk WHERE k = 2
+SELECT * FROM dk WHERE k::int > 1
+SELECT * FROM dk WHERE k > 1
+SELECT * FROM dk WHERE k::int IN (1, 2)
+DELETE FROM dk WHERE k::int = 2
+SELECT * FROM t JOIN dk ON t.k = dk.k WHERE t.k = 2
+SELECT * FROM t JOIN dk ON t.k = dk.k::int WHERE t.k = 2
+SELECT * FROM km WHERE k::int = 2
+SELECT * FROM km WHERE k::int > 1
+SELECT * FROM km WHERE k::int = $1 | 2
+DELETE FROM km WHERE k::int = 2
+SELECT * FROM t JOIN km ON t.k = km.k::int WHERE t.k = 2
+SELECT * FROM dk WHERE k IS NULL
+SELECT * FROM vk WHERE k = 'a'
+SELECT * FROM vk WHERE k::text = 'a'
+SELECT * FROM vk WHERE k::text = $1 | a
+SELECT * FROM vk WHERE k::text IS NULL
+DELETE FROM vk WHERE k::text = 'a'
