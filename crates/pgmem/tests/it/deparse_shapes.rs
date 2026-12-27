@@ -812,3 +812,46 @@ fn function_argument_defaults() {
         Some("'x'::text")
     );
 }
+
+/// `pg_get_function_arg_default` of PostgreSQL's own functions, output arguments counted.
+#[test]
+fn builtin_function_argument_defaults() {
+    let (_db, mut c) = setup();
+    let mut defaults = |sql: &str| -> Vec<Option<String>> { texts(&mut c, sql).into_iter().map(|mut r| r.remove(0)).collect() };
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        defaults("SELECT pg_get_function_arg_default('make_interval'::regproc, n) FROM generate_series(0, 8) n ORDER BY n"),
+        [None, some("0"), some("0"), some("0"), some("0"), some("0"), some("0"), some("0.0"), None]
+    );
+    assert_eq!(
+        defaults("SELECT pg_get_function_arg_default('jsonb_set'::regproc, n) FROM generate_series(1, 4) n ORDER BY n"),
+        [None, None, None, some("true")]
+    );
+    assert_eq!(
+        defaults("SELECT pg_get_function_arg_default('pg_logical_slot_get_changes'::regproc, n) FROM generate_series(1, 7) n ORDER BY n"),
+        [None, None, None, some("'{}'::text[]"), None, None, None]
+    );
+}
+
+/// `information_schema.parameters` lists a function its reader may execute, but shows the defaults
+/// only to the owner's roles.
+#[test]
+fn parameter_default_is_for_the_owner() {
+    let (_db, mut c) = setup();
+    let query = "SELECT parameter_name, parameter_default FROM information_schema.parameters
+                 WHERE specific_name LIKE 'f\\_owned\\_%' ORDER BY ordinal_position";
+    // A role is global on a server: the rollback removes them.
+    c.batch_execute(
+        "BEGIN; CREATE ROLE pd_owner; CREATE ROLE pd_member IN ROLE pd_owner; CREATE ROLE pd_other;
+         CREATE FUNCTION f_owned(a int, b int DEFAULT 2) RETURNS int LANGUAGE sql AS 'SELECT 1';
+         ALTER FUNCTION f_owned OWNER TO pd_owner",
+    )
+    .expect("setup");
+    let row = |name: &str, default: Option<&str>| vec![Some(name.to_owned()), default.map(str::to_owned)];
+    for (role, default) in [("pd_owner", Some("2")), ("pd_member", Some("2")), ("pd_other", None)] {
+        c.batch_execute(&format!("SET LOCAL ROLE {role}")).expect("set role");
+        assert_eq!(texts(&mut c, query), [row("a", None), row("b", default)], "{role}");
+        c.batch_execute("RESET ROLE").expect("reset role");
+    }
+    c.batch_execute("ROLLBACK").expect("rollback");
+}

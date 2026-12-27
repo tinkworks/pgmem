@@ -113,6 +113,21 @@ pub fn function_arg_default(catalog: &Catalog, f: &FunctionDef, n: i32) -> SqlRe
     crate::deparse::deparse_argument_default(catalog, f, ty, default).map(Some)
 }
 
+/// `pg_get_function_arg_default` of a builtin function, with [`function_arg_default`]'s numbering.
+pub fn builtin_arg_default(p: &BuiltinProc, n: i32) -> Option<String> {
+    let index = usize::try_from(n).ok()?.checked_sub(1)?;
+    let input = |mode: char| !matches!(mode, 'o' | 't');
+    let all = p.all_args();
+    if !input(all.get(index)?.0) {
+        return None;
+    }
+    let nth_input = all[..index].iter().filter(|(mode, ..)| input(*mode)).count();
+    // The defaults belong to the last input arguments.
+    let defaults = p.defaults();
+    let first_default = p.args.len().checked_sub(defaults.len())?;
+    defaults.get(nth_input.checked_sub(first_default)?).map(ToString::to_string)
+}
+
 /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`, `trigger`.
 pub fn function_result(f: &FunctionDef) -> Option<String> {
     Some(match &f.ret {
