@@ -415,6 +415,52 @@ fn a_row_nested_past_the_stack_limit_is_a_stack_depth_error() {
     }
 }
 
+#[test]
+fn regression_deep_sql_run_by_a_deeply_nested_function_is_not_a_crash() {
+    let (db, mut c) = setup();
+    // Each call sits inside 60 others of `abs`, so the innermost EXECUTE parses with most of
+    // the stack in use. A parse limit that ignored that aborted the process.
+    c.batch_execute(&format!(
+        "create function f(n int, levels int) returns int language plpgsql as $$
+         declare r int;
+         begin
+           if n = 0 then
+             execute 'select ' || repeat('abs(', levels) || '1' || repeat(')', levels) into r;
+             return r;
+           end if;
+           return {}f(n - 1, levels){};
+         end $$",
+        "abs(".repeat(60),
+        ")".repeat(60)
+    ))
+    .expect("create the function");
+    assert_eq!(text_value(&mut c, "select f(2, 40)").as_deref(), Some("1"));
+    if db.is_real_postgres() {
+        return; // It answers or refuses according to its own frames.
+    }
+    for levels in [200, 400, 500] {
+        for calls in [2, 5, 10, 15, 20, 25, 30, 40, 60, 100] {
+            match c.simple_query(&format!("select f({calls}, {levels})")) {
+                Ok(_) => {}
+                Err(e) => assert_eq!(e.code().map(postgres::error::SqlState::code), Some("54001"), "{calls} calls, {levels} levels: {e}"),
+            }
+        }
+    }
+    assert_eq!(text_value(&mut c, "select 1").as_deref(), Some("1"));
+}
+
+#[test]
+fn regression_raise_of_a_record_too_long_to_print_fails() {
+    let (_db, mut c) = setup();
+    // It raised an empty message.
+    let row = nested_row(30);
+    let e = expect_code(c.simple_query(&format!("do $$ begin raise notice '%', {row}; end $$")), "54000");
+    assert_eq!(
+        e.as_db_error().map(postgres::error::DbError::message),
+        Some("string buffer exceeds maximum allowed length (1073741823 bytes)")
+    );
+}
+
 /// The most memory a pgmem process has used, in kB, after it ran the statements.
 #[cfg(target_os = "linux")]
 fn peak_memory(statements: &[String]) -> u64 {

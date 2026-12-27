@@ -39,12 +39,13 @@ const BYTES_PER_PARSE_LEVEL: usize = 96 << 10;
 /// The least number of levels sqlparser may recurse, its own default.
 const MIN_PARSE_DEPTH: usize = 50;
 
-/// How deep sqlparser may recurse on this thread: 512 levels on the server's threads.
+/// How deep sqlparser may recurse from here: 512 levels at the top of a server thread's stack,
+/// fewer in a function or trigger, whose callers are already on it.
 fn max_parse_depth() -> usize {
-    (stack::budget() / BYTES_PER_PARSE_LEVEL).max(MIN_PARSE_DEPTH)
+    (stack::budget().saturating_sub(stack::used()) / BYTES_PER_PARSE_LEVEL).max(MIN_PARSE_DEPTH)
 }
 
-/// A parser for this thread. Every use of sqlparser starts here, for its recursion limit.
+/// A parser for the stack that is left. Every use of sqlparser starts here, for its recursion limit.
 pub(crate) fn parser() -> sqlparser::parser::Parser<'static> {
     sqlparser::parser::Parser::new(&crate::dialect::PgDialect).with_recursion_limit(max_parse_depth())
 }
