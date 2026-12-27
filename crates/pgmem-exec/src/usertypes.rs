@@ -133,6 +133,47 @@ fn canonicalize_leaf(leaf: pgmem_ir::Leaf, catalog: &Catalog) {
     }
 }
 
+/// Schema-qualifies the user functions that the expressions a DDL statement stores call, as the current
+/// search path finds them (`find_functions` takes all of a name from one schema). Returns the schemas and
+/// names.
+pub(crate) fn qualify_stored_calls(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) -> Vec<pgmem_catalog::QualName> {
+    use pgmem_ir::Statement as S;
+    let mut found = Vec::new();
+    match stmt {
+        S::CreateTable(ct) if ct.as_query.is_some() => return found,
+        S::CreateTable(_)
+        | S::AlterTable(_)
+        | S::CreateIndex(_)
+        | S::CreateStatistics(_)
+        | S::CreateFunction(_)
+        | S::CreateDomain(_)
+        | S::AlterDomain(_) => {}
+        _ => return found,
+    }
+    if catalog.functions().next().is_none() {
+        return found;
+    }
+    stmt.walk_leaves_mut(&mut |leaf| {
+        if let pgmem_ir::Leaf::Function(name) = leaf
+            && let Some(f) = qualify_call(name, catalog)
+        {
+            found.push(f);
+        }
+    });
+    found
+}
+
+/// Adds the schema to the name of a user function. A name PostgreSQL has too stays as it is: the arguments
+/// tell which one is called.
+fn qualify_call(name: &mut pgmem_ir::ObjectName, catalog: &Catalog) -> Option<pgmem_catalog::QualName> {
+    if name.0.len() != 1 || crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) {
+        return None;
+    }
+    let f = catalog.find_functions(name).into_iter().next()?;
+    *name = pgmem_ir::ObjectName(vec![f.schema.clone(), f.name.clone()]);
+    Some(pgmem_catalog::QualName::new(&f.schema, &f.name))
+}
+
 /// Schema-qualifies the relations and user functions `stmt` names, as the current search path
 /// finds them: a stored statement keeps meaning them whatever the path is when it runs.
 pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
@@ -148,11 +189,8 @@ pub(crate) fn qualify_names(stmt: &mut pgmem_ir::Statement, catalog: &Catalog) {
         Leaf::EndCtes(n) => ctes.truncate(ctes.len().saturating_sub(n)),
         Leaf::Relation(name) if name.0.len() == 1 && ctes.iter().any(|c| c == name.base()) => {}
         Leaf::Relation(name) | Leaf::Target(name) => qualify(name),
-        // A name PostgreSQL has too stays as it is: the arguments tell which one is called.
-        Leaf::Function(name) if name.0.len() == 1 && !crate::catalog_views::builtin_procs().iter().any(|p| p.name == name.base()) => {
-            if let Some(f) = catalog.find_functions(name).first() {
-                *name = ObjectName(vec![f.schema.clone(), f.name.clone()]);
-            }
+        Leaf::Function(name) => {
+            qualify_call(name, catalog);
         }
         _ => {}
     });

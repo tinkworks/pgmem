@@ -168,3 +168,163 @@ t
 
 statement ok
 DROP ROLE fd_owner
+
+# A function in a schema that is on the search path only when the expression is stored
+statement ok
+CREATE SCHEMA app; CREATE SCHEMA ext; CREATE FUNCTION ext.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE FUNCTION public.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2'; CREATE FUNCTION ext.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+SET search_path = app, ext
+
+statement ok
+CREATE TABLE t3 (i int DEFAULT f(), k int GENERATED ALWAYS AS (g(i)) STORED, CONSTRAINT c3 CHECK (g(i) > 0)); CREATE INDEX ix3 ON t3 (g(i)); CREATE STATISTICS st3 ON (g(i)) FROM t3; CREATE DOMAIN d3 AS int DEFAULT f() CONSTRAINT dc3 CHECK (g(VALUE) > 0); CREATE FUNCTION h3(a int DEFAULT f()) RETURNS int LANGUAGE sql AS 'SELECT $1'
+
+statement ok
+CREATE TABLE u3 (i int, j int); ALTER TABLE u3 ALTER i SET DEFAULT f(); ALTER TABLE u3 ADD CHECK (g(i) > 0); ALTER TABLE u3 ADD COLUMN z int DEFAULT f()
+
+statement error 42883 function g(unknown, integer) does not exist
+CREATE TABLE no (i int DEFAULT g('x', 1))
+
+statement ok
+RESET search_path
+
+statement ok
+INSERT INTO app.t3 DEFAULT VALUES; INSERT INTO app.u3 DEFAULT VALUES
+
+query
+SELECT i, k, app.h3() AS h FROM app.t3
+----
+i:int4 | k:int4 | h:int4
+1 | 1 | 1
+
+query
+SELECT pg_get_expr(adbin, adrelid) AS e FROM pg_attrdef WHERE adrelid = 'app.t3'::regclass ORDER BY adnum
+----
+e:text
+ext.f()
+ext.g(i)
+
+query rowsort
+SELECT refobjid::regprocedure::text AS f, pg_describe_object(classid, objid, objsubid) AS object FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid IN ('ext.f()'::regprocedure, 'ext.g(int)'::regprocedure, 'public.f()'::regprocedure)
+----
+f:text | object:text
+ext.f() | default value for column i of table app.t3
+ext.f() | type app.d3
+ext.f() | function app.h3(integer)
+ext.f() | default value for column i of table app.u3
+ext.f() | default value for column z of table app.u3
+ext.g(integer) | default value for column k of table app.t3
+ext.g(integer) | constraint c3 on table app.t3
+ext.g(integer) | index app.ix3
+ext.g(integer) | statistics object app.st3
+ext.g(integer) | constraint dc3
+ext.g(integer) | constraint u3_i_check on table app.u3
+
+statement ok
+DROP FUNCTION public.f()
+
+statement error 2BP01 cannot drop function ext.f() because other objects depend on it
+DROP FUNCTION ext.f()
+
+statement error 2BP01 cannot drop function ext.g(integer) because other objects depend on it
+DROP FUNCTION ext.g(int)
+
+# The expressions follow a function that moves, not another one of its name
+statement ok
+CREATE FUNCTION ext.g(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE TABLE app.w3 (i int CHECK (ext.g(i) > 0), x text CHECK (ext.g(x) > 0))
+
+statement ok
+ALTER FUNCTION ext.g(int) SET SCHEMA public
+
+query
+SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'app.w3'::regclass ORDER BY conname
+----
+def:text
+CHECK ((g(i) > 0))
+CHECK ((ext.g(x) > 0))
+
+statement ok
+INSERT INTO app.t3 DEFAULT VALUES; INSERT INTO app.w3 VALUES (1, 'x')
+
+statement ok
+DROP FUNCTION ext.f() CASCADE
+
+query
+SELECT column_name::text, column_default FROM information_schema.columns WHERE table_schema = 'app' AND table_name IN ('t3', 'u3') ORDER BY table_name, 1
+----
+column_name:text | column_default:varchar
+i | NULL
+k | NULL
+i | NULL
+j | NULL
+z | NULL
+
+# A default of a range type's constructor function
+statement ok
+SET search_path = app, ext
+
+statement ok
+CREATE TYPE ext.fr AS RANGE (subtype = float8); CREATE TABLE r3 (t text DEFAULT fr(1, 2)::text)
+
+statement error 2BP01 cannot drop type fr because other objects depend on it
+DROP TYPE ext.fr
+
+statement ok
+RESET search_path
+
+statement ok
+DROP SCHEMA app, ext CASCADE; DROP FUNCTION g(int)
+
+# The function of the cast to the column's or argument's type
+statement ok
+CREATE FUNCTION tocc(int) RETURNS cc LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::cc'; CREATE CAST (int AS cc) WITH FUNCTION tocc(int) AS ASSIGNMENT; CREATE TABLE ct (i int, c cc DEFAULT 1, e cc GENERATED ALWAYS AS (i) STORED); CREATE FUNCTION ch(c cc DEFAULT 1) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid) AS object FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = 'tocc(int)'::regprocedure
+----
+object:text
+cast from integer to cc
+default value for column c of table ct
+default value for column e of table ct
+function ch(cc)
+
+statement ok
+DROP FUNCTION tocc(int) CASCADE
+
+query
+SELECT attname::text, atthasdef FROM pg_attribute WHERE attrelid = 'ct'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum
+----
+attname:text | atthasdef:bool
+i | f
+c | f
+
+# DROP OWNED: what the role owns itself does not stand in the way
+statement ok
+CREATE ROLE fd_owner2; CREATE FUNCTION own2(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; ALTER FUNCTION own2(int) OWNER TO fd_owner2; CREATE TABLE ot (i int); CREATE STATISTICS ost ON (own2(i)) FROM ot; CREATE STATISTICS ost0 ON (own2(i) + 1) FROM ot; ALTER TABLE ot OWNER TO fd_owner2; ALTER STATISTICS ost OWNER TO fd_owner2
+
+statement ok
+CREATE TABLE ot2 (i int); CREATE STATISTICS ost2 ON (own2(i)) FROM ot2; ALTER STATISTICS ost2 OWNER TO fd_owner2
+
+statement ok
+DROP OWNED BY fd_owner2
+
+query
+SELECT count(*) FROM pg_statistic_ext WHERE stxname LIKE 'ost%'
+----
+count:int8
+0
+
+statement ok
+CREATE FUNCTION evf() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; CREATE EVENT TRIGGER ev ON ddl_command_start EXECUTE FUNCTION evf(); ALTER FUNCTION evf() OWNER TO fd_owner2
+
+statement error 2BP01 cannot drop function evf() because other objects depend on it
+DROP OWNED BY fd_owner2
+
+statement ok
+ALTER ROLE fd_owner2 SUPERUSER; ALTER EVENT TRIGGER ev OWNER TO fd_owner2
+
+statement ok
+DROP OWNED BY fd_owner2
+
+statement ok
+DROP ROLE fd_owner2

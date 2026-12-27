@@ -186,7 +186,12 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         bind::own_type::canonicalize(ct, binder.catalog);
     }
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
-    let stmt = &canonical;
+    let qualified = crate::usertypes::qualify_stored_calls(&mut canonical, binder.catalog);
+    execute_canonical(&canonical, txn, binder, env, state)
+        .map_err(|e| qualified.iter().fold(e, |e, f| e.unqualify_function(&f.schema, &f.name)))
+}
+
+fn execute_canonical(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
         Statement::Comment { target, name, text } => {

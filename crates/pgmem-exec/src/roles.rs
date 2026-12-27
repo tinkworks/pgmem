@@ -1240,13 +1240,16 @@ pub(crate) fn drop_owned(
         }
     }
     // What the owned functions take along.
-    let functions: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.function_by_oid(*o).is_some()).collect();
+    let owned: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).collect();
+    let functions: Vec<Oid> = owned.iter().copied().filter(|o| catalog.function_by_oid(*o).is_some()).collect();
     let dependencies = crate::catalog_views::Dependencies::new(&catalog, env);
     for oid in functions.iter().rev() {
         use crate::catalog_views::{Dependent, PROC_CLASS_OID};
         let goes = |u: &Dependent| {
-            let named = u.class != PROC_CLASS_OID && u.class != crate::statistics::STATISTIC_EXT_CLASS_OID;
-            functions.contains(&u.oid)
+            let statistics = catalog.statistics_by_oid(u.oid).filter(|_| u.class == crate::statistics::STATISTIC_EXT_CLASS_OID);
+            let named = u.class != PROC_CLASS_OID && statistics.is_none();
+            owned.contains(&u.oid)
+                || statistics.and_then(|s| catalog.table_by_oid(s.table)).is_some_and(|t| dropping.contains(&t.qualified()))
                 || crate::ddl::container(&catalog, env, u)
                     .is_some_and(|c| schemas.contains(&c.schema.as_str()) || named && dropping.contains(&c))
         };
@@ -1285,6 +1288,9 @@ pub(crate) fn drop_owned(
                 _ if catalog.types().any(|t| t.oid == oid) => continue,
                 // So are collations.
                 _ if catalog.collation_by_oid(oid).is_some() => continue,
+                _ if catalog.statistics_by_oid(oid).is_some() => {
+                    cat.drop_statistics(oid);
+                }
                 _ if catalog.event_trigger_by_oid(oid).is_some() => {
                     cat.drop_event_trigger(oid);
                 }

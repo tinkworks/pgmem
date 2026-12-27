@@ -113,6 +113,28 @@ impl ErrorRef {
     }
 }
 
+impl ErrorRef {
+    /// Names function `schema.name` as `name`, in the reference and in the keys of nodes.
+    fn unqualify_function(&mut self, schema: &str, name: &str) {
+        let key = |k: &mut String| *k = k.replace(&format!("[{schema:?}, {name:?}]"), &format!("[{name:?}]"));
+        match self {
+            ErrorRef::Function(f) if *f == format!("{schema}.{name}") => name.clone_into(f),
+            ErrorRef::Expr(k) | ErrorRef::Subquery(k) => key(k),
+            ErrorRef::Keyed(inner, k) => {
+                inner.unqualify_function(schema, name);
+                key(k);
+            }
+            ErrorRef::InClause(_, inner) | ErrorRef::Nth(inner, _) | ErrorRef::Operand(inner, _) => inner.unqualify_function(schema, name),
+            ErrorRef::Within(parent, child) => {
+                parent.unqualify_function(schema, name);
+                child.unqualify_function(schema, name);
+            }
+            ErrorRef::AnyOf(any) => any.iter_mut().for_each(|r| r.unqualify_function(schema, name)),
+            _ => {}
+        }
+    }
+}
+
 /// A structural key of an IR node: its `Debug` text, or `None` when that is too long to be
 /// worth comparing. Parser and binder both derive it from the same IR, so the binder can find
 /// which of several equal-looking nodes in the text an error is about.
@@ -219,6 +241,18 @@ impl SqlError {
 
     pub fn with_position(mut self, position: u32) -> Self {
         self.fields_mut().position = Some(position);
+        self
+    }
+
+    /// The error of a statement that calls function `schema.name`, for the one the user wrote, which calls
+    /// it `name`.
+    pub fn unqualify_function(mut self, schema: &str, name: &str) -> Self {
+        if matches!(self.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION) {
+            self.message = self.message.replace(&format!(" {schema}.{name}("), &format!(" {name}("));
+        }
+        if let Some(subject) = self.fields.as_deref_mut().and_then(|f| f.subject.as_mut()) {
+            subject.unqualify_function(schema, name);
+        }
         self
     }
 

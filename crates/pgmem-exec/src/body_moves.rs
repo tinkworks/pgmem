@@ -2,9 +2,11 @@
 //! of what it uses; pgmem stores schema-qualified names, which have to follow a moved object.
 
 use crate::bind::{Binder, Purpose, in_body};
+use crate::stored_exprs::{Change, Rewriter, Stored};
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SqlBody};
 use pgmem_ir::{Leaf, ObjectName, Statement};
 use pgmem_storage::Txn;
+use pgmem_types::SqlResult;
 use pgmem_types::context::{self, Pins};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +31,14 @@ pub(crate) fn follow_function(txn: &mut Txn, moved: &FunctionDef, schema: &str) 
     let catalog = txn.catalog().clone();
     let staying: Vec<Oid> =
         catalog.functions().filter(|f| f.oid != moved.oid && f.schema == old.schema && f.name == old.name).map(|f| f.oid).collect();
+    let mut before = catalog.clone();
+    before.put_function(moved.clone());
+    let calls = MoveCalls { before: &before, old: &old, schema, moved: moved.oid, staying: &staying };
+    let mut changes = crate::stored_exprs::changes(&before, &calls);
+    // Views and conditions hold the functions themselves.
+    changes.retain(|c| !matches!(c, Change::View(..) | Change::Policy(_) | Change::Rule(_) | Change::Trigger(_)));
+    changes.retain(|c| !matches!(c, Change::Table(old, _) if old.matview.is_some()));
+    crate::stored_exprs::store(txn, changes);
     rewrite_bodies(txn, |def, body| {
         let path = body.search_path.clone();
         for s in &mut body.statements {
@@ -62,6 +72,42 @@ pub(crate) fn functions_called(catalog: &Catalog, def: &FunctionDef) -> Vec<Oid>
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Renames the calls of `moved` in stored expressions, by binding them when other functions share its name.
+struct MoveCalls<'a> {
+    /// The catalog before the move.
+    before: &'a Catalog,
+    old: &'a QualName,
+    schema: &'a str,
+    moved: Oid,
+    staying: &'a [Oid],
+}
+
+impl Rewriter for MoveCalls<'_> {
+    fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
+        let is_old = |name: &ObjectName| matches!(name.0.as_slice(), [s, base] if *s == self.old.schema && *base == self.old.name);
+        let mut calls = false;
+        stored.leaves(&mut |leaf| calls |= matches!(leaf, Leaf::Function(name) if is_old(name)));
+        if !calls {
+            return;
+        }
+        if !self.staying.is_empty() {
+            let b = Binder::new(self.before, &[]);
+            let _ = bind(&b, stored);
+            let called = b.functions_called();
+            if !called.contains(&self.moved) || called.iter().any(|f| self.staying.contains(f)) {
+                return;
+            }
+        }
+        stored.leaves(&mut |leaf| {
+            if let Leaf::Function(name) = leaf
+                && is_old(name)
+            {
+                move_name(&mut name.0, self.old, self.schema);
+            }
+        });
+    }
 }
 
 fn rewrite_bodies(txn: &mut Txn, rewrite: impl Fn(&FunctionDef, &mut SqlBody)) {

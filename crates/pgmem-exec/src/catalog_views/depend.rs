@@ -91,6 +91,17 @@ struct Refs {
     constraints: Vec<Oid>,
 }
 
+impl Refs {
+    fn extend(&mut self, other: Refs) {
+        other.rels.into_iter().for_each(|x| push(&mut self.rels, x));
+        other.cols.into_iter().for_each(|x| push(&mut self.cols, x));
+        other.funcs.into_iter().for_each(|x| push(&mut self.funcs, x));
+        other.types.into_iter().for_each(|x| push(&mut self.types, x));
+        other.collations.into_iter().for_each(|x| push(&mut self.collations, x));
+        other.constraints.into_iter().for_each(|x| push(&mut self.constraints, x));
+    }
+}
+
 fn push<T: PartialEq>(v: &mut Vec<T>, x: T) {
     if !v.contains(&x) {
         v.push(x);
@@ -713,10 +724,19 @@ fn resolve_refs(catalog: &Catalog, refs: &mut Refs, bind: impl FnOnce(&Binder) -
     }
 }
 
-/// [`resolve_refs`] for expressions over `scope`.
-fn resolve_expr_refs(catalog: &Catalog, refs: &mut Refs, exprs: &[&ir::Expr], scope: Scope) {
+/// [`resolve_refs`] for expressions over `scope`, whose values are converted to `target` if given (a default).
+fn resolve_expr_refs(catalog: &Catalog, refs: &mut Refs, exprs: &[&ir::Expr], scope: Scope, target: Option<&Type>) {
     let level = Level::new(scope);
-    resolve_refs(catalog, refs, |b| exprs.iter().try_for_each(|e| b.bind_expr(e, &Ctx::new(&level)).map(|_| ())));
+    resolve_refs(catalog, refs, |b| {
+        exprs.iter().try_for_each(|e| {
+            let (bound, ty) = b.bind_expr(e, &Ctx::new(&level))?;
+            if let Some(target) = target {
+                // Only for the function of the cast; what else is wrong was reported when it was stored.
+                let _ = crate::bind::coerce_assignment(b, bound, &ty, target, -1, "");
+            }
+            Ok(())
+        })
+    });
 }
 
 fn attnum(i: usize) -> i32 {
@@ -773,6 +793,11 @@ pub(crate) fn matview_reads_column(catalog: &Catalog, t: &TableDef, rel: Oid, sl
 
 /// What an expression over table `t`'s columns (a default, CHECK, index key) references.
 fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs {
+    converted_expr_refs(catalog, t, exprs, None)
+}
+
+/// [`table_expr_refs`] of a default or generated column of type `target`.
+fn converted_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr], target: Option<&Type>) -> Refs {
     let path = [t.schema.clone(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
@@ -782,7 +807,7 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
             a.expr(e, &levels);
         }
         let mut refs = a.refs;
-        resolve_expr_refs(catalog, &mut refs, exprs, crate::bind::dml::physical_scope(t, &t.name));
+        resolve_expr_refs(catalog, &mut refs, exprs, crate::bind::dml::physical_scope(t, &t.name), target);
         refs
     })
 }
@@ -879,8 +904,8 @@ pub(crate) fn policy_reads_column(catalog: &Catalog, p: &pgmem_catalog::PolicyDe
 }
 
 /// What an expression over no relation (a domain CHECK, whose `VALUE` is of type `value`, or an
-/// argument default) references.
-fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: Option<&Type>) -> Refs {
+/// argument default, converted to `target`) references.
+fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: Option<&Type>, target: Option<&Type>) -> Refs {
     let path = [schema.to_owned(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
@@ -889,7 +914,7 @@ fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: O
         }
         let mut refs = a.refs;
         let value = value.map(|ty| ScopeCol::new(None, "value".to_owned(), ty.clone()));
-        resolve_expr_refs(catalog, &mut refs, exprs, Scope::from_cols(value.into_iter().collect()));
+        resolve_expr_refs(catalog, &mut refs, exprs, Scope::from_cols(value.into_iter().collect()), target);
         refs
     })
 }
@@ -1043,7 +1068,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             };
             let ad = Addr(ATTRDEF_CLASS_OID, attrdef_oid(t.oid, i + 1), 0);
             d.add(ad, Addr(CLASS_CLASS_OID, t.oid, attnum(i)), own);
-            d.add_refs(ad, &table_expr_refs(catalog, t, &[expr]), Some(t.oid), 'n', 'n');
+            d.add_refs(ad, &converted_expr_refs(catalog, t, &[expr], Some(&c.ty)), Some(t.oid), 'n', 'n');
         }
         for idx in &t.indexes {
             let me = Addr(CLASS_CLASS_OID, idx.oid, 0);
@@ -1137,7 +1162,7 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
                 }
                 if let Some(e) = default {
-                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e], None);
+                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e], None, Some(base));
                     // A constant default is cooked to a constant of the base type.
                     if string_literal(e).is_some() && user_type(b) {
                         push(&mut refs.types, b);
@@ -1148,7 +1173,7 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     let ca = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
                     d.add(ca, me, 'a');
                     if let Some(check) = checks.iter().find(|c| c.oid == con.oid) {
-                        d.add_refs(ca, &free_expr_refs(catalog, &ty.schema, &[&check.expr], Some(base)), None, 'n', 'n');
+                        d.add_refs(ca, &free_expr_refs(catalog, &ty.schema, &[&check.expr], Some(base), None), None, 'n', 'n');
                     }
                 }
             }
@@ -1195,8 +1220,10 @@ fn routine_deps(m: &Model, d: &mut Deps) {
             d.add(me, Addr(PROC_CLASS_OID, used, 0), 'n');
         }
         // Argument defaults are recorded separately, cooked to the parameter types.
-        let defaults: Vec<&ir::Expr> = f.args.iter().filter_map(|a| a.default.as_ref()).collect();
-        let mut refs = free_expr_refs(catalog, &f.schema, &defaults, None);
+        let mut refs = Refs::default();
+        for (ty, e) in f.args.iter().filter_map(|a| Some((&a.ty, a.default.as_ref()?))) {
+            refs.extend(free_expr_refs(catalog, &f.schema, &[e], None, Some(ty)));
+        }
         for a in &f.args {
             let o = type_oid(catalog, &a.ty);
             if a.default.as_ref().is_some_and(|e| string_literal(e).is_some()) && user_type(o) {
@@ -1385,12 +1412,14 @@ pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
     if let Some(m) = &t.matview {
         return functions_of_query(catalog, &m.query, &m.search_path, &m.constants);
     }
-    let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default));
+    let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default).map(|e| (e, Some(&c.ty))));
     let checks = t.constraints.iter().filter_map(|c| if let ConstraintKind::Check { expr } = &c.kind { Some(expr) } else { None });
     let indexes = t.indexes.iter().flat_map(|i| i.exprs.iter().chain(&i.predicate));
     let key = catalog.partition_key(t.oid).into_iter().flat_map(|k| &k.parts);
     let key = key.filter_map(|p| if let PartitionKeyPart::Expr(e) = p { Some(e) } else { None });
-    functions_in(catalog, columns.chain(checks).chain(indexes).chain(key), |e| table_expr_refs(catalog, t, &[e]))
+    functions_in(catalog, columns.chain(checks.chain(indexes).chain(key).map(|e| (e, None))), |e, ty| {
+        converted_expr_refs(catalog, t, &[e], ty)
+    })
 }
 
 /// The user functions a column default of `t` calls.
@@ -1411,15 +1440,15 @@ pub(crate) fn functions_of_query(catalog: &Catalog, q: &ir::Query, search_path: 
 /// The user functions the default and CHECK constraints of a domain call.
 pub(crate) fn functions_of_type(catalog: &Catalog, t: &pgmem_catalog::TypeDef) -> Vec<Oid> {
     let TypeDefKind::Domain { base, default, checks, .. } = &t.kind else { return Vec::new() };
-    let exprs = default.iter().chain(checks.iter().map(|c| &c.expr));
-    functions_in(catalog, exprs, |e| free_expr_refs(catalog, &t.schema, &[e], Some(base)))
+    let exprs = default.iter().map(|e| (e, Some(base))).chain(checks.iter().map(|c| (&c.expr, None)));
+    functions_in(catalog, exprs, |e, ty| free_expr_refs(catalog, &t.schema, &[e], Some(base), ty))
 }
 
 /// The user functions `f` depends on: those of an aggregate, and those its argument defaults and
 /// SQL-standard body call.
 pub(crate) fn functions_of_function(catalog: &Catalog, f: &pgmem_catalog::FunctionDef) -> Vec<Oid> {
-    let defaults = f.args.iter().filter_map(|a| a.default.as_ref());
-    let mut out = functions_in(catalog, defaults, |e| free_expr_refs(catalog, &f.schema, &[e], None));
+    let defaults = f.args.iter().filter_map(|a| Some((a.default.as_ref()?, Some(&a.ty))));
+    let mut out = functions_in(catalog, defaults, |e, ty| free_expr_refs(catalog, &f.schema, &[e], None, ty));
     crate::body_moves::functions_called(catalog, f).into_iter().for_each(|o| push(&mut out, o));
     f.aggregate.iter().flat_map(|a| a.functions()).filter(|o| *o >= FIRST_USER_OID).for_each(|o| push(&mut out, o));
     out
@@ -1428,13 +1457,18 @@ pub(crate) fn functions_of_function(catalog: &Catalog, f: &pgmem_catalog::Functi
 /// The user functions the expressions of a statistics object call.
 pub(crate) fn functions_of_statistics(catalog: &Catalog, s: &pgmem_catalog::StatisticsDef) -> Vec<Oid> {
     let Some(table) = catalog.table_by_oid(s.table) else { return Vec::new() };
-    functions_in(catalog, &s.exprs, |e| table_expr_refs(catalog, table, &[e]))
+    functions_in(catalog, s.exprs.iter().map(|e| (e, None)), |e, _| table_expr_refs(catalog, table, &[e]))
 }
 
-fn functions_in<'e>(catalog: &Catalog, exprs: impl IntoIterator<Item = &'e ir::Expr>, refs: impl Fn(&ir::Expr) -> Refs) -> Vec<Oid> {
+/// The functions of expressions, each with the type its value is converted to.
+fn functions_in<'e>(
+    catalog: &Catalog,
+    exprs: impl IntoIterator<Item = (&'e ir::Expr, Option<&'e Type>)>,
+    refs: impl Fn(&ir::Expr, Option<&Type>) -> Refs,
+) -> Vec<Oid> {
     let mut out = Vec::new();
     if catalog.functions().next().is_some() {
-        exprs.into_iter().flat_map(|e| refs(e).funcs).for_each(|o| push(&mut out, o));
+        exprs.into_iter().flat_map(|(e, ty)| refs(e, ty).funcs).for_each(|o| push(&mut out, o));
     }
     out
 }
