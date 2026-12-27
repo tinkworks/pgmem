@@ -900,6 +900,13 @@ fn insert(
             }
             apply_generated(&plan.rules, &mut row, &ctx)?;
             crate::rls::check_row(&plan.rls_checks, &row, &ctx)?;
+            // Before looking for a conflict, as in Postgres' ExecInsert: a proposed row that breaks
+            // a constraint fails even when ON CONFLICT would skip it or update another row.
+            check_not_null(&table, &row)?;
+            check_checks(&plan.rules, &row, &ctx)?;
+            if is_partition && !crate::partition::satisfies_constraint(ctx.txn.catalog(), &table, &row, &ctx)? {
+                return Err(crate::partition::constraint_error(&table, &row));
+            }
             // ON CONFLICT: look for a row (existing or inserted by this statement) clashing on
             // the arbiter index (or, for bare DO NOTHING, on any unique index).
             if let Some(oc) = &plan.on_conflict {
@@ -1005,12 +1012,7 @@ fn insert(
                     }
                 }
             }
-            check_not_null(&table, &row)?;
-            check_checks(&plan.rules, &row, &ctx)?;
             check_view_options(&table, &plan.view_checks, &row, &ctx)?;
-            if is_partition && !crate::partition::satisfies_constraint(ctx.txn.catalog(), &table, &row, &ctx)? {
-                return Err(crate::partition::constraint_error(&table, &row));
-            }
             // Without a target, DO NOTHING also skips a row an exclusion constraint refuses.
             if let Some(oc) = &plan.on_conflict
                 && !inserter.place(&row, oc.arbiter.as_ref(), &ctx)?
