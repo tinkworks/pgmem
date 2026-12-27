@@ -1696,11 +1696,13 @@ impl Catalog {
 
     /// Whether rows of the table `oid` are laid out in another way than `base` says: it is gone, its
     /// columns or the values of their types are others (`base` cannot compare or show a new enum label),
-    /// or its rows are in other partitions.
+    /// a virtual column, which has no stored value, is computed in another way, or its rows are in other
+    /// partitions.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
         let Some(before) = base.table_by_oid(oid) else { return false };
         let Some(now) = self.table_by_oid(oid) else { return true };
-        let columns = |t: &TableDef| t.columns.iter().map(|c| (c.ty.clone(), c.typmod, c.dropped)).collect::<Vec<_>>();
+        let computed = |c: &super::ColumnDef| c.generated.clone().filter(|_| c.generated_kind == super::GeneratedKind::Virtual);
+        let columns = |t: &TableDef| t.columns.iter().map(|c| (c.ty.clone(), c.typmod, c.dropped, computed(c))).collect::<Vec<_>>();
         let partitions = |c: &Catalog| c.partition_descendants(oid).iter().map(|t| t.oid).collect::<BTreeSet<_>>();
         (!Arc::ptr_eq(before, now) && columns(before) != columns(now))
             || self.types_changed(base, now, stored_values_break)

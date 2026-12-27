@@ -2080,6 +2080,61 @@ fn a_check_of_an_older_snapshot_that_is_undone_or_missed_nothing_commits() {
     }
 }
 
+/// pgmem only, as above: how a virtual column is computed is part of the layout, and rows in a partition
+/// added below a table the check reads count although B's catalog does not name it.
+#[test]
+fn ddl_of_an_older_snapshot_minds_virtual_columns_and_partitions_further_down() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let refused = || Err("40001".to_owned());
+    let setup_sql = "CREATE TABLE v (i int, g int GENERATED ALWAYS AS (i) VIRTUAL); INSERT INTO v VALUES (1); \
+        CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE rest PARTITION OF pt DEFAULT PARTITION BY RANGE (k); \
+        CREATE TABLE whole (k int) PARTITION BY RANGE (k); CREATE TABLE half (k int) PARTITION BY RANGE (k); \
+        ALTER TABLE whole ATTACH PARTITION half FOR VALUES FROM (0) TO (50); CREATE TABLE full_already (k int); \
+        INSERT INTO full_already VALUES (5); \
+        CREATE TABLE q (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+        INSERT INTO q VALUES (1); CREATE TABLE cq (p int); INSERT INTO cq VALUES (1); CREATE TABLE log (i int); \
+        CREATE FUNCTION logged(i int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (i); RETURN true; END $$";
+    let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
+    let attach = "ALTER TABLE pt ATTACH PARTITION whole FOR VALUES FROM (0) TO (3)";
+    for (a, b, expected) in [
+        ("ALTER TABLE v ALTER g SET EXPRESSION AS (abs(i)); INSERT INTO v VALUES (-1)", "ALTER TABLE v ADD CHECK (g >= 0)", refused()),
+        (
+            "ALTER TABLE v ALTER g SET EXPRESSION AS (coalesce(i, 0)); INSERT INTO v VALUES (NULL)",
+            "ALTER TABLE v ALTER g SET NOT NULL",
+            refused(),
+        ),
+        ("CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10); INSERT INTO pt VALUES (5)", new_part, refused()),
+        (
+            "CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10); INSERT INTO pt VALUES (5)",
+            "ALTER TABLE pt ADD CHECK (k > 5)",
+            refused(),
+        ),
+        // The rows are older than the snapshot, but were in no partition then.
+        ("ALTER TABLE rest ATTACH PARTITION full_already FOR VALUES FROM (0) TO (10)", new_part, refused()),
+        ("CREATE TABLE half1 PARTITION OF half FOR VALUES FROM (0) TO (10); INSERT INTO whole VALUES (5)", attach, refused()),
+        // Without rows there is nothing that was not checked.
+        ("CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10)", new_part, Ok(())),
+        // The function's writes are kept in a copy of the transaction when the foreign key is checked.
+        (
+            "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO cq VALUES (15)",
+            "ALTER TABLE cq ADD CHECK (logged(p)), ADD FOREIGN KEY (p) REFERENCES q (id)",
+            refused(),
+        ),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (db, mut one) = setup();
+            let mut two = db.connect();
+            one.batch_execute(setup_sql).expect("setup");
+            two.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+            one.batch_execute(&format!("BEGIN; {a}; COMMIT")).expect("A");
+            let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, expected, "{level}, A `{a}`, B `{b}`");
+        }
+    }
+}
+
 /// A generated name avoids one another open transaction is creating.
 #[test]
 fn generated_names_avoid_names_in_flight() {

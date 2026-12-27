@@ -976,7 +976,8 @@ impl Txn {
             _ => self.stmt_dirty = true,
         }
         self.changes = std::mem::take(&mut fork.changes);
-        self.unchecked.set(fork.unchecked.get());
+        // A check that ran next to the copy noted it only here.
+        self.unchecked.set(self.unchecked.get() || fork.unchecked.get());
         self.catalog = fork.catalog.take();
         self.catalog_base_version = fork.catalog_base_version;
         self.catalog_base = fork.catalog_base.take();
@@ -1926,7 +1927,14 @@ impl Txn {
         let cur = self.db.current();
         let stricter = self.isolation != Isolation::ReadCommitted;
         let other_layout = stricter && tables.iter().any(|t| cur.catalog.row_layout_changed(&self.base.catalog, *t));
-        if other_layout && tables.iter().any(|t| cur.tables.get(t).map(Arc::as_ptr) != self.base.tables.get(t).map(Arc::as_ptr)) {
+        let changed = |t: &Oid| cur.tables.get(t).map(Arc::as_ptr) != self.base.tables.get(t).map(Arc::as_ptr);
+        // `tables` cannot name a partition others added since, but its rows had to be checked too.
+        let arrived = |t: &Oid| {
+            let had = self.base.catalog.partition_descendants(*t);
+            let new = cur.catalog.partition_descendants(*t).into_iter().filter(|p| !had.iter().any(|h| h.oid == p.oid));
+            new.map(|p| p.oid).any(|p| cur.tables.get(&p).is_some_and(|d| !d.rows.is_empty()))
+        };
+        if other_layout && tables.iter().any(|t| changed(t) || arrived(t)) {
             self.unchecked.set(true);
         }
         let scan = |t: &Oid| if stricter && !other_layout { scan_with(&cur, self.read_changes(), *t) } else { self.scan(*t) };
