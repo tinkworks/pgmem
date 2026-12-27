@@ -76,6 +76,7 @@ pub(crate) fn view_table(view: &ViewDef) -> TableDef {
         constraints: Vec::new(),
         indexes: Vec::new(),
         matview: None,
+        of_type: None,
         unlogged: false,
         replident: 'd',
         reloptions: Vec::new(),

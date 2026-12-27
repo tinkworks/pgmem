@@ -8,9 +8,10 @@
 use crate::bind::dml::physical_scope;
 use crate::bind::select::check_constants;
 use crate::bind::{Attributes, Binder, Clause, Ctx, Level, Purpose, Scope, coerce_assignment, in_body};
-use crate::enum_labels::{Stored, constants_stay, reused_labels};
+use crate::enum_labels::{constants_stay, reused_labels};
 use crate::functions::{bind_statement, standard_arguments};
 use crate::plan::OutCol;
+use crate::stored_exprs::Stored;
 use pgmem_catalog::{Catalog, ConstraintKind, FuncReturn, FunctionDef, Oid, PartitionKeyPart, PolicyDef, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_types::context::{self, Context, with_search_path};
@@ -28,8 +29,14 @@ type Place = (Oid, usize);
 
 /// Whether every definition of `side` that `base` does not have, and that is valid there, is so in
 /// `merged`, with the same result columns, the same enum values in its constants, and the same attributes
-/// under the names it has for them.
-pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> bool {
+/// under the names it has for them. What its views and rules read under another
+/// name in `merged` gets that name there first.
+pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &mut Catalog) -> bool {
+    {
+        let _guard = enter_types_of(side);
+        crate::fielddeps::follow_renames(side, merged);
+    }
+    let merged = &*merged;
     let new = side.definitions_since(base);
     let reused = reused_labels(side, merged);
     let labels = (!reused.is_empty()).then(|| Labels { reused, types: crate::usertypes::registry(merged, &HashSet::new()) });
@@ -43,6 +50,15 @@ pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> b
         (Some(had), Some(Some(has))) => keeps_columns(had, has),
         (Some(_), _) => false,
     })
+}
+
+/// The context stored definitions bind in with `catalog`.
+fn enter_types_of(catalog: &Catalog) -> context::Guard {
+    let mut search_path = context::search_path();
+    // Who runs the statement does not matter to what others stored.
+    search_path.no_usage.clear();
+    let types = crate::usertypes::registry(catalog, &HashSet::new());
+    context::enter(Context { types, search_path, ..context::current() })
 }
 
 /// Whether a query whose columns were `had` can stay as it is stored now that they are `has`. It may show
@@ -76,11 +92,7 @@ struct Definitions {
 impl Definitions {
     /// Those `new` has, as they are in `catalog`. Their constants are compared if `labels` are given.
     fn bound(new: &Catalog, catalog: &Catalog, labels: Option<Labels>) -> Definitions {
-        let mut search_path = context::search_path();
-        // Who runs the statement does not matter to what others stored.
-        search_path.no_usage.clear();
-        let types = crate::usertypes::registry(catalog, &HashSet::new());
-        let _guard = context::enter(Context { types, search_path, ..context::current() });
+        let _guard = enter_types_of(catalog);
         let mut out = Definitions { columns: BTreeMap::new(), labels, other_values: false, attributes: Attributes::new() };
         for t in new.tables().filter_map(|t| catalog.table_by_oid(t.oid)) {
             out.table(catalog, t);

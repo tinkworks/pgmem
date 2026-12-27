@@ -245,8 +245,9 @@ pub struct Database {
     definition_check: OnceLock<DefinitionCheck>,
 }
 
-/// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`.
-pub type DefinitionCheck = fn(&Catalog, &Catalog, &Catalog) -> bool;
+/// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`. It may give
+/// what reads a renamed attribute the new name in `merged`.
+pub type DefinitionCheck = fn(&Catalog, &Catalog, &mut Catalog) -> bool;
 
 /// Serializable transactions in flight (by id: the commit sequence their snapshot saw) and
 /// the ones that committed since the oldest of them started.
@@ -1144,13 +1145,13 @@ impl Txn {
         };
         let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
         // What one side defined is bound again when the other redefined types.
-        let valid = |merged: &Catalog| {
+        let valid = |merged: &mut Catalog| {
             let Some(check) = db.definition_check.get() else { return true };
             [(ours, &*cur.catalog), (&*cur.catalog, ours)]
                 .into_iter()
                 .all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
         };
-        merged.filter(valid).map(Some).ok_or_else(concurrent_schema_change)
+        merged.and_then(|mut merged| valid(&mut merged).then_some(merged)).map(Some).ok_or_else(concurrent_schema_change)
     }
 
     fn refresh_catalog(&mut self, cur: &DbState) -> SqlResult<()> {

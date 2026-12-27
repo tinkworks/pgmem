@@ -1,0 +1,396 @@
+# Rules that read an attribute of a composite type: a rename follows them, a drop and a change of
+# the type see them, and a stored ROW(...) is fitted to a new number of attributes.
+
+statement ok
+CREATE TYPE p AS (x int, y int)
+
+statement ok
+CREATE TYPE w AS (i p, n int)
+
+statement ok
+CREATE TABLE t (id int, c p, d w)
+
+statement ok
+CREATE TABLE lg (a int, c p, g int)
+
+statement ok
+CREATE RULE r1 AS ON INSERT TO t DO ALSO INSERT INTO lg VALUES ((new.c).x, new.c, ((new.d).i).x)
+
+statement ok
+CREATE RULE r2 AS ON UPDATE TO t WHERE (old.c).x <> (new.c).x DO ALSO UPDATE lg SET a = (new.c).x WHERE (lg.c).x = (old.c).x
+
+statement ok
+CREATE RULE r3 AS ON DELETE TO t DO ALSO DELETE FROM lg USING t tt WHERE (tt.c).x BETWEEN (old.c).x AND 5 AND (lg.c).x = 1
+
+statement ok
+CREATE RULE r4 AS ON INSERT TO t WHERE (new.c).y > 0 DO ALSO SELECT (c).x, (c).y FROM lg ORDER BY (c).x
+
+statement ok
+CREATE RULE r5 AS ON INSERT TO t DO ALSO (INSERT INTO lg SELECT (l.c).x, l.c FROM lg l WHERE (l.c).x > (new.c).x; DELETE FROM lg WHERE (c).x = 7)
+
+statement ok
+CREATE RULE r6 AS ON UPDATE TO t DO ALSO WITH q AS (SELECT (c).x AS k FROM lg) UPDATE lg SET a = q.k, g = (lg.c).x FROM q WHERE (lg.c).x = q.k
+
+statement ok
+CREATE RULE r7 AS ON DELETE TO t DO ALSO UPDATE lg SET (a, g) = ((old.c).x, (c).x) WHERE a IN (SELECT (c).x FROM t)
+
+statement ok
+CREATE RULE r8 AS ON UPDATE TO lg DO INSTEAD DELETE FROM lg WHERE a = (old.c).x RETURNING (c).x, c, a
+
+statement ok
+CREATE RULE r9 AS ON UPDATE TO t DO ALSO UPDATE lg SET c.x = 3, c.y = (old.c).x
+
+statement ok
+CREATE RULE r10 AS ON INSERT TO t DO ALSO SELECT (c).* FROM lg
+
+statement ok
+CREATE RULE r11 AS ON INSERT TO t DO ALSO INSERT INTO lg VALUES (1, ROW(1,2)::p, 2)
+
+statement ok
+CREATE RULE r12 AS ON INSERT TO t DO ALSO INSERT INTO lg VALUES (1, ROW(1,2), 2)
+
+statement ok
+CREATE RULE r13 AS ON INSERT TO t DO ALSO SELECT (new.c).*
+
+statement ok
+CREATE RULE r14 AS ON INSERT TO t DO ALSO NOTIFY z
+
+statement ok
+CREATE RULE r15 AS ON UPDATE TO t DO ALSO WITH q AS (INSERT INTO lg SELECT (c).x FROM lg RETURNING (c).x) SELECT q.x, (lg.c).x AS zz FROM q, lg
+
+statement ok
+CREATE RULE r16 AS ON INSERT TO t DO ALSO INSERT INTO lg(a) VALUES ((new.c).x), (4)
+
+statement ok
+CREATE VIEW v AS SELECT id, c FROM t
+
+statement ok
+CREATE RULE r17 AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES ((new.c).x, new.c)
+
+statement ok
+CREATE RULE r18 AS ON INSERT TO v WHERE (new.c).x > 1 DO INSTEAD NOTHING
+
+statement ok
+CREATE TABLE u (k int PRIMARY KEY, c p)
+
+statement ok
+CREATE RULE r19 AS ON INSERT TO t DO ALSO INSERT INTO u AS uu VALUES ((new.c).x, new.c) ON CONFLICT (k) DO UPDATE SET k = (excluded.c).x WHERE (uu.c).x > 2
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY length(rulename::text), rulename
+----
+rulename:name | definition:text
+r1 | CREATE RULE r1 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES ((new.c).x, new.c, (new.d).i.x);
+r2 | CREATE RULE r2 AS\n    ON UPDATE TO public.t\n   WHERE ((old.c).x <> (new.c).x) DO  UPDATE lg SET a = (new.c).x\n  WHERE ((lg.c).x = (old.c).x);
+r3 | CREATE RULE r3 AS\n    ON DELETE TO public.t DO  DELETE FROM lg\n   USING t tt\n  WHERE ((((tt.c).x >= (old.c).x) AND ((tt.c).x <= 5)) AND ((lg.c).x = 1));
+r4 | CREATE RULE r4 AS\n    ON INSERT TO public.t\n   WHERE ((new.c).y > 0) DO  SELECT (lg.c).x AS x,\n    (lg.c).y AS y\n   FROM lg\n  ORDER BY (lg.c).x;
+r5 | CREATE RULE r5 AS\n    ON INSERT TO public.t DO ( INSERT INTO lg (a, c)  SELECT (l.c).x AS x,\n            l.c\n           FROM lg l\n          WHERE ((l.c).x > (new.c).x);\n DELETE FROM lg\n  WHERE ((lg.c).x = 7);\n);
+r6 | CREATE RULE r6 AS\n    ON UPDATE TO public.t DO  WITH q AS (\n         SELECT (lg_1.c).x AS k\n           FROM lg lg_1\n        )\n UPDATE lg SET a = q.k, g = (lg.c).x\n   FROM q\n  WHERE ((lg.c).x = q.k);
+r7 | CREATE RULE r7 AS\n    ON DELETE TO public.t DO  UPDATE lg SET a = (old.c).x, g = (lg.c).x\n  WHERE (lg.a IN ( SELECT (t.c).x AS x\n           FROM t));
+r8 | CREATE RULE r8 AS\n    ON UPDATE TO public.lg DO INSTEAD  DELETE FROM lg\n  WHERE (lg.a = (old.c).x)\n  RETURNING (lg.c).x AS x,\n    lg.c,\n    lg.a;
+r9 | CREATE RULE r9 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET c.x = 3, c.y = (old.c).x;
+r10 | CREATE RULE r10 AS\n    ON INSERT TO public.t DO  SELECT (lg.c).x AS x,\n    (lg.c).y AS y\n   FROM lg;
+r11 | CREATE RULE r11 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2)::p, 2);
+r12 | CREATE RULE r12 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2), 2);
+r13 | CREATE RULE r13 AS\n    ON INSERT TO public.t DO  SELECT (new.c).x AS x,\n    (new.c).y AS y;
+r14 | CREATE RULE r14 AS\n    ON INSERT TO public.t DO\n NOTIFY z;
+r15 | CREATE RULE r15 AS\n    ON UPDATE TO public.t DO  WITH q AS (\n         INSERT INTO lg AS lg_1 (a)  SELECT (lg_2.c).x AS x\n                   FROM lg lg_2\n          RETURNING (lg_1.c).x AS x\n        )\n SELECT q.x,\n    (lg.c).x AS zz\n   FROM q,\n    lg;
+r16 | CREATE RULE r16 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a) VALUES ((new.c).x), (4);
+r17 | CREATE RULE r17 AS\n    ON INSERT TO public.v DO INSTEAD  INSERT INTO t (id, c)\n  VALUES ((new.c).x, new.c);
+r18 | CREATE RULE r18 AS\n    ON INSERT TO public.v\n   WHERE ((new.c).x > 1) DO INSTEAD NOTHING;
+r19 | CREATE RULE r19 AS\n    ON INSERT TO public.t DO  INSERT INTO u AS uu (k, c)\n  VALUES ((new.c).x, new.c) ON CONFLICT(k) DO UPDATE SET k = (excluded.c).x\n  WHERE ((uu.c).x > 2);
+
+statement error 2BP01 cannot drop column x of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE x
+
+statement error 0A000 cannot alter type "p" because column "t.d" uses it
+ALTER TYPE p ALTER ATTRIBUTE x TYPE bigint
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE x TO z
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY length(rulename::text), rulename
+----
+rulename:name | definition:text
+r1 | CREATE RULE r1 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES ((new.c).z, new.c, (new.d).i.z);
+r2 | CREATE RULE r2 AS\n    ON UPDATE TO public.t\n   WHERE ((old.c).z <> (new.c).z) DO  UPDATE lg SET a = (new.c).z\n  WHERE ((lg.c).z = (old.c).z);
+r3 | CREATE RULE r3 AS\n    ON DELETE TO public.t DO  DELETE FROM lg\n   USING t tt\n  WHERE ((((tt.c).z >= (old.c).z) AND ((tt.c).z <= 5)) AND ((lg.c).z = 1));
+r4 | CREATE RULE r4 AS\n    ON INSERT TO public.t\n   WHERE ((new.c).y > 0) DO  SELECT (lg.c).z AS x,\n    (lg.c).y AS y\n   FROM lg\n  ORDER BY (lg.c).z;
+r5 | CREATE RULE r5 AS\n    ON INSERT TO public.t DO ( INSERT INTO lg (a, c)  SELECT (l.c).z AS x,\n            l.c\n           FROM lg l\n          WHERE ((l.c).z > (new.c).z);\n DELETE FROM lg\n  WHERE ((lg.c).z = 7);\n);
+r6 | CREATE RULE r6 AS\n    ON UPDATE TO public.t DO  WITH q AS (\n         SELECT (lg_1.c).z AS k\n           FROM lg lg_1\n        )\n UPDATE lg SET a = q.k, g = (lg.c).z\n   FROM q\n  WHERE ((lg.c).z = q.k);
+r7 | CREATE RULE r7 AS\n    ON DELETE TO public.t DO  UPDATE lg SET a = (old.c).z, g = (lg.c).z\n  WHERE (lg.a IN ( SELECT (t.c).z AS x\n           FROM t));
+r8 | CREATE RULE r8 AS\n    ON UPDATE TO public.lg DO INSTEAD  DELETE FROM lg\n  WHERE (lg.a = (old.c).z)\n  RETURNING (lg.c).z AS x,\n    lg.c,\n    lg.a;
+r9 | CREATE RULE r9 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET c.z = 3, c.y = (old.c).z;
+r10 | CREATE RULE r10 AS\n    ON INSERT TO public.t DO  SELECT (lg.c).z AS x,\n    (lg.c).y AS y\n   FROM lg;
+r11 | CREATE RULE r11 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2)::p, 2);
+r12 | CREATE RULE r12 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2), 2);
+r13 | CREATE RULE r13 AS\n    ON INSERT TO public.t DO  SELECT (new.c).z AS x,\n    (new.c).y AS y;
+r14 | CREATE RULE r14 AS\n    ON INSERT TO public.t DO\n NOTIFY z;
+r15 | CREATE RULE r15 AS\n    ON UPDATE TO public.t DO  WITH q AS (\n         INSERT INTO lg AS lg_1 (a)  SELECT (lg_2.c).z AS x\n                   FROM lg lg_2\n          RETURNING (lg_1.c).z AS x\n        )\n SELECT q.x,\n    (lg.c).z AS zz\n   FROM q,\n    lg;
+r16 | CREATE RULE r16 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a) VALUES ((new.c).z), (4);
+r17 | CREATE RULE r17 AS\n    ON INSERT TO public.v DO INSTEAD  INSERT INTO t (id, c)\n  VALUES ((new.c).z, new.c);
+r18 | CREATE RULE r18 AS\n    ON INSERT TO public.v\n   WHERE ((new.c).z > 1) DO INSTEAD NOTHING;
+r19 | CREATE RULE r19 AS\n    ON INSERT TO public.t DO  INSERT INTO u AS uu (k, c)\n  VALUES ((new.c).z, new.c) ON CONFLICT(k) DO UPDATE SET k = (excluded.c).z\n  WHERE ((uu.c).z > 2);
+
+statement ok
+ALTER TYPE p ADD ATTRIBUTE q int
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' AND rulename IN ('r11','r12','r13','r10') ORDER BY length(rulename::text), rulename
+----
+rulename:name | definition:text
+r10 | CREATE RULE r10 AS\n    ON INSERT TO public.t DO  SELECT (lg.c).z AS x,\n    (lg.c).y AS y\n   FROM lg;
+r11 | CREATE RULE r11 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2, NULL)::p, 2);
+r12 | CREATE RULE r12 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(1, 2, NULL), 2);
+r13 | CREATE RULE r13 AS\n    ON INSERT TO public.t DO  SELECT (new.c).z AS x,\n    (new.c).y AS y;
+
+statement error 2BP01 cannot drop column y of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE y
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE z CASCADE
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY length(rulename::text), rulename
+----
+rulename:name | definition:text
+r11 | CREATE RULE r11 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(2, NULL)::p, 2);
+r12 | CREATE RULE r12 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c, g)\n  VALUES (1, ROW(2, NULL), 2);
+r14 | CREATE RULE r14 AS\n    ON INSERT TO public.t DO\n NOTIFY z;
+
+statement error 2BP01 cannot drop type p because other objects depend on it
+DROP TYPE p
+
+statement ok
+DROP TYPE p CASCADE
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY 1
+----
+rulename:name | definition:text
+r14 | CREATE RULE r14 AS\n    ON INSERT TO public.t DO\n NOTIFY z;
+
+statement ok
+CREATE TYPE s AS (a int, b text)
+
+statement ok
+CREATE TABLE plain (i int)
+
+statement ok
+CREATE RULE n1 AS ON INSERT TO plain DO ALSO SELECT ('(1,x)'::s).a
+
+statement error 0A000 cannot alter type "s" because rule n1 on table plain uses it
+ALTER TYPE s ALTER ATTRIBUTE b TYPE varchar
+
+statement ok
+ALTER TYPE s RENAME ATTRIBUTE a TO aa
+
+query
+SELECT definition FROM pg_rules WHERE rulename = 'n1'
+----
+definition:text
+CREATE RULE n1 AS\n    ON INSERT TO public.plain DO  SELECT ('(1,x)'::s).aa AS a;
+
+statement error 2BP01 cannot drop column aa of composite type s because other objects depend on it
+ALTER TYPE s DROP ATTRIBUTE aa
+
+statement ok
+CREATE TABLE typed OF s
+
+statement ok
+CREATE RULE n2 AS ON INSERT TO typed WHERE new.aa > 1 DO ALSO SELECT new.aa, new.*
+
+statement ok
+ALTER TYPE s RENAME ATTRIBUTE aa TO a3 CASCADE
+
+query
+SELECT definition FROM pg_rules WHERE rulename = 'n2'
+----
+definition:text
+CREATE RULE n2 AS\n    ON INSERT TO public.typed\n   WHERE (new.a3 > 1) DO  SELECT new.a3 AS aa,\n    new.a3 AS aa,\n    new.b;
+
+statement error 2BP01 cannot alter type "s" because it is the type of a typed table
+ALTER TYPE s DROP ATTRIBUTE a3
+
+statement ok
+ALTER TYPE s DROP ATTRIBUTE a3 CASCADE
+
+query
+SELECT rulename FROM pg_rules WHERE rulename LIKE 'n%'
+----
+rulename:name
+
+statement ok
+DROP TYPE s CASCADE
+
+statement ok
+DROP TABLE t, lg, u, plain CASCADE
+
+statement ok
+DROP TYPE w
+
+# Subscripted and multiple SET targets, windows, set operations, subqueries and domains.
+
+statement ok
+CREATE TYPE p AS (x int, y int)
+
+statement ok
+CREATE DOMAIN dp AS p
+
+statement ok
+CREATE TABLE lg (a int, c p, d dp, l p[], n text)
+
+statement ok
+CREATE TABLE t (id int, c p, d dp, l p[])
+
+statement ok
+CREATE RULE a1 AS ON INSERT TO t DO ALSO UPDATE lg SET l[1].x = 4
+
+statement ok
+CREATE RULE a2 AS ON INSERT TO t DO ALSO UPDATE lg SET (c.x, a) = (5, 6)
+
+statement ok
+CREATE RULE a3 AS ON INSERT TO t DO ALSO UPDATE lg SET c = ROW(1,2), d = ROW(3,4)
+
+statement ok
+CREATE RULE a4 AS ON INSERT TO t DO ALSO SELECT 'x' AS k, new.l[1].x, (new.d).x, (new.l[1]).y
+
+statement ok
+CREATE RULE a5 AS ON INSERT TO t DO ALSO INSERT INTO lg SELECT s.x, s.c FROM (SELECT (c).x, c FROM lg) s
+
+statement error 42P17 RETURNING list's entry 2 has different type from column "c"
+CREATE RULE a6 AS ON DELETE TO t DO INSTEAD UPDATE t SET id = 3 RETURNING (id), (c).x, c, d, l
+
+statement ok
+CREATE RULE a7 AS ON DELETE TO t DO INSTEAD DELETE FROM t RETURNING id, c, d, l
+
+statement ok
+CREATE RULE a9 AS ON INSERT TO t DO ALSO SELECT row_number() OVER (PARTITION BY (c).x ORDER BY (c).y), sum((c).x) FILTER (WHERE (c).y > 1) OVER w FROM lg WINDOW w AS (ORDER BY (c).x)
+
+statement ok
+CREATE RULE b2 AS ON UPDATE TO t DO ALSO SELECT (new).c, (old.c).*, CASE WHEN (new.c).x IS NULL THEN 1 ELSE (old.c).x END AS q WHERE EXISTS (SELECT 1 FROM lg WHERE (lg.c).x = (new.c).x)
+
+statement ok
+CREATE RULE b3 AS ON INSERT TO t DO ALSO SELECT (c).x FROM lg UNION SELECT (c).y FROM lg
+
+statement ok
+CREATE RULE b4 AS ON INSERT TO t DO ALSO INSERT INTO lg (n) VALUES ('x')
+
+statement ok
+CREATE RULE b5 AS ON UPDATE TO t DO ALSO UPDATE lg SET a = 1 WHERE c = ROW(1,2)::p
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a1 | CREATE RULE a1 AS\n    ON INSERT TO public.t DO  UPDATE lg SET l[1].x = 4;
+a2 | CREATE RULE a2 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c.x = 5, a = 6;
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(1, 2), d = ROW(3, 4);
+a4 | CREATE RULE a4 AS\n    ON INSERT TO public.t DO  SELECT 'x'::text AS k,\n    new.l[1].x AS x,\n    (new.d).x AS x,\n    new.l[1].y AS y;
+a5 | CREATE RULE a5 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c)  SELECT s.x,\n            s.c\n           FROM ( SELECT (lg_1.c).x AS x,\n                    lg_1.c\n                   FROM lg lg_1) s;
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+a9 | CREATE RULE a9 AS\n    ON INSERT TO public.t DO  SELECT row_number() OVER (PARTITION BY (lg.c).x ORDER BY (lg.c).y) AS row_number,\n    sum((lg.c).x) FILTER (WHERE ((lg.c).y > 1)) OVER w AS sum\n   FROM lg\n  WINDOW w AS (ORDER BY (lg.c).x);
+b2 | CREATE RULE b2 AS\n    ON UPDATE TO public.t DO  SELECT new.c,\n    (old.c).x AS x,\n    (old.c).y AS y,\n        CASE\n            WHEN ((new.c).x IS NULL) THEN 1\n            ELSE (old.c).x\n        END AS q\n  WHERE (EXISTS ( SELECT 1\n           FROM lg\n          WHERE ((lg.c).x = (new.c).x)));
+b3 | CREATE RULE b3 AS\n    ON INSERT TO public.t DO  SELECT (lg.c).x AS x\n   FROM lg\nUNION\n SELECT (lg.c).y AS y\n   FROM lg;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(1, 2)::p);
+
+statement error 2BP01 cannot drop column y of composite type p because other objects depend on it
+ALTER TYPE p DROP ATTRIBUTE y
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE x TO "Z z"
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a1 | CREATE RULE a1 AS\n    ON INSERT TO public.t DO  UPDATE lg SET l[1]."Z z" = 4;
+a2 | CREATE RULE a2 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c."Z z" = 5, a = 6;
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(1, 2), d = ROW(3, 4);
+a4 | CREATE RULE a4 AS\n    ON INSERT TO public.t DO  SELECT 'x'::text AS k,\n    new.l[1]."Z z" AS x,\n    (new.d)."Z z" AS x,\n    new.l[1].y AS y;
+a5 | CREATE RULE a5 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c)  SELECT s.x,\n            s.c\n           FROM ( SELECT (lg_1.c)."Z z" AS x,\n                    lg_1.c\n                   FROM lg lg_1) s;
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+a9 | CREATE RULE a9 AS\n    ON INSERT TO public.t DO  SELECT row_number() OVER (PARTITION BY (lg.c)."Z z" ORDER BY (lg.c).y) AS row_number,\n    sum((lg.c)."Z z") FILTER (WHERE ((lg.c).y > 1)) OVER w AS sum\n   FROM lg\n  WINDOW w AS (ORDER BY (lg.c)."Z z");
+b2 | CREATE RULE b2 AS\n    ON UPDATE TO public.t DO  SELECT new.c,\n    (old.c)."Z z" AS x,\n    (old.c).y AS y,\n        CASE\n            WHEN ((new.c)."Z z" IS NULL) THEN 1\n            ELSE (old.c)."Z z"\n        END AS q\n  WHERE (EXISTS ( SELECT 1\n           FROM lg\n          WHERE ((lg.c)."Z z" = (new.c)."Z z")));
+b3 | CREATE RULE b3 AS\n    ON INSERT TO public.t DO  SELECT (lg.c)."Z z" AS x\n   FROM lg\nUNION\n SELECT (lg.c).y AS y\n   FROM lg;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(1, 2)::p);
+
+statement ok
+ALTER TYPE p ADD ATTRIBUTE q text
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a1 | CREATE RULE a1 AS\n    ON INSERT TO public.t DO  UPDATE lg SET l[1]."Z z" = 4;
+a2 | CREATE RULE a2 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c."Z z" = 5, a = 6;
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(1, 2, NULL), d = ROW(3, 4, NULL);
+a4 | CREATE RULE a4 AS\n    ON INSERT TO public.t DO  SELECT 'x'::text AS k,\n    new.l[1]."Z z" AS x,\n    (new.d)."Z z" AS x,\n    new.l[1].y AS y;
+a5 | CREATE RULE a5 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c)  SELECT s.x,\n            s.c\n           FROM ( SELECT (lg_1.c)."Z z" AS x,\n                    lg_1.c\n                   FROM lg lg_1) s;
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+a9 | CREATE RULE a9 AS\n    ON INSERT TO public.t DO  SELECT row_number() OVER (PARTITION BY (lg.c)."Z z" ORDER BY (lg.c).y) AS row_number,\n    sum((lg.c)."Z z") FILTER (WHERE ((lg.c).y > 1)) OVER w AS sum\n   FROM lg\n  WINDOW w AS (ORDER BY (lg.c)."Z z");
+b2 | CREATE RULE b2 AS\n    ON UPDATE TO public.t DO  SELECT new.c,\n    (old.c)."Z z" AS x,\n    (old.c).y AS y,\n        CASE\n            WHEN ((new.c)."Z z" IS NULL) THEN 1\n            ELSE (old.c)."Z z"\n        END AS q\n  WHERE (EXISTS ( SELECT 1\n           FROM lg\n          WHERE ((lg.c)."Z z" = (new.c)."Z z")));
+b3 | CREATE RULE b3 AS\n    ON INSERT TO public.t DO  SELECT (lg.c)."Z z" AS x\n   FROM lg\nUNION\n SELECT (lg.c).y AS y\n   FROM lg;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(1, 2, NULL)::p);
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE y TO y2
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a1 | CREATE RULE a1 AS\n    ON INSERT TO public.t DO  UPDATE lg SET l[1]."Z z" = 4;
+a2 | CREATE RULE a2 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c."Z z" = 5, a = 6;
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(1, 2, NULL), d = ROW(3, 4, NULL);
+a4 | CREATE RULE a4 AS\n    ON INSERT TO public.t DO  SELECT 'x'::text AS k,\n    new.l[1]."Z z" AS x,\n    (new.d)."Z z" AS x,\n    new.l[1].y2 AS y;
+a5 | CREATE RULE a5 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c)  SELECT s.x,\n            s.c\n           FROM ( SELECT (lg_1.c)."Z z" AS x,\n                    lg_1.c\n                   FROM lg lg_1) s;
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+a9 | CREATE RULE a9 AS\n    ON INSERT TO public.t DO  SELECT row_number() OVER (PARTITION BY (lg.c)."Z z" ORDER BY (lg.c).y2) AS row_number,\n    sum((lg.c)."Z z") FILTER (WHERE ((lg.c).y2 > 1)) OVER w AS sum\n   FROM lg\n  WINDOW w AS (ORDER BY (lg.c)."Z z");
+b2 | CREATE RULE b2 AS\n    ON UPDATE TO public.t DO  SELECT new.c,\n    (old.c)."Z z" AS x,\n    (old.c).y2 AS y,\n        CASE\n            WHEN ((new.c)."Z z" IS NULL) THEN 1\n            ELSE (old.c)."Z z"\n        END AS q\n  WHERE (EXISTS ( SELECT 1\n           FROM lg\n          WHERE ((lg.c)."Z z" = (new.c)."Z z")));
+b3 | CREATE RULE b3 AS\n    ON INSERT TO public.t DO  SELECT (lg.c)."Z z" AS x\n   FROM lg\nUNION\n SELECT (lg.c).y2 AS y\n   FROM lg;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(1, 2, NULL)::p);
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE y2 CASCADE
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a1 | CREATE RULE a1 AS\n    ON INSERT TO public.t DO  UPDATE lg SET l[1]."Z z" = 4;
+a2 | CREATE RULE a2 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c."Z z" = 5, a = 6;
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(1, NULL), d = ROW(3, NULL);
+a5 | CREATE RULE a5 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (a, c)  SELECT s.x,\n            s.c\n           FROM ( SELECT (lg_1.c)."Z z" AS x,\n                    lg_1.c\n                   FROM lg lg_1) s;
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(1, NULL)::p);
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE "Z z" CASCADE
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+a3 | CREATE RULE a3 AS\n    ON INSERT TO public.t DO  UPDATE lg SET c = ROW(NULL), d = ROW(NULL);
+a7 | CREATE RULE a7 AS\n    ON DELETE TO public.t DO INSTEAD  DELETE FROM t\n  RETURNING t.id,\n    t.c,\n    t.d,\n    t.l;
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);
+b5 | CREATE RULE b5 AS\n    ON UPDATE TO public.t DO  UPDATE lg SET a = 1\n  WHERE (lg.c = ROW(NULL)::p);
+
+statement error 2BP01 cannot drop type p because other objects depend on it
+DROP TYPE p
+
+statement ok
+DROP TYPE p CASCADE
+
+query
+SELECT rulename, definition FROM pg_rules WHERE schemaname='public' ORDER BY rulename
+----
+rulename:name | definition:text
+b4 | CREATE RULE b4 AS\n    ON INSERT TO public.t DO  INSERT INTO lg (n)\n  VALUES ('x'::text);

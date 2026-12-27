@@ -77,11 +77,58 @@ pub(crate) fn lines(cat: &Catalog, table: Oid, name: &str, going: &[Column], dro
     (found_lines(cat, &found, &columns, dropping), listed(cat, &found, &[]))
 }
 
+/// `node`, which goes because it depends on `on`, after everything depending on it, those in
+/// `seen` aside, which gets the ones found here.
+fn of_object(cat: &Catalog, node: Node, on: &str, dropping: &[QualName], seen: &mut Vec<Node>) -> Vec<Target> {
+    let mut walk = Walk { cat, columns: &[], dropping, found: Vec::new() };
+    if !seen.contains(&node) {
+        walk.dependents(node);
+        walk.found.push(Target { node, on: on.to_owned() });
+    }
+    walk.found.retain(|t| !seen.contains(&t.node));
+    seen.extend(walk.found.iter().map(|t| t.node));
+    walk.found
+}
+
+/// The DETAIL lines for `node`, which depends on `on`, and its own dependents.
+pub(crate) fn object_lines(cat: &Catalog, node: Node, on: &str, dropping: &[QualName], seen: &mut Vec<Node>) -> Vec<String> {
+    found_lines(cat, &of_object(cat, node, on, dropping, seen), &[], dropping)
+}
+
+/// The names of the views in `nodes`.
+pub(crate) fn views(cat: &Catalog, nodes: &[Node]) -> Vec<QualName> {
+    nodes.iter().filter_map(|n| n.view(cat)).collect()
+}
+
+/// Drops `node` and what depends on it; returns the descriptions.
+pub(crate) fn drop_object(
+    txn: &mut Txn,
+    node: Node,
+    dropping: &[QualName],
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
+    if !node.exists(txn.catalog()) {
+        return Ok(Vec::new());
+    }
+    let found = of_object(txn.catalog(), node, "", dropping, &mut Vec::new());
+    drop_found(txn, &found, &[], dropping, env, state)
+}
+
 /// Adds the objects [`lines`] lists to `out`, as OID and column number, a view with the users of
 /// its row type unless `out` has it.
 pub(crate) fn listed_objects(cat: &Catalog, table: Oid, name: &str, going: &[Column], dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
     let (found, columns) = of_column(cat, table, name, going, dropping);
-    for t in found.iter().filter(|t| t.reported(cat, &columns, &found)) {
+    list_objects(cat, &found, &columns, dropping, out);
+}
+
+/// Adds the objects [`object_lines`] lists for `node` to `out`, as [`listed_objects`] does.
+pub(crate) fn listed_with(cat: &Catalog, node: Node, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    list_objects(cat, &of_object(cat, node, "", dropping, &mut Vec::new()), &[], dropping, out);
+}
+
+fn list_objects(cat: &Catalog, found: &[Target], columns: &[Column], dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
+    for t in found.iter().filter(|t| t.reported(cat, columns, found)) {
         let object = match t.node {
             Node::Column((table, slot)) => (table, i32::try_from(slot + 1).unwrap_or(0)),
             Node::Default((table, slot)) => (crate::catalog_views::attrdef_oid(table, slot + 1), 0),
@@ -221,7 +268,7 @@ fn in_partition_key(cat: &Catalog, table: &TableDef, slot: usize) -> bool {
 
 /// An object the drop of a column reaches.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Node {
+pub(crate) enum Node {
     Column(Column),
     /// The default of a column.
     Default(Column),
@@ -323,7 +370,7 @@ fn foreign_keys(cat: &Catalog, uses: impl Fn(&QualName, &[usize], Oid) -> bool) 
 
 impl Node {
     /// Creation order. A column or its default counts as old as its table.
-    fn order(self) -> (Oid, usize) {
+    pub(crate) fn order(self) -> (Oid, usize) {
         match self {
             Node::Column((table, slot)) | Node::Default((table, slot)) => (table, slot + 1),
             Node::Sequence(oid)

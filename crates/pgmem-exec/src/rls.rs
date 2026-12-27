@@ -191,6 +191,9 @@ fn policy_table(catalog: &Catalog, name: &ir::ObjectName) -> SqlResult<Arc<Table
     match catalog.find_relation(name)? {
         Some(pgmem_catalog::Relation::Table(t)) if t.matview.is_none() => Ok(t),
         Some(r) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", r.name()))),
+        None if catalog.find_composite_relation(name)?.is_some() => {
+            Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", name.base())))
+        }
         None => Err(SqlError::undefined_table(&name.to_string())),
     }
 }
