@@ -180,6 +180,37 @@ fn rewrites_postgres_only_lock_syntax() {
 }
 
 #[test]
+fn typed_tables() {
+    use pgmem_ir::AlterTableAction as A;
+    let create = |sql: &str| match one(sql) {
+        Statement::CreateTable(ct) => *ct,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let ct = create("CREATE TABLE t OF p");
+    assert_eq!(ct.options.of_type.as_ref().map(|t| t.name.as_str()), Some("p"));
+    assert!(ct.columns.is_empty() && ct.options.partition_of.is_none());
+    let ct = create(
+        "CREATE TEMP TABLE IF NOT EXISTS s.t OF \"S\".\"P\" (a PRIMARY KEY, b WITH OPTIONS DEFAULT 1 CHECK (b > 0), UNIQUE (a, b)) \
+         PARTITION BY LIST (a)",
+    );
+    let of = ct.options.of_type.as_ref().expect("a type");
+    assert_eq!((of.schema.as_deref(), of.name.as_str()), (Some("S"), "P"));
+    assert_eq!((ct.columns.len(), ct.columns[1].constraints.len(), ct.constraints.len()), (2, 2, 1));
+    assert!(ct.if_not_exists && ct.temporary && ct.options.partition_by.is_some());
+    let actions = |sql: &str| match one(sql) {
+        Statement::AlterTable(at) => at.actions,
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert!(
+        matches!(actions("ALTER TABLE t OF s.p").as_slice(), [A::OfType(Some(ty))] if ty.name == "p" && ty.schema.as_deref() == Some("s"))
+    );
+    assert!(matches!(actions("ALTER TABLE t NOT OF").as_slice(), [A::OfType(None)]));
+    for sql in ["CREATE TABLE t OF", "CREATE TABLE t OF p ()", "CREATE TABLE t OF p (a int)", "ALTER TABLE t OF"] {
+        assert_eq!(parse_one(sql).expect_err(sql).code, "42601", "{sql}");
+    }
+}
+
+#[test]
 fn alter_type_attribute_actions() {
     use pgmem_ir::{AlterTypeAction, TypeAttributeAction as A};
     let actions = |sql: &str| match one(sql) {
@@ -194,13 +225,13 @@ fn alter_type_attribute_actions() {
          ALTER ATTRIBUTE x SET DATA TYPE bigint COLLATE pg_catalog.\"POSIX\", ALTER ATTRIBUTE w TYPE int",
     );
     assert_eq!(a.len(), 5);
-    assert!(matches!(&a[0], A::Add { name, collation: Some(c), .. } if name == "v" && c.base() == "C"));
+    assert!(matches!(&a[0], A::Add { name, collation: Some(c), cascade: true, .. } if name == "v" && c.base() == "C"));
     assert!(matches!(&a[1], A::Drop { name, if_exists: true, cascade: false } if name == "z"));
     assert!(matches!(&a[2], A::Drop { name, if_exists: false, cascade: true } if name == "y"));
     assert!(matches!(&a[3], A::AlterType { name, collation: Some(c), .. } if name == "x" && c.base() == "POSIX"));
-    assert!(matches!(&a[4], A::AlterType { name, collation: None, .. } if name == "w"));
+    assert!(matches!(&a[4], A::AlterType { name, collation: None, cascade: false, .. } if name == "w"));
     assert!(
-        matches!(one("ALTER TYPE p RENAME ATTRIBUTE a TO b CASCADE"), Statement::AlterType(at) if at.action == AlterTypeAction::RenameAttribute { from: "a".into(), to: "b".into() })
+        matches!(one("ALTER TYPE p RENAME ATTRIBUTE a TO b CASCADE"), Statement::AlterType(at) if at.action == AlterTypeAction::RenameAttribute { from: "a".into(), to: "b".into(), cascade: true })
     );
     // gram.y has no USING, DEFAULT or IF NOT EXISTS for attributes, and no list after RENAME.
     for sql in [

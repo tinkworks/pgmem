@@ -47,7 +47,7 @@ fn timing(t: ir::TriggerTiming) -> TriggerTiming {
 /// CREATE [OR REPLACE] TRIGGER.
 pub(crate) fn create_trigger(ct: &ir::CreateTrigger, txn: &mut Txn) -> SqlResult<QueryResult> {
     let catalog = txn.catalog().clone();
-    let rel = catalog.lookup_relation(&ct.table)?.ok_or_else(|| SqlError::undefined_table(&ct.table.to_string()))?;
+    let rel = catalog.lookup_relation(&ct.table)?.ok_or_else(|| catalog.missing_relation(&ct.table))?;
     let base = ct.table.base();
     match (&rel, ct.timing) {
         (Relation::Table(t), ir::TriggerTiming::InsteadOf) if t.matview.is_none() => {

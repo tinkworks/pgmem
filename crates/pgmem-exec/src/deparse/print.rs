@@ -593,7 +593,7 @@ impl<'a> Printer<'a> {
             }
             Node::Agg(a) => self.agg(a),
             Node::Subscript { arg, lower, upper, slice, .. } => {
-                let parens = !matches!(arg.as_ref(), Node::Var { .. });
+                let parens = !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
                 if parens {
                     self.push("(");
                 }
@@ -613,18 +613,22 @@ impl<'a> Printer<'a> {
                 }
                 self.push("]");
             }
+            Node::Field { arg, field, .. } => {
+                let parens = !matches!(arg.as_ref(), Node::Subscript { .. } | Node::Field { .. });
+                if parens {
+                    self.push("(");
+                }
+                self.expr(arg, true);
+                if parens {
+                    self.push(")");
+                }
+                self.push(&format!(".{}", quote_ident(field)));
+            }
             Node::Collate { arg, collation } => {
                 self.open();
                 self.paren(arg, true, n, true);
                 self.push(&format!(" COLLATE {}", crate::collation::display_name(self.catalog, collation)));
                 self.close();
-            }
-            Node::Field { arg, name, .. } => {
-                let parens = !matches!(arg.as_ref(), Node::Subscript { .. } | Node::Field { .. });
-                self.push(if parens { "(" } else { "" });
-                self.expr(arg, true);
-                self.push(if parens { ")." } else { "." });
-                self.push(&quote_ident(name));
             }
             Node::Raw { text, .. } => self.push(text),
             _ => {}
