@@ -191,6 +191,7 @@ fn define(
     state: &StatementState,
 ) -> SqlResult<(Oid, bool)> {
     let table = txn.catalog().table_q(tname).cloned().ok_or_else(|| SqlError::undefined_table(&tname.name))?;
+    crate::triggers::check_no_pending_events(&table, "CREATE INDEX", env, state)?;
     let mut def = (*table).clone();
     idx.oid = txn.catalog_mut().alloc_oid();
     let oid = idx.oid;

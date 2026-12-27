@@ -48,6 +48,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- Deferred constraint triggers fire at `COMMIT` (#406), or at `SET CONSTRAINTS ... IMMEDIATE`, in the order of their events; they fired at the end of the statement. `ROLLBACK TO` and a PL/pgSQL exception block discard the events queued since. A trigger that fails rolls the transaction back, and `SET LOCAL` values and the role of the statement hold for it.
+  - `SET CONSTRAINTS` finds constraint triggers by name, looks for a name in the first schema of the search path that has it, reports a missing schema (`3F000`), and accepts `IMMEDIATE` for a constraint that is not deferrable.
+  - `ALTER TABLE`, `TRUNCATE`, `DROP TABLE` and `CREATE INDEX` on a table with pending trigger events fail with `55006`.
+  - `ROLLBACK TO` restores the modes of `SET CONSTRAINTS`, and constraints checked since the savepoint are checked again at `COMMIT`.
+  - A `COMMIT` that fails on a deferred constraint undoes the transaction's `SET`s.
 - `pg_get_viewdef` prints more of the clauses that change what a view returns (#482). Two views that differed in one of them printed the same.
   - `ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUPING(...)`, `TABLESAMPLE` (every row is still read), `ORDER BY ... USING`, and `ORDER BY`, `LIMIT` and `WITH` around a parenthesized `SELECT` or after `VALUES`.
   - The precision of a cast of `ARRAY[...]` (`ARRAY[price]::numeric(5,1)[]`), and `COLLATE` around a converted value (`((v)::text COLLATE "C")`).
