@@ -50,6 +50,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 - A sequence that `OWNED BY` ties to an identity column is no longer taken for the identity's own (#477). `pg_depend.deptype` is `a` for it, not `i`, and `information_schema.sequences` lists it.
   - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
+  - `LIKE ... INCLUDING IDENTITY` of a partition copies the options of the partitioned table's sequence. It failed with `XX000`.
   - `ALTER SEQUENCE ... OWNED BY` on an identity's own sequence fails with `0A000`.
 - `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
 - `SET (v) = ROW (x)`, a list of one column, stores `x` (#493), in `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE`. It stored the row's text, `(x)`, or failed with `42804`. A row of another length fails with `42601`, and a source that is neither a row nor a sub-`SELECT` with PostgreSQL's `0A000` message.

@@ -91,13 +91,12 @@ fn identity_sequence_of(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc
 
 /// The sequence identity column `column` of `table` draws from: a partition's is the one of the
 /// partitioned table at the top.
-fn shared_identity_sequence(txn: &Txn, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
-    let cat = txn.catalog();
+pub(crate) fn shared_identity_sequence(cat: &pgmem_catalog::Catalog, table: &TableDef, column: &str) -> Option<Arc<SequenceDef>> {
     let mut top = Arc::new(table.clone());
     while let Some(parent) = cat.partition_of(top.oid).and_then(|of| cat.table_by_oid(of.parent)) {
         top = Arc::clone(parent);
     }
-    identity_sequence_of(txn, &top, column)
+    cat.identity_sequence(&top, column).cloned()
 }
 
 fn not_ready(message: String) -> SqlError {
@@ -216,7 +215,7 @@ pub(crate) fn alter_identity(
         ir::AlterTableAction::SetIdentity { column, always, options } => {
             let col = table.column(column).ok_or_else(|| missing_column(table, column))?;
             if col.identity.is_some()
-                && let Some(seq) = shared_identity_sequence(txn, table, column)
+                && let Some(seq) = shared_identity_sequence(txn.catalog(), table, column)
             {
                 let mut new = (*seq).clone();
                 let restart = crate::sequences::apply_options(txn.catalog(), &mut new, options, false)?;
