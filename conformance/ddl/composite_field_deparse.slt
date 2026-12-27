@@ -1,0 +1,257 @@
+# `(value).field` in stored expressions: how it prints, and that it follows RENAME ATTRIBUTE.
+
+statement ok
+CREATE TYPE p AS (x int, y text, "Odd Name" int)
+
+statement ok
+CREATE DOMAIN dp AS p CHECK ((VALUE).x > 0)
+
+statement ok
+CREATE TYPE n AS (inner_p p, k int)
+
+statement ok
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'begin return new; end'
+
+statement ok
+CREATE TABLE t (c p, arr p[], dm dp, nn n, i int, g int GENERATED ALWAYS AS ((c).x + 1) STORED, CONSTRAINT direct CHECK ((c).x > 0), CONSTRAINT through_array CHECK ((arr[1]).x > 0), CONSTRAINT through_domain CHECK ((dm).x > 1), CONSTRAINT nested CHECK (((nn).inner_p).x > 2 AND (nn).inner_p."Odd Name" > 0))
+
+statement ok
+CREATE INDEX ti ON t (((c).x)) WHERE (c).y <> 'a'
+
+statement ok
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW WHEN ((new.c).x > 0) EXECUTE FUNCTION tf()
+
+statement ok
+CREATE POLICY po ON t USING ((c).x > 1)
+
+statement ok
+CREATE STATISTICS st ON ((c).x), i FROM t
+
+statement ok
+CREATE TABLE pt (c p) PARTITION BY RANGE (((c).x))
+
+statement ok
+CREATE VIEW columns AS SELECT (c).x, (t.c).y AS yy, (arr[2]).x AS a, ((nn).inner_p).x AS deep, (t).i FROM t
+
+statement ok
+CREATE VIEW stars AS SELECT (c).*, (nn).k FROM t
+
+statement ok
+CREATE VIEW casts AS SELECT (ROW(1, 'a', 2)::p).x, (NULL::p)."Odd Name", (ROW(1, 2)).f2, (ARRAY[ROW(1, 'b', 3)::p])[1].x AS j
+
+statement ok
+CREATE VIEW levels AS SELECT s.x, s.c FROM (SELECT (c).x, c FROM t) s WHERE (s.c).x > 0 ORDER BY (s.c).y
+
+statement ok
+CREATE VIEW grouped AS WITH q AS (SELECT c FROM t) SELECT (q.c).x FROM q GROUP BY (q.c).x HAVING max((q.c).y) > 'a'
+
+statement ok
+CREATE VIEW subquery AS SELECT ((SELECT ROW(2, 'c', 4)::p)).x
+
+statement error 42701 column "x" specified more than once
+CREATE MATERIALIZED VIEW mv AS SELECT (c).x, (c).* FROM (SELECT ROW(1, 'm', 5)::p AS c) s WHERE false
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT (c).* FROM (SELECT ROW(1, 'm', 5)::p AS c) s
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace ORDER BY conname
+----
+conname:name | pg_get_constraintdef:text
+direct | CHECK (((c).x > 0))
+dp_check | CHECK (((VALUE).x > 0))
+nested | CHECK ((((nn).inner_p.x > 2) AND ((nn).inner_p."Odd Name" > 0)))
+through_array | CHECK ((arr[1].x > 0))
+through_domain | CHECK (((dm).x > 1))
+
+query
+SELECT pg_get_indexdef('ti'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ti ON public.t USING btree (((c).x)) WHERE ((c).y <> 'a'::text)
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass
+----
+pg_get_expr:text
+((c).x + 1)
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'
+----
+pg_get_triggerdef:text
+CREATE TRIGGER tr BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((new.c).x > 0)) EXECUTE FUNCTION tf()
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+----
+pg_get_expr:text
+((c).x > 1)
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.st ON i, ((c).x) FROM t
+
+query
+SELECT pg_get_partkeydef('pt'::regclass)
+----
+pg_get_partkeydef:text
+RANGE (((c).x))
+
+query
+SELECT c.relname, pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.relnamespace = 'public'::regnamespace ORDER BY c.relname
+----
+relname:name | pg_get_viewdef:text
+casts |  SELECT (ROW(1, 'a'::text, 2)::p).x AS x,\n    (NULL::p)."Odd Name" AS "Odd Name",\n    (ROW(1, 2)).f2 AS f2,\n    (ARRAY[ROW(1, 'b'::text, 3)::p])[1].x AS j;
+columns |  SELECT (c).x AS x,\n    (c).y AS yy,\n    arr[2].x AS a,\n    (nn).inner_p.x AS deep,\n    i\n   FROM t;
+grouped |  WITH q AS (\n         SELECT t.c\n           FROM t\n        )\n SELECT (c).x AS x\n   FROM q\n  GROUP BY (c).x\n HAVING (max((c).y) > 'a'::text);
+levels |  SELECT x,\n    c\n   FROM ( SELECT (t.c).x AS x,\n            t.c\n           FROM t) s\n  WHERE ((c).x > 0)\n  ORDER BY (c).y;
+mv |  SELECT (c).x AS x,\n    (c).y AS y,\n    (c)."Odd Name" AS "Odd Name"\n   FROM ( SELECT ROW(1, 'm'::text, 5)::p AS c) s;
+stars |  SELECT (c).x AS x,\n    (c).y AS y,\n    (c)."Odd Name" AS "Odd Name",\n    (nn).k AS k\n   FROM t;
+subquery |  SELECT (( SELECT ROW(2, 'c'::text, 4)::p AS "row")).x AS x;
+
+# A view keeps the fields a star stood for.
+statement ok
+ALTER TYPE p ADD ATTRIBUTE added int
+
+statement ok
+ALTER TYPE p RENAME ATTRIBUTE x TO renamed
+
+query
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace ORDER BY conname
+----
+conname:name | pg_get_constraintdef:text
+direct | CHECK (((c).renamed > 0))
+dp_check | CHECK (((VALUE).renamed > 0))
+nested | CHECK ((((nn).inner_p.renamed > 2) AND ((nn).inner_p."Odd Name" > 0)))
+through_array | CHECK ((arr[1].renamed > 0))
+through_domain | CHECK (((dm).renamed > 1))
+
+query
+SELECT pg_get_indexdef('ti'::regclass)
+----
+pg_get_indexdef:text
+CREATE INDEX ti ON public.t USING btree (((c).renamed)) WHERE ((c).y <> 'a'::text)
+
+query
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass
+----
+pg_get_expr:text
+((c).renamed + 1)
+
+query
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr'
+----
+pg_get_triggerdef:text
+CREATE TRIGGER tr BEFORE UPDATE ON public.t FOR EACH ROW WHEN (((new.c).renamed > 0)) EXECUTE FUNCTION tf()
+
+query
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+----
+pg_get_expr:text
+((c).renamed > 1)
+
+query
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext
+----
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.st ON i, ((c).renamed) FROM t
+
+query
+SELECT pg_get_partkeydef('pt'::regclass)
+----
+pg_get_partkeydef:text
+RANGE (((c).renamed))
+
+query
+SELECT c.relname, pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.relnamespace = 'public'::regnamespace ORDER BY c.relname
+----
+relname:name | pg_get_viewdef:text
+casts |  SELECT (ROW(1, 'a'::text, 2, NULL)::p).renamed AS x,\n    (NULL::p)."Odd Name" AS "Odd Name",\n    (ROW(1, 2)).f2 AS f2,\n    (ARRAY[ROW(1, 'b'::text, 3, NULL)::p])[1].renamed AS j;
+columns |  SELECT (c).renamed AS x,\n    (c).y AS yy,\n    arr[2].renamed AS a,\n    (nn).inner_p.renamed AS deep,\n    i\n   FROM t;
+grouped |  WITH q AS (\n         SELECT t.c\n           FROM t\n        )\n SELECT (c).renamed AS x\n   FROM q\n  GROUP BY (c).renamed\n HAVING (max((c).y) > 'a'::text);
+levels |  SELECT x,\n    c\n   FROM ( SELECT (t.c).renamed AS x,\n            t.c\n           FROM t) s\n  WHERE ((c).renamed > 0)\n  ORDER BY (c).y;
+mv |  SELECT (c).renamed AS x,\n    (c).y AS y,\n    (c)."Odd Name" AS "Odd Name"\n   FROM ( SELECT ROW(1, 'm'::text, 5, NULL)::p AS c) s;
+stars |  SELECT (c).renamed AS x,\n    (c).y AS y,\n    (c)."Odd Name" AS "Odd Name",\n    (nn).k AS k\n   FROM t;
+subquery |  SELECT (( SELECT ROW(2, 'c'::text, 4, NULL)::p AS "row")).renamed AS x;
+
+query
+SELECT attname FROM pg_attribute WHERE attrelid = 'stars'::regclass ORDER BY attnum
+----
+attname:name
+x
+y
+Odd Name
+k
+
+statement ok
+INSERT INTO t (c, arr, dm, nn, i) VALUES (ROW(3, 'b', 1, 0), ARRAY[ROW(1, 'q', 1, 0), ROW(7, 'r', 1, 0)]::p[], ROW(2, 'd', 1, 0), ROW(ROW(4, 'e', 9, 0)::p, 6), 8)
+
+query
+SELECT * FROM columns
+----
+x:int4 | yy:text | a:int4 | deep:int4 | i:int4
+3 | b | 7 | 4 | 8
+
+query
+SELECT * FROM stars
+----
+x:int4 | y:text | Odd Name:int4 | k:int4
+3 | b | 1 | 6
+
+query
+SELECT * FROM casts
+----
+x:int4 | Odd Name:int4 | f2:int4 | j:int4
+1 | NULL | 2 | 1
+
+query
+SELECT * FROM levels
+----
+x:int4 | c:p
+3 | (3,b,1,0)
+
+query
+SELECT * FROM grouped
+----
+x:int4
+3
+
+query
+SELECT * FROM subquery
+----
+x:int4
+2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query
+SELECT * FROM mv
+----
+x:int4 | y:text | Odd Name:int4
+1 | m | 5
+
+statement error 23514 new row for relation "t" violates check constraint "direct"
+INSERT INTO t (c) VALUES (ROW(0, 'b', 1, 0))
+
+statement ok
+DROP VIEW columns, stars, levels, grouped
+
+statement ok
+ALTER TYPE p DROP ATTRIBUTE y CASCADE
+
+query
+SELECT c.relname, pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.relnamespace = 'public'::regnamespace ORDER BY c.relname
+----
+relname:name | pg_get_viewdef:text
+casts |  SELECT (ROW(1, 2, NULL)::p).renamed AS x,\n    (NULL::p)."Odd Name" AS "Odd Name",\n    (ROW(1, 2)).f2 AS f2,\n    (ARRAY[ROW(1, 3, NULL)::p])[1].renamed AS j;
+subquery |  SELECT (( SELECT ROW(2, 4, NULL)::p AS "row")).renamed AS x;
+
+query
+SELECT * FROM casts
+----
+x:int4 | Odd Name:int4 | f2:int4 | j:int4
+1 | NULL | 2 | 1

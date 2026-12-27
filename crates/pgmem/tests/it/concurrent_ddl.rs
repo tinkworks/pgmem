@@ -1330,6 +1330,36 @@ fn uses_a_changed_type_does_not_break_both_commit() {
     assert_eq!(texts(&mut c, "INSERT INTO n DEFAULT VALUES RETURNING (r IS NULL)::text"), ["true"]);
 }
 
+/// A new view or rule reads an attribute or column that is renamed meanwhile under its new name, and a
+/// view keeps its column names.
+#[test]
+fn a_query_that_reads_a_renamed_attribute_follows_it() {
+    let setup = format!("{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a')");
+    let rename = "ALTER TYPE comp RENAME ATTRIBUTE a TO w";
+    let both = "ALTER TYPE comp RENAME ATTRIBUTE a TO w; ALTER TYPE comp RENAME ATTRIBUTE b TO v";
+    let view = " SELECT (x).w AS a,\n    (x).v AS b\n   FROM tc;";
+    let rule = "SELECT (definition ~ 'new.x\\).w')::text FROM pg_rules WHERE rulename = 'n'";
+    for (alter, create, check, expected) in [
+        (rename, "CREATE VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (both, "CREATE VIEW n AS SELECT (x).a, (x).b FROM tc", "SELECT pg_get_viewdef('n')", view),
+        (both, "CREATE VIEW n AS SELECT (x).* FROM tc", "SELECT pg_get_viewdef('n')", view),
+        (rename, "CREATE MATERIALIZED VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (rename, "CREATE RULE n AS ON INSERT TO tc WHERE (new.x).a > 0 DO ALSO NOTHING", rule, "true"),
+        ("ALTER TABLE t RENAME COLUMN i TO w", "CREATE VIEW n AS SELECT (r).i, s FROM tr", "SELECT i::text || s FROM n", "1a"),
+    ] {
+        let (stmt, commit, db, mut c) = race(&setup, create, alter, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{alter}`");
+        assert_eq!(texts(&mut c, check), [expected], "A `{create}`, B `{alter}`");
+        if db.is_real_postgres() {
+            // The other way round the new object waits for the ALTER, and the old name is gone.
+            continue;
+        }
+        let (stmt, commit, _db, mut c) = race(&setup, alter, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{alter}`, B `{create}`");
+        assert_eq!(texts(&mut c, check), [expected], "A `{alter}`, B `{create}`");
+    }
+}
+
 /// A type of its own that is called like the array type of a renamed one keeps its name in new objects.
 #[test]
 fn a_type_named_like_an_array_type_is_not_renamed_with_the_element() {
@@ -1368,7 +1398,6 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TABLE t DROP COLUMN j; ALTER TABLE t ADD COLUMN k text", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
         // An expression has the old name.
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc"),
-        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE VIEW n AS SELECT (x).a FROM tc"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))"),
         ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a"),
@@ -1400,7 +1429,7 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ARRAY[x] || '{\"(1,2)\"}' AS y FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))"),
-        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (x) VALUES ('(1,2)'); END"),
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x = '(1,2)'; END"),
         // It need not be what the query returns.
@@ -2200,6 +2229,75 @@ fn a_type_changed_by_cascade_keeps_the_rows_written_meanwhile() {
                 holds(&mut c, kept);
             }
         }
+    }
+}
+
+/// `ALTER TYPE ... CASCADE` and `DROP TYPE ... CASCADE` lock the typed tables they change: they wait for
+/// rows written meanwhile, and writers for them.
+#[test]
+fn a_type_and_the_rows_of_its_typed_tables_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TYPE p AS (a int, b int); CREATE TABLE tt OF p";
+    let write = "INSERT INTO tt (b) VALUES (2)";
+    for (ddl, column, after_ddl) in [
+        ("ALTER TYPE p DROP ATTRIBUTE a CASCADE", "b", Ok(())),
+        ("ALTER TYPE p ADD ATTRIBUTE z int CASCADE", "b", Ok(())),
+        ("ALTER TYPE p ALTER ATTRIBUTE b TYPE bigint CASCADE", "b", Ok(())),
+        ("ALTER TYPE p RENAME ATTRIBUTE b TO c CASCADE", "c", Err("42703")),
+        ("DROP TYPE p CASCADE", "", Err("42P01")),
+    ] {
+        for own in OWN_DDL {
+            let a = format!("{write}{own}");
+            let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{ddl}`");
+            let good = match column {
+                "" => "SELECT (to_regclass('tt') IS NULL)::int".to_owned(),
+                column => format!("SELECT (count(*) = 1 AND bool_and({column} = 2))::int FROM tt"),
+            };
+            holds(&mut c, &good);
+        }
+        for warm in ["", "CREATE TABLE zz_b (i int)"] {
+            let (stmt, commit, _db, _c) = race(setup, ddl, write, warm);
+            assert_eq!(stmt.and(commit), after_ddl.map_err(str::to_owned), "A `{ddl}`, B `{write}`");
+        }
+    }
+    // Of a table, it is ALTER TABLE ... RENAME COLUMN.
+    let plain = "CREATE TABLE other (i int); CREATE TABLE tt (a int, b int)";
+    let rename = "ALTER TYPE tt RENAME ATTRIBUTE b TO c";
+    for own in OWN_DDL {
+        assert_eq!(outcome(plain, &format!("{write}{own}"), rename), Ok(()));
+    }
+    assert_eq!(outcome(plain, rename, write), Err("42703".to_owned()));
+}
+
+/// `OF` locks the type until the table is committed: a typed table never has other columns than its type.
+#[test]
+fn a_new_typed_table_and_a_change_of_its_type_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TYPE p AS (a int, b int); CREATE TABLE tt (a int, b int)";
+    let columns = |class: &str| {
+        format!(
+            "(SELECT string_agg(attname || ' ' || atttypid, ',' ORDER BY attnum) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+             WHERE attnum > 0 AND NOT attisdropped AND {class})"
+        )
+    };
+    let same = format!("SELECT ({} = {})::int", columns("c.relname = 'p'"), columns("c.reloftype <> 0"));
+    let none = "SELECT (NOT EXISTS (SELECT FROM pg_class WHERE reloftype <> 0))::int";
+    for (typed, after_ddl) in [("CREATE TABLE nt OF p", Ok(())), ("ALTER TABLE tt OF p", Err("42804"))] {
+        let changes = ["ADD ATTRIBUTE z int", "DROP ATTRIBUTE a", "RENAME ATTRIBUTE b TO c", "ALTER ATTRIBUTE b TYPE text"];
+        for (change, own) in changes.into_iter().zip(OWN_DDL.into_iter().cycle()) {
+            let plain: &'static str = format!("ALTER TYPE p {change}").leak();
+            let cascade: &'static str = format!("ALTER TYPE p {change} CASCADE").leak();
+            let a = format!("{typed}{own}");
+            for (ddl, expected) in [(plain, Err("2BP01")), (cascade, Ok(()))] {
+                let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), expected.map_err(str::to_owned), "A `{a}`, B `{ddl}`");
+                holds(&mut c, &same);
+            }
+            let a = format!("{plain}{own}");
+            let (stmt, commit, _db, mut c) = race(setup, &a, typed, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), after_ddl.map_err(str::to_owned), "A `{a}`, B `{typed}`");
+            holds(&mut c, if after_ddl.is_ok() { &same } else { none });
+        }
+        assert_eq!(outcome(setup, typed, "DROP TYPE p"), Err("2BP01".to_owned()), "A `{typed}`");
     }
 }
 

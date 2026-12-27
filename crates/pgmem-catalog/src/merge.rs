@@ -62,7 +62,7 @@
 //! literals, columns of the table, operators, casts to built-in types and calls of built-in
 //! functions (no subquery, parameter, user function, `reg*` cast, or `nextval` of a sequence
 //! that was not added with it); foreign keys reference an added table; it is not a partition,
-//! an inheritance child or a materialized view and has no non-default operator class, collation
+//! an inheritance child, a typed table or a materialized view and has no non-default operator class, collation
 //! or storage reference. Added sequences must not be owned by an existing table.
 //!
 //! The kinds and fields are named exhaustively: [`Catalog`] is destructured below without a
@@ -466,6 +466,7 @@ impl Closed<'_> {
         use super::ConstraintKind::{Check, Exclude, ForeignKey, PrimaryKey, Unique};
         schemas.contains_key(&t.schema)
             && t.matview.is_none()
+            && t.of_type.is_none()
             && t.columns.iter().all(|c| {
                 builtin_type(&c.ty)
                     && c.collation.is_none()

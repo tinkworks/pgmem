@@ -194,16 +194,16 @@ pub(super) enum Node {
         slice: bool,
         ty: Type,
     },
+    /// `(composite).field` (`FieldSelect`).
+    Field {
+        arg: Box<Node>,
+        field: String,
+        ty: Type,
+        typmod: i32,
+    },
     Collate {
         arg: Box<Node>,
         collation: ir::ObjectName,
-    },
-    /// `(arg).name` (`FieldSelect`).
-    Field {
-        arg: Box<Node>,
-        name: String,
-        ty: Type,
-        typmod: i32,
     },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
@@ -265,8 +265,8 @@ impl Node {
             | Node::Not(arg)
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
-            | Node::Collate { arg, .. }
-            | Node::Field { arg, .. } => arg.has_vars(),
+            | Node::Field { arg, .. }
+            | Node::Collate { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
             | Node::Or(args)
@@ -317,9 +317,11 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
     let n = match (n, to.base()) {
         (Node::Row(items), base @ Type::Composite(oid)) => {
             let fields = crate::usertypes::composite_fields(oid);
-            let field = |(i, n): (usize, Node)| match fields.get(i) {
-                Some(f) => coerce(n, &f.ty, f.typmod, false),
-                None => n,
+            let field = |(i, n): (usize, Node)| match (fields.get(i), n) {
+                // The NULL of an attribute added later prints without its type.
+                (Some(f), Node::Raw { text, ty: Type::Unknown }) => Node::Raw { text, ty: f.ty.clone() },
+                (Some(f), n) => coerce(n, &f.ty, f.typmod, false),
+                (None, n) => n,
             };
             let row = Node::Row(items.into_iter().enumerate().map(field).collect());
             let is_base = base == *to;
@@ -558,7 +560,14 @@ impl Analyzer<'_> {
                     }
                 }
             }
-            ir::Expr::Row(items) => Node::Row(items.iter().map(|i| self.expr(i)).collect()),
+            ir::Expr::Row(items) => {
+                let field = |i: &ir::Expr| match crate::fielddeps::is_added_field(i) {
+                    true => Node::Raw { text: "NULL".into(), ty: Type::Unknown },
+                    false => self.expr(i),
+                };
+                Node::Row(items.iter().map(field).collect())
+            }
+            ir::Expr::FieldAccess { expr, field } => self.field(expr, field),
             ir::Expr::Collate { expr, collation } => Node::Collate { arg: Box::new(self.expr(expr)), collation: collation.clone() },
             ir::Expr::AtTimeZone { expr, zone } => {
                 let ts = self.expr(expr);
@@ -572,10 +581,6 @@ impl Analyzer<'_> {
                 };
                 let args = vec![implicit(z, &zt), implicit(ts, &src)];
                 Node::Func { name: "timezone".into(), schema: None, user: None, args, ty: ret, syntax: Syntax::AtTimeZone, variadic: false }
-            }
-            ir::Expr::FieldAccess { expr, field } => {
-                let arg = self.expr(expr);
-                field_of(arg, field)
             }
             ir::Expr::Default => Node::Raw { text: "DEFAULT".into(), ty: Type::Unknown },
             // Handled by `expr` / `expr2`.
@@ -626,6 +631,18 @@ impl Analyzer<'_> {
             };
         }
         Node::Var { refname: qualifier.unwrap_or_default().to_owned(), name: name.to_owned(), ty: Type::Unknown, typmod: -1 }
+    }
+
+    /// `(expr).field`; of a FROM item (`(t).c`) it is the column `t.c`.
+    fn field(&mut self, expr: &ir::Expr, field: &str) -> Node {
+        let arg = self.expr(expr);
+        if let (Node::Var { name, .. }, ir::Expr::Column(parts)) = (&arg, expr)
+            && name == super::WHOLE_ROW
+            && let Some(item) = parts.iter().rfind(|p| *p != "*")
+        {
+            return self.column(&[item.clone(), field.to_owned()]);
+        }
+        field_of(arg, field)
     }
 
     fn unary(&mut self, op: ir::UnaryOp, expr: &ir::Expr) -> Node {
@@ -980,12 +997,17 @@ impl Analyzer<'_> {
 
 /// `(arg).field`.
 fn field_of(arg: Node, field: &str) -> Node {
-    let fields = match arg.ty().base() {
-        Type::Composite(oid) => crate::usertypes::composite_fields(oid),
-        _ => Vec::new(),
-    };
-    let (ty, typmod) = fields.into_iter().find(|f| f.name == field).map_or((Type::Unknown, -1), |f| (f.ty, f.typmod));
-    Node::Field { arg: Box::new(arg), name: field.to_owned(), ty, typmod }
+    let of = |f: &pgmem_types::usertype::Field| (f.ty.clone(), f.typmod);
+    let (ty, typmod) = match (&arg, arg.ty().base()) {
+        (Node::Row(items), _) => {
+            let n = field.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+            n.and_then(|n| items.get(n)).map(|n| (n.ty(), n.typmod()))
+        }
+        (_, Type::Composite(oid)) => crate::usertypes::composite_fields(oid).iter().find(|f| f.name == field).map(of),
+        _ => None,
+    }
+    .unwrap_or((Type::Unknown, -1));
+    Node::Field { arg: Box::new(arg), field: field.to_owned(), ty, typmod }
 }
 
 /// A call of a user function: its arguments converted to the parameters' types, the ones a

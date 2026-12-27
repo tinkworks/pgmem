@@ -290,8 +290,9 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
             }
         }
         Statement::Drop(d) if matches!(d.object_type, ir::ObjectType::Type | ir::ObjectType::Domain) => {
+            let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
+            types.iter().for_each(|t| l.composite(*t, ACCESS_EXCLUSIVE));
             if d.cascade {
-                let types: Vec<Oid> = d.names.iter().filter_map(|n| catalog.lookup_type(n).ok().flatten()).map(|t| t.oid).collect();
                 l.drop_types(&types);
             }
         }
@@ -389,6 +390,7 @@ impl Locks<'_> {
                         self.out.extend(t.indexes.iter().map(|i| (i.oid, SHARE_UPDATE_EXCLUSIVE)));
                     }
                 }
+                AlterTableAction::OfType(Some(ty)) => self.of_type(ty),
                 AlterTableAction::DetachPartition { partition } => self.on(partition, ACCESS_EXCLUSIVE),
                 _ => {}
             }
@@ -443,24 +445,62 @@ impl Locks<'_> {
         self.stored_values(crate::catalog_views::rowtype_oid_of(relation));
     }
 
-    /// The tables whose values of the type gain or lose an attribute.
+    /// The relation of a composite type.
+    fn composite(&mut self, ty: Oid, mode: TableLockMode) {
+        if let Some(pgmem_catalog::TypeDefKind::Composite { relid, .. }) = self.catalog.type_by_oid(ty).map(|t| &t.kind) {
+            self.out.push((*relid, mode));
+        }
+    }
+
+    /// The type of a typed table, which keeps its attributes until the table is committed
+    /// (`check_of_type`).
+    fn of_type(&mut self, ty: &ir::TypeName) {
+        if let Ok((oid, _)) = crate::typed_tables::of_type(self.catalog, ty) {
+            self.composite(oid, ACCESS_SHARE);
+        }
+    }
+
+    /// The tables whose values of the type gain or lose an attribute, and its typed tables, which are
+    /// altered as well.
     fn alter_type(&mut self, at: &ir::AlterType) {
-        use ir::TypeAttributeAction as A;
-        if let ir::AlterTypeAction::Attributes(actions) = &at.action
-            && actions.iter().any(|a| matches!(a, A::Add { .. } | A::Drop { .. }))
-            && let Ok(Some(ty)) = self.catalog.lookup_type(&at.name)
-        {
+        let actions: Vec<AlterTableAction> = match &at.action {
+            ir::AlterTypeAction::Attributes(actions) => actions.iter().map(crate::typeattrs::table_action).collect(),
+            ir::AlterTypeAction::RenameAttribute { from, to, .. } => {
+                vec![AlterTableAction::RenameColumn { old: from.clone(), new: to.clone() }]
+            }
+            _ => return,
+        };
+        // `RENAME ATTRIBUTE` of a table is `ALTER TABLE ... RENAME COLUMN`.
+        self.on(&at.name, ACCESS_EXCLUSIVE);
+        if let Some(t) = table_of(self.catalog, &at.name) {
+            self.altered_children(&t, &actions, ACCESS_EXCLUSIVE);
+        }
+        let Ok(Some(ty)) = self.catalog.lookup_type(&at.name) else { return };
+        self.composite(ty.oid, ACCESS_EXCLUSIVE);
+        let reshapes = actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn { .. } | AlterTableAction::DropColumn { .. }));
+        if reshapes {
             self.stored_values(ty.oid);
+        }
+        for t in crate::typed_tables::of(self.catalog, ty.oid) {
+            self.out.push((t.oid, ACCESS_EXCLUSIVE));
+            self.altered_children(&t, &actions, ACCESS_EXCLUSIVE);
+            if reshapes {
+                self.stored_rows(t.oid);
+            }
         }
     }
 
     /// What `DROP TYPE ... CASCADE` takes columns and attributes from: the tables, and those that store
-    /// values of their row types or of the composite types.
+    /// values of their row types or of the composite types. Typed tables go as a whole.
     fn drop_types(&mut self, types: &[Oid]) {
         let mut listed = Vec::new();
         types.iter().for_each(|t| crate::typeddl::listed_objects(self.catalog, *t, &[], &mut listed));
-        for (oid, _) in listed.into_iter().filter(|(_, column)| *column != 0) {
-            self.lose_field(oid);
+        for (oid, column) in listed {
+            if column != 0 {
+                self.lose_field(oid);
+            } else if self.catalog.table_by_oid(oid).is_some() {
+                self.out.push((oid, ACCESS_EXCLUSIVE));
+            }
         }
     }
 
@@ -490,7 +530,9 @@ impl Locks<'_> {
         for t in self.catalog.types() {
             match &t.kind {
                 K::Domain { collation, .. } | K::Range { collation, .. } if uses(collation) => types.push(t.oid),
-                K::Composite { fields, relid } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => composites.push(*relid),
+                K::Composite { fields, relid, .. } if fields.iter().any(|f| f.collation.as_ref().is_some_and(uses)) => {
+                    composites.push(*relid)
+                }
                 _ => {}
             }
         }
@@ -539,7 +581,7 @@ impl Locks<'_> {
         }
     }
 
-    /// The tables a new one refers to: foreign keys, parents and `LIKE`.
+    /// The tables a new one refers to: foreign keys, parents, `LIKE` and `OF`.
     fn create_table(&mut self, ct: &ir::CreateTable) {
         for name in ct.columns.iter().flat_map(column_references).chain(ct.constraints.iter().filter_map(foreign_table)) {
             self.on(name, SHARE_ROW_EXCLUSIVE);
@@ -548,6 +590,9 @@ impl Locks<'_> {
             }
         }
         self.parents(ct);
+        if let Some(ty) = &ct.options.of_type {
+            self.of_type(ty);
+        }
         if let Some((parent, _)) = &ct.options.partition_of {
             self.default_partition(parent);
             self.foreign_keys_of(parent);
