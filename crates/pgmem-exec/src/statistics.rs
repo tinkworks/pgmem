@@ -20,8 +20,8 @@ fn done(tag: &str) -> QueryResult {
     QueryResult { tag: tag.to_owned(), ..Default::default() }
 }
 
-fn message(tag: &str, severity: &'static str, text: String) -> QueryResult {
-    QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity, code: "00000", message: text }], ..Default::default() }
+fn message(tag: &str, severity: &'static str, code: &'static str, text: String) -> QueryResult {
+    QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity, code, message: text }], ..Default::default() }
 }
 
 /// Types without a default btree operator class cannot be used in statistics.
@@ -83,7 +83,7 @@ pub(crate) fn create_statistics(cs: &ir::CreateStatistics, txn: &mut Txn, binder
             if cat.find_statistics(&schema, n.base()).is_some() {
                 let text = format!("statistics object \"{}\" already exists", n.base());
                 if cs.if_not_exists {
-                    return Ok(message(tag, "NOTICE", format!("{text}, skipping")));
+                    return Ok(message(tag, "NOTICE", code::DUPLICATE_OBJECT, format!("{text}, skipping")));
                 }
                 return Err(SqlError::new(code::DUPLICATE_OBJECT, text));
             }
@@ -226,7 +226,7 @@ pub(crate) fn alter_statistics(
     let cat = txn.catalog().clone();
     let Some(st) = lookup(&cat, name)? else {
         if if_exists {
-            return Ok(message(tag, "NOTICE", format!("statistics object \"{name}\" does not exist, skipping")));
+            return Ok(message(tag, "NOTICE", "00000", format!("statistics object \"{name}\" does not exist, skipping")));
         }
         return Err(missing(name));
     };

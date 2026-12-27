@@ -724,6 +724,14 @@ pub(crate) fn alter(
     if let A::DropColumn { name, cascade, .. } = action {
         crate::column_drop::prepare(txn, &table, name, !only, *cascade, env, state)?;
     }
+    if matches!(action, A::DropExpression { .. }) {
+        // Once per descendant (`ATSimpleRecursion`), also one that inherits the column twice.
+        let descendants = txn.catalog().inherit_descendants(table.oid);
+        for t in std::iter::once(&table).chain(&descendants) {
+            crate::ddl::alter_table_action(txn, &t.qualified(), action, true, env, state)?;
+        }
+        return Ok(current.clone());
+    }
     alter_tree(txn, current, action, !only, env, state)
 }
 
@@ -987,7 +995,6 @@ fn propagate(txn: &mut Txn, s: &Step, action: &A, env: &SessionEnv, state: &Stat
         | A::SetStatistics { .. }
         | A::SetStorage { .. }
         | A::SetExpression { .. }
-        | A::DropExpression { .. }
             if s.recurse =>
         {
             alter_tree(txn, &q, action, true, env, state).map(|_| ())
