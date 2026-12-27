@@ -1888,7 +1888,7 @@ fn a_row_whose_column_got_longer_since_the_snapshot_is_updated() {
 const CHECKED: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (1, 1); CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2); \
     CREATE TABLE c (p int); INSERT INTO c VALUES (1); CREATE DOMAIN dom AS int; CREATE DOMAIN dom2 AS dom; CREATE TABLE d (x dom2); \
     CREATE TYPE comp AS (a int, b int); CREATE TABLE e (x comp); \
-    CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE ptd PARTITION OF pt DEFAULT; CREATE TABLE att (k int); \
+    CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt_rest PARTITION OF pt DEFAULT; CREATE TABLE att (k int); \
     CREATE TABLE pp (k int) PARTITION BY RANGE (k); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10)";
 
 /// How `b_sql` ends in B's transaction at `level`, whose snapshot is older than the commit of `a_sql`. A
