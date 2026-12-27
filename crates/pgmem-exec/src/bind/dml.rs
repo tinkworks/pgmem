@@ -57,6 +57,9 @@ pub enum InsertRows {
 pub struct OnConflictPlan {
     /// The arbiter unique index (`None` with DO NOTHING means "any unique violation").
     pub arbiter: Option<UniqueCheck>,
+    /// No unique index matches the columns: an error once the statement is planned
+    /// ([`InsertPlan::check_arbiter`]).
+    pub unmatched: bool,
     pub update: Option<DoUpdatePlan>,
 }
 
@@ -87,6 +90,20 @@ pub struct InsertPlan {
     pub view_checks: Vec<(String, Expr)>,
     /// Row-level security checks of new rows.
     pub rls_checks: Vec<crate::rls::RlsCheck>,
+}
+
+impl InsertPlan {
+    /// Fails when ON CONFLICT names columns no unique index has. The planner looks for the index
+    /// (`infer_arbiter_indexes`), after it has folded the statement's constants.
+    pub fn check_arbiter(&self) -> SqlResult<()> {
+        match &self.on_conflict {
+            Some(oc) if oc.unmatched => Err(SqlError::new(
+                code::INVALID_COLUMN_REFERENCE,
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -330,7 +347,7 @@ impl Binder<'_> {
                 generated.push(match &c.generated {
                     Some(g) if !c.dropped => {
                         let (e, t) = self.bind_expr(g, &row_ctx)?;
-                        Some(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?)
+                        Some(crate::fold::stored(coerce_assignment(self, e, &t, &c.ty, c.typmod, &c.name)?))
                     }
                     _ => None,
                 });
@@ -340,14 +357,14 @@ impl Binder<'_> {
         let mut checks = Vec::new();
         for con in &table.constraints {
             if let ConstraintKind::Check { expr } = &con.kind {
-                checks.push((con.name.clone(), self.bind_predicate(expr, "CHECK", &row_ctx)?));
+                checks.push((con.name.clone(), crate::fold::stored(self.bind_predicate(expr, "CHECK", &row_ctx)?)));
             }
         }
         let mut uniques = Vec::new();
         // An index that is not ready is not maintained, so it enforces nothing.
         for idx in table.indexes.iter().filter(|i| i.unique && i.ready) {
-            let exprs = idx.exprs.iter().map(|e| Ok(self.bind_expr(e, &row_ctx)?.0)).collect::<SqlResult<Vec<_>>>()?;
-            let predicate = idx.predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?;
+            let exprs = idx.exprs.iter().map(|e| Ok(crate::fold::stored(self.bind_expr(e, &row_ctx)?.0))).collect::<SqlResult<Vec<_>>>()?;
+            let predicate = idx.predicate.as_ref().map(|p| self.bind_predicate(p, "WHERE", &row_ctx)).transpose()?.map(crate::fold::stored);
             uniques.push(UniqueCheck {
                 name: idx.name.clone(),
                 columns: idx.columns.clone(),
@@ -530,7 +547,7 @@ fn bind_target_returning(
 }
 
 /// Finds the unique index matching an ON CONFLICT column list (order-insensitive), as
-/// Postgres' `infer_arbiter_indexes` does.
+/// Postgres' `infer_arbiter_indexes` does; None without one, or without a target.
 fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir::ConflictTarget) -> SqlResult<Option<UniqueCheck>> {
     match target {
         ir::ConflictTarget::None => Ok(None),
@@ -539,7 +556,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             // matches its predicate (Postgres accepts any clause that implies it).
             let row_level = Level::new(b.target_cols(physical_scope(table, &table.name)));
             let row_ctx = Ctx::new(&row_level).with_clause(Clause::Check);
-            let selection = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &row_ctx)).transpose()?;
+            let selection = selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &row_ctx)).transpose()?.map(crate::fold::stored);
             let mut wanted = Vec::new();
             for c in columns {
                 wanted.push(table.column_index(c).ok_or_else(|| SqlError::undefined_column(&format!("\"{c}\"")))?);
@@ -553,7 +570,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
             // With expression elements, the index's key expressions must be the same set.
             let mut keys: Vec<Expr> = wanted.iter().map(|i| Expr::Col(*i)).collect();
             for e in exprs {
-                let bound = b.bind_expr(e, &row_ctx)?.0;
+                let bound = crate::fold::stored(b.bind_expr(e, &row_ctx)?.0);
                 if !keys.contains(&bound) {
                     keys.push(bound);
                 }
@@ -567,20 +584,7 @@ fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir:
                     u.exprs.len() == keys.len() && u.exprs.iter().all(|e| keys.contains(e))
                 }
             };
-            rules
-                .uniques
-                .iter()
-                .find(|u| (u.predicate.is_none() || u.predicate == selection) && same_keys(u))
-                .cloned()
-                .map(Some)
-                // The planner looks for the index.
-                .or_else(|| (b.purpose.get() != Purpose::Run).then_some(None))
-                .ok_or_else(|| {
-                    SqlError::new(
-                        code::INVALID_COLUMN_REFERENCE,
-                        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-                    )
-                })
+            Ok(rules.uniques.iter().find(|u| (u.predicate.is_none() || u.predicate == selection) && same_keys(u)).cloned())
         }
         ir::ConflictTarget::Constraint(name) => {
             let arbiter = rules.uniques.iter().find(|u| &u.name == name).cloned().ok_or_else(|| {
@@ -713,7 +717,17 @@ pub fn bind_insert(b: &Binder, ins: &ir::Insert, outer: &Ctx) -> SqlResult<Inser
         let returning_level = Level::new(b.target_cols(b.statement_scope(shown, &qualifier)));
         Ok((on_conflict, b.bind_returning(&ins.returning, &Ctx::new(&returning_level), shown)?))
     })?;
+    let given: Vec<usize> = match &rows {
+        InsertRows::DefaultValues => Vec::new(),
+        InsertRows::Values(rows) => {
+            columns.iter().enumerate().filter(|(i, _)| rows.iter().any(|r| r[*i].is_some())).map(|(_, slot)| *slot).collect()
+        }
+        InsertRows::Query(Rel::Project { exprs, .. }) => columns.iter().copied().take(exprs.len()).collect(),
+        InsertRows::Query(_) => columns.clone(),
+    };
+    check_inserted(b, &table, given.into_iter(), ins.overriding_system_value || ins.overriding_user_value)?;
     if let Some(up) = on_conflict.as_mut().and_then(|oc| oc.update.as_mut()) {
+        check_updated(b, &table, &up.assignments)?;
         up.policies = b.rls_upsert(&table, reads)?;
     }
     let rls = b.rls_target(&table, 'a', reads)?;
@@ -775,7 +789,8 @@ fn bind_on_conflict(
                     Some(DoUpdatePlan { assignments: assigns, filter, policies: super::rls::UpsertPolicies::default() })
                 }
             };
-            Some(OnConflictPlan { arbiter, update })
+            let unmatched = arbiter.is_none() && !matches!(oc.target, ir::ConflictTarget::None);
+            Some(OnConflictPlan { arbiter, unmatched, update })
         }
     })
 }
@@ -842,6 +857,44 @@ pub(crate) fn bind_assignments(
     Ok(out)
 }
 
+/// Fails for the first column, in the table's order, that a statement gives a value though only
+/// the server may: `rewriteTargetListIU`, which runs once the whole statement is analyzed and
+/// before anything is evaluated. A statement that is only stored is not rewritten.
+fn check_generated(
+    b: &Binder,
+    table: &TableDef,
+    given: impl Iterator<Item = usize>,
+    identity_too: bool,
+    error: impl Fn(&ColumnDef) -> SqlError,
+) -> SqlResult<()> {
+    if b.purpose.get() == Purpose::Read || b.rule_action.get() {
+        return Ok(());
+    }
+    let refused = |slot: &usize| {
+        let col = &table.columns[*slot];
+        col.generated.is_some() || identity_too && col.identity == Some(Identity::Always)
+    };
+    let Some(col) = given.filter(refused).min().map(|slot| &table.columns[slot]) else { return Ok(()) };
+    let kind = if col.generated.is_some() { "a generated column" } else { "an identity column defined as GENERATED ALWAYS" };
+    Err(error(col).with_detail(format!("Column \"{}\" is {kind}.", col.name)))
+}
+
+/// [`check_generated`] for the SET list of an UPDATE.
+pub(crate) fn check_updated(b: &Binder, table: &TableDef, assignments: &[(usize, Option<Expr>)]) -> SqlResult<()> {
+    let given = assignments.iter().filter(|(_, value)| value.is_some()).map(|(slot, _)| *slot);
+    check_generated(b, table, given, true, |col| {
+        SqlError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
+    })
+}
+
+/// [`check_generated`] for the columns an INSERT gives a value in some row.
+pub(crate) fn check_inserted(b: &Binder, table: &TableDef, given: impl Iterator<Item = usize>, overriding: bool) -> SqlResult<()> {
+    check_generated(b, table, given, !overriding, |col| {
+        let e = SqlError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name));
+        if col.generated.is_some() { e } else { e.with_hint("Use OVERRIDING SYSTEM VALUE to override.") }
+    })
+}
+
 /// One SET target: `col`, or a part of it (`col.field`, `col[i].field`). A qualified target whose
 /// first part is not a column is an error, as in Postgres, which reads it as a field too.
 fn bind_one_assignment(
@@ -863,14 +916,6 @@ fn bind_one_assignment(
     if steps.is_empty() && matches!(value, ir::Expr::Default) {
         out.push((slot, None));
         return Ok(());
-    }
-    if col.generated.is_some() {
-        return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{column}\" can only be updated to DEFAULT"))
-            .with_detail(format!("Column \"{column}\" is a generated column.")));
-    }
-    if col.identity == Some(Identity::Always) {
-        return Err(SqlError::new(code::GENERATED_ALWAYS, format!("column \"{column}\" can only be updated to DEFAULT"))
-            .with_detail(format!("Column \"{column}\" is an identity column defined as GENERATED ALWAYS.")));
     }
     if steps.is_empty() {
         let (e, t) = b.bind_expr(value, &ctx.with_clause(Clause::UpdateSet))?;
@@ -1075,6 +1120,7 @@ pub(crate) fn bind_update_on(b: &Binder, upd: &ir::Update, outer: &Ctx, child: O
         let filter = upd.selection.as_ref().map(|s| b.bind_predicate(s, "WHERE", &ctx.with_clause(Clause::Where))).transpose()?;
         Ok((assignments, filter, bind_target_returning(b, &upd.returning, &level, &ctx, &table, returning_root.as_ref(), &qualifier)?))
     })?;
+    check_updated(b, &table, &assignments)?;
     let rls = b.rls_target(&table, 'w', reads)?;
     let filter = super::rls::and_first(rls.quals, filter);
     Ok(UpdatePlan {

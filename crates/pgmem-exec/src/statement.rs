@@ -7,7 +7,7 @@
 
 use crate::bind::{self, Binder, CteBinding, Ctx};
 use crate::eval::{EvalCtx, StatementState};
-use crate::run::run;
+use crate::run::run_query;
 use crate::session::{QueryResult, SessionEnv};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
@@ -119,7 +119,9 @@ fn run_with(
             }
             _ => {
                 let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
-                let rows = crate::run::materialize_cte(&plan, &EvalCtx::new(txn, params, env, state))?;
+                let ectx = EvalCtx::new(txn, params, env, state);
+                let plan = crate::fold::cte(plan, &ectx)?;
+                let rows = crate::run::materialize_cte(&plan, &ectx)?;
                 state.ctes.borrow_mut().insert(plan.id.0, Rc::new(rows));
                 binding
             }
@@ -224,7 +226,7 @@ pub(crate) fn exec_statement(
         Statement::Query(q) => {
             let bound = binder.bind_query(q, ctx)?;
             let ectx = EvalCtx::new(txn, params, env, state);
-            let rows = run(&bound.rel, &ectx)?;
+            let rows = run_query(bound.rel, &ectx)?;
             QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() }
         }
         Statement::Insert(i) if let Some(root) = crate::partition::partitioned_target(txn.catalog(), &i.table) => {
@@ -243,22 +245,29 @@ pub(crate) fn exec_statement(
             crate::inherit::exec_delete(d, &root, binder, ctx, txn, params, env, state)?
         }
         Statement::Insert(i) => {
-            let plan = bind::bind_insert(binder, i, ctx)?;
+            let mut plan = bind::bind_insert(binder, i, ctx)?;
+            // COPY reads a field at a time, and its errors name the line.
+            if state.copy_rows.borrow().is_none() {
+                crate::fold::insert(&mut plan, &EvalCtx::new(txn, params, env, state))?;
+            }
             let r = crate::dml::exec_insert(&plan, txn, params, env, state)?;
             dml_result(format!("INSERT 0 {}", r.count), plan.returning_cols, r)
         }
         Statement::Update(u) => {
-            let plan = bind::bind_update(binder, u, ctx)?;
+            let mut plan = bind::bind_update(binder, u, ctx)?;
+            crate::fold::update(&mut plan, &EvalCtx::new(txn, params, env, state))?;
             let r = crate::dml::exec_update(&plan, txn, params, env, state)?;
             dml_result(format!("UPDATE {}", r.count), plan.returning_cols, r)
         }
         Statement::Delete(d) => {
-            let plan = bind::bind_delete(binder, d, ctx)?;
+            let mut plan = bind::bind_delete(binder, d, ctx)?;
+            crate::fold::delete(&mut plan, &EvalCtx::new(txn, params, env, state))?;
             let r = crate::dml::exec_delete(&plan, txn, params, env, state)?;
             dml_result(format!("DELETE {}", r.count), plan.returning_cols, r)
         }
         Statement::Merge(m) => {
-            let plan = bind::merge::bind_merge(binder, m, ctx)?;
+            let mut plan = bind::merge::bind_merge(binder, m, ctx)?;
+            crate::fold::merge(&mut plan, &EvalCtx::new(txn, params, env, state))?;
             let r = crate::dml::exec_merge(&plan, txn, params, env, state)?;
             dml_result(format!("MERGE {}", r.count), plan.returning_cols, r)
         }

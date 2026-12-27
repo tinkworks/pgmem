@@ -219,6 +219,19 @@ pub fn builtin_takes_any(name: &str, n: usize, i: usize) -> bool {
     })
 }
 
+/// The overloads of pg_catalog's `name`.
+fn procs_named(name: &str) -> impl Iterator<Item = &'static BuiltinProc> {
+    static BY_NAME: OnceLock<HashMap<&'static str, Vec<&'static BuiltinProc>>> = OnceLock::new();
+    let by_name = BY_NAME.get_or_init(|| {
+        let mut names: HashMap<_, Vec<_>> = HashMap::new();
+        for p in builtin_procs() {
+            names.entry(p.name).or_default().push(p);
+        }
+        names
+    });
+    by_name.get(name).into_iter().flatten().copied()
+}
+
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).
 /// Functions missing from the recorded data are not assumed immutable.
 pub fn builtin_function_immutable(name: &str) -> bool {
@@ -238,31 +251,63 @@ pub fn builtin_function_immutable(name: &str) -> bool {
 /// they can be coerced to. None when no overload takes them.
 pub fn builtin_call_immutable(name: &str, args: &[Type]) -> Option<bool> {
     let takes = |p: &&BuiltinProc, fits: &dyn Fn(&Type, u32) -> bool| {
-        p.name == name
-            && p.args.len() == args.len()
-            && args.iter().zip(p.args.iter()).all(|(a, want)| *a == Type::Unknown || fits(a, *want))
+        let declared = p.args_for(args.len());
+        declared.len() == args.len() && args.iter().zip(declared).all(|(a, want)| *a == Type::Unknown || fits(a, want))
     };
     let implicit = crate::cast::CoercionContext::Implicit;
     let coerced = |a: &Type, want: u32| Type::from_oid(want).is_none_or(|t| crate::cast::can_coerce(a, &t, implicit));
-    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &|a, want| a.oid() == want)).map(BuiltinProc::volatility).peekable();
+    let mut volatility = procs_named(name).filter(|p| takes(p, &|a, want| a.oid() == want)).map(BuiltinProc::volatility).peekable();
     if volatility.peek().is_some() {
         return Some(volatility.all(|v| v == 'i'));
     }
-    let mut volatility = builtin_procs().iter().filter(|p| takes(p, &coerced)).map(BuiltinProc::volatility).peekable();
+    let mut volatility = procs_named(name).filter(|p| takes(p, &coerced)).map(BuiltinProc::volatility).peekable();
     volatility.peek()?;
     Some(volatility.all(|v| v == 'i'))
+}
+
+/// Whether the operator `op` of pg_catalog on exactly these operand types is immutable; None when there
+/// is no such operator.
+pub fn operator_immutable(op: &str, left: &Type, right: &Type) -> Option<bool> {
+    let (left, right) = (left.oid(), right.oid());
+    let function = crate::reg::binary_operator_function(op, left, right)?;
+    procs_named(function).find(|p| p.args == [left, right]).map(|p| p.volatility() == 'i')
+}
+
+/// Whether converting a value from one type to another reads no setting: the cast's function is
+/// immutable, or for a conversion through text the output and the input function are.
+pub fn cast_immutable(from: &Type, to: &Type) -> bool {
+    let (from, to) = (from.base(), to.base());
+    if from == to || from == Type::Unknown {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (from.element(), to.element()) {
+        return cast_immutable(a, b);
+    }
+    let immutable = |oid: u32| builtin_proc(oid).is_none_or(|p| p.volatility() == 'i');
+    match pg_catalog::builtin_cast_function(from.oid(), to.oid()) {
+        // The types are stored alike.
+        Some(0) => true,
+        Some(function) => immutable(function),
+        // An enum, composite or range, or an array: `enum_out`, `record_out`, `range_out`, `array_out`.
+        None => {
+            let io = |t: &Type, f: for<'t> fn(&'t pg_catalog::BuiltinType) -> &'t str| {
+                pg_catalog::builtin_type(t.oid()).is_some_and(|t| builtin_function_immutable(f(t)))
+            };
+            io(&from, |t| t.output_function()) && io(&to, |t| t.input_function())
+        }
+    }
 }
 
 /// Whether pg_catalog has functions `name` of `args` arguments, and all of them are strict
 /// (`proisstrict`).
 pub fn builtin_call_strict(name: &str, args: usize) -> bool {
-    let mut calls = builtin_procs().iter().filter(|p| p.name == name && p.args.len() == args).peekable();
+    let mut calls = procs_named(name).filter(|p| p.args.len() == args).peekable();
     calls.peek().is_some() && calls.all(BuiltinProc::is_strict)
 }
 
 /// Whether some pg_catalog overload named `name` is volatile (`provolatile = 'v'`).
 pub fn builtin_function_volatile(name: &str) -> bool {
-    builtin_procs().iter().any(|p| p.name == name && p.volatility() == 'v')
+    procs_named(name).any(|p| p.volatility() == 'v')
 }
 
 /// Every builtin type's name and `format_type` text, recorded from Postgres 18 (`oid`,

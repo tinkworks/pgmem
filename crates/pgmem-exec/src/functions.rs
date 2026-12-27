@@ -1288,7 +1288,7 @@ fn read_query(stmt: &ir::Statement, types: &[Type], params: &[Value], c: &EvalCt
     let top = Level::new(Scope::default());
     let bound = binder.bind_query(q, &Ctx::new(&top))?;
     let ectx = EvalCtx::new(c.txn, params, c.env, c.state);
-    let rows = crate::run::run(&bound.rel, &ectx)?;
+    let rows = crate::run::run_query(bound.rel, &ectx)?;
     Ok(QueryResult { tag: format!("SELECT {}", rows.len()), columns: bound.columns, returns_rows: true, rows, ..Default::default() })
 }
 

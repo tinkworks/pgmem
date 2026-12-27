@@ -1,0 +1,157 @@
+# Index expressions, predicates and generated columns call immutable functions, operators and conversions only.
+
+statement ok
+create table a(id int primary key, x numeric(8,2), y varchar(5), z bpchar(3), d date, ts timestamptz, f float8, j jsonb, ar int[], va varchar[])
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m1 on a ((concat(y,id)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m2 on a ((d::text))
+
+statement ok
+create index m3 on a ((id::text))
+
+statement ok
+create index m4 on a ((y || id))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m5 on a ((y || d))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m6 on a ((ts + interval '1 day'))
+
+statement ok
+create index m7 on a ((d + interval '1 day'))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m8 on a ((d = ts))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m9 on a ((ts::date))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m10 on a ((to_char(x,'9')))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m11 on a ((ar::text))
+
+statement ok
+create index m12 on a ((j::text))
+
+statement ok
+create index m13 on a ((j->>'a'))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m14 on a ((date_trunc('day',ts)))
+
+statement ok
+create index m15 on a ((date_trunc('day',d::timestamp)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m16 on a ((extract(epoch from ts)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m17 on a ((extract(year from ts)))
+
+statement ok
+create index m18 on a ((extract(year from d)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m19 on a ((to_date(y,'YYYY')))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m20 on a ((y::date))
+
+statement ok
+create index m21 on a ((lpad(y,3)), (coalesce(y,'x')), (md5(y)))
+
+statement ok
+create index m23 on a ((f::text), (f::numeric), (x::float8))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m24 on a ((array_to_string(ar,',')))
+
+statement ok
+create index m25 on a ((to_tsvector('english', y)))
+
+statement ok
+create index m27 on a ((case when id between id and x then '10'::text else z end), (length(y))) where id in (1,2) and y not in ('a','b') and '{1}'::int[] in ('{}'::int[],'{2}'::int[])
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m28 on a ((d::timestamptz))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m29 on a ((jsonb_build_object('a', id)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m30 on a ((format('%s', id)))
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m31 on a ((ts::text))
+
+statement ok
+create index m32 on a ((ts > '2020-01-01'))
+
+statement ok
+create index m33 on a (id) where ts > '2020-01-01' and d > '2020-01-01'
+
+statement error 42P17 functions in index expression must be marked IMMUTABLE
+create index m34 on a ((age(ts)))
+
+statement ok
+create index m35 on a ((regexp_replace(y,'a','b')), (substring(y from 2 for 3)), (upper(z)), (trim(y)))
+
+statement error 42P17 generation expression is not immutable
+create table gg(a int, d date, s text, x text generated always as (d::text) stored)
+
+statement ok
+create table gg(a int, d date, s text, x text generated always as (s || a) stored)
+
+statement error 42P17 generation expression is not immutable
+create table gh(a int, d date, s text, x text generated always as (s || d) stored)
+
+query rowsort
+select indexrelid::regclass::text, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'a'::regclass
+----
+indexrelid:text | pg_get_indexdef:text
+a_pkey | CREATE UNIQUE INDEX a_pkey ON public.a USING btree (id)
+m3 | CREATE INDEX m3 ON public.a USING btree (((id)::text))
+m4 | CREATE INDEX m4 ON public.a USING btree ((((y)::text || id)))
+m7 | CREATE INDEX m7 ON public.a USING btree (((d + '1 day'::interval)))
+m12 | CREATE INDEX m12 ON public.a USING btree (((j)::text))
+m13 | CREATE INDEX m13 ON public.a USING btree (((j ->> 'a'::text)))
+m15 | CREATE INDEX m15 ON public.a USING btree (date_trunc('day'::text, (d)::timestamp without time zone))
+m18 | CREATE INDEX m18 ON public.a USING btree (EXTRACT(year FROM d))
+m21 | CREATE INDEX m21 ON public.a USING btree (lpad((y)::text, 3), COALESCE(y, 'x'::character varying), md5((y)::text))
+m23 | CREATE INDEX m23 ON public.a USING btree (((f)::text), ((f)::numeric), ((x)::double precision))
+m25 | CREATE INDEX m25 ON public.a USING btree (to_tsvector('english'::regconfig, (y)::text))
+m27 | CREATE INDEX m27 ON public.a USING btree ((\nCASE\n    WHEN ((id >= id) AND ((id)::numeric <= x)) THEN ('10'::text)::bpchar\n    ELSE z\nEND), length((y)::text)) WHERE ((id = ANY (ARRAY[1, 2])) AND ((y)::text <> ALL ((ARRAY['a'::character varying, 'b'::character varying])::text[])) AND (('{1}'::integer[] = '{}'::integer[]) OR ('{1}'::integer[] = '{2}'::integer[])))
+m32 | CREATE INDEX m32 ON public.a USING btree (((ts > '2020-01-01 00:00:00+00'::timestamp with time zone)))
+m33 | CREATE INDEX m33 ON public.a USING btree (id) WHERE ((ts > '2020-01-01 00:00:00+00'::timestamp with time zone) AND (d > '2020-01-01'::date))
+m35 | CREATE INDEX m35 ON public.a USING btree (regexp_replace((y)::text, 'a'::text, 'b'::text), SUBSTRING(y FROM 2 FOR 3), upper((z)::text), TRIM(BOTH FROM y))
+
+query rowsort
+select conname, conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass
+----
+conname:name | conkey:_int2 | pg_get_constraintdef:text
+a_id_not_null | {1} | NOT NULL id
+a_pkey | {1} | PRIMARY KEY (id)
+
+statement ok
+insert into a (id, x) values (1, 1), (2, null)
+
+statement ok
+create index n1 on a ((to_char(null::numeric / 10.1, '9.9')))
+
+statement ok
+create index n2 on a (((id + 2147483647) - null::integer))
+
+statement error 22003 integer out of range
+create index n3 on a (((id + 2147483647) - x))
+
+statement error 42P17 functions in index predicate must be marked IMMUTABLE
+create index n4 on a (id) where concat(y, id) = 'a'
+
+statement ok
+create index n5 on a (id) where (null::date)::text = 'a'

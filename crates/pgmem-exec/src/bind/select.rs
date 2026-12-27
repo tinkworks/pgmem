@@ -140,7 +140,7 @@ impl Binder<'_> {
                 &step.columns.iter().map(|c| c.ty.clone()).collect::<Vec<_>>(),
                 &columns.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
             )?;
-            return Ok((CtePlan { id, plan: base.rel, recursive: Some((step_rel, *all)) }, binding));
+            return Ok((CtePlan { id, plan: base.rel, materialized: true, recursive: Some((step_rel, *all)) }, binding));
         }
         if let ir::SetExpr::Dml(_) = cte.query.body {
             return Err(dml_not_top_level());
@@ -151,7 +151,7 @@ impl Binder<'_> {
         rename_columns(&mut columns, &cte.columns, &cte.name)?;
         let collations = bound.columns.iter().map(|c| c.collation).collect();
         let binding = CteBinding { name: cte.name.clone(), id, columns, collations, no_returning: false };
-        Ok((CtePlan { id, plan: bound.rel, recursive: None }, binding))
+        Ok((CtePlan { id, plan: bound.rel, materialized: cte.materialized == Some(true), recursive: None }, binding))
     }
 
     /// Binds a set-expression operand (SELECT, VALUES, nested set op, parenthesized query).
@@ -1430,7 +1430,7 @@ impl Binder<'_> {
                     ScopeCol::new(Some(qualifier), "is_called", Type::Bool),
                 ];
                 let field = |name: &'static str, f: crate::plan::ScalarFn| Expr::Call {
-                    func: crate::plan::Func { name, f, strict: true },
+                    func: crate::plan::Func { name, f, strict: true, immutable: Some(false) },
                     args: vec![Expr::Const(Value::Oid(seq.oid))],
                 };
                 let row = vec![

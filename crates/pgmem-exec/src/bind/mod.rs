@@ -462,6 +462,8 @@ pub struct Binder<'a> {
     /// A name that is no column can be one of them.
     arguments: Option<Rc<BodyArguments>>,
     pub(crate) purpose: Cell<Purpose>,
+    /// The statement is a rule's action being created: it is rewritten once the rule fires.
+    pub(crate) rule_action: Cell<bool>,
     /// Set to learn which types an expression's string constants are read as.
     pub(crate) constant_types: Option<crate::enum_labels::ConstantTypes>,
     /// Set to learn the types that untyped string constants are read as, outside of the views that
@@ -561,6 +563,7 @@ impl<'a> Binder<'a> {
             checks_constants: false,
             attributes: RefCell::new(None),
             purpose: Cell::new(Purpose::Run),
+            rule_action: Cell::new(false),
             locker: None,
             row_share: RefCell::new(None),
             prune: RefCell::new(Vec::new()),

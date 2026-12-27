@@ -301,10 +301,10 @@ impl<'a> Model<'a> {
                 con.conindid = index_named(&c.name);
             }
             ConstraintKind::Check { expr } => {
-                con.conkey = check_columns(t, expr);
+                con.conkey = check_columns(self.catalog, t, expr);
             }
             ConstraintKind::Exclude { elements, .. } => {
-                con.conkey = elements.iter().flat_map(|(e, _)| check_columns(t, e)).collect();
+                con.conkey = elements.iter().flat_map(|(e, _)| check_columns(self.catalog, t, e)).collect();
                 con.conindid = index_named(&c.name);
             }
             ConstraintKind::ForeignKey { columns, ref_table, ref_columns, on_delete, on_update, ref_index, .. } => {
@@ -338,20 +338,8 @@ impl<'a> Model<'a> {
 }
 
 /// Attribute numbers a CHECK expression references, in table order.
-fn check_columns(t: &TableDef, e: &pgmem_ir::Expr) -> Vec<usize> {
-    let mut names = Vec::new();
-    collect_columns(e, &mut names);
-    t.live_columns().filter(|(_, c)| names.contains(&c.name)).map(|(i, _)| i + 1).collect()
-}
-
-fn collect_columns(e: &pgmem_ir::Expr, out: &mut Vec<String>) {
-    e.walk(&mut |x| {
-        if let pgmem_ir::Expr::Column(parts) = x
-            && let Some(last) = parts.last()
-        {
-            out.push(last.clone());
-        }
-    });
+fn check_columns(catalog: &Catalog, t: &TableDef, e: &pgmem_ir::Expr) -> Vec<usize> {
+    crate::deparse::columns_read(catalog, t, e).into_iter().map(|slot| slot + 1).collect()
 }
 
 fn column_list(t: &TableDef, attnums: &[usize]) -> String {

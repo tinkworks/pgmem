@@ -208,6 +208,11 @@ pub(super) enum Node {
         arg: Box<Node>,
         collation: ir::ObjectName,
     },
+    /// `name => arg`, an argument of a function (`NamedArgExpr`).
+    Named {
+        name: String,
+        arg: Box<Node>,
+    },
     /// Text printed verbatim (shapes the deparser cannot model).
     Raw {
         text: String,
@@ -235,7 +240,7 @@ impl Node {
             | Node::Field { ty, .. }
             | Node::Raw { ty, .. } => ty.clone(),
             Node::Agg(a) => a.ty.clone(),
-            Node::Collate { arg, .. } => arg.ty(),
+            Node::Collate { arg, .. } | Node::Named { arg, .. } => arg.ty(),
             Node::And(_)
             | Node::Or(_)
             | Node::Not(_)
@@ -278,6 +283,7 @@ impl Node {
             | Node::NullTest { arg, .. }
             | Node::BoolTest { arg, .. }
             | Node::Field { arg, .. }
+            | Node::Named { arg, .. }
             | Node::Collate { arg, .. } => arg.has_vars(),
             Node::Func { args, .. }
             | Node::And(args)
@@ -746,8 +752,8 @@ impl Analyzer<'_> {
         let nonvars: Vec<&Node> = items.iter().filter(|n| !n.has_vars()).collect();
         let mut result: Option<Node> = None;
         let t = pg::common_type(&std::iter::once(lexpr.ty()).chain(nonvars.iter().map(|n| n.ty())).collect::<Vec<_>>());
-        // Rows are compared one by one, field by field.
-        let rest = if nonvars.len() > 1 && t != Type::Record {
+        // Rows are compared one by one, field by field, and arrays, which no array has as elements.
+        let rest = if nonvars.len() > 1 && !matches!(t.base(), Type::Record | Type::Array(_)) {
             let (vars, nonvars): (Vec<Node>, Vec<Node>) = items.into_iter().partition(Node::has_vars);
             let elems = nonvars.into_iter().map(|n| implicit(n, &t)).collect();
             let array = Node::Array { elems, ty: Type::array_of(t) };
@@ -918,7 +924,7 @@ impl Analyzer<'_> {
         let args: Vec<Node> =
             args.into_iter().zip(targets.iter().chain(std::iter::repeat(&Type::Unknown))).map(|(a, t)| implicit(a, t)).collect();
         let syntax = match (name, args.len()) {
-            _ if matches!(f.form, ir::CallForm::Call) && name != "pg_collation_for" => Syntax::Call,
+            _ if !matches!(f.form, ir::CallForm::SqlSyntax) && name != "pg_collation_for" => Syntax::Call,
             ("extract", 2) if matches!(&args[0], Node::Const { ty: Type::Text, value: Some(_), .. }) => Syntax::Extract,
             ("position", 2) => Syntax::Position,
             ("substring", 2 | 3) => Syntax::Substring,
@@ -929,6 +935,20 @@ impl Analyzer<'_> {
             // The grammar qualifies the name; a plain call prints as one.
             ("pg_collation_for", 1) if f.name.schema() == Some("pg_catalog") => Syntax::CollationFor,
             _ => Syntax::Call,
+        };
+        // Only the arguments written print, in their order: the planner adds the defaults.
+        let args = match &f.form {
+            ir::CallForm::Named(written) => written
+                .iter()
+                .filter_map(|(i, name)| {
+                    let arg = args.get(*i)?.clone();
+                    Some(match name {
+                        Some(name) => Node::Named { name: name.clone(), arg: Box::new(arg) },
+                        None => arg,
+                    })
+                })
+                .collect(),
+            _ => args,
         };
         Node::Func { name: name.to_owned(), user: None, args, ty: ret, syntax, variadic: f.variadic }
     }

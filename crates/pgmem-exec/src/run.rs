@@ -10,6 +10,11 @@ use pgmem_types::{GroupKey, SqlError, SqlResult, Value, code, compare_values};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+/// Plans `rel`, a whole query, and runs it.
+pub(crate) fn run_query(rel: Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    run(&crate::fold::query(rel, ctx)?, ctx)
+}
+
 pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     match rel {
         Rel::Values { rows } => rows.iter().map(|r| r.iter().map(|e| eval(e, &[], ctx)).collect()).collect(),
@@ -233,6 +238,15 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             Ok(Flow::More)
         }
     }
+}
+
+/// Runs `f` on each row of `rel` as it comes, evaluating the next one once `f` is done with it.
+pub(crate) fn each_row(rel: &Rel, ctx: &EvalCtx, f: &mut dyn FnMut(Row) -> SqlResult<()>) -> SqlResult<()> {
+    stream(rel, ctx, &mut |r| {
+        f(r)?;
+        Ok(Flow::More)
+    })?;
+    Ok(())
 }
 
 /// [`stream`] for LIMIT / OFFSET.

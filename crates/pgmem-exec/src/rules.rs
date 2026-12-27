@@ -112,6 +112,7 @@ fn check_kind(rel: &Relation) -> SqlResult<()> {
 
 /// The result columns of an action (`old` and `new` already parameters).
 fn action_columns(b: &Binder, action: &mut ir::Statement) -> SqlResult<Vec<OutCol>> {
+    b.rule_action.set(true);
     let top = Level::new(Scope::default());
     let ctx = Ctx::new(&top);
     if let Some(columns) = crate::statement::describe_in_place(action, b, &ctx)? {

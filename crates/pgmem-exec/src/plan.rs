@@ -90,6 +90,9 @@ pub struct Func {
     pub f: ScalarFn,
     /// STRICT: any NULL argument yields NULL without calling `f`.
     pub strict: bool,
+    /// Whether the overload called is immutable, where the call says which one it is
+    /// ([`crate::funcs::is_immutable`]).
+    pub immutable: Option<bool>,
 }
 
 impl PartialEq for Func {
@@ -882,6 +885,8 @@ pub enum Rel {
 pub struct CtePlan {
     pub id: BindId,
     pub plan: Rel,
+    /// `AS MATERIALIZED`: computed as written, however it is used.
+    pub materialized: bool,
     /// For `WITH RECURSIVE`: the recursive term (reading `CteScan { id }` as the working
     /// table) and whether it is UNION ALL.
     pub recursive: Option<(Rel, bool)>,

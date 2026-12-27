@@ -140,7 +140,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
             // Postgres points at the literal when its input function fails.
             let s = b.constant_text(s, to);
             let v = text::decode(s, to).map_err(|e| e.about(ErrorRef::Literal(s.to_owned())))?;
-            return convert_const(b, v, to, typmod, explicit);
+            return Ok(convert_const(v, to, typmod, explicit));
         }
         (Expr::Const(Value::Null), _) => return Ok(Expr::Const(Value::Null)),
         _ => {}
@@ -148,22 +148,34 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     if *from != Type::Unknown && cast_context(from, to).is_none_or(|c| c > context) {
         return Err(SqlError::cannot_coerce(&from.name(), &to.name()));
     }
+    // One that reads a setting (a date's text) is made when the statement runs.
     if let Expr::Const(v) = e {
-        return convert_const(b, v, to, typmod, explicit);
+        if from == to || from.oid() == 0 || crate::catalog_views::cast_immutable(from, to) {
+            return Ok(convert_const(v, to, typmod, explicit));
+        }
+        e = Expr::Const(v);
     }
     let total = typmod < 0 && crate::cast::is_total(from, to);
     Ok(Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total })
 }
 
-/// The constant `v` converted now, or by the row that needs it when that fails and the binder
-/// defers conversions.
-fn convert_const(b: &Binder, v: Value, to: &Type, typmod: i32, explicit: bool) -> SqlResult<Expr> {
-    if !b.defer_conversions.get() {
-        return Ok(Expr::Const(cast_value_ctx(v, to, typmod, explicit)?));
-    }
-    Ok(match cast_value_ctx(v.clone(), to, typmod, explicit) {
+/// The constant `v` converted. A conversion that fails stays in the expression, for the planner to
+/// find ([`crate::fold`]): `100000::smallint` is no error where PostgreSQL only analyzes a statement.
+fn convert_const(v: Value, to: &Type, typmod: i32, explicit: bool) -> Expr {
+    match cast_value_ctx(v.clone(), to, typmod, explicit) {
         Ok(v) => Expr::Const(v),
         Err(_) => Expr::Cast { expr: Box::new(Expr::Const(v)), to: to.clone(), typmod, explicit, total: false },
+    }
+}
+
+/// `e` with the conversions of constants that wait for the statement to run made now.
+pub(super) fn convert_constants(e: Expr) -> SqlResult<Expr> {
+    e.transform(&mut |x| match x {
+        Expr::Cast { expr, to, typmod, explicit, .. } if !resolved_at_run_time(&to) && matches!(*expr, Expr::Const(_)) => {
+            let Expr::Const(v) = *expr else { return Ok(Expr::null()) };
+            Ok(Expr::Const(cast_value_ctx(v, &to, typmod, explicit)?))
+        }
+        x => Ok(x),
     })
 }
 
@@ -482,6 +494,8 @@ fn aggregate_types(kind: AggKind, name: &str, args: &[Type]) -> SqlResult<(Vec<T
                 Type::Unknown => Type::Text,
                 // The reg* types are compared as OIDs.
                 Type::Reg(_) => Type::Oid,
+                // `min(text)`: a varchar has none of its own.
+                t if t.base() == Type::Varchar => Type::Text,
                 t => t,
             };
             // No min/max over these (ranges have btree ordering but no aggregate).
@@ -1476,7 +1490,8 @@ impl Binder<'_> {
                     // The result keeps the first row's own type.
                     return Ok((Expr::NullIf(Box::new(a), Box::new(b)), at));
                 }
-                let t = if t == Type::Unknown { Type::Text } else { t };
+                // The result has the type of `=`'s left operand, and varchars are compared as text.
+                let t = if matches!(t.base(), Type::Unknown | Type::Varchar) { Type::Text } else { t };
                 let a = coerce(self, a, &at, &t, CoercionContext::Implicit)?;
                 let b = coerce(self, b, &bt, &t, CoercionContext::Implicit)?;
                 return Ok((Expr::NullIf(Box::new(a), Box::new(b)), t));
@@ -1541,7 +1556,8 @@ impl Binder<'_> {
             args.push(Expr::Const(Value::Oid(oid)));
             return Ok((Expr::Call { func: res.func, args }, Type::Composite(oid)));
         }
-        Ok((Expr::Call { func: res.func, args }, res.ret))
+        let immutable = res.func.immutable.or_else(|| crate::catalog_views::builtin_call_immutable(name, &res.args));
+        Ok((Expr::Call { func: crate::plan::Func { immutable, ..res.func }, args }, res.ret))
     }
 
     /// A call of a user function: its arguments coerced, omitted ones defaulted, the

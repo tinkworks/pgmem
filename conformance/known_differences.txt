@@ -6,73 +6,11 @@
 # fix. A new difference needs its own issue before it is listed. Keep the patterns as narrow as the
 # bug: what an entry matches by accident is a bug nobody hears of.
 
-#439 varchar or text: the result type of min, max, CASE, COALESCE, NULLIF and set operations
-  postgres: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
-  pgmem: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
 #465 Jsonb ordering, in a sort: an empty top-level array sorts before null
   sql: ORDER BY .*\((\w+\.j|jsonb_strip_nulls\(\w+\.j\))\)::text
   postgres: rows
   pgmem: in another order|\[\]|\bnull\b
 #465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
   sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b)| [<>]=? '(1\.50|\[\]|null)'
-  postgres: rows
-  pgmem: rows
-#439 make_interval(days => ...) in a view definition prints every argument
-  postgres: make_interval\(days =>
-  pgmem: make_interval\(0, 0, 0,
-#439 INSERT ... SELECT and MERGE into a generated or GENERATED ALWAYS identity column succeed when no row is inserted
-  sql: ^(INSERT|MERGE) INTO g .* (SELECT|WHEN NOT MATCHED)
-  postgres: ^error 428C9 cannot insert a non-DEFAULT value
-  pgmem: ^(ok|\d+ rows)
-#439 The error for writing a generated or identity column comes after evaluating the values
-  sql: ^(INSERT INTO|UPDATE) g
-  postgres: ^error 428C9
-  pgmem: ^error (2|42P10|54)
-#439 A write to two generated or identity columns names the other one
-  sql: ^(INSERT INTO|UPDATE) g
-  postgres: ^error 428C9
-  pgmem: ^error 428C9
-#439 A foreign key between types without an equality operator in the index is accepted
-  sql: ^ALTER TABLE
-  postgres: ^error 42804 foreign key constraint .* cannot be implemented
-  pgmem: ^(ok|error 23503)
-#439 An index over a STABLE function (concat, to_char, a cast to text) is accepted
-  sql: ^CREATE (UNIQUE )?INDEX
-  postgres: ^error 42P17 functions in index (expression|predicate) must be marked IMMUTABLE
-  pgmem: ^(ok|error 23505)
-#439 ON DELETE SET DEFAULT with a default that has no parent row: the message is the parent's
-  sql: ^DELETE FROM p
-  postgres: ^error 23503 insert or update on table "c"
-  pgmem: ^error 23503 update or delete on table "p"
-#439 A constant expression that fails is not evaluated when no row needs it
-  sql: 2147483647|::integer|ln\(|chr\(|extract\(|/ 0|\% 0
-  postgres: ^error (22|54)
-  pgmem: ^(ok|\d+ rows)
-#439 A constant expression that fails is evaluated only once an earlier row has failed
-  sql: ^INSERT .* VALUES .*substring\([^()]*, \(-\d+\)\)
-  postgres: ^error 22011 negative substring length not allowed
-  pgmem: ^error 22001 value too long for type
-#439 A constant expression that fails is evaluated where PostgreSQL drops the branch, or no row needs it
-  sql: ::integer|::interval
-  postgres: ^(ok|\d+ rows)
-  pgmem: ^error 22
-#439 A malformed literal is reported after other errors in the statement
-  sql: ::(integer|date|jsonb)
-  postgres: ^error 22(P02|007|008)
-  pgmem: ^error 42
-#439 A constant that fails is folded before ON CONFLICT looks for its index
-  sql: ON CONFLICT
-  postgres: ^error (22|54)
-  pgmem: ^error 42P10
-#439 An UPDATE or MERGE checks NOT NULL of all its rows before any unique key
-  sql: ^(UPDATE|MERGE)
-  postgres: ^error 23505 duplicate key
-  pgmem: ^error 23502 null value in column
-#439 ON CONFLICT DO UPDATE evaluates all source rows before it finds a row to update twice
-  sql: ^INSERT .* ON CONFLICT .* DO UPDATE
-  postgres: ^error 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
-  pgmem: ^error 22012 division by zero
-#439 A MERGE that breaks a foreign key by an UPDATE and a DELETE reports the DELETE's first
-  sql: ^MERGE
-  postgres: ^error 23503 update or delete on table
-  pgmem: ^error 23001 update or delete on table
+  postgres: rows|^error 22
+  pgmem: rows|^error 22

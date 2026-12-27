@@ -318,9 +318,10 @@ impl SqlError {
         SqlError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type {ty}: \"{input}\""))
     }
 
-    /// `<ty> out of range` (22003).
+    /// `<ty> out of range` (22003, for an interval 22008).
     pub fn out_of_range(ty: &str) -> Self {
-        SqlError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, format!("{ty} out of range"))
+        let code = if ty == "interval" { code::DATETIME_FIELD_OVERFLOW } else { code::NUMERIC_VALUE_OUT_OF_RANGE };
+        Self::new(code, format!("{ty} out of range"))
     }
 
     pub fn division_by_zero() -> Self {

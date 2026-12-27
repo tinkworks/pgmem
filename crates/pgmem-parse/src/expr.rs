@@ -546,9 +546,11 @@ fn builtin_params(name: &str) -> Option<&'static [(&'static str, Option<Literal>
 }
 
 /// Places `name => value` arguments by parameter position, filling defaults for the rest.
-fn place_named_args(func: &str, positional: Vec<Expr>, named: Vec<(String, Expr)>) -> SqlResult<Vec<Expr>> {
+/// Also returns the arguments as written, for printing the call ([`CallForm::Named`]).
+fn place_named_args(func: &str, positional: Vec<Expr>, named: Vec<(String, Expr)>) -> SqlResult<(Vec<Expr>, CallForm)> {
     let Some(params) = builtin_params(func) else { return Err(unsupported("named arguments for this function")) };
     let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
+    let mut written: Vec<(usize, Option<String>)> = (0..positional.len()).map(|i| (i, None)).collect();
     for (i, e) in positional.into_iter().enumerate() {
         *slots.get_mut(i).ok_or_else(|| SqlError::new("42883", format!("function {func} does not exist")))? = Some(e);
     }
@@ -561,6 +563,7 @@ fn place_named_args(func: &str, positional: Vec<Expr>, named: Vec<(String, Expr)
             return Err(SqlError::syntax(format!("argument name \"{name}\" used more than once")));
         }
         slots[i] = Some(e);
+        written.push((i, Some(name)));
     }
     // Trailing parameters without a value take their defaults (or are omitted when optional).
     let last = slots.iter().rposition(Option::is_some).unwrap_or(0);
@@ -573,7 +576,7 @@ fn place_named_args(func: &str, positional: Vec<Expr>, named: Vec<(String, Expr)
             (None, None) => return Err(SqlError::new("42883", format!("function {func} does not exist"))),
         }
     }
-    Ok(out)
+    Ok((out, CallForm::Named(written.into())))
 }
 
 /// Where an expression starts (a parenthesized one where its contents start).
@@ -1000,7 +1003,7 @@ fn lower_function_call(f: sq::Function, name: pgmem_ir::ObjectName) -> SqlResult
                 }
             }
             if !named.is_empty() {
-                call.args = place_named_args(&base, std::mem::take(&mut call.args), named)?;
+                (call.args, call.form) = place_named_args(&base, std::mem::take(&mut call.args), named)?;
             }
             // `normalize(x, NFKC)`: the form is a keyword.
             if base == "normalize"

@@ -2067,7 +2067,7 @@ fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_new_enum_labels() {
     for (a, b) in [
         ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x < 'c')"),
         ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x::text <> 'z')"),
-        ("INSERT INTO m VALUES ('new')", "CREATE UNIQUE INDEX ix ON m ((x::text))"),
+        ("INSERT INTO m VALUES ('new')", "CREATE UNIQUE INDEX ix ON m ((x = 'b'))"),
         ("INSERT INTO md VALUES ('{new}')", "ALTER TABLE md ADD CHECK (x[1] < 'c')"),
         // Rows that do break the constraint do not get through either.
         ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x >= 'a')"),

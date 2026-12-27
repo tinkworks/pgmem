@@ -32,6 +32,7 @@ mod ext_alter;
 mod extensions;
 mod fielddeps;
 mod fk_deps;
+mod fold;
 pub mod funcs;
 pub mod functions;
 mod hashorder;

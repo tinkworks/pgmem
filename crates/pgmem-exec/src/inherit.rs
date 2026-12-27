@@ -552,7 +552,9 @@ pub(crate) fn exec_update(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let root = &target.root;
-    let columns = if u.returning.is_empty() { Vec::new() } else { crate::bind::bind_update(binder, u, ctx)?.returning_cols };
+    let mut plan = crate::bind::bind_update(binder, u, ctx)?;
+    crate::fold::update(&mut plan, &crate::eval::EvalCtx::new(txn, params, env, state))?;
+    let columns = plan.returning_cols;
     let alias = u.alias.clone().unwrap_or_else(|| target.name.clone());
     let set_columns: Vec<String> =
         u.assignments.iter().flat_map(|a| a.columns.iter().filter_map(|c| target.base_column(c.first()?).map(str::to_owned))).collect();
@@ -593,7 +595,9 @@ pub(crate) fn exec_delete(
     state: &StatementState,
 ) -> SqlResult<QueryResult> {
     let root = &target.root;
-    let columns = if d.returning.is_empty() { Vec::new() } else { crate::bind::bind_delete(binder, d, ctx)?.returning_cols };
+    let mut plan = crate::bind::bind_delete(binder, d, ctx)?;
+    crate::fold::delete(&mut plan, &crate::eval::EvalCtx::new(txn, params, env, state))?;
+    let columns = plan.returning_cols;
     let alias = d.alias.clone().unwrap_or_else(|| target.name.clone());
     crate::triggers::root_statement(txn, root, Event::Delete, TriggerTiming::Before, None, env, state)?;
     let results = crate::triggers::defer_after_rows(txn, env, state, |txn| {

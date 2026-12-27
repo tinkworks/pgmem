@@ -14,6 +14,8 @@ use pgmem_types::context::Pins;
 /// What the walk changes.
 enum Change<'a> {
     Resolve,
+    /// Every `*` is spelled out.
+    Stars,
     Column {
         rel: Oid,
         old: &'a str,
@@ -226,6 +228,13 @@ pub(crate) fn rename_column(catalog: &Catalog, table: &TableDef, e: &mut ir::Exp
     Walk::new(catalog, Change::Column { rel, old, new }).expr(e, &[vec![table_item(table)]]);
 }
 
+/// [`rename_column`] for the query of a view. Its stars are written out first: what the columns they
+/// stand for are called must not change. `catalog` has the columns they stand for.
+pub(crate) fn rename_column_in_query(catalog: &Catalog, q: &mut ir::Query, (rel, old, new): (Oid, &str, &str)) {
+    Walk::new(catalog, Change::Stars).query(q, &[]);
+    Walk::new(catalog, Change::Column { rel, old, new }).query(q, &[]);
+}
+
 /// Relation `rel` becomes `new`, in `e` and in the relations pinned for it.
 pub(crate) fn rename_relation(catalog: &Catalog, table: &TableDef, e: &mut ir::Expr, pins: &mut Pins, (rel, new): (Oid, &str)) {
     Walk::new(catalog, Change::Relation { rel, new }).expr(e, &[vec![table_item(table)]]);
@@ -330,7 +339,7 @@ impl<'a> Walk<'a> {
                 }
                 false
             }
-            Change::RowParams => false,
+            Change::Stars | Change::RowParams => false,
             Change::Column { rel, old, new } => {
                 let renamed = own && item.rel == Some(*rel) && parts[n - 1] == *old;
                 if renamed {
@@ -464,7 +473,7 @@ impl<'a> Walk<'a> {
     /// `*` spelled out where that is possible; returns its columns.
     fn projection(&mut self, list: &mut Vec<ir::SelectItem>, levels: &[Vec<Item>], merged: bool) -> Columns {
         let (items, outer) = levels.split_last().map_or((&[][..], &[][..]), |(last, outer)| (last.as_slice(), outer));
-        if matches!(self.change, Change::Resolve) {
+        if matches!(self.change, Change::Resolve | Change::Stars) {
             *list = std::mem::take(list).into_iter().flat_map(|p| expand_star(p, items, merged)).collect();
         }
         if matches!(self.change, Change::Resolve | Change::RowParams) {

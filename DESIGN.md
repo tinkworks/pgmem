@@ -51,6 +51,18 @@ never sees its own changes), then validates them against the table's final state
 CHECK, unique indexes (including partial and expression indexes), foreign keys in both directions
 with referential actions — and applies them.
 
+### Constant folding
+
+`fold.rs` runs between binding and execution and does the part of PostgreSQL's planning a client can
+see. It evaluates constant expressions as `eval_const_expressions` does, so that one that fails does so
+without any row, drops the branches that constants decide, and leaves out the columns of a subquery that
+nothing reads. The constants of a subquery that PostgreSQL would pull up are substituted where they are
+used. Only immutable functions, operators and conversions fold (`Func::immutable`,
+`catalog_views::cast_immutable`, from the recorded `pg_proc` and `pg_cast`). `$n` parameters count as
+constants, as in PostgreSQL's custom plans; pgmem never switches to a generic plan. Describing a
+statement does not fold it. The binder leaves a constant's conversion that fails in the expression for
+this step to find.
+
 ### Lookups by key
 
 A query reads only the rows a key can match where a condition pins the columns of one of the

@@ -228,14 +228,17 @@ pub fn eval(expr: &Expr, row: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             .ok_or_else(|| SqlError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${}", i + 1)))?,
         Expr::Call { func, args } => {
             let mut vals = Vec::with_capacity(args.len());
+            let mut null = false;
             // Only bound-aware functions see an array's lower bounds.
             let keep_bounds = BOUND_AWARE.contains(&func.name);
             for a in args {
                 let v = eval(a, row, ctx)?;
-                if func.strict && v.is_null() {
-                    return Ok(Value::Null);
-                }
+                null |= v.is_null();
                 vals.push(if keep_bounds { v } else { v.unbounded() });
+            }
+            // The arguments after a NULL are evaluated too, and may fail.
+            if func.strict && null {
+                return Ok(Value::Null);
             }
             (func.f)(&vals, ctx)?
         }

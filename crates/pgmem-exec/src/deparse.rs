@@ -11,9 +11,11 @@
 //! of ruleutils (`print`) in its `PRETTYFLAG_INDENT` mode, which every one of those
 //! functions uses: full parenthesization, line breaks and indentation for CASE and queries.
 
+pub use facts::{calls_mutable_builtin, columns_read, reread};
 use std::cell::OnceCell;
 
 mod dml;
+mod facts;
 mod node;
 pub(crate) mod pg;
 pub(crate) mod plan_filter;

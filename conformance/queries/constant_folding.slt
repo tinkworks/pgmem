@@ -1,0 +1,494 @@
+# Constant expressions fail when the query is planned, whether or not a row needs them, except in branches that planning drops.
+
+statement ok
+create table t(id int, a int, s text)
+
+statement ok
+create table t1(id int)
+
+statement ok
+insert into t1 values (1)
+
+statement ok
+create table un(id int primary key)
+
+statement error 22012 division by zero
+select 1/0 from t
+
+statement error 22012 division by zero
+select id from t where 1/0 > 1
+
+query rowsort
+select id from t where false and 1/0 > 1
+----
+id:int4
+
+statement error 22012 division by zero
+select id from t where 1/0 > 1 and false
+
+statement error 22012 division by zero
+select id from t where id > 1 or 1/0 = 1
+
+query rowsort
+select id from t where true or 1/0 = 1
+----
+id:int4
+
+query rowsort
+select case when false then 1/0 else 2 end from t1
+----
+case:int4
+2
+
+query rowsort
+select case when true then 3 else 1/0 end from t1
+----
+case:int4
+3
+
+statement error 22012 division by zero
+select case when id=1 then 3 else 1/0 end from t1
+
+query rowsort
+select case 1 when 2 then 1/0 else 2 end from t1
+----
+case:int4
+2
+
+query rowsort
+select case when null then 1/0 else 2 end from t1
+----
+case:int4
+2
+
+query rowsort
+select coalesce(1, 1/0) from t1
+----
+coalesce:int4
+1
+
+statement error 22012 division by zero
+select coalesce(id, 1/0) from t1
+
+query rowsort
+select coalesce(null, 1, 1/0) from t1
+----
+coalesce:int4
+1
+
+statement error 22012 division by zero
+select nullif(1/0, 1) from t
+
+statement error 22012 division by zero
+select greatest(1/0, id) from t
+
+query rowsort
+select 1 from (select 1/0 as x from t) q
+----
+?column?:int4
+
+query rowsort
+select 1 from (select 1/0 as x from t1) q
+----
+?column?:int4
+1
+
+query rowsort
+select 1 from (select 1/0 as x from t1 limit 1) q
+----
+?column?:int4
+1
+
+query rowsort
+select 1 from (select 1/0 as x from t1 offset 0) q
+----
+?column?:int4
+1
+
+statement error 22012 division by zero
+select 1 from (select distinct 1/0 as x, id from t) q
+
+statement error 22012 division by zero
+select x from (select 1/0 as x from t) q
+
+statement error 22012 division by zero
+select x from (select 1/0 as x from t limit 1) q
+
+query rowsort
+with q as (select 1/0 as x from t) select 1
+----
+?column?:int4
+1
+
+query rowsort
+with q as (select 1/0 as x from t) select 1 from q
+----
+?column?:int4
+
+query rowsort
+with q as (select 1/0 as x from t1) select 1 from q
+----
+?column?:int4
+1
+
+statement error 22012 division by zero
+with q as (select 1/0 as x from t1) select 1 from q a, q b
+
+statement error 22012 division by zero
+with q as (select 1/0 as x from t) select x from q a
+
+statement error 22012 division by zero
+with q as materialized (select 1/0 as x from t) select 1 from q a
+
+statement error 22012 division by zero
+select count(*) from t group by 1/0
+
+statement error 22012 division by zero
+select sum(1/0) from t
+
+statement error 22012 division by zero
+select count(*) from t having 1/0 > 1
+
+statement error 22012 division by zero
+select id from t order by 1/0
+
+statement error 22012 division by zero
+select id from t order by id limit 1/0
+
+statement error 22012 division by zero
+select id from t limit 0 offset 1/0
+
+statement error 22012 division by zero
+select (select 1/0) from t
+
+statement error 22012 division by zero
+select (select 1/0) from t1
+
+statement error 22012 division by zero
+select (select 1/0 from t1 where t.id=1) from t
+
+query rowsort
+select exists (select 1/0 from t1)
+----
+exists:bool
+t
+
+statement error 22012 division by zero
+select exists (select 1/0 from t1 where 1/0 = 1)
+
+query rowsort
+select id from t where exists (select 1/0 from t1)
+----
+id:int4
+
+statement error 22012 division by zero
+select id from t where id in (select 1/0 from t1)
+
+statement error 22012 division by zero
+select id from t where id in (1, 1/0)
+
+statement error 22012 division by zero
+select id from t where id = any (array[1, 1/0])
+
+statement error 22012 division by zero
+select t.id from t join t1 on 1/0 = 1
+
+query rowsort
+select t.id from t left join t1 on false and 1/0 = 1
+----
+id:int4
+
+statement error 22012 division by zero
+select t.id from t1 left join t on 1/0 = 1
+
+statement error 22012 division by zero
+select 1/0 from t where false
+
+statement error 2201E cannot take logarithm of a negative number
+select ln(-1), 1/0 from t
+
+statement error 22012 division by zero
+select 1/0, ln(-1) from t where sqrt(-1) > 1
+
+statement error 22P02 invalid input syntax for type integer: "a"
+select id from t where 'a'::int = 1
+
+statement error 22P02 invalid input syntax for type integer: "ab"
+select ('a'||'b')::int from t
+
+query rowsort
+select ('a'||'b')::date from t
+----
+date:date
+
+query rowsort
+select to_char(1.5,'9')::int from t
+----
+to_char:int4
+
+statement error 54000 null character not permitted
+select chr(0) || id from t
+
+statement error 22012 division by zero
+select id + (1/0) from t
+
+query rowsort
+select (id + 1) / 0 from t
+----
+?column?:int4
+
+statement error 22012 division by zero
+select null::int / (1/0) from t
+
+query rowsort
+select null::int + id from t
+----
+?column?:int4
+
+statement error 22003 integer out of range
+select (id * 0) + 5000000000::bigint::int from t
+
+statement error 22012 division by zero
+select row(1/0) from t
+
+statement error 22012 division by zero
+select array[1/0] from t
+
+statement error 22012 division by zero
+select (array[1,2])[1/0] from t
+
+statement error 22012 division by zero
+select id is null or 1/0=1 from t
+
+statement error 22012 division by zero
+select not (1/0=1) from t
+
+statement error 22012 division by zero
+select (1/0) is null from t
+
+statement error 22012 division by zero
+select 1/0 is distinct from id from t
+
+statement error 22012 division by zero
+insert into un select 1/0 from t
+
+statement error 22012 division by zero
+insert into un values (1/0) on conflict (id) do nothing
+
+statement error 22012 division by zero
+insert into t values (1/0,1) on conflict (id) do nothing
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into t values (1,1) on conflict (id) do nothing
+
+statement error 22012 division by zero
+insert into un values (1),(1),(1/0)
+
+statement ok
+insert into un select id/id/0 from t
+
+statement error 22012 division by zero
+insert into un values (1) on conflict (id) do update set id=1/0
+
+statement error 22012 division by zero
+update t set a=1/0
+
+statement error 22012 division by zero
+update t set a=1/0 where false
+
+statement error 22003 integer out of range
+update t set s=2147483647+1 where false
+
+statement error 22012 division by zero
+delete from t where 1/0=1
+
+statement error 22012 division by zero
+delete from t returning 1/0
+
+statement error 22012 division by zero
+merge into un using t1 on un.id=t1.id when matched then update set id=1/0
+
+statement error 22012 division by zero
+merge into un using t1 on un.id=t1.id when matched and 1/0=1 then delete
+
+statement error 22012 division by zero
+merge into un using t1 on 1/0=1 when matched then delete
+
+statement error 22012 division by zero
+select 1/0 union select 1
+
+statement error 22012 division by zero
+select id from t union all select 1/0 from t
+
+statement error 22012 division by zero
+select row_number() over (order by 1/0) from t
+
+statement error 22012 division by zero
+select * from generate_series(1,1/0)
+
+statement error 22012 division by zero
+select * from t, lateral (select 1/0 as z) q
+
+query rowsort
+select 1 from t, lateral (select 1/0 as z) q
+----
+?column?:int4
+
+statement error 22003 integer out of range
+select '2024-01-01'::date + 5000000000::bigint::int from t
+
+statement error 22008 interval out of range
+select date '2024-01-01' - interval '5 years' * 1e30 from t
+
+statement error 22012 division by zero
+select id from t where id between 1 and 1/0
+
+statement error 22012 division by zero
+select current_date + (1/0) from t
+
+statement error 22012 division by zero
+select random() + 1/0 from t
+
+statement error 22011 negative substring length not allowed
+select substring('abc', 1, -1) from t
+
+statement error 22012 division by zero
+select length(repeat('a', -1)) + 1/0 from t
+
+statement ok
+prepare a(int) as select 1/$1 from t
+
+statement error 22012 division by zero
+execute a(0)
+
+statement ok
+prepare b(int) as select 1/$1 from t where false
+
+statement error 22012 division by zero
+execute b(0)
+
+statement ok
+create view vv as select 1/0 as x, id from t1
+
+query rowsort
+select id from vv
+----
+id:int4
+1
+
+statement error 22012 division by zero
+select x from vv where false
+
+statement ok
+create function f(int) returns int language sql immutable as 'select 1/$1'
+
+statement error 22012 division by zero
+select f(0) from t
+
+statement error 22012 division by zero
+select 1/0 from t for update
+
+statement error 22012 division by zero
+select max(id), 1/0 from t
+
+statement error 22012 division by zero
+select 1/0 from t group by id
+
+statement error 22012 division by zero
+values (1),(1/0)
+
+statement error 22012 division by zero
+values (1/0),(ln(-1))
+
+statement error 22012 division by zero
+select 1 where 1/0=1
+
+statement error 22012 division by zero
+select * from (values (1),(1/0)) v(x) limit 1
+
+statement error 22012 division by zero
+select x from (values (1),(2)) v(x) where x=1/0
+
+statement error 22012 division by zero
+select sum(id) filter (where 1/0=1) from t
+
+statement error 22008 interval out of range
+select interval '1 day' * 'NaN'::float8 from t
+
+statement error 22012 division by zero
+select extract(epoch from interval '1 day')::int / 0 from t
+
+statement ok
+create function g(int) returns int language plpgsql immutable as 'begin return 1/$1; end'
+
+statement error 22012 division by zero
+select g(0) from t
+
+statement ok
+create function h(int) returns int language plpgsql stable as 'begin return 1/$1; end'
+
+query rowsort
+select h(0) from t
+----
+h:int4
+
+statement ok
+create function i(int) returns int language plpgsql immutable strict as 'begin return 1/$1; end'
+
+query rowsort
+select i(null) from t
+----
+i:int4
+
+# Only what the row's insertion needs is folded, not what reads a setting.
+
+statement ok
+create table short (id int, note varchar(5))
+
+statement error 22011 negative substring length not allowed
+insert into short values (1, ('2024-02-29'::date)::text), (2, substring('A b', 2, -1))
+
+statement error 22001 value too long for type character varying(5)
+insert into short values (1, 'toolong'), (2, substring('A b', 2, -1))
+
+# A constant of a subquery folds where it is used.
+
+statement error 22001 value too long for type character varying(5)
+insert into short select 1, x from (select 'toolong' as x from t) s
+
+statement error 22012 division by zero
+select 10 / x from (select 0 as x from t) s
+
+query rowsort
+select 10 / x from (select 0 as x from t limit 1) s
+----
+?column?:int4
+
+statement error 22012 division by zero
+with q as (select 0 as x from t) select 10 / x from q
+
+query rowsort
+select 10 / x from t left join (select 0 as x from t1) s on true
+----
+?column?:int4
+
+query rowsort
+select case when q.y then q.x end from (select 1/0 as x, false as y from t1) q
+----
+case:int4
+NULL
+
+statement ok
+create table parts (id int, v int) partition by list (id)
+
+statement error 22012 division by zero
+insert into parts values (1/0, 1)
+
+statement error 22012 division by zero
+update parts set v = 1/0
+
+statement error 22012 division by zero
+delete from parts where 1/0 = 1
+
+statement error 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into parts values (1, 1) on conflict (id) do nothing

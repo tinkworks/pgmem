@@ -120,6 +120,7 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
                 .map(|c| {
                     Ok(CtePlan {
                         id: c.id,
+                        materialized: c.materialized,
                         plan: rewrite_rel(c.plan, k, f)?,
                         recursive: c.recursive.map(|(r, all)| Ok::<_, pgmem_types::SqlError>((rewrite_rel(r, k, f)?, all))).transpose()?,
                     })

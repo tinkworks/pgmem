@@ -455,6 +455,9 @@ pub(crate) fn alter_table_action(
                 crate::fielddeps::rename(txn, crate::catalog_views::rowtype_oid_of(table.oid), old, new);
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
+                if let Some(slot) = table.column_index(old) {
+                    crate::ddl_views::rename_column_read(txn.catalog_mut(), &table, slot, old, new);
+                }
                 crate::rules::rename_column(txn.catalog_mut(), table.oid, old, new);
                 crate::triggers::rename_column(txn.catalog_mut(), table.oid, &table.name, old, new);
             }
