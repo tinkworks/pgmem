@@ -28,6 +28,7 @@ mod removal;
 pub(super) use removal::Uses;
 
 use super::PruneHint;
+use super::casts::{Casts, type_name};
 use super::steps::Fold;
 use pgmem_catalog::{Catalog, Relation, TableDef};
 use pgmem_ir::{self as ir, Expr, Literal};
@@ -524,14 +525,6 @@ fn coalesce(a: Member, b: Member, ty: Option<&Typed>) -> Member {
     }
 }
 
-/// The name of a type without modifiers, for a cast to it.
-fn type_name(ty: &Type) -> ir::TypeName {
-    match ty {
-        Type::Array(of) => ir::TypeName { array_dims: 1, ..type_name(of) },
-        _ => ir::TypeName::simple(ty.typname()),
-    }
-}
-
 /// Types an `=` of the btree family of both can put in one equivalence class.
 fn same_family(a: &Type, b: &Type) -> bool {
     let fam = |t: &Type| match t {
@@ -805,8 +798,9 @@ impl<'a> Planner<'a> {
         let leaf = leaf.filter(|_| one)?;
         let mut expr = self.qualify(scope, e);
         // As the key's expression is (`Keys::of`).
-        super::without_relabels(&mut expr, &|x| self.relabel(scope, x).map(|(_, kind, _)| kind));
         let of = &self.leaves[leaf];
+        let cols = of.cols.iter().map(|(_, name, ty, typmod, _)| (of.qualifier.as_str(), name.as_str(), ty, *typmod)).collect();
+        Casts { catalog: self.fold.catalog, cols }.settle(&mut expr);
         let cols = of.cols.iter().map(|(_, name, ty, ..)| (of.qualifier.as_str(), name.as_str(), ty));
         let ty = self.fold.immutable_type(&expr, cols)?.base();
         let collation = if ty.is_string() { collation } else { 0 };

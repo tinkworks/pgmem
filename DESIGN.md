@@ -312,6 +312,10 @@ where Postgres commits both.
   value are told apart the same way (`Relabel`): none at all (to its own type), one that operators
   add anyway (varchar to text, a domain to its base type), or one that only drops a modifier.
   A condition's operand loses any of them, a partition key that is nothing else matches no condition.
+  Within an expression, the type the operator, function or common type takes the column as decides
+  (`partition_prune/casts.rs`, with PostgreSQL's overload resolution over the recorded `pg_proc`,
+  `pg_operator` and `pg_cast`): `k % 4` relabels a domain over int as `k::int % 4` does, but
+  `floor(k)` converts the domain itself, so it is not `floor(k::int)`.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, and nothing else names that table.
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still

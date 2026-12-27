@@ -528,3 +528,47 @@ SELECT * FROM dc WHERE coalesce(k, 'b') = 'a'
 SELECT * FROM dc WHERE coalesce(k::text, 'b') = 'a'
 SELECT * FROM tv WHERE k::varchar = 'a'
 SELECT * FROM tv WHERE k = 'a'
+-- Casts within expressions: the type the column is taken as decides
+SELECT * FROM ya WHERE floor(k) = 2
+SELECT * FROM ya WHERE floor(k::int) = 2
+SELECT * FROM ya WHERE floor(k::int::int4) = 2
+DELETE FROM ya WHERE floor(k) = 2
+SELECT * FROM ya WHERE floor(k::int) = $1 | 2
+SELECT * FROM t JOIN ya ON t.k = floor(ya.k) WHERE t.k = 2
+SELECT * FROM yb WHERE floor(k) = 2
+SELECT * FROM yb WHERE floor(k::int) = 2
+SELECT * FROM yc WHERE k * 1.0 = 2
+SELECT * FROM yc WHERE k::int * 1.0 = 2
+SELECT * FROM yd WHERE k % 4::bigint = 2
+SELECT * FROM yd WHERE k::int % 4::bigint = 2
+SELECT * FROM ye WHERE k::bigint = 2
+SELECT * FROM ye WHERE k::int::bigint = 2
+SELECT * FROM yf WHERE nullif(k, '') = 'a'
+SELECT * FROM yf WHERE nullif(k::text, '') = 'a'
+SELECT * FROM yf WHERE nullif(k::varchar, '') = 'a'
+UPDATE yf SET v = 9 WHERE nullif(k, '') = 'a'
+SELECT * FROM yf WHERE nullif(k, '') IS NULL
+SELECT * FROM yg WHERE coalesce(t, k) = 'a'
+SELECT * FROM yg WHERE coalesce(t, k::text) = 'a'
+SELECT * FROM yg WHERE coalesce(k, t) = 'a'
+SELECT * FROM yh WHERE greatest(t, k) = 'a'
+SELECT * FROM yh WHERE greatest(t, k::text) = 'a'
+SELECT * FROM yi WHERE coalesce(k, u) = 'a'
+SELECT * FROM yi WHERE coalesce(k::text, u) = 'a'
+SELECT * FROM yi WHERE coalesce(k, u::text) = 'a'
+SELECT * FROM yi WHERE coalesce(k::text, u::text) = 'a'
+SELECT * FROM yj WHERE num_nulls(k, u) = 1
+SELECT * FROM yj WHERE num_nulls(k::text, u) = 1
+SELECT * FROM yk WHERE k COLLATE "C" = 'a'
+SELECT * FROM yk WHERE k::text COLLATE "C" = 'a'
+SELECT * FROM yl WHERE k COLLATE "C" = 'a'
+SELECT * FROM yl WHERE k::text COLLATE "C" = 'a'
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k END) = 'a'
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k::text END) = 'a'
+SELECT * FROM yn WHERE nullif(k, c) = 'a'
+SELECT * FROM yn WHERE nullif(k::text, c) = 'a'
+SELECT * FROM yn WHERE nullif(k::varchar, c) = 'a'
+SELECT * FROM yo WHERE k::int = 2
+SELECT * FROM yo WHERE k::text::int = 2
+SELECT * FROM yp WHERE coalesce(k, 9) = 2
+SELECT * FROM yp WHERE coalesce(k::int, 9) = 2

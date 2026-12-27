@@ -842,7 +842,8 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
 /// or varchar to text (`vk`), a domain over text to text (`xk`, `xe`), or a column to its own type
 /// (`tk`, `ck`, `ik`, `tl`, `cl`, `ie`); keys with a type modifier (`na` to `no`, `va` to `vh`)
 /// and a NULL test and `coalesce` of a domain (`di`, `dc`),
-/// and text to varchar (`tv`).
+/// and text to varchar (`tv`); and casts within expressions, which matter or not by the type the operator,
+/// function or common type takes (`ya` to `yp`).
 const SHAPES: Fixture = Fixture {
     name: "shapes",
     setup: "CREATE DOMAIN dint AS int; CREATE DOMAIN dtxt AS text; \
@@ -989,7 +990,39 @@ const SHAPES: Fixture = Fixture {
         CREATE TABLE dc (k dtxt, v int) PARTITION BY LIST (coalesce(k, 'b')); CREATE TABLE dc1 PARTITION OF dc FOR VALUES IN ('a'); \
         CREATE TABLE dc2 PARTITION OF dc FOR VALUES IN ('b'); CREATE TABLE dcd PARTITION OF dc DEFAULT; INSERT INTO dc SELECT * FROM s; \
         CREATE TABLE tv (k text, v int) PARTITION BY LIST ((k::varchar)); CREATE TABLE tv1 PARTITION OF tv FOR VALUES IN ('a'); \
-        CREATE TABLE tv2 PARTITION OF tv FOR VALUES IN ('b'); CREATE TABLE tvd PARTITION OF tv DEFAULT; INSERT INTO tv SELECT * FROM s",
+        CREATE TABLE tv2 PARTITION OF tv FOR VALUES IN ('b'); CREATE TABLE tvd PARTITION OF tv DEFAULT; INSERT INTO tv SELECT * FROM s; \
+        CREATE TABLE ya (k dint, v int) PARTITION BY LIST (floor(k::int)); CREATE TABLE ya1 PARTITION OF ya FOR VALUES IN (1); \
+        CREATE TABLE ya2 PARTITION OF ya FOR VALUES IN (2); CREATE TABLE yad PARTITION OF ya DEFAULT; INSERT INTO ya (k, v) SELECT * FROM t; \
+        CREATE TABLE yb (k dint, v int) PARTITION BY LIST (floor(k)); CREATE TABLE yb1 PARTITION OF yb FOR VALUES IN (1); \
+        CREATE TABLE yb2 PARTITION OF yb FOR VALUES IN (2); CREATE TABLE ybd PARTITION OF yb DEFAULT; INSERT INTO yb (k, v) SELECT * FROM t; \
+        CREATE TABLE yc (k dint, v int) PARTITION BY LIST (((k::int * 1.0))); CREATE TABLE yc1 PARTITION OF yc FOR VALUES IN (1); \
+        CREATE TABLE yc2 PARTITION OF yc FOR VALUES IN (2); CREATE TABLE ycd PARTITION OF yc DEFAULT; INSERT INTO yc (k, v) SELECT * FROM t; \
+        CREATE TABLE yd (k dint, v int) PARTITION BY LIST (((k::int % 4::bigint))); CREATE TABLE yd1 PARTITION OF yd FOR VALUES IN (1); \
+        CREATE TABLE yd2 PARTITION OF yd FOR VALUES IN (2); CREATE TABLE ydd PARTITION OF yd DEFAULT; INSERT INTO yd (k, v) SELECT * FROM t; \
+        CREATE TABLE ye (k dint, v int) PARTITION BY LIST (((k::int::bigint))); CREATE TABLE ye1 PARTITION OF ye FOR VALUES IN (1); \
+        CREATE TABLE ye2 PARTITION OF ye FOR VALUES IN (2); CREATE TABLE yed PARTITION OF ye DEFAULT; INSERT INTO ye (k, v) SELECT * FROM t; \
+        CREATE TABLE yf (k varchar, v int) PARTITION BY LIST (nullif(k::text, '')); CREATE TABLE yf1 PARTITION OF yf FOR VALUES IN ('a'); \
+        CREATE TABLE yf2 PARTITION OF yf FOR VALUES IN ('b'); CREATE TABLE yfd PARTITION OF yf DEFAULT; INSERT INTO yf (k, v) SELECT * FROM v; \
+        CREATE TABLE yg (k varchar, v int, t text) PARTITION BY LIST (coalesce(t, k::text)); CREATE TABLE yg1 PARTITION OF yg FOR VALUES IN ('a'); \
+        CREATE TABLE yg2 PARTITION OF yg FOR VALUES IN ('b'); CREATE TABLE ygd PARTITION OF yg DEFAULT; INSERT INTO yg (k, v) SELECT * FROM v; \
+        CREATE TABLE yh (k varchar, v int, t text) PARTITION BY LIST (greatest(t, k::text)); CREATE TABLE yh1 PARTITION OF yh FOR VALUES IN ('a'); \
+        CREATE TABLE yh2 PARTITION OF yh FOR VALUES IN ('b'); CREATE TABLE yhd PARTITION OF yh DEFAULT; INSERT INTO yh (k, v) SELECT * FROM v; \
+        CREATE TABLE yi (k varchar, v int, u varchar) PARTITION BY LIST (coalesce(k::text, u::text)); CREATE TABLE yi1 PARTITION OF yi FOR VALUES IN ('a'); \
+        CREATE TABLE yi2 PARTITION OF yi FOR VALUES IN ('b'); CREATE TABLE yid PARTITION OF yi DEFAULT; INSERT INTO yi (k, v) SELECT * FROM v; \
+        CREATE TABLE yj (k varchar, v int, u varchar) PARTITION BY LIST (num_nulls(k::text, u)); CREATE TABLE yj1 PARTITION OF yj FOR VALUES IN (0); \
+        CREATE TABLE yj2 PARTITION OF yj FOR VALUES IN (1); CREATE TABLE yjd PARTITION OF yj DEFAULT; INSERT INTO yj (k, v) SELECT * FROM v; \
+        CREATE TABLE yk (k varchar, v int) PARTITION BY LIST ((k::text) COLLATE \"C\"); CREATE TABLE yk1 PARTITION OF yk FOR VALUES IN ('a'); \
+        CREATE TABLE yk2 PARTITION OF yk FOR VALUES IN ('b'); CREATE TABLE ykd PARTITION OF yk DEFAULT; INSERT INTO yk (k, v) SELECT * FROM v; \
+        CREATE TABLE yl (k varchar, v int) PARTITION BY LIST (k COLLATE \"C\"); CREATE TABLE yl1 PARTITION OF yl FOR VALUES IN ('a'); \
+        CREATE TABLE yl2 PARTITION OF yl FOR VALUES IN ('b'); CREATE TABLE yld PARTITION OF yl DEFAULT; INSERT INTO yl (k, v) SELECT * FROM v; \
+        CREATE TABLE ym (k dtxt, v int) PARTITION BY LIST (((CASE WHEN v > 0 THEN k END))); CREATE TABLE ym1 PARTITION OF ym FOR VALUES IN ('a'); \
+        CREATE TABLE ym2 PARTITION OF ym FOR VALUES IN ('b'); CREATE TABLE ymd PARTITION OF ym DEFAULT; INSERT INTO ym (k, v) SELECT * FROM s; \
+        CREATE TABLE yn (k text, v int, c char(3)) PARTITION BY LIST (nullif(k, c)); CREATE TABLE yn1 PARTITION OF yn FOR VALUES IN ('a'); \
+        CREATE TABLE yn2 PARTITION OF yn FOR VALUES IN ('b'); CREATE TABLE ynd PARTITION OF yn DEFAULT; INSERT INTO yn (k, v) SELECT * FROM s; \
+        CREATE TABLE yo (k varchar, v int) PARTITION BY LIST (((k::text::int))); CREATE TABLE yo1 PARTITION OF yo FOR VALUES IN (1); \
+        CREATE TABLE yo2 PARTITION OF yo FOR VALUES IN (2); CREATE TABLE yod PARTITION OF yo DEFAULT; INSERT INTO yo (k, v) SELECT v::text, v FROM t; \
+        CREATE TABLE yp (k dint, v int) PARTITION BY LIST (coalesce(k::int, 9)); CREATE TABLE yp1 PARTITION OF yp FOR VALUES IN (1); \
+        CREATE TABLE yp2 PARTITION OF yp FOR VALUES IN (2); CREATE TABLE ypd PARTITION OF yp DEFAULT; INSERT INTO yp (k, v) SELECT * FROM t",
     leaves: &[
         ("t1", "t"),
         ("t2", "t"),
@@ -1145,6 +1178,54 @@ const SHAPES: Fixture = Fixture {
         ("tv1", "tv"),
         ("tv2", "tv"),
         ("tvd", "tv"),
+        ("ya1", "ya"),
+        ("ya2", "ya"),
+        ("yad", "ya"),
+        ("yb1", "yb"),
+        ("yb2", "yb"),
+        ("ybd", "yb"),
+        ("yc1", "yc"),
+        ("yc2", "yc"),
+        ("ycd", "yc"),
+        ("yd1", "yd"),
+        ("yd2", "yd"),
+        ("ydd", "yd"),
+        ("ye1", "ye"),
+        ("ye2", "ye"),
+        ("yed", "ye"),
+        ("yf1", "yf"),
+        ("yf2", "yf"),
+        ("yfd", "yf"),
+        ("yg1", "yg"),
+        ("yg2", "yg"),
+        ("ygd", "yg"),
+        ("yh1", "yh"),
+        ("yh2", "yh"),
+        ("yhd", "yh"),
+        ("yi1", "yi"),
+        ("yi2", "yi"),
+        ("yid", "yi"),
+        ("yj1", "yj"),
+        ("yj2", "yj"),
+        ("yjd", "yj"),
+        ("yk1", "yk"),
+        ("yk2", "yk"),
+        ("ykd", "yk"),
+        ("yl1", "yl"),
+        ("yl2", "yl"),
+        ("yld", "yl"),
+        ("ym1", "ym"),
+        ("ym2", "ym"),
+        ("ymd", "ym"),
+        ("yn1", "yn"),
+        ("yn2", "yn"),
+        ("ynd", "yn"),
+        ("yo1", "yo"),
+        ("yo2", "yo"),
+        ("yod", "yo"),
+        ("yp1", "yp"),
+        ("yp2", "yp"),
+        ("ypd", "yp"),
     ],
     snapshot: include_str!("partition_locks_shapes.pg18.txt"),
     path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/partition_locks_shapes.pg18.txt"),
