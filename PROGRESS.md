@@ -202,8 +202,8 @@ one that closes or finds a gap edits the list below.
   GROUP, memberships (`IN ROLE`, `GRANT role TO`, REVOKE) with `pg_has_role`; GRANT / REVOKE
   (ALL or listed privileges, WITH GRANT OPTION, GRANT OPTION FOR) on tables, sequences, schemas,
   functions, types, `ALL TABLES / SEQUENCES / FUNCTIONS IN SCHEMA`, PUBLIC; `ALTER DEFAULT
-  PRIVILEGES` (applied to new tables, sequences, functions, types and schemas); `aclitem`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
-  AUTHORIZATION with `current_user`; privileges enforced for non-superusers (42501) on SELECT /
+  PRIVILEGES` (applied to new tables, sequences, functions, types and schemas); `aclitem`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE
+  with `current_user`; privileges enforced for non-superusers (42501) on SELECT /
   INSERT / UPDATE / DELETE / TRUNCATE; `has_table_privilege`, `has_schema_privilege`,
   `has_sequence_privilege`; DROP ROLE dependency errors (2BP01); `pg_roles`, `pg_authid`,
   `information_schema.table_privileges` / `role_table_grants`.
@@ -269,16 +269,17 @@ one that closes or finds a gap edits the list below.
 
 ## Known gaps
 
-Each gap was run against `main` on 2026-12-27. It cites the open issue that tracks it, or says
+Each gap was run against `main` on 2026-12-27, except the list of ICU locales. It cites the open issue that tracks it, or says
 *no issue yet*.
 
 - **Extensions**: their functions and types are available whether or not the extension is installed,
   and `CREATE EXTENSION` creates no member objects (`pg_proc` has no rows for them) (#210).
 - **Session user**: whoever logs in is a superuser, also as a role created without SUPERUSER (there is no
-  login authentication), and so is `current_setting('is_superuser')` after `SET SESSION AUTHORIZATION`
-  (*no issue yet*).
+  login authentication). `SET SESSION AUTHORIZATION` changes nothing: `session_user`, `current_user` and
+  `is_superuser` stay as they were (*no issue yet*).
 - **Views**: privileges on the tables under a view are not checked as the view's owner (*no issue yet*).
-  UPDATE and DELETE through a view of a partitioned table reach no rows (*no issue yet*).
+  UPDATE and DELETE through a view of a partitioned table reach no rows (*no issue yet*). RETURNING on a view
+  with INSTEAD OF triggers returns no rows (*no issue yet*).
 - **Functions**: errors raised in functions, procedures, triggers and DO carry no CONTEXT field, and
   `PG_EXCEPTION_CONTEXT` is empty (#117). Set-returning user functions work in FROM, not in the select list
   (*no issue yet*). PL/pgSQL has no cursors, nor is there a type `refcursor` (*no issue yet*). COMMIT and
@@ -301,7 +302,8 @@ Each gap was run against `main` on 2026-12-27. It cites the open issue that trac
 - **`pg_get_functiondef`** of a builtin function is NULL (*no issue yet*).
 - **COPY** (*no issue yet*): PROGRAM is not supported; FREEZE always fails (55000); rows that
   `COPY ... WHERE` rejects do not consume sequence values; ON_ERROR IGNORE skips input-conversion errors but
-  not typmod ones (`varchar(n)` too long).
+  not typmod ones (`varchar(n)` too long). All input is read before the first row is inserted, so when a row
+  cannot be read or converted, the rows before it have used no sequence values.
 - **Range types**: `CREATE TYPE ... AS RANGE` takes no `canonical` function: that needs a shell type
   (`CREATE TYPE name`), which pgmem does not have. A CHECK of a range's domain subtype is applied by the
   constructors, not to a range literal (*no issue yet*).
@@ -331,10 +333,10 @@ Each gap was run against `main` on 2026-12-27. It cites the open issue that trac
 - **SERIALIZABLE** tracks reads and writes per table (PostgreSQL's relation-level predicate locks of
   sequential scans): it catches two-transaction write skew, not longer dependency cycles, and can fail where
   index-level predicate locks would not (*no issue yet*).
-- **Locks**: conflicting row and table locks wait as in PostgreSQL, but INSERT does not lock the partition a
-  row is routed to, and ALTER TABLE on a parent does not lock its children (#414, #428). `lock_timeout` counts
-  all waits for a row together (#478).
-- **Cursors** are materialized at DECLARE: volatile functions run then, not at FETCH (*no issue yet*).
+- **Locks**: when several transactions hold a row from the start (`FOR SHARE`), `lock_timeout` counts the waits
+  for them as one; PostgreSQL waits for one after the other, each with its own limit (#478).
+- **Cursors** are materialized at DECLARE: volatile functions run then, not at FETCH. A `FOR UPDATE` cursor
+  takes no table lock at DECLARE, and its first FETCH locks every row, not the fetched one (*no issue yet*).
 - **EXPLAIN** shows the plan of a statement on one table, with its partitions pruned, where it does not depend
   on costs, and a single `Result` node otherwise: pgmem has no planner (#142).
 
