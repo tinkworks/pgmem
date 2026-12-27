@@ -638,12 +638,17 @@ thread_local! {
 }
 
 /// Runs `f`, which runs a statement that fires no rules itself: the INSERT that stands for
-/// COPY FROM. Those its triggers run do.
+/// COPY FROM. Those its triggers run do, and so do the thread's later ones if `f` panics.
 pub(crate) fn ignoring<T>(f: impl FnOnce() -> T) -> T {
-    IGNORED.with(|i| i.set(true));
-    let out = f();
-    IGNORED.with(|i| i.set(false));
-    out
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IGNORED.set(false);
+        }
+    }
+    IGNORED.set(true);
+    let _reset = Reset;
+    f()
 }
 
 /// Binds an INSERT, UPDATE or DELETE for its errors.
@@ -737,4 +742,16 @@ pub(crate) fn apply(
         RuleEvent::Update => "UPDATE 0",
         _ => "DELETE 0",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The thread's next statement, maybe another session's, fired no rules.
+    #[test]
+    fn regression_a_panic_in_a_copy_does_not_exempt_the_next_statement() {
+        std::panic::catch_unwind(|| ignoring(|| panic!("boom"))).expect_err("a panic");
+        assert!(!IGNORED.get());
+    }
 }

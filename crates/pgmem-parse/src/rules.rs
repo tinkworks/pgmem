@@ -12,6 +12,10 @@ thread_local! {
     static LOWERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(crate) fn clear() {
+    LOWERING.set(false);
+}
+
 /// Whether the statement being lowered is an action of a rule.
 pub(crate) fn lowering() -> bool {
     LOWERING.with(std::cell::Cell::get)
