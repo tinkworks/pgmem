@@ -95,10 +95,7 @@ fn column(q: &str, c: &str) -> Expr {
 
 fn literal(text: Option<&str>, fallback: bool) -> SqlResult<Expr> {
     let Some(text) = text else { return Ok(Expr::Literal(Literal::Bool(fallback))) };
-    let e = sqlparser::parser::Parser::new(&crate::dialect::PgDialect)
-        .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| SqlError::syntax(e.to_string()))?;
+    let e = crate::depth::parser().try_with_sql(text).and_then(|mut p| p.parse_expr()).map_err(|e| SqlError::syntax(e.to_string()))?;
     lower_expr(e)
 }
 
