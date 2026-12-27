@@ -214,3 +214,35 @@ fn foreign_key_actions_check_keys_after_all_of_them() {
     .expect("all three follow");
     assert_eq!(ints(&mut c, "SELECT low.id FROM low JOIN mid USING (id) JOIN top USING (id)"), [2]);
 }
+
+/// Keys are checked once all of the statement is done, not after each partition, `WITH` query or
+/// leaf of a `MERGE`: until then a row can have followed one parent only.
+#[test]
+fn foreign_key_actions_check_keys_after_the_whole_statement() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE node (tenant int, id int, PRIMARY KEY (tenant, id)) PARTITION BY LIST (id);
+         CREATE TABLE node1 PARTITION OF node FOR VALUES IN (1);
+         CREATE TABLE node2 PARTITION OF node FOR VALUES IN (2);
+         CREATE TABLE edge (tenant int, src int, dst int,
+           FOREIGN KEY (tenant, src) REFERENCES node ON UPDATE CASCADE,
+           FOREIGN KEY (tenant, dst) REFERENCES node ON UPDATE CASCADE);
+         INSERT INTO node VALUES (1, 1), (1, 2); INSERT INTO edge VALUES (1, 1, 2);
+         CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE b (id int PRIMARY KEY);
+         CREATE TABLE c (id int REFERENCES a ON UPDATE CASCADE REFERENCES b ON UPDATE CASCADE);
+         INSERT INTO a VALUES (1); INSERT INTO b VALUES (1); INSERT INTO c VALUES (1)",
+    )
+    .expect("setup");
+    c.batch_execute("UPDATE node SET tenant = 2").expect("both partitions change");
+    assert_eq!(ints(&mut c, "SELECT tenant FROM edge"), [2]);
+    c.batch_execute("MERGE INTO node USING (VALUES (3)) v (tenant) ON true WHEN MATCHED THEN UPDATE SET tenant = v.tenant")
+        .expect("both leaves change");
+    assert_eq!(ints(&mut c, "SELECT tenant FROM edge"), [3]);
+    c.batch_execute("WITH u AS (UPDATE a SET id = 2) UPDATE b SET id = 2").expect("both parents change");
+    assert_eq!(ints(&mut c, "SELECT id FROM c"), [2]);
+
+    // A parent that the statement leaves behind still fails it.
+    expect_code(c.batch_execute("UPDATE b SET id = 3"), "23503");
+    expect_code(c.batch_execute("WITH u AS (UPDATE a SET id = 4) UPDATE b SET id = 5"), "23503");
+    assert_eq!(ints(&mut c, "SELECT id FROM c"), [2]);
+}

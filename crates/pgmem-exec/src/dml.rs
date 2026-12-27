@@ -467,7 +467,8 @@ struct Acted {
     depth: usize,
 }
 
-/// A row that a foreign key's action updated, whose own foreign keys are checked after all actions.
+/// A row that a foreign key's action updated.
+#[derive(Debug)]
 struct Updated {
     table: Arc<TableDef>,
     id: RowId,
@@ -476,32 +477,39 @@ struct Updated {
     new: Row,
 }
 
-/// What foreign key actions leave to do.
-#[derive(Default)]
-struct Due {
-    actions: VecDeque<Acted>,
-    checks: Vec<Updated>,
-    /// The row versions in `checks`.
+/// Rows with the versions they replace.
+type Versions<'a> = Vec<(Option<&'a Row>, &'a Row)>;
+
+/// The rows that the foreign key actions of a statement updated, whose own foreign keys are checked
+/// once all of the statement is done: another partition or `WITH` query may still change a parent.
+#[derive(Debug, Default)]
+pub(crate) struct ActedRows {
+    rows: Vec<Updated>,
+    /// The row versions in `rows`.
     stored: HashSet<RowId>,
 }
 
-impl Due {
+impl ActedRows {
     /// Row `id` of `table`, `old`, is now `new`, stored as `stored`.
     fn updated(&mut self, table: &Arc<TableDef>, (id, old): (RowId, &Row), stored: RowId, new: &Row) {
         let old = if self.stored.contains(&id) { None } else { Some(old.clone()) };
         self.stored.insert(stored);
-        self.checks.push(Updated { table: Arc::clone(table), id: stored, old, new: new.clone() });
+        self.rows.push(Updated { table: Arc::clone(table), id: stored, old, new: new.clone() });
     }
 
-    /// Checks the foreign keys of the rows the actions updated: a BEFORE trigger may have changed any
-    /// column. As in `RI_FKey_check`, a version that a later action replaced is not checked.
-    fn check(self, txn: &Txn, ck: Checks) -> SqlResult<()> {
-        for u in &self.checks {
-            if txn.has_current(u.table.oid, u.id) {
-                check_foreign_keys(&u.table, &[(u.old.as_ref(), &u.new)], txn, None, ck)?;
-            }
+    /// Checks the foreign keys of the rows, those of one table together: a BEFORE trigger may have
+    /// changed any column. As in `RI_FKey_check`, a version that a later action replaced is not checked.
+    pub(crate) fn check(&self, txn: &Txn, ck: Checks) -> SqlResult<()> {
+        let mut tables: Vec<(&TableDef, Versions)> = Vec::new();
+        let mut places: BTreeMap<Oid, usize> = BTreeMap::new();
+        for u in self.rows.iter().filter(|u| txn.has_current(u.table.oid, u.id)) {
+            let place = *places.entry(u.table.oid).or_insert_with(|| {
+                tables.push((&u.table, Vec::new()));
+                tables.len() - 1
+            });
+            tables[place].1.push((u.old.as_ref(), &u.new));
         }
-        Ok(())
+        tables.iter().try_for_each(|(table, rows)| check_foreign_keys(table, rows, txn, None, ck))
     }
 }
 
@@ -511,14 +519,15 @@ impl Due {
 /// delete).
 ///
 /// What an action changes has its own actions done after those of all rows changed before it, as
-/// PostgreSQL's queue of trigger events has them.
+/// PostgreSQL's queue of trigger events has them. The foreign keys of the rows that actions update are
+/// checked at the end of the statement ([`ActedRows`]).
 fn referential_actions(txn: &mut Txn, table: &TableDef, removed: &[Row], replaced: &[Row], is_delete: bool, ck: Checks) -> SqlResult<()> {
-    let mut due = Due::default();
+    let mut due = VecDeque::new();
     referential_actions_from(txn, table, table, removed, replaced, is_delete, 0, ck, &mut due)?;
-    while let Some(a) = due.actions.pop_front() {
+    while let Some(a) = due.pop_front() {
         referential_actions_from(txn, &a.table, &a.table, &a.removed, &a.replaced, a.is_delete, a.depth, ck, &mut due)?;
     }
-    due.check(txn, ck)
+    Ok(())
 }
 
 /// A foreign key that references the table whose rows changed.
@@ -592,14 +601,8 @@ impl ActionTriggers<'_> {
     }
 
     /// Makes the action's `updates` (id, old row, new row): the old and new versions of those that the
-    /// BEFORE triggers let through. Their foreign keys are left for [`Due::check`].
-    fn update(
-        &self,
-        txn: &mut Txn,
-        updates: Vec<(RowId, Row, Row)>,
-        rules: Option<&RowRules>,
-        due: &mut Due,
-    ) -> SqlResult<(Vec<Row>, Vec<Row>)> {
+    /// BEFORE triggers let through. Their foreign keys are left for [`ActedRows::check`].
+    fn update(&self, txn: &mut Txn, updates: Vec<(RowId, Row, Row)>, rules: Option<&RowRules>) -> SqlResult<(Vec<Row>, Vec<Row>)> {
         let (mut old_versions, mut new_versions) = (Vec::new(), Vec::new());
         for (id, old, new) in updates {
             let Some(mut new) = self.before_row(txn, id, &old, Some(new))? else { continue };
@@ -607,7 +610,7 @@ impl ActionTriggers<'_> {
                 finish_acted_row(rules, &mut new, txn, self.ck)?;
             }
             let stored = txn.update(self.child.oid, id, new.clone());
-            due.updated(self.child, (id, &old), stored, &new);
+            after_triggers::acted_rows(self.ck.state, |rows| rows.updated(self.child, (id, &old), stored, &new));
             old_versions.push(old);
             new_versions.push(new);
         }
@@ -716,7 +719,7 @@ fn referential_actions_from(
     is_delete: bool,
     depth: usize,
     ck: Checks,
-    due: &mut Due,
+    due: &mut VecDeque<Acted>,
 ) -> SqlResult<()> {
     if removed.is_empty() || ck.skips_foreign_keys() {
         return Ok(());
@@ -848,7 +851,7 @@ fn referential_actions_from(
                 }
                 fired.after(txn, &removed_children, &[])?;
                 let (table, removed, replaced) = (Arc::clone(&child), removed_children, Vec::new());
-                due.actions.push_back(Acted { table, removed, replaced, is_delete: true, depth: depth + 1 });
+                due.push_back(Acted { table, removed, replaced, is_delete: true, depth: depth + 1 });
             }
             FkAction::Cascade => {
                 // ON UPDATE CASCADE: copy the parent's new key into the children.
@@ -861,10 +864,10 @@ fn referential_actions_from(
                     }
                     updates.push((id, row, new_row));
                 }
-                let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref(), due)?;
+                let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref())?;
                 fired.after(txn, &old_versions, &new_versions)?;
                 let (table, removed, replaced) = (Arc::clone(&child), old_versions, new_versions);
-                due.actions.push_back(Acted { table, removed, replaced, is_delete: false, depth: depth + 1 });
+                due.push_back(Acted { table, removed, replaced, is_delete: false, depth: depth + 1 });
             }
             FkAction::SetNull | FkAction::SetDefault => {
                 let defaults: Vec<Option<Value>> = match &rules {
@@ -890,7 +893,7 @@ fn referential_actions_from(
                     }
                     updates.push((id, row, new_row));
                 }
-                let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref(), due)?;
+                let (old_versions, new_versions) = fired.update(txn, updates, rules.as_ref())?;
                 if action == FkAction::SetDefault {
                     // A default with no parent row is the child's error, except when the row
                     // already had it: then the parent's update or delete fails.
@@ -918,7 +921,7 @@ fn referential_actions_from(
                 }
                 fired.after(txn, &old_versions, &new_versions)?;
                 let (table, removed, replaced) = (Arc::clone(&child), old_versions, new_versions);
-                due.actions.push_back(Acted { table, removed, replaced, is_delete: false, depth: depth + 1 });
+                due.push_back(Acted { table, removed, replaced, is_delete: false, depth: depth + 1 });
             }
         }
     }

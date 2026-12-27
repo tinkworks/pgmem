@@ -2,6 +2,7 @@
 //! all of the statement is done, WITH queries and foreign key actions included, and the rows it
 //! changes are collected for the transition tables of the triggers that name some.
 
+use crate::dml::{ActedRows, Checks};
 use crate::eval::StatementState;
 use crate::functions::Exec;
 use crate::plan::Row;
@@ -85,6 +86,7 @@ pub(crate) struct Origin {
 pub struct AfterQueue {
     events: Vec<Queued>,
     collected: Collected,
+    acted: ActedRows,
     /// The tables whose BEFORE STATEMENT triggers fired: they do once, whatever parts of the
     /// statement change the table.
     before_done: Vec<(Oid, Event)>,
@@ -93,7 +95,8 @@ pub struct AfterQueue {
     root: Option<Arc<TableDef>>,
 }
 
-/// Runs `f`, a whole statement or a part of one, then fires the AFTER triggers of the whole.
+/// Runs `f`, a whole statement or a part of one, then checks the rows that foreign key actions
+/// updated and fires the AFTER triggers of the whole.
 pub(crate) fn statement<R>(
     txn: &mut Txn,
     env: &SessionEnv,
@@ -107,6 +110,7 @@ pub(crate) fn statement<R>(
     let result = f(txn);
     let queue = state.after.take().unwrap_or_default();
     let result = result?;
+    queue.acted.check(txn, Checks { env, state })?;
     queue.fire(txn, env, state)?;
     Ok(result)
 }
@@ -127,6 +131,11 @@ impl AfterQueue {
         }
         Ok(())
     }
+}
+
+/// Runs `f` on the rows that the statement's foreign key actions updated.
+pub(crate) fn acted_rows(state: &StatementState, f: impl FnOnce(&mut ActedRows)) {
+    f(&mut state.after.borrow_mut().get_or_insert_default().acted);
 }
 
 /// Whether the BEFORE STATEMENT triggers of `table` are yet to fire in this statement; they count
