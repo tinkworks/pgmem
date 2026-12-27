@@ -422,3 +422,133 @@ fn using_a_query_with_the_key_s_length_keeps_the_primary_key() {
         c.batch_execute("DROP TABLE copy").expect("drop");
     }
 }
+
+#[test]
+fn a_using_column_whose_length_or_type_differs_leaves_the_others_alone() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (extra int, id int PRIMARY KEY, code varchar(3), name text);
+         CREATE TABLE b (id int PRIMARY KEY, code varchar(10), more int);
+         CREATE TABLE d (id int, code text);
+         INSERT INTO a VALUES (7, 1, 'abc', 'x'), (8, 2, 'q', 'y');
+         INSERT INTO b VALUES (1, 'abc', 5), (2, 'abcdefgh', 6);
+         INSERT INTO d VALUES (1, 'abc');",
+    )
+    .expect("setup");
+    for query in [
+        "SELECT id, a.name FROM a JOIN b USING (id, code) GROUP BY id",
+        "SELECT id, a.name FROM a JOIN b USING (code, id) GROUP BY id",
+        "SELECT id, a.name FROM a NATURAL JOIN b GROUP BY id",
+        "SELECT id, a.name FROM b RIGHT JOIN a USING (id, code) WHERE id = 1 GROUP BY id",
+        "SELECT id, a.name FROM a LEFT JOIN b USING (id, code) WHERE id = 1 GROUP BY id",
+        "SELECT id, a.name FROM a JOIN d USING (id, code) GROUP BY id",
+        "SELECT id, max(a.name) FROM a JOIN b USING (id, code) GROUP BY a.id",
+        "SELECT a.id, max(a.name) FROM a JOIN b USING (id, code) GROUP BY id",
+        "SELECT DISTINCT id, a.name FROM a JOIN b USING (id, code) ORDER BY a.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        let rows: Vec<(i32, &str)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        assert_eq!(rows, [(1, "x")], "{query}");
+    }
+    // The column whose length differs is neither side's own.
+    expect_code(c.query("SELECT code, a.id FROM a JOIN b USING (id, code) GROUP BY code, a.code", &[]), "42803");
+    expect_code(c.query("SELECT a.code FROM a JOIN b USING (id, code) GROUP BY code", &[]), "42803");
+    // `*` has the USING columns first, in the order written.
+    for (using, columns) in [("id, code", ["id", "code", "extra", "name", "more"]), ("code, id", ["code", "id", "extra", "name", "more"])] {
+        let query = format!("SELECT * FROM a JOIN b USING ({using})");
+        let row = c.query_one(&query, &[]).expect(&query);
+        assert_eq!(row.columns().iter().map(postgres::Column::name).collect::<Vec<_>>(), columns, "{query}");
+        assert_eq!((row.get("id"), row.get("code"), row.get("extra"), row.get("more")), (1, "abc", 7, 5), "{query}");
+        for column in row.columns() {
+            assert_eq!(column.table_oid().is_none(), column.name() == "code", "{query}: {}", column.name());
+        }
+    }
+    // Unlike a FULL JOIN's.
+    expect_code(c.query("SELECT id, a.name FROM a FULL JOIN b USING (id, code) GROUP BY id", &[]), "42803");
+}
+
+#[test]
+fn a_cast_made_with_create_cast_applies_the_length_or_precision() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('abcdefgh');
+         CREATE TYPE tone AS ENUM ('abcdefgh');
+         CREATE TYPE pair AS (n numeric);
+         CREATE FUNCTION tone_name(tone) RETURNS varchar LANGUAGE sql AS 'SELECT $1::text::varchar';
+         CREATE FUNCTION pair_numeric(pair) RETURNS numeric LANGUAGE sql AS 'SELECT $1.n';
+         CREATE CAST (mood AS varchar) WITH INOUT AS ASSIGNMENT;
+         CREATE CAST (tone AS varchar) WITH FUNCTION tone_name(tone) AS ASSIGNMENT;
+         CREATE CAST (pair AS numeric) WITH FUNCTION pair_numeric(pair) AS ASSIGNMENT;
+         CREATE DOMAIN short AS varchar(3);
+         CREATE TABLE x (m mood, t tone, p pair);
+         INSERT INTO x VALUES ('abcdefgh', 'abcdefgh', ROW(1.2345));
+         CREATE TABLE narrow (s varchar(3));",
+    )
+    .expect("setup");
+    for (cast, ty, value) in [
+        ("m::varchar(3)", "character varying(3)", "abc"),
+        ("t::varchar(3)", "character varying(3)", "abc"),
+        ("p::numeric(6,1)", "numeric(6,1)", "1.2"),
+        ("m::short", "short", "abc"),
+        ("m::varchar", "character varying", "abcdefgh"),
+        ("t::varchar", "character varying", "abcdefgh"),
+        ("p::numeric", "numeric", "1.2345"),
+    ] {
+        c.batch_execute(&format!("CREATE TABLE copy AS SELECT {cast} AS s FROM x; UPDATE copy SET s = s")).expect(cast);
+        assert_eq!(first_column_type(&mut c, "copy"), ty, "{cast}");
+        let stored: String = c.query_one("SELECT s::text FROM copy", &[]).expect(cast).get(0);
+        assert_eq!(stored, value, "{cast}");
+        c.batch_execute("DROP TABLE copy").expect("drop");
+    }
+    // An assignment doesn't cut the value.
+    expect_code(c.batch_execute("INSERT INTO narrow SELECT m FROM x"), "22001");
+    expect_code(c.batch_execute("INSERT INTO narrow SELECT t FROM x"), "22001");
+}
+
+#[test]
+fn a_merged_using_column_is_grouped_with_the_columns_it_is_made_of() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (id int PRIMARY KEY, k varchar(3), n int);
+         CREATE TABLE b (id int, k varchar(10), n bigint);
+         CREATE TABLE plain (id int PRIMARY KEY, k varchar);
+         CREATE TABLE one (o int);
+         INSERT INTO a VALUES (1, 'abc', 5);
+         INSERT INTO b VALUES (1, 'abc', 5);
+         INSERT INTO plain VALUES (1, 'abc');
+         INSERT INTO one VALUES (1);",
+    )
+    .expect("setup");
+    for query in [
+        // The primary key determines the column.
+        "SELECT k FROM a JOIN b USING (id, k) GROUP BY id",
+        "SELECT k FROM a JOIN b USING (id, k) GROUP BY id HAVING k > 'a' ORDER BY k",
+        "SELECT (SELECT k) FROM a JOIN b USING (id, k) GROUP BY id",
+        "SELECT k FROM a LEFT JOIN b USING (k) GROUP BY a.k",
+        "SELECT k FROM a RIGHT JOIN b USING (k) GROUP BY b.k",
+        "SELECT k FROM a FULL JOIN b USING (k) GROUP BY a.k, b.k",
+        // Right of another join, the columns are further along the row.
+        "SELECT k FROM one CROSS JOIN (a JOIN b USING (k)) GROUP BY a.k",
+        "SELECT k FROM one, a JOIN b USING (k) GROUP BY a.k",
+        "SELECT (SELECT max(k) || '' FROM one) FROM one x, a JOIN b USING (k) GROUP BY a.k",
+        // The side without a length is the column.
+        "SELECT plain.k FROM b JOIN plain USING (k) GROUP BY k",
+        "SELECT DISTINCT k FROM b JOIN plain USING (k) ORDER BY plain.k",
+        "SELECT k FROM b JOIN plain USING (k) GROUP BY plain.id",
+    ] {
+        let rows = c.query(query, &[]).expect(query);
+        assert_eq!(rows.iter().map(|r| r.get(0)).collect::<Vec<&str>>(), ["abc"], "{query}");
+    }
+    let n: i64 = c.query_one("SELECT n FROM a JOIN b USING (n) GROUP BY b.n", &[]).expect("bigint side").get(0);
+    assert_eq!(n, 5);
+    for (query, column) in [
+        ("SELECT k FROM a FULL JOIN b USING (k) GROUP BY a.k", "b.k"),
+        ("SELECT a.k FROM a JOIN b USING (k) GROUP BY k", "a.k"),
+        ("SELECT k FROM one CROSS JOIN (a JOIN b USING (k)) GROUP BY b.k", "a.k"),
+        ("SELECT n FROM a JOIN b USING (n) GROUP BY a.n", "b.n"),
+    ] {
+        let error = c.query(query, &[]).expect_err(query);
+        let message = error.as_db_error().expect(query).message().to_owned();
+        assert_eq!(message, format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"));
+    }
+}

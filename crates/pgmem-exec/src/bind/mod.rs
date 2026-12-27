@@ -107,6 +107,9 @@ pub struct ScopeCol {
     /// The column holds the value of its whole FROM item, a function: its only column, or for
     /// a composite result an extra `dropped` one next to the fields.
     pub whole_item: bool,
+    /// For a merged USING column that is neither side's own: its expression over the scope's other
+    /// columns. A grouped query may read it when it may read those.
+    pub merged: Option<Box<Expr>>,
 }
 
 impl ScopeCol {
@@ -132,6 +135,7 @@ impl ScopeCol {
             generated: None,
             nullable: false,
             whole_item: false,
+            merged: None,
         }
     }
 

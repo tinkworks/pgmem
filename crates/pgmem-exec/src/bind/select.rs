@@ -804,7 +804,7 @@ impl Binder<'_> {
                 Some((lrel, lscope)) => {
                     check_duplicate_aliases(&lscope, &scope)?;
                     let (lw, rw) = (lscope.width(), scope.width());
-                    let joined = join_scopes(lscope, scope, &[], JoinKind::Inner);
+                    let joined = join_scopes(lscope, scope, &[], JoinKind::Inner)?;
                     (
                         Rel::Join {
                             kind: JoinKind::Inner,
@@ -945,7 +945,7 @@ impl Binder<'_> {
             let common = super::expr::common_of(&[lt.clone(), rt.clone()], "JOIN/USING")?;
             pairs.push((li, ri, lt, rt, common));
         }
-        let mut scope = join_scopes(lscope.clone(), rscope.clone(), &using, kind);
+        let mut scope = join_scopes(lscope.clone(), rscope.clone(), &using, kind)?;
         let on = match constraint {
             ir::JoinConstraint::On(e) => {
                 let level = Level::sharing(scope.clone(), ctx.current());
@@ -969,50 +969,64 @@ impl Binder<'_> {
             }
         };
         let mut rel = Rel::Join { kind, left: Box::new(lrel), right: Box::new(rrel), on, lateral, left_width: lw, right_width: rw };
-        // The merged USING column is its own expression when it is not just one side's column:
-        // COALESCE(l, r) for FULL JOIN, a cast when the types or their modifiers differ, or a USING alias
-        // names it. It has a modifier only if both sides have the same (`buildMergedJoinVar`). One the
-        // binder doesn't know is not taken to differ: the column would lose its table and its primary key.
-        let same_typmod = |li: usize, ri: usize| match (scope.cols[li].known_typmod(), scope.cols[lw + ri].known_typmod()) {
-            (Some(l), Some(r)) => l == r,
-            _ => true,
-        };
-        let merge = !pairs.is_empty()
-            && (kind == JoinKind::Full
-                || using_alias.is_some()
-                || pairs.iter().any(|(li, ri, lt, rt, c)| lt != c || rt != c || !same_typmod(*li, *ri)));
-        if merge {
-            let mut exprs: Vec<Expr> = (0..lw + rw).map(Expr::Col).collect();
-            let mut star = Vec::new();
-            for (n, (li, ri, lt, rt, common)) in pairs.iter().enumerate() {
-                let le = self.column_expr(&scope, *li, 0)?;
-                let re = self.column_expr(&scope, lw + ri, 0)?;
-                let lcol = super::coerce(self, le, lt, common, CoercionContext::Implicit)?;
-                let rcol = super::coerce(self, re, rt, common, CoercionContext::Implicit)?;
-                exprs.push(match kind {
-                    JoinKind::Full => Expr::Coalesce(vec![lcol, rcol]),
-                    JoinKind::Right => rcol,
-                    _ => lcol,
-                });
-                scope.cols[*li].hidden_unqualified = true;
-                scope.cols[lw + ri].hidden_unqualified = true;
-                let mut col = ScopeCol::new(using_alias.map(str::to_owned), using[n].clone(), common.clone());
-                let src = if kind == JoinKind::Right { &scope.cols[lw + ri] } else { &scope.cols[*li] };
-                if lt == rt {
-                    let common = common_typmod([scope.cols[*li].known_typmod(), scope.cols[lw + ri].known_typmod()]);
-                    // The rows of a FULL JOIN come from both sides, those of the others fit the one's.
-                    col.set_typmod(if kind == JoinKind::Full { common } else { common.or(src.known_typmod()) });
-                }
-                col.collation = src.collation;
-                scope.cols.push(col);
-                star.push(exprs.len() - 1);
-            }
-            let merged: Vec<usize> = pairs.iter().flat_map(|(li, ri, ..)| [*li, lw + ri]).collect();
-            star.extend(scope.star.iter().copied().filter(|i| !merged.contains(i)));
-            scope.star = star;
+        if let Some(exprs) = self.merge_using(&mut scope, lw, kind, &using, &pairs, using_alias)? {
             rel = Rel::Project { input: Box::new(rel), exprs };
         }
         Ok((rel, scope))
+    }
+
+    /// The merged column of each USING column (`buildMergedJoinVar`): one side's own when that side already
+    /// has the common type and modifier, else an expression, COALESCE(l, r) for FULL JOIN or a cast. One that
+    /// a USING alias names is a column of its own too. `pairs` has the columns' (left index, right index,
+    /// left type, right type, common type). Returns the join's output if it has columns the sides don't.
+    fn merge_using(
+        &self,
+        scope: &mut Scope,
+        lw: usize,
+        kind: JoinKind,
+        using: &[String],
+        pairs: &[(usize, usize, Type, Type, Type)],
+        using_alias: Option<&str>,
+    ) -> SqlResult<Option<Vec<Expr>>> {
+        let mut exprs: Vec<Expr> = (0..scope.width()).map(Expr::Col).collect();
+        let width = exprs.len();
+        for (n, (li, ri, lt, rt, common)) in pairs.iter().enumerate() {
+            let (li, ri) = (*li, lw + ri);
+            let typmods = [scope.cols[li].known_typmod(), scope.cols[ri].known_typmod()];
+            // A modifier the binder doesn't know is not taken to differ: the column would lose its table and
+            // its primary key.
+            let same = lt == rt && !matches!(typmods, [Some(l), Some(r)] if l != r);
+            let as_is = |ty: &Type, typmod: Option<i32>| ty == common && (same || typmod.is_none_or(|m| m < 0));
+            let right = match kind {
+                JoinKind::Right => true,
+                JoinKind::Inner => !as_is(lt, typmods[0]) && as_is(rt, typmods[1]),
+                _ => false,
+            };
+            let (keep, ty, typmod) = if right { (ri, rt, typmods[1]) } else { (li, lt, typmods[0]) };
+            if kind != JoinKind::Full && using_alias.is_none() && as_is(ty, typmod) {
+                scope.cols[li].hidden_unqualified = right;
+                scope.cols[ri].hidden_unqualified = !right;
+                scope.star[n] = keep;
+                continue;
+            }
+            let side = |i: usize, ty: &Type| super::coerce(self, self.column_expr(scope, i, 0)?, ty, common, CoercionContext::Implicit);
+            let merged = if kind == JoinKind::Full { Expr::Coalesce(vec![side(li, lt)?, side(ri, rt)?]) } else { side(keep, ty)? };
+            let mut col = ScopeCol::new(using_alias.map(str::to_owned), using[n].clone(), common.clone());
+            if lt == rt {
+                let common = common_typmod(typmods);
+                // The rows of a FULL JOIN come from both sides, those of the others fit the one's.
+                col.set_typmod(if kind == JoinKind::Full { common } else { common.or(typmod) });
+            }
+            col.collation = scope.cols[keep].collation;
+            col.merged = Some(Box::new(merged.clone()));
+            scope.cols[li].hidden_unqualified = true;
+            scope.cols[ri].hidden_unqualified = true;
+            scope.cols.push(col);
+            exprs.push(merged);
+            // `join_scopes` puts the USING columns first, in their order.
+            scope.star[n] = exprs.len() - 1;
+        }
+        Ok((exprs.len() > width).then_some(exprs))
     }
 
     fn bind_function_scan(
@@ -1683,10 +1697,15 @@ fn check_duplicate_aliases(l: &Scope, r: &Scope) -> SqlResult<()> {
 
 /// Combines two scopes for a join. USING columns appear once in `*` (first), and unqualified
 /// references resolve to the left copy (the right copy for RIGHT JOIN).
-fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> Scope {
+fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> SqlResult<Scope> {
     let lw = l.width();
     let mut cols = l.cols.clone();
     cols.extend(r.cols.iter().cloned());
+    for c in &mut cols[lw..] {
+        if let Some(e) = c.merged.take() {
+            c.merged = Some(Box::new(map_columns(*e, &mut |i| Ok(Expr::Col(lw + i)))?));
+        }
+    }
     for (i, c) in cols.iter_mut().enumerate() {
         c.nullable |=
             if i < lw { matches!(kind, JoinKind::Right | JoinKind::Full) } else { matches!(kind, JoinKind::Left | JoinKind::Full) };
@@ -1707,7 +1726,15 @@ fn join_scopes(l: Scope, r: Scope, using: &[String], kind: JoinKind) -> Scope {
     }
     star.extend(l.star.iter().copied().filter(|i| !merged_l.contains(i)));
     star.extend(r.star.iter().map(|i| i + lw).filter(|i| !merged_r.contains(i)));
-    Scope { cols, star }
+    Ok(Scope { cols, star })
+}
+
+/// `e` with each column it reads replaced by what `f` makes of it. For an expression without subqueries.
+fn map_columns(e: Expr, f: &mut dyn FnMut(usize) -> SqlResult<Expr>) -> SqlResult<Expr> {
+    match e {
+        Expr::Col(i) => f(i),
+        other => map_children(other, &mut |c| map_columns(c, f)),
+    }
 }
 
 pub(super) fn apply_column_aliases(cols: &mut [ScopeCol], aliases: &[String], table: &str) -> SqlResult<()> {
@@ -1975,9 +2002,10 @@ impl Grouping<'_> {
             // An enclosing query's aggregate: a constant here.
             agg @ Expr::AggCall(_) if matches!(&agg, Expr::AggCall(a) if a.levels_up > 0) => Ok(agg),
             Expr::AggCall(a) => Ok(Expr::Col(AGG_MARK + self.agg_index(*a))),
-            Expr::Col(i) => match self.key_column(i) {
-                Some(p) => Ok(Expr::Col(p)),
-                None => Err(SqlError::new(
+            Expr::Col(i) => match (self.key_column(i), &self.scope.cols[i].merged) {
+                (Some(p), _) => Ok(Expr::Col(p)),
+                (None, Some(merged)) => self.rewrite((**merged).clone()),
+                (None, None) => Err(SqlError::new(
                     code::GROUPING_ERROR,
                     format!("column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function", self.col_name(i)),
                 )
@@ -2131,9 +2159,13 @@ impl Grouping<'_> {
     /// the grouped row (Postgres' check_ungrouped_columns for sublinks).
     fn sublink(&mut self, e: &Expr, k: usize) -> SqlResult<Option<Expr>> {
         Ok(match e {
-            Expr::Outer { depth, idx } if *depth == k => match self.key_column(*idx) {
-                Some(p) => Some(Expr::Outer { depth: k, idx: p }),
-                None => {
+            Expr::Outer { depth, idx } if *depth == k => match (self.key_column(*idx), &self.scope.cols[*idx].merged) {
+                (Some(p), _) => Some(Expr::Outer { depth: k, idx: p }),
+                (None, Some(merged)) => Some(map_columns((**merged).clone(), &mut |idx| {
+                    let column = Expr::Outer { depth: k, idx };
+                    Ok(self.sublink(&column, k)?.unwrap_or(column))
+                })?),
+                (None, None) => {
                     return Err(SqlError::new(
                         code::GROUPING_ERROR,
                         format!("subquery uses ungrouped column \"{}\" from outer query", self.col_name(*idx)),

@@ -96,6 +96,11 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     // A CREATE CAST conversion takes precedence over the builtin rules.
     if let Some(cast) = crate::usercast::find(b.catalog, from, to, context) {
         e = apply_user_cast(e, &cast, to, typmod, context);
+        // A function with a second argument gets the length or precision; after any other conversion it
+        // is applied to the result (`coerce_type_typmod`).
+        if typmod >= 0 && (cast.function.is_none() || cast.function_args < 2) {
+            e = Expr::Cast { expr: Box::new(e), to: to.clone(), typmod, explicit, total: false };
+        }
         return Ok(e);
     }
     if let Type::Composite(oid) = to
