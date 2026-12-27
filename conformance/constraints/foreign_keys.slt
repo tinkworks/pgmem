@@ -190,3 +190,13 @@ SELECT (SELECT count(*) FROM l1), (SELECT count(*) FROM l2)
 ----
 count:int8 | count:int8
 1 | 1
+
+# a column that does not exist
+statement ok
+CREATE TABLE fkp (id int PRIMARY KEY)
+
+statement error 42703 column "nope" referenced in foreign key constraint does not exist
+CREATE TABLE fkc (id int REFERENCES fkp (nope))
+
+statement error 42703 column "nope" referenced in foreign key constraint does not exist
+CREATE TABLE fkc (id int, FOREIGN KEY (nope) REFERENCES fkp (id))

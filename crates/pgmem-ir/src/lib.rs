@@ -1006,10 +1006,13 @@ pub enum Expr {
     Array(Vec<Expr>),
     /// `ARRAY(SELECT ...)`.
     ArraySubquery(Box<Query>),
-    /// `expr[index]` (1-based) or `expr[lower:upper]`.
+    /// `expr[index]` (1-based) or `expr[lower:upper]`. `x[1][2]` nests, as one subscripting of `x`.
     Subscript {
         expr: Box<Expr>,
         index: Subscript,
+        /// `expr` is subscripted itself, in parentheses: `(x[1:2])[1]` reads the slice's first
+        /// element, `x[1:2][1]` slices two dimensions.
+        nested: bool,
     },
     /// `ROW(a, b)` / `(a, b)`.
     Row(Vec<Expr>),
@@ -2469,7 +2472,7 @@ impl Expr {
                 }
             }
             Expr::Array(items) | Expr::Row(items) => each(items, f),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk(f);
                 match index {
                     Subscript::Index(i) => i.walk(f),
@@ -2554,7 +2557,7 @@ impl Expr {
                 }
             }
             Expr::Array(items) | Expr::Row(items) => each(items, f),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk_mut(f);
                 match index {
                     Subscript::Index(i) => i.walk_mut(f),
@@ -2680,7 +2683,7 @@ impl Expr {
             }
             Expr::Function(call) => call.walk_leaves_mut(f),
             Expr::Array(items) | Expr::Row(items) => items.iter_mut().for_each(|e| e.walk_leaves_mut(f)),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 expr.walk_leaves_mut(f);
                 match index {
                     Subscript::Index(i) => i.walk_leaves_mut(f),

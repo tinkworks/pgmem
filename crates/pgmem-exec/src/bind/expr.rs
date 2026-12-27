@@ -2179,9 +2179,12 @@ impl Binder<'_> {
     fn bind_subscripts(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         let mut chain = Vec::new();
         let mut cur = e;
-        while let ir::Expr::Subscript { expr, index } = cur {
+        while let ir::Expr::Subscript { expr, index, nested } = cur {
             chain.push(index);
             cur = expr;
+            if *nested {
+                break;
+            }
         }
         chain.reverse();
         let (mut base, t) = self.bind_expr(cur, ctx)?;

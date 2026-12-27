@@ -257,7 +257,7 @@ impl Dropped<'_> {
 
 /// `has_partition_attrs`: whether column `slot` is a key column of a partitioned table, or read
 /// by a key expression.
-fn in_partition_key(cat: &Catalog, table: &TableDef, slot: usize) -> bool {
+pub(crate) fn in_partition_key(cat: &Catalog, table: &TableDef, slot: usize) -> bool {
     cat.partition_key(table.oid).is_some_and(|key| {
         key.parts.iter().any(|part| match part {
             PartitionKeyPart::Column(c) => *c == slot,
