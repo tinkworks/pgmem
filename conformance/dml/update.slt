@@ -78,6 +78,50 @@ UPDATE emp SET (salary, bonus) = (1, 2, 3) WHERE id = 1
 statement error 21000 more than one row returned by a subquery used as an expression
 UPDATE emp SET (salary, bonus) = (SELECT budget, budget FROM dept) WHERE id = 1
 
+# A list of one column takes the value in the row
+query rowsort
+UPDATE emp SET (name) = ROW('ann3') WHERE id = 1 RETURNING name
+----
+name:text
+ann3
+
+query rowsort
+UPDATE emp SET (bonus) = ROW(DEFAULT) WHERE id = 1 RETURNING bonus
+----
+bonus:numeric
+0.00
+
+query rowsort
+UPDATE emp SET (bonus) = (SELECT 3) WHERE id = 1 RETURNING bonus
+----
+bonus:numeric
+3.00
+
+statement error 42601 number of columns does not match number of values
+UPDATE emp SET (name) = ROW('a', 'b') WHERE id = 1
+
+statement error 0A000 source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression
+UPDATE emp SET (name) = ('ann') WHERE id = 1
+
+statement error 0A000 source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression
+UPDATE emp SET (salary, bonus) = NULL WHERE id = 1
+
+query rowsort
+UPDATE emp SET (name) = ROW('ann2'), bonus = DEFAULT WHERE id = 1 RETURNING name, bonus
+----
+name:text | bonus:numeric
+ann2 | 0.00
+
+# The row itself goes into a column without the list
+query rowsort
+UPDATE emp SET name = ROW('x') WHERE id = 4 RETURNING name
+----
+name:text
+(x)
+
+statement ok
+UPDATE emp SET (name) = ROW('DEE') WHERE id = 4
+
 # Correlated subqueries
 query rowsort
 UPDATE emp e SET bonus = (SELECT count(*) FROM emp o WHERE o.dept_id = e.dept_id) WHERE e.dept_id IS NOT NULL RETURNING e.id, e.bonus
