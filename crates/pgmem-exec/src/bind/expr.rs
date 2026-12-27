@@ -1514,7 +1514,10 @@ impl Binder<'_> {
         }
         let bound = without_void_params(bound);
         let types: Vec<Type> = bound.iter().map(|(_, t)| t.clone()).collect();
-        if crate::functions::precedes_text_search(name, &self.catalog.find_functions(&f.name), &types, f.variadic)
+        let named = self.catalog.find_functions(&f.name);
+        // An extension's function that `CREATE OR REPLACE` redefined is no longer the built-in one.
+        let redefined = named.iter().any(|f| crate::extensions::is_extension_proc(f.oid));
+        if (redefined || crate::functions::precedes_text_search(name, &named, &types, f.variadic))
             && let Some(b) = self.bind_user_call(f, bound.clone(), ctx)?
         {
             return Ok(b);

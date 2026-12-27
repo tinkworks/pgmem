@@ -137,16 +137,19 @@ pub(crate) fn already_exists(old: &FunctionDef) -> SqlError {
     SqlError::new(code::DUPLICATE_FUNCTION, format!("{} \"{}\" already exists with same argument types", kind_word(old), old.name))
 }
 
-/// The error for `CREATE OR REPLACE` with another kind of routine than `old`.
-pub(crate) fn wrong_kind(old: &FunctionDef) -> SqlError {
-    let kind = if old.aggregate.is_some() {
-        "an aggregate function"
-    } else if old.procedure {
-        "a procedure"
-    } else {
-        "a function"
+/// 42723 for a function renamed or moved to the name and arguments of another.
+pub(crate) fn exists_in_schema(name: &str, inputs: &[Type], schema: &str) -> SqlError {
+    SqlError::new(code::DUPLICATE_FUNCTION, format!("function {} already exists in schema \"{schema}\"", signature(name, inputs)))
+}
+
+/// The error for `CREATE OR REPLACE` with another kind of routine than `name`, of kind `prokind`.
+pub(crate) fn wrong_kind(name: &str, prokind: char) -> SqlError {
+    let kind = match prokind {
+        'a' => "an aggregate function",
+        'p' => "a procedure",
+        _ => "a function",
     };
-    SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is {kind}.", old.name))
+    SqlError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{name}\" is {kind}."))
 }
 
 /// 42809 for a statement about functions that names an aggregate.
@@ -272,6 +275,10 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     def.sql_body = cf.standard_body.as_ref().map(|b| standard_body(b, &def, &catalog)).transpose()?.map(Arc::new);
     let inputs = def.input_types();
     let existing = catalog.functions().find(|f| f.schema == schema && f.name == name && f.input_types() == inputs).cloned();
+    // One an installed extension provides: a replacement takes its OID and stays the extension's.
+    let provided = crate::extensions::provided_function(&catalog, &schema, &name, &inputs);
+    let old_kind = existing.as_ref().map(|f| f.kind()).or(provided.map(|p| p.kind));
+    let existing = existing.or_else(|| provided.map(|p| Arc::new(p.definition(&schema))));
     let new = existing.is_none();
     match existing {
         Some(old) if !cf.or_replace => {
@@ -279,8 +286,8 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
         }
         Some(old) => {
             crate::ownership::check_replace_function(&catalog, env, &old)?;
-            if old.kind() != def.kind() {
-                return Err(wrong_kind(&old));
+            if let Some(kind) = old_kind.filter(|k| *k != def.kind()) {
+                return Err(wrong_kind(&old.name, kind));
             }
             check_replacement(&old, &def)?;
             def.oid = old.oid;
@@ -299,6 +306,9 @@ pub(crate) fn create_function(cf: &ir::CreateFunction, txn: &mut Txn, env: &Sess
     }
     let oid = def.oid;
     txn.catalog_mut().put_function(def);
+    if let Some(ext) = provided.and_then(|p| catalog.extension(p.extension)) {
+        txn.catalog_mut().add_extension_member(ext.oid, pgmem_catalog::ExtMemberClass::Function, oid);
+    }
     // A new function is owned by the role that creates it and gets its default privileges.
     if new {
         crate::roles::own_new(txn, env, oid);
@@ -527,14 +537,12 @@ pub(crate) fn alter_function(
                 if matches!(a, A::SetSchema(_)) && catalog.schema(&schema).is_none() {
                     return Err(pgmem_catalog::undefined_schema(&schema));
                 }
-                let clash = catalog
-                    .functions()
-                    .any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == def.input_types());
+                let inputs = def.input_types();
+                let clash =
+                    catalog.functions().any(|g| g.oid != def.oid && g.schema == schema && g.name == base && g.input_types() == inputs)
+                        || crate::extensions::provided_function(&catalog, &schema, &base, &inputs).is_some();
                 if clash {
-                    return Err(SqlError::new(
-                        code::DUPLICATE_FUNCTION,
-                        format!("function {} already exists in schema \"{schema}\"", signature(&base, &def.input_types())),
-                    ));
+                    return Err(exists_in_schema(&base, &inputs, &schema));
                 }
                 def.schema = schema;
                 def.name = base;

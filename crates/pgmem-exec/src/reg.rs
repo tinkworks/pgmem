@@ -359,32 +359,22 @@ fn role_name(catalog: &Catalog, oid: u32, user: &str) -> Option<String> {
 /// The functions (user ones and builtins) a possibly qualified name finds: (oid, argument
 /// type OIDs).
 fn functions_named(parts: &[String], catalog: &Catalog) -> Vec<(u32, Vec<u32>)> {
+    // Along the search path one function hides another with the same arguments.
+    if let [name] = parts {
+        return path_candidates(catalog, name);
+    }
     let mut out: Vec<(u32, Vec<u32>)> = catalog
         .find_functions(&pgmem_ir::ObjectName(parts.to_vec()))
         .iter()
         .map(|f| (f.oid, f.input_types().iter().map(Type::oid).collect()))
         .collect();
-    let ext_schema_and_name = match parts {
-        [n] => Some((None, n)),
-        [s, n] => Some((Some(s), n)),
-        _ => None,
-    };
-    if let Some((schema, n)) = ext_schema_and_name {
-        out.extend(
-            crate::extensions::installed_procs(catalog, n)
-                .filter(|(_, s)| match schema {
-                    Some(q) => q == s,
-                    None => crate::extensions::schema_visible(catalog, s),
-                })
-                .map(|(p, _)| (p.oid, p.args.clone())),
-        );
+    if let [schema, n] = parts {
+        let of_schema = crate::extensions::installed_procs(catalog, n).filter(|(_, s)| s == schema);
+        out.extend(of_schema.map(|(p, _)| (p.oid, p.args.clone())));
     }
-    let builtin = match parts {
-        [n] => Some(n),
-        [schema, n] if schema == "pg_catalog" => Some(n),
-        _ => None,
-    };
-    if let Some(n) = builtin {
+    if let [schema, n] = parts
+        && schema == PG_CATALOG
+    {
         out.extend(crate::catalog_views::builtin_procs().iter().filter(|p| p.name == n).map(|p| (p.oid, p.args.clone())));
     }
     out

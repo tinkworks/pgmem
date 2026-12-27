@@ -2,7 +2,7 @@
 //! SET SCHEMA`, the `pg_depend` rows (deptype `e`) that tie them to the extension, and how their
 //! names print when their schema is not on the search path.
 
-use crate::support::{expect_code, message, setup, texts};
+use crate::support::{RawConn, expect_code, message, setup, texts};
 use postgres::{Client, NoTls};
 
 fn rows(c: &mut Client, sql: &str) -> Vec<Vec<String>> {
@@ -11,6 +11,22 @@ fn rows(c: &mut Client, sql: &str) -> Vec<Vec<String>> {
 
 fn one(c: &mut Client, sql: &str) -> String {
     rows(c, sql).remove(0).remove(0)
+}
+
+fn detail(e: &postgres::Error) -> String {
+    e.as_db_error().and_then(|d| d.detail()).unwrap_or_default().to_owned()
+}
+
+/// The notice of a DROP that takes several `objects` along, with its DETAIL.
+fn cascades(objects: &[&str]) -> String {
+    let lines: Vec<String> = objects.iter().map(|o| format!("drop cascades to {o}")).collect();
+    format!("drop cascades to {} other objects\n{}", objects.len(), lines.join("\n"))
+}
+
+/// Fails with `code` and `text`, and leaves nothing behind.
+fn refused(c: &mut Client, sql: &str, code: &str, text: &str) {
+    let e = expect_code(c.batch_execute(sql), code);
+    assert_eq!(message(&e), text, "{sql}");
 }
 
 /// How many objects of `class` (a catalog name) the extension owns, by `pg_depend`.
@@ -264,12 +280,14 @@ fn renaming_the_schema_takes_the_extension_along() {
 
 #[test]
 fn dropping_the_schema_cascades_to_the_extension() {
-    let (_db, mut c) = setup();
+    let (db, mut c) = setup();
     c.batch_execute("CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext; CREATE TABLE users (id int, email ext.citext)")
         .expect("setup");
     let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
     assert_eq!(message(&e), "cannot drop schema ext because other objects depend on it");
-    c.batch_execute("DROP SCHEMA ext CASCADE").expect("cascade");
+    assert_eq!(detail(&e), "extension citext depends on schema ext\ncolumn email of table users depends on type ext.citext");
+    let notices = RawConn::connect(&db, &mut c).query("DROP SCHEMA ext CASCADE").notices;
+    assert_eq!(notices, [cascades(&["extension citext", "column email of table users"])]);
     assert_eq!(one(&mut c, "SELECT count(*) FROM pg_extension WHERE extname = 'citext'"), "0");
     assert_eq!(one(&mut c, "SELECT count(*) FROM pg_type WHERE typname = 'citext'"), "0");
     assert_eq!(
@@ -287,4 +305,214 @@ fn implemented_extension_functions_resolve_by_the_extensions_schema() {
     c.batch_execute("CREATE SCHEMA s2; ALTER EXTENSION pgcrypto SET SCHEMA s2").expect("move");
     assert_eq!(one(&mut c, "SELECT length(s2.gen_random_uuid()::text)"), "36");
     expect_code(c.batch_execute("SELECT public.gen_random_uuid()"), "42883");
+}
+
+#[test]
+fn an_unqualified_name_finds_one_function_per_signature() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE EXTENSION pgcrypto").expect("setup");
+    // pg_catalog has the same function, and comes first on the path.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT 'gen_random_uuid'::regproc::oid::text, 'gen_random_uuid()'::regprocedure::oid::text,
+                    'gen_random_uuid'::regproc::text, 'public.gen_random_uuid'::regproc::text"
+        ),
+        [["3432", "3432", "gen_random_uuid", "public.gen_random_uuid"]]
+    );
+    assert_eq!(one(&mut c, "SELECT 'digest(text,text)'::regprocedure::text"), "digest(text,text)");
+    refused(&mut c, "SELECT 'digest'::regproc", "42725", "more than one function named \"digest\"");
+    c.batch_execute("SET search_path = public, pg_catalog").expect("path");
+    assert_eq!(one(&mut c, "SELECT 'gen_random_uuid'::regproc::oid = 'public.gen_random_uuid'::regproc::oid"), "t");
+}
+
+const USERS_OF_CITEXT: &str = "CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext;
+    CREATE TABLE users (id int, email ext.citext, tags ext.citext[]);
+    CREATE VIEW v AS SELECT email FROM users; CREATE VIEW v2 AS SELECT id FROM users;
+    CREATE TABLE ext.local (a ext.citext); CREATE TABLE ext.plain (a int);
+    CREATE TABLE d (a text DEFAULT 'x'::ext.citext, b int)";
+
+#[test]
+fn drop_schema_reports_what_goes_with_its_extension() {
+    let (db, mut c) = setup();
+    c.batch_execute(USERS_OF_CITEXT).expect("setup");
+    let lines = "extension citext depends on schema ext
+column tags of table users depends on type ext.citext[]
+column email of table users depends on type ext.citext
+view v depends on column email of table users
+default value for column a of table d depends on type ext.citext
+table ext.local depends on schema ext
+table ext.plain depends on schema ext";
+    let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
+    assert_eq!(detail(&e), lines);
+    let gone = [
+        "extension citext",
+        "column tags of table users",
+        "column email of table users",
+        "view v",
+        "default value for column a of table d",
+        "table ext.local",
+        "table ext.plain",
+    ];
+    let mut raw = RawConn::connect(&db, &mut c);
+    assert_eq!(raw.query("BEGIN; DROP SCHEMA ext CASCADE; ROLLBACK").notices, [cascades(&gone)]);
+    // DROP OWNED drops the schema the same way.
+    let role = format!("ext_owner_{}", std::process::id());
+    c.batch_execute(&format!("CREATE ROLE {role}; ALTER SCHEMA ext OWNER TO {role}")).expect("role");
+    let e = expect_code(c.batch_execute(&format!("DROP OWNED BY {role}")), "2BP01");
+    assert_eq!(detail(&e), lines);
+    assert_eq!(raw.query(&format!("DROP OWNED BY {role} CASCADE")).notices, [cascades(&gone)]);
+    c.batch_execute(&format!("DROP ROLE {role}")).expect("drop role");
+    assert_eq!(rows(&mut c, "SELECT * FROM v2"), Vec::<Vec<String>>::new());
+    refused(&mut c, "SELECT * FROM v", "42P01", "relation \"v\" does not exist");
+    c.batch_execute("INSERT INTO d DEFAULT VALUES").expect("the default is gone");
+}
+
+#[test]
+fn drop_extension_takes_everything_that_uses_its_types() {
+    let (db, mut c) = setup();
+    c.batch_execute(USERS_OF_CITEXT).expect("setup");
+    let e = expect_code(c.batch_execute("DROP EXTENSION citext"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "column tags of table users depends on type ext.citext[]
+column email of table users depends on type ext.citext
+view v depends on column email of table users
+column a of table ext.local depends on type ext.citext
+default value for column a of table d depends on type ext.citext"
+    );
+    let notices = RawConn::connect(&db, &mut c).query("DROP EXTENSION citext CASCADE").notices;
+    let gone = [
+        "column tags of table users",
+        "column email of table users",
+        "view v",
+        "column a of table ext.local",
+        "default value for column a of table d",
+    ];
+    assert_eq!(notices, [cascades(&gone)]);
+    refused(&mut c, "SELECT * FROM v", "42P01", "relation \"v\" does not exist");
+    c.batch_execute("INSERT INTO d DEFAULT VALUES; SELECT * FROM v2").expect("the rest stays");
+    // A name without a schema depends on the type as well.
+    c.batch_execute("CREATE EXTENSION citext; CREATE VIEW cast_only AS SELECT 'x'::citext AS c").expect("again");
+    let e = expect_code(c.batch_execute("DROP EXTENSION citext"), "2BP01");
+    assert_eq!(detail(&e), "view cast_only depends on type citext");
+    c.batch_execute("CREATE DOMAIN tag AS citext; DROP EXTENSION citext CASCADE").expect("cascade");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM pg_type WHERE typname IN ('tag', 'cast_only')"), "0");
+}
+
+#[test]
+fn an_extension_does_not_install_over_existing_names() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE FUNCTION digest(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'").expect("function");
+    refused(&mut c, "CREATE EXTENSION pgcrypto", "42723", "function \"digest\" already exists with same argument types");
+    c.batch_execute("DROP FUNCTION digest(text, text); CREATE EXTENSION pgcrypto").expect("free again");
+    for (create, drop) in [
+        ("CREATE TABLE citext (a int)", "DROP TABLE citext"),
+        ("CREATE VIEW citext AS SELECT 1 AS a", "DROP VIEW citext"),
+        ("CREATE TYPE citext AS (a int)", "DROP TYPE citext"),
+    ] {
+        c.batch_execute(create).expect(create);
+        refused(&mut c, "CREATE EXTENSION citext", "42710", "type \"citext\" already exists");
+        c.batch_execute(drop).expect(drop);
+    }
+    // The array type takes another name.
+    c.batch_execute("CREATE TYPE _citext AS (a int); CREATE EXTENSION citext").expect("array name taken");
+    assert_eq!(one(&mut c, "SELECT ('{Ab}'::citext[])[1] = 'aB'"), "t");
+    c.batch_execute("DROP EXTENSION citext; DROP TYPE _citext; CREATE EXTENSION citext").expect("again");
+    // Nor does it move over them.
+    c.batch_execute(
+        "CREATE SCHEMA o; CREATE TABLE o.citext (a int); CREATE FUNCTION o.digest(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    )
+    .expect("other schema");
+    refused(&mut c, "ALTER EXTENSION citext SET SCHEMA o", "42710", "type \"citext\" already exists in schema \"o\"");
+    c.batch_execute("DROP TABLE o.citext; CREATE TYPE o._citext AS (a int)").expect("array name");
+    refused(&mut c, "ALTER EXTENSION citext SET SCHEMA o", "42710", "type \"_citext\" already exists in schema \"o\"");
+    refused(&mut c, "ALTER EXTENSION pgcrypto SET SCHEMA o", "42723", "function digest(text, text) already exists in schema \"o\"");
+    c.batch_execute("DROP TYPE o._citext; DROP FUNCTION o.digest(text, text); ALTER EXTENSION citext SET SCHEMA o; ALTER EXTENSION pgcrypto SET SCHEMA o")
+        .expect("both move");
+}
+
+#[test]
+fn nothing_takes_a_name_an_extension_has() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext; CREATE EXTENSION pgcrypto; CREATE SCHEMA o; CREATE TABLE o.citext (a int);
+         CREATE TABLE t (a int); CREATE VIEW v AS SELECT 1 AS a; CREATE MATERIALIZED VIEW m AS SELECT 1 AS a; CREATE TYPE ty AS (a int);
+         CREATE FUNCTION f(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+         CREATE FUNCTION o.digest(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    )
+    .expect("setup");
+    for sql in [
+        "CREATE TABLE citext (a int)",
+        "CREATE TABLE IF NOT EXISTS citext (a int)",
+        "CREATE TABLE citext AS SELECT 1 AS a",
+        "CREATE VIEW citext AS SELECT 1 AS a",
+        "CREATE MATERIALIZED VIEW citext AS SELECT 1 AS a",
+        "CREATE TYPE citext AS (a int)",
+        "CREATE TYPE citext AS ENUM ('a')",
+        "CREATE TYPE citext AS RANGE (subtype = int4)",
+        "CREATE DOMAIN citext AS int",
+        "ALTER TABLE t RENAME TO citext",
+        "ALTER VIEW v RENAME TO citext",
+        "ALTER MATERIALIZED VIEW m RENAME TO citext",
+        "ALTER TYPE ty RENAME TO citext",
+    ] {
+        refused(&mut c, sql, "42710", "type \"citext\" already exists");
+    }
+    refused(&mut c, "ALTER TABLE o.citext SET SCHEMA public", "42710", "type \"citext\" already exists in schema \"public\"");
+    let exists = "function \"digest\" already exists with same argument types";
+    refused(&mut c, "CREATE FUNCTION digest(text, text) RETURNS bytea LANGUAGE sql AS 'SELECT NULL::bytea'", "42723", exists);
+    refused(
+        &mut c,
+        "CREATE AGGREGATE gen_salt(text) (sfunc = textcat, stype = text)",
+        "42723",
+        "function \"gen_salt\" already exists with same argument types",
+    );
+    let taken = "function digest(text, text) already exists in schema \"public\"";
+    refused(&mut c, "ALTER FUNCTION f(text, text) RENAME TO digest", "42723", taken);
+    refused(&mut c, "ALTER FUNCTION o.digest(text, text) SET SCHEMA public", "42723", taken);
+    // Other arguments, and the array type's name, are free.
+    c.batch_execute("CREATE FUNCTION digest(int) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE _citext (a int)").expect("free");
+    assert_eq!(one(&mut c, "SELECT ('{Ab}'::citext[])[1] = 'aB'"), "t");
+}
+
+#[test]
+fn a_redefined_function_stays_the_extensions() {
+    let (_db, mut c) = setup();
+    c.batch_execute("CREATE EXTENSION pgcrypto").expect("setup");
+    let oid = one(&mut c, "SELECT 'gen_salt(text)'::regprocedure::oid::text");
+    refused(
+        &mut c,
+        "CREATE OR REPLACE FUNCTION gen_salt(text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "42P13",
+        "cannot change return type of existing function",
+    );
+    c.batch_execute("CREATE OR REPLACE FUNCTION gen_salt(text) RETURNS text LANGUAGE sql AS $$ SELECT 'mine ' || $1 $$").expect("replace");
+    assert_eq!(rows(&mut c, "SELECT gen_salt('a'), public.gen_salt('b')"), [["mine a", "mine b"]]);
+    assert_eq!(rows(&mut c, "SELECT oid::text FROM pg_proc WHERE proname = 'gen_salt' AND pronargs = 1"), [[oid]]);
+    assert_eq!(members(&mut c, "pgcrypto", "pg_proc"), "37");
+    refused(&mut c, "DROP FUNCTION gen_salt(text)", "2BP01", "cannot drop function gen_salt(text) because extension pgcrypto requires it");
+    c.batch_execute("CREATE SCHEMA o; ALTER EXTENSION pgcrypto SET SCHEMA o").expect("move");
+    assert_eq!(one(&mut c, "SELECT o.gen_salt('c')"), "mine c");
+    c.batch_execute("DROP EXTENSION pgcrypto").expect("drop");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM pg_proc WHERE proname = 'gen_salt'"), "0");
+    c.batch_execute("CREATE EXTENSION pgcrypto").expect("install again");
+}
+
+#[test]
+fn stored_expressions_follow_the_type_to_another_schema() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA ext; CREATE SCHEMA s1; CREATE EXTENSION citext WITH SCHEMA ext;
+         CREATE TABLE t (a text DEFAULT 'x'::ext.citext, arr text DEFAULT ('{x}'::ext.citext[])::text);
+         CREATE VIEW v AS SELECT 'x'::ext.citext AS c",
+    )
+    .expect("setup");
+    c.batch_execute("ALTER EXTENSION citext SET SCHEMA s1; INSERT INTO t DEFAULT VALUES").expect("the defaults still work");
+    assert_eq!(rows(&mut c, "SELECT * FROM t"), [["x", "{x}"]]);
+    assert_eq!(one(&mut c, "SELECT c::text FROM v"), "x");
+    assert_eq!(
+        rows(&mut c, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum"),
+        [["'x'::s1.citext"], ["('{x}'::s1.citext[])::text"]]
+    );
 }

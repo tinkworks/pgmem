@@ -1232,6 +1232,10 @@ fn extension_deps(m: &Model, d: &mut Deps) {
     }
     for p in crate::extensions::extension_procs() {
         let Some(e) = catalog.extension(p.extension) else { continue };
+        // Redefined: a member like those attached.
+        if catalog.function_by_oid(p.oid).is_some() {
+            continue;
+        }
         let me = Addr(PROC_CLASS_OID, p.oid, 0);
         d.namespace(me, m.namespace(&e.schema));
         d.add(me, Addr(EXTENSION_CLASS_OID, e.oid, 0), 'e');

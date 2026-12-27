@@ -114,6 +114,7 @@ fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) 
     if target == current {
         return Ok(done());
     }
+    crate::extensions::check_names_free(txn.catalog(), name, target, true)?;
     let members = txn.catalog().members_of_extension(oid);
     for m in &members {
         let Some(schema) = member_schema(txn.catalog(), m) else { continue };
@@ -133,6 +134,10 @@ fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) 
     if let Some(mut def) = txn.catalog().extension(name).cloned() {
         def.schema = target.to_owned();
         txn.catalog_mut().put_extension(def);
+    }
+    // Stored expressions name the types by schema.
+    for ty in crate::extensions::types_of(txn.catalog(), oid) {
+        crate::typeddl::rewrite_type_refs(txn, current, &ty.typname(), target, &ty.typname());
     }
     Ok(done())
 }

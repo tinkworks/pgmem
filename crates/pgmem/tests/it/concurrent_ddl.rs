@@ -2547,6 +2547,21 @@ fn extension_function_and_a_user_function_of_one_signature_do_not_commit_twice()
     );
 }
 
+/// What PostgreSQL lets a user name or define like an extension's own does not keep unrelated
+/// transactions from committing.
+#[test]
+fn names_shared_with_an_extension_do_not_get_in_the_way_of_other_ddl() {
+    let (stmt, commit, _db, mut c) = race(
+        "CREATE EXTENSION citext; CREATE EXTENSION pgcrypto; CREATE TABLE _citext (i int);
+         CREATE OR REPLACE FUNCTION gen_salt(text) RETURNS text LANGUAGE sql AS 'SELECT $1'",
+        "CREATE TABLE a1 (i int)",
+        "CREATE TABLE b1 (i int)",
+        "CREATE TABLE zz_b (i int)",
+    );
+    assert_eq!((stmt, commit), (Ok(()), Ok(())));
+    holds(&mut c, "SELECT (to_regclass('a1') IS NOT NULL AND to_regclass('b1') IS NOT NULL)::int");
+}
+
 /// PostgreSQL commits both transactions (nothing of B depends on A's table); pgmem refuses B's
 /// COMMIT with 40001 because A's table calls an extension function by name, and B moved it. On either, A's table is there and B's change is there iff
 /// B committed.

@@ -1510,6 +1510,7 @@ pub fn bind_alter_table(
             if b.catalog.relation(&table.schema, new).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
             }
+            b.catalog.ensure_type_name_free(&table.schema, new)?;
             def.name = new.clone();
             Ok(AlterOutcome::Replace {
                 def: Box::new(def),

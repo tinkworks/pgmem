@@ -262,9 +262,7 @@ fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     let old = def.name.clone();
     {
         let cat = txn.catalog();
-        if cat.type_by_name(&schema, new).is_some() || cat.table(&schema, new).is_some() || cat.view(&schema, new).is_some() {
-            return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{new}\" already exists")));
-        }
+        cat.ensure_type_name_free(&schema, new)?;
     }
     def.name = new.to_owned();
     txn.catalog_mut().replace_type(&QualName::new(&schema, &old), def);
@@ -614,15 +612,16 @@ pub(crate) enum Dependent {
 }
 
 impl Dependent {
-    fn describe(&self) -> String {
+    fn describe(&self, cat: &Catalog) -> String {
+        let shown = |name: &QualName| crate::ddl::display_name(cat, name);
         match self {
-            Dependent::Column { table, column, .. } => format!("column {column} of table {}", table.name),
-            Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
+            Dependent::Column { table, column, .. } => format!("column {column} of table {}", shown(table)),
+            Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", shown(table)),
             Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
             Dependent::Cast { label, .. } | Dependent::Rule { label, .. } => label.clone(),
-            Dependent::Table { name, .. } => format!("table {}", name.name),
-            Dependent::View { name, .. } => format!("view {}", name.name),
+            Dependent::Table { name, .. } => format!("table {}", shown(name)),
+            Dependent::View { name, .. } => format!("view {}", shown(name)),
         }
     }
 
@@ -772,7 +771,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     for c in cat.casts().filter(|c| (type_mentions(&c.source, oid) || type_mentions(&c.target, oid)) && !own_cast(c)) {
         direct.push((Dependent::Cast { oid: c.oid, label: crate::usercast::describe(cat, c) }, Via::Direct));
     }
-    let array = cat.type_by_oid(oid).map(|t| t.array_oid);
+    let array = cat.type_by_oid(oid).map(|t| t.array_oid).or_else(|| crate::extensions::type_by_oid(cat, oid).map(|_| oid + 1));
     for r in cat.rules() {
         let types = crate::catalog_views::rule_types(cat, r);
         let Some(rel) = cat.relation_by_oid(r.table) else { continue };
@@ -1007,7 +1006,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
             dropping.extend(crate::column_drop::views(cat, &listed));
             continue;
         }
-        out.push(format!("{} depends on {target}", dep.describe()));
+        out.push(format!("{} depends on {target}", dep.describe(cat)));
         if let Dependent::Type { name: over, oid } = dep {
             dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
         }
@@ -1101,7 +1100,7 @@ pub(crate) fn drop_dependents(
             dropped.extend(crate::column_drop::drop_object(txn, node, dropping, env, state)?);
             continue;
         }
-        dropped.push(dep.describe());
+        dropped.push(dep.describe(txn.catalog()));
         match dep {
             Dependent::View { .. } => {}
             Dependent::Table { name, oid } => crate::fielddeps::drop_table(txn, name, oid, dropped, env, state)?,

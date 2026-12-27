@@ -4,22 +4,15 @@
 
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, ExtensionDef};
+use pgmem_catalog::{
+    ArgMode, Catalog, EXTENSION_PROC_OID_BASE, ExtMemberClass, ExtensionDef, FuncArg, FuncReturn, FunctionDef, Oid, QualName,
+};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
 
 fn notice(tag: &str, message: String) -> QueryResult {
     QueryResult { tag: tag.to_owned(), notices: vec![Notice { severity: "NOTICE", code: "00000", message }], ..Default::default() }
-}
-
-/// The types an extension provides (its columns depend on it).
-fn extension_types(name: &str) -> &'static [Type] {
-    match name {
-        "citext" => &[Type::CiText],
-        "hstore" => &[Type::HStore],
-        _ => &[],
-    }
 }
 
 /// The builtin types extensions provide: (extension, `pg_type.typname`, OID). Their array types
@@ -36,10 +29,17 @@ pub(crate) fn type_in_schema(cat: &Catalog, schema: &str, name: &str) -> Option<
         let ty = Type::from_sql_name(typname)?;
         match name.strip_prefix('_') {
             _ if name == *typname => Some(ty),
-            Some(elem) if elem == *typname => Some(Type::array_of(ty)),
+            // A type of that name takes it over.
+            Some(elem) if elem == *typname && !cat.type_exists(schema, name) => Some(Type::array_of(ty)),
             _ => None,
         }
     })
+}
+
+/// The types that the installed extension with OID `ext` provides.
+pub(crate) fn types_of(cat: &Catalog, ext: Oid) -> Vec<Type> {
+    let of_ext = |name: &str| cat.extension(name).is_some_and(|e| e.oid == ext);
+    EXTENSION_TYPES.iter().filter(|(name, ..)| of_ext(name)).filter_map(|(_, _, oid)| Type::from_oid(*oid)).collect()
 }
 
 /// The extension type with this OID (or array OID): its `typname`, schema and whether `oid`
@@ -58,9 +58,6 @@ pub(crate) fn type_by_oid(cat: &Catalog, oid: u32) -> Option<(&'static str, Stri
 /// source, library. The functions of the gist support types (`ghstore`, `gtrgm`) are left out,
 /// as are btree_gist's. The citext and hstore types carry pgmem's fixed OIDs.
 const EXTENSION_PROCS: &str = pgmem_catalog::EXTENSION_PROCS;
-
-/// The first OID of the extension functions: one per row of the table, in order.
-const EXTENSION_PROC_OID_BASE: u32 = 90_200;
 
 /// One function an extension provides, as its `pg_proc` row reports it.
 pub(crate) struct ExtensionProc {
@@ -85,6 +82,56 @@ pub(crate) struct ExtensionProc {
     pub names: Vec<&'static str>,
     pub src: &'static str,
     pub bin: &'static str,
+}
+
+impl ExtensionProc {
+    /// The function as if a user had defined it in `schema`, to compare another definition with.
+    pub(crate) fn definition(&self, schema: &str) -> FunctionDef {
+        let ty = |oid: &u32| Type::from_oid(*oid).unwrap_or(Type::Unknown);
+        let types = if self.all_args.is_empty() { &self.args } else { &self.all_args };
+        let mode = |i: usize| match self.modes.chars().nth(i) {
+            Some('o' | 't') => ArgMode::Out,
+            Some('b') => ArgMode::InOut,
+            Some('v') => ArgMode::Variadic,
+            _ => ArgMode::In,
+        };
+        let name = |i: usize| self.names.get(i).map(|n| (*n).to_owned());
+        let args: Vec<FuncArg> =
+            types.iter().enumerate().map(|(i, t)| FuncArg { name: name(i), ty: ty(t), mode: mode(i), default: None }).collect();
+        let outs = args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut));
+        let outs: Vec<(String, Type)> = outs.map(|a| (a.name.clone().unwrap_or_default(), a.ty.clone())).collect();
+        let ret = match (self.returns_set, outs.is_empty()) {
+            (true, false) => FuncReturn::Table(outs),
+            (true, true) => FuncReturn::SetOf(ty(&self.ret)),
+            (false, _) => FuncReturn::Scalar(ty(&self.ret)),
+        };
+        FunctionDef {
+            oid: self.oid,
+            schema: schema.to_owned(),
+            name: self.name.to_owned(),
+            procedure: false,
+            args,
+            ret,
+            language: "c".to_owned(),
+            body: self.src.to_owned(),
+            sql_body: None,
+            volatility: self.volatility,
+            strict: self.strict,
+            security_definer: false,
+            leakproof: self.leakproof,
+            parallel: self.parallel,
+            cost: f64::from(self.cost),
+            rows: f64::from(self.rows),
+            config: Vec::new(),
+            extensions: Vec::new(),
+            aggregate: None,
+        }
+    }
+}
+
+/// Whether `oid` is that of a function an extension provides.
+pub(crate) fn is_extension_proc(oid: Oid) -> bool {
+    extension_procs().iter().any(|p| p.oid == oid)
 }
 
 pub(crate) fn extension_procs() -> &'static [ExtensionProc] {
@@ -126,9 +173,48 @@ pub(crate) fn extension_procs() -> &'static [ExtensionProc] {
     })
 }
 
-/// The installed extensions' functions called `name`, with the schema each lives in.
+/// The installed extensions' functions called `name`, with the schema each lives in. Those a user
+/// redefined are among the catalog's functions instead.
 pub(crate) fn installed_procs<'a>(cat: &'a Catalog, name: &'a str) -> impl Iterator<Item = (&'static ExtensionProc, String)> + 'a {
-    extension_procs().iter().filter(move |p| p.name == name).filter_map(|p| Some((p, cat.extension(p.extension)?.schema.clone())))
+    extension_procs()
+        .iter()
+        .filter(move |p| p.name == name && cat.function_by_oid(p.oid).is_none())
+        .filter_map(|p| Some((p, cat.extension(p.extension)?.schema.clone())))
+}
+
+/// The function `schema.name` with these argument types, when an installed extension provides it.
+pub(crate) fn provided_function(cat: &Catalog, schema: &str, name: &str, inputs: &[Type]) -> Option<&'static ExtensionProc> {
+    let oids: Vec<u32> = inputs.iter().map(Type::oid).collect();
+    installed_procs(cat, name).find(|(p, s)| s == schema && p.args == oids).map(|(p, _)| p)
+}
+
+/// Fails when `schema` has a type or function that extension `name` brings: 42710 or 42723.
+/// `moving` is `ALTER EXTENSION ... SET SCHEMA`.
+pub(crate) fn check_names_free(cat: &Catalog, name: &str, schema: &str, moving: bool) -> SqlResult<()> {
+    for (_, typname, _) in EXTENSION_TYPES.iter().filter(|(ext, ..)| *ext == name) {
+        if !moving {
+            cat.ensure_type_name_free(schema, typname)?;
+            continue;
+        }
+        // A new array type gets another name when its own is taken; one that moves keeps it.
+        let array = pgmem_catalog::default_array_name(typname);
+        let taken = |n: &str| cat.type_exists(schema, n) || cat.array_type_owner(schema, n).is_some();
+        if let Some(n) = [*typname, array.as_str()].into_iter().find(|n| taken(n)) {
+            return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("type \"{n}\" already exists in schema \"{schema}\"")));
+        }
+    }
+    for p in extension_procs().iter().filter(|p| p.extension == name) {
+        let same =
+            |f: &FunctionDef| f.schema == schema && f.name == p.name && f.input_types().iter().map(Type::oid).eq(p.args.iter().copied());
+        if let Some(f) = cat.functions().find(|f| same(f)) {
+            return Err(if moving {
+                crate::functions::exists_in_schema(p.name, &f.input_types(), schema)
+            } else {
+                crate::functions::already_exists(f)
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The installed extension function with this OID and its schema.
@@ -211,6 +297,7 @@ pub(crate) fn create_extension(
         }
         None => txn.catalog().creation_schema(&ir::ObjectName(vec![name.to_owned()]))?,
     };
+    check_names_free(txn.catalog(), name, &schema, false)?;
     let oid = txn.catalog_mut().alloc_oid();
     let version = version.map_or_else(|| default_version.to_owned(), str::to_owned);
     txn.catalog_mut().put_extension(ExtensionDef { oid, name: name.to_owned(), schema, version });
@@ -238,58 +325,64 @@ pub(crate) fn drop_extension(
             }
             return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
         }
-        // Columns of the extension's types depend on it.
-        let types = extension_types(name);
-        let mut users = Vec::new();
-        for t in txn.catalog().tables() {
-            for (slot, c) in t.live_columns() {
-                if types.contains(&c.ty) || c.ty.element().is_some_and(|e| types.contains(e)) {
-                    users.push((t.qualified(), slot, c.name.clone(), crate::ddl::display_name(txn.catalog(), &t.qualified()), c.ty.name()));
-                }
-            }
-        }
-        if !users.is_empty() && !cascade {
-            let lines: Vec<String> = users.iter().map(|(_, _, c, t, ty)| format!("column {c} of table {t} depends on type {ty}")).collect();
-            return Err(SqlError::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop extension {name} because other objects depend on it"),
-            )
-            .with_detail(lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
-        }
         // Everything that goes with the extension is reported by one notice.
-        let mut cascaded: Vec<String> = Vec::new();
-        for (table, _, column, tname, _) in users {
-            let action = ir::AlterTableAction::DropColumn { name: column.clone(), if_exists: true, cascade: true };
-            crate::ddl::alter_table_action(txn, &table, &action, true, env, state)?;
-            cascaded.push(format!("column {column} of table {tname}"));
-        }
-        if let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) {
-            crate::ext_alter::drop_members(oid, cascade, txn, env, state)?;
-        }
-        // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
-        // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
-        // dropped above, so each is dropped once.
-        let marked: Vec<_> = txn.catalog().functions().filter(|f| f.extensions.contains(name)).cloned().collect();
-        let mut deps = crate::functions::FunctionDependents::default();
-        for f in &marked {
-            deps.extend(crate::functions::FunctionDependents::of(txn.catalog(), f));
-        }
-        if !deps.is_empty() && !cascade {
-            return Err(deps.error(&format!("extension {name}")));
-        }
-        cascaded.extend(deps.drop(txn, env, state)?);
-        for f in marked {
-            let cat = txn.catalog_mut();
-            cat.drop_comments(f.oid);
-            cat.drop_function(f.oid);
-        }
-        txn.catalog_mut().drop_extension(name);
+        let cascaded = drop_one(name, cascade, &[], txn, env, state)?;
         if !cascaded.is_empty() {
             notices.push(crate::ddl::cascade_notice(&cascaded));
         }
     }
     Ok(QueryResult { tag: "DROP EXTENSION".into(), notices, ..Default::default() })
+}
+
+/// Drops extension `name` and, with CASCADE, what depends on it; returns the descriptions of the
+/// latter. `dropping` are the relations and types the same statement drops itself.
+pub(crate) fn drop_one(
+    name: &str,
+    cascade: bool,
+    dropping: &[QualName],
+    txn: &mut Txn,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<Vec<String>> {
+    let Some(oid) = txn.catalog().extension(name).map(|e| e.oid) else { return Ok(Vec::new()) };
+    // Its member relations and types go with it.
+    let cat = txn.catalog();
+    let mut dropping = dropping.to_vec();
+    dropping.extend(cat.members_of_extension(oid).iter().filter_map(|m| match m.class {
+        ExtMemberClass::Relation => cat.relation_by_oid(m.oid).map(|r| QualName::new(r.schema(), r.name())),
+        ExtMemberClass::Type => cat.type_by_oid(m.oid).map(|t| QualName::new(&t.schema, &t.name)),
+        ExtMemberClass::Function | ExtMemberClass::Schema => None,
+    }));
+    if !cascade {
+        let lines = crate::readers::user_lines(cat, oid, &dropping);
+        if !lines.is_empty() {
+            return Err(crate::ddl::dependents_error("extension", name, lines.join("\n")));
+        }
+    }
+    let mut cascaded: Vec<String> = Vec::new();
+    for ty in types_of(cat, oid) {
+        crate::typeddl::drop_dependents(txn, ty.oid(), &dropping, &mut cascaded, env, state)?;
+    }
+    crate::ext_alter::drop_members(oid, cascade, txn, env, state)?;
+    // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
+    // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
+    // dropped above, so each is dropped once.
+    let marked: Vec<_> = txn.catalog().functions().filter(|f| f.extensions.iter().any(|e| e == name)).cloned().collect();
+    let mut deps = crate::functions::FunctionDependents::default();
+    for f in &marked {
+        deps.extend(crate::functions::FunctionDependents::of(txn.catalog(), f));
+    }
+    if !deps.is_empty() && !cascade {
+        return Err(deps.error(&format!("extension {name}")));
+    }
+    cascaded.extend(deps.drop(txn, env, state)?);
+    for f in marked {
+        let cat = txn.catalog_mut();
+        cat.drop_comments(f.oid);
+        cat.drop_function(f.oid);
+    }
+    txn.catalog_mut().drop_extension(name);
+    Ok(cascaded)
 }
 
 #[cfg(test)]

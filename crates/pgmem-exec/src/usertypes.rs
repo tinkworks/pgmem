@@ -194,6 +194,7 @@ pub(crate) fn type_name_of(catalog: &Catalog, ty: &Type) -> Option<pgmem_ir::Typ
 /// The schema owning a user type or a relation's row type (through arrays).
 fn user_type_schema(catalog: &Catalog, ty: &Type) -> Option<String> {
     match ty {
+        Type::CiText | Type::HStore => crate::extensions::type_by_oid(catalog, ty.oid()).map(|(_, schema, _)| schema),
         Type::Array(elem) => user_type_schema(catalog, elem),
         Type::Enum(oid) | Type::Domain(oid) | Type::Range(oid) | Type::Multirange(oid) => {
             catalog.type_by_oid(*oid).map(|t| t.schema.clone())

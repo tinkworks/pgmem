@@ -85,7 +85,7 @@ impl Catalog {
         for (k, e) in self.extensions.iter().filter(|(k, e)| other.extensions.get(*k) != Some(e)) {
             out.push((one("pg_extension_name_index", k.clone(), "extname", k.clone()), e.oid));
             out.extend(extension_type_names(k).map(|n| (self.type_name_entry(&e.schema, &n), e.oid)));
-            out.extend(extension_functions(k).map(|(n, args)| (self.function_name_entry(&e.schema, n, args), e.oid)));
+            out.extend(extension_functions(k).map(|(_, n, args)| (self.function_name_entry(&e.schema, n, args), e.oid)));
         }
         for r in differing(&self.roles, &other.roles) {
             out.push((one("pg_authid_rolname_index", r.name.clone(), "rolname", r.name.clone()), r.oid));

@@ -313,6 +313,10 @@ fn builtin_type(ty: &Type) -> bool {
 /// types).
 pub const EXTENSION_PROCS: &str = include_str!("pg_extension_procs.tsv");
 
+/// The OID of the first function in [`EXTENSION_PROCS`]; each row has the next one. A user function
+/// with such an OID is the extension's own, redefined by `CREATE OR REPLACE FUNCTION`.
+pub const EXTENSION_PROC_OID_BASE: Oid = 90_200;
+
 /// The types extensions provide, as (extension, `pg_type.typname`); their array types are
 /// `_typname`.
 pub const EXTENSION_TYPE_NAMES: &[(&str, &str)] = &[("citext", "citext"), ("hstore", "hstore")];
@@ -329,18 +333,18 @@ pub(crate) fn extension_type_names(ext: &str) -> impl Iterator<Item = String> {
     EXTENSION_TYPE_NAMES.iter().filter(move |(e, _)| *e == ext).flat_map(|(_, n)| [(*n).to_owned(), format!("_{n}")])
 }
 
-/// The functions extension `ext` provides: name, and argument type OIDs separated by spaces.
-pub(crate) fn extension_functions(ext: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
-    EXTENSION_PROCS.lines().filter_map(move |line| {
+/// The functions extension `ext` provides: OID, name, and argument type OIDs separated by spaces.
+pub(crate) fn extension_functions(ext: &str) -> impl Iterator<Item = (Oid, &'static str, &'static str)> {
+    EXTENSION_PROCS.lines().zip(EXTENSION_PROC_OID_BASE..).filter_map(move |(line, oid)| {
         let mut f = line.split('\t');
         (f.next()? == ext).then_some(())?;
-        Some((f.next()?, f.nth(10)?))
+        Some((oid, f.next()?, f.nth(10)?))
     })
 }
 
 /// The names of the types and functions extension `ext` provides, as stored expressions call them.
 fn extension_names(ext: &str) -> impl Iterator<Item = String> {
-    extension_type_names(ext).chain(extension_functions(ext).map(|(name, _)| name.to_owned()))
+    extension_type_names(ext).chain(extension_functions(ext).map(|(_, name, _)| name.to_owned()))
 }
 
 /// How [`Refs`] shows a column, argument or domain of a type of extension `ext`: the type itself,
@@ -354,7 +358,11 @@ fn extension_objects(cat: &Catalog) -> ExtensionObjects {
     let mut out = ExtensionObjects { types: Vec::new(), functions: Vec::new() };
     for e in cat.extensions.values() {
         out.types.extend(extension_type_names(&e.name).map(|n| (e.schema.clone(), n)));
-        for (name, args) in extension_functions(&e.name) {
+        for (oid, name, args) in extension_functions(&e.name) {
+            // Redefined: it is among the catalog's own functions.
+            if cat.functions.contains_key(&oid) {
+                continue;
+            }
             let args = args.split(' ').filter_map(|o| o.parse().ok()).map(|o| Type::from_oid(o).unwrap_or(Type::Unknown));
             out.functions.push((e.schema.clone(), name.to_owned(), args.collect()));
         }
@@ -1792,7 +1800,8 @@ impl Catalog {
         }
         // The types and functions of installed extensions live in the extension's schema.
         let ext = extension_objects(self);
-        for (schema, name) in &ext.types {
+        // An array type makes way for a type of its name, so it takes none.
+        for (schema, name) in ext.types.iter().filter(|(_, n)| !n.starts_with('_')) {
             ok &= add(&mut types, schema, name);
         }
         for (schema, name, args) in &ext.functions {

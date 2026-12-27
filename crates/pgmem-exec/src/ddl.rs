@@ -1505,6 +1505,9 @@ fn schema_users(
     for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
         crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
     }
+    for ty in members.iter().flat_map(|(oid, _)| crate::extensions::types_of(cat, *oid)) {
+        crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
+    }
     for (oid, member) in members.into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];
         let before = seen.len();
@@ -1536,14 +1539,14 @@ pub(crate) fn drop_schema_cascade(
 ) -> SqlResult<Vec<String>> {
     let mut groups = Vec::new();
     let (_, silent) = schema_users(txn.catalog(), env, schema, dropping);
-    let members = schema_members(txn.catalog(), schema);
-    // Extensions installed in the schema go first, with what depends on them.
-    let extensions: Vec<String> = txn.catalog().extensions().filter(|e| e.schema == schema).map(|e| e.name.clone()).collect();
-    for name in &extensions {
-        crate::extensions::drop_extension(std::slice::from_ref(name), false, true, txn, env, state)?;
-    }
-    for (oid, member) in members.into_iter().rev() {
+    for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
         let mut dropped = vec![member];
+        let extension = txn.catalog().extensions().find(|e| e.oid == oid).map(|e| e.name.clone());
+        if let Some(name) = extension {
+            dropped.extend(crate::extensions::drop_one(&name, true, dropping, txn, env, state)?);
+            groups.push(dropped);
+            continue;
+        }
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
         let users = outside_users(txn.catalog(), env, schema, oid, dropping);
         dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
