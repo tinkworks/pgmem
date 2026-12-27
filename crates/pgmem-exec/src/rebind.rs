@@ -1,13 +1,13 @@
 //! Whether what a transaction defined still holds after its DDL is merged with DDL committed meanwhile
 //! (`Txn::refreshed_catalog`). pgmem keeps expressions as text-like trees, so a label, an attribute or
-//! the number of attributes a constant was written with may be gone from the merged catalog, and a label
-//! may be another value's there. Each new or changed definition is bound there once more: if it binds,
-//! with the result columns and enum values it had, the merged catalog is the one that running it after
-//! the other transaction gives.
+//! the number of attributes a constant was written with may be gone from the merged catalog, and the name
+//! of a label or attribute may be another one's there. Each new or changed definition is bound there once
+//! more: if it binds, with the result columns, enum values and attributes it had, the merged catalog is the
+//! one that running it after the other transaction gives.
 
 use crate::bind::dml::physical_scope;
 use crate::bind::select::check_constants;
-use crate::bind::{Binder, Clause, Ctx, Level, Purpose, Scope, coerce_assignment, in_body};
+use crate::bind::{Attributes, Binder, Clause, Ctx, Level, Purpose, Scope, coerce_assignment, in_body};
 use crate::enum_labels::{Stored, constants_stay, reused_labels};
 use crate::functions::{bind_statement, standard_arguments};
 use crate::plan::OutCol;
@@ -27,13 +27,15 @@ type Column = (String, Type, i32);
 type Place = (Oid, usize);
 
 /// Whether every definition of `side` that `base` does not have, and that is valid there, is so in
-/// `merged`, with the same result columns and the same enum values in its constants.
+/// `merged`, with the same result columns, the same enum values in its constants, and the same attributes
+/// under the names it has for them.
 pub(crate) fn still_valid(base: &Catalog, side: &Catalog, merged: &Catalog) -> bool {
     let new = side.definitions_since(base);
     let reused = reused_labels(side, merged);
     let labels = (!reused.is_empty()).then(|| Labels { reused, types: crate::usertypes::registry(merged, &HashSet::new()) });
     let (before, after) = (Definitions::bound(&new, side, labels), Definitions::bound(&new, merged, None));
-    if before.other_values {
+    let same_attribute = |(name, id)| after.attributes.get(name).is_none_or(|now| now == id);
+    if before.other_values || !before.attributes.iter().all(same_attribute) {
         return false;
     }
     before.columns.iter().all(|(place, had)| match (had, after.columns.get(place)) {
@@ -67,6 +69,8 @@ struct Definitions {
     labels: Option<Labels>,
     /// Whether a constant is another value with the types of `labels`.
     other_values: bool,
+    /// The attributes the definitions name.
+    attributes: Attributes,
 }
 
 impl Definitions {
@@ -77,7 +81,7 @@ impl Definitions {
         search_path.no_usage.clear();
         let types = crate::usertypes::registry(catalog, &HashSet::new());
         let _guard = context::enter(Context { types, search_path, ..context::current() });
-        let mut out = Definitions { columns: BTreeMap::new(), labels, other_values: false };
+        let mut out = Definitions { columns: BTreeMap::new(), labels, other_values: false, attributes: Attributes::new() };
         for t in new.tables().filter_map(|t| catalog.table_by_oid(t.oid)) {
             out.table(catalog, t);
         }
@@ -135,7 +139,9 @@ impl Definitions {
     ) {
         let mut b = Binder::new(catalog, params);
         b.checks_constants = true;
+        b.attributes.replace(Some(Attributes::new()));
         let columns = b.quietly(|| bind(&b, stored)).ok();
+        self.attributes.extend(b.attributes.take().into_iter().flatten());
         if let Some(Labels { reused, types }) = self.labels.as_ref().filter(|_| columns.is_some()) {
             self.other_values |= !constants_stay(catalog, stored, params, reused, types, |b, s| bind(b, s).map(drop));
         }

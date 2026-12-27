@@ -24,11 +24,23 @@ pub fn registry(catalog: &Catalog, uncommitted_enum_values: &HashSet<u32>) -> Ar
     )
 }
 
+/// The number of the column in place `i` (from 0) of a relation.
+fn number(i: usize) -> u32 {
+    u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
 /// The composite row type of `t`.
 pub(crate) fn row_type(t: &TableDef) -> UserType {
     let fields = t
         .live_columns()
-        .map(|(_, c)| Field { name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod, collation: c.collation, ndims: c.ndims })
+        .map(|(slot, c)| Field {
+            id: number(slot),
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            typmod: c.typmod,
+            collation: c.collation,
+            ndims: c.ndims,
+        })
         .collect();
     UserType {
         oid: rowtype_oid_of(t.oid),
@@ -45,7 +57,15 @@ fn view_row_type(v: &ViewDef) -> UserType {
         .columns
         .iter()
         .zip(&v.column_types)
-        .map(|(name, (ty, typmod))| Field { name: name.clone(), ty: ty.clone(), typmod: *typmod, collation: None, ndims: 0 })
+        .enumerate()
+        .map(|(i, (name, (ty, typmod)))| Field {
+            id: number(i),
+            name: name.clone(),
+            ty: ty.clone(),
+            typmod: *typmod,
+            collation: None,
+            ndims: 0,
+        })
         .collect();
     UserType {
         oid: rowtype_oid_of(v.oid),

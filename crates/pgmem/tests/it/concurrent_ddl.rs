@@ -1083,6 +1083,9 @@ const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b')
 /// Gives the label of one value to another.
 const REUSE: &str = "ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en RENAME VALUE 'b' TO 'a'";
 
+/// Gives the name of one attribute to another.
+const SWAP: &str = "ALTER TYPE comp RENAME ATTRIBUTE a TO z; ALTER TYPE comp RENAME ATTRIBUTE b TO a";
+
 /// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
 /// says. Both must commit.
 fn after_both(a: &str, b: &'static str, check: &str) -> Vec<String> {
@@ -1172,8 +1175,9 @@ fn a_changed_composite_type_or_collation_and_its_new_user_both_commit() {
             "SELECT x::text || (pg_get_viewdef('n') LIKE '%::comp2)%')::text FROM n",
             "2true",
         ),
-        // pgmem refuses this one the other way round: it cannot tell it from DROP and ADD ATTRIBUTE.
         ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE TABLE n (x comp)", "INSERT INTO n VALUES ((1, 2)) RETURNING (x).z", "1"),
+        ("CREATE TABLE n (x comp)", "ALTER TYPE comp RENAME ATTRIBUTE a TO z", "INSERT INTO n VALUES ((1, 2)) RETURNING (x).z", "1"),
+        ("CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))", "ALTER TYPE comp RENAME ATTRIBUTE a TO z", "SELECT (x).z FROM n", "1"),
         ("CREATE VIEW n AS SELECT (x).a AS y FROM tc", "ALTER TYPE comp RENAME ATTRIBUTE b TO z", "SELECT count(y) FROM n", "0"),
         (
             "CREATE VIEW n AS SELECT j COLLATE co AS x FROM t",
@@ -1233,7 +1237,8 @@ fn uses_a_changed_type_does_not_break_both_commit() {
     let setup = format!(
         "{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a'); \
         CREATE FUNCTION ft(k text) RETURNS t LANGUAGE sql AS 'SELECT i, $1 FROM (VALUES (1)) v(i)'; \
-        CREATE VIEW lab AS SELECT 'a'::en AS l, 'a'::en <> 'b' AS is_l; CREATE DOMAIN not_l AS en CHECK (value <> 'a')"
+        CREATE VIEW lab AS SELECT 'a'::en AS l, 'a'::en <> 'b' AS is_l; CREATE DOMAIN not_l AS en CHECK (value <> 'a'); \
+        CREATE VIEW reads_a AS SELECT (x).a AS y FROM tc"
     );
     let (add_column, add_attribute) = ("ALTER TABLE t ADD COLUMN k int", "ALTER TYPE comp ADD ATTRIBUTE c int");
     let (drop_column, rename_value) = ("ALTER TABLE t DROP COLUMN j", "ALTER TYPE en RENAME VALUE 'a' TO 'z'");
@@ -1288,6 +1293,13 @@ fn uses_a_changed_type_does_not_break_both_commit() {
         (REUSE, "CREATE VIEW n AS SELECT e, 'a' AS y FROM tc WHERE 'a'::text <> 'b'", "SELECT count(*) FROM n", "0"),
         (REUSE, "CREATE VIEW n AS SELECT * FROM lab", "SELECT l::text || is_l FROM n", "ztrue"),
         (REUSE, "CREATE TABLE n (x not_l DEFAULT NULL)", "INSERT INTO n VALUES ('a') RETURNING x", "a"),
+        // The name that is another attribute's now is a column's or another type's, or in what the new object only reads.
+        (SWAP, "CREATE VIEW n AS SELECT q.a FROM (SELECT 1 AS a FROM tc) q", "SELECT count(a) FROM n", "0"),
+        (SWAP, "CREATE DOMAIN n AS s9.comp CHECK ((value).a = 1)", "SELECT ('(1,2)'::n)::text", "(1,2)"),
+        (SWAP, "CREATE VIEW n AS SELECT y FROM reads_a", "SELECT count(y) FROM n", "0"),
+        // An attribute that only moved is the same one.
+        ("ALTER TYPE s9.comp DROP ATTRIBUTE a", "CREATE DOMAIN n AS s9.comp CHECK ((value).b = 1)", "SELECT ('(1)'::n)::text", "(1)"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE DOMAIN n AS comp CHECK ((value).b = 2)", "SELECT ('(1,2)'::n)::text", "(1,2)"),
         // Neither type contains the other.
         (add_attribute, "ALTER TYPE outr ADD ATTRIBUTE q comp", "SELECT count((NULL::outr).q)", "0"),
         (add_attribute, "ALTER TYPE o2 ADD ATTRIBUTE q comp", "SELECT count((NULL::o2).q)", "0"),
@@ -1350,6 +1362,7 @@ fn uses_a_changed_type_breaks_are_refused() {
         ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
         ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
         ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE TABLE n (x o2); INSERT INTO n VALUES (ROW(1))"),
         ("ALTER TABLE t ADD COLUMN k int", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
         ("ALTER TABLE t DROP COLUMN j", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
         ("ALTER TABLE t DROP COLUMN j; ALTER TABLE t ADD COLUMN k text", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
@@ -1429,6 +1442,22 @@ fn uses_a_changed_type_breaks_are_refused() {
         (REUSE, "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'"),
         (REUSE, "CREATE FUNCTION n() RETURNS en LANGUAGE sql RETURN 'a'::en"),
         ("ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en ADD VALUE 'a'", "CREATE TABLE n (k int, x en DEFAULT 'a')"),
+        // The attribute's (or column's) name is another one's now.
+        (SWAP, "CREATE DOMAIN n AS comp CHECK ((value).a = 1)"),
+        (SWAP, "ALTER TABLE tc ADD CONSTRAINT nc CHECK ((x).a = 1)"),
+        (SWAP, "CREATE INDEX n ON tc (((x).a))"),
+        (SWAP, "CREATE UNIQUE INDEX n ON tc (((x).a))"),
+        (SWAP, "CREATE TABLE n (x comp, y int GENERATED ALWAYS AS ((x).a) STORED)"),
+        (SWAP, "CREATE TABLE n (x outr CHECK (((x).i).a = 1))"),
+        (SWAP, "CREATE TABLE n (x comp[] CHECK ((x[1]).a = 1))"),
+        (SWAP, "CREATE VIEW n AS SELECT (x).a AS y FROM tc"),
+        (SWAP, "CREATE POLICY n ON tc USING ((x).a = 1)"),
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a"),
+        (SWAP, "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END"),
+        ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int", "CREATE TABLE n (x comp CHECK ((x).b = 1))"),
+        ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", "CREATE TABLE n (r t CHECK ((r).i = 1))"),
         // Each type would contain the other.
         ("ALTER TYPE comp ADD ATTRIBUTE c o2", "ALTER TYPE o2 ADD ATTRIBUTE q comp"),
         ("ALTER TYPE comp ADD ATTRIBUTE c o2[]", "CREATE DOMAIN n AS comp; ALTER TYPE o2 ADD ATTRIBUTE q n"),

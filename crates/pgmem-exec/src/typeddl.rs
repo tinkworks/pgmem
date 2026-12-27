@@ -62,7 +62,8 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                     Some(c) => crate::collation::resolve_for_column(binder.catalog, &ty, c)?,
                     None => None,
                 };
-                fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
+                let id = u32::try_from(fields.len() + 1).unwrap_or(u32::MAX);
+                fields.push(Field { id, name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
             }
             TypeDefKind::Composite { fields, relid: 0 }
         }

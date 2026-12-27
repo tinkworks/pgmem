@@ -118,7 +118,7 @@ pub(crate) fn alter_attributes(
             return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter type of column \"{attr}\" twice")));
         }
         retyped.push(attr);
-        *f = Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims };
+        *f = Field { id: f.id, name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims };
         put_fields(txn, &mut def, fields);
     }
     for (a, r) in actions.iter().zip(&resolved) {
@@ -128,7 +128,9 @@ pub(crate) fn alter_attributes(
         if fields.iter().any(|f| f.name == *attr) {
             return Err(SqlError::new(code::DUPLICATE_COLUMN, format!("column \"{attr}\" of relation \"{ty_name}\" already exists")));
         }
-        fields.push(Field { name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
+        // Above the numbers `CREATE TYPE` gives, and no other attribute's, also of a dropped one.
+        let id = txn.catalog().alloc_oid();
+        fields.push(Field { id, name: attr.clone(), ty: r.ty.clone(), typmod: r.typmod, collation: r.collation, ndims: r.ndims });
         put_fields(txn, &mut def, fields);
         // Stored values of the type get a NULL for the new attribute.
         crate::rowtype_deps::rewrite_stored(txn, def.oid, crate::rowtype_deps::FieldChange::Append)?;

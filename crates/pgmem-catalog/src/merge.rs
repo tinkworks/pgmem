@@ -1766,13 +1766,13 @@ fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) ->
     }
 }
 
-/// [`stored_values_break`] for values nobody has rewritten or checked: an attribute with another name may
-/// be a new one in the place of one that was dropped, and one with another type modifier may refuse them.
+/// [`stored_values_break`] for values nobody has rewritten or checked: they have no value for an attribute
+/// that is a new one in the place of one that was dropped, and another type modifier may refuse them.
 fn new_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
     use super::TypeDefKind::Composite;
     let other = match (before, now) {
         (Composite { fields: had, .. }, Composite { fields, .. }) => {
-            !had.iter().map(|f| (&f.name, f.typmod)).eq(fields.iter().map(|f| (&f.name, f.typmod)))
+            !had.iter().map(|f| (f.id, f.typmod)).eq(fields.iter().map(|f| (f.id, f.typmod)))
         }
         _ => false,
     };

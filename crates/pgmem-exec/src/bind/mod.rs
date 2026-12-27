@@ -459,7 +459,12 @@ pub struct Binder<'a> {
     /// Set to have the constants among the rows of a set operation converted while it binds, to learn
     /// whether they are valid. Otherwise that happens when it runs.
     pub(crate) checks_constants: bool,
+    /// Set to learn which attributes of composite types are named, outside of the views that are read.
+    pub(crate) attributes: RefCell<Option<Attributes>>,
 }
+
+/// The [`Field::id`](pgmem_types::usertype::Field::id) of attributes, by their type and name.
+pub(crate) type Attributes = std::collections::BTreeMap<(Oid, String), u32>;
 
 /// What a statement is bound for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,6 +546,7 @@ impl<'a> Binder<'a> {
             last_collation: Cell::new(collate::Collation::None),
             constant_types: None,
             checks_constants: false,
+            attributes: RefCell::new(None),
             purpose: Cell::new(Purpose::Run),
             locker: None,
             row_share: RefCell::new(None),
@@ -780,6 +786,15 @@ impl<'a> Binder<'a> {
     /// The text of a string constant that is read as `ty`.
     fn constant_text<'t>(&'t self, s: &'t str, ty: &Type) -> &'t str {
         self.constant_types.as_ref().map_or(s, |c| c.read(s, ty))
+    }
+
+    /// Notes that `name`, an attribute of the composite type `ty`, is named.
+    pub(crate) fn note_attribute(&self, ty: &Type, name: &str) {
+        let mut noted = self.attributes.borrow_mut();
+        let (Some(noted), Type::Composite(oid)) = (noted.as_mut(), ty.base()) else { return };
+        if let Some(f) = crate::usertypes::composite_fields(oid).into_iter().find(|f| f.name == name) {
+            noted.insert((oid, f.name), f.id);
+        }
     }
 
     /// Notes a use of parameter `i` (from 0).
