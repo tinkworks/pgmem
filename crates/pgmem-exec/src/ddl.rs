@@ -20,8 +20,8 @@ fn tag(t: &str) -> QueryResult {
     QueryResult { tag: t.to_owned(), ..Default::default() }
 }
 
-pub(crate) fn notice(t: &str, msg: String) -> QueryResult {
-    QueryResult { tag: t.to_owned(), notices: vec![Notice { severity: "NOTICE", code: "00000", message: msg }], ..Default::default() }
+pub(crate) fn notice(t: &str, code: &'static str, msg: String) -> QueryResult {
+    QueryResult { tag: t.to_owned(), notices: vec![Notice { severity: "NOTICE", code, message: msg }], ..Default::default() }
 }
 
 /// The `pg_description` key a `COMMENT ON` refers to, or None for object kinds pgmem keeps no
@@ -204,7 +204,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
                 bind::bind_create_table(binder, ct, state, true)?
             else {
                 let name = ct.name.base();
-                return Ok(notice("CREATE TABLE", format!("relation \"{name}\" already exists, skipping")));
+                return Ok(notice("CREATE TABLE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
             for mut seq in sequences {
@@ -302,7 +302,7 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::CreateSequence(cs) => {
             let Some(mut seq) = bind::bind_create_sequence(binder, cs)? else {
                 let name = cs.name.base();
-                return Ok(notice("CREATE SEQUENCE", format!("relation \"{name}\" already exists, skipping")));
+                return Ok(notice("CREATE SEQUENCE", code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping")));
             };
             let cat = txn.catalog_mut();
             seq.oid = cat.alloc_oid();
@@ -326,6 +326,22 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         Statement::SetSchema { object_type, name, if_exists, schema } => set_schema(*object_type, name, *if_exists, schema, txn),
         other => Err(SqlError::feature_not_supported(format!("statement {other:?} is not supported by pgmem"))),
     }
+}
+
+/// Applies `action`, the drop of a column or constraint of `table` (and its children) that a
+/// CASCADE reached. An earlier drop of the same CASCADE may have taken it, here or in a partition:
+/// that is skipped without a NOTICE.
+pub(crate) fn drop_dependent(
+    txn: &mut Txn,
+    table: &QualName,
+    action: &ir::AlterTableAction,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let outer = state.quiet_skips.replace(true);
+    let result = alter_table_action(txn, table, action, true, env, state);
+    state.quiet_skips.set(outer);
+    result.map(drop)
 }
 
 /// Applies one ALTER TABLE action to table `current`; returns the table's name afterwards.
@@ -412,7 +428,13 @@ pub(crate) fn alter_table_action(
     let snapshot = txn.catalog().clone();
     let b = Binder::new(&snapshot, &[]);
     match bind::bind_alter_table(&b, &table, action, state)? {
-        AlterOutcome::Nothing => Ok(current.clone()),
+        AlterOutcome::Nothing => {
+            // Skipped here, but PostgreSQL still visits the partitions.
+            if matches!(action, ir::AlterTableAction::DropExpression { .. }) {
+                alter_partitions(txn, &table, table.oid, action, recurse, env, state)?;
+            }
+            Ok(current.clone())
+        }
         AlterOutcome::Replace { def, rename_from, sequences, validate } => {
             if retype {
                 crate::rowtype_deps::check_alter(txn.catalog(), &table, action)?;
@@ -573,7 +595,7 @@ fn rename_index(name: &ir::ObjectName, new_name: &str, if_exists: bool, txn: &mu
     let rel = txn.catalog().find_relation(name)?;
     let Some(Relation::Index { table, .. }) = rel else {
         return match rel {
-            None if if_exists => Ok(notice("ALTER INDEX", format!("relation \"{}\" does not exist, skipping", name.base()))),
+            None if if_exists => Ok(notice("ALTER INDEX", "00000", format!("relation \"{}\" does not exist, skipping", name.base()))),
             None => Err(SqlError::undefined_table(&name.to_string())),
             Some(r) => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not an index", r.name()))),
         };
@@ -1423,7 +1445,7 @@ pub(crate) fn create_schema(cs: &ir::CreateSchema, txn: &mut Txn, user: &str) ->
     }
     if txn.catalog().schema_exists(&name) {
         if cs.if_not_exists {
-            return Ok(notice("CREATE SCHEMA", format!("schema \"{name}\" already exists, skipping")));
+            return Ok(notice("CREATE SCHEMA", code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists, skipping")));
         }
         return Err(SqlError::new(code::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists")));
     }
@@ -1770,7 +1792,7 @@ pub(crate) fn set_schema(kind: ObjectType, name: &ir::ObjectName, if_exists: boo
     }
     let Some(rel) = txn.catalog().lookup_relation(name)? else {
         if if_exists {
-            return Ok(notice(tag_name, format!("relation \"{}\" does not exist, skipping", name.base())));
+            return Ok(notice(tag_name, "00000", format!("relation \"{}\" does not exist, skipping", name.base())));
         }
         if let Some(t) = txn.catalog().find_composite_relation(name)? {
             return Err(crate::alter_table::is_composite(&t.name));

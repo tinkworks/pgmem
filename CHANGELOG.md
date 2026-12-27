@@ -49,6 +49,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 ### Fixed
 
 - `TRUNCATE ... CASCADE` sends its `truncate cascades to table` notices, and locks and empties the tables, in PostgreSQL's order (#457): the tables that reference the named ones, by OID, then those that reference these, and so on. It took them by name. Without `CASCADE`, the error names the first referencing table by OID too.
+- The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
+  - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
+  - `DROP COLUMN` of a system column fails with `0A000`, also with `IF EXISTS`.
+  - `ALTER COLUMN ... DROP EXPRESSION` works on a table with a child that inherits the column through two parents. It failed with `55000`.
 - Malformed input that ended more than its statement (#440), found by fuzzing:
   - An array parameter in binary format that claims more elements than it holds could abort the whole process (`memory allocation of ... bytes failed`). Arrays past PostgreSQL's size limit fail with `54000`, and one with an empty dimension is `{}`.
   - `''::jsonpath`, and a path of only blanks or only a mode, closed the connection. They fail with `22P02` and `42601`. A path that ends early is reported `at end of jsonpath input`, not at its last token.
