@@ -225,12 +225,7 @@ fn timing_of(c: &pgmem_catalog::Constraint) -> ir::ConstraintTiming {
 
 /// A new sequence for a copied identity column, with the source sequence's parameters.
 fn identity_sequence(b: &Binder, src: &TableDef, column: &str, table: &TableDef, taken: &mut Vec<String>) -> SqlResult<SequenceDef> {
-    let owner = Some((src.name.clone(), column.to_owned()));
-    let from = b
-        .catalog
-        .sequences()
-        .find(|s| s.schema == src.schema && s.owned_by == owner)
-        .ok_or_else(|| SqlError::internal("identity column without a sequence"))?;
+    let from = b.catalog.identity_sequence(src, column).ok_or_else(|| SqlError::internal("identity column without a sequence"))?;
     let name = b.catalog.choose_relation_name(&table.schema, &table.name, &[column], "seq", taken);
     taken.push(name.clone());
     Ok(SequenceDef {

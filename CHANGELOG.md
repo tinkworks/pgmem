@@ -48,6 +48,9 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- A sequence that `OWNED BY` ties to an identity column is no longer taken for the identity's own (#477). `pg_depend.deptype` is `a` for it, not `i`, and `information_schema.sequences` lists it.
+  - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
+  - `ALTER SEQUENCE ... OWNED BY` on an identity's own sequence fails with `0A000`.
 - `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
 - The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
   - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
