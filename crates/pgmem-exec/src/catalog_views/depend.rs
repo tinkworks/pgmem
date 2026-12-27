@@ -11,7 +11,7 @@ use super::model::{
 };
 use super::{FromRelation, Spec, boolean, ch, name, oid, snapshot, txt};
 use crate::bind::ddl::column_collation_oid;
-use crate::bind::{Binder, FunctionItems, Scope, ScopeCol, expr_key, function_item_key, output_name};
+use crate::bind::{Binder, Ctx, FunctionItems, Level, Scope, ScopeCol, expr_key, function_item_key, output_name};
 use crate::eval::EvalCtx;
 use crate::funcs::string::quote_ident;
 use crate::plan::Row;
@@ -182,7 +182,7 @@ impl<'a> Analyzer<'a> {
         self.with(with.as_ref(), outer);
         let mut items = Vec::new();
         let alias = alias.as_ref().map(|a| ir::TableAlias { name: a.clone(), columns: Vec::new(), column_types: Vec::new() });
-        self.table_ref(&ir::TableRef::Table { name: table.clone(), alias, only: false }, outer, &mut items);
+        self.table_ref(&ir::TableRef::Table { name: table.clone(), alias, only: false, sample: None }, outer, &mut items);
         let Some(target) = items.first().cloned() else { return Vec::new() };
         from.iter().for_each(|t| self.table_ref(t, outer, &mut items));
         let mut levels = outer.to_vec();
@@ -694,6 +694,31 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+/// Replaces the functions `refs` took from the names called with those the calls resolve to, by the
+/// types of their arguments, and adds the types that untyped constants are read as (`mood = 'sad'`).
+/// `refs` stays as it is when `bind` fails.
+fn resolve_refs(catalog: &Catalog, refs: &mut Refs, bind: impl FnOnce(&Binder) -> SqlResult<()>) {
+    let b = Binder::new(catalog, &[]);
+    b.constants_read.replace(Some(Vec::new()));
+    if bind(&b).is_err() {
+        return;
+    }
+    refs.funcs.clear();
+    b.function_names().iter().for_each(|(_, f)| push(&mut refs.funcs, *f));
+    for ty in b.constants_read.take().unwrap_or_default() {
+        let o = type_oid(catalog, &ty);
+        if user_type(o) {
+            push(&mut refs.types, o);
+        }
+    }
+}
+
+/// [`resolve_refs`] for expressions over `scope`.
+fn resolve_expr_refs(catalog: &Catalog, refs: &mut Refs, exprs: &[&ir::Expr], scope: Scope) {
+    let level = Level::new(scope);
+    resolve_refs(catalog, refs, |b| exprs.iter().try_for_each(|e| b.bind_expr(e, &Ctx::new(&level)).map(|_| ())));
+}
+
 fn attnum(i: usize) -> i32 {
     i32::try_from(i + 1).unwrap_or(0)
 }
@@ -717,7 +742,10 @@ fn query_refs(catalog: &Catalog, q: &ir::Query, search_path: &[String], seen: &[
         a.seen = seen;
         a.root = Some(q);
         a.query(q, &[]);
-        a.refs
+        let mut refs = a.refs;
+        let top = Level::new(Scope::default());
+        resolve_refs(catalog, &mut refs, |b| b.bind_query(q, &Ctx::new(&top)).map(|_| ()));
+        refs
     })
 }
 
@@ -753,7 +781,9 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
         for e in exprs {
             a.expr(e, &levels);
         }
-        a.refs
+        let mut refs = a.refs;
+        resolve_expr_refs(catalog, &mut refs, exprs, crate::bind::dml::physical_scope(t, &t.name));
+        refs
     })
 }
 
@@ -848,15 +878,19 @@ pub(crate) fn policy_reads_column(catalog: &Catalog, p: &pgmem_catalog::PolicyDe
     p.exprs().any(|e| policy_expr_refs(catalog, table, e).cols.contains(&(rel, attnum(slot))))
 }
 
-/// What an expression over no relation (a domain CHECK, an argument default) references.
-fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr]) -> Refs {
+/// What an expression over no relation (a domain CHECK, whose `VALUE` is of type `value`, or an
+/// argument default) references.
+fn free_expr_refs(catalog: &Catalog, schema: &str, exprs: &[&ir::Expr], value: Option<&Type>) -> Refs {
     let path = [schema.to_owned(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
         for e in exprs {
             a.expr(e, &[]);
         }
-        a.refs
+        let mut refs = a.refs;
+        let value = value.map(|ty| ScopeCol::new(None, "value".to_owned(), ty.clone()));
+        resolve_expr_refs(catalog, &mut refs, exprs, Scope::from_cols(value.into_iter().collect()));
+        refs
     })
 }
 
@@ -1102,7 +1136,7 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     d.add(me, Addr(TYPE_CLASS_OID, b, 0), 'n');
                 }
                 if let Some(e) = default {
-                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e]);
+                    let mut refs = free_expr_refs(catalog, &ty.schema, &[e], None);
                     // A constant default is cooked to a constant of the base type.
                     if string_literal(e).is_some() && user_type(b) {
                         push(&mut refs.types, b);
@@ -1113,7 +1147,7 @@ fn type_deps(m: &Model, d: &mut Deps) {
                     let ca = Addr(CONSTRAINT_CLASS_OID, con.oid, 0);
                     d.add(ca, me, 'a');
                     if let Some(check) = checks.iter().find(|c| c.oid == con.oid) {
-                        d.add_refs(ca, &free_expr_refs(catalog, &ty.schema, &[&check.expr]), None, 'n', 'n');
+                        d.add_refs(ca, &free_expr_refs(catalog, &ty.schema, &[&check.expr], Some(base)), None, 'n', 'n');
                     }
                 }
             }
@@ -1161,7 +1195,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         }
         // Argument defaults are recorded separately, cooked to the parameter types.
         let defaults: Vec<&ir::Expr> = f.args.iter().filter_map(|a| a.default.as_ref()).collect();
-        let mut refs = free_expr_refs(catalog, &f.schema, &defaults);
+        let mut refs = free_expr_refs(catalog, &f.schema, &defaults, None);
         for a in &f.args {
             let o = type_oid(catalog, &a.ty);
             if a.default.as_ref().is_some_and(|e| string_literal(e).is_some()) && user_type(o) {

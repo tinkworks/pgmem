@@ -104,7 +104,7 @@ fn select(catalog: &Catalog, q: &ir::Query, cx: &Context) -> SqlResult<Option<Pl
     let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
     let plain = q.with.is_none() && q.order_by.is_empty() && q.limit.is_none() && q.offset.is_none() && q.locking.is_empty();
     let grouped = s.distinct != ir::Distinct::All || !s.group_by.is_empty() || s.grouping_sets.is_some() || s.having.is_some();
-    let [ir::TableRef::Table { name, alias, only }] = s.from.as_slice() else { return Ok(None) };
+    let [ir::TableRef::Table { name, alias, only, sample: None }] = s.from.as_slice() else { return Ok(None) };
     if !plain || grouped || items_have_subquery(&s.projection) || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
         return Ok(None);
     }

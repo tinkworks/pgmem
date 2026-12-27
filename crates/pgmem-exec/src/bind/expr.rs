@@ -1605,8 +1605,10 @@ impl Binder<'_> {
         let dctx = Ctx::new(&empty);
         for a in call.def.args.iter().filter(|a| a.mode.is_input()).skip(args.len() - 1) {
             let d = a.default.as_ref().ok_or_else(|| SqlError::internal("argument without default"))?;
-            let (e, t) = self.quietly(|| self.bind_expr(d, &dctx))?;
-            args.push(coerce(self, e, &t, &a.ty, CoercionContext::Assignment)?);
+            args.push(self.quietly(|| {
+                let (e, t) = self.bind_expr(d, &dctx)?;
+                coerce(self, e, &t, &a.ty, CoercionContext::Assignment)
+            })?);
         }
         Ok(Some((call.def, args)))
     }

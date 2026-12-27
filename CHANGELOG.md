@@ -48,6 +48,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
 
 ### Fixed
 
+- `pg_get_viewdef` prints more of the clauses that change what a view returns (#482). Two views that differed in one of them printed the same.
+  - `ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUPING(...)`, `TABLESAMPLE` (every row is still read), `ORDER BY ... USING`, and `ORDER BY`, `LIMIT` and `WITH` around a parenthesized `SELECT` or after `VALUES`.
+  - The precision of a cast of `ARRAY[...]` (`ARRAY[price]::numeric(5,1)[]`), and `COLLATE` around a converted value (`((v)::text COLLATE "C")`).
+  - A column merged by `USING` prints as the input it is read from: `u.id` for `t RIGHT JOIN u USING (id)`, and `id` when the inputs' types differ.
+  - System relations print with their schema where it is needed (`information_schema.tables`), and `*` over one prints its columns.
+  - `VALUES` under other column names prints as a `SELECT` from it, and a partial list of column aliases prints in full.
+- `ORDER BY ... USING >` sorts in descending order; it sorted in ascending order. An operator that does not order fails with `42809`.
+- `GROUP BY ()` returns one row for an empty table. It returned none.
+- A second `ORDER BY`, `LIMIT`, `OFFSET` or `WITH` around a parenthesized query that has one fails with `42601`, and `FOR UPDATE` after one is accepted. A view with `TABLESAMPLE` is not automatically updatable.
+- `pg_depend` names the function that a view, constraint or default calls, by the types of the arguments (#482), not a user function that shares the name of a built-in one. It also has the enum or other user type that an untyped constant of a view or constraint is read as (`mood = 'sad'`), so `DROP TYPE` is refused.
 - A sequence that `OWNED BY` ties to an identity column is no longer taken for the identity's own (#477). `pg_depend.deptype` is `a` for it, not `i`, and `information_schema.sequences` lists it.
   - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
   - `LIKE ... INCLUDING IDENTITY` of a partition copies the options of the partitioned table's sequence. It failed with `XX000`.

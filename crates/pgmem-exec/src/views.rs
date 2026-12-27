@@ -112,10 +112,11 @@ pub fn not_updatable_reason(v: &ViewDef) -> Option<&'static str> {
     if exprs().any(|e| contains_call(e, true)) {
         return Some("Views that return window functions are not automatically updatable.");
     }
-    if !matches!(sel.from.as_slice(), [ir::TableRef::Table { .. }]) {
-        return Some("Views that do not select from a single table or view are not automatically updatable.");
+    match sel.from.as_slice() {
+        [ir::TableRef::Table { sample: None, .. }] => None,
+        [ir::TableRef::Table { .. }] => Some("Views containing TABLESAMPLE are not automatically updatable."),
+        _ => Some("Views that do not select from a single table or view are not automatically updatable."),
     }
-    None
 }
 
 /// The view's check option: `Some(true)` CASCADED, `Some(false)` LOCAL, None without one.
@@ -186,7 +187,7 @@ fn resolve_below(catalog: &Catalog, v: &ViewDef, cascaded: bool) -> SqlResult<Re
         return Ok(Err(reason));
     }
     let ir::SetExpr::Select(sel) = &v.query.body else { return Ok(Err("")) };
-    let [ir::TableRef::Table { name, alias, only }] = sel.from.as_slice() else { return Ok(Err("")) };
+    let [ir::TableRef::Table { name, alias, only, .. }] = sel.from.as_slice() else { return Ok(Err("")) };
     let qualifier = alias.as_ref().map_or_else(|| name.base().to_owned(), |a| a.name.clone());
     let rel = pgmem_types::context::with_search_path(&v.search_path, || catalog.find_relation(name))?;
     // The columns below this view, by name, and how to write them.

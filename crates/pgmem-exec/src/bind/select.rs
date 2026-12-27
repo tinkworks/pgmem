@@ -235,7 +235,9 @@ impl Binder<'_> {
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
     fn order_by_outputs(&self, b: BoundQuery, order_by: &[ir::OrderByExpr], set_op: bool, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(None, c.name.clone(), c.ty.clone()) };
+        // A view's definition qualifies the columns of a VALUES list.
+        let item = (!set_op).then(|| "*VALUES*".to_owned());
+        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(item.clone(), c.name.clone(), c.ty.clone()) };
         let scope = Scope::from_cols(b.columns.iter().map(column).collect());
         let level = Level::sharing(scope, ctx.current());
         let octx = ctx.nested_same_level(&level).with_clause(Clause::OrderBy);
@@ -813,7 +815,7 @@ impl Binder<'_> {
     /// items as the immediately enclosing level). Returns whether the item is lateral.
     fn bind_table_ref(&self, item: &ir::TableRef, ctx: &Ctx, left: &Scope) -> SqlResult<(Rel, Scope, bool)> {
         match item {
-            ir::TableRef::Table { name, alias, only } => {
+            ir::TableRef::Table { name, alias, only, .. } => {
                 let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
                     super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || pgmem_types::ErrorRef::Relation(name.0.join(".")))
                 })?;

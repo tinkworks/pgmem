@@ -4,18 +4,21 @@ use crate::expr::{lower_expr, lower_exprs};
 use crate::in_clause;
 use crate::{ident, object_name, unsupported};
 use pgmem_ir::{
-    Cte, Distinct, Expr, FrameBound, FrameExclude, FrameUnits, FunctionCall, JoinConstraint, JoinKind, LockClause, LockStrength,
-    NamedWindow, OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator, TableAlias, TableRef, WindowFrame, WindowSpec, With,
+    Cte, Distinct, Expr, FrameBound, FrameExclude, FrameUnits, FunctionCall, GroupItem, JoinConstraint, JoinKind, LockClause, LockStrength,
+    NamedWindow, OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator, TableAlias, TableRef, TableSample, WindowFrame, WindowSpec,
+    With,
 };
 use pgmem_types::{SqlError, SqlResult, code};
 use sqlparser::ast as sq;
 use sqlparser::ast::Spanned;
+use sqlparser::tokenizer::Location;
 
 pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
     let _depth = crate::depth::Deeper::enter(1)?;
     if !q.pipe_operators.is_empty() || q.settings.is_some() || q.format_clause.is_some() || q.for_clause.is_some() {
         return Err(unsupported("this query syntax"));
     }
+    let starts = ClauseStarts::of(&q);
     let with = q.with.map(lower_with).transpose()?;
     let body = lower_set_expr(*q.body)?;
     let order_by = match q.order_by {
@@ -43,9 +46,6 @@ pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
     if let Some(fetch) = q.fetch {
         if fetch.percent {
             return Err(unsupported("FETCH ... PERCENT"));
-        }
-        if fetch.with_ties && order_by.is_empty() {
-            return Err(SqlError::syntax("WITH TIES cannot be specified without ORDER BY clause"));
         }
         with_ties = fetch.with_ties;
         limit = Some(match fetch.quantity {
@@ -84,7 +84,80 @@ pub(crate) fn lower_query(q: sq::Query) -> SqlResult<Query> {
             skip_locked: matches!(l.nonblock, Some(sq::NonBlock::SkipLocked)),
         });
     }
-    Ok(Query { with, body, order_by, limit, offset, with_ties, locking })
+    let q = Query { with, body, order_by, limit, offset, with_ties, locking };
+    let q = match q.body {
+        SetExpr::Query(inner) => with_options(*inner, Query { body: SetExpr::Values(Vec::new()), ..q }, &starts)?,
+        _ => q,
+    };
+    if with_ties && q.order_by.is_empty() {
+        return Err(SqlError::syntax("WITH TIES cannot be specified without ORDER BY clause"));
+    }
+    Ok(q)
+}
+
+/// Where the clauses around a query's body start.
+struct ClauseStarts {
+    with: Option<Location>,
+    order_by: Option<Location>,
+    limit: Option<Location>,
+    offset: Option<Location>,
+}
+
+impl ClauseStarts {
+    fn of(q: &sq::Query) -> ClauseStarts {
+        let before = |e: &sq::Expr| crate::token_before(e.span().start);
+        let (limit, offset) = match &q.limit_clause {
+            Some(sq::LimitClause::LimitOffset { limit, offset, .. }) => {
+                (limit.as_ref().and_then(before), offset.as_ref().and_then(|o| before(&o.value)))
+            }
+            _ => (None, None),
+        };
+        let fetch = q.fetch.as_ref().and_then(|f| f.quantity.as_ref()).and_then(before).and_then(crate::token_before);
+        let order_by = q.order_by.as_ref().and_then(|o| match &o.kind {
+            sq::OrderByKind::Expressions(items) => items.first().map(|i| i.expr.span().start),
+            sq::OrderByKind::All(_) => None,
+        });
+        ClauseStarts { with: q.with.as_ref().map(|w| w.with_token.0.span.start), order_by, limit: limit.or(fetch), offset }
+    }
+}
+
+/// `insertSelectOptions`: the clauses after a parenthesized query (`outer`, whose body is ignored)
+/// are its own, `(SELECT a FROM t) ORDER BY a`, unless it has them already.
+fn with_options(mut inner: Query, outer: Query, starts: &ClauseStarts) -> SqlResult<Query> {
+    let repeated = |clause: &str, at: Option<Location>| {
+        let e = SqlError::syntax(format!("multiple {clause} clauses not allowed"));
+        Err(match at.and_then(crate::position_in_parsed) {
+            Some(p) => e.with_position(p),
+            None => e,
+        })
+    };
+    if !outer.order_by.is_empty() {
+        if !inner.order_by.is_empty() {
+            return repeated("ORDER BY", starts.order_by);
+        }
+        inner.order_by = outer.order_by;
+    }
+    inner.locking.extend(outer.locking);
+    if outer.offset.is_some() {
+        if inner.offset.is_some() {
+            return repeated("OFFSET", starts.offset);
+        }
+        inner.offset = outer.offset;
+    }
+    if outer.limit.is_some() {
+        if inner.limit.is_some() {
+            return repeated("LIMIT", starts.limit);
+        }
+        inner.limit = outer.limit;
+        inner.with_ties = outer.with_ties;
+    }
+    if outer.with.is_some() {
+        if inner.with.is_some() {
+            return repeated("WITH", starts.with);
+        }
+        inner.with = outer.with;
+    }
+    Ok(inner)
 }
 
 /// `LIMIT ALL` and `LIMIT NULL` both mean "no limit".
@@ -162,10 +235,11 @@ fn lower_set_expr(body: sq::SetExpr) -> SqlResult<SetExpr> {
             SetExpr::Select(Box::new(Select {
                 distinct: Distinct::All,
                 projection: vec![SelectItem::Wildcard],
-                from: vec![TableRef::Table { name: pgmem_ir::ObjectName(parts), alias: None, only: false }],
+                from: vec![TableRef::Table { name: pgmem_ir::ObjectName(parts), alias: None, only: false, sample: None }],
                 selection: None,
                 group_by: Vec::new(),
                 grouping_sets: None,
+                group_items: Vec::new(),
                 having: None,
                 windows: Vec::new(),
             }))
@@ -185,7 +259,7 @@ fn lower_select(s: sq::Select) -> SqlResult<Select> {
     let projection = s.projection.into_iter().map(lower_select_item).collect::<SqlResult<Vec<_>>>()?;
     let from = s.from.into_iter().map(lower_table_with_joins).collect::<SqlResult<Vec<_>>>()?;
     let selection = s.selection.map(|e| in_clause("WHERE", || lower_expr(e))).transpose()?;
-    let (group_by, grouping_sets) = match s.group_by {
+    let (group_by, grouping_sets, group_items) = match s.group_by {
         sq::GroupByExpr::Expressions(exprs, modifiers) => {
             if !modifiers.is_empty() {
                 return Err(unsupported("GROUP BY modifiers"));
@@ -206,22 +280,40 @@ fn lower_select(s: sq::Select) -> SqlResult<Select> {
             Ok(NamedWindow { name: ident(&w.0), spec })
         })
         .collect::<SqlResult<Vec<_>>>()?;
-    Ok(Select { distinct, projection, from, selection, group_by, grouping_sets, having, windows })
+    Ok(Select { distinct, projection, from, selection, group_by, grouping_sets, group_items, having, windows })
 }
 
 /// A GROUP BY list: plain expressions, or (with GROUPING SETS / ROLLUP / CUBE) the distinct
 /// grouping expressions and the expanded sets over them, in Postgres' order
 /// (`expand_grouping_sets`): the cross product of the items' sets, ROLLUP from longest to
-/// empty, CUBE as every subset.
-fn lower_group_by(exprs: Vec<sq::Expr>) -> SqlResult<(Vec<Expr>, Option<pgmem_ir::GroupingSets>)> {
-    let grouped = |e: &sq::Expr| matches!(e, sq::Expr::Rollup(_) | sq::Expr::Cube(_) | sq::Expr::GroupingSets(_));
+/// empty, CUBE as every subset. Then the list as written.
+fn lower_group_by(exprs: Vec<sq::Expr>) -> SqlResult<(Vec<Expr>, Option<pgmem_ir::GroupingSets>, Vec<GroupItem>)> {
+    let grouped = |e: &sq::Expr| match e {
+        sq::Expr::Rollup(_) | sq::Expr::Cube(_) | sq::Expr::GroupingSets(_) => true,
+        // `()`: one group, whether or not there are rows.
+        sq::Expr::Tuple(list) => list.is_empty(),
+        _ => false,
+    };
     if !exprs.iter().any(grouped) {
-        return Ok((lower_exprs(exprs)?, None));
+        return Ok((lower_exprs(exprs)?, None, Vec::new()));
     }
+    let mut items: Vec<GroupItem> = Vec::new();
     let mut distinct: Vec<Expr> = Vec::new();
     let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
     for item in exprs {
-        let item_sets = group_item_sets(item, &mut distinct)?;
+        let (item_sets, written) = group_item_sets(item, &mut distinct)?;
+        match written {
+            // A list outside the grouping sets is its expressions, each of them once.
+            // `()` adds nothing to other items.
+            GroupItem::Keys(keys) => {
+                for key in keys.into_iter().map(|k| GroupItem::Keys(vec![k])) {
+                    if !items.contains(&key) {
+                        items.push(key);
+                    }
+                }
+            }
+            other => items.push(other),
+        }
         sets = sets
             .iter()
             .flat_map(|prefix| {
@@ -233,7 +325,10 @@ fn lower_group_by(exprs: Vec<sq::Expr>) -> SqlResult<(Vec<Expr>, Option<pgmem_ir
             })
             .collect();
     }
-    Ok((distinct, Some(sets)))
+    if items.is_empty() {
+        items.push(GroupItem::Keys(Vec::new()));
+    }
+    Ok((distinct, Some(sets), items))
 }
 
 /// The index of `e` among the distinct grouping expressions.
@@ -252,7 +347,7 @@ fn group_index(e: sq::Expr, distinct: &mut Vec<Expr>) -> SqlResult<usize> {
 fn group_list(list: Vec<sq::Expr>, distinct: &mut Vec<Expr>) -> SqlResult<Vec<Vec<usize>>> {
     let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
     for e in list {
-        let item = group_item_sets(e, distinct)?;
+        let (item, _) = group_item_sets(e, distinct)?;
         sets = sets
             .iter()
             .flat_map(|p| {
@@ -267,33 +362,57 @@ fn group_list(list: Vec<sq::Expr>, distinct: &mut Vec<Expr>) -> SqlResult<Vec<Ve
     Ok(sets)
 }
 
-fn group_item_sets(item: sq::Expr, distinct: &mut Vec<Expr>) -> SqlResult<Vec<Vec<usize>>> {
+/// The sets a GROUP BY item stands for, and the item itself.
+fn group_item_sets(item: sq::Expr, distinct: &mut Vec<Expr>) -> SqlResult<(Vec<Vec<usize>>, GroupItem)> {
     let flat = |lists: Vec<Vec<sq::Expr>>, distinct: &mut Vec<Expr>| -> SqlResult<Vec<Vec<usize>>> {
         lists.into_iter().map(|l| l.into_iter().map(|e| group_index(e, distinct)).collect()).collect()
+    };
+    let keys = |list: &Vec<usize>| {
+        let mut once: Vec<usize> = Vec::new();
+        list.iter().for_each(|k| {
+            if !once.contains(k) {
+                once.push(*k)
+            }
+        });
+        GroupItem::Keys(once)
     };
     Ok(match item {
         sq::Expr::Rollup(lists) => {
             let parts = flat(lists, distinct)?;
-            (0..=parts.len()).rev().map(|n| parts[..n].concat()).collect()
+            let written = GroupItem::Rollup(parts.iter().map(keys).collect());
+            ((0..=parts.len()).rev().map(|n| parts[..n].concat()).collect(), written)
         }
         sq::Expr::Cube(lists) => {
             let parts = flat(lists, distinct)?;
+            let written = GroupItem::Cube(parts.iter().map(keys).collect());
             let n = parts.len();
-            (0..1u64 << n)
+            let sets = (0..1u64 << n)
                 .rev()
                 .map(|mask| (0..n).filter(|i| mask & (1 << (n - 1 - i)) != 0).flat_map(|i| parts[i].clone()).collect())
-                .collect()
+                .collect();
+            (sets, written)
         }
         sq::Expr::GroupingSets(lists) => {
             let mut out = Vec::new();
             for l in lists {
                 out.extend(group_list(l, distinct)?);
             }
-            out
+            let written = GroupItem::Sets(out.iter().map(keys).collect());
+            (out, written)
         }
-        sq::Expr::Nested(inner) if !matches!(*inner, sq::Expr::Tuple(_)) => vec![vec![group_index(*inner, distinct)?]],
-        sq::Expr::Tuple(list) => group_list(list, distinct)?,
-        e => vec![vec![group_index(e, distinct)?]],
+        sq::Expr::Tuple(list) => {
+            let sets = group_list(list, distinct)?;
+            let written = keys(&sets.concat());
+            (sets, written)
+        }
+        e => {
+            let e = match e {
+                sq::Expr::Nested(inner) if !matches!(*inner, sq::Expr::Tuple(_)) => *inner,
+                e => e,
+            };
+            let key = group_index(e, distinct)?;
+            (vec![vec![key]], GroupItem::Keys(vec![key]))
+        }
     })
 }
 
@@ -391,13 +510,18 @@ fn lower_table_function_args(args: Vec<sq::FunctionArg>) -> SqlResult<Vec<Expr>>
 
 pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
     Ok(match f {
-        sq::TableFactor::Table { name: written, alias, args, with_ordinality, inheritance, .. } => {
+        sq::TableFactor::Table { name: written, alias, args, with_ordinality, inheritance, sample, .. } => {
             let name = object_name(&written)?;
             let only = matches!(inheritance, Some(sq::TableInheritance::Only { .. }));
             match args {
                 None => {
                     crate::note_name(pgmem_types::ErrorRef::Relation, &written, &name);
-                    TableRef::Table { name, alias: lower_alias(alias), only }
+                    let sample = sample.map(|s| match s {
+                        sq::TableSampleKind::BeforeTableAlias(s) | sq::TableSampleKind::AfterTableAlias(s) => {
+                            lower_sample(*s).map(Box::new)
+                        }
+                    });
+                    TableRef::Table { name, alias: lower_alias(alias), only, sample: sample.transpose()? }
                 }
                 Some(args) => {
                     let mut call = FunctionCall::new(name.base(), Vec::new());
@@ -447,15 +571,47 @@ pub(crate) fn lower_table_factor(f: sq::TableFactor) -> SqlResult<TableRef> {
     })
 }
 
+/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`.
+fn lower_sample(s: sq::TableSample) -> SqlResult<TableSample> {
+    let method = match s.name {
+        Some(sq::TableSampleMethod::Bernoulli) => "bernoulli",
+        Some(sq::TableSampleMethod::System) => "system",
+        Some(sq::TableSampleMethod::Block) => {
+            return Err(SqlError::new(code::UNDEFINED_OBJECT, "tablesample method block does not exist"));
+        }
+        Some(sq::TableSampleMethod::Row) | None => return Err(unsupported("this TABLESAMPLE syntax")),
+    };
+    let percent = match s.quantity {
+        Some(q) if q.parenthesized && q.unit.is_none() && s.bucket.is_none() && s.offset.is_none() => lower_expr(q.value)?,
+        _ => return Err(unsupported("this TABLESAMPLE syntax")),
+    };
+    let repeatable = s.seed.map(|seed| lower_expr(sq::Expr::Value(seed.value))).transpose()?;
+    Ok(TableSample { method: method.to_owned(), percent, repeatable })
+}
+
+/// Whether `USING op` sorts in descending order, and the operator when it is not that of `DESC` or
+/// `ASC`.
+fn sort_operator(op: &sq::ObjectName) -> SqlResult<(bool, Option<String>)> {
+    let name = op.0.last().map(ToString::to_string).unwrap_or_default();
+    match name.as_str() {
+        "<" => Ok((false, None)),
+        ">" => Ok((true, None)),
+        "~<~" | "*<" => Ok((false, Some(name))),
+        "~>~" | "*>" => Ok((true, Some(name))),
+        _ => Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("operator {name} is not a valid ordering operator"))
+            .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")),
+    }
+}
+
 pub(crate) fn lower_order_by_expr(o: sq::OrderByExpr) -> SqlResult<OrderByExpr> {
     if o.with_fill.is_some() {
         return Err(unsupported("WITH FILL"));
     }
-    Ok(OrderByExpr {
-        expr: lower_expr(o.expr)?,
-        desc: matches!(o.options.sort, Some(sq::OrderBySort::Desc)),
-        nulls_first: o.options.nulls_first,
-    })
+    let (desc, using) = match &o.options.sort {
+        Some(sq::OrderBySort::Using(op)) => sort_operator(op)?,
+        sort => (matches!(sort, Some(sq::OrderBySort::Desc)), None),
+    };
+    Ok(OrderByExpr { expr: lower_expr(o.expr)?, desc, using, nulls_first: o.options.nulls_first })
 }
 
 pub(crate) fn lower_window_spec(spec: sq::WindowSpec) -> SqlResult<WindowSpec> {

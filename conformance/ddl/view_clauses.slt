@@ -1,0 +1,1140 @@
+# What pg_get_viewdef prints of clauses that change what a view returns, and what pg_depend
+# records of a view (#482)
+
+statement ok
+create schema s1
+
+statement ok
+create type s1.mood as enum ('a','b')
+
+statement ok
+create type pair as (x int, y numeric(5,1))
+
+statement ok
+create table t (id int, a int, b text, price numeric(10,2), at timestamptz, ts timestamp, p pair, m s1.mood, tags text[], c varchar(5))
+
+statement ok
+create table u (id int, a int, q text)
+
+statement ok
+create function lower(int) returns int language sql as 'select 1'
+
+statement ok
+create function s1.upper(text) returns text language sql as 'select $1'
+
+statement ok
+create function public.upper(text) returns text language sql as 'select $1'
+
+statement ok
+create function public.abs(text) returns text language sql as 'select $1'
+
+statement ok
+create function public.count(text) returns text language sql as 'select $1'
+
+statement ok
+create table t2 (a int default abs(-1), b text default upper('x'), check (upper(b) = 'X'), check (lower(a) = 1))
+
+statement ok
+create index t2i on t2 (upper(b))
+
+statement ok
+create domain nums as numeric(6,2)[]
+
+statement ok
+create domain nn as numeric(6,2)
+
+statement ok
+create table j_a (id int, v varchar(5), k text, x numeric(5,2))
+
+statement ok
+create table j_b (id int, v varchar(9), k varchar(3), x numeric(7,2))
+
+statement ok
+create function vf(text, int) returns int language sql as 'select 1'
+
+statement ok
+create function vf(int, int) returns int language sql as 'select 1'
+
+statement ok
+create domain dd as text check (upper(value) = value and vf(value, 1) > 0) default upper('x')
+
+statement ok
+create function df(x text default upper('a'), y s1.mood default 'a') returns int language sql as 'select vf(1, 1)'
+
+statement ok
+create table t3 (m s1.mood check (m <> 'a'), n text default vf('q', 1)::text)
+
+# Grouping sets
+
+statement ok
+create view g1 as select a, b, count(*) from t group by rollup (a, b)
+
+statement ok
+create view g2 as select a, b, count(*) from t group by cube (a, b)
+
+statement ok
+create view g3 as select a, b, count(*) from t group by grouping sets ((a, b), (a), ())
+
+statement ok
+create view g4 as select a, b, count(*), grouping(a, b) from t group by a, rollup (b, (id, c)), cube ((a, b), c)
+
+statement ok
+create view g9 as select count(*) from t group by grouping sets ((), ())
+
+statement ok
+create view g10 as select a, b from t group by rollup(1, 2) having grouping(a) = 0 order by grouping(b), a
+
+statement ok
+create view g11 as select lower(b), count(*) from t group by rollup(lower(b), (a, b))
+
+statement ok
+create view g12 as select a, b, id, count(*) from t group by (a, b), rollup (id), a
+
+statement ok
+create view g13 as select count(*) from t group by ()
+
+statement ok
+create view g14 as select count(*) from t group by (), a, cube (b)
+
+statement ok
+create view g15 as select a, (select grouping(t.a)) z from t group by grouping sets ((a, a), (b), ()) order by grouping(a, b) desc
+
+statement ok
+create view g16 as select b || 'x' as x, count(*) from t group by grouping sets ((b || 'x'), (c, b || 'x'))
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('g1', 'g2', 'g3', 'g4', 'g9', 'g10', 'g11', 'g12', 'g13', 'g14', 'g15', 'g16') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+g1 |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY ROLLUP(a, b); |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY ROLLUP(a, b);
+g10 |  SELECT a,\n    b\n   FROM t\n  GROUP BY ROLLUP(a, b)\n HAVING (GROUPING(a) = 0)\n  ORDER BY GROUPING(b), a; |  SELECT a,\n    b\n   FROM t\n  GROUP BY ROLLUP(a, b)\n HAVING GROUPING(a) = 0\n  ORDER BY (GROUPING(b)), a;
+g11 |  SELECT lower(b) AS lower,\n    count(*) AS count\n   FROM t\n  GROUP BY ROLLUP((lower(b)), (a, b)); |  SELECT lower(b) AS lower,\n    count(*) AS count\n   FROM t\n  GROUP BY ROLLUP((lower(b)), (a, b));
+g12 |  SELECT a,\n    b,\n    id,\n    count(*) AS count\n   FROM t\n  GROUP BY a, b, ROLLUP(id); |  SELECT a,\n    b,\n    id,\n    count(*) AS count\n   FROM t\n  GROUP BY a, b, ROLLUP(id);
+g13 |  SELECT count(*) AS count\n   FROM t\n  GROUP BY (); |  SELECT count(*) AS count\n   FROM t\n  GROUP BY ();
+g14 |  SELECT count(*) AS count\n   FROM t\n  GROUP BY a, CUBE(b); |  SELECT count(*) AS count\n   FROM t\n  GROUP BY a, CUBE(b);
+g15 |  SELECT a,\n    ( SELECT GROUPING(t.a) AS "grouping") AS z\n   FROM t\n  GROUP BY GROUPING SETS ((a), (b), ())\n  ORDER BY GROUPING(a, b) DESC; |  SELECT a,\n    ( SELECT GROUPING(t.a) AS "grouping") AS z\n   FROM t\n  GROUP BY GROUPING SETS ((a), (b), ())\n  ORDER BY (GROUPING(a, b)) DESC;
+g16 |  SELECT (b || 'x'::text) AS x,\n    count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS (((b || 'x'::text)), (c, (b || 'x'::text))); |  SELECT b || 'x'::text AS x,\n    count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS (((b || 'x'::text)), (c, (b || 'x'::text)));
+g2 |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY CUBE(a, b); |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY CUBE(a, b);
+g3 |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS ((a, b), (a), ()); |  SELECT a,\n    b,\n    count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS ((a, b), (a), ());
+g4 |  SELECT a,\n    b,\n    count(*) AS count,\n    GROUPING(a, b) AS "grouping"\n   FROM t\n  GROUP BY a, ROLLUP(b, (id, c)), CUBE((a, b), c); |  SELECT a,\n    b,\n    count(*) AS count,\n    GROUPING(a, b) AS "grouping"\n   FROM t\n  GROUP BY a, ROLLUP(b, (id, c)), CUBE((a, b), c);
+g9 |  SELECT count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS ((), ()); |  SELECT count(*) AS count\n   FROM t\n  GROUP BY GROUPING SETS ((), ());
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('g1', 'g2', 'g3', 'g4', 'g9', 'g10', 'g11', 'g12', 'g13', 'g14', 'g15', 'g16') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+g1 | pg_class | t | 2
+g1 | pg_class | t | 3
+g2 | pg_class | t | 2
+g2 | pg_class | t | 3
+g3 | pg_class | t | 2
+g3 | pg_class | t | 3
+g4 | pg_class | t | 1
+g4 | pg_class | t | 2
+g4 | pg_class | t | 3
+g4 | pg_class | t | 10
+g9 | pg_class | t | 0
+g10 | pg_class | t | 2
+g10 | pg_class | t | 3
+g11 | pg_class | t | 2
+g11 | pg_class | t | 3
+g12 | pg_class | t | 1
+g12 | pg_class | t | 2
+g12 | pg_class | t | 3
+g13 | pg_class | t | 0
+g14 | pg_class | t | 2
+g14 | pg_class | t | 3
+g15 | pg_class | t | 2
+g15 | pg_class | t | 3
+g16 | pg_class | t | 3
+g16 | pg_class | t | 10
+
+# FETCH FIRST ... WITH TIES
+
+statement ok
+create view f1 as select a from t order by a fetch first 3 rows with ties
+
+statement ok
+create view f3 as select a from t union select a from u order by a fetch first 3 rows with ties
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('f1', 'f3') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+f1 |  SELECT a\n   FROM t\n  ORDER BY a\n FETCH FIRST (3) ROWS WITH TIES; |  SELECT a\n   FROM t\n  ORDER BY a\n FETCH FIRST (3) ROWS WITH TIES;
+f3 |  SELECT t.a\n   FROM t\nUNION\n SELECT u.a\n   FROM u\n  ORDER BY 1\n FETCH FIRST (3) ROWS WITH TIES; |  SELECT t.a\n   FROM t\nUNION\n SELECT u.a\n   FROM u\n  ORDER BY 1\n FETCH FIRST (3) ROWS WITH TIES;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('f1', 'f3') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+f1 | pg_class | t | 2
+f3 | pg_class | u | 2
+f3 | pg_class | t | 2
+
+# Row locks
+
+statement ok
+create view l1 as select a from t for update
+
+statement ok
+create view l2 as select t.a from t join u on t.id = u.id for share of u nowait
+
+statement ok
+create view l3 as select a from t x for no key update skip locked
+
+statement ok
+create view l4 as select a from (select a from t for key share) s
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('l1', 'l2', 'l3', 'l4') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+l1 |  SELECT a\n   FROM t\n FOR UPDATE OF t; |  SELECT a\n   FROM t\n FOR UPDATE OF t;
+l2 |  SELECT t.a\n   FROM (t\n     JOIN u ON ((t.id = u.id)))\n FOR SHARE OF u NOWAIT; |  SELECT t.a\n   FROM t\n     JOIN u ON t.id = u.id\n FOR SHARE OF u NOWAIT;
+l3 |  SELECT a\n   FROM t x\n FOR NO KEY UPDATE OF x SKIP LOCKED; |  SELECT a\n   FROM t x\n FOR NO KEY UPDATE OF x SKIP LOCKED;
+l4 |  SELECT a\n   FROM ( SELECT t.a\n           FROM t\n         FOR KEY SHARE OF t) s; |  SELECT a\n   FROM ( SELECT t.a\n           FROM t\n         FOR KEY SHARE OF t) s;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('l1', 'l2', 'l3', 'l4') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+l1 | pg_class | t | 2
+l2 | pg_class | u | 1
+l2 | pg_class | t | 1
+l2 | pg_class | t | 2
+l3 | pg_class | t | 2
+l4 | pg_class | t | 2
+
+# TABLESAMPLE
+
+statement ok
+create view s1v as select a from t tablesample bernoulli (10)
+
+statement ok
+create view s2v as select x.a from t x tablesample system (10.5) repeatable (3)
+
+statement error 42601 syntax error at or near "x"
+create view s3v as select x.i from t tablesample bernoulli (a.b) x(i)
+
+statement ok
+create view s4v as select x.i from t as x(i) tablesample system (1+1) repeatable (2.5) where x.i > 1
+
+statement ok
+create view s5v as select t.a from t tablesample bernoulli (50) join u tablesample system (3) repeatable (7) on true
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('s1v', 's2v', 's3v', 's4v', 's5v') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+s1v |  SELECT a\n   FROM t TABLESAMPLE bernoulli (10); |  SELECT a\n   FROM t TABLESAMPLE bernoulli (10);
+s2v |  SELECT a\n   FROM t x TABLESAMPLE system (10.5) REPEATABLE (3); |  SELECT a\n   FROM t x TABLESAMPLE system (10.5) REPEATABLE (3);
+s4v |  SELECT i\n   FROM t x(i, a, b, price, at, ts, p, m, tags, c) TABLESAMPLE system ((1 + 1)) REPEATABLE (2.5)\n  WHERE (i > 1); |  SELECT i\n   FROM t x(i, a, b, price, at, ts, p, m, tags, c) TABLESAMPLE system ((1 + 1)) REPEATABLE (2.5)\n  WHERE i > 1;
+s5v |  SELECT t.a\n   FROM (t TABLESAMPLE bernoulli (50)\n     JOIN u TABLESAMPLE system (3) REPEATABLE (7) ON (true)); |  SELECT t.a\n   FROM t TABLESAMPLE bernoulli (50)\n     JOIN u TABLESAMPLE system (3) REPEATABLE (7) ON true;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('s1v', 's2v', 's3v', 's4v', 's5v') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+s1v | pg_class | t | 2
+s2v | pg_class | t | 2
+s4v | pg_class | t | 1
+s5v | pg_class | u | 0
+s5v | pg_class | t | 2
+
+# ORDER BY ... USING
+
+statement ok
+create view o1 as select a, b from t order by a using >, b using <
+
+statement ok
+create view o2 as select a, b from t order by b using ~>~
+
+statement ok
+create view o3 as select a, b from t order by a using > nulls last, b using < nulls first
+
+statement ok
+create view o4 as select string_agg(b, ',' order by b using ~<~) from t
+
+statement ok
+create view o5 as select row_number() over (order by a using >) from t
+
+statement ok
+create view o6 as select a from t union all select a from u order by a using >
+
+statement ok
+create view o7 as select a, b from t order by 1 using operator(pg_catalog.>)
+
+statement ok
+create view o8 as select a from t order by a desc nulls first, b asc nulls last
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('o1', 'o2', 'o3', 'o4', 'o5', 'o6', 'o7', 'o8') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+o1 |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC, b; |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC, b;
+o2 |  SELECT a,\n    b\n   FROM t\n  ORDER BY b USING ~>~ NULLS FIRST; |  SELECT a,\n    b\n   FROM t\n  ORDER BY b USING ~>~ NULLS FIRST;
+o3 |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC NULLS LAST, b NULLS FIRST; |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC NULLS LAST, b NULLS FIRST;
+o4 |  SELECT string_agg(b, ','::text ORDER BY b USING ~<~ NULLS LAST) AS string_agg\n   FROM t; |  SELECT string_agg(b, ','::text ORDER BY b USING ~<~ NULLS LAST) AS string_agg\n   FROM t;
+o5 |  SELECT row_number() OVER (ORDER BY a DESC) AS row_number\n   FROM t; |  SELECT row_number() OVER (ORDER BY a DESC) AS row_number\n   FROM t;
+o6 |  SELECT t.a\n   FROM t\nUNION ALL\n SELECT u.a\n   FROM u\n  ORDER BY 1 DESC; |  SELECT t.a\n   FROM t\nUNION ALL\n SELECT u.a\n   FROM u\n  ORDER BY 1 DESC;
+o7 |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC; |  SELECT a,\n    b\n   FROM t\n  ORDER BY a DESC;
+o8 |  SELECT a\n   FROM t\n  ORDER BY a DESC, b; |  SELECT a\n   FROM t\n  ORDER BY a DESC, b;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('o1', 'o2', 'o3', 'o4', 'o5', 'o6', 'o7', 'o8') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+o5 | pg_class | t | 2
+o6 | pg_class | u | 2
+o6 | pg_class | t | 2
+o1 | pg_class | t | 2
+o1 | pg_class | t | 3
+o2 | pg_class | t | 2
+o2 | pg_class | t | 3
+o3 | pg_class | t | 2
+o3 | pg_class | t | 3
+o4 | pg_class | t | 3
+o7 | pg_class | t | 2
+o7 | pg_class | t | 3
+o8 | pg_class | t | 2
+o8 | pg_class | t | 3
+
+# Casts
+
+statement ok
+create view c1 as select row(a, b)::text as x from t
+
+statement ok
+create view c2 as select at::timestamp(0) as x from t
+
+statement ok
+create view c3 as select ts::timestamp(0) as x, at::timestamptz(3) as y from t
+
+statement ok
+create view c4 as select array[price]::numeric(5,1)[] as x from t
+
+statement ok
+create view c5 as select array[a, 2]::text[] as x, array['1', b]::varchar(3)[] as y from t
+
+statement ok
+create view c6 as select price::numeric(5,1) as x, c::varchar(3) y, b::char(3) z, a::numeric(4) w from t
+
+statement ok
+create view c7 as select array[]::int[] as x, array[array[1,2],array[a,4]]::numeric(3,1)[] as y, array[null]::int[] z from t
+
+statement ok
+create view c9 as select row(a,b)::pair as x, p::text y, (row(1,2))::pair::text z from t
+
+statement ok
+create view c10 as select array[[price]]::numeric(5,1)[] as x, array[price, null]::int[] y from t
+
+statement ok
+create view c11 as select (array[price])::numeric(5,1)[] as x, tags::varchar(4)[] y from t
+
+statement ok
+create view c12 as select row(a,b) = row(1,'x') x, row(a)::text y, row(row(a,b),1)::text z from t
+
+statement ok
+create view c13 as select array[]::varchar(3)[] x, array['a']::varchar[] y, array[c]::varchar(3)[] z, array[array['q', c], array[b, null]]::varchar(2)[][] w from t
+
+statement ok
+create view c15 as select array[at]::timestamp(0)[] x, at::time(1) y, a::numeric(3)::text z, c::bpchar(4) w, b::"char" v, '{1.25}'::numeric(3,1)[] u from t
+
+statement ok
+create view c16 as select row(a::numeric(3,1), b)::text x, row(at::timestamp(0))::text y from t
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c9', 'c10', 'c11', 'c12', 'c13', 'c15', 'c16') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+c1 |  SELECT (ROW(a, b))::text AS x\n   FROM t; |  SELECT ROW(a, b)::text AS x\n   FROM t;
+c10 |  SELECT ARRAY[ARRAY[(price)::numeric(5,1)]] AS x,\n    ARRAY[(price)::integer, NULL::integer] AS y\n   FROM t; |  SELECT ARRAY[ARRAY[price::numeric(5,1)]] AS x,\n    ARRAY[price::integer, NULL::integer] AS y\n   FROM t;
+c11 |  SELECT ARRAY[(price)::numeric(5,1)] AS x,\n    (tags)::character varying(4)[] AS y\n   FROM t; |  SELECT ARRAY[price::numeric(5,1)] AS x,\n    tags::character varying(4)[] AS y\n   FROM t;
+c12 |  SELECT ((a = 1) AND (b = 'x'::text)) AS x,\n    (ROW(a))::text AS y,\n    (ROW(ROW(a, b), 1))::text AS z\n   FROM t; |  SELECT a = 1 AND b = 'x'::text AS x,\n    ROW(a)::text AS y,\n    ROW(ROW(a, b), 1)::text AS z\n   FROM t;
+c13 |  SELECT (ARRAY[]::character varying[])::character varying(3)[] AS x,\n    ARRAY['a'::character varying] AS y,\n    ARRAY[(c)::character varying(3)] AS z,\n    ARRAY[ARRAY['q'::character varying(2), (c)::character varying(2)], ARRAY[(b)::character varying(2), NULL::character varying(2)]] AS w\n   FROM t; |  SELECT ARRAY[]::character varying[]::character varying(3)[] AS x,\n    ARRAY['a'::character varying] AS y,\n    ARRAY[c::character varying(3)] AS z,\n    ARRAY[ARRAY['q'::character varying(2), c::character varying(2)], ARRAY[b::character varying(2), NULL::character varying(2)]] AS w\n   FROM t;
+c15 |  SELECT ARRAY[(at)::timestamp(0) without time zone] AS x,\n    (at)::time(1) without time zone AS y,\n    ((a)::numeric(3,0))::text AS z,\n    (c)::character(4) AS w,\n    (b)::"char" AS v,\n    '{1.25}'::numeric(3,1)[] AS u\n   FROM t; |  SELECT ARRAY[at::timestamp(0) without time zone] AS x,\n    at::time(1) without time zone AS y,\n    a::numeric(3,0)::text AS z,\n    c::character(4) AS w,\n    b::"char" AS v,\n    '{1.25}'::numeric(3,1)[] AS u\n   FROM t;
+c16 |  SELECT (ROW((a)::numeric(3,1), b))::text AS x,\n    (ROW((at)::timestamp(0) without time zone))::text AS y\n   FROM t; |  SELECT ROW(a::numeric(3,1), b)::text AS x,\n    ROW(at::timestamp(0) without time zone)::text AS y\n   FROM t;
+c2 |  SELECT (at)::timestamp(0) without time zone AS x\n   FROM t; |  SELECT at::timestamp(0) without time zone AS x\n   FROM t;
+c3 |  SELECT (ts)::timestamp(0) without time zone AS x,\n    (at)::timestamp(3) with time zone AS y\n   FROM t; |  SELECT ts::timestamp(0) without time zone AS x,\n    at::timestamp(3) with time zone AS y\n   FROM t;
+c4 |  SELECT ARRAY[(price)::numeric(5,1)] AS x\n   FROM t; |  SELECT ARRAY[price::numeric(5,1)] AS x\n   FROM t;
+c5 |  SELECT ARRAY[(a)::text, (2)::text] AS x,\n    ARRAY['1'::character varying(3), (b)::character varying(3)] AS y\n   FROM t; |  SELECT ARRAY[a::text, 2::text] AS x,\n    ARRAY['1'::character varying(3), b::character varying(3)] AS y\n   FROM t;
+c6 |  SELECT (price)::numeric(5,1) AS x,\n    (c)::character varying(3) AS y,\n    (b)::character(3) AS z,\n    (a)::numeric(4,0) AS w\n   FROM t; |  SELECT price::numeric(5,1) AS x,\n    c::character varying(3) AS y,\n    b::character(3) AS z,\n    a::numeric(4,0) AS w\n   FROM t;
+c7 |  SELECT ARRAY[]::integer[] AS x,\n    ARRAY[ARRAY[(1)::numeric(3,1), (2)::numeric(3,1)], ARRAY[(a)::numeric(3,1), (4)::numeric(3,1)]] AS y,\n    ARRAY[NULL::integer] AS z\n   FROM t; |  SELECT ARRAY[]::integer[] AS x,\n    ARRAY[ARRAY[1::numeric(3,1), 2::numeric(3,1)], ARRAY[a::numeric(3,1), 4::numeric(3,1)]] AS y,\n    ARRAY[NULL::integer] AS z\n   FROM t;
+c9 |  SELECT ROW(a, (b)::numeric(5,1))::pair AS x,\n    (p)::text AS y,\n    (ROW(1, (2)::numeric(5,1))::pair)::text AS z\n   FROM t; |  SELECT ROW(a, b::numeric(5,1))::pair AS x,\n    p::text AS y,\n    ROW(1, 2::numeric(5,1))::pair::text AS z\n   FROM t;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c9', 'c10', 'c11', 'c12', 'c13', 'c15', 'c16') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+c4 | pg_class | t | 4
+c1 | pg_class | t | 2
+c1 | pg_class | t | 3
+c2 | pg_class | t | 5
+c3 | pg_class | t | 5
+c3 | pg_class | t | 6
+c5 | pg_class | t | 2
+c5 | pg_class | t | 3
+c6 | pg_class | t | 2
+c6 | pg_class | t | 3
+c6 | pg_class | t | 4
+c6 | pg_class | t | 10
+c7 | pg_class | t | 2
+c9 | pg_class | t | 2
+c9 | pg_class | t | 3
+c9 | pg_class | t | 7
+c9 | pg_type | pair | 0
+c10 | pg_class | t | 4
+c11 | pg_class | t | 4
+c11 | pg_class | t | 9
+c12 | pg_class | t | 2
+c12 | pg_class | t | 3
+c13 | pg_class | t | 3
+c13 | pg_class | t | 10
+c15 | pg_class | t | 2
+c15 | pg_class | t | 3
+c15 | pg_class | t | 5
+c15 | pg_class | t | 10
+c16 | pg_class | t | 2
+c16 | pg_class | t | 3
+c16 | pg_class | t | 5
+
+# Clauses around a parenthesized query and VALUES
+
+statement ok
+create view w1 as (select a from t) order by a limit 3
+
+statement error 42601 multiple ORDER BY clauses not allowed
+create view w2 as (select a from t order by b limit 5) order by a limit 3
+
+statement ok
+create view w3 as values (1), (2) limit 1
+
+statement ok
+create view w4 as values (1,'x'), (2,'y') order by 1 desc limit 1 offset 1
+
+statement ok
+create view w5 as (values (1), (2)) order by column1
+
+statement ok
+create view w6 as ((select a from t) limit 2)
+
+statement error 42601 multiple LIMIT clauses not allowed
+create view w7 as (select a from t limit 5) limit 3
+
+statement ok
+create view w8 as with q as (select 1 as z) (select a from t, q) order by a
+
+statement ok
+create view w9 as (with q as (select 1 as z) select z from q) limit 2
+
+statement ok
+create view w10 as (select a from t union select a from u) order by a limit 1
+
+statement ok
+create view w11 as select * from (values (1),(2) order by 1 limit 1) v(k)
+
+statement ok
+create view w12 as (select a from t order by b) for update
+
+statement ok
+create view w13 as select 1 as r union (values (2),(3) limit 1)
+
+statement ok
+create view w14 as (select a from t) offset 3
+
+statement ok
+create view w15 as select a from t where a in ((select a from u) order by a limit 1)
+
+statement ok
+create view w16 as (values (1), (2)) union all values (3) order by 1
+
+statement ok
+create view w17(x) as values (1), (2)
+
+statement ok
+create view w18(x, y) as values (1, 'a'), (2, 'b') order by 2, 1 limit 1
+
+statement ok
+create view w19 as values (1), (2) order by column1 + 1
+
+statement ok
+create view w21 as with v as (values (1), (2) order by 1 desc) select * from v
+
+statement ok
+create view w22(z) as with v(k) as (values (1), (2) limit 1) values (3), (4) offset 1
+
+statement ok
+create view w24 as (select a from t limit 1) union all (values (3) order by 1) order by 1 limit 4
+
+statement ok
+create view w25(z) as values (1) union all values (2)
+
+statement ok
+create view w26 as (select a from t order by a) fetch first 2 rows with ties
+
+statement ok
+create view w27 as ((select a from t order by a) limit 2) offset 1
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9', 'w10', 'w11', 'w12', 'w13', 'w14', 'w15', 'w16', 'w17', 'w18', 'w19', 'w21', 'w22', 'w24', 'w25', 'w26', 'w27') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+w1 |  SELECT a\n   FROM t\n  ORDER BY a\n LIMIT 3; |  SELECT a\n   FROM t\n  ORDER BY a\n LIMIT 3;
+w10 |  SELECT t.a\n   FROM t\nUNION\n SELECT u.a\n   FROM u\n  ORDER BY 1\n LIMIT 1; |  SELECT t.a\n   FROM t\nUNION\n SELECT u.a\n   FROM u\n  ORDER BY 1\n LIMIT 1;
+w11 |  SELECT k\n   FROM ( VALUES (1), (2)\n          ORDER BY "*VALUES*".column1\n         LIMIT 1) v(k); |  SELECT k\n   FROM ( VALUES (1), (2)\n          ORDER BY "*VALUES*".column1\n         LIMIT 1) v(k);
+w12 |  SELECT a\n   FROM t\n  ORDER BY b\n FOR UPDATE OF t; |  SELECT a\n   FROM t\n  ORDER BY b\n FOR UPDATE OF t;
+w13 |  SELECT 1 AS r\nUNION\n( SELECT "*VALUES*".column1 AS r\n   FROM (VALUES (2), (3)) "*VALUES*"\n LIMIT 1); |  SELECT 1 AS r\nUNION\n( SELECT "*VALUES*".column1 AS r\n   FROM (VALUES (2), (3)) "*VALUES*"\n LIMIT 1);
+w14 |  SELECT a\n   FROM t\n OFFSET 3; |  SELECT a\n   FROM t\n OFFSET 3;
+w15 |  SELECT a\n   FROM t\n  WHERE (a IN ( SELECT u.a\n           FROM u\n          ORDER BY u.a\n         LIMIT 1)); |  SELECT a\n   FROM t\n  WHERE (a IN ( SELECT u.a\n           FROM u\n          ORDER BY u.a\n         LIMIT 1));
+w16 |  VALUES (1), (2)\nUNION ALL\n VALUES (3)\n  ORDER BY 1; |  VALUES (1), (2)\nUNION ALL\n VALUES (3)\n  ORDER BY 1;
+w17 |  SELECT column1 AS x\n   FROM (VALUES (1), (2)) "*VALUES*"; |  SELECT column1 AS x\n   FROM (VALUES (1), (2)) "*VALUES*";
+w18 |  SELECT column1 AS x,\n    column2 AS y\n   FROM (VALUES (1,'a'::text), (2,'b'::text)) "*VALUES*"\n  ORDER BY column2, column1\n LIMIT 1; |  SELECT column1 AS x,\n    column2 AS y\n   FROM (VALUES (1,'a'::text), (2,'b'::text)) "*VALUES*"\n  ORDER BY column2, column1\n LIMIT 1;
+w19 |  SELECT column1\n   FROM (VALUES (1), (2)) "*VALUES*"\n  ORDER BY (column1 + 1); |  SELECT column1\n   FROM (VALUES (1), (2)) "*VALUES*"\n  ORDER BY (column1 + 1);
+w21 |  WITH v AS (\n         VALUES (1), (2)\n          ORDER BY "*VALUES*".column1 DESC\n        )\n SELECT column1\n   FROM v; |  WITH v AS (\n         VALUES (1), (2)\n          ORDER BY "*VALUES*".column1 DESC\n        )\n SELECT column1\n   FROM v;
+w22 |  WITH v(k) AS (\n         VALUES (1), (2)\n         LIMIT 1\n        )\n SELECT column1 AS z\n   FROM (VALUES (3), (4)) "*VALUES*"\n OFFSET 1; |  WITH v(k) AS (\n         VALUES (1), (2)\n         LIMIT 1\n        )\n SELECT column1 AS z\n   FROM (VALUES (3), (4)) "*VALUES*"\n OFFSET 1;
+w24 | ( SELECT t.a\n   FROM t\n LIMIT 1)\nUNION ALL\n( SELECT "*VALUES*".column1 AS a\n   FROM (VALUES (3)) "*VALUES*"\n  ORDER BY "*VALUES*".column1)\n  ORDER BY 1\n LIMIT 4; | ( SELECT t.a\n   FROM t\n LIMIT 1)\nUNION ALL\n( SELECT "*VALUES*".column1 AS a\n   FROM (VALUES (3)) "*VALUES*"\n  ORDER BY "*VALUES*".column1)\n  ORDER BY 1\n LIMIT 4;
+w25 |  SELECT "*VALUES*".column1 AS z\n   FROM (VALUES (1)) "*VALUES*"\nUNION ALL\n SELECT "*VALUES*".column1 AS z\n   FROM (VALUES (2)) "*VALUES*"; |  SELECT "*VALUES*".column1 AS z\n   FROM (VALUES (1)) "*VALUES*"\nUNION ALL\n SELECT "*VALUES*".column1 AS z\n   FROM (VALUES (2)) "*VALUES*";
+w26 |  SELECT a\n   FROM t\n  ORDER BY a\n FETCH FIRST (2) ROWS WITH TIES; |  SELECT a\n   FROM t\n  ORDER BY a\n FETCH FIRST (2) ROWS WITH TIES;
+w27 |  SELECT a\n   FROM t\n  ORDER BY a\n OFFSET 1\n LIMIT 2; |  SELECT a\n   FROM t\n  ORDER BY a\n OFFSET 1\n LIMIT 2;
+w3 |  VALUES (1), (2)\n LIMIT 1; |  VALUES (1), (2)\n LIMIT 1;
+w4 |  VALUES (1,'x'::text), (2,'y'::text)\n  ORDER BY column1 DESC\n OFFSET 1\n LIMIT 1; |  VALUES (1,'x'::text), (2,'y'::text)\n  ORDER BY column1 DESC\n OFFSET 1\n LIMIT 1;
+w5 |  VALUES (1), (2)\n  ORDER BY column1; |  VALUES (1), (2)\n  ORDER BY column1;
+w6 |  SELECT a\n   FROM t\n LIMIT 2; |  SELECT a\n   FROM t\n LIMIT 2;
+w8 |  WITH q AS (\n         SELECT 1 AS z\n        )\n SELECT t.a\n   FROM t,\n    q\n  ORDER BY t.a; |  WITH q AS (\n         SELECT 1 AS z\n        )\n SELECT t.a\n   FROM t,\n    q\n  ORDER BY t.a;
+w9 |  WITH q AS (\n         SELECT 1 AS z\n        )\n SELECT z\n   FROM q\n LIMIT 2; |  WITH q AS (\n         SELECT 1 AS z\n        )\n SELECT z\n   FROM q\n LIMIT 2;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9', 'w10', 'w11', 'w12', 'w13', 'w14', 'w15', 'w16', 'w17', 'w18', 'w19', 'w21', 'w22', 'w24', 'w25', 'w26', 'w27') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+w1 | pg_class | t | 2
+w6 | pg_class | t | 2
+w8 | pg_class | t | 2
+w10 | pg_class | u | 2
+w10 | pg_class | t | 2
+w12 | pg_class | t | 2
+w12 | pg_class | t | 3
+w14 | pg_class | t | 2
+w15 | pg_class | u | 2
+w15 | pg_class | t | 2
+w24 | pg_class | t | 2
+w26 | pg_class | t | 2
+w27 | pg_class | t | 2
+
+# COLLATE
+
+statement ok
+create view k1 as select (a::text || b) collate "C" as x from t
+
+statement ok
+create view k2 as select (b || c) collate "C" as x, b || (c collate "C") as y, b || c collate "C" as z from t
+
+statement ok
+create view k3 as select b from t order by (b || 'x') collate "C", b collate "C"
+
+statement ok
+create view k4 as select b from t where (b || c) collate "C" < 'x' and lower(b) collate "C" = 'q' and ('a' collate "C") < b and (c::text) collate "C" > 'e'
+
+statement ok
+create view k5 as select (case when a > 1 then b end) collate "C" as x, (tags[1]) collate "C" y, (select b from u limit 1) collate "C" z from t
+
+statement ok
+create view k6 as select c collate "C" || 'x' as x, (c collate "C") = b y, (c collate "C")::int z, b collate "C" collate "POSIX" w, max(c collate "C") m from t group by b, c
+
+statement ok
+create view k7 as select b from t where c collate "C" in ('a', 'b') and c collate "C" like 'x%' and upper(c collate "C") > 'a'
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+k1 |  SELECT (((a)::text || b) COLLATE "C") AS x\n   FROM t; |  SELECT (a::text || b) COLLATE "C" AS x\n   FROM t;
+k2 |  SELECT ((b || (c)::text) COLLATE "C") AS x,\n    (b || ((c)::text COLLATE "C")) AS y,\n    (b || ((c)::text COLLATE "C")) AS z\n   FROM t; |  SELECT (b || c::text) COLLATE "C" AS x,\n    b || (c::text COLLATE "C") AS y,\n    b || (c::text COLLATE "C") AS z\n   FROM t;
+k3 |  SELECT b\n   FROM t\n  ORDER BY ((b || 'x'::text) COLLATE "C"), (b COLLATE "C"); |  SELECT b\n   FROM t\n  ORDER BY ((b || 'x'::text) COLLATE "C"), (b COLLATE "C");
+k4 |  SELECT b\n   FROM t\n  WHERE ((((b || (c)::text) COLLATE "C") < 'x'::text) AND ((lower(b) COLLATE "C") = 'q'::text) AND (('a'::text COLLATE "C") < b) AND (((c)::text COLLATE "C") > 'e'::text)); |  SELECT b\n   FROM t\n  WHERE ((b || c::text) COLLATE "C") < 'x'::text AND (lower(b) COLLATE "C") = 'q'::text AND ('a'::text COLLATE "C") < b AND (c::text COLLATE "C") > 'e'::text;
+k5 |  SELECT (\n        CASE\n            WHEN (a > 1) THEN b\n            ELSE NULL::text\n        END COLLATE "C") AS x,\n    (tags[1] COLLATE "C") AS y,\n    (( SELECT t.b\n           FROM u\n         LIMIT 1) COLLATE "C") AS z\n   FROM t; |  SELECT\n        CASE\n            WHEN a > 1 THEN b\n            ELSE NULL::text\n        END COLLATE "C" AS x,\n    tags[1] COLLATE "C" AS y,\n    (( SELECT t.b\n           FROM u\n         LIMIT 1)) COLLATE "C" AS z\n   FROM t;
+k6 |  SELECT (((c)::text COLLATE "C") || 'x'::text) AS x,\n    (((c)::text COLLATE "C") = b) AS y,\n    (c)::integer AS z,\n    ((b COLLATE "C") COLLATE "POSIX") AS w,\n    max(((c)::text COLLATE "C")) AS m\n   FROM t\n  GROUP BY b, c; |  SELECT (c::text COLLATE "C") || 'x'::text AS x,\n    (c::text COLLATE "C") = b AS y,\n    c::integer AS z,\n    (b COLLATE "C") COLLATE "POSIX" AS w,\n    max(c::text COLLATE "C") AS m\n   FROM t\n  GROUP BY b, c;
+k7 |  SELECT b\n   FROM t\n  WHERE ((((c)::text COLLATE "C") = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])) AND (((c)::text COLLATE "C") ~~ 'x%'::text) AND (upper(((c)::text COLLATE "C")) > 'a'::text)); |  SELECT b\n   FROM t\n  WHERE ((c::text COLLATE "C") = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[])) AND (c::text COLLATE "C") ~~ 'x%'::text AND upper(c::text COLLATE "C") > 'a'::text;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+k1 | pg_class | t | 2
+k1 | pg_class | t | 3
+k2 | pg_class | t | 3
+k2 | pg_class | t | 10
+k3 | pg_class | t | 3
+k4 | pg_class | t | 3
+k4 | pg_class | t | 10
+k5 | pg_class | u | 0
+k5 | pg_class | t | 2
+k5 | pg_class | t | 3
+k5 | pg_class | t | 9
+k6 | pg_class | t | 3
+k6 | pg_class | t | 10
+k7 | pg_class | t | 3
+k7 | pg_class | t | 10
+
+# Fields of composite values
+
+statement ok
+create view p1 as select (p).x from t
+
+statement ok
+create view p3 as select (row(a,b)::pair).x from t
+
+statement ok
+create view p4 as select t.*::text as w, (t).a, (t.*).b from t
+
+statement ok
+create view p5 as select (p).x + 1 as z from t where (p).y > 2 order by (p).x
+
+statement ok
+create view p6 as select ((select p from t limit 1)).x, (array[p])[1].x as x2 from t
+
+statement ok
+create view p7 as select (s.p).x from (select p from t) s
+
+statement ok
+create view p8 as select (x).a, (x).b from (select t as x from t) q
+
+statement ok
+create view p12 as select (p).x, count(*) from t group by (p).x having max((p).y) > 1
+
+statement ok
+create view p13 as select (t).p.x, ((t).p).y from t
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('p1', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p12', 'p13') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+p1 |  SELECT (p).x AS x\n   FROM t; |  SELECT (p).x AS x\n   FROM t;
+p12 |  SELECT (p).x AS x,\n    count(*) AS count\n   FROM t\n  GROUP BY (p).x\n HAVING (max((p).y) > (1)::numeric); |  SELECT (p).x AS x,\n    count(*) AS count\n   FROM t\n  GROUP BY ((p).x)\n HAVING max((p).y) > 1::numeric;
+p13 |  SELECT (p).x AS x,\n    (p).y AS y\n   FROM t; |  SELECT (p).x AS x,\n    (p).y AS y\n   FROM t;
+p3 |  SELECT (ROW(a, (b)::numeric(5,1))::pair).x AS x\n   FROM t; |  SELECT (ROW(a, b::numeric(5,1))::pair).x AS x\n   FROM t;
+p4 |  SELECT (t.*)::text AS w,\n    a,\n    b\n   FROM t; |  SELECT t.*::text AS w,\n    a,\n    b\n   FROM t;
+p5 |  SELECT ((p).x + 1) AS z\n   FROM t\n  WHERE ((p).y > (2)::numeric)\n  ORDER BY (p).x; |  SELECT (p).x + 1 AS z\n   FROM t\n  WHERE (p).y > 2::numeric\n  ORDER BY ((p).x);
+p6 |  SELECT (( SELECT t_1.p\n           FROM t t_1\n         LIMIT 1)).x AS x,\n    (ARRAY[p])[1].x AS x2\n   FROM t; |  SELECT (( SELECT t_1.p\n           FROM t t_1\n         LIMIT 1)).x AS x,\n    (ARRAY[p])[1].x AS x2\n   FROM t;
+p7 |  SELECT (p).x AS x\n   FROM ( SELECT t.p\n           FROM t) s; |  SELECT (p).x AS x\n   FROM ( SELECT t.p\n           FROM t) s;
+p8 |  SELECT (x).a AS a,\n    (x).b AS b\n   FROM ( SELECT t.*::t AS x\n           FROM t) q; |  SELECT (x).a AS a,\n    (x).b AS b\n   FROM ( SELECT t.*::t AS x\n           FROM t) q;
+
+# Columns merged by USING
+
+statement ok
+create view j1 as select id from t right join u using (id)
+
+statement ok
+create view j2 as select id, t.a, u.a as ua from t left join u using (id)
+
+statement ok
+create view j3 as select * from t right join u using (id, a)
+
+statement ok
+create view j4 as select id from t natural right join u
+
+statement ok
+create view j5 as select id, t.id as tid, u.id as uid from t right join u using (id) where id > 1 order by id
+
+statement ok
+create view j6 as select id from (t right join u using (id)) right join (select 1 as id) z using (id)
+
+statement ok
+create view j7 as select j.id from t right join u using (id) as j
+
+statement ok
+create view j8 as select id from t right join (select 1::bigint as id) z using (id)
+
+statement ok
+create view j9 as select id from t left join (select 1::bigint as id) z using (id)
+
+statement ok
+create view j10 as select id from t full join u using (id)
+
+statement ok
+create view j11 as select id from t join (select 1::bigint as id) z using (id)
+
+statement ok
+create view j12 as select id from (t join u using (id)) left join (select 1 as id) z using (id)
+
+statement ok
+create view j14 as select id from t full join u using (id) left join (select 1 as id) z using (id)
+
+statement ok
+create view j15 as select v, k, x from j_a join j_b using (v, k, x)
+
+statement ok
+create view j16 as select v, k, x from j_a left join j_b using (v, k, x)
+
+statement ok
+create view j17 as select v, k, x from j_a right join j_b using (v, k, x)
+
+statement ok
+create view j18 as select * from j_a natural full join j_b where id > 1 and k = 'x'
+
+statement ok
+create view j19 as select j.*, j.k as kk, j_b.v from j_a right join j_b using (id, k) as j
+
+statement ok
+create view j20 as select j.* from j_a full join j_b using (id, k) as j
+
+statement ok
+create view j21 as select x.id, j_a.id as i2 from j_a right join (j_b x join u using (id)) using (id)
+
+statement ok
+create view j22 as select id from j_a left join j_b using (id) right join u using (id) full join t using (id)
+
+statement ok
+create view j23 as select (select max(q) from u where u.id = j_a.id) from j_a right join j_b using (id) where id = 3 group by id, j_a.id
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'j7', 'j8', 'j9', 'j10', 'j11', 'j12', 'j14', 'j15', 'j16', 'j17', 'j18', 'j19', 'j20', 'j21', 'j22', 'j23') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+j1 |  SELECT u.id\n   FROM (t\n     RIGHT JOIN u USING (id)); |  SELECT u.id\n   FROM t\n     RIGHT JOIN u USING (id);
+j10 |  SELECT id\n   FROM (t\n     FULL JOIN u USING (id)); |  SELECT id\n   FROM t\n     FULL JOIN u USING (id);
+j11 |  SELECT z.id\n   FROM (t\n     JOIN ( SELECT (1)::bigint AS id) z USING (id)); |  SELECT z.id\n   FROM t\n     JOIN ( SELECT 1::bigint AS id) z USING (id);
+j12 |  SELECT t.id\n   FROM ((t\n     JOIN u USING (id))\n     LEFT JOIN ( SELECT 1 AS id) z USING (id)); |  SELECT t.id\n   FROM t\n     JOIN u USING (id)\n     LEFT JOIN ( SELECT 1 AS id) z USING (id);
+j14 |  SELECT id\n   FROM ((t\n     FULL JOIN u USING (id))\n     LEFT JOIN ( SELECT 1 AS id) z USING (id)); |  SELECT id\n   FROM t\n     FULL JOIN u USING (id)\n     LEFT JOIN ( SELECT 1 AS id) z USING (id);
+j15 |  SELECT v,\n    j_a.k,\n    x\n   FROM (j_a\n     JOIN j_b USING (v, k, x)); |  SELECT v,\n    j_a.k,\n    x\n   FROM j_a\n     JOIN j_b USING (v, k, x);
+j16 |  SELECT v,\n    j_a.k,\n    x\n   FROM (j_a\n     LEFT JOIN j_b USING (v, k, x)); |  SELECT v,\n    j_a.k,\n    x\n   FROM j_a\n     LEFT JOIN j_b USING (v, k, x);
+j17 |  SELECT v,\n    k,\n    x\n   FROM (j_a\n     RIGHT JOIN j_b USING (v, k, x)); |  SELECT v,\n    k,\n    x\n   FROM j_a\n     RIGHT JOIN j_b USING (v, k, x);
+j18 |  SELECT id,\n    v,\n    k,\n    x\n   FROM (j_a\n     FULL JOIN j_b USING (id, v, k, x))\n  WHERE ((id > 1) AND (k = 'x'::text)); |  SELECT id,\n    v,\n    k,\n    x\n   FROM j_a\n     FULL JOIN j_b USING (id, v, k, x)\n  WHERE id > 1 AND k = 'x'::text;
+j19 |  SELECT j_b.id,\n    k,\n    k AS kk,\n    j_b.v\n   FROM (j_a\n     RIGHT JOIN j_b USING (id, k) AS j); |  SELECT j_b.id,\n    k,\n    k AS kk,\n    j_b.v\n   FROM j_a\n     RIGHT JOIN j_b USING (id, k) AS j;
+j2 |  SELECT t.id,\n    t.a,\n    u.a AS ua\n   FROM (t\n     LEFT JOIN u USING (id)); |  SELECT t.id,\n    t.a,\n    u.a AS ua\n   FROM t\n     LEFT JOIN u USING (id);
+j20 |  SELECT id,\n    k\n   FROM (j_a\n     FULL JOIN j_b USING (id, k) AS j); |  SELECT id,\n    k\n   FROM j_a\n     FULL JOIN j_b USING (id, k) AS j;
+j21 |  SELECT x.id,\n    j_a.id AS i2\n   FROM (j_a\n     RIGHT JOIN (j_b x\n     JOIN u USING (id)) USING (id)); |  SELECT x.id,\n    j_a.id AS i2\n   FROM j_a\n     RIGHT JOIN (j_b x\n     JOIN u USING (id)) USING (id);
+j22 |  SELECT id\n   FROM (((j_a\n     LEFT JOIN j_b USING (id))\n     RIGHT JOIN u USING (id))\n     FULL JOIN t USING (id)); |  SELECT id\n   FROM j_a\n     LEFT JOIN j_b USING (id)\n     RIGHT JOIN u USING (id)\n     FULL JOIN t USING (id);
+j23 |  SELECT ( SELECT max(u.q) AS max\n           FROM u\n          WHERE (u.id = j_a.id)) AS max\n   FROM (j_a\n     RIGHT JOIN j_b USING (id))\n  WHERE (j_b.id = 3)\n  GROUP BY j_b.id, j_a.id; |  SELECT ( SELECT max(u.q) AS max\n           FROM u\n          WHERE u.id = j_a.id) AS max\n   FROM j_a\n     RIGHT JOIN j_b USING (id)\n  WHERE j_b.id = 3\n  GROUP BY j_b.id, j_a.id;
+j3 |  SELECT u.id,\n    u.a,\n    t.b,\n    t.price,\n    t.at,\n    t.ts,\n    t.p,\n    t.m,\n    t.tags,\n    t.c,\n    u.q\n   FROM (t\n     RIGHT JOIN u USING (id, a)); |  SELECT u.id,\n    u.a,\n    t.b,\n    t.price,\n    t.at,\n    t.ts,\n    t.p,\n    t.m,\n    t.tags,\n    t.c,\n    u.q\n   FROM t\n     RIGHT JOIN u USING (id, a);
+j4 |  SELECT u.id\n   FROM (t\n     RIGHT JOIN u USING (id, a)); |  SELECT u.id\n   FROM t\n     RIGHT JOIN u USING (id, a);
+j5 |  SELECT u.id,\n    t.id AS tid,\n    u.id AS uid\n   FROM (t\n     RIGHT JOIN u USING (id))\n  WHERE (u.id > 1)\n  ORDER BY u.id; |  SELECT u.id,\n    t.id AS tid,\n    u.id AS uid\n   FROM t\n     RIGHT JOIN u USING (id)\n  WHERE u.id > 1\n  ORDER BY u.id;
+j6 |  SELECT z.id\n   FROM ((t\n     RIGHT JOIN u USING (id))\n     RIGHT JOIN ( SELECT 1 AS id) z USING (id)); |  SELECT z.id\n   FROM t\n     RIGHT JOIN u USING (id)\n     RIGHT JOIN ( SELECT 1 AS id) z USING (id);
+j7 |  SELECT u.id\n   FROM (t\n     RIGHT JOIN u USING (id) AS j); |  SELECT u.id\n   FROM t\n     RIGHT JOIN u USING (id) AS j;
+j8 |  SELECT z.id\n   FROM (t\n     RIGHT JOIN ( SELECT (1)::bigint AS id) z USING (id)); |  SELECT z.id\n   FROM t\n     RIGHT JOIN ( SELECT 1::bigint AS id) z USING (id);
+j9 |  SELECT id\n   FROM (t\n     LEFT JOIN ( SELECT (1)::bigint AS id) z USING (id)); |  SELECT id\n   FROM t\n     LEFT JOIN ( SELECT 1::bigint AS id) z USING (id);
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'j7', 'j8', 'j9', 'j10', 'j11', 'j12', 'j14', 'j15', 'j16', 'j17', 'j18', 'j19', 'j20', 'j21', 'j22', 'j23') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+j1 | pg_class | u | 1
+j1 | pg_class | t | 1
+j2 | pg_class | u | 1
+j2 | pg_class | u | 2
+j2 | pg_class | t | 1
+j2 | pg_class | t | 2
+j3 | pg_class | u | 1
+j3 | pg_class | u | 2
+j3 | pg_class | u | 3
+j3 | pg_class | t | 1
+j3 | pg_class | t | 2
+j3 | pg_class | t | 3
+j3 | pg_class | t | 4
+j3 | pg_class | t | 5
+j3 | pg_class | t | 6
+j3 | pg_class | t | 7
+j3 | pg_class | t | 8
+j3 | pg_class | t | 9
+j3 | pg_class | t | 10
+j4 | pg_class | u | 1
+j4 | pg_class | u | 2
+j4 | pg_class | t | 1
+j4 | pg_class | t | 2
+j5 | pg_class | u | 1
+j5 | pg_class | t | 1
+j6 | pg_class | u | 1
+j6 | pg_class | t | 1
+j7 | pg_class | u | 1
+j7 | pg_class | t | 1
+j8 | pg_class | t | 1
+j9 | pg_class | t | 1
+j10 | pg_class | u | 1
+j10 | pg_class | t | 1
+j11 | pg_class | t | 1
+j12 | pg_class | u | 1
+j12 | pg_class | t | 1
+j14 | pg_class | u | 1
+j14 | pg_class | t | 1
+j15 | pg_class | j_b | 2
+j15 | pg_class | j_b | 3
+j15 | pg_class | j_b | 4
+j15 | pg_class | j_a | 2
+j15 | pg_class | j_a | 3
+j15 | pg_class | j_a | 4
+j16 | pg_class | j_b | 2
+j16 | pg_class | j_b | 3
+j16 | pg_class | j_b | 4
+j16 | pg_class | j_a | 2
+j16 | pg_class | j_a | 3
+j16 | pg_class | j_a | 4
+j17 | pg_class | j_b | 2
+j17 | pg_class | j_b | 3
+j17 | pg_class | j_b | 4
+j17 | pg_class | j_a | 2
+j17 | pg_class | j_a | 3
+j17 | pg_class | j_a | 4
+j18 | pg_class | j_b | 1
+j18 | pg_class | j_b | 2
+j18 | pg_class | j_b | 3
+j18 | pg_class | j_b | 4
+j18 | pg_class | j_a | 1
+j18 | pg_class | j_a | 2
+j18 | pg_class | j_a | 3
+j18 | pg_class | j_a | 4
+j19 | pg_class | j_b | 1
+j19 | pg_class | j_b | 2
+j19 | pg_class | j_b | 3
+j19 | pg_class | j_a | 1
+j19 | pg_class | j_a | 3
+j20 | pg_class | j_b | 1
+j20 | pg_class | j_b | 3
+j20 | pg_class | j_a | 1
+j20 | pg_class | j_a | 3
+j21 | pg_class | j_b | 1
+j21 | pg_class | j_a | 1
+j21 | pg_class | u | 1
+j22 | pg_class | j_b | 1
+j22 | pg_class | j_a | 1
+j22 | pg_class | u | 1
+j22 | pg_class | t | 1
+j23 | pg_class | j_b | 1
+j23 | pg_class | j_a | 1
+j23 | pg_class | u | 1
+j23 | pg_class | u | 3
+
+# System relations
+
+statement ok
+create view r1 as select oid, relname from pg_class
+
+statement ok
+create view r2 as select c.oid from pg_catalog.pg_class c join pg_namespace n on n.oid = c.relnamespace
+
+statement ok
+create view r4 as select * from pg_class c where exists (select 1 from pg_attribute where attrelid = c.oid)
+
+statement ok
+create view r5 as select oid::regclass from pg_type where oid = 'pg_class'::regclass and typname = 'x'::name
+
+statement ok
+create view r7 as select table_name from information_schema.tables t, only pg_class
+
+statement ok
+create view r8 as select t.tn, u.a from pg_type t(oid, tn), pg_type u(a) limit 0
+
+statement ok
+create view r9 as select * from pg_am
+
+statement ok
+create view r10 as select relname from pg_class where relkind = 'r' and reltuples > 1 and oid > 100 and relnamespace = 11 and relacl is null and relname = 'x' and relname like 'a%'
+
+statement ok
+create view r11 as select x.a from t x(id, a), t y(id2)
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('r1', 'r2', 'r4', 'r5', 'r7', 'r8', 'r9', 'r10', 'r11') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+r1 |  SELECT oid,\n    relname\n   FROM pg_class; |  SELECT oid,\n    relname\n   FROM pg_class;
+r10 |  SELECT relname\n   FROM pg_class\n  WHERE ((relkind = 'r'::"char") AND (reltuples > (1)::double precision) AND (oid > (100)::oid) AND (relnamespace = (11)::oid) AND (relacl IS NULL) AND (relname = 'x'::name) AND (relname ~~ 'a%'::text)); |  SELECT relname\n   FROM pg_class\n  WHERE relkind = 'r'::"char" AND reltuples > 1::double precision AND oid > 100::oid AND relnamespace = 11::oid AND relacl IS NULL AND relname = 'x'::name AND relname ~~ 'a%'::text;
+r11 |  SELECT x.a\n   FROM t x,\n    t y(id2, a, b, price, at, ts, p, m, tags, c); |  SELECT x.a\n   FROM t x,\n    t y(id2, a, b, price, at, ts, p, m, tags, c);
+r2 |  SELECT c.oid\n   FROM (pg_class c\n     JOIN pg_namespace n ON ((n.oid = c.relnamespace))); |  SELECT c.oid\n   FROM pg_class c\n     JOIN pg_namespace n ON n.oid = c.relnamespace;
+r4 |  SELECT oid,\n    relname,\n    relnamespace,\n    reltype,\n    reloftype,\n    relowner,\n    relam,\n    relfilenode,\n    reltablespace,\n    relpages,\n    reltuples,\n    relallvisible,\n    relallfrozen,\n    reltoastrelid,\n    relhasindex,\n    relisshared,\n    relpersistence,\n    relkind,\n    relnatts,\n    relchecks,\n    relhasrules,\n    relhastriggers,\n    relhassubclass,\n    relrowsecurity,\n    relforcerowsecurity,\n    relispopulated,\n    relreplident,\n    relispartition,\n    relrewrite,\n    relfrozenxid,\n    relminmxid,\n    relacl,\n    reloptions,\n    relpartbound\n   FROM pg_class c\n  WHERE (EXISTS ( SELECT 1\n           FROM pg_attribute\n          WHERE (pg_attribute.attrelid = c.oid))); |  SELECT oid,\n    relname,\n    relnamespace,\n    reltype,\n    reloftype,\n    relowner,\n    relam,\n    relfilenode,\n    reltablespace,\n    relpages,\n    reltuples,\n    relallvisible,\n    relallfrozen,\n    reltoastrelid,\n    relhasindex,\n    relisshared,\n    relpersistence,\n    relkind,\n    relnatts,\n    relchecks,\n    relhasrules,\n    relhastriggers,\n    relhassubclass,\n    relrowsecurity,\n    relforcerowsecurity,\n    relispopulated,\n    relreplident,\n    relispartition,\n    relrewrite,\n    relfrozenxid,\n    relminmxid,\n    relacl,\n    reloptions,\n    relpartbound\n   FROM pg_class c\n  WHERE (EXISTS ( SELECT 1\n           FROM pg_attribute\n          WHERE pg_attribute.attrelid = c.oid));
+r5 |  SELECT (oid)::regclass AS oid\n   FROM pg_type\n  WHERE ((oid = ('pg_class'::regclass)::oid) AND (typname = 'x'::name)); |  SELECT oid::regclass AS oid\n   FROM pg_type\n  WHERE oid = 'pg_class'::regclass::oid AND typname = 'x'::name;
+r7 |  SELECT t.table_name\n   FROM information_schema.tables t,\n    ONLY pg_class; |  SELECT t.table_name\n   FROM information_schema.tables t,\n    ONLY pg_class;
+r8 |  SELECT t.tn,\n    u.a\n   FROM pg_type t(oid, tn, typnamespace, typowner, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript, typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefaultbin, typdefault, typacl),\n    pg_type u(a, typname, typnamespace, typowner, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript, typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefaultbin, typdefault, typacl)\n LIMIT 0; |  SELECT t.tn,\n    u.a\n   FROM pg_type t(oid, tn, typnamespace, typowner, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript, typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefaultbin, typdefault, typacl),\n    pg_type u(a, typname, typnamespace, typowner, typlen, typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, typsubscript, typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefaultbin, typdefault, typacl)\n LIMIT 0;
+r9 |  SELECT oid,\n    amname,\n    amhandler,\n    amtype\n   FROM pg_am; |  SELECT oid,\n    amname,\n    amhandler,\n    amtype\n   FROM pg_am;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('r1', 'r2', 'r4', 'r5', 'r8', 'r9', 'r10', 'r11') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+r11 | pg_class | t | 2
+
+# Constants of an enum
+
+statement ok
+create view e1 as select a from t where m = 'a'
+
+statement ok
+create view e2 as select a from t where m = 'a'::s1.mood
+
+statement ok
+create view e3 as select a from t where m in ('a','b')
+
+statement ok
+create view e4 as select coalesce(m, 'a') as z from t
+
+statement ok
+create view e5 as select a from t where m = any ('{a}')
+
+statement ok
+create view e6 as select case when a = 1 then m else 'b' end x from t union select 'a'
+
+statement ok
+create view e7 as select a from t where m between 'a' and 'b' or array[m] = '{a}'
+
+statement ok
+create view e8 as select a from e1 where a = 1
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+e1 |  SELECT a\n   FROM t\n  WHERE (m = 'a'::s1.mood); |  SELECT a\n   FROM t\n  WHERE m = 'a'::s1.mood;
+e2 |  SELECT a\n   FROM t\n  WHERE (m = 'a'::s1.mood); |  SELECT a\n   FROM t\n  WHERE m = 'a'::s1.mood;
+e3 |  SELECT a\n   FROM t\n  WHERE (m = ANY (ARRAY['a'::s1.mood, 'b'::s1.mood])); |  SELECT a\n   FROM t\n  WHERE m = ANY (ARRAY['a'::s1.mood, 'b'::s1.mood]);
+e4 |  SELECT COALESCE(m, 'a'::s1.mood) AS z\n   FROM t; |  SELECT COALESCE(m, 'a'::s1.mood) AS z\n   FROM t;
+e5 |  SELECT a\n   FROM t\n  WHERE (m = ANY ('{a}'::s1.mood[])); |  SELECT a\n   FROM t\n  WHERE m = ANY ('{a}'::s1.mood[]);
+e6 |  SELECT\n        CASE\n            WHEN (t.a = 1) THEN t.m\n            ELSE 'b'::s1.mood\n        END AS x\n   FROM t\nUNION\n SELECT 'a'::s1.mood AS x; |  SELECT\n        CASE\n            WHEN t.a = 1 THEN t.m\n            ELSE 'b'::s1.mood\n        END AS x\n   FROM t\nUNION\n SELECT 'a'::s1.mood AS x;
+e7 |  SELECT a\n   FROM t\n  WHERE (((m >= 'a'::s1.mood) AND (m <= 'b'::s1.mood)) OR (ARRAY[m] = '{a}'::s1.mood[])); |  SELECT a\n   FROM t\n  WHERE m >= 'a'::s1.mood AND m <= 'b'::s1.mood OR ARRAY[m] = '{a}'::s1.mood[];
+e8 |  SELECT a\n   FROM e1\n  WHERE (a = 1); |  SELECT a\n   FROM e1\n  WHERE a = 1;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+e1 | pg_class | t | 2
+e1 | pg_class | t | 8
+e1 | pg_type | s1.mood | 0
+e2 | pg_class | t | 2
+e2 | pg_class | t | 8
+e2 | pg_type | s1.mood | 0
+e3 | pg_class | t | 2
+e3 | pg_class | t | 8
+e3 | pg_type | s1.mood | 0
+e4 | pg_class | t | 8
+e4 | pg_type | s1.mood | 0
+e5 | pg_class | t | 2
+e5 | pg_class | t | 8
+e5 | pg_type | s1.mood[] | 0
+e6 | pg_class | t | 2
+e6 | pg_class | t | 8
+e6 | pg_type | s1.mood | 0
+e7 | pg_class | t | 2
+e7 | pg_class | t | 8
+e7 | pg_type | s1.mood | 0
+e7 | pg_type | s1.mood[] | 0
+e8 | pg_class | e1 | 1
+
+# Functions named like built-in ones
+
+statement ok
+create view d1 as select upper(b) as x, abs(a) y, lower(a) z, count(*) over () n from t
+
+statement ok
+create view d2 as select public.upper(b) as x, pg_catalog.upper(b) as y from t
+
+statement ok
+create view d3 as select abs(b) as x from t
+
+statement ok
+create view d5 as select a from t where a between 1 and lower(3)
+
+statement ok
+create view d6 as select vf(b, 1) x, vf('1', 2) z from t
+
+statement ok
+create view d7 as select vf(a, 1) from t
+
+statement ok
+create view d8 as select df() from t
+
+query
+SELECT relname, pg_get_viewdef(oid) AS plain, pg_get_viewdef(oid, true) AS pretty FROM pg_class WHERE relname IN ('d1', 'd2', 'd3', 'd5', 'd6', 'd7', 'd8') AND relkind = 'v' ORDER BY relname COLLATE "C"
+----
+relname:name | plain:text | pretty:text
+d1 |  SELECT upper(b) AS x,\n    abs(a) AS y,\n    lower(a) AS z,\n    count(*) OVER () AS n\n   FROM t; |  SELECT upper(b) AS x,\n    abs(a) AS y,\n    lower(a) AS z,\n    count(*) OVER () AS n\n   FROM t;
+d2 |  SELECT public.upper(b) AS x,\n    upper(b) AS y\n   FROM t; |  SELECT public.upper(b) AS x,\n    upper(b) AS y\n   FROM t;
+d3 |  SELECT abs(b) AS x\n   FROM t; |  SELECT abs(b) AS x\n   FROM t;
+d5 |  SELECT a\n   FROM t\n  WHERE ((a >= 1) AND (a <= lower(3))); |  SELECT a\n   FROM t\n  WHERE a >= 1 AND a <= lower(3);
+d6 |  SELECT vf(b, 1) AS x,\n    vf('1'::text, 2) AS z\n   FROM t; |  SELECT vf(b, 1) AS x,\n    vf('1'::text, 2) AS z\n   FROM t;
+d7 |  SELECT vf(a, 1) AS vf\n   FROM t; |  SELECT vf(a, 1) AS vf\n   FROM t;
+d8 |  SELECT df() AS df\n   FROM t; |  SELECT df() AS df\n   FROM t;
+
+query rowsort
+SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('d1', 'd2', 'd3', 'd5', 'd6', 'd7', 'd8') AND d.refobjid <> v.oid
+----
+relname:name | refclassid:regclass | object:text | refobjsubid:int4
+d1 | pg_proc | lower(integer) | 0
+d1 | pg_class | t | 2
+d1 | pg_class | t | 3
+d2 | pg_proc | public.upper(text) | 0
+d2 | pg_class | t | 3
+d3 | pg_proc | abs(text) | 0
+d3 | pg_class | t | 3
+d5 | pg_proc | lower(integer) | 0
+d5 | pg_class | t | 2
+d6 | pg_proc | vf(text,integer) | 0
+d6 | pg_class | t | 3
+d7 | pg_proc | vf(integer,integer) | 0
+d7 | pg_class | t | 2
+d8 | pg_proc | df(text,s1.mood) | 0
+d8 | pg_class | t | 0
+
+# The objects other than views that use the functions
+query rowsort
+SELECT d.classid::regclass, d.refobjid::regprocedure FROM pg_depend d WHERE d.refclassid = 'pg_proc'::regclass AND d.classid IN ('pg_constraint'::regclass, 'pg_attrdef'::regclass, 'pg_type'::regclass) AND d.refobjid >= 16384
+----
+classid:regclass | refobjid:regprocedure
+pg_constraint | lower(integer)
+pg_constraint | vf(text,integer)
+pg_attrdef | vf(text,integer)
+
+# The rows
+
+statement ok
+create table e0 (a int, b text)
+
+statement ok
+create table fl (a int, b text)
+
+statement ok
+insert into fl values (1,'x'),(2,'y'),(3,'z'),(null,'n'),(2,'w')
+
+query
+select count(*) from e0 group by ()
+----
+count:int8
+0
+
+query
+select count(*) from e0 group by (), ()
+----
+count:int8
+0
+
+query
+select count(*), a from fl group by (), a order by a
+----
+count:int8 | a:int4
+1 | 1
+2 | 2
+1 | 3
+1 | NULL
+
+query
+select a, b from fl order by a using >, b using <
+----
+a:int4 | b:text
+NULL | n
+3 | z
+2 | w
+2 | y
+1 | x
+
+query
+select a, b from fl order by b using ~>~
+----
+a:int4 | b:text
+3 | z
+2 | y
+1 | x
+2 | w
+NULL | n
+
+query
+select a from fl order by a using > nulls last
+----
+a:int4
+3
+2
+2
+1
+NULL
+
+statement error 42809 operator + is not a valid ordering operator
+select a from fl order by a using +
+
+query
+select row_number() over (order by a using >), a from fl order by 1
+----
+row_number:int8 | a:int4
+1 | NULL
+2 | 3
+3 | 2
+4 | 2
+5 | 1
+
+query
+(select a from fl order by a) limit 2
+----
+a:int4
+1
+2
+
+statement error 42601 multiple ORDER BY clauses not allowed
+(select a from fl order by a limit 2) order by a
+
+statement error 42601 multiple LIMIT clauses not allowed
+(select a from fl limit 2) limit 1
+
+statement error 42601 multiple OFFSET clauses not allowed
+(select a from fl offset 2) offset 1
+
+statement error 42601 multiple WITH clauses not allowed
+with x as (select 1) (with y as (select 2) select 3)
+
+query
+(select a from fl) order by a fetch first 2 rows with ties
+----
+a:int4
+1
+2
+2
+
+query
+(select a from fl order by a) fetch first 2 rows with ties
+----
+a:int4
+1
+2
+2
+
+statement error 42601 WITH TIES cannot be specified without ORDER BY clause
+(select a from fl) fetch first 2 rows with ties
+
+query
+((select a from fl) order by a desc) offset 1
+----
+a:int4
+3
+2
+2
+1
+
+query
+with q as (select 7 as z) (select z from q) limit 1
+----
+z:int4
+7
+
+statement ok
+create view tsv as select a from fl tablesample bernoulli (100)
+
+statement error 55000 cannot insert into view "tsv"
+insert into tsv values (1)
+
+query
+select count(*) from fl tablesample bernoulli (100) repeatable (1)
+----
+count:int8
+5
+
+statement error 42704 tablesample method block does not exist
+select a from fl tablesample block (3)
+
+query
+select is_insertable_into from information_schema.views where table_name = 'tsv'
+----
+is_insertable_into:varchar
+NO
+
+# A definition's name for a VALUES list reads back
+query
+select * from (values (1), (2) order by "*VALUES*".column1 desc limit 1) v
+----
+column1:int4
+2
