@@ -55,6 +55,7 @@ impl Var {
             Some(oid) => (Type::Composite(oid), oid),
             None => {
                 let fields = self.fields.iter().flatten().map(|(name, ty)| usertype::Field {
+                    id: 0,
                     name: name.clone(),
                     ty: ty.clone(),
                     typmod: -1,

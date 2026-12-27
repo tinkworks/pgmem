@@ -735,6 +735,7 @@ impl Binder<'_> {
             ir::Expr::FieldAccess { expr, field } => {
                 let (e, t) = self.bind_expr(expr, ctx)?;
                 self.note_field_collation(&t, field);
+                self.note_attribute(&t, field);
                 select_field(e, &t, field)
             }
             ir::Expr::Collate { expr, collation } => self.bind_collate(expr, collation, ctx),
@@ -792,6 +793,7 @@ impl Binder<'_> {
             // With no such field, the name is reported as the column it is not.
             Some(field) => {
                 self.note_field_collation(&ty, field);
+                self.note_attribute(&ty, field);
                 select_field(Expr::Param(i), &ty, field).ok()
             }
             None => {
@@ -962,6 +964,7 @@ impl Binder<'_> {
             None => {
                 // A subquery's or function's row keeps its column names (a blessed record).
                 let named = cols.iter().map(|c| pgmem_types::usertype::Field {
+                    id: 0,
                     name: c.name.clone(),
                     ty: c.ty.clone(),
                     typmod: c.typmod,
@@ -2306,7 +2309,7 @@ struct Sublink {
 
 /// A field of the record type of a builtin function's result.
 fn record_field(name: &str, ty: Type) -> pgmem_types::usertype::Field {
-    pgmem_types::usertype::Field { name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
+    pgmem_types::usertype::Field { id: 0, name: name.to_owned(), ty, typmod: -1, collation: None, ndims: 0 }
 }
 
 /// The columns of the record a builtin set-returning function in the select list returns

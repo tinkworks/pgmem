@@ -9,7 +9,8 @@
 //! the latest commit. What may change between a statement and the next replay is what PostgreSQL's
 //! locks let change, provided ours holds the relation locks PostgreSQL takes. Where pgmem takes no
 //! such lock (functions, types, schemas and roles that new objects refer to), the replay itself
-//! refuses, with `40001`:
+//! refuses, with `40001`, except that new objects of one side follow a type or collation that the
+//! other renamed or moved ([`Renames`]), as PostgreSQL's do, which hold its OID:
 //!
 //! - an object both sides changed, except added indexes of one table and a comment (ours is the
 //!   later one);
@@ -17,9 +18,14 @@
 //!   as a word (stored expressions name what they use). Relation references that are stored as
 //!   names (foreign keys, owned sequences) are compared with their schema, and an object's own
 //!   name, its columns' names and a function's untracked body are not mentions;
-//! - a table or type one side changed that the other's changes refer to (a row type column, an
-//!   inheritance child, a view), except for added enum labels and, outside of inheritance, indexes;
-//! - a merge in which a name is no longer unique in its namespace.
+//! - a table or view one side changed that the other's changes refer to (an inheritance child, a
+//!   view), except, outside of inheritance, for indexes;
+//! - a change of a type, or of a relation's columns, with which a stored expression of the other side
+//!   is no longer valid, has another enum value or, as a view, other columns (`Txn::refreshed_catalog` has them bound
+//!   again). Every other change of a domain, enum or composite type reaches its users, who hold its
+//!   OID, as if they had been created after it;
+//! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
+//! - a merge in which a name is no longer unique in its namespace, or a type contains itself.
 //!
 //! REPEATABLE READ and SERIALIZABLE transactions keep the catalog of their snapshot until COMMIT, so
 //! what their statements read can be long out of date. They commit as if they had run before theirs
@@ -64,6 +70,7 @@
 
 use super::{BTreeMap, Catalog, ConstraintKind, Grant, GrantObject, IndexDef, Oid, QualName, SequenceDef, TableDef};
 use crate::names::{not_in, unlike};
+use crate::rewrite::Renamed;
 use pgmem_ir::{Expr, FunctionCall, Literal, TypeName};
 use pgmem_types::Type;
 use std::collections::{BTreeSet, HashSet};
@@ -906,7 +913,7 @@ struct Gone {
     /// Old names of dropped, renamed and moved relations.
     relations: BTreeSet<QualName>,
     schemas: BTreeSet<String>,
-    /// Tables, views and types with another definition (columns, constraints, fields).
+    /// Tables and views with another definition (columns, constraints).
     changed: BTreeSet<Oid>,
     changed_relations: BTreeSet<QualName>,
     /// Those of `changed` that dropped, renamed or retyped a column.
@@ -920,6 +927,9 @@ struct Gone {
 struct Refs {
     /// Definitions, without the objects' own names.
     text: String,
+    /// Those of `text` that hold expressions: all but the types of columns, attributes, arguments and
+    /// results.
+    exprs: String,
     /// Owners, grants, memberships and settings: they name objects and roles.
     acl: String,
     /// Inheritance and partitioning.
@@ -936,6 +946,101 @@ struct Refs {
     /// Relations and functions that rules use. New constraints, columns and column settings of
     /// theirs do not break a rule.
     rule_uses: BTreeSet<Oid>,
+}
+
+/// The types and collations one side gave another name or schema. (The multirange type of a range type
+/// keeps its name.) Not the row types of relations, whose names are locked with them.
+#[derive(Default)]
+struct Renames {
+    /// By OID: the old name, the new one and that of the array type.
+    types: Vec<(Oid, Renamed, Option<String>)>,
+    collations: Vec<(Oid, Renamed)>,
+    /// The types it dropped, whose names others may have now.
+    dropped: BTreeMap<QualName, Oid>,
+}
+
+impl Renames {
+    fn between(base: &Catalog, side: &Catalog) -> Renames {
+        let mut out = Renames::default();
+        // A schema that was renamed or dropped with its objects: `Gone` finds what uses it.
+        let kept = |schema: &str| side.schemas.contains_key(schema);
+        for (b, now) in replaced(&base.types, &side.types) {
+            if now.is_some_and(|n| n.oid == b.oid) || !kept(&b.schema) {
+                continue;
+            }
+            if let Some(n) = side.types.values().find(|t| t.oid == b.oid) {
+                let names = (QualName::new(&b.schema, &b.name), QualName::new(&n.schema, &n.name));
+                out.types.push((b.oid, names, side.array_names.get(&b.oid).cloned()));
+            } else {
+                out.dropped.insert(QualName::new(&b.schema, &b.name), b.oid);
+            }
+        }
+        for (b, now) in replaced(&base.collations, &side.collations) {
+            if let Some(n) = now.filter(|n| kept(&b.schema) && (&n.schema, &n.name) != (&b.schema, &b.name)) {
+                out.collations.push((b.oid, (QualName::new(&b.schema, &b.name), QualName::new(&n.schema, &n.name))));
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.collations.is_empty()
+    }
+
+    fn names(&self) -> impl Iterator<Item = &Renamed> {
+        self.types.iter().map(|(_, renamed, _)| renamed).chain(self.collations.iter().map(|(_, renamed)| renamed))
+    }
+
+    /// Whether the objects went to a schema of the base that `other` no longer has.
+    fn schema_is_gone(&self, base: &Catalog, other: &Catalog) -> bool {
+        self.names().any(|(_, new)| {
+            base.schemas.get(&new.schema).is_some_and(|b| other.schemas.get(&new.schema).is_none_or(|now| now.oid != b.oid))
+        })
+    }
+
+    /// Whether an old name is left in `refs`, of a side that has the new names, where it may be the text
+    /// of a `regtype` or `regcollation`: those are not followed.
+    fn in_text(&self, refs: &Refs) -> bool {
+        let reg = refs.text.contains("Reg(") || refs.exprs.contains("\"regtype\"") || refs.exprs.contains("\"regcollation\"");
+        reg && self.names().any(|(old, _)| mentions(&refs.exprs, &old.name))
+    }
+
+    /// `to` with the new names, or None if it has another object of such a name, or one of these
+    /// under a name of its own.
+    fn applied(&self, to: &Catalog) -> Option<Catalog> {
+        let mut out = to.clone();
+        // All of them leave before the first arrives: names may be swapped.
+        let mut moved = Vec::new();
+        for (oid, (old, new), array) in &self.types {
+            let mut def = out.types.remove(old).filter(|t| t.oid == *oid)?;
+            let t = Arc::make_mut(&mut def);
+            (t.schema, t.name) = (new.schema.clone(), new.name.clone());
+            moved.push((new.clone(), def));
+            if let Some(array) = array {
+                out.array_names.insert(*oid, array.clone());
+            }
+        }
+        for (name, def) in moved {
+            if let Some(holder) = out.types.insert(name.clone(), def) {
+                if self.dropped.get(&name) != Some(&holder.oid) {
+                    return None;
+                }
+                // It goes with the merge. Until then it keeps its definition, under a key no type has.
+                out.types.insert(QualName::new("", &holder.oid.to_string()), holder);
+            }
+        }
+        for (oid, (old, new)) in &self.collations {
+            let def = Arc::make_mut(out.collations.get_mut(oid)?);
+            if (&def.schema, &def.name) != (&old.schema, &old.name) {
+                return None;
+            }
+            (def.schema, def.name) = (new.schema.clone(), new.name.clone());
+        }
+        let names = |(_, renamed, _): &(Oid, Renamed, Option<String>)| renamed.clone();
+        out.rewrite_type_refs(&self.types.iter().map(names).collect::<Vec<_>>());
+        out.rewrite_collation_refs(&self.collations.iter().map(|(_, renamed)| renamed.clone()).collect::<Vec<_>>());
+        Some(out)
+    }
 }
 
 /// Whether `text` (`{:?}` output) has `word` as a word of its own.
@@ -1031,9 +1136,6 @@ impl Gone {
         for (b, now) in replaced(&base.types, &side.types) {
             let still = now.filter(|n| n.oid == b.oid).or_else(|| side.types.values().find(|t| t.oid == b.oid));
             g.object(b.oid, &b.name, still.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
-            if still.is_some_and(|n| !same_or_grown(&b.kind, &n.kind)) {
-                g.changed.insert(b.oid);
-            }
         }
         for (b, now) in replaced(&base.functions, &side.functions) {
             g.object(b.oid, &b.name, now.map(|n| (n.schema == b.schema).then_some(n.name.as_str())));
@@ -1098,19 +1200,26 @@ macro_rules! note {
 
 impl Refs {
     fn between(base: &Catalog, side: &Catalog) -> Refs {
-        let mut text = String::new();
+        // `text` gets `exprs` at the end.
+        let (mut text, mut exprs) = (String::new(), String::new());
         let (mut relations, mut schemas, mut rule_uses) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for (_, t) in changed(&base.tables, &side.tables) {
-            schemas.insert(t.schema.clone());
-            note!(text, anonymous(t));
-            relations.extend(t.constraints.iter().filter_map(|c| match &c.kind {
+        for (_, def) in changed(&base.tables, &side.tables) {
+            schemas.insert(def.schema.clone());
+            let mut t = anonymous(def);
+            for c in &mut t.columns {
+                let ty = std::mem::replace(&mut c.ty, Type::Unknown);
+                note!(text, ty);
+            }
+            note!(exprs, t);
+            relations.extend(def.constraints.iter().filter_map(|c| match &c.kind {
                 ConstraintKind::ForeignKey { ref_table, .. } => Some(ref_table.clone()),
                 _ => None,
             }));
         }
         for (_, v) in changed(&base.views, &side.views) {
             schemas.insert(v.schema.clone());
-            note!(text, v.column_types, v.query, v.constants, v.columns_seen);
+            note!(text, v.column_types);
+            note!(exprs, v.query, v.constants, v.columns_seen);
         }
         for (_, s) in changed(&base.sequences, &side.sequences) {
             schemas.insert(s.schema.clone());
@@ -1118,50 +1227,60 @@ impl Refs {
         }
         for (_, t) in changed(&base.types, &side.types) {
             schemas.insert(t.schema.clone());
-            note!(text, t.kind);
+            match &t.kind {
+                super::TypeDefKind::Domain { base, default, checks, .. } => {
+                    note!(text, base);
+                    note!(exprs, default, checks);
+                }
+                kind => note!(text, kind),
+            }
         }
         for (_, f) in changed(&base.functions, &side.functions) {
             schemas.insert(f.schema.clone());
             // Postgres records what a SQL-standard body uses, and nothing for a string.
-            note!(text, f.args, f.ret, f.extensions, f.aggregate, f.sql_body);
+            let given: Vec<_> = f.args.iter().map(|a| &a.default).collect();
+            let args: Vec<_> = f.args.iter().map(|a| &a.ty).collect();
+            note!(text, args, f.ret);
+            note!(exprs, given, f.extensions, f.aggregate, f.sql_body);
         }
         for (_, t) in changed(&base.triggers, &side.triggers) {
-            note!(text, t.table, t.when, t.function, t.parent);
+            note!(exprs, t.table, t.when, t.function, t.parent);
         }
         for (_, s) in changed(&base.statistics, &side.statistics) {
             schemas.insert(s.schema.clone());
-            note!(text, s.table, s.exprs);
+            note!(exprs, s.table, s.exprs);
         }
         for (_, c) in changed(&base.casts, &side.casts) {
-            note!(text, c.source, c.target, c.function);
+            note!(exprs, c.source, c.target, c.function);
         }
         for (_, c) in changed(&base.collations, &side.collations) {
             schemas.insert(c.schema.clone());
         }
         for (_, t) in changed(&base.event_triggers, &side.event_triggers) {
-            note!(text, t.function);
+            note!(exprs, t.function);
         }
         for (_, r) in changed(&base.rules, &side.rules) {
-            note!(text, r.table, r.condition, r.actions);
+            note!(exprs, r.table, r.condition, r.actions);
             rule_uses.extend(r.pins.relations.iter().chain(&r.pins.functions).map(|(_, oid)| *oid));
         }
         for (_, p) in changed(&base.policies, &side.policies) {
-            note!(text, p.table, p.roles, p.using, p.with_check);
+            note!(exprs, p.table, p.roles, p.using, p.with_check);
         }
         for (_, e) in changed(&base.extensions, &side.extensions) {
             schemas.insert(e.schema.clone());
         }
         for (_, m) in changed(&base.ext_members, &side.ext_members) {
-            note!(text, m.ext, m.oid);
+            note!(exprs, m.ext, m.oid);
         }
         for (k, _) in changed(&base.partition_keys, &side.partition_keys) {
-            note!(text, k, side.partition_keys[k]);
+            note!(exprs, k, side.partition_keys[k]);
         }
         for (k, _) in changed(&base.row_security, &side.row_security) {
-            note!(text, k);
+            note!(exprs, k);
         }
+        text.push_str(&exprs);
         let (acl, parents, attached) = (Refs::acl(base, side), Refs::parents(base, side), Refs::attached(base, side));
-        Refs { text, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
+        Refs { text, exprs, acl, parents, attached, left: Refs::left(base, side), relations, schemas, rule_uses }
     }
 
     fn left(base: &Catalog, side: &Catalog) -> BTreeSet<Oid> {
@@ -1233,6 +1352,31 @@ impl Refs {
 }
 
 impl Catalog {
+    /// The definitions with stored expressions that are not as in `base`, in a catalog of their own.
+    pub fn definitions_since(&self, base: &Catalog) -> Catalog {
+        fn new<K: Ord + Clone, V: Same + Clone>(base: &BTreeMap<K, V>, side: &BTreeMap<K, V>) -> BTreeMap<K, V> {
+            changed(base, side).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+        let mut only = Catalog::new();
+        only.tables = new(&base.tables, &self.tables);
+        only.views = new(&base.views, &self.views);
+        only.types = new(&base.types, &self.types);
+        only.functions = new(&base.functions, &self.functions);
+        only.triggers = new(&base.triggers, &self.triggers);
+        only.statistics = new(&base.statistics, &self.statistics);
+        only.rules = new(&base.rules, &self.rules);
+        only.policies = new(&base.policies, &self.policies);
+        only.partition_keys = new(&base.partition_keys, &self.partition_keys);
+        only
+    }
+
+    /// Whether a type or relation of `base`, whose rows are a type too, is gone or another here.
+    pub fn redefines_types(&self, base: &Catalog) -> bool {
+        replaced(&base.types, &self.types).next().is_some()
+            || replaced(&base.tables, &self.tables).next().is_some()
+            || replaced(&base.views, &self.views).next().is_some()
+    }
+
     /// The index `oid` and those it is attached to, directly or not.
     fn with_index_parents(&self, oid: Oid) -> impl Iterator<Item = Oid> {
         std::iter::successors(Some(oid), |i| self.index_parent(*i))
@@ -1267,6 +1411,24 @@ impl Catalog {
         if strict && !only_closed_additions(base, cur) && !independent(base, self, cur) {
             return None;
         }
+        // Each side's objects get the names the other gave to types and collations.
+        let renames = [Renames::between(base, cur), Renames::between(base, self)];
+        if renames.iter().any(|r| !r.is_empty()) {
+            let [theirs, ours] = &renames;
+            if theirs.schema_is_gone(base, self) || ours.schema_is_gone(base, cur) {
+                return None;
+            }
+            let (new_base, cur) = (ours.applied(&theirs.applied(base)?)?, ours.applied(cur)?);
+            let mine = theirs.applied(self)?;
+            if theirs.in_text(&Refs::between(&new_base, &mine)) || ours.in_text(&Refs::between(&new_base, &cur)) {
+                return None;
+            }
+            return mine.merge(&new_base, &cur, is_current);
+        }
+        self.merge(base, cur, is_current)
+    }
+
+    fn merge(&self, base: &Catalog, cur: &Catalog, is_current: &dyn Fn(&str) -> bool) -> Option<Catalog> {
         if Gone::between(base, cur).breaks(&Refs::between(base, self)) || Gone::between(base, self).breaks(&Refs::between(base, cur)) {
             return None;
         }
@@ -1341,7 +1503,48 @@ impl Catalog {
             && list(&base.default_privileges, &self.default_privileges, default_privileges, |a, b| {
                 (&a.role, &a.schema, a.kind) == (&b.role, &b.schema, b.kind)
             });
-        (merged && out.names_are_unique()).then_some(out)
+        (merged && out.names_are_unique() && !out.nests_types(base, self, cur)).then_some(out)
+    }
+
+    /// Whether a type contains itself here, but in neither of the `sides` that were merged.
+    fn nests_types(&self, base: &Catalog, ours: &Catalog, theirs: &Catalog) -> bool {
+        // Nothing of the base refers to a type that is new, so each side must have changed one it had.
+        if !ours.redefines_types(base) || !theirs.redefines_types(base) {
+            return false;
+        }
+        let nested = self.nested_types();
+        !nested.is_empty() && !nested.is_subset(&(&ours.nested_types() | &theirs.nested_types()))
+    }
+
+    /// The types and row types that contain themselves, or one that does.
+    fn nested_types(&self) -> BTreeSet<Oid> {
+        use super::TypeDefKind::{Composite, Domain, Enum, Multirange, Range};
+        let types = self.types.values().map(|t| {
+            let members = match &t.kind {
+                Enum { .. } => Vec::new(),
+                Composite { fields, .. } => fields.iter().filter_map(|f| made_of(&f.ty)).collect(),
+                Domain { base, .. } => Vec::from_iter(made_of(base)),
+                Range { subtype, .. } | Multirange { subtype, .. } => Vec::from_iter(made_of(subtype)),
+            };
+            (t.oid, members)
+        });
+        let tables = self
+            .tables
+            .values()
+            .map(|t| (super::rowtype_oid(t.oid), t.live_columns().filter_map(|(_, c)| made_of(&c.ty)).collect::<Vec<_>>()));
+        let views = self
+            .views
+            .values()
+            .map(|v| (super::rowtype_oid(v.oid), v.column_types.iter().filter_map(|(ty, _)| made_of(ty)).collect::<Vec<_>>()));
+        let mut left: BTreeMap<Oid, Vec<Oid>> = types.chain(tables).chain(views).collect();
+        // Those made of nothing that is left leave, until none does.
+        loop {
+            let of: BTreeSet<Oid> = left.keys().copied().collect();
+            left.retain(|_, members| members.iter().any(|m| of.contains(m)));
+            if left.len() == of.len() {
+                return of;
+            }
+        }
     }
 
     /// Whether the relation `oid` differs from `base`'s, or the rules its rows obey or its partitions
@@ -1382,13 +1585,36 @@ impl Catalog {
     /// Whether a domain or a composite or row type that a column of `table` is of, or is made of, was
     /// dropped or `differs` from `base`'s.
     fn types_changed(&self, base: &Catalog, table: &TableDef, differs: TypeDiffers) -> bool {
+        self.types_changed_under(base, self, table, differs)
+    }
+
+    /// The tables of `user`, another catalog changed since `base`, with a column `base` does not have
+    /// whose stored values may not be ones of its type as it is here.
+    pub fn new_columns_of_changed_types(&self, base: &Catalog, user: &Catalog) -> Vec<Oid> {
+        if unlike(&base.types, &self.types, Same::same).next().is_none()
+            && unlike(&base.tables, &self.tables, Same::same).next().is_none()
+            && unlike(&base.views, &self.views, Same::same).next().is_none()
+        {
+            return Vec::new();
+        }
+        let is_new = |t: &TableDef| {
+            let before = base.table_by_oid(t.oid);
+            let had = |slot: usize, c: &super::ColumnDef| before.and_then(|b| b.columns.get(slot)).is_some_and(|b| b.ty == c.ty);
+            t.live_columns().any(|(slot, c)| !had(slot, c))
+        };
+        let tables = changed(&base.tables, &user.tables).map(|(_, t)| t).filter(|t| is_new(t));
+        tables.filter(|t| self.types_changed_under(base, user, t, new_values_break)).map(|t| t.oid).collect()
+    }
+
+    /// [`Catalog::types_changed`] for a table of the catalog `user`, which has types of its own.
+    fn types_changed_under(&self, base: &Catalog, user: &Catalog, table: &TableDef, differs: TypeDiffers) -> bool {
         use super::TypeDefKind::{Composite, Domain};
         let mut changed: Vec<Oid> = replaced(&base.types, &self.types)
             .filter(|(b, _)| matches!(b.kind, Domain { .. } | Composite { .. }))
             .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| differs(&b.kind, &t.kind)))
             .map(|(b, _)| b.oid)
             .collect();
-        let fields = |t: &TableDef| t.live_columns().map(|(_, c)| c.ty.clone()).collect::<Vec<_>>();
+        let fields = |t: &TableDef| t.live_columns().map(|(slot, c)| (slot, c.ty.clone(), c.typmod)).collect::<Vec<_>>();
         changed.extend(
             replaced(&base.tables, &self.tables)
                 .filter(|(b, _)| self.table_by_oid(b.oid).is_some_and(|t| fields(t) != fields(b)))
@@ -1399,20 +1625,22 @@ impl Catalog {
                 .filter(|(b, now)| now.is_some_and(|v| v.oid == b.oid && v.column_types != b.column_types))
                 .map(|(b, _)| super::rowtype_oid(b.oid)),
         );
-        let uses = |shown: String, changed: &[Oid]| changed.iter().any(|o| mentions(&shown, &o.to_string()));
-        // Types over a changed one count too.
+        if changed.is_empty() {
+            return false;
+        }
+        let uses = |shown: &str, changed: &[Oid]| changed.iter().any(|o| mentions(shown, &o.to_string()));
+        // Types over a changed one count too, and the row types of relations with such a column.
         let mut before = 0;
         while before != changed.len() {
             before = changed.len();
-            let over: Vec<Oid> = self
-                .types
-                .values()
-                .filter(|t| !changed.contains(&t.oid) && uses(format!("{:?}", t.kind), &changed))
-                .map(|t| t.oid)
-                .collect();
+            let types = user.types.values().map(|t| (t.oid, format!("{:?}", t.kind)));
+            let tables = user.tables.values().map(|t| (super::rowtype_oid(t.oid), format!("{:?}", fields(t))));
+            let views = user.views.values().map(|v| (super::rowtype_oid(v.oid), format!("{:?}", v.column_types)));
+            let over = types.chain(tables).chain(views).filter(|(oid, shown)| !changed.contains(oid) && uses(shown, &changed));
+            let over: Vec<Oid> = over.map(|(oid, _)| oid).collect();
             changed.extend(over);
         }
-        table.live_columns().any(|(_, c)| uses(format!("{:?}", c.ty), &changed))
+        table.live_columns().any(|(_, c)| uses(&format!("{:?}", c.ty), &changed))
     }
 
     /// Whether the rules rows of the table `oid` obey differ from `base`'s: its columns,
@@ -1535,6 +1763,28 @@ fn stored_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) ->
         }
         (Composite { fields: had, .. }, Composite { fields, .. }) => !had.iter().map(|f| &f.ty).eq(fields.iter().map(|f| &f.ty)),
         _ => true,
+    }
+}
+
+/// [`stored_values_break`] for values nobody has rewritten or checked: they have no value for an attribute
+/// that is a new one in the place of one that was dropped, and another type modifier may refuse them.
+fn new_values_break(before: &super::TypeDefKind, now: &super::TypeDefKind) -> bool {
+    use super::TypeDefKind::Composite;
+    let other = match (before, now) {
+        (Composite { fields: had, .. }, Composite { fields, .. }) => {
+            !had.iter().map(|f| (f.id, f.typmod)).eq(fields.iter().map(|f| (f.id, f.typmod)))
+        }
+        _ => false,
+    };
+    other || stored_values_break(before, now)
+}
+
+/// The user type `ty` is or is an array of.
+fn made_of(ty: &Type) -> Option<Oid> {
+    match ty {
+        Type::Array(element) => made_of(element),
+        Type::Domain(oid) | Type::Composite(oid) | Type::Range(oid) | Type::Multirange(oid) => Some(*oid),
+        _ => None,
     }
 }
 

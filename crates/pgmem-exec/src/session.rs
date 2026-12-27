@@ -382,6 +382,7 @@ fn record_database_owner(db: &Arc<Database>, name: &str, owner: Option<&str>) ->
 impl Session {
     pub fn new(db: Arc<Database>, clock: Arc<dyn Clock>, user: &str, database: &str, backend_pid: i32) -> Session {
         db.session_started();
+        db.set_definition_check(crate::rebind::still_valid);
         let mut settings = default_settings();
         settings.insert("session_authorization".into(), user.to_owned());
         let now = clock.now_micros();
@@ -965,6 +966,8 @@ impl Session {
         let limits = self.wait_limits();
         let max_restarts = max_restarts(self.settings.get("pgmem.max_statement_restarts").map(String::as_str));
         let mut restarts = 0;
+        // The types of the catalog a rerun reads: the statement may have waited for an ALTER TYPE.
+        let mut types: Option<pgmem_types::context::Guard> = None;
         loop {
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_wait_limits(limits);
@@ -984,10 +987,15 @@ impl Session {
                         txn.end_restartable();
                         return Err(gave_up(undone.then_some(max_restarts)));
                     }
-                    if let Err(e) = txn.start_over() {
+                    if let Err(e) = txn.start_over().and_then(|()| txn.begin_statement()) {
                         txn.end_restartable();
                         return Err(e);
                     }
+                    drop(types.take());
+                    types = Some(pgmem_types::context::enter(pgmem_types::context::Context {
+                        types: crate::usertypes::registry(txn.catalog(), txn.uncommitted_enum_values()),
+                        ..pgmem_types::context::current()
+                    }));
                 }
                 result => {
                     txn.end_restartable();
