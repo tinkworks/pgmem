@@ -664,7 +664,7 @@ fn a_table_works_after_a_function_that_uses_the_type_is_dropped() {
     for part in uses {
         c.batch_execute(&format!(
             "CREATE EXTENSION citext;
-             CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::citext';
+             CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::public.citext';
              DROP TABLE IF EXISTS users; CREATE TABLE users (id int, email text); {part}"
         ))
         .expect("setup");
@@ -681,7 +681,7 @@ fn drop_extension_takes_what_calls_a_function_that_uses_its_type() {
     let (db, mut c) = setup();
     c.batch_execute(
         "CREATE EXTENSION citext;
-         CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::citext';
+         CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::public.citext';
          CREATE FUNCTION norm(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text';
          CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
          CREATE FUNCTION over(a text) RETURNS text LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT norm(a)::text; END;

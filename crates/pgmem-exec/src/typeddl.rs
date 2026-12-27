@@ -798,18 +798,7 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
             via_array.push((d, Via::Array));
         }
     }
-    // A partition's clone goes with the trigger it was cloned from.
-    for t in cat.triggers().filter(|t| t.parent == 0) {
-        let types = crate::catalog_views::trigger_when_users(cat, t).1;
-        let Some(rel) = cat.relation_by_oid(t.table) else { continue };
-        let label = format!("trigger {} on table {}", t.name, rel.name());
-        let d = Dependent::Trigger { relation: QualName::new(rel.schema(), rel.name()), oid: t.oid, label };
-        if types.contains(&oid) {
-            direct.push((d, Via::Direct));
-        } else if array.is_some_and(|a| types.contains(&a)) {
-            via_array.push((d, Via::Array));
-        }
-    }
+    trigger_dependents(cat, oid, array, &mut via_array, &mut direct);
     let name_mentions = |ty: &ir::TypeName| {
         ty.schema.as_ref()?;
         mentions(&crate::bind::resolve_type_name(cat, ty).ok()?.0)
@@ -839,6 +828,28 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
     via_array
+}
+
+/// Adds the triggers whose WHEN condition uses type `oid` or its array type.
+fn trigger_dependents(
+    cat: &Catalog,
+    oid: Oid,
+    array: Option<Oid>,
+    via_array: &mut Vec<(Dependent, Via)>,
+    direct: &mut Vec<(Dependent, Via)>,
+) {
+    // A partition's clone goes with the trigger it was cloned from.
+    for t in cat.triggers().filter(|t| t.parent == 0) {
+        let types = crate::catalog_views::trigger_when_users(cat, t).1;
+        let Some(rel) = cat.relation_by_oid(t.table) else { continue };
+        let label = format!("trigger {} on table {}", t.name, rel.name());
+        let d = Dependent::Trigger { relation: QualName::new(rel.schema(), rel.name()), oid: t.oid, label };
+        if types.contains(&oid) {
+            direct.push((d, Via::Direct));
+        } else if array.is_some_and(|a| types.contains(&a)) {
+            via_array.push((d, Via::Array));
+        }
+    }
 }
 
 /// The functions using type `oid` of an extension, and whether each does through its array type.
