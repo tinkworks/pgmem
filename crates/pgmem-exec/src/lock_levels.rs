@@ -251,7 +251,10 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         Statement::DropPolicy { table, .. } => l.on(table, ACCESS_EXCLUSIVE),
         Statement::CreateIndex(ci) => l.create_index(ci),
         // A row trigger is cloned to the partitions (`CreateTriggerFiringOn`).
-        Statement::CreateTrigger(ct) => l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row),
+        Statement::CreateTrigger(ct) => {
+            l.trigger(&ct.table, SHARE_ROW_EXCLUSIVE, ct.for_each_row);
+            ct.constraint_from.iter().for_each(|from| l.on(from, ACCESS_SHARE));
+        }
         Statement::DropTrigger { name, table, .. } => l.drop_trigger(name, table),
         // `renametrig` locks every partition, also for a statement trigger, which has no clones.
         Statement::RenameTrigger { table, .. } => l.trigger(table, ACCESS_EXCLUSIVE, true),

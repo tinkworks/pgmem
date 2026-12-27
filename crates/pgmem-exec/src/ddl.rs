@@ -113,10 +113,14 @@ fn comment_target(
         T::Constraint(table) => {
             let t = catalog.lookup_table(table)?;
             let base = name.base();
-            let c = t.constraints.iter().find(|c| c.name == base).ok_or_else(|| {
+            let own = t.constraints.iter().find(|c| c.name == base).map(|c| c.oid);
+            // A constraint trigger's constraint keeps its name when the trigger is renamed.
+            let of_trigger =
+                || catalog.triggers().find(|g| g.table == t.oid && g.constraint != 0 && g.constraint_name == base).map(|g| g.constraint);
+            let oid = own.or_else(of_trigger).ok_or_else(|| {
                 SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" for table \"{}\" does not exist", t.name))
             })?;
-            (crate::catalog_views::CONSTRAINT_CLASS_OID, c.oid, 0)
+            (crate::catalog_views::CONSTRAINT_CLASS_OID, oid, 0)
         }
         T::DomainConstraint(domain) => {
             let Some(ty) = catalog.lookup_type(domain)? else {
@@ -613,7 +617,11 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
                 None => match crate::rules::column_dependents(txn.catalog(), table.oid, slot).first() {
                     Some(r) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
                         .with_detail(format!("{} depends on column \"{column}\"", crate::rules::describe(txn.catalog(), r)))),
-                    None => Ok(()),
+                    None => match crate::triggers::column_dependents(txn.catalog(), table, column).first() {
+                        Some(t) => Err(SqlError::feature_not_supported("cannot alter type of a column used in a trigger definition")
+                            .with_detail(format!("trigger {} on table {} depends on column \"{column}\"", t.name, table.name))),
+                        None => Ok(()),
+                    },
                 },
             }
         }

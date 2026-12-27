@@ -611,6 +611,8 @@ pub(crate) enum Dependent {
     View { name: QualName, node: Node },
     /// A rule on `relation` with a constant of the type or a cast to it.
     Rule { relation: QualName, oid: Oid, label: String },
+    /// A trigger on `relation` whose WHEN condition uses the type.
+    Trigger { relation: QualName, oid: Oid, label: String },
 }
 
 impl Dependent {
@@ -620,7 +622,7 @@ impl Dependent {
             Dependent::Default { table, column, .. } => format!("default value for column {column} of table {}", table.name),
             Dependent::Type { name, oid } => format!("type {}", display(*oid, &name.name)),
             Dependent::Attribute { ty, field, .. } => format!("column {field} of composite type {}", ty.name),
-            Dependent::Cast { label, .. } | Dependent::Rule { label, .. } => label.clone(),
+            Dependent::Cast { label, .. } | Dependent::Rule { label, .. } | Dependent::Trigger { label, .. } => label.clone(),
             Dependent::Table { name, .. } => format!("table {}", name.name),
             Dependent::View { name, .. } => format!("view {}", name.name),
         }
@@ -634,7 +636,8 @@ impl Dependent {
             | Dependent::Attribute { oid, .. }
             | Dependent::Cast { oid, .. }
             | Dependent::Table { oid, .. }
-            | Dependent::Rule { oid, .. } => (*oid, 0),
+            | Dependent::Rule { oid, .. }
+            | Dependent::Trigger { oid, .. } => (*oid, 0),
             Dependent::View { node, .. } => node.order(),
         }
     }
@@ -783,6 +786,12 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
             via_array.push((d, Via::Array));
         }
     }
+    // A partition's clone goes with the trigger it was cloned from.
+    for t in cat.triggers().filter(|t| t.parent == 0 && crate::catalog_views::trigger_when_users(cat, t).1.contains(&oid)) {
+        let Some(rel) = cat.relation_by_oid(t.table) else { continue };
+        let label = format!("trigger {} on table {}", t.name, rel.name());
+        direct.push((Dependent::Trigger { relation: QualName::new(rel.schema(), rel.name()), oid: t.oid, label }, Via::Direct));
+    }
     via_array.sort_by_key(|(d, _)| d.order());
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
@@ -919,6 +928,7 @@ fn is_dropped(dep: &Dependent, dropping: &[QualName]) -> bool {
         | Dependent::View { name, .. }
         | Dependent::Table { name, .. }
         | Dependent::Rule { relation: name, .. }
+        | Dependent::Trigger { relation: name, .. }
         | Dependent::Attribute { ty: name, .. } => dropping.contains(name),
         Dependent::Cast { .. } => false,
     }
@@ -986,9 +996,9 @@ pub(crate) fn dependent_lines(cat: &Catalog, oid: Oid, name: &str, dropping: &[Q
 fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[QualName], types: &[Oid], out: &mut Vec<String>) {
     let all = dependents(cat, oid);
     let columns = columns_of(&all);
-    // A rule is listed with the type, not with a column that it uses too.
+    // A rule or trigger is listed with the type, not with a column that it uses too.
     let of_rule = |line: &String| {
-        all.iter().any(|(d, _)| matches!(d, Dependent::Rule { label, .. } if line.starts_with(&format!("{label} depends on "))))
+        all.iter().any(|(d, _)| matches!(d, Dependent::Rule { label, .. } | Dependent::Trigger { label, .. } if line.starts_with(&format!("{label} depends on "))))
     };
     // A materialized view already listed, as a reader of a column, takes its own columns along.
     let mut dropping = dropping.to_vec();
@@ -1060,7 +1070,7 @@ pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out
                 out.push((oid, 0));
                 crate::readers::listed_objects(cat, oid, dropping, out);
             }
-            Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } => out.push((oid, 0)),
+            Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } | Dependent::Trigger { oid, .. } => out.push((oid, 0)),
         }
     }
 }
@@ -1078,12 +1088,18 @@ pub(crate) fn drop_dependents(
 ) -> SqlResult<()> {
     let all = dependents(txn.catalog(), oid);
     let columns = columns_of(&all);
-    // The rules first: a column's cascade would list them.
-    for (dep, _) in &all {
-        if let Dependent::Rule { oid, .. } = dep
-            && !is_dropped(dep, dropping)
-        {
-            txn.catalog_mut().drop_rule(*oid);
+    // The rules and triggers first: a column's cascade would list them.
+    for (dep, _) in all.iter().filter(|(d, _)| !is_dropped(d, dropping)) {
+        match dep {
+            Dependent::Rule { oid, .. } => {
+                txn.catalog_mut().drop_rule(*oid);
+            }
+            Dependent::Trigger { oid, .. } => {
+                txn.catalog_mut().drop_comments(*oid);
+                txn.catalog_mut().drop_trigger(*oid);
+                crate::triggers::drop_clones_of(txn, *oid);
+            }
+            _ => {}
         }
     }
     for (dep, _) in all {
@@ -1121,7 +1137,7 @@ pub(crate) fn drop_dependents(
             Dependent::Cast { oid, .. } => {
                 txn.catalog_mut().drop_cast(oid);
             }
-            Dependent::Rule { .. } => {}
+            Dependent::Rule { .. } | Dependent::Trigger { .. } => {}
             Dependent::Attribute { ty, oid, field } => {
                 let users = crate::fielddeps::users(txn.catalog(), oid, &field);
                 dropped.extend(crate::fielddeps::drop_all(txn, users, env, state)?);

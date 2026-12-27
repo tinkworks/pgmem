@@ -126,6 +126,9 @@ struct Analyzer<'a> {
     ctes: Vec<(String, Vec<String>)>,
     /// The columns each relation had when the view was created ([`columns_seen`]).
     seen: &'a [(Oid, usize)],
+    /// The functions the expression calls, when they were recorded as it was stored. Otherwise a call
+    /// is taken for the first function of its name that takes as many arguments.
+    pinned: Option<&'a [Oid]>,
     /// The query analyzed, when it is a whole one, and the columns of its function items.
     root: Option<&'a ir::Query>,
     function_items: OnceCell<FunctionItems>,
@@ -146,7 +149,7 @@ fn input_args(f: &pgmem_catalog::FunctionDef) -> Vec<&FuncArg> {
 
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a Catalog) -> Analyzer<'a> {
-        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[], root: None, function_items: OnceCell::new() }
+        Analyzer { catalog, refs: Refs::default(), ctes: Vec::new(), seen: &[], pinned: None, root: None, function_items: OnceCell::new() }
     }
 
     /// The WITH queries of a statement, which stay in scope.
@@ -671,7 +674,7 @@ impl<'a> Analyzer<'a> {
         }
         let n = call.args.len();
         let candidates = self.catalog.find_functions(&call.name);
-        let Some(f) = candidates.iter().find(|f| {
+        let Some(f) = candidates.iter().filter(|f| self.pinned.is_none_or(|p| p.contains(&f.oid))).find(|f| {
             let inputs = input_args(f);
             let required = inputs.iter().filter(|a| a.default.is_none()).count();
             (required..=inputs.len()).contains(&n) || inputs.last().is_some_and(|a| a.mode == ArgMode::Variadic)
@@ -754,8 +757,10 @@ fn table_expr_refs(catalog: &Catalog, t: &TableDef, exprs: &[&ir::Expr]) -> Refs
     })
 }
 
-/// What the `WHEN` condition of a trigger on relation `rel` references (through `NEW` and `OLD`).
-fn trigger_when_refs(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Refs {
+/// What the `WHEN` condition of trigger `t` references (through `NEW` and `OLD`). The functions are
+/// those it was created with.
+fn trigger_when_refs(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> Refs {
+    let (rel, Some(when)) = (t.table, &t.when) else { return Refs::default() };
     let Some(relation) = catalog.relation_by_oid(rel) else { return Refs::default() };
     let column = |i: usize, name: &str| ItemColumn::new(name, Some((rel, attnum(i))));
     let cols: Vec<ItemColumn> = match &relation {
@@ -767,9 +772,20 @@ fn trigger_when_refs(catalog: &Catalog, rel: Oid, when: &ir::Expr) -> Refs {
     let path = [relation.schema().to_owned(), "public".to_owned()];
     pgmem_types::context::with_search_path(&path, || {
         let mut a = Analyzer::new(catalog);
+        a.pinned = t.when_functions.as_deref();
         a.expr(when, &[vec![row("new"), row("old")]]);
+        if let Some(functions) = &t.when_functions {
+            a.refs.funcs.clone_from(functions);
+        }
         a.refs
     })
+}
+
+/// The user functions and types a trigger's WHEN condition references (what `DROP FUNCTION` and
+/// `DROP TYPE` are refused for).
+pub(crate) fn trigger_when_users(catalog: &Catalog, t: &pgmem_catalog::TriggerDef) -> (Vec<Oid>, Vec<Oid>) {
+    let refs = trigger_when_refs(catalog, t);
+    (refs.funcs, refs.types)
 }
 
 /// What a policy's expression references. The functions are those it was analyzed with.
@@ -1179,6 +1195,16 @@ fn routine_deps(m: &Model, d: &mut Deps) {
         let me = Addr(TRIGGER_CLASS_OID, tr.oid, 0);
         d.add(me, Addr(PROC_CLASS_OID, tr.function, 0), 'n');
         d.add(me, Addr(CLASS_CLASS_OID, tr.table, 0), 'a');
+        if tr.constr_rel != 0 {
+            d.add(me, Addr(CLASS_CLASS_OID, tr.constr_rel, 0), 'a');
+        }
+        if tr.constraint != 0
+            && let Some(t) = catalog.table_by_oid(tr.table)
+        {
+            let con = Addr(CONSTRAINT_CLASS_OID, tr.constraint, 0);
+            d.add(con, Addr(CLASS_CLASS_OID, t.oid, 0), 'a');
+            d.add(con, me, 'i');
+        }
         if let (Some(cols), Some(t)) = (&tr.update, catalog.table_by_oid(tr.table)) {
             for c in cols {
                 if let Some(i) = t.column_index(c) {
@@ -1186,9 +1212,7 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 }
             }
         }
-        if let Some(when) = &tr.when {
-            d.add_refs(me, &trigger_when_refs(catalog, tr.table, when), None, 'n', 'n');
-        }
+        d.add_refs(me, &trigger_when_refs(catalog, tr), None, 'n', 'n');
     }
     for r in catalog.rules() {
         let me = Addr(REWRITE_CLASS_OID, r.oid, 0);
@@ -1782,6 +1806,9 @@ enum ConOwner {
 fn constraint_info(m: &Model, o: Oid) -> Option<(String, ConOwner)> {
     if let Some(c) = m.constraint_by_oid(o) {
         return Some((c.name, ConOwner::Table(c.table.oid)));
+    }
+    if let Some(t) = m.catalog.triggers().find(|t| t.constraint == o) {
+        return Some((t.constraint_name.clone(), ConOwner::Table(t.table)));
     }
     m.catalog
         .types()

@@ -664,7 +664,14 @@ pub(crate) struct FunctionDependents {
 impl FunctionDependents {
     pub(crate) fn of(catalog: &Catalog, f: &FunctionDef) -> FunctionDependents {
         let defaults = crate::deps::defaults_using_function(catalog, f);
-        let triggers: Vec<_> = catalog.triggers().filter(|t| t.function == f.oid).cloned().collect();
+        // Triggers that run it, and triggers whose WHEN condition calls it. A partition's clone goes
+        // with the trigger it was cloned from.
+        let triggers: Vec<_> = catalog
+            .triggers()
+            .filter(|t| t.parent == 0)
+            .filter(|t| t.function == f.oid || crate::catalog_views::trigger_when_users(catalog, t).0.contains(&f.oid))
+            .cloned()
+            .collect();
         let sig = qualified_signature(catalog, f);
         let mut lines: Vec<String> = defaults
             .iter()
@@ -733,11 +740,15 @@ impl FunctionDependents {
             }
         }
         for t in self.triggers {
+            // A trigger that uses several of the functions is listed once.
+            if !txn.catalog().triggers().any(|o| o.oid == t.oid) {
+                continue;
+            }
             let table = txn.catalog().relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
             dropped.push(format!("trigger {} on table {table}", t.name));
             let cat = txn.catalog_mut();
-            cat.drop_comments(t.oid);
             cat.drop_trigger(t.oid);
+            crate::triggers::drop_clones_of(txn, t.oid);
         }
         dropped.extend(self.casts);
         dropped.extend(self.event_triggers);

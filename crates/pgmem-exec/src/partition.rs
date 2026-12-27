@@ -1158,7 +1158,7 @@ pub(crate) fn attach(
         return Err(SqlError::new(code::DUPLICATE_TABLE, "circular inheritance not allowed")
             .with_detail(format!("\"{}\" is already a child of \"{}\".", parent.name, part.name)));
     }
-    check_attach_columns(&parent, &part)?;
+    check_attach_columns(&catalog, &parent, &part)?;
     crate::inherit::check_inheritable_checks(&catalog, &part, &parent)?;
     let b = Binder::new(&catalog, &[]);
     let bound = {
@@ -1209,7 +1209,7 @@ fn def_slot(parent: &TableDef, part: &TableDef, slot: usize) -> Option<usize> {
 
 /// ATTACH requires the same columns (names and types) as the parent, NOT NULL where the
 /// parent has it.
-fn check_attach_columns(parent: &TableDef, part: &TableDef) -> SqlResult<()> {
+fn check_attach_columns(catalog: &Catalog, parent: &TableDef, part: &TableDef) -> SqlResult<()> {
     let mismatch = |msg: String| SqlError::new(code::DATATYPE_MISMATCH, msg);
     for (_, c) in part.live_columns() {
         if c.identity.is_some() {
@@ -1227,6 +1227,7 @@ fn check_attach_columns(parent: &TableDef, part: &TableDef) -> SqlResult<()> {
             .with_detail("The new partition may contain only the columns present in parent."));
         }
     }
+    crate::triggers::check_attachable(catalog, part)?;
     for (_, p) in parent.live_columns() {
         let Some((_, c)) = part.live_columns().find(|(_, c)| c.name == p.name) else {
             return Err(mismatch(format!("child table is missing column \"{}\"", p.name)));
