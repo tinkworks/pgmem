@@ -23,13 +23,7 @@ pub fn format_type(t: &Type, typmod: i32) -> String {
     match t {
         Type::Array(elem) => format!("{}[]", format_type(elem, typmod)),
         Type::Bpchar if typmod < 0 => "bpchar".into(),
-        Type::Bpchar => format!("character({})", typmod - 4),
-        Type::Varchar if typmod >= 4 => format!("character varying({})", typmod - 4),
-        Type::Numeric if typmod >= 4 => {
-            let (p, s) = crate::cast::numeric_typmod_parts(typmod);
-            format!("numeric({p},{s})")
-        }
-        other => other.name(),
+        other => crate::funcs::catalog::with_typmod(other, typmod),
     }
 }
 
@@ -58,10 +52,18 @@ fn text_like(t: &Type) -> Type {
     }
 }
 
+/// Whether `t` is a `reg*` type or an array of one, whose constants are stored as OIDs.
+pub fn is_reg(t: &Type) -> bool {
+    matches!(t.element().unwrap_or(t), Type::Reg(_))
+}
+
 /// Argument types of the comparison operator Postgres picks for `l op r` (both known).
 fn comparison_args(l: &Type, r: &Type) -> (Type, Type) {
     let same = |t: Type| (t.clone(), t);
+    let oid = |t: &Type| matches!(t, Type::Oid | Type::Reg(_));
     match (l, r) {
+        // The reg* types have no comparison operators: `(r)::oid = (1)::oid`.
+        _ if (oid(l) && (oid(r) || r.is_integer())) || (oid(r) && l.is_integer()) => same(Type::Oid),
         _ if l == r => same(text_like(l)),
         _ if l.is_integer() && r.is_integer() => (l.clone(), r.clone()),
         _ if l.is_float() && r.is_float() => (l.clone(), r.clone()),
@@ -149,7 +151,8 @@ fn json_op(op: &str, l: &Type, r: &Type) -> Option<(Type, Type, Type)> {
         "#-" => (Type::Jsonb, text_arr, Type::Jsonb),
         "-" if r.is_integer() => (Type::Jsonb, Type::Int4, Type::Jsonb),
         "-" => (Type::Jsonb, Type::Text, Type::Jsonb),
-        "||" => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
+        // With a string, `json[b]` is the `anynonarray` of the text operators.
+        "||" if *l == Type::Jsonb && !r.is_string() => (Type::Jsonb, Type::Jsonb, Type::Jsonb),
         _ => return None,
     })
 }
@@ -198,6 +201,7 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
         ("+" | "-", Type::Date | Type::Timestamp | Type::Timestamptz | Type::Time | Type::TimeTz) => Type::Interval,
         ("||", t) if !matches!(t, Type::Array(_) | Type::Jsonb) => Type::Text,
         ("~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" | "^@", _) => Type::Text,
+        (_, Type::Reg(_)) => Type::Oid,
         (_, t) => t.clone(),
     }
 }
@@ -205,6 +209,24 @@ fn unknown_peer(op: &str, other: &Type, unknown_on_right: bool) -> Type {
 /// Argument and result types of the binary operator Postgres resolves `l op r` to. Unknown
 /// operands (string literals) take the type the operator wants.
 pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    // Domains have no operators of their own.
+    let (lb, rb) = (l.base(), r.base());
+    let (lt, rt, ret) = resolve_binary_base(op, &lb, &rb);
+    // An operator on `anynonarray` or `record` takes the domain as it is.
+    let as_is = |t: &Type| match op {
+        "||" => ret == Type::Text && !t.is_string(),
+        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => t.is_composite(),
+        _ => false,
+    };
+    let lt = if l.is_domain() && as_is(&lb) { l.clone() } else { lt };
+    let rt = if r.is_domain() && as_is(&rb) { r.clone() } else { rt };
+    (lt, rt, ret)
+}
+
+fn resolve_binary_base(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
+    if let Some(types) = crate::funcs::tsearch::operator_types(op, l, r) {
+        return types;
+    }
     let (l, r) = match (l, r) {
         (Type::Unknown, Type::Unknown) => (Type::Text, Type::Text),
         (Type::Unknown, t) => (unknown_peer(op, t, false), t.clone()),
@@ -230,7 +252,9 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
         }
         "<<" | ">>" if l.is_integer() => (l.clone(), Type::Int4, l),
         "^" => {
-            let t = if l == Type::Numeric || r == Type::Numeric { Type::Numeric } else { Type::Float8 };
+            // `float8 ^ float8` is preferred where either side is a float.
+            let numeric = (l == Type::Numeric || r == Type::Numeric) && !l.is_float() && !r.is_float();
+            let t = if numeric { Type::Numeric } else { Type::Float8 };
             (t.clone(), t.clone(), t)
         }
         "&&" | "@>" | "<@" | "@@" | "@?" => (l.clone(), r, Type::Bool),
@@ -240,9 +264,10 @@ pub fn resolve_binary(op: &str, l: &Type, r: &Type) -> (Type, Type, Type) {
 
 /// Argument and result type of a prefix operator.
 pub fn resolve_unary(op: &str, t: &Type) -> (Type, Type) {
-    let t = if *t == Type::Unknown { Type::Numeric } else { t.clone() };
+    let t = if *t == Type::Unknown { Type::Numeric } else { t.base() };
     match op {
         "|/" | "||/" => (Type::Float8, Type::Float8),
+        "!!" => (Type::TsQuery, Type::TsQuery),
         _ => (t.clone(), t),
     }
 }
@@ -262,6 +287,7 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("now" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp", 0) => keep(Timestamptz),
         ("gen_random_uuid" | "uuid_generate_v4" | "uuidv4" | "uuidv7", 0) => keep(Uuid),
         ("random", 0) => keep(Float8),
+        ("pg_collation_for", 1) => keep(Text),
         ("extract", 2) => Some((vec![Text, datetime_source(&args[1])], Numeric)),
         ("date_part", 2) => Some((vec![Text, datetime_source(&args[1])], Float8)),
         ("date_trunc", 2) => {
@@ -279,6 +305,10 @@ pub fn known_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
         ("length" | "char_length" | "character_length" | "octet_length", 1) if first == Bpchar => keep(Int4),
         ("array_length", 2) => Some((vec![first, Int4], Int4)),
         ("cardinality" | "array_ndims", 1) => keep(Int4),
+        ("pg_typeof", 1) => keep(Reg(pgmem_types::RegKind::Type)),
+        ("num_nulls" | "num_nonnulls", 1..) | ("pg_column_size", 1) => keep(Int4),
+        // `quote_literal(anyelement)`; strings and unknown literals take the `text` one.
+        ("quote_literal" | "quote_nullable", 1) if first != Unknown && !first.base().is_string() => keep(Text),
         ("to_jsonb", 1) => keep(Jsonb),
         ("to_json", 1) => keep(Json),
         _ => None,
@@ -296,6 +326,8 @@ fn datetime_source(t: &Type) -> Type {
 pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
     use Type::*;
     let first = args.first().cloned().unwrap_or(Unknown);
+    // Only the polymorphic aggregates see a domain.
+    let first = if matches!(name, "array_agg" | "jsonb_agg" | "json_agg") { first } else { first.base() };
     let resolved = |t: &Type| if *t == Unknown { Text } else { t.clone() };
     match name {
         "count" => (args.to_vec(), Int8),
@@ -319,6 +351,7 @@ pub fn aggregate(name: &str, args: &[Type]) -> (Vec<Type>, Type) {
             // There is no min/max for varchar or name: they go through text.
             let t = match first {
                 Varchar | Name | Char | Unknown => Text,
+                Reg(_) => Oid,
                 ref t => t.clone(),
             };
             (vec![t.clone()], t)
@@ -406,15 +439,22 @@ pub fn window_function(name: &str, args: &[Type]) -> Option<(Vec<Type>, Type)> {
 }
 
 /// The common type of a set of expressions (`select_common_type`): unknowns defer to the
-/// others, all-unknown resolves to text.
+/// others, all-unknown resolves to text. A domain survives only when every type is that domain.
 pub fn common_type(types: &[Type]) -> Type {
+    if let [first, rest @ ..] = types
+        && first.is_domain()
+        && rest.iter().all(|t| t == first)
+    {
+        return first.clone();
+    }
+    let types: Vec<Type> = types.iter().map(Type::base).collect();
     let mut acc = Type::Unknown;
-    for t in types {
+    for t in &types {
         acc = match (&acc, t) {
             (Type::Unknown, t) => t.clone(),
             (a, Type::Unknown) => a.clone(),
             (a, t) if a == t => a.clone(),
-            (a, t) => crate::funcs::common_type(a, t).unwrap_or_else(|| a.clone()),
+            (a, t) => crate::funcs::selected_type(a, t).unwrap_or_else(|| a.clone()),
         };
     }
     if acc == Type::Unknown { Type::Text } else { acc }

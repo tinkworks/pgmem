@@ -3,7 +3,7 @@
 use super::{boolean, ch, name, oid, rows_of, snapshot, txt};
 use crate::eval::EvalCtx;
 use crate::plan::Row;
-use pgmem_catalog::PolicyDef;
+use pgmem_catalog::{PolicyDef, PolicyExpr};
 use pgmem_types::{SqlResult, Value};
 
 pub(super) const PG_POLICY: &str = "oid:oid, polname:name, polrelid:oid, polcmd:\"char\", polpermissive:bool, polroles:oid[], \
@@ -21,7 +21,7 @@ fn policies<'a>(ctx: &'a EvalCtx<'a>) -> Vec<(PolicyDef, &'a pgmem_catalog::Tabl
         .policies()
         .filter_map(|p| {
             let t = tables.iter().find(|t| t.oid == p.table)?;
-            let text = |e: &Option<pgmem_ir::Expr>| e.as_ref().and_then(|e| crate::deparse::deparse_predicate(catalog, t, e).ok());
+            let text = |e: &Option<PolicyExpr>| e.as_ref().and_then(|e| crate::deparse::deparse_policy_expr(catalog, t, e).ok());
             Some(((**p).clone(), *t, text(&p.using), text(&p.with_check)))
         })
         .collect()

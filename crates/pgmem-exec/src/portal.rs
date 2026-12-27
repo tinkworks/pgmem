@@ -17,6 +17,26 @@ pub struct PreparedStatement {
     pub text: String,
     pub from_sql: bool,
     pub prepare_time: i64,
+    /// How many custom plans its executions with parameters had (`num_custom_plans`), and
+    /// whether a generic plan was planned for it (`generic_cost` known): see
+    /// `Session::choose_plan`.
+    pub plans: std::sync::Arc<std::sync::Mutex<(u32, bool)>>,
+    /// What [`PreparedStatement::columns`] was last checked against.
+    pub checked: std::sync::Arc<std::sync::Mutex<CheckedAgainst>>,
+}
+
+/// What the result columns of a statement depend on: while it stays the same, so do they.
+#[derive(Clone, Debug, Default)]
+pub struct CheckedAgainst {
+    /// The committed catalog; dangling for a transaction's own one, which never counts as the same.
+    pub catalog: std::sync::Weak<pgmem_catalog::Catalog>,
+    pub search_path: Option<String>,
+}
+
+impl CheckedAgainst {
+    pub fn is_same(&self, now: &CheckedAgainst) -> bool {
+        now.catalog.strong_count() > 0 && self.catalog.ptr_eq(&now.catalog) && self.search_path == now.search_path
+    }
 }
 
 /// A cursor row's table OID and `ctid` (what `WHERE CURRENT OF` compares with).
@@ -36,6 +56,8 @@ pub struct CursorInfo {
     /// `WHERE CURRENT OF` can name it: a FOR UPDATE / SHARE cursor, or a plain scan of one
     /// table (no ORDER BY / LIMIT).
     pub updatable: bool,
+    /// The OIDs of the tables such a cursor scans: the one it names and those below it.
+    pub tables: Vec<u32>,
 }
 
 /// An open cursor over its (materialized) result.
@@ -258,6 +280,7 @@ mod tests {
             creation_time: 0,
             current: None,
             updatable: false,
+            tables: Vec::new(),
         };
         Cursor::new(info, Vec::new(), (1..=n).map(|i| vec![Value::Int4(i)]).collect(), 0)
     }

@@ -1,0 +1,300 @@
+# CREATE / ALTER / DROP EVENT TRIGGER, pg_event_trigger, dependencies and object addresses.
+# The functions do nothing: pgmem stores event triggers without firing them.
+
+statement ok
+CREATE FUNCTION evt() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$
+
+statement ok
+CREATE FUNCTION evt2() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$
+
+statement ok
+CREATE FUNCTION not_evt() RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement ok
+CREATE FUNCTION row_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$
+
+query
+SELECT proname, prorettype::regtype, pg_get_function_result(oid), prokind FROM pg_proc WHERE proname IN ('evt', 'row_trg') ORDER BY 1
+----
+proname:name | prorettype:regtype | pg_get_function_result:text | prokind:char
+evt | event_trigger | event_trigger | f
+row_trg | trigger | trigger | f
+
+query
+SELECT data_type, type_udt_schema, type_udt_name FROM information_schema.routines WHERE routine_name = 'evt'
+----
+data_type:varchar | type_udt_schema:name | type_udt_name:name
+event_trigger | pg_catalog | event_trigger
+
+query
+SELECT pg_get_functiondef('evt'::regproc)
+----
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.evt()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $function$ BEGIN END $function$\n
+
+statement error 0A000 trigger functions can only be called as triggers
+SELECT evt()
+
+statement error 42P13 SQL functions cannot return type event_trigger
+CREATE FUNCTION sql_evt() RETURNS event_trigger LANGUAGE sql AS 'SELECT 1'
+
+statement error 42P13 SQL functions cannot have arguments of type event_trigger
+CREATE FUNCTION evt(event_trigger) RETURNS int LANGUAGE sql AS 'SELECT 1'
+
+statement error 42P13 event trigger functions cannot have declared arguments
+CREATE FUNCTION evt_args(a int) RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$
+
+statement error 42P13 cannot change return type of existing function
+CREATE OR REPLACE FUNCTION evt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$
+
+statement error 42P16 column "a" has pseudo-type event_trigger
+CREATE TABLE holds_evt (a event_trigger)
+
+statement ok
+CREATE EVENT TRIGGER et_start ON ddl_command_start EXECUTE FUNCTION evt()
+
+statement ok
+CREATE EVENT TRIGGER et_end ON ddl_command_end WHEN TAG IN ('create table', 'Alter Table', 'DROP TABLE') EXECUTE PROCEDURE public.evt()
+
+statement ok
+CREATE EVENT TRIGGER "Et Drop" ON sql_drop WHEN tag IN ('DROP TABLE') EXECUTE FUNCTION evt2()
+
+statement ok
+CREATE EVENT TRIGGER et_rewrite ON table_rewrite WHEN TAG IN ('ALTER TABLE', 'ALTER TYPE') EXECUTE FUNCTION evt2()
+
+query
+SELECT evtname, evtevent, evtowner::regrole = current_user::regrole, evtfoid::regproc, evtenabled, evttags FROM pg_event_trigger ORDER BY 1
+----
+evtname:name | evtevent:name | ?column?:bool | evtfoid:regproc | evtenabled:char | evttags:_text
+Et Drop | sql_drop | t | evt2 | O | {"DROP TABLE"}
+et_end | ddl_command_end | t | evt | O | {"CREATE TABLE","ALTER TABLE","DROP TABLE"}
+et_rewrite | table_rewrite | t | evt2 | O | {"ALTER TABLE","ALTER TYPE"}
+et_start | ddl_command_start | t | evt | O | NULL
+
+statement error 42710 event trigger "et_start" already exists
+CREATE EVENT TRIGGER et_start ON ddl_command_end EXECUTE FUNCTION evt()
+
+statement error 42601 unrecognized event name "ddl_command_START"
+CREATE EVENT TRIGGER x ON "ddl_command_START" EXECUTE FUNCTION evt()
+
+statement error 42601 unrecognized event name "ddl_command_finish"
+CREATE EVENT TRIGGER x ON DDL_COMMAND_FINISH EXECUTE FUNCTION evt()
+
+statement error 42601 unrecognized filter variable "tags"
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tags IN ('CREATE TABLE') EXECUTE FUNCTION evt()
+
+statement error 42601 filter variable "tag" specified more than once
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tag IN ('CREATE TABLE') AND tag IN ('DROP TABLE') EXECUTE FUNCTION evt()
+
+statement error 42601 filter value "sandwich" not recognized for filter variable "tag"
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tag IN ('CREATE TABLE', 'sandwich') EXECUTE FUNCTION evt()
+
+statement error 0A000 event triggers are not supported for create database
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tag IN ('create database') EXECUTE FUNCTION evt()
+
+statement error 0A000 event triggers are not supported for SELECT
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tag IN ('SELECT') EXECUTE FUNCTION evt()
+
+statement error 0A000 event triggers are not supported for CREATE TABLE
+CREATE EVENT TRIGGER x ON table_rewrite WHEN tag IN ('CREATE TABLE') EXECUTE FUNCTION evt()
+
+statement error 0A000 tag filtering is not supported for login event triggers
+CREATE EVENT TRIGGER x ON login WHEN tag IN ('CREATE TABLE') EXECUTE FUNCTION evt()
+
+statement error 42883 function no_such_function() does not exist
+CREATE EVENT TRIGGER x ON ddl_command_start EXECUTE FUNCTION no_such_function()
+
+statement error 3F000 schema "no_such_schema" does not exist
+CREATE EVENT TRIGGER x ON ddl_command_start EXECUTE FUNCTION no_such_schema.evt()
+
+statement error 42P17 function not_evt must return type event_trigger
+CREATE EVENT TRIGGER x ON ddl_command_start EXECUTE FUNCTION not_evt()
+
+statement error 42P17 function row_trg must return type event_trigger
+CREATE EVENT TRIGGER x ON ddl_command_start EXECUTE FUNCTION row_trg()
+
+statement error 42601 syntax error at or near "'arg'"
+CREATE EVENT TRIGGER x ON ddl_command_start EXECUTE FUNCTION evt('arg')
+
+statement error 42601 syntax error at end of input
+CREATE EVENT TRIGGER x ON ddl_command_start
+
+statement error 42601 syntax error at or near ")"
+CREATE EVENT TRIGGER x ON ddl_command_start WHEN tag IN () EXECUTE FUNCTION evt()
+
+statement error 42601 syntax error at or near "."
+CREATE EVENT TRIGGER s.x ON ddl_command_start EXECUTE FUNCTION evt()
+
+statement ok
+CREATE TABLE plain (a int)
+
+statement error 42P16 column "b" has pseudo-type event_trigger
+ALTER TABLE plain ADD COLUMN b event_trigger
+
+statement error 42P17 function evt must return type trigger
+CREATE TRIGGER t BEFORE INSERT ON plain FOR EACH ROW EXECUTE FUNCTION evt()
+
+statement ok
+ALTER EVENT TRIGGER et_start DISABLE
+
+statement ok
+ALTER EVENT TRIGGER et_end ENABLE REPLICA
+
+statement ok
+ALTER EVENT TRIGGER "Et Drop" ENABLE ALWAYS
+
+query
+SELECT evtname, evtenabled FROM pg_event_trigger ORDER BY 1
+----
+evtname:name | evtenabled:char
+Et Drop | A
+et_end | R
+et_rewrite | O
+et_start | D
+
+statement ok
+ALTER EVENT TRIGGER "Et Drop" ENABLE
+
+statement error 42704 event trigger "no_such" does not exist
+ALTER EVENT TRIGGER no_such ENABLE
+
+statement error 42704 event trigger "no_such" does not exist
+ALTER EVENT TRIGGER no_such RENAME TO y
+
+statement error 42704 event trigger "no_such" does not exist
+ALTER EVENT TRIGGER no_such OWNER TO CURRENT_USER
+
+statement error 42710 event trigger "et_end" already exists
+ALTER EVENT TRIGGER et_start RENAME TO et_end
+
+statement ok
+ALTER EVENT TRIGGER et_start RENAME TO et_first
+
+statement ok
+COMMENT ON EVENT TRIGGER et_first IS 'the first'
+
+statement error 42704 event trigger "no_such" does not exist
+COMMENT ON EVENT TRIGGER no_such IS 'x'
+
+query
+SELECT e.evtname, obj_description(e.oid, 'pg_event_trigger') FROM pg_event_trigger e ORDER BY 1
+----
+evtname:name | obj_description:text
+Et Drop | NULL
+et_end | NULL
+et_first | the first
+et_rewrite | NULL
+
+query
+SELECT evtname, pg_describe_object('pg_event_trigger'::regclass, oid, 0), (pg_identify_object('pg_event_trigger'::regclass, oid, 0)).*, (pg_identify_object_as_address('pg_event_trigger'::regclass, oid, 0)).* FROM pg_event_trigger ORDER BY 1
+----
+evtname:name | pg_describe_object:text | type:text | schema:text | name:text | identity:text | type:text | object_names:_text | object_args:_text
+Et Drop | event trigger Et Drop | event trigger | NULL | "Et Drop" | "Et Drop" | event trigger | {"Et Drop"} | {}
+et_end | event trigger et_end | event trigger | NULL | et_end | et_end | event trigger | {et_end} | {}
+et_first | event trigger et_first | event trigger | NULL | et_first | et_first | event trigger | {et_first} | {}
+et_rewrite | event trigger et_rewrite | event trigger | NULL | et_rewrite | et_rewrite | event trigger | {et_rewrite} | {}
+
+query
+SELECT pg_describe_object(classid, objid, 0), pg_describe_object(refclassid, refobjid, 0), deptype FROM pg_depend WHERE classid = 'pg_event_trigger'::regclass ORDER BY 1
+----
+pg_describe_object:text | pg_describe_object:text | deptype:char
+event trigger Et Drop | function evt2() | n
+event trigger et_end | function evt() | n
+event trigger et_first | function evt() | n
+event trigger et_rewrite | function evt2() | n
+
+statement error 2BP01 cannot drop function evt2() because other objects depend on it
+DROP FUNCTION evt2()
+
+statement ok
+CREATE ROLE et_plain
+
+statement ok
+CREATE ROLE et_super SUPERUSER
+
+statement error 42501 permission denied to change owner of event trigger "et_first"
+ALTER EVENT TRIGGER et_first OWNER TO et_plain
+
+statement error 42704 role "no_such_role" does not exist
+ALTER EVENT TRIGGER et_first OWNER TO no_such_role
+
+statement ok
+ALTER EVENT TRIGGER et_first OWNER TO et_super
+
+query
+SELECT evtowner::regrole FROM pg_event_trigger WHERE evtname = 'et_first'
+----
+evtowner:regrole
+et_super
+
+statement error 2BP01 role "et_super" cannot be dropped because some objects depend on it
+DROP ROLE et_super
+
+statement ok
+SET ROLE et_plain
+
+statement error 42501 permission denied to create event trigger "x"
+CREATE EVENT TRIGGER x ON no_such_event EXECUTE FUNCTION evt()
+
+statement error 42501 must be owner of event trigger et_first
+ALTER EVENT TRIGGER et_first DISABLE
+
+statement error 42501 must be owner of event trigger et_first
+ALTER EVENT TRIGGER et_first RENAME TO y
+
+statement error 42501 must be owner of event trigger et_first
+DROP EVENT TRIGGER et_first
+
+statement error 42501 must be owner of event trigger et_first
+COMMENT ON EVENT TRIGGER et_first IS 'x'
+
+statement ok
+RESET ROLE
+
+statement error 42704 event trigger "no_such" does not exist
+DROP EVENT TRIGGER no_such
+
+statement ok
+DROP EVENT TRIGGER IF EXISTS no_such
+
+statement ok
+DROP FUNCTION evt2() CASCADE
+
+query
+SELECT evtname FROM pg_event_trigger ORDER BY 1
+----
+evtname:name
+et_end
+et_first
+
+statement ok
+BEGIN
+
+statement ok
+DROP EVENT TRIGGER et_end, et_first CASCADE
+
+query
+SELECT count(*) FROM pg_event_trigger
+----
+count:int8
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP SCHEMA public CASCADE
+
+query
+SELECT evtname FROM pg_event_trigger
+----
+evtname:name
+
+query
+SELECT count(*) FROM pg_description WHERE classoid = 'pg_event_trigger'::regclass
+----
+count:int8
+0
+
+statement ok
+DROP ROLE et_super, et_plain

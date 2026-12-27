@@ -1,0 +1,761 @@
+# Row-level security for INSERT ... ON CONFLICT DO UPDATE, MERGE and rows stored in partitions.
+
+# INSERT ... ON CONFLICT DO UPDATE: the conflicting row must pass the UPDATE (and SELECT) policies' USING, before the WHERE
+statement ok
+CREATE ROLE conf_rlsm_a
+
+statement ok
+CREATE ROLE conf_rlsm_b
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, who text, v int, h bool DEFAULT false)
+
+statement ok
+GRANT ALL ON t TO PUBLIC
+
+statement ok
+INSERT INTO t VALUES (1,'a',1,false),(2,'b',2,false),(3,'a',3,true)
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY sel ON t FOR SELECT USING (NOT h)
+
+statement ok
+CREATE POLICY ins ON t FOR INSERT WITH CHECK (v < 100)
+
+statement ok
+CREATE POLICY upd ON t FOR UPDATE USING (who = 'a') WITH CHECK (v < 50)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+INSERT INTO t VALUES (1,'a',10) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (2,'a',10) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (3,'a',10) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1,'a',60) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1,'a',160) ON CONFLICT (id) DO UPDATE SET v = 1
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1,'a',10) ON CONFLICT (id) DO UPDATE SET h = true
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (2,'a',10) ON CONFLICT (id) DO UPDATE SET v = 5 WHERE t.v > 100
+
+statement ok
+INSERT INTO t VALUES (3,'a',10) ON CONFLICT (id) DO NOTHING
+
+statement ok
+INSERT INTO t VALUES (3,'a',10) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO t VALUES (7,'a',10,true) ON CONFLICT DO NOTHING
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (8,'a',10,true) ON CONFLICT (id) DO NOTHING
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (8,'a',10,true) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (3,'a',11) ON CONFLICT ON CONSTRAINT t_pkey DO UPDATE SET v = 12
+
+query
+INSERT INTO t VALUES (9,'zz',10) ON CONFLICT (id) DO UPDATE SET v = 1 RETURNING *
+----
+id:int4 | who:text | v:int4 | h:bool
+9 | zz | 10 | f
+
+query
+INSERT INTO t VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 12 RETURNING *
+----
+id:int4 | who:text | v:int4 | h:bool
+1 | a | 12 | f
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE POLICY ur ON t AS RESTRICTIVE FOR UPDATE USING (v <> 12) WITH CHECK (v <> 13)
+
+statement ok
+CREATE POLICY sr ON t AS RESTRICTIVE FOR SELECT USING (v <> 14)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy "ur" (USING expression) for table "t"
+INSERT INTO t VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 20
+
+statement ok
+RESET ROLE
+
+statement ok
+UPDATE t SET v=1 WHERE id=1
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy "ur" for table "t"
+INSERT INTO t VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 13
+
+statement error 42501 new row violates row-level security policy "sr" for table "t"
+INSERT INTO t VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 14
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM t ORDER BY id
+----
+id:int4 | who:text | v:int4 | h:bool
+1 | a | 1 | f
+2 | b | 2 | f
+3 | a | 3 | t
+7 | a | 10 | t
+9 | zz | 10 | f
+
+statement ok
+DROP POLICY upd ON t
+
+statement ok
+DROP POLICY ur ON t
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 15
+
+statement ok
+INSERT INTO t VALUES (21,'a',11) ON CONFLICT (id) DO UPDATE SET v = 15
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE VIEW vt AS SELECT * FROM t
+
+statement ok
+ALTER VIEW vt OWNER TO conf_rlsm_b
+
+statement ok
+GRANT ALL ON vt TO PUBLIC
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO vt VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 15
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE POLICY upd ON t FOR UPDATE TO conf_rlsm_b USING (v < 50)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+INSERT INTO vt VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 16
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 77; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy for table "t"
+INSERT INTO vt VALUES (1,'a',11) ON CONFLICT (id) DO UPDATE SET v = 17
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP VIEW vt
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP FUNCTION trg()
+
+# MERGE: SELECT policies filter the target, each action checks the policies of its command
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, who text, v int, h bool DEFAULT false)
+
+statement ok
+CREATE TABLE s (id int, v int)
+
+statement ok
+GRANT ALL ON t, s TO PUBLIC
+
+statement ok
+INSERT INTO t VALUES (1,'a',1,false),(2,'b',2,false),(3,'a',3,true),(4,'d',4,false)
+
+statement ok
+INSERT INTO s VALUES (1,10),(2,20),(3,30),(9,90)
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v)
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE POLICY sel ON t FOR SELECT USING (NOT h)
+
+statement ok
+CREATE POLICY ins ON t FOR INSERT WITH CHECK (v < 100)
+
+statement ok
+CREATE POLICY upd ON t FOR UPDATE USING (who = 'a') WITH CHECK (v < 50)
+
+statement ok
+CREATE POLICY del ON t FOR DELETE USING (who = 'd')
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement ok
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET v = 60
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET h = true
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=s.id AND s.id=2 WHEN MATCHED THEN DELETE
+
+statement ok
+MERGE INTO t USING s ON t.id=s.id AND s.id=2 WHEN MATCHED THEN DO NOTHING
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=s.id WHEN MATCHED AND s.id=1 THEN DO NOTHING WHEN MATCHED THEN UPDATE SET v=5
+
+statement ok
+BEGIN
+
+query
+MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*
+----
+merge_action:text | id:int4 | who:text | v:int4 | h:bool
+DELETE | 4 | d | 4 | f
+
+statement ok
+ROLLBACK
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=1
+
+statement error 23505 duplicate key value violates unique constraint "t_pkey"
+MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v)
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING (VALUES (9,90)) s(id,v) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v+100)
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING (VALUES (9,90)) s(id,v) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v,true) RETURNING t.id
+
+statement error 42501 new row violates row-level security policy for table "t"
+MERGE INTO t USING (VALUES (9,90)) s(id,v) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v,true) RETURNING s.id
+
+statement ok
+MERGE INTO t USING (VALUES (9,90)) s(id,v) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v,true)
+
+query
+MERGE INTO t USING (VALUES (10,90)) s(id,v) ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id,'a',s.v,false) RETURNING t.*
+----
+id:int4 | who:text | v:int4 | h:bool
+10 | a | 90 | f
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "t"
+MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE
+
+statement ok
+CREATE POLICY ur ON t AS RESTRICTIVE FOR UPDATE USING (v <> 12) WITH CHECK (v <> 13)
+
+statement ok
+CREATE POLICY dr ON t AS RESTRICTIVE FOR DELETE USING (v <> 4)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy "ur" for table "t"
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET v = 13
+
+statement ok
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET v = 12
+
+statement error 42501 target row violates row-level security policy "ur" (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=s.id AND s.id=1 WHEN MATCHED THEN UPDATE SET v = 11
+
+statement error 42501 target row violates row-level security policy "dr" (USING expression) for table "t"
+MERGE INTO t USING s ON t.id=4 AND s.id=1 WHEN MATCHED THEN DELETE
+
+statement ok
+SET row_security=off
+
+statement error 42501 query would be affected by row-level security policy for table "t"
+MERGE INTO t USING s ON t.id=4 AND s.id=1 WHEN MATCHED THEN DELETE
+
+statement ok
+RESET row_security
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM t ORDER BY id
+----
+id:int4 | who:text | v:int4 | h:bool
+1 | a | 12 | f
+2 | b | 2 | f
+3 | a | 3 | t
+4 | d | 4 | f
+9 | a | 90 | t
+10 | a | 90 | f
+
+statement ok
+CREATE POLICY ss ON s FOR SELECT USING (id < 3)
+
+statement ok
+ALTER TABLE s ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+MERGE INTO t USING s ON t.id=s.id+100 WHEN NOT MATCHED THEN INSERT VALUES (s.id+100,'m',0)
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM t ORDER BY id
+----
+id:int4 | who:text | v:int4 | h:bool
+1 | a | 12 | f
+2 | b | 2 | f
+3 | a | 3 | t
+4 | d | 4 | f
+9 | a | 90 | t
+10 | a | 90 | f
+101 | m | 0 | f
+102 | m | 0 | f
+
+statement ok
+CREATE TABLE p (id int, k text, v int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE pa (v int, id int, k text)
+
+statement ok
+ALTER TABLE p ATTACH PARTITION pa FOR VALUES IN ('a')
+
+statement ok
+CREATE TABLE pb PARTITION OF p FOR VALUES IN ('b')
+
+statement ok
+INSERT INTO p VALUES (1,'a',1),(2,'b',2),(3,'a',3)
+
+statement ok
+GRANT ALL ON p,pa,pb TO PUBLIC
+
+statement ok
+ALTER TABLE p ENABLE ROW LEVEL SECURITY
+
+statement ok
+ALTER TABLE pa ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY sel ON p FOR SELECT USING (true)
+
+statement ok
+CREATE POLICY al ON p USING (v < 3) WITH CHECK (v < 100)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+MERGE INTO p USING s ON p.id=s.id WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "p"
+MERGE INTO p USING (VALUES (1),(2)) s(id) ON p.id=s.id WHEN MATCHED THEN UPDATE SET k = 'b', v = 200
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "p"
+MERGE INTO p USING (VALUES (1),(2)) s(id) ON p.id=s.id WHEN MATCHED THEN UPDATE SET k = 'b', v = 0 RETURNING *
+
+statement error 42501 target row violates row-level security policy (USING expression) for table "p"
+MERGE INTO p USING (VALUES (3)) s(id) ON p.id=s.id WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM p ORDER BY id
+----
+id:int4 | k:text | v:int4
+1 | a | 10
+2 | b | 20
+3 | a | 3
+
+statement ok
+DROP TABLE t, s, p
+
+# Partitioned tables: the root's policies check a row where it is stored, after that partition's BEFORE triggers
+statement ok
+CREATE TABLE p (id int, k text, v int, PRIMARY KEY (id,k)) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE pa PARTITION OF p FOR VALUES IN ('a')
+
+statement ok
+CREATE TABLE pb PARTITION OF p FOR VALUES IN ('b')
+
+statement ok
+GRANT ALL ON p TO PUBLIC
+
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 100; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER bi BEFORE INSERT ON pa FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement ok
+CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.v = -1 THEN RETURN NULL; END IF; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER bs BEFORE INSERT ON pb FOR EACH ROW EXECUTE FUNCTION skip()
+
+statement ok
+ALTER TABLE p ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY al ON p USING (true) WITH CHECK (v BETWEEN 50 AND 150)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+INSERT INTO p VALUES (1,'a',1)
+
+statement error 42501 new row violates row-level security policy for table "p"
+INSERT INTO p VALUES (2,'a',60)
+
+statement error 42501 new row violates row-level security policy for table "p"
+INSERT INTO p VALUES (3,'b',1)
+
+statement ok
+INSERT INTO p VALUES (4,'b',-1)
+
+statement error 23514 no partition of relation "p" found for row
+INSERT INTO p VALUES (5,'c',1)
+
+query
+INSERT INTO p VALUES (6,'b',60),(7,'b',70) RETURNING *
+----
+id:int4 | k:text | v:int4
+6 | b | 60
+7 | b | 70
+
+statement error 42501 new row violates row-level security policy for table "p"
+INSERT INTO p VALUES (6,'b',60) ON CONFLICT (id,k) DO UPDATE SET v = 200
+
+query
+INSERT INTO p VALUES (6,'b',60) ON CONFLICT (id,k) DO UPDATE SET v = 99 RETURNING *
+----
+id:int4 | k:text | v:int4
+6 | b | 99
+
+statement error 42501 new row violates row-level security policy for table "p"
+INSERT INTO p VALUES (6,'b',200) ON CONFLICT (id,k) DO UPDATE SET v = 99 RETURNING *
+
+statement error 42501 new row violates row-level security policy for table "p"
+INSERT INTO p VALUES (NULL,'b',200)
+
+statement error 42501 new row violates row-level security policy for table "p"
+UPDATE p SET k='a' WHERE id = 6
+
+statement ok
+UPDATE p SET k='a', v=0 WHERE id = 6
+
+statement error 42501 new row violates row-level security policy for table "p"
+UPDATE p SET k='a', v=1 WHERE id = 6 RETURNING *
+
+query
+UPDATE p SET k='a', v=-1 WHERE id = 7 RETURNING *
+----
+id:int4 | k:text | v:int4
+7 | a | 99
+
+statement error 42501 new row violates row-level security policy for table "p"
+UPDATE p SET v=0 WHERE id = 7 RETURNING *
+
+statement ok
+RESET ROLE
+
+query
+SELECT tableoid::regclass, * FROM p ORDER BY id
+----
+tableoid:regclass | id:int4 | k:text | v:int4
+pa | 1 | a | 101
+pa | 6 | a | 100
+pa | 7 | a | 99
+
+statement ok
+CREATE POLICY c1 ON p AS RESTRICTIVE FOR UPDATE USING (id <> 7) WITH CHECK (v <> 88)
+
+statement ok
+CREATE POLICY c2 ON pb USING (false)
+
+statement ok
+ALTER TABLE pb ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+INSERT INTO p VALUES (7,'b',60) ON CONFLICT (id,k) DO UPDATE SET v = 99
+
+statement ok
+INSERT INTO p VALUES (8,'b',60) ON CONFLICT (id,k) DO UPDATE SET v = 99
+
+statement error 42501 new row violates row-level security policy "c1" for table "p"
+INSERT INTO p VALUES (8,'b',60) ON CONFLICT (id,k) DO UPDATE SET v = 88
+
+statement ok
+RESET ROLE
+
+statement ok
+GRANT ALL ON pb TO conf_rlsm_a
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement error 42501 new row violates row-level security policy for table "pb"
+INSERT INTO pb VALUES (18,'b',60)
+
+query
+SELECT * FROM pb
+----
+id:int4 | k:text | v:int4
+
+statement ok
+RESET ROLE
+
+statement ok
+ALTER TABLE p DISABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+INSERT INTO p VALUES (28,'b',0)
+
+statement ok
+INSERT INTO p VALUES (28,'b',0) ON CONFLICT (id,k) DO UPDATE SET v = 88
+
+statement ok
+RESET ROLE
+
+query
+SELECT tableoid::regclass, * FROM p ORDER BY id
+----
+tableoid:regclass | id:int4 | k:text | v:int4
+pa | 1 | a | 101
+pa | 6 | a | 100
+pa | 7 | a | 99
+pb | 7 | b | 60
+pb | 8 | b | 60
+pb | 28 | b | 88
+
+statement ok
+DROP TABLE p
+
+statement ok
+DROP FUNCTION trg(), skip()
+
+# An inheritance parent's policies apply to its children's rows
+statement ok
+CREATE TABLE par (id int, v int)
+
+statement ok
+CREATE TABLE chi (extra int) INHERITS (par)
+
+statement ok
+INSERT INTO par VALUES (1,1)
+
+statement ok
+INSERT INTO chi VALUES (2,2,2),(3,30,3)
+
+statement ok
+GRANT ALL ON par, chi TO PUBLIC
+
+statement ok
+ALTER TABLE par ENABLE ROW LEVEL SECURITY
+
+statement ok
+CREATE POLICY al ON par USING (v < 10)
+
+statement ok
+SET ROLE conf_rlsm_a
+
+statement ok
+MERGE INTO par USING (VALUES (1),(2),(3)) s(id) ON par.id = s.id WHEN MATCHED THEN UPDATE SET v = par.v + 1
+
+statement error 42501 new row violates row-level security policy for table "par"
+MERGE INTO par USING (VALUES (2)) s(id) ON par.id = s.id WHEN MATCHED THEN UPDATE SET v = 11
+
+statement ok
+MERGE INTO par USING (VALUES (2)) s(id) ON par.id = s.id WHEN MATCHED THEN DELETE
+
+statement ok
+RESET ROLE
+
+query
+SELECT * FROM par ORDER BY id
+----
+id:int4 | v:int4
+1 | 2
+3 | 30
+
+statement ok
+DROP TABLE par CASCADE
+
+# A moved row is checked in its new partition also when DELETE and INSERT triggers fire for it
+statement ok
+CREATE TABLE mv (id int, k text, v int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE mva PARTITION OF mv FOR VALUES IN ('a')
+
+statement ok
+CREATE TABLE mvb PARTITION OF mv FOR VALUES IN ('b')
+
+statement ok
+CREATE TABLE mvlog (n serial, note text)
+
+statement ok
+GRANT ALL ON mv, mvlog, mvlog_n_seq TO PUBLIC
+
+statement ok
+CREATE FUNCTION mvt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO mvlog (note) VALUES (concat_ws(' ', TG_TABLE_NAME, TG_WHEN, TG_OP, to_jsonb(COALESCE(NEW, OLD))));
+ IF TG_WHEN = 'BEFORE' AND TG_OP = 'INSERT' THEN NEW.v := NEW.v + 100; END IF; RETURN COALESCE(NEW, OLD); END $$
+
+statement ok
+INSERT INTO mv VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 3)
+
+statement ok
+CREATE TRIGGER bd BEFORE DELETE ON mva FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE TRIGGER bi BEFORE INSERT ON mvb FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE TRIGGER ad AFTER DELETE ON mv FOR EACH ROW EXECUTE FUNCTION mvt()
+
+statement ok
+CREATE POLICY see ON mv FOR SELECT USING (v <> 150)
+
+statement ok
+CREATE POLICY upd ON mv FOR UPDATE USING (true) WITH CHECK (v > 100 OR k = 'a')
+
+statement ok
+ALTER TABLE mv ENABLE ROW LEVEL SECURITY
+
+statement ok
+SET ROLE conf_rlsm_a
+
+query
+UPDATE mv SET k = 'b' WHERE id = 1 RETURNING *
+----
+id:int4 | k:text | v:int4
+1 | b | 101
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = -1 WHERE id = 2
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = 50 WHERE id = 2
+
+statement error 42501 new row violates row-level security policy for table "mv"
+UPDATE mv SET k = 'b', v = 50
+
+query
+UPDATE mv SET k = 'b' WHERE k = 'a' RETURNING *
+----
+id:int4 | k:text | v:int4
+2 | b | 102
+
+statement error 42501 new row violates row-level security policy for table "mv"
+INSERT INTO mv VALUES (4, 'b', 4)
+
+statement ok
+RESET ROLE
+
+query
+SELECT note FROM mvlog ORDER BY n
+----
+note:text
+mva BEFORE DELETE {"k": "a", "v": 1, "id": 1}
+mvb BEFORE INSERT {"k": "b", "v": 1, "id": 1}
+mva AFTER DELETE {"k": "a", "v": 1, "id": 1}
+mva BEFORE DELETE {"k": "a", "v": 2, "id": 2}
+mvb BEFORE INSERT {"k": "b", "v": 2, "id": 2}
+mva AFTER DELETE {"k": "a", "v": 2, "id": 2}
+
+query
+SELECT tableoid::regclass, * FROM mv ORDER BY id
+----
+tableoid:regclass | id:int4 | k:text | v:int4
+mvb | 1 | b | 101
+mvb | 2 | b | 102
+mvb | 3 | b | 3
+
+statement ok
+DROP TABLE mv, mvlog
+
+statement ok
+DROP FUNCTION mvt
+
+statement ok
+DROP ROLE conf_rlsm_a, conf_rlsm_b

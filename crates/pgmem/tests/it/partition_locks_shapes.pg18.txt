@@ -1,0 +1,667 @@
+# PostgreSQL 18's answers for the shapes statements of partition_pruning_oracle.rs, tab-separated: the
+# statement (` | ` and its parameters), the outcome, the leaf partitions it locked. Recorded by CI's postgres-fidelity job (postgres:18); regenerate with
+# PGMEM_TEST_DSN=... PGMEM_UPDATE_SNAPSHOT=1 cargo nextest run -p pgmem --test it partition_locks_match
+SELECT v FROM t WHERE k = $1 | 2	rows 1	t2
+UPDATE t SET v = $2 WHERE k = $1 | 2;5	rows 0	t2
+DELETE FROM t WHERE k = $1 | 2	rows 0	t2
+SELECT v FROM t WHERE k = ANY ($1) | {2}	rows 1	t2
+SELECT v FROM t WHERE k = ANY ($1::int[]) | {2,7}	rows 2	t2,td
+SELECT v FROM t WHERE k = ANY ($1) | {1,2}	rows 2	t1,t2
+SELECT v FROM t WHERE k = $1 LIMIT 1 | 2	rows 1	t2
+SELECT count(*) FROM t WHERE k IN ($1, $2) | 2;7	rows 1	t2,td
+SELECT v FROM t WHERE k = $1 OR k = $2 | 2;7	rows 2	t2,td
+SELECT v FROM t WHERE k = $1 OR v > 0 | 2	rows 3	t1,t2,td
+SELECT v FROM t WHERE k = $1::bigint | 2	rows 1	t2
+SELECT v FROM t WHERE k = $1 + 0 | 2	rows 1	t2
+SELECT v FROM t WHERE k = $1 | 7	rows 1	td
+SELECT v FROM t WHERE k >= $1 | 2	rows 2	t2,td
+SELECT v FROM t WHERE k <> $1 | 1	rows 2	t2,td
+SELECT v FROM t WHERE k NOT IN ($1, $2) | 2;7	rows 1	t1,td
+SELECT v FROM t WHERE k = $1 AND k = $2 | 2;1	rows 0	-
+SELECT v FROM t WHERE k BETWEEN $1 AND $2 | 2;7	rows 2	t2,td
+UPDATE t SET k = $2 WHERE k = $1 | 2;7	rows 0	t2,td
+WITH c AS (SELECT v FROM t WHERE k = $1) SELECT * FROM c | 2	rows 1	t2
+SELECT v FROM rg WHERE k = $1 | 15	rows 1	rg2
+SELECT v FROM rg WHERE k >= $1 AND k < $2 | 10;20	rows 1	rg2
+SELECT v FROM rg WHERE k < $1 | 10	rows 1	rg1
+DELETE FROM rg WHERE k = $1 | 5	rows 0	rg1
+SELECT v FROM s WHERE k = $1 | b	rows 1	s2
+SELECT z FROM h WHERE k = $1 | 1	rows 1	h2
+SELECT z FROM h WHERE k IN ($1, $2) | 1;3	rows 2	h1,h2
+SELECT * FROM t WHERE k = 2	rows 1	t2
+SELECT * FROM b WHERE k = 2	rows 1	b2
+SELECT * FROM g WHERE k = 2	rows 1	g2
+SELECT * FROM s WHERE k = 'a'	rows 1	s1
+SELECT * FROM v WHERE k = 'a'	rows 1	v1
+SELECT v FROM t WHERE k IS NULL	rows 1	td
+SELECT v FROM t WHERE k NOT IN (1)	rows 2	t2,td
+SELECT v FROM t WHERE NOT (k = 1)	rows 2	t2,td
+SELECT v FROM t WHERE k = (SELECT 2)	rows 1	t1,t2,td
+SELECT v FROM rg WHERE k = 5	rows 1	rg1
+SELECT v FROM rg WHERE k < 0	rows 0	rg1
+SELECT * FROM h WHERE k IS NULL	rows 1	h0
+SELECT * FROM h WHERE k < 1	rows 1	h0,h1,h2
+SELECT * FROM h WHERE k <> 1	rows 5	h0,h1,h2
+SELECT * FROM h WHERE k = 1 OR k = 2	rows 2	h0,h2
+SELECT * FROM h WHERE k = ANY ('{2,4}')	rows 2	h0
+SELECT * FROM m WHERE a = 1	rows 4	m1,m2
+SELECT * FROM m WHERE a > 3	rows 4	m3
+SELECT * FROM m WHERE k = 1	rows 5	m1,m2,m3
+SELECT * FROM m WHERE a = 1 AND k < 2	rows 2	m1
+SELECT * FROM m WHERE a = 0 AND k < 3	rows 3	m1
+SELECT * FROM t WHERE k <> 2	rows 2	t1,td
+SELECT * FROM t WHERE (k = 1 OR k IS NULL)	rows 2	t1,td
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> 2	rows 1	t1,td
+SELECT * FROM t WHERE k IS NULL AND k <> 2	rows 0	-
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k <> ALL ('{2}'::int[])	rows 1	t1,td
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k < 5	rows 1	t1,td
+SELECT * FROM t WHERE (k = 1 OR k IS NULL) AND k = 1	rows 1	t1
+SELECT * FROM t WHERE (k = 2 OR k IS NULL) AND k IN (1, 2)	rows 1	t2
+UPDATE t SET k = 7 WHERE k = 2	rows 0	t2,td
+UPDATE t SET k = 1 WHERE k = 7	rows 0	t1,td
+SELECT * FROM t WHERE 1 = 0 AND k < 3 + 2147483647	rows 0	-
+SELECT * FROM t WHERE k < 3 + 2147483647 AND 1 = 0	ERR 22003	-
+SELECT * FROM b WHERE 1 = 0 AND k < 3 + 9223372036854775807	rows 0	-
+SELECT * FROM t WHERE (1 = 0 OR k = 1) AND k < 3 + 2147483647	ERR 22003	-
+SELECT * FROM t WHERE NOT (1 = 0 OR k < 3 + 2147483647)	ERR 22003	-
+SELECT * FROM t WHERE k = 1 AND (k = 2 OR 1 = 1 OR k < 3 + 2147483647)	rows 1	t1
+SELECT * FROM t WHERE (k = 2 OR k < 3 + 2147483647) AND 1 = 0	ERR 22003	-
+SELECT * FROM t WHERE 1 = 0 AND (k = 2 OR k < 3 + 2147483647)	rows 0	-
+SELECT * FROM t WHERE NULL AND k < 3 + 2147483647	ERR 22003	-
+SELECT * FROM t WHERE 1 = 0 AND k = 1 AND k < 3 + 2147483647	rows 0	-
+SELECT * FROM t WHERE k = 1 AND 1 = 0 AND k < 3 + 2147483647	rows 0	-
+SELECT * FROM t JOIN q ON q.k < 3 + 2147483647 WHERE 1 = 0	ERR 22003	-
+SELECT * FROM t JOIN q ON 1 = 0 WHERE q.k < 3 + 2147483647	ERR 22003	-
+SELECT * FROM p JOIN q ON q.k < 3 + 2147483647 WHERE 1 = 0	ERR 22003	-
+SELECT * FROM t WHERE 1 = 0 AND v < 3 + 2147483647	rows 0	-
+SELECT * FROM t WHERE k = 1 AND 'a' = 'b' AND k < 3 + 2147483647	rows 0	-
+SELECT * FROM t WHERE $1 = 0 AND k < 3 + 2147483647 | 1	rows 0	-
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k = 2	rows 1	q2,t2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE q.k = 2	rows 1	q2,t2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE q.k = $1 | 2	rows 1	q2,t2
+SELECT * FROM t JOIN q ON q.k = t.k JOIN r ON r.k = q.k WHERE r.k = 2	rows 1	q2,r2,t2
+SELECT * FROM t, q, r WHERE t.k = q.k AND q.k = r.k AND t.k = $1 | 2	rows 1	q2,r2,t2
+SELECT t.v FROM t JOIN p ON p.k = t.k WHERE t.k = $1 | 2	rows 1	t2
+SELECT t.v FROM t JOIN p ON p.k = t.k WHERE p.k = 2	rows 1	t2
+DELETE FROM t USING p WHERE t.k = p.k AND t.k = $1 | 2	rows 0	t2
+UPDATE t SET v = 1 FROM p WHERE t.k = p.k AND t.k = $1 | 2	rows 0	t2
+DELETE FROM t USING q WHERE q.k = t.k AND q.k = $1 | 2	rows 0	q2,t2
+UPDATE t SET v = t.v FROM q WHERE q.k = t.k AND q.k = 2	rows 0	q2,t2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k > 1	rows 2	q1,q2,qd,t2,td
+SELECT * FROM t JOIN q ON q.k = t.k + 0 WHERE t.k = 2	rows 1	q1,q2,qd,t2
+SELECT * FROM t JOIN q ON q.k = t.k WHERE t.k = 1 OR t.k = 2	rows 2	q1,q2,qd,t1,t2
+SELECT * FROM t LEFT JOIN q ON t.k = q.k AND q.k = 7	rows 4	qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON t.k = q.k WHERE q.k = 7	rows 1	qd,td
+SELECT * FROM t LEFT JOIN q ON t.k = q.k WHERE q.k IS NULL	rows 1	q1,q2,qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON t.k = q.k JOIN p ON q.k IS NULL	rows 3	q1,q2,qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON t.k = q.k JOIN p ON q.k = 7	rows 3	qd,td
+SELECT * FROM q RIGHT JOIN t ON t.k = q.k AND q.k = 7	rows 4	qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE t.k = 7	rows 1	qd,td
+SELECT * FROM t LEFT JOIN q ON q.k = t.k AND q.k = 7	rows 4	qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE q.k = 2	rows 1	q2,t2
+SELECT * FROM t LEFT JOIN (q JOIN r ON r.k = q.k) ON q.k = t.k WHERE t.k = 2	rows 1	q2,r2,t2
+SELECT * FROM t LEFT JOIN q ON q.k = t.k WHERE (q.k = 2 OR q.k IS NULL) AND q.k <> ALL ('{}'::int[])	rows 2	q1,q2,qd,t1,t2,td
+SELECT * FROM t LEFT JOIN q ON q.k = t.k::numeric WHERE t.k = 2	rows 1	q1,q2,qd,t2
+SELECT * FROM t LEFT JOIN q ON q.k::numeric = t.k WHERE t.k = 2	rows 1	q1,q2,qd,t2
+SELECT * FROM t LEFT JOIN q ON q.k = t.k + 0 WHERE t.k = 2	rows 1	q1,q2,qd,t2
+SELECT * FROM t FULL JOIN q USING (k) WHERE k = 2	rows 1	q2,t2
+SELECT * FROM t FULL JOIN q USING (k) WHERE k > 1	rows 2	q1,q2,qd,t1,t2,td
+SELECT * FROM t FULL JOIN q USING (k) WHERE k IN (2, 3)	rows 1	q1,q2,qd,t1,t2,td
+SELECT * FROM t FULL JOIN q ON q.k = t.k WHERE COALESCE(t.k, q.k) = 2	rows 1	q1,q2,qd,t1,t2,td
+SELECT * FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(q.k, t.k) = 2	rows 1	q1,q2,qd,t1,t2,td
+SELECT * FROM t FULL JOIN q ON t.k = q.k WHERE COALESCE(t.k, q.k) = 2	rows 1	q2,t2
+SELECT * FROM t FULL JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM t LEFT JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM b RIGHT JOIN t USING (k) WHERE k = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM t JOIN b USING (k) WHERE k = 2	rows 1	b2,t2
+SELECT * FROM b LEFT JOIN t USING (k) WHERE k = 2	rows 1	b2,t2
+SELECT * FROM t LEFT JOIN q USING (k) WHERE k = 2	rows 1	q2,t2
+SELECT * FROM t JOIN q USING (k) WHERE k = 2	rows 1	q2,t2
+SELECT * FROM (t FULL JOIN q USING (k)) FULL JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,q1,q2,qd,t1,t2,td
+SELECT * FROM t LEFT JOIN d USING (k) WHERE k = 2	rows 1	t2
+SELECT * FROM d LEFT JOIN t USING (k) WHERE k = 2	rows 1	t2
+SELECT * FROM t JOIN d USING (k) WHERE k = 2	rows 1	t2
+SELECT * FROM d JOIN t USING (k) WHERE k = 2	rows 1	t2
+SELECT * FROM t FULL JOIN d USING (k) WHERE k = 2	rows 1	t2
+SELECT * FROM t LEFT JOIN d ON d.k = t.k WHERE t.k = 2	rows 1	t2
+SELECT * FROM d LEFT JOIN t ON t.k = d.k WHERE d.k = 2	rows 1	t2
+SELECT * FROM x LEFT JOIN s USING (k) WHERE k = 'a'	rows 1	s1
+SELECT * FROM s JOIN x USING (k) WHERE k = 'a'	rows 1	s1
+SELECT * FROM x FULL JOIN s USING (k) WHERE k = 'a'	rows 1	s1
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'b'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = $1 | a	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v LEFT JOIN w USING (k) WHERE k = 'a'	rows 1	v1,w1
+SELECT * FROM v JOIN w USING (k) WHERE k = 'a'	rows 1	v1,w1
+SELECT * FROM s FULL JOIN v USING (k) WHERE k = 'a'	rows 1	s1,v1
+SELECT * FROM v FULL JOIN s USING (k) WHERE k = 'a'	rows 1	s1,s2,sd,v1,v2,vd
+SELECT * FROM s LEFT JOIN v USING (k) WHERE k = 'a'	rows 1	s1,v1
+SELECT * FROM v LEFT JOIN s USING (k) WHERE k = 'a'	rows 1	s1,v1
+SELECT * FROM v RIGHT JOIN s USING (k) WHERE k = 'a'	rows 1	s1,v1
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k)::text = 'a'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k::text) = 'a'	rows 1	v1,w1
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k) = 'a'	rows 1	v1,w1
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k::text) = 'a'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN w ON v.k::text = w.k::text WHERE COALESCE(v.k, w.k) = 'a'	rows 1	v1,v2,vd,w1,w2,wd
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k, s.k) = 'a'	rows 1	s1,s2,sd,v1,v2,vd
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k::text, s.k) = 'a'	rows 1	s1,v1
+SELECT * FROM s FULL JOIN v ON v.k = s.k WHERE COALESCE(s.k, v.k) = 'a'	rows 1	s1,s2,sd,v1,v2,vd
+SELECT * FROM v FULL JOIN s USING (k) WHERE k = $1 | a	rows 1	s1,s2,sd,v1,v2,vd
+SELECT * FROM (v FULL JOIN w USING (k)) LEFT JOIN s USING (k) WHERE k = 'a'	rows 1	s1,v1,v2,vd,w1,w2,wd
+SELECT * FROM (v FULL JOIN w USING (k)) JOIN s USING (k) WHERE k = 'a'	rows 1	s1,v1,v2,vd,w1,w2,wd
+SELECT * FROM s JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'	rows 1	s1,v1,v2,vd,w1,w2,wd
+SELECT * FROM s LEFT JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'	rows 1	s1,v1,v2,vd,w1,w2,wd
+SELECT * FROM (v FULL JOIN w USING (k)) FULL JOIN s USING (k) WHERE k = 'a'	rows 1	s1,s2,sd,v1,v2,vd,w1,w2,wd
+SELECT * FROM (s FULL JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'	rows 1	s1,v1,w1
+SELECT * FROM s FULL JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'	rows 1	s1,v1,v2,vd,w1,w2,wd
+SELECT * FROM s FULL JOIN (v JOIN w USING (k)) USING (k) WHERE k = 'a'	rows 1	s1,v1,w1
+SELECT * FROM (v JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'	rows 1	s1,s2,sd,v1,v2,vd,w1,w2,wd
+SELECT * FROM (v LEFT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'	rows 1	s1,s2,sd,v1,v2,vd,w1,w2,wd
+SELECT * FROM (s LEFT JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'	rows 1	s1,v1,w1
+SELECT * FROM (v RIGHT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'	rows 1	s1,s2,sd,v1,v2,vd,w1,w2,wd
+SELECT * FROM v JOIN s USING (k) WHERE k = 'a'	rows 1	s1,v1
+SELECT * FROM x FULL JOIN v USING (k) WHERE k = 'a'	rows 1	v1
+SELECT * FROM v FULL JOIN x USING (k) WHERE k = 'a'	rows 1	v1,v2,vd
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a' AND v.k = 'a'	rows 1	v1,w1
+SELECT * FROM d FULL JOIN km USING (k) WHERE k = 2	rows 1	km1,km2,kmd
+SELECT * FROM km FULL JOIN d USING (k) WHERE k = $1 | 2	rows 1	km1,km2,kmd
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k, km.k) = 2	rows 1	km1,km2,kmd
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k::int, km.k) = 2	rows 1	km2
+SELECT * FROM km FULL JOIN t USING (k) WHERE k = 2	rows 1	km2,t2
+SELECT * FROM t FULL JOIN km USING (k) WHERE k = 2	rows 1	km2,t2
+SELECT * FROM (d FULL JOIN km USING (k)) LEFT JOIN t USING (k) WHERE k = 2	rows 1	km1,km2,kmd,t2
+SELECT * FROM (d FULL JOIN km USING (k)) FULL JOIN t USING (k) WHERE k = 2	rows 1	km1,km2,kmd,t2
+SELECT * FROM t FULL JOIN (d FULL JOIN km USING (k)) USING (k) WHERE k = 2	rows 1	km1,km2,kmd,t2
+SELECT * FROM d LEFT JOIN km USING (k) WHERE k = 2	rows 1	km2
+SELECT * FROM t JOIN n USING (k) WHERE k = 2	rows 1	t1,t2,td
+SELECT * FROM t LEFT JOIN n USING (k) WHERE k = 2	rows 1	t1,t2,td
+SELECT * FROM n LEFT JOIN t USING (k) WHERE k = 2	rows 1	t1,t2,td
+SELECT * FROM t FULL JOIN n USING (k) WHERE k = 2	rows 1	t1,t2,td
+SELECT * FROM n LEFT JOIN t ON t.k = n.k WHERE n.k = 2	rows 1	t1,t2,td
+SELECT * FROM t FULL JOIN n ON t.k = n.k WHERE COALESCE(t.k, n.k) = 2	rows 1	t1,t2,td
+SELECT * FROM t JOIN n ON t.k = n.k WHERE n.k = 2	rows 1	t1,t2,td
+SELECT * FROM g LEFT JOIN t USING (k) WHERE k = 2	rows 1	g1,g2,gd,t1,t2,td
+SELECT * FROM t LEFT JOIN g USING (k) WHERE k = 2	rows 1	g2,t2
+SELECT * FROM g FULL JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,g1,g2,gd
+SELECT * FROM g JOIN b USING (k) WHERE k = 2	rows 1	b2,g2
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r USING (k)) LEFT JOIN q USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) LEFT JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(t.k, r.k) = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) LEFT JOIN q ON q.k = COALESCE(t.k, r.k) WHERE COALESCE(t.k, r.k) = 2	rows 1	q2,r2,t2
+SELECT * FROM (t LEFT JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN b USING (k)) FULL JOIN q USING (k) WHERE k = 2	rows 1	b1,b2,bd,q1,q2,qd,t1,t2,td
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,r1,r2,rd,t1,t2,td
+SELECT * FROM q FULL JOIN (t FULL JOIN r USING (k)) USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r USING (k)) JOIN q USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON q.k = COALESCE(t.k, r.k) WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2	rows 1	q1,q2,qd,r1,r2,rd,t1,t2,td
+SELECT * FROM (t FULL JOIN r ON t.k = r.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(r.k, t.k), q.k) = 2	rows 1	q1,q2,qd,r1,r2,rd,t1,t2,td
+SELECT * FROM (t FULL JOIN r ON r.k = t.k) FULL JOIN q ON COALESCE(t.k, r.k) = q.k WHERE COALESCE(COALESCE(t.k, r.k), q.k) = 2	rows 1	q2,r1,r2,rd,t1,t2,td
+SELECT * FROM (t FULL JOIN r USING (k)) AS j FULL JOIN q USING (k) WHERE k = 2	rows 1	q2,r2,t2
+SELECT * FROM t FULL JOIN r USING (k) FULL JOIN q USING (k) FULL JOIN b USING (k) WHERE k = 2	rows 1	b1,b2,bd,q1,q2,qd,r1,r2,rd,t1,t2,td
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = 2 AND t.k = 2	rows 1	q1,q2,qd,r2,t2
+SELECT * FROM t FULL JOIN r USING (k) WHERE k = 2 AND r.k IS NULL	rows 0	r2,t2
+SELECT * FROM p LEFT JOIN (t FULL JOIN r USING (k)) USING (k) WHERE k = 2	rows 1	r2,t2
+SELECT * FROM (t FULL JOIN r USING (k)) RIGHT JOIN p USING (k) WHERE k = 2	rows 1	r2,t2
+SELECT * FROM t FULL JOIN r USING (k) WHERE k = $1 | 2	rows 1	r2,t2
+SELECT * FROM (t FULL JOIN r USING (k)) FULL JOIN q USING (k) WHERE k = $1 | 2	rows 1	q2,r2,t2
+SELECT * FROM (t FULL JOIN r USING (k)) LEFT JOIN q USING (k) WHERE k = $1 | 2	rows 1	q2,r2,t2
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE t.k = 1 OR t.k IS NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2	rows 1	t1,td
+SELECT * FROM t JOIN p ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> 2	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{}'::int[])	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ('{2}'::int[])	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[2])	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[]::int[])	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY ('{}'::int[]))	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k = ANY (ARRAY[]::int[]))	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND NOT (t.k <> ALL ('{}'::int[]))	rows 0	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k = ANY ('{}'::int[])) IS NOT TRUE	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (p.arr)	rows 0	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL (ARRAY[p.k])	rows 0	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1::int[]) | {2}	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1::int[]) | {}	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k <> ALL ($1) | {2}	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || ARRAY[0]) IS NOT NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || p.arr) IS NOT NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (p.arr || t.k) IS NOT NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || '{0}') IS NOT NULL	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || 'x') IS NOT NULL	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || p.tx) IS NOT NULL	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (ARRAY[t.k] || 0) IS NOT NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k || NULL::int[]) IS NOT NULL	rows 2	t1,t2,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND t.k + 0 = t.k	rows 1	t1,td
+SELECT * FROM p LEFT JOIN t ON t.k = p.k WHERE (t.k = 1 OR t.k IS NULL) AND (t.k::text || 'x') = 'x'	rows 0	t1,td
+SELECT v FROM t WHERE k = '1' AND k = '01'	rows 1	t1
+DELETE FROM t WHERE k = '1' AND k = '01' RETURNING v	rows 1	t1
+UPDATE t SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v	rows 1	t1
+SELECT v FROM t WHERE k = 1 AND k = '01'	rows 1	t1
+SELECT v FROM t WHERE k = '1' AND k = '2'	rows 0	-
+SELECT v FROM t WHERE k = $1 AND k = $2 | 1;01	rows 1	t1
+SELECT v FROM t WHERE k IN ($1) AND k = $2 | 1;01	rows 1	t1
+SELECT v FROM t WHERE v = 1 AND v = 2	rows 0	-
+SELECT v FROM t WHERE v = '1' AND v = '01'	rows 1	t1,t2,td
+SELECT v FROM kn WHERE k = '1' AND k = '1.00'	rows 1	kn1
+DELETE FROM kn WHERE k = '1' AND k = '1.00' RETURNING v	rows 1	kn1
+SELECT v FROM kn WHERE k = 1 AND k = '1.0'	rows 1	kn1
+SELECT v FROM kn WHERE k = $1 AND k = $2 | 1;1.00	rows 1	kn1
+SELECT v FROM kt WHERE k = '2020-01-01' AND k = '2020-1-1'	rows 1	kt1
+DELETE FROM kt WHERE k = '2020-01-01' AND k = 'Jan 1 2020' RETURNING v	rows 1	kt1
+SELECT v FROM kt WHERE k = $1 AND k = $2 | 2020-01-01;2020-1-1	rows 1	kt1
+SELECT v FROM km WHERE k = '1' AND k = '01'	rows 1	km1
+UPDATE km SET v = v + 1 WHERE k = '1' AND k = '01' RETURNING v	rows 1	km1
+SELECT v FROM s WHERE k = 'a ' AND k = 'a'	rows 0	-
+DELETE FROM s WHERE k = 'a' AND k = 'a' RETURNING v	rows 1	s1
+SELECT * FROM sp WHERE a = 1 AND (a = 2 OR k = 1)	rows 1	sp11
+SELECT * FROM sp WHERE a = 1 AND (k = 5 OR k IS NULL)	rows 2	sp1d
+DELETE FROM sp WHERE a = 1 AND (a = 2 OR k = 1) RETURNING k	rows 1	sp11
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	ku1
+SELECT v FROM ku WHERE k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid	rows 1	ku1
+SELECT v FROM ku WHERE k = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'	rows 1	ku1
+SELECT v FROM ku WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	ku1
+SELECT v FROM ku WHERE k = ANY ($1) | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}	rows 2	ku1,kud
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')	rows 2	ku1,ku2
+SELECT v FROM ku WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, NULL)	rows 1	ku1
+SELECT v FROM ku WHERE k <> 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 2	ku2,kud
+SELECT v FROM ku WHERE k > 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 2	ku2,kud
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text::uuid	rows 1	ku1
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'	rows 1	ku1
+SELECT v FROM ku WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 0	-
+SELECT v FROM ku WHERE k::text = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	ku1,ku2,kud
+SELECT * FROM ku JOIN hu USING (k) WHERE k = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'	rows 1	hu0,ku1
+SELECT * FROM ku LEFT JOIN hu ON hu.k = ku.k WHERE ku.k = $1 | b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	hu0,ku2
+UPDATE ku SET v = 5 WHERE k = 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v	rows 1	ku2
+SELECT v FROM hu WHERE k = $1 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	rows 1	hu0
+SELECT v FROM hu WHERE k IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')	rows 2	hu0
+SELECT v FROM hu WHERE k IS NULL	rows 1	hu0
+DELETE FROM hu WHERE k = 'c0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' RETURNING v	rows 1	hu1
+SELECT v FROM xl WHERE lower(k) = 'a'	rows 2	xl1
+SELECT v FROM xl x WHERE lower(x.k) = $1 | b	rows 1	xl2
+SELECT v FROM xl WHERE lower(k) IN ('a', 'q')	rows 2	xl1,xld
+SELECT v FROM xl WHERE lower(k) <> 'a'	rows 2	xl2,xld
+SELECT v FROM xl WHERE lower(k) IS NULL	rows 1	xld
+SELECT v FROM xl WHERE lower(k) IS NOT NULL	rows 4	xl1,xl2,xld
+SELECT v FROM xl WHERE k = 'a'	rows 1	xl1,xl2,xld
+SELECT v FROM xl WHERE upper(k) = 'A'	rows 2	xl1,xl2,xld
+SELECT v FROM xl WHERE NOT (lower(k) <> 'a') OR lower(k) = 'b'	rows 3	xl1,xl2
+SELECT v FROM xl WHERE lower(k) = 'a' AND lower(k) = 'b'	rows 0	-
+SELECT v FROM xl WHERE lower(k) = 'a' OR v = 3	rows 3	xl1,xl2,xld
+SELECT x.v FROM xl AS x (v, k) WHERE lower(x.v) = 'a'	rows 2	xl1
+UPDATE xl SET v = 5 WHERE lower(k) = 'a' RETURNING v	rows 2	xl1
+UPDATE xl SET k = 'b' WHERE lower(k) = 'a' RETURNING v	rows 2	xl1,xl2
+DELETE FROM xl WHERE lower(k) = 'a' RETURNING v	rows 2	xl1
+SELECT xl.v FROM xl JOIN p ON p.tx = xl.k WHERE lower(xl.k) = 'a'	rows 1	xl1
+SELECT p.k FROM p LEFT JOIN xl ON lower(xl.k) = 'a' AND xl.k = p.tx	rows 3	xl1
+SELECT p.k FROM p LEFT JOIN xl ON xl.k = p.tx WHERE lower(xl.k) IS NULL	rows 2	xl1,xl2,xld
+SELECT v FROM xr WHERE a + b = 5	rows 1	xr1
+SELECT v FROM xr WHERE (a + b) = $1 | 12	rows 1	xr2
+SELECT v FROM xr WHERE b + a = 5	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a + b + 0 = 5	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a = 1 AND b = 4	rows 1	xr1,xr2,xrd
+SELECT v FROM xr WHERE a + b BETWEEN 11 AND 12	rows 1	xr2
+SELECT v FROM xr WHERE NOT (a + b >= 10)	rows 1	xr1,xrd
+SELECT v FROM xr WHERE a + b = 5 OR a + b = 12	rows 2	xr1,xr2
+SELECT v FROM xr WHERE 10 <= a + b	rows 2	xr2,xrd
+SELECT v FROM xr WHERE a + b = 5::bigint	rows 1	xr1
+SELECT v FROM xr WHERE a + b = ANY ('{3,5}')	rows 1	xr1
+SELECT v FROM xr AS x (b, a) WHERE x.a + x.b = 5	rows 1	xr1,xr2,xrd
+DELETE FROM xr WHERE a + b < 10 RETURNING v	rows 1	xr1,xrd
+SELECT v FROM xh WHERE lower(k) = 'a'	rows 2	xh0
+SELECT v FROM xh WHERE lower(k) IS NULL	rows 1	xh0
+SELECT v FROM xh WHERE lower(k) > 'a'	rows 2	xh0,xh1
+SELECT b FROM xm WHERE a % 4 = 1	rows 2	xm1
+SELECT b FROM xm WHERE a % 4 = 2 AND b < 0	rows 0	xm1
+SELECT b FROM xm WHERE b = 1	rows 2	xm1,xm2
+SELECT b FROM xs WHERE a % 4 = 1	rows 3	xs11,xs1d
+SELECT b FROM xs WHERE a % 4 = 1 AND a / 4 = 0	rows 1	xs11
+SELECT b FROM xs WHERE a / 4 = 3	rows 1	xs1d,xs2
+SELECT b FROM xs WHERE a % 4 = 1 AND (a % 4 = 2 OR a / 4 = 0)	rows 1	xs11
+SELECT b FROM xs WHERE a % 4 = 2 OR a / 4 = 0	rows 2	xs11,xs2
+DELETE FROM xs WHERE a % 4 = 1 AND a / 4 = 3 RETURNING b	rows 1	xs1d
+SELECT * FROM de WHERE k::int % 4 = 2	rows 1	de2
+SELECT * FROM de WHERE k % 4 = 2	rows 1	de2
+SELECT * FROM de WHERE k::int % 4 = $1 | 2	rows 1	de2
+UPDATE de SET v = 9 WHERE k::int % 4 = 2	rows 0	de2
+DELETE FROM de WHERE k::int % 4 = 2	rows 0	de2
+SELECT * FROM t JOIN de ON t.k = de.k::int % 4 WHERE t.k = 2	rows 1	de2,t2
+SELECT * FROM dr WHERE abs(k::int) = 2	rows 1	dr2
+SELECT * FROM dr WHERE abs(k) = 2	rows 1	dr2
+SELECT * FROM dr WHERE abs(k::int) < 2	rows 1	dr1,drd
+DELETE FROM dr WHERE abs(k::int) = 2	rows 0	dr2
+SELECT * FROM dk WHERE k::int = 2	rows 1	dk1,dk2,dkd
+SELECT * FROM dk WHERE k = 2	rows 1	dk1,dk2,dkd
+SELECT * FROM dk WHERE k::int > 1	rows 2	dk1,dk2,dkd
+SELECT * FROM dk WHERE k > 1	rows 2	dk1,dk2,dkd
+SELECT * FROM dk WHERE k::int IN (1, 2)	rows 2	dk1,dk2,dkd
+DELETE FROM dk WHERE k::int = 2	rows 0	dk1,dk2,dkd
+SELECT * FROM t JOIN dk ON t.k = dk.k WHERE t.k = 2	rows 1	dk1,dk2,dkd,t2
+SELECT * FROM t JOIN dk ON t.k = dk.k::int WHERE t.k = 2	rows 1	dk1,dk2,dkd,t2
+SELECT * FROM km WHERE k::int = 2	rows 1	km2
+SELECT * FROM km WHERE k::int > 1	rows 2	km2,kmd
+SELECT * FROM km WHERE k::int = $1 | 2	rows 1	km2
+DELETE FROM km WHERE k::int = 2	rows 0	km2
+SELECT * FROM t JOIN km ON t.k = km.k::int WHERE t.k = 2	rows 1	km2,t2
+SELECT * FROM dk WHERE k IS NULL	rows 1	dk1,dk2,dkd
+SELECT * FROM vk WHERE k = 'a'	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text = 'a'	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text = $1 | a	rows 1	vk1,vk2,vkd
+SELECT * FROM vk WHERE k::text IS NULL	rows 1	vk1,vk2,vkd
+DELETE FROM vk WHERE k::text = 'a'	rows 0	vk1,vk2,vkd
+SELECT * FROM tk WHERE k = 'a'	rows 1	tk1
+SELECT * FROM tk WHERE k::text = 'a'	rows 1	tk1
+SELECT * FROM tk WHERE k::text = $1 | a	rows 1	tk1
+DELETE FROM tk WHERE k = 'a'	rows 0	tk1
+SELECT * FROM tk WHERE k IS NULL	rows 1	tkd
+SELECT * FROM ck WHERE k = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::varchar = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::text = 'a'	rows 1	ck1
+SELECT * FROM ck WHERE k::varchar = $1 | a	rows 1	ck1
+DELETE FROM ck WHERE k = 'a'	rows 0	ck1
+SELECT * FROM ck WHERE k IS NULL	rows 1	ckd
+SELECT * FROM ik WHERE k = 1	rows 1	ik1
+SELECT * FROM ik WHERE k::int = 1	rows 1	ik1
+SELECT * FROM ik WHERE k::int = $1 | 1	rows 1	ik1
+DELETE FROM ik WHERE k = 1	rows 0	ik1
+SELECT * FROM ik WHERE k IS NULL	rows 1	ikd
+SELECT * FROM tl WHERE lower(k) = 'a'	rows 1	tl1
+SELECT * FROM tl WHERE lower(k::text) = 'a'	rows 1	tl1
+SELECT * FROM tl WHERE lower(k::text) = $1 | a	rows 1	tl1
+DELETE FROM tl WHERE lower(k) = 'a'	rows 0	tl1
+SELECT * FROM tl WHERE lower(k) IS NULL	rows 1	tld
+SELECT * FROM cl WHERE lower(k) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::varchar) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::text) = 'a'	rows 1	cl1
+SELECT * FROM cl WHERE lower(k::varchar) = $1 | a	rows 1	cl1
+DELETE FROM cl WHERE lower(k) = 'a'	rows 0	cl1
+SELECT * FROM cl WHERE lower(k) IS NULL	rows 1	cld
+SELECT * FROM ie WHERE k % 4 = 1	rows 1	ie1
+SELECT * FROM ie WHERE k::int % 4 = 1	rows 1	ie1
+SELECT * FROM ie WHERE k::int % 4 = $1 | 1	rows 1	ie1
+DELETE FROM ie WHERE k % 4 = 1	rows 0	ie1
+SELECT * FROM ie WHERE k % 4 IS NULL	rows 1	ied
+SELECT * FROM xk WHERE k = 'a'	rows 1	xk1,xk2,xkd
+SELECT * FROM xk WHERE k::text = 'a'	rows 1	xk1,xk2,xkd
+SELECT * FROM xk WHERE k::text = $1 | a	rows 1	xk1,xk2,xkd
+DELETE FROM xk WHERE k = 'a'	rows 0	xk1,xk2,xkd
+SELECT * FROM xk WHERE k IS NULL	rows 1	xk1,xk2,xkd
+SELECT * FROM xe WHERE lower(k) = 'a'	rows 1	xe1
+SELECT * FROM xe WHERE lower(k::text) = 'a'	rows 1	xe1
+SELECT * FROM xe WHERE lower(k::text) = $1 | a	rows 1	xe1
+DELETE FROM xe WHERE lower(k) = 'a'	rows 0	xe1
+SELECT * FROM xe WHERE lower(k) IS NULL	rows 1	xed
+SELECT * FROM na WHERE k = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric(10,2) = 1	rows 1	na1
+SELECT * FROM na WHERE k::numeric > 1	rows 2	na2,nad
+SELECT * FROM na WHERE k::numeric IN (1, 2)	rows 2	na1,na2
+SELECT * FROM na WHERE k::numeric IS NULL	rows 1	nad
+SELECT * FROM na WHERE k::numeric = $1 | 1	rows 1	na1
+DELETE FROM na WHERE k::numeric = 1	rows 0	na1
+SELECT * FROM nk WHERE k = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric(10,2) = 1	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric > 1	rows 2	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric IN (1, 2)	rows 2	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric IS NULL	rows 1	nk1,nk2,nkd
+SELECT * FROM nk WHERE k::numeric = $1 | 1	rows 1	nk1,nk2,nkd
+DELETE FROM nk WHERE k::numeric = 1	rows 0	nk1,nk2,nkd
+SELECT * FROM ns WHERE k = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric(10,2) = 1	rows 1	ns1
+SELECT * FROM ns WHERE k::numeric > 1	rows 2	ns2,nsd
+SELECT * FROM ns WHERE k::numeric IN (1, 2)	rows 2	ns1,ns2
+SELECT * FROM ns WHERE k::numeric IS NULL	rows 1	nsd
+SELECT * FROM ns WHERE k::numeric = $1 | 1	rows 1	ns1
+DELETE FROM ns WHERE k::numeric = 1	rows 0	ns1
+SELECT * FROM nm WHERE k % 4 = 1	rows 1	nm1,nm2,nmd
+SELECT * FROM nm WHERE k::numeric % 4 = 1	rows 1	nm1
+SELECT * FROM nm WHERE k::numeric(10,2) % 4 = 1	rows 1	nm1,nm2,nmd
+SELECT * FROM nm WHERE k % 4 IS NULL	rows 1	nm1,nm2,nmd
+DELETE FROM nm WHERE k::numeric % 4 = 1	rows 0	nm1
+SELECT * FROM no WHERE k % 4 = 1	rows 1	no1
+SELECT * FROM no WHERE k::numeric % 4 = 1	rows 1	no1,no2,nod
+SELECT * FROM no WHERE k::numeric(10,2) % 4 = 1	rows 1	no1
+SELECT * FROM no WHERE k % 4 IS NULL	rows 1	nod
+DELETE FROM no WHERE k::numeric % 4 = 1	rows 0	no1,no2,nod
+SELECT * FROM va WHERE k = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::text = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar(10) = 'a'	rows 1	va1
+SELECT * FROM va WHERE k::varchar IS NULL	rows 1	vad
+SELECT * FROM vb WHERE k = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::text = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar(10) = 'a'	rows 1	vb1,vb2,vbd
+SELECT * FROM vb WHERE k::varchar IS NULL	rows 1	vb1,vb2,vbd
+SELECT * FROM vc WHERE k = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::text = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar(10) = 'a'	rows 1	vc1
+SELECT * FROM vc WHERE k::varchar IS NULL	rows 1	vcd
+SELECT * FROM ve WHERE lower(k) = 'a'	rows 1	ve1
+SELECT * FROM ve WHERE lower(k::varchar) = 'a'	rows 1	ve1
+SELECT * FROM ve WHERE lower(k::text) = 'a'	rows 1	ve1
+SELECT * FROM vf WHERE lower(k) = 'a'	rows 1	vf1
+SELECT * FROM vf WHERE lower(k::varchar) = 'a'	rows 1	vf1
+SELECT * FROM vf WHERE lower(k::text) = 'a'	rows 1	vf1
+SELECT * FROM vg WHERE coalesce(k, 'a') = 'b'	rows 1	vg2
+SELECT * FROM vg WHERE coalesce(k::varchar, 'a') = 'b'	rows 1	vg1,vg2,vgd
+SELECT * FROM vg WHERE coalesce(k::text, 'a') = 'b'	rows 1	vg1,vg2,vgd
+SELECT * FROM vh WHERE coalesce(k, 'a') = 'b'	rows 1	vh1,vh2,vhd
+SELECT * FROM vh WHERE coalesce(k::varchar, 'a') = 'b'	rows 1	vh2
+SELECT * FROM vh WHERE coalesce(k::text, 'a') = 'b'	rows 1	vh1,vh2,vhd
+SELECT * FROM di WHERE (k IS NULL)::int = 1	rows 1	di2
+SELECT * FROM di WHERE (k::int IS NULL)::int = 1	rows 1	di1,di2,did
+SELECT * FROM na FULL JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM na LEFT JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM na RIGHT JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM na JOIN nb USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k, nb.k) = 1	rows 1	na1,nb1
+SELECT * FROM na LEFT JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM na JOIN nb ON na.k = nb.k WHERE na.k::numeric = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM nb FULL JOIN na USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM nb LEFT JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM nb RIGHT JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd
+SELECT * FROM nb JOIN na USING (k) WHERE k = 1	rows 1	na1,nb1
+SELECT * FROM nb FULL JOIN na ON nb.k = na.k WHERE COALESCE(nb.k, na.k) = 1	rows 1	na1,nb1
+SELECT * FROM nb LEFT JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1	rows 1	na1,nb1
+SELECT * FROM nb JOIN na ON nb.k = na.k WHERE nb.k::numeric = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nc USING (k) WHERE k = 1	rows 1	na1,na2,nad,nc1,nc2,ncd
+SELECT * FROM na LEFT JOIN nc USING (k) WHERE k = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na RIGHT JOIN nc USING (k) WHERE k = 1	rows 1	na1,na2,nad,nc1
+SELECT * FROM na JOIN nc USING (k) WHERE k = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na FULL JOIN nc ON na.k = nc.k WHERE COALESCE(na.k, nc.k) = 1	rows 1	na1,nc1
+SELECT * FROM na LEFT JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na JOIN nc ON na.k = nc.k WHERE na.k::numeric = 1	rows 1	na1,nc1,nc2,ncd
+SELECT * FROM na FULL JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na LEFT JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na RIGHT JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na JOIN ne USING (k) WHERE k = 1	rows 1	na1,ne1
+SELECT * FROM na FULL JOIN ne ON na.k = ne.k WHERE COALESCE(na.k, ne.k) = 1	rows 1	na1,ne1
+SELECT * FROM na LEFT JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1	rows 1	na1,ne1,ne2,ned
+SELECT * FROM na JOIN ne ON na.k = ne.k WHERE na.k::numeric = 1	rows 1	na1,ne1,ne2,ned
+SELECT * FROM na FULL JOIN nb ON na.k = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k::numeric, nb.k) = 1	rows 1	na1,nb1
+SELECT * FROM na FULL JOIN nb ON na.k::numeric = nb.k WHERE COALESCE(na.k, nb.k) = 1	rows 1	na1,na2,nad,nb1,nb2,nbd
+SELECT * FROM (na FULL JOIN ne USING (k)) FULL JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na FULL JOIN ne USING (k)) LEFT JOIN nb USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM nb FULL JOIN (na FULL JOIN ne USING (k)) USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na JOIN nb USING (k)) FULL JOIN ne USING (k) WHERE k = 1	rows 1	na1,na2,nad,nb1,nb2,nbd,ne1,ne2,ned
+SELECT * FROM (na LEFT JOIN nb USING (k)) LEFT JOIN ne USING (k) WHERE k = 1	rows 1	na1,nb1,nb2,nbd,ne1
+SELECT * FROM s FULL JOIN va USING (k) WHERE k = 'a'	rows 1	s1,va1
+SELECT * FROM va FULL JOIN v USING (k) WHERE k = 'a'	rows 1	v1,v2,va1,va2,vad,vd
+SELECT * FROM va LEFT JOIN v USING (k) WHERE k = 'a'	rows 1	v1,va1
+SELECT * FROM va LEFT JOIN v ON va.k = v.k WHERE va.k::varchar = 'a'	rows 1	v1,va1
+SELECT * FROM v JOIN va USING (k) WHERE k = 'a'	rows 1	v1,va1
+SELECT * FROM t FULL JOIN b ON t.k = b.k WHERE COALESCE(t.k, b.k) = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM b FULL JOIN t ON b.k = t.k WHERE COALESCE(b.k, t.k) = 2	rows 1	b1,b2,bd,t1,t2,td
+SELECT * FROM km FULL JOIN b ON km.k = b.k WHERE COALESCE(km.k, b.k) = 2	rows 1	b1,b2,bd,km1,km2,kmd
+SELECT * FROM t FULL JOIN km ON t.k = km.k WHERE COALESCE(t.k, km.k) = 2	rows 1	km2,t2
+SELECT * FROM t JOIN na USING (k) WHERE k = 1	rows 1	na1,t1,t2,td
+SELECT * FROM km JOIN na USING (k) WHERE k = 1	rows 1	km1,km2,kmd,na1
+SELECT * FROM na JOIN t USING (k) WHERE k = 1	rows 1	na1,t1,t2,td
+SELECT * FROM s WHERE k::varchar = 'a'	rows 1	s1
+SELECT * FROM s WHERE k::varchar IS NULL	rows 1	sd
+SELECT * FROM tl WHERE lower(k::varchar) = 'a'	rows 1	tl1
+SELECT * FROM s LEFT JOIN v ON s.k = v.k WHERE s.k::varchar = 'a'	rows 1	s1,v1
+SELECT * FROM dc WHERE coalesce(k, 'b') = 'a'	rows 1	dc1
+SELECT * FROM dc WHERE coalesce(k::text, 'b') = 'a'	rows 1	dc1
+SELECT * FROM tv WHERE k::varchar = 'a'	rows 1	tv1,tv2,tvd
+SELECT * FROM tv WHERE k = 'a'	rows 1	tv1,tv2,tvd
+SELECT * FROM ya WHERE floor(k) = 2	rows 1	ya1,ya2,yad
+SELECT * FROM ya WHERE floor(k::int) = 2	rows 1	ya2
+SELECT * FROM ya WHERE floor(k::int::int4) = 2	rows 1	ya2
+DELETE FROM ya WHERE floor(k) = 2	rows 0	ya1,ya2,yad
+SELECT * FROM ya WHERE floor(k::int) = $1 | 2	rows 1	ya2
+SELECT * FROM t JOIN ya ON t.k = floor(ya.k) WHERE t.k = 2	rows 1	t2,ya1,ya2,yad
+SELECT * FROM yb WHERE floor(k) = 2	rows 1	yb2
+SELECT * FROM yb WHERE floor(k::int) = 2	rows 1	yb1,yb2,ybd
+SELECT * FROM yc WHERE k * 1.0 = 2	rows 1	yc1,yc2,ycd
+SELECT * FROM yc WHERE k::int * 1.0 = 2	rows 1	yc2
+SELECT * FROM yd WHERE k % 4::bigint = 2	rows 1	yd1,yd2,ydd
+SELECT * FROM yd WHERE k::int % 4::bigint = 2	rows 1	yd2
+SELECT * FROM ye WHERE k::bigint = 2	rows 1	ye1,ye2,yed
+SELECT * FROM ye WHERE k::int::bigint = 2	rows 1	ye2
+SELECT * FROM yf WHERE nullif(k, '') = 'a'	rows 1	yf1
+SELECT * FROM yf WHERE nullif(k::text, '') = 'a'	rows 1	yf1
+SELECT * FROM yf WHERE nullif(k::varchar, '') = 'a'	rows 1	yf1
+UPDATE yf SET v = 9 WHERE nullif(k, '') = 'a'	rows 0	yf1
+SELECT * FROM yf WHERE nullif(k, '') IS NULL	rows 1	yfd
+SELECT * FROM yg WHERE coalesce(t, k) = 'a'	rows 1	yg1
+SELECT * FROM yg WHERE coalesce(t, k::text) = 'a'	rows 1	yg1
+SELECT * FROM yg WHERE coalesce(k, t) = 'a'	rows 1	yg1,yg2,ygd
+SELECT * FROM yh WHERE greatest(t, k) = 'a'	rows 1	yh1
+SELECT * FROM yh WHERE greatest(t, k::text) = 'a'	rows 1	yh1
+SELECT * FROM yi WHERE coalesce(k, u) = 'a'	rows 1	yi1,yi2,yid
+SELECT * FROM yi WHERE coalesce(k::text, u) = 'a'	rows 1	yi1
+SELECT * FROM yi WHERE coalesce(k, u::text) = 'a'	rows 1	yi1,yi2,yid
+SELECT * FROM yi WHERE coalesce(k::text, u::text) = 'a'	rows 1	yi1
+SELECT * FROM yj WHERE num_nulls(k, u) = 1	rows 3	yj1,yj2,yjd
+SELECT * FROM yj WHERE num_nulls(k::text, u) = 1	rows 3	yj2
+SELECT * FROM yk WHERE k COLLATE "C" = 'a'	rows 1	yk1,yk2,ykd
+SELECT * FROM yk WHERE k::text COLLATE "C" = 'a'	rows 1	yk1,yk2,ykd
+SELECT * FROM yl WHERE k COLLATE "C" = 'a'	rows 1	yl1
+SELECT * FROM yl WHERE k::text COLLATE "C" = 'a'	rows 1	yl1
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k END) = 'a'	rows 1	ym1
+SELECT * FROM ym WHERE (CASE WHEN v > 0 THEN k::text END) = 'a'	rows 1	ym1
+SELECT * FROM yn WHERE nullif(k, c) = 'a'	rows 1	yn1
+SELECT * FROM yn WHERE nullif(k::text, c) = 'a'	rows 1	yn1
+SELECT * FROM yn WHERE nullif(k::varchar, c) = 'a'	rows 1	yn1,yn2,ynd
+SELECT * FROM yo WHERE k::int = 2	rows 1	yo1,yo2,yod
+SELECT * FROM yo WHERE k::text::int = 2	rows 1	yo2
+SELECT * FROM yp WHERE coalesce(k, 9) = 2	rows 1	yp2
+SELECT * FROM yp WHERE coalesce(k::int, 9) = 2	rows 1	yp2
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY (ARRAY[true])	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ($1) | {t}	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t,f}')	rows 3	za1,za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> ALL ('{t}')	rows 2	za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) = ANY ('{t}')	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, true)	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, false)	rows 3	za1,za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true, true)	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true, NULL)	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) > false	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) >= true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) < true	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) <= false	rows 2	za2,zad
+SELECT * FROM za WHERE false < (a > 1 AND b > 1)	rows 1	za1,zad
+SELECT * FROM za WHERE true > (a > 1 AND b > 1)	rows 2	za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1) > false	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) > $1 | f	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN true AND true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT BETWEEN true AND true	rows 2	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) BETWEEN SYMMETRIC true AND false	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL AND (a > 1 AND b > 1) > false	rows 0	-
+SELECT * FROM za WHERE (a > 1 AND b > 1)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE NOT (a > 1 AND b > 1)	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = true	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = false	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) <> true	rows 2	za1,za2,zad
+SELECT * FROM za WHERE true = (a > 1 AND b > 1)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = $1 | t	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true)	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) NOT IN (true)	rows 2	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS TRUE	rows 1	za1
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT TRUE	rows 4	za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS FALSE	rows 2	za2
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NULL	rows 2	zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT NULL	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS UNKNOWN	rows 2	zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT UNKNOWN	rows 3	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = NULL	rows 0	-
+SELECT * FROM za WHERE (a > 1 AND b > 1) IS NOT DISTINCT FROM true	rows 1	za1,za2,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) IN (true) AND (a > 1 AND b > 1) >= true	rows 1	za1,zad
+SELECT * FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}') OR (a > 1 AND b > 1) IS NULL	rows 3	za1,zad
+DELETE FROM za WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 0	za1
+UPDATE za SET b = b WHERE (a > 1 AND b > 1) > false	rows 0	za1,zad
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY (ARRAY[true])	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ($1) | {t}	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t,f}')	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> ALL ('{t}')	rows 1	zo2
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) = ANY ('{t}')	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, true)	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, false)	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true, true)	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true, NULL)	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > false	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) >= true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) < true	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <= false	rows 1	zo2
+SELECT * FROM zo WHERE false < (a > 1 OR b > 1)	rows 4	zo1
+SELECT * FROM zo WHERE true > (a > 1 OR b > 1)	rows 1	zo2
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1) > false	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) > $1 | f	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN true AND true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT BETWEEN true AND true	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) BETWEEN SYMMETRIC true AND false	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL AND (a > 1 OR b > 1) > false	rows 0	-
+SELECT * FROM zo WHERE (a > 1 OR b > 1)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE NOT (a > 1 OR b > 1)	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = true	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = false	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) <> true	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE true = (a > 1 OR b > 1)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = $1 | t	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true)	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) NOT IN (true)	rows 1	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS TRUE	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT TRUE	rows 2	zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS FALSE	rows 1	zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NULL	rows 1	zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT NULL	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS UNKNOWN	rows 1	zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT UNKNOWN	rows 5	zo1,zo2
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = NULL	rows 0	-
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IS NOT DISTINCT FROM true	rows 4	zo1,zo2,zon
+SELECT * FROM zo WHERE (a > 1 OR b > 1) IN (true) AND (a > 1 OR b > 1) >= true	rows 4	zo1
+SELECT * FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}') OR (a > 1 OR b > 1) IS NULL	rows 5	zo1,zon
+DELETE FROM zo WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 0	zo1
+UPDATE zo SET b = b WHERE (a > 1 OR b > 1) > false	rows 0	zo1
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true, true)	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) > false	rows 1	zr1,zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) < true	rows 2	zr1,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) BETWEEN true AND true	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) = true	rows 1	zr1,zr2,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IN (true)	rows 1	zr1,zr2,zrd
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS TRUE	rows 1	zr2
+SELECT * FROM zr WHERE (a > 1 AND b > 1) IS NULL	rows 2	zrd
+DELETE FROM zr WHERE (a > 1 AND b > 1) = ANY ('{t}')	rows 0	zr2
+UPDATE zr SET b = b WHERE (a > 1 AND b > 1) > false	rows 0	zr1,zr2
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true, true)	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) > false	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) < true	rows 1	zm1,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) BETWEEN true AND true	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) = true	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IN (true)	rows 4	zm1,zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS TRUE	rows 4	zm2,zmd
+SELECT * FROM zm WHERE (a > 1 OR b > 1) IS NULL	rows 0	zmd
+DELETE FROM zm WHERE (a > 1 OR b > 1) = ANY ('{t}')	rows 0	zm2,zmd
+UPDATE zm SET b = b WHERE (a > 1 OR b > 1) > false	rows 0	zm1,zm2,zmd
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = true	rows 4	za1,za2,zad,zo1,zo2,zon
+SELECT * FROM za x JOIN zo y ON (x.a > 1 AND x.b > 1) = (y.a > 1 OR y.b > 1) WHERE (x.a > 1 AND x.b > 1) = ANY ('{t}')	rows 4	za1,zo1,zo2,zon
+SELECT * FROM za x JOIN zo y ON x.a = y.a WHERE (x.a > 1 AND x.b > 1) >= true AND (y.a > 1 OR y.b > 1) IN (true, true)	rows 3	za1,zad,zo1

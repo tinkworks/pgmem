@@ -127,7 +127,7 @@ fn to_json(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
         .iter()
         .map(|(k, v)| (k.clone(), v.clone().map_or(pgmem_types::jsonval::J::Null, pgmem_types::jsonval::J::String)))
         .collect();
-    Ok(Value::Jsonb(pgmem_types::Jsonb::from_value(pgmem_types::jsonval::J::Object(map))))
+    Ok(Value::Jsonb(pgmem_types::Jsonb::from_value(pgmem_types::jsonval::J::Object(map))?))
 }
 
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {

@@ -5,10 +5,13 @@ use super::{QueryResult, Session, SessionEnv, TxStatus};
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::cast::{CoercionContext, cast_context};
 use crate::eval::{EvalCtx, StatementState};
+use crate::explain::{Plan, Show};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
+use pgmem_catalog::ConstraintKind;
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
+use pgmem_storage::locks::RowLockMode;
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -124,7 +127,8 @@ impl Session {
         if !name.is_empty() && self.prepared.contains_key(name) {
             return Err(SqlError::new(code::DUPLICATE_PREPARED_STATEMENT, format!("prepared statement \"{name}\" already exists")));
         }
-        let desc = self.describe(&stmt, declared)?;
+        let (catalog, checked) = self.next_catalog();
+        let desc = self.describe_in(&catalog, &stmt, declared)?;
         let p = Arc::new(PreparedStatement {
             stmt,
             param_types: desc.param_types,
@@ -132,9 +136,49 @@ impl Session {
             text: text.to_owned(),
             from_sql: false,
             prepare_time: self.clock.now_micros(),
+            plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(checked)),
         });
         self.prepared.insert(name.to_owned(), Arc::clone(&p));
         Ok(p)
+    }
+
+    /// The catalog the next statement will read, which another session's DDL may have changed
+    /// since the transaction's last one, and what a statement analyzed with it depends on.
+    pub(super) fn next_catalog(&self) -> (Arc<pgmem_catalog::Catalog>, crate::portal::CheckedAgainst) {
+        let shared = match &self.txn {
+            Some(t) => t.next_shared_catalog(),
+            None => Some(Arc::clone(&self.db.current().catalog)),
+        };
+        let checked = crate::portal::CheckedAgainst {
+            catalog: shared.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            search_path: self.settings.get("search_path").cloned(),
+        };
+        let own = || self.txn.as_ref().map_or_else(|| self.catalog_snapshot(), pgmem_storage::Txn::next_own_catalog);
+        (shared.unwrap_or_else(own), checked)
+    }
+
+    /// `RevalidateCachedQuery` (plancache.c): a prepared query is analyzed again when the
+    /// catalog or the search path is another than before, and fails when its result columns
+    /// are no longer those the client was told.
+    pub fn revalidate(&self, p: &PreparedStatement) -> SqlResult<()> {
+        let query = matches!(
+            p.stmt,
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
+        );
+        let Some(before) = p.columns.as_ref().filter(|_| query && self.status != super::TxStatus::Failed) else { return Ok(()) };
+        let (catalog, now) = self.next_catalog();
+        if p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_same(&now) {
+            return Ok(());
+        }
+        let after = self.describe_lenient(&catalog, &p.stmt, &p.param_types)?.columns.unwrap_or_default();
+        let same = before.len() == after.len()
+            && before.iter().zip(&after).all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty) && a.typmod == b.typmod);
+        if !same {
+            return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "cached plan must not change result type"));
+        }
+        *p.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        Ok(())
     }
 
     /// Protocol `Bind`: a portal over prepared statement text `text`.
@@ -148,6 +192,7 @@ impl Session {
             creation_time: self.clock.now_micros(),
             current: None,
             updatable: false,
+            tables: Vec::new(),
         };
         self.protocol_portals.insert(name.to_owned(), info);
     }
@@ -170,13 +215,13 @@ impl Session {
         if self.prepared.contains_key(&p.name) {
             return Err(SqlError::new(code::DUPLICATE_PREPARED_STATEMENT, format!("prepared statement \"{}\" already exists", p.name)));
         }
-        let catalog = self.catalog_snapshot();
+        let (catalog, checked) = self.next_catalog();
         let declared = {
             let _ctx = pgmem_types::context::enter(self.format_context());
             p.param_types.iter().map(|t| bind::resolve_type_name(&catalog, t).map(|(ty, _)| ty)).collect::<SqlResult<Vec<_>>>()?
         };
         // Parameters whose type the statement leaves open are text, as in Postgres.
-        let desc = self.describe_lenient(&p.statement, &declared)?;
+        let desc = self.describe_lenient(&catalog, &p.statement, &declared)?;
         let param_types = desc.param_types.into_iter().map(|t| if t == Type::Unknown { Type::Text } else { t }).collect();
         let prepared = PreparedStatement {
             stmt: p.statement.clone(),
@@ -185,6 +230,8 @@ impl Session {
             text: p.text.clone(),
             from_sql: true,
             prepare_time: self.clock.now_micros(),
+            plans: std::sync::Arc::default(),
+            checked: Arc::new(std::sync::Mutex::new(checked)),
         };
         self.prepared.insert(p.name.clone(), Arc::new(prepared));
         Ok(tag("PREPARE"))
@@ -203,9 +250,38 @@ impl Session {
         }
     }
 
-    /// SQL `EXECUTE name (args)`: the arguments are coerced to the parameter types by
-    /// assignment rules, then the statement runs with them.
-    pub(super) fn execute_prepared(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<QueryResult> {
+    /// The plan an execution of `p` with `params` gets, as `choose_custom_plan` (plancache.c)
+    /// picks it: with `plan_cache_mode = auto`, custom plans for the first five executions
+    /// with parameters, then on the sixth a generic plan is planned (which opens every
+    /// partition the parameters could reach) and compared by cost. pgmem has no cost model
+    /// and keeps custom plans after that, as PostgreSQL does for tables without statistics
+    /// (a generic plan scans every partition, a custom plan only those it keeps), except for
+    /// a query of one table with `LIMIT` and no `ORDER BY`: the limit makes both plans cost
+    /// about one row's fetch and the custom plan's planning charge (`cached_plan_cost`) makes
+    /// the generic one cheaper, so PostgreSQL keeps it and locks every partition each time.
+    /// The next statement run binds as the chosen plan locks; `force_generic_plan` is handled
+    /// there.
+    pub fn choose_plan(&mut self, p: &PreparedStatement, params: &[Value]) {
+        let auto = self.env().setting("plan_cache_mode").is_none_or(|m| m.eq_ignore_ascii_case("auto"));
+        if params.is_empty()
+            || !auto
+            || !matches!(p.stmt, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))
+        {
+            return;
+        }
+        let mut plans = p.plans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.0 >= 5 && !plans.1 {
+            plans.1 = true;
+            self.generic_plan = true;
+        } else if plans.1 && keeps_generic_plan(&p.stmt) {
+            self.generic_plan = true;
+        }
+        plans.0 = plans.0.saturating_add(1);
+    }
+
+    /// The prepared statement an EXECUTE names and the values of its arguments, with the plan
+    /// chosen for them.
+    fn prepared_with(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<(Arc<PreparedStatement>, Vec<Value>)> {
         let p = self.prepared.get(name).cloned().ok_or_else(|| no_prepared(name))?;
         if args.len() != p.param_types.len() {
             return Err(SqlError::syntax(format!("wrong number of parameters for prepared statement \"{name}\"")).with_detail(format!(
@@ -215,7 +291,18 @@ impl Session {
             )));
         }
         let values = self.eval_args(args, &p.param_types)?;
-        let mut r = self.run_in_txn(&p.stmt, &p.param_types, &values)?;
+        self.revalidate(&p)?;
+        self.choose_plan(&p, &values);
+        Ok((p, values))
+    }
+
+    /// SQL `EXECUTE name (args)`: the arguments are coerced to the parameter types by
+    /// assignment rules, then the statement runs with them.
+    pub(super) fn execute_prepared(&mut self, name: &str, args: &[ir::Expr]) -> SqlResult<QueryResult> {
+        let (p, values) = self.prepared_with(name, args)?;
+        let r = self.run_in_txn(&p.stmt, &p.param_types, &values);
+        self.generic_plan = false;
+        let mut r = r?;
         if let Statement::Query(_) = p.stmt {
             r.tag = format!("SELECT {}", r.rows.len());
         }
@@ -228,7 +315,7 @@ impl Session {
         let txn = self.txn.as_ref().ok_or_else(|| SqlError::internal("no transaction"))?;
         let catalog = Arc::new(txn.catalog().clone());
         let binder = Binder::new(&catalog, &[]);
-        binder.set_rls(crate::rls::RlsUser::from_env(&env));
+        binder.set_rls(crate::rls::RlsUser::from_env(&catalog, &env));
         let top = Level::new(Scope::default());
         let ctx = Ctx::new(&top).with_clause(crate::bind::Clause::ExecuteParam);
         let ectx = EvalCtx::new(txn, &[], &env, &state);
@@ -281,12 +368,13 @@ impl Session {
             creation_time: self.clock.now_micros(),
             current: None,
             updatable: deferred || !row_ids.is_empty(),
+            tables: self.scanned_tables(&d.query),
         };
         let mut cursor = Cursor::new(info, r.columns, r.rows, self.setting_marks.len()).with_row_ids(row_ids);
         if deferred {
             // The query reads the snapshot DECLARE took, as in Postgres.
             let txn = self.txn.as_mut().ok_or_else(|| SqlError::internal("no transaction"))?;
-            cursor = cursor.deferred(d.query.clone(), txn.snapshot());
+            cursor = cursor.deferred(d.query.clone(), txn.snapshot()?);
         }
         self.cursors.insert(d.name.clone(), cursor);
         Ok(tag("DECLARE CURSOR"))
@@ -361,6 +449,19 @@ impl Session {
         let r = self.run_in_txn(&Statement::Query(Box::new(q.clone())), &[], &[]);
         leave(self);
         Ok((r?, Vec::new()))
+    }
+
+    /// The table a single-table SELECT names and, unless ONLY, its partitions and children.
+    fn scanned_tables(&self, q: &ir::Query) -> Vec<u32> {
+        let ir::SetExpr::Select(s) = &q.body else { return Vec::new() };
+        let [ir::TableRef::Table { name, only, .. }] = s.from.as_slice() else { return Vec::new() };
+        let Some(catalog) = self.txn.as_ref().map(pgmem_storage::Txn::catalog) else { return Vec::new() };
+        let Ok(Some(pgmem_catalog::Relation::Table(t))) = catalog.find_relation(name) else { return Vec::new() };
+        let mut out = vec![t.oid];
+        if !only {
+            out.extend(catalog.partition_descendants(t.oid).iter().chain(&catalog.inherit_descendants(t.oid)).map(|c| c.oid));
+        }
+        out
     }
 
     /// The columns a FETCH from `name` returns (Describe).
@@ -540,6 +641,7 @@ impl Session {
     }
 
     /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.
+    /// The caller has set how long all of them together may wait ([`Txn::set_wait_limits`]).
     fn check_constraints(&self, txn: &mut Txn, checks: Vec<(pgmem_catalog::Oid, String)>) -> SqlResult<()> {
         if checks.is_empty() {
             return Ok(());
@@ -561,6 +663,8 @@ impl Session {
         if entered {
             txn.leave_snapshot();
         }
+        // A check may have started over: a later cancel request is not for it.
+        txn.end_restartable();
         result
     }
 
@@ -574,21 +678,25 @@ impl Session {
         for (oid, name) in checks {
             let catalog = txn.catalog().clone();
             let Some(def) = catalog.table_by_oid(oid).cloned() else { continue };
-            if def.constraints.iter().any(|c| c.name == name) {
-                // A unique violation reads as an insertion's, not as index creation's.
-                crate::ddl::validate_constraint(txn, &def, &name, &catalog, env, state).map_err(|e| {
-                    if e.code == code::UNIQUE_VIOLATION && e.message.starts_with("could not create unique index") {
-                        let detail = e.detail().map(|d| d.replace(" is duplicated.", " already exists."));
-                        let e = SqlError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{name}\""));
-                        crate::dml::with_detail(e, detail)
-                    } else if e.code == code::EXCLUSION_VIOLATION && e.message.starts_with("could not create exclusion constraint") {
-                        let detail = e.detail().unwrap_or_default().replace(" conflicts with key", " conflicts with existing key");
-                        SqlError::new(code::EXCLUSION_VIOLATION, format!("conflicting key value violates exclusion constraint \"{name}\""))
-                            .with_detail(detail)
-                    } else {
-                        e
-                    }
-                })?;
+            let Some(con) = def.constraints.iter().find(|c| c.name == name) else { continue };
+            if !matches!(con.kind, ConstraintKind::ForeignKey { .. }) {
+                let rules = Binder::new(&catalog, &[]).bind_row_rules(&def)?;
+                crate::dml::check_deferred(&rules, &name, &EvalCtx::new(txn, &[], env, state))?;
+                continue;
+            }
+            // The rows this transaction wrote lock their parents, waiting for a transaction
+            // that deletes one.
+            let mut rows: Vec<_> = txn.inserted(oid).into_iter().map(|(_, r)| r).collect();
+            rows.iter_mut().for_each(|r| crate::dml::pad(r, &def));
+            let ck = crate::dml::Checks { env, state };
+            crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
+            // Rows whose parent this transaction deleted: another one may be deleting them.
+            let mut met = std::collections::HashSet::new();
+            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con)? {
+                if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
+                    return Err(violation);
+                }
+                txn.start_over()?;
             }
         }
         Ok(())
@@ -623,6 +731,9 @@ impl Session {
                         return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{}\" is not deferrable", c.name)));
                     }
                     chosen.push((table, c.oid, c.name.clone()));
+                    // A partition's foreign key, maybe of another name, follows its parent's.
+                    let copies = crate::partition_fk::copies(&catalog, table, c.oid);
+                    chosen.extend(copies.into_iter().map(|(t, c)| (t.oid, c.oid, c.name)));
                 }
             }
             for (_, oid, _) in &chosen {
@@ -652,6 +763,7 @@ impl Session {
                 due
             };
             if let Some(mut txn) = self.txn.take() {
+                txn.set_wait_limits(self.wait_limits());
                 let result = self.check_constraints(&mut txn, due);
                 self.txn = Some(txn);
                 result?;
@@ -690,7 +802,7 @@ impl Session {
                 self.prepared.clear();
                 self.pending_listen.push(None);
                 self.apply_listens();
-                self.settings.insert("session_authorization".into(), self.user.clone());
+                self.reset(Some("session_authorization"))?;
                 self.reset(None)?;
                 self.currval.clear();
                 self.lastval = None;
@@ -711,31 +823,65 @@ impl Session {
         txn.catalog_mut().drop_schema(&temp);
     }
 
-    /// EXPLAIN: the statement is analyzed (and run, with ANALYZE); pgmem has no planner, so
-    /// the plan is a single node.
+    /// EXPLAIN: the statement is analyzed (and run, with ANALYZE) and its plan shown, where
+    /// it is known (`explain`).
     pub(super) fn explain(&mut self, e: &ir::Explain, param_types: &[Type], params: &[Value]) -> SqlResult<QueryResult> {
+        let mut plan = None;
         let rows = if e.analyze {
             let r = self.run_in_txn(&e.statement, param_types, params)?;
             Some(r.rows.len())
         } else {
             // Even without ANALYZE, EXPLAIN starts an executor and takes the first snapshot.
             if let Some(txn) = self.txn.as_mut() {
-                txn.begin_statement();
+                txn.begin_statement()?;
             }
-            match &e.statement {
-                Statement::Execute { name, .. } => {
-                    self.prepared.get(name).ok_or_else(|| no_prepared(name))?;
+            plan = match &e.statement {
+                Statement::Execute { name, args } => {
+                    let (p, values) = self.prepared_with(name, args)?;
+                    // Only the plan is made: what runs next is not a generic plan because of it.
+                    self.generic_plan = false;
+                    self.plan_of(&p.stmt, &p.param_types, &values, true)?
                 }
-                other => {
-                    self.describe_lenient(other, param_types)?;
+                stmt => {
+                    let types = self.describe_lenient(&self.next_catalog().0, stmt, param_types)?.param_types;
+                    self.plan_of(stmt, &types, params, false)?
                 }
-            }
+            };
             None
         };
-        Ok(explain_result(e.format, rows))
+        let plan = plan.filter(|_| !e.verbose).unwrap_or_else(Plan::unknown);
+        let ty = if e.format == ir::ExplainFormat::Json { Type::Json } else { Type::Text };
+        let value = |s: String| if ty == Type::Json { Value::Json(s) } else { Value::Text(s) };
+        let lines = plan.render(e.format, Show { costs: e.costs, rows });
+        Ok(QueryResult {
+            columns: vec![OutCol::new("QUERY PLAN", ty.clone())],
+            returns_rows: true,
+            tag: "EXPLAIN".into(),
+            rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
+            ..Default::default()
+        })
     }
 
-    /// VACUUM / ANALYZE / CLUSTER / REINDEX: checked, otherwise no effect.
+    /// The plan of a statement run with `values`; `prepared`: it may be a generic plan.
+    fn plan_of(&self, stmt: &Statement, types: &[Type], values: &[Value], prepared: bool) -> SqlResult<Option<Plan>> {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        let env = self.env();
+        let is = |setting: &str, value: &str| env.setting(setting).is_some_and(|v| v.eq_ignore_ascii_case(value));
+        let cx = crate::explain::Context {
+            types,
+            values,
+            generic: prepared && is("plan_cache_mode", "force_generic_plan"),
+            pruning: !is("enable_partition_pruning", "off"),
+        };
+        crate::deparse::guarded(|| Plan::of(&self.next_catalog().0, stmt, &cx))
+    }
+
+    pub(super) fn cluster_refused_in_block(&self, table: &ir::ObjectName, index: Option<&str>) -> bool {
+        let _ctx = pgmem_types::context::enter(self.format_context());
+        crate::cluster::refused_in_block(&self.catalog_snapshot(), table, index)
+    }
+
+    /// VACUUM / ANALYZE / database-wide CLUSTER: checked, otherwise no effect.
     pub(super) fn maintenance(&mut self, tag_name: &str, tables: &[ir::ObjectName], in_block_ok: bool) -> SqlResult<QueryResult> {
         if !in_block_ok && self.in_block() {
             return Err(SqlError::new(code::ACTIVE_SQL_TRANSACTION, format!("{tag_name} cannot run inside a transaction block")));
@@ -803,44 +949,23 @@ impl Session {
     }
 }
 
-/// The single-node plan EXPLAIN reports, in the requested format.
-fn explain_result(format: ir::ExplainFormat, analyzed_rows: Option<usize>) -> QueryResult {
-    use ir::ExplainFormat as F;
-    let actual = analyzed_rows.map(|n| n.to_string());
-    let (ty, lines): (Type, Vec<String>) = match format {
-        F::Text => {
-            let mut lines = vec![match &actual {
-                Some(n) => format!("Result  (cost=0.00..0.01 rows=1 width=0) (actual time=0.000..0.000 rows={n} loops=1)"),
-                None => "Result  (cost=0.00..0.01 rows=1 width=0)".to_owned(),
-            }];
-            if actual.is_some() {
-                lines.push("Planning Time: 0.000 ms".to_owned());
-                lines.push("Execution Time: 0.000 ms".to_owned());
-            }
-            (Type::Text, lines)
-        }
-        F::Json => {
-            let extra = actual.as_ref().map_or_else(String::new, |n| format!(",\n      \"Actual Rows\": {n},\n      \"Actual Loops\": 1"));
-            let plan = format!(
-                "[\n  {{\n    \"Plan\": {{\n      \"Node Type\": \"Result\",\n      \"Startup Cost\": 0.00,\n      \"Total Cost\": 0.01,\n      \"Plan Rows\": 1,\n      \"Plan Width\": 0{extra}\n    }}\n  }}\n]"
-            );
-            (Type::Json, vec![plan])
-        }
-        F::Yaml => {
-            let extra = actual.as_ref().map_or_else(String::new, |n| format!("\n    Actual Rows: {n}\n    Actual Loops: 1"));
-            (Type::Text, vec![format!("- Plan: \n    Node Type: \"Result\"\n    Startup Cost: 0.00\n    Total Cost: 0.01\n    Plan Rows: 1\n    Plan Width: 0{extra}")])
-        }
-        F::Xml => (Type::Text, vec!["<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n    <Plan>\n      <Node-Type>Result</Node-Type>\n    </Plan>\n  </Query>\n</explain>".to_owned()]),
-    };
-    let value = |s: String| if ty == Type::Json { Value::Json(s) } else { Value::Text(s) };
-    QueryResult {
-        columns: vec![OutCol::new("QUERY PLAN", ty.clone())],
-        returns_rows: true,
-        tag: "EXPLAIN".into(),
-        rows: lines.into_iter().map(|l| vec![value(l)]).collect(),
-        ..Default::default()
-    }
-}
-
 /// The channel set type the session keeps.
 pub(super) type Channels = BTreeSet<String>;
+
+/// A query PostgreSQL keeps the generic plan of from the sixth execution on, when its tables
+/// have no statistics: one table (no join), `LIMIT`, no `ORDER BY`, no set operation.
+fn keeps_generic_plan(stmt: &Statement) -> bool {
+    let Statement::Query(q) = stmt else { return false };
+    let ir::SetExpr::Select(s) = &q.body else { return false };
+    q.limit.is_some() && q.order_by.is_empty() && s.from.len() == 1 && matches!(s.from[0], ir::TableRef::Table { .. })
+}
+
+/// Whether a client is told the same type for both: every anonymous record is `record`.
+fn same_type(a: &Type, b: &Type) -> bool {
+    let record = |t: &Type| match t {
+        Type::Record => true,
+        Type::Composite(oid) => pgmem_types::usertype::is_blessed(*oid),
+        _ => false,
+    };
+    a == b || record(a) && record(b)
+}

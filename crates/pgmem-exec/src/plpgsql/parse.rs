@@ -1,6 +1,7 @@
 //! PL/pgSQL source → statement tree (`pl_gram.y`). SQL pieces (expressions, queries,
 //! statements) stay text: they are substituted and parsed by the SQL parser when they run.
 
+use pgmem_parse::token_sql;
 use pgmem_types::{SqlError, SqlResult};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
@@ -152,7 +153,7 @@ impl P {
                 Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)) => pending.push(' '),
                 Token::Whitespace(w) => pending.push_str(&w.to_string()),
                 _ => {
-                    texts.push(format!("{pending}{t}"));
+                    texts.push(format!("{pending}{}", token_sql(&t)));
                     pending.clear();
                     toks.push(t);
                 }

@@ -1,0 +1,113 @@
+# reg* values and constants are OIDs (#282): stored values and view constants print the name the
+# object has when read, comparisons are oid's, function calls are qualified by visibility.
+
+statement ok
+CREATE SCHEMA app
+
+statement ok
+CREATE TABLE app.t (id int)
+
+statement ok
+CREATE TABLE t (id int)
+
+statement ok
+CREATE FUNCTION app.f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'select $1'
+
+statement ok
+CREATE TABLE s (r regclass, rs regclass[], p regprocedure, CONSTRAINT s_r CHECK (r <> 'pg_class'::regclass))
+
+statement ok
+INSERT INTO s VALUES ('app.t', '{app.t,t}', 'app.f(int)')
+
+statement ok
+CREATE VIEW v AS SELECT 'app.t'::regclass AS a, app.f(1) AS b, r = 't'::regclass AS c FROM s
+
+query
+SELECT * FROM s
+----
+r:regclass | rs:_regclass | p:regprocedure
+app.t | {app.t,t} | app.f(integer)
+
+query
+SELECT * FROM v
+----
+a:regclass | b:int4 | c:bool
+app.t | 1 | f
+
+query
+SELECT pg_get_viewdef('v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT 'app.t'::regclass AS a,\n    app.f(1) AS b,\n    ((r)::oid = ('t'::regclass)::oid) AS c\n   FROM s;
+
+query
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 's_r'
+----
+pg_get_constraintdef:text
+CHECK (((r)::oid <> ('pg_class'::regclass)::oid))
+
+statement ok
+SET search_path = app, public
+
+query
+SELECT *, r::text, to_json(rs) FROM s
+----
+r:regclass | rs:_regclass | p:regprocedure | r:text | to_json:json
+t | {t,public.t} | f(integer) | t | ["t","public.t"]
+
+query
+SELECT pg_get_viewdef('v'::regclass)
+----
+pg_get_viewdef:text
+ SELECT 't'::regclass AS a,\n    f(1) AS b,\n    ((r)::oid = ('public.t'::regclass)::oid) AS c\n   FROM s;
+
+statement ok
+ALTER TABLE app.t RENAME TO t2
+
+query
+SELECT r, a, c FROM s, v
+----
+r:regclass | a:regclass | c:bool
+t2 | t2 | f
+
+statement error 2BP01 cannot drop table t2 because other objects depend on it
+DROP TABLE t2
+
+statement error 22P02 invalid input syntax for type oid: "t2"
+SELECT * FROM s WHERE r = 't2'
+
+query
+SELECT count(*), max(r) = 't2'::regclass FROM s WHERE r IN ('t2', 'public.t')
+----
+count:int8 | ?column?:bool
+1 | t
+
+query
+SELECT '=(int4,int4)'::regoperator, '||/'::regoper, '"C"'::regcollation, 'english'::regconfig, 'simple'::regdictionary, 96::regoper
+----
+regoperator:regoperator | regoper:regoper | regcollation:regcollation | regconfig:regconfig | regdictionary:regdictionary | regoper:regoper
+=(integer,integer) | ||/ | "C" | english | simple | pg_catalog.=
+
+query
+SELECT to_regoper('='), to_regoperator('+(int4,int4)'), to_regcollation('nope')
+----
+to_regoper:regoper | to_regoperator:regoperator | to_regcollation:regcollation
+NULL | +(integer,integer) | NULL
+
+statement error 42725 more than one operator named =
+SELECT '='::regoper
+
+statement error 42883 operator does not exist: =(int4,point)
+SELECT '=(int4,point)'::regoperator
+
+statement error 42704 collation "nope" for encoding "UTF8" does not exist
+SELECT 'nope'::regcollation
+
+statement error 42704 text search configuration "nope" does not exist
+SELECT 'nope'::regconfig
+
+statement error 42704 text search dictionary "nope" does not exist
+SELECT 'nope'::regdictionary
+
+statement error 42846 cannot cast type regclass to regtype
+SELECT 't2'::regclass::regtype

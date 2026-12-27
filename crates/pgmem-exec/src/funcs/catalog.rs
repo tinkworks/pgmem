@@ -33,25 +33,29 @@ pub fn format_type(type_oid: u32, typmod: i32, catalog: &pgmem_catalog::Catalog)
         Type::Array(e) => ((**e).clone(), "[]"),
         other => (other.clone(), ""),
     };
-    let base = if typmod < 0 {
-        elem.name()
-    } else {
-        match elem {
-            Type::Varchar => format!("character varying({})", typmod - 4),
-            Type::Bpchar => format!("character({})", typmod - 4),
-            Type::Numeric => {
-                let (p, s) = crate::cast::numeric_typmod_parts(typmod);
-                format!("numeric({p},{s})")
-            }
-            Type::Timestamp => format!("timestamp({typmod}) without time zone"),
-            Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
-            Type::Time => format!("time({typmod}) without time zone"),
-            Type::TimeTz => format!("time({typmod}) with time zone"),
-            Type::Interval => format!("interval({typmod})"),
-            other => other.name(),
+    Some(format!("{}{array}", with_typmod(&elem, typmod)))
+}
+
+/// The name of a type that is not an array, with its modifier (none when negative).
+pub(crate) fn with_typmod(ty: &Type, typmod: i32) -> String {
+    if typmod < 0 {
+        return ty.name();
+    }
+    match ty {
+        Type::Varchar => format!("character varying({})", typmod - 4),
+        Type::Bpchar => format!("character({})", typmod - 4),
+        Type::Numeric => {
+            let (p, s) = crate::cast::numeric_typmod_parts(typmod);
+            format!("numeric({p},{s})")
         }
-    };
-    Some(format!("{base}{array}"))
+        Type::Timestamp => format!("timestamp({typmod}) without time zone"),
+        Type::Timestamptz => format!("timestamp({typmod}) with time zone"),
+        Type::Time => format!("time({typmod}) without time zone"),
+        Type::TimeTz => format!("time({typmod}) with time zone"),
+        Type::Interval => format!("interval({typmod})"),
+        Type::Bit | Type::VarBit => format!("{}({typmod})", ty.name()),
+        other => other.name(),
+    }
 }
 
 fn format_type_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -64,6 +68,42 @@ fn model<'a>(ctx: &'a EvalCtx) -> Model<'a> {
     Model::new(ctx.txn.catalog(), ctx.env)
 }
 
+/// The OUT parameters of a builtin that returns one record. The binder gives its calls a record
+/// type with these fields, whose OID the implementation gets after the declared arguments.
+pub fn record_fields(name: &str) -> Option<Vec<(&'static str, Type)>> {
+    let names = || Type::array_of(Type::Text);
+    match name {
+        "pg_identify_object" => Some(["type", "schema", "name", "identity"].map(|n| (n, Type::Text)).to_vec()),
+        "pg_identify_object_as_address" => Some(vec![("type", Type::Text), ("object_names", names()), ("object_args", names())]),
+        _ => None,
+    }
+}
+
+/// The functions of an object address (classid, objid, objsubid): `pg_describe_object`, and
+/// `pg_identify_object` / `pg_identify_object_as_address`, which return [`record_fields`].
+fn address_function(name: &str) -> SqlResult<Option<Resolved>> {
+    let (f, ret) = match name {
+        "pg_describe_object" => (strict("pg_describe_object", crate::catalog_views::describe_object_fn), Type::Text),
+        "pg_identify_object" => (strict("pg_identify_object", crate::catalog_views::identify_object_fn), Type::Record),
+        _ => (strict("pg_identify_object_as_address", crate::catalog_views::identify_object_as_address_fn), Type::Record),
+    };
+    resolved(f, vec![Type::Oid, Type::Oid, Type::Int4], ret)
+}
+
+/// `pg_get_ruledef` / `pg_get_viewdef`.
+fn query_text_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
+    let n = args.len();
+    if !matches!(n, 1 | 2) {
+        return Ok(None);
+    }
+    let by_name = args[0] == Type::Unknown || args[0].is_string();
+    let (f, first) = match name {
+        "pg_get_ruledef" => (strict("pg_get_ruledef", ruledef_fn), Type::Oid),
+        _ => (strict("pg_get_viewdef", viewdef_fn), if by_name { Type::Text } else { Type::Oid }),
+    };
+    resolved(f, [first, Type::Bool][..n].to_vec(), Type::Text)
+}
+
 /// `pg_get_function_*` / `pg_get_functiondef` / `pg_get_triggerdef`.
 fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
     use Type::{Bool, Oid, Text};
@@ -72,10 +112,12 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             strict("pg_get_triggerdef", |a, c| {
                 let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
                 let cat = c.txn.catalog();
-                Ok(cat.triggers().find(|t| t.oid == o).map_or(Value::Null, |t| {
-                    let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
-                    Value::Text(crate::catalog_views::routines::trigger_def(cat, t, pretty))
-                }))
+                crate::deparse::checked(|| {
+                    cat.triggers().find(|t| t.oid == o).map_or(Value::Null, |t| {
+                        let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+                        Value::Text(crate::catalog_views::routines::trigger_def(cat, t, pretty))
+                    })
+                })
             }),
             [Oid, Bool][..n].to_vec(),
             Text,
@@ -89,6 +131,7 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
                     strict("pg_get_function_identity_arguments", |a, c| function_text(a, c, FnText::Identity))
                 }
                 "pg_get_function_result" => strict("pg_get_function_result", |a, c| function_text(a, c, FnText::Result)),
+                "pg_get_function_sqlbody" => strict("pg_get_function_sqlbody", |a, c| function_text(a, c, FnText::SqlBody)),
                 _ => strict("pg_get_functiondef", |a, c| function_text(a, c, FnText::Definition)),
             };
             resolved(f, vec![Oid], Text)
@@ -100,9 +143,13 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
 /// argument count (otherwise it falls through to the generic always-true arm).
 fn privilege_arity(name: &str, n: usize) -> bool {
     match name {
-        "has_table_privilege" | "has_schema_privilege" | "has_sequence_privilege" | "has_function_privilege" | "pg_has_role" => {
-            n == 2 || n == 3
-        }
+        "has_table_privilege"
+        | "has_schema_privilege"
+        | "has_sequence_privilege"
+        | "has_function_privilege"
+        | "has_type_privilege"
+        | "has_parameter_privilege"
+        | "pg_has_role" => n == 2 || n == 3,
         "has_column_privilege" => n == 3 || n == 4,
         "has_any_column_privilege" => n == 2 || n == 3,
         _ => false,
@@ -116,6 +163,8 @@ fn privilege_function(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> 
         "has_sequence_privilege" => strict("has_sequence_privilege", |a, c| privilege_check(a, c, PrivKind::Sequence)),
         "has_schema_privilege" => strict("has_schema_privilege", |a, c| privilege_check(a, c, PrivKind::Schema)),
         "has_function_privilege" => strict("has_function_privilege", |a, c| privilege_check(a, c, PrivKind::Function)),
+        "has_type_privilege" => strict("has_type_privilege", |a, c| privilege_check(a, c, PrivKind::Type)),
+        "has_parameter_privilege" => strict("has_parameter_privilege", |a, c| privilege_check(a, c, PrivKind::Parameter)),
         "has_column_privilege" => strict("has_column_privilege", |a, c| column_privilege_check(a, c, false)),
         "has_any_column_privilege" => strict("has_any_column_privilege", |a, c| column_privilege_check(a, c, true)),
         _ => strict("pg_has_role", |a, c| privilege_check(a, c, PrivKind::Role)),
@@ -206,6 +255,8 @@ enum PrivKind {
     Schema,
     Role,
     Function,
+    Type,
+    Parameter,
 }
 
 /// A role argument: a name, or an OID of the session user / a created role.
@@ -274,13 +325,30 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
                 },
                 other => {
                     let o = oid_arg(other).unwrap_or(0);
-                    if cat.function_by_oid(o).is_none() && !crate::catalog_views::builtin_procs().iter().any(|p| p.oid == o) {
+                    if cat.function_by_oid(o).is_none() && crate::catalog_views::builtin_proc(o).is_none() {
                         return Ok(Value::Null);
                     }
                     o
                 }
             };
             (pgmem_catalog::GrantObject::Function(oid), "execute")
+        }
+        PrivKind::Parameter => (pgmem_catalog::GrantObject::Parameter(text_arg(object).to_lowercase()), "set,alter system"),
+        PrivKind::Type => {
+            // A type by name (42704 when there is none) or OID (NULL when unknown); an array
+            // type has its element type's privileges.
+            let oid = match object {
+                Value::Text(t) => oid_arg(&crate::reg::to_reg(Value::Text(t.clone()), RegKind::Type, cat, &ctx.env.user)?).unwrap_or(0),
+                other => oid_arg(other).unwrap_or(0),
+            };
+            match Type::from_oid(oid) {
+                Some(Type::Array(e)) => (pgmem_catalog::GrantObject::Type(e.oid()), "usage"),
+                Some(_) => (pgmem_catalog::GrantObject::Type(oid), "usage"),
+                None if crate::catalog_views::builtin_type_name(|o, _| o == oid).is_some() => {
+                    (pgmem_catalog::GrantObject::Type(oid), "usage")
+                }
+                None => return Ok(Value::Null),
+            }
         }
         _ => {
             let rel = match object {
@@ -313,7 +381,7 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
     };
     let mut held = false;
     for (i, w) in words.iter().enumerate() {
-        if !valid.split(' ').any(|v| v == w) {
+        if !valid.split(if kind == PrivKind::Parameter { ',' } else { ' ' }).any(|v| v == w) {
             return Err(unrecognized(i));
         }
         let letter = match w.as_str() {
@@ -327,6 +395,8 @@ fn privilege_check(a: &[Value], ctx: &EvalCtx, kind: PrivKind) -> SqlResult<Valu
             "maintain" => 'm',
             "usage" => 'U',
             "execute" => 'X',
+            "set" => 's',
+            "alter system" => 'A',
             _ => 'C',
         };
         held |= crate::roles::has_privilege(cat, ctx.env, &user, &object, letter);
@@ -340,18 +410,35 @@ enum FnText {
     Identity,
     Result,
     Definition,
+    SqlBody,
 }
 
-/// `pg_get_function_arguments` and friends for a user function (NULL for unknown OIDs).
+/// `pg_get_function_arguments` and friends (NULL for unknown OIDs, and for the definition of a
+/// builtin function).
 fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
-    use crate::catalog_views::routines::{function_arguments, function_result};
+    use crate::catalog_views::routines::{builtin_arguments, builtin_result, function_arguments, function_result};
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let cat = ctx.txn.catalog();
+    if let Some(p) = crate::catalog_views::builtin_proc(o) {
+        return Ok(match what {
+            FnText::Arguments => Value::Text(builtin_arguments(cat, p, true)),
+            FnText::Identity => Value::Text(builtin_arguments(cat, p, false)),
+            FnText::Result => Value::Text(builtin_result(cat, p)),
+            FnText::Definition if p.is_aggregate() => {
+                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
+            }
+            FnText::Definition => Value::Null,
+            FnText::SqlBody => p.sql_body().map_or(Value::Null, Value::Text),
+        });
+    }
     let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
     Ok(match what {
         FnText::Arguments => Value::Text(function_arguments(cat, f, true)),
         FnText::Identity => Value::Text(function_arguments(cat, f, false)),
         FnText::Result => function_result(f).map_or(Value::Null, Value::Text),
+        FnText::Definition if f.aggregate.is_some() => {
+            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
+        }
         FnText::Definition => {
             let kind = if f.procedure { "PROCEDURE" } else { "FUNCTION" };
             let mut s = format!(
@@ -384,7 +471,8 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
             if f.leakproof {
                 attrs.push_str(" LEAKPROOF");
             }
-            if f.cost != 100.0 {
+            let default_cost = if f.language == pgmem_catalog::INTERNAL_LANGUAGE { 1.0 } else { 100.0 };
+            if f.cost != default_cost {
                 attrs.push_str(&format!(" COST {}", format_g(f.cost)));
             }
             if f.rows > 0.0 && f.rows != 1000.0 {
@@ -410,10 +498,18 @@ fn function_text(a: &[Value], ctx: &EvalCtx, what: FnText) -> SqlResult<Value> {
                 };
                 s.push_str(&format!(" SET {} TO {shown}\n", quote_ident(name)));
             }
-            let dq = if f.procedure { "$procedure$" } else { "$function$" };
-            s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            if let Some(body) = &f.sql_body {
+                s.push_str(&format!("{}\n", crate::deparse::deparse_sql_body(cat, f, body)?));
+            } else {
+                let dq = if f.procedure { "$procedure$" } else { "$function$" };
+                s.push_str(&format!("AS {dq}{}{dq}\n", f.body));
+            }
             Value::Text(s)
         }
+        FnText::SqlBody => match &f.sql_body {
+            Some(body) => Value::Text(crate::deparse::deparse_sql_body(cat, f, body)?),
+            None => Value::Null,
+        },
     })
 }
 
@@ -432,6 +528,10 @@ fn format_g(v: f64) -> String {
 }
 
 fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    crate::deparse::guarded(|| constraintdef(a, ctx))
+}
+
+fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let m = model(ctx);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
@@ -456,7 +556,52 @@ fn constraintdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(def.map_or(Value::Null, Value::Text))
 }
 
+/// `pg_get_expr`: pgmem stores the deparsed expression as the node tree, so printing it is the
+/// identity except in pretty mode. `pg_attrdef.adbin` also has the number of its column, and
+/// `pg_proc.proargdefaults` the OID of its function.
+fn get_expr_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    if let Value::Text(tree) = &a[0]
+        && let Some((attnum, text)) = crate::deparse::parse_column_expr_tree(tree)
+    {
+        if a.get(2).and_then(Value::as_bool) == Some(true) {
+            let m = model(ctx);
+            if let Some(t) = oid_arg(&a[1]).and_then(|o| m.catalog.table_by_oid(o))
+                && let Some(pretty) = crate::deparse::pretty_column_expr(m.catalog, t, attnum)?
+            {
+                return Ok(Value::Text(pretty));
+            }
+        }
+        return Ok(Value::Text(text.to_owned()));
+    }
+    if let Value::Text(tree) = &a[0]
+        && let Some((function, text)) = crate::deparse::parse_argument_defaults_tree(tree)
+    {
+        let catalog = ctx.txn.catalog();
+        if a.get(2).and_then(Value::as_bool) == Some(true)
+            && let Some(f) = catalog.function_by_oid(function)
+            && let Some(pretty) = crate::deparse::with_pretty(true, || crate::deparse::deparse_argument_defaults(catalog, f))?
+        {
+            return Ok(Value::Text(pretty));
+        }
+        return Ok(Value::Text(text.to_owned()));
+    }
+    if let (Value::Text(text), Some(true)) = (&a[0], a.get(2).and_then(Value::as_bool)) {
+        let m = model(ctx);
+        if let Some(t) = oid_arg(&a[1]).and_then(|o| m.catalog.table_by_oid(o))
+            && let Some(pretty) = crate::deparse::pretty_expr(m.catalog, t, text)?
+        {
+            return Ok(Value::Text(pretty));
+        }
+    }
+    Ok(a[0].clone())
+}
+
+/// `pg_get_indexdef`: 54001 when a key expression is too deep to deparse.
 fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    crate::deparse::guarded(|| indexdef(a, ctx))
+}
+
+fn indexdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let m = model(ctx);
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
     let Some((t, idx)) = m.indexes().into_iter().find(|(_, i)| i.oid == o) else { return Ok(Value::Null) };
@@ -480,23 +625,20 @@ fn indexdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     Ok(Value::Text(if pretty { pretty_def().unwrap_or(def) } else { def }))
 }
 
-/// A view or materialized view as its defining query, for `pg_get_viewdef`; other relations
-/// have no definition.
-fn view_of_relation(rel: &pgmem_catalog::Relation) -> Option<pgmem_catalog::ViewDef> {
+/// A view's or materialized view's definition, for `pg_get_viewdef`; other relations have none.
+/// The query is borrowed, not cloned: cloning a deep query recurses as deeply as it nests.
+fn view_definition(catalog: &pgmem_catalog::Catalog, rel: &pgmem_catalog::Relation) -> Option<SqlResult<String>> {
     match rel {
-        pgmem_catalog::Relation::View(v) => Some((**v).clone()),
-        pgmem_catalog::Relation::Table(t) => t.matview.as_ref().map(|mv| pgmem_catalog::ViewDef {
-            oid: t.oid,
-            schema: t.schema.clone(),
-            name: t.name.clone(),
-            columns: t.live_columns().map(|(_, c)| c.name.clone()).collect(),
-            query: mv.query.clone(),
-            search_path: mv.search_path.clone(),
-            check_option: false,
-            reloptions: t.reloptions.clone(),
-        }),
+        pgmem_catalog::Relation::View(v) => Some(crate::deparse::deparse_view(catalog, v)),
+        pgmem_catalog::Relation::Table(t) => crate::deparse::deparse_matview(catalog, t),
         _ => None,
     }
+}
+
+fn ruledef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
+    let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::catalog_views::ruledef(ctx.txn.catalog(), o, pretty)?.map_or(Value::Null, Value::Text))
 }
 
 fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
@@ -504,7 +646,7 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let pretty = a.get(1).and_then(Value::as_bool) == Some(true);
     let view = match &a[0] {
         Value::Text(s) => match crate::reg::relation_from_text(s, catalog)? {
-            Some(rel) => view_of_relation(&rel),
+            Some(rel) => crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel)),
             None => {
                 let (schema, name) = s.rsplit_once('.').map_or((None, s.as_str()), |(sc, n)| (Some(sc), n));
                 if let Some(d) = crate::catalog_views::system_relation(schema, name) {
@@ -517,13 +659,11 @@ fn viewdef_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
             Some(o) if crate::catalog_views::system_relation_by_oid(o).is_some() => {
                 return Ok(crate::catalog_views::system_viewdef(o, pretty).map_or(Value::Null, Value::Text));
             }
-            Some(o) => catalog.relation_by_oid(o).as_ref().and_then(view_of_relation),
+            Some(o) => catalog.relation_by_oid(o).and_then(|rel| crate::deparse::with_pretty(pretty, || view_definition(catalog, &rel))),
             None => None,
         },
     };
-    Ok(view.map_or(Value::Null, |v| {
-        Value::Text(crate::deparse::with_pretty(pretty, || crate::deparse::deparse_view(catalog, &v)).unwrap_or_default())
-    }))
+    view.map_or(Ok(Value::Null), |text| text.map(Value::Text))
 }
 
 /// `pg_get_serial_sequence('table', 'column')`: the sequence a serial or identity column
@@ -570,35 +710,22 @@ fn col_description_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
 
 fn userbyid_fn(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
-    let name = match o {
-        10 => ctx.env.user.clone(),
-        6171 => "pg_database_owner".to_owned(),
-        _ => format!("unknown (OID={o})"),
-    };
+    let bootstrap = (o == 10).then(|| ctx.env.user.clone());
+    let name = crate::acl::role_by_oid(ctx, o).or(bootstrap).unwrap_or_else(|| format!("unknown (OID={o})"));
     Ok(Value::Text(name))
 }
 
 fn to_reg_fn(kind: RegKind) -> crate::plan::ScalarFn {
-    match kind {
-        RegKind::Class => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Class, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Type => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Type, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Namespace => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Namespace, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Role => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Role, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Proc => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Proc, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
-        RegKind::Procedure => {
-            |a, ctx| Ok(crate::reg::to_reg(a[0].clone(), RegKind::Procedure, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
-        }
+    macro_rules! by_name {
+        ($($kind:ident),*) => {
+            match kind {
+                $(RegKind::$kind => |a, ctx| {
+                    Ok(crate::reg::to_reg(a[0].clone(), RegKind::$kind, ctx.txn.catalog(), &ctx.env.user).unwrap_or(Value::Null))
+                },)*
+            }
+        };
     }
+    by_name!(Class, Type, Namespace, Role, Proc, Procedure, Oper, Operator, Collation, Config, Dictionary)
 }
 
 /// Relation sizes: pgmem keeps no pages, so tables report one 8 kB page once they have rows.
@@ -627,7 +754,7 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             strict("pg_get_partkeydef", |a, c| {
                 let catalog = c.txn.catalog();
                 let t = oid_arg(&a[0]).and_then(|o| catalog.table_by_oid(o));
-                Ok(t.and_then(|t| crate::partition::key_definition(catalog, t)).map_or(Value::Null, Value::Text))
+                crate::deparse::checked(|| t.and_then(|t| crate::partition::key_definition(catalog, t)).map_or(Value::Null, Value::Text))
             }),
             vec![Type::Oid],
             Type::Text,
@@ -644,7 +771,9 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         ),
         "pg_get_statisticsobjdef" if n == 1 => resolved(
             strict("pg_get_statisticsobjdef", |a, c| {
-                Ok(oid_arg(&a[0]).and_then(|o| crate::statistics::definition(c.txn.catalog(), o)).map_or(Value::Null, Value::Text))
+                crate::deparse::checked(|| {
+                    oid_arg(&a[0]).and_then(|o| crate::statistics::definition(c.txn.catalog(), o)).map_or(Value::Null, Value::Text)
+                })
             }),
             vec![Type::Oid],
             Type::Text,
@@ -658,9 +787,11 @@ fn partition_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         ),
         "pg_get_statisticsobjdef_expressions" if n == 1 => resolved(
             strict("pg_get_statisticsobjdef_expressions", |a, c| {
-                Ok(oid_arg(&a[0])
-                    .and_then(|o| crate::statistics::expressions(c.txn.catalog(), o))
-                    .map_or(Value::Null, |v| Value::Array(v.into_iter().map(Value::Text).collect())))
+                crate::deparse::checked(|| {
+                    oid_arg(&a[0])
+                        .and_then(|o| crate::statistics::expressions(c.txn.catalog(), o))
+                        .map_or(Value::Null, |v| Value::Array(v.into_iter().map(Value::Text).collect()))
+                })
             }),
             vec![Type::Oid],
             Type::Array(Box::new(Type::Text)),
@@ -692,6 +823,53 @@ fn table_is_visible_fn() -> SqlResult<Option<Resolved>> {
     )
 }
 
+/// `pg_type_is_visible`: whether the search path finds the type by its bare name. NULL when no
+/// type has the OID.
+fn type_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    let cat = c.txn.catalog();
+    if let Some(t) = cat.type_by_oid(o) {
+        return Ok(Value::Bool(pgmem_types::usertype::lookup(t.oid).is_some_and(|t| pgmem_types::usertype::type_visible(&t))));
+    }
+    // A table's or view's row type has the relation's name and schema.
+    let row_type = |r: u32| [crate::catalog_views::rowtype_oid_of(r), crate::catalog_views::rowtype_array_oid_of(r)].contains(&o);
+    let tables = cat.tables().map(|t| (t.oid, &t.schema, &t.name));
+    if let Some((_, schema, name)) = tables.chain(cat.views().map(|v| (v.oid, &v.schema, &v.name))).find(|(r, ..)| row_type(*r)) {
+        return Ok(Value::Bool(crate::reg::relation_visible(cat, schema, name)));
+    }
+    // The types of information_schema print qualified.
+    Ok(format_type(o, -1, cat).map_or(Value::Null, |t| Value::Bool(!t.starts_with("information_schema."))))
+}
+
+/// `pg_function_is_visible`: whether the search path finds the function by its bare name and
+/// argument types. NULL when no function has the OID.
+fn function_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::reg::function_visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
+}
+
+/// `pg_collation_is_visible`: NULL when no collation has the OID.
+fn collation_is_visible(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::visible(c.txn.catalog(), o).map_or(Value::Null, Value::Bool))
+}
+
+fn collation_actual_version(a: &[Value], c: &EvalCtx) -> SqlResult<Value> {
+    let Some(o) = oid_arg(&a[0]) else { return Ok(Value::Null) };
+    Ok(crate::collation::actual_version_by_oid(c.txn.catalog(), o)?.map_or(Value::Null, Value::Text))
+}
+
+/// The number of an encoding, by its name or alias (case and punctuation ignored): those a
+/// client asks for; -1 for others.
+fn encoding_number(name: &str) -> i32 {
+    match name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase().as_str() {
+        "sqlascii" => 0,
+        "utf8" | "unicode" => 6,
+        "latin1" | "iso88591" => 8,
+        _ => -1,
+    }
+}
+
 fn row_security_active_fn() -> SqlResult<Option<Resolved>> {
     resolved(
         strict("row_security_active", |a, c| {
@@ -712,12 +890,33 @@ fn reg_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
         "to_regrole" => ("to_regrole", RegKind::Role),
         "to_regproc" => ("to_regproc", RegKind::Proc),
         "to_regprocedure" => ("to_regprocedure", RegKind::Procedure),
+        "to_regoper" => ("to_regoper", RegKind::Oper),
+        "to_regoperator" => ("to_regoperator", RegKind::Operator),
+        "to_regcollation" => ("to_regcollation", RegKind::Collation),
         _ => return Ok(None),
     };
     if n != 1 {
         return Ok(None);
     }
     resolved(strict(fname, to_reg_fn(kind)), vec![Type::Text], Type::Reg(kind))
+}
+
+/// Collations and encodings.
+fn collation_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
+    use Type::{Bool, Int4, Oid, Text};
+    match name {
+        "pg_collation_is_visible" if n == 1 => resolved(strict("pg_collation_is_visible", collation_is_visible), vec![Oid], Bool),
+        "pg_collation_actual_version" if n == 1 => {
+            resolved(strict("pg_collation_actual_version", collation_actual_version), vec![Oid], Text)
+        }
+        "getdatabaseencoding" if n == 0 => {
+            resolved(strict("getdatabaseencoding", |_, _| Ok(Value::Text("UTF8".to_owned()))), vec![], Type::Name)
+        }
+        "pg_char_to_encoding" if n == 1 => {
+            resolved(strict("pg_char_to_encoding", |a, _| Ok(Value::Int4(encoding_number(text_arg(&a[0]))))), vec![Type::Name], Int4)
+        }
+        _ => Ok(None),
+    }
 }
 
 pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
@@ -730,28 +929,24 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
     if let Some(r) = reg_function(name, n)? {
         return Ok(Some(r));
     }
+    if let Some(r) = collation_function(name, n)? {
+        return Ok(Some(r));
+    }
     match name {
         "format_type" if n == 2 => resolved(lenient("format_type", format_type_fn), vec![Oid, Int4], Text),
-        "pg_describe_object" if n == 3 => {
-            resolved(strict("pg_describe_object", crate::catalog_views::describe_object_fn), vec![Oid, Oid, Int4], Text)
-        }
+        "pg_describe_object" | "pg_identify_object" | "pg_identify_object_as_address" if n == 3 => address_function(name),
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
         "pg_get_constraintdef" if n == 1 || n == 2 => {
             resolved(strict("pg_get_constraintdef", constraintdef_fn), [Oid, Bool][..n].to_vec(), Text)
         }
         "pg_get_indexdef" if n == 1 || n == 3 => resolved(strict("pg_get_indexdef", indexdef_fn), [Oid, Int4, Bool][..n].to_vec(), Text),
-        "pg_get_viewdef" if n == 1 || n == 2 => {
-            let first = if args[0] == Type::Unknown || args[0].is_string() { Text } else { Oid };
-            resolved(strict("pg_get_viewdef", viewdef_fn), [first, Bool][..n].to_vec(), Text)
-        }
-        // pgmem stores the deparsed expression as the node tree, so printing it is the identity.
-        "pg_get_expr" if n == 2 || n == 3 => {
-            resolved(strict("pg_get_expr", |a, _| Ok(a[0].clone())), [Text, Oid, Bool][..n].to_vec(), Text)
-        }
+        "pg_get_ruledef" | "pg_get_viewdef" => query_text_function(name, args),
+        "pg_get_expr" if n == 2 || n == 3 => resolved(strict("pg_get_expr", get_expr_fn), [Text, Oid, Bool][..n].to_vec(), Text),
         "pg_get_serial_sequence" if n == 2 => resolved(strict("pg_get_serial_sequence", serial_sequence_fn), vec![Text, Text], Text),
         "obj_description" if n == 1 || n == 2 => {
             resolved(strict("obj_description", obj_description_fn), [Oid, name_arg][..n].to_vec(), Text)
@@ -760,7 +955,9 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "shobj_description" if n == 2 => resolved(strict("shobj_description", |_, _| Ok(Value::Null)), vec![Oid, name_arg], Text),
         "pg_get_userbyid" if n == 1 => resolved(strict("pg_get_userbyid", userbyid_fn), vec![Oid], Type::Name),
         "pg_table_is_visible" | "row_security_active" if n == 1 => table_or_rls_fn(name),
-        "pg_type_is_visible" | "pg_function_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", always_true), vec![Oid], Bool),
+        "acldefault" | "makeaclitem" | "aclcontains" | "pg_get_acl" => crate::acl::function(name, n),
+        "pg_type_is_visible" if n == 1 => resolved(strict("pg_type_is_visible", type_is_visible), vec![Oid], Bool),
+        "pg_function_is_visible" if n == 1 => resolved(strict("pg_function_is_visible", function_is_visible), vec![Oid], Bool),
         _ if privilege_arity(name, n) => privilege_function(name, args),
         "has_table_privilege"
         | "has_schema_privilege"
@@ -768,6 +965,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         | "has_column_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege"
+        | "has_type_privilege"
         | "has_any_column_privilege"
         | "pg_has_role"
             if (2..=4).contains(&n) =>
@@ -796,7 +994,17 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "inet_client_addr" if n == 0 => resolved(lenient("inet_client_addr", |_, c| Ok(socket_ip(c.env.client_addr))), vec![], Type::Inet),
         "inet_server_port" if n == 0 => resolved(lenient("inet_server_port", |_, c| Ok(socket_port(c.env.server_addr))), vec![], Int4),
         "inet_client_port" if n == 0 => resolved(lenient("inet_client_port", |_, c| Ok(socket_port(c.env.client_addr))), vec![], Int4),
-        "pg_cancel_backend" | "pg_terminate_backend" if n == 1 => resolved(strict("pg_cancel_backend", always_false), vec![Int4], Bool),
+        // Cancelling ends a lock wait with 57014 (pgmem runs every other statement to
+        // completion); terminating a backend is not implemented.
+        "pg_cancel_backend" if n == 1 => resolved(
+            strict("pg_cancel_backend", |a, c| {
+                let pid = a[0].as_i64().and_then(|p| i32::try_from(p).ok());
+                Ok(Value::Bool(pid.is_some_and(|p| c.txn.database().cancel_backend(p))))
+            }),
+            vec![Int4],
+            Bool,
+        ),
+        "pg_terminate_backend" if n == 1 => resolved(strict("pg_terminate_backend", always_false), vec![Int4], Bool),
         _ => {
             let _ = code::UNDEFINED_FUNCTION;
             Ok(None)

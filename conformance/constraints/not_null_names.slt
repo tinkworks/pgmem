@@ -1,0 +1,187 @@
+# Generated NOT NULL constraint names (ChooseConstraintName): unique in the schema, across
+# tables, domains and every kind of constraint.
+
+statement ok
+CREATE TABLE nnn_taken (x int, CONSTRAINT nnn_t_a_not_null CHECK (x > 0), CONSTRAINT nnn_t_b_not_null CHECK (x > 0), CONSTRAINT nnn_ui_a_not_null CHECK (x > 0), CONSTRAINT nnn_p_a_not_null CHECK (x > 0), CONSTRAINT nnn_i_a_not_null CHECK (x > 0), CONSTRAINT nnn_d_not_null CHECK (x > 0), CONSTRAINT nnn_c_check CHECK (x > 0))
+
+# Two long names that share the 51 bytes left for the table.
+statement ok
+CREATE TABLE nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1 (id int NOT NULL)
+
+statement ok
+CREATE TABLE nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_2 (id int NOT NULL)
+
+statement ok
+CREATE TABLE nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_3 (id int)
+
+statement ok
+ALTER TABLE nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_3 ADD PRIMARY KEY (id)
+
+query
+SELECT right(conrelid::regclass::text, 2), conname FROM pg_constraint WHERE contype = 'n' AND conname LIKE 'nnn\_aaa%' ORDER BY 1
+----
+right:text | conname:name
+_1 | nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_id_not_null
+_2 | nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_id_not_null1
+_3 | nnn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_id_not_null2
+
+# ADD PRIMARY KEY names the constraints of its nullable columns.
+statement ok
+CREATE TABLE nnn_t (a int, b int, c int NOT NULL)
+
+statement ok
+ALTER TABLE nnn_t ADD PRIMARY KEY (b, a, c)
+
+statement ok
+CREATE TABLE nnn_ui (a int)
+
+statement ok
+CREATE UNIQUE INDEX nnn_uix ON nnn_ui (a)
+
+statement ok
+ALTER TABLE nnn_ui ADD PRIMARY KEY USING INDEX nnn_uix
+
+query
+SELECT conrelid::regclass, conname, contype FROM pg_constraint WHERE conrelid IN ('nnn_t'::regclass, 'nnn_ui'::regclass) ORDER BY 1, 2
+----
+conrelid:regclass | conname:name | contype:char
+nnn_t | nnn_t_a_not_null1 | n
+nnn_t | nnn_t_b_not_null1 | n
+nnn_t | nnn_t_c_not_null | n
+nnn_t | nnn_t_pkey | p
+nnn_ui | nnn_ui_a_not_null1 | n
+nnn_ui | nnn_uix | p
+
+# Before the key: the name is taken when the key asks for it.
+statement ok
+CREATE TABLE nnn_e (a int)
+
+statement error 42710 constraint "nnn_e_a_not_null" for relation "nnn_e" already exists
+ALTER TABLE nnn_e ADD CONSTRAINT nnn_e_a_not_null PRIMARY KEY (a)
+
+# The children and partitions inherit the constraint, with its name.
+statement ok
+CREATE TABLE nnn_p (a int) PARTITION BY LIST (a)
+
+statement ok
+CREATE TABLE nnn_p1 PARTITION OF nnn_p FOR VALUES IN (1)
+
+statement ok
+ALTER TABLE nnn_p ADD PRIMARY KEY (a)
+
+statement ok
+CREATE TABLE nnn_i (a int)
+
+statement ok
+CREATE TABLE nnn_ic () INHERITS (nnn_i)
+
+statement ok
+CREATE TABLE nnn_il (a int CONSTRAINT nnn_mine NOT NULL) INHERITS (nnn_i)
+
+statement ok
+ALTER TABLE nnn_i ADD PRIMARY KEY (a)
+
+query
+SELECT conrelid::regclass, conname, contype, conislocal, coninhcount FROM pg_constraint WHERE conrelid IN ('nnn_p'::regclass, 'nnn_p1'::regclass, 'nnn_i'::regclass, 'nnn_ic'::regclass, 'nnn_il'::regclass) ORDER BY 1, 2
+----
+conrelid:regclass | conname:name | contype:char | conislocal:bool | coninhcount:int2
+nnn_p | nnn_p_a_not_null1 | n | t | 0
+nnn_p | nnn_p_pkey | p | t | 0
+nnn_p1 | nnn_p1_pkey | p | f | 1
+nnn_p1 | nnn_p_a_not_null1 | n | f | 1
+nnn_i | nnn_i_a_not_null1 | n | t | 0
+nnn_i | nnn_i_pkey | p | t | 0
+nnn_ic | nnn_i_a_not_null1 | n | f | 1
+nnn_il | nnn_mine | n | t | 1
+
+statement ok
+CREATE TABLE nnn_n (a int)
+
+statement ok
+CREATE TABLE nnn_nc () INHERITS (nnn_n)
+
+statement ok
+INSERT INTO nnn_nc VALUES (NULL)
+
+statement error 23502 column "a" of relation "nnn_nc" contains null values
+ALTER TABLE nnn_n ADD PRIMARY KEY (a)
+
+# Domains.
+statement ok
+CREATE DOMAIN nnn_d AS int NOT NULL
+
+statement ok
+CREATE DOMAIN nnn_c AS int CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN nnn_named AS int CONSTRAINT nnn_given NOT NULL
+
+statement ok
+CREATE DOMAIN nnn_added AS int
+
+statement ok
+ALTER DOMAIN nnn_added ADD CONSTRAINT nnn_given2 NOT NULL
+
+statement ok
+ALTER DOMAIN nnn_added ADD CONSTRAINT nnn_ignored NOT NULL
+
+statement ok
+CREATE DOMAIN nnn_k AS int CONSTRAINT nnn_k_not_null CHECK (VALUE > 0) NOT NULL
+
+statement ok
+CREATE DOMAIN nnn_old AS int NOT NULL
+
+statement ok
+ALTER DOMAIN nnn_old RENAME TO nnn_new
+
+statement ok
+CREATE DOMAIN nnn_old AS int NOT NULL
+
+query
+SELECT contypid::regtype, conname, contype FROM pg_constraint WHERE contypid::regtype::text LIKE 'nnn%' ORDER BY contypid::regtype::text, conname
+----
+contypid:regtype | conname:name | contype:char
+nnn_added | nnn_given2 | n
+nnn_c | nnn_c_check1 | c
+nnn_d | nnn_d_not_null1 | n
+nnn_k | nnn_k_not_null | c
+nnn_k | nnn_k_not_null1 | n
+nnn_named | nnn_given | n
+nnn_new | nnn_old_not_null | n
+nnn_old | nnn_old_not_null1 | n
+
+statement error 42710 constraint "nnn_x_not_null" for domain "nnn_x" already exists
+CREATE DOMAIN nnn_x AS int NOT NULL CONSTRAINT nnn_x_not_null CHECK (VALUE > 0)
+
+statement error 42710 constraint "q" for domain "nnn_x" already exists
+CREATE DOMAIN nnn_x AS int CONSTRAINT q CHECK (VALUE > 0) CONSTRAINT q NOT NULL
+
+statement error 42P17 redundant NOT NULL constraint definition
+CREATE DOMAIN nnn_x AS int NOT NULL CONSTRAINT y NOT NULL
+
+statement error 42710 constraint "nnn_d_not_null1" for domain "nnn_d" already exists
+ALTER DOMAIN nnn_d ADD CONSTRAINT nnn_d_not_null1 CHECK (VALUE > 0)
+
+statement error 42809 constraint "nnn_d_not_null1" of domain "nnn_d" is not a check constraint
+ALTER DOMAIN nnn_d VALIDATE CONSTRAINT nnn_d_not_null1
+
+statement error 42710 constraint "nnn_k_not_null1" for domain nnn_k already exists
+ALTER DOMAIN nnn_k RENAME CONSTRAINT nnn_k_not_null TO nnn_k_not_null1
+
+statement error 42704 constraint "nope" for domain nnn_k does not exist
+ALTER DOMAIN nnn_k RENAME CONSTRAINT nope TO nope2
+
+statement ok
+ALTER DOMAIN nnn_d RENAME CONSTRAINT nnn_d_not_null1 TO nnn_renamed
+
+statement error 23502 domain nnn_d does not allow null values
+SELECT NULL::nnn_d
+
+statement ok
+ALTER DOMAIN nnn_d DROP CONSTRAINT nnn_renamed
+
+query
+SELECT NULL::nnn_d IS NULL AS ok, typnotnull FROM pg_type WHERE typname = 'nnn_d'
+----
+ok:bool | typnotnull:bool
+t | f

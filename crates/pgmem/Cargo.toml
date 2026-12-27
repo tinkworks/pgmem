@@ -35,6 +35,7 @@ jsonb-fidelity = ["pgmem-exec/jsonb-fidelity"]
 
 [dependencies]
 pgmem-exec = { workspace = true }
+pgmem-ir = { workspace = true }
 pgmem-parse = { workspace = true }
 pgmem-storage = { workspace = true }
 pgmem-types = { workspace = true }

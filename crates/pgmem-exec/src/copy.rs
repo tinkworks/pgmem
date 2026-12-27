@@ -795,7 +795,7 @@ fn check_header(o: &Options, fields: &[Field], columns: &[String]) -> SqlResult<
     Ok(())
 }
 
-fn line_fields(o: &Options, line: &[u8], columns: &[String]) -> SqlResult<Vec<Field>> {
+pub fn line_fields(o: &Options, line: &[u8], columns: &[String]) -> SqlResult<Vec<Field>> {
     let mut fields = match o.kind {
         Kind::Csv => {
             let mut out = Vec::new();

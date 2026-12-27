@@ -1,0 +1,261 @@
+# Enum parameters with the members on and off also take the boolean spellings, which
+# pg_settings.enumvals and the hint do not list.
+
+statement ok
+CREATE ROLE slt_enb
+
+statement ok
+SET synchronous_commit = false
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+off
+
+statement ok
+SET synchronous_commit = true
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+on
+
+statement ok
+SET synchronous_commit = no
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+off
+
+statement ok
+SET synchronous_commit = yes
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+on
+
+statement ok
+SET synchronous_commit = 0
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+off
+
+statement ok
+SET synchronous_commit = 1
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+on
+
+statement ok
+SET synchronous_commit = 'FALSE'
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+off
+
+statement ok
+SET synchronous_commit = 'Yes'
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+on
+
+statement ok
+SET backslash_quote = true
+
+query
+SHOW backslash_quote
+----
+backslash_quote:text
+on
+
+statement ok
+SET backslash_quote = false
+
+query
+SHOW backslash_quote
+----
+backslash_quote:text
+off
+
+statement ok
+SET compute_query_id = true
+
+query
+SHOW compute_query_id
+----
+compute_query_id:text
+on
+
+statement ok
+SET compute_query_id = false
+
+query
+SHOW compute_query_id
+----
+compute_query_id:text
+off
+
+statement ok
+SET constraint_exclusion = true
+
+query
+SHOW constraint_exclusion
+----
+constraint_exclusion:text
+on
+
+statement ok
+SET constraint_exclusion = false
+
+query
+SHOW constraint_exclusion
+----
+constraint_exclusion:text
+off
+
+statement ok
+SET debug_parallel_query = true
+
+query
+SHOW debug_parallel_query
+----
+debug_parallel_query:text
+on
+
+statement ok
+SET debug_parallel_query = false
+
+query
+SHOW debug_parallel_query
+----
+debug_parallel_query:text
+off
+
+statement ok
+SET wal_compression = true
+
+query
+SHOW wal_compression
+----
+wal_compression:text
+pglz
+
+statement ok
+SET wal_compression = false
+
+query
+SHOW wal_compression
+----
+wal_compression:text
+off
+
+# on is another name of pglz.
+statement ok
+SET wal_compression = on
+
+query
+SHOW wal_compression
+----
+wal_compression:text
+pglz
+
+statement ok
+RESET ALL
+
+query
+SELECT set_config('synchronous_commit', 'no', false)
+----
+set_config:text
+off
+
+# Only whole words count, and only for these parameters.
+statement error 22023 invalid value for parameter "synchronous_commit": "t"
+SET synchronous_commit = t
+
+statement error 22023 invalid value for parameter "constraint_exclusion": "of"
+SET constraint_exclusion = 'of'
+
+statement error 22023 invalid value for parameter "bytea_output": "true"
+SET bytea_output = true
+
+statement error 22023 invalid value for parameter "track_functions": "false"
+SET track_functions = false
+
+statement error 22023 invalid value for parameter "plan_cache_mode": "1"
+SET plan_cache_mode = 1
+
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL synchronous_commit = true
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+on
+
+statement ok
+COMMIT
+
+query
+SHOW synchronous_commit
+----
+synchronous_commit:text
+off
+
+# A stored setting keeps its spelling.
+statement ok
+ALTER ROLE slt_enb SET synchronous_commit = false
+
+statement ok
+ALTER ROLE slt_enb SET constraint_exclusion = 'Yes'
+
+query
+SELECT rolconfig FROM pg_roles WHERE rolname = 'slt_enb'
+----
+rolconfig:_text
+{synchronous_commit=false,constraint_exclusion=Yes}
+
+statement ok
+CREATE FUNCTION slt_enb_f() RETURNS text LANGUAGE sql SET synchronous_commit = true AS $$ SELECT current_setting('synchronous_commit') $$
+
+query
+SELECT slt_enb_f(), current_setting('synchronous_commit') AS outside
+----
+slt_enb_f:text | outside:text
+on | off
+
+query
+SELECT proconfig FROM pg_proc WHERE proname = 'slt_enb_f'
+----
+proconfig:_text
+{synchronous_commit=true}
+
+statement ok
+RESET ALL
+
+statement ok
+DROP FUNCTION slt_enb_f()
+
+statement ok
+DROP ROLE slt_enb
+

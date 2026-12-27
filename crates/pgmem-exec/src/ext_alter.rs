@@ -2,15 +2,13 @@
 //! keep members from being dropped without their extension.
 
 use crate::bind::Binder;
+use crate::catalog_views::PLPGSQL_EXTENSION_OID;
 use crate::eval::StatementState;
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, ExtMember, ExtMemberClass, Oid, QualName, Relation, TypeDefKind};
 use pgmem_ir::{self as ir, AlterExtensionAction, ExtensionMember, ObjectType};
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, code};
-
-/// `plpgsql` is implicit: not in the catalog, with a fixed OID.
-const PLPGSQL_OID: Oid = 13_558;
 
 const VERSIONS: &str = include_str!("catalog_views/pg_extension_versions.tsv");
 
@@ -51,7 +49,7 @@ fn done() -> QueryResult {
 /// The extension's `(oid, schema, version)`.
 fn find(txn: &Txn, name: &str) -> SqlResult<(Oid, String, String)> {
     if name == "plpgsql" {
-        return Ok((PLPGSQL_OID, "pg_catalog".into(), "1.0".into()));
+        return Ok((PLPGSQL_EXTENSION_OID, "pg_catalog".into(), "1.0".into()));
     }
     txn.catalog()
         .extension(name)
@@ -60,7 +58,7 @@ fn find(txn: &Txn, name: &str) -> SqlResult<(Oid, String, String)> {
 }
 
 fn extension_name(cat: &Catalog, oid: Oid) -> String {
-    if oid == PLPGSQL_OID {
+    if oid == PLPGSQL_EXTENSION_OID {
         return "plpgsql".into();
     }
     cat.extensions().find(|e| e.oid == oid).map(|e| e.name.clone()).unwrap_or_default()
@@ -107,7 +105,7 @@ fn member_schema(cat: &Catalog, m: &ExtMember) -> Option<String> {
 }
 
 fn set_schema(name: &str, oid: Oid, current: &str, target: &str, txn: &mut Txn) -> SqlResult<QueryResult> {
-    if !relocatable(name) || oid == PLPGSQL_OID {
+    if !relocatable(name) || oid == PLPGSQL_EXTENSION_OID {
         return Err(SqlError::feature_not_supported(format!("extension \"{name}\" does not support SET SCHEMA")));
     }
     if txn.catalog().schema(target).is_none() {
@@ -160,6 +158,7 @@ fn move_member(m: &ExtMember, target: &str, txn: &mut Txn) -> SqlResult<()> {
                 let mut moved = (*f).clone();
                 moved.schema = target.to_owned();
                 txn.catalog_mut().put_function(moved);
+                crate::body_moves::follow_function(txn, &f, target);
             }
             Ok(())
         }
@@ -238,13 +237,7 @@ fn resolve(cat: &Catalog, member: &ExtensionMember) -> SqlResult<ExtMember> {
         }
         ExtensionMember::Function { name, args, kind } => {
             let f = crate::functions::find_routine(cat, name, args.as_deref())?;
-            let sig = crate::functions::signature(&f.name, &f.input_types());
-            if *kind == ir::RoutineKind::Function && f.procedure {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a function")));
-            }
-            if *kind == ir::RoutineKind::Procedure && !f.procedure {
-                return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure")));
-            }
+            crate::functions::check_kind(&f, *kind, name)?;
             Ok(make(ExtMemberClass::Function, f.oid))
         }
     }
@@ -372,6 +365,13 @@ fn drop_member(m: &ExtMember, cascade: bool, txn: &mut Txn, env: &SessionEnv, st
     };
     let snapshot = txn.catalog().clone();
     let binder = Binder::new(&snapshot, &[]);
-    let stmt = ir::Statement::Drop(Box::new(ir::Drop { object_type, names: vec![name], if_exists: true, cascade, concurrently: false }));
+    let stmt = ir::Statement::Drop(Box::new(ir::Drop {
+        object_type,
+        names: vec![name],
+        if_exists: true,
+        cascade,
+        concurrently: false,
+        arrays: Vec::new(),
+    }));
     crate::ddl::execute_ddl(&stmt, txn, &binder, env, state).map(|_| ())
 }

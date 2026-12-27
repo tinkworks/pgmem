@@ -49,6 +49,18 @@ fn format_for(codes: &[i16], i: usize) -> Format {
     }
 }
 
+/// Keeps a connection in the cancel registry until it ends.
+struct Registered<'a> {
+    shared: &'a Shared,
+    pid: i32,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.shared.backends().remove(&self.pid);
+    }
+}
+
 pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (server_addr, client_addr) = (stream.local_addr().ok(), stream.peer_addr().ok());
@@ -62,7 +74,10 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                 wr.write_all(b"N").await?;
                 wr.flush().await?;
             }
-            StartupMessage::Cancel => return Ok(()),
+            StartupMessage::Cancel { pid, key } => {
+                shared.cancel(pid, key);
+                return Ok(());
+            }
             StartupMessage::Startup { minor, params } => break (minor, params),
         }
     };
@@ -84,6 +99,9 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
         return Ok(());
     };
     let pid = shared.next_pid();
+    let key = pid.wrapping_mul(7919);
+    shared.backends().insert(pid, (key, Arc::clone(&db)));
+    let _registered = Registered { shared: &shared, pid };
     let mut session = Session::new(Arc::clone(&db), shared.clock(), &user, &database, pid);
     session.server_addr = server_addr;
     session.client_addr = client_addr;
@@ -106,12 +124,16 @@ pub async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     }
     session.publish_idle();
     out.auth_ok();
+    // Warnings about stored settings that no longer apply.
+    for n in session.take_notices() {
+        out.notice(n.severity, n.code, &n.message);
+    }
     for (k, v) in session.settings.clone() {
         if is_reported(&k) {
             out.parameter_status(setting_display_name(&k), &v);
         }
     }
-    out.backend_key_data(pid, pid.wrapping_mul(7919));
+    out.backend_key_data(pid, key);
     out.ready_for_query(b'I');
     wr.write_all(&out.buf).await?;
     wr.flush().await?;
@@ -300,6 +322,8 @@ impl Conn {
                         let (base, dmod) = pgmem_types::usertype::domain_base(*oid).unwrap_or((Type::Unknown, -1));
                         (base, if c.typmod >= 0 { c.typmod } else { dmod })
                     }
+                    // An anonymous record with known fields.
+                    Type::Composite(oid) if pgmem_types::usertype::is_blessed(*oid) => (Type::Record, c.typmod),
                     other => (other.clone(), c.typmod),
                 };
                 (c.name.clone(), c.table_oid, c.attnum, ty.oid(), ty.size(), typmod, format_for(formats, i).code())
@@ -308,19 +332,22 @@ impl Conn {
         self.out.row_description(&fields);
     }
 
-    fn data_row(&mut self, cols: &[OutCol], row: &[Value], formats: &[i16]) -> SqlResult<()> {
-        // Output depends on the session's TimeZone and DateStyle.
+    fn data_rows(&mut self, cols: &[OutCol], rows: &[Vec<Value>], formats: &[i16]) -> SqlResult<()> {
+        // Output depends on the session's TimeZone and DateStyle, which no row changes. Making the
+        // context costs time in proportion to the catalog: once for all the rows, not for each.
         let _ctx = pgmem_types::context::enter(self.session.format_context());
-        let mut values = Vec::with_capacity(row.len());
-        for (i, v) in row.iter().enumerate() {
-            if v.is_null() {
-                values.push(None);
-            } else {
-                let ty = cols.get(i).map_or_else(|| v.natural_type(), |c| c.ty.clone());
-                values.push(Some(pgmem_types::encode(v, &ty, format_for(formats, i))?));
+        for row in rows {
+            let mut values = Vec::with_capacity(row.len());
+            for (i, v) in row.iter().enumerate() {
+                if v.is_null() {
+                    values.push(None);
+                } else {
+                    let ty = cols.get(i).map_or_else(|| v.natural_type(), |c| c.ty.clone());
+                    values.push(Some(pgmem_types::encode(v, &ty, format_for(formats, i))?));
+                }
             }
+            self.out.data_row(&values);
         }
-        self.out.data_row(&values);
         Ok(())
     }
 
@@ -391,9 +418,7 @@ impl Conn {
         } else if r.returns_rows {
             let formats: &[i16] = if r.binary { &[1] } else { &[] };
             self.row_description(&r.columns, formats);
-            for row in &r.rows {
-                self.data_row(&r.columns, row, formats)?;
-            }
+            self.data_rows(&r.columns, &r.rows, formats)?;
         }
         self.out.command_complete(&r.tag);
         Ok(())
@@ -540,6 +565,7 @@ impl Conn {
         if !portal.is_empty() && self.portals.contains_key(&portal) {
             return Err(SqlError::new(code::DUPLICATE_CURSOR, format!("cursor \"{portal}\" already exists")));
         }
+        self.session.revalidate(&stmt).map_err(|e| pgmem_parse::locate_error(&stmt.text, 0, e))?;
         self.session.open_portal(&portal, &stmt.text);
         self.portals.insert(portal, Portal { stmt, params, result_formats, result: None, sent: 0 });
         self.out.bind_complete();
@@ -603,6 +629,7 @@ impl Conn {
             {
                 self.session.begin_pipeline();
                 self.session.set_query_text(&portal.stmt.text);
+                self.session.choose_plan(&portal.stmt, &portal.params);
                 let res = self.session.execute(&portal.stmt.stmt, &portal.stmt.param_types, &portal.params)?;
                 self.send_result_preamble(&res);
                 portal.result = Some(res);
@@ -629,11 +656,7 @@ impl Conn {
         if res.returns_rows {
             check_formats(&portal.result_formats, res.columns.len())?;
             let end = if max_rows == 0 { res.rows.len() } else { (portal.sent + max_rows).min(res.rows.len()) };
-            let cols = res.columns.clone();
-            let rows: Vec<Vec<Value>> = res.rows[portal.sent..end].to_vec();
-            for row in &rows {
-                self.data_row(&cols, row, &portal.result_formats)?;
-            }
+            self.data_rows(&res.columns, &res.rows[portal.sent..end], &portal.result_formats)?;
             portal.sent = end;
             if portal.sent < res.rows.len() {
                 self.out.portal_suspended();

@@ -1,0 +1,879 @@
+# PL/pgSQL row variables: NEW, OLD and records as whole values.
+
+# NEW and OLD as whole rows; the one that does not apply is NULL
+statement ok
+CREATE TABLE t (id int, x text)
+
+statement ok
+CREATE TABLE lg (n serial, op text, o jsonb, n2 jsonb, note text)
+
+statement ok
+CREATE TABLE cp (LIKE t)
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO lg (op, o, n2, note) VALUES (TG_OP, to_jsonb(OLD), to_jsonb(NEW), concat_ws(',', NEW IS NULL, OLD IS NULL, NEW IS NOT NULL, NEW.id IS NULL, OLD.* IS DISTINCT FROM NEW.*, NEW::text));
+ INSERT INTO cp VALUES (NEW.*); INSERT INTO cp SELECT OLD.*; RETURN COALESCE(NEW, OLD); END $$
+
+statement ok
+CREATE TRIGGER a BEFORE INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, NULL)
+
+statement ok
+UPDATE t SET x = 'b' WHERE id = 1
+
+statement ok
+UPDATE t SET x = x WHERE id = 1
+
+statement ok
+DELETE FROM t WHERE id = 1
+
+query
+SELECT * FROM t
+----
+id:int4 | x:text
+2 | NULL
+
+query
+SELECT op, o, n2, note FROM lg ORDER BY n
+----
+op:text | o:jsonb | n2:jsonb | note:text
+INSERT | NULL | {"x": "a", "id": 1} | f,t,t,f,t,(1,a)
+INSERT | NULL | {"x": null, "id": 2} | f,t,f,f,t,(2,)
+UPDATE | {"x": "a", "id": 1} | {"x": "b", "id": 1} | f,f,t,f,t,(1,b)
+UPDATE | {"x": "b", "id": 1} | {"x": "b", "id": 1} | f,f,t,f,f,(1,b)
+DELETE | {"x": "b", "id": 1} | NULL | t,f,f,t,t
+
+query
+SELECT * FROM cp
+----
+id:int4 | x:text
+1 | a
+NULL | NULL
+2 | NULL
+NULL | NULL
+1 | b
+1 | a
+1 | b
+1 | b
+NULL | NULL
+1 | b
+
+# a DELETE trigger that returns NEW skips the row, unless it assigned to it
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$
+
+statement ok
+DELETE FROM t
+
+query
+SELECT count(*) FROM t
+----
+count:int8
+1
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := 5; RETURN NEW; END $$
+
+statement ok
+DELETE FROM t
+
+query
+SELECT count(*) FROM t
+----
+count:int8
+0
+
+# statement triggers see neither; record variables keep their field names
+statement ok
+CREATE TRIGGER s AFTER INSERT ON cp FOR EACH STATEMENT EXECUTE FUNCTION f()
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; q t%ROWTYPE; BEGIN
+ INSERT INTO lg (op, note) VALUES ('q', concat_ws(',', q IS NULL, q.id IS NULL, NEW IS NULL, OLD.id IS NULL));
+ SELECT 1 AS a, 'z'::text AS b INTO r; INSERT INTO lg (op, o) VALUES ('r', to_jsonb(r)); r := NEW; INSERT INTO lg (op, note) VALUES ('n', (r IS NULL)::text);
+ FOR r IN SELECT * FROM cp r WHERE id = 1 LIMIT 1 LOOP INSERT INTO lg (op, o) VALUES ('l', row_to_json(r)); END LOOP; RETURN NULL; END $$
+
+statement ok
+TRUNCATE lg
+
+statement ok
+INSERT INTO cp VALUES (1, 'q')
+
+query
+SELECT op, o, note FROM lg ORDER BY n
+----
+op:text | o:jsonb | note:text
+q | NULL | t,t,t,t
+r | {"a": 1, "b": "z"} | NULL
+n | NULL | true
+l | {"x": "a", "id": 1} | NULL
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r.x := 1; RETURN NULL; END $$
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN RAISE NOTICE '%', r.x; RETURN NULL; END $$
+
+statement error 55000 record "r" is not assigned yet
+INSERT INTO cp VALUES (1, 'q')
+
+# a row IS NULL when every field is, and IS NOT NULL when none is
+query
+SELECT cp IS NULL AS a, cp IS NOT NULL AS b, ROW(1, NULL) IS NULL AS c, ROW(1, NULL) IS NOT NULL AS d, ROW(NULL, NULL) IS NULL AS e FROM cp ORDER BY 1, 2
+----
+a:bool | b:bool | c:bool | d:bool | e:bool
+f | f | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+f | t | f | f | t
+t | f | f | f | t
+t | f | f | f | t
+t | f | f | f | t
+
+statement ok
+DROP TABLE t, cp, lg
+
+statement ok
+DROP FUNCTION f
+
+# a word that can only be a column or query name is left alone, whatever variables there are
+statement ok
+CREATE TABLE wa (old int, new int, r int)
+
+statement ok
+CREATE TABLE cu (new int UNIQUE, r int)
+
+statement ok
+CREATE TABLE src (id int)
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+
+statement ok
+CREATE TRIGGER a AFTER INSERT ON src FOR EACH ROW EXECUTE FUNCTION f()
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa(old, new) VALUES (1, NEW.id); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa AS w (old, new) SELECT 2, NEW.id; UPDATE wa SET new = NEW.id + 1; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+2 | 43 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa VALUES (1, 2, 3); UPDATE wa SET r = CASE WHEN NEW.id IS DISTINCT FROM 1 THEN (ARRAY[5, NEW.id])[2] END, new = NEW.id, old = NEW.id - 1; UPDATE wa SET (r, new) = (NEW.id + 1, 8) WHERE NEW.id = 42; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+41 | 8 | 43
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT 6 AS a INTO r; INSERT INTO wa(old, r) VALUES (1, r.a); UPDATE wa SET r = r.a + 1; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | NULL | 7
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN MERGE INTO wa USING (SELECT NEW.id AS i) s ON wa.old = s.i WHEN MATCHED THEN UPDATE SET new = 77 WHEN NOT MATCHED THEN INSERT (old, new) VALUES (s.i, NEW.id); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+42 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT ON CONSTRAINT cu_new_key DO UPDATE SET new = NEW.id, r = 5; RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa VALUES (1, 42); INSERT INTO wa SELECT 7, wa.new FROM wa JOIN cu USING (new); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+1 | 42 | NULL
+7 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa(old, new, r) WITH new AS (SELECT 3 AS q), w(old, r) AS (SELECT 4, 5) SELECT w.old, q, w.r FROM new, w; INSERT INTO wa(old, new) SELECT x.old, x.new FROM (VALUES (5, 6)) AS x(old, new); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+4 | 3 | 5
+5 | 6 | NULL
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r int := 9; BEGIN PERFORM 1 FROM wa new FOR UPDATE OF new; INSERT INTO wa(r) VALUES (r); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+NULL | NULL | 9
+
+statement ok
+TRUNCATE wa
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wa SELECT x.old, NEW.id FROM json_to_record(json_build_object('old', NEW.id)) AS x(old int); RETURN NULL; END $$
+
+statement ok
+INSERT INTO src VALUES (42)
+
+query
+SELECT old, new, r FROM wa ORDER BY 1, 2, 3
+----
+old:int4 | new:int4 | r:int4
+42 | 42 | NULL
+
+statement ok
+TRUNCATE wa
+
+# a column of ON CONFLICT (...) is resolved like one in an expression
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT (new) DO NOTHING; RETURN NULL; END $$
+
+statement error 42702 column reference "new" is ambiguous
+INSERT INTO src VALUES (42)
+
+statement ok
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN INSERT INTO cu(new) VALUES (NEW.id) ON CONFLICT (r) DO NOTHING; RETURN NULL; END $$
+
+statement error 42702 column reference "r" is ambiguous
+INSERT INTO src VALUES (42)
+
+statement ok
+DROP TABLE wa, cu, src
+
+statement ok
+DROP FUNCTION f
+
+# a variable named like a table: every name in a FROM list is a relation or an alias
+statement ok
+CREATE TABLE s (id int, note text)
+
+statement ok
+CREATE TABLE item (id int, k int)
+
+statement ok
+CREATE TABLE res (a int, b int, c text)
+
+statement ok
+INSERT INTO s VALUES (1, 'x'), (2, 'y')
+
+statement ok
+INSERT INTO item VALUES (1, 2)
+
+statement ok
+DO $$ DECLARE item record; BEGIN FOR item IN SELECT s.id, k FROM s, item WHERE s.id = 1 LOOP INSERT INTO res VALUES (item.id, item.k, 'loop'); END LOOP; END $$
+
+statement ok
+DO $$ DECLARE item item%ROWTYPE; BEGIN FOR item IN SELECT s.id, k FROM s, item WHERE s.id = 1 LOOP INSERT INTO res VALUES (item.id, item.k, 'rowtype'); END LOOP; END $$
+
+statement ok
+DO $$ DECLARE item record; BEGIN SELECT i.k INTO item FROM s, item i LIMIT 1; INSERT INTO res VALUES (item.k, NULL, 'alias'); END $$
+
+statement ok
+DO $$ DECLARE item int := 1; BEGIN INSERT INTO res SELECT s.id, k, 'scalar' FROM s, item WHERE s.id = 1; END $$
+
+statement ok
+DO $$ DECLARE item int := 1; n int := 1; BEGIN INSERT INTO res SELECT x.id, k, 'scalar join' FROM s x JOIN item ON x.id = n, s y(item, b) WHERE n = 1 AND y.b = 'x'; END $$
+
+statement ok
+DO $$ DECLARE item record; r record; BEGIN SELECT 7 AS id INTO r; INSERT INTO res SELECT w, k, 'nested' FROM (s CROSS JOIN item) LEFT JOIN (SELECT 1 AS q) z ON z.q = s.id, LATERAL (SELECT r.id AS w) l; END $$
+
+statement ok
+DO $$ DECLARE item int := 2; BEGIN INSERT INTO res SELECT g, item, 'function' FROM s, generate_series(1, item) AS g WHERE s.id = 1; INSERT INTO res SELECT item, g.b, 'columns' FROM unnest(ARRAY[4, item]) WITH ORDINALITY g(a, b); END $$
+
+statement ok
+DO $$ DECLARE d date := '2024-05-06'; n int := 2; BEGIN INSERT INTO res SELECT extract(year FROM d)::int, n, substring('abcdef' FROM n FOR n) || trim(BOTH 'x' FROM 'xqx'); END $$
+
+statement ok
+DO $$ DECLARE item int; n int := 2; BEGIN UPDATE res SET b = n FROM s, item WHERE res.c = 'alias' AND s.id = n; DELETE FROM res USING s, item WHERE res.c = 'loop' AND s.id = n - 1; END $$
+
+statement ok
+DO $$ DECLARE item record; BEGIN PERFORM 1 FROM s, item WHERE s.id = 1 FOR UPDATE OF item; END $$
+
+query
+SELECT * FROM res ORDER BY c, a, b
+----
+a:int4 | b:int4 | c:text
+2 | 2 | alias
+2024 | 2 | bcq
+2 | 1 | columns
+2 | 2 | columns
+1 | 2 | function
+2 | 2 | function
+7 | 2 | nested
+7 | 2 | nested
+1 | 2 | rowtype
+1 | 2 | scalar
+1 | 2 | scalar join
+
+statement ok
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE item record; BEGIN SELECT i.k INTO item FROM s, item i LIMIT 1; NEW.id := item.k; RETURN NEW; END $$
+
+statement ok
+CREATE TRIGGER a BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION f()
+
+query
+INSERT INTO s VALUES (50, 'trigger') RETURNING *
+----
+id:int4 | note:text
+2 | trigger
+
+statement ok
+DROP TABLE s, res
+
+statement ok
+DROP FUNCTION f
+
+# an alias is a name after a constant, a column, a cast or AS; ORDER BY and GROUP BY find it
+statement ok
+CREATE TABLE s (id int)
+
+statement ok
+INSERT INTO s VALUES (1), (3), (2)
+
+statement ok
+CREATE FUNCTION al(kind text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE item record; out text := ''; BEGIN
+ IF kind = 'number' THEN SELECT 1 item INTO item; RETURN item.item;
+ ELSIF kind = 'string' THEN SELECT 'a' item INTO item; RETURN item.item;
+ ELSIF kind = 'null' THEN SELECT NULL item, 2 b INTO item; RETURN item.b;
+ ELSIF kind = 'true' THEN SELECT true item INTO item; RETURN item.item;
+ ELSIF kind = 'column' THEN SELECT s.id item INTO item FROM s WHERE id = 3; RETURN item.item;
+ ELSIF kind = 'cast' THEN SELECT id::text item INTO item FROM s WHERE id = 3; RETURN item.item;
+ ELSIF kind = 'case' THEN SELECT CASE WHEN true THEN 5 END item INTO item; RETURN item.item;
+ ELSIF kind = 'order' THEN FOR item IN SELECT id AS item FROM s ORDER BY item DESC LOOP out := out || item.item; END LOOP; RETURN out;
+ ELSIF kind = 'group' THEN FOR item IN SELECT id % 2 AS item, count(*) AS n FROM s GROUP BY item ORDER BY item LOOP out := out || item.item || ':' || item.n || ' '; END LOOP; RETURN out;
+ END IF; END $$
+
+query
+SELECT k, al(k) FROM unnest(ARRAY['number', 'string', 'null', 'true', 'column', 'cast', 'case', 'order', 'group']) k
+----
+k:text | al:text
+number | 1
+string | a
+null | 2
+true | true
+column | 3
+cast | 3
+case | 5
+order | 321
+group | 0:1 1:2 
+
+statement ok
+DROP FUNCTION al
+
+statement ok
+CREATE FUNCTION al() RETURNS int LANGUAGE plpgsql AS $$ DECLARE item int := 4; r record; BEGIN SELECT 1 item, item + 1 AS item2 INTO r; RETURN r.item * 10 + r.item2; END $$
+
+query
+SELECT al()
+----
+al:int4
+15
+
+# no variable is replaced in a utility statement
+statement ok
+DO $$ DECLARE item record; BEGIN TRUNCATE item; END $$
+
+query
+SELECT count(*) FROM item
+----
+count:int8
+0
+
+statement ok
+DO $$ DECLARE item record; BEGIN TRUNCATE s, item; END $$
+
+query
+SELECT count(*) FROM s
+----
+count:int8
+0
+
+statement ok
+DO $$ DECLARE item record; BEGIN ALTER TABLE s ADD COLUMN item int; END $$
+
+query
+SELECT * FROM s
+----
+id:int4 | item:int4
+
+statement ok
+DO $$ DECLARE item record; BEGIN ALTER TABLE s DROP COLUMN item; END $$
+
+query
+SELECT * FROM s
+----
+id:int4
+
+statement ok
+DO $$ DECLARE item int; BEGIN ALTER TABLE s ADD COLUMN item int; ALTER TABLE s RENAME COLUMN item TO id2; ALTER TABLE s RENAME COLUMN id2 TO item; CREATE INDEX ON s (item); END $$
+
+query
+SELECT * FROM s
+----
+id:int4 | item:int4
+
+statement ok
+DO $$ DECLARE item record; BEGIN DROP TABLE IF EXISTS item; END $$
+
+statement error 42P01 relation "item" does not exist
+SELECT * FROM item
+
+statement ok
+DO $$ DECLARE item record; BEGIN CREATE TEMP TABLE IF NOT EXISTS item AS SELECT 5 AS k; END $$
+
+query
+SELECT * FROM item
+----
+k:int4
+5
+
+statement ok
+DO $$ DECLARE item int := 6; BEGIN DROP TABLE item; CREATE TABLE item AS SELECT 6 item, s.id AS k FROM (VALUES (8)) s(id); END $$
+
+query
+SELECT * FROM item
+----
+item:int4 | k:int4
+6 | 8
+
+statement ok
+DO $$ DECLARE item record; BEGIN DROP TABLE item; CREATE TABLE item (item int, k int CHECK (k > 0)); INSERT INTO item VALUES (1, 2); END $$
+
+query
+SELECT * FROM item
+----
+item:int4 | k:int4
+1 | 2
+
+statement error 42703 column "v" does not exist
+DO $$ DECLARE v int := 3; BEGIN CREATE VIEW vw AS SELECT v AS a; END $$
+
+statement ok
+DROP FUNCTION al
+
+statement ok
+DROP TABLE s, item
+
+# A variable after a comma of a subquery's list, where two words precede the parenthesis
+statement ok
+CREATE TABLE s (id int, k int)
+
+statement ok
+CREATE TABLE item (id int, k int)
+
+statement ok
+CREATE TABLE tt (a int, b int)
+
+statement ok
+INSERT INTO s VALUES (1, 2)
+
+statement ok
+INSERT INTO item VALUES (1, 3)
+
+statement ok
+CREATE FUNCTION sq(v int) RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE x int; y int; r record; BEGIN
+ SELECT b INTO x FROM (SELECT 1 AS a, v AS b) z; RETURN NEXT 'from ' || x;
+ SELECT count(*) INTO x FROM (SELECT id, v FROM s) z; RETURN NEXT 'count ' || x;
+ SELECT b INTO x FROM (VALUES (1, v), (2, v)) z(a, b) LIMIT 1; RETURN NEXT 'values ' || x;
+ SELECT b INTO x FROM (WITH q AS (SELECT 1 AS a, v AS b) SELECT a, b FROM q) z; RETURN NEXT 'with ' || x;
+ FOR r IN SELECT z.b FROM s JOIN (SELECT id, v AS b FROM item) z ON z.id = s.id LOOP RETURN NEXT 'join ' || r.b; END LOOP;
+ FOR r IN SELECT z.b FROM s LEFT JOIN (SELECT id, v AS b FROM item) z ON z.id = s.id LOOP RETURN NEXT 'left ' || r.b; END LOOP;
+ FOR r IN SELECT z.b FROM s CROSS JOIN LATERAL (SELECT s.id, v AS b) z LOOP RETURN NEXT 'lateral ' || r.b; END LOOP;
+ UPDATE s SET k = z.b FROM (SELECT 1 AS a, v AS b) z WHERE z.a = s.id RETURNING k INTO x; RETURN NEXT 'update ' || x;
+ DELETE FROM item USING (SELECT 1 AS a, v AS b) z WHERE z.a = item.id RETURNING z.b INTO x; RETURN NEXT 'delete ' || x;
+END $$
+
+query
+SELECT * FROM sq(7)
+----
+sq:text
+from 7
+count 1
+values 7
+with 7
+join 7
+left 7
+lateral 7
+update 7
+delete 7
+
+statement ok
+CREATE FUNCTION ins(v int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO tt (SELECT 1, v);
+ INSERT INTO tt(a, b) (SELECT 2, v);
+ INSERT INTO tt(a, b) WITH q AS (SELECT 3 AS a, v AS b) SELECT a, b FROM q;
+ INSERT INTO tt(a, b) WITH q AS MATERIALIZED (SELECT 4 AS a, v AS b) SELECT a, b FROM q;
+ INSERT INTO tt(a, b) WITH q AS NOT MATERIALIZED (SELECT 5 AS a, v AS b), p(a, b) AS (SELECT 6, v) SELECT a, b FROM q UNION ALL SELECT a, b FROM p;
+ WITH q AS (INSERT INTO tt VALUES (7, v), (8, v) RETURNING a, v AS b) UPDATE item SET k = q.b FROM q WHERE q.a = 7;
+ WITH q AS (UPDATE tt SET b = b + 1 WHERE a IN (1, v) RETURNING a, v AS b) UPDATE s SET k = q.b FROM q;
+ WITH q AS (DELETE FROM tt WHERE a IN (2, v - 4) RETURNING a, v AS b) UPDATE s SET id = q.b FROM q;
+END $$
+
+statement ok
+SELECT ins(7)
+
+query rowsort
+SELECT 'tt' AS t, a, b FROM tt UNION ALL SELECT 'item', id, k FROM item UNION ALL SELECT 's', id, k FROM s
+----
+t:text | a:int4 | b:int4
+tt | 4 | 7
+tt | 5 | 7
+tt | 6 | 7
+tt | 8 | 7
+tt | 1 | 8
+tt | 7 | 8
+s | 7 | 7
+
+statement ok
+CREATE FUNCTION rq(p int) RETURNS TABLE (id int, n int) LANGUAGE plpgsql AS $$ BEGIN
+ RETURN QUERY SELECT z.id, z.n FROM (SELECT s.k AS id, p AS n FROM s) z; END $$
+
+query
+SELECT * FROM rq(9)
+----
+id:int4 | n:int4
+7 | 9
+
+# The columns of an alias stay names, also one named like a statement
+statement ok
+CREATE FUNCTION ac(v int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN
+ SELECT z.v + z.update INTO x FROM (SELECT 1, 2) z(update, v); RETURN x; END $$
+
+query
+SELECT ac(100)
+----
+ac:int4
+3
+
+# GRANT and REVOKE
+statement ok
+CREATE ROLE slt_item
+
+statement ok
+DO $$ DECLARE slt_item record; item record; BEGIN
+ GRANT SELECT ON item TO PUBLIC; GRANT SELECT ON s, item TO PUBLIC; GRANT SELECT ON s TO slt_item; GRANT INSERT ON s, item TO PUBLIC, slt_item;
+ REVOKE INSERT ON s, item FROM PUBLIC; END $$
+
+query
+SELECT has_table_privilege('slt_item', 's', 'INSERT'), has_table_privilege('slt_item', 'item', 'SELECT')
+----
+has_table_privilege:bool | has_table_privilege:bool
+t | t
+
+statement ok
+DO $$ DECLARE slt_item record; item record; BEGIN REVOKE ALL ON item FROM PUBLIC; REVOKE ALL ON s, item FROM PUBLIC, slt_item; END $$
+
+query
+SELECT has_table_privilege('slt_item', 's', 'SELECT'), has_table_privilege('slt_item', 'item', 'SELECT')
+----
+has_table_privilege:bool | has_table_privilege:bool
+f | f
+
+statement ok
+DROP ROLE slt_item
+
+# Window names
+statement ok
+CREATE FUNCTION wn() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE item record; v int := 1; r record; BEGIN
+ FOR r IN SELECT sum(a) OVER item AS x, count(*) OVER w AS y FROM tt WINDOW w AS (ORDER BY a), item AS (PARTITION BY b ORDER BY a) ORDER BY a LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT sum(a + v) OVER v AS x, count(*) OVER (item ORDER BY a) AS y FROM tt WINDOW item AS (PARTITION BY b), v AS (item ORDER BY a DESC) ORDER BY a LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM wn()
+----
+wn:text
+(1,1)
+(4,2)
+(9,3)
+(15,4)
+(8,5)
+(23,6)
+(10,1)
+(27,1)
+(22,2)
+(16,3)
+(8,2)
+(9,4)
+
+# The names of named arguments
+statement ok
+CREATE FUNCTION nb() RETURNS text LANGUAGE plpgsql AS $$ DECLARE days record; hours int := 4; BEGIN
+ RETURN make_interval(days => 1, hours => hours) || ' ' || make_interval(hours := hours, days := 2); END $$
+
+query
+SELECT nb()
+----
+nb:text
+1 day 04:00:00 2 days 04:00:00
+
+# The type of a cast, named like a variable
+statement ok
+CREATE FUNCTION ct() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE item item%ROWTYPE; r record; BEGIN
+ SELECT (ROW(41, 42)::item).* INTO item; RETURN NEXT item.id;
+ item := '(43,44)'::item; RETURN NEXT item.id;
+ SELECT coalesce(NULL::item, item) IS NULL AS a, (ROW(1, 2)::public.item).k AS b INTO r; RETURN NEXT r::text;
+ SELECT ROW(1, 2)::text AS a, NULL::item[] AS b, pg_typeof(NULL::item) AS c, pg_typeof(item::item) AS d, ARRAY[item]::item[] IS NULL AS e INTO r; RETURN NEXT r::text;
+ SELECT (item '(5,6)').k AS a, item '(7,8)' IS NULL AS b INTO r; RETURN NEXT r::text;
+ SELECT item::text AS a, (item::item).id AS b, 1::int item INTO r; RETURN NEXT r::text;
+END $$
+
+query
+SELECT * FROM ct()
+----
+ct:text
+41
+43
+(f,2)
+("(1,2)",,item,item,f)
+(6,f)
+("(43,44)",43,1)
+
+statement ok
+CREATE FUNCTION cs() RETURNS text LANGUAGE plpgsql AS $$ DECLARE int8 int := 7; text record; BEGIN
+ RETURN pg_typeof(int8::int8) || ' ' || int8::text || ' ' || CAST(int8 AS int8); END $$
+
+query
+SELECT cs()
+----
+cs:text
+bigint 7 7
+
+# FROM of an UPDATE inside WITH
+statement ok
+TRUNCATE s, item, tt
+
+statement ok
+INSERT INTO s VALUES (1, 2), (2, 3)
+
+statement ok
+INSERT INTO item VALUES (1, 5)
+
+statement ok
+INSERT INTO tt VALUES (1, 6), (2, 7)
+
+statement ok
+CREATE FUNCTION wu() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE item record; v int := 100; r record; BEGIN
+ FOR r IN WITH u AS (UPDATE s SET k = i.id + v FROM item i WHERE i.id = s.id RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS (UPDATE s SET k = s.id - v FROM item WHERE s.id = 1 RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS (UPDATE s SET k = s2.a + v FROM tt s2, item WHERE s2.a = s.id RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN WITH u AS MATERIALIZED (UPDATE s SET k = v FROM tt JOIN item ON tt.a = 1 WHERE s.id = 1 RETURNING s.id, s.k) SELECT * FROM u ORDER BY 1, 2 LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM wu()
+----
+wu:text
+(1,101)
+(1,-99)
+(1,101)
+(2,102)
+(1,100)
+
+statement ok
+DROP FUNCTION sq, ins, rq, ac, wn, nb, ct, cs, wu
+
+statement ok
+DROP TABLE s, item, tt
+
+# Columns and aliases spelled like keywords start no clause
+statement ok
+CREATE TABLE kw(id int PRIMARY KEY, "set" int, "update" int, "from" int, "table" int, "join" int)
+
+statement ok
+INSERT INTO kw VALUES (1, 3, 3, 3, 3, 3)
+
+statement ok
+CREATE FUNCTION kw_check() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE max_sets int := 10; BEGIN
+ IF NEW.set > max_sets THEN RAISE EXCEPTION 'too many'; END IF;
+ RETURN NEW;
+END $$
+
+statement ok
+CREATE TRIGGER kw_check BEFORE INSERT ON kw FOR EACH ROW EXECUTE FUNCTION kw_check()
+
+statement ok
+INSERT INTO kw VALUES (2, 4, 4, 4, 4, 4)
+
+statement error P0001 too many
+INSERT INTO kw VALUES (3, 11, 4, 4, 4, 4)
+
+statement ok
+CREATE FUNCTION kw_dot() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT count(*) INTO x FROM kw w WHERE w.set = v; RETURN NEXT 'set ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.update = v; RETURN NEXT 'update ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.from = v; RETURN NEXT 'from ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.table = v; RETURN NEXT 'table ' || x;
+ SELECT count(*) INTO x FROM kw w WHERE w.join = v; RETURN NEXT 'join ' || x;
+END $$
+
+query
+SELECT * FROM kw_dot()
+----
+kw_dot:text
+set 1
+update 1
+from 1
+table 1
+join 1
+
+statement ok
+CREATE FUNCTION kw_rec() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT * INTO r FROM kw WHERE id = 1;
+ IF r.set <= v THEN RETURN NEXT 'set'; END IF;
+ IF r.update <= v THEN RETURN NEXT 'update'; END IF;
+ IF r.table <= v THEN RETURN NEXT 'table'; END IF;
+ IF r.join <= v THEN RETURN NEXT 'join'; END IF;
+END $$
+
+query
+SELECT * FROM kw_rec()
+----
+kw_rec:text
+set
+update
+table
+join
+
+statement ok
+CREATE FUNCTION kw_bare() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ SELECT count(*) INTO x FROM kw WHERE set = v; RETURN NEXT 'set ' || x;
+ SELECT count(*) INTO x FROM kw WHERE update = v; RETURN NEXT 'update ' || x;
+END $$
+
+query
+SELECT * FROM kw_bare()
+----
+kw_bare:text
+set 1
+update 1
+
+statement ok
+CREATE FUNCTION kw_as() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ FOR r IN SELECT id AS set, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS update, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS from, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS table, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+ FOR r IN SELECT id AS join, v FROM kw WHERE id < v ORDER BY 1 LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM kw_as()
+----
+kw_as:text
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+(1,3)
+(2,3)
+
+statement ok
+CREATE FUNCTION kw_dml() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE v int := 3; r record; x int; BEGIN
+ UPDATE kw SET set = v + 1, update = set + v WHERE set = v;
+ INSERT INTO kw (id, set, update) VALUES (1, v, v) ON CONFLICT (id) DO UPDATE SET set = excluded.set + v, update = v WHERE kw.set > v;
+ FOR r IN SELECT id, set, update FROM kw ORDER BY id LOOP RETURN NEXT r::text; END LOOP;
+END $$
+
+query
+SELECT * FROM kw_dml()
+----
+kw_dml:text
+(1,6,3)
+(2,4,4)
+
+statement ok
+DROP TABLE kw
+
+statement ok
+DROP FUNCTION kw_check, kw_dot, kw_rec, kw_bare, kw_as, kw_dml

@@ -22,6 +22,18 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The workspace's own crates are FSL-1.1-ALv2, allowed for these crates only, never for a dependency.
+exceptions = [
+    { crate = "pgmem", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-catalog", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-conformance", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-exec", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-ir", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-parse", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-storage", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-types", allow = ["FSL-1.1-ALv2"] },
+    { crate = "pgmem-wire", allow = ["FSL-1.1-ALv2"] },
+]
 
 [bans]
 # One version of every crate: a duplicate compiles a crate and its subtree twice.

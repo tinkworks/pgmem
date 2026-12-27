@@ -3,7 +3,7 @@ name = "pgmem-clients"
 description = "Client-compatibility suites (tokio-postgres, sqlx) run against a pgmem server or PostgreSQL."
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 publish = false
 
 # Not part of the main workspace: sqlx brings its own dependency tree, which the workspace's

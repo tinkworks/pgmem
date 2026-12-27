@@ -533,3 +533,84 @@ SELECT count(*) FROM pg_constraint WHERE contype = 't'
 count:int8
 0
 
+# A partition's clone is not a dependent of its own: only the trigger it was cloned from is listed.
+statement ok
+CREATE FUNCTION cl_f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$
+
+statement ok
+CREATE FUNCTION cl_g(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'
+
+statement ok
+CREATE TYPE cl_mood AS ENUM ('ok', 'bad')
+
+statement ok
+CREATE TABLE cl (id int, m cl_mood) PARTITION BY LIST (id)
+
+statement ok
+CREATE TABLE cl1 PARTITION OF cl FOR VALUES IN (1)
+
+statement ok
+CREATE TRIGGER cl_t AFTER INSERT ON cl FOR EACH ROW WHEN (new.m = 'ok'::cl_mood) EXECUTE FUNCTION cl_f()
+
+statement ok
+CREATE TRIGGER cl_w AFTER INSERT ON cl FOR EACH ROW WHEN (cl_g(new.id)) EXECUTE FUNCTION cl_f()
+
+statement error 2BP01 cannot drop type cl_mood because other objects depend on it
+DROP TYPE cl_mood
+
+statement error 2BP01 cannot drop function cl_g(integer) because other objects depend on it
+DROP FUNCTION cl_g(int)
+
+statement ok
+DROP TYPE cl_mood CASCADE
+
+query
+SELECT tgname, tgrelid::regclass::text AS rel FROM pg_trigger WHERE tgname LIKE 'cl\_%' ORDER BY 1, 2
+----
+tgname:name | rel:text
+cl_w | cl
+cl_w | cl1
+
+statement ok
+DROP FUNCTION cl_g(int), cl_f() CASCADE
+
+query
+SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'cl\_%'
+----
+count:int8
+0
+
+statement ok
+DROP TABLE cl
+
+# A constraint trigger's FROM table is locked against a concurrent drop.
+statement ok
+CREATE FUNCTION lk_f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$
+
+statement ok
+CREATE TABLE lk_a (id int)
+
+statement ok
+CREATE TABLE lk_b (id int)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE CONSTRAINT TRIGGER lk_t AFTER INSERT ON lk_a FROM lk_b FOR EACH ROW EXECUTE FUNCTION lk_f()
+
+query
+SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'lk\_%' ORDER BY 1, 2
+----
+relname:name | mode:text
+lk_a | ShareRowExclusiveLock
+lk_b | AccessShareLock
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE lk_a, lk_b
+
+statement ok
+DROP FUNCTION lk_f()

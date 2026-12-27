@@ -1,7 +1,7 @@
 //! Declarative partitioning (`pg_partitioned_table`, `relpartbound`, `pg_inherits`): the
 //! partition key of partitioned tables and the bound of each partition, by table OID.
 
-use crate::{Catalog, Oid, TableDef};
+use crate::{Catalog, Constraint, ConstraintKind, Oid, TableDef};
 use pgmem_ir::Expr;
 use pgmem_types::Value;
 use std::sync::Arc;
@@ -160,10 +160,42 @@ impl Catalog {
     pub fn set_index_parent(&mut self, index: Oid, parent: Option<Oid>) {
         match parent {
             Some(p) => {
+                self.set_had_children(p);
                 self.index_parents.insert(index, p);
             }
             None => {
                 self.index_parents.remove(&index);
+            }
+        }
+    }
+
+    /// The parent's foreign key that this partition's foreign key belongs to.
+    pub fn foreign_key_parent(&self, constraint: Oid) -> Option<Oid> {
+        self.constraint_parents.get(&constraint).copied()
+    }
+
+    pub fn set_foreign_key_parent(&mut self, constraint: Oid, parent: Option<Oid>) {
+        match parent {
+            Some(p) => {
+                self.constraint_parents.insert(constraint, p);
+            }
+            None => {
+                self.constraint_parents.remove(&constraint);
+            }
+        }
+    }
+
+    /// `pg_constraint.conparentid` of `table`'s constraint: for a partition's foreign key the
+    /// one it was cloned from, for a key constraint the one its index's parent enforces.
+    pub fn constraint_parent(&self, table: &TableDef, con: &Constraint) -> Option<Oid> {
+        match con.kind {
+            ConstraintKind::Check { .. } => None,
+            ConstraintKind::ForeignKey { .. } => self.foreign_key_parent(con.oid),
+            ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } | ConstraintKind::Exclude { .. } => {
+                let index = self.index_parent(table.indexes.iter().find(|i| i.name == con.name)?.oid)?;
+                let parent = self.table_by_oid(self.partition_of(table.oid)?.parent)?;
+                let name = &parent.indexes.iter().find(|i| i.oid == index)?.name;
+                parent.constraints.iter().find(|c| c.name == *name).map(|c| c.oid)
             }
         }
     }
@@ -203,5 +235,6 @@ impl Catalog {
     pub fn forget_index(&mut self, index: Oid) {
         self.index_parents.remove(&index);
         self.index_parents.retain(|_, p| *p != index);
+        self.forget_had_children(index);
     }
 }

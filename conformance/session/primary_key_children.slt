@@ -1,0 +1,85 @@
+# ADD PRIMARY KEY makes the children's key columns NOT NULL, so it needs to own the children.
+
+statement ok
+CREATE ROLE slt_pkc
+
+statement ok
+CREATE TABLE pkc_p (a int, b int NOT NULL)
+
+statement ok
+CREATE UNIQUE INDEX pkc_a ON pkc_p (a)
+
+statement ok
+CREATE UNIQUE INDEX pkc_b ON pkc_p (b)
+
+statement ok
+CREATE INDEX pkc_plain ON pkc_p (a)
+
+statement ok
+CREATE UNIQUE INDEX pkc_partial ON pkc_p (a) WHERE a > 0
+
+statement ok
+CREATE UNIQUE INDEX pkc_expr ON pkc_p ((a + 1))
+
+statement ok
+ALTER TABLE pkc_p ADD CONSTRAINT pkc_used UNIQUE (a)
+
+statement ok
+CREATE TABLE pkc_c () INHERITS (pkc_p)
+
+statement ok
+ALTER TABLE pkc_p OWNER TO slt_pkc
+
+statement ok
+GRANT CREATE ON SCHEMA public TO slt_pkc
+
+statement ok
+SET ROLE slt_pkc
+
+statement error 42501 must be owner of table pkc_c
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_a
+
+statement error 42501 must be owner of table pkc_c
+ALTER TABLE pkc_p ADD PRIMARY KEY (a)
+
+# An index that can't back a primary key is reported before the children's owner.
+statement error 42809 "pkc_plain" is not a unique index
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_plain
+
+statement error 42809 "pkc_partial" is a partial index
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_partial
+
+statement error 42809 index "pkc_expr" contains expressions
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_expr
+
+statement error 55000 index "pkc_used" is already associated with a constraint
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_used
+
+statement error 42704 index "pkc_missing" does not exist
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_missing
+
+query
+SELECT relname, attnotnull FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE relname IN ('pkc_p', 'pkc_c') AND attname = 'a' ORDER BY 1
+----
+relname:name | attnotnull:bool
+pkc_c | f
+pkc_p | f
+
+# UNIQUE leaves the children alone, and so does a key on a column that is NOT NULL already.
+statement ok
+ALTER TABLE pkc_p ADD UNIQUE USING INDEX pkc_a
+
+statement ok
+ALTER TABLE pkc_p ADD PRIMARY KEY USING INDEX pkc_b
+
+statement ok
+RESET ROLE
+
+statement ok
+DROP TABLE pkc_p CASCADE
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM slt_pkc
+
+statement ok
+DROP ROLE slt_pkc

@@ -75,7 +75,9 @@ and what comes next. Updated with every PR.
   formats and error handling print what they print on PostgreSQL; tokio-postgres (typed and
   binary parameters, pipelining, portals, savepoints, COPY, notifications, error fields); sqlx
   (pools and statement cache, `FromRow`, enum types resolved through pg_type, json, arrays,
-  transactions, PgListener, COPY); pgx (`examples/`).
+  transactions, PgListener, COPY); pgx (`examples/`); node-postgres; psycopg 3; pgjdbc
+  (server-side statements from `prepareThreshold`, text and binary transfer, `DatabaseMetaData`,
+  batches, generated keys, `CallableStatement` on functions, `CopyManager`, query timeouts).
 - **Session statements**: PREPARE / EXECUTE (assignment coercion of arguments) / DEALLOCATE,
   sharing one namespace with protocol statements, and `pg_prepared_statements`; cursors
   (DECLARE [BINARY] [NO] SCROLL [WITH HOLD], FETCH / MOVE in every direction with Postgres'
@@ -83,7 +85,7 @@ and what comes next. Updated with every PR.
   ROLLBACK TO); LISTEN / UNLISTEN / NOTIFY and `pg_notify` (sent at commit, folded within a
   transaction, `pg_listening_channels`); DISCARD ALL / PLANS / SEQUENCES / TEMP; EXPLAIN
   [ANALYZE] (any format; ANALYZE runs the statement); VACUUM / ANALYZE / REINDEX / CLUSTER /
-  CHECKPOINT / LOCK with their existence and transaction-block checks.
+  CHECKPOINT / LOCK with their existence and transaction-block checks (CLUSTER marks the index).
 - **Types**: bool, int2/4/8, float4/8, numeric (arbitrary precision, Postgres scale rules),
   text, varchar(n), char(n) (blank-padded, trailing spaces insignificant), name, "char", bytea,
   uuid, date, time, timetz, timestamp, timestamptz, interval, json (input text kept as written;
@@ -91,7 +93,8 @@ and what comes next. Updated with every PR.
   (canonical text form), oid, regclass/regtype/regnamespace/regproc/regprocedure (name ↔ OID
   through the catalog; builtin functions from Postgres 18's recorded `pg_proc`, overloads
   reported as 42725, `to_regproc` / `to_regprocedure`), void,
-  enums, domains (NOT NULL / CHECK), composite types and table row types, the builtin range and
+  enums, domains (NOT NULL / CHECK), composite types and table row types, the builtin and user-defined
+  (`CREATE TYPE ... AS RANGE`) range and
   multirange types (int4/int8/num/date/ts/tstz; discrete ranges canonical, text and binary I/O,
   ordering, `@>` `<@` `&&` `<<` `>>` `&<` `&>` `-|-` `+` `*` `-`, lower/upper/isempty/..._inc/
   ..._inf, range_merge, range_agg, range_intersect_agg), bit / bit varying (B'' and X''
@@ -194,7 +197,7 @@ and what comes next. Updated with every PR.
   GROUP, memberships (`IN ROLE`, `GRANT role TO`, REVOKE) with `pg_has_role`; GRANT / REVOKE
   (ALL or listed privileges, WITH GRANT OPTION, GRANT OPTION FOR) on tables, sequences, schemas,
   functions, types, `ALL TABLES / SEQUENCES / FUNCTIONS IN SCHEMA`, PUBLIC; `ALTER DEFAULT
-  PRIVILEGES`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
+  PRIVILEGES` (applied to new tables, sequences, functions, types and schemas); `aclitem`; ownership (`OWNER TO`, REASSIGN / DROP OWNED); SET ROLE / RESET ROLE / SET SESSION
   AUTHORIZATION with `current_user`; privileges enforced for non-superusers (42501) on SELECT /
   INSERT / UPDATE / DELETE / TRUNCATE; `has_table_privilege`, `has_schema_privilege`,
   `has_sequence_privilege`; DROP ROLE dependency errors (2BP01); `pg_roles`, `pg_authid`,
@@ -241,7 +244,7 @@ and what comes next. Updated with every PR.
   `information_schema.element_types`, `pg_policy` / `pg_partitioned_table` (empty),
   `pg_partition_ancestors`, system views' `pg_get_viewdef` (recorded from Postgres 18), `UPDATE
   pg_settings` (Postgres' rule: `set_config`), column `COLLATE` (C, POSIX, ucs_basic,
-  pg_c_utf8; `attcollation`, information_schema collation columns).
+  pg_c_utf8, unicode, pg_unicode_fast, the ICU locales, `en_US`; `COLLATION FOR`, `attcollation`, information_schema collation columns).
 - **Functions**: string (format with `*` widths, VARIADIC calls, unistr, to_bin/to_oct,
   string_to_table, SIMILAR substring), regex (`~`, regexp_match(es)/replace/count/instr/substr/
   split with Postgres' flags and empty-match rules), LIKE/ILIKE/SIMILAR TO, math (numeric
@@ -267,31 +270,58 @@ and what comes next. Updated with every PR.
   supported (no triggers yet).
 - Extension functions and types are available whether or not the extension is installed;
   their OIDs are fixed rather than assigned at CREATE EXTENSION.
-- The session user is always a superuser (no login authentication). Column-level privileges,
-  row-level security and privileges on views' underlying tables (checked as the view owner) are
-  not modelled.
+- The session user is always a superuser (no login authentication). Privileges on views'
+  underlying tables (checked as the view owner) are not modelled.
 - Functions called from a query (and BEFORE row triggers) run read-only: data-modifying
   statements in them fail (0A000); CALL, DO and AFTER / statement triggers may modify data.
   Set-returning user functions work in FROM, not in the select list. No transaction control
-  inside procedures, no event triggers, no cursors in PL/pgSQL; errors carry no CONTEXT field.
-- `pg_proc` has no rows for builtin functions (regproc / regprocedure resolve them from recorded
-  data).
+  inside procedures, event triggers are stored but never fire, no cursors in PL/pgSQL (nor the type `refcursor`);
+  `CALL` takes no protocol parameters and returns no row for `OUT` and `INOUT` arguments; errors
+  carry no CONTEXT field.
+- User-defined aggregates take no polymorphic arguments (no function does) and no `internal` state.
+  Ordered-set and hypothetical-set ones are stored but calls of them fail (0A000), and so do calls
+  of an aggregate over a builtin function that pgmem has neither as a function nor as an operator.
+  `DROP TYPE` does not see the functions and aggregates over the type.
+- Rules are stored but do not rewrite statements. `DO [ALSO | INSTEAD] NOTHING` without a condition is
+  applied; an INSERT, UPDATE or DELETE that would fire another enabled rule fails (0A000). EXPLAIN
+  and foreign key actions leave rules out. `CREATE OR REPLACE RULE "_RETURN"` on a view fails (0A000; `CREATE OR REPLACE VIEW`
+  does the same). `TABLE t` is not accepted as an action, and constants of an INSERT are checked against
+  the length of a `varchar(n)` when the rule is created. Definitions, like those of views, print a field of a
+  composite column (`(new.c).f`) as nothing and leave out `FOR UPDATE`.
+- `CACHE n` of a sequence is recorded, but sessions draw its values one at a time: `last_value`
+  and `log_cnt` do not run ahead.
+- `pg_get_functiondef` of a builtin function is NULL.
 - COPY: errors carry no CONTEXT line; PROGRAM is not supported; FREEZE always fails (55000);
   rows COPY ... WHERE rejects and rows of a failed COPY do not consume sequence values; ON_ERROR
   IGNORE skips input-conversion errors but not typmod ones (`varchar(n)` too long).
-- Multiranges have I/O, constructors, `@>`, `&&`, lower/upper and range_agg, not the full
-  operator set. No user-defined range types.
+- `CREATE TYPE ... AS RANGE` takes no `canonical` function: that needs a shell type
+  (`CREATE TYPE name`), which pgmem does not have. A CHECK of a range's domain subtype is applied
+  by the constructors, not to a range literal.
 - Functions that build arrays from bounded ones (`||`,
   slices, element assignment) return lower bound 1. Unicode
   normalization (`normalize`, `IS NORMALIZED`) covers ASCII text only. `VARIADIC` needs an
-  array known when the statement is bound. Comparison is bytewise, which is what the corpus' `C.UTF-8`
-  database collation does; column collations are recorded and reported but do not change
-  comparison, and CREATE TABLE AS does not carry them over.
-- Partitioning: triggers on a partitioned table are not cloned to its partitions, partition
-  pruning is not modelled (every partition is scanned; EXPLAIN shows no Append), rows moved by
+  array known when the statement is bound.
+- Collations: text compares bytewise, which is what the corpus' `C.UTF-8` database collation does,
+  unless the expression has a linguistic collation (`unicode`, `"de-x-icu"`, `"en_US"`;
+  `pgmem-exec/src/collation/linguistic.rs`). libc names use ICU's data with glibc's treatment of
+  punctuation: strings with several punctuation characters may sort differently. Composite and
+  range values compare their text bytewise, `upper` / `lower` ignore the collation, the body
+  of a user-defined function does not get the collation of its arguments (so neither do such
+  functions as steps of an aggregate), conflicting collations are no error (the comparison is
+  bytewise), and CREATE TABLE AS and views do not carry collations over to their columns. Collations of `CREATE COLLATION` (nondeterministic ones too)
+  are recorded and reported but do not change comparison; it does not check that the machine has a
+  libc locale nor that ICU rules parse. `pg_collation` lists the libc and ICU locales initdb
+  imports in the `postgres:18` image (`pg_collation.tsv`); they cannot be altered or dropped. Other libc names
+  (`"de_DE"`) are accepted in expressions only. A few ICU locales sort
+  differently (`blo`, `haw`, `kl`, `kok`, `lkt`, `mr`, `se`, `smn`, `yi`, `az-Cyrl`, `hi-Latn`, `pa-Arab`,
+  `uz-Arab`, `uz-Cyrl`, `en-US-u-va-posix`).
+- Reading a composite value from text (`'(1.234)'::t`) does not apply its attributes' type
+  modifiers.
+- Partitioning: triggers on a partitioned table are not cloned to its partitions, every
+  partition is scanned (pruning decides the locks and what EXPLAIN shows), rows moved by
   an UPDATE are re-inserted without their RETURNING seeing other FROM tables, and a partition
-  created with PARTITION OF keeps the parent's dropped-column slots. Table inheritance
-  (INHERITS) is not supported.
+  created with PARTITION OF keeps the parent's dropped-column slots. UPDATE and
+  DELETE through a view of a partitioned table reach no rows.
 - `ctid` and `xmin` derive from pgmem's row ids (they change with every row version, but xmin is
   not the inserting transaction's id).
   UNION without ORDER BY returns rows in first-seen order where Postgres' hash order can differ.
@@ -302,8 +332,9 @@ and what comes next. Updated with every PR.
   wait, pgmem proceeds and a write-write conflict surfaces at COMMIT (40001). Only explicit
   LOCK TABLE takes table locks. Advisory locks do block.
 - Cursors are materialized at DECLARE (volatile functions run then, not at FETCH); no
-  `FOR UPDATE` cursors or `WHERE CURRENT OF`. EXPLAIN reports a single `Result` node: pgmem
-  has no planner.
+  `FOR UPDATE` cursors or `WHERE CURRENT OF`. EXPLAIN shows the plan of a statement on
+  one table, with its partitions pruned, where it does not depend on costs, and a single `Result`
+  node otherwise: pgmem has no planner.
 
 ## Next
 
@@ -311,6 +342,6 @@ Hill-climb, ordered by conformance records recovered per unit of work and by wha
 clients. Each item names the corpus area it moves (see CONFORMANCE.md for per-file rates).
 
 1. Known gaps above, by what real test suites hit first: BEFORE row triggers that write,
-   select-list user SRFs, collation-aware comparison, table inheritance, error CONTEXT and
+   select-list user SRFs, error CONTEXT and
    position fields (psql's `LINE n:` markers).
-2. More clients in the matrix: JDBC (pgjdbc), node-postgres, psycopg.
+2. What the pgjdbc suite leaves out: `CALL` with parameters and `INOUT` results, and `refcursor`.
