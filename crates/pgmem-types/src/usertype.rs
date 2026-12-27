@@ -442,6 +442,15 @@ pub fn parse_record(s: &str, type_oid: u32) -> SqlResult<Value> {
     Ok(Value::Record(type_oid, values))
 }
 
+/// The type field `n` of a record is printed as.
+pub(crate) fn field_type(declared: Option<&UserType>, n: usize, v: &Value) -> Type {
+    declared.and_then(|t| t.fields().get(n).map(|f| f.ty.clone())).unwrap_or_else(|| v.natural_type())
+}
+
+pub(crate) fn record_field_needs_quotes(s: &str) -> bool {
+    s.is_empty() || s.chars().any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_whitespace())
+}
+
 /// `record_out`: fields that are empty or contain quotes, backslashes, parentheses, commas or
 /// whitespace are double-quoted, with `"` and `\` doubled inside.
 pub fn format_record(type_oid: u32, values: &[Value]) -> SqlResult<String> {
@@ -454,10 +463,8 @@ pub fn format_record(type_oid: u32, values: &[Value]) -> SqlResult<String> {
         if v.is_null() {
             continue;
         }
-        let ty = declared.as_ref().and_then(|t| t.fields().get(n).map(|f| f.ty.clone())).unwrap_or_else(|| v.natural_type());
-        let text = crate::text::encode(v, &ty)?;
-        let quote = text.is_empty() || text.chars().any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_whitespace());
-        if quote {
+        let text = crate::text::render(v, &field_type(declared.as_deref(), n, v))?;
+        if record_field_needs_quotes(&text) {
             out.push('"');
             for c in text.chars() {
                 if c == '"' || c == '\\' {

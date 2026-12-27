@@ -21,6 +21,7 @@ pub mod numeric;
 pub mod range;
 pub mod stack;
 pub mod text;
+mod text_size;
 pub mod tsquery;
 pub mod tsvector;
 pub mod usertype;

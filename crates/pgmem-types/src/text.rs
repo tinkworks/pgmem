@@ -9,8 +9,15 @@ use crate::json::Jsonb;
 use crate::{SqlError, SqlResult, Type, Value, code};
 use std::fmt::Write as _;
 
-/// Renders a non-null value as Postgres text output for `ty`.
+/// Renders a non-null value as Postgres text output for `ty`. A record nested in others is
+/// measured first: its text doubles with every level.
 pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
+    crate::text_size::check(v, ty)?;
+    render(v, ty)
+}
+
+/// [`encode`] for a value whose size has been checked.
+pub(crate) fn render(v: &Value, ty: &Type) -> SqlResult<String> {
     Ok(match (v, ty) {
         (Value::Null, _) => return Err(SqlError::internal("text encode of NULL")),
         (Value::Bool(b), _) => (if *b { "t" } else { "f" }).to_owned(),
@@ -57,18 +64,13 @@ pub fn encode(v: &Value, ty: &Type) -> SqlResult<String> {
             items.iter().map(|i| encode(i, &i.natural_type())).collect::<SqlResult<Vec<_>>>()?.join(" ")
         }
         (Value::BoundedArray(lb, items), ty) => {
-            let elem_ty = ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text));
-            let dims = crate::binary::array_dims(items);
-            let mut out = String::new();
-            for (l, d) in lb.iter().zip(&dims) {
-                let _ = write!(out, "[{l}:{}]", i64::from(*l) + i64::try_from(*d).unwrap_or(0) - 1);
-            }
-            out.push('=');
+            let elem_ty = element_type(v, ty);
+            let mut out = array_bounds(lb, items);
             out.push_str(&format_array(items, &elem_ty)?);
             out
         }
         (Value::Array(items), ty) => {
-            let elem_ty = ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text));
+            let elem_ty = element_type(v, ty);
             format_array(items, &elem_ty)?
         }
     })
@@ -502,7 +504,7 @@ fn write_array(out: &mut String, items: &[Value], elem: &Type) -> SqlResult<()> 
             Value::Null => out.push_str("NULL"),
             Value::Array(inner) if !matches!(elem, Type::Array(_)) => write_array(out, inner, elem)?,
             _ => {
-                let s = encode(item, elem)?;
+                let s = render(item, elem)?;
                 if array_elem_needs_quotes(&s) {
                     out.push('"');
                     for c in s.chars() {
@@ -522,7 +524,22 @@ fn write_array(out: &mut String, items: &[Value], elem: &Type) -> SqlResult<()> 
     Ok(())
 }
 
-fn array_elem_needs_quotes(s: &str) -> bool {
+/// The `[2:4]=` before an array whose bounds are not the default.
+pub(crate) fn array_bounds(lb: &[i32], items: &[Value]) -> String {
+    let mut out = String::new();
+    for (l, d) in lb.iter().zip(&crate::binary::array_dims(items)) {
+        let _ = write!(out, "[{l}:{}]", i64::from(*l) + i64::try_from(*d).unwrap_or(0) - 1);
+    }
+    out.push('=');
+    out
+}
+
+/// The type an array's elements are printed as.
+pub(crate) fn element_type(v: &Value, ty: &Type) -> Type {
+    ty.element().cloned().unwrap_or_else(|| v.natural_type().element().cloned().unwrap_or(Type::Text))
+}
+
+pub(crate) fn array_elem_needs_quotes(s: &str) -> bool {
     s.is_empty()
         || s.eq_ignore_ascii_case("null")
         || s.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace())
