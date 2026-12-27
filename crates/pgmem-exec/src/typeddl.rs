@@ -822,31 +822,9 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         });
         found.into_iter().min()
     };
-    // Functions depend on every type they use in PostgreSQL. Here only an extension's types take
-    // them along: `DROP TYPE` and `DROP TABLE` do not look at functions yet.
     if crate::extensions::type_by_oid(cat, oid).is_some() {
-        // Its own functions go with the extension.
-        let own = |f: Oid| {
-            let ext = cat.extensions().find(|e| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid));
-            ext.is_some_and(|e| cat.members_of_extension(e.oid).iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f))
-        };
-        for f in cat.functions() {
-            let found = {
-                let returns: Vec<&Type> = match &f.ret {
-                    FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => vec![t],
-                    FuncReturn::Table(columns) => columns.iter().map(|(_, t)| t).collect(),
-                    FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
-                };
-                let types = f.args.iter().map(|a| &a.ty).chain(returns).filter_map(&mentions);
-                let defaults = f.args.iter().filter_map(|a| a.default.as_ref()).filter_map(&expression_mentions);
-                let body = f.sql_body.iter().flat_map(|b| &b.statements).filter_map(&statement_mentions);
-                types.chain(defaults).chain(body).min()
-            };
-            if let Some(arr) = found.filter(|_| !own(f.oid)) {
-                let label = format!("function {}", crate::functions::qualified_signature(cat, f));
-                let d = Dependent::Function { name: QualName::new(&f.schema, &f.name), oid: f.oid, label };
-                if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
-            }
+        for (d, arr) in function_dependents(cat, oid, mentions, expression_mentions, statement_mentions) {
+            if arr { via_array.push((d, Via::Array)) } else { direct.push((d, Via::Direct)) }
         }
     }
     expression_dependents(cat, expression_mentions, &mut via_array, &mut direct);
@@ -854,6 +832,38 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
     direct.sort_by_key(|(d, _)| d.order());
     via_array.extend(direct);
     via_array
+}
+
+/// The functions using type `oid` of an extension, and whether each does through its array type.
+/// Functions depend on every type they use in PostgreSQL. Here only an extension's types take them
+/// along: `DROP TYPE` and `DROP TABLE` do not look at functions yet.
+fn function_dependents(
+    cat: &Catalog,
+    oid: Oid,
+    mentions: impl Fn(&Type) -> Option<bool>,
+    expression_mentions: impl Fn(&ir::Expr) -> Option<bool>,
+    statement_mentions: impl Fn(&ir::Statement) -> Option<bool>,
+) -> Vec<(Dependent, bool)> {
+    // Its own functions go with the extension.
+    let ext = cat.extensions().find(|e| crate::extensions::types_of(cat, e.oid).iter().any(|t| t.oid() == oid));
+    let members = ext.map(|e| cat.members_of_extension(e.oid)).unwrap_or_default();
+    let own = |f: Oid| members.iter().any(|m| m.class == ExtMemberClass::Function && m.oid == f);
+    let mut out = Vec::new();
+    for f in cat.functions().filter(|f| !own(f.oid)) {
+        let returns: Vec<&Type> = match &f.ret {
+            FuncReturn::Scalar(t) | FuncReturn::SetOf(t) => vec![t],
+            FuncReturn::Table(columns) => columns.iter().map(|(_, t)| t).collect(),
+            FuncReturn::EventTrigger | FuncReturn::None => Vec::new(),
+        };
+        let types = f.args.iter().map(|a| &a.ty).chain(returns).filter_map(&mentions);
+        let defaults = f.args.iter().filter_map(|a| a.default.as_ref()).filter_map(&expression_mentions);
+        let body = f.sql_body.iter().flat_map(|b| &b.statements).filter_map(&statement_mentions);
+        if let Some(arr) = types.chain(defaults).chain(body).min() {
+            let label = format!("function {}", crate::functions::qualified_signature(cat, f));
+            out.push((Dependent::Function { name: QualName::new(&f.schema, &f.name), oid: f.oid, label }, arr));
+        }
+    }
+    out
 }
 
 /// Adds the parts of tables and domains whose expressions name the type (`mentions`: whether through
