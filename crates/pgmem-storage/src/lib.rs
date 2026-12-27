@@ -241,7 +241,13 @@ pub struct Database {
     ssi: Mutex<Ssi>,
     /// Backend process ids handed to sessions (wire connections and embedded sessions).
     next_backend_pid: AtomicI32,
+    /// See [`Database::set_definition_check`].
+    definition_check: OnceLock<DefinitionCheck>,
 }
+
+/// Whether what `side` defined since `base` is as valid in `merged`: `(base, side, merged)`. It may give
+/// what reads a renamed attribute the new name in `merged`.
+pub type DefinitionCheck = fn(&Catalog, &Catalog, &mut Catalog) -> bool;
 
 /// Serializable transactions in flight (by id: the commit sequence their snapshot saw) and
 /// the ones that committed since the oldest of them started.
@@ -298,7 +304,14 @@ impl Database {
             commit_seq: AtomicU64::new(0),
             ssi: Mutex::new(Ssi::default()),
             next_backend_pid: AtomicI32::new(FIRST_BACKEND_PID),
+            definition_check: OnceLock::new(),
         }
+    }
+
+    /// How to tell whether stored expressions survive a merge with another transaction's DDL, which
+    /// storage cannot bind itself. The first one set stays.
+    pub fn set_definition_check(&self, check: DefinitionCheck) {
+        let _ = self.definition_check.set(check);
     }
 
     /// Registers a database name, allocating a stable server-local OID.
@@ -1110,8 +1123,24 @@ impl Txn {
         let strict = self.isolation != Isolation::ReadCommitted;
         // A backstop: the writers' relation locks keep others from changing these.
         let stale_rows = || self.changes.keys().any(|t| cur.catalog.row_rules_changed(base, *t));
-        let merged = if stale_rows() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
+        // Rows in new columns whose type the other side changed. Those in ours are checked against their
+        // definition; theirs may get more until COMMIT, so ours must not have changed it at all.
+        let has_rows =
+            |t: &Oid| self.changes.get(t).is_some_and(|c| !c.inserted.is_empty()) || cur.tables.get(t).is_some_and(|d| !d.rows.is_empty());
+        let other_types = || {
+            cur.catalog.new_columns_of_changed_types(base, ours).iter().any(has_rows)
+                || !ours.new_columns_of_changed_types(base, &cur.catalog).is_empty()
+        };
+        let merged = if stale_rows() || other_types() { None } else { ours.rebase(base, &cur.catalog, strict, &is_current) };
+        // What one side defined is bound again when the other redefined types.
+        let valid = |merged: &mut Catalog| {
+            let Some(check) = db.definition_check.get() else { return true };
+            [(ours, &*cur.catalog), (&*cur.catalog, ours)]
+                .into_iter()
+                .all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
+        };
         merged
+            .and_then(|mut merged| valid(&mut merged).then_some(merged))
             .map(Some)
             .ok_or_else(|| SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"))
     }

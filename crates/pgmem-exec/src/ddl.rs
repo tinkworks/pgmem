@@ -425,6 +425,8 @@ pub(crate) fn alter_table_action(
                 txn.catalog_mut().create_sequence(seq)?;
             }
             if let ir::AlterTableAction::RenameColumn { old, new } = action {
+                // `(value).column` of the row type, bound with the catalog as it was.
+                crate::fielddeps::rename(txn, crate::catalog_views::rowtype_oid_of(table.oid), old, new);
                 rename_column_refs(&mut def, txn.catalog_mut(), old, new);
                 crate::rls::rename_column(txn.catalog_mut(), &table, old, new);
                 crate::rules::rename_column(txn.catalog_mut(), table.oid, old, new);

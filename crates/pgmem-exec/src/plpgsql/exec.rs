@@ -55,6 +55,7 @@ impl Var {
             Some(oid) => (Type::Composite(oid), oid),
             None => {
                 let fields = self.fields.iter().flatten().map(|(name, ty)| usertype::Field {
+                    id: 0,
                     name: name.clone(),
                     ty: ty.clone(),
                     typmod: -1,
@@ -1150,7 +1151,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
             Stmt::Assert { cond, message } => {
                 if !self.eval_bool(cond)? {
                     let msg = match message {
-                        Some(m) => display(&self.eval(m)?),
+                        Some(m) => display(&self.eval(m)?)?,
                         None => "assertion failed".to_owned(),
                     };
                     return Err(SqlError::new(code::ASSERT_FAILURE, msg));
@@ -1193,7 +1194,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 }
             }
             Stmt::Execute { sql, into, using } => {
-                let text = display(&self.eval(sql)?);
+                let text = display(&self.eval(sql)?)?;
                 let r = self.run_dynamic(&text, using)?;
                 if let Some((targets, strict)) = into {
                     let cols: Vec<(String, Type)> = r.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
@@ -1256,7 +1257,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         match q {
             Query::Static(sql) => self.run_sql(sql),
             Query::Dynamic { sql, using } => {
-                let text = display(&self.eval(sql)?);
+                let text = display(&self.eval(sql)?)?;
                 self.run_dynamic(&text, using)
             }
         }
@@ -1291,7 +1292,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
                 let mut args = Vec::new();
                 for a in &r.args {
                     let v = self.eval(a)?;
-                    args.push(if v.is_null() { "<NULL>".to_owned() } else { display(&v) });
+                    args.push(if v.is_null() { "<NULL>".to_owned() } else { display(&v)? });
                 }
                 format_raise(fmt, &args)
             }
@@ -1304,7 +1305,7 @@ impl<'x, 'b, 'a> Interp<'x, 'b, 'a> {
         };
         let (mut detail, mut hint) = (None, None);
         for (opt, e) in &r.options {
-            let v = display(&self.eval(e)?);
+            let v = display(&self.eval(e)?)?;
             match opt.as_str() {
                 "message" => message = v,
                 "detail" => detail = Some(v),
@@ -1364,12 +1365,12 @@ fn format_raise(fmt: &str, args: &[String]) -> String {
 }
 
 /// A value's text output (`::text`).
-pub fn display(v: &Value) -> String {
-    match v {
+pub fn display(v: &Value) -> SqlResult<String> {
+    Ok(match v {
         Value::Null => String::new(),
         Value::Bool(b) => (if *b { "t" } else { "f" }).to_owned(),
-        other => pgmem_types::text::encode(other, &other.natural_type()).unwrap_or_default(),
-    }
+        other => pgmem_types::text::encode(other, &other.natural_type())?,
+    })
 }
 
 fn row_count(r: &crate::session::QueryResult) -> i64 {

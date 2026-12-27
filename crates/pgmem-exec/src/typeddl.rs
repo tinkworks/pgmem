@@ -63,7 +63,8 @@ pub fn create_type(ct: &ir::CreateType, txn: &mut Txn, binder: &Binder) -> SqlRe
                     Some(c) => crate::collation::resolve_for_column(binder.catalog, &ty, c)?,
                     None => None,
                 };
-                fields.push(Field { name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
+                let id = u32::try_from(fields.len() + 1).unwrap_or(u32::MAX);
+                fields.push(Field { id, name: n.clone(), ty, typmod, collation, ndims: t.attndims() });
             }
             TypeDefKind::Composite { fields, relid: 0, dropped: Vec::new() }
         }
@@ -271,45 +272,21 @@ fn rename_type(txn: &mut Txn, mut def: TypeDef, new: &str) -> SqlResult<()> {
     Ok(())
 }
 
-/// Postgres stores expressions resolved to type OIDs, so renames and schema moves do not
-/// invalidate them. pgmem keeps unbound IR with type names, canonicalized to schema-qualified
-/// names when stored (`usertypes::canonicalize_type_names`), so rewrite the exact schema + name
-/// (and `_name` array name) in every stored catalog expression.
+/// `ALTER TYPE ... RENAME` / `SET SCHEMA` and renames of relations, whose row types have their names
+/// ([`Catalog::rewrite_type_refs`]).
 pub(crate) fn rewrite_type_refs(txn: &mut Txn, old_schema: &str, old_name: &str, new_schema: &str, new_name: &str) {
-    let old_array = format!("_{old_name}");
-    let new_array = format!("_{new_name}");
-    rewrite_all_names(txn, &mut |leaf| {
-        let ir::Leaf::Type(ty) = leaf else { return };
-        if ty.schema.as_deref() != Some(old_schema) {
-            return;
-        }
-        if ty.name == old_name {
-            ty.schema = Some(new_schema.to_owned());
-            ty.name = new_name.to_owned();
-        } else if ty.name == old_array {
-            ty.schema = Some(new_schema.to_owned());
-            ty.name = new_array.clone();
-        }
-    });
+    txn.catalog_mut().rewrite_type_refs(&[(QualName::new(old_schema, old_name), QualName::new(new_schema, new_name))]);
 }
 
-/// `ALTER COLLATION ... RENAME` / `SET SCHEMA`: stored expressions name the collation by schema
-/// and name (`old` and `new` are both).
+/// `ALTER COLLATION ... RENAME` / `SET SCHEMA` (`old` and `new` are schema and name).
 pub(crate) fn rewrite_collation_refs(txn: &mut Txn, old: (&str, &str), new: (&str, &str)) {
-    rewrite_all_names(txn, &mut |leaf| {
-        if let ir::Leaf::Collation(name) = leaf
-            && name.schema() == Some(old.0)
-            && name.base() == old.1
-        {
-            *name = ir::ObjectName(vec![new.0.to_owned(), new.1.to_owned()]);
-        }
-    });
+    txn.catalog_mut().rewrite_collation_refs(&[(QualName::new(old.0, old.1), QualName::new(new.0, new.1))]);
 }
 
 /// `ALTER SCHEMA old RENAME TO new`: every qualified type, collation, relation or function name in the schema moves, and
 /// stored view / matview / policy search paths refer to the new schema name.
 pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &str) {
-    rewrite_all_names(txn, &mut |leaf| match leaf {
+    txn.catalog_mut().rewrite_names(&mut |leaf| match leaf {
         ir::Leaf::Type(ty) if ty.schema.as_deref() == Some(old_schema) => ty.schema = Some(new_schema.to_owned()),
         ir::Leaf::Collation(name) | ir::Leaf::Relation(name) | ir::Leaf::Target(name) | ir::Leaf::Function(name)
             if name.schema() == Some(old_schema) =>
@@ -357,183 +334,6 @@ pub(crate) fn rewrite_schema_refs(txn: &mut Txn, old_schema: &str, new_schema: &
         if def.exprs_mut().filter_map(|e| replace(&mut e.search_path).then_some(())).count() > 0 {
             txn.catalog_mut().put_policy(def);
         }
-    }
-}
-
-fn visit_expr_names(e: &mut ir::Expr, f: &mut dyn FnMut(ir::Leaf)) {
-    e.walk_leaves_mut(f);
-}
-
-fn visit_query_names(q: &mut ir::Query, f: &mut dyn FnMut(ir::Leaf)) {
-    q.walk_leaves_mut(f);
-}
-
-fn rewrite_column_names(col: &mut pgmem_catalog::ColumnDef, f: &mut dyn FnMut(ir::Leaf)) {
-    if let Some(e) = &mut col.default {
-        visit_expr_names(e, f);
-    }
-    if let Some(e) = &mut col.generated {
-        visit_expr_names(e, f);
-    }
-}
-
-fn rewrite_table_constraint_names(con: &mut pgmem_catalog::Constraint, f: &mut dyn FnMut(ir::Leaf)) {
-    match &mut con.kind {
-        pgmem_catalog::ConstraintKind::Check { expr } => visit_expr_names(expr, f),
-        pgmem_catalog::ConstraintKind::Exclude { elements, predicate, .. } => {
-            for (e, _) in elements {
-                visit_expr_names(e, f);
-            }
-            if let Some(p) = predicate {
-                visit_expr_names(p, f);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_index_names(idx: &mut pgmem_catalog::IndexDef, f: &mut dyn FnMut(ir::Leaf)) {
-    for e in &mut idx.exprs {
-        visit_expr_names(e, f);
-    }
-    if let Some(p) = &mut idx.predicate {
-        visit_expr_names(p, f);
-    }
-}
-
-fn rewrite_table_names(txn: &mut Txn, table: &pgmem_catalog::TableDef, snapshot: &Catalog, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = table.clone();
-    for col in &mut def.columns {
-        rewrite_column_names(col, f);
-    }
-    for con in &mut def.constraints {
-        rewrite_table_constraint_names(con, f);
-    }
-    for idx in &mut def.indexes {
-        rewrite_index_names(idx, f);
-    }
-    if let Some(mv) = &mut def.matview {
-        visit_query_names(&mut mv.query, f);
-    }
-    if def != *table {
-        let key = def.qualified();
-        txn.catalog_mut().replace_table(&key, def);
-    }
-    if let Some(pk) = snapshot.partition_key(table.oid) {
-        let mut key = pk.clone();
-        for part in &mut key.parts {
-            if let pgmem_catalog::PartitionKeyPart::Expr(e) = part {
-                visit_expr_names(e, f);
-            }
-        }
-        if key != *pk {
-            txn.catalog_mut().set_partition_key(table.oid, Some(key));
-        }
-    }
-}
-
-fn rewrite_view_names(txn: &mut Txn, view: &pgmem_catalog::ViewDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = view.clone();
-    visit_query_names(&mut def.query, f);
-    if def != *view {
-        txn.catalog_mut().replace_view(&QualName::new(&def.schema, &def.name), def);
-    }
-}
-
-fn rewrite_type_def_names(txn: &mut Txn, original: &TypeDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = original.clone();
-    if let TypeDefKind::Domain { default, checks, .. } = &mut def.kind {
-        if let Some(e) = default {
-            visit_expr_names(e, f);
-        }
-        for c in checks {
-            visit_expr_names(&mut c.expr, f);
-        }
-    }
-    if def != *original {
-        txn.catalog_mut().replace_type(&QualName::new(&def.schema, &def.name), def);
-    }
-}
-
-fn rewrite_function_names(txn: &mut Txn, func: &pgmem_catalog::FunctionDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = func.clone();
-    for arg in &mut def.args {
-        if let Some(e) = &mut arg.default {
-            visit_expr_names(e, f);
-        }
-    }
-    if let Some(body) = &mut def.sql_body {
-        Arc::make_mut(body).statements.iter_mut().for_each(|s| s.walk_leaves_mut(f));
-    }
-    if def != *func {
-        txn.catalog_mut().put_function(def);
-    }
-}
-
-fn rewrite_policy_names(txn: &mut Txn, policy: &pgmem_catalog::PolicyDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = policy.clone();
-    for e in def.exprs_mut() {
-        visit_expr_names(&mut e.expr, f);
-    }
-    if def != *policy {
-        txn.catalog_mut().put_policy(def);
-    }
-}
-
-fn rewrite_rule_names(txn: &mut Txn, rule: &pgmem_catalog::RuleDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = rule.clone();
-    def.condition.iter_mut().for_each(|e| visit_expr_names(e, f));
-    def.actions.iter_mut().for_each(|a| a.walk_leaves_mut(f));
-    if def != *rule {
-        txn.catalog_mut().put_rule(def);
-    }
-}
-
-fn rewrite_statistics_names(txn: &mut Txn, stats: &pgmem_catalog::StatisticsDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = stats.clone();
-    for e in &mut def.exprs {
-        visit_expr_names(e, f);
-    }
-    if def != *stats {
-        txn.catalog_mut().put_statistics(def);
-    }
-}
-
-fn rewrite_trigger_names(txn: &mut Txn, trigger: &pgmem_catalog::TriggerDef, f: &mut dyn FnMut(ir::Leaf)) {
-    let mut def = trigger.clone();
-    if let Some(w) = &mut def.when {
-        visit_expr_names(w, f);
-    }
-    if def != *trigger {
-        txn.catalog_mut().put_trigger(def);
-    }
-}
-
-fn rewrite_all_names(txn: &mut Txn, f: &mut dyn FnMut(ir::Leaf)) {
-    let snapshot = txn.catalog().clone();
-    for t in snapshot.tables() {
-        rewrite_table_names(txn, t, &snapshot, f);
-    }
-    for v in snapshot.views() {
-        rewrite_view_names(txn, v, f);
-    }
-    for t in snapshot.types() {
-        rewrite_type_def_names(txn, t, f);
-    }
-    for func in snapshot.functions() {
-        rewrite_function_names(txn, func, f);
-    }
-    for p in snapshot.policies() {
-        rewrite_policy_names(txn, p, f);
-    }
-    for s in snapshot.statistics() {
-        rewrite_statistics_names(txn, s, f);
-    }
-    for r in snapshot.rules() {
-        rewrite_rule_names(txn, r, f);
-    }
-    for tr in snapshot.triggers() {
-        rewrite_trigger_names(txn, tr, f);
     }
 }
 

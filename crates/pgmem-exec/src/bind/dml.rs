@@ -943,6 +943,7 @@ fn bind_store(b: &Binder, col: &ColumnDef, old: Expr, steps: &[TargetStep], valu
                     .position(|f| f.name == *field)
                     .ok_or_else(|| cannot(code::UNDEFINED_COLUMN, format!("there is no such column in data type {}", ty.name())))?;
                 b.note_field(&ty, field);
+                b.note_attribute(&ty, field);
                 (ty, typmod) = (fields[idx].ty.clone(), fields[idx].typmod);
                 bound.push(StoreStep::Field { idx, type_oid: oid, width: fields.len() });
             }

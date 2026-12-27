@@ -552,3 +552,25 @@ fn rules_reading_an_attribute_are_listed_and_dropped_with_it() {
     c.batch_execute("ALTER TYPE p DROP ATTRIBUTE x CASCADE").expect("cascade");
     assert_eq!(rows(&mut c, "SELECT rulename FROM pg_rules WHERE tablename IN ('t', 'v') ORDER BY 1"), ["r4"]);
 }
+
+/// `(value).column` of a table's row type follows `ALTER TABLE ... RENAME COLUMN`, also where a view
+/// was written with `(value).*`.
+#[test]
+fn reads_of_a_row_type_follow_a_renamed_column() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (i int, j text);
+         CREATE TABLE tr (r t, i int CHECK (i <> (r).i));
+         CREATE INDEX ix ON tr (((r).i));
+         INSERT INTO tr VALUES (ROW(1, 'a'), 2);
+         CREATE VIEW stars AS SELECT (r).* FROM tr;
+         CREATE VIEW fields AS SELECT (r).i, i AS own FROM tr WHERE (r).i < tr.i;
+         ALTER TABLE t RENAME COLUMN i TO w;",
+    )
+    .expect("rename");
+    assert_eq!(rows(&mut c, "SELECT i || j FROM stars"), ["1a"]);
+    assert_eq!(rows(&mut c, "SELECT i || ' ' || own FROM fields"), ["1 2"]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_viewdef('stars')"), [" SELECT (r).w AS i,\n    (r).j AS j\n   FROM tr;"]);
+    assert_eq!(rows(&mut c, "SELECT pg_get_indexdef('ix'::regclass)"), ["CREATE INDEX ix ON public.tr USING btree (((r).w))"]);
+    expect_code(c.batch_execute("INSERT INTO tr VALUES (ROW(3, 'a'), 3)"), "23514");
+}

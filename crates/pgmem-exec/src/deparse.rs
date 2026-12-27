@@ -118,6 +118,28 @@ pub fn deparse_predicate(catalog: &Catalog, table: &TableDef, e: &ir::Expr) -> S
     })
 }
 
+/// `pg_get_expr(expr, relid, true)`: `text`, an expression this module printed under the current
+/// search path (or a list of them, `pg_index.indexprs`), printed again with only the parentheses
+/// pretty mode keeps. `None` for a text that is no expression (a partition bound).
+pub fn pretty_expr(catalog: &Catalog, table: &TableDef, text: &str) -> SqlResult<Option<String>> {
+    let Ok(stmts) = pgmem_parse::parse(&format!("SELECT {text}")) else { return Ok(None) };
+    let [ir::Statement::Query(q)] = stmts.as_slice() else { return Ok(None) };
+    let ir::SetExpr::Select(s) = &q.body else { return Ok(None) };
+    guarded(|| {
+        let mut a = table_analyzer(catalog, table);
+        // The text names functions as the current path finds them.
+        a.function_path = None;
+        let mut print = |item: &ir::SelectItem| match item {
+            ir::SelectItem::Expr { expr, alias: None } => {
+                let n = a.expr(expr);
+                Some(with_pretty(true, || expr_text(catalog, &n)))
+            }
+            _ => None,
+        };
+        Ok(s.projection.iter().map(&mut print).collect::<Option<Vec<_>>>().map(|items| items.join(", ")))
+    })
+}
+
 /// A policy's expression on `table`, as `pg_get_expr(polqual, polrelid)` prints it: with the
 /// names its relations and functions have now.
 pub fn deparse_policy_expr(catalog: &Catalog, table: &TableDef, e: &pgmem_catalog::PolicyExpr) -> SqlResult<String> {
@@ -161,9 +183,36 @@ pub fn deparse_domain_check(catalog: &Catalog, schema: &str, base: &pgmem_types:
 
 /// The expression coerced to the column's type, as `cookDefault` stores it.
 fn column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef, e: &ir::Expr) -> Node {
-    let mut a = table_analyzer(catalog, table);
-    let n = a.expr(e);
+    let n = table_analyzer(catalog, table).expr(e);
     coerce(n, &column.ty, column.typmod, false)
+}
+
+/// What the text of a `pg_attrdef.adbin` starts with. No expression starts with a brace.
+const COLUMN_EXPR: &str = "{COLUMNEXPR ";
+
+/// `pg_attrdef.adbin` of column `attnum`, whose expression prints as `text`. It names the column
+/// because the text alone doesn't show the conversion to the column's type, which decides the
+/// parentheses of pretty mode: `1 + 2` for an `int` column, `(1 + 2)` for a `bigint` one.
+pub fn column_expr_tree(attnum: usize, text: &str) -> String {
+    format!("{COLUMN_EXPR}{attnum} {text}}}")
+}
+
+/// The column number and the text of a [`column_expr_tree`].
+pub fn parse_column_expr_tree(tree: &str) -> Option<(usize, &str)> {
+    let (attnum, text) = tree.strip_prefix(COLUMN_EXPR)?.strip_suffix('}')?.split_once(' ')?;
+    Some((attnum.parse().ok()?, text))
+}
+
+/// The default or generation expression of column `attnum` of `table`, as
+/// `pg_get_expr(adbin, adrelid, true)` prints it. `None` if there is none.
+pub fn pretty_column_expr(catalog: &Catalog, table: &TableDef, attnum: usize) -> SqlResult<Option<String>> {
+    let Some((_, column)) = table.live_columns().find(|(i, _)| i + 1 == attnum) else { return Ok(None) };
+    with_pretty(true, || deparse_column_expr(catalog, table, column))
+}
+
+/// The expression `pg_attrdef` lists for a column: its default or its generation expression.
+pub fn deparse_column_expr(catalog: &Catalog, table: &TableDef, column: &ColumnDef) -> SqlResult<Option<String>> {
+    if column.generated.is_some() { deparse_generated(catalog, table, column) } else { deparse_default(catalog, table, column) }
 }
 
 /// A column default as `pg_get_expr(adbin, adrelid)` / `information_schema.columns
@@ -181,6 +230,57 @@ pub fn deparse_default(catalog: &Catalog, table: &TableDef, column: &ColumnDef) 
             return Ok(None);
         }
         Ok(Some(expr_text(catalog, &n)))
+    })
+}
+
+/// What the text of a `pg_proc.proargdefaults` of a user function starts with.
+const ARGUMENT_DEFAULTS: &str = "{ARGDEFAULTS ";
+
+/// `pg_proc.proargdefaults` of function `oid`, whose defaults print as `text`. It names the
+/// function so that pretty mode can print the defaults again (see [`column_expr_tree`]).
+pub fn argument_defaults_tree(oid: u32, text: &str) -> String {
+    format!("{ARGUMENT_DEFAULTS}{oid} {text}}}")
+}
+
+/// The function's OID and the text of an [`argument_defaults_tree`].
+pub fn parse_argument_defaults_tree(tree: &str) -> Option<(u32, &str)> {
+    let (oid, text) = tree.strip_prefix(ARGUMENT_DEFAULTS)?.strip_suffix('}')?.split_once(' ')?;
+    Some((oid.parse().ok()?, text))
+}
+
+/// The default of a parameter of `f` coerced to the parameter's type, as `interpret_function_parameter_list`
+/// stores it.
+fn argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> Node {
+    column_expr(catalog, &TableDef::empty(&f.schema, ""), &ColumnDef::new("", ty.clone()), default)
+}
+
+/// The default of a parameter of type `ty` of `f`, as `pg_get_function_arguments` prints it: on
+/// one line, and never in pretty mode.
+pub fn deparse_argument_default(catalog: &Catalog, f: &FunctionDef, ty: &Type, default: &ir::Expr) -> SqlResult<String> {
+    guarded(|| {
+        let n = argument_default(catalog, f, ty, default);
+        Ok(with_pretty(false, || {
+            let mut p = Printer::new(false, catalog, None).on_one_line();
+            p.expr(&n, false);
+            p.buf
+        }))
+    })
+}
+
+/// The defaults of `f`'s parameters, as `pg_get_expr(proargdefaults, 0)` prints them. `None` if
+/// it has none.
+pub fn deparse_argument_defaults(catalog: &Catalog, f: &FunctionDef) -> SqlResult<Option<String>> {
+    guarded(|| {
+        let mut p = Printer::new(false, catalog, None);
+        let mut any = false;
+        for (ty, default) in f.args.iter().filter_map(|a| Some((&a.ty, a.default.as_ref()?))) {
+            if any {
+                p.buf.push_str(", ");
+            }
+            p.expr(&argument_default(catalog, f, ty, default), false);
+            any = true;
+        }
+        Ok(any.then_some(p.buf))
     })
 }
 

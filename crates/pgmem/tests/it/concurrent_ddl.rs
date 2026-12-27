@@ -1072,6 +1072,449 @@ fn independent_changes_both_commit() {
     }
 }
 
+/// What the pairs of [`uses_of_a_changed_type_both_commit`] and the tests after it are about.
+const TYPES: &str = "CREATE DOMAIN dom AS int; CREATE TYPE en AS ENUM ('a', 'b'); CREATE TYPE comp AS (a int, b int); CREATE SCHEMA sc; \
+    CREATE COLLATION co FROM \"C\"; CREATE TABLE t (i int, j text); CREATE TABLE tc (x comp, e en, d dom); \
+    CREATE VIEW vw AS SELECT e AS y FROM tc; CREATE TYPE old AS ENUM ('o'); CREATE TYPE cv AS (a varchar(10)); \
+    CREATE TABLE tv (v varchar(10)); CREATE TYPE outr AS (i comp); \
+    CREATE TABLE u (i int); CREATE SCHEMA s9; CREATE TABLE s9.t (i int); CREATE TYPE s9.comp AS (a int, b int); \
+    CREATE FUNCTION fc() RETURNS comp LANGUAGE sql AS 'SELECT NULL::comp'; CREATE TYPE o2 AS (p int)";
+
+/// Gives the label of one value to another.
+const REUSE: &str = "ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en RENAME VALUE 'b' TO 'a'";
+
+/// Gives the name of one attribute to another.
+const SWAP: &str = "ALTER TYPE comp RENAME ATTRIBUTE a TO z; ALTER TYPE comp RENAME ATTRIBUTE b TO a";
+
+/// Runs the pair with A's transaction still open when B's statement runs, and returns what `check` then
+/// says. Both must commit.
+fn after_both(a: &str, b: &'static str, check: &str) -> Vec<String> {
+    let (stmt, commit, _db, mut c) = race(TYPES, a, b, "CREATE TABLE zz_b (i int)");
+    assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+    texts(&mut c, check)
+}
+
+/// PostgreSQL does not lock a domain or enum that is renamed, moved or redefined against new objects
+/// that use it: they hold its OID, and follow.
+#[test]
+fn uses_of_a_changed_type_both_commit() {
+    for (alter, create, check, expected) in [
+        (
+            "ALTER DOMAIN dom RENAME TO dom2",
+            "CREATE TABLE n (x dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)::text || x",
+            "dom21",
+        ),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE VIEW n AS SELECT 1::dom AS x", "SELECT pg_get_viewdef('n')", " SELECT (1)::dom2 AS x;"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "ALTER TABLE t ADD CHECK (i::dom > 0)", "INSERT INTO t VALUES (1) RETURNING i::dom2", "1"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN n AS dom CHECK (value <> 0::dom)", "SELECT 1::n", "1"),
+        (
+            "ALTER DOMAIN dom RENAME TO dom2",
+            "CREATE FUNCTION n(x dom DEFAULT 4::dom) RETURNS dom LANGUAGE sql AS 'SELECT x'",
+            "SELECT pg_typeof(n())::text || n()",
+            "dom24",
+        ),
+        (
+            "ALTER DOMAIN dom SET SCHEMA sc",
+            "CREATE TABLE n (x dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)",
+            "sc.dom",
+        ),
+        ("ALTER TYPE en RENAME TO en2", "CREATE VIEW n AS SELECT 'a'::en AS x", "SELECT pg_get_viewdef('n')", " SELECT 'a'::en2 AS x;"),
+        ("ALTER TYPE en RENAME TO en2", "CREATE VIEW n AS SELECT '{a}'::en[] AS x", "SELECT x::text || pg_typeof(x) FROM n", "{a}en2[]"),
+        ("ALTER DOMAIN dom SET SCHEMA sc", "CREATE INDEX n ON t ((i::dom))", "INSERT INTO t VALUES (1, 'a') RETURNING i", "1"),
+        // The old name is another type's by the time both have committed.
+        (
+            "ALTER TYPE en RENAME TO en2; ALTER DOMAIN dom RENAME TO en; ALTER TYPE en2 RENAME TO dom",
+            "CREATE TABLE n (x en DEFAULT 'a'::en, y dom DEFAULT 1::dom)",
+            "INSERT INTO n DEFAULT VALUES RETURNING pg_typeof(x)::text || x || pg_typeof(y) || y",
+            "domaen1",
+        ),
+        // The new name was a dropped type's.
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (i int)", "SELECT 'a'::old", "a"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "ALTER TABLE t ADD COLUMN k int", "SELECT 'a'::old", "a"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x en)", "INSERT INTO n VALUES ('a') RETURNING pg_typeof(x)", "old"),
+        (
+            "CREATE SCHEMA s2; ALTER DOMAIN dom SET SCHEMA s2",
+            "CREATE TABLE n (x dom)",
+            "INSERT INTO n VALUES (1) RETURNING pg_typeof(x)",
+            "s2.dom",
+        ),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom)", "INSERT INTO n VALUES (2) RETURNING x", "2"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE VIEW n AS SELECT 1::dom AS x", "SELECT x FROM n", "1"),
+        (
+            "ALTER DOMAIN dom ADD CHECK (value > 0)",
+            "ALTER TABLE t ADD COLUMN x dom DEFAULT 3",
+            "INSERT INTO t DEFAULT VALUES RETURNING x",
+            "3",
+        ),
+        ("ALTER DOMAIN dom SET DEFAULT 7", "CREATE TABLE n (x dom)", "INSERT INTO n DEFAULT VALUES RETURNING x", "7"),
+        ("ALTER DOMAIN dom SET DEFAULT 7", "CREATE TABLE n (x dom); INSERT INTO n VALUES (1)", "SELECT x FROM n", "1"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en)", "INSERT INTO n VALUES ('z') RETURNING x", "z"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en); INSERT INTO n VALUES ('a')", "SELECT x FROM n", "z"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS x FROM tc WHERE e = 'b'", "SELECT count(*) FROM n", "0"),
+    ] {
+        assert_eq!(after_both(alter, create, check), [expected], "A `{alter}`, B `{create}`");
+        // In the other order, a constraint that is added while the new table is not committed yet is
+        // refused in pgmem: rows may be added to the table before the constraint is committed.
+        if !alter.contains("CHECK") || create.contains("VIEW") || self::setup().0.is_real_postgres() {
+            assert_eq!(after_both(create, alter, check), [expected], "A `{create}`, B `{alter}`");
+        }
+    }
+}
+
+/// A composite type or collation that changes next to a new object that uses it. In PostgreSQL the second
+/// statement may wait for the other transaction.
+#[test]
+fn a_changed_composite_type_or_collation_and_its_new_user_both_commit() {
+    for (a, b, check, expected) in [
+        ("CREATE TABLE n (x comp)", "ALTER TYPE comp RENAME TO comp2", "INSERT INTO n VALUES ((1, 2)) RETURNING pg_typeof(x)", "comp2"),
+        (
+            "CREATE VIEW n AS SELECT (row(1, 2)::comp).b AS x",
+            "ALTER TYPE comp RENAME TO comp2",
+            "SELECT x::text || (pg_get_viewdef('n') LIKE '%::comp2)%')::text FROM n",
+            "2true",
+        ),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE TABLE n (x comp)", "INSERT INTO n VALUES ((1, 2)) RETURNING (x).z", "1"),
+        ("CREATE TABLE n (x comp)", "ALTER TYPE comp RENAME ATTRIBUTE a TO z", "INSERT INTO n VALUES ((1, 2)) RETURNING (x).z", "1"),
+        ("CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))", "ALTER TYPE comp RENAME ATTRIBUTE a TO z", "SELECT (x).z FROM n", "1"),
+        ("CREATE VIEW n AS SELECT (x).a AS y FROM tc", "ALTER TYPE comp RENAME ATTRIBUTE b TO z", "SELECT count(y) FROM n", "0"),
+        (
+            "CREATE VIEW n AS SELECT j COLLATE co AS x FROM t",
+            "ALTER COLLATION co RENAME TO co2",
+            "SELECT pg_get_viewdef('n')",
+            " SELECT (j COLLATE co2) AS x\n   FROM t;",
+        ),
+        (
+            "CREATE INDEX n ON t ((j COLLATE co || 'x'))",
+            "ALTER COLLATION co SET SCHEMA sc",
+            "INSERT INTO t VALUES (1, 'a') RETURNING i",
+            "1",
+        ),
+    ] {
+        assert_eq!(after_both(a, b, check), [expected], "A `{a}`, B `{b}`");
+    }
+}
+
+/// A statement that waited for an `ALTER TYPE` is analyzed with the attributes the type has now.
+#[test]
+fn a_statement_that_waited_for_a_changed_type_sees_its_attributes() {
+    let alter = "ALTER TYPE comp DROP ATTRIBUTE a";
+    for b in ["CREATE INDEX n ON tc (((x).a))", "CREATE POLICY n ON tc USING ((x).a > 0)", "ALTER TABLE tc ADD CHECK ((x).a > 0)"] {
+        let (stmt, _, _db, _c) = race(TYPES, alter, b, "SELECT 1");
+        assert_eq!(stmt, Err("42703".to_owned()), "A `{alter}`, B `{b}`");
+    }
+    let add = "ALTER TYPE comp ADD ATTRIBUTE c int";
+    assert_eq!(after_both(add, "CREATE INDEX n ON tc (((x).c))", "SELECT count(*) FROM pg_class WHERE relname = 'n'"), ["1"]);
+}
+
+/// Something else that has the name of a changed table or type is no use of it.
+#[test]
+fn an_unrelated_object_with_the_name_of_a_changed_one_commits() {
+    for (alter, create) in [
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT t.i FROM u AS t"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE MATERIALIZED VIEW n AS SELECT t.i FROM u AS t"),
+        ("ALTER TABLE t DROP COLUMN j", "CREATE VIEW n AS WITH t AS (SELECT 1 AS i) SELECT i FROM t"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE DOMAIN n AS int CONSTRAINT t CHECK (value > 0)"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT NULL::s9.t AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::s9.comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT comp.i FROM u AS comp"),
+        ("ALTER TYPE s9.comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT tc.i AS a FROM u AS tc"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT en.i FROM u AS en WHERE 'a' <> 'b'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).a FROM tc WHERE e = 'a'"),
+    ] {
+        for (a, b) in [(alter, create), (create, alter)] {
+            assert_eq!(after_both(a, b, "SELECT 1"), ["1"]);
+        }
+    }
+}
+
+/// A new object that uses a changed type, but neither names what is gone nor writes a value with the old
+/// attributes: a NULL has none, `(x).*` has those there are, and strings beside it are no values of it.
+#[test]
+fn uses_a_changed_type_does_not_break_both_commit() {
+    let setup = format!(
+        "{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a'); \
+        CREATE FUNCTION ft(k text) RETURNS t LANGUAGE sql AS 'SELECT i, $1 FROM (VALUES (1)) v(i)'; \
+        CREATE VIEW lab AS SELECT 'a'::en AS l, 'a'::en <> 'b' AS is_l; CREATE DOMAIN not_l AS en CHECK (value <> 'a'); \
+        CREATE VIEW reads_a AS SELECT (x).a AS y FROM tc"
+    );
+    let (add_column, add_attribute) = ("ALTER TABLE t ADD COLUMN k int", "ALTER TYPE comp ADD ATTRIBUTE c int");
+    let (drop_column, rename_value) = ("ALTER TABLE t DROP COLUMN j", "ALTER TYPE en RENAME VALUE 'a' TO 'z'");
+    for (alter, create, check, expected) in [
+        (add_column, "CREATE VIEW n AS SELECT r.i FROM jsonb_populate_record(NULL::t, '{\"i\":1}') r", "SELECT i FROM n", "1"),
+        (add_column, "CREATE VIEW n AS SELECT r.i FROM jsonb_populate_recordset(NULL::t, '[{\"i\":1}]') r", "SELECT i FROM n", "1"),
+        (add_column, "CREATE VIEW n AS SELECT NULL::t AS x", "SELECT count(*) FROM n WHERE x IS NULL", "1"),
+        (add_column, "CREATE VIEW n AS SELECT (NULL::t).i AS x", "SELECT count(*) FROM n WHERE x IS NULL", "1"),
+        (add_attribute, "CREATE VIEW n AS SELECT (NULL::comp).a AS x", "SELECT count(*) FROM n WHERE x IS NULL", "1"),
+        (add_attribute, "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE x = NULL::comp", "SELECT count(*) FROM n", "0"),
+        (add_attribute, "CREATE VIEW n AS SELECT (x).* FROM tc", "SELECT count(a) FROM n", "0"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT (x).* FROM tc", "SELECT count(a) FROM n", "0"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO w", "CREATE VIEW n AS SELECT (x).* FROM tc", "SELECT count(b) FROM n", "0"),
+        ("ALTER TABLE t RENAME COLUMN i TO w", "CREATE VIEW n AS SELECT (r).* FROM tr", "SELECT j FROM n", "a"),
+        (add_column, "CREATE VIEW n AS SELECT (r).* FROM tr", "SELECT i FROM n", "1"),
+        (add_column, "CREATE VIEW n AS SELECT r FROM tr WHERE s = 'a'", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE VIEW n AS SELECT r, 'a' AS y FROM tr", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE VIEW n AS SELECT 'b' AS z, tr.*, 'a' AS y FROM tr", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE VIEW n AS SELECT q.* FROM (SELECT r, 'a' AS y FROM tr) q", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE VIEW n AS WITH q AS (SELECT r, 'a' AS y FROM tr) SELECT r FROM q", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE VIEW n AS SELECT r, v FROM tr, string_to_table('a', ',') v", "SELECT r FROM n", "(1,a,)"),
+        (add_column, "CREATE FUNCTION n(r t DEFAULT NULL) RETURNS int LANGUAGE sql AS 'SELECT 1'", "SELECT n()", "1"),
+        (add_attribute, "CREATE DOMAIN n AS comp DEFAULT NULL", "SELECT count(*) FROM pg_type WHERE typname = 'n'", "1"),
+        // A string argument has the type the function declares, not that of its result.
+        (add_attribute, "CREATE VIEW n AS SELECT x, ft('a') IS NULL AS r FROM tc", "SELECT count(*) FROM n", "0"),
+        (drop_column, "CREATE VIEW n AS SELECT ft('a') IS NULL AS r", "SELECT count(*) FROM pg_class WHERE relname = 'n'", "1"),
+        // Constants beside `*`, where the columns merge or the rows of two queries do.
+        (
+            add_column,
+            "CREATE VIEW n AS SELECT * FROM tr LEFT JOIN (SELECT s, 'q' AS z FROM tr) v USING (s)",
+            "SELECT r::text || s || z FROM n",
+            "(1,a,)aq",
+        ),
+        (
+            add_column,
+            "CREATE VIEW n AS SELECT tr.*, 'x' AS y FROM tr UNION ALL SELECT tr.*, 'z' FROM tr",
+            "SELECT string_agg(r::text || y, ' ' ORDER BY y) FROM n",
+            "(1,a,)x (1,a,)z",
+        ),
+        // Something else has the name of the lost label, attribute or column.
+        (rename_value, "CREATE VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (rename_value, "CREATE VIEW n AS SELECT e, 'a' AS a FROM tc WHERE 'a' <> 'b'", "SELECT count(a) FROM n", "0"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT (x).a AS b FROM tc", "SELECT count(b) FROM n", "0"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT (x).a FROM tc WHERE e = 'b'", "SELECT count(a) FROM n", "0"),
+        (drop_column, "CREATE VIEW n AS SELECT (r).i FROM tr WHERE s = 'a' OR s = 'j'", "SELECT i FROM n", "1"),
+        // The constant is one of a type that did not change.
+        (add_attribute, "CREATE VIEW n AS SELECT x, COALESCE(e, 'a') AS y FROM tc", "SELECT count(*) FROM n", "0"),
+        (add_attribute, "CREATE FUNCTION n() RETURNS text LANGUAGE sql RETURN '(1,2)'", "SELECT n()", "(1,2)"),
+        // A parameter that is no use of what changed.
+        (add_attribute, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a", "SELECT (n(NULL) IS NULL)::text", "true"),
+        // The label that is another value's now is in a string, or in what the new object only reads.
+        (REUSE, "CREATE VIEW n AS SELECT e, 'a' AS y FROM tc WHERE 'a'::text <> 'b'", "SELECT count(*) FROM n", "0"),
+        (REUSE, "CREATE VIEW n AS SELECT * FROM lab", "SELECT l::text || is_l FROM n", "ztrue"),
+        (REUSE, "CREATE TABLE n (x not_l DEFAULT NULL)", "INSERT INTO n VALUES ('a') RETURNING x", "a"),
+        // The name that is another attribute's now is a column's or another type's, or in what the new object only reads.
+        (SWAP, "CREATE VIEW n AS SELECT q.a FROM (SELECT 1 AS a FROM tc) q", "SELECT count(a) FROM n", "0"),
+        (SWAP, "CREATE DOMAIN n AS s9.comp CHECK ((value).a = 1)", "SELECT ('(1,2)'::n)::text", "(1,2)"),
+        (SWAP, "CREATE VIEW n AS SELECT y FROM reads_a", "SELECT count(y) FROM n", "0"),
+        // An attribute that only moved is the same one.
+        ("ALTER TYPE s9.comp DROP ATTRIBUTE a", "CREATE DOMAIN n AS s9.comp CHECK ((value).b = 1)", "SELECT ('(1)'::n)::text", "(1)"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE DOMAIN n AS comp CHECK ((value).b = 2)", "SELECT ('(1,2)'::n)::text", "(1,2)"),
+        // Neither type contains the other.
+        (add_attribute, "ALTER TYPE outr ADD ATTRIBUTE q comp", "SELECT count((NULL::outr).q)", "0"),
+        (add_attribute, "ALTER TYPE o2 ADD ATTRIBUTE q comp", "SELECT count((NULL::o2).q)", "0"),
+    ] {
+        for (a, b) in [(alter, create), (create, alter)] {
+            let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            assert_eq!(texts(&mut c, check), [expected], "A `{a}`, B `{b}`");
+        }
+    }
+    // Nor does the string break a function's own row, wherever that goes.
+    for create in [
+        "CREATE VIEW n AS SELECT fn('a') AS r",
+        "CREATE VIEW n AS SELECT f AS r FROM fn('a') f",
+        "CREATE FUNCTION n() RETURNS t LANGUAGE sql RETURN fn('a')",
+    ] {
+        let setup = format!("{setup}; CREATE FUNCTION fn(k text) RETURNS t LANGUAGE sql AS 'SELECT r FROM tr WHERE s = $1'");
+        for (a, b) in [(add_column, create), (create, add_column)] {
+            let (stmt, commit, _db, mut c) = race(&setup, a, b, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            let read = if create.contains("VIEW") { "SELECT r FROM n" } else { "SELECT n()" };
+            assert_eq!(texts(&mut c, read), ["(1,a,)"], "A `{a}`, B `{b}`");
+        }
+    }
+    // The other way round pgmem refuses it: the new table may get rows before the ALTER commits.
+    let (stmt, commit, _db, mut c) = race(&setup, add_column, "CREATE TABLE n (r t DEFAULT NULL)", "SELECT 1");
+    assert_eq!(stmt.and(commit), Ok(()));
+    assert_eq!(texts(&mut c, "INSERT INTO n DEFAULT VALUES RETURNING (r IS NULL)::text"), ["true"]);
+}
+
+/// A new view or rule reads an attribute or column that is renamed meanwhile under its new name, and a
+/// view keeps its column names.
+#[test]
+fn a_query_that_reads_a_renamed_attribute_follows_it() {
+    let setup = format!("{TYPES}; CREATE TABLE tr (r t, s text); INSERT INTO tr VALUES (ROW(1, 'a'), 'a')");
+    let rename = "ALTER TYPE comp RENAME ATTRIBUTE a TO w";
+    let both = "ALTER TYPE comp RENAME ATTRIBUTE a TO w; ALTER TYPE comp RENAME ATTRIBUTE b TO v";
+    let view = " SELECT (x).w AS a,\n    (x).v AS b\n   FROM tc;";
+    let rule = "SELECT (definition ~ 'new.x\\).w')::text FROM pg_rules WHERE rulename = 'n'";
+    for (alter, create, check, expected) in [
+        (rename, "CREATE VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (both, "CREATE VIEW n AS SELECT (x).a, (x).b FROM tc", "SELECT pg_get_viewdef('n')", view),
+        (both, "CREATE VIEW n AS SELECT (x).* FROM tc", "SELECT pg_get_viewdef('n')", view),
+        (rename, "CREATE MATERIALIZED VIEW n AS SELECT (x).a FROM tc", "SELECT count(a) FROM n", "0"),
+        (rename, "CREATE RULE n AS ON INSERT TO tc WHERE (new.x).a > 0 DO ALSO NOTHING", rule, "true"),
+        ("ALTER TABLE t RENAME COLUMN i TO w", "CREATE VIEW n AS SELECT (r).i, s FROM tr", "SELECT i::text || s FROM n", "1a"),
+    ] {
+        let (stmt, commit, db, mut c) = race(&setup, create, alter, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{alter}`");
+        assert_eq!(texts(&mut c, check), [expected], "A `{create}`, B `{alter}`");
+        if db.is_real_postgres() {
+            // The other way round the new object waits for the ALTER, and the old name is gone.
+            continue;
+        }
+        let (stmt, commit, _db, mut c) = race(&setup, alter, create, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{alter}`, B `{create}`");
+        assert_eq!(texts(&mut c, check), [expected], "A `{alter}`, B `{create}`");
+    }
+}
+
+/// A type of its own that is called like the array type of a renamed one keeps its name in new objects.
+#[test]
+fn a_type_named_like_an_array_type_is_not_renamed_with_the_element() {
+    let setup = "CREATE DOMAIN q AS int; CREATE TYPE _q AS (z int); CREATE SCHEMA sc";
+    for alter in ["ALTER DOMAIN q RENAME TO q2", "ALTER DOMAIN q SET SCHEMA sc"] {
+        let create = "CREATE VIEW n AS SELECT NULL::_q AS x, NULL::q[] AS y";
+        for (a, b) in [(alter, create), (create, alter)] {
+            let (stmt, commit, _db, mut c) = race(setup, a, b, "SELECT 1");
+            assert_eq!(stmt.and(commit), Ok(()), "A `{a}`, B `{b}`");
+            let array = if alter.contains("sc") { "sc.q[]" } else { "q2[]" };
+            assert_eq!(texts(&mut c, "SELECT pg_typeof(x)::text || ' ' || pg_typeof(y) FROM n"), [format!("_q {array}")]);
+        }
+    }
+}
+
+/// pgmem only (PostgreSQL's change waits, or follows with the new object): what was made for a type as it
+/// was, and would be wrong for what it is now, is refused in either order.
+#[test]
+fn uses_a_changed_type_breaks_are_refused() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    for (alter, create) in [
+        // Rows of the new table are not among those the change looked at.
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x dom); INSERT INTO n VALUES (-1)"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n AS SELECT (-1)::dom AS x"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TABLE n (x tc); INSERT INTO n VALUES (ROW(NULL, 'a', -1))"),
+        ("ALTER DOMAIN dom ADD CHECK (value > 0)", "CREATE TYPE o AS (x dom); CREATE TABLE n (x o[]); INSERT INTO n VALUES ('{(-1)}')"),
+        ("ALTER DOMAIN dom SET NOT NULL", "CREATE TABLE n (x dom); INSERT INTO n VALUES (NULL)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE TABLE n (x comp); INSERT INTO n VALUES ((1, 2))"),
+        ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE TABLE n (x o2); INSERT INTO n VALUES (ROW(1))"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        ("ALTER TABLE t DROP COLUMN j", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        ("ALTER TABLE t DROP COLUMN j; ALTER TABLE t ADD COLUMN k text", "CREATE TABLE n (r t); INSERT INTO n VALUES (ROW(1, 'a'))"),
+        // An expression has the old name.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).a FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT ((1, 2)::comp).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE TABLE n (x comp CHECK ((x).a > 0))"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (fc()).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n() RETURNS bigint LANGUAGE sql RETURN (SELECT sum((x).a) FROM tc)"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE e = 'a'"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT 1 AS one FROM vw WHERE y = 'a'"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE TABLE n (x en DEFAULT 'a')"),
+        ("ALTER TABLE t RENAME COLUMN i TO k", "CREATE TABLE n (r t CHECK ((r).i > 0))"),
+        // So does a dropped type whose name another one got.
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE TABLE n (x old)"),
+        ("DROP TYPE old; ALTER TYPE en RENAME TO old", "CREATE VIEW n AS SELECT 1 AS one WHERE 'o'::old IS NOT NULL"),
+        ("ALTER TYPE cv ALTER ATTRIBUTE a TYPE varchar(3)", "CREATE TABLE n (x cv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
+        ("ALTER TABLE tv ALTER v TYPE varchar(3)", "CREATE TABLE n (x tv); INSERT INTO n VALUES (ROW('abcdefgh'))"),
+        // A value written with the old number of attributes.
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(1, 2)::comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT '{\"(1,2)\"}'::comp[] AS x"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE VIEW n AS SELECT '(1,2)'::comp AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ROW(ROW(1, 2))::outr AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT COALESCE(x, '(1,2)') AS y FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b", "CREATE MATERIALIZED VIEW n AS SELECT COALESCE(x, ROW(1, 2)) AS y FROM tc WITH NO DATA"),
+        ("ALTER TABLE t ADD COLUMN k int", "CREATE VIEW n AS SELECT ROW(1, 'a')::t AS x"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT CASE WHEN d = 3 THEN x ELSE '(1,2)' END AS y FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT q.y FROM (SELECT COALESCE(x, '(1,2)') AS y FROM tc) q"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS WITH q(z) AS (SELECT COALESCE(x, '(1,2)') FROM tc) SELECT * FROM q"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT q.* FROM tc, (SELECT COALESCE(x, '(1,2)') AS y FROM tc) q"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT '(1,2)'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT g FROM tc, unnest(ARRAY[x, '(1,2)']) g"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT ARRAY[x] || '{\"(1,2)\"}' AS y FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT lag(x, 1, '(1,2)') OVER () AS y FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (x comp DEFAULT ROW(1, 2))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc UNION ALL SELECT ROW(1, 2)::comp"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC INSERT INTO tc (x) VALUES ('(1,2)'); END"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x = '(1,2)'; END"),
+        // It need not be what the query returns.
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, COALESCE(x, '(1,2)')::text AS a FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x, (COALESCE(x, '(1,2)')).a AS a FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc WHERE COALESCE(x, '(1,2)') IS NOT NULL"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT x FROM tc ORDER BY COALESCE(x, '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT DISTINCT ON (COALESCE(x, '(1,2)')) x FROM tc"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT 1 AS one FROM tc WHERE x = '(1,2)'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE TABLE n (i int CHECK ('(1,2)'::comp IS NOT NULL))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE INDEX n ON u ((('(1,2)'::comp).a + i))"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE POLICY n ON u USING (i > ('(1,2)'::comp).a)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(x comp DEFAULT '(1,2)') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n() RETURNS comp LANGUAGE sql RETURN ROW(1, 2)"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE DOMAIN n AS comp DEFAULT '(1,2)'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE RULE n AS ON INSERT TO u WHERE NEW.i > ('(1,2)'::comp).a DO ALSO NOTHING"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE VIEW n AS SELECT COALESCE(e, 'a')::text AS y FROM tc"),
+        // A function's body names its parameter.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
+        ("ALTER TYPE comp RENAME ATTRIBUTE a TO z", "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (n.c).a"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE FUNCTION n(c comp) RETURNS int BEGIN ATOMIC SELECT 1; SELECT (c).a; END"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'", "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(c comp) RETURNS comp LANGUAGE sql RETURN COALESCE(c, '(1,2)')"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int", "CREATE FUNCTION n(k int) RETURNS comp LANGUAGE sql RETURN ROW(k, 2)::comp"),
+        // The label is another value's now.
+        (REUSE, "CREATE VIEW n AS SELECT 'a'::en AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT '{b,a}'::en[] AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT ROW(NULL, 'a', 1)::tc AS c"),
+        (REUSE, "CREATE VIEW n AS SELECT e FROM tc UNION ALL SELECT 'a'"),
+        (REUSE, "CREATE VIEW n AS SELECT e, CASE e WHEN 'a' THEN 1 ELSE 2 END AS c FROM tc"),
+        (REUSE, "CREATE VIEW n AS SELECT e = 'a' AS c FROM tc GROUP BY e = 'a'"),
+        (REUSE, "CREATE TABLE n (k int, x en DEFAULT 'a')"),
+        (REUSE, "CREATE TABLE n (x en CHECK (x <> 'a'))"),
+        (REUSE, "CREATE INDEX n ON tc (d) WHERE e = 'a'"),
+        (REUSE, "CREATE POLICY n ON tc USING (e = 'a')"),
+        (REUSE, "CREATE RULE n AS ON INSERT TO tc WHERE NEW.e = 'a' DO ALSO NOTHING"),
+        (REUSE, "CREATE DOMAIN n AS en CHECK (value <> 'a')"),
+        (REUSE, "CREATE FUNCTION n(x en DEFAULT 'a') RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (REUSE, "CREATE FUNCTION n(c en) RETURNS boolean LANGUAGE sql RETURN c = 'a'"),
+        (REUSE, "CREATE FUNCTION n() RETURNS en LANGUAGE sql RETURN 'a'::en"),
+        ("ALTER TYPE en RENAME VALUE 'a' TO 'z'; ALTER TYPE en ADD VALUE 'a'", "CREATE TABLE n (k int, x en DEFAULT 'a')"),
+        // The attribute's (or column's) name is another one's now.
+        (SWAP, "CREATE DOMAIN n AS comp CHECK ((value).a = 1)"),
+        (SWAP, "ALTER TABLE tc ADD CONSTRAINT nc CHECK ((x).a = 1)"),
+        (SWAP, "CREATE INDEX n ON tc (((x).a))"),
+        (SWAP, "CREATE UNIQUE INDEX n ON tc (((x).a))"),
+        (SWAP, "CREATE TABLE n (x comp, y int GENERATED ALWAYS AS ((x).a) STORED)"),
+        (SWAP, "CREATE TABLE n (x outr CHECK (((x).i).a = 1))"),
+        (SWAP, "CREATE TABLE n (x comp[] CHECK ((x[1]).a = 1))"),
+        (SWAP, "CREATE VIEW n AS SELECT (x).a AS y FROM tc"),
+        (SWAP, "CREATE POLICY n ON tc USING ((x).a = 1)"),
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a"),
+        (SWAP, "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END"),
+        ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)"),
+        ("ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int", "CREATE TABLE n (x comp CHECK ((x).b = 1))"),
+        ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", "CREATE TABLE n (r t CHECK ((r).i = 1))"),
+        // Each type would contain the other.
+        ("ALTER TYPE comp ADD ATTRIBUTE c o2", "ALTER TYPE o2 ADD ATTRIBUTE q comp"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c o2[]", "CREATE DOMAIN n AS comp; ALTER TYPE o2 ADD ATTRIBUTE q n"),
+        ("ALTER TYPE comp ADD ATTRIBUTE c u", "ALTER TABLE u ADD COLUMN q comp"),
+        // A NULL has no attributes, but this one is named; `(x).*` is all of them.
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (NULL::comp).a AS y"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a", "CREATE VIEW n AS SELECT (x).* FROM tc"),
+        ("ALTER TYPE comp DROP ATTRIBUTE a, ADD ATTRIBUTE c int", "CREATE VIEW n AS SELECT (x).* FROM tc"),
+        // The name is in a string.
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom'::regtype)"),
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE TABLE n (x regtype DEFAULT 'dom')"),
+        // It is moved into a schema that is dropped.
+        ("ALTER DOMAIN dom SET SCHEMA sc", "DROP SCHEMA sc"),
+        ("ALTER COLLATION co SET SCHEMA sc", "DROP SCHEMA sc"),
+        // The new name is taken.
+        ("ALTER DOMAIN dom RENAME TO dom2", "CREATE DOMAIN dom2 AS dom"),
+        ("ALTER COLLATION co RENAME TO co2", "CREATE COLLATION co2 FROM \"C\"; CREATE VIEW n AS SELECT j COLLATE co2 AS x FROM t"),
+    ] {
+        for (a, b) in [(alter, create), (create, alter)] {
+            let (stmt, commit, _db, mut c) = race(TYPES, a, b, "CREATE TABLE zz_b (i int)");
+            let got = stmt.and(commit);
+            let name_taken = b.contains("2") && got == Err("23505".to_owned());
+            assert!(got == Err("40001".to_owned()) || name_taken, "A `{a}`, B `{b}`: {got:?}");
+            holds(&mut c, "SELECT (to_regclass('zz_b') IS NULL)::int");
+        }
+    }
+}
+
 /// Of [`independent_changes_both_commit`], those where pgmem answers 40001 at the stricter levels: both
 /// sides are about one object.
 const SHARED: [(&str, &str); 3] = [
@@ -1824,6 +2267,38 @@ fn a_type_and_the_rows_of_its_typed_tables_wait() {
         assert_eq!(outcome(plain, &format!("{write}{own}"), rename), Ok(()));
     }
     assert_eq!(outcome(plain, rename, write), Err("42703".to_owned()));
+}
+
+/// `OF` locks the type until the table is committed: a typed table never has other columns than its type.
+#[test]
+fn a_new_typed_table_and_a_change_of_its_type_wait() {
+    let setup = "CREATE TABLE other (i int); CREATE TYPE p AS (a int, b int); CREATE TABLE tt (a int, b int)";
+    let columns = |class: &str| {
+        format!(
+            "(SELECT string_agg(attname || ' ' || atttypid, ',' ORDER BY attnum) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+             WHERE attnum > 0 AND NOT attisdropped AND {class})"
+        )
+    };
+    let same = format!("SELECT ({} = {})::int", columns("c.relname = 'p'"), columns("c.reloftype <> 0"));
+    let none = "SELECT (NOT EXISTS (SELECT FROM pg_class WHERE reloftype <> 0))::int";
+    for (typed, after_ddl) in [("CREATE TABLE nt OF p", Ok(())), ("ALTER TABLE tt OF p", Err("42804"))] {
+        let changes = ["ADD ATTRIBUTE z int", "DROP ATTRIBUTE a", "RENAME ATTRIBUTE b TO c", "ALTER ATTRIBUTE b TYPE text"];
+        for (change, own) in changes.into_iter().zip(OWN_DDL.into_iter().cycle()) {
+            let plain: &'static str = format!("ALTER TYPE p {change}").leak();
+            let cascade: &'static str = format!("ALTER TYPE p {change} CASCADE").leak();
+            let a = format!("{typed}{own}");
+            for (ddl, expected) in [(plain, Err("2BP01")), (cascade, Ok(()))] {
+                let (stmt, commit, _db, mut c) = race(setup, &a, ddl, "CREATE TABLE zz_b (i int)");
+                assert_eq!(stmt.and(commit), expected.map_err(str::to_owned), "A `{a}`, B `{ddl}`");
+                holds(&mut c, &same);
+            }
+            let a = format!("{plain}{own}");
+            let (stmt, commit, _db, mut c) = race(setup, &a, typed, "CREATE TABLE zz_b (i int)");
+            assert_eq!(stmt.and(commit), after_ddl.map_err(str::to_owned), "A `{a}`, B `{typed}`");
+            holds(&mut c, if after_ddl.is_ok() { &same } else { none });
+        }
+        assert_eq!(outcome(setup, typed, "DROP TYPE p"), Err("2BP01".to_owned()), "A `{typed}`");
+    }
 }
 
 /// A rule and DDL on the tables its condition and actions use wait for each other: a rule never names

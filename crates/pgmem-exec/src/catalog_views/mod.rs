@@ -43,8 +43,8 @@ pub use model::{
 };
 pub use model::{rowtype_array_oid as rowtype_array_oid_of, rowtype_relid};
 pub use pg_catalog::{
-    DomainCon, available_extension, builtin_cast_exists, builtin_cast_oid, domain_constraints, predefined_role, predefined_role_name,
-    type_storage,
+    DomainCon, available_extension, builtin_cast_exists, builtin_cast_method, builtin_cast_oid, domain_constraints, predefined_role,
+    predefined_role_name, type_storage,
 };
 pub(crate) use pg_catalog::{index_collations, index_opclasses};
 pub use rowtypes::system_row_types;
@@ -202,6 +202,20 @@ pub fn defs() -> impl Iterator<Item = &'static Def> {
 /// Whether pg_catalog has a builtin function `name` taking exactly these argument types.
 pub fn builtin_function_exists(name: &str, args: &[pgmem_types::Type]) -> bool {
     builtin_procs().iter().any(|p| p.name == name && p.args.iter().copied().eq(args.iter().map(Type::oid)))
+}
+
+/// Whether argument `i` of a call of the builtin function `name` with `n` arguments can be a
+/// value of any type as it is (`"any"`, `anyelement`, `anynonarray`).
+pub fn builtin_takes_any(name: &str, n: usize, i: usize) -> bool {
+    const ANY: u32 = 2276;
+    const ANYELEMENT: u32 = 2283;
+    const ANYNONARRAY: u32 = 2776;
+    builtin_procs().iter().filter(|p| p.name == name).any(|p| {
+        // Only `VARIADIC "any"` takes more arguments than are declared.
+        let variadic = p.args.last() == Some(&ANY) && n >= p.args.len();
+        let declared = if variadic { p.args.get(i).or(p.args.last()) } else { p.args.get(i).filter(|_| p.args.len() == n) };
+        declared.is_some_and(|t| matches!(*t, ANY | ANYELEMENT | ANYNONARRAY))
+    })
 }
 
 /// Whether every pg_catalog overload named `name` is immutable (`provolatile = 'i'`).

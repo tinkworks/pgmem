@@ -21,8 +21,11 @@ fn row_type(line: &str) -> Option<UserType> {
     let mut oid = || it.next()?.parse().ok();
     let (relid, oid, array_oid) = (oid()?, oid()?, oid()?);
     let spec = system_relation(Some(schema), name).map_or_else(|| it.next().unwrap_or(""), |d| d.spec);
-    let fields =
-        Spec::parse(spec).columns().into_iter().map(|(name, ty)| Field { name, ty, typmod: -1, collation: None, ndims: 0 }).collect();
+    let fields = Spec::parse(spec)
+        .columns()
+        .into_iter()
+        .map(|(name, ty)| Field { id: 0, name, ty, typmod: -1, collation: None, ndims: 0 })
+        .collect();
     Some(UserType { oid, array_oid, name: name.to_owned(), schema: schema.to_owned(), kind: UserKind::Composite { fields, relid } })
 }
 

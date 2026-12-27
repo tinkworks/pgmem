@@ -55,16 +55,62 @@ pub fn with_pretty<T>(on: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `castmethod` of the cast between two types: `f` calls a function, `b` leaves the value as it is.
+pub(super) fn cast_method(catalog: &Catalog, from: &Type, to: &Type) -> Option<char> {
+    match catalog.find_cast(from, to) {
+        Some(cast) => Some(cast.method),
+        None => crate::catalog_views::builtin_cast_method(from.oid(), to.oid()),
+    }
+}
+
+/// A node Postgres has for a part of a conversion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A function call: simple whatever its argument.
+    Function,
+    /// A relabeling or a conversion through text or by element: as simple as its argument.
+    Transparent,
+    /// `CoerceToDomain`: as simple as its argument, and no parentheses of its own when implicit.
+    Domain,
+}
+
+/// The nodes a [`Node::Coerce`] of `arg` stands for, outermost first: the domain's check, the
+/// conversion to the length and the one to the (base) type.
+fn steps(catalog: &Catalog, arg: &Node, ty: &Type, typmod: i32) -> Vec<Step> {
+    let from = arg.ty();
+    let (base, typmod) = match ty {
+        Type::Domain(oid) => pgmem_types::usertype::domain_base(*oid).unwrap_or((ty.base(), -1)),
+        _ => (ty.clone(), typmod),
+    };
+    let mut steps = Vec::with_capacity(3);
+    if ty.is_domain() {
+        steps.push(Step::Domain);
+    }
+    let method = if from.base() == base { Some('b') } else { cast_method(catalog, &from.base(), &base) };
+    // A value stored as the domain's base type isn't relabeled first.
+    let converts = if ty.is_domain() { method != Some('b') } else { from != base };
+    let is_array = matches!(base, Type::Array(_));
+    // An array's conversion by element applies the length too.
+    let with_length = converts && is_array && matches!(from.base(), Type::Array(_));
+    if typmod >= 0 && !with_length && (converts || typmod != arg.typmod()) {
+        steps.push(if is_array { Step::Transparent } else { Step::Function });
+    }
+    if converts {
+        steps.push(if method == Some('f') && !is_array { Step::Function } else { Step::Transparent });
+    }
+    steps
+}
+
 /// `isSimpleNode`: whether `n`, an argument of `parent`, prints unambiguously without
 /// parentheses in pretty mode. `first` tells whether it is the parent operator's left operand.
-fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
+fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
     let low = |op: &str| op == "+" || op == "-";
     let high = |op: &str| op == "*" || op == "/" || op == "%";
-    // Function-like parents and lists separate their arguments; casts do not.
+    // Function-like parents and lists separate their arguments; casts and calls in SQL syntax do not.
     let separated = |parent: &Node| {
         matches!(
             parent,
-            Node::Func { .. }
+            Node::Func { syntax: Syntax::Call, .. }
                 | Node::And(_)
                 | Node::Or(_)
                 | Node::Not(_)
@@ -92,10 +138,11 @@ fn is_simple(n: &Node, parent: &Node, first: bool, showimplicit: bool) -> bool {
         | Node::Agg(_)
         | Node::Subscript { .. }
         | Node::Case { .. } => true,
+        // Only a conversion that calls a function is simple whatever it converts.
+        Node::Coerce { arg, ty, typmod, .. } => {
+            steps(catalog, arg, ty, *typmod).contains(&Step::Function) || is_simple(catalog, arg, n, first)
+        }
         Node::Field { .. } => !matches!(parent, Node::Field { .. }),
-        // A hidden implicit coercion prints as its argument; a shown one as `x::type`.
-        Node::Coerce { arg, implicit: true, .. } if !showimplicit => is_simple(arg, parent, first, showimplicit),
-        Node::Coerce { .. } => true,
         Node::Op { op, left: Some(_), .. } => match parent {
             Node::Op { op: pop, left: Some(_), .. } => {
                 let (lo, hi) = (low(op), high(op));
@@ -181,6 +228,11 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The same printer without line breaks and indentation.
+    pub fn on_one_line(self) -> Printer<'a> {
+        Printer { lines: false, ..self }
+    }
+
     /// A printer for the SQL-standard body of `function`, on one line unless `lines`.
     pub fn for_body(catalog: &'a Catalog, def_path: &'a [String], function: FunctionNames<'a>, lines: bool) -> Printer<'a> {
         Printer { lines, pretty: false, function: Some(function), ..Printer::new(true, catalog, Some(def_path)) }
@@ -231,7 +283,7 @@ impl<'a> Printer<'a> {
 
     /// `get_rule_expr_paren`: in pretty mode, parentheses unless the argument is simple.
     fn paren(&mut self, n: &Node, showimplicit: bool, parent: &Node, first: bool) {
-        let wrap = self.pretty && !is_simple(n, parent, first, showimplicit);
+        let wrap = self.pretty && !is_simple(self.catalog, n, parent, first);
         if wrap {
             self.push("(");
         }
@@ -239,6 +291,26 @@ impl<'a> Printer<'a> {
         if wrap {
             self.push(")");
         }
+    }
+
+    /// The argument of the conversion `n`, with the parentheses each of its nodes adds in pretty
+    /// mode. `hidden`: the conversion itself isn't printed.
+    fn converted(&mut self, arg: &Node, ty: &Type, typmod: i32, n: &Node, hidden: bool) {
+        let mut parens = 0;
+        if self.pretty && !is_simple(self.catalog, arg, n, true) {
+            for step in steps(self.catalog, arg, ty, typmod).into_iter().rev() {
+                if !(hidden && step == Step::Domain) {
+                    parens += 1;
+                }
+                // What is around a function call needs no more of them.
+                if step == Step::Function {
+                    break;
+                }
+            }
+        }
+        self.push(&"(".repeat(parens));
+        self.expr(arg, false);
+        self.push(&")".repeat(parens));
     }
 
     /// The opening / closing parenthesis non-pretty mode prints around operators.
@@ -350,10 +422,19 @@ impl<'a> Printer<'a> {
                 self.paren(right, true, n, false);
                 self.close();
             }
+            Node::Func { args, syntax: Syntax::AtTimeZone, .. } if args.len() == 2 => {
+                self.push("(");
+                self.paren(&args[1], false, n, true);
+                self.push(" AT TIME ZONE ");
+                self.paren(&args[0], false, n, false);
+                self.push(")");
+            }
             Node::Func { name, user, args, syntax, variadic, .. } => self.func(name, user.as_deref(), args, *syntax, *variadic),
             Node::Coerce { arg, ty, typmod, implicit } => {
-                if *implicit && !showimplicit {
-                    self.paren(arg, false, n, true);
+                // A row and its type are one node in Postgres, which names the type of an explicit cast only.
+                let row = matches!((arg.as_ref(), ty), (Node::Row(_), Type::Composite(_)));
+                if *implicit && (!showimplicit || row) {
+                    self.converted(arg, ty, *typmod, n, true);
                 } else {
                     self.coercion(arg, ty, *typmod, n);
                 }
@@ -507,10 +588,10 @@ impl<'a> Printer<'a> {
                 self.push(&s);
             }
             // A row and its type are one node in Postgres.
-            Node::Row(_) => self.expr(arg, false),
+            Node::Row(_) if matches!(ty, Type::Composite(_)) => self.expr(arg, false),
             _ => {
                 self.open();
-                self.paren(arg, false, node, true);
+                self.converted(arg, ty, typmod, node, false);
                 self.close();
             }
         }
@@ -586,13 +667,6 @@ impl<'a> Printer<'a> {
                     self.push(" FOR ");
                     self.expr(len, false);
                 }
-                self.push(")");
-            }
-            (Syntax::AtTimeZone, [zone, ts]) => {
-                self.push("(");
-                self.expr(ts, false);
-                self.push(" AT TIME ZONE ");
-                self.expr(zone, false);
                 self.push(")");
             }
             _ => {

@@ -66,6 +66,19 @@ pub(crate) enum Change {
     Trigger(TriggerDef),
 }
 
+impl Change {
+    /// Whether this is a view, materialized view or rule that is in `other` as it was in `catalog`, the
+    /// one the change was made for.
+    pub(crate) fn is_query_unchanged_in(&self, catalog: &Catalog, other: &Catalog) -> bool {
+        match self {
+            Change::Table(old, _) => old.matview.is_some() && other.table_by_oid(old.oid) == Some(old),
+            Change::View(old, _) => other.views().any(|v| v == old),
+            Change::Rule(r) => other.rule_by_oid(r.oid) == catalog.rule_by_oid(r.oid),
+            _ => false,
+        }
+    }
+}
+
 struct Visitor<'a, R> {
     rewriter: &'a R,
 }
@@ -234,7 +247,10 @@ pub(crate) fn changes<R: Rewriter>(catalog: &Catalog, rewriter: &R) -> Vec<Chang
 
 /// Puts the changed objects in the catalog.
 pub(crate) fn store(txn: &mut Txn, changes: Vec<Change>) {
-    let catalog = txn.catalog_mut();
+    store_in(txn.catalog_mut(), changes);
+}
+
+pub(crate) fn store_in(catalog: &mut Catalog, changes: Vec<Change>) {
     for change in changes {
         match change {
             Change::Table(old, new) => catalog.replace_table(&old.qualified(), new),

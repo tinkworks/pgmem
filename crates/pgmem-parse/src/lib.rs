@@ -14,6 +14,7 @@ mod catalogddl;
 mod copy;
 mod ddl;
 mod depth;
+mod dialect;
 mod dml;
 mod expr;
 mod extddl;
@@ -36,7 +37,7 @@ use pgmem_types::{ErrorRef, SourceRefs, SqlError, SqlResult, code};
 use positions::Positions;
 use sqlparser::ast as sq;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::{Parser, ParserError};
+use sqlparser::parser::ParserError;
 use tokens::split_statements;
 pub use tokens::{token_sql, tokens_sql};
 
@@ -893,8 +894,7 @@ enum Parsed {
 /// `ALTER TYPE`) parsed by [`typeddl`].
 fn parse_statements(sql: &str) -> Result<Vec<Parsed>, ParserError> {
     use sqlparser::tokenizer::Token;
-    let dialect = PostgreSqlDialect {};
-    let mut p = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut p = depth::parser().try_with_sql(sql)?;
     let parsed = (|| -> Result<Vec<Parsed>, ParserError> {
         let mut out = Vec::new();
         let mut expecting_delimiter = false;
@@ -2268,7 +2268,7 @@ fn fallback_statement(sql: &str) -> Option<Statement> {
 fn map_parser_error(err: &ParserError, sql: &str, positions: &Positions, failed_at: Option<usize>) -> SqlError {
     let text = err.to_string();
     if let ParserError::RecursionLimitExceeded = err {
-        return SqlError::new("54001", "stack depth limit exceeded");
+        return pgmem_types::stack::depth_error();
     }
     if let Some(e) = lexer_error(&text, sql, positions) {
         return e;

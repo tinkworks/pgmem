@@ -13,10 +13,11 @@ use crate::bind::{Binder, Ctx, Level, Purpose, Scope};
 use crate::plan::{self, Rel};
 use crate::policy_refs::RuleBody;
 use crate::stored_exprs::{self, Rewriter, Stored};
-use pgmem_catalog::{Catalog, FIRST_USER_OID, Oid, TableDef};
+use pgmem_catalog::{Catalog, FIRST_USER_OID, Oid, TableDef, TypeDefKind};
 use pgmem_ir::{Leaf, Query, Statement};
 use pgmem_storage::Txn;
 use pgmem_types::context;
+use pgmem_types::usertype::{EnumLabel, Registry};
 use pgmem_types::{RegKind, SqlError, SqlResult, Type, Value, text};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -75,7 +76,7 @@ fn strings<S: Stored>(stored: &mut S, f: Visit) {
 
 /// Replaces the string constants of `stored` that are `wanted` with what `new_text` makes of
 /// them and the types the binder reads them as; `bind` binds `stored`, whose parameters have the
-/// types `params`, where it is used.
+/// types `params`, where it is used. False if that fails.
 fn rewrite_constants<S: Stored>(
     catalog: &Catalog,
     stored: &mut S,
@@ -83,11 +84,11 @@ fn rewrite_constants<S: Stored>(
     wanted: impl Fn(&str) -> bool,
     bind: impl Fn(&Binder, &S) -> SqlResult<()>,
     mut new_text: impl FnMut(&str, &[&Type]) -> Option<String>,
-) {
+) -> bool {
     let mut holds = false;
     strings(stored, &mut |s| holds = holds || wanted(s));
     if !holds {
-        return;
+        return true;
     }
     // Constants are told apart by their place. An expression that has to equal another
     // one (GROUP BY and the select list) binds only when equal constants stay equal: then
@@ -123,8 +124,57 @@ fn rewrite_constants<S: Stored>(
                 }
             }
         });
-        return;
+        return true;
     }
+    false
+}
+
+/// The labels enum types have in both catalogs, for another value each: one was renamed, and
+/// another value got its name.
+pub(crate) fn reused_labels(before: &Catalog, now: &Catalog) -> Vec<String> {
+    let mut reused = Vec::new();
+    for t in before.types() {
+        let (TypeDefKind::Enum { labels: had }, Some(TypeDefKind::Enum { labels })) = (&t.kind, now.type_by_oid(t.oid).map(|t| &t.kind))
+        else {
+            continue;
+        };
+        let other = |l: &&EnumLabel| labels.iter().any(|n| n.label == l.label && n.oid != l.oid);
+        reused.extend(had.iter().filter(other).map(|l| l.label.clone()));
+    }
+    reused
+}
+
+/// Whether the constants of `stored` that hold one of `labels` are the same values with the types
+/// `others`. `bind` binds it where it is used, as for [`rewrite_constants`].
+pub(crate) fn constants_stay<S: Stored>(
+    catalog: &Catalog,
+    stored: &S,
+    params: &[Type],
+    labels: &[String],
+    others: &Arc<Registry>,
+    bind: impl Fn(&Binder, &S) -> SqlResult<()>,
+) -> bool {
+    let other = context::Context { types: Arc::clone(others), ..context::current() };
+    let stays = |s: &str, ty: &Type| {
+        if !holds_labels(ty) {
+            return true;
+        }
+        let before = text::decode(s, ty).ok();
+        let _guard = context::enter(other.clone());
+        before == text::decode(s, ty).ok()
+    };
+    let mut all_stay = true;
+    let holds_one = |s: &str| labels.iter().any(|l| s.contains(l.as_str()));
+    let bound = rewrite_constants(catalog, &mut stored.clone(), params, holds_one, bind, |s, types| {
+        all_stay &= types.iter().all(|ty| stays(s, ty));
+        None
+    });
+    bound && all_stay
+}
+
+/// Whether the text of a value of `ty` can hold enum labels.
+fn holds_labels(ty: &Type) -> bool {
+    matches!(ty, Type::Enum(_) | Type::Array(_) | Type::Composite(_) | Type::Range(_) | Type::Multirange(_))
 }
 
 /// Replaces the `reg*` constants of a view's query, written under the current search path, with
@@ -207,7 +257,7 @@ impl Rename<'_> {
             return (s == self.from).then(|| self.to.to_owned());
         }
         // An array, composite or range of the enum: what its value prints as before and after.
-        if !matches!(ty, Type::Array(_) | Type::Composite(_) | Type::Range(_) | Type::Multirange(_)) {
+        if !holds_labels(ty) {
             return None;
         }
         let value = text::decode(s, ty).ok()?;
@@ -222,7 +272,7 @@ impl Rename<'_> {
 
 /// Renames label `from` of the enum `oid` to `to` in the constants of every stored expression.
 /// `renamed` is the registry of types after the rename, which the catalog does not have yet.
-pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &str, renamed: Arc<pgmem_types::usertype::Registry>) {
+pub(crate) fn rename_in_expressions(txn: &mut Txn, oid: Oid, from: &str, to: &str, renamed: Arc<Registry>) {
     let catalog = txn.catalog().clone();
     let r = Rename {
         catalog: &catalog,

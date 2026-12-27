@@ -184,6 +184,8 @@ pub struct RawReply {
     pub tags: Vec<String>,
     /// Error SQLSTATEs.
     pub errors: Vec<String>,
+    /// The CONTEXT of each error, `None` for one without.
+    pub error_contexts: Vec<Option<String>>,
     /// NotificationResponse (channel, payload) pairs.
     pub notifications: Vec<(String, String)>,
     /// NoticeResponse messages, each followed by its DETAIL lines (after a newline) if any.
@@ -274,9 +276,13 @@ impl RawConn {
             match header[0] {
                 b'R' => assert_eq!(&body[..4], &[0, 0, 0, 0], "raw connection needs trust authentication"),
                 b'C' => r.tags.push(String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned()),
-                b'E' => r
-                    .errors
-                    .extend(body.split(|b| *b == 0).filter_map(|f| f.strip_prefix(b"C")).map(|c| String::from_utf8_lossy(c).into_owned())),
+                b'E' => {
+                    let field = |k: u8| {
+                        body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).map(|f| String::from_utf8_lossy(f).into_owned())
+                    };
+                    r.errors.extend(field(b'C'));
+                    r.error_contexts.push(field(b'W'));
+                }
                 b'N' => {
                     let field = |k: u8| {
                         body.split(|b| *b == 0).find_map(|f| f.strip_prefix(&[k][..])).map(|f| String::from_utf8_lossy(f).into_owned())

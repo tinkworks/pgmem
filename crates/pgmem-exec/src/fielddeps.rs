@@ -124,22 +124,21 @@ fn reader_node(cat: &Catalog, oid: Oid) -> Option<Node> {
     }
 }
 
-/// Renames field `from` of composite type `ty` to `to` where stored expressions read it. The
-/// name alone does not say whose field it is, so each expression that has it is bound again.
+/// Gives fields of composite types (type, old name, new name) their new names where stored
+/// expressions read them. The name alone does not say whose field it is, so each expression that has it is bound again.
 struct Rename<'a> {
     catalog: &'a Catalog,
-    ty: Oid,
-    from: &'a str,
-    to: &'a str,
+    fields: &'a [(Oid, String, String)],
 }
 
 impl Rewriter for Rename<'_> {
     fn apply<S: Stored>(&self, stored: &mut S, bind: impl Fn(&Binder, &S) -> SqlResult<()>) {
         let mut holds = false;
+        let is_old = |name: &String| self.fields.iter().any(|(_, from, _)| from == name);
         stored.leaves(&mut |leaf| {
             holds |= match leaf {
-                Leaf::Field(f) | Leaf::String(f) => f == self.from,
-                Leaf::SetTarget(path) => path.iter().any(|f| f == self.from),
+                Leaf::Field(f) | Leaf::String(f) => is_old(f),
+                Leaf::SetTarget(path) => path.iter().any(is_old),
                 _ => false,
             }
         });
@@ -156,8 +155,9 @@ impl Rewriter for Rename<'_> {
         let mut renamed = false;
         stored.leaves(&mut |leaf| {
             let mut rename = |f: &mut String| {
-                if f == self.from && reads.get(&name_key(f)) == Some(&self.ty) {
-                    self.to.clone_into(f);
+                let Some(read) = reads.get(&name_key(f)) else { return };
+                if let Some((.., to)) = self.fields.iter().find(|(ty, from, _)| ty == read && from == f) {
+                    to.clone_into(f);
                     renamed = true;
                 }
             };
@@ -207,7 +207,7 @@ fn keep_output_names<S: Stored>(stored: &mut S, names: &[String]) {
 /// The objects reading attribute `field` of composite type `ty`: those a rename would change.
 pub(crate) fn users(cat: &Catalog, ty: Oid, field: &str) -> Vec<FieldUser> {
     let mut out = Vec::new();
-    for change in stored_exprs::changes(cat, &Rename { catalog: cat, ty, from: field, to: "" }) {
+    for change in stored_exprs::changes(cat, &Rename { catalog: cat, fields: &[(ty, field.to_owned(), String::new())] }) {
         match change {
             Change::Table(old, new) => table_users(&old, &new, &mut out),
             Change::PartitionKey(t, _) => out.push(FieldUser::Partitioned { table: t.qualified(), oid: t.oid }),
@@ -372,8 +372,48 @@ fn drop_user(txn: &mut Txn, user: FieldUser, env: &SessionEnv, state: &Statement
 /// after the rename to `to` (Postgres stores attribute numbers).
 pub(crate) fn rename(txn: &mut Txn, ty: Oid, from: &str, to: &str) {
     let catalog = txn.catalog().clone();
-    let changes = stored_exprs::changes(&catalog, &Rename { catalog: &catalog, ty, from, to });
+    let changes = stored_exprs::changes(&catalog, &Rename { catalog: &catalog, fields: &[(ty, from.to_owned(), to.to_owned())] });
     stored_exprs::store(txn, changes);
+}
+
+/// The fields of a composite type, or of a table's row type, by the number a rename keeps.
+type Numbered = Vec<(u64, String)>;
+
+/// The fields of composite and row types that have another name in `now` than in `before`, without
+/// those whose old or new name another field has in either.
+fn renamed_fields(before: &Catalog, now: &Catalog) -> Vec<(Oid, String, String)> {
+    let attributes = |kind: &TypeDefKind| -> Numbered {
+        let TypeDefKind::Composite { fields, .. } = kind else { return Vec::new() };
+        fields.iter().map(|f| (f.id.into(), f.name.clone())).collect()
+    };
+    let columns = |t: &TableDef| -> Numbered { t.live_columns().map(|(slot, c)| (slot as u64, c.name.clone())).collect() };
+    let types = before.types().filter_map(|b| Some((b, now.type_by_oid(b.oid)?))).filter(|(b, n)| b.kind != n.kind);
+    let tables = before.tables().filter_map(|b| Some((b, now.table_by_oid(b.oid)?))).filter(|(b, n)| b.columns != n.columns);
+    let types = types.map(|(b, n)| (b.oid, attributes(&b.kind), attributes(&n.kind)));
+    let tables = tables.map(|(b, n)| (crate::catalog_views::rowtype_oid_of(b.oid), columns(b), columns(n)));
+    let mut out = Vec::new();
+    for (ty, had, has) in types.chain(tables) {
+        let named = |fields: &Numbered, name: &str| fields.iter().any(|(_, n)| n == name);
+        for (number, from) in &had {
+            let Some((_, to)) = has.iter().find(|(n, _)| n == number) else { continue };
+            if from != to && !named(&has, from) && !named(&had, to) {
+                out.push((ty, from.clone(), to.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Gives the views and rules of `side` that are in `merged` as they were the names the fields they read
+/// have there: the other side of the merge renamed them. `(value).*` in them names each field.
+pub(crate) fn follow_renames(side: &Catalog, merged: &mut Catalog) {
+    let fields = renamed_fields(side, merged);
+    if fields.is_empty() {
+        return;
+    }
+    let mut changes = stored_exprs::changes(side, &Rename { catalog: side, fields: &fields });
+    changes.retain(|c| c.is_query_unchanged_in(side, merged));
+    stored_exprs::store_in(merged, changes);
 }
 
 /// Fits the row constructors stored as values of composite type `ty` to an attribute that was
