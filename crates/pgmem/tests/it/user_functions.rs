@@ -664,3 +664,33 @@ fn delete_triggers_read_new_as_null() {
         [("UPDATE".to_owned(), Some("a".to_owned()), Some("b".to_owned())), ("DELETE".to_owned(), Some("b".to_owned()), None)]
     );
 }
+
+#[test]
+fn drop_function_takes_what_calls_that_overload() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE FUNCTION f(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+         CREATE FUNCTION f(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text';
+         CREATE FUNCTION g(a text) RETURNS text LANGUAGE sql IMMUTABLE RETURN f(a);
+         CREATE TABLE t (id int, a text DEFAULT f('q'), b text DEFAULT f(1),
+             CONSTRAINT c1 CHECK (g(a) IS NOT NULL), CONSTRAINT c2 CHECK (f(id) IS NOT NULL));
+         CREATE INDEX i1 ON t (f(a)); CREATE INDEX i2 ON t (f(id));
+         CREATE VIEW v AS SELECT f(1) AS a; CREATE VIEW w AS SELECT f('1'::text) AS a; CREATE VIEW ww AS SELECT * FROM w;
+         CREATE DOMAIN d AS text DEFAULT f('1') CHECK (f(VALUE) <> 'y'); CREATE TABLE dt (d d, i int)",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP FUNCTION f(text)"), "2BP01");
+    assert_eq!(
+        e.as_db_error().and_then(|d| d.detail()).unwrap_or_default(),
+        "function g(text) depends on function f(text)\n\
+         constraint c1 on table t depends on function g(text)\n\
+         default value for column a of table t depends on function f(text)\n\
+         index i1 depends on function f(text)\n\
+         view w depends on function f(text)\n\
+         view ww depends on view w\n\
+         type d depends on function f(text)\n\
+         column d of table dt depends on type d"
+    );
+    c.batch_execute("DROP FUNCTION f(text) CASCADE; INSERT INTO t (id) VALUES (1); INSERT INTO dt VALUES (1)").expect("cascade");
+    assert_eq!(texts(&mut c, "SELECT t.a, t.b, v.a FROM t, v"), [[None, Some("1".to_owned()), Some("1".to_owned())]]);
+}

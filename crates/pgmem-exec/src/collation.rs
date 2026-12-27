@@ -668,7 +668,7 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         }
         views::PROC_CLASS_OID => {
             if let Some(f) = txn.catalog().function_by_oid(user.oid).cloned() {
-                crate::functions::FunctionDependents::of(txn.catalog(), &f).drop(txn, env, state)?;
+                crate::function_deps::FunctionDependents::of(txn.catalog(), &f).drop(txn, env, state)?;
                 txn.catalog_mut().drop_comments(f.oid);
                 txn.catalog_mut().drop_function(f.oid);
             }

@@ -232,8 +232,13 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
         return lines(cat, &unseen(of_function(cat, f, dropping), seen), dropping);
     }
     let mut out = Vec::new();
-    for ty in crate::extensions::types_of(cat, oid) {
-        crate::typeddl::dependent_lines(cat, ty.oid(), &ty.name(), dropping, &mut out);
+    let types = crate::extensions::types_of(cat, oid);
+    if !types.is_empty() {
+        let relation = |oid: &Oid| cat.relation_by_oid(*oid).map(|r| QualName::new(r.schema(), r.name()));
+        let going: Vec<QualName> = dropping.iter().cloned().chain(seen.iter().filter_map(relation)).collect();
+        for ty in types {
+            crate::typeddl::dependent_lines(cat, ty.oid(), &ty.name(), &going, &mut out);
+        }
     }
     if let Some(t) = cat.type_by_oid(oid).filter(|t| t.oid == oid) {
         crate::typeddl::dependent_lines(cat, oid, &crate::typeddl::display(oid, &t.name), dropping, &mut out);

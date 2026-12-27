@@ -6,6 +6,7 @@ use crate::column_drop::Node;
 use crate::ddl::{alter_table_action, rows_to_check};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::fielddeps::FieldUser;
+use crate::function_deps::{FunctionDependents, Known};
 use crate::session::{Notice, QueryResult, SessionEnv};
 use pgmem_catalog::{Catalog, DomainCheck, ExtMemberClass, FuncReturn, Oid, QualName, Relation, TypeDef, TypeDefKind, type_mentions};
 use pgmem_ir as ir;
@@ -798,10 +799,16 @@ fn own_dependents(cat: &Catalog, oid: Oid) -> Vec<(Dependent, Via)> {
         }
     }
     // A partition's clone goes with the trigger it was cloned from.
-    for t in cat.triggers().filter(|t| t.parent == 0 && crate::catalog_views::trigger_when_users(cat, t).1.contains(&oid)) {
+    for t in cat.triggers().filter(|t| t.parent == 0) {
+        let types = crate::catalog_views::trigger_when_users(cat, t).1;
         let Some(rel) = cat.relation_by_oid(t.table) else { continue };
         let label = format!("trigger {} on table {}", t.name, rel.name());
-        direct.push((Dependent::Trigger { relation: QualName::new(rel.schema(), rel.name()), oid: t.oid, label }, Via::Direct));
+        let d = Dependent::Trigger { relation: QualName::new(rel.schema(), rel.name()), oid: t.oid, label };
+        if types.contains(&oid) {
+            direct.push((d, Via::Direct));
+        } else if array.is_some_and(|a| types.contains(&a)) {
+            via_array.push((d, Via::Array));
+        }
     }
     let name_mentions = |ty: &ir::TypeName| {
         ty.schema.as_ref()?;
@@ -1091,6 +1098,31 @@ fn columns_of(dependents: &[(Dependent, Via)]) -> Vec<crate::column_drop::Column
     dependents.iter().filter_map(column).collect()
 }
 
+/// `dependents`, which a drop reports itself, as those of the functions among them see it.
+fn known(cat: &Catalog, dependents: &[(Dependent, Via)], dropping: &[QualName]) -> Known {
+    let mut known = Known { columns: columns_of(dependents), dropping: dropping.to_vec(), ..Known::default() };
+    for (d, _) in dependents {
+        let object = match d {
+            Dependent::Column { table_oid, slot, .. } => (*table_oid, i32::try_from(slot + 1).unwrap_or(0)),
+            Dependent::Default { table_oid, slot, .. } => crate::function_deps::default_object((*table_oid, *slot)),
+            Dependent::Type { oid, .. }
+            | Dependent::Cast { oid, .. }
+            | Dependent::Table { oid, .. }
+            | Dependent::Rule { oid, .. }
+            | Dependent::Trigger { oid, .. }
+            | Dependent::Function { oid, .. } => (*oid, 0),
+            Dependent::View { node, .. } => (node.order().0, 0),
+            Dependent::Expression { user, .. } => user.object(cat),
+            Dependent::Attribute { .. } => continue,
+        };
+        known.objects.push(object);
+        if let Dependent::Table { oid, .. } = d {
+            known.add_table(cat, *oid);
+        }
+    }
+    known
+}
+
 /// Whether `dep` is one of `types`, or a part of one.
 fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
     matches!(dep, Dependent::Type { oid, .. } | Dependent::Attribute { oid, .. } if types.contains(oid))
@@ -1148,8 +1180,18 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
     let of_rule = |line: &String| {
         all.iter().any(|(d, _)| matches!(d, Dependent::Rule { label, .. } | Dependent::Trigger { label, .. } | Dependent::Expression { label, .. } if line.starts_with(&format!("{label} depends on "))))
     };
+    // What the functions take along is listed with them, not with a column that it uses too.
+    let mut known = known(cat, &all, dropping);
+    let mut called: Vec<(Oid, Vec<String>)> = Vec::new();
+    for (dep, _) in all.iter().rev().filter(|(d, _)| !is_dropped(d, dropping)) {
+        if let Dependent::Function { oid, .. } = dep
+            && let Some(f) = cat.function_by_oid(*oid)
+        {
+            called.push((*oid, FunctionDependents::of_known(cat, f, &mut known).into_lines()));
+        }
+    }
     // A materialized view already listed, as a reader of a column, takes its own columns along.
-    let mut dropping = dropping.to_vec();
+    let mut dropping = std::mem::take(&mut known.dropping);
     for (dep, via) in &all {
         if is_part_of(dep, types) || is_dropped(dep, &dropping) {
             continue;
@@ -1169,10 +1211,8 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         if let Dependent::Type { name: over, oid } = dep {
             dependent_lines_outside(cat, *oid, &display(*oid, &over.name), &dropping, types, out);
         }
-        if let Dependent::Function { oid, .. } = dep
-            && let Some(f) = cat.function_by_oid(*oid)
-        {
-            out.extend(crate::functions::FunctionDependents::of(cat, f).into_lines());
+        if let Dependent::Function { oid, .. } = dep {
+            out.extend(called.iter_mut().find(|(o, _)| o == oid).map(|(_, lines)| std::mem::take(lines)).unwrap_or_default());
         }
         if let Dependent::Table { oid, .. } = dep {
             out.extend(crate::readers::user_lines(cat, *oid, &dropping));
@@ -1183,7 +1223,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
         }
         if let Dependent::Column { table_oid, column, .. } = dep {
             let (lines, views) = crate::column_drop::lines(cat, *table_oid, column, &columns, &dropping);
-            out.extend(lines.into_iter().filter(|l| !of_rule(l)));
+            out.extend(lines.into_iter().filter(|l| !of_rule(l) && !known.repeats(l)));
             dropping.extend(views);
         }
     }
@@ -1194,6 +1234,7 @@ fn dependent_lines_outside(cat: &Catalog, oid: Oid, name: &str, dropping: &[Qual
 pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
     let all = dependents(cat, oid);
     let columns = columns_of(&all);
+    let mut known = known(cat, &all, dropping);
     for (dep, _) in all.into_iter().filter(|(d, _)| !is_dropped(d, dropping)) {
         match dep {
             Dependent::Column { table_oid, slot, column, .. } => {
@@ -1223,11 +1264,16 @@ pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out
                 out.push((oid, 0));
                 crate::readers::listed_objects(cat, oid, dropping, out);
             }
-            Dependent::Cast { oid, .. }
-            | Dependent::Rule { oid, .. }
-            | Dependent::Trigger { oid, .. }
-            | Dependent::Function { oid, .. } => {
+            Dependent::Cast { oid, .. } | Dependent::Rule { oid, .. } | Dependent::Trigger { oid, .. } => {
                 out.push((oid, 0));
+            }
+            Dependent::Function { oid, .. } => {
+                out.push((oid, 0));
+                let listed = known.objects.len();
+                if let Some(f) = cat.function_by_oid(oid) {
+                    FunctionDependents::of_known(cat, f, &mut known);
+                }
+                out.extend_from_slice(&known.objects[listed..]);
             }
             Dependent::Expression { user, .. } => out.push(user.object(cat)),
         }
@@ -1259,10 +1305,25 @@ pub(crate) fn drop_dependents(
                 crate::triggers::drop_clones_of(txn, *oid);
             }
             Dependent::Expression { user, .. } => {
-                crate::fielddeps::drop_user(txn, user.clone(), env, state)?;
+                crate::fielddeps::drop_user(txn, user.clone(), dropping, env, state)?;
             }
             _ => {}
         }
+    }
+    // Then what the functions take along, so that each finds its dependents while the others are there.
+    let mut called: Vec<(Oid, Vec<String>)> = Vec::new();
+    let mut known = known(txn.catalog(), &all, dropping);
+    for (dep, _) in all.iter().rev().filter(|(d, _)| !is_dropped(d, dropping)) {
+        if let Dependent::Function { oid, .. } = dep
+            && let Some(f) = txn.catalog().function_by_oid(*oid).cloned()
+        {
+            let users = FunctionDependents::of_known(txn.catalog(), &f, &mut known);
+            called.push((*oid, users.drop(txn, env, state)?));
+        }
+    }
+    for (oid, _) in &called {
+        txn.catalog_mut().drop_comments(*oid);
+        txn.catalog_mut().drop_function(*oid);
     }
     for (dep, _) in all {
         // An earlier dependent's cascade may have taken the table already.
@@ -1282,10 +1343,7 @@ pub(crate) fn drop_dependents(
         dropped.push(dep.describe(txn.catalog()));
         match dep {
             Dependent::Function { oid, .. } => {
-                let Some(f) = txn.catalog().function_by_oid(oid).cloned() else { continue };
-                dropped.extend(crate::functions::FunctionDependents::of(txn.catalog(), &f).drop(txn, env, state)?);
-                txn.catalog_mut().drop_comments(oid);
-                txn.catalog_mut().drop_function(oid);
+                dropped.extend(called.iter_mut().find(|(o, _)| *o == oid).map(|(_, lines)| std::mem::take(lines)).unwrap_or_default());
             }
             Dependent::View { .. } => {}
             Dependent::Table { name, oid } => crate::fielddeps::drop_table(txn, name, oid, dropped, env, state)?,

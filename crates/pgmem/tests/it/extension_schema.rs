@@ -649,3 +649,149 @@ fn drop_extension_takes_the_functions_that_use_its_type() {
     assert_eq!(rows(&mut c, "SELECT a IS NULL, other('b') FROM t"), [["t", "b"]]);
     expect_code(c.batch_execute("SELECT with_default()"), "42883");
 }
+
+#[test]
+fn a_table_works_after_a_function_that_uses_the_type_is_dropped() {
+    let (_db, mut c) = setup();
+    let uses = [
+        "ALTER TABLE users ADD CHECK (norm(email) <> 'root')",
+        "CREATE UNIQUE INDEX ON users (norm(email))",
+        "ALTER TABLE users ADD g text GENERATED ALWAYS AS (norm(email)::text) STORED",
+        "ALTER TABLE users ALTER email SET DEFAULT norm('x')",
+        // Through a function that does not use the type itself.
+        "CREATE FUNCTION over(a text) RETURNS text LANGUAGE sql IMMUTABLE RETURN norm(a)::text; ALTER TABLE users ADD CHECK (over(email) <> 'root')",
+    ];
+    for part in uses {
+        c.batch_execute(&format!(
+            "CREATE EXTENSION citext;
+             CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::citext';
+             DROP TABLE IF EXISTS users; CREATE TABLE users (id int, email text); {part}"
+        ))
+        .expect("setup");
+        drop_detail(&mut c);
+        c.batch_execute(
+            "DROP EXTENSION citext CASCADE; INSERT INTO users VALUES (1, 'root'), (2, 'ROOT'); INSERT INTO users (id) VALUES (3)",
+        )
+        .expect(part);
+    }
+}
+
+#[test]
+fn drop_extension_takes_what_calls_a_function_that_uses_its_type() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext;
+         CREATE FUNCTION norm(text) RETURNS citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::citext';
+         CREATE FUNCTION norm(int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1::text';
+         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE FUNCTION over(a text) RETURNS text LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT norm(a)::text; END;
+         CREATE DOMAIN dc AS text CONSTRAINT dck CHECK (norm(VALUE) IS NOT NULL);
+         CREATE DOMAIN dd AS text DEFAULT norm('q') CHECK (norm(VALUE) IS NOT NULL);
+         CREATE TABLE users (id int, email text, c citext, dflt text DEFAULT norm('d'),
+             g text GENERATED ALWAYS AS (norm(email)::text) STORED,
+             CONSTRAINT ck CHECK (norm(email) IS NOT NULL),
+             CONSTRAINT with_c CHECK (norm(c::text) IS NOT NULL),
+             CONSTRAINT with_g CHECK (norm(g) IS NOT NULL),
+             CONSTRAINT nest CHECK (over(email) IS NOT NULL),
+             CONSTRAINT keep CHECK (norm(id) IS NOT NULL),
+             CONSTRAINT ex EXCLUDE USING btree (id WITH =) WHERE (norm(email) IS NOT NULL));
+         CREATE UNIQUE INDEX ie ON users ((norm(email)::text));
+         CREATE INDEX ip ON users (id) WHERE norm(email) IS NOT NULL;
+         CREATE STATISTICS st ON (norm(email)::text), id FROM users;
+         CREATE POLICY p ON users USING (norm(email) IS NOT NULL);
+         CREATE TRIGGER tw BEFORE INSERT ON users FOR EACH ROW WHEN (norm(NEW.email) IS NOT NULL) EXECUTE FUNCTION trg();
+         CREATE VIEW v AS SELECT norm(email)::text AS n FROM users;
+         CREATE VIEW v2 AS SELECT n FROM v;
+         CREATE VIEW vg AS SELECT g FROM users;
+         CREATE MATERIALIZED VIEW mv AS SELECT norm('m')::text AS n;
+         CREATE TABLE part (k int, a text CONSTRAINT tc CHECK (norm(a) IS NOT NULL)) PARTITION BY LIST (k);
+         CREATE TABLE part1 PARTITION OF part DEFAULT;
+         CREATE INDEX pi ON part ((norm(a)::text));
+         CREATE TABLE key (a text, b text) PARTITION BY LIST ((norm(b)::text));
+         CREATE TABLE key1 PARTITION OF key DEFAULT",
+    )
+    .expect("setup");
+    let norm = "function norm(text)";
+    let objects = [
+        (norm, "type citext"),
+        ("function over(text)", norm),
+        ("constraint nest on table users", "function over(text)"),
+        ("constraint dck", norm),
+        ("type dd", norm),
+        ("default value for column dflt of table users", norm),
+        ("column g of table users", norm),
+        ("view vg", "column g of table users"),
+        ("constraint ck on table users", norm),
+        ("constraint ex on table users", norm),
+        ("index ie", norm),
+        ("index ip", norm),
+        ("statistics object st", norm),
+        ("policy p on table users", norm),
+        ("trigger tw on table users", norm),
+        ("view v", norm),
+        ("view v2", "view v"),
+        ("materialized view mv", norm),
+        ("constraint tc on table part", norm),
+        ("constraint tc on table part1", norm),
+        ("index pi", norm),
+        ("table key", norm),
+        ("column c of table users", "type citext"),
+    ];
+    let lines: Vec<String> = objects.iter().map(|(o, on)| format!("{o} depends on {on}")).collect();
+    assert_eq!(drop_detail(&mut c), lines.join("\n"));
+    let names: Vec<&str> = objects.iter().map(|(o, _)| *o).collect();
+    assert_eq!(RawConn::connect(&db, &mut c).query("DROP EXTENSION citext CASCADE").notices, [cascades(&names)]);
+    c.batch_execute("INSERT INTO users VALUES (1, 'root'), (1, 'root'); INSERT INTO part VALUES (1, 'x')").expect("the tables still work");
+    // A constraint that calls another function of the name stays.
+    assert_eq!(rows(&mut c, "SELECT conname::text FROM pg_constraint WHERE conrelid = 'users'::regclass AND contype = 'c'"), [["keep"]]);
+}
+
+#[test]
+fn a_schema_cascade_takes_what_calls_a_function_that_uses_its_extension() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA ext; CREATE EXTENSION citext WITH SCHEMA ext;
+         CREATE FUNCTION norm(text) RETURNS ext.citext LANGUAGE sql IMMUTABLE AS 'SELECT lower($1)::ext.citext';
+         CREATE TABLE users (id int, email text, CONSTRAINT ck CHECK (norm(email) IS NOT NULL));
+         CREATE TABLE ext.inside (email text, CONSTRAINT ck2 CHECK (public.norm(email) IS NOT NULL));
+         CREATE VIEW vo AS SELECT public.norm(email)::text AS n FROM ext.inside;
+         CREATE INDEX ie ON users ((norm(email)::text))",
+    )
+    .expect("setup");
+    let e = expect_code(c.batch_execute("DROP SCHEMA ext"), "2BP01");
+    assert_eq!(
+        detail(&e),
+        "extension citext depends on schema ext\nfunction norm(text) depends on type ext.citext\n\
+         constraint ck on table users depends on function norm(text)\nindex ie depends on function norm(text)\n\
+         table ext.inside depends on schema ext\nview vo depends on table ext.inside"
+    );
+    assert_eq!(
+        RawConn::connect(&db, &mut c).query("DROP SCHEMA ext CASCADE").notices,
+        [cascades(&["extension citext", "function norm(text)", "constraint ck on table users", "index ie", "table ext.inside", "view vo"])]
+    );
+    c.batch_execute("INSERT INTO users VALUES (1, 'a')").expect("insert");
+}
+
+#[test]
+fn a_trigger_condition_that_casts_to_an_array_of_the_type_goes_with_it() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE EXTENSION citext; CREATE TYPE mood AS ENUM ('a');
+         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.id := 99; RETURN NEW; END';
+         CREATE TABLE t (id int, tags text);
+         CREATE TABLE p (id int, tags text) PARTITION BY LIST (id);
+         CREATE TABLE p1 PARTITION OF p DEFAULT;
+         CREATE TRIGGER tc BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.tags::citext[] IS NOT NULL) EXECUTE FUNCTION trg();
+         CREATE TRIGGER tp BEFORE INSERT ON p FOR EACH ROW WHEN (NEW.tags::citext[] IS NOT NULL) EXECUTE FUNCTION trg();
+         CREATE TRIGGER tm BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.tags::mood[] IS NOT NULL) EXECUTE FUNCTION trg()",
+    )
+    .expect("setup");
+    assert_eq!(drop_detail(&mut c), "trigger tc on table t depends on type citext[]\ntrigger tp on table p depends on type citext[]");
+    let e = expect_code(c.batch_execute("DROP TYPE mood"), "2BP01");
+    assert_eq!(detail(&e), "trigger tm on table t depends on type mood[]");
+    let mut raw = RawConn::connect(&db, &mut c);
+    assert_eq!(raw.query("DROP EXTENSION citext CASCADE").notices, [cascades(&["trigger tc on table t", "trigger tp on table p"])]);
+    assert_eq!(raw.query("DROP TYPE mood CASCADE").notices, ["drop cascades to trigger tm on table t"]);
+    c.batch_execute("INSERT INTO t VALUES (1, '{a}'); INSERT INTO p VALUES (1, '{a}')").expect("insert");
+    assert_eq!(rows(&mut c, "SELECT id::text FROM t UNION ALL SELECT id::text FROM p"), [["1"], ["1"]]);
+}

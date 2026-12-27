@@ -368,10 +368,7 @@ pub(crate) fn drop_one(
     // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
     // dropped above, so each is dropped once.
     let marked: Vec<_> = txn.catalog().functions().filter(|f| f.extensions.iter().any(|e| e == name)).cloned().collect();
-    let mut deps = crate::functions::FunctionDependents::default();
-    for f in &marked {
-        deps.extend(crate::functions::FunctionDependents::of(txn.catalog(), f));
-    }
+    let deps = crate::function_deps::FunctionDependents::of_all(txn.catalog(), &marked, &dropping);
     if !deps.is_empty() && !cascade {
         return Err(deps.error(&format!("extension {name}")));
     }

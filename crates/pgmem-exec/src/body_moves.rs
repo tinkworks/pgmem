@@ -44,6 +44,19 @@ pub(crate) fn follow_function(txn: &mut Txn, moved: &FunctionDef, schema: &str) 
     });
 }
 
+/// The functions with a body that calls `f`.
+pub(crate) fn calling(catalog: &Catalog, f: &FunctionDef) -> Vec<Oid> {
+    let name = QualName::new(&f.schema, &f.name);
+    let others: Vec<Oid> =
+        catalog.functions().filter(|o| o.oid != f.oid && o.schema == f.schema && o.name == f.name).map(|o| o.oid).collect();
+    let calls = |def: &FunctionDef| {
+        def.sql_body.as_ref().is_some_and(|body| {
+            body.statements.iter().any(|s| !calls_of(catalog, def, s, &body.search_path, &name, f.oid, &others).is_empty())
+        })
+    };
+    catalog.functions().filter(|def| def.oid != f.oid && calls(def)).map(|def| def.oid).collect()
+}
+
 fn rewrite_bodies(txn: &mut Txn, rewrite: impl Fn(&FunctionDef, &mut SqlBody)) {
     let snapshot = txn.catalog().clone();
     for def in snapshot.functions() {
