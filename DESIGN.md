@@ -108,25 +108,45 @@ with the tables, as the `CREATE` statements do.
 
 ### Benchmarks
 
-`cargo bench -p pgmem` (`crates/pgmem/benches/suite.rs`) measures start-up, the primary-key lookup of
+`cargo bench -p pgmem` (`crates/pgmem/benches/suite.rs`) measures start-up, open sessions (#426), the primary-key lookup of
 #421, the `inspect` of #427 (its 26 queries and a sequence lookup per table) and single-row `INSERT`s
 in one transaction (#218), on fixed inputs. Each case has a process of its own; the peak memory is that
 process's, set-up included, and is read on Linux only. The `rust` CI job runs it with `--short` (small inputs,
 an unoptimized build), which checks that it works and not how long it takes.
 
-Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.30 GHz, Linux), nothing else running:
+Measured 2026-12-27 on a 4-vCPU cloud VM (Intel Xeon 2.10 GHz, Linux), nothing else running:
 
 | Case | One run | Runs | First | Median | Peak memory |
 | --- | --- | --: | --: | --: | --: |
-| `server_start` | `Server::start` | 200 | 318.7 µs | 85.6 µs | 9.8 MiB |
-| `server_first_query` | `Server::start`, connect, `SELECT 1` | 200 | 2.62 ms | 581.9 µs | 23.4 MiB |
-| `embedded_new` | `Embedded::new` | 200 | 63.7 µs | 2.1 µs | 8.2 MiB |
-| `embedded_first_query` | `Embedded::new`, `session`, `SELECT 1` | 200 | 1.36 ms | 151.8 µs | 21.3 MiB |
-| `select_by_key_1000` | one `SELECT` by primary key, 1000 rows | 2000 | 222.1 µs | 87.5 µs | 25.7 MiB |
-| `select_by_key_16000` | one `SELECT` by primary key, 16000 rows | 2000 | 425.2 µs | 101.6 µs | 40.5 MiB |
-| `inspect_100` | pgmig's inspect, 100 tables | 5 | 234 ms | 223 ms | 68.6 MiB |
-| `inspect_1000` | pgmig's inspect, 1000 tables | 5 | 4887 ms | 4653 ms | 222.9 MiB |
-| `insert_10000` | 10000 single-row `INSERT`s in one transaction | 5 | 912 ms | 912 ms | 72.8 MiB |
+| `server_start` | `Server::start` | 200 | 435.1 µs | 94.1 µs | 9.7 MiB |
+| `server_first_query` | `Server::start`, connect, `SELECT 1` | 200 | 3.97 ms | 755.7 µs | 22.3 MiB |
+| `embedded_new` | `Embedded::new` | 200 | 72.8 µs | 3.1 µs | 8.3 MiB |
+| `embedded_first_query` | `Embedded::new`, `session`, `SELECT 1` | 200 | 1.65 ms | 119.4 µs | 20.4 MiB |
+| `sessions_2000` | `session`, `SELECT 1`, 2000 sessions left open | 2000 | 1.68 ms | 105.4 µs | 33.0 MiB |
+| `select_by_key_1000` | one `SELECT` by primary key, 1000 rows | 2000 | 450.9 µs | 104.3 µs | 23.8 MiB |
+| `select_by_key_16000` | one `SELECT` by primary key, 16000 rows | 2000 | 574.0 µs | 118.8 µs | 38.5 MiB |
+| `inspect_100` | pgmig's inspect, 100 tables | 5 | 309 ms | 290 ms | 66.8 MiB |
+| `inspect_1000` | pgmig's inspect, 1000 tables | 5 | 6171 ms | 6171 ms | 220.7 MiB |
+| `insert_10000` | 10000 single-row `INSERT`s in one transaction | 5 | 1015 ms | 1081 ms | 59.3 MiB |
+
+### Statement threads
+
+A statement needs far more stack than a caller's thread may have (`pgmem-types/src/stack.rs`), and a
+thread's stack size can't be read without `unsafe`. So embedded sessions run their statements on
+threads of a known size, which the process shares (`crates/pgmem/src/worker.rs`): a call takes an idle
+one or starts one, and one idle for a second ends. The server's runtime has the same threads;
+`pgmem_wire::statement_threads` sets them up for a caller that runs `pgmem_wire::serve` on its own.
+
+Measured on the VM above in a release build (#426):
+
+- 2,000 open sessions that each ran `SELECT 1`: 2 threads, 15 MB more resident memory and 14 MB more
+  commit charge (`Committed_AS`). With a thread for each session it was 2,001 threads, 178 MB and
+  197 GB, as Linux counts a thread's whole stack.
+- 1,000 open connections to the `pgmem` binary: 5 threads in all, 30 MB more commit charge.
+- `SELECT 1` takes 82 µs, 39 µs without the hand-off to another thread (60,000 statements from one
+  thread). Letting the caller spin 5 to 50 µs for the answer gained nothing, and with 8 processes on the
+  4 CPUs it took up to twice as long. Running a statement on the caller's thread first is no way out: one that turns
+  out to be too deep, through a view or a function, has had effects by then.
 
 ### DML row order
 
