@@ -1239,6 +1239,30 @@ pub(crate) fn drop_owned(
             blockers.push((oid, crate::readers::more_user_lines(&catalog, oid, &dropping, &mut seen)));
         }
     }
+    // What the owned functions take along.
+    let functions: Vec<Oid> = roles.iter().flat_map(|r| catalog.owned_by(r)).filter(|o| catalog.function_by_oid(*o).is_some()).collect();
+    let dependencies = crate::catalog_views::Dependencies::new(&catalog, env);
+    for oid in functions.iter().rev() {
+        use crate::catalog_views::{Dependent, PROC_CLASS_OID};
+        let goes = |u: &Dependent| {
+            let named = u.class != PROC_CLASS_OID && u.class != crate::statistics::STATISTIC_EXT_CLASS_OID;
+            functions.contains(&u.oid)
+                || crate::ddl::container(&catalog, env, u)
+                    .is_some_and(|c| schemas.contains(&c.schema.as_str()) || named && dropping.contains(&c))
+        };
+        let mut users = dependencies.of(PROC_CLASS_OID, &[*oid]);
+        users.retain(|u| !goes(u) && (u.sub != 0 || !seen.contains(&u.oid)));
+        seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
+        if cascade {
+            // Some went with the relations.
+            let left = crate::catalog_views::dependents_of(txn.catalog(), env, PROC_CLASS_OID, &[*oid]);
+            users.retain(|u| left.iter().any(|l| (l.class, l.oid, l.sub) == (u.class, u.oid, u.sub)));
+            crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+            cascaded.push((*oid, users.into_iter().map(|u| u.label).collect()));
+        } else {
+            blockers.push((*oid, users.iter().map(Dependent::line).collect()));
+        }
+    }
     for r in &roles {
         let cat = txn.catalog_mut();
         cat.revoke_all_from(r);
@@ -1338,6 +1362,9 @@ pub(crate) fn drop_owned(
             _ if let Some(r) = relations.first() => (r.kind_name(), r.name().to_owned()),
             (Some(t), _) => ("type", pgmem_types::Type::from_oid(*t).map(|t| t.name()).unwrap_or_default()),
             (None, Some(s)) => ("schema", (*s).to_owned()),
+            (None, None) if let Some(f) = functions.first().and_then(|o| catalog.function_by_oid(*o)) => {
+                ("function", crate::functions::qualified_signature(&catalog, f))
+            }
             (None, None) => ("collation", collation.and_then(|c| crate::collation::display(&catalog, c.oid)).unwrap_or_default()),
         };
         let mut e = crate::ddl::dependents_error(what, &name, blockers.join("\n"));

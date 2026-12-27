@@ -704,7 +704,7 @@ fn resolve_refs(catalog: &Catalog, refs: &mut Refs, bind: impl FnOnce(&Binder) -
         return;
     }
     refs.funcs.clear();
-    b.function_names().iter().for_each(|(_, f)| push(&mut refs.funcs, *f));
+    b.functions_called().into_iter().for_each(|f| push(&mut refs.funcs, f));
     for ty in b.constants_read.take().unwrap_or_default() {
         let o = type_oid(catalog, &ty);
         if user_type(o) {
@@ -1053,11 +1053,14 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             for o in super::index_collations(t, idx) {
                 d.collation(me, o);
             }
-            // An index enforcing a constraint depends on the constraint only.
+            let exprs: Vec<&ir::Expr> = idx.exprs.iter().chain(idx.predicate.iter()).collect();
+            let mut refs = table_expr_refs(catalog, t, &exprs);
+            // An index enforcing a constraint depends on the constraint, and on what its expressions use.
             if let Some(con) =
                 constraints.iter().find(|c| c.conindid == idx.oid && c.table.oid == t.oid && matches!(c.contype, 'p' | 'u' | 'x'))
             {
                 d.add(me, Addr(CONSTRAINT_CLASS_OID, con.oid, 0), 'i');
+                d.add_refs(me, &refs, Some(t.oid), 'a', 'n');
                 continue;
             }
             for c in idx.columns.iter().chain(&idx.include) {
@@ -1066,8 +1069,6 @@ fn relation_deps(m: &Model, d: &mut Deps) {
             if idx.columns.is_empty() {
                 d.add(me, Addr(CLASS_CLASS_OID, t.oid, 0), 'a');
             }
-            let exprs: Vec<&ir::Expr> = idx.exprs.iter().chain(idx.predicate.iter()).collect();
-            let mut refs = table_expr_refs(catalog, t, &exprs);
             refs.cols.retain(|(r, a)| *r != t.oid || !idx.columns.iter().any(|c| attnum(*c) == *a));
             d.add_refs(me, &refs, Some(t.oid), 'a', 'n');
         }
@@ -1202,6 +1203,8 @@ fn routine_deps(m: &Model, d: &mut Deps) {
                 push(&mut refs.types, o);
             }
         }
+        // Of what a SQL-standard body uses, only the functions are recorded.
+        crate::body_moves::functions_called(catalog, f).into_iter().for_each(|o| push(&mut refs.funcs, o));
         d.add_refs(me, &refs, None, 'n', 'n');
         // ALTER FUNCTION ... DEPENDS ON EXTENSION: 'x'.
         for e in &f.extensions {
@@ -1227,7 +1230,11 @@ fn routine_deps(m: &Model, d: &mut Deps) {
     for tr in catalog.triggers() {
         let me = Addr(TRIGGER_CLASS_OID, tr.oid, 0);
         d.add(me, Addr(PROC_CLASS_OID, tr.function, 0), 'n');
-        d.add(me, Addr(CLASS_CLASS_OID, tr.table, 0), 'a');
+        if tr.parent == 0 {
+            d.add(me, Addr(CLASS_CLASS_OID, tr.table, 0), 'a');
+        } else {
+            d.partition(me, Addr(TRIGGER_CLASS_OID, tr.parent, 0), tr.table);
+        }
         if tr.constr_rel != 0 {
             d.add(me, Addr(CLASS_CLASS_OID, tr.constr_rel, 0), 'a');
         }
@@ -1322,28 +1329,114 @@ impl Dependent {
     }
 }
 
-/// What dropping `objects` of class `class` together takes along, in the order Postgres reports
-/// it: the last object's dependents first, one that depends on several with the first of them.
-/// Objects that go silently with another one (a column's index, a view's rule) are left out.
+/// What dropping `objects` of class `class` together takes along ([`Dependencies::of`]).
 pub(crate) fn dependents_of(catalog: &Catalog, env: &crate::session::SessionEnv, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
-    let m = Model::new(catalog, env);
-    let mut edges = dependencies(&m);
-    edges.extend(attribute_readers(catalog));
-    let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
-    for object in objects {
-        walk.dependents(Addr(class, *object, 0));
+    Dependencies::new(catalog, env).of(class, objects)
+}
+
+/// What depends on what in a catalog, worked out when it is first asked for.
+pub(crate) struct Dependencies<'a> {
+    model: Model<'a>,
+    edges: OnceCell<Vec<(Addr, Addr, char)>>,
+}
+
+impl<'a> Dependencies<'a> {
+    pub(crate) fn new(catalog: &'a Catalog, env: &'a crate::session::SessionEnv) -> Dependencies<'a> {
+        Dependencies { model: Model::new(catalog, env), edges: OnceCell::new() }
     }
-    let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
-    let describe = |a: Addr| describe_object(&m, a.0, a.1, a.2).unwrap_or_default();
-    // A partition's index or constraint goes silently with the parent's, when that is dropped too.
-    let with_parent = |a: Addr| {
-        let mut parents = walk.edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
-        parents.any(|p| walk.found.iter().any(|f| f.object == p))
-    };
-    let shown = walk.found.iter().rev().filter(|f| !f.silent && !whole(f.object) && !with_parent(f.object));
-    shown
-        .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
-        .collect()
+
+    /// What dropping `objects` of class `class` together takes along, in the order Postgres reports
+    /// it: the last object's dependents first, one that depends on several with the first of them.
+    /// Objects that go silently with another one (a column's index, a view's rule) are left out.
+    pub(crate) fn of(&self, class: Oid, objects: &[Oid]) -> Vec<Dependent> {
+        let m = &self.model;
+        let edges = self.edges.get_or_init(|| {
+            let mut edges = dependencies(m);
+            edges.extend(attribute_readers(m.catalog));
+            edges
+        });
+        let mut walk = Walk { edges, path: Vec::new(), found: Vec::new() };
+        let roots: Vec<Addr> = objects.iter().map(|o| Addr(class, *o, 0)).collect();
+        for root in &roots {
+            // One that depends on another of them has been visited with it.
+            if !walk.found.iter().any(|f| f.object == *root) {
+                walk.dependents(*root);
+                walk.found.push(Found { object: *root, on: *root, silent: false });
+            }
+        }
+        let whole = |a: Addr| walk.found.iter().any(|f| a.2 != 0 && f.object == Addr(a.0, a.1, 0));
+        let describe = |a: Addr| describe_object(m, a.0, a.1, a.2).unwrap_or_default();
+        // A partition's index, constraint or trigger goes silently with the parent's, when that is dropped too.
+        let with_parent = |a: Addr| {
+            let mut parents = edges.iter().filter(|(from, _, d)| *from == a && *d == 'P').map(|(_, to, _)| *to);
+            parents.any(|p| walk.found.iter().any(|f| f.object == p))
+        };
+        let shown =
+            walk.found.iter().rev().filter(|f| !f.silent && !roots.contains(&f.object) && !whole(f.object) && !with_parent(f.object));
+        shown
+            .map(|f| Dependent { class: f.object.0, oid: f.object.1, sub: f.object.2, label: describe(f.object), on: describe(f.on) })
+            .collect()
+    }
+}
+
+/// The user functions table (or materialized view) `t` calls: in defaults, generated columns, CHECK
+/// constraints, indexes, the partition key or its query.
+pub(crate) fn functions_of_table(catalog: &Catalog, t: &TableDef) -> Vec<Oid> {
+    if let Some(m) = &t.matview {
+        return functions_of_query(catalog, &m.query, &m.search_path, &m.constants);
+    }
+    let columns = t.live_columns().flat_map(|(_, c)| c.generated.iter().chain(&c.default));
+    let checks = t.constraints.iter().filter_map(|c| if let ConstraintKind::Check { expr } = &c.kind { Some(expr) } else { None });
+    let indexes = t.indexes.iter().flat_map(|i| i.exprs.iter().chain(&i.predicate));
+    let key = catalog.partition_key(t.oid).into_iter().flat_map(|k| &k.parts);
+    let key = key.filter_map(|p| if let PartitionKeyPart::Expr(e) = p { Some(e) } else { None });
+    functions_in(catalog, columns.chain(checks).chain(indexes).chain(key), |e| table_expr_refs(catalog, t, &[e]))
+}
+
+/// The user functions a column default of `t` calls.
+pub(crate) fn functions_of_default(catalog: &Catalog, t: &TableDef, default: &ir::Expr) -> Vec<Oid> {
+    table_expr_refs(catalog, t, &[default]).funcs
+}
+
+/// The user functions a stored query calls. `constants` are the objects its constants name.
+pub(crate) fn functions_of_query(catalog: &Catalog, q: &ir::Query, search_path: &[String], constants: &[Oid]) -> Vec<Oid> {
+    if catalog.functions().next().is_none() {
+        return Vec::new();
+    }
+    let mut out = query_refs(catalog, q, search_path, &[]).funcs;
+    constants.iter().filter(|o| catalog.function_by_oid(**o).is_some()).for_each(|o| push(&mut out, *o));
+    out
+}
+
+/// The user functions the default and CHECK constraints of a domain call.
+pub(crate) fn functions_of_type(catalog: &Catalog, t: &pgmem_catalog::TypeDef) -> Vec<Oid> {
+    let TypeDefKind::Domain { base, default, checks, .. } = &t.kind else { return Vec::new() };
+    let exprs = default.iter().chain(checks.iter().map(|c| &c.expr));
+    functions_in(catalog, exprs, |e| free_expr_refs(catalog, &t.schema, &[e], Some(base)))
+}
+
+/// The user functions `f` depends on: those of an aggregate, and those its argument defaults and
+/// SQL-standard body call.
+pub(crate) fn functions_of_function(catalog: &Catalog, f: &pgmem_catalog::FunctionDef) -> Vec<Oid> {
+    let defaults = f.args.iter().filter_map(|a| a.default.as_ref());
+    let mut out = functions_in(catalog, defaults, |e| free_expr_refs(catalog, &f.schema, &[e], None));
+    crate::body_moves::functions_called(catalog, f).into_iter().for_each(|o| push(&mut out, o));
+    f.aggregate.iter().flat_map(|a| a.functions()).filter(|o| *o >= FIRST_USER_OID).for_each(|o| push(&mut out, o));
+    out
+}
+
+/// The user functions the expressions of a statistics object call.
+pub(crate) fn functions_of_statistics(catalog: &Catalog, s: &pgmem_catalog::StatisticsDef) -> Vec<Oid> {
+    let Some(table) = catalog.table_by_oid(s.table) else { return Vec::new() };
+    functions_in(catalog, &s.exprs, |e| table_expr_refs(catalog, table, &[e]))
+}
+
+fn functions_in<'e>(catalog: &Catalog, exprs: impl IntoIterator<Item = &'e ir::Expr>, refs: impl Fn(&ir::Expr) -> Refs) -> Vec<Oid> {
+    let mut out = Vec::new();
+    if catalog.functions().next().is_some() {
+        exprs.into_iter().flat_map(|e| refs(e).funcs).for_each(|o| push(&mut out, o));
+    }
+    out
 }
 
 /// What reads the attributes of composite types that have a collation of their own, with that
@@ -1420,14 +1513,14 @@ struct Found {
 
 /// `findDependentObjects`: an object is added after what depends on it, the newest dependent
 /// first, and is said to depend on the object it was first reached from.
-struct Walk {
-    edges: Vec<(Addr, Addr, char)>,
+struct Walk<'a> {
+    edges: &'a [(Addr, Addr, char)],
     /// The objects being visited, for dependency loops.
     path: Vec<Addr>,
     found: Vec<Found>,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// The object `a` is an internal part of, if any: it cannot be dropped without that one.
     fn owner(&self, a: Addr) -> Option<Addr> {
         self.edges.iter().find(|(from, _, d)| *from == a && *d == 'i').map(|(_, to, _)| *to)
@@ -1442,9 +1535,20 @@ impl Walk {
         }
     }
 
+    /// Where a dependent is visited: the newest first. A default's OID is made up; PostgreSQL gives it one
+    /// after its table's, when they are created together.
+    fn order(&self, a: Addr) -> impl Ord + use<> {
+        use std::cmp::Reverse;
+        let column = self.edges.iter().find(|(from, to, _)| a.0 == ATTRDEF_CLASS_OID && *from == a && to.0 == CLASS_CLASS_OID);
+        match column {
+            Some((_, to, _)) => (Reverse(to.1), Reverse(to.2), 0, 0),
+            None => (Reverse(a.1), Reverse(0), a.0, a.2),
+        }
+    }
+
     fn dependents(&mut self, on: Addr) {
-        let mut next: Vec<(Addr, bool)> = Vec::new();
-        for (from, to, deptype) in &self.edges {
+        let mut next: Vec<(Addr, bool, Addr)> = Vec::new();
+        for (from, to, deptype) in self.edges {
             let same = to.0 == on.0 && to.1 == on.1 && (on.2 == 0 || to.2 == on.2);
             // A partition's index goes with its table, which depends on the parent anyway.
             if !same || matches!(deptype, 'P' | 'S') {
@@ -1452,15 +1556,15 @@ impl Walk {
             }
             match self.owner(*from) {
                 // Reached from outside its owner: the owner goes.
-                Some(owner) if *deptype != 'i' => next.push((owner, false)),
-                _ => next.push((*from, matches!(deptype, 'a' | 'i'))),
+                Some(owner) if *deptype != 'i' => next.push((owner, false, *from)),
+                _ => next.push((*from, matches!(deptype, 'a' | 'i'), *from)),
             }
         }
         // Another column of the same relation (a generated one) goes on its own.
-        next.retain(|(a, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
-        next.sort_by_key(|(a, _)| (std::cmp::Reverse(a.1), a.0, a.2));
+        next.retain(|(a, _, _)| (a.0, a.1) != (on.0, on.1) || (on.2 != 0 && a.2 != 0 && a.2 != on.2));
+        next.sort_by_cached_key(|(a, _, from)| self.order(if from.0 == ATTRDEF_CLASS_OID { *from } else { *a }));
         self.path.push(on);
-        for (object, silent) in next {
+        for (object, silent, _) in next {
             self.visit(object, on, silent);
         }
         self.path.pop();

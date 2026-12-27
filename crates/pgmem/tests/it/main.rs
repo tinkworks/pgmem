@@ -86,6 +86,7 @@ mod foreign_key;
 mod foreign_key_cascade;
 mod fork;
 mod function_attributes;
+mod function_dependents;
 mod functions_fidelity;
 mod generate_series;
 mod generated_columns;

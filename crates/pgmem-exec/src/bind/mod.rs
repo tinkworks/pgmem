@@ -445,6 +445,8 @@ pub struct Binder<'a> {
     function_use: RefCell<Vec<Oid>>,
     /// The user functions called outside views, with the names they are called by.
     function_names: RefCell<Vec<(Vec<String>, Oid)>>,
+    /// The functions of the `CREATE CAST` casts applied outside views.
+    cast_functions: RefCell<Vec<Oid>>,
     /// The policy expressions the bound statements apply, while column uses are recorded.
     policy_uses: RefCell<Vec<crate::rls::PolicyUse>>,
     /// While binding a column's default or generation expression, which may never run: a
@@ -550,6 +552,7 @@ impl<'a> Binder<'a> {
             row_marks: Cell::new(false),
             function_use: RefCell::new(Vec::new()),
             function_names: RefCell::new(Vec::new()),
+            cast_functions: RefCell::new(Vec::new()),
             policy_uses: RefCell::new(Vec::new()),
             defer_conversions: Cell::new(false),
             field_reads: RefCell::new(None),
@@ -577,6 +580,20 @@ impl<'a> Binder<'a> {
     /// The user functions called outside views, with the names they are called by.
     pub(crate) fn function_names(&self) -> Vec<(Vec<String>, Oid)> {
         self.function_names.borrow().clone()
+    }
+
+    /// The user functions called outside views, by name or through a cast.
+    pub(crate) fn functions_called(&self) -> Vec<Oid> {
+        let named = self.function_names.borrow();
+        named.iter().map(|(_, oid)| *oid).chain(self.cast_functions.borrow().iter().copied()).collect()
+    }
+
+    pub(crate) fn note_cast(&self, cast: &pgmem_catalog::CastDef) {
+        if self.quiet.get() == 0
+            && let Some(f) = cast.function.filter(|f| *f >= pgmem_catalog::FIRST_USER_OID)
+        {
+            self.cast_functions.borrow_mut().push(f);
+        }
     }
 
     pub(crate) fn note_function(&self, name: &pgmem_ir::ObjectName, oid: Oid) {

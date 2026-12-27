@@ -12,7 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, SqlBody};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -642,134 +642,20 @@ pub(crate) fn find_for_drop(
     Ok(cands.into_iter().find(|f| f.input_types() == want))
 }
 
-/// What depends on a function: column defaults that call it and triggers that run it.
-#[derive(Default)]
-pub(crate) struct FunctionDependents {
-    /// DETAIL lines (`default value for column c of table t depends on function f()`).
-    lines: Vec<String>,
-    defaults: Vec<(pgmem_catalog::QualName, usize)>,
-    triggers: Vec<Arc<pgmem_catalog::TriggerDef>>,
-    /// Casts using the function (`cast from a to b`); `drop_function` removes them.
-    casts: Vec<String>,
-    /// Event triggers running it; `drop_function` removes them.
-    event_triggers: Vec<String>,
-    /// Row-level security policies whose expressions call it.
-    policies: Vec<Arc<pgmem_catalog::PolicyDef>>,
-    /// Rules whose condition or actions call it.
-    rules: Vec<Arc<pgmem_catalog::RuleDef>>,
-    /// Range types whose `subtype_diff` it is.
-    types: Vec<Arc<pgmem_catalog::TypeDef>>,
+/// 2BP01 for a `DROP` of `what`, on which `users` depend.
+pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) -> SqlError {
+    let lines: Vec<String> = users.iter().map(crate::catalog_views::Dependent::line).collect();
+    SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
+        .with_detail(lines.join("\n"))
+        .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
-impl FunctionDependents {
-    pub(crate) fn of(catalog: &Catalog, f: &FunctionDef) -> FunctionDependents {
-        let defaults = crate::deps::defaults_using_function(catalog, f);
-        // Triggers that run it, and triggers whose WHEN condition calls it. A partition's clone goes
-        // with the trigger it was cloned from.
-        let triggers: Vec<_> = catalog
-            .triggers()
-            .filter(|t| t.parent == 0)
-            .filter(|t| t.function == f.oid || crate::catalog_views::trigger_when_users(catalog, t).0.contains(&f.oid))
-            .cloned()
-            .collect();
-        let sig = qualified_signature(catalog, f);
-        let mut lines: Vec<String> = defaults
-            .iter()
-            .map(|(t, slot)| {
-                let column = catalog.table_q(t).map(|d| d.columns[*slot].name.clone()).unwrap_or_default();
-                format!("default value for column {column} of table {} depends on function {sig}", t.name)
-            })
-            .collect();
-        for t in &triggers {
-            let table = catalog.relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
-            lines.push(format!("trigger {} on table {table} depends on function {sig}", t.name));
-        }
-        let casts: Vec<String> =
-            catalog.casts().filter(|c| c.function == Some(f.oid)).map(|c| crate::usercast::describe(catalog, c)).collect();
-        lines.extend(casts.iter().map(|c| format!("{c} depends on function {sig}")));
-        let event_triggers: Vec<String> = crate::event_triggers::running(catalog, f.oid).collect();
-        lines.extend(event_triggers.iter().map(|t| format!("{t} depends on function {sig}")));
-        let policies = catalog.policies_calling(f.oid);
-        lines.extend(policies.iter().map(|p| format!("{} depends on function {sig}", crate::rls::describe(catalog, p))));
-        let rules = catalog.rules_calling(f.oid);
-        lines.extend(rules.iter().map(|r| format!("{} depends on function {sig}", crate::rules::describe(catalog, r))));
-        let uses = |t: &pgmem_catalog::TypeDef| matches!(&t.kind, pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(o)), .. } if *o == f.oid);
-        let mut types: Vec<_> = catalog.types().filter(|t| uses(t)).cloned().collect();
-        types.sort_by_key(|t| t.oid);
-        for t in &types {
-            lines.push(format!("type {} depends on function {sig}", t.as_type().name()));
-            crate::typeddl::dependent_lines(catalog, t.oid, &t.name, &[], &mut lines);
-        }
-        FunctionDependents { lines, defaults, triggers, casts, event_triggers, policies, rules, types }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    /// Appends another function's dependents.
-    pub(crate) fn extend(&mut self, other: FunctionDependents) {
-        self.lines.extend(other.lines);
-        self.defaults.extend(other.defaults);
-        self.triggers.extend(other.triggers);
-        self.casts.extend(other.casts);
-        self.event_triggers.extend(other.event_triggers);
-        self.policies.extend(other.policies);
-        self.rules.extend(other.rules);
-        self.types.extend(other.types);
-    }
-
-    /// 2BP01 `cannot drop <what> because other objects depend on it`, the dependents as DETAIL.
-    pub(crate) fn error(&self, what: &str) -> SqlError {
-        SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-            .with_detail(self.lines.join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
-    }
-
-    /// DROP ... CASCADE: the defaults are removed, the triggers and policies dropped; casts are
-    /// removed with the function. Range types go with what depends on them. Returns what went,
-    /// for the notice.
-    pub(crate) fn drop(self, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<Vec<String>> {
-        let mut dropped = Vec::new();
-        for (t, slot) in self.defaults {
-            if let Some(def) = txn.catalog().table_q(&t).cloned() {
-                let mut def = (*def).clone();
-                dropped.push(format!("default value for column {} of table {}", def.columns[slot].name, t.name));
-                def.columns[slot].default = None;
-                txn.catalog_mut().replace_table(&t, def);
-            }
-        }
-        for t in self.triggers {
-            // A trigger that uses several of the functions is listed once.
-            if !txn.catalog().triggers().any(|o| o.oid == t.oid) {
-                continue;
-            }
-            let table = txn.catalog().relation_by_oid(t.table).map(|r| r.name().to_owned()).unwrap_or_default();
-            dropped.push(format!("trigger {} on table {table}", t.name));
-            let cat = txn.catalog_mut();
-            cat.drop_trigger(t.oid);
-            crate::triggers::drop_clones_of(txn, t.oid);
-        }
-        dropped.extend(self.casts);
-        dropped.extend(self.event_triggers);
-        for p in self.policies {
-            // A policy that calls several of the functions is listed once.
-            if txn.catalog().policy_by_oid(p.oid).is_some() {
-                dropped.push(crate::rls::describe(txn.catalog(), &p));
-                txn.catalog_mut().drop_policy(p.oid);
-            }
-        }
-        for r in self.rules {
-            if txn.catalog().rule_by_oid(r.oid).is_some() {
-                dropped.push(crate::rules::describe(txn.catalog(), &r));
-                txn.catalog_mut().drop_rule(r.oid);
-            }
-        }
-        for t in self.types {
-            dropped.push(format!("type {}", t.as_type().name()));
-            crate::typeddl::drop_one(txn, &t, true, &[], &mut dropped, env, state)?;
-        }
-        Ok(dropped)
+/// Drops `functions`, on which nothing depends any more.
+pub(crate) fn drop_all(txn: &mut Txn, functions: &[Oid]) {
+    let cat = txn.catalog_mut();
+    for oid in functions {
+        cat.drop_comments(*oid);
+        cat.drop_function(*oid);
     }
 }
 
@@ -812,9 +698,9 @@ pub(crate) fn drop_function(
 ) -> SqlResult<QueryResult> {
     let word = routine_word(kind);
     let mut notices = Vec::new();
-    let mut dropped = Vec::new();
+    let catalog = txn.catalog().clone();
+    let mut found: Vec<Arc<FunctionDef>> = Vec::new();
     for (name, types) in items {
-        let catalog = txn.catalog().clone();
         let Some(f) = find_for_drop(&catalog, name, types.as_deref(), kind)? else {
             let shown = match types {
                 Some(ts) => {
@@ -840,26 +726,31 @@ pub(crate) fn drop_function(
         if kind == ir::RoutineKind::Function && f.aggregate.is_some() {
             return Err(is_an_aggregate(&name.to_string()).with_hint(USE_DROP_AGGREGATE));
         }
+        if !found.iter().any(|x| x.oid == f.oid) {
+            found.push(f);
+        }
+    }
+    for f in &found {
         if let Some(t) = catalog.range_constructor(f.oid) {
-            let what = format!("function {}", qualified_signature(&catalog, &f));
+            let what = format!("function {}", qualified_signature(&catalog, f));
             return Err(crate::rangeddl::required(&what, &format!("type {}", t.name())));
         }
-        if crate::aggregates::involved(&catalog, f.oid) {
-            dropped.extend(crate::aggregates::drop_with_dependents(&f, cascade, txn, env, state)?);
-            continue;
-        }
-        let deps = FunctionDependents::of(&catalog, &f);
-        if !deps.is_empty() && !cascade {
-            let sig = qualified_signature(&catalog, &f);
-            return Err(deps.error(&format!("function {sig}")));
-        }
-        dropped.extend(deps.drop(txn, env, state)?);
-        let cat = txn.catalog_mut();
-        cat.drop_comments(f.oid);
-        cat.drop_function(f.oid);
     }
-    if !dropped.is_empty() {
-        notices.push(crate::ddl::cascade_notice(&dropped));
+    let oids: Vec<Oid> = found.iter().map(|f| f.oid).collect();
+    let users = crate::catalog_views::dependents_of(&catalog, env, crate::catalog_views::PROC_CLASS_OID, &oids);
+    if !users.is_empty() && !cascade {
+        let shown = found.first().map(|f| qualified_signature(&catalog, f)).unwrap_or_default();
+        let mut e = still_used(&format!("function {shown}"), &users);
+        if found.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        return Err(e);
+    }
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    drop_all(txn, &oids);
+    if !users.is_empty() {
+        let labels: Vec<String> = users.into_iter().map(|u| u.label).collect();
+        notices.push(crate::ddl::cascade_notice(&labels));
     }
     let what = match kind {
         ir::RoutineKind::Procedure => "DROP PROCEDURE",

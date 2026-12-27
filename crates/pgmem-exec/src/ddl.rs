@@ -1522,7 +1522,7 @@ pub(crate) fn schema_names(cat: &Catalog, schema: &str) -> Vec<QualName> {
 /// The DETAIL lines for `DROP SCHEMA` without CASCADE: the objects in it, each with what
 /// depends on it outside of `dropping`. What depends on several is with the last of them.
 pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, dropping: &[QualName]) -> Vec<String> {
-    let (groups, silent) = schema_users(cat, env, schema, dropping);
+    let (groups, silent, _) = schema_users(cat, env, schema, dropping);
     let mut out = Vec::new();
     for (lines, users) in groups {
         out.extend(lines);
@@ -1535,13 +1535,16 @@ pub(crate) fn schema_lines(cat: &Catalog, env: &SessionEnv, schema: &str, droppi
 type MemberUsers = (Vec<String>, Vec<crate::catalog_views::Dependent>);
 
 /// For each object in `schema`, what depends on it outside of `dropping`; and which of these users
-/// `DROP SCHEMA` does not report, as they go with another one.
+/// `DROP SCHEMA` does not report, as they go with another one. Last, the functions and collations that
+/// have such users.
 fn schema_users(
     cat: &Catalog,
     env: &SessionEnv,
     schema: &str,
     dropping: &[QualName],
-) -> (Vec<MemberUsers>, Vec<(pgmem_catalog::Oid, i32)>) {
+) -> (Vec<MemberUsers>, Vec<(pgmem_catalog::Oid, i32)>, Vec<pgmem_catalog::Oid>) {
+    let dependencies = crate::catalog_views::Dependencies::new(cat, env);
+    let mut used = Vec::new();
     let mut seen = Vec::new();
     let mut groups = Vec::new();
     let members = schema_members(cat, schema);
@@ -1558,7 +1561,10 @@ fn schema_users(
         for reader in &seen[before..] {
             crate::typeddl::listed_objects(cat, crate::catalog_views::rowtype_oid_of(*reader), dropping, &mut listed);
         }
-        let mut users = outside_users(cat, env, schema, oid, dropping);
+        let mut users = outside_users(cat, env, &dependencies, schema, oid, dropping);
+        if !users.is_empty() {
+            used.push(oid);
+        }
         users.retain(|u| !listed.contains(&(u.oid, u.sub)) && (u.sub != 0 || !seen.contains(&u.oid)));
         seen.extend(users.iter().filter(|u| u.sub == 0).map(|u| u.oid));
         listed.extend(users.iter().map(|u| (u.oid, u.sub)));
@@ -1568,7 +1574,7 @@ fn schema_users(
     // Only now is everything known that a user can go with.
     listed.extend(seen.into_iter().map(|oid| (oid, 0)));
     let silent = crate::catalog_views::silent_users(cat, env, groups.iter().flat_map(|(_, users)| users), &listed);
-    (groups, silent)
+    (groups, silent, used)
 }
 
 /// Drops the objects in `schema` and what depends on them; returns what the notice lists, in the
@@ -1581,51 +1587,47 @@ pub(crate) fn drop_schema_cascade(
     state: &StatementState,
 ) -> SqlResult<Vec<String>> {
     let mut groups = Vec::new();
-    let (_, silent) = schema_users(txn.catalog(), env, schema, dropping);
+    let (_, silent, used) = schema_users(txn.catalog(), env, schema, dropping);
     for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
         let mut dropped = vec![member];
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
-        let users = outside_users(txn.catalog(), env, schema, oid, dropping);
-        dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
-        if txn.catalog().collation_by_oid(oid).is_some() {
-            crate::collation::drop_with_users(&[oid], &users, txn, env, state)?;
-        } else if crate::aggregates::involved(txn.catalog(), oid) {
-            crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+        if !used.contains(&oid) {
+            groups.push(dropped);
+            continue;
         }
+        let cat = txn.catalog().clone();
+        let users = outside_users(&cat, env, &crate::catalog_views::Dependencies::new(&cat, env), schema, oid, dropping);
+        dropped.extend(users.iter().filter(|u| !silent.contains(&(u.oid, u.sub))).map(|u| u.label.clone()));
+        crate::collation::drop_with_users(cat.collation_by_oid(oid).map(|_| oid).as_slice(), &users, txn, env, state)?;
         groups.push(dropped);
     }
     drop_schema_contents(txn, schema);
     Ok(groups.into_iter().rev().flatten().collect())
 }
 
-/// What outside `schema` and `dropping` uses its member `oid`, when that is a collation, an
-/// aggregate or the function of an aggregate or event trigger.
+/// What outside `schema` and `dropping` uses its member `oid`, when that is a collation or a function.
 fn outside_users(
     cat: &Catalog,
     env: &SessionEnv,
+    dependencies: &crate::catalog_views::Dependencies,
     schema: &str,
     oid: pgmem_catalog::Oid,
     dropping: &[QualName],
 ) -> Vec<crate::catalog_views::Dependent> {
-    use crate::catalog_views::{COLLATION_CLASS_OID, EVENT_TRIGGER_CLASS_OID, PROC_CLASS_OID, dependents_of};
-    let class = match cat.collation_by_oid(oid) {
-        Some(_) => Some(COLLATION_CLASS_OID),
-        None => crate::aggregates::involved(cat, oid).then_some(PROC_CLASS_OID),
-    };
-    if let Some(class) = class {
-        let mut users = dependents_of(cat, env, class, &[oid]);
-        users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
-        return users;
-    }
-    if cat.event_triggers().all(|t| t.function != oid) {
+    use crate::catalog_views::{COLLATION_CLASS_OID, PROC_CLASS_OID};
+    let class = if cat.collation_by_oid(oid).is_some() {
+        COLLATION_CLASS_OID
+    } else if cat.function_by_oid(oid).is_some() {
+        PROC_CLASS_OID
+    } else {
         return Vec::new();
-    }
-    let mut users = dependents_of(cat, env, PROC_CLASS_OID, &[oid]);
-    users.retain(|u| u.class == EVENT_TRIGGER_CLASS_OID);
+    };
+    let mut users = dependencies.of(class, &[oid]);
+    users.retain(|u| container(cat, env, u).is_none_or(|c| c.schema != schema && !dropping.contains(&c)));
     users
 }
 
-/// What an object that can use a collation is dropped with: itself, or the table of a
+/// What an object that can use a collation or function is dropped with: itself, or the table of a
 /// constraint, policy, trigger or default, or the domain of a check.
 pub(crate) fn container(cat: &Catalog, env: &SessionEnv, u: &crate::catalog_views::Dependent) -> Option<QualName> {
     use crate::catalog_views as views;

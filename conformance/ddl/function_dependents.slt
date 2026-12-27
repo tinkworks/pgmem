@@ -1,0 +1,170 @@
+# DROP FUNCTION finds everything that calls the function, the right overload of it, and CASCADE takes it along.
+
+statement ok
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE FUNCTION f(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE FUNCTION g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+
+statement ok
+CREATE TABLE t (i int DEFAULT f(1), j int GENERATED ALWAYS AS (f(i)) STORED, x text, CONSTRAINT c CHECK (f(i) > 0))
+
+statement ok
+CREATE INDEX ix ON t (f(i)); CREATE INDEX ix2 ON t (i) WHERE f(i) > 1; CREATE STATISTICS st ON (f(i)), i FROM t
+
+statement ok
+CREATE VIEW v AS SELECT f(1) a, g(1) b; CREATE VIEW v2 AS SELECT a FROM v; CREATE MATERIALIZED VIEW mv AS SELECT f(1) a
+
+statement ok
+CREATE DOMAIN d AS int DEFAULT f(3); CREATE DOMAIN d2 AS int CONSTRAINT dc CHECK (f(VALUE) > 0)
+
+statement ok
+CREATE TABLE p (i int) PARTITION BY LIST (f(i)); CREATE TABLE ex (i int, CONSTRAINT exc EXCLUDE USING btree (f(i) WITH =))
+
+statement ok
+CREATE FUNCTION h(a int DEFAULT f(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION atom() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT f(1); END; CREATE VIEW va AS SELECT atom()
+
+# A body that is a string depends on nothing
+statement ok
+CREATE FUNCTION body() RETURNS int LANGUAGE sql AS 'SELECT f(1)'
+
+query rowsort
+SELECT pg_describe_object(classid, objid, objsubid) AS object, deptype::text FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = 'f(int)'::regprocedure
+----
+object:text | deptype:text
+default value for column i of table t | n
+default value for column j of table t | n
+constraint c on table t | n
+index ix | n
+index ix2 | n
+statistics object st | n
+rule _RETURN on view v | n
+rule _RETURN on materialized view mv | n
+type d | n
+constraint dc | n
+table p | n
+index exc | n
+function h(integer) | n
+function atom() | n
+
+statement ok
+DROP FUNCTION f(text)
+
+statement error 2BP01 cannot drop function f(integer) because other objects depend on it
+DROP FUNCTION f(int)
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP FUNCTION f(int), g(int)
+
+statement error 2BP01 cannot drop function atom() because other objects depend on it
+DROP FUNCTION atom()
+
+statement ok
+DROP FUNCTION f(int), g(int) CASCADE
+
+query
+SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1
+----
+relname:text
+ex
+t
+
+query
+SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1
+----
+proname:text
+body
+
+query
+SELECT column_name::text, column_default FROM information_schema.columns WHERE table_name = 't' ORDER BY 1
+----
+column_name:text | column_default:varchar
+i | NULL
+x | NULL
+
+query
+SELECT conname::text FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY 1
+----
+conname:text
+
+query
+SELECT typname::text FROM pg_type WHERE typnamespace = 'public'::regnamespace AND typtype = 'd'
+----
+typname:text
+d2
+
+# Functions of one statement that use each other
+statement ok
+CREATE FUNCTION a1() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION a2(i int DEFAULT a1()) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION a3() RETURNS int LANGUAGE sql RETURN a2(3)
+
+statement error 2BP01 cannot drop function a1() because other objects depend on it
+DROP FUNCTION a1()
+
+statement error 2BP01 cannot drop desired object(s) because other objects depend on them
+DROP FUNCTION a1(), a2(int)
+
+statement ok
+DROP FUNCTION a1(), a3(), a2(int), a1()
+
+# The function of a cast
+statement ok
+CREATE TYPE cc AS (x int); CREATE FUNCTION tocc(int) RETURNS cc LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::cc'; CREATE CAST (int AS cc) WITH FUNCTION tocc(int); CREATE VIEW cv AS SELECT 1::cc AS c
+
+statement error 2BP01 cannot drop function tocc(integer) because other objects depend on it
+DROP FUNCTION tocc(int)
+
+statement ok
+DROP FUNCTION tocc(int) CASCADE
+
+query
+SELECT to_regclass('cv') IS NULL AS gone
+----
+gone:bool
+t
+
+# A partition's trigger goes with the one it was cloned from
+statement ok
+CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TABLE pt (i int) PARTITION BY LIST (i); CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1); CREATE TRIGGER tr BEFORE INSERT ON pt FOR EACH ROW EXECUTE FUNCTION trg()
+
+statement error 2BP01 cannot drop function trg() because other objects depend on it
+DROP FUNCTION trg()
+
+statement ok
+DROP FUNCTION trg() CASCADE
+
+query
+SELECT count(*) FROM pg_trigger
+----
+count:int8
+0
+
+# DROP SCHEMA and DROP OWNED
+statement ok
+CREATE SCHEMA s; CREATE FUNCTION s.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE VIEW sv AS SELECT s.f(1) AS a; CREATE TABLE su (i int DEFAULT s.f(1) CHECK (s.f(i) > 0))
+
+statement error 2BP01 cannot drop schema s because other objects depend on it
+DROP SCHEMA s
+
+statement ok
+DROP SCHEMA s CASCADE
+
+query
+SELECT to_regclass('sv') IS NULL AS view_gone, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'su'::regclass) AS constraints, (SELECT count(*) FROM pg_attrdef WHERE adrelid = 'su'::regclass) AS defaults
+----
+view_gone:bool | constraints:int8 | defaults:int8
+t | 0 | 0
+
+statement ok
+CREATE ROLE fd_owner; CREATE FUNCTION own() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own() OWNER TO fd_owner; CREATE VIEW ov AS SELECT own() AS a
+
+statement error 2BP01 cannot drop function own() because other objects depend on it
+DROP OWNED BY fd_owner
+
+statement ok
+DROP OWNED BY fd_owner CASCADE
+
+query
+SELECT to_regclass('ov') IS NULL AS gone
+----
+gone:bool
+t
+
+statement ok
+DROP ROLE fd_owner

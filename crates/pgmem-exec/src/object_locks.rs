@@ -3,12 +3,12 @@
 //! waits for one that is dropping it. They are kept with the relation locks, by OID.
 //!
 //! Only uses that `DROP` itself finds are locked, so that a `DROP` that waited is refused as one that
-//! runs afterwards. For the others (a function in a view, a CHECK constraint or an index, an argument's
-//! type) COMMIT still refuses the merge (`pgmem_catalog`'s `merge.rs`).
+//! runs afterwards. For the others (a type in a CHECK constraint, an index or a function's arguments)
+//! COMMIT still refuses the merge (`pgmem_catalog`'s `merge.rs`).
 
-use crate::catalog_views::{NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_types, trigger_when_users};
+use crate::catalog_views::{self as views, NAMESPACE_CLASS_OID, PROC_CLASS_OID, TYPE_CLASS_OID, rule_types, trigger_when_users};
 use crate::lock_levels::{ACCESS_EXCLUSIVE, ACCESS_SHARE, ROW_EXCLUSIVE, SHARE};
-use pgmem_catalog::{Catalog, FunctionDef, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
+use pgmem_catalog::{Catalog, Oid, SubtypeDiff, TableDef, TypeDef, TypeDefKind};
 use pgmem_ir::{self as ir, ObjectType, Statement};
 use pgmem_storage::locks::{RelationLock, TableLockMode};
 use pgmem_storage::{Isolation, Txn};
@@ -163,16 +163,20 @@ impl Uses {
         for v in defs.views() {
             out.schema(catalog, &v.schema, CREATE_IN);
             out.query(catalog, &v.query, &v.constants);
+            out.oids(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants));
         }
         for t in defs.types() {
             out.schema(catalog, &t.schema, USE);
             out.type_def(t);
+            out.oids(views::functions_of_type(catalog, t));
         }
         for f in defs.functions() {
             out.schema(catalog, &f.schema, USE);
+            out.oids(views::functions_of_function(catalog, f));
         }
         for s in defs.statistics() {
             out.schema(catalog, &s.schema, USE);
+            out.oids(views::functions_of_statistics(catalog, s));
         }
         for c in defs.collations() {
             out.schema(catalog, &c.schema, USE);
@@ -227,6 +231,7 @@ impl Uses {
     }
 
     fn table(&mut self, catalog: &Catalog, t: &TableDef) {
+        self.oids(views::functions_of_table(catalog, t));
         if let Some(m) = &t.matview {
             return self.query(catalog, &m.query, &m.constants);
         }
@@ -235,7 +240,6 @@ impl Uses {
             self.ty(&c.ty);
             if let Some(default) = &c.default {
                 default.clone().walk_types_mut(&mut |name| self.named(catalog, name));
-                self.oids(called(catalog, default));
             }
         }
     }
@@ -251,21 +255,4 @@ impl Uses {
             TypeDefKind::Enum { .. } | TypeDefKind::Multirange { .. } => {}
         }
     }
-}
-
-/// The user functions a default calls, as `deps::defaults_using_function` finds them. Which overload a call
-/// is of is not stored: one that may be of several is left out.
-fn called(catalog: &Catalog, default: &ir::Expr) -> Vec<Oid> {
-    let mut out = Vec::new();
-    default.walk(&mut |e| {
-        let ir::Expr::Function(call) = e else { return };
-        let fits = |f: &&std::sync::Arc<FunctionDef>| {
-            f.name == call.name.base() && call.name.schema().is_none_or(|s| s == f.schema) && call.args.len() <= f.input_types().len()
-        };
-        let mut found = catalog.functions().filter(fits);
-        if let (Some(f), None) = (found.next(), found.next()) {
-            out.push(f.oid);
-        }
-    });
-    out
 }

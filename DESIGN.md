@@ -199,10 +199,13 @@ along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their sch
 follows a renamed schema, at READ COMMITTED: before the merge each side's catalog gets the schema
 names the other gave (`Catalog::follow_schemas`).
 
-Differences from Postgres: only uses that `DROP` finds are locked. A function in a view, CHECK
-constraint, index or function body, a type in a function's arguments, a CHECK constraint, an index or
-a policy, and a sequence in a default are not: when another transaction drops one meanwhile, the
-later COMMIT fails with `40001`. So it does for a new object that refers to a function or sequence
+What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
+(`catalog_views/depend.rs`), for functions.
+
+Differences from Postgres: only uses that `DROP` finds are locked. A type in a function's arguments,
+a CHECK constraint, an index or a policy, and a sequence in a default are not: when another transaction
+drops one meanwhile, the later COMMIT fails with `40001`. A function that a policy, rule or trigger
+condition calls only through a cast is not found either, and both commit. So it does for a new object that refers to a function or sequence
 renamed meanwhile, or names a sequence in a renamed schema, where Postgres commits both.
 
 - READ COMMITTED takes a fresh snapshot per statement; REPEATABLE READ and SERIALIZABLE keep the

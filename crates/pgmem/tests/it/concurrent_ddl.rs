@@ -2860,6 +2860,10 @@ const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (
     CREATE FUNCTION sc.twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2'; \
     CREATE TYPE en AS ENUM ('a', 'b'); CREATE DOMAIN dom AS en; CREATE TABLE other (i int, j int); \
     CREATE FUNCTION func(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'; \
+    CREATE FUNCTION func(bigint) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2'; \
+    CREATE FUNCTION add(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'; \
+    CREATE TYPE comp AS (x int); CREATE FUNCTION to_comp(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; \
+    CREATE CAST (int AS comp) WITH FUNCTION to_comp(int); \
     CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
 
 /// How B's statement ends when it runs while A's transaction is open, and whether it waited for A.
@@ -2908,6 +2912,38 @@ fn a_drop_and_a_new_use_wait_for_each_other() {
     assert_eq!(outcome_and_wait("REPEATABLE READ", drop, create), (Err("42704".into()), true), "REPEATABLE READ");
 }
 
+/// Every definition that calls a function uses it.
+#[test]
+fn a_function_drop_and_a_new_use_wait_for_each_other() {
+    const FUNC: &str = "DROP FUNCTION func(int)";
+    for (drop, create) in [
+        (FUNC, "CREATE VIEW n AS SELECT func(1)"),
+        (FUNC, "CREATE VIEW n AS SELECT i FROM func(1) i"),
+        (FUNC, "CREATE MATERIALIZED VIEW n AS SELECT func(1)"),
+        (FUNC, "CREATE TABLE n (i int CHECK (func(i) > 0))"),
+        (FUNC, "CREATE TABLE n (i int, j int GENERATED ALWAYS AS (func(i)) STORED)"),
+        (FUNC, "CREATE TABLE n (i int) PARTITION BY LIST (func(i))"),
+        (FUNC, "ALTER TABLE other ADD CHECK (func(i) > 0)"),
+        (FUNC, "CREATE INDEX n ON other (func(i))"),
+        (FUNC, "CREATE INDEX n ON other (i) WHERE func(i) > 0"),
+        (FUNC, "CREATE STATISTICS n ON (func(i)) FROM other"),
+        (FUNC, "CREATE DOMAIN n AS int CHECK (func(value) > 0)"),
+        (FUNC, "CREATE DOMAIN n AS int DEFAULT func(1)"),
+        (FUNC, "CREATE FUNCTION n(i int DEFAULT func(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (FUNC, "CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN func(1)"),
+        (FUNC, "CREATE AGGREGATE n(int) (SFUNC = add, STYPE = int, FINALFUNC = func)"),
+        // The default is of the overload that takes a bigint.
+        ("DROP FUNCTION func(bigint)", "CREATE TABLE n (i int DEFAULT func(1::bigint))"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
+    }
+    // Through a cast, which goes with its function.
+    let (drop, create) = ("DROP FUNCTION to_comp(int) CASCADE", "CREATE VIEW n AS SELECT 1::comp AS c");
+    assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+    assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Ok(()), true), "A `{create}`, B `{drop}`");
+}
+
 /// So do a move into a schema and its drop, and a use of a type whose name another one has by then.
 #[test]
 fn a_drop_and_a_move_or_a_reused_name() {
@@ -2930,6 +2966,8 @@ fn a_cascading_drop_waits_for_new_uses() {
         ("CREATE TABLE n (i int, d dom)", "DROP TYPE en CASCADE"),
         ("CREATE TABLE n (i int, k sc.kind)", "DROP SCHEMA sc CASCADE"),
         ("CREATE TABLE n (i int); CREATE TABLE sc.n (i int)", "DROP SCHEMA sc CASCADE"),
+        ("CREATE TABLE n (i int, j int GENERATED ALWAYS AS (func(i)) STORED)", "DROP FUNCTION func(int) CASCADE"),
+        ("CREATE TABLE n (i int DEFAULT func(1), CHECK (sc.twice(i) > 0))", "DROP SCHEMA sc CASCADE"),
     ] {
         let (stmt, commit, _db, mut c) = race(OBJECTS, create, drop, "CREATE TABLE zz_b (i int)");
         assert_eq!(stmt.and(commit), Ok(()), "A `{create}`, B `{drop}`");
@@ -2941,6 +2979,35 @@ fn a_cascading_drop_waits_for_new_uses() {
         ("DROP SCHEMA sc CASCADE", "INSERT INTO sc.tab VALUES (2)", "42P01"),
     ] {
         assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err(code.into()), true), "A `{drop}`, B `{create}`");
+    }
+}
+
+/// `DROP FUNCTION ... CASCADE` locks what it changes, so it waits for those who use that.
+#[test]
+fn a_cascading_function_drop_waits_for_users_of_what_goes() {
+    for (user, uses) in [
+        ("CREATE TABLE n (i int DEFAULT func(1))", "INSERT INTO n VALUES (1)"),
+        ("CREATE TABLE n (i int CHECK (func(i) > 0))", "INSERT INTO n VALUES (1)"),
+        ("CREATE TABLE n (i int); CREATE INDEX ON n (func(i))", "INSERT INTO n VALUES (1)"),
+        ("CREATE VIEW n AS SELECT func(1)", "SELECT 1 FROM n"),
+        ("CREATE VIEW n AS SELECT nn() FROM (SELECT 1) x", "SELECT 1 FROM n"),
+        ("CREATE TABLE n (i int); CREATE POLICY pol ON n USING (func(i) > 0)", "INSERT INTO n VALUES (1)"),
+        ("CREATE TABLE n (i int); CREATE RULE r AS ON DELETE TO n DO ALSO SELECT func(1)", "INSERT INTO n VALUES (1)"),
+        (
+            "CREATE TABLE n (i int); CREATE TRIGGER t BEFORE UPDATE ON n FOR EACH ROW WHEN (func(NEW.i) > 0) EXECUTE FUNCTION trig()",
+            "INSERT INTO n VALUES (1)",
+        ),
+    ] {
+        let (db, mut a) = setup();
+        a.batch_execute(OBJECTS).expect("setup");
+        a.batch_execute("CREATE FUNCTION nn() RETURNS int LANGUAGE sql RETURN func(1)").expect("setup");
+        a.batch_execute(user).expect("user");
+        a.batch_execute(&format!("BEGIN; {uses}")).expect("A");
+        let w = spawn(db.connect(), "DROP FUNCTION func(int) CASCADE");
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "waits for `{uses}`, `{user}`");
+        a.batch_execute("COMMIT").expect("A commits");
+        assert!(w.outcome().is_ok(), "`{user}`");
+        drop(w.join());
     }
 }
 

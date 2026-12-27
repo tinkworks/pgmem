@@ -117,20 +117,16 @@ pub(crate) fn drop_extension(
         // Functions marked DEPENDS ON EXTENSION go with it (no CASCADE needed), but what
         // depends on them (column defaults, triggers, casts) needs CASCADE. Members were
         // dropped above, so each is dropped once.
-        let marked: Vec<_> = txn.catalog().functions().filter(|f| f.extensions.contains(name)).cloned().collect();
-        let mut deps = crate::functions::FunctionDependents::default();
-        for f in &marked {
-            deps.extend(crate::functions::FunctionDependents::of(txn.catalog(), f));
+        let mut marked: Vec<_> = txn.catalog().functions().filter(|f| f.extensions.contains(name)).map(|f| f.oid).collect();
+        // The extension's dependents are visited from the newest.
+        marked.sort_unstable_by_key(|oid| std::cmp::Reverse(*oid));
+        let users = crate::catalog_views::dependents_of(txn.catalog(), env, crate::catalog_views::PROC_CLASS_OID, &marked);
+        if !users.is_empty() && !cascade {
+            return Err(crate::functions::still_used(&format!("extension {name}"), &users));
         }
-        if !deps.is_empty() && !cascade {
-            return Err(deps.error(&format!("extension {name}")));
-        }
-        cascaded.extend(deps.drop(txn, env, state)?);
-        for f in marked {
-            let cat = txn.catalog_mut();
-            cat.drop_comments(f.oid);
-            cat.drop_function(f.oid);
-        }
+        crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+        crate::functions::drop_all(txn, &marked);
+        cascaded.extend(users.into_iter().map(|u| u.label));
         txn.catalog_mut().drop_extension(name);
         if !cascaded.is_empty() {
             notices.push(crate::ddl::cascade_notice(&cascaded));
