@@ -1681,42 +1681,94 @@ impl Catalog {
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
-    /// Whether an expression may mean something else than in `base`: a type, function, cast, collation or
-    /// extension was added, changed or dropped (a new one can be the better match for a name), or a table or
-    /// view, which has a row type, is gone or has another name or other columns.
-    fn expressions_changed(&self, base: &Catalog) -> bool {
-        fn differ<K: Ord, V: Same>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> bool {
-            a.len() != b.len() || unlike(a, b, Same::same).next().is_some()
+    /// The tables above `table`, partitioned ones and inheritance parents, each once.
+    fn tables_above(&self, table: Oid) -> Vec<Oid> {
+        let mut out: Vec<Oid> = Vec::new();
+        let mut next = vec![table];
+        while let Some(t) = next.pop() {
+            for parent in self.partition_of(t).map(|p| p.parent).into_iter().chain(self.inherit_parents(t).iter().copied()) {
+                if !out.contains(&parent) {
+                    out.push(parent);
+                    next.push(parent);
+                }
+            }
         }
-        differ(&base.types, &self.types)
-            || differ(&base.functions, &self.functions)
-            || differ(&base.casts, &self.casts)
-            || differ(&base.collations, &self.collations)
-            || differ(&base.extensions, &self.extensions)
-            || replaced(&base.tables, &self.tables).any(|(b, now)| now.is_none_or(|n| n.oid != b.oid || n.columns != b.columns))
-            || replaced(&base.views, &self.views).next().is_some()
+        out
     }
 
     /// Whether `base` may not describe the rows of the table `oid`, or what they must satisfy: the table is
-    /// gone, or its definition (all but its indexes), its partition bound, those of a table above it, the
-    /// partitions below it or anything an expression can use are others. Any difference counts, also one
-    /// that would not matter: that costs a `40001` to retry, a missed one a violation that does not exist.
+    /// gone, or its definition (all but its indexes), its partition bound, its inheritance parents, those of a
+    /// table above it, the partitions below it or anything an expression can use are others. Any difference
+    /// counts, also one that would not matter: that costs a `40001` to retry, a missed one a violation that
+    /// does not exist.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
+        fn differ<K: Ord, V: Same>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> bool {
+            a.len() != b.len() || unlike(a, b, Same::same).next().is_some()
+        }
         if base.table_by_oid(oid).is_none() {
             return false;
         }
-        let same_definition = |t: Oid| match (base.table_by_oid(t), self.table_by_oid(t)) {
-            (Some(before), Some(now)) => Arc::ptr_eq(before, now) || only_indexes_differ(before, now),
-            _ => false,
-        };
-        let bounds = |c: &Catalog| -> Vec<Option<super::PartitionOf>> {
-            std::iter::once(oid).chain(c.partition_ancestors(oid)).map(|t| c.partition_of(t).cloned()).collect()
+        // Every field is named, with no `..`: a new one is compared below or left out on purpose.
+        let Catalog {
+            // What an expression can use. An added one counts too: it can be the better match for a name.
+            types,
+            functions,
+            casts,
+            collations,
+            extensions,
+            // As row types, and `tables` also as what is checked.
+            tables,
+            views,
+            // Which tables a check reaches, and by which bounds: compared for this table and those above it.
+            partition_keys,
+            partition_bounds,
+            inheritance: _, // `inherit_parents`; the rest says where columns and constraints come from.
+            // Names a `reg*` cast looks up for each row. Not compared, and neither are added tables: most
+            // checks use none, and all would get more `40001`s.
+            schemas: _,
+            sequences: _,
+            roles: _,
+            // Not used to check the rows there are.
+            triggers: _,
+            event_triggers: _,
+            rules: _,
+            policies: _,
+            row_security: _,
+            statistics: _,
+            index_parents: _,
+            constraint_parents: _,
+            array_names: _,
+            ext_members: _,
+            comments: _,
+            members: _,
+            grants: _,
+            default_privileges: _,
+            db_role_settings: _,
+            database_owners: _,
+            owners: _,
+            names_in_flight: _,
+            next_oid: _,
+        } = base;
+        let expressions = differ(types, &self.types)
+            || differ(functions, &self.functions)
+            || differ(casts, &self.casts)
+            || differ(collations, &self.collations)
+            || differ(extensions, &self.extensions)
+            || replaced(tables, &self.tables).any(|(b, now)| now.is_none_or(|n| n.oid != b.oid || n.columns != b.columns))
+            || replaced(views, &self.views).next().is_some();
+        let same_table = |t: Oid| {
+            let same_definition = match (base.table_by_oid(t), self.table_by_oid(t)) {
+                (Some(before), Some(now)) => Arc::ptr_eq(before, now) || only_indexes_differ(before, now),
+                _ => false,
+            };
+            same_definition
+                && partition_keys.get(&t) == self.partition_keys.get(&t)
+                && partition_bounds.get(&t) == self.partition_bounds.get(&t)
+                && base.inherit_parents(t) == self.inherit_parents(t)
         };
         let partitions = |c: &Catalog| c.partition_descendants(oid).iter().map(|t| t.oid).collect::<BTreeSet<_>>();
-        bounds(self) != bounds(base)
-            || !std::iter::once(oid).chain(base.partition_ancestors(oid)).all(same_definition)
-            || self.expressions_changed(base)
-            || partitions(self) != partitions(base)
+        // With equal parents on the way up, the tables above are the same in both.
+        expressions || !std::iter::once(oid).chain(base.tables_above(oid)).all(same_table) || partitions(self) != partitions(base)
     }
 
     /// Whether every name is still unique in its namespace: relations (with indexes), types

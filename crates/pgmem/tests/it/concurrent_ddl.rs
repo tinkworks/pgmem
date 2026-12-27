@@ -2176,6 +2176,7 @@ fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() 
         CREATE TABLE sub (k int) PARTITION BY RANGE (k); CREATE TABLE sub_rest PARTITION OF sub DEFAULT PARTITION BY RANGE (k); \
         CREATE TABLE sub_rest1 PARTITION OF sub_rest DEFAULT; \
         CREATE DOMAIN pos AS int CONSTRAINT pos_check CHECK (value > 0); CREATE TABLE lab (x text); \
+        CREATE TABLE par (i int); CREATE TABLE mid () INHERITS (par); CREATE TABLE ch () INHERITS (mid); \
         CREATE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'; \
         CREATE FUNCTION g(i numeric) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'";
     let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
@@ -2189,6 +2190,12 @@ fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() 
         ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", new_part),
         ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", attach),
         ("ALTER TABLE sub DETACH PARTITION sub_rest; INSERT INTO sub_rest VALUES (5)", new_sub),
+        // The child is none any more, or is one of a table that has another name now.
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (-1)", "ALTER TABLE par ADD CHECK (i > 0)"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (NULL)", "ALTER TABLE par ALTER i SET NOT NULL"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (NULL)", "ALTER TABLE par ADD PRIMARY KEY (i)"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO ch VALUES (-1)", "ALTER TABLE par ADD CHECK (i > 0)"),
+        ("ALTER TABLE par RENAME TO par_old; INSERT INTO ch VALUES (-1); CREATE TABLE par (i int)", "ALTER TABLE par ADD CHECK (i > 0)"),
         // Another collation, of a column or of an attribute of its type.
         ("ALTER TABLE s ALTER x TYPE text COLLATE \"en-x-icu\"; INSERT INTO s VALUES ('a')", "ALTER TABLE s ADD CHECK (x < 'B')"),
         (
