@@ -1538,6 +1538,7 @@ pub fn bind_alter_table(
             if b.catalog.relation(&table.schema, new).is_some() {
                 return Err(SqlError::new(code::DUPLICATE_TABLE, format!("relation \"{new}\" already exists")));
             }
+            b.catalog.ensure_type_name_free(&table.schema, new)?;
             def.name = new.clone();
             Ok(AlterOutcome::Replace {
                 def: Box::new(def),
@@ -1869,7 +1870,8 @@ pub(crate) fn index_uses(i: &IndexDef, slot: usize, name: &str) -> bool {
     i.columns.contains(&slot) || i.include.contains(&slot) || i.exprs.iter().chain(i.predicate.iter()).any(|e| expr_mentions(e, name))
 }
 
-fn constraint_uses(c: &Constraint, slot: usize, name: &str) -> bool {
+/// Whether a constraint reads the column.
+pub(crate) fn constraint_uses(c: &Constraint, slot: usize, name: &str) -> bool {
     match &c.kind {
         ConstraintKind::PrimaryKey { columns } | ConstraintKind::Unique { columns, .. } | ConstraintKind::ForeignKey { columns, .. } => {
             columns.contains(&slot)

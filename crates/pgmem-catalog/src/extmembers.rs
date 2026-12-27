@@ -1,7 +1,7 @@
 //! Extension membership: the objects `ALTER EXTENSION ... ADD` attached to an extension
 //! (`pg_depend` rows with deptype `e`).
 
-use crate::{Catalog, Oid};
+use crate::{Catalog, EXTENSION_TYPE_NAMES, Oid};
 
 /// The catalog an extension member lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,12 @@ impl Catalog {
     /// Forgets every member of extension `ext` (when the extension is dropped).
     pub fn clear_extension_members(&mut self, ext: Oid) {
         self.ext_members.retain(|_, m| m.ext != ext);
+    }
+
+    /// Whether an extension installed in `schema` provides a type `name`. Its array type does not
+    /// count: a new type of that name takes the name over (`moveArrayTypeName`).
+    pub fn extension_has_type(&self, schema: &str, name: &str) -> bool {
+        EXTENSION_TYPE_NAMES.iter().any(|(ext, t)| *t == name && self.extension(ext).is_some_and(|e| e.schema == schema))
     }
 
     fn member_exists(&self, m: &ExtMember) -> bool {

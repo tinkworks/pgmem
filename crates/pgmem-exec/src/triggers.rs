@@ -193,6 +193,7 @@ fn parse_when(catalog: &Catalog, when: &str) -> SqlResult<ir::Expr> {
         _ => return Err(SqlError::syntax(format!("syntax error in trigger WHEN condition: {when}"))),
     };
     crate::usertypes::canonicalize_expr_type_names(&mut expr, catalog);
+    crate::usertypes::qualify_expr_functions(&mut expr, catalog);
     Ok(expr)
 }
 

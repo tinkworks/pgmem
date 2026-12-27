@@ -212,7 +212,7 @@ fn of_function(cat: &Catalog, f: &FunctionDef, dropping: &[QualName]) -> Readers
     policies.chain(rules).map(|r| (r, on.clone())).collect()
 }
 
-/// The DETAIL lines for what depends on the relation, type or function `oid`, those in `dropping`
+/// The DETAIL lines for what depends on the relation, type, function or extension `oid`, those in `dropping`
 /// aside.
 pub(crate) fn user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName]) -> Vec<String> {
     more_user_lines(cat, oid, dropping, &mut Vec::new())
@@ -232,6 +232,19 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
         return lines(cat, &unseen(of_function(cat, f, dropping), seen), dropping);
     }
     let mut out = Vec::new();
+    let types = crate::extensions::types_of(cat, oid);
+    if !types.is_empty() {
+        let relation = |oid: &Oid| cat.relation_by_oid(*oid).map(|r| QualName::new(r.schema(), r.name()));
+        let going: Vec<QualName> = dropping.iter().cloned().chain(seen.iter().filter_map(relation)).collect();
+        crate::typeddl::with_extension(oid, || {
+            for ty in types {
+                crate::typeddl::dependent_lines(cat, ty.oid(), &ty.name(), &going, &mut out);
+            }
+        });
+        // A function can use several types that go, but is listed once, and so is what calls it.
+        let mut listed = std::collections::HashSet::new();
+        out.retain(|line| listed.insert(line.split(" depends on ").next().unwrap_or_default().to_owned()));
+    }
     if let Some(t) = cat.type_by_oid(oid).filter(|t| t.oid == oid) {
         crate::typeddl::dependent_lines(cat, oid, &crate::typeddl::display(oid, &t.name), dropping, &mut out);
     }

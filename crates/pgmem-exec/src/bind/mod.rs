@@ -1096,7 +1096,7 @@ pub(crate) fn expr_ref(node: &pgmem_ir::Expr) -> Option<pgmem_types::ErrorRef> {
 /// The reference to a function call, to name as the parent of its arguments.
 pub(crate) fn call_ref(call: &pgmem_ir::FunctionCall) -> Option<pgmem_types::ErrorRef> {
     let key = pgmem_types::node_key(call)?;
-    Some(pgmem_types::ErrorRef::Keyed(Box::new(pgmem_types::ErrorRef::Function(call.name.0.join("."))), key))
+    Some(pgmem_types::ErrorRef::Keyed(Box::new(pgmem_types::ErrorRef::Function(call.written_name().to_string())), key))
 }
 
 /// `e` about the node `node`, one of possibly several in the statement that look alike as

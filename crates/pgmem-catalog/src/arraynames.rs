@@ -32,6 +32,8 @@ impl Catalog {
         self.types.contains_key(&key)
             || self.tables.contains_key(&key)
             || self.views.contains_key(&key)
+            || self.extension_has_type(schema, name)
+            || name.strip_prefix('_').is_some_and(|elem| self.extension_has_type(schema, elem))
             || self.array_owners(schema).any(|(o, n)| n == name && Some(o) != except)
     }
 
