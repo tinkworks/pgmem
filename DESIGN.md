@@ -61,7 +61,16 @@ used, but not those of a `security_barrier` view (`Rel::Barrier`) or of a select
 function. Only immutable functions, operators and conversions fold (`Func::immutable`,
 `catalog_views::cast_immutable`, from the recorded `pg_proc` and `pg_cast`). `$n` parameters count as
 constants, as in PostgreSQL's custom plans; pgmem never runs a generic plan, but `EXPLAIN EXECUTE`
-folds no parameters where PostgreSQL would show one. Describing a statement does not fold it; `EXPLAIN`
+folds no parameters where PostgreSQL would show one.
+
+In a function some statements do not know their parameters (`fold/inline.rs`): a PL/pgSQL expression
+(`IF`, `:=`, `RETURN`: one `SELECT` without a FROM or subquery), which PostgreSQL runs from a generic plan,
+and the body of a SQL function that it inlines. pgmem does not put such a body into the calling query: it
+folds the body with the arguments that are constants there, for the error or the one constant that gives,
+and runs the call as usual. Volatility, `STRICT`, `SECURITY DEFINER`, `SET` and an argument that is costly,
+volatile or a subquery and used twice decide whether a function is inlined, as in `inline_function`.
+
+Describing a statement does not fold it; `EXPLAIN`
 does (`statement::plan_statement`). The binder leaves a constant's conversion that fails in the expression for
 this step to find.
 

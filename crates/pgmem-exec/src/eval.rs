@@ -17,6 +17,9 @@ use std::sync::Arc;
 pub struct StatementState {
     /// Materialized CTEs (and recursive working tables) by id.
     pub ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// The constants among the columns of those that PostgreSQL makes a subquery where they are read,
+    /// for the parts of a statement that are planned apart from them.
+    pub(crate) cte_constants: RefCell<HashMap<usize, crate::fold::Constants>>,
     /// Results of uncorrelated subqueries, computed once per statement.
     pub subqueries: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// `currval` values set by `nextval` during this statement (merged into the session).
@@ -27,6 +30,8 @@ pub struct StatementState {
     pub notifies: RefCell<Vec<(String, String)>>,
     /// `merge_action()` while a MERGE evaluates RETURNING.
     pub merge_action: std::cell::Cell<&'static str>,
+    /// What the running statement is, which decides whether it is planned for its parameters.
+    pub(crate) body: std::cell::Cell<crate::fold::Body>,
     /// The deferred constraint checks and constraint triggers this statement put off to the
     /// commit or SET CONSTRAINTS ... IMMEDIATE.
     pub deferred: RefCell<Vec<crate::triggers::Deferred>>,

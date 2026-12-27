@@ -1,0 +1,480 @@
+# Which calls of a SQL function become part of the query that makes them, by its declaration, body and arguments.
+
+statement ok
+CREATE FUNCTION has(a int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RETURN a > 0; END $$
+
+statement ok
+CREATE FUNCTION sis(a int) RETURNS bool LANGUAGE plpgsql stable AS $$ BEGIN RETURN a > 0; END $$
+
+statement ok
+CREATE FUNCTION iis(a int) RETURNS bool LANGUAGE plpgsql immutable AS $$ BEGIN RETURN a > 0; END $$
+
+statement ok
+create table t(id int, name text)
+
+statement ok
+create table m(g int)
+
+statement ok
+insert into m values(1)
+
+statement ok
+create table e(n int)
+
+statement ok
+create table w(n int)
+
+statement ok
+insert into w values (0),(4)
+
+statement ok
+create function s1(n int) returns int language sql strict as 'select 100 / n'
+
+query rowsort
+select 's1', s1(n) from e
+----
+?column?:text | s1:int4
+
+statement error 22012 division by zero
+select 's1c', s1(0) from e
+
+query rowsort
+select 's1n', s1(null) from e
+----
+?column?:text | s1:int4
+
+statement ok
+create function s2(n int, u int) returns int language sql strict as 'select 100 / n'
+
+query rowsort
+select 's2c', s2(0,1) from e
+----
+?column?:text | s2:int4
+
+statement ok
+create function s3(n int) returns int language sql strict as 'select coalesce(100 / n, 1)'
+
+query rowsort
+select 's3c', s3(0) from e
+----
+?column?:text | s3:int4
+
+statement ok
+create function s4(n int) returns bool language sql strict as 'select n in (1, 2, 1/0)'
+
+query rowsort
+select 's4c', s4(3) from e
+----
+?column?:text | s4:bool
+
+statement ok
+create function s5(n int) returns int language sql strict as 'select (n::bigint)::int / 0'
+
+query rowsort
+select 's5c', s5(n) from e
+----
+?column?:text | s5:int4
+
+statement ok
+create function s6(a int[], n int) returns int language sql strict as 'select a[n] / 0'
+
+query rowsort
+select 's6c', s6(array[n], n) from e
+----
+?column?:text | s6:int4
+
+statement ok
+create function s7(n int) returns bool language sql strict as 'select n > 0 and 1/0 > n'
+
+query rowsort
+select 's7c', s7(n) from e
+----
+?column?:text | s7:bool
+
+statement ok
+create function s8(n text) returns int language sql strict as 'select length(n) / 0'
+
+query rowsort
+select 's8c', s8(n::text) from e
+----
+?column?:text | s8:int4
+
+statement ok
+create function un(n int, v int) returns int language sql as 'select 1/0 + n'
+
+statement error 22012 division by zero
+select 'un', un(n, (random()*10)::int) from e
+
+statement error 22012 division by zero
+select 'un2', un(n, (select 1)) from e
+
+statement ok
+create function dbl(n int, v int) returns int language sql as 'select case when has(v) then 100/n else v end'
+
+statement error 22012 division by zero
+select 'r1', dbl(0, n) from w
+
+query rowsort
+select 'r2', dbl(n, n) from w
+----
+?column?:text | dbl:int4
+r2 | 0
+r2 | 25
+
+query rowsort
+select 'r3', dbl(n, n+1-1) from w
+----
+?column?:text | dbl:int4
+r3 | 0
+r3 | 25
+
+statement error 22012 division by zero
+select 'r4', dbl(n, n+1+1+1+1+1+1+1+1+1+1+1-1) from w
+
+statement error 22012 division by zero
+select 'r5', dbl(n, (random()*0)::int) from w
+
+statement ok
+create function dn(n int) returns int language sql as 'select case when has(n) then 100/n else n end'
+
+statement error 22012 division by zero
+select 'r6', dn((random()*0)::int) from w
+
+query rowsort
+select 'r7', dn(n+0+0+0+0+0+0+0+0+0) from w
+----
+?column?:text | dn:int4
+r7 | 0
+r7 | 25
+
+statement error 22012 division by zero
+select 'r8', dn(n+0+0+0+0+0+0+0+0+0+0+0) from w
+
+statement error 22012 division by zero
+select 'r9', dn((select n)) from w
+
+query rowsort
+select 'r10', dn(abs(n)) from w
+----
+?column?:text | dn:int4
+r10 | 0
+r10 | 25
+
+statement error 22012 division by zero
+select 'r11', dn(iis(n)::int * n) from w
+
+statement ok
+create function o1(n int) returns int language sql as 'select case when has(0) then 100/n else 7 end'
+
+query rowsort
+select 'o1', o1((random()*0)::int) from w
+----
+?column?:text | o1:int4
+o1 | 7
+o1 | 7
+
+query rowsort
+select 'o2', o1((select 0)) from w
+----
+?column?:text | o1:int4
+o2 | 7
+o2 | 7
+
+statement error 22012 division by zero
+select 'o3', o1(0) from w
+
+statement ok
+create function k() returns int language sql as 'select 3'
+
+query rowsort
+select 'k', case when k() = 3 then 'ok' else (1/0)::text end
+----
+?column?:text | case:text
+k | ok
+
+statement ok
+create function kk(n int) returns numeric language sql as 'select n + 1'
+
+query rowsort
+select 'kk', kk(2), pg_typeof(kk(2)), case kk(2) when 3 then 1 else 1/0 end
+----
+?column?:text | kk:numeric | pg_typeof:regtype | case:int4
+kk | 3 | numeric | 1
+
+statement ok
+create function kt(n int) returns text language sql as 'select n > 1 or 1/0 = n'
+
+statement ok
+create function kb(n int) returns bool language sql as 'select n > 1 or 1/0 = n'
+
+query rowsort
+select 'kb', kb(2), kb(3)
+----
+?column?:text | kb:bool | kb:bool
+kb | t | t
+
+statement error 22012 division by zero
+select kb(0)
+
+statement error 22012 division by zero
+select kb(n) from e
+
+statement ok
+create domain pos as int check (value > 0)
+
+statement ok
+create function kd(n int) returns pos language sql as 'select n'
+
+query rowsort
+select 'kd', kd(n) from e
+----
+?column?:text | kd:int4
+
+query rowsort
+select 'kdc', kd(-1) from e
+----
+?column?:text | kd:int4
+
+statement ok
+create function kv(a varchar) returns varchar language sql as 'select a'
+
+query rowsort
+select 'kv', kv('abc'), pg_typeof(kv('abc'))
+----
+?column?:text | kv:varchar | pg_typeof:regtype
+kv | abc | character varying
+
+statement ok
+create type cp as (a int, b int)
+
+statement ok
+create function kc(n int) returns cp language sql as 'select row(n, n)::cp'
+
+query rowsort
+select 'kc', kc(1), (kc(2)).b
+----
+?column?:text | kc:cp | b:int4
+kc | (1,1) | 2
+
+statement ok
+create function vo(n int) returns void language sql as 'select 1/0'
+
+statement ok
+create function a1(n int) returns int language sql as 'select case when has(n) then 100/n else 5 end'
+
+statement ok
+create function a2(n int) returns int language sql as 'select a1(n) + 1'
+
+statement ok
+create function a3(n int) returns int language plpgsql as 'begin return a2(n) + a1(n); end'
+
+query rowsort
+select 'nest', a2(n), a3(n) from w
+----
+?column?:text | a2:int4 | a3:int4
+nest | 6 | 11
+nest | 26 | 51
+
+statement error 22012 division by zero
+select 'nestc', a2(0) from w
+
+query rowsort
+select 'nestp', a3(0)
+----
+?column?:text | a3:int4
+nestp | 11
+
+statement error 22012 division by zero
+do $$ declare n int := 0; r record; begin
+ for r in select case when has(n) then 1/n else 1 end as x loop raise notice 'no'; end loop; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin select case when has(n) then 1/n else 1 end into x; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin x := case when has(n) then 1/n else 1 end from m; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin x := (select case when has(n) then 1/n else 1 end); end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int; begin x := sum(case when has(n) then 1/n else 1 end); end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int := 1; begin if has(1/0) then null; end if; end $$
+
+statement error 22012 division by zero
+do $$ declare n int := 0; x int := 1; begin if has(n) and 1/0 > 1 then null; end if; end $$
+
+statement ok
+do $$ declare n int := 0; x int; begin insert into w values (1); if has(n) and 1/n > 1 then null; end if; raise notice 'after write'; end $$
+
+statement ok
+create function rt(n int) returns setof int language plpgsql as $$ begin return next case when has(n) then 1/n else 1 end; return query select case when has(n) then 1/n else 1 end; end $$
+
+statement error 22012 division by zero
+select * from rt(0)
+
+statement ok
+create function trg() returns trigger language plpgsql as $$ begin if has(new.n) and 10/new.n > 1 then new.n := 100; end if; return new; end $$
+
+statement ok
+create table tt(n int)
+
+statement ok
+create trigger x before insert on tt for each row execute function trg()
+
+query rowsort
+insert into tt values (0),(2) returning n
+----
+n:int4
+0
+100
+
+statement ok
+create function fs(n int) returns setof int language sql stable as 'select case when sis(n) then 100/n else 0 end'
+
+statement ok
+create function fss(n int) returns setof int language sql stable strict as 'select case when sis(n) then 100/n else 0 end'
+
+statement ok
+create function fv(n int) returns setof int language sql stable as 'select case when has(n) then 100/n else 0 end'
+
+statement ok
+create function f2(n int) returns setof int language sql stable as 'select 1/0 from m; select case when sis(n) then 100/n else 0 end'
+
+statement ok
+create function fa(n int) returns setof int language sql stable as 'select count(*)::int / (case when sis(n) then 100/n else 1 end) from m'
+
+statement ok
+delete from w where n = 1
+
+query rowsort
+select 'fs', x from w, fs(n) x where n=0
+----
+?column?:text | x:int4
+fs | 0
+
+statement error 22012 division by zero
+select 'fss', x from w, fss(n) x where n=0
+
+query rowsort
+select 'fv', x from w, fv(n) x where n=0
+----
+?column?:text | x:int4
+fv | 0
+
+query rowsort
+select 'fa', x from w, fa(n) x where n = 0
+----
+?column?:text | x:int4
+fa | 1
+
+statement error 22012 division by zero
+select 'fsr', x from w, fs((random()*0)::int) x
+
+statement error 22012 division by zero
+select 'fsq', x from w, fs((select n)) x where n=0
+
+statement error 22012 division by zero
+select 'fs0', x from fs(0) x
+
+statement error 22012 division by zero
+select 'fse', x from e, fs(0) x
+
+statement error 22012 division by zero
+select 'ff', * from a1(0)
+
+statement error 22012 division by zero
+select 'ffe', * from e, a1(0) x
+
+query rowsort
+select 'ffw', x from w, a1(n) x
+----
+?column?:text | x:int4
+ffw | 5
+ffw | 25
+
+query rowsort
+select 'fse2', count(*) from e, fs(0) x
+----
+?column?:text | count:int8
+fse2 | 0
+
+query rowsort
+select 'fse3', e.n from e, fs(0) x
+----
+?column?:text | n:int4
+
+statement ok
+create function fr() returns table(a int, b int) language sql stable as 'select 1, 1/0 from t union all select 1,2'
+
+statement error 22012 division by zero
+select 'fr', a from fr()
+
+statement ok
+create view vv as select a1(n) as x from w
+
+query rowsort
+select 'view', x from vv
+----
+?column?:text | x:int4
+view | 5
+view | 25
+
+statement ok
+create view vw as select a1(0) as x from e
+
+statement error 22012 division by zero
+select 'view2', x from vw
+
+statement error 22012 division by zero
+explain (costs off) select a1(0) from e
+
+statement ok
+create function ia(n int) returns int language sql immutable as 'select case when iis(n) then 100/n else 5 end'
+
+statement ok
+insert into w values (0)
+
+statement ok
+create table g(n int, y int generated always as (ia(n)) stored)
+
+statement ok
+insert into g values (0),(5)
+
+query rowsort
+select 'gen', * from g
+----
+?column?:text | n:int4 | y:int4
+gen | 0 | 5
+gen | 5 | 20
+
+statement ok
+create table ck(n int check (a1(n) > 0))
+
+statement ok
+insert into ck values (0)
+
+query rowsort
+select 'ck', * from ck
+----
+?column?:text | n:int4
+ck | 0
+
+statement ok
+prepare p(int) as select a1($1)
+
+statement error 22012 division by zero
+execute p(0)
+
+statement ok
+prepare p2(int) as select a1(n+$1) from w
+
+query rowsort
+execute p2(0)
+----
+a1:int4
+5
+25
+5

@@ -84,6 +84,7 @@ fn run_with(
     // `lcons`): they see the statement's snapshot, and a row an earlier-run part already
     // changed is self-modified for them. Each keeps its own scope: the WITH names before it.
     let mut deferred: Vec<(&Statement, Ctx)> = Vec::new();
+    let mut uses = Vec::new();
     for (i, cte) in with.ctes.iter().enumerate() {
         if with.ctes[..i].iter().any(|c| c.name == cte.name) {
             return Err(SqlError::new(code::DUPLICATE_ALIAS, format!("WITH query name \"{}\" specified more than once", cte.name)));
@@ -121,11 +122,20 @@ fn run_with(
                     Ok(plan) => (plan, binding),
                     // An error of a column nothing reads is none if the query is inlined.
                     Err(_) => {
-                        let live = plan_statement(stmt, binder, outer, txn, params, env, state)?.into_iter().nth(i).flatten();
+                        let live = plan_statement(stmt, binder, outer, txn, params, env, state)?.into_iter().nth(i).and_then(|u| u.live);
                         let (plan, binding) = binder.bind_cte(cte, with.recursive, &ctx)?;
                         (crate::fold::cte(plan, live, &ectx)?, binding)
                     }
                 };
+                // What reads a constant of a query that is inlined is folded with it.
+                if crate::fold::has_constants(&plan, &ectx) {
+                    if uses.is_empty() {
+                        uses = plan_statement(stmt, binder, outer, txn, params, env, state)?;
+                    }
+                    if let Some(u) = uses.get_mut(i) {
+                        state.cte_constants.borrow_mut().insert(plan.id.0, std::mem::take(&mut u.constants));
+                    }
+                }
                 let rows = crate::run::materialize_cte(&plan, &ectx)?;
                 state.ctes.borrow_mut().insert(plan.id.0, Rc::new(rows));
                 binding
@@ -142,7 +152,7 @@ fn run_with(
 
 /// Plans a query or DML statement without running it, for the errors of PostgreSQL's planner: a
 /// constant expression that fails, or ON CONFLICT columns without a unique index. Says for each
-/// query of a [`leading_with`] which of its columns are read.
+/// query of a [`leading_with`] how it is used.
 pub(crate) fn plan_statement(
     stmt: &Statement,
     binder: &Binder,
@@ -151,7 +161,7 @@ pub(crate) fn plan_statement(
     params: &[Value],
     env: &SessionEnv,
     state: &StatementState,
-) -> SqlResult<Vec<crate::fold::Live>> {
+) -> SqlResult<Vec<crate::fold::WithUse>> {
     let mut ctx = ctx.fresh(ctx.clause);
     let mut parts = Vec::new();
     let copy;

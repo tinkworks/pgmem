@@ -715,7 +715,12 @@ pub struct WinCall {
 impl WinCall {
     /// Its arguments and those of its aggregate, then the parts of its window.
     pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        let window = self.partition_by.iter().chain(self.order_by.iter().map(|k| &k.expr)).chain(self.frame.exprs());
+        self.own_exprs().chain(self.frame.exprs())
+    }
+
+    /// [`Self::exprs`] without its frame.
+    pub(crate) fn own_exprs(&self) -> impl Iterator<Item = &Expr> {
+        let window = self.partition_by.iter().chain(self.order_by.iter().map(|k| &k.expr));
         self.args.iter().chain(self.agg.iter().flat_map(AggCall::exprs)).chain(window)
     }
 }
@@ -752,7 +757,7 @@ pub struct Frame {
 
 impl Frame {
     /// Its bounds, its offsets and its key.
-    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
         let bounds = [&self.start, &self.end].into_iter().filter_map(|b| match b {
             FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e),
             FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => None,

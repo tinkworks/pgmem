@@ -7,7 +7,7 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **12870 / 12870 records (100.0%)**.
+pgmem passes **13293 / 13293 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
@@ -15,8 +15,8 @@ pgmem passes **12870 / 12870 records (100.0%)**.
 | constraints | 463 | 463 | 100.0% |
 | ddl | 4460 | 4460 | 100.0% |
 | dml | 665 | 665 | 100.0% |
-| functions | 1243 | 1243 | 100.0% |
-| queries | 1674 | 1674 | 100.0% |
+| functions | 1471 | 1471 | 100.0% |
+| queries | 1869 | 1869 | 100.0% |
 | session | 1940 | 1940 | 100.0% |
 | smoke | 7 | 7 | 100.0% |
 | transactions | 569 | 569 | 100.0% |
@@ -147,6 +147,8 @@ pgmem passes **12870 / 12870 records (100.0%)**.
 | functions/function_attributes.slt | 34 | 34 | 100.0% |
 | functions/function_writes.slt | 19 | 19 | 100.0% |
 | functions/function_writes_guards.slt | 36 | 36 | 100.0% |
+| functions/inlined_bodies.slt | 104 | 104 | 100.0% |
+| functions/inlined_calls.slt | 124 | 124 | 100.0% |
 | functions/json.slt | 86 | 86 | 100.0% |
 | functions/math.slt | 62 | 62 | 100.0% |
 | functions/plpgsql_rows.slt | 183 | 183 | 100.0% |
@@ -172,6 +174,8 @@ pgmem passes **12870 / 12870 records (100.0%)**.
 | queries/group_key_copies.slt | 45 | 45 | 100.0% |
 | queries/grouped_subqueries.slt | 72 | 72 | 100.0% |
 | queries/grouping_levels.slt | 26 | 26 | 100.0% |
+| queries/guarded_constants.slt | 84 | 84 | 100.0% |
+| queries/guarded_constants_with.slt | 60 | 60 | 100.0% |
 | queries/joins.slt | 45 | 45 | 100.0% |
 | queries/operator_binding.slt | 9 | 9 | 100.0% |
 | queries/ordering_limits.slt | 44 | 44 | 100.0% |
@@ -182,6 +186,7 @@ pgmem passes **12870 / 12870 records (100.0%)**.
 | queries/subqueries.slt | 39 | 39 | 100.0% |
 | queries/subquery_pullup.slt | 82 | 82 | 100.0% |
 | queries/unread_columns.slt | 182 | 182 | 100.0% |
+| queries/unread_outer_columns.slt | 51 | 51 | 100.0% |
 | queries/where_operators.slt | 52 | 52 | 100.0% |
 | queries/whole_rows.slt | 23 | 23 | 100.0% |
 | queries/windows.slt | 39 | 39 | 100.0% |
