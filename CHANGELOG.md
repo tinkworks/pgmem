@@ -54,6 +54,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `jsonb -> 0`, `-> -1` and `->> 0` read a scalar as an array of one element. `chr` of a negative number fails with `22023`, and `sqrt(0::numeric)` has PostgreSQL's scale.
   - `ROLLUP`, `CUBE` and `GROUPING SETS` take an element that starts with a parenthesis, such as `ROLLUP ((a)::text)`.
   - `ALTER COLUMN ... SET / DROP DEFAULT` is refused for identity and generated columns, and `ALTER COLUMN ... TYPE` for partition key columns and columns a generated column uses. `pg_constraint.conkey` is NULL for a `CHECK` that uses no column. Messages about missing foreign key columns follow PostgreSQL.
+- A sequence that `OWNED BY` ties to an identity column is no longer taken for the identity's own (#477). `pg_depend.deptype` is `a` for it, not `i`, and `information_schema.sequences` lists it.
+  - `ALTER COLUMN ... DROP IDENTITY`, `SET` of sequence options, `TYPE`, and `LIKE ... INCLUDING IDENTITY` use the identity's own sequence. They took the first by name, so `DROP IDENTITY` could drop the wrong one.
+  - `LIKE ... INCLUDING IDENTITY` of a partition copies the options of the partitioned table's sequence. It failed with `XX000`.
+  - `ALTER SEQUENCE ... OWNED BY` on an identity's own sequence fails with `0A000`.
 - `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
 - `SET (v) = ROW (x)`, a list of one column, stores `x` (#493), in `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE`. It stored the row's text, `(x)`, or failed with `42804`. A row of another length fails with `42601`, and a source that is neither a row nor a sub-`SELECT` with PostgreSQL's `0A000` message.
 - The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.

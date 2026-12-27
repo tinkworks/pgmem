@@ -1076,8 +1076,7 @@ fn relation_deps(m: &Model, d: &mut Deps) {
         let Some((tname, cname)) = &seq.owned_by else { continue };
         let Some(t) = catalog.table(&seq.schema, tname) else { continue };
         let Some(i) = t.column_index(cname) else { continue };
-        let identity = t.columns.get(i).is_some_and(|c| c.identity.is_some());
-        d.add(me, Addr(CLASS_CLASS_OID, t.oid, attnum(i)), if identity { 'i' } else { 'a' });
+        d.add(me, Addr(CLASS_CLASS_OID, t.oid, attnum(i)), if seq.identity { 'i' } else { 'a' });
     }
 }
 

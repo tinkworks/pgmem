@@ -404,11 +404,6 @@ fn type_columns(ty: &Type, typmod: i32, catalog: &Value) -> Vec<(&'static str, V
     out
 }
 
-/// The sequence behind an identity column.
-fn identity_sequence<'a>(m: &Model<'a>, t: &TableDef, column: &str) -> Option<&'a pgmem_catalog::SequenceDef> {
-    m.sequences().into_iter().find(|s| s.schema == t.schema && s.owned_by.as_ref().is_some_and(|(tn, cn)| *tn == t.name && cn == column))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table: Option<&TableDef>, a: &Att, updatable: bool) -> Row {
     let mut vals = vec![
@@ -440,7 +435,7 @@ fn column_row(ctx: &EvalCtx, m: &Model, s: &Spec, schema: &str, rel: &str, table
         if let Some(id) = c.identity {
             vals.push(("is_identity", txt("YES")));
             vals.push(("identity_generation", txt(if id == Identity::Always { "ALWAYS" } else { "BY DEFAULT" })));
-            if let Some(seq) = identity_sequence(m, t, &c.name) {
+            if let Some(seq) = m.catalog.identity_sequence(t, &c.name) {
                 vals.extend([
                     ("identity_start", txt(seq.start.to_string())),
                     ("identity_increment", txt(seq.increment.to_string())),
@@ -670,14 +665,9 @@ fn sequences(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
     let m = snapshot(ctx);
     let s = Spec::parse(SEQUENCES);
     // Identity columns' sequences are internal and not listed.
-    let identity = |seq: &pgmem_catalog::SequenceDef| {
-        seq.owned_by
-            .as_ref()
-            .is_some_and(|(t, c)| m.catalog.table(&seq.schema, t).and_then(|t| t.column(c)).is_some_and(|c| c.identity.is_some()))
-    };
     Ok(m.sequences()
         .into_iter()
-        .filter(|seq| !identity(seq))
+        .filter(|seq| !seq.identity)
         .map(|seq| {
             let ty = model::sequence_type(seq);
             let bits = match ty {
