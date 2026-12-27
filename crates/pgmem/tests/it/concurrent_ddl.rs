@@ -2135,9 +2135,9 @@ fn ddl_of_an_older_snapshot_minds_virtual_columns_and_partitions_further_down() 
     }
 }
 
-/// pgmem only, as above: any other definition of a table the check reads, of one above it or of a type of
-/// its columns counts, so B finds no violation that only its own catalog has. PostgreSQL commits all of
-/// these but the last two.
+/// pgmem only, as above: any other definition of a table the check reads, of one above it or of anything an
+/// expression can use counts, so B finds no violation that only its own catalog has. PostgreSQL commits all
+/// of these but the last three.
 #[test]
 fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() {
     if self::setup().0.is_real_postgres() {
@@ -2145,7 +2145,10 @@ fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() 
     }
     let setup_sql = "CREATE TABLE s (x text COLLATE \"C\"); CREATE TYPE named AS (a text COLLATE \"C\"); CREATE TABLE sc (x named); \
         CREATE TABLE sub (k int) PARTITION BY RANGE (k); CREATE TABLE sub_rest PARTITION OF sub DEFAULT PARTITION BY RANGE (k); \
-        CREATE TABLE sub_rest1 PARTITION OF sub_rest DEFAULT";
+        CREATE TABLE sub_rest1 PARTITION OF sub_rest DEFAULT; \
+        CREATE DOMAIN pos AS int CONSTRAINT pos_check CHECK (value > 0); CREATE TABLE lab (x text); \
+        CREATE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'; \
+        CREATE FUNCTION g(i numeric) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'";
     let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
     let new_sub = "CREATE TABLE sub1 PARTITION OF sub FOR VALUES FROM (0) TO (10)";
     let attach = "ALTER TABLE pt ATTACH PARTITION att FOR VALUES FROM (0) TO (10)";
@@ -2175,7 +2178,25 @@ fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() 
             "ALTER DOMAIN dom RENAME TO dom_old; INSERT INTO d VALUES (-1); CREATE DOMAIN dom AS int",
             "ALTER DOMAIN dom ADD CHECK (value > 0)",
         ),
-        // Nor does B get through where PostgreSQL refuses it (`23514`, `42P01`).
+        // Only the new expression uses the type or function.
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO t VALUES (-1, 2)", "ALTER TABLE t ADD CHECK (i::pos IS NOT NULL)"),
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO t VALUES (-1, 2)", "CREATE INDEX ix ON t ((i::pos))"),
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO d VALUES (-1)", "ALTER DOMAIN dom ADD CHECK (value::pos IS NOT NULL)"),
+        ("ALTER TYPE mood RENAME VALUE 'a' TO 'new'; INSERT INTO lab VALUES ('new')", "ALTER TABLE lab ADD CHECK (x::mood IS NOT NULL)"),
+        (
+            "CREATE OR REPLACE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (-1, 2)",
+            "ALTER TABLE t ADD CHECK (f(i))",
+        ),
+        // A new function is the better match.
+        (
+            "CREATE FUNCTION g(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (-1, 2)",
+            "ALTER TABLE t ADD CHECK (g(i))",
+        ),
+        // Nor does B get through where PostgreSQL refuses it (`23514`, `23514`, `42P01`).
+        (
+            "CREATE OR REPLACE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (7, 2)",
+            "ALTER TABLE t ADD CHECK (f(i))",
+        ),
         ("ALTER TABLE t RENAME COLUMN j TO k; INSERT INTO t VALUES (-1, 2)", check),
         ("ALTER TABLE p RENAME TO p2; INSERT INTO c VALUES (3)", to_p),
     ] {
