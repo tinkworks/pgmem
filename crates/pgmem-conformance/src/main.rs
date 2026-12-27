@@ -6,6 +6,7 @@
 //! pgmem-conformance --dsn "host=... user=postgres"           # strict: every record passes on PG
 //! pgmem-conformance --dsn "host=... user=postgres" --record  # re-record expected results from PG
 //! pgmem-conformance --generate --dsn "host=... user=postgres"  # generated statements on both
+//! pgmem-conformance --fuzz [wire|parse|execute]  # mutated input: none may abort pgmem
 //! ```
 //!
 //! `--generate` compares pgmem with PostgreSQL on seeded, generated statements instead of the
@@ -13,11 +14,15 @@
 //! doesn't list, or, with the default seed, on an entry that no longer matches one. `--seed N`,
 //! `--seed random`, `--cases N` and `--case N` run other statements.
 //!
+//! `--fuzz` (`fuzz.rs`) takes `--seed`, `--cases` and `--case` too, and no server.
+//!
 //! Positional arguments filter files by substring. `-v` prints every failure.
 
 mod corpus;
 mod differential;
+mod fuzz;
 mod generate;
+mod mutate;
 mod runner;
 
 use corpus::{Chunk, CorpusFile, Expect};
@@ -36,6 +41,9 @@ struct Args {
     root: PathBuf,
     filters: Vec<String>,
     generate: bool,
+    fuzz: bool,
+    /// Target, seed and range of cases of a `--fuzz` worker process.
+    fuzz_worker: Option<(fuzz::Target, u64, std::ops::Range<u64>)>,
     seed: Option<u64>,
     cases: Option<u64>,
     case: Option<u64>,
@@ -50,6 +58,10 @@ fn random_seed() -> u64 {
     std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8)
 }
 
+fn fuzz_target(name: &str) -> Result<fuzz::Target, String> {
+    fuzz::Target::from_name(name).ok_or_else(|| format!("no fuzz target {name}: wire, parse or execute"))
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         dsn: None,
@@ -59,6 +71,8 @@ fn parse_args() -> Result<Args, String> {
         root: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance")),
         filters: Vec::new(),
         generate: false,
+        fuzz: false,
+        fuzz_worker: None,
         seed: None,
         cases: None,
         case: None,
@@ -69,6 +83,12 @@ fn parse_args() -> Result<Args, String> {
             "--dsn" => args.dsn = Some(it.next().ok_or("--dsn needs a value")?),
             "--root" => args.root = PathBuf::from(it.next().ok_or("--root needs a value")?),
             "--generate" => args.generate = true,
+            "--fuzz" => args.fuzz = true,
+            "--fuzz-worker" => {
+                let target = fuzz_target(&it.next().unwrap_or_default())?;
+                let mut n = || number("--fuzz-worker", it.next());
+                args.fuzz_worker = Some((target, n()?, n()?..n()?));
+            }
             "--seed" => {
                 let v = it.next().ok_or("--seed needs a number or `random`")?;
                 args.seed = Some(if v == "random" { random_seed() } else { number("--seed", Some(v))? });
@@ -88,8 +108,14 @@ fn parse_args() -> Result<Args, String> {
         }
         return Ok(args);
     }
+    if args.fuzz {
+        if args.dsn.is_some() || args.record || args.update {
+            return Err("--fuzz takes no --dsn, --record or --update".into());
+        }
+        return Ok(args);
+    }
     if args.seed.is_some() || args.cases.is_some() || args.case.is_some() {
-        return Err("--seed, --cases and --case need --generate".into());
+        return Err("--seed, --cases and --case need --generate or --fuzz".into());
     }
     if args.record && args.dsn.is_none() {
         return Err("--record needs --dsn: expected results come from real PostgreSQL".into());
@@ -250,6 +276,13 @@ fn main_inner() -> Result<bool, String> {
     if args.generate {
         let options = differential::Options { seed: args.seed, cases: args.cases, case: args.case, verbose: args.verbose };
         return differential::run(&target, &args.root, &options);
+    }
+    if let Some((target, seed, cases)) = args.fuzz_worker {
+        return fuzz::worker(&args.root, target, seed, cases).map(|()| true);
+    }
+    if args.fuzz {
+        let targets = args.filters.iter().map(|t| fuzz_target(t)).collect::<Result<_, _>>()?;
+        return fuzz::run(&args.root, &fuzz::Options { seed: args.seed, cases: args.cases, case: args.case, targets });
     }
     let mut files = corpus::discover(&args.root)?;
     files.retain(|f| args.filters.is_empty() || args.filters.iter().any(|p| f.name.contains(p.as_str())));
