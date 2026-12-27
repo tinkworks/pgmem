@@ -529,6 +529,19 @@ fn bind_target_returning(
     b.bind_returning(items, &ctx.nested_same_level(&level), root)
 }
 
+/// The index locks `infer_arbiter_indexes` keeps: it opens the table's indexes, in the order of
+/// their OIDs, up to that of the constraint the clause names.
+fn lock_arbiters(b: &Binder, table: &TableDef, target: &ir::ConflictTarget) -> SqlResult<()> {
+    let named = match target {
+        ir::ConflictTarget::None => return Ok(()),
+        ir::ConflictTarget::Columns { .. } => None,
+        ir::ConflictTarget::Constraint(name) => table.indexes.iter().find(|i| i.name == *name).map(|i| i.oid),
+    };
+    let mut indexes: Vec<_> = table.indexes.iter().map(|i| i.oid).filter(|oid| named.is_none_or(|last| *oid <= last)).collect();
+    indexes.sort_unstable();
+    indexes.into_iter().try_for_each(|oid| b.lock(oid, crate::lock_levels::ROW_EXCLUSIVE))
+}
+
 /// Finds the unique index matching an ON CONFLICT column list (order-insensitive), as
 /// Postgres' `infer_arbiter_indexes` does.
 fn arbiter_for(b: &Binder, rules: &RowRules, table: &Arc<TableDef>, target: &ir::ConflictTarget) -> SqlResult<Option<UniqueCheck>> {
@@ -744,6 +757,7 @@ fn bind_on_conflict(
         None => None,
         Some(oc) => {
             let arbiter = arbiter_for(b, rules, table, &oc.target)?;
+            lock_arbiters(b, table, &oc.target)?;
             if let Some(a) = &arbiter
                 && b.purpose.get() == Purpose::Run
                 && table.constraints.iter().any(|c| c.name == a.name && c.deferrable)
