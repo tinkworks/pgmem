@@ -22,6 +22,7 @@ pub(super) enum Syntax {
     Overlay,
     CollationFor,
     AtTimeZone,
+    Grouping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub(super) enum SubLinkKind {
 pub(super) struct Sort {
     pub expr: Node,
     pub desc: bool,
+    /// `USING operator`, when it is neither the `<` nor the `>` of the type.
+    pub using: Option<String>,
     pub nulls_first: Option<bool>,
 }
 
@@ -192,6 +195,8 @@ pub(super) enum Node {
         lower: Option<Box<Node>>,
         upper: Option<Box<Node>>,
         slice: bool,
+        /// `arg` is the subscript before this one, of the same array.
+        chained: bool,
         ty: Type,
     },
     /// `(composite).field` (`FieldSelect`).
@@ -247,6 +252,15 @@ impl Node {
     pub fn typmod(&self) -> i32 {
         match self {
             Node::Const { typmod, .. } | Node::Var { typmod, .. } | Node::Coerce { typmod, .. } | Node::Field { typmod, .. } => *typmod,
+            // The one its elements share (`exprTypmod`).
+            Node::Array { elems, ty } => {
+                let mut typmods = elems.iter().map(|e| {
+                    let nested = matches!(e, Node::Array { .. }) && e.ty() == *ty;
+                    if nested || ty.element() == Some(&e.ty()) { e.typmod() } else { -1 }
+                });
+                let first = typmods.next().unwrap_or(-1);
+                if typmods.all(|t| t == first) { first } else { -1 }
+            }
             _ => -1,
         }
     }
@@ -303,6 +317,14 @@ pub(super) fn coerce(n: Node, to: &Type, typmod: i32, explicit: bool) -> Node {
     if *to == Type::Unknown {
         return n;
     }
+    // The conversion goes under a COLLATE, which a type without collations drops.
+    let n = match n {
+        Node::Collate { arg, collation } if arg.ty() != *to => {
+            let arg = coerce(*arg, to, typmod, explicit);
+            return if crate::bind::ddl::collatable(to) { Node::Collate { arg: Box::new(arg), collation } } else { arg };
+        }
+        n => n,
+    };
     let from = n.ty();
     // An untyped literal is read as the domain's base type, then checked (`CoerceToDomain`).
     if let Type::Domain(oid) = to
@@ -544,21 +566,35 @@ impl Analyzer<'_> {
                 let elems = elems.into_iter().map(|n| implicit(n, &t)).collect();
                 Node::Array { elems, ty: Type::array_of(t) }
             }
-            ir::Expr::Subscript { expr, index } => {
-                let arg = self.expr(expr);
-                let at = arg.ty().base();
-                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
-                match index {
-                    ir::Subscript::Index(i) => {
-                        let ty = at.element().cloned().unwrap_or(Type::Unknown);
-                        Node::Subscript { arg: Box::new(arg), lower: None, upper: Some(int(self, i)), slice: false, ty }
-                    }
-                    ir::Subscript::Slice { lower, upper } => {
-                        let lower = lower.as_ref().map(|l| int(self, l));
-                        let upper = upper.as_ref().map(|u| int(self, u));
-                        Node::Subscript { arg: Box::new(arg), lower, upper, slice: true, ty: at }
+            ir::Expr::Subscript { .. } => {
+                let mut chain = Vec::new();
+                let mut base = e;
+                while let ir::Expr::Subscript { expr, index, nested } = base {
+                    chain.push(index);
+                    base = expr;
+                    if *nested {
+                        break;
                     }
                 }
+                let mut node = self.expr(base);
+                let at = node.ty().base();
+                let sliced = chain.iter().any(|i| matches!(i, ir::Subscript::Slice { .. }));
+                let ty = if sliced { at } else { at.element().cloned().unwrap_or(Type::Unknown) };
+                let int = |a: &mut Self, e: &ir::Expr| Box::new(implicit(a.expr(e), &Type::Int4));
+                for (i, index) in chain.into_iter().rev().enumerate() {
+                    let (lower, upper) = match index {
+                        // Among slices `[n]` is `[1:n]`.
+                        ir::Subscript::Index(n) => {
+                            let one = ir::Expr::Literal(ir::Literal::Integer("1".into()));
+                            (sliced.then(|| int(self, &one)), Some(int(self, n)))
+                        }
+                        ir::Subscript::Slice { lower, upper } => {
+                            (lower.as_ref().map(|l| int(self, l)), upper.as_ref().map(|u| int(self, u)))
+                        }
+                    };
+                    node = Node::Subscript { arg: Box::new(node), lower, upper, slice: sliced, chained: i > 0, ty: ty.clone() };
+                }
+                node
             }
             ir::Expr::Row(items) => {
                 let field = |i: &ir::Expr| match crate::fielddeps::is_added_field(i) {
@@ -799,11 +835,25 @@ impl Analyzer<'_> {
             return Node::Raw { text, ty: Type::Unknown };
         };
         // A cast applied to ARRAY[...] is pushed down to the elements (`transformArrayExpr`).
-        if let (ir::Expr::Array(items), Type::Array(elem)) = (expr, &t) {
-            let elems = items.iter().map(|i| coerce(self.expr(i), elem, -1, true)).collect();
-            return Node::Array { elems, ty: t.clone() };
-        }
-        coerce(self.expr(expr), &t, typmod, true)
+        let (base, base_typmod) = match &t {
+            Type::Domain(oid) => pgmem_types::usertype::domain_base(*oid).unwrap_or((t.base(), -1)),
+            _ => (t.clone(), typmod),
+        };
+        let arg = match (expr, base.element()) {
+            (ir::Expr::Array(items), Some(elem)) => self.array_of(items, &base, elem, base_typmod),
+            _ => self.expr(expr),
+        };
+        coerce(arg, &t, typmod, true)
+    }
+
+    /// `ARRAY[...]` cast to the array type `ty`: its elements, also those of the arrays in it, are
+    /// cast to `elem`.
+    fn array_of(&mut self, items: &[ir::Expr], ty: &Type, elem: &Type, typmod: i32) -> Node {
+        let mut cast = |i: &ir::Expr| match i {
+            ir::Expr::Array(nested) if !super::out_of_stack() => self.array_of(nested, ty, elem, typmod),
+            i => coerce(self.expr(i), elem, typmod, true),
+        };
+        Node::Array { elems: items.iter().map(&mut cast).collect(), ty: ty.clone() }
     }
 
     pub fn function(&mut self, f: &ir::FunctionCall) -> Node {
@@ -819,6 +869,10 @@ impl Analyzer<'_> {
             return self.aggregate(&name, f);
         }
         match name.as_str() {
+            "grouping" if f.name.0.len() == 1 => {
+                let args = f.args.iter().map(|a| self.expr(a)).collect();
+                Node::Func { name, schema: None, user: None, args, ty: Type::Int4, syntax: Syntax::Grouping, variadic: false }
+            }
             "coalesce" | "greatest" | "least" => {
                 let args: Vec<Node> = f.args.iter().map(|a| self.expr(a)).collect();
                 let ty = pg::common_type(&args.iter().map(Node::ty).collect::<Vec<_>>());
@@ -975,7 +1029,7 @@ impl Analyzer<'_> {
     }
 
     pub fn sort(&mut self, o: &ir::OrderByExpr) -> Sort {
-        Sort { expr: self.expr(&o.expr), desc: o.desc, nulls_first: o.nulls_first }
+        Sort { expr: self.expr(&o.expr), desc: o.desc, using: o.using.clone(), nulls_first: o.nulls_first }
     }
 
     pub fn window_spec(&mut self, spec: &ir::WindowSpec) -> WinSpec {

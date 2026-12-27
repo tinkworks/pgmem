@@ -425,3 +425,16 @@ SELECT 'abc' ~~ 'a%', 'ABC' ~~* 'a%'
 ----
 ?column?:bool | ?column?:bool
 t | t
+
+# chr outside the range of characters
+statement error 22023 character number must be positive
+SELECT chr(-1)
+
+statement error 54000 null character not permitted
+SELECT chr(0)
+
+statement error 54000 requested character not valid for encoding: 55296
+SELECT chr(55296)
+
+statement error 54000 requested character too large for encoding: 1114112
+SELECT chr(1114112)

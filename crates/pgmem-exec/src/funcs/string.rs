@@ -674,10 +674,13 @@ fn chr(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
     if n == 0 {
         return Err(SqlError::new("54000", "null character not permitted"));
     }
-    let c = u32::try_from(n)
-        .ok()
-        .and_then(char::from_u32)
-        .ok_or_else(|| SqlError::new("54000", "requested character too large for encoding"))?;
+    let Ok(n) = u32::try_from(n) else {
+        return Err(SqlError::new(code::INVALID_PARAMETER_VALUE, "character number must be positive"));
+    };
+    let c = char::from_u32(n).ok_or_else(|| {
+        let why = if n > 0x0010_FFFF { "too large" } else { "not valid" };
+        SqlError::new("54000", format!("requested character {why} for encoding: {n}"))
+    })?;
     Ok(Value::Text(c.to_string()))
 }
 

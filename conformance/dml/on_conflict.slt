@@ -214,3 +214,9 @@ query rowsort
 INSERT INTO tags (id, name) VALUES (1, 'green') ON CONFLICT DO NOTHING RETURNING id
 ----
 id:int4
+
+query rowsort
+INSERT INTO kv (k, v) VALUES ('d', 40) ON CONFLICT (k) DO UPDATE SET (hits) = ROW (kv.hits + 1) RETURNING k, hits
+----
+k:text | hits:int4
+d | 8

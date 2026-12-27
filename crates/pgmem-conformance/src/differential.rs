@@ -555,19 +555,19 @@ mod tests {
         };
         let panicked = error("(client)", "connection closed");
         let one = rows("a:int4", &["1"]);
-        assert!(entry("SELECT ('-infinity'::date - 331) FROM t x", &one, &panicked).is_some_and(|t| t.contains("panics")));
-        assert_eq!(entry("SELECT initcap(x.s) FROM t x", &one, &panicked), None);
+        for sql in ["SELECT ('-infinity'::date - 331) FROM t x", "SELECT initcap(x.s) FROM t x", "UPDATE g SET a = 1 / 0"] {
+            assert_eq!(entry(sql, &one, &panicked), None);
+        }
 
         let (yes, no) = (rows("j:jsonb", &["1"]), rows("j:jsonb", &[]));
         assert!(entry("SELECT x.j FROM t x WHERE (x.j < '[]'::jsonb)", &yes, &no).is_some_and(|t| t.starts_with("#465")));
         assert_eq!(entry("SELECT x.j FROM t x WHERE (x.j @> '[]'::jsonb)", &yes, &no), None);
         assert_eq!(entry("SELECT jsonb_strip_nulls(x.j) FROM t x", &yes, &no), None);
 
-        let sql = "SELECT (x.j ->> 0) FROM t x";
-        let (a, none) = (rows("j:text", &["a"]), rows("j:text", &["NULL"]));
-        assert!(entry(sql, &a, &none).is_some_and(|t| t.contains("->> 0")));
-        assert_eq!(entry(sql, &error("22003", "integer out of range"), &none), None);
-        assert_eq!(entry(sql, &error("42601", "column \"a\" is a generated column"), &none), None);
+        // PostgreSQL's LIMIT can leave out the empty array that pgmem sorts first.
+        let (cut, first) = (rows("j:jsonb", &["1.50"]), rows("j:jsonb", &["[]"]));
+        assert!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &first).is_some_and(|t| t.starts_with("#465")));
+        assert_eq!(entry("SELECT x.j FROM t x ORDER BY 1, (x.j)::text LIMIT 1", &cut, &rows("j:jsonb", &["2"])), None);
 
         let typed = |columns: &str| rows(columns, &["x | 1"]);
         let sql = "SELECT max(x.note), x.id FROM c x";

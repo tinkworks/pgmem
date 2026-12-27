@@ -64,6 +64,7 @@ fn comparison_args(l: &Type, r: &Type) -> (Type, Type) {
     match (l, r) {
         // The reg* types have no comparison operators: `(r)::oid = (1)::oid`.
         _ if (oid(l) && (oid(r) || r.is_integer())) || (oid(r) && l.is_integer()) => same(Type::Oid),
+        (Type::Char, Type::Char) => same(Type::Char),
         _ if l == r => same(text_like(l)),
         _ if l.is_integer() && r.is_integer() => (l.clone(), r.clone()),
         _ if l.is_float() && r.is_float() => (l.clone(), r.clone()),

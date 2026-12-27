@@ -449,7 +449,7 @@ impl Closed<'_> {
             Expr::Cast { expr, ty } => self.type_name(ty) && self.expr(expr),
             Expr::Function(c) => self.call(c),
             Expr::Array(l) | Expr::Row(l) => all(l),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, index, .. } => {
                 self.expr(expr)
                     && match index {
                         pgmem_ir::Subscript::Index(i) => self.expr(i),

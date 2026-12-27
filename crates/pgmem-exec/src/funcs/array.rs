@@ -697,7 +697,11 @@ fn array_replace(a: &[Value], _: &EvalCtx) -> SqlResult<Value> {
             })
             .collect()
     }
-    Ok(Value::Array(replace(items(&a[0]), &a[1], &a[2])))
+    let replaced = replace(items(&a[0]), &a[1], &a[2]);
+    Ok(match &a[0] {
+        Value::BoundedArray(lower, _) => Value::array_with_bounds(lower.clone(), replaced),
+        _ => Value::Array(replaced),
+    })
 }
 
 fn searching_multi(v: &Value) -> SqlResult<()> {

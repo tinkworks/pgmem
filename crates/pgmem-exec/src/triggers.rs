@@ -822,7 +822,7 @@ fn select_from(view: &ir::ObjectName, alias: Option<&String>, extra: Vec<ir::Exp
     let alias = alias.map(|a| ir::TableAlias { name: a.clone(), columns: Vec::new(), column_types: Vec::new() });
     ir::Query::from_body(ir::SetExpr::Select(Box::new(ir::Select {
         projection,
-        from: vec![ir::TableRef::Table { name: view.clone(), alias, only: false }],
+        from: vec![ir::TableRef::Table { name: view.clone(), alias, only: false, sample: None }],
         selection,
         ..Default::default()
     })))
@@ -921,6 +921,7 @@ pub(crate) fn instead_of(
                 let mut targets = Vec::new();
                 let mut exprs = Vec::new();
                 for a in &u.assignments {
+                    crate::bind::dml::check_assignment_source(a)?;
                     for c in &a.columns {
                         let slot = table
                             .column_index(&c[0])

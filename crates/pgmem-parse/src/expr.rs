@@ -320,10 +320,11 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                 }
                 other => lower_expr(other)?,
             };
-            for access in chain {
+            for (i, access) in chain.enumerate() {
+                let nested = i == 0 && matches!(cur, Expr::Subscript { .. });
                 cur = match access {
                     sq::AccessExpr::Subscript(sq::Subscript::Index { index }) => {
-                        Expr::Subscript { expr: b(cur), index: Subscript::Index(b(lower_expr(index)?)) }
+                        Expr::Subscript { expr: b(cur), index: Subscript::Index(b(lower_expr(index)?)), nested }
                     }
                     sq::AccessExpr::Subscript(sq::Subscript::Slice { lower_bound, upper_bound, stride }) => {
                         if stride.is_some() {
@@ -335,6 +336,7 @@ fn lower_expr_node(e: sq::Expr) -> SqlResult<Expr> {
                                 lower: lower_bound.map(lower_expr).transpose()?.map(Box::new),
                                 upper: upper_bound.map(lower_expr).transpose()?.map(Box::new),
                             },
+                            nested,
                         }
                     }
                     sq::AccessExpr::Dot(sq::Expr::Identifier(field)) => Expr::FieldAccess { expr: b(cur), field: ident(&field) },

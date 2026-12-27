@@ -235,7 +235,9 @@ impl Binder<'_> {
 
     /// ORDER BY over a set operation / VALUES: only output columns (by name or position).
     fn order_by_outputs(&self, b: BoundQuery, order_by: &[ir::OrderByExpr], set_op: bool, ctx: &Ctx) -> SqlResult<BoundQuery> {
-        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(None, c.name.clone(), c.ty.clone()) };
+        // A view's definition qualifies the columns of a VALUES list.
+        let item = (!set_op).then(|| "*VALUES*".to_owned());
+        let column = |c: &OutCol| ScopeCol { collation: c.collation, ..ScopeCol::new(item.clone(), c.name.clone(), c.ty.clone()) };
         let scope = Scope::from_cols(b.columns.iter().map(column).collect());
         let level = Level::sharing(scope, ctx.current());
         let octx = ctx.nested_same_level(&level).with_clause(Clause::OrderBy);
@@ -376,7 +378,7 @@ impl Binder<'_> {
         if let Some(l) = locking.first() {
             let what = if !matches!(s.distinct, ir::Distinct::All) {
                 Some("DISTINCT clause")
-            } else if !s.group_by.is_empty() {
+            } else if s.has_group_by() {
                 Some("GROUP BY clause")
             } else if s.having.is_some() {
                 Some("HAVING clause")
@@ -539,7 +541,7 @@ impl Binder<'_> {
             d.iter().for_each(|k| collect(&k.expr));
         }
         // An aggregate of this level inside a subquery (`(SELECT sum(t.x))`) groups it too.
-        let grouped = !group.is_empty() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
+        let grouped = s.has_group_by() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
         if grouped && let Some(l) = locking.first() {
             return Err(lock_misuse(l, "aggregate functions"));
         }
@@ -813,7 +815,7 @@ impl Binder<'_> {
     /// items as the immediately enclosing level). Returns whether the item is lateral.
     fn bind_table_ref(&self, item: &ir::TableRef, ctx: &Ctx, left: &Scope) -> SqlResult<(Rel, Scope, bool)> {
         match item {
-            ir::TableRef::Table { name, alias, only } => {
+            ir::TableRef::Table { name, alias, only, .. } => {
                 let (rel, scope) = self.bind_relation(name, alias.as_ref(), *only, ctx).map_err(|e| {
                     super::about(e, &[code::UNDEFINED_TABLE, code::WRONG_OBJECT_TYPE], || pgmem_types::ErrorRef::Relation(name.0.join(".")))
                 })?;
@@ -1398,7 +1400,9 @@ impl Binder<'_> {
                     })
                 };
                 let attributes = self.attributes.take();
-                let bound = if crate::views::security_invoker(&view) { run() } else { self.quietly(run) }?;
+                // What it calls is the caller's to run then, but still not named by the query that reads it.
+                let own = crate::views::security_invoker(&view) && self.constants_read.borrow().is_none();
+                let bound = if own { run() } else { self.quietly(run) }?;
                 self.attributes.replace(attributes);
                 let mut cols: Vec<ScopeCol> = bound
                     .columns

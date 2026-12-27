@@ -44,7 +44,7 @@
 
 use super::node::{AggCall, Bound, Frame, Node, Sort, SubLinkKind, Syntax, WinSpec};
 use super::pg::{format_type, quote_ident, quote_literal};
-use super::query::{Body, DistinctKind, FromItem, Query, Select, SetTree, Target};
+use super::query::{Body, DistinctKind, FromItem, OutCol, Query, Select, SetTree, Target};
 use pgmem_catalog::Catalog;
 use pgmem_ir as ir;
 use pgmem_types::Type;
@@ -150,7 +150,7 @@ fn is_simple(catalog: &Catalog, n: &Node, parent: &Node, first: bool) -> bool {
     let separated = |parent: &Node| {
         matches!(
             parent,
-            Node::Func { syntax: Syntax::Call, .. }
+            Node::Func { syntax: Syntax::Call | Syntax::Grouping, .. }
                 | Node::And(_)
                 | Node::Or(_)
                 | Node::Not(_)
@@ -594,8 +594,8 @@ impl<'a> Printer<'a> {
                 }
             }
             Node::Agg(a) => self.agg(a),
-            Node::Subscript { arg, lower, upper, slice, .. } => {
-                let parens = !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
+            Node::Subscript { arg, lower, upper, slice, chained, .. } => {
+                let parens = !*chained && !matches!(arg.as_ref(), Node::Var { .. } | Node::Field { .. });
                 if parens {
                     self.push("(");
                 }
@@ -734,6 +734,11 @@ impl<'a> Printer<'a> {
                 }
                 self.push(")");
             }
+            (Syntax::Grouping, _) => {
+                self.push("GROUPING(");
+                self.list(args, true);
+                self.push(")");
+            }
             _ => {
                 if name == crate::funcs::array::EXPAND_ARRAY {
                     self.push("information_schema.");
@@ -856,7 +861,8 @@ impl<'a> Printer<'a> {
             Node::Var { .. } | Node::Raw { .. } => self.expr(n, false),
             _ => {
                 let wrap = self.pretty
-                    || matches!(n, Node::Func { .. } | Node::Agg(_))
+                    || matches!(n, Node::Func { syntax, .. } if *syntax != Syntax::Grouping)
+                    || matches!(n, Node::Agg(_))
                     || matches!(n, Node::Coerce { arg, ty, typmod, .. } if steps(self.catalog, arg, ty, *typmod).first() == Some(&Step::Function));
                 if wrap {
                     self.push("(");
@@ -876,6 +882,11 @@ impl<'a> Printer<'a> {
                 self.push(", ");
             }
             self.sortgroup(&s.expr);
+            if let Some(op) = &s.using {
+                let nulls = if s.nulls_first.unwrap_or(s.desc) { "FIRST" } else { "LAST" };
+                self.push(&format!(" USING {op} NULLS {nulls}"));
+                continue;
+            }
             match (s.desc, s.nulls_first) {
                 (false, Some(true)) => self.push(" NULLS FIRST"),
                 (false, _) => {}
@@ -974,10 +985,7 @@ impl<'a> Printer<'a> {
         match &q.body {
             Body::Select(s) => self.basic_select(s, result_desc, colnames_visible),
             Body::SetOp(tree) => self.setop(tree, result_desc, colnames_visible),
-            Body::Values(rows) => {
-                self.start_clause();
-                self.values(rows);
-            }
+            Body::Values { rows, refname, extra_keys } => self.values_body(q, (rows, refname), *extra_keys, result_desc, colnames_visible),
             Body::Dml(d) => self.dml(d, colnames_visible),
         }
         if !q.order_by.is_empty() {
@@ -1014,6 +1022,38 @@ impl<'a> Printer<'a> {
 
     pub(super) fn shift(&mut self, by: i32) {
         self.indent += by;
+    }
+
+    /// A query of a VALUES list: the list alone if its columns keep their names
+    /// (`get_simple_values_rte`), else a SELECT from it.
+    fn values_body(
+        &mut self,
+        q: &Query,
+        (rows, refname): (&[Vec<Node>], &str),
+        extra_keys: bool,
+        result_desc: Option<&[String]>,
+        colnames_visible: bool,
+    ) {
+        let renamed = result_desc.is_some_and(|d| d.iter().zip(&q.columns).any(|(d, c)| *d != c.name));
+        if !renamed && !extra_keys {
+            self.start_clause();
+            return self.values(rows);
+        }
+        let target = |c: &OutCol| Target {
+            expr: Node::Var { refname: refname.to_owned(), name: c.name.clone(), ty: c.ty.clone(), typmod: c.typmod },
+            resname: c.name.clone(),
+        };
+        let select = Select {
+            distinct: DistinctKind::None,
+            targets: q.columns.iter().map(target).collect(),
+            from: vec![FromItem::Values { rows: rows.to_vec(), refname: refname.to_owned() }],
+            selection: None,
+            group_by: Vec::new(),
+            group_items: Vec::new(),
+            having: None,
+            windows: Vec::new(),
+        };
+        self.basic_select(&select, result_desc, colnames_visible);
     }
 
     /// `get_values_def`.
@@ -1095,7 +1135,10 @@ impl<'a> Printer<'a> {
             self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
             self.expr(w, false);
         }
-        if !s.group_by.is_empty() {
+        if !s.group_items.is_empty() {
+            self.keyword(" GROUP BY ", -INDENT_STD, INDENT_STD, 1);
+            self.group_items(&s.group_items, &s.group_by, true);
+        } else if !s.group_by.is_empty() {
             self.keyword(" GROUP BY ", -INDENT_STD, INDENT_STD, 1);
             for (i, g) in s.group_by.iter().enumerate() {
                 if i > 0 {
@@ -1116,6 +1159,34 @@ impl<'a> Printer<'a> {
             }
             self.push(&format!("{} AS ", quote_ident(name)));
             self.window_spec(spec);
+        }
+    }
+
+    /// `get_rule_groupingset` for each of `items`. A single key needs no parentheses but directly in
+    /// GROUPING SETS (`omit_parens`).
+    fn group_items(&mut self, items: &[ir::GroupItem], keys: &[Node], omit_parens: bool) {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            let (name, nested) = match item {
+                ir::GroupItem::Keys(list) => {
+                    let parens = !omit_parens || list.len() != 1;
+                    self.push(if parens { "(" } else { "" });
+                    for (i, n) in list.iter().filter_map(|k| keys.get(*k)).enumerate() {
+                        self.push(if i > 0 { ", " } else { "" });
+                        self.sortgroup(n);
+                    }
+                    self.push(if parens { ")" } else { "" });
+                    continue;
+                }
+                ir::GroupItem::Rollup(nested) => ("ROLLUP(", nested),
+                ir::GroupItem::Cube(nested) => ("CUBE(", nested),
+                ir::GroupItem::Sets(nested) => ("GROUPING SETS (", nested),
+            };
+            self.push(name);
+            self.group_items(nested, keys, !matches!(item, ir::GroupItem::Sets(_)));
+            self.push(")");
         }
     }
 
@@ -1183,7 +1254,7 @@ impl<'a> Printer<'a> {
 
     fn print_from_item(&mut self, item: &FromItem) {
         match item {
-            FromItem::Rel { schema, relname, refname, print_alias, colaliases, only } => {
+            FromItem::Rel { schema, relname, refname, print_alias, colaliases, only, sample } => {
                 if *only {
                     self.push("ONLY ");
                 }
@@ -1196,6 +1267,21 @@ impl<'a> Printer<'a> {
                     self.push(&format!(" {}", quote_ident(refname)));
                 }
                 self.column_aliases(colaliases);
+                if let Some(s) = sample {
+                    self.push(&format!(" TABLESAMPLE {} (", quote_ident(&s.method)));
+                    self.expr(&s.percent, false);
+                    self.push(")");
+                    if let Some(seed) = &s.repeatable {
+                        self.push(" REPEATABLE (");
+                        self.expr(seed, false);
+                        self.push(")");
+                    }
+                }
+            }
+            FromItem::Values { rows, refname } => {
+                self.push("(");
+                self.values(rows);
+                self.push(&format!(") {}", quote_ident(refname)));
             }
             FromItem::Sub { query, refname, colaliases, lateral } => {
                 if *lateral {
