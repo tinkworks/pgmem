@@ -658,7 +658,7 @@ impl Binder<'_> {
             exprs = exprs.into_iter().map(&replace).collect::<SqlResult<Vec<_>>>()?;
             order_keys = order_keys.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()?;
             distinct_on = distinct_on.map(|d| d.into_iter().map(|k| k.try_map(replace)).collect::<SqlResult<Vec<_>>>()).transpose()?;
-            rel = Rel::Window { input: Box::new(rel), calls: wins.clone() };
+            rel = Rel::Window { input: Box::new(rel), width: input_width, calls: wins.clone() };
         }
         // Set-returning functions in the select list, innermost first: each level is a
         // ProjectSet appending one column per function.
@@ -694,7 +694,7 @@ impl Binder<'_> {
                     _ => None,
                 })
                 .collect();
-            rel = Rel::ProjectSet { input: Box::new(rel), srfs };
+            rel = Rel::ProjectSet { input: Box::new(rel), width: base, srfs };
         }
         let visible = exprs.len();
         let is_distinct = !matches!(distinct, ir::Distinct::All);
@@ -1419,7 +1419,9 @@ impl Binder<'_> {
                 if let Some(a) = alias {
                     apply_column_aliases(&mut cols, &a.columns, &a.name)?;
                 }
-                Ok((bound.rel, Scope::from_cols(cols)))
+                let barrier = crate::views::security_barrier(&view);
+                let rel = if barrier { Rel::Barrier { input: Box::new(bound.rel) } } else { bound.rel };
+                Ok((rel, Scope::from_cols(cols)))
             }
             Some(Relation::Sequence(seq)) => {
                 self.lock(seq.oid, self.read_lock_mode(&qualifier))?;

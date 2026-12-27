@@ -21,7 +21,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         Rel::Virtual { rows } if rows.fixed => Ok(ctx.catalog_cache.relation(*rows, ctx)?.rows.clone()),
         Rel::Virtual { rows } => rows.compute(ctx),
         Rel::Scan { .. } => Ok(crate::keyscan::Scan::of(rel).map(|s| s.all(ctx)).unwrap_or_default()),
-        Rel::ProjectSet { input, srfs } => {
+        Rel::ProjectSet { input, srfs, .. } => {
             let mut out = Vec::new();
             for row in run(input, ctx)? {
                 out.extend(project_set(&row, srfs, ctx)?);
@@ -52,6 +52,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
             }
             Ok(out)
         }
+        Rel::Barrier { input } => run(input, ctx),
         Rel::Project { input, exprs } => {
             let rows = run(input, ctx)?;
             rows.iter().map(|r| exprs.iter().map(|e| eval(e, r, ctx)).collect()).collect()
@@ -59,7 +60,7 @@ pub fn run(rel: &Rel, ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
         Rel::Join { .. } => run_where(rel, Vec::new(), ctx),
         Rel::Aggregate { input, group, aggs, sets: None } => run_aggregate(&run(input, ctx)?, group, aggs, ctx),
         Rel::Aggregate { input, group, aggs, sets: Some(sets) } => crate::agg::run_grouping_sets(&run(input, ctx)?, group, sets, aggs, ctx),
-        Rel::Window { input, calls } => run_window(run(input, ctx)?, calls, ctx),
+        Rel::Window { input, calls, .. } => run_window(run(input, ctx)?, calls, ctx),
         Rel::Sort { input, keys } => {
             let mut rows = run(input, ctx)?;
             sort_rows(&mut rows, keys, ctx)?;
@@ -159,10 +160,11 @@ fn stream(rel: &Rel, ctx: &EvalCtx, sink: &mut dyn FnMut(Row) -> SqlResult<Flow>
             }
             stream(input, ctx, &mut |r| keep(r, &conds))
         }
+        Rel::Barrier { input } => stream(input, ctx, sink),
         Rel::Project { input, exprs } => {
             stream(input, ctx, &mut |r| sink(exprs.iter().map(|e| eval(e, &r, ctx)).collect::<SqlResult<_>>()?))
         }
-        Rel::ProjectSet { input, srfs } => stream(input, ctx, &mut |r| {
+        Rel::ProjectSet { input, srfs, .. } => stream(input, ctx, &mut |r| {
             for r in project_set(&r, srfs, ctx)? {
                 if sink(r)? == Flow::Done {
                     return Ok(Flow::Done);

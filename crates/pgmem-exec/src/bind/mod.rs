@@ -17,7 +17,7 @@ pub mod merge_view;
 pub(crate) mod own_type;
 mod rls;
 pub(crate) mod select;
-mod sublink;
+pub(crate) mod sublink;
 
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};

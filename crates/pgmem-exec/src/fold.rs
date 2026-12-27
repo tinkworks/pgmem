@@ -13,10 +13,11 @@ use crate::bind::SYSTEM_COLUMNS;
 use crate::bind::dml::{DeletePlan, InsertPlan, InsertRows, UpdatePlan};
 use crate::bind::expr::USER_FUNCTION;
 use crate::bind::merge::{MergeActionPlan, MergePlan};
+use crate::bind::sublink::simplify_bound_exists;
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::plan::{
-    AggCall, CtePlan, Expr, Frame, FrameBound, FrameUnits, Func, JoinKind, Rel, SortKey, Srf, StoreStep, SubqueryKind, SubscriptPart,
-    WinCall,
+    AggCall, AggKind, CtePlan, Expr, Frame, FrameBound, FrameUnits, Func, JoinKind, Rel, SortKey, Srf, StoreStep, SubqueryKind,
+    SubscriptPart, WinCall, WinKind,
 };
 use crate::session::SessionEnv;
 use pgmem_catalog::TableDef;
@@ -34,6 +35,8 @@ type Constants = Vec<Option<Value>>;
 /// How a WITH query is used.
 struct Cte {
     scans: usize,
+    /// The reads in what was left out: they still count for whether the query is inlined.
+    dropped: usize,
     live: Live,
     constants: Constants,
     /// It becomes a subquery where it is read.
@@ -161,10 +164,11 @@ fn is_null(e: &Expr) -> bool {
     constant(e).is_some_and(Value::is_null)
 }
 
-/// Adds the columns of the current row that `e` reads. A correlated subquery may read any.
+/// Adds the columns of the current row that `e` reads.
 fn note_columns(e: &Expr, live: &mut Live) {
     e.walk(&mut |x| match x {
-        Expr::Subquery { correlated: true, .. } | Expr::Grouping { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => *live = None,
+        Expr::Subquery { correlated: true, plan, .. } => note_outer_columns(plan, 1, live),
+        Expr::Grouping { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => *live = None,
         Expr::Col(i) => {
             if let Some(live) = live {
                 live.insert(*i);
@@ -172,6 +176,35 @@ fn note_columns(e: &Expr, live: &mut Live) {
         }
         _ => {}
     });
+}
+
+/// Adds the columns that `rel` reads of the row `depth` levels out.
+fn note_outer_columns(rel: &Rel, depth: usize, live: &mut Live) {
+    // Too deep to tell: folding it fails for the same reason.
+    if live.is_none() || pgmem_types::stack::check().is_err() {
+        *live = None;
+        return;
+    }
+    let (rels, exprs) = rel.parts();
+    for e in exprs {
+        e.walk(&mut |x| match x {
+            Expr::Subquery { plan, .. } => note_outer_columns(plan, depth + 1, live),
+            Expr::Grouping { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => *live = None,
+            Expr::Outer { depth: d, idx } if *d == depth => {
+                if let Some(live) = live {
+                    live.insert(*idx);
+                }
+            }
+            _ => {}
+        });
+    }
+    if let Rel::Join { left, right, lateral: true, .. } = rel {
+        // The right side sees the left row as one more level.
+        note_outer_columns(left, depth, live);
+        note_outer_columns(right, depth + 1, live);
+    } else {
+        rels.into_iter().for_each(|r| note_outer_columns(r, depth, live));
+    }
 }
 
 fn columns_of<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> Live {
@@ -196,14 +229,28 @@ fn part(live: &Live, start: usize, end: usize) -> Live {
     live.as_ref().map(|l| l.range(start..end).map(|i| i - start).collect())
 }
 
-/// Whether the planner pulls the subquery `rel` up into the query that reads it (`is_simple_subquery`):
-/// a select list over tables, joins and conditions.
-fn is_simple(rel: &Rel) -> bool {
+/// Whether a subquery that is a select list over `rel` has no grouping, window functions,
+/// set-returning functions or locking clause of its own. What else is there is its FROM and WHERE.
+fn is_flat(rel: &Rel) -> bool {
     match rel {
-        Rel::Project { input, .. } | Rel::Filter { input, .. } => is_simple(input),
-        Rel::Scan { .. } | Rel::Virtual { .. } | Rel::Join { .. } | Rel::CteScan { .. } | Rel::FuncScan { .. } => true,
-        Rel::Values { rows } => rows.len() == 1,
-        _ => false,
+        Rel::Filter { input, .. } => is_flat(input),
+        Rel::Aggregate { .. } | Rel::Window { .. } | Rel::ProjectSet { .. } | Rel::LockRows { .. } => false,
+        _ => true,
+    }
+}
+
+/// An aggregate that nothing reads and that computes nothing, to keep the place of its column.
+fn unread_aggregate() -> AggCall {
+    AggCall {
+        kind: AggKind::Count,
+        args: Vec::new(),
+        distinct: false,
+        filter: None,
+        order_by: Vec::new(),
+        arg_ty: Type::Int8,
+        ty: Type::Int8,
+        levels_up: 0,
+        user: None,
     }
 }
 
@@ -281,6 +328,7 @@ impl<'a, 'c> Folder<'a, 'c> {
             folded.iter().flatten().for_each(|e| note_columns(e, &mut read));
             let returned = columns_of(returning.0);
             let live = union(from_row(read, table), from_row(returned, returning.1));
+            let live = self.with_row_marks(rel, live);
             take_rel(rel, |r| self.rel(r, live))?;
         }
         *filter = folded?.map(|e| self.subqueries(e)).transpose()?;
@@ -310,7 +358,27 @@ impl<'a, 'c> Folder<'a, 'c> {
         });
         let read = columns_of(clauses.chain(&plan.returning).chain([&plan.on]));
         let live = part(&read, plan.target_width, plan.target_width.saturating_add(plan.source_width));
+        let live = self.with_row_marks(&plan.source, live);
         take_rel(&mut plan.source, |r| self.rel(r, live))
+    }
+
+    /// `live`, with what an UPDATE, DELETE or MERGE reads of the relations it joins its table to: the
+    /// whole row of a subquery that is not pulled up (`preprocess_rowmarks`).
+    fn with_row_marks(&self, rel: &Rel, live: Live) -> Live {
+        match rel {
+            Rel::Filter { input, .. } => self.with_row_marks(input, live),
+            Rel::Join { left, right, left_width, right_width, .. } => {
+                let end = left_width.saturating_add(*right_width);
+                let left = self.with_row_marks(left, part(&live, 0, *left_width));
+                let right = self.with_row_marks(right, part(&live, *left_width, end));
+                let mut both = left.unwrap_or_else(|| (0..*left_width).collect());
+                both.extend(right.unwrap_or_else(|| (0..*right_width).collect()).into_iter().map(|i| left_width + i));
+                Some(both)
+            }
+            Rel::Project { input, exprs } if is_flat(input) && !exprs.iter().any(|e| self.calls_any_volatile(e)) => live,
+            Rel::Scan { .. } | Rel::Virtual { .. } | Rel::CteScan { .. } | Rel::FuncScan { .. } | Rel::Values { .. } => live,
+            _ => None,
+        }
     }
 
     /// Folds `e` and the subqueries in it.
@@ -364,8 +432,7 @@ impl<'a, 'c> Folder<'a, 'c> {
                 }
                 let input = self.boxed(input, below)?;
                 let mut pred = pred?;
-                let constants = self.constants(&input);
-                if self.substitute(&mut pred, &constants)? {
+                if self.substitute_condition(&mut pred, &input)? {
                     pred = self.simplify(pred)?;
                 }
                 Rel::Filter { input, pred: self.subqueries(pred)? }
@@ -373,29 +440,59 @@ impl<'a, 'c> Folder<'a, 'c> {
             Rel::Join { kind, left, right, on, lateral, left_width, right_width } => {
                 let mut below = live;
                 on.iter().for_each(|e| note_columns(e, &mut below));
-                let left = self.boxed(left, if lateral { None } else { part(&below, 0, left_width) })?;
-                let right = self.boxed(right, part(&below, left_width, left_width.saturating_add(right_width)))?;
+                let mut on_left = part(&below, 0, left_width);
+                let on_right = part(&below, left_width, left_width.saturating_add(right_width));
+                let (left, right) = if lateral {
+                    // What the right side reads of the left row is known once it is folded, but a
+                    // failure on the left comes first.
+                    let right = self.boxed(right, on_right);
+                    match &right {
+                        Ok(right) => note_outer_columns(right, 1, &mut on_left),
+                        Err(_) => on_left = None,
+                    }
+                    (self.boxed(left, on_left)?, right?)
+                } else {
+                    (self.boxed(left, on_left)?, self.boxed(right, on_right)?)
+                };
                 let on = on.map(|e| self.whole(e)).transpose()?;
                 Rel::Join { kind, left, right, on, lateral, left_width, right_width }
             }
             Rel::Values { rows } => Rel::Values { rows: rows.into_iter().map(|r| self.wholes(r)).collect::<SqlResult<_>>()? },
             Rel::FuncScan { srf, args, ordinality } => Rel::FuncScan { srf, args: self.wholes(args)?, ordinality },
-            Rel::ProjectSet { input, srfs } => {
-                let srfs = srfs.into_iter().map(|(srf, args, cols)| Ok((srf, self.wholes(args)?, cols))).collect::<SqlResult<_>>()?;
-                Rel::ProjectSet { input: self.boxed(input, None)?, srfs }
+            Rel::ProjectSet { input, width, srfs } => {
+                let srfs = srfs.into_iter().map(|(srf, args, cols)| Ok((srf, self.wholes(args)?, cols))).collect::<SqlResult<Vec<_>>>()?;
+                let below = union(part(&live, 0, width), columns_of(srfs.iter().flat_map(|(_, args, _)| args)));
+                Rel::ProjectSet { input: self.boxed(input, below)?, width, srfs }
             }
+            Rel::Barrier { input } => Rel::Barrier { input: self.boxed(input, live)? },
             Rel::Aggregate { input, group, aggs, sets } => {
                 let group = self.wholes(group)?;
-                let aggs = aggs.into_iter().map(|a| self.aggregate(a)).collect::<SqlResult<Vec<_>>>()?;
-                let parts = aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order_by.iter().map(|k| &k.expr)));
+                let aggs = aggs.into_iter().enumerate();
+                let aggs = aggs
+                    .map(|(i, a)| {
+                        if is_live(&live, group.len() + i) {
+                            return self.aggregate(a);
+                        }
+                        self.forget(a.exprs());
+                        Ok(unread_aggregate())
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let parts = aggs.iter().flat_map(AggCall::exprs);
                 let below = columns_of(group.iter().chain(parts));
                 Rel::Aggregate { input: self.boxed(input, below)?, group, aggs, sets }
             }
-            Rel::Window { input, calls } => {
-                let mut calls = calls.into_iter().map(|c| self.window(c)).collect::<SqlResult<Vec<_>>>()?;
-                let input = self.boxed(input, None)?;
+            Rel::Window { input, width, calls } => {
+                let calls = calls.into_iter().enumerate();
+                let mut calls = calls.map(|(i, c)| self.window(c, is_live(&live, width + i))).collect::<SqlResult<Vec<_>>>()?;
+                let read = columns_of(calls.iter().flat_map(WinCall::exprs));
+                let input = self.boxed(input, union(part(&live, 0, width), read))?;
                 calls.iter_mut().try_for_each(|c| self.frame(&mut c.frame))?;
-                Rel::Window { input, calls }
+                for (i, c) in calls.iter_mut().enumerate() {
+                    if !is_live(&live, width + i) {
+                        c.frame = Frame::default_frame();
+                    }
+                }
+                Rel::Window { input, width, calls }
             }
             Rel::Sort { input, keys } => {
                 let keys = self.keys(keys)?;
@@ -411,7 +508,11 @@ impl<'a, 'c> Folder<'a, 'c> {
                 let limit = limit.map(|e| self.whole(e)).transpose()?;
                 Rel::Limit { input, limit, offset, ties }
             }
-            Rel::Distinct { input, on } => Rel::Distinct { input: self.boxed(input, None)?, on },
+            Rel::Distinct { input, on } => {
+                // DISTINCT ON reads only its own columns.
+                let below = on.as_ref().and_then(|on| union(live, columns_of(on)));
+                Rel::Distinct { input: self.boxed(input, below)?, on }
+            }
             Rel::SetOp { op, all, left, right } => {
                 let left = self.boxed(left, None)?;
                 Rel::SetOp { op, all, left, right: self.boxed(right, None)? }
@@ -436,26 +537,64 @@ impl<'a, 'c> Folder<'a, 'c> {
 
     fn project(&mut self, input: Rel, exprs: Vec<Expr>, live: &Live) -> SqlResult<Rel> {
         // What is a constant as written is known before anything is folded.
-        let constants = if is_simple(&input) { self.constants(&input) } else { Vec::new() };
+        let constants = self.constants(&input, None);
+        let volatile = exprs.iter().any(|e| self.calls_any_volatile(e));
+        let mut kept = BTreeSet::new();
+        self.kept_calls(&input, &mut kept);
+        let reads_kept = |e: &Expr| {
+            let mut any = false;
+            e.walk(&mut |x| any |= matches!(x, Expr::Col(i) if kept.contains(i)));
+            any
+        };
         let mut out = Vec::with_capacity(exprs.len());
         for (i, mut e) in exprs.into_iter().enumerate() {
             self.substitute(&mut e, &constants)?;
-            let unread = !is_live(live, i) && !matches!(e, Expr::Const(_) | Expr::Col(_)) && !self.is_volatile(&e);
-            out.push(if unread { Expr::null() } else { self.simplify(e)? });
+            let unread = !is_live(live, i) && !matches!(e, Expr::Const(_) | Expr::Col(_)) && !self.is_volatile(&e) && !reads_kept(&e);
+            if unread {
+                self.forget([&e]);
+                e = Expr::null();
+            }
+            out.push(self.simplify(e)?);
         }
         // A column passed on that nothing reads is no use of it.
-        let used = out.iter().enumerate().filter(|(i, e)| is_live(live, *i) || !matches!(e, Expr::Col(_)));
+        let used = out.iter().enumerate().filter(|(i, e)| is_live(live, *i) || !matches!(e, Expr::Col(_)) || reads_kept(e));
         let below = columns_of(used.map(|(_, e)| e));
         let input = self.rel(input, below)?;
-        let constants = if is_simple(&input) { self.constants(&input) } else { Vec::new() };
+        let constants = self.constants(&input, None);
         for e in &mut out {
             if self.substitute(e, &constants)? {
                 let taken = std::mem::replace(e, Expr::null());
                 *e = self.simplify(taken)?;
             }
         }
-        let exprs = out.into_iter().map(|e| self.subqueries(e)).collect::<SqlResult<_>>()?;
-        Ok(Rel::Project { input: Box::new(input), exprs })
+        let exprs = out.into_iter().map(|e| self.subqueries(e)).collect::<SqlResult<Vec<_>>>()?;
+        // What is pulled up is decided before folding.
+        let hidden = volatile && !exprs.iter().any(|e| self.calls_any_volatile(e));
+        let rel = Rel::Project { input: Box::new(input), exprs };
+        Ok(if hidden { Rel::Barrier { input: Box::new(rel) } } else { rel })
+    }
+
+    /// The columns of `rel`, the input of a select list, that are aggregates and window functions with
+    /// a volatile argument or set-returning functions: a subquery computes them even if nothing reads
+    /// them (`remove_unused_subquery_outputs`).
+    fn kept_calls(&self, rel: &Rel, kept: &mut BTreeSet<usize>) {
+        let agg = |a: &AggCall| a.exprs().any(|e| self.calls_any_volatile(e));
+        match rel {
+            Rel::Filter { input, .. } => self.kept_calls(input, kept),
+            Rel::Aggregate { group, aggs, .. } => {
+                kept.extend(aggs.iter().enumerate().filter(|(_, a)| agg(a)).map(|(i, _)| group.len() + i));
+            }
+            Rel::Window { input, width, calls } => {
+                self.kept_calls(input, kept);
+                let volatile = |c: &WinCall| c.args.iter().any(|e| self.calls_any_volatile(e)) || c.agg.iter().any(agg);
+                kept.extend(calls.iter().enumerate().filter(|(_, c)| volatile(c)).map(|(i, _)| width + i));
+            }
+            Rel::ProjectSet { input, width, srfs } => {
+                self.kept_calls(input, kept);
+                kept.extend(*width..width + srfs.len());
+            }
+            _ => {}
+        }
     }
 
     /// WITH queries, once what reads them is known. One that is inlined becomes a subquery where it
@@ -497,22 +636,29 @@ impl<'a, 'c> Folder<'a, 'c> {
 
     /// Starts to count what reads the WITH query `c`.
     fn announce(&mut self, c: &CtePlan) {
-        self.ctes.insert(c.id.0, Cte { scans: 0, live: Some(BTreeSet::new()), constants: Vec::new(), inlined: false });
+        self.ctes.insert(c.id.0, Cte { scans: 0, dropped: 0, live: Some(BTreeSet::new()), constants: Vec::new(), inlined: false });
     }
 
     /// Folds a WITH query, once all that can read it is folded: with whether it has constants for
     /// those, or None if nothing reads it. Also the columns that are read.
     fn with_query(&mut self, c: CtePlan) -> SqlResult<(Option<(CtePlan, bool)>, Live)> {
-        let (scans, live) = self.ctes.get_mut(&c.id.0).map_or((0, None), |u| (u.scans, u.live.take()));
-        if scans == 0 {
-            return Ok((None, Some(BTreeSet::new())));
-        }
+        let (scans, dropped, live) = self.ctes.get_mut(&c.id.0).map_or((0, 0, None), |u| (u.scans, u.dropped, u.live.take()));
         // `SS_process_ctes`
         let wanted = match c.materialized {
             Some(materialized) => !materialized,
-            None => scans == 1,
+            None => scans + dropped == 1,
         };
         let inlined = wanted && c.recursive.is_none() && !self.has_volatile(&c.plan);
+        if scans == 0 {
+            // One that is not inlined is planned if the statement names it, though nothing runs it.
+            if inlined || dropped == 0 {
+                self.forget_rel(&c.plan);
+                c.recursive.iter().for_each(|(step, _)| self.forget_rel(step));
+            } else {
+                self.cte(c, None)?;
+            }
+            return Ok((None, Some(BTreeSet::new())));
+        }
         if let Some(cte) = self.ctes.get_mut(&c.id.0) {
             cte.inlined = inlined;
         }
@@ -524,15 +670,42 @@ impl<'a, 'c> Folder<'a, 'c> {
 
     /// Lets what reads the folded WITH query `c` know its constants; whether it has any.
     fn note_constants(&mut self, c: &CtePlan) -> bool {
-        if !self.ctes.get(&c.id.0).is_some_and(|cte| cte.inlined) || !is_simple(&c.plan) {
+        if !self.ctes.get(&c.id.0).is_some_and(|cte| cte.inlined) {
             return false;
         }
-        let known = self.constants(&c.plan);
+        let known = self.constants(&c.plan, None);
         let any = known.iter().any(Option::is_some);
         if let Some(cte) = self.ctes.get_mut(&c.id.0) {
             cte.constants = known;
         }
         any
+    }
+
+    /// Counts the reads of WITH queries in expressions that are left out.
+    fn forget<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
+        for e in exprs {
+            e.walk(&mut |x| {
+                if let Expr::Subquery { plan, .. } = x {
+                    self.forget_rel(plan);
+                }
+            });
+        }
+    }
+
+    /// [`Self::forget`] for a relation.
+    fn forget_rel(&mut self, rel: &Rel) {
+        // One too deep is left out all the same.
+        if self.ctes.is_empty() || pgmem_types::stack::check().is_err() {
+            return;
+        }
+        if let Rel::CteScan { id } = rel
+            && let Some(cte) = self.ctes.get_mut(&id.0)
+        {
+            cte.dropped += 1;
+        }
+        let (rels, exprs) = rel.parts();
+        self.forget(exprs);
+        rels.into_iter().for_each(|r| self.forget_rel(r));
     }
 
     /// Runs `f`, which folds again what was folded.
@@ -545,11 +718,12 @@ impl<'a, 'c> Folder<'a, 'c> {
 
     /// Runs `f`, which folds expressions whose reads of WITH queries are counted already.
     fn uncounted<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
-        let counted: Vec<(usize, usize, Live)> = self.ctes.iter().map(|(id, c)| (*id, c.scans, c.live.clone())).collect();
+        let counted: Vec<_> = self.ctes.iter().map(|(id, c)| (*id, c.scans, c.dropped, c.live.clone())).collect();
         let folded = f(self)?;
-        for (id, scans, live) in counted {
+        for (id, scans, dropped, live) in counted {
             if let Some(cte) = self.ctes.get_mut(&id) {
                 cte.scans = scans;
+                cte.dropped = dropped;
                 cte.live = live;
             }
         }
@@ -562,11 +736,20 @@ impl<'a, 'c> Folder<'a, 'c> {
         Ok(CtePlan { plan, recursive, ..c })
     }
 
-    /// The columns of `rel` that are constants in every row, as the query above it sees them.
-    fn constants(&self, rel: &Rel) -> Constants {
+    /// The columns of `rel` that are constants in every row, as an expression of the query above it
+    /// sees them. The planner pulls most subqueries up (`is_simple_subquery`), but not one whose
+    /// select list calls a volatile function: only a condition that reads none of its volatile
+    /// columns and no other relation moves into it. `condition` has the columns a condition reads.
+    fn constants(&self, rel: &Rel, condition: Option<&BTreeSet<usize>>) -> Constants {
         match rel {
-            Rel::Project { exprs, input } if is_simple(rel) => {
-                let below = self.constants(input);
+            Rel::Project { exprs, input } if is_flat(input) => {
+                let volatile = |e: &Expr| self.calls_any_volatile(e);
+                let moves = |read: &BTreeSet<usize>| !read.iter().filter_map(|i| exprs.get(*i)).any(volatile);
+                if exprs.iter().any(volatile) && !condition.is_some_and(moves) {
+                    return Vec::new();
+                }
+                let read = condition.and_then(|read| columns_of(read.iter().filter_map(|i| exprs.get(*i))));
+                let below = self.constants(input, read.as_ref());
                 let known = |e: &Expr| match e {
                     Expr::Const(v) => Some(v.clone()),
                     Expr::Col(i) => below.get(*i).cloned().flatten(),
@@ -574,13 +757,29 @@ impl<'a, 'c> Folder<'a, 'c> {
                 };
                 exprs.iter().map(known).collect()
             }
-            Rel::Values { rows } if let [row] = rows.as_slice() => row.iter().map(|e| constant(e).cloned()).collect(),
-            Rel::Filter { input, .. } => self.constants(input),
+            Rel::Values { rows } if let [row] = rows.as_slice() => {
+                if row.iter().any(|e| self.calls_any_volatile(e)) {
+                    return Vec::new();
+                }
+                row.iter().map(|e| constant(e).cloned()).collect()
+            }
+            Rel::Filter { input, .. } => self.constants(input, condition),
             // The side an outer join may give no row for keeps its columns (`PlaceHolderVar`).
             Rel::Join { kind, left, right, left_width, .. } => {
-                let mut out = if matches!(kind, JoinKind::Inner | JoinKind::Left) { self.constants(left) } else { Vec::new() };
+                // A condition that reads one side alone moves there.
+                let (on_left, on_right) = match condition {
+                    Some(read) => (
+                        read.iter().all(|i| i < left_width).then(|| read.clone()),
+                        read.iter().map(|i| i.checked_sub(*left_width)).collect::<Live>(),
+                    ),
+                    None => (None, None),
+                };
+                let mut out = match kind {
+                    JoinKind::Inner | JoinKind::Left => self.constants(left, on_left.as_ref()),
+                    _ => Vec::new(),
+                };
                 if matches!(kind, JoinKind::Inner | JoinKind::Right) {
-                    let right = self.constants(right);
+                    let right = self.constants(right, on_right.as_ref());
                     if !right.is_empty() {
                         out.resize(*left_width, None);
                         out.extend(right);
@@ -591,6 +790,29 @@ impl<'a, 'c> Folder<'a, 'c> {
             Rel::CteScan { id } => self.ctes.get(&id.0).map(|c| c.constants.clone()).unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    /// Puts the constants of `input` in the place of the columns that `pred`, a condition over it,
+    /// reads; whether there were any. Each part of an AND is a condition of its own.
+    fn substitute_condition(&self, pred: &mut Expr, input: &Rel) -> SqlResult<bool> {
+        if let Expr::And(items) = pred {
+            let mut any = false;
+            for e in items {
+                any |= self.substitute_condition(e, input)?;
+            }
+            return Ok(any);
+        }
+        // One with a subquery that runs for each row stays where it is (`contain_subplans`).
+        let mut stays = false;
+        pred.walk(&mut |x| {
+            stays |= match x {
+                Expr::Subquery { correlated, kind, .. } => *correlated || matches!(kind, SubqueryKind::Quantified { .. }),
+                _ => false,
+            };
+        });
+        let read = if stays { None } else { columns_of([&*pred]) };
+        let constants = self.constants(input, read.as_ref());
+        self.substitute(pred, &constants)
     }
 
     /// Puts the `constants` of the input in the place of the columns `e` reads; whether there were any.
@@ -619,7 +841,12 @@ impl<'a, 'c> Folder<'a, 'c> {
         Ok(a)
     }
 
-    fn window(&mut self, mut w: WinCall) -> SqlResult<WinCall> {
+    /// Folds a window function. One that is not `read` is not computed, but its window is planned.
+    fn window(&mut self, mut w: WinCall, read: bool) -> SqlResult<WinCall> {
+        if !read {
+            self.forget(w.args.iter().chain(w.agg.iter().flat_map(AggCall::exprs)));
+            w = WinCall { kind: WinKind::RowNumber, args: Vec::new(), agg: None, ..w };
+        }
         self.fold_all(&mut w.args)?;
         w.agg = w.agg.map(|a| self.aggregate(a)).transpose()?;
         self.fold_all(&mut w.partition_by)?;
@@ -661,9 +888,15 @@ impl<'a, 'c> Folder<'a, 'c> {
         e.transform(&mut |x| {
             Ok(match x {
                 Expr::Subquery { id, names, plan, kind, correlated } => {
-                    // EXISTS reads no column.
-                    let live = matches!(kind, SubqueryKind::Exists { .. }).then(BTreeSet::new);
-                    let plan = Box::new(self.rel(*plan, live)?);
+                    // EXISTS reads no column, but only a simple subquery is planned without them.
+                    let (plan, live) = match kind {
+                        SubqueryKind::Exists { .. } => {
+                            let (plan, simple) = simplify_bound_exists(*plan);
+                            (plan, simple.then(BTreeSet::new))
+                        }
+                        _ => (*plan, None),
+                    };
+                    let plan = Box::new(self.rel(plan, live)?);
                     Expr::Subquery { id, names, plan, kind, correlated }
                 }
                 x => x,
@@ -705,35 +938,31 @@ impl<'a, 'c> Folder<'a, 'c> {
             _ => false,
         };
         let (rels, exprs) = rel.parts();
-        let calls = |e: &Expr| {
-            let mut volatile = false;
-            e.walk(&mut |x| {
-                volatile = volatile
-                    || match x {
-                        Expr::Call { func, args } => self.calls_volatile(func, args),
-                        Expr::SrfCall { srf, args, .. } => self.set_volatile(srf, args),
-                        Expr::Subquery { plan, .. } => self.has_volatile(plan),
-                        _ => false,
-                    };
-            });
-            volatile
-        };
-        sets || exprs.into_iter().any(calls) || rels.into_iter().any(|r| self.has_volatile(r))
+        sets || exprs.into_iter().any(|e| self.calls_any_volatile(e)) || rels.into_iter().any(|r| self.has_volatile(r))
     }
 
-    /// Whether `e` calls a volatile function, returns a set or has a subquery: it is computed even
-    /// if nothing reads it.
+    /// [`Self::has_volatile`] for an expression.
+    fn calls_any_volatile(&self, e: &Expr) -> bool {
+        let mut volatile = false;
+        e.walk(&mut |x| {
+            volatile = volatile
+                || match x {
+                    Expr::Call { func, args } => self.calls_volatile(func, args),
+                    Expr::SrfCall { srf, args, .. } => self.set_volatile(srf, args),
+                    Expr::Subquery { plan, .. } => self.has_volatile(plan),
+                    _ => false,
+                };
+        });
+        volatile
+    }
+
+    /// Whether `e` calls a volatile function or returns a set: it is computed even if nothing reads it.
     fn is_volatile(&self, e: &Expr) -> bool {
         let mut volatile = false;
         e.walk(&mut |x| {
-            volatile |= match x {
-                Expr::Call { func, args } => self.calls_volatile(func, args),
-                Expr::SrfCall { .. } | Expr::AggCall(_) | Expr::WindowCall(_) => true,
-                Expr::Subquery { .. } => true,
-                _ => false,
-            };
+            volatile |= matches!(x, Expr::SrfCall { .. } | Expr::AggCall(_) | Expr::WindowCall(_));
         });
-        volatile
+        volatile || self.calls_any_volatile(e)
     }
 
     /// Whether calling `func` on these constants has one answer whatever the settings and the time.

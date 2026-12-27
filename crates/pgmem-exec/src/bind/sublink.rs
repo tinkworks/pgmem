@@ -77,12 +77,14 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
     Ok(match rel {
         leaf @ (Rel::Virtual { .. } | Rel::Scan { .. } | Rel::CteScan { .. }) => leaf,
         Rel::Values { rows } => Rel::Values { rows: rows.into_iter().map(|r| exprs(r, k, f)).collect::<SqlResult<_>>()? },
-        Rel::ProjectSet { input, srfs } => Rel::ProjectSet {
+        Rel::ProjectSet { input, width, srfs } => Rel::ProjectSet {
             input: b(input, k, f)?,
+            width,
             srfs: srfs.into_iter().map(|(s, args, n)| Ok((s, exprs(args, k, f)?, n))).collect::<SqlResult<_>>()?,
         },
         Rel::FuncScan { srf, args, ordinality } => Rel::FuncScan { srf, args: exprs(args, k, f)?, ordinality },
         Rel::Filter { input, pred } => Rel::Filter { input: b(input, k, f)?, pred: rewrite_expr(pred, k, f)? },
+        Rel::Barrier { input } => Rel::Barrier { input: b(input, k, f)? },
         Rel::Project { input, exprs: es } => Rel::Project { input: b(input, k, f)?, exprs: exprs(es, k, f)? },
         Rel::Join { kind, left, right, on, lateral, left_width, right_width } => Rel::Join {
             kind,
@@ -99,8 +101,8 @@ pub(crate) fn rewrite_rel(rel: Rel, k: usize, f: &mut Visit) -> SqlResult<Rel> {
             aggs: aggs.into_iter().map(|a| rewrite_agg(a, k, f)).collect::<SqlResult<_>>()?,
             sets,
         },
-        Rel::Window { input, calls } => {
-            Rel::Window { input: b(input, k, f)?, calls: calls.into_iter().map(|w| rewrite_win(w, k, f)).collect::<SqlResult<_>>()? }
+        Rel::Window { input, width, calls } => {
+            Rel::Window { input: b(input, k, f)?, width, calls: calls.into_iter().map(|w| rewrite_win(w, k, f)).collect::<SqlResult<_>>()? }
         }
         Rel::Sort { input, keys: ks } => Rel::Sort { input: b(input, k, f)?, keys: keys(ks, k, f)? },
         Rel::Limit { input, limit, offset, ties } => Rel::Limit {
@@ -304,21 +306,35 @@ fn references_outside(e: &Expr) -> bool {
 ///
 /// Also returns the plan as it was, when anything was dropped.
 pub(crate) fn simplify_exists(rel: Rel) -> (Rel, Option<Rel>) {
-    if !exists_simplifiable(&rel) {
+    if !exists_simplifiable(&rel, references_outside) {
         return (rel, None);
     }
-    fn strip(rel: Rel) -> Rel {
-        match rel {
-            Rel::Limit { input, .. } | Rel::Distinct { input, .. } | Rel::Sort { input, .. } => strip(*input),
-            Rel::Project { input, .. } if is_layer(&input) => strip(*input),
-            Rel::Project { input, .. } => match *input {
-                Rel::Aggregate { input, .. } => Rel::Project { input, exprs: Vec::new() },
-                other => Rel::Project { input: Box::new(other), exprs: Vec::new() },
-            },
-            other => other,
+    (strip_exists(rel.clone()), Some(rel))
+}
+
+/// [`simplify_exists`] once the enclosing query is bound, when it no longer matters what a dropped
+/// expression references. Also whether the subquery is one that can be simplified.
+pub(crate) fn simplify_bound_exists(rel: Rel) -> (Rel, bool) {
+    match rel {
+        Rel::With { ctes, body } => {
+            let (body, simple) = simplify_bound_exists(*body);
+            (Rel::With { ctes, body: Box::new(body) }, simple)
         }
+        rel if exists_simplifiable(&rel, |_| false) => (strip_exists(rel), true),
+        rel => (rel, false),
     }
-    (strip(rel.clone()), Some(rel))
+}
+
+fn strip_exists(rel: Rel) -> Rel {
+    match rel {
+        Rel::Limit { input, .. } | Rel::Distinct { input, .. } | Rel::Sort { input, .. } => strip_exists(*input),
+        Rel::Project { input, .. } if is_layer(&input) => strip_exists(*input),
+        Rel::Project { input, .. } => match *input {
+            Rel::Aggregate { input, .. } => Rel::Project { input, exprs: Vec::new() },
+            other => Rel::Project { input: Box::new(other), exprs: Vec::new() },
+        },
+        other => other,
+    }
 }
 
 /// The nodes a SELECT puts over its select list's input.
@@ -326,7 +342,8 @@ fn is_layer(rel: &Rel) -> bool {
     matches!(rel, Rel::Limit { .. } | Rel::Distinct { .. } | Rel::Sort { .. } | Rel::Project { .. })
 }
 
-fn exists_simplifiable(rel: &Rel) -> bool {
+/// `keeps` says which expressions cannot be dropped.
+fn exists_simplifiable(rel: &Rel, keeps: fn(&Expr) -> bool) -> bool {
     match rel {
         Rel::Limit { input, limit, offset: None, .. } => {
             let positive = match limit {
@@ -334,13 +351,13 @@ fn exists_simplifiable(rel: &Rel) -> bool {
                 Some(Expr::Const(v)) => v.is_null() || v.as_i64().is_some_and(|n| n > 0),
                 Some(_) => false,
             };
-            positive && exists_simplifiable(input)
+            positive && exists_simplifiable(input, keeps)
         }
-        Rel::Distinct { input, on } => on.iter().flatten().all(|e| !references_outside(e)) && exists_simplifiable(input),
-        Rel::Sort { input, keys } => keys.iter().all(|k| !references_outside(&k.expr)) && exists_simplifiable(input),
+        Rel::Distinct { input, on } => on.iter().flatten().all(|e| !keeps(e)) && exists_simplifiable(input, keeps),
+        Rel::Sort { input, keys } => keys.iter().all(|k| !keeps(&k.expr)) && exists_simplifiable(input, keeps),
         Rel::Project { input, exprs } => {
-            exprs.iter().all(|e| !references_outside(e))
-                && if is_layer(input) { exists_simplifiable(input) } else { base_simplifiable(input) }
+            exprs.iter().all(|e| !keeps(e))
+                && if is_layer(input) { exists_simplifiable(input, keeps) } else { base_simplifiable(input, keeps) }
         }
         _ => false,
     }
@@ -348,9 +365,9 @@ fn exists_simplifiable(rel: &Rel) -> bool {
 
 /// The input of the select list: the query's FROM and WHERE, or a GROUP BY without
 /// aggregates over them.
-fn base_simplifiable(rel: &Rel) -> bool {
+fn base_simplifiable(rel: &Rel, keeps: fn(&Expr) -> bool) -> bool {
     match rel {
-        Rel::Aggregate { aggs, sets: None, group, .. } => aggs.is_empty() && group.iter().all(|g| !references_outside(g)),
+        Rel::Aggregate { aggs, sets: None, group, .. } => aggs.is_empty() && group.iter().all(|g| !keeps(g)),
         Rel::Aggregate { .. } | Rel::Window { .. } | Rel::ProjectSet { .. } | Rel::LockRows { .. } | Rel::SetOp { .. } => false,
         // HAVING.
         Rel::Filter { input, .. } => !matches!(**input, Rel::Aggregate { .. }),

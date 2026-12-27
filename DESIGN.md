@@ -57,7 +57,8 @@ with referential actions — and applies them.
 see. It evaluates constant expressions as `eval_const_expressions` does, so that one that fails does so
 without any row, drops the branches that constants decide, and leaves out the columns of a subquery that
 nothing reads. The constants of a subquery that PostgreSQL would pull up are substituted where they are
-used. Only immutable functions, operators and conversions fold (`Func::immutable`,
+used, but not those of a `security_barrier` view (`Rel::Barrier`) or of a select list with a volatile
+function. Only immutable functions, operators and conversions fold (`Func::immutable`,
 `catalog_views::cast_immutable`, from the recorded `pg_proc` and `pg_cast`). `$n` parameters count as
 constants, as in PostgreSQL's custom plans; pgmem never runs a generic plan, but `EXPLAIN EXECUTE`
 folds no parameters where PostgreSQL would show one. Describing a statement does not fold it; `EXPLAIN`

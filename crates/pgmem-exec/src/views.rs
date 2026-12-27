@@ -133,6 +133,11 @@ pub fn security_invoker(v: &ViewDef) -> bool {
     v.reloptions.iter().any(|o| o.strip_prefix("security_invoker=").and_then(crate::reloptions::parse_bool) == Some(true))
 }
 
+/// Whether the view keeps the conditions of the query that reads it from its rows (`security_barrier`).
+pub fn security_barrier(v: &ViewDef) -> bool {
+    crate::reloptions::bool_option(&v.reloptions, "security_barrier")
+}
+
 /// `names` plus, for each view among them that is `security_invoker`, the relations its query
 /// reads (schema-qualified, recursively): what the caller needs privileges on.
 pub fn with_invoker_reads(catalog: &Catalog, names: Vec<ir::ObjectName>) -> Vec<ir::ObjectName> {

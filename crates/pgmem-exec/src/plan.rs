@@ -677,6 +677,13 @@ pub struct AggCall {
     pub user: Option<std::sync::Arc<crate::aggregates::call::UserAggregate>>,
 }
 
+impl AggCall {
+    /// Its arguments, FILTER and ORDER BY.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain(&self.filter).chain(self.order_by.iter().map(|k| &k.expr))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinKind {
     RowNumber,
@@ -703,6 +710,14 @@ pub struct WinCall {
     pub ty: Type,
     /// For aggregate window functions.
     pub agg: Option<AggCall>,
+}
+
+impl WinCall {
+    /// Its arguments and those of its aggregate, then the parts of its window.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let window = self.partition_by.iter().chain(self.order_by.iter().map(|k| &k.expr)).chain(self.frame.exprs());
+        self.args.iter().chain(self.agg.iter().flat_map(AggCall::exprs)).chain(window)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -807,6 +822,8 @@ pub enum Rel {
     /// NULLs), no rows when every function returns none.
     ProjectSet {
         input: Box<Rel>,
+        /// The number of input columns.
+        width: usize,
         srfs: Vec<(Srf, Vec<Expr>, usize)>,
     },
     FuncScan {
@@ -817,6 +834,11 @@ pub enum Rel {
     Filter {
         input: Box<Rel>,
         pred: Expr,
+    },
+    /// The rows of `input`, a subquery whose constants the query that reads it does not see: a
+    /// `security_barrier` view, or one [`crate::fold`] found not to be pulled up.
+    Barrier {
+        input: Box<Rel>,
     },
     Project {
         input: Box<Rel>,
@@ -844,6 +866,8 @@ pub enum Rel {
     /// Output: input columns, then one column per window call.
     Window {
         input: Box<Rel>,
+        /// The number of input columns.
+        width: usize,
         calls: Vec<WinCall>,
     },
     Sort {
@@ -896,25 +920,17 @@ impl Rel {
         fn keys(keys: &[SortKey]) -> impl Iterator<Item = &Expr> {
             keys.iter().map(|k| &k.expr)
         }
-        fn agg(a: &AggCall) -> impl Iterator<Item = &Expr> {
-            a.args.iter().chain(&a.filter).chain(keys(&a.order_by))
-        }
         match self {
             Rel::Virtual { .. } | Rel::Scan { .. } | Rel::CteScan { .. } => (Vec::new(), Vec::new()),
             Rel::Values { rows } => (Vec::new(), rows.iter().flatten().collect()),
-            Rel::ProjectSet { input, srfs } => (vec![input], srfs.iter().flat_map(|(_, args, _)| args).collect()),
+            Rel::ProjectSet { input, srfs, .. } => (vec![input], srfs.iter().flat_map(|(_, args, _)| args).collect()),
             Rel::FuncScan { args, .. } => (Vec::new(), args.iter().collect()),
             Rel::Filter { input, pred } => (vec![input], vec![pred]),
+            Rel::Barrier { input } => (vec![input], Vec::new()),
             Rel::Project { input, exprs } => (vec![input], exprs.iter().collect()),
             Rel::Join { left, right, on, .. } => (vec![left, right], on.iter().collect()),
-            Rel::Aggregate { input, group, aggs, .. } => (vec![input], group.iter().chain(aggs.iter().flat_map(agg)).collect()),
-            Rel::Window { input, calls } => {
-                fn call(w: &WinCall) -> Vec<&Expr> {
-                    let parts = w.args.iter().chain(w.agg.iter().flat_map(agg)).chain(&w.partition_by).chain(keys(&w.order_by));
-                    parts.chain(w.frame.exprs()).collect()
-                }
-                (vec![input], calls.iter().flat_map(call).collect())
-            }
+            Rel::Aggregate { input, group, aggs, .. } => (vec![input], group.iter().chain(aggs.iter().flat_map(AggCall::exprs)).collect()),
+            Rel::Window { input, calls, .. } => (vec![input], calls.iter().flat_map(WinCall::exprs).collect()),
             Rel::Sort { input, keys: k } => (vec![input], keys(k).collect()),
             Rel::Limit { input, limit, offset, ties } => {
                 (vec![input], limit.iter().chain(offset).chain(ties.iter().flat_map(|k| keys(k))).collect())
