@@ -8,6 +8,7 @@ use super::{Def, Spec, boolean, ch, int2, int4, name, oid, rows_of, snapshot, tx
 use crate::eval::EvalCtx;
 use crate::plan::Row;
 use pgmem_catalog::{GrantObject, Oid, PG_CATALOG_NAMESPACE_OID, PG_TOAST_NAMESPACE_OID, PUBLIC_NAMESPACE_OID};
+use pgmem_storage::locks::RelationLock;
 use pgmem_types::{RegKind, SqlResult, Type, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1958,11 +1959,25 @@ fn pg_cursors(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
 
 /// Relation and held advisory locks, plus waiter rows for relation, row, unique-key, and advisory waits.
 fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
+    let catalog = ctx.txn.committed_catalog();
     let relations = ctx.txn.database().relation_locks();
     let held = ctx.txn.database().advisory().held();
     let (waits, advisory_waits) = ctx.txn.database().lock_waits();
     Ok(rows_of(PG_LOCKS, |s| {
         let relation_rows = relations.iter().map(|l| {
+            if let Some((class, mode)) = crate::object_locks::shown(&catalog, l) {
+                return s.row(vec![
+                    ("locktype", txt("object")),
+                    ("database", oid(5)),
+                    ("classid", oid(class)),
+                    ("objid", oid(l.relation)),
+                    ("objsubid", int2(0)),
+                    ("pid", Value::Int4(l.pid)),
+                    ("mode", txt(pgmem_storage::locks::table_mode_name(mode))),
+                    ("granted", boolean(true)),
+                    ("fastpath", boolean(false)),
+                ]);
+            }
             s.row(vec![
                 ("locktype", txt("relation")),
                 ("database", oid(5)),
@@ -2009,6 +2024,22 @@ fn pg_locks(ctx: &EvalCtx) -> SqlResult<Vec<Row>> {
                     vec![tuple, xid]
                 }
                 pgmem_storage::locks::LockWant::Key { pid, owner } => vec![waiting_xid(s, *pid, *owner)],
+                pgmem_storage::locks::LockWant::Relation { pid, table, mode }
+                    if let Some((class, mode)) =
+                        crate::object_locks::shown(&catalog, &RelationLock { relation: *table, pid: *pid, mode: *mode }) =>
+                {
+                    vec![s.row(vec![
+                        ("locktype", txt("object")),
+                        ("database", oid(5)),
+                        ("classid", oid(class)),
+                        ("objid", oid(*table)),
+                        ("objsubid", int2(0)),
+                        ("pid", Value::Int4(*pid)),
+                        ("mode", txt(pgmem_storage::locks::table_mode_name(mode))),
+                        ("granted", boolean(false)),
+                        ("fastpath", boolean(false)),
+                    ])]
+                }
                 pgmem_storage::locks::LockWant::Relation { pid, table, mode } => vec![s.row(vec![
                     ("locktype", txt("relation")),
                     ("database", oid(5)),
