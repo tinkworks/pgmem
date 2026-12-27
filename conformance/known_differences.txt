@@ -44,10 +44,6 @@
   sql: ^DELETE FROM p
   postgres: ^error 23503 insert or update on table "c"
   pgmem: ^error 23503 update or delete on table "p"
-#492 ON CONFLICT accepts a proposed row that breaks NOT NULL or CHECK when it conflicts
-  sql: ^INSERT .* ON CONFLICT
-  postgres: ^error 23(502|514)
-  pgmem: ^(ok|\d+ rows|error 23503)
 #439 A constant expression that fails is not evaluated when no row needs it
   sql: 2147483647|::integer|ln\(|chr\(|extract\(|/ 0|\% 0
   postgres: ^error (22|54)

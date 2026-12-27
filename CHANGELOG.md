@@ -54,6 +54,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `jsonb -> 0`, `-> -1` and `->> 0` read a scalar as an array of one element. `chr` of a negative number fails with `22023`, and `sqrt(0::numeric)` has PostgreSQL's scale.
   - `ROLLUP`, `CUBE` and `GROUPING SETS` take an element that starts with a parenthesis, such as `ROLLUP ((a)::text)`.
   - `ALTER COLUMN ... SET / DROP DEFAULT` is refused for identity and generated columns, and `ALTER COLUMN ... TYPE` for partition key columns and columns a generated column uses. `pg_constraint.conkey` is NULL for a `CHECK` that uses no column. Messages about missing foreign key columns follow PostgreSQL.
+- `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
 - The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
   - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
   - `DROP COLUMN` of a system column fails with `0A000`, also with `IF EXISTS`.
