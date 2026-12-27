@@ -920,6 +920,7 @@ pub(crate) fn instead_of(
                 let mut targets = Vec::new();
                 let mut exprs = Vec::new();
                 for a in &u.assignments {
+                    crate::bind::dml::check_assignment_source(a)?;
                     for c in &a.columns {
                         let slot = table
                             .column_index(&c[0])

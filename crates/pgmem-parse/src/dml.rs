@@ -5,7 +5,8 @@ use crate::in_clause;
 use crate::query::{lower_query, lower_table_with_joins};
 use crate::{ident, object_name, unsupported};
 use pgmem_ir::{
-    Assignment, ConflictAction, ConflictTarget, Delete, Insert, InsertSource, ObjectName, OnConflict, SelectItem, SetExpr, TableRef, Update,
+    Assignment, ConflictAction, ConflictTarget, Delete, Expr, Insert, InsertSource, ObjectName, OnConflict, SelectItem, SetExpr, TableRef,
+    Update,
 };
 use pgmem_types::{SqlError, SqlResult};
 use sqlparser::ast as sq;
@@ -34,11 +35,22 @@ fn lower_assignments(items: Vec<sq::Assignment>) -> SqlResult<Vec<Assignment>> {
     items
         .into_iter()
         .map(|a| {
-            let columns = match a.target {
-                sq::AssignmentTarget::ColumnName(n) => vec![column_target(&n)?],
-                sq::AssignmentTarget::Tuple(names) => names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?,
+            let (columns, list) = match a.target {
+                sq::AssignmentTarget::ColumnName(n) => (vec![column_target(&n)?], false),
+                sq::AssignmentTarget::Tuple(names) => (names.iter().map(column_target).collect::<SqlResult<Vec<_>>>()?, true),
             };
-            Ok(Assignment { columns, value: in_clause("UPDATE", || lower_expr(a.value))? })
+            let mut value = in_clause("UPDATE", || lower_expr(a.value))?;
+            let mut parenthesized = list && columns.len() == 1;
+            // `SET (a) = ROW(x)` is `SET a = x`; `SET a = ROW(x)` stores the row.
+            if parenthesized
+                && let Expr::Row(items) = &mut value
+                && items.len() == 1
+                && let Some(item) = items.pop()
+            {
+                value = item;
+                parenthesized = false;
+            }
+            Ok(Assignment { columns, value, parenthesized })
         })
         .collect()
 }
