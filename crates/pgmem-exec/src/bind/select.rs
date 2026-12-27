@@ -1403,11 +1403,12 @@ impl Binder<'_> {
                 let mut cols: Vec<ScopeCol> = bound
                     .columns
                     .iter()
-                    .zip(&view.columns)
+                    .zip(view.columns.iter().zip(&view.column_types))
                     .enumerate()
-                    .map(|(i, (c, n))| {
+                    .map(|(i, (c, (n, (_, typmod))))| {
                         let mut sc = ScopeCol::new(Some(qualifier.clone()), n.clone(), c.ty.clone());
                         sc.perm = Some((view.oid, i16::try_from(i + 1).unwrap_or(i16::MAX)));
+                        sc.typmod = *typmod;
                         sc.collation = c.collation;
                         sc
                     })

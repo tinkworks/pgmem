@@ -167,7 +167,8 @@ impl<'a> Model<'a> {
             .collect()
     }
 
-    /// A view's output columns, typed by binding its query against the current catalog.
+    /// A view's output columns, with the types stored when it was made: they don't depend on the
+    /// reader's `search_path`.
     pub fn view_atts(&self, v: &ViewDef) -> Vec<Att<'a>> {
         v.columns
             .iter()

@@ -699,18 +699,14 @@ impl Analyzer<'_> {
                 .collect();
         }
         if let Some(pgmem_catalog::Relation::View(v)) = &rel {
-            let binder = crate::bind::Binder::new(self.catalog, &[]);
-            let top = crate::bind::Level::new(crate::bind::Scope::default());
-            let types = binder.bind_query(&v.query, &crate::bind::Ctx::new(&top)).map(|b| b.columns).unwrap_or_default();
-            return v
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let (ty, typmod) = types.get(i).map_or((Type::Unknown, -1), |c| (c.ty.clone(), c.typmod));
-                    ScopeCol { name: n.clone(), ty, typmod, hidden: false }
-                })
-                .collect();
+            // Its stored types: the query binds to other relations on a `search_path` that isn't its own.
+            let column = |(name, (ty, typmod)): (&String, &(Type, i32))| ScopeCol {
+                name: name.clone(),
+                ty: ty.clone(),
+                typmod: *typmod,
+                hidden: false,
+            };
+            return v.columns.iter().zip(&v.column_types).map(column).collect();
         }
         Vec::new()
     }

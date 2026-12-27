@@ -59,3 +59,72 @@ fn create_view_conflict_with_table_name() {
     let (_db, mut c) = view_setup();
     expect_code(c.batch_execute("CREATE VIEW orders AS SELECT * FROM orders"), "42P07");
 }
+
+/// Tables `app.t` and `other.t` with the same column names and other types, and views made with
+/// `app` alone on the `search_path`.
+fn views_in_app(c: &mut Client) {
+    c.batch_execute(
+        "CREATE SCHEMA app;
+         CREATE SCHEMA other;
+         CREATE TABLE app.t (id int, name varchar(7), price numeric(10,2));
+         CREATE TABLE other.t (id text, name bool, price date);
+         SET search_path = app;
+         CREATE VIEW v AS SELECT id, name, price FROM t;
+         CREATE VIEW vv AS SELECT * FROM v;
+         CREATE MATERIALIZED VIEW m AS SELECT * FROM t;
+         CREATE MATERIALIZED VIEW mvv AS SELECT * FROM vv;
+         CREATE VIEW vm AS SELECT * FROM m;",
+    )
+    .expect("setup");
+}
+
+#[test]
+fn view_column_types_do_not_depend_on_the_search_path() {
+    let (_db, mut c) = setup();
+    views_in_app(&mut c);
+    for path in ["''", "other, app", "app"] {
+        c.batch_execute(&format!("SET search_path = {path}")).expect("set");
+        for view in ["v", "vv", "m", "mvv", "vm"] {
+            let attributes: String = c
+                .query_one(
+                    "SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ', ' ORDER BY attnum)
+                     FROM pg_attribute WHERE attrelid = ('app.' || $1::text)::regclass AND attnum > 0",
+                    &[&view],
+                )
+                .expect("pg_attribute")
+                .get(0);
+            assert_eq!(attributes, "id integer, name character varying(7), price numeric(10,2)", "{view} with search_path {path}");
+        }
+        for view in ["v", "vv", "vm"] {
+            let columns: String = c
+                .query_one(
+                    "SELECT string_agg(concat_ws(' ', data_type, character_maximum_length, numeric_scale), ', ' ORDER BY ordinal_position)
+                     FROM information_schema.columns WHERE table_schema = 'app' AND table_name = $1::text",
+                    &[&view],
+                )
+                .expect("information_schema.columns")
+                .get(0);
+            assert_eq!(columns, "integer 0, character varying 7, numeric 2", "{view} with search_path {path}");
+        }
+    }
+}
+
+#[test]
+fn definition_of_a_view_over_a_view_with_another_search_path() {
+    let (_db, mut c) = setup();
+    views_in_app(&mut c);
+    // `app.v` reads `t`, which is `other.t` on the path of `w` and not there on that of `x`.
+    c.batch_execute(
+        "SET search_path = other;
+         CREATE VIEW app.w AS SELECT COALESCE(name, 'q') AS n FROM app.v WHERE price > 3;
+         SET search_path = '';
+         CREATE VIEW app.x AS SELECT id FROM app.v WHERE name = 'a' AND price > 3;",
+    )
+    .expect("views");
+    let mut definition = |view: &str| -> String {
+        let sql = "SELECT regexp_replace(pg_get_viewdef(('app.' || $1::text)::regclass), '\\s+', ' ', 'g')";
+        c.query_one(sql, &[&view]).expect("pg_get_viewdef").get(0)
+    };
+    assert_eq!(definition("w"), " SELECT COALESCE(name, 'q'::character varying) AS n FROM app.v WHERE (price > (3)::numeric);");
+    assert_eq!(definition("x"), " SELECT id FROM app.v WHERE (((name)::text = 'a'::text) AND (price > (3)::numeric));");
+}
