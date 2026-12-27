@@ -27,9 +27,9 @@ pub struct StatementState {
     pub notifies: RefCell<Vec<(String, String)>>,
     /// `merge_action()` while a MERGE evaluates RETURNING.
     pub merge_action: std::cell::Cell<&'static str>,
-    /// Deferred constraints this statement skipped: (table OID, constraint name), checked at
+    /// The deferred constraint checks and constraint triggers this statement put off to the
     /// commit or SET CONSTRAINTS ... IMMEDIATE.
-    pub deferred: RefCell<Vec<(Oid, String)>>,
+    pub deferred: RefCell<Vec<crate::triggers::Deferred>>,
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
     /// While a CASCADE drops a dependent column or constraint (`ddl::drop_dependent`): one that is

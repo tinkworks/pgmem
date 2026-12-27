@@ -49,6 +49,7 @@ mod date_trunc;
 mod datetime_fidelity;
 mod datetime_funcs;
 mod ddl_fidelity;
+mod deferred_triggers;
 mod delete;
 mod deparse_shapes;
 mod derived_table;

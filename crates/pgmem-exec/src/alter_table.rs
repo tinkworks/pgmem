@@ -50,6 +50,10 @@ pub(crate) fn alter_table(at: &ir::AlterTable, txn: &mut Txn, env: &SessionEnv, 
     }
     match &rel {
         Relation::Table(t) => {
+            let renames = |a: &A| matches!(a, A::RenameTable { .. } | A::RenameColumn { .. } | A::RenameConstraint { .. });
+            if !at.actions.iter().all(renames) {
+                crate::triggers::check_no_pending_events(t, "ALTER TABLE", env, state)?;
+            }
             at.actions.iter().try_for_each(|a| crate::typed_tables::check_alter(t, a))?;
             alter_columns(&at.actions, at.only, t.qualified(), txn, env, state)?;
         }
