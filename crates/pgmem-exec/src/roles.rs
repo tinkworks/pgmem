@@ -1529,8 +1529,9 @@ pub(crate) fn check_statement(
         return Ok(());
     }
     let mut uses = if superuser { Vec::new() } else { crate::privilege_uses::statement_uses(stmt) };
-    // A trigger function may read its transition tables, whatever table has the same name.
-    uses.retain(|(name, _)| !crate::transition::is_visible(name));
+    // A trigger function may read its transition tables, whatever table has the same name. TRUNCATE
+    // never means one, but that table.
+    uses.retain(|(name, need)| *need == crate::privilege_uses::Need::Privilege('D') || !crate::transition::is_visible(name));
     // A view target written by INSTEAD OF triggers (or not automatically updatable) is not
     // bound onto a base table: its columns come from the statement's column names.
     let trigger_view = target_view_columns(stmt, catalog);

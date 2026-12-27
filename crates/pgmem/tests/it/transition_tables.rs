@@ -1,6 +1,7 @@
 //! Transition tables (#407): what the corpus (`conformance/ddl/transition_tables.slt`) cannot show,
 //! such as COPY, notices and the role that a foreign key's action runs as.
 
+use crate::row_lock_waits::{ints, spawn};
 use crate::support::{RawConn, TestDb, expect_code, setup, text_value};
 use postgres::Client;
 use std::io::Write as _;
@@ -122,4 +123,94 @@ fn foreign_key_actions_fire_triggers_as_the_owner() {
     expected.extend((0..3).map(|_| row("AFTER", 1)));
     expected.push("gone: 10,11,12".to_owned());
     assert_eq!(notices, expected);
+}
+
+/// TRUNCATE never means a transition table, so the privilege on the table of that name counts.
+#[test]
+fn truncate_in_a_trigger_function_needs_the_privilege() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE t (id int); CREATE TABLE old_rows (secret int); INSERT INTO old_rows VALUES (1);
+         CREATE FUNCTION wipe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN TRUNCATE old_rows; RETURN NULL; END $$;
+         CREATE TRIGGER wipe AFTER DELETE ON t REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION wipe();
+         DROP ROLE IF EXISTS transition_truncater; CREATE ROLE transition_truncater;
+         GRANT ALL ON t TO transition_truncater; INSERT INTO t VALUES (4); SET ROLE transition_truncater",
+    )
+    .expect("setup");
+    let refused = c.execute("DELETE FROM t", &[]);
+    c.batch_execute("RESET ROLE; DROP OWNED BY transition_truncater; DROP ROLE transition_truncater").expect("clean up");
+    expect_code(refused, "42501");
+    assert_eq!(ints(&mut c, "SELECT secret FROM old_rows"), [1]);
+}
+
+/// An action finds rows committed after its statement's snapshot: a BEFORE trigger that does not
+/// change them is no reason to fail with 27000.
+#[test]
+fn a_foreign_key_action_fires_triggers_for_rows_newer_than_the_snapshot() {
+    for (action, body, left) in [("CASCADE", "RETURN old", vec![]), ("SET NULL", "RETURN new", vec![10, 11])] {
+        let (db, mut c) = setup();
+        c.batch_execute(&format!(
+            "CREATE TABLE par (id int PRIMARY KEY);
+             CREATE TABLE ch (id int, pid int REFERENCES par ON DELETE {action});
+             CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body}; END $$;
+             CREATE TRIGGER pass BEFORE UPDATE OR DELETE ON ch FOR EACH ROW EXECUTE FUNCTION pass();
+             INSERT INTO par VALUES (1); INSERT INTO ch VALUES (10, 1)"
+        ))
+        .expect("setup");
+        c.batch_execute("BEGIN; INSERT INTO ch VALUES (11, 1)").expect("holds the parent row");
+        let delete = spawn(db.connect(), "DELETE FROM par RETURNING id");
+        delete.assert_waiting(&db);
+        c.batch_execute("COMMIT").expect("commit");
+        assert_eq!(delete.outcome(), Ok(vec![1]), "{action}");
+        delete.join();
+        assert_eq!(ints(&mut c, "SELECT id FROM ch WHERE pid IS NULL ORDER BY id"), left, "{action}");
+        assert_eq!(ints(&mut c, "SELECT count(*)::int FROM ch"), [i32::try_from(left.len()).expect("small")], "{action}");
+    }
+}
+
+/// The row a BEFORE trigger returns during an action has all its changed foreign keys checked.
+#[test]
+fn a_foreign_key_action_checks_what_a_before_trigger_writes() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE par (id int PRIMARY KEY); CREATE TABLE other (id int PRIMARY KEY);
+         CREATE TABLE ch (pid int REFERENCES par ON DELETE SET NULL ON UPDATE CASCADE, oid int CONSTRAINT ch_other REFERENCES other);
+         CREATE FUNCTION redirect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF old.oid = 1 THEN new.pid := 999; ELSIF old.oid = 2 THEN new.oid := 999; ELSE new.pid := 5; END IF;
+           RETURN new;
+         END $$;
+         CREATE TRIGGER redirect BEFORE UPDATE ON ch FOR EACH ROW EXECUTE FUNCTION redirect();
+         INSERT INTO par VALUES (1), (2), (3), (5); INSERT INTO other VALUES (1), (2), (3);
+         INSERT INTO ch VALUES (1, 1), (2, 2), (3, 3)",
+    )
+    .expect("setup");
+    for (id, constraint) in [(1, "ch_pid_fkey"), (2, "ch_other")] {
+        for sql in [format!("DELETE FROM par WHERE id = {id}"), format!("UPDATE par SET id = 10 WHERE id = {id}")] {
+            let e = expect_code(c.execute(&sql, &[]), "23503");
+            assert_eq!(e.as_db_error().and_then(|e| e.constraint()), Some(constraint), "{sql}");
+        }
+    }
+    assert_eq!(c.execute("DELETE FROM par WHERE id = 3", &[]).expect("5 is a parent"), 1);
+    assert_eq!(ints(&mut c, "SELECT pid FROM ch ORDER BY oid"), [1, 2, 5]);
+
+    // A deferred key is checked at COMMIT.
+    c.batch_execute("ALTER TABLE ch ALTER CONSTRAINT ch_other DEFERRABLE INITIALLY DEFERRED; BEGIN; DELETE FROM par WHERE id = 2")
+        .expect("not checked yet");
+    expect_code(c.batch_execute("COMMIT"), "23503");
+}
+
+/// Keys are checked once all actions are done: a row can follow one parent before another does.
+#[test]
+fn foreign_key_actions_check_keys_after_all_of_them() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE top (id int PRIMARY KEY); CREATE TABLE mid (id int PRIMARY KEY);
+         CREATE TABLE low (id int REFERENCES top ON UPDATE CASCADE);
+         ALTER TABLE low ADD FOREIGN KEY (id) REFERENCES mid ON UPDATE CASCADE;
+         ALTER TABLE mid ADD FOREIGN KEY (id) REFERENCES top ON UPDATE CASCADE;
+         INSERT INTO top VALUES (1); INSERT INTO mid VALUES (1); INSERT INTO low VALUES (1);
+         UPDATE top SET id = 2",
+    )
+    .expect("all three follow");
+    assert_eq!(ints(&mut c, "SELECT low.id FROM low JOIN mid USING (id) JOIN top USING (id)"), [2]);
 }

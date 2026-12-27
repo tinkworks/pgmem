@@ -1931,6 +1931,12 @@ impl Txn {
         scan_with(&self.db.current(), &self.changes, table)
     }
 
+    /// Whether [`Txn::scan_current`] has row version `id`: false once this transaction replaced or
+    /// deleted it. Unlike [`Txn::self_modified`], it also takes versions newer than the snapshot.
+    pub fn has_current(&self, table: Oid, id: RowId) -> bool {
+        self.row_is_current(table, id) && !self.changes.get(&table).is_some_and(|c| c.deleted.contains(&id))
+    }
+
     /// The rows DDL checks against a new constraint, index or partition bound: the newest committed ones
     /// at every isolation level, as in PostgreSQL, since the snapshot of a stricter level may lack rows
     /// that would break it. The caller's relation lock keeps writers out until this transaction ends.
