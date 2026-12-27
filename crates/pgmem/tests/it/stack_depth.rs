@@ -334,29 +334,125 @@ fn regression_nested_parentheses_and_subqueries_parse_on_a_small_stack() {
     on_thread(2, || {
         let mut s = Embedded::new().session();
         let rep = |s: &str, n: usize| s.repeat(n);
-        for n in [18, 22, 25, 45] {
+        // sqlparser's default recursion limit then refused 25 of the first two, and 50 of any.
+        for n in [18, 22, 25, 45, 60, 100] {
             let one = Ok(vec![vec![Some("1".to_owned())]]);
-            // sqlparser's recursion limit refuses 25 nested subqueries or infix parentheses, on
-            // any stack.
-            let limited = [format!("select {}1{}", rep("(select ", n), rep(")", n)), format!("select {}1{}", rep("(1*", n), rep(")", n))];
-            for sql in limited.into_iter().filter(|_| n < 25).chain([
+            for sql in [
+                format!("select {}1{}", rep("(select ", n), rep(")", n)),
+                format!("select {}1{}", rep("(1*", n), rep(")", n)),
                 format!("select {}1{}", rep("abs(", n), rep(")", n)),
                 format!("select {}1{}", rep("case when true then ", n), rep(" end", n)),
                 format!("select {}1{}", rep("coalesce(null, ", n), rep(")", n)),
                 format!("select {}1{}", rep("(", n), rep(")::int", n)),
                 format!("select array_length({}1{}, 1)", rep("array[", n), rep("]", n)),
-            ]) {
+            ] {
                 assert_eq!(answer(&mut s, &sql), one, "{n}: {}", &sql[..40]);
             }
             let not = if n % 2 == 0 { "t" } else { "f" };
             assert_eq!(answer(&mut s, &format!("select {}true", rep("not ", n))), Ok(vec![vec![Some(not.into())]]), "not {n}");
         }
         // Deeper than sqlparser's recursion limit: an error, not an abort.
-        for n in [60, 500] {
+        for n in [1_000, 5_000] {
             for sql in [format!("select {}1{}", rep("(select ", n), rep(")", n)), format!("select {}1{}", rep("abs(", n), rep(")", n))] {
                 let code = answer(&mut s, &sql).expect_err("too deep");
                 assert!(["54001", "42601"].contains(&code.as_str()), "{n}: {code}");
             }
         }
     });
+}
+
+/// `1` in `n` nested row constructors.
+fn nested_row(n: usize) -> String {
+    format!("{}1{}", "row(".repeat(n), ")".repeat(n))
+}
+
+#[test]
+fn regression_nested_rows_answer_as_deep_as_postgres_prints_them() {
+    let (_db, mut c) = setup();
+    assert_eq!(text_value(&mut c, &format!("select {}", nested_row(3))).as_deref(), Some(r#"("(""(1)"")")"#));
+    // Each level doubles the quotes of the one inside: this is the text's length in Postgres.
+    assert_eq!(text_value(&mut c, &format!("select length({}::text)", nested_row(20))).as_deref(), Some("1048615"));
+    // 60 levels were refused with 54001. Nothing here prints the record.
+    for n in [30, 60, 200] {
+        let row = nested_row(n);
+        assert_eq!(text_value(&mut c, &format!("select {row} is null")).as_deref(), Some("f"), "{n}");
+        assert_eq!(text_value(&mut c, &format!("select {row} = {row}")).as_deref(), Some("t"), "{n}");
+        assert_eq!(text_value(&mut c, &format!("select length(row_to_json({row})::text)")), Some((n * 7 + 1).to_string()), "{n}");
+    }
+}
+
+#[test]
+fn regression_a_nested_row_too_long_to_print_is_an_error_in_little_memory() {
+    let (db, mut c) = setup();
+    // Postgres does build the gigabyte, which takes it seconds: one statement will do there.
+    let (depths, statements): (&[usize], usize) = if db.is_real_postgres() { (&[30], 1) } else { (&[30, 34, 60], 3) };
+    // The text would take 2^n bytes; Postgres' strings end at 1 GB, which 30 levels pass.
+    for &n in depths {
+        let row = nested_row(n);
+        let shapes = [format!("select {row}"), format!("select length({row}::text)"), format!("select array[{row}]")];
+        for sql in shapes.into_iter().take(statements) {
+            let e = expect_code(c.simple_query(&sql), "54000");
+            let db = e.as_db_error().expect("a database error");
+            // PostgreSQL 16 and older say "out of memory", with the same detail.
+            assert_eq!(db.message(), "string buffer exceeds maximum allowed length (1073741823 bytes)", "{n}");
+            assert_eq!(db.detail(), Some("Cannot enlarge string buffer containing 1073741822 bytes by 1 more bytes."), "{n}");
+        }
+    }
+    let e = expect_code(c.simple_query(&format!("select array[{}]", nested_row(29))), "XX000");
+    assert_eq!(e.as_db_error().map(postgres::error::DbError::message), Some("invalid memory alloc request size 1073741884"));
+    assert_eq!(text_value(&mut c, "select 1").as_deref(), Some("1"));
+}
+
+#[test]
+fn a_row_nested_past_the_stack_limit_is_a_stack_depth_error() {
+    let (db, mut c) = setup();
+    let sql = format!("select {} is null", nested_row(5_000));
+    if db.is_real_postgres() {
+        // Its grammar's own stack runs out first ("memory exhausted at or near").
+        expect_code(c.simple_query(&sql), "42601");
+    } else {
+        too_deep(&mut c, &sql);
+    }
+}
+
+/// The most memory a pgmem process has used, in kB, after it ran the statements.
+#[cfg(target_os = "linux")]
+fn peak_memory(statements: &[String]) -> u64 {
+    use std::io::BufRead as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pgmem"))
+        .args(["--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the pgmem binary");
+    let run = || {
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut()?).read_line(&mut line).ok()?;
+        let mut c = postgres::Client::connect(line.split_whitespace().find(|w| w.starts_with("postgres://"))?, postgres::NoTls).ok()?;
+        for sql in statements {
+            let _ = c.simple_query(sql);
+        }
+        assert_eq!(text_value(&mut c, "select 1").as_deref(), Some("1"));
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).ok()?;
+        status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.split_whitespace().next()?.parse().ok()
+    };
+    let peak = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let _ = child.kill();
+    let _ = child.wait();
+    peak.ok().flatten().expect("the process' peak memory")
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn regression_memory_grows_linearly_with_the_depth_of_a_nested_row() {
+    // Always the pgmem binary: a process of its own, so that no other test counts.
+    let statements = |n: usize| {
+        let row = nested_row(n);
+        [format!("select {row}"), format!("select {row}::text"), format!("select {row} = {row}"), format!("select row_to_json({row})")]
+    };
+    let shallow = peak_memory(&statements(2));
+    for n in [30, 60] {
+        // 34 levels took more than 2 GB. A debug build takes 2 MB of stack for 30 levels.
+        let used = peak_memory(&statements(n)).saturating_sub(shallow);
+        assert!(used < 1_000 * u64::try_from(n).expect("small"), "{n} levels took {used} kB more than 2");
+    }
 }
