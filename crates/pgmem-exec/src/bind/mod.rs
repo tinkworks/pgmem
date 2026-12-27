@@ -40,13 +40,37 @@ impl OutCol {
         while let pgmem_ir::Expr::Collate { expr, .. } = inner {
             inner = expr;
         }
-        if matches!(inner, pgmem_ir::Expr::Cast { .. }) && c.typmod >= 0 {
+        if matches!(inner, pgmem_ir::Expr::Cast { .. }) && c.known_typmod() != Some(-1) {
             return;
         }
         self.table_oid = c.table_oid;
         self.attnum = c.attnum;
-        self.typmod = c.typmod;
+        self.set_typmod(c.known_typmod());
     }
+
+    pub(crate) fn known_typmod(&self) -> Option<i32> {
+        (!self.typmod_unknown).then_some(self.typmod)
+    }
+
+    pub(crate) fn set_typmod(&mut self, typmod: Option<i32>) {
+        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
+    }
+}
+
+/// The type modifier of a column made of expressions of its type with these ones, `None` being one the
+/// binder doesn't know (`select_common_typmod`).
+fn common_typmod(typmods: impl IntoIterator<Item = Option<i32>>) -> Option<i32> {
+    let mut common = None;
+    let mut unknown = false;
+    for typmod in typmods {
+        match (typmod, common) {
+            (None, _) => unknown = true,
+            (Some(-1), _) => return Some(-1),
+            (Some(t), Some(c)) if t != c => return Some(-1),
+            (Some(t), _) => common = Some(t),
+        }
+    }
+    if unknown { None } else { common.or(Some(-1)) }
 }
 
 /// One column visible in a FROM scope. Its position in the scope is its position in the row.
@@ -56,6 +80,8 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Type,
     pub typmod: i32,
+    /// `typmod` is -1 because the binder didn't work it out: PostgreSQL's may be another.
+    pub typmod_unknown: bool,
     /// Its collation, when known not to be its type's default one (0: none, see
     /// [`collate::Collation::of_output`]).
     pub collation: Option<Oid>,
@@ -95,6 +121,7 @@ impl ScopeCol {
             name: name.into(),
             ty,
             typmod: -1,
+            typmod_unknown: false,
             collation: None,
             table_oid: 0,
             attnum: 0,
@@ -106,6 +133,14 @@ impl ScopeCol {
             nullable: false,
             whole_item: false,
         }
+    }
+
+    fn known_typmod(&self) -> Option<i32> {
+        (!self.typmod_unknown).then_some(self.typmod)
+    }
+
+    fn set_typmod(&mut self, typmod: Option<i32>) {
+        (self.typmod, self.typmod_unknown) = (typmod.unwrap_or(-1), typmod.is_none());
     }
 }
 
@@ -169,8 +204,8 @@ pub struct CteBinding {
     pub columns: Vec<(String, Type)>,
     /// The columns' collations (see [`ScopeCol::collation`]).
     pub collations: Vec<Option<Oid>>,
-    /// The columns' type modifiers.
-    pub typmods: Vec<i32>,
+    /// The columns' type modifiers, where known.
+    pub typmods: Vec<Option<i32>>,
     /// A data-modifying WITH query without RETURNING (it cannot be read).
     pub no_returning: bool,
 }

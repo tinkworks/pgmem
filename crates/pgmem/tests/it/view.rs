@@ -369,3 +369,56 @@ fn a_cast_of_an_interval_constant_to_interval_drops_its_precision() {
         c.batch_execute(&format!("CREATE OR REPLACE VIEW v AS SELECT {column} AS x FROM t; DROP VIEW v")).expect(query);
     }
 }
+
+#[test]
+fn using_a_query_with_the_key_s_length_keeps_the_primary_key() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (k varchar(10) PRIMARY KEY, name text);
+         CREATE TABLE b (k varchar(10), s varchar(3), c text);
+         CREATE TABLE d (k varchar(10));
+         INSERT INTO a VALUES ('abcdefgh', 'x'), ('q', 'y');
+         INSERT INTO b VALUES ('abcdefgh', 'abc', 'abcdefgh');
+         INSERT INTO d VALUES ('q'), ('abcdefgh');",
+    )
+    .expect("setup");
+    let recursive = "WITH RECURSIVE r AS (SELECT k FROM b UNION SELECT d.k FROM d JOIN r ON r.k = d.k)";
+    for (with, q, full) in [
+        ("", "(SELECT k FROM b UNION SELECT k FROM d)", true),
+        ("", "(SELECT k FROM b UNION ALL (SELECT k FROM d EXCEPT SELECT k FROM d))", true),
+        ("", "(SELECT c::varchar(10) AS k FROM b)", true),
+        ("", "(VALUES ('abcdefgh'::varchar(10)), ('q'::varchar(10)))", true),
+        (recursive, "(SELECT k FROM r)", true),
+        ("WITH RECURSIVE r AS (SELECT k FROM b UNION ALL SELECT r.k FROM r WHERE false)", "(SELECT k FROM r)", true),
+        ("", "(SELECT varchar(10) 'q')", true),
+        // The binder doesn't work these out.
+        ("", "(SELECT COALESCE(k, k) AS k FROM b)", false),
+        ("", "(SELECT (SELECT max(k)::varchar(10) FROM b) AS k)", false),
+        ("", "(SELECT (ARRAY[k])[1] AS k FROM b)", false),
+    ] {
+        for join in ["JOIN", "LEFT JOIN"] {
+            let grouped = c.query(&format!("{with} SELECT k, a.name FROM a {join} {q} q(k) USING (k) GROUP BY k"), &[]);
+            assert!(!grouped.expect(q).is_empty(), "{join} {q}");
+            c.batch_execute(&format!("CREATE TABLE copy AS {with} SELECT k FROM a {join} {q} q(k) USING (k)")).expect(q);
+            assert_eq!(first_column_type(&mut c, "copy"), "character varying(10)", "{join} {q}");
+            c.batch_execute("DROP TABLE copy").expect("drop");
+        }
+        if full {
+            c.batch_execute(&format!("CREATE TABLE copy AS {with} SELECT k FROM a FULL JOIN {q} q(k) USING (k)")).expect(q);
+            assert_eq!(first_column_type(&mut c, "copy"), "character varying(10)", "FULL JOIN {q}");
+            c.batch_execute("DROP TABLE copy").expect("drop");
+        }
+    }
+    // Lengths that differ make a column that isn't the key.
+    for q in [
+        "(SELECT s FROM b)",
+        "(SELECT k FROM b UNION SELECT s FROM b)",
+        "(SELECT k::varchar FROM b)",
+        "(VALUES ('q'::varchar(10)), ('q'::varchar(3)))",
+    ] {
+        expect_code(c.query(&format!("SELECT k, a.name FROM a JOIN {q} q(k) USING (k) GROUP BY k"), &[]), "42803");
+        c.batch_execute(&format!("CREATE TABLE copy AS SELECT k FROM a FULL JOIN {q} q(k) USING (k); UPDATE copy SET k = k")).expect(q);
+        assert_eq!(first_column_type(&mut c, "copy"), "character varying", "{q}");
+        c.batch_execute("DROP TABLE copy").expect("drop");
+    }
+}

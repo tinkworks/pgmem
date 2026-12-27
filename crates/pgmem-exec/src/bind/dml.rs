@@ -451,6 +451,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            typmod_unknown: c.typmod_unknown,
                             collation: c.collation,
                         });
                     }
@@ -471,6 +472,7 @@ impl Binder<'_> {
                             table_oid: c.table_oid,
                             attnum: c.attnum,
                             typmod: c.typmod,
+                            typmod_unknown: c.typmod_unknown,
                             collation: c.collation,
                         });
                     }
@@ -484,7 +486,7 @@ impl Binder<'_> {
                     }
                     for (fe, name, ty) in fields {
                         exprs.push(fe);
-                        cols.push(OutCol::new(name, ty));
+                        cols.push(OutCol { typmod_unknown: true, ..OutCol::new(name, ty) });
                     }
                 }
                 ir::SelectItem::Expr { expr, alias } => {
@@ -492,6 +494,7 @@ impl Binder<'_> {
                     let t = if t == Type::Unknown { Type::Text } else { t };
                     let mut col = OutCol::new(alias.clone().unwrap_or_else(|| output_name(expr)), t);
                     col.collation = collation.of_output();
+                    col.set_typmod(self.expr_typmod(expr, &e));
                     if let Expr::Col(i) = &e
                         && let Some(c) = scope.cols.get(*i)
                     {

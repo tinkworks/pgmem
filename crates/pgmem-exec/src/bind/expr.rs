@@ -576,6 +576,35 @@ impl Binder<'_> {
         Ok((bound, self.last_collation.get()))
     }
 
+    /// `exprTypmod` of `e`, which was written as `written`, if known. For a column see `OutCol::read_from`.
+    pub(super) fn expr_typmod(&self, written: &ir::Expr, e: &Expr) -> Option<i32> {
+        match written {
+            ir::Expr::Collate { expr, .. } => self.expr_typmod(expr, e),
+            ir::Expr::Cast { ty, .. } => resolve_cast_type(self.catalog, ty).ok().map(|(_, typmod)| typmod),
+            ir::Expr::TypedString { ty, .. } => {
+                resolve_type_name(self.catalog, ty).ok().filter(|(t, _)| *t != Type::Interval).map(|(_, typmod)| typmod)
+            }
+            ir::Expr::Literal(_) => Some(-1),
+            // Of an enclosing query, or generated.
+            ir::Expr::Column(_) => None,
+            _ => match e {
+                Expr::Const(_)
+                | Expr::Cast { .. }
+                | Expr::Col(_)
+                | Expr::Outer { .. }
+                | Expr::Case { .. }
+                | Expr::Coalesce(_)
+                | Expr::MinMax { .. }
+                | Expr::NullIf(..)
+                | Expr::Subquery { .. }
+                | Expr::Array(_)
+                | Expr::Subscript { .. }
+                | Expr::Field { .. } => None,
+                _ => Some(-1),
+            },
+        }
+    }
+
     fn bind_node(&self, e: &ir::Expr, ctx: &Ctx) -> SqlResult<Bound> {
         pgmem_types::stack::check()?;
         if matches!(e, ir::Expr::Subquery(_) | ir::Expr::Exists { .. } | ir::Expr::InSubquery { .. } | ir::Expr::ArraySubquery(_)) {
