@@ -287,8 +287,7 @@ where Postgres commits both.
   with `enable_partition_pruning` off (every partition locked and written, after the same
   constant folding, as Postgres does) and requires the same rows. It also compares the partitions each of the reviews' and a
   generated set of statements locks with PostgreSQL 18's, recorded by CI's postgres-fidelity
-  job in `partition_locks_*.pg18.txt`: pgmem may lock no partition Postgres does not (an
-  extra wait fails it), and the statements that lock fewer are the listed ones. An `UPDATE` that moves a row locks the partition it routes the
+  job in `partition_locks_*.pg18.txt`: they must be the same partitions. An `UPDATE` that moves a row locks the partition it routes the
   row to, with the partitioned tables on the way (`ExecFindPartition`). A generic plan locks
   every partition a parameter decides (`AcquireExecutorLocks`): under `plan_cache_mode =
   force_generic_plan`, and on a prepared statement's sixth execution with parameters, when
@@ -301,16 +300,13 @@ where Postgres commits both.
   the limit makes both plans cost about one row's fetch, the planning charge decides;
   `keeps_generic_plan`). For partitions analyzed as so small that scanning the ones pruned
   away costs less than that charge, pgmem, which has no statistics, locks less from the
-  seventh: a missing lock, not a wait (a known difference, #425).
-  Missing locks (pgmem locks fewer partitions than Postgres, so it can miss a wait, never a
-  row; a known difference, listed exactly in `crates/pgmem/tests/it/partition_locks.fewer.txt`,
-  which `partition_pruning_oracle` checks against PostgreSQL 18's locks) have one cause left:
-  a `FULL JOIN` whose merged column or written `COALESCE` starts with a `varchar` column,
-  compared with a constant (`v FULL JOIN w USING (k) WHERE k = 'a'`, also with `s` of text
-  second): Postgres carries the constant to neither side (with both varchar its class member
-  is the COALESCE under a `RelabelType`, which `reconsider_full_join_clause` does not
-  match), so it prunes neither table, and pgmem takes varchar as text and prunes both
-  (#425 makes these locks equal).
+  seventh: a missing lock, not a wait (a known difference, which
+  `a_prepared_query_on_tiny_analyzed_partitions_prunes_again_only_in_pgmem` pins).
+  A constant compared with a `FULL JOIN`'s merged column, or with the same `COALESCE` written out,
+  prunes both sides, except when that column is a `varchar` (the type written first, when the
+  other is `text`) or both columns are of one domain: the comparison then has the COALESCE under
+  a `RelabelType`, which `reconsider_full_join_clause` does not match, so Postgres and pgmem
+  prune neither table (`Member::Relabeled`).
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, and nothing else names that table.
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table; the join still

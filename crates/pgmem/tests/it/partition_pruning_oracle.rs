@@ -584,10 +584,8 @@ fn pruned_joins_lock_every_partition_that_matters() {
 // the committed snapshot (`partition_locks_*.pg18.txt`) differs, printing the new one; with
 // `PGMEM_UPDATE_SNAPSHOT=1` they write it. On pgmem they compare against the snapshot: the
 // row count and SQLSTATE match, every partition pgmem leaves unlocked can be emptied without
-// changing the result (the deletion oracle), pgmem locks no partition PostgreSQL does not
-// (an extra wait, which always fails), and the
-// statements where it locks fewer are exactly those in `partition_locks.fewer.txt` (known
-// differences, listed in DESIGN.md and CHANGELOG.md).
+// changing the result (the deletion oracle), and pgmem locks exactly the partitions
+// PostgreSQL does (one more is an extra wait, one fewer a missing one).
 
 /// A value bound in text format, as drivers that send text do: its type is what the server
 /// inferred for the parameter.
@@ -727,19 +725,16 @@ fn parse_snapshot(text: &str) -> std::collections::BTreeMap<String, Seen> {
     out
 }
 
-/// The statements where pgmem locks fewer partitions than PostgreSQL 18 (fixture, then key).
-const FEWER: &str = include_str!("partition_locks.fewer.txt");
-
 /// The pgmem side: rows, the deletion oracle, and the locks against PostgreSQL's `pg`.
-/// Returns the failures and the keys of statements that lock fewer partitions.
-fn compare(f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> (Vec<String>, Vec<String>) {
+/// Returns the failures.
+fn compare(f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> Vec<String> {
     compare_on(&TestDb::pgmem(), f, stmts, pg)
 }
 
-fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> (Vec<String>, Vec<String>) {
+fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::BTreeMap<String, Seen>) -> Vec<String> {
     let mut c = db.connect();
     c.batch_execute(f.setup).expect("setup");
-    let (mut failures, mut fewer) = (Vec::new(), Vec::new());
+    let mut failures = Vec::new();
     for s in stmts {
         let key = s.key();
         let (rows, seen) = observe(&mut c, f, s);
@@ -759,7 +754,7 @@ fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::B
         }
         let Ok(rows) = rows else { continue };
         // The deletion oracle: a leaf left unlocked holds no row the result depends on. One
-        // PostgreSQL locks is a missing lock, which the fewer-locks list accounts for.
+        // PostgreSQL locks is a missing lock, reported below.
         let words: Vec<&str> = s.sql.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').collect();
         for (leaf, table) in f.leaves {
             if seen.locks.iter().chain(&theirs.locks).any(|l| l == leaf) || !words.contains(table) {
@@ -777,34 +772,15 @@ fn compare_on(db: &TestDb, f: &Fixture, stmts: &[Stmt], pg: &std::collections::B
             failures
                 .push(format!("{key}: locks {extra:?}, which PostgreSQL does not (pgmem {:?}, PostgreSQL {:?})", seen.locks, theirs.locks));
         }
-        if theirs.locks.iter().any(|l| !seen.locks.contains(l)) {
-            fewer.push(key);
+        let missing: Vec<&String> = theirs.locks.iter().filter(|l| !seen.locks.contains(l)).collect();
+        if !missing.is_empty() {
+            failures.push(format!(
+                "{key}: does not lock {missing:?}, which PostgreSQL does (pgmem {:?}, PostgreSQL {:?})",
+                seen.locks, theirs.locks
+            ));
         }
     }
-    (failures, fewer)
-}
-
-/// Checks the fewer-locks list of `f` is exactly `fewer`.
-fn check_fewer(f: &Fixture, fewer: &[String], failures: &mut Vec<String>) {
-    let listed: Vec<String> = FEWER
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(fx, _)| *fx == f.name)
-        .map(|(_, key)| key.to_owned())
-        .collect();
-    let mut want: Vec<String> = fewer.to_vec();
-    want.sort();
-    let mut have = listed.clone();
-    have.sort();
-    if want != have {
-        let lines: Vec<String> = want.iter().map(|k| format!("{}\t{k}", f.name)).collect();
-        failures.push(format!(
-            "partition_locks.fewer.txt is not exact for {}: these statements lock fewer partitions than PostgreSQL 18:\n{}",
-            f.name,
-            lines.join("\n")
-        ));
-    }
+    failures
 }
 
 /// Runs the differential check of fixture `f` over `stmts`.
@@ -818,8 +794,7 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
             eprintln!("{}: the snapshot is empty; only the postgres:18 run checks it", f.path);
             return;
         }
-        let (mut failures, fewer) = compare(f, stmts, &pg);
-        check_fewer(f, &fewer, &mut failures);
+        let failures = compare(f, stmts, &pg);
         assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
         return;
     }
@@ -847,8 +822,7 @@ fn differential(f: &Fixture, stmts: &[Stmt]) {
     }
     // What pgmem would report against this server's answers, for the log.
     let pgmem = TestDb::pgmem();
-    let (mut notes, fewer) = compare_on(&pgmem, f, stmts, &fresh);
-    check_fewer(f, &fewer, &mut notes);
+    let notes = compare_on(&pgmem, f, stmts, &fresh);
     if !notes.is_empty() {
         eprintln!("pgmem against these answers ({}):\n{}", notes.len(), notes.join("\n"));
     }

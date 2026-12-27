@@ -245,7 +245,7 @@ impl Planner<'_> {
             (None, Some(m)) => (m, l),
             _ => return None,
         };
-        let Member::Col(l, name) = m else { return None };
+        let (Member::Col(l, name), _) = m else { return None };
         if l != leaf {
             return None;
         }

@@ -147,6 +147,41 @@ SELECT * FROM s LEFT JOIN v USING (k) WHERE k = 'a'
 SELECT * FROM v LEFT JOIN s USING (k) WHERE k = 'a'
 SELECT * FROM v RIGHT JOIN s USING (k) WHERE k = 'a'
 SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k)::text = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k::text) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k::text, w.k) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k = w.k WHERE COALESCE(v.k, w.k::text) = 'a'
+SELECT * FROM v FULL JOIN w ON v.k::text = w.k::text WHERE COALESCE(v.k, w.k) = 'a'
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k, s.k) = 'a'
+SELECT * FROM v FULL JOIN s ON v.k = s.k WHERE COALESCE(v.k::text, s.k) = 'a'
+SELECT * FROM s FULL JOIN v ON v.k = s.k WHERE COALESCE(s.k, v.k) = 'a'
+SELECT * FROM v FULL JOIN s USING (k) WHERE k = $1 | a
+SELECT * FROM (v FULL JOIN w USING (k)) LEFT JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM (v FULL JOIN w USING (k)) JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM s JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM s LEFT JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM (v FULL JOIN w USING (k)) FULL JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM (s FULL JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM s FULL JOIN (v FULL JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM s FULL JOIN (v JOIN w USING (k)) USING (k) WHERE k = 'a'
+SELECT * FROM (v JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (v LEFT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (s LEFT JOIN v USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM (v RIGHT JOIN s USING (k)) FULL JOIN w USING (k) WHERE k = 'a'
+SELECT * FROM v JOIN s USING (k) WHERE k = 'a'
+SELECT * FROM x FULL JOIN v USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN x USING (k) WHERE k = 'a'
+SELECT * FROM v FULL JOIN w USING (k) WHERE k = 'a' AND v.k = 'a'
+SELECT * FROM d FULL JOIN km USING (k) WHERE k = 2
+SELECT * FROM km FULL JOIN d USING (k) WHERE k = $1 | 2
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k, km.k) = 2
+SELECT * FROM d FULL JOIN km ON d.k = km.k WHERE COALESCE(d.k::int, km.k) = 2
+SELECT * FROM km FULL JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN km USING (k) WHERE k = 2
+SELECT * FROM (d FULL JOIN km USING (k)) LEFT JOIN t USING (k) WHERE k = 2
+SELECT * FROM (d FULL JOIN km USING (k)) FULL JOIN t USING (k) WHERE k = 2
+SELECT * FROM t FULL JOIN (d FULL JOIN km USING (k)) USING (k) WHERE k = 2
+SELECT * FROM d LEFT JOIN km USING (k) WHERE k = 2
 -- int and numeric
 SELECT * FROM t JOIN n USING (k) WHERE k = 2
 SELECT * FROM t LEFT JOIN n USING (k) WHERE k = 2

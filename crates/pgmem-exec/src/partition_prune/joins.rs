@@ -14,8 +14,9 @@
 //!   `reconsider_outer_join_clauses` carries a constant through an outer join's
 //!   `outer = inner` clause to the nullable side, and through a `FULL JOIN`'s `l = r` to
 //!   both sides when `COALESCE(l, r)` (in that order: a USING merged column of one type,
-//!   nested ones too) equals a constant. A member is a column or an immutable expression of one
-//!   table's columns (`lower(a.k) = b.k`).
+//!   nested ones too) equals a constant, unless it is of type varchar or a domain
+//!   ([`Member::Relabeled`]). A member is a column or an immutable expression of one table's
+//!   columns (`lower(a.k) = b.k`).
 //! - `remove_useless_joins` (analyzejoins.c): the module `removal`.
 //!
 //! Column references are resolved to tables (a bare name through USING merges, an alias to
@@ -69,6 +70,8 @@ enum Node {
         kind: Kind,
         /// The kind as written: merged USING columns are made from it, before any reduction.
         written: Kind,
+        /// The sides are swapped (a RIGHT JOIN): `right` was written first.
+        swapped: bool,
         left: Box<Node>,
         right: Box<Node>,
         on: Vec<Expr>,
@@ -86,6 +89,9 @@ enum Node {
 enum Member {
     Col(usize, String),
     Coalesce(Box<Member>, Box<Member>),
+    /// A `Coalesce` whose type has no `=` of its own (varchar, a domain): comparisons see it under
+    /// a `RelabelType`, so `reconsider_full_join_clause` does not find the `COALESCE` it looks for.
+    Relabeled(Box<Member>),
     /// A column coerced to another type by a function (`int8(t.k)`): no partition key, and
     /// in a class only with what equals it as written.
     Cast(Box<Member>, Type),
@@ -108,7 +114,7 @@ impl Member {
                 a.leaves(out);
                 b.leaves(out);
             }
-            Member::Cast(m, _) => m.leaves(out),
+            Member::Cast(m, _) | Member::Relabeled(m) => m.leaves(out),
         }
     }
 
@@ -120,7 +126,7 @@ impl Member {
                 out.insert(*l);
             }
             Member::Cast(m, _) => m.strict_leaves(out),
-            Member::Coalesce(..) | Member::Expr { .. } => {}
+            Member::Coalesce(..) | Member::Relabeled(_) | Member::Expr { .. } => {}
         }
     }
 
@@ -450,6 +456,7 @@ fn nonempty_array(e: &Expr, params: &[Value]) -> bool {
 
 /// The common type of two USING columns (`select_common_type`), for the types pgmem prunes.
 /// Domains come here as their base types (`member_type`), as `select_common_type` takes them.
+/// Text and varchar cast to each other implicitly, so the first one stays.
 fn common_type(a: &Type, b: &Type) -> Option<Type> {
     if a == b {
         return Some(a.clone());
@@ -464,7 +471,7 @@ fn common_type(a: &Type, b: &Type) -> Option<Type> {
         _ => None,
     };
     match (a, b) {
-        (Type::Text, Type::Varchar) | (Type::Varchar, Type::Text) => Some(Type::Text),
+        (Type::Text, Type::Varchar) | (Type::Varchar, Type::Text) => Some(a.clone()),
         _ => {
             let (x, y) = (rank(a)?, rank(b)?);
             Some(if x > y { a.clone() } else { b.clone() })
@@ -473,9 +480,24 @@ fn common_type(a: &Type, b: &Type) -> Option<Type> {
 }
 
 /// Whether a column of type `from` stays itself as type `to` (no coercion, or a binary
-/// relabeling the planner looks through: `varchar` as `text`).
+/// relabeling the planner looks through: `varchar` as `text` and back).
 fn passes_as(from: &Type, to: &Type) -> bool {
-    from == to || matches!((from, to), (Type::Varchar, Type::Text))
+    from == to || matches!((from, to), (Type::Varchar, Type::Text) | (Type::Text, Type::Varchar))
+}
+
+/// `select_common_type` of two types that may be domains: two of the same type keep it.
+fn merged_type(a: Option<&Type>, b: Option<&Type>) -> Option<Type> {
+    let (a, b) = (a?, b?);
+    if a == b { Some(a.clone()) } else { common_type(&a.base(), &b.base()) }
+}
+
+/// `COALESCE(a, b)` of type `ty`, as a comparison sees it.
+fn coalesce(a: Member, b: Member, ty: Option<&Type>) -> Member {
+    let m = Member::Coalesce(Box::new(a), Box::new(b));
+    match ty {
+        Some(t) if *t == Type::Varchar || *t != t.base() => Member::Relabeled(Box::new(m)),
+        _ => m,
+    }
 }
 
 /// Types an `=` of the btree family of both can put in one equivalence class.
@@ -529,6 +551,7 @@ impl<'a> Planner<'a> {
                     let (Some(a), Some(b)) = (self.bare(&l, c), self.bare(&r, c)) else { return None };
                     using_eq.push((a, b));
                 }
+                let swapped = matches!(kind, ir::JoinKind::Right);
                 let (kind, l, r) = match kind {
                     ir::JoinKind::Inner | ir::JoinKind::Cross => (Kind::Inner, l, r),
                     ir::JoinKind::Left => (Kind::Left, l, r),
@@ -542,7 +565,19 @@ impl<'a> Planner<'a> {
                 leaves.extend(node_leaves(&r));
                 let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
                 let alias = alias.as_ref().map(|a| a.name.clone());
-                Node::Join { kind, written: kind, left: Box::new(l), right: Box::new(r), on, using, using_eq, alias, renamed, leaves }
+                Node::Join {
+                    kind,
+                    written: kind,
+                    swapped,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                    on,
+                    using,
+                    using_eq,
+                    alias,
+                    renamed,
+                    leaves,
+                }
             }
         })
     }
@@ -569,31 +604,37 @@ impl<'a> Planner<'a> {
     /// to the common type; an inner join takes a side that needs no coercion, an outer join
     /// its preserved side, a FULL JOIN `COALESCE` of both.
     fn bare(&self, n: &Node, name: &str) -> Option<Member> {
+        self.typed_bare(n, name).map(|(m, _)| m)
+    }
+
+    /// [`Self::bare`] with the column's type, a domain as itself: a merged column of a varchar and
+    /// a text column is of the type of the one written first, whichever side it is made from.
+    fn typed_bare(&self, n: &Node, name: &str) -> Option<(Member, Option<Type>)> {
         match n {
-            Node::Leaf(l) => self.leaves[*l].cols.iter().find(|c| c.0 == name).map(|c| Member::Col(*l, c.1.clone())),
+            Node::Leaf(l) => self.leaves[*l].cols.iter().find(|c| c.0 == name).map(|c| (Member::Col(*l, c.1.clone()), Some(c.2.clone()))),
             // Its columns go by other names: they are none of the tables' own here.
             Node::Join { renamed: true, .. } => None,
-            Node::Join { written, left, right, using, .. } => {
+            Node::Join { written, swapped, left, right, using, .. } => {
                 if !using.iter().any(|c| c == name) {
-                    return self.bare(left, name).or_else(|| self.bare(right, name));
+                    return self.typed_bare(left, name).or_else(|| self.typed_bare(right, name));
                 }
-                let (l, r) = (self.bare(left, name)?, self.bare(right, name)?);
-                let (lt, rt) = (self.member_type(&l), self.member_type(&r));
-                let common = lt.as_ref().zip(rt.as_ref()).and_then(|(a, b)| common_type(a, b));
+                let ((l, lt), (r, rt)) = (self.typed_bare(left, name)?, self.typed_bare(right, name)?);
+                let common = if *swapped { merged_type(rt.as_ref(), lt.as_ref()) } else { merged_type(lt.as_ref(), rt.as_ref()) };
                 let coerce = |m: Member, t: &Option<Type>| match (t, &common) {
-                    (Some(t), Some(c)) if passes_as(t, c) => m,
+                    (Some(t), Some(c)) if passes_as(&t.base(), &c.base()) => m,
                     (_, Some(c)) => Member::Cast(Box::new(m), c.clone()),
                     (_, None) => Member::Cast(Box::new(m), Type::Unknown),
                 };
                 // A side needs no coercion when it is of the common type itself: a domain over
                 // it is relabeled (no `Var`), so the other side is taken.
-                let plain = |m: &Member| common.is_some() && self.declared_type(m) == common;
-                Some(match written {
-                    Kind::Inner if plain(&l) => l,
-                    Kind::Inner if plain(&r) => r,
+                let plain = |t: &Option<Type>| common.is_some() && *t == common;
+                let m = match written {
+                    Kind::Inner if plain(&lt) => l,
+                    Kind::Inner if plain(&rt) => r,
                     Kind::Inner | Kind::Left => coerce(l, &lt),
-                    Kind::Full => Member::Coalesce(Box::new(coerce(l, &lt)), Box::new(coerce(r, &rt))),
-                })
+                    Kind::Full => coalesce(coerce(l, &lt), coerce(r, &rt), common.as_ref()),
+                };
+                Some((m, common))
             }
         }
     }
@@ -609,29 +650,27 @@ impl<'a> Planner<'a> {
     }
 
     fn resolve(&self, scope: &[&Node], path: &[String]) -> Option<Member> {
+        self.typed_resolve(scope, path).map(|(m, _)| m)
+    }
+
+    fn typed_resolve(&self, scope: &[&Node], path: &[String]) -> Option<(Member, Option<Type>)> {
         let (q, name) = match path {
-            [name] => return scope.iter().find_map(|n| self.bare(n, name)),
+            [name] => return scope.iter().find_map(|n| self.typed_bare(n, name)),
             [q, name] | [_, q, name] => (q, name),
             _ => return None,
         };
         let n = scope.iter().find_map(|n| self.named(n, q))?;
-        self.bare(n, name)
+        self.typed_bare(n, name)
     }
 
     fn expr_of(&self, m: &Member) -> Expr {
         match m {
             Member::Col(l, c) => Expr::Column(vec![self.leaves[*l].qualifier.clone(), c.clone()]),
             // A merged column is no table's own column: an opaque reference.
-            Member::Coalesce(..) | Member::Cast(..) => Expr::Column(vec![String::new(), String::new(), String::new()]),
+            Member::Coalesce(..) | Member::Relabeled(_) | Member::Cast(..) => {
+                Expr::Column(vec![String::new(), String::new(), String::new()])
+            }
             Member::Expr { expr, .. } => expr.clone(),
-        }
-    }
-
-    /// The member's type as declared: a domain is not its base type.
-    fn declared_type(&self, m: &Member) -> Option<Type> {
-        match m {
-            Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.clone()),
-            _ => self.member_type(m),
         }
     }
 
@@ -641,6 +680,7 @@ impl<'a> Planner<'a> {
             // `d.k` over int is only relabeled to compare with an int column.
             Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map(|x| x.2.base()),
             Member::Coalesce(a, b) => common_type(&self.member_type(a)?, &self.member_type(b)?),
+            Member::Relabeled(m) => self.member_type(m),
             Member::Cast(_, Type::Unknown) => None,
             Member::Cast(_, t) => Some(t.clone()),
             Member::Expr { ty, .. } => Some(ty.clone()),
@@ -652,7 +692,7 @@ impl<'a> Planner<'a> {
         match m {
             Member::Col(l, c) => self.leaves[*l].cols.iter().find(|x| x.1 == *c).map_or(0, |x| x.3),
             Member::Coalesce(a, b) => self.common_collation(a, b),
-            Member::Cast(m, _) => self.collation(m),
+            Member::Cast(m, _) | Member::Relabeled(m) => self.collation(m),
             Member::Expr { collation, .. } => *collation,
         }
     }
@@ -683,7 +723,16 @@ impl<'a> Planner<'a> {
     /// An equality's member: a column, `COALESCE` of two (a FULL JOIN USING merge), or an
     /// expression of one table's columns.
     fn member(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
-        self.own_member(scope, e).or_else(|| self.expression(scope, e))
+        self.typed_member(scope, e).map(|(m, _)| m)
+    }
+
+    /// [`Self::member`] with the type `e` has as written.
+    fn typed_member(&self, scope: &[&Node], e: &Expr) -> Option<(Member, Option<Type>)> {
+        self.own_member(scope, e).or_else(|| {
+            let m = self.expression(scope, e)?;
+            let ty = self.member_type(&m);
+            Some((m, ty))
+        })
     }
 
     /// An immutable expression whose columns are all of one table, with its type and collation.
@@ -728,22 +777,27 @@ impl<'a> Planner<'a> {
         Some(Member::Expr { leaf, expr, ty, collation })
     }
 
-    fn own_member(&self, scope: &[&Node], e: &Expr) -> Option<Member> {
+    fn own_member(&self, scope: &[&Node], e: &Expr) -> Option<(Member, Option<Type>)> {
         match e {
-            Expr::Column(path) => self.resolve(scope, path),
-            // The cast of a varchar to text does nothing (a `RelabelType`).
+            Expr::Column(path) => self.typed_resolve(scope, path),
+            // The cast of a varchar to text, or of a domain to the type it is over, does nothing
+            // (a `RelabelType`).
             Expr::Cast { expr, ty } if matches!(**expr, Expr::Column(_)) => {
-                let text = matches!(crate::bind::resolve_type_name(self.fold.catalog, ty), Ok((Type::Text, _)));
-                let m = self.own_member(scope, expr).filter(|_| text)?;
-                matches!(self.member_type(&m), Some(Type::Text | Type::Varchar)).then_some(m)
+                let (to, typmod) = crate::bind::resolve_type_name(self.fold.catalog, ty).ok()?;
+                let (m, from) = self.own_member(scope, expr)?;
+                let from = from?;
+                let text = to == Type::Text && matches!(from.base(), Type::Text | Type::Varchar);
+                let undomained = from != to && from.base() == to && typmod == -1;
+                (text || undomained).then_some((m, Some(to)))
             }
             Expr::Function(f) if f.name.base() == "coalesce" && f.args.len() == 2 => {
-                let (a, b) = (self.member(scope, &f.args[0])?, self.member(scope, &f.args[1])?);
+                let ((a, at), (b, bt)) = (self.typed_member(scope, &f.args[0])?, self.typed_member(scope, &f.args[1])?);
                 let mut leaves = BTreeSet::new();
                 a.leaves(&mut leaves);
                 b.leaves(&mut leaves);
+                let ty = merged_type(at.as_ref(), bt.as_ref());
                 // Of one table it is an expression like any other.
-                (leaves.len() > 1).then(|| Member::Coalesce(Box::new(a), Box::new(b)))
+                (leaves.len() > 1).then(|| (coalesce(a, b, ty.as_ref()), ty))
             }
             _ => None,
         }
@@ -967,7 +1021,7 @@ impl<'a> Planner<'a> {
     fn constant_domain(&self, o: &Member, outer: &BTreeSet<usize>, d: usize) -> usize {
         let own = self.member_domain(o);
         let commutes = o.strict(self.fold.catalog) && !self.under_full(o, d) && outer.iter().all(|l| self.leaves[*l].domain == own);
-        if matches!(o, Member::Coalesce(..)) || !commutes { d } else { own }
+        if matches!(o, Member::Coalesce(..) | Member::Relabeled(_)) || !commutes { d } else { own }
     }
 
     /// Whether one btree family has `=` for the types of `a` and `b`, so that neither is cast.
@@ -1069,7 +1123,7 @@ impl<'a> Planner<'a> {
     fn member_domain(&self, m: &Member) -> usize {
         match m {
             Member::Col(l, _) | Member::Expr { leaf: l, .. } => self.leaves[*l].domain,
-            Member::Coalesce(a, _) | Member::Cast(a, _) => self.member_domain(a),
+            Member::Coalesce(a, _) | Member::Cast(a, _) | Member::Relabeled(a) => self.member_domain(a),
         }
     }
 
