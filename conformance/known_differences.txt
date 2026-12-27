@@ -1,8 +1,10 @@
 # Bugs that `pgmem-conformance --generate` finds in pgmem, compared with PostgreSQL 18: the issue
 # and what differs, then regular expressions for the statement and for each server's answer
 # (`error CODE message`, `ok, N rows`, or `N rows` with the columns and rows). The first entry whose
-# patterns all match takes a difference. Lines both answers have are left out before matching. With the default seed an entry that matches nothing fails:
-# delete it with the fix. A new difference needs its own issue before it is listed.
+# patterns all match takes a difference. Rows both answers have, and columns that agree, are left
+# out before matching. With the default seed an entry that matches nothing fails: delete it with the
+# fix. A new difference needs its own issue before it is listed. Keep the patterns as narrow as the
+# bug: what an entry matches by accident is a bug nobody hears of.
 
 #439 A comparison or ANY over an array with explicit lower bounds, or of several dimensions, fails
   postgres: .
@@ -29,10 +31,10 @@
   postgres: infinity
   pgmem: 5881\d\d\d-|58776\d\d-.* BC
 #439 A server task panics on date arithmetic or a cast near the ends of the date range
-  postgres: .
+  sql: (::date|\bd)\)* [+-] \d
   pgmem: ^error \(client\) connection closed
-#439 jsonb ->> 0 of a scalar is NULL
-  sql: ->> 0\)
+#439 jsonb -> 0, -> -1 and ->> 0 of a scalar are NULL
+  sql: ->>? (0|-1)\)
   pgmem: rows
 #439 array_replace drops explicit lower bounds
   sql: array_replace.*\[0:1\]|array_replace.*arr
@@ -43,14 +45,18 @@
   postgres: \| c \| [tf] \| NULL \|
   pgmem: \| c \| [tf] \| \{\} \|
 #439 varchar or text: the result type of min, max, CASE, COALESCE, NULLIF and set operations
-  postgres: :(text|varchar)\b
-  pgmem: :(text|varchar)\b
+  postgres: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
+  pgmem: ^\d+ rows\n    \S+:(text|varchar)( \| \S+:(text|varchar))*$
 #439 sqrt of a numeric zero has another scale
   sql: sqrt
   postgres: 0\.0+
   pgmem: 0\.0+
-#465 Jsonb ordering: an empty top-level array sorts before null
-  sql: j|::jsonb
+#465 Jsonb ordering, in a sort: an empty top-level array sorts before null
+  sql: ORDER BY .*\((\w+\.j|jsonb_strip_nulls\(\w+\.j\))\)::text
+  postgres: in another order|\[\]|\bnull\b
+  pgmem: in another order|\[\]|\bnull\b
+#465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
+  sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b)| [<>]=? '(1\.50|\[\]|null)'
   postgres: rows
   pgmem: rows
 #439 ROLLUP and CUBE don't take an expression that starts with a parenthesis
@@ -122,7 +128,15 @@
   sql: ON CONFLICT
   postgres: ^error (22|54)
   pgmem: ^error 42P10
-#439 A statement checks all its rows in phases, so another row's or constraint's error comes first
-  sql: ^(INSERT|UPDATE|MERGE)
-  postgres: ^error 2
-  pgmem: ^error 2
+#439 An UPDATE or MERGE checks NOT NULL of all its rows before any unique key
+  sql: ^(UPDATE|MERGE)
+  postgres: ^error 23505 duplicate key
+  pgmem: ^error 23502 null value in column
+#439 ON CONFLICT DO UPDATE evaluates all source rows before it finds a row to update twice
+  sql: ^INSERT .* ON CONFLICT .* DO UPDATE
+  postgres: ^error 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
+  pgmem: ^error 22012 division by zero
+#439 A MERGE that breaks a foreign key by an UPDATE and a DELETE reports the DELETE's first
+  sql: ^MERGE
+  postgres: ^error 23503 update or delete on table
+  pgmem: ^error 23001 update or delete on table

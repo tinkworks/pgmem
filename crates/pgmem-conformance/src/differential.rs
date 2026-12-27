@@ -55,26 +55,37 @@ impl Answer {
     }
 }
 
-/// What the patterns of the list are matched with: each answer without the lines (columns or
-/// rows) the other has too, so that an entry can't match on something both agree on.
+/// What the patterns of the list are matched with: each answer without the columns and the rows
+/// the other has too, so that an entry can't match on something both agree on.
 fn contrast(want: &Answer, got: &Answer) -> (String, String) {
-    let (Expect::Rows { .. }, Expect::Rows { .. }) = (&want.expect, &got.expect) else {
+    let (Expect::Rows { columns: want_columns, rows: want_rows, .. }, Expect::Rows { columns: got_columns, rows: got_rows, .. }) =
+        (&want.expect, &got.expect)
+    else {
         return (want.describe(), got.describe());
     };
-    let (want, got) = (want.describe(), got.describe());
-    let only = |text: &str, other: &str| {
-        let mut others: Vec<&str> = other.lines().skip(1).collect();
-        let mut lines = text.lines();
-        let mut kept = vec![lines.next().unwrap_or("")];
-        for line in lines {
-            match others.iter().position(|o| *o == line) {
+    // Columns differ by position; another number of them differs as a whole.
+    let columns = |text: &str, other: &str| {
+        let (these, others): (Vec<&str>, Vec<&str>) = (text.split(" | ").collect(), other.split(" | ").collect());
+        let all = these.len() != others.len();
+        let kept: Vec<&str> = these.iter().zip(&others).filter(|(a, b)| all || a != b).map(|(a, _)| *a).collect();
+        if all { text.to_owned() } else { kept.join(" | ") }
+    };
+    let only = |answer: &Answer, columns: String, rows: &[String], other: &[String]| {
+        let mut others: Vec<&String> = other.iter().collect();
+        let mut kept = vec![format!("{} rows", answer.count.unwrap_or(0))];
+        kept.extend(Some(columns).filter(|c| !c.is_empty()));
+        for row in rows {
+            match others.iter().position(|o| *o == row) {
                 Some(i) => _ = others.swap_remove(i),
-                None => kept.push(line),
+                None => kept.push(row.clone()),
             }
         }
-        if kept.len() == 1 { format!("{}, in another order", kept[0]) } else { kept.join("\n") }
+        if kept.len() == 1 { format!("{}, in another order", kept[0]) } else { kept.join("\n    ") }
     };
-    (only(&want, &got), only(&got, &want))
+    (
+        only(want, columns(want_columns, got_columns), want_rows, got_rows),
+        only(got, columns(got_columns, want_columns), got_rows, want_rows),
+    )
 }
 
 fn ask(client: &mut Client, statement: &Statement) -> Answer {
@@ -500,6 +511,11 @@ mod tests {
         assert_eq!(got, "3 rows\n    y\n    z");
         let (want, _) = contrast(&rows("a:text", &["x", "y"]), &rows("a:text", &["y", "x"]));
         assert_eq!(want, "2 rows, in another order");
+        // Of the columns only those that differ, by position.
+        let (want, got) = contrast(&rows("s:text | n:int4 | b:bool", &["x"]), &rows("s:text | n:int8 | b:bool", &["x"]));
+        assert_eq!((want.as_str(), got.as_str()), ("1 rows\n    n:int4", "1 rows\n    n:int8"));
+        let (want, got) = contrast(&rows("a:text | b:text", &[]), &rows("a:text", &[]));
+        assert_eq!((want.as_str(), got.as_str()), ("0 rows\n    a:text | b:text", "0 rows\n    a:text"));
     }
 
     #[test]
@@ -527,6 +543,38 @@ mod tests {
     fn the_committed_list_parses() {
         let text = include_str!("../../../conformance/known_differences.txt");
         assert!(!parse_known(text).expect("parse").is_empty());
+    }
+
+    /// Differences that resemble a listed bug but are others: no entry may take them.
+    #[test]
+    fn the_committed_list_does_not_take_other_bugs() {
+        let known = parse_known(include_str!("../../../conformance/known_differences.txt")).expect("parse");
+        let entry = |sql: &str, want: &Answer, got: &Answer| {
+            let (postgres, pgmem) = contrast(want, got);
+            known.iter().find(|k| k.covers(sql, &postgres, &pgmem)).map(|k| k.title.as_str())
+        };
+        let panicked = error("(client)", "connection closed");
+        let one = rows("a:int4", &["1"]);
+        assert!(entry("SELECT ('-infinity'::date - 331) FROM t x", &one, &panicked).is_some_and(|t| t.contains("panics")));
+        assert_eq!(entry("SELECT initcap(x.s) FROM t x", &one, &panicked), None);
+
+        let (yes, no) = (rows("j:jsonb", &["1"]), rows("j:jsonb", &[]));
+        assert!(entry("SELECT x.j FROM t x WHERE (x.j < '[]'::jsonb)", &yes, &no).is_some_and(|t| t.starts_with("#465")));
+        assert_eq!(entry("SELECT x.j FROM t x WHERE (x.j @> '[]'::jsonb)", &yes, &no), None);
+        assert_eq!(entry("SELECT jsonb_strip_nulls(x.j) FROM t x", &yes, &no), None);
+
+        let typed = |columns: &str| rows(columns, &["x | 1"]);
+        let sql = "SELECT max(x.note), x.id FROM c x";
+        assert!(entry(sql, &typed("max:text | id:int4"), &typed("max:varchar | id:int4")).is_some());
+        assert_eq!(entry(sql, &typed("max:text | id:int4"), &typed("max:text | id:int8")), None);
+        assert_eq!(entry(sql, &typed("max:text | id:int4"), &typed("max:varchar | id:int8")), None);
+        assert_eq!(entry(sql, &typed("max:text | id:int4"), &rows("max:varchar | id:int4", &["y | 1"])), None);
+
+        let (unique, null) = (error("23505", "duplicate key value"), error("23502", "null value in column \"id\""));
+        assert!(entry("UPDATE u SET id = a", &unique, &null).is_some());
+        assert_eq!(entry("UPDATE u SET id = a", &null, &unique), None);
+        assert_eq!(entry("UPDATE u SET id = a", &unique, &error("22012", "division by zero")), None);
+        assert_eq!(entry("INSERT INTO u VALUES (1)", &null, &error("23502", "null value in column \"a\"")), None);
     }
 
     /// pgmem against itself: a difference is a statement without one right answer, or a run
