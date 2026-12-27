@@ -1903,6 +1903,22 @@ impl Txn {
         scan_with(&self.db.current(), &self.changes, table)
     }
 
+    /// The rows DDL checks against a new constraint, index or partition bound: the newest committed ones
+    /// at every isolation level, as in PostgreSQL, since the snapshot of a stricter level may lack rows
+    /// that would break it. The caller's relation lock keeps writers out until this transaction ends.
+    /// Rows laid out by a definition this transaction's catalog does not have are left to its COMMIT,
+    /// which fails with `40001`; until then it gets those of its snapshot.
+    pub fn scan_to_check(&self, table: Oid) -> Vec<(RowId, Row)> {
+        if self.isolation == Isolation::ReadCommitted {
+            return self.scan(table);
+        }
+        let cur = self.db.current();
+        if cur.catalog.row_layout_changed(&self.base.catalog, table) {
+            return self.scan(table);
+        }
+        scan_with(&cur, self.read_changes(), table)
+    }
+
     /// [`Txn::scan_current`], keeping the rows whose columns `cols` hold `key`.
     pub fn lookup_current(&self, def: &TableDef, cols: &[usize], key: &[Value]) -> Vec<(RowId, Row)> {
         lookup_with(&self.db.current(), &self.changes, def, cols, key)

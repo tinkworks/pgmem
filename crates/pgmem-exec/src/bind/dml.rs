@@ -477,7 +477,7 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &rctx)?;
-                    for (fe, name, ty) in super::expr::expand_fields(e, &t)? {
+                    for (fe, name, ty) in super::expr::expand_fields(self, e, &t)? {
                         exprs.push(fe);
                         cols.push(OutCol::new(name, ty));
                     }

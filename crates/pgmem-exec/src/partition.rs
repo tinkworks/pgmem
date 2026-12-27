@@ -716,19 +716,18 @@ pub(crate) fn scan(txn: &Txn, table: pgmem_catalog::Oid) -> Option<Vec<(pgmem_ca
 // ---------------------------------------------------------------------------------------------
 // DDL
 
-/// Rows of a (possibly partitioned) table, in its own layout.
+/// The rows of a (possibly partitioned) table a new partition bound is checked against, in its own layout.
 fn table_rows(txn: &Txn, table: &TableDef) -> Vec<Row> {
-    match scan(txn, table.oid) {
-        Some(rows) => rows.into_iter().map(|(_, _, r)| r).collect(),
-        None => txn
-            .scan(table.oid)
-            .into_iter()
-            .map(|(_, mut r)| {
-                crate::dml::pad(&mut r, table);
-                r
-            })
-            .collect(),
+    let catalog = txn.catalog();
+    if !catalog.is_partitioned(table.oid) {
+        return crate::ddl::rows_to_check(txn, table).into_iter().map(|(_, r)| r).collect();
     }
+    let mut out = Vec::new();
+    for leaf in catalog.partition_leaves(table.oid) {
+        txn.note_read(leaf.oid);
+        out.extend(crate::ddl::rows_to_check(txn, &leaf).iter().map(|(_, r)| remap(r, &leaf, table)));
+    }
+    out
 }
 
 /// A new non-default partition may not take rows the default partition holds.

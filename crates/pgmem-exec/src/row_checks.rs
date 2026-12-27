@@ -4,7 +4,7 @@
 //! several constraints, the one reported does not depend on the order the actions were written in.
 
 use crate::bind::{self, Binder, Ctx, Level};
-use crate::ddl::{fk_orphan, padded_rows, validate_unique};
+use crate::ddl::{fk_orphan, rows_to_check, validate_unique};
 use crate::eval::{EvalCtx, StatementState, eval};
 use crate::session::SessionEnv;
 use pgmem_catalog::{ConstraintKind, Oid, TableDef};
@@ -103,7 +103,7 @@ impl RowChecks {
         for t in &self.0 {
             let Some(def) = txn.catalog().table_by_oid(t.table) else { continue };
             for con in t.foreign_keys.iter().filter_map(|n| def.constraints.iter().find(|c| c.name == *n)) {
-                if let Some((_, violation)) = fk_orphan(txn, def, con)? {
+                if let Some((_, violation)) = fk_orphan(txn, def, con, true)? {
                     return Err(violation);
                 }
             }
@@ -120,7 +120,7 @@ impl TableChecks {
             let exclude = def.constraints.iter().any(|c| c.name == name && matches!(c.kind, ConstraintKind::Exclude { .. }));
             if exclude {
                 let rules = Binder::new(txn.catalog(), &[]).bind_row_rules(def)?;
-                crate::dml::validate_exclusion(&rules, &name, &padded_rows(txn, def), &EvalCtx::new(txn, &[], env, state))?;
+                crate::dml::validate_exclusion(&rules, &name, &rows_to_check(txn, def), &EvalCtx::new(txn, &[], env, state))?;
             } else {
                 validate_unique(txn, def, &name, env, state)?;
             }
@@ -152,7 +152,7 @@ impl TableChecks {
             SqlError::new(code::NOT_NULL_VIOLATION, message)
         };
         let ctx = EvalCtx::new(txn, &[], env, state);
-        for (_, row) in padded_rows(txn, def) {
+        for (_, row) in rows_to_check(txn, def) {
             if let Some(slot) = stored.iter().find(|slot| row[**slot].is_null()) {
                 return Err(has_nulls(*slot));
             }

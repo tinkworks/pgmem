@@ -920,11 +920,6 @@ fn serial_outcomes_of_snapshots(a: usize) {
 fn serial_outcomes_at(level: &str, a: usize) {
     let a_sql = STATEMENTS[a];
     for b_sql in STATEMENTS {
-        // A gap of its own, whatever the catalogs do: at the stricter levels a new constraint is checked
-        // against the rows of the snapshot, PostgreSQL's against the newest ones (23514).
-        if level != "READ COMMITTED" && (a_sql, b_sql) == ("INSERT INTO t1 VALUES (-1)", "ALTER TABLE t1 ADD CHECK (i > 0)") {
-            continue;
-        }
         let (stmt, commit, _db, mut c) = race_at(level, SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
         let got = state(&mut c);
         if stmt.is_err() || commit.is_err() {
@@ -1455,6 +1450,14 @@ fn uses_a_changed_type_breaks_are_refused() {
         (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
         (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a"),
         (SWAP, "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END"),
+        // Also when the name comes from `(x).*`.
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)"),
+        (SWAP, "CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s"),
+        (SWAP, "CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)"),
+        (
+            "ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int",
+            "CREATE FUNCTION n(c o2) RETURNS int LANGUAGE sql RETURN (SELECT s.p FROM (SELECT (c).*) s)",
+        ),
         ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)"),
         ("ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int", "CREATE TABLE n (x comp CHECK ((x).b = 1))"),
         ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", "CREATE TABLE n (r t CHECK ((r).i = 1))"),
@@ -1879,6 +1882,112 @@ fn a_row_whose_column_got_longer_since_the_snapshot_is_updated() {
         assert_eq!(got, if kept { Ok(()) } else { Err("40001".to_owned()) }, "{alter}");
         let row = if kept { "i = 1 AND c = 'x'" } else { "i = 10 AND c = 'a'" };
         holds(&mut a, &format!("SELECT (count(*) = 1 AND bool_and({row}))::int FROM t"));
+    }
+}
+
+const CHECKED: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (1, 1); CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2); \
+    CREATE TABLE c (p int); INSERT INTO c VALUES (1); CREATE DOMAIN dom AS int; CREATE DOMAIN dom2 AS dom; CREATE TABLE d (x dom2); \
+    CREATE TYPE comp AS (a int, b int); CREATE TABLE e (x comp); \
+    CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE ptd PARTITION OF pt DEFAULT; CREATE TABLE att (k int); \
+    CREATE TABLE pp (k int) PARTITION BY RANGE (k); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10)";
+
+/// How `b_sql` ends in B's transaction at `level`, whose snapshot is older than the commit of `a_sql`. A
+/// commits before B's statement, or while that waits for it (`waits`).
+fn after_snapshot(level: &str, a_sql: &str, b_sql: &'static str, waits: bool) -> (Result<(), String>, TestDb, Client) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(CHECKED).expect("setup");
+    b.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+    a.batch_execute(&format!("BEGIN; {a_sql}")).expect("A");
+    if !waits {
+        a.batch_execute("COMMIT").expect("A commits");
+    }
+    let w = spawn(b, b_sql);
+    if waits {
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "{level}, B `{b_sql}` did not wait for A `{a_sql}`");
+        a.batch_execute("COMMIT").expect("A commits");
+    }
+    let stmt = w.outcome().map(|_| ());
+    let mut b = w.join();
+    let end = b.batch_execute(if stmt.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    (stmt.and(end.map_err(|e| crate::support::sqlstate(&e))), db, a)
+}
+
+/// A new constraint, index or partition bound is checked against the newest rows, also in a transaction
+/// whose snapshot does not have them.
+#[test]
+fn ddl_of_an_older_snapshot_checks_the_newest_rows() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        for (a, b, code) in [
+            ("INSERT INTO t VALUES (-1, 2)", "ALTER TABLE t ADD CHECK (i > 0)", "23514"),
+            ("UPDATE t SET i = -1", "ALTER TABLE t ADD CHECK (i > 0)", "23514"),
+            ("INSERT INTO t VALUES (NULL, 2)", "ALTER TABLE t ALTER i SET NOT NULL", "23502"),
+            ("INSERT INTO t VALUES (1, 2)", "CREATE UNIQUE INDEX ix ON t (i)", "23505"),
+            ("INSERT INTO t VALUES (-1, 2)", "CREATE UNIQUE INDEX ix ON t (abs(i))", "23505"),
+            ("INSERT INTO t VALUES (0, 2)", "CREATE INDEX ix ON t ((1 / i))", "22012"),
+            ("INSERT INTO t VALUES (1, 2)", "ALTER TABLE t ADD UNIQUE (i)", "23505"),
+            ("INSERT INTO t VALUES (NULL, 2)", "ALTER TABLE t ADD PRIMARY KEY (i)", "23502"),
+            ("INSERT INTO t VALUES (1, 2)", "ALTER TABLE t ADD EXCLUDE USING btree (i WITH =)", "23P01"),
+            ("INSERT INTO c VALUES (3)", "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "23503"),
+            ("DELETE FROM p WHERE id = 1", "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "23503"),
+            ("INSERT INTO d VALUES (-1)", "ALTER DOMAIN dom ADD CHECK (value > 0)", "23514"),
+            ("INSERT INTO d VALUES (NULL)", "ALTER DOMAIN dom SET NOT NULL", "23502"),
+            ("INSERT INTO att VALUES (50)", "ALTER TABLE pt ATTACH PARTITION att FOR VALUES FROM (0) TO (10)", "23514"),
+            ("INSERT INTO pt VALUES (5)", "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)", "23514"),
+            ("INSERT INTO pp VALUES (5)", "ALTER TABLE pt ATTACH PARTITION pp FOR VALUES FROM (0) TO (3)", "23514"),
+        ] {
+            for waits in [false, true] {
+                let (got, _db, _c) = after_snapshot(level, a, b, waits);
+                assert_eq!(got, Err(code.to_owned()), "{level}, waits: {waits}, A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
+/// Nor do rows that are gone by then stand in the way.
+#[test]
+fn ddl_of_an_older_snapshot_ignores_rows_that_are_gone() {
+    for (a, b, check) in [
+        ("DELETE FROM t", "ALTER TABLE t ADD CHECK (i > 1)", "SELECT (count(*) = 0)::int FROM t"),
+        ("UPDATE t SET i = 2", "ALTER TABLE t ADD CHECK (i > 1)", "SELECT (min(i) = 2)::int FROM t"),
+        ("DELETE FROM c", "DELETE FROM p; ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "SELECT (count(*) = 0)::int FROM p"),
+        // B's own rows count, next to those of A.
+        (
+            "INSERT INTO t VALUES (2, 2)",
+            "INSERT INTO t VALUES (3, 3); CREATE UNIQUE INDEX ix ON t (i)",
+            "SELECT (count(*) = 3)::int FROM t",
+        ),
+    ] {
+        let (got, _db, mut c) = after_snapshot("REPEATABLE READ", a, b, false);
+        assert_eq!(got, Ok(()), "A `{a}`, B `{b}`");
+        holds(&mut c, check);
+    }
+}
+
+/// pgmem only (PostgreSQL's DDL reads the newest catalog): when A also changed the table, B's catalog does
+/// not describe the newest rows, and B is refused.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_another_layout() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let on_t = ["ALTER TABLE t ADD CHECK (i > 0)", "CREATE UNIQUE INDEX ix ON t (i)"];
+    let on_d = ["ALTER TABLE d ADD CHECK (x > 0)", "CREATE UNIQUE INDEX ix ON d (x)"];
+    let on_e = ["ALTER TABLE e ADD CHECK ((x).b > 0)", "CREATE UNIQUE INDEX ix ON e (((x).b))"];
+    for (a, on) in [
+        ("ALTER TABLE t ADD COLUMN k int; INSERT INTO t VALUES (2, 2, 2)", on_t),
+        ("ALTER TABLE t DROP COLUMN i; INSERT INTO t VALUES (2)", on_t),
+        ("ALTER TABLE t ALTER i TYPE text USING 'abc'", on_t),
+        ("DROP TABLE t", on_t),
+        // The columns are the same, their type is not.
+        ("ALTER DOMAIN dom ADD CHECK (value < 9); INSERT INTO d VALUES (-1), (-1)", on_d),
+        ("ALTER TYPE comp DROP ATTRIBUTE a; INSERT INTO e VALUES (ROW(-1)), (ROW(-1))", on_e),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int; INSERT INTO e VALUES ((1, -1, 1)), ((1, -1, 1))", on_e),
+    ] {
+        for b in on {
+            let (got, _db, _c) = after_snapshot("REPEATABLE READ", a, b, false);
+            assert_eq!(got, Err("40001".to_owned()), "A `{a}`, B `{b}`");
+        }
     }
 }
 

@@ -239,7 +239,7 @@ fn bind_level(b: &Binder, view: &ViewDef, input: impl Fn(&str) -> Scope) -> SqlR
             ir::SelectItem::QualifiedWildcard(q) => scope.qualified_star(q.base()),
             ir::SelectItem::FieldStar(expr) => {
                 let (e, t) = b.bind_expr(expr, &list)?;
-                for (field, _, _) in super::expr::expand_fields(e, &t)? {
+                for (field, _, _) in super::expr::expand_fields(b, e, &t)? {
                     exprs.push(field);
                     sources.push(Err(COMPUTED));
                 }

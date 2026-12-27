@@ -1680,6 +1680,15 @@ impl Catalog {
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
+    /// Whether rows of the table `oid` are laid out in another way than `base` says: it is gone, or its
+    /// columns or the values of their types are others.
+    pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
+        let Some(before) = base.table_by_oid(oid) else { return false };
+        let Some(now) = self.table_by_oid(oid) else { return true };
+        let columns = |t: &TableDef| t.columns.iter().map(|c| (c.ty.clone(), c.typmod, c.dropped)).collect::<Vec<_>>();
+        (!Arc::ptr_eq(before, now) && columns(before) != columns(now)) || self.types_changed(base, now, stored_values_break)
+    }
+
     /// Whether every name is still unique in its namespace: relations (with indexes), types
     /// (with row and array types), functions by signature, statistics, casts, collations,
     /// (event) triggers and policies.

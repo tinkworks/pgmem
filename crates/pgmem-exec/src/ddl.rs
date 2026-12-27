@@ -649,16 +649,19 @@ fn display(v: &Value) -> String {
     if v.is_null() { "null".into() } else { text::encode(v, &v.natural_type()).unwrap_or_default() }
 }
 
-pub(crate) fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
-    txn.scan(def.oid)
-        .into_iter()
-        .map(|(id, mut r)| {
-            while r.len() < def.columns.len() {
-                r.push(def.columns[r.len()].missing.clone());
-            }
-            (id, r)
-        })
-        .collect()
+/// The rows of `def` this transaction sees, for converting them.
+fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    padded(txn.scan(def.oid), def)
+}
+
+/// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
+pub(crate) fn rows_to_check(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    padded(txn.scan_to_check(def.oid), def)
+}
+
+fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, def));
+    rows
 }
 
 /// `CREATE UNIQUE INDEX` / `ADD PRIMARY KEY` over existing rows.
@@ -698,7 +701,7 @@ fn scan_index_keys(
     let Some(u) = rules.uniques.iter().find(|u| u.name == index) else { return Ok(()) };
     let ctx = EvalCtx::new(txn, &[], env, state);
     let mut seen = std::collections::HashSet::new();
-    for (_, row) in padded_rows(txn, def) {
+    for (_, row) in rows_to_check(txn, def) {
         if let Some(p) = &u.predicate
             && !eval_pred(p, &row, &ctx)?
         {
@@ -1831,12 +1834,13 @@ fn unused(_: Scope) {}
 
 /// The first row of `def` that references no parent row by foreign key `con`, with its error.
 /// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited
-/// for another transaction), the stricter levels their snapshot.
-pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<(u64, SqlError)>> {
+/// for another transaction), the stricter levels their snapshot, unless the foreign key is `new`:
+/// PostgreSQL checks the newest rows then.
+pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint, new: bool) -> SqlResult<Option<(u64, SqlError)>> {
     let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
     let rows = |t: &TableDef| {
         if txn.isolation() != pgmem_storage::Isolation::ReadCommitted {
-            return padded_rows(txn, t);
+            return if new { rows_to_check(txn, t) } else { padded_rows(txn, t) };
         }
         let mut rows = txn.scan_current(t.oid);
         rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, t));
