@@ -269,3 +269,21 @@ SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = u.k, p u) FROM gv L
 SELECT gv.g, (SELECT count(*) FROM mix x JOIN mix y ON y.a = k JOIN p z ON z.k = x.a) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
 SELECT gv.g, (SELECT count(*) FROM p z, mix x JOIN mix y ON y.a = k) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2,u1,ud
 SELECT gv.g, (SELECT count(*) FROM p x JOIN mix y ON y.a = k, mix z) FROM gv LEFT JOIN u ON u.k = gv.g	rows 2	i1,id,mx1,mx2
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v = ANY (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v < ANY (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND (u.k, u.v) IN (SELECT k, v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v + 1 IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN uv ON uv.k = p.k AND uv.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN gv ON gv.g = p.k AND gv.n IN (SELECT v FROM p)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN (SELECT k + 0 AS z, k FROM u) s ON s.k = p.k AND s.z IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN (u LEFT JOIN i ON i.k = u.k) ON u.k = p.k AND u.v IN (SELECT v FROM p)	rows 2	i1,id,u1,ud
+SELECT p.v FROM u RIGHT JOIN p ON u.k = p.k AND u.v IN (SELECT v FROM i)	rows 2	i1,id,u1,ud
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v NOT IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND NOT u.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v = ALL (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND (u.v IN (SELECT v FROM i) OR p.v = 1)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND p.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND u.v + p.v IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND 1 IN (SELECT v FROM i)	rows 2	i1,id
+SELECT p.v FROM p LEFT JOIN u ON u.k = p.k AND EXISTS (SELECT 1 FROM i)	rows 2	i1,id

@@ -10,7 +10,7 @@
 use super::super::steps::Operand;
 use super::{Kind, Member, Node, Planner, Uses};
 use pgmem_catalog::{ColumnDef, Relation, TableDef};
-use pgmem_ir::{self as ir, Expr};
+use pgmem_ir::{self as ir, AnyAllRight, Expr};
 use pgmem_types::Type;
 use std::collections::BTreeSet;
 
@@ -89,6 +89,10 @@ impl Planner<'_> {
         if of.unique.is_empty() || !alone || used.contains(leaf) {
             return None;
         }
+        // PostgreSQL makes such a condition a join of the nullable side, which then is no single table.
+        if on.iter().any(|c| self.semi_join(&[&**left, &**right], right, c)) {
+            return None;
+        }
         // The conditions of the other joins.
         let mut elsewhere = BTreeSet::new();
         for (_, n) in all.iter().enumerate().filter(|(j, _)| *j != i) {
@@ -124,6 +128,28 @@ impl Planner<'_> {
         }
         fixed.retain(|c| !of.constant.contains(c));
         self.unique_by(*leaf, &fixed).then_some(*leaf)
+    }
+
+    /// Whether `c`, of the ON condition of an outer join with the nullable side `right`, becomes a
+    /// semi-join of that side (`convert_ANY_sublink_to_join`, subselect.c): `x IN (SELECT ...)`, or
+    /// `ANY` with any operator, where `x` names tables of that side only. A name that is not resolved
+    /// does not rule it out.
+    fn semi_join(&self, scope: &[&Node], right: &Node, c: &Expr) -> bool {
+        let x = match c {
+            Expr::InSubquery { expr, negated: false, .. } => expr,
+            Expr::AnyAll { left, right: AnyAllRight::Subquery(_), all: false, .. } => left,
+            _ => return false,
+        };
+        let side = super::node_leaves(right);
+        let (mut inside, mut outside) = (false, false);
+        x.walk(&mut |x| {
+            let Expr::Column(path) = x else { return };
+            let mut named = BTreeSet::new();
+            self.uses(scope, path, &mut named);
+            inside |= !named.is_disjoint(&side);
+            outside |= self.resolve(scope, path).is_some() && !named.is_subset(&side);
+        });
+        inside && !outside
     }
 
     /// The column of `leaf` that `a = b` compares, as it is, with a value of the other tables.

@@ -314,6 +314,9 @@ where Postgres commits both.
   Postgres removes a useless outer join before it expands partitions: its nullable side is one table
   with a unique index on columns the ON condition fixes, or a subquery or view that is simple over such
   a table or groups by those columns, and nothing else names it.
+  A condition `x IN (SELECT ...)` or `x op ANY (SELECT ...)` in that ON, where `x` names only the nullable
+  side, makes that side a join, which stays. pgmem also keeps it for a `VALUES` list, a subquery without
+  FROM and one that names the outer side, where Postgres removes it (an extra wait).
   `partition_prune/joins/removal.rs` finds these and locks no partition of the table, or of any table in
   the subquery; the join still runs, so an error in it is still raised. What the query names is
   collected through its subqueries and LATERAL items (`joins/refs.rs`), and a subquery's columns are
