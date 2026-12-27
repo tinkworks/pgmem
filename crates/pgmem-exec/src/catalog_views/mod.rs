@@ -33,7 +33,8 @@ pub(crate) use depend::{
 };
 pub use depend::{PLPGSQL_EXTENSION_OID, describe_object_fn, identify_object_as_address_fn, identify_object_fn, rule_oid, ruledef};
 pub(crate) use depend::{
-    columns_seen, matview_reads_column, policy_reads_column, rule_reads_column, rule_types, type_name_text, view_reads_column,
+    columns_seen, matview_reads_column, policy_reads_column, rule_reads_column, rule_types, trigger_when_users, type_name_text,
+    view_reads_column,
 };
 pub(crate) use model::attrdef_oid;
 pub use model::rowtype_oid as rowtype_oid_of;

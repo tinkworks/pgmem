@@ -920,11 +920,6 @@ fn serial_outcomes_of_snapshots(a: usize) {
 fn serial_outcomes_at(level: &str, a: usize) {
     let a_sql = STATEMENTS[a];
     for b_sql in STATEMENTS {
-        // A gap of its own, whatever the catalogs do: at the stricter levels a new constraint is checked
-        // against the rows of the snapshot, PostgreSQL's against the newest ones (23514).
-        if level != "READ COMMITTED" && (a_sql, b_sql) == ("INSERT INTO t1 VALUES (-1)", "ALTER TABLE t1 ADD CHECK (i > 0)") {
-            continue;
-        }
         let (stmt, commit, _db, mut c) = race_at(level, SETUP, a_sql, b_sql, "CREATE TABLE zz_b (i int)");
         let got = state(&mut c);
         if stmt.is_err() || commit.is_err() {
@@ -1484,6 +1479,14 @@ fn uses_a_changed_type_breaks_are_refused() {
         (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (c).a"),
         (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN c.a"),
         (SWAP, "CREATE FUNCTION n() RETURNS void BEGIN ATOMIC UPDATE tc SET x.a = 1; END"),
+        // Also when the name comes from `(x).*`.
+        (SWAP, "CREATE FUNCTION n(c comp) RETURNS int LANGUAGE sql RETURN (SELECT s.a FROM (SELECT (c).*) s)"),
+        (SWAP, "CREATE VIEW n AS SELECT s.a AS y FROM (SELECT (x).* FROM tc) s"),
+        (SWAP, "CREATE POLICY n ON tc USING ((SELECT s.a FROM (SELECT (x).*) s) = 1)"),
+        (
+            "ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int",
+            "CREATE FUNCTION n(c o2) RETURNS int LANGUAGE sql RETURN (SELECT s.p FROM (SELECT (c).*) s)",
+        ),
         ("ALTER TYPE o2 DROP ATTRIBUTE p; ALTER TYPE o2 ADD ATTRIBUTE p int", "CREATE DOMAIN n AS o2 CHECK ((value).p = 1)"),
         ("ALTER TYPE comp DROP ATTRIBUTE b; ALTER TYPE comp ADD ATTRIBUTE b int", "CREATE TABLE n (x comp CHECK ((x).b = 1))"),
         ("ALTER TABLE t RENAME i TO z; ALTER TABLE t ADD COLUMN i int", "CREATE TABLE n (r t CHECK ((r).i = 1))"),
@@ -1908,6 +1911,340 @@ fn a_row_whose_column_got_longer_since_the_snapshot_is_updated() {
         assert_eq!(got, if kept { Ok(()) } else { Err("40001".to_owned()) }, "{alter}");
         let row = if kept { "i = 1 AND c = 'x'" } else { "i = 10 AND c = 'a'" };
         holds(&mut a, &format!("SELECT (count(*) = 1 AND bool_and({row}))::int FROM t"));
+    }
+}
+
+const CHECKED: &str = "CREATE TABLE t (i int, j int); INSERT INTO t VALUES (1, 1); CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (2); \
+    CREATE TABLE c (p int); INSERT INTO c VALUES (1); CREATE DOMAIN dom AS int; CREATE DOMAIN dom2 AS dom; CREATE TABLE d (x dom2); \
+    CREATE TYPE comp AS (a int, b int); CREATE TABLE e (x comp); \
+    CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE pt_rest PARTITION OF pt DEFAULT; CREATE TABLE att (k int); \
+    CREATE TABLE pp (k int) PARTITION BY RANGE (k); CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10); \
+    CREATE TYPE mood AS ENUM ('a', 'b', 'c'); CREATE DOMAIN dmood AS mood; CREATE TABLE m (x mood); CREATE TABLE md (x dmood[]); \
+    CREATE TABLE q (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+    INSERT INTO q VALUES (1); CREATE TABLE cq (p int); INSERT INTO cq VALUES (1)";
+
+/// How `b_sql` ends in B's transaction at `level`, whose snapshot is older than the commit of `a_sql`. A
+/// commits before B's statement, or while that waits for it (`waits`).
+fn after_snapshot(level: &str, a_sql: &str, b_sql: &'static str, waits: bool) -> (Result<(), String>, TestDb, Client) {
+    let (db, mut a) = setup();
+    let mut b = db.connect();
+    a.batch_execute(CHECKED).expect("setup");
+    b.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+    a.batch_execute(&format!("BEGIN; {a_sql}")).expect("A");
+    if !waits {
+        a.batch_execute("COMMIT").expect("A commits");
+    }
+    let w = spawn(b, b_sql);
+    if waits {
+        assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "{level}, B `{b_sql}` did not wait for A `{a_sql}`");
+        a.batch_execute("COMMIT").expect("A commits");
+    }
+    let stmt = w.outcome().map(|_| ());
+    let mut b = w.join();
+    let end = b.batch_execute(if stmt.is_ok() { "COMMIT" } else { "ROLLBACK" });
+    (stmt.and(end.map_err(|e| crate::support::sqlstate(&e))), db, a)
+}
+
+/// A new constraint, index or partition bound is checked against the newest rows, also in a transaction
+/// whose snapshot does not have them.
+#[test]
+fn ddl_of_an_older_snapshot_checks_the_newest_rows() {
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        for (a, b, code) in [
+            ("INSERT INTO t VALUES (-1, 2)", "ALTER TABLE t ADD CHECK (i > 0)", "23514"),
+            ("UPDATE t SET i = -1", "ALTER TABLE t ADD CHECK (i > 0)", "23514"),
+            ("INSERT INTO t VALUES (NULL, 2)", "ALTER TABLE t ALTER i SET NOT NULL", "23502"),
+            ("INSERT INTO t VALUES (1, 2)", "CREATE UNIQUE INDEX ix ON t (i)", "23505"),
+            ("INSERT INTO t VALUES (-1, 2)", "CREATE UNIQUE INDEX ix ON t (abs(i))", "23505"),
+            ("INSERT INTO t VALUES (0, 2)", "CREATE INDEX ix ON t ((1 / i))", "22012"),
+            ("INSERT INTO t VALUES (1, 2)", "ALTER TABLE t ADD UNIQUE (i)", "23505"),
+            ("INSERT INTO t VALUES (NULL, 2)", "ALTER TABLE t ADD PRIMARY KEY (i)", "23502"),
+            ("INSERT INTO t VALUES (1, 2)", "ALTER TABLE t ADD EXCLUDE USING btree (i WITH =)", "23P01"),
+            ("INSERT INTO c VALUES (3)", "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "23503"),
+            ("DELETE FROM p WHERE id = 1", "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "23503"),
+            ("INSERT INTO d VALUES (-1)", "ALTER DOMAIN dom ADD CHECK (value > 0)", "23514"),
+            ("INSERT INTO d VALUES (NULL)", "ALTER DOMAIN dom SET NOT NULL", "23502"),
+            ("INSERT INTO att VALUES (50)", "ALTER TABLE pt ATTACH PARTITION att FOR VALUES FROM (0) TO (10)", "23514"),
+            ("INSERT INTO pt VALUES (5)", "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)", "23514"),
+            ("INSERT INTO pp VALUES (5)", "ALTER TABLE pt ATTACH PARTITION pp FOR VALUES FROM (0) TO (3)", "23514"),
+        ] {
+            for waits in [false, true] {
+                let (got, _db, _c) = after_snapshot(level, a, b, waits);
+                assert_eq!(got, Err(code.to_owned()), "{level}, waits: {waits}, A `{a}`, B `{b}`");
+            }
+        }
+    }
+}
+
+/// Nor do rows that are gone by then stand in the way.
+#[test]
+fn ddl_of_an_older_snapshot_ignores_rows_that_are_gone() {
+    for (a, b, check) in [
+        ("DELETE FROM t", "ALTER TABLE t ADD CHECK (i > 1)", "SELECT (count(*) = 0)::int FROM t"),
+        ("UPDATE t SET i = 2", "ALTER TABLE t ADD CHECK (i > 1)", "SELECT (min(i) = 2)::int FROM t"),
+        ("DELETE FROM c", "DELETE FROM p; ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)", "SELECT (count(*) = 0)::int FROM p"),
+        // B's own rows count, next to those of A.
+        (
+            "INSERT INTO t VALUES (2, 2)",
+            "INSERT INTO t VALUES (3, 3); CREATE UNIQUE INDEX ix ON t (i)",
+            "SELECT (count(*) = 3)::int FROM t",
+        ),
+    ] {
+        let (got, _db, mut c) = after_snapshot("REPEATABLE READ", a, b, false);
+        assert_eq!(got, Ok(()), "A `{a}`, B `{b}`");
+        holds(&mut c, check);
+    }
+}
+
+/// pgmem only (PostgreSQL's DDL reads the newest catalog): when A also changed the table, B's catalog does
+/// not describe the newest rows, and B is refused.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_another_layout() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let on_t = ["ALTER TABLE t ADD CHECK (i > 0)", "CREATE UNIQUE INDEX ix ON t (i)"];
+    let on_d = ["ALTER TABLE d ADD CHECK (x > 0)", "CREATE UNIQUE INDEX ix ON d (x)"];
+    let on_e = ["ALTER TABLE e ADD CHECK ((x).b > 0)", "CREATE UNIQUE INDEX ix ON e (((x).b))"];
+    for (a, on) in [
+        ("ALTER TABLE t ADD COLUMN k int; INSERT INTO t VALUES (2, 2, 2)", on_t),
+        ("ALTER TABLE t DROP COLUMN i; INSERT INTO t VALUES (2)", on_t),
+        ("ALTER TABLE t ALTER i TYPE text USING 'abc'", on_t),
+        ("DROP TABLE t", on_t),
+        // The columns are the same, their type is not.
+        ("ALTER DOMAIN dom ADD CHECK (value < 9); INSERT INTO d VALUES (-1), (-1)", on_d),
+        ("ALTER TYPE comp DROP ATTRIBUTE a; INSERT INTO e VALUES (ROW(-1)), (ROW(-1))", on_e),
+        ("ALTER TYPE comp ADD ATTRIBUTE c int; INSERT INTO e VALUES ((1, -1, 1)), ((1, -1, 1))", on_e),
+    ] {
+        for b in on {
+            let (got, _db, _c) = after_snapshot("REPEATABLE READ", a, b, false);
+            assert_eq!(got, Err("40001".to_owned()), "A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// pgmem only, as above: rows of several tables are read from one state, so a new foreign key finds no
+/// orphan that neither the snapshot nor the newest state has.
+#[test]
+fn a_foreign_key_of_an_older_snapshot_does_not_mix_states() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let to_p = "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)";
+    let to_q = "ALTER TABLE cq ADD FOREIGN KEY (p) REFERENCES q (id)";
+    for (a, b) in [
+        // Only the parent's layout changed, then only the child's.
+        ("ALTER TABLE p ADD COLUMN k int; INSERT INTO p VALUES (3, 0); INSERT INTO c VALUES (3)", to_p),
+        ("ALTER TABLE c ADD COLUMN k int; DELETE FROM c; DELETE FROM p WHERE id = 1", to_p),
+        ("ALTER TABLE q ADD COLUMN k int; INSERT INTO q VALUES (3, 0); INSERT INTO cq VALUES (3)", to_q),
+        ("ALTER TABLE cq ADD COLUMN k int; DELETE FROM cq; DELETE FROM q", to_q),
+        // The parent's rows are in a partition the snapshot does not have.
+        ("CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO q VALUES (15); INSERT INTO cq VALUES (15)", to_q),
+        // Nor is a row of a table that is no partition any more in the way of a new bound.
+        (
+            "ALTER TABLE pp DETACH PARTITION pp1; INSERT INTO pp1 VALUES (5)",
+            "ALTER TABLE pt ATTACH PARTITION pp FOR VALUES FROM (0) TO (3)",
+        ),
+        // A real orphan does not get through either.
+        ("ALTER TABLE p ADD COLUMN k int; INSERT INTO c VALUES (9)", to_p),
+        ("CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO cq VALUES (15)", to_q),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (got, _db, _c) = after_snapshot(level, a, b, false);
+            assert_eq!(got, Err("40001".to_owned()), "{level}, A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// pgmem only, as above: B's catalog does not have a label A added or renamed, so it cannot compare or
+/// show the newest rows.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_the_rows_have_new_enum_labels() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let add = "ALTER TYPE mood ADD VALUE 'new' BEFORE 'a'";
+    for (a, b) in [
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x < 'c')"),
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x::text <> 'z')"),
+        ("INSERT INTO m VALUES ('new')", "CREATE UNIQUE INDEX ix ON m ((x::text))"),
+        ("INSERT INTO md VALUES ('{new}')", "ALTER TABLE md ADD CHECK (x[1] < 'c')"),
+        // Rows that do break the constraint do not get through either.
+        ("INSERT INTO m VALUES ('new')", "ALTER TABLE m ADD CHECK (x >= 'a')"),
+        ("INSERT INTO m VALUES ('new'), ('new')", "CREATE UNIQUE INDEX ix ON m (x)"),
+        ("INSERT INTO md VALUES ('{new}')", "ALTER DOMAIN dmood ADD CHECK (value >= 'a')"),
+    ] {
+        let (db, mut one) = setup();
+        let mut two = db.connect();
+        one.batch_execute(CHECKED).expect("setup");
+        two.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        one.batch_execute(add).expect("A's label");
+        one.batch_execute(a).expect("A's rows");
+        let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, Err("40001".to_owned()), "A `{a}`, B `{b}`");
+    }
+}
+
+/// pgmem only, as above: a check that is rolled back to a savepoint does not stand in the way of COMMIT, and
+/// a new label alone, without new rows, stops no constraint.
+#[test]
+fn a_check_of_an_older_snapshot_that_is_undone_or_missed_nothing_commits() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let check = "ALTER TABLE md ADD CHECK (x[1] < 'c')";
+    for (rows, b, expected) in [
+        ("INSERT INTO md VALUES ('{new}')", format!("SAVEPOINT s; {check}; ROLLBACK TO s; CREATE TABLE zz_b (i int)"), Ok(())),
+        ("INSERT INTO md VALUES ('{new}')", format!("SAVEPOINT s; {check}; RELEASE s"), Err("40001".to_owned())),
+        ("SELECT 1", check.to_owned(), Ok(())),
+    ] {
+        let (db, mut one) = setup();
+        let mut two = db.connect();
+        one.batch_execute(CHECKED).expect("setup");
+        two.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1").expect("B's snapshot");
+        one.batch_execute("ALTER TYPE mood ADD VALUE 'new' BEFORE 'a'").expect("A's label");
+        one.batch_execute(rows).expect("A's rows");
+        let got = two.batch_execute(&b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+        assert_eq!(got, expected, "A `{rows}`, B `{b}`");
+    }
+}
+
+/// pgmem only, as above: how a virtual column is computed is part of the layout, and rows in a partition
+/// added below a table the check reads count although B's catalog does not name it.
+#[test]
+fn ddl_of_an_older_snapshot_minds_virtual_columns_and_partitions_further_down() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let refused = || Err("40001".to_owned());
+    let setup_sql = "CREATE TABLE v (i int, g int GENERATED ALWAYS AS (i) VIRTUAL); INSERT INTO v VALUES (1); \
+        CREATE TABLE pt (k int) PARTITION BY RANGE (k); CREATE TABLE rest PARTITION OF pt DEFAULT PARTITION BY RANGE (k); \
+        CREATE TABLE whole (k int) PARTITION BY RANGE (k); CREATE TABLE half (k int) PARTITION BY RANGE (k); \
+        ALTER TABLE whole ATTACH PARTITION half FOR VALUES FROM (0) TO (50); CREATE TABLE full_already (k int); \
+        INSERT INTO full_already VALUES (5); \
+        CREATE TABLE q (id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10); \
+        INSERT INTO q VALUES (1); CREATE TABLE cq (p int); INSERT INTO cq VALUES (1); CREATE TABLE log (i int); \
+        CREATE FUNCTION logged(i int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (i); RETURN true; END $$";
+    let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
+    let attach = "ALTER TABLE pt ATTACH PARTITION whole FOR VALUES FROM (0) TO (3)";
+    for (a, b, expected) in [
+        ("ALTER TABLE v ALTER g SET EXPRESSION AS (abs(i)); INSERT INTO v VALUES (-1)", "ALTER TABLE v ADD CHECK (g >= 0)", refused()),
+        (
+            "ALTER TABLE v ALTER g SET EXPRESSION AS (coalesce(i, 0)); INSERT INTO v VALUES (NULL)",
+            "ALTER TABLE v ALTER g SET NOT NULL",
+            refused(),
+        ),
+        ("CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10); INSERT INTO pt VALUES (5)", new_part, refused()),
+        (
+            "CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10); INSERT INTO pt VALUES (5)",
+            "ALTER TABLE pt ADD CHECK (k > 5)",
+            refused(),
+        ),
+        // The rows are older than the snapshot, but were in no partition then.
+        ("ALTER TABLE rest ATTACH PARTITION full_already FOR VALUES FROM (0) TO (10)", new_part, refused()),
+        ("CREATE TABLE half1 PARTITION OF half FOR VALUES FROM (0) TO (10); INSERT INTO whole VALUES (5)", attach, refused()),
+        // Without rows there is nothing that was not checked.
+        ("CREATE TABLE rest1 PARTITION OF rest FOR VALUES FROM (0) TO (10)", new_part, Ok(())),
+        // The function's writes are kept in a copy of the transaction when the foreign key is checked.
+        (
+            "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20); INSERT INTO cq VALUES (15)",
+            "ALTER TABLE cq ADD CHECK (logged(p)), ADD FOREIGN KEY (p) REFERENCES q (id)",
+            refused(),
+        ),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (db, mut one) = setup();
+            let mut two = db.connect();
+            one.batch_execute(setup_sql).expect("setup");
+            two.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+            one.batch_execute(&format!("BEGIN; {a}; COMMIT")).expect("A");
+            let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, expected, "{level}, A `{a}`, B `{b}`");
+        }
+    }
+}
+
+/// pgmem only, as above: any other definition of a table the check reads, of one above it or of anything an
+/// expression can use counts, so B finds no violation that only its own catalog has. PostgreSQL commits all
+/// of these but the last three.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE s (x text COLLATE \"C\"); CREATE TYPE named AS (a text COLLATE \"C\"); CREATE TABLE sc (x named); \
+        CREATE TABLE sub (k int) PARTITION BY RANGE (k); CREATE TABLE sub_rest PARTITION OF sub DEFAULT PARTITION BY RANGE (k); \
+        CREATE TABLE sub_rest1 PARTITION OF sub_rest DEFAULT; \
+        CREATE DOMAIN pos AS int CONSTRAINT pos_check CHECK (value > 0); CREATE TABLE lab (x text); \
+        CREATE TABLE par (i int); CREATE TABLE mid () INHERITS (par); CREATE TABLE ch () INHERITS (mid); \
+        CREATE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'; \
+        CREATE FUNCTION g(i numeric) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i > 0'";
+    let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
+    let new_sub = "CREATE TABLE sub1 PARTITION OF sub FOR VALUES FROM (0) TO (10)";
+    let attach = "ALTER TABLE pt ATTACH PARTITION att FOR VALUES FROM (0) TO (10)";
+    let check = "ALTER TABLE t ADD CHECK (i > 0)";
+    let to_p = "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)";
+    let swap_t = "ALTER TABLE t RENAME TO t_old; INSERT INTO t_old VALUES (-1, 2), (-1, 2); CREATE TABLE t (i int, j int)";
+    for (a, b) in [
+        // The default partition is none any more.
+        ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", new_part),
+        ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", attach),
+        ("ALTER TABLE sub DETACH PARTITION sub_rest; INSERT INTO sub_rest VALUES (5)", new_sub),
+        // The child is none any more, or is one of a table that has another name now.
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (-1)", "ALTER TABLE par ADD CHECK (i > 0)"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (NULL)", "ALTER TABLE par ALTER i SET NOT NULL"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO mid VALUES (NULL)", "ALTER TABLE par ADD PRIMARY KEY (i)"),
+        ("ALTER TABLE mid NO INHERIT par; INSERT INTO ch VALUES (-1)", "ALTER TABLE par ADD CHECK (i > 0)"),
+        ("ALTER TABLE par RENAME TO par_old; INSERT INTO ch VALUES (-1); CREATE TABLE par (i int)", "ALTER TABLE par ADD CHECK (i > 0)"),
+        // Another collation, of a column or of an attribute of its type.
+        ("ALTER TABLE s ALTER x TYPE text COLLATE \"en-x-icu\"; INSERT INTO s VALUES ('a')", "ALTER TABLE s ADD CHECK (x < 'B')"),
+        (
+            "ALTER TYPE named DROP ATTRIBUTE a, ADD ATTRIBUTE a text COLLATE \"en-x-icu\"; INSERT INTO sc VALUES (ROW('a'))",
+            "ALTER TABLE sc ADD CHECK ((x).a < 'B')",
+        ),
+        // The name stands for another table or domain.
+        (swap_t, check),
+        (swap_t, "CREATE UNIQUE INDEX ix ON t (i)"),
+        (
+            "ALTER TABLE p RENAME TO p_old; CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (3); INSERT INTO c VALUES (3)",
+            to_p,
+        ),
+        ("ALTER TABLE pt RENAME TO pt_old; INSERT INTO pt_old VALUES (5); CREATE TABLE pt (k int) PARTITION BY RANGE (k)", new_part),
+        (
+            "ALTER DOMAIN dom RENAME TO dom_old; INSERT INTO d VALUES (-1); CREATE DOMAIN dom AS int",
+            "ALTER DOMAIN dom ADD CHECK (value > 0)",
+        ),
+        // Only the new expression uses the type or function.
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO t VALUES (-1, 2)", "ALTER TABLE t ADD CHECK (i::pos IS NOT NULL)"),
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO t VALUES (-1, 2)", "CREATE INDEX ix ON t ((i::pos))"),
+        ("ALTER DOMAIN pos DROP CONSTRAINT pos_check; INSERT INTO d VALUES (-1)", "ALTER DOMAIN dom ADD CHECK (value::pos IS NOT NULL)"),
+        ("ALTER TYPE mood RENAME VALUE 'a' TO 'new'; INSERT INTO lab VALUES ('new')", "ALTER TABLE lab ADD CHECK (x::mood IS NOT NULL)"),
+        (
+            "CREATE OR REPLACE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (-1, 2)",
+            "ALTER TABLE t ADD CHECK (f(i))",
+        ),
+        // A new function is the better match.
+        (
+            "CREATE FUNCTION g(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (-1, 2)",
+            "ALTER TABLE t ADD CHECK (g(i))",
+        ),
+        // Nor does B get through where PostgreSQL refuses it (`23514`, `23514`, `42P01`).
+        (
+            "CREATE OR REPLACE FUNCTION f(i int) RETURNS boolean IMMUTABLE LANGUAGE sql AS 'SELECT i < 5'; INSERT INTO t VALUES (7, 2)",
+            "ALTER TABLE t ADD CHECK (f(i))",
+        ),
+        ("ALTER TABLE t RENAME COLUMN j TO k; INSERT INTO t VALUES (-1, 2)", check),
+        ("ALTER TABLE p RENAME TO p2; INSERT INTO c VALUES (3)", to_p),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (db, mut one) = setup();
+            let mut two = db.connect();
+            one.batch_execute(&format!("{CHECKED}; {setup_sql}")).expect("setup");
+            two.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+            one.batch_execute(&format!("BEGIN; {a}; COMMIT")).unwrap_or_else(|e| panic!("A `{a}`: {e}"));
+            let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "{level}, A `{a}`, B `{b}`");
+        }
     }
 }
 

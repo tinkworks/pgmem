@@ -656,6 +656,9 @@ pub struct TriggerDef {
     pub for_each_row: bool,
     /// The WHEN condition (`NEW` / `OLD` over the table's columns).
     pub when: Option<Expr>,
+    /// The user functions the WHEN condition called when the trigger was created: overloads made
+    /// later do not change them. None when pgmem could not bind the condition.
+    pub when_functions: Option<Vec<Oid>>,
     pub function: Oid,
     pub args: Vec<String>,
     /// `pg_trigger.tgenabled`: 'O' fires in origin / local role, 'D' disabled, 'R' fires in
@@ -664,6 +667,20 @@ pub struct TriggerDef {
     /// `pg_trigger.tgparentid`: the partitioned table's trigger this one was cloned from (0:
     /// none).
     pub parent: Oid,
+    /// `pg_trigger.tgconstraint`: the `pg_constraint` row (`contype` `t`, named like the
+    /// trigger when it was created) of a constraint trigger; 0 for an ordinary trigger.
+    pub constraint: Oid,
+    /// `pg_trigger.tgconstrrelid`: the `FROM` table of a constraint trigger (0: none).
+    pub constr_rel: Oid,
+    /// `tgdeferrable` / `tginitdeferred` of a constraint trigger.
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    /// The names `REFERENCING OLD TABLE AS` / `NEW TABLE AS` gave the transition tables
+    /// (`tgoldtable`, `tgnewtable`).
+    pub old_table: Option<String>,
+    pub new_table: Option<String>,
+    /// `pg_constraint.conname` of a constraint trigger.
+    pub constraint_name: String,
 }
 
 /// An extended statistics object (`pg_statistic_ext`).
@@ -1651,7 +1668,7 @@ impl Catalog {
     }
 
     pub fn drop_function(&mut self, oid: Oid) -> Option<Arc<FunctionDef>> {
-        self.triggers.retain(|_, t| t.function != oid);
+        self.drop_triggers_where(|t| t.function == oid);
         self.drop_event_triggers_of(oid);
         self.casts.retain(|_, c| c.function != Some(oid));
         self.grants.retain(|g| g.object != GrantObject::Function(oid));
@@ -1683,7 +1700,19 @@ impl Catalog {
     }
 
     pub fn drop_trigger(&mut self, oid: Oid) -> Option<Arc<TriggerDef>> {
-        self.triggers.remove(&oid)
+        let dropped = self.triggers.remove(&oid)?;
+        self.drop_comments(oid);
+        if dropped.constraint != 0 {
+            self.drop_comments(dropped.constraint);
+        }
+        Some(dropped)
+    }
+
+    fn drop_triggers_where(&mut self, gone: impl Fn(&TriggerDef) -> bool) {
+        let oids: Vec<Oid> = self.triggers.values().filter(|t| gone(t)).map(|t| t.oid).collect();
+        for oid in oids {
+            self.drop_trigger(oid);
+        }
     }
 
     /// Extended statistics objects, by OID.
@@ -1862,7 +1891,8 @@ impl Catalog {
         for c in &dropped.constraints {
             self.constraint_parents.remove(&c.oid);
         }
-        self.triggers.retain(|_, t| t.table != dropped.oid);
+        // A constraint trigger depends (auto) on its FROM table too.
+        self.drop_triggers_where(|t| t.table == dropped.oid || t.constr_rel == dropped.oid);
         self.drop_table_policies(dropped.oid);
         self.drop_table_rules(dropped.oid);
         let gone: Vec<Oid> = self.statistics.values().filter(|s| s.table == dropped.oid).map(|s| s.oid).collect();
@@ -1903,7 +1933,8 @@ impl Catalog {
     pub fn drop_view(&mut self, name: &QualName) -> Option<Arc<ViewDef>> {
         let dropped = self.views.remove(name)?;
         self.array_names.remove(&dropped.oid);
-        self.triggers.retain(|_, t| t.table != dropped.oid);
+        // A constraint trigger depends (auto) on its FROM table too.
+        self.drop_triggers_where(|t| t.table == dropped.oid || t.constr_rel == dropped.oid);
         self.drop_table_rules(dropped.oid);
         self.grants.retain(|g| g.object.relation_oid() != Some(dropped.oid));
         self.owners.remove(&dropped.oid);

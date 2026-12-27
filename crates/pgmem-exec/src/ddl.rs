@@ -113,10 +113,14 @@ fn comment_target(
         T::Constraint(table) => {
             let t = catalog.lookup_table(table)?;
             let base = name.base();
-            let c = t.constraints.iter().find(|c| c.name == base).ok_or_else(|| {
+            let own = t.constraints.iter().find(|c| c.name == base).map(|c| c.oid);
+            // A constraint trigger's constraint keeps its name when the trigger is renamed.
+            let of_trigger =
+                || catalog.triggers().find(|g| g.table == t.oid && g.constraint != 0 && g.constraint_name == base).map(|g| g.constraint);
+            let oid = own.or_else(of_trigger).ok_or_else(|| {
                 SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" for table \"{}\" does not exist", t.name))
             })?;
-            (crate::catalog_views::CONSTRAINT_CLASS_OID, c.oid, 0)
+            (crate::catalog_views::CONSTRAINT_CLASS_OID, oid, 0)
         }
         T::DomainConstraint(domain) => {
             let Some(ty) = catalog.lookup_type(domain)? else {
@@ -613,7 +617,11 @@ fn column_view_dependencies(txn: &mut Txn, table: &TableDef, action: &ir::AlterT
                 None => match crate::rules::column_dependents(txn.catalog(), table.oid, slot).first() {
                     Some(r) => Err(SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
                         .with_detail(format!("{} depends on column \"{column}\"", crate::rules::describe(txn.catalog(), r)))),
-                    None => Ok(()),
+                    None => match crate::triggers::column_dependents(txn.catalog(), table, column).first() {
+                        Some(t) => Err(SqlError::feature_not_supported("cannot alter type of a column used in a trigger definition")
+                            .with_detail(format!("trigger {} on table {} depends on column \"{column}\"", t.name, table.name))),
+                        None => Ok(()),
+                    },
                 },
             }
         }
@@ -651,16 +659,19 @@ fn display(v: &Value) -> String {
     if v.is_null() { "null".into() } else { text::encode(v, &v.natural_type()).unwrap_or_default() }
 }
 
-pub(crate) fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
-    txn.scan(def.oid)
-        .into_iter()
-        .map(|(id, mut r)| {
-            while r.len() < def.columns.len() {
-                r.push(def.columns[r.len()].missing.clone());
-            }
-            (id, r)
-        })
-        .collect()
+/// The rows of `def` this transaction sees, for converting them.
+fn padded_rows(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    padded(txn.scan(def.oid), def)
+}
+
+/// The rows of `def` a new constraint, index or partition bound must hold for ([`Txn::scan_to_check`]).
+pub(crate) fn rows_to_check(txn: &Txn, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    txn.scan_to_check(&[def.oid]).into_iter().flat_map(|rows| padded(rows, def)).collect()
+}
+
+fn padded(mut rows: Vec<(u64, Vec<Value>)>, def: &TableDef) -> Vec<(u64, Vec<Value>)> {
+    rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, def));
+    rows
 }
 
 /// `CREATE UNIQUE INDEX` / `ADD PRIMARY KEY` over existing rows.
@@ -700,7 +711,7 @@ fn scan_index_keys(
     let Some(u) = rules.uniques.iter().find(|u| u.name == index) else { return Ok(()) };
     let ctx = EvalCtx::new(txn, &[], env, state);
     let mut seen = std::collections::HashSet::new();
-    for (_, row) in padded_rows(txn, def) {
+    for (_, row) in rows_to_check(txn, def) {
         if let Some(p) = &u.predicate
             && !eval_pred(p, &row, &ctx)?
         {
@@ -1858,37 +1869,42 @@ fn unused(_: Scope) {}
 
 /// The first row of `def` that references no parent row by foreign key `con`, with its error.
 /// READ COMMITTED reads the latest committed state (a check deferred to commit may have waited
-/// for another transaction), the stricter levels their snapshot.
-pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint) -> SqlResult<Option<(u64, SqlError)>> {
+/// for another transaction), the stricter levels their snapshot, unless the foreign key is `new`:
+/// PostgreSQL checks the newest rows then.
+pub(crate) fn fk_orphan(txn: &Txn, def: &TableDef, con: &pgmem_catalog::Constraint, new: bool) -> SqlResult<Option<(u64, SqlError)>> {
     let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &con.kind else { return Ok(None) };
-    let rows = |t: &TableDef| {
-        if txn.isolation() != pgmem_storage::Isolation::ReadCommitted {
-            return padded_rows(txn, t);
-        }
-        let mut rows = txn.scan_current(t.oid);
-        rows.iter_mut().for_each(|(_, r)| crate::dml::pad(r, t));
-        rows
-    };
     let parent = if *ref_table == def.qualified() {
         Arc::new(def.clone())
     } else {
         txn.catalog().table_q(ref_table).cloned().ok_or_else(|| SqlError::undefined_table(&ref_table.name))?
     };
     let ref_table = &ref_table.name;
-    let parents = if txn.catalog().is_partitioned(parent.oid) {
-        let leaves = txn.catalog().partition_leaves(parent.oid);
-        leaves.iter().flat_map(|l| rows(l).into_iter().map(|(id, r)| (id, crate::partition::remap(&r, l, &parent)))).collect()
+    // The child, the parent, and the partitions that hold the parent's rows.
+    let mut tables = vec![Arc::new(def.clone()), Arc::clone(&parent)];
+    if txn.catalog().is_partitioned(parent.oid) {
+        tables.extend(txn.catalog().partition_leaves(parent.oid));
+    }
+    let oids: Vec<u32> = tables.iter().map(|t| t.oid).collect();
+    let scanned = if txn.isolation() == pgmem_storage::Isolation::ReadCommitted {
+        oids.iter().map(|t| txn.scan_current(*t)).collect()
+    } else if new {
+        txn.scan_to_check(&oids)
     } else {
-        rows(&parent)
+        oids.iter().map(|t| txn.scan(*t)).collect()
     };
-    for (id, row) in rows(def) {
+    let mut scanned = tables.iter().zip(scanned).map(|(t, rows)| (t, padded(rows, t)));
+    let children = scanned.next().map(|(_, rows)| rows).unwrap_or_default();
+    let parents: Vec<Vec<Value>> = scanned
+        .flat_map(|(t, rows)| rows.into_iter().map(|(_, r)| if t.oid == parent.oid { r } else { crate::partition::remap(&r, t, &parent) }))
+        .collect();
+    for (id, row) in children {
         let key: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
         if key.iter().any(Value::is_null) {
             continue;
         }
         let found = parents
             .iter()
-            .any(|(_, p)| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
+            .any(|p| ref_columns.iter().zip(&key).all(|(rc, k)| pgmem_types::compare_values(&p[*rc], k).is_ok_and(|o| o.is_eq())));
         if !found {
             let names: Vec<&str> = columns.iter().map(|c| def.columns[*c].name.as_str()).collect();
             let detail = if crate::detail_privileges::key_visible(def.oid, columns.iter().map(|c| Some(*c))) {

@@ -2417,7 +2417,7 @@ pub fn select_field(e: Expr, t: &Type, field: &str) -> SqlResult<Bound> {
 }
 
 /// `(expr).*`: one (expression, name, type) per field of a composite expression.
-pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
+pub fn expand_fields(b: &Binder, e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> {
     let names: Vec<String> = match t {
         Type::Composite(oid) => crate::usertypes::composite_fields(*oid).into_iter().map(|f| f.name).collect(),
         Type::Record => match &e {
@@ -2427,12 +2427,13 @@ pub fn expand_fields(e: Expr, t: &Type) -> SqlResult<Vec<(Expr, String, Type)>> 
                 None => return Err(SqlError::new(code::FEATURE_NOT_SUPPORTED, "record type has not been registered")),
             },
         },
-        Type::Domain(_) => return expand_fields(e, &t.base()),
+        Type::Domain(_) => return expand_fields(b, e, &t.base()),
         other => return Err(SqlError::syntax(format!("type {} is not composite", other.name()))),
     };
     names
         .into_iter()
         .map(|n| {
+            b.note_attribute(t, &n);
             let (fe, ty) = select_field(e.clone(), t, &n)?;
             Ok((fe, n, ty))
         })

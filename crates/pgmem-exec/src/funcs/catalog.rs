@@ -123,6 +123,20 @@ fn routine_text_function(name: &str, n: usize) -> SqlResult<Option<Resolved>> {
             Text,
         ),
         "pg_get_triggerdef" => Ok(None),
+        "pg_get_function_arg_default" if n == 2 => resolved(
+            strict("pg_get_function_arg_default", |a, c| {
+                let cat = c.txn.catalog();
+                let (Some(o), Value::Int4(nth)) = (oid_arg(&a[0]), &a[1]) else { return Ok(Value::Null) };
+                if let Some(p) = crate::catalog_views::builtin_proc(o) {
+                    return Ok(crate::catalog_views::routines::builtin_arg_default(p, *nth).map_or(Value::Null, Value::Text));
+                }
+                let Some(f) = cat.function_by_oid(o) else { return Ok(Value::Null) };
+                Ok(crate::catalog_views::routines::function_arg_default(cat, f, *nth)?.map_or(Value::Null, Value::Text))
+            }),
+            vec![Oid, Type::Int4],
+            Text,
+        ),
+        "pg_get_function_arg_default" => Ok(None),
         _ if n != 1 => Ok(None),
         _ => {
             let f = match name {
@@ -538,6 +552,17 @@ fn constraintdef(a: &[Value], ctx: &EvalCtx) -> SqlResult<Value> {
     if let Some(c) = m.constraint_by_oid(o) {
         return Ok(Value::Text(crate::deparse::with_pretty(pretty, || constraint_def(&m, &c))));
     }
+    // A constraint trigger: ruleutils prints just `TRIGGER` and its timing.
+    if let Some(t) = m.catalog.triggers().find(|t| t.constraint == o) {
+        let mut def = "TRIGGER".to_owned();
+        if t.deferrable {
+            def.push_str(" DEFERRABLE");
+        }
+        if t.initially_deferred {
+            def.push_str(" INITIALLY DEFERRED");
+        }
+        return Ok(Value::Text(def));
+    }
     // A domain CHECK, deparsed in pretty mode when asked (psql's \\dD).
     let def = crate::deparse::with_pretty(pretty, || {
         m.catalog.types().flat_map(|t| crate::catalog_views::domain_constraints(m.catalog, t)).find(|c| c.oid == o).map(|c| c.def())
@@ -927,6 +952,7 @@ pub fn resolve(name: &str, args: &[Type]) -> SqlResult<Option<Resolved>> {
         "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
+        | "pg_get_function_arg_default"
         | "pg_get_function_sqlbody"
         | "pg_get_functiondef"
         | "pg_get_triggerdef" => routine_text_function(name, n),
