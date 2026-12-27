@@ -95,6 +95,7 @@ fn coerce_inner(b: &Binder, mut e: Expr, from: &Type, to: &Type, typmod: i32, co
     }
     // A CREATE CAST conversion takes precedence over the builtin rules.
     if let Some(cast) = crate::usercast::find(b.catalog, from, to, context) {
+        b.note_cast(&cast);
         e = apply_user_cast(e, &cast, to, typmod, context);
         return Ok(e);
     }

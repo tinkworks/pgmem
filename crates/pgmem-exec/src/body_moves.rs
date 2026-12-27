@@ -118,6 +118,26 @@ impl Rewriter for Follow<'_> {
     }
 }
 
+/// The user functions the SQL-standard body of `def` calls.
+pub(crate) fn functions_called(catalog: &Catalog, def: &FunctionDef) -> Vec<Oid> {
+    let Some(body) = &def.sql_body else { return Vec::new() };
+    let (arguments, types) = crate::functions::standard_arguments(def);
+    let mut out: Vec<Oid> = Vec::new();
+    in_body(Some(arguments), || {
+        context::with_search_path(&body.search_path, || {
+            let binder = Binder::new(catalog, &types);
+            for s in &body.statements {
+                // What was bound before an error counts, as in `calls_of`.
+                let _ = crate::functions::bind_statement(&binder, s, Purpose::Read);
+            }
+            out.extend(binder.functions_called());
+        });
+    });
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The functions with a body that calls `f`.
 pub(crate) fn calling(catalog: &Catalog, f: &FunctionDef) -> Vec<Oid> {
     let name = QualName::new(&f.schema, &f.name);

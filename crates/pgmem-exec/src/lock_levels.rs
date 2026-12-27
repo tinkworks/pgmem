@@ -301,6 +301,12 @@ pub fn ddl_locks(stmt: &Statement, catalog: &Catalog) -> Vec<(Oid, TableLockMode
         }
         Statement::Drop(d) => l.drop(&d.names, d.concurrently),
         Statement::DropCollation { names, cascade: true, .. } => l.drop_collations(names),
+        Statement::DropFunction { items, cascade: true, kind, .. } => {
+            let found = |(name, types): &(ir::ObjectName, Option<Vec<ir::TypeName>>)| {
+                crate::functions::find_for_drop(catalog, name, types.as_deref(), *kind).ok().flatten()
+            };
+            l.drop_functions(items.iter().filter_map(found).map(|f| f.oid).collect());
+        }
         Statement::Cluster { table, .. } => {
             if let Some(def) = table_of(catalog, table) {
                 table_with_indexes(catalog, &def, ACCESS_EXCLUSIVE, None, &mut l.out);
@@ -541,6 +547,60 @@ impl Locks<'_> {
         }
         self.drop_types(&types);
         tables.into_iter().chain(composites).for_each(|oid| self.lose_field(oid));
+    }
+
+    /// What `DROP FUNCTION ... CASCADE` drops or takes a part from: views, and the tables of defaults,
+    /// constraints, indexes, triggers, policies and rules.
+    fn drop_functions(&mut self, mut dropped: Vec<Oid>) {
+        use crate::catalog_views as views;
+        if dropped.is_empty() {
+            return;
+        }
+        let catalog = self.catalog;
+        // The functions that go too.
+        let mut others: Vec<(Oid, Vec<Oid>)> = catalog.functions().map(|f| (f.oid, views::functions_of_function(catalog, f))).collect();
+        others.retain(|(oid, uses)| !uses.is_empty() && !dropped.contains(oid));
+        while let Some(i) = others.iter().position(|(_, uses)| uses.iter().any(|o| dropped.contains(o))) {
+            dropped.push(others.swap_remove(i).0);
+        }
+        let goes = |uses: Vec<Oid>| uses.iter().any(|o| dropped.contains(o));
+        for t in catalog.tables() {
+            if goes(views::functions_of_table(catalog, t)) {
+                // A generated column may go.
+                if t.live_columns().any(|(_, c)| c.generated.is_some()) {
+                    self.lose_field(t.oid);
+                } else {
+                    self.out.push((t.oid, ACCESS_EXCLUSIVE));
+                }
+                self.partitions(t.oid, ACCESS_EXCLUSIVE);
+                self.out.extend(catalog.inherit_descendants(t.oid).iter().map(|c| (c.oid, ACCESS_EXCLUSIVE)));
+            }
+        }
+        for v in catalog.views() {
+            if goes(views::functions_of_query(catalog, &v.query, &v.search_path, &v.constants)) {
+                self.out.push((v.oid, ACCESS_EXCLUSIVE));
+            }
+        }
+        for t in catalog.triggers() {
+            if dropped.contains(&t.function) || goes(views::trigger_when_users(catalog, t).0) {
+                self.out.push((t.table, ACCESS_EXCLUSIVE));
+            }
+        }
+        for f in &dropped {
+            self.out.extend(catalog.policies_calling(*f).iter().map(|p| (p.table, ACCESS_EXCLUSIVE)));
+            self.out.extend(catalog.rules_calling(*f).iter().map(|r| (r.table, ACCESS_EXCLUSIVE)));
+        }
+        let types: Vec<Oid> = catalog
+            .types()
+            .filter(|t| match &t.kind {
+                // A CHECK constraint goes alone.
+                pgmem_catalog::TypeDefKind::Domain { default, .. } => default.is_some() && goes(views::functions_of_type(catalog, t)),
+                pgmem_catalog::TypeDefKind::Range { subdiff: Some(pgmem_catalog::SubtypeDiff::User(f)), .. } => dropped.contains(f),
+                _ => false,
+            })
+            .map(|t| t.oid)
+            .collect();
+        self.drop_types(&types);
     }
 
     /// The table, and what parse analysis of the rule's condition and actions locks.

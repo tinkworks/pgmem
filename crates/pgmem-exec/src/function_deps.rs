@@ -1,5 +1,6 @@
-//! What depends on a user-defined function: what keeps `DROP FUNCTION` and the drop of an
-//! extension's type from taking the function, and what goes along with CASCADE.
+//! What depends on a user-defined function that goes with a type it uses: what keeps the drop of
+//! the type (also an extension's) from taking the function, and what goes along with CASCADE. A `DROP`
+//! of the function itself follows `pg_depend` instead (`catalog_views::Dependencies`).
 
 use crate::catalog_views::attrdef_oid;
 use crate::column_drop::{self, Column, Node};
@@ -8,7 +9,7 @@ use crate::fielddeps::{self, FieldUser};
 use crate::session::SessionEnv;
 use pgmem_catalog::{Catalog, FunctionDef, Oid, QualName, SubtypeDiff, TypeDef, TypeDefKind};
 use pgmem_storage::Txn;
-use pgmem_types::{SqlError, SqlResult, code};
+use pgmem_types::SqlResult;
 use std::sync::Arc;
 
 /// What a drop reports or takes otherwise, so that no function's dependents repeat it.
@@ -78,19 +79,6 @@ pub(crate) struct FunctionDependents {
 }
 
 impl FunctionDependents {
-    pub(crate) fn of(cat: &Catalog, f: &FunctionDef) -> FunctionDependents {
-        FunctionDependents::of_known(cat, f, &mut Known::default())
-    }
-
-    /// The dependents of `functions`, which are dropped together.
-    pub(crate) fn of_all(cat: &Catalog, functions: &[Arc<FunctionDef>], dropping: &[QualName]) -> FunctionDependents {
-        let objects = functions.iter().map(|f| (f.oid, 0)).collect();
-        let mut known = Known { objects, dropping: dropping.to_vec(), ..Known::default() };
-        let mut all = FunctionDependents { found: Vec::new(), dropping: dropping.to_vec() };
-        functions.iter().rev().for_each(|f| all.collect(cat, f, &mut known));
-        all
-    }
-
     /// Those not in `known`, which gets them.
     pub(crate) fn of_known(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> FunctionDependents {
         let mut out = FunctionDependents { found: Vec::new(), dropping: known.dropping.clone() };
@@ -137,20 +125,9 @@ impl FunctionDependents {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.found.is_empty()
-    }
-
     /// The DETAIL lines (`default value for column c of table t depends on function f()`).
     pub(crate) fn into_lines(self) -> Vec<String> {
         self.found.into_iter().rev().flat_map(|f| f.lines).collect()
-    }
-
-    /// 2BP01 `cannot drop <what> because other objects depend on it`, the dependents as DETAIL.
-    pub(crate) fn error(self, what: &str) -> SqlError {
-        SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
-            .with_detail(self.into_lines().join("\n"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
     }
 
     /// DROP ... CASCADE: drops them, but for casts and event triggers, which are removed with the

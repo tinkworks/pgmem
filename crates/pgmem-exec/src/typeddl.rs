@@ -1109,24 +1109,24 @@ fn is_part_of(dep: &Dependent, types: &[Oid]) -> bool {
 }
 
 /// The DETAIL lines for the objects outside `types` that keep the types from being dropped
-/// together (`DROP OWNED`).
-pub(crate) fn outside_dependents(cat: &Catalog, types: &[Oid]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for def in types.iter().filter_map(|o| cat.type_by_oid(*o)) {
+/// together (`DROP OWNED`), by type. One that uses several types has a line for each.
+pub(crate) fn outside_dependents(cat: &Catalog, types: &[Oid]) -> Vec<(Oid, Vec<String>)> {
+    let lines = |def: &std::sync::Arc<TypeDef>| {
+        let mut lines = Vec::new();
         dependent_lines_outside(cat, def.oid, &display(def.oid, &def.name), &[], types, &mut lines);
-    }
-    lines
+        (def.oid, lines)
+    };
+    types.iter().filter_map(|o| cat.type_by_oid(*o)).map(lines).collect()
 }
 
-/// Drops `types` and what depends on them; `dropped` collects only the objects that are not
+/// Drops `types` and what depends on them. Returns the objects that went with each type and are not
 /// among them. A type goes after the types of the list that use it.
 pub(crate) fn drop_together(
     txn: &mut Txn,
     mut types: Vec<Oid>,
-    dropped: &mut Vec<String>,
     env: &SessionEnv,
     state: &StatementState,
-) -> SqlResult<()> {
+) -> SqlResult<Vec<(Oid, Vec<String>)>> {
     let mut groups: Vec<(Oid, Vec<String>)> = types.iter().map(|o| (*o, Vec::new())).collect();
     while !types.is_empty() {
         let unused = types.iter().position(|o| !dependents(txn.catalog(), *o).iter().any(|(d, _)| is_part_of(d, &types)));
@@ -1140,9 +1140,7 @@ pub(crate) fn drop_together(
             }
         }
     }
-    // The notice lists them in the order of `types`, not in the order they went.
-    dropped.extend(groups.into_iter().flat_map(|(_, lines)| lines));
-    Ok(())
+    Ok(groups)
 }
 
 /// The DETAIL lines of `DROP` refused because of the objects depending on type `oid` (named

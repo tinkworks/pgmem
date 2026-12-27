@@ -12,7 +12,7 @@ use crate::cast::{CoercionContext, can_coerce};
 use crate::eval::{EvalCtx, StatementState};
 use crate::plan::{Expr, Row};
 use crate::session::{QueryResult, SessionEnv};
-use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, QualName, SqlBody};
+use pgmem_catalog::{ArgMode, Catalog, FuncArg, FuncReturn, FunctionDef, INTERNAL_LANGUAGE, Oid, QualName, SqlBody};
 use pgmem_ir as ir;
 use pgmem_storage::{Locker, Txn};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
@@ -654,6 +654,23 @@ pub(crate) fn find_for_drop(
     Ok(cands.into_iter().find(|f| f.input_types() == want))
 }
 
+/// 2BP01 for a `DROP` of `what`, on which `users` depend.
+pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) -> SqlError {
+    let lines: Vec<String> = users.iter().map(crate::catalog_views::Dependent::line).collect();
+    SqlError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
+        .with_detail(lines.join("\n"))
+        .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+/// Drops `functions`, on which nothing depends any more.
+pub(crate) fn drop_all(txn: &mut Txn, functions: &[Oid]) {
+    let cat = txn.catalog_mut();
+    for oid in functions {
+        cat.drop_comments(*oid);
+        cat.drop_function(*oid);
+    }
+}
+
 const USE_DROP_AGGREGATE: &str = "Use DROP AGGREGATE to drop aggregate functions.";
 
 /// The error for dropping a function of PostgreSQL, if `name(types)` names one.
@@ -693,9 +710,9 @@ pub(crate) fn drop_function(
 ) -> SqlResult<QueryResult> {
     let word = routine_word(kind);
     let mut notices = Vec::new();
-    let mut dropped = Vec::new();
+    let catalog = txn.catalog().clone();
+    let mut found: Vec<Arc<FunctionDef>> = Vec::new();
     for (name, types) in items {
-        let catalog = txn.catalog().clone();
         let Some(f) = find_for_drop(&catalog, name, types.as_deref(), kind)? else {
             let shown = match types {
                 Some(ts) => {
@@ -721,26 +738,31 @@ pub(crate) fn drop_function(
         if kind == ir::RoutineKind::Function && f.aggregate.is_some() {
             return Err(is_an_aggregate(&name.to_string()).with_hint(USE_DROP_AGGREGATE));
         }
+        if !found.iter().any(|x| x.oid == f.oid) {
+            found.push(f);
+        }
+    }
+    for f in &found {
         if let Some(t) = catalog.range_constructor(f.oid) {
-            let what = format!("function {}", qualified_signature(&catalog, &f));
+            let what = format!("function {}", qualified_signature(&catalog, f));
             return Err(crate::rangeddl::required(&what, &format!("type {}", t.name())));
         }
-        if crate::aggregates::involved(&catalog, f.oid) {
-            dropped.extend(crate::aggregates::drop_with_dependents(&f, cascade, txn, env, state)?);
-            continue;
-        }
-        let deps = crate::function_deps::FunctionDependents::of(&catalog, &f);
-        if !deps.is_empty() && !cascade {
-            let sig = qualified_signature(&catalog, &f);
-            return Err(deps.error(&format!("function {sig}")));
-        }
-        dropped.extend(deps.drop(txn, env, state)?);
-        let cat = txn.catalog_mut();
-        cat.drop_comments(f.oid);
-        cat.drop_function(f.oid);
     }
-    if !dropped.is_empty() {
-        notices.push(crate::ddl::cascade_notice(&dropped));
+    let oids: Vec<Oid> = found.iter().map(|f| f.oid).collect();
+    let users = crate::catalog_views::dependents_of(&catalog, env, crate::catalog_views::PROC_CLASS_OID, &oids);
+    if !users.is_empty() && !cascade {
+        let shown = found.first().map(|f| qualified_signature(&catalog, f)).unwrap_or_default();
+        let mut e = still_used(&format!("function {shown}"), &users);
+        if found.len() > 1 {
+            "cannot drop desired object(s) because other objects depend on them".clone_into(&mut e.message);
+        }
+        return Err(e);
+    }
+    crate::collation::drop_with_users(&[], &users, txn, env, state)?;
+    drop_all(txn, &oids);
+    if !users.is_empty() {
+        let labels: Vec<String> = users.into_iter().map(|u| u.label).collect();
+        notices.push(crate::ddl::cascade_notice(&labels));
     }
     let what = match kind {
         ir::RoutineKind::Procedure => "DROP PROCEDURE",
