@@ -637,7 +637,7 @@ fn attribute(cat: &Catalog, user: &Dependent) -> Option<(QualName, String)> {
     Some((QualName::new(&ty.schema, &ty.name), field.name.clone()))
 }
 
-/// Drops one object that uses a collation, other than an [`attribute`]; one that is already gone is left alone.
+/// Drops one object that uses a collation or function, other than an [`attribute`]; one that is already gone is left alone.
 fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
     let slot = usize::try_from(user.sub).ok().and_then(|n| n.checked_sub(1));
     match user.class {
@@ -667,11 +667,8 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
             }
         }
         views::PROC_CLASS_OID => {
-            if let Some(f) = txn.catalog().function_by_oid(user.oid).cloned() {
-                crate::function_deps::FunctionDependents::of(txn.catalog(), &f).drop(txn, env, state)?;
-                txn.catalog_mut().drop_comments(f.oid);
-                txn.catalog_mut().drop_function(f.oid);
-            }
+            // What depends on it went before.
+            crate::functions::drop_all(txn, &[user.oid]);
         }
         views::CONSTRAINT_CLASS_OID => drop_constraint(user.oid, txn, env, state)?,
         views::ATTRDEF_CLASS_OID => {
@@ -689,6 +686,7 @@ fn drop_user(user: &Dependent, txn: &mut Txn, env: &SessionEnv, state: &Statemen
         views::TRIGGER_CLASS_OID => {
             txn.catalog_mut().drop_comments(user.oid);
             txn.catalog_mut().drop_trigger(user.oid);
+            crate::triggers::drop_clones_of(txn, user.oid);
         }
         crate::statistics::STATISTIC_EXT_CLASS_OID => {
             txn.catalog_mut().drop_statistics(user.oid);

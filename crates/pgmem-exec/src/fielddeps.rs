@@ -331,16 +331,7 @@ pub(crate) struct Callers {
 /// The objects whose stored expressions call `f` itself, not another function of its name. An
 /// index goes with its constraint and with its parent's index.
 pub(crate) fn callers(cat: &Catalog, f: &FunctionDef) -> Callers {
-    // Tables, domains and the like name a function without its schema only when PostgreSQL or an
-    // extension has the name too. It then stands for `f` when no other schema has such a function.
-    let others: Vec<&str> = cat.functions().filter(|g| g.name == f.name && g.schema != f.schema).map(|g| g.schema.as_str()).collect();
-    let mut path = pgmem_types::context::search_path().entries;
-    if others.is_empty() {
-        path.push(f.schema.clone());
-    } else {
-        path.retain(|s| *s != f.schema && !others.contains(&s.as_str()));
-    }
-    let changes = pgmem_types::context::with_search_path(&path, || stored_exprs::changes(cat, &Calls { catalog: cat, function: f }));
+    let changes = stored_exprs::changes(cat, &Calls { catalog: cat, function: f });
     let (mut domains, mut functions) = (Vec::new(), Vec::new());
     for change in &changes {
         match change {

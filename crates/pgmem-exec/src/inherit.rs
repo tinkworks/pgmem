@@ -375,6 +375,7 @@ pub(crate) fn merge_columns(b: &Binder, ct: &ir::CreateTable, table: &mut TableD
 /// A local CHECK constraint named like an inherited one: merged when the expressions match
 /// (returns true), an error otherwise (also when the local one is NO INHERIT).
 pub(crate) fn merge_local_check(
+    catalog: &Catalog,
     table: &TableDef,
     plan: &mut InheritPlan,
     name: Option<&str>,
@@ -384,7 +385,8 @@ pub(crate) fn merge_local_check(
 ) -> SqlResult<bool> {
     let (Some(name), ir::TableConstraintKind::Check(expr)) = (name, kind) else { return Ok(false) };
     let Some((_, inh)) = plan.constraints.iter_mut().find(|(n, _)| n == name) else { return Ok(false) };
-    if table.constraints.iter().find(|c| c.name == name).and_then(check_expr) != Some(expr) {
+    let expr = crate::usertypes::qualify_shared_in_expr(expr, table, catalog);
+    if table.constraints.iter().find(|c| c.name == name).and_then(check_expr) != Some(&expr) {
         return Err(SqlError::new(code::DUPLICATE_OBJECT, format!("constraint \"{name}\" for relation \"{}\" already exists", table.name)));
     }
     if no_inherit {
@@ -787,7 +789,10 @@ fn merge_added_check(
     let catalog = txn.catalog();
     let Some(existing) = name.and_then(|n| table.constraints.iter().find(|c| c.name == n)) else { return Ok(false) };
     let mut inh = catalog.constraint_inheritance(existing.oid);
-    if inh.local || inh.count == 0 || catalog.partition_of(table.oid).is_some() || check_expr(existing) != Some(expr) {
+    if inh.local || inh.count == 0 || catalog.partition_of(table.oid).is_some() {
+        return Ok(false);
+    }
+    if check_expr(existing) != Some(&crate::usertypes::qualify_shared_in_expr(expr, table, catalog)) {
         return Ok(false);
     }
     if no_inherit {

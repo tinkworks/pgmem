@@ -465,7 +465,7 @@ pub fn bind_create_table(
         }
     }
     for ir::TableConstraint { name: cname, kind, timing, reloptions, include } in pending {
-        if crate::inherit::merge_local_check(&table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
+        if crate::inherit::merge_local_check(b.catalog, &table, &mut inherit, cname.as_deref(), &kind, timing.no_inherit, state)? {
             continue;
         }
         let n = table.constraints.len();
