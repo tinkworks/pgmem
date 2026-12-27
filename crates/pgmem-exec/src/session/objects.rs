@@ -8,7 +8,8 @@ use crate::eval::{EvalCtx, StatementState};
 use crate::explain::{Plan, Show};
 use crate::plan::OutCol;
 use crate::portal::{Cursor, CursorInfo, PreparedStatement};
-use pgmem_catalog::ConstraintKind;
+use crate::triggers::{Deferred, DeferredEvent};
+use pgmem_catalog::{ConstraintKind, Oid};
 use pgmem_ir::{self as ir, Statement};
 use pgmem_storage::Txn;
 use pgmem_storage::locks::RowLockMode;
@@ -573,21 +574,13 @@ impl Session {
 
     /// Ends the current transaction: commits or rolls back the data, closes the cursors that
     /// do not survive it, and (on commit) applies LISTEN / UNLISTEN and sends notifications.
+    /// A commit runs what the transaction owes ([`Self::run_owed`]) before this.
     pub(super) fn finish_txn(&mut self, mut txn: Txn, commit: bool) -> SqlResult<()> {
-        let pending = std::mem::take(&mut self.pending_checks);
+        self.pending.clear();
         self.constraint_modes = super::ConstraintModes::default();
         let result = if commit {
-            // Deferred constraints are checked at commit; a violation rolls everything back.
-            match self.check_constraints(&mut txn, pending) {
-                Ok(()) => {
-                    self.apply_on_commit(&mut txn);
-                    self.commit_rechecked(txn)
-                }
-                Err(e) => {
-                    txn.rollback();
-                    Err(e)
-                }
-            }
+            self.apply_on_commit(&mut txn);
+            self.commit_rechecked(txn)
         } else {
             txn.rollback();
             Ok(())
@@ -638,6 +631,63 @@ impl Session {
         let env = self.env();
         let state = StatementState::default();
         txn.commit_checked(|txn, table| crate::dml::commit_unique::recheck(txn, table, &env, &state))
+    }
+
+    /// Runs the deferred constraint checks and triggers before a commit, also those the triggers
+    /// queue meanwhile (`AfterTriggerFireDeferred`); a failure rolls everything back. Notices
+    /// go to `pending_notices`. The reported settings the triggers changed.
+    pub(super) fn run_owed(&mut self) -> SqlResult<Vec<(String, String)>> {
+        let mut reported = Vec::new();
+        while !self.pending.is_empty() {
+            let due = std::mem::take(&mut self.pending);
+            reported.extend(self.run_deferred(due)?);
+        }
+        Ok(reported)
+    }
+
+    /// Runs `due` in order. The caller has set how long all of it together may wait
+    /// ([`Txn::set_wait_limits`]).
+    fn run_deferred(&mut self, due: Vec<Deferred>) -> SqlResult<Vec<(String, String)>> {
+        let mut reported = Vec::new();
+        let mut due = due.into_iter().peekable();
+        while let Some(next) = due.next() {
+            let mut checks = Vec::new();
+            let mut events = Vec::new();
+            // Runs of checks, and of triggers, share a statement.
+            match next {
+                Deferred::Check { table, constraint } => {
+                    checks.push((table, constraint));
+                    while let Some(Deferred::Check { table, constraint }) = due.next_if(|d| matches!(d, Deferred::Check { .. })) {
+                        checks.push((table, constraint));
+                    }
+                }
+                Deferred::Trigger(e) => {
+                    events.push(e);
+                    while let Some(Deferred::Trigger(e)) = due.next_if(|d| matches!(d, Deferred::Trigger(_))) {
+                        events.push(e);
+                    }
+                }
+            }
+            // These need the open transaction (its types and catalog).
+            let ctx = self.format_context();
+            let mut env = self.env();
+            let mut txn = self.txn.take().ok_or_else(|| SqlError::internal("no transaction"))?;
+            let result = if events.is_empty() {
+                self.check_constraints(&mut txn, checks).map(|()| None)
+            } else {
+                let _ctx = pgmem_types::context::enter(ctx);
+                Arc::make_mut(&mut env.pending_tables).extend(events.iter().map(|e| e.table));
+                let state = StatementState::default();
+                let result = fire_events(&events, &mut txn, &env, &state);
+                self.pending_notices.extend(state.notices.take());
+                result.map(|()| Some(state))
+            };
+            self.txn = Some(txn);
+            if let Some(state) = result? {
+                reported.extend(self.absorb(&state));
+            }
+        }
+        Ok(reported)
     }
 
     /// Runs deferred constraint checks: (table OID, constraint name) against the table's rows.
@@ -715,24 +765,16 @@ impl Session {
         } else {
             let _ctx = pgmem_types::context::enter(self.format_context());
             for n in names {
-                let matches: Vec<_> = catalog
-                    .tables()
-                    .filter(|t| {
-                        n.schema().is_none_or(|s| s == t.schema)
-                            && (n.schema().is_some() || crate::reg::relation_visible(&catalog, &t.schema, &t.name))
-                    })
-                    .flat_map(|t| t.constraints.iter().filter(|c| c.name == n.base()).map(move |c| (t.oid, c)))
-                    .collect();
-                if matches.is_empty() {
-                    return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{}\" does not exist", n.base())));
-                }
-                for (table, c) in matches {
-                    if !c.deferrable {
-                        return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{}\" is not deferrable", c.name)));
+                for (table, oid, name, deferrable) in constraints_named(&catalog, n)? {
+                    if !deferrable {
+                        if deferred {
+                            return Err(SqlError::new(code::WRONG_OBJECT_TYPE, format!("constraint \"{name}\" is not deferrable")));
+                        }
+                        continue;
                     }
-                    chosen.push((table, c.oid, c.name.clone()));
                     // A partition's foreign key, maybe of another name, follows its parent's.
-                    let copies = crate::partition_fk::copies(&catalog, table, c.oid);
+                    let copies = crate::partition_fk::copies(&catalog, table, oid);
+                    chosen.push((table, oid, name));
                     chosen.extend(copies.into_iter().map(|(t, c)| (t.oid, c.oid, c.name)));
                 }
             }
@@ -752,24 +794,25 @@ impl Session {
                 ..Default::default()
             });
         }
-        if !deferred {
-            let due: Vec<_> = if names.is_empty() {
-                std::mem::take(&mut self.pending_checks)
-            } else {
-                let (due, rest) = std::mem::take(&mut self.pending_checks)
-                    .into_iter()
-                    .partition(|(t, n)| chosen.iter().any(|(ct, _, cn)| ct == t && cn == n));
-                self.pending_checks = rest;
-                due
+        let mut result = tag("SET CONSTRAINTS");
+        if !deferred && self.txn.is_some() {
+            let is_due = |d: &Deferred| {
+                names.is_empty()
+                    || match d {
+                        Deferred::Check { table, constraint } => chosen.iter().any(|(t, _, c)| t == table && c == constraint),
+                        Deferred::Trigger(e) => chosen.iter().any(|(_, c, _)| *c == e.constraint),
+                    }
             };
-            if let Some(mut txn) = self.txn.take() {
-                txn.set_wait_limits(self.wait_limits());
-                let result = self.check_constraints(&mut txn, due);
-                self.txn = Some(txn);
-                result?;
+            let (due, rest) = std::mem::take(&mut self.pending).into_iter().partition(is_due);
+            self.pending = rest;
+            let limits = self.wait_limits();
+            if let Some(txn) = self.txn.as_mut() {
+                txn.set_wait_limits(limits);
             }
+            result.changed_settings = self.run_deferred(due)?;
+            result.notices = std::mem::take(&mut self.pending_notices);
         }
-        Ok(tag("SET CONSTRAINTS"))
+        Ok(result)
     }
 
     /// ROLLBACK TO the savepoint at `depth`: forgets what was queued after it.
@@ -968,4 +1011,53 @@ fn same_type(a: &Type, b: &Type) -> bool {
         _ => false,
     };
     a == b || record(a) && record(b)
+}
+
+/// Fires deferred constraint triggers. Each starts on a fresh snapshot, at READ COMMITTED.
+fn fire_events(events: &[Arc<DeferredEvent>], txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let catalog = Arc::new(txn.catalog().clone());
+    let result = crate::detail_privileges::as_reader(&catalog, env, || {
+        events.iter().try_for_each(|e| {
+            txn.begin_statement()?;
+            crate::triggers::fire_deferred(e, txn, env, state)
+        })
+    });
+    txn.end_restartable();
+    // The statements inside the triggers start over on their own; nothing can rerun the triggers.
+    result.map_err(|e| if e.code == code::STATEMENT_RESTART { super::gave_up(None) } else { e })
+}
+
+/// The constraints `name` stands for in SET CONSTRAINTS (`AfterTriggerSetState`): those of that
+/// name in its schema, or in the first schema of the search path that has one. For each its
+/// table, OID, name and whether it is deferrable.
+fn constraints_named(catalog: &pgmem_catalog::Catalog, name: &ir::ObjectName) -> SqlResult<Vec<(Oid, Oid, String, bool)>> {
+    let base = name.base();
+    let in_schema = |schema: &str| -> Vec<(Oid, Oid, String, bool)> {
+        let tables = catalog.tables().filter(|t| t.schema == schema);
+        let mut found: Vec<_> = tables
+            .flat_map(|t| t.constraints.iter().filter(|c| c.name == base).map(|c| (t.oid, c.oid, c.name.clone(), c.deferrable)))
+            .collect();
+        let triggers = catalog.triggers().filter(|t| t.constraint != 0 && t.constraint_name == base);
+        found.extend(
+            triggers
+                .filter(|t| catalog.table_by_oid(t.table).is_some_and(|r| r.schema == schema))
+                .map(|t| (t.table, t.constraint, t.constraint_name.clone(), t.deferrable)),
+        );
+        found
+    };
+    let found = match name.schema() {
+        Some(s) => {
+            let temp = pgmem_types::context::search_path().temp_schema.filter(|_| s == "pg_temp");
+            let s = temp.as_deref().unwrap_or(s);
+            if !catalog.schema_exists(s) {
+                return Err(SqlError::new(code::INVALID_SCHEMA_NAME, format!("schema \"{s}\" does not exist")));
+            }
+            in_schema(s)
+        }
+        None => catalog.resolved_search_path().iter().map(|s| in_schema(s)).find(|f| !f.is_empty()).unwrap_or_default(),
+    };
+    if found.is_empty() {
+        return Err(SqlError::new(code::UNDEFINED_OBJECT, format!("constraint \"{base}\" does not exist")));
+    }
+    Ok(found)
 }

@@ -293,7 +293,7 @@ impl Checks<'_> {
         if !self.env.constraint_modes.deferred(con) {
             return false;
         }
-        let key = (table.oid, con.name.clone());
+        let key = triggers::Deferred::Check { table: table.oid, constraint: con.name.clone() };
         let mut d = self.state.deferred.borrow_mut();
         if !d.contains(&key) {
             d.push(key);

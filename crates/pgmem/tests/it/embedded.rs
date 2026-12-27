@@ -149,6 +149,25 @@ fn outcome_describes_columns_tags_and_notices() {
 }
 
 #[test]
+fn notices_of_the_commit_are_the_last_outcomes() {
+    let e = Embedded::new();
+    let mut s = e.session();
+    for sql in [
+        "CREATE TABLE t (id int)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'at commit'; PERFORM 1 / NEW.id; RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER c AFTER INSERT ON t INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        s.query(sql).expect("setup");
+    }
+    let results = s.execute_batch("INSERT INTO t VALUES (1); SELECT 1");
+    let notices: Vec<_> = results.iter().map(|r| r.as_ref().expect("runs").notices.len()).collect();
+    assert_eq!(notices, [0, 1]);
+    let results = s.execute_batch("INSERT INTO t VALUES (0); SELECT 1");
+    let err = results.last().expect("results").as_ref().expect_err("division by zero");
+    assert_eq!((err.code(), err.notices().len()), ("22012", 1));
+}
+
+#[test]
 fn error_outcome_carries_notices_emitted_before_it() {
     let e = Embedded::new();
     let mut s = e.session();
