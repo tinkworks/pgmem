@@ -91,7 +91,7 @@ pub fn not_updatable_reason(v: &ViewDef) -> Option<&'static str> {
     if sel.distinct != ir::Distinct::All {
         return Some("Views containing DISTINCT are not automatically updatable.");
     }
-    if !sel.group_by.is_empty() {
+    if sel.has_group_by() {
         return Some("Views containing GROUP BY are not automatically updatable.");
     }
     if sel.having.is_some() {

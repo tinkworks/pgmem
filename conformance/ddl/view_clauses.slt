@@ -367,12 +367,12 @@ query rowsort
 SELECT v.relname, d.refclassid::regclass, CASE d.refclassid WHEN 'pg_proc'::regclass THEN d.refobjid::regprocedure::text WHEN 'pg_type'::regclass THEN d.refobjid::regtype::text ELSE d.refobjid::regclass::text END AS object, d.refobjsubid FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid AND d.classid = 'pg_rewrite'::regclass JOIN pg_class v ON v.oid = w.ev_class WHERE v.relname IN ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c9', 'c10', 'c11', 'c12', 'c13', 'c15', 'c16') AND d.refobjid <> v.oid
 ----
 relname:name | refclassid:regclass | object:text | refobjsubid:int4
-c4 | pg_class | t | 4
 c1 | pg_class | t | 2
 c1 | pg_class | t | 3
 c2 | pg_class | t | 5
 c3 | pg_class | t | 5
 c3 | pg_class | t | 6
+c4 | pg_class | t | 4
 c5 | pg_class | t | 2
 c5 | pg_class | t | 3
 c6 | pg_class | t | 2
@@ -511,13 +511,13 @@ relname:name | refclassid:regclass | object:text | refobjsubid:int4
 w1 | pg_class | t | 2
 w6 | pg_class | t | 2
 w8 | pg_class | t | 2
+w15 | pg_class | u | 2
+w15 | pg_class | t | 2
 w10 | pg_class | u | 2
 w10 | pg_class | t | 2
 w12 | pg_class | t | 2
 w12 | pg_class | t | 3
 w14 | pg_class | t | 2
-w15 | pg_class | u | 2
-w15 | pg_class | t | 2
 w24 | pg_class | t | 2
 w26 | pg_class | t | 2
 w27 | pg_class | t | 2
@@ -1138,3 +1138,50 @@ select * from (values (1), (2) order by "*VALUES*".column1 desc limit 1) v
 ----
 column1:int4
 2
+
+# GROUP BY () is a GROUP BY without an aggregate too
+query
+select 1 as one from fl group by ()
+----
+one:int4
+1
+
+query
+select 1 as one from e0 group by ()
+----
+one:int4
+1
+
+statement error 42803 column "fl.a" must appear in the GROUP BY clause or be used in an aggregate function
+select a from fl group by ()
+
+statement error 42803 column "e0.a" must appear in the GROUP BY clause or be used in an aggregate function
+select a from e0 group by ()
+
+statement error 0A000 FOR UPDATE is not allowed with GROUP BY clause
+select 1 from fl group by () for update
+
+statement ok
+create view one_group as select 1 as x from fl group by ()
+
+statement error 55000 cannot delete from view "one_group"
+delete from one_group
+
+query
+select count(*) from fl
+----
+count:int8
+5
+
+# A view names nothing that a security_invoker view it reads calls
+statement ok
+create view inv with (security_invoker) as select vf(1, 1) as x from t where m = 'a'
+
+statement ok
+create view over_inv as select x from inv
+
+query rowsort
+select v.relname, d.refclassid::regclass, d.refobjid::regclass, d.refobjsubid from pg_depend d join pg_rewrite w on w.oid = d.objid join pg_class v on v.oid = w.ev_class where v.relname = 'over_inv' and d.deptype = 'n'
+----
+relname:name | refclassid:regclass | refobjid:regclass | refobjsubid:int4
+over_inv | pg_class | inv | 1

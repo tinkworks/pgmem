@@ -2804,6 +2804,11 @@ impl With {
 }
 
 impl Select {
+    /// Whether there is a GROUP BY clause. `GROUP BY ()` has no keys, only a set.
+    pub fn has_group_by(&self) -> bool {
+        !self.group_by.is_empty() || self.grouping_sets.is_some()
+    }
+
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         if let Distinct::On(exprs) = &mut self.distinct {
             exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));

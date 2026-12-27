@@ -378,7 +378,7 @@ impl Binder<'_> {
         if let Some(l) = locking.first() {
             let what = if !matches!(s.distinct, ir::Distinct::All) {
                 Some("DISTINCT clause")
-            } else if !s.group_by.is_empty() {
+            } else if s.has_group_by() {
                 Some("GROUP BY clause")
             } else if s.having.is_some() {
                 Some("HAVING clause")
@@ -541,7 +541,7 @@ impl Binder<'_> {
             d.iter().for_each(|k| collect(&k.expr));
         }
         // An aggregate of this level inside a subquery (`(SELECT sum(t.x))`) groups it too.
-        let grouped = !group.is_empty() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
+        let grouped = s.has_group_by() || !all_aggs.is_empty() || having.is_some() || level.sublink_aggs.get();
         if grouped && let Some(l) = locking.first() {
             return Err(lock_misuse(l, "aggregate functions"));
         }
@@ -1400,7 +1400,9 @@ impl Binder<'_> {
                     })
                 };
                 let attributes = self.attributes.take();
-                let bound = if crate::views::security_invoker(&view) { run() } else { self.quietly(run) }?;
+                // What it calls is the caller's to run then, but still not named by the query that reads it.
+                let own = crate::views::security_invoker(&view) && self.constants_read.borrow().is_none();
+                let bound = if own { run() } else { self.quietly(run) }?;
                 self.attributes.replace(attributes);
                 let mut cols: Vec<ScopeCol> = bound
                     .columns
