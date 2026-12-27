@@ -19,7 +19,7 @@ pub(crate) struct Known {
     pub objects: Vec<(Oid, i32)>,
     pub columns: Vec<Column>,
     pub tables: Vec<Oid>,
-    /// The relations, types and functions that go anyway, and the views listed so far.
+    /// The relations, types and functions (`functions::dropped_name`) that go anyway, and the views listed so far.
     pub dropping: Vec<QualName>,
     /// The policies, rules and triggers listed so far, as messages name them.
     pub labels: Vec<String>,
@@ -226,7 +226,7 @@ fn direct_dependents(cat: &Catalog, f: &FunctionDef, known: &mut Known) -> Vec<(
     }
     let callers = functions.into_iter().chain(crate::body_moves::calling(cat, f));
     for g in callers.chain(crate::aggregates::using(cat, f.oid).map(|g| g.oid)).filter_map(|oid| cat.function_by_oid(oid)) {
-        if !known.dropping.contains(&QualName::new(&g.schema, &g.name)) {
+        if !known.dropping.contains(&crate::functions::dropped_name(g)) {
             out.push(((g.oid, 0), Part::Function(g.oid), format!("function {}", crate::functions::qualified_signature(cat, g))));
         }
     }

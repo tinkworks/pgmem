@@ -2952,7 +2952,9 @@ const OBJECTS: &str = "CREATE SCHEMA sc; CREATE SCHEMA se; CREATE TABLE sc.tab (
     CREATE FUNCTION add(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 + $2'; \
     CREATE TYPE comp AS (x int); CREATE FUNCTION to_comp(int) RETURNS comp IMMUTABLE LANGUAGE sql AS 'SELECT ROW($1)::comp'; \
     CREATE CAST (int AS comp) WITH FUNCTION to_comp(int); \
-    CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'";
+    CREATE FUNCTION trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+    CREATE TYPE rng AS RANGE (subtype = int); CREATE VIEW vw AS SELECT 1 AS one; \
+    CREATE TABLE parted (i int) PARTITION BY LIST (i); CREATE TABLE part PARTITION OF parted FOR VALUES IN (1)";
 
 /// How B's statement ends when it runs while A's transaction is open, and whether it waited for A.
 fn outcome_and_wait(level: &str, a_sql: &str, b_sql: &'static str) -> (Result<(), String>, bool) {
@@ -3033,6 +3035,77 @@ fn a_function_drop_and_a_new_use_wait_for_each_other() {
     let (drop, create) = ("DROP FUNCTION to_comp(int) CASCADE", "CREATE VIEW n AS SELECT 1::comp AS c");
     assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
     assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Ok(()), true), "A `{create}`, B `{drop}`");
+}
+
+/// So do a type, or the row type of a table or view, and every kind of definition that uses it.
+#[test]
+fn a_type_drop_and_a_new_use_wait_for_each_other() {
+    const DOM: &str = "DROP DOMAIN dom";
+    for (drop, create) in [
+        (DOM, "CREATE FUNCTION n(dom) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n(dom[]) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n() RETURNS TABLE (d dom) LANGUAGE sql AS 'SELECT NULL::dom'"),
+        (DOM, "CREATE FUNCTION n(t text DEFAULT 'a'::dom::text) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        (DOM, "CREATE FUNCTION n() RETURNS text LANGUAGE sql RETURN 'a'::dom::text"),
+        (DOM, "CREATE AGGREGATE n(dom) (SFUNC = array_append, STYPE = dom[])"),
+        (DOM, "CREATE TABLE n (i int CHECK ('a'::dom IS NOT NULL))"),
+        (DOM, "CREATE TABLE n (i int, b bool GENERATED ALWAYS AS ('a'::dom IS NULL) STORED)"),
+        (DOM, "ALTER TABLE other ADD CHECK ('a'::dom IS NOT NULL)"),
+        (DOM, "CREATE INDEX n ON other (i) WHERE 'a'::dom IS NOT NULL"),
+        (DOM, "CREATE STATISTICS n ON (i::text::dom IS NULL), i FROM other"),
+        (DOM, "CREATE POLICY n ON other USING ('a'::dom IS NOT NULL)"),
+        (DOM, "CREATE DOMAIN n AS text CHECK (value::dom IS NOT NULL)"),
+        (DOM, "CREATE DOMAIN n AS text DEFAULT 'a'::dom::text"),
+        ("DROP TYPE rng", "CREATE FUNCTION n(rng) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TYPE rng", "CREATE FUNCTION n(rng_multirange) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other", "CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other", "CREATE FUNCTION n() RETURNS SETOF other LANGUAGE sql AS 'SELECT 1, 2'"),
+        ("DROP TABLE parted", "CREATE FUNCTION n(part) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP VIEW vw", "CREATE FUNCTION n(vw) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP SCHEMA sc CASCADE", "CREATE FUNCTION n(sc.tab) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+    ] {
+        assert_eq!(outcome_and_wait("READ COMMITTED", drop, create), (Err("42704".into()), true), "A `{drop}`, B `{create}`");
+        let refused = if drop.ends_with("CASCADE") { Ok(()) } else { Err("2BP01".into()) };
+        assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (refused, true), "A `{create}`, B `{drop}`");
+    }
+    // PostgreSQL 16 to 18 fail to open the relation (XX000).
+    let (drop, create) = ("DROP TABLE other", "CREATE TABLE n (o other)");
+    let (end, waited) = outcome_and_wait("READ COMMITTED", drop, create);
+    assert!(waited && matches!(end.as_ref().map_err(String::as_str), Err("42704" | "XX000")), "{end:?}");
+    assert_eq!(outcome_and_wait("READ COMMITTED", create, drop), (Err("2BP01".into()), true), "A `{create}`, B `{drop}`");
+    // A change of the table that keeps the row type does not wait for its new users.
+    let (alter, create) = ("CREATE FUNCTION n(other) RETURNS int LANGUAGE sql AS 'SELECT 1'", "ALTER TABLE other ALTER i SET DEFAULT 1");
+    assert_eq!(outcome_and_wait("READ COMMITTED", alter, create), (Ok(()), false));
+}
+
+/// `CASCADE` waits for those who use what goes with the functions over a type, and takes along functions
+/// committed meanwhile.
+#[test]
+fn a_cascading_type_drop_waits_for_users_of_its_functions() {
+    for (drop, function) in [
+        ("DROP TYPE en CASCADE", "CREATE FUNCTION over_it(en) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP TABLE other CASCADE", "CREATE FUNCTION over_it(other) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+        ("DROP VIEW vw CASCADE", "CREATE FUNCTION over_it(vw) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1'"),
+    ] {
+        for (user, uses) in [
+            ("CREATE TABLE n (i int DEFAULT over_it(NULL))", "INSERT INTO n VALUES (1)"),
+            ("CREATE TABLE n (i int CHECK (over_it(NULL) > 0))", "INSERT INTO n VALUES (1)"),
+            ("CREATE VIEW n AS SELECT over_it(NULL)", "SELECT 1 FROM n"),
+        ] {
+            let (db, mut a) = setup();
+            a.batch_execute(OBJECTS).expect("setup");
+            a.batch_execute(&format!("{function}; {user}; BEGIN; {uses}")).expect("A");
+            let w = spawn(db.connect(), drop);
+            assert!(w.outcome_within(Duration::from_millis(150)).is_none(), "`{drop}` waits for `{uses}`, `{user}`");
+            a.batch_execute("COMMIT").expect("A commits");
+            assert!(w.outcome().is_ok(), "`{drop}`, `{user}`");
+            w.join();
+            holds(&mut a, "SELECT (count(*) = 0)::int FROM pg_proc WHERE proname = 'over_it'");
+        }
+        let (stmt, commit, _db, mut c) = race(OBJECTS, function, drop, "CREATE TABLE zz_b (i int)");
+        assert_eq!(stmt.and(commit), Ok(()), "A `{function}`, B `{drop}`");
+        holds(&mut c, "SELECT (count(*) = 0)::int FROM pg_proc WHERE proname = 'over_it'");
+    }
 }
 
 /// So do a move into a schema and its drop, and a use of a type whose name another one has by then.

@@ -662,6 +662,12 @@ pub(crate) fn still_used(what: &str, users: &[crate::catalog_views::Dependent]) 
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
+/// How the lists of what a statement drops name `f`, which can share its name with a relation or type.
+/// No identifier has a NUL.
+pub(crate) fn dropped_name(f: &FunctionDef) -> QualName {
+    QualName::new(&f.schema, &format!("\0{}", f.oid))
+}
+
 /// Drops `functions`, on which nothing depends any more.
 pub(crate) fn drop_all(txn: &mut Txn, functions: &[Oid]) {
     let cat = txn.catalog_mut();

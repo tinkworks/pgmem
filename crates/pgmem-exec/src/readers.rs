@@ -170,7 +170,11 @@ pub(crate) fn drop_all(
             continue;
         }
         dropped.push(r.describe(txn.catalog()));
-        // Before the users of its row type, which it may read itself.
+        if let Some(name) = r.relation().filter(|_| !matches!(r, Reader::Sequence(_))) {
+            // The users of its row type, which it can be itself. They are named with the type.
+            let going: Vec<QualName> = dropping.iter().cloned().chain([name]).collect();
+            crate::typeddl::drop_dependents(txn, rowtype_oid_of(r.oid()), &going, dropped, env, state)?;
+        }
         match r {
             Reader::View(v) => {
                 txn.catalog_mut().drop_view(&QualName::new(&v.schema, &v.name));
@@ -180,15 +184,12 @@ pub(crate) fn drop_all(
             }
             Reader::Policy(p) => {
                 txn.catalog_mut().drop_policy(p.oid);
-                continue;
             }
             Reader::Rule(r) => {
                 txn.catalog_mut().drop_rule(r.oid);
-                continue;
             }
-            Reader::Sequence(_) => continue,
+            Reader::Sequence(_) => {}
         }
-        crate::typeddl::drop_dependents(txn, rowtype_oid_of(r.oid()), dropping, dropped, env, state)?;
     }
     Ok(())
 }
@@ -202,6 +203,13 @@ fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     format!("{kind} {}", display_name(cat, &QualName::new(rel.schema(), rel.name())))
 }
 
+/// The partitions of table `oid`, which go with it, by age.
+pub(crate) fn partitions(cat: &Catalog, oid: Oid) -> Vec<Arc<TableDef>> {
+    let mut out: Vec<Arc<TableDef>> = cat.partition_descendants(oid).into_iter().collect();
+    out.sort_by_key(|p| p.oid);
+    out
+}
+
 /// The DETAIL lines for what depends on the relation, type or extension `oid`, those in `dropping`
 /// aside.
 pub(crate) fn user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName]) -> Vec<String> {
@@ -213,8 +221,14 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
     if let Some(rel) = cat.relation_by_oid(oid) {
         let readers = unseen(of_relation(cat, &rel, &describe_relation(cat, &rel), dropping), seen);
         // A child's columns go with the child, and each reader is listed once, below.
-        let going: Vec<QualName> = dropping.iter().cloned().chain(readers.iter().filter_map(|(r, _)| r.relation())).collect();
+        let partitions = partitions(cat, oid);
+        let names = readers.iter().filter_map(|(r, _)| r.relation()).chain(partitions.iter().map(|p| p.qualified()));
+        let going: Vec<QualName> = dropping.iter().cloned().chain(names).collect();
         let mut out = crate::rowtype_deps::drop_lines(cat, oid, rel.name(), &going);
+        partitions.iter().for_each(|p| out.extend(crate::rowtype_deps::drop_lines(cat, p.oid, &p.name, &going)));
+        if !partitions.is_empty() {
+            crate::ddl::keep_last_lines(&mut out);
+        }
         out.extend(lines(cat, &readers, dropping));
         return out;
     }
@@ -242,6 +256,7 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
 pub(crate) fn listed_objects(cat: &Catalog, oid: Oid, dropping: &[QualName], out: &mut Vec<(Oid, i32)>) {
     let Some(rel) = cat.relation_by_oid(oid) else { return };
     let mut rowtypes = vec![rowtype_oid_of(oid)];
+    rowtypes.extend(partitions(cat, oid).iter().map(|p| rowtype_oid_of(p.oid)));
     for (r, _) in of_relation(cat, &rel, "", dropping) {
         if !out.contains(&(r.oid(), 0)) {
             out.push((r.oid(), 0));
@@ -267,7 +282,16 @@ pub(crate) fn drop_users(
     };
     let readers = of_relation(txn.catalog(), &rel, "", dropping);
     // Each reader goes below, a child with its columns.
-    let going: Vec<QualName> = dropping.iter().cloned().chain(readers.iter().filter_map(|(r, _)| r.relation())).collect();
-    crate::typeddl::drop_dependents(txn, rowtype_oid_of(oid), &going, dropped, env, state)?;
+    let partitions = partitions(txn.catalog(), oid);
+    let names = readers.iter().filter_map(|(r, _)| r.relation()).chain(partitions.iter().map(|p| p.qualified()));
+    let going: Vec<QualName> = dropping.iter().cloned().chain(names).collect();
+    // What uses several of the row types goes with the newest, and is reported last.
+    let mut groups = Vec::new();
+    for relation in partitions.iter().rev().map(|p| p.oid).chain([oid]) {
+        let mut group = Vec::new();
+        crate::typeddl::drop_dependents(txn, rowtype_oid_of(relation), &going, &mut group, env, state)?;
+        groups.push(group);
+    }
+    dropped.extend(groups.into_iter().rev().flatten());
     drop_all(txn, &readers, dropping, dropped, env, state)
 }

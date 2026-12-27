@@ -1,4 +1,4 @@
-//! What a `DROP` that takes functions lists as depending on them (#404): the DETAIL of the error and the
+//! What a `DROP` that takes functions, or types they use, lists as depending on them (#404): the DETAIL of the error and the
 //! notice of CASCADE. The conformance corpus (`ddl/function_dependents.slt`) has the codes and the results.
 
 use crate::support::{RawConn, expect_code, setup};
@@ -166,5 +166,77 @@ fn drop_extension_lists_users_of_marked_functions() {
             ("default value for column d of table t", to_c),
             ("view v", to_c),
         ],
+    );
+}
+
+/// The functions over a type or row type go with it, and so does what uses them.
+#[test]
+fn drop_type_lists_the_functions_over_it() {
+    const G: &str = "function g(en)";
+    let setup = |more: &str| {
+        format!(
+            "CREATE TYPE en AS ENUM ('a'); CREATE FUNCTION g(en) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE TABLE t (e en, i int); {more}"
+        )
+    };
+    assert_dependents(
+        &setup(
+            "CREATE VIEW v AS SELECT g(e) AS x FROM t; CREATE INDEX ix ON t (g(e)); CREATE FUNCTION h(en[]) RETURNS en LANGUAGE sql AS 'SELECT NULL::en'",
+        ),
+        "DROP TYPE en",
+        &[(G, "type en"), ("column e of table t", "type en"), ("view v", "column e of table t"), ("function h(en[])", "type en")],
+    );
+    // A view that calls a function newer than the table goes with the function.
+    assert_dependents(
+        &setup("CREATE FUNCTION h(en) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT h(e) AS x FROM t"),
+        "DROP TYPE en",
+        &[(G, "type en"), ("column e of table t", "type en"), ("function h(en)", "type en"), ("view v", "function h(en)")],
+    );
+    // One that uses both goes with the first.
+    assert_dependents(
+        &setup(
+            "CREATE DOMAIN d AS int; CREATE FUNCTION h(en, d) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION k(d) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        ),
+        "DROP TYPE en, d",
+        &[("function k(d)", "type d"), (G, "type en"), ("column e of table t", "type en"), ("function h(en,d)", "type en")],
+    );
+}
+
+#[test]
+fn drop_table_lists_the_functions_over_its_row_type() {
+    // A function can have the name of the table.
+    assert_dependents(
+        "CREATE TABLE t (i int); CREATE FUNCTION t(t) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT i FROM t; \
+         CREATE FUNCTION g(v) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE child () INHERITS (t); \
+         CREATE FUNCTION h(child) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "DROP TABLE t",
+        &[
+            ("function t(t)", "type t"),
+            ("view v", "table t"),
+            ("function g(v)", "type v"),
+            ("table child", "table t"),
+            ("function h(child)", "type child"),
+        ],
+    );
+    // What uses the row type of a partition too is listed with the partition.
+    assert_dependents(
+        "CREATE TABLE p (i int) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE u (a p, b p1); \
+         CREATE FUNCTION g(p1, p) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION h(p) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "DROP TABLE p",
+        &[
+            ("column a of table u", "type p"),
+            ("function h(p)", "type p"),
+            ("column b of table u", "type p1"),
+            ("function g(p1,p)", "type p1"),
+        ],
+    );
+}
+
+#[test]
+fn drop_schema_lists_a_function_over_several_of_its_types_once() {
+    assert_dependents(
+        "CREATE SCHEMA s; CREATE TYPE s.a AS ENUM ('x'); CREATE TABLE s.b (i int); \
+         CREATE FUNCTION g(s.a, s.b) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION s.h(s.a) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "DROP SCHEMA s",
+        &[("type s.a", "schema s"), ("table s.b", "schema s"), ("function g(s.a,s.b)", "type s.b"), ("function s.h(s.a)", "schema s")],
     );
 }
