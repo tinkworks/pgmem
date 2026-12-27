@@ -1317,15 +1317,32 @@ fn truncate_targets(catalog: &Catalog, table: &Arc<TableDef>, recurse: bool, out
     }
 }
 
-/// The tables a truncated `target` needs truncated too: those with a foreign key to it, or to a
-/// partitioned table it is a partition of.
-fn truncate_referencing(catalog: &Catalog, target: &TableDef) -> Vec<Arc<TableDef>> {
-    let ancestors = catalog.partition_ancestors(target.oid);
-    let referenced: Vec<QualName> =
-        std::iter::once(target.qualified()).chain(ancestors.iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified()))).collect();
+/// The tables outside `targets` that must be truncated with them, by OID (`heap_truncate_find_FKs`):
+/// those with a foreign key to one of them, or to a partitioned table one is a partition of.
+fn truncate_referencing(catalog: &Catalog, targets: &[Arc<TableDef>]) -> Vec<Arc<TableDef>> {
+    let mut referenced: Vec<QualName> = Vec::new();
+    for t in targets {
+        referenced.push(t.qualified());
+        referenced.extend(catalog.partition_ancestors(t.oid).iter().filter_map(|a| Some(catalog.table_by_oid(*a)?.qualified())));
+    }
     let refers =
         |c: &pgmem_catalog::Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_table, .. } if referenced.contains(ref_table));
-    catalog.tables().filter(|o| o.constraints.iter().any(refers)).cloned().collect()
+    let mut out: Vec<Arc<TableDef>> =
+        catalog.tables().filter(|o| o.constraints.iter().any(refers) && targets.iter().all(|t| t.oid != o.oid)).cloned().collect();
+    out.sort_by_key(|t| t.oid);
+    out
+}
+
+/// Adds to `tables` what `TRUNCATE ... CASCADE` empties with them, in PostgreSQL's order: every table
+/// that references one of those so far, then those that reference the new ones, and so on.
+fn truncate_add_cascaded(catalog: &Catalog, tables: &mut Vec<Arc<TableDef>>) {
+    loop {
+        let found = truncate_referencing(catalog, tables);
+        if found.is_empty() {
+            return;
+        }
+        tables.extend(found);
+    }
 }
 
 /// The tables `TRUNCATE ... CASCADE` empties that it does not name.
@@ -1337,15 +1354,7 @@ pub(crate) fn truncate_cascade(catalog: &Catalog, t: &ir::Truncate) -> Vec<Arc<T
         }
     }
     let named = tables.len();
-    let mut i = 0;
-    while let Some(target) = tables.get(i).cloned() {
-        for r in truncate_referencing(catalog, &target) {
-            if tables.iter().all(|t| t.oid != r.oid) {
-                tables.push(r);
-            }
-        }
-        i += 1;
-    }
+    truncate_add_cascaded(catalog, &mut tables);
     tables.split_off(named)
 }
 
@@ -1366,26 +1375,23 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
         truncate_targets(txn.catalog(), &table, !only, &mut tables);
     }
     // Tables referencing a truncated table must be truncated too (CASCADE adds them).
-    let mut i = 0;
-    while i < tables.len() {
-        let target = Arc::clone(&tables[i]);
-        for r in truncate_referencing(txn.catalog(), &target) {
-            if tables.iter().any(|t| t.oid == r.oid) {
-                continue;
-            }
-            if !t.cascade {
+    if t.cascade {
+        let named = tables.len();
+        truncate_add_cascaded(txn.catalog(), &mut tables);
+        state.notices.borrow_mut().extend(tables[named..].iter().map(|r| Notice {
+            severity: "NOTICE",
+            code: "00000",
+            message: format!("truncate cascades to table \"{}\"", r.name),
+        }));
+    } else {
+        for target in &tables {
+            let referencing = truncate_referencing(txn.catalog(), std::slice::from_ref(target));
+            if let Some(r) = referencing.iter().find(|r| tables.iter().all(|t| t.oid != r.oid)) {
                 return Err(SqlError::feature_not_supported("cannot truncate a table referenced in a foreign key constraint")
                     .with_detail(format!("Table \"{}\" references \"{}\".", r.name, target.name))
                     .with_hint(format!("Truncate table \"{}\" at the same time, or use TRUNCATE ... CASCADE.", r.name)));
             }
-            state.notices.borrow_mut().push(Notice {
-                severity: "NOTICE",
-                code: "00000",
-                message: format!("truncate cascades to table \"{}\"", r.name),
-            });
-            tables.push(r);
         }
-        i += 1;
     }
     crate::triggers::truncate(&tables, pgmem_catalog::TriggerTiming::Before, txn, env, state)?;
     for def in &tables {

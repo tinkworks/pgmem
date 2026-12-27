@@ -7,14 +7,14 @@ PostgreSQL 18; CI re-verifies every record against PostgreSQL and runs it agains
 A record passes when pgmem returns the same column names, column types and text values, or
 the same SQLSTATE and error message.
 
-pgmem passes **11606 / 11606 records (100.0%)**.
+pgmem passes **11616 / 11616 records (100.0%)**.
 
 | Area | Records | Pass | Rate |
 |---|---:|---:|---:|
 | catalog | 827 | 827 | 100.0% |
 | constraints | 334 | 334 | 100.0% |
 | ddl | 3991 | 3991 | 100.0% |
-| dml | 580 | 580 | 100.0% |
+| dml | 590 | 590 | 100.0% |
 | functions | 1243 | 1243 | 100.0% |
 | queries | 1113 | 1113 | 100.0% |
 | session | 1940 | 1940 | 100.0% |
@@ -121,14 +121,14 @@ pgmem passes **11606 / 11606 records (100.0%)**.
 | dml/keyed_lookups.slt | 37 | 37 | 100.0% |
 | dml/merge.slt | 92 | 92 | 100.0% |
 | dml/merge_views.slt | 78 | 78 | 100.0% |
-| dml/on_conflict.slt | 45 | 45 | 100.0% |
+| dml/on_conflict.slt | 46 | 46 | 100.0% |
 | dml/orm_patterns.slt | 29 | 29 | 100.0% |
 | dml/partition_leaf_layout.slt | 25 | 25 | 100.0% |
 | dml/partition_row_movement.slt | 42 | 42 | 100.0% |
 | dml/returning_order.slt | 7 | 7 | 100.0% |
 | dml/subscripted_targets.slt | 42 | 42 | 100.0% |
 | dml/truncate.slt | 37 | 37 | 100.0% |
-| dml/update.slt | 48 | 48 | 100.0% |
+| dml/update.slt | 57 | 57 | 100.0% |
 | dml/writable_cte.slt | 21 | 21 | 100.0% |
 | functions/arrays.slt | 60 | 60 | 100.0% |
 | functions/call_output.slt | 31 | 31 | 100.0% |

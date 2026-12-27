@@ -55,6 +55,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `ROLLUP`, `CUBE` and `GROUPING SETS` take an element that starts with a parenthesis, such as `ROLLUP ((a)::text)`.
   - `ALTER COLUMN ... SET / DROP DEFAULT` is refused for identity and generated columns, and `ALTER COLUMN ... TYPE` for partition key columns and columns a generated column uses. `pg_constraint.conkey` is NULL for a `CHECK` that uses no column. Messages about missing foreign key columns follow PostgreSQL.
 - `INSERT ... ON CONFLICT` checks the proposed row's `NOT NULL` and `CHECK` constraints, and a partition's bounds, before it looks for a conflict (#492). A row that broke one was skipped, or updated the row it clashed with; it now fails with `23502` or `23514`.
+- `SET (v) = ROW (x)`, a list of one column, stores `x` (#493), in `UPDATE`, `ON CONFLICT DO UPDATE` and `MERGE`. It stored the row's text, `(x)`, or failed with `42804`. A row of another length fails with `42601`, and a source that is neither a row nor a sub-`SELECT` with PostgreSQL's `0A000` message.
 - The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
   - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
   - `DROP COLUMN` of a system column fails with `0A000`, also with `IF EXISTS`.
@@ -284,6 +285,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `pg_trigger_depth()` exists.
   - `ALTER TABLE ONLY ... ENABLE / DISABLE TRIGGER` leaves the partitions' triggers alone, and `ENABLE REPLICA / ALWAYS TRIGGER ALL` is a syntax error.
   - `pg_get_triggerdef` quotes `UPDATE OF` columns, and `information_schema.triggers.action_condition` has no extra parentheses.
+- `TRUNCATE ... CASCADE` sends its `truncate cascades to table` notices, and locks and empties the tables, in PostgreSQL's order (#457): the tables that reference the named ones, by OID, then those that reference these, and so on. It took them by name. Without `CASCADE`, the error names the first referencing table by OID too.
 - `SELECT ... FOR KEY SHARE` locks a row whose key stayed the same, also when another transaction has updated the row and committed since the snapshot, as in PostgreSQL. At `REPEATABLE READ` and `SERIALIZABLE` it failed with `40001`; at `READ COMMITTED` the statement ran again and returned the new version.
 - `INSERT ... ON CONFLICT DO UPDATE` fires the `UPDATE` triggers, as in PostgreSQL: the row-level ones, `BEFORE` and `AFTER`, for each row it updates, with `OLD` and `NEW`, and the statement-level ones even when it updates none. `UPDATE OF` looks at the columns `DO UPDATE` sets. It fired none of them, and fired the `AFTER INSERT` row triggers for the rows it updated.
 - A statement-level trigger's `WHEN` condition is evaluated; the trigger always fired.
