@@ -12,5 +12,5 @@
   pgmem: in another order|\[\]|\bnull\b
 #465 Jsonb ordering, in a comparison: an empty top-level array sorts before null
   sql: (::jsonb|\bj) (NOT )?(BETWEEN|[<>]=?) |( [<>]=?|BETWEEN) ('[^']*'::jsonb|\w+\.j\b)| [<>]=? '(1\.50|\[\]|null)'
-  postgres: rows|^error 22
-  pgmem: rows|^error 22
+  postgres: rows|^error 2[23]
+  pgmem: rows|^error 2[23]

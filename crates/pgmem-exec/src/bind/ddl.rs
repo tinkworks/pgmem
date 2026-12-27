@@ -1127,6 +1127,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
                 let level = Level::new(physical_scope(&table, &table.name));
                 let ctx = Ctx::new(&level).with_clause(Clause::IndexKey);
                 let (bound, ty) = b.bind_expr(e, &ctx)?;
+                crate::fold::check_stored(&bound)?;
                 immutable &= !is_not_immutable(b, &table, e, &bound, &ctx);
                 exprs.push(e.clone());
                 names.push(super::like::index_key_name(e));
@@ -1168,6 +1169,7 @@ pub fn bind_create_index(b: &Binder, ci: &ir::CreateIndex) -> SqlResult<Option<(
         let level = Level::new(physical_scope(&table, &table.name));
         let ctx = Ctx::new(&level).with_clause(Clause::IndexPredicate);
         let (bound, _) = b.bind_expr(p, &ctx)?;
+        crate::fold::check_stored(&bound)?;
         if is_not_immutable(b, &table, p, &bound, &ctx) {
             return Err(SqlError::new(code::INVALID_OBJECT_DEFINITION, "functions in index predicate must be marked IMMUTABLE"));
         }

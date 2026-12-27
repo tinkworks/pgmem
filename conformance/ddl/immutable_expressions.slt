@@ -155,3 +155,13 @@ create index n4 on a (id) where concat(y, id) = 'a'
 
 statement ok
 create index n5 on a (id) where (null::date)::text = 'a'
+
+# A constant that can't be computed fails without any row in the index.
+statement error 22003 integer out of range
+create index c1 on a (((-9000000000::bigint)::integer)) where id < 0
+
+statement error 22012 division by zero
+create index c2 on a (id) where id < 0 and 1 / 0 = 1
+
+statement ok
+create index c3 on a ((case when false then 1 / 0 else id end)) where id < 0

@@ -51,6 +51,11 @@ pub(crate) fn cte(cte: CtePlan, ctx: &EvalCtx) -> SqlResult<CtePlan> {
 /// An expression stored with a table (a CHECK constraint, an index key), as the planner leaves it when
 /// a row needs it. One that fails when folded is left to fail for the row.
 pub(crate) fn stored(e: Expr) -> Expr {
+    check_stored(&e).unwrap_or(e)
+}
+
+/// [`stored`], or the error of a constant expression in it.
+pub(crate) fn check_stored(e: &Expr) -> SqlResult<Expr> {
     thread_local! {
         /// An immutable builtin function reads nothing: an empty database will do.
         static NOWHERE: (Txn, SessionEnv) =
@@ -59,12 +64,12 @@ pub(crate) fn stored(e: Expr) -> Expr {
     let mut constants = false;
     e.walk(&mut |x| constants |= matches!(x, Expr::Const(_)));
     if !constants {
-        return e;
+        return Ok(e.clone());
     }
     NOWHERE.with(|(txn, env)| {
         let state = StatementState::default();
         let ctx = EvalCtx::new(txn, &[], env, &state);
-        Folder::new(&ctx).simplify(e.clone()).unwrap_or(e)
+        Folder::new(&ctx).simplify(e.clone())
     })
 }
 
