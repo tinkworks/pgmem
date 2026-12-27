@@ -257,7 +257,9 @@ impl Conn {
             b'E' => self.execute(&msg.body),
             b'C' => self.close(&msg.body),
             b'S' => {
-                if let Err(e) = self.session.end_pipeline(self.skipping) {
+                let ended = self.session.end_pipeline(self.skipping);
+                self.send_pending_notices();
+                if let Err(e) = ended {
                     self.out.error(&e);
                 }
                 self.skipping = false;
@@ -402,7 +404,9 @@ impl Conn {
                 }
             }
         }
-        if let Err(e) = self.session.end_implicit_block(failed) {
+        let ended = self.session.end_implicit_block(failed);
+        self.send_pending_notices();
+        if let Err(e) = ended {
             self.out.error(&e);
         }
         self.ready();

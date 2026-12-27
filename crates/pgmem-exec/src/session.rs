@@ -3,13 +3,14 @@
 use crate::bind::{self, Binder, Ctx, Level, Scope};
 use crate::eval::StatementState;
 use crate::plan::{OutCol, Row};
+use crate::triggers::Deferred;
 use pgmem_catalog::{Catalog, ConstraintKind, Oid, Relation, SchemaDef, SequenceDef};
 use pgmem_ir::{self as ir, Statement, TransactionStmt};
 use pgmem_storage::activity::{BackendActivity, BackendState};
 use pgmem_storage::locks::TableLockMode;
 use pgmem_storage::{Database, Isolation, Txn, WaitLimits};
 use pgmem_types::{SqlError, SqlResult, Type, Value, code};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,8 @@ pub struct SessionEnv {
     pub objects: Arc<SessionObjects>,
     /// SET CONSTRAINTS state of the current transaction.
     pub constraint_modes: Arc<ConstraintModes>,
+    /// The tables the transaction's deferred triggers have yet to fire for.
+    pub pending_tables: Arc<HashSet<Oid>>,
     /// While a SECURITY DEFINER function runs: its owner, the current user for the call
     /// (session_user and the `role` setting are unchanged).
     pub security_definer: Option<String>,
@@ -100,6 +103,11 @@ impl ConstraintModes {
     /// Whether the constraint is checked at commit rather than immediately.
     pub fn deferred(&self, c: &pgmem_catalog::Constraint) -> bool {
         c.deferrable && self.by_oid.get(&c.oid).copied().or(self.all).unwrap_or(c.initially_deferred)
+    }
+
+    /// Whether constraint trigger `t` fires at commit rather than at the end of the statement.
+    pub fn defers_trigger(&self, t: &pgmem_catalog::TriggerDef) -> bool {
+        t.deferrable && self.by_oid.get(&t.constraint).copied().or(self.all).unwrap_or(t.initially_deferred)
     }
 }
 
@@ -126,6 +134,7 @@ impl SessionEnv {
             lastval: None,
             objects: Arc::default(),
             constraint_modes: Arc::default(),
+            pending_tables: Arc::default(),
             security_definer: None,
             server_addr: None,
             client_addr: None,
@@ -316,8 +325,9 @@ pub struct Session {
     txn_read_only: bool,
     /// SET CONSTRAINTS of the current transaction.
     constraint_modes: ConstraintModes,
-    /// Deferred constraint checks owed at commit: (table OID, constraint name).
-    pending_checks: Vec<(Oid, String)>,
+    /// Deferred constraint checks and constraint triggers owed at commit, in the order they
+    /// were queued.
+    pending: Vec<Deferred>,
     /// Temporary tables created `ON COMMIT DELETE ROWS` / `ON COMMIT DROP`.
     on_commit: Vec<(Oid, ir::OnCommit)>,
     /// The data of a COPY FROM STDIN being finished (`copy_from`), or the client's CopyFail
@@ -337,6 +347,9 @@ struct Mark {
     listens: usize,
     notifies: usize,
     read_only: bool,
+    /// What was owed at commit, and the SET CONSTRAINTS in effect.
+    pending: Vec<Deferred>,
+    constraint_modes: ConstraintModes,
 }
 
 /// How many times a READ COMMITTED statement is rerun after concurrent changes before it
@@ -432,7 +445,7 @@ impl Session {
             keep_on_error: false,
             txn_read_only: false,
             constraint_modes: ConstraintModes::default(),
-            pending_checks: Vec::new(),
+            pending: Vec::new(),
             on_commit: Vec::new(),
             copy_data: None,
             copy_rows: None,
@@ -521,6 +534,7 @@ impl Session {
             lastval: self.lastval,
             objects: self.objects(),
             constraint_modes: Arc::new(self.constraint_modes.clone()),
+            pending_tables: Arc::new(self.pending_tables()),
             security_definer: None,
             server_addr: self.server_addr,
             client_addr: self.client_addr,
@@ -537,18 +551,21 @@ impl Session {
         if !self.implicit_block {
             return Ok(());
         }
-        self.implicit_block = false;
         self.limit_commit_waits();
+        let owed = if failed { Ok(()) } else { self.run_owed().map(drop) };
+        self.implicit_block = false;
+        let commit = !failed && owed.is_ok();
         // The batch's SETs are part of its implicit transaction, even when nothing else
         // started one.
-        self.end_transaction_settings(!failed);
+        self.end_transaction_settings(commit);
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
-                self.finish_txn(txn, !failed)
+                self.finish_txn(txn, commit)
             }
             None => Ok(()),
         };
+        let result = owed.and(result);
         self.publish_idle();
         result
     }
@@ -584,14 +601,18 @@ impl Session {
             return Ok(());
         }
         self.limit_commit_waits();
+        let commit = !failed || keep;
+        let owed = if commit { self.run_owed().map(drop) } else { Ok(()) };
+        let commit = commit && owed.is_ok();
         let result = match self.txn.take() {
             Some(txn) => {
                 self.status = TxStatus::Idle;
-                self.end_transaction_settings(!failed);
-                self.finish_txn(txn, !failed || keep)
+                self.end_transaction_settings(!failed && commit);
+                self.finish_txn(txn, commit)
             }
             None => Ok(()),
         };
+        let result = owed.and(result);
         self.publish_idle();
         result
     }
@@ -852,12 +873,21 @@ impl Session {
         let implicit = self.ensure_txn();
         let result = self.run_in_txn(stmt, param_types, params);
         match result {
-            Ok(r) => {
+            Ok(mut r) => {
                 if implicit && !self.implicit_block && !self.pipeline {
                     self.limit_commit_waits();
+                    let owed = self.run_owed();
                     if let Some(txn) = self.txn.take() {
                         self.status = TxStatus::Idle;
-                        self.finish_txn(txn, true)?;
+                        let ended = self.finish_txn(txn, owed.is_ok());
+                        r.notices.append(&mut self.pending_notices);
+                        match owed.and_then(|settings| ended.map(|()| settings)) {
+                            Ok(settings) => r.changed_settings.extend(settings),
+                            Err(e) => {
+                                self.pending_notices = r.notices;
+                                return Err(e);
+                            }
+                        }
                     }
                 } else if self.status == TxStatus::Idle && !self.pipeline {
                     self.status = TxStatus::InBlock;
@@ -1128,6 +1158,21 @@ impl Session {
         {
             self.on_commit.push((t.oid, ct.options.on_commit));
         }
+        if !env.pending_tables.is_empty()
+            && let Some(txn) = self.txn.as_ref()
+        {
+            crate::triggers::check_pending_kept(&env.pending_tables, &catalog, txn.catalog())?;
+        }
+        let mut result = result;
+        result.notices.extend(state.notices.take());
+        let reported = self.absorb(state);
+        result.changed_settings.extend(reported);
+        Ok(result)
+    }
+
+    /// Takes over what a statement, or a deferred trigger, left for the session: sequence
+    /// values, notifications, deferred work and settings. The reported settings it changed.
+    fn absorb(&mut self, state: &StatementState) -> Vec<(String, String)> {
         // Sequence values produced by this statement become visible to currval/lastval.
         let produced = state.currval.borrow();
         for (oid, v) in produced.iter() {
@@ -1138,20 +1183,29 @@ impl Session {
         for (channel, payload) in state.notifies.take() {
             self.queue_notification(channel, payload);
         }
-        for check in state.deferred.take() {
-            if !self.pending_checks.contains(&check) {
-                self.pending_checks.push(check);
+        for d in state.deferred.take() {
+            // One check covers all the rows of its table; each event is its own.
+            if matches!(d, Deferred::Trigger(_)) || !self.pending.contains(&d) {
+                self.pending.push(d);
             }
         }
-        let mut result = result;
-        result.notices.extend(state.notices.take());
         let pending = state.settings.take();
-        if !pending.is_empty() {
-            let autocommit = self.status == TxStatus::Idle && !self.implicit_block;
-            let reported = self.apply_pending_settings(pending, autocommit);
-            result.changed_settings.extend(reported);
+        if pending.is_empty() {
+            return Vec::new();
         }
-        Ok(result)
+        let autocommit = self.status == TxStatus::Idle && !self.implicit_block;
+        self.apply_pending_settings(pending, autocommit)
+    }
+
+    /// The tables of the queued trigger events.
+    fn pending_tables(&self) -> HashSet<Oid> {
+        self.pending
+            .iter()
+            .filter_map(|d| match d {
+                Deferred::Trigger(e) => Some(e.table),
+                Deferred::Check { .. } => None,
+            })
+            .collect()
     }
 
     /// The command a READ ONLY transaction may not run (writes to temporary tables are allowed).
@@ -1217,6 +1271,8 @@ impl Session {
                     listens: self.pending_listen.len(),
                     notifies: self.pending_notify.len(),
                     read_only: self.txn_read_only,
+                    pending: self.pending.clone(),
+                    constraint_modes: self.constraint_modes.clone(),
                 });
                 Ok(tag("SAVEPOINT"))
             }
@@ -1252,6 +1308,9 @@ impl Session {
                         self.setting_marks[i].read_only,
                     );
                     self.rollback_objects_to(i, listens, notifies);
+                    // What SET CONSTRAINTS ran since the savepoint is owed again.
+                    self.pending.clone_from(&self.setting_marks[i].pending);
+                    self.constraint_modes.clone_from(&self.setting_marks[i].constraint_modes);
                     self.setting_marks.truncate(i + 1);
                     while self.setting_undo.len() > mark {
                         if let Some(u) = self.setting_undo.pop() {
@@ -1305,10 +1364,17 @@ impl Session {
         let failed = self.status == TxStatus::Failed;
         let isolation = self.settings.get("transaction_isolation").cloned().unwrap_or_default();
         let read_only = self.txn_read_only;
+        // What the transaction set with SET LOCAL still holds for the deferred triggers.
+        self.txn = Some(txn);
+        let owed = if commit && !failed { self.run_owed() } else { Ok(Vec::new()) };
+        let Some(txn) = self.txn.take() else { return Err(SqlError::internal("no transaction")) };
         self.status = TxStatus::Idle;
         self.pipeline = false;
-        self.end_transaction_settings(commit && !failed);
-        self.finish_txn(txn, commit && !failed)?;
+        let committed = commit && !failed && owed.is_ok();
+        self.end_transaction_settings(committed);
+        self.finish_txn(txn, committed)?;
+        let changed_settings = owed?;
+        let notices = std::mem::take(&mut self.pending_notices);
         if chain {
             self.ensure_txn();
             self.status = TxStatus::InBlock;
@@ -1325,7 +1391,7 @@ impl Session {
                 self.set_read_only(read_only);
             }
         }
-        Ok(QueryResult { tag: if commit && failed { "ROLLBACK" } else { name }.into(), ..Default::default() })
+        Ok(QueryResult { tag: if commit && failed { "ROLLBACK" } else { name }.into(), notices, changed_settings, ..Default::default() })
     }
 
     /// READ ONLY / READ WRITE for the current transaction.

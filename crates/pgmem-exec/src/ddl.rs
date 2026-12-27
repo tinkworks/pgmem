@@ -1378,6 +1378,9 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
         }
         truncate_targets(txn.catalog(), &table, !only, &mut tables);
     }
+    for target in &tables {
+        crate::triggers::check_no_pending_events(target, "TRUNCATE", env, state)?;
+    }
     // Tables referencing a truncated table must be truncated too (CASCADE adds them).
     if t.cascade {
         let named = tables.len();
@@ -1387,6 +1390,9 @@ fn truncate(t: &ir::Truncate, txn: &mut Txn, env: &SessionEnv, state: &Statement
             code: "00000",
             message: format!("truncate cascades to table \"{}\"", r.name),
         }));
+        for target in &tables[named..] {
+            crate::triggers::check_no_pending_events(target, "TRUNCATE", env, state)?;
+        }
     } else {
         for target in &tables {
             let referencing = truncate_referencing(txn.catalog(), std::slice::from_ref(target));

@@ -562,6 +562,98 @@ fn call_trigger(f: &FunctionDef, call: &TriggerCall, exec: &mut Exec) -> SqlResu
     result.map_err(SqlError::without_position)
 }
 
+/// What a statement put off to the commit, or to SET CONSTRAINTS ... IMMEDIATE.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deferred {
+    /// The check of a deferred constraint over the rows the transaction wrote to its table.
+    Check { table: Oid, constraint: String },
+    /// A deferred constraint trigger, for one row.
+    Trigger(Arc<DeferredEvent>),
+}
+
+/// An event of a deferred constraint trigger (`AfterTriggerEventData`). Its WHEN condition held
+/// when it was queued.
+#[derive(Debug, PartialEq)]
+pub struct DeferredEvent {
+    trigger: Oid,
+    /// The trigger's `pg_constraint` row, which SET CONSTRAINTS names.
+    pub constraint: Oid,
+    pub table: Oid,
+    event: Event,
+    /// Physical rows, as the statement left them.
+    new: Option<Row>,
+    old: Option<Row>,
+    /// The current role when the event was queued: the trigger runs as it (`ats_rolid`).
+    role: String,
+}
+
+/// Fires a deferred constraint trigger for the row it was queued for.
+pub(crate) fn fire_deferred(e: &DeferredEvent, txn: &mut Txn, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let catalog = txn.catalog();
+    let trigger = catalog.triggers().find(|t| t.oid == e.trigger).cloned();
+    let function = trigger.as_ref().and_then(|t| catalog.function_by_oid(t.function)).cloned();
+    let (Some(table), Some(t), Some(f)) = (catalog.table_by_oid(e.table).cloned(), trigger, function) else {
+        // DROP TRIGGER does not look for pending events: those of a dropped trigger are skipped.
+        return Ok(());
+    };
+    let call = row_call(&t, &table, e.event, e.new.as_ref().map(|r| live(&table, r)), e.old.as_ref().map(|r| live(&table, r)));
+    if e.role == crate::roles::current_role(env) {
+        call_trigger(&f, &call, &mut Exec::Write { txn, env, state })?;
+        return Ok(());
+    }
+    let env = SessionEnv { security_definer: Some(e.role.clone()), ..env.clone() };
+    let mut path = pgmem_types::context::search_path();
+    path.no_usage = crate::roles::schemas_without_usage(txn.catalog(), &env, &e.role);
+    path.user.clone_from(&e.role);
+    let _path = pgmem_types::context::enter(pgmem_types::context::Context { search_path: path, ..pgmem_types::context::current() });
+    call_trigger(&f, &call, &mut Exec::Write { txn, env: &env, state })?;
+    Ok(())
+}
+
+/// Refuses `command` on a table that deferred triggers have yet to fire for (`CheckTableNotInUse`).
+pub(crate) fn check_no_pending_events(table: &TableDef, command: &str, env: &SessionEnv, state: &StatementState) -> SqlResult<()> {
+    let queued = |d: &Deferred| matches!(d, Deferred::Trigger(e) if e.table == table.oid);
+    if env.pending_tables.contains(&table.oid) || state.deferred.borrow().iter().any(queued) {
+        return Err(pending_events(command, &table.name));
+    }
+    Ok(())
+}
+
+/// Refuses a statement that dropped a table with pending trigger events, or changed its columns,
+/// by way of another object: its schema, or a parent.
+pub(crate) fn check_pending_kept(pending: &std::collections::HashSet<Oid>, before: &Catalog, after: &Catalog) -> SqlResult<()> {
+    for oid in pending {
+        let Some(old) = before.table_by_oid(*oid) else { continue };
+        let Some(new) = after.table_by_oid(*oid) else { return Err(pending_events("DROP TABLE", &old.name)) };
+        let layout = |t: &TableDef| t.live_columns().map(|(i, c)| (i, c.ty.clone())).collect::<Vec<_>>();
+        if !Arc::ptr_eq(old, new) && layout(old) != layout(new) {
+            return Err(pending_events("ALTER TABLE", &old.name));
+        }
+    }
+    Ok(())
+}
+
+fn pending_events(command: &str, table: &str) -> SqlError {
+    SqlError::new(code::OBJECT_IN_USE, format!("cannot {command} \"{table}\" because it has pending trigger events"))
+}
+
+/// What row trigger `t` of `table` is called with; `new` and `old` hold the live columns.
+fn row_call<'t>(t: &'t TriggerDef, table: &'t TableDef, event: Event, new: Option<Row>, old: Option<Row>) -> TriggerCall<'t> {
+    TriggerCall {
+        name: &t.name,
+        table: &table.name,
+        schema: &table.schema,
+        when: timing_word(t.timing),
+        op: event.name(),
+        level: "ROW",
+        row_type: crate::catalog_views::rowtype_oid_of(table.oid),
+        columns: table.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone())).collect(),
+        new,
+        old,
+        args: &t.args,
+    }
+}
+
 /// Whether the trigger's WHEN condition, if it has one, lets it fire.
 fn when_holds(t: &TriggerDef, table: &TableDef, call: &TriggerCall, exec: &mut Exec) -> SqlResult<bool> {
     let Some(cond) = &t.when else { return Ok(true) };
@@ -571,7 +663,8 @@ fn when_holds(t: &TriggerDef, table: &TableDef, call: &TriggerCall, exec: &mut E
 
 /// Fires row-level triggers on one row. For BEFORE (and INSTEAD OF) triggers the result is
 /// the row to use (None: the operation is skipped for this row); AFTER triggers' results
-/// are ignored. Rows are physical (dropped column slots included).
+/// are ignored, and those of deferred constraint triggers are queued. Rows are physical (dropped
+/// column slots included).
 pub(crate) fn fire_row(
     triggers: &[(Arc<TriggerDef>, Arc<FunctionDef>)],
     table: &TableDef,
@@ -580,25 +673,26 @@ pub(crate) fn fire_row(
     old: Option<&Row>,
     exec: &mut Exec,
 ) -> SqlResult<Option<Row>> {
-    let columns: Vec<(String, Type)> = table.live_columns().map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
     let template = new.clone().or_else(|| old.cloned()).unwrap_or_default();
     let mut current = new.as_ref().map(|r| live(table, r));
     let old_live = old.map(|r| live(table, r));
     for (t, f) in triggers {
-        let call = TriggerCall {
-            name: &t.name,
-            table: &table.name,
-            schema: &table.schema,
-            when: timing_word(t.timing),
-            op: event.name(),
-            level: "ROW",
-            row_type: crate::catalog_views::rowtype_oid_of(table.oid),
-            columns: columns.clone(),
-            new: current.clone(),
-            old: old_live.clone(),
-            args: &t.args,
-        };
+        let call = row_call(t, table, event, current.clone(), old_live.clone());
         if !when_holds(t, table, &call, exec)? {
+            continue;
+        }
+        if t.timing == TriggerTiming::After && exec.env().constraint_modes.defers_trigger(t) {
+            let role = crate::roles::current_role(exec.env());
+            let e = DeferredEvent {
+                trigger: t.oid,
+                constraint: t.constraint,
+                table: table.oid,
+                event,
+                new: new.clone(),
+                old: old.cloned(),
+                role,
+            };
+            exec.state().deferred.borrow_mut().push(Deferred::Trigger(Arc::new(e)));
             continue;
         }
         let result = call_trigger(f, &call, exec)?;
