@@ -19,6 +19,7 @@ mod rls;
 pub(crate) mod select;
 mod sublink;
 
+pub(crate) use ddl::stored_column_types;
 pub use ddl::{bind_alter_table, bind_create_index, bind_create_sequence, bind_create_table, bind_create_view};
 pub use dml::{DeletePlan, InsertPlan, InsertRows, OnConflictPlan, UpdatePlan, bind_delete, bind_insert, bind_update};
 pub(crate) use dml::{TargetStep, target_steps};

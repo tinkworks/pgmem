@@ -627,3 +627,59 @@ fn a_cast_that_takes_the_length_away_is_the_merged_using_column() {
         expect_code(c.query(query, &[]), "42803");
     }
 }
+
+#[test]
+fn a_stored_column_made_by_coalesce_or_case_joins_like_its_source() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE q (k varchar(10), n numeric(8,2), other varchar(5));
+         CREATE TABLE e (k varchar(10) PRIMARY KEY, n numeric(8,2), name text);
+         INSERT INTO q VALUES ('abc', 1.25, 'abc');
+         INSERT INTO e VALUES ('abc', 1.25, 'x');",
+    )
+    .expect("setup");
+    for (query, ty) in [
+        ("SELECT COALESCE(x.k, y.k) AS k FROM q x FULL JOIN q y ON x.k = y.k", "character varying(10)"),
+        ("SELECT CASE WHEN n > 0 THEN k ELSE k END AS k FROM q", "character varying(10)"),
+        ("SELECT (SELECT k FROM q) AS k", "character varying(10)"),
+        ("SELECT (ARRAY[k])[1] AS k FROM q", "character varying(10)"),
+        ("SELECT GREATEST(k, k) AS k FROM q", "character varying(10)"),
+        ("SELECT s.* FROM (SELECT COALESCE(k, k) AS k FROM q) s", "character varying(10)"),
+        ("WITH s AS (SELECT COALESCE(k, k) AS k FROM q) SELECT k FROM s UNION SELECT k FROM q", "character varying(10)"),
+        // The lengths differ.
+        ("SELECT COALESCE(k, other) AS k FROM q", "character varying"),
+        ("SELECT CASE WHEN n > 0 THEN k ELSE other END AS k FROM q", "character varying"),
+    ] {
+        c.batch_execute(&format!(
+            "CREATE TABLE t AS {query};
+             CREATE MATERIALIZED VIEW m AS {query};
+             UPDATE t SET k = k;"
+        ))
+        .expect(query);
+        for relation in ["t", "m"] {
+            assert_eq!(first_column_type(&mut c, relation), ty, "{relation}: {query}");
+            if ty != "character varying" {
+                let name = format!("SELECT k, e.name FROM e JOIN {relation} USING (k) GROUP BY k");
+                assert_eq!(c.query_one(&name, &[]).expect(query).get::<_, &str>(1), "x", "{relation}: {query}");
+                let count = format!("SELECT e.k, count(*) FROM e JOIN {relation} USING (k) GROUP BY k");
+                assert_eq!(c.query_one(&count, &[]).expect(query).get::<_, i64>(1), 1, "{relation}: {query}");
+            }
+        }
+        c.batch_execute("DROP TABLE t; DROP MATERIALIZED VIEW m").expect("drop");
+    }
+    c.batch_execute("CREATE TABLE t AS SELECT COALESCE(n, n) AS n FROM q").expect("numeric");
+    assert_eq!(first_column_type(&mut c, "t"), "numeric(8,2)");
+    c.query_one("SELECT n, count(*) FROM e JOIN t USING (n) GROUP BY e.n", &[]).expect("numeric key");
+    // The planner leaves out a constant NULL before the table gets its columns.
+    for query in ["COALESCE(k, NULL)", "COALESCE(NULL, NULL::varchar, k)", "CASE WHEN n > 0 THEN COALESCE(k, NULL) ELSE k END"] {
+        c.batch_execute(&format!(
+            "DROP TABLE t; CREATE TABLE t AS SELECT {query} AS k FROM q; CREATE TABLE empty AS SELECT {query} AS k FROM q WITH NO DATA"
+        ))
+        .expect(query);
+        assert_eq!(first_column_type(&mut c, "t"), "character varying(10)", "{query}");
+        assert_eq!(first_column_type(&mut c, "empty"), "character varying", "{query} WITH NO DATA");
+        let name: String = c.query_one("SELECT k, e.name FROM e JOIN t USING (k) GROUP BY k", &[]).expect(query).get(1);
+        assert_eq!(name, "x", "{query}");
+        c.batch_execute("DROP TABLE empty").expect("drop");
+    }
+}

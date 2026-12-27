@@ -993,6 +993,25 @@ pub fn add_constraint(
     Ok(())
 }
 
+/// The types and type modifiers a view, materialized view or `CREATE TABLE AS` stores for the columns of
+/// `query`, which bound to `bound` and has its `(expr).*` expanded. The deparser's analysis knows the
+/// modifiers the binder doesn't (`COALESCE`, `CASE`, subqueries); the binder's stay where the two type a
+/// column differently.
+pub(crate) fn stored_column_types(
+    catalog: &Catalog,
+    query: &ir::Query,
+    search_path: &[String],
+    bound: &[crate::plan::OutCol],
+) -> Vec<(Type, i32)> {
+    let analyzed = crate::deparse::view_column_types(catalog, query, search_path);
+    let column_type = |(i, c): (usize, &crate::plan::OutCol)| {
+        let ty = if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() };
+        let typmod = analyzed.get(i).filter(|(t, _)| *t == ty && analyzed.len() == bound.len()).map_or(c.typmod, |(_, m)| *m);
+        (ty, typmod)
+    };
+    bound.iter().enumerate().map(column_type).collect()
+}
+
 pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let schema = b.catalog.creation_schema(&cv.name)?;
     let name = cv.name.base().to_owned();
@@ -1021,13 +1040,7 @@ pub fn bind_create_view(b: &Binder, cv: &ir::CreateView) -> SqlResult<ViewDef> {
     let columns_seen = crate::catalog_views::columns_seen(b.catalog, &cv.query, &search_path);
     let mut query = (*cv.query).clone();
     crate::fielddeps::expand_stars(b.catalog, &mut query);
-    let analyzed = crate::deparse::view_column_types(b.catalog, &query, &search_path);
-    let column_type = |(i, c): (usize, &crate::plan::OutCol)| {
-        let ty = if c.ty == Type::Unknown { Type::Text } else { c.ty.clone() };
-        let typmod = analyzed.get(i).filter(|(t, _)| *t == ty && analyzed.len() == bound.columns.len()).map_or(c.typmod, |(_, m)| *m);
-        (ty, typmod)
-    };
-    let column_types = bound.columns.iter().enumerate().map(column_type).collect();
+    let column_types = stored_column_types(b.catalog, &query, &search_path, &bound.columns);
     let constants = crate::enum_labels::store_reg_constants(b.catalog, &mut query)?;
     let def =
         ViewDef { oid: 0, schema, name, columns, column_types, query, constants, search_path, columns_seen, check_option, reloptions };
