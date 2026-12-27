@@ -1686,27 +1686,41 @@ impl Catalog {
             || !referrers(self, now).is_subset(&referrers(base, before))
     }
 
-    /// Whether an enum that a column of `table` is of, or is made of, has other labels than in `base`.
-    fn enum_labels_changed(&self, base: &Catalog, table: &TableDef) -> bool {
-        let other = replaced(&base.types, &self.types)
-            .filter(|(b, _)| matches!(b.kind, super::TypeDefKind::Enum { .. }))
-            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| t.kind != b.kind));
-        self.is_built_over(table, other.map(|(b, _)| b.oid).collect())
+    /// Whether a type that a column of `table` is of, or is made of, has another definition than in `base`,
+    /// its name included. A table or view counts as its row type, by its columns.
+    fn type_definitions_changed(&self, base: &Catalog, table: &TableDef) -> bool {
+        let types = replaced(&base.types, &self.types)
+            .filter(|(b, _)| self.types.values().find(|t| t.oid == b.oid).is_none_or(|t| t != *b))
+            .map(|(b, _)| b.oid);
+        let tables = replaced(&base.tables, &self.tables)
+            .filter(|(b, _)| self.table_by_oid(b.oid).is_none_or(|t| t.columns != b.columns))
+            .map(|(b, _)| super::rowtype_oid(b.oid));
+        let views = replaced(&base.views, &self.views)
+            .filter(|(b, now)| now.is_none_or(|v| v.oid != b.oid || v.column_types != b.column_types))
+            .map(|(b, _)| super::rowtype_oid(b.oid));
+        self.is_built_over(table, types.chain(tables).chain(views).collect())
     }
 
-    /// Whether rows of the table `oid` are laid out in another way than `base` says: it is gone, its
-    /// columns or the values of their types are others (`base` cannot compare or show a new enum label),
-    /// a virtual column, which has no stored value, is computed in another way, or its rows are in other
-    /// partitions.
+    /// Whether `base` may not describe the rows of the table `oid`, or what they must satisfy: the table is
+    /// gone, or its definition (all but its indexes), its partition bound, those of a table above it, a type
+    /// of its columns or the partitions below it are others. Any difference counts, also one that would not
+    /// matter: that costs a `40001` to retry, a missed one a violation that does not exist.
     pub fn row_layout_changed(&self, base: &Catalog, oid: Oid) -> bool {
-        let Some(before) = base.table_by_oid(oid) else { return false };
+        if base.table_by_oid(oid).is_none() {
+            return false;
+        }
         let Some(now) = self.table_by_oid(oid) else { return true };
-        let computed = |c: &super::ColumnDef| c.generated.clone().filter(|_| c.generated_kind == super::GeneratedKind::Virtual);
-        let columns = |t: &TableDef| t.columns.iter().map(|c| (c.ty.clone(), c.typmod, c.dropped, computed(c))).collect::<Vec<_>>();
+        let same_definition = |t: Oid| match (base.table_by_oid(t), self.table_by_oid(t)) {
+            (Some(before), Some(now)) => Arc::ptr_eq(before, now) || only_indexes_differ(before, now),
+            _ => false,
+        };
+        let bounds = |c: &Catalog| -> Vec<Option<super::PartitionOf>> {
+            std::iter::once(oid).chain(c.partition_ancestors(oid)).map(|t| c.partition_of(t).cloned()).collect()
+        };
         let partitions = |c: &Catalog| c.partition_descendants(oid).iter().map(|t| t.oid).collect::<BTreeSet<_>>();
-        (!Arc::ptr_eq(before, now) && columns(before) != columns(now))
-            || self.types_changed(base, now, stored_values_break)
-            || self.enum_labels_changed(base, now)
+        bounds(self) != bounds(base)
+            || !std::iter::once(oid).chain(base.partition_ancestors(oid)).all(same_definition)
+            || self.type_definitions_changed(base, now)
             || partitions(self) != partitions(base)
     }
 

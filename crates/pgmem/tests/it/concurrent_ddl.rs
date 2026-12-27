@@ -2135,6 +2135,62 @@ fn ddl_of_an_older_snapshot_minds_virtual_columns_and_partitions_further_down() 
     }
 }
 
+/// pgmem only, as above: any other definition of a table the check reads, of one above it or of a type of
+/// its columns counts, so B finds no violation that only its own catalog has. PostgreSQL commits all of
+/// these but the last two.
+#[test]
+fn ddl_of_an_older_snapshot_is_refused_when_a_definition_it_checks_by_changed() {
+    if self::setup().0.is_real_postgres() {
+        return;
+    }
+    let setup_sql = "CREATE TABLE s (x text COLLATE \"C\"); CREATE TYPE named AS (a text COLLATE \"C\"); CREATE TABLE sc (x named); \
+        CREATE TABLE sub (k int) PARTITION BY RANGE (k); CREATE TABLE sub_rest PARTITION OF sub DEFAULT PARTITION BY RANGE (k); \
+        CREATE TABLE sub_rest1 PARTITION OF sub_rest DEFAULT";
+    let new_part = "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)";
+    let new_sub = "CREATE TABLE sub1 PARTITION OF sub FOR VALUES FROM (0) TO (10)";
+    let attach = "ALTER TABLE pt ATTACH PARTITION att FOR VALUES FROM (0) TO (10)";
+    let check = "ALTER TABLE t ADD CHECK (i > 0)";
+    let to_p = "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p (id)";
+    let swap_t = "ALTER TABLE t RENAME TO t_old; INSERT INTO t_old VALUES (-1, 2), (-1, 2); CREATE TABLE t (i int, j int)";
+    for (a, b) in [
+        // The default partition is none any more.
+        ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", new_part),
+        ("ALTER TABLE pt DETACH PARTITION pt_rest; INSERT INTO pt_rest VALUES (5)", attach),
+        ("ALTER TABLE sub DETACH PARTITION sub_rest; INSERT INTO sub_rest VALUES (5)", new_sub),
+        // Another collation, of a column or of an attribute of its type.
+        ("ALTER TABLE s ALTER x TYPE text COLLATE \"en-x-icu\"; INSERT INTO s VALUES ('a')", "ALTER TABLE s ADD CHECK (x < 'B')"),
+        (
+            "ALTER TYPE named DROP ATTRIBUTE a, ADD ATTRIBUTE a text COLLATE \"en-x-icu\"; INSERT INTO sc VALUES (ROW('a'))",
+            "ALTER TABLE sc ADD CHECK ((x).a < 'B')",
+        ),
+        // The name stands for another table or domain.
+        (swap_t, check),
+        (swap_t, "CREATE UNIQUE INDEX ix ON t (i)"),
+        (
+            "ALTER TABLE p RENAME TO p_old; CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1), (3); INSERT INTO c VALUES (3)",
+            to_p,
+        ),
+        ("ALTER TABLE pt RENAME TO pt_old; INSERT INTO pt_old VALUES (5); CREATE TABLE pt (k int) PARTITION BY RANGE (k)", new_part),
+        (
+            "ALTER DOMAIN dom RENAME TO dom_old; INSERT INTO d VALUES (-1); CREATE DOMAIN dom AS int",
+            "ALTER DOMAIN dom ADD CHECK (value > 0)",
+        ),
+        // Nor does B get through where PostgreSQL refuses it (`23514`, `42P01`).
+        ("ALTER TABLE t RENAME COLUMN j TO k; INSERT INTO t VALUES (-1, 2)", check),
+        ("ALTER TABLE p RENAME TO p2; INSERT INTO c VALUES (3)", to_p),
+    ] {
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let (db, mut one) = setup();
+            let mut two = db.connect();
+            one.batch_execute(&format!("{CHECKED}; {setup_sql}")).expect("setup");
+            two.batch_execute(&format!("BEGIN ISOLATION LEVEL {level}; SELECT 1")).expect("B's snapshot");
+            one.batch_execute(&format!("BEGIN; {a}; COMMIT")).unwrap_or_else(|e| panic!("A `{a}`: {e}"));
+            let got = two.batch_execute(b).and_then(|()| two.batch_execute("COMMIT")).map_err(|e| crate::support::sqlstate(&e));
+            assert_eq!(got, Err("40001".to_owned()), "{level}, A `{a}`, B `{b}`");
+        }
+    }
+}
+
 /// A generated name avoids one another open transaction is creating.
 #[test]
 fn generated_names_avoid_names_in_flight() {
