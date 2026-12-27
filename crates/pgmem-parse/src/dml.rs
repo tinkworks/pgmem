@@ -158,7 +158,8 @@ fn target_table(t: sq::TableWithJoins) -> SqlResult<(ObjectName, Option<String>,
         return Err(unsupported("joins in the UPDATE/DELETE target"));
     }
     match lower_table_with_joins(t)? {
-        TableRef::Table { name, alias, only } => {
+        TableRef::Table { sample: Some(_), .. } => Err(SqlError::syntax("syntax error at or near \"TABLESAMPLE\"")),
+        TableRef::Table { name, alias, only, .. } => {
             if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
                 return Err(SqlError::syntax("column aliases are not allowed here"));
             }
@@ -234,7 +235,7 @@ pub(crate) const MERGE_DEFAULT_VALUES: &str = "__pgmem_default_values";
 pub(crate) fn lower_merge(m: sq::Merge) -> SqlResult<pgmem_ir::Merge> {
     use pgmem_ir::{MergeAction, MergeMatch, MergeWhen};
     let (table, alias, only) = match crate::query::lower_table_factor(m.table)? {
-        TableRef::Table { name, alias, only } => (name, alias.map(|a| a.name), only),
+        TableRef::Table { name, alias, only, sample: None } => (name, alias.map(|a| a.name), only),
         _ => return Err(unsupported("this MERGE target")),
     };
     let source = crate::query::lower_table_factor(m.source)?;

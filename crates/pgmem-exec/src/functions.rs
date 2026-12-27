@@ -621,7 +621,7 @@ pub fn find_routine(catalog: &Catalog, name: &ir::ObjectName, types: Option<&[ir
 }
 
 /// The functions DROP FUNCTION `name(types)` names: exactly one, or an error.
-fn find_for_drop(
+pub(crate) fn find_for_drop(
     catalog: &Catalog,
     name: &ir::ObjectName,
     types: Option<&[ir::TypeName]>,

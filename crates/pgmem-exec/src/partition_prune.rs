@@ -596,7 +596,7 @@ pub(crate) fn dml_hints(
 ) -> (Option<PruneHint>, Vec<PruneHint>) {
     let alias = alias.map(|a| ir::TableAlias { name: a.to_owned(), columns: Vec::new(), column_types: Vec::new() });
     let qualifier = alias.as_ref().map_or_else(|| table.base().to_owned(), |a| a.name.clone());
-    let target = ir::TableRef::Table { name: table.clone(), alias, only: false };
+    let target = ir::TableRef::Table { name: table.clone(), alias, only: false, sample: None };
     let mut hints =
         joins::for_from(from, selection, Some(&target), None, &|n| columns_of(catalog, n), steps::Fold { catalog, params, types });
     let own = hints.iter().position(|h| h.qualifier == qualifier).map(|i| hints.remove(i));

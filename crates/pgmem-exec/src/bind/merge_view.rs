@@ -151,7 +151,12 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
         b.lock(view.oid, crate::lock_levels::ROW_EXCLUSIVE)?;
         let mut actions = m.clauses.iter().map(|c| &c.action).filter(|a| !matches!(a, ir::MergeAction::DoNothing));
         if b.purpose.get() == Purpose::Read || actions.clone().all(|a| has_trigger(b, view.oid, a)) {
-            let item = ir::TableRef::Table { name: ir::ObjectName(vec![view.schema.clone(), view.name.clone()]), alias: None, only: false };
+            let item = ir::TableRef::Table {
+                name: ir::ObjectName(vec![view.schema.clone(), view.name.clone()]),
+                alias: None,
+                only: false,
+                sample: None,
+            };
             let top = Level::new(Scope::default());
             let (rel, _) = as_owners(b, &chain, || b.quietly(|| b.bind_from(std::slice::from_ref(&item), &Ctx::new(&top))))?;
             break (Arc::new(view_table(&view)), false, Some(rel));
@@ -212,7 +217,7 @@ pub(super) fn resolve(b: &Binder, m: &ir::Merge, outer: Arc<ViewDef>) -> SqlResu
 /// The one table or view an automatically updatable view reads.
 fn from_item(view: &ViewDef) -> Option<(&ir::ObjectName, Option<&ir::TableAlias>, bool)> {
     let ir::SetExpr::Select(sel) = &view.query.body else { return None };
-    let [ir::TableRef::Table { name, alias, only }] = sel.from.as_slice() else { return None };
+    let [ir::TableRef::Table { name, alias, only, .. }] = sel.from.as_slice() else { return None };
     Some((name, alias.as_ref(), *only))
 }
 

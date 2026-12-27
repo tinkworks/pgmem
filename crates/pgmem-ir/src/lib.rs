@@ -460,6 +460,17 @@ pub enum Statement {
 /// Expanded GROUPING SETS: each set lists indexes into `Select::group_by`.
 pub type GroupingSets = Vec<Vec<usize>>;
 
+/// An item of a GROUP BY list with grouping sets, as it was written. The keys are indexes into
+/// `Select::group_by`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupItem {
+    /// An expression, a parenthesized list of them, or `()`.
+    Keys(Vec<usize>),
+    Rollup(Vec<GroupItem>),
+    Cube(Vec<GroupItem>),
+    Sets(Vec<GroupItem>),
+}
+
 /// `PREPARE`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prepare {
@@ -675,6 +686,8 @@ pub struct Select {
     /// `GROUPING SETS` / `ROLLUP` / `CUBE`, expanded: each set lists the `group_by`
     /// expressions it groups by (None for a plain GROUP BY).
     pub grouping_sets: Option<GroupingSets>,
+    /// The GROUP BY list `grouping_sets` was expanded from (empty for a plain GROUP BY).
+    pub group_items: Vec<GroupItem>,
     pub having: Option<Expr>,
     pub windows: Vec<NamedWindow>,
 }
@@ -717,6 +730,8 @@ pub enum TableRef {
         alias: Option<TableAlias>,
         /// `ONLY name`: the table without its inheritance children.
         only: bool,
+        /// `TABLESAMPLE` (kept for view definitions: every row is read).
+        sample: Option<Box<TableSample>>,
     },
     Subquery {
         query: Box<Query>,
@@ -742,6 +757,14 @@ pub enum TableRef {
     },
 }
 
+/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSample {
+    pub method: String,
+    pub percent: Expr,
+    pub repeatable: Option<Expr>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
@@ -763,6 +786,8 @@ pub enum JoinConstraint {
 pub struct OrderByExpr {
     pub expr: Expr,
     pub desc: bool,
+    /// `USING operator`, when it is not the `<` or `>` that `desc` stands for (`~<~`).
+    pub using: Option<String>,
     /// `None` = default (NULLS LAST for ASC, NULLS FIRST for DESC).
     pub nulls_first: Option<bool>,
 }
@@ -2720,10 +2745,14 @@ impl TableAlias {
 impl TableRef {
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         match self {
-            TableRef::Table { name, alias, .. } => {
+            TableRef::Table { name, alias, sample, .. } => {
                 f(Leaf::Relation(name));
                 if let Some(a) = alias {
                     a.walk_leaves_mut(f);
+                }
+                if let Some(s) = sample {
+                    s.percent.walk_leaves_mut(f);
+                    s.repeatable.iter_mut().for_each(|e| e.walk_leaves_mut(f));
                 }
             }
             TableRef::Subquery { query, alias, .. } => {
@@ -2778,6 +2807,11 @@ impl With {
 }
 
 impl Select {
+    /// Whether there is a GROUP BY clause. `GROUP BY ()` has no keys, only a set.
+    pub fn has_group_by(&self) -> bool {
+        !self.group_by.is_empty() || self.grouping_sets.is_some()
+    }
+
     fn walk_leaves_mut(&mut self, f: &mut dyn FnMut(Leaf)) {
         if let Distinct::On(exprs) = &mut self.distinct {
             exprs.iter_mut().for_each(|e| e.walk_leaves_mut(f));

@@ -538,7 +538,7 @@ fn same_family(a: &Type, b: &Type) -> bool {
 impl<'a> Planner<'a> {
     fn build(&mut self, t: &ir::TableRef) -> Option<Node> {
         Some(match t {
-            ir::TableRef::Table { name, alias, only } => {
+            ir::TableRef::Table { name, alias, only, .. } => {
                 let real = (self.columns)(name);
                 let renamed = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
                 let cols = real
