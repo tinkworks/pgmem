@@ -328,6 +328,22 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
     }
 }
 
+/// Applies `action`, the drop of a column or constraint of `table` (and its children) that a
+/// CASCADE reached. An earlier drop of the same CASCADE may have taken it, here or in a partition:
+/// that is skipped without a NOTICE.
+pub(crate) fn drop_dependent(
+    txn: &mut Txn,
+    table: &QualName,
+    action: &ir::AlterTableAction,
+    env: &SessionEnv,
+    state: &StatementState,
+) -> SqlResult<()> {
+    let outer = state.quiet_skips.replace(true);
+    let result = alter_table_action(txn, table, action, true, env, state);
+    state.quiet_skips.set(outer);
+    result.map(drop)
+}
+
 /// Applies one ALTER TABLE action to table `current`; returns the table's name afterwards.
 pub(crate) fn alter_table_action(
     txn: &mut Txn,

@@ -129,3 +129,55 @@ fn drop_if_exists() {
         ],
     );
 }
+
+/// A CASCADE that meets a column its own earlier drop took sends no "does not exist" NOTICE.
+#[test]
+fn cascades_skip_silently() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TYPE en AS ENUM ('a');
+         CREATE TABLE p (id int, c en) PARTITION BY LIST (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+         CREATE TYPE eg AS ENUM ('a');
+         CREATE TABLE g (id int, c eg, d eg GENERATED ALWAYS AS (c) STORED);
+         CREATE TYPE ct AS (x int, y int);
+         CREATE TABLE q (id int, c ct, g int GENERATED ALWAYS AS ((c).x) STORED) PARTITION BY LIST (id);
+         CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1);
+         CREATE TYPE ck AS (x int, y int);
+         CREATE TABLE r (id int, c ck, CONSTRAINT rk CHECK ((c).x > 0)) PARTITION BY LIST (id);
+         CREATE TABLE r1 PARTITION OF r FOR VALUES IN (1)",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut c);
+    let two = |a: &str, b: &str| format!("drop cascades to 2 other objects\ndrop cascades to {a}\ndrop cascades to {b}");
+    check(
+        &mut raw,
+        &[
+            ("DROP TYPE en CASCADE", &[("00000", &two("column c of table p", "column c of table p1"))]),
+            ("DROP TYPE eg CASCADE", &[("00000", &two("column c of table g", "column d of table g"))]),
+            ("ALTER TYPE ct DROP ATTRIBUTE x CASCADE", &[("00000", &two("column g of table q", "column g of table q1"))]),
+            ("ALTER TYPE ck DROP ATTRIBUTE x CASCADE", &[("00000", &two("constraint rk on table r", "constraint rk on table r1"))]),
+            // The flag ends with the CASCADE.
+            ("ALTER TABLE p DROP COLUMN IF EXISTS c", &[("00000", "column \"c\" of relation \"p\" does not exist, skipping")]),
+        ],
+    );
+}
+
+/// d inherits a's columns through b and through c; DROP EXPRESSION visits it once.
+#[test]
+fn drop_expression_visits_each_descendant_once() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE a (x int, y int GENERATED ALWAYS AS (x) STORED);
+         CREATE TABLE b () INHERITS (a);
+         CREATE TABLE c () INHERITS (a);
+         CREATE TABLE d () INHERITS (b, c)",
+    )
+    .expect("setup");
+    let mut raw = RawConn::connect(&db, &mut c);
+    let want = ["a", "b", "c", "d"].map(|t| format!("column \"x\" of relation \"{t}\" is not a generated column, skipping"));
+    assert_eq!(raw.query("ALTER TABLE a ALTER COLUMN x DROP EXPRESSION IF EXISTS").notices, want);
+    c.batch_execute("ALTER TABLE a ALTER COLUMN y DROP EXPRESSION").expect("drop expression");
+    let left = "SELECT count(*)::text FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'b'::regclass, 'c'::regclass, 'd'::regclass) AND attgenerated <> ''";
+    assert_eq!(c.query_one(left, &[]).expect("count").get::<_, String>(0), "0");
+}

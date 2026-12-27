@@ -1238,9 +1238,11 @@ pub enum Validation {
     },
 }
 
-/// An action its `IF [NOT] EXISTS` turns into a NOTICE.
+/// An action its `IF [NOT] EXISTS` turns into a NOTICE (none in a CASCADE's own drops).
 fn skip_action(state: &crate::eval::StatementState, code: &'static str, message: String) -> AlterOutcome {
-    state.notices.borrow_mut().push(crate::session::Notice { severity: "NOTICE", code, message });
+    if !state.quiet_skips.get() {
+        state.notices.borrow_mut().push(crate::session::Notice { severity: "NOTICE", code, message });
+    }
     AlterOutcome::Nothing
 }
 

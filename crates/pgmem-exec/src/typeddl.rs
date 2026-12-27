@@ -1124,7 +1124,7 @@ pub(crate) fn drop_dependents(
             Dependent::Column { table, column, .. } => {
                 dropped.extend(crate::column_drop::cascade(txn, &table, &column, &columns, dropping, env, state)?);
                 let action = ir::AlterTableAction::DropColumn { name: column, if_exists: true, cascade: true };
-                alter_table_action(txn, &table, &action, true, env, state)?;
+                crate::ddl::drop_dependent(txn, &table, &action, env, state)?;
             }
             Dependent::Default { table, column, .. } => {
                 alter_table_action(txn, &table, &ir::AlterTableAction::DropDefault { column }, false, env, state)?;
