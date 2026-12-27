@@ -1,0 +1,170 @@
+//! What a `DROP` that takes functions lists as depending on them (#404): the DETAIL of the error and the
+//! notice of CASCADE. The conformance corpus (`ddl/function_dependents.slt`) has the codes and the results.
+
+use crate::support::{RawConn, expect_code, setup};
+
+/// Runs `setup_sql`, checks that `drop` fails with `lines` (object and what it depends on) and that with
+/// CASCADE its notice lists the same objects.
+fn assert_dependents(setup_sql: &str, drop: &str, lines: &[(&str, &str)]) {
+    let (db, mut c) = setup();
+    c.batch_execute("CREATE FUNCTION f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'").expect("function");
+    c.batch_execute(setup_sql).expect("setup");
+    let e = expect_code(c.batch_execute(drop), "2BP01");
+    let detail = e.as_db_error().and_then(|d| d.detail()).unwrap_or_default();
+    let expected: Vec<String> = lines.iter().map(|(object, on)| format!("{object} depends on {on}")).collect();
+    assert_eq!(detail.lines().collect::<Vec<_>>(), expected, "{drop}");
+    let reply = RawConn::connect(&db, &mut c).query(&format!("{drop} CASCADE"));
+    assert!(reply.errors.is_empty(), "{drop}: {:?}", reply.errors);
+    let dropped: Vec<&str> = reply
+        .notices
+        .iter()
+        .flat_map(|n| n.lines())
+        .filter_map(|l| l.strip_prefix("drop cascades to "))
+        .filter(|l| !l.ends_with("other objects"))
+        .collect();
+    assert_eq!(dropped, lines.iter().map(|(object, _)| *object).collect::<Vec<_>>(), "{drop}");
+}
+
+const F: &str = "function f(integer)";
+
+#[test]
+fn drop_function_lists_every_kind_of_user() {
+    assert_dependents(
+        "CREATE TABLE t (i int DEFAULT f(1), j int GENERATED ALWAYS AS (f(i)) STORED, CONSTRAINT c CHECK (f(i) > 0)); \
+         CREATE INDEX ix ON t (i) WHERE f(i) > 1; CREATE STATISTICS st ON (f(i)), i FROM t; \
+         CREATE VIEW v AS SELECT f(1) a; CREATE VIEW v2 AS SELECT a FROM v; CREATE MATERIALIZED VIEW mv AS SELECT f(1) a; \
+         CREATE DOMAIN d AS int DEFAULT f(3); CREATE DOMAIN d2 AS int CONSTRAINT dc CHECK (f(VALUE) > 0); \
+         CREATE TABLE p (i int) PARTITION BY LIST (f(i)); CREATE TABLE ex (i int, CONSTRAINT exc EXCLUDE USING btree (f(i) WITH =)); \
+         CREATE FUNCTION h(a int DEFAULT f(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+         CREATE FUNCTION atom() RETURNS int LANGUAGE sql RETURN f(1); CREATE VIEW va AS SELECT atom()",
+        "DROP FUNCTION f(int)",
+        &[
+            ("default value for column i of table t", F),
+            ("column j of table t", F),
+            ("constraint c on table t", F),
+            ("index ix", F),
+            ("statistics object st", F),
+            ("view v", F),
+            ("view v2", "view v"),
+            ("materialized view mv", F),
+            ("type d", F),
+            ("constraint dc", F),
+            ("table p", F),
+            ("constraint exc on table ex", F),
+            ("function h(integer)", F),
+            ("function atom()", F),
+            ("view va", "function atom()"),
+        ],
+    );
+}
+
+#[test]
+fn functions_dropped_together() {
+    // What uses several is listed with the first.
+    let two = "CREATE FUNCTION g(int) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW v AS SELECT f(1) a, g(1) b; CREATE VIEW w AS SELECT f(2)";
+    assert_dependents(two, "DROP FUNCTION f(int), g(int)", &[("view v", F), ("view w", F)]);
+    assert_dependents(two, "DROP FUNCTION g(int), f(int)", &[("view w", F), ("view v", "function g(integer)")]);
+    // One of the functions uses the other.
+    let nested = "CREATE FUNCTION g() RETURNS int LANGUAGE sql RETURN f(1); CREATE VIEW v AS SELECT g()";
+    assert_dependents(nested, "DROP FUNCTION f(int), g()", &[("view v", "function g()")]);
+    assert_dependents(nested, "DROP FUNCTION g(), f(int)", &[("view v", "function g()")]);
+}
+
+/// A partition's trigger is not listed: it goes with the one it was cloned from.
+#[test]
+fn triggers_on_partitions() {
+    assert_dependents(
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+         CREATE TABLE p (i int) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); \
+         CREATE TRIGGER tr BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg(); \
+         CREATE CONSTRAINT TRIGGER ctr AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION trg()",
+        "DROP FUNCTION trg()",
+        &[("trigger tr on table p", "function trg()"), ("trigger ctr on table p", "function trg()")],
+    );
+}
+
+#[test]
+fn the_function_of_a_cast() {
+    let on = "function to_c(integer)";
+    assert_dependents(
+        "CREATE TYPE c AS (x int); CREATE FUNCTION to_c(int) RETURNS c LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::c'; \
+         CREATE CAST (int AS c) WITH FUNCTION to_c(int); CREATE VIEW v AS SELECT 1::c AS c",
+        "DROP FUNCTION to_c(int)",
+        &[("cast from integer to c", on), ("view v", on)],
+    );
+}
+
+#[test]
+fn drop_schema_lists_users_outside() {
+    let (sf, sg, s) = ("function s.f(integer)", "function s.g()", "schema s");
+    assert_dependents(
+        "CREATE SCHEMA s; CREATE FUNCTION s.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'; \
+         CREATE TABLE u (i int DEFAULT s.f(1), CONSTRAINT uc CHECK (s.f(i) > 0)); CREATE POLICY pol ON u USING (s.f(i) > 0); \
+         CREATE VIEW v AS SELECT s.f(1); CREATE VIEW s.inside AS SELECT s.f(1); \
+         CREATE FUNCTION s.g() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE VIEW w AS SELECT s.f(1), s.g()",
+        "DROP SCHEMA s",
+        &[
+            (sf, s),
+            ("default value for column i of table u", sf),
+            ("constraint uc on table u", sf),
+            ("policy pol on table u", sf),
+            ("view v", sf),
+            ("view s.inside", s),
+            (sg, s),
+            ("view w", sg),
+        ],
+    );
+}
+
+#[test]
+fn drop_owned_lists_users_of_functions() {
+    let (own, setup) = (
+        "function own()",
+        "DROP ROLE IF EXISTS fd_role; CREATE ROLE fd_role; \
+         CREATE FUNCTION own() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own() OWNER TO fd_role; \
+         CREATE TABLE ot (i int); ALTER TABLE ot OWNER TO fd_role; \
+         CREATE VIEW v AS SELECT own() AS a, i FROM ot; CREATE TABLE u (i int DEFAULT own())",
+    );
+    assert_dependents(setup, "DROP OWNED BY fd_role", &[("default value for column i of table u", own), ("view v", "table ot")]);
+}
+
+/// What uses several objects of the role is listed once, with the newest of them.
+#[test]
+fn drop_owned_lists_an_object_once() {
+    let role = "DROP ROLE IF EXISTS fd_role2; CREATE ROLE fd_role2";
+    let function = "CREATE FUNCTION own() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION own() OWNER TO fd_role2";
+    let ty = "CREATE TYPE kind AS ENUM ('a'); ALTER TYPE kind OWNER TO fd_role2";
+    let collation = "CREATE COLLATION coll FROM \"C\"; ALTER COLLATION coll OWNER TO fd_role2";
+    let with_type = "CREATE VIEW w AS SELECT own(), 'a'::kind; CREATE VIEW x AS SELECT 'a'::kind";
+    let with_collation = "CREATE VIEW w AS SELECT own(), 'a' COLLATE coll AS c";
+    let (own, drop) = ("function own()", "DROP OWNED BY fd_role2");
+    for (setup, lines) in [
+        ([function, ty, with_type], &[("view w", "type kind"), ("view x", "type kind")][..]),
+        ([ty, function, with_type], &[("view x", "type kind"), ("view w", own)]),
+        ([function, collation, with_collation], &[("view w", "collation coll")]),
+        ([collation, function, with_collation], &[("view w", own)]),
+    ] {
+        assert_dependents(&format!("{role}; {}", setup.join("; ")), drop, lines);
+    }
+}
+
+/// Functions marked `DEPENDS ON EXTENSION` go with it, and what uses them needs CASCADE.
+#[test]
+fn drop_extension_lists_users_of_marked_functions() {
+    let (to_c, f) = ("function to_c(integer)", "function f(integer)");
+    assert_dependents(
+        "CREATE EXTENSION hstore; ALTER FUNCTION f(int) DEPENDS ON EXTENSION hstore; \
+         CREATE TYPE c AS (x int); CREATE FUNCTION to_c(int) RETURNS c LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1)::c'; \
+         CREATE CAST (int AS c) WITH FUNCTION to_c(int) AS ASSIGNMENT; ALTER FUNCTION to_c(int) DEPENDS ON EXTENSION hstore; \
+         CREATE TABLE t (i int DEFAULT f(1), d c DEFAULT 1); CREATE VIEW v AS SELECT 1::c AS c; \
+         CREATE MATERIALIZED VIEW mv AS SELECT f(1) AS x",
+        "DROP EXTENSION hstore",
+        &[
+            ("default value for column i of table t", f),
+            ("materialized view mv", f),
+            ("cast from integer to c", to_c),
+            ("default value for column d of table t", to_c),
+            ("view v", to_c),
+        ],
+    );
+}

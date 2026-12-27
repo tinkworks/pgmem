@@ -570,14 +570,14 @@ fn a_join_s_alias_keeps_what_its_using_columns_are_made_of() {
     for query in [
         "SELECT z.k FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
         "SELECT k, count(*) FROM (a LEFT JOIN b USING (id, k)) AS z GROUP BY id",
-        "SELECT k FROM (SELECT z.* FROM (a NATURAL JOIN b) AS z GROUP BY z.id) s",
+        "SELECT k FROM (SELECT z.* FROM (a NATURAL JOIN (SELECT id, k FROM b) s) AS z GROUP BY z.id) q",
         "SELECT z.k FROM (b RIGHT JOIN a USING (id, k)) AS z GROUP BY z.id HAVING z.k > 'a' ORDER BY z.k",
-        "SELECT z.name FROM (a JOIN b USING (id, k)) AS z(i, name) GROUP BY z.i",
+        "SELECT z.key FROM (a JOIN b USING (id, k)) AS z(i, key) GROUP BY z.i",
         "SELECT (SELECT z.k) FROM (a JOIN b USING (id, k)) AS z GROUP BY z.id",
         // The alias is joined again, on either side, or has an alias around it.
         "SELECT z.k FROM plain CROSS JOIN (a JOIN b USING (id, k)) AS z GROUP BY z.id",
         "SELECT z.k FROM (a JOIN b USING (id, k)) AS z JOIN plain USING (id) GROUP BY z.id",
-        "SELECT y.k FROM ((a JOIN b USING (id, k)) AS z JOIN plain p USING (id)) AS y GROUP BY y.id",
+        "SELECT y.k FROM ((a JOIN b USING (id, k)) AS z JOIN (SELECT id FROM plain) p USING (id)) AS y GROUP BY y.id",
     ] {
         let rows = c.query(query, &[]).expect(query);
         assert_eq!(rows.iter().map(|r| r.get(0)).collect::<Vec<&str>>(), ["abc"], "{query}");
@@ -613,7 +613,7 @@ fn a_cast_that_takes_the_length_away_is_the_merged_using_column() {
         ("SELECT (a.k::varchar)::text FROM a JOIN b USING (k) GROUP BY a.k", "abc"),
         ("SELECT (b.k::varchar)::text FROM a RIGHT JOIN b USING (k) GROUP BY k", "abc"),
         ("SELECT (a.n::numeric)::text FROM a LEFT JOIN b USING (n) GROUP BY n", "1.25"),
-        ("SELECT (a.i::bigint)::text FROM a JOIN b USING (i) GROUP BY i", "7"),
+        ("SELECT (a.i::bigint)::text FROM a LEFT JOIN b USING (i) GROUP BY i", "7"),
         ("SELECT max(k) FROM a JOIN b USING (k) GROUP BY k HAVING a.k::varchar = 'abc' ORDER BY a.k::varchar", "abc"),
     ] {
         assert_eq!(c.query_one(query, &[]).expect(query).get::<_, &str>(0), value, "{query}");

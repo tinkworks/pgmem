@@ -9,7 +9,7 @@ use crate::catalog_views::rowtype_oid_of;
 use crate::ddl::display_name;
 use crate::eval::StatementState;
 use crate::session::SessionEnv;
-use pgmem_catalog::{Catalog, FunctionDef, Oid, PolicyDef, QualName, Relation, RuleDef, SequenceDef, TableDef, ViewDef};
+use pgmem_catalog::{Catalog, Oid, PolicyDef, QualName, Relation, RuleDef, SequenceDef, TableDef, ViewDef};
 use pgmem_storage::Txn;
 use pgmem_types::SqlResult;
 use std::sync::Arc;
@@ -202,17 +202,7 @@ fn describe_relation(cat: &Catalog, rel: &Relation) -> String {
     format!("{kind} {}", display_name(cat, &QualName::new(rel.schema(), rel.name())))
 }
 
-/// The policies and rules calling function `f`, those on relations in `dropping` aside.
-fn of_function(cat: &Catalog, f: &FunctionDef, dropping: &[QualName]) -> Readers {
-    let on = format!("function {}", crate::functions::qualified_signature(cat, f));
-    let stays = |p: &PolicyDef| cat.table_by_oid(p.table).is_some_and(|t| !dropping.contains(&t.qualified()));
-    let policies = cat.policies_calling(f.oid).into_iter().filter(|p| stays(p)).map(Reader::Policy);
-    let rule_stays = |r: &RuleDef| cat.relation_by_oid(r.table).is_some_and(|t| !dropping.contains(&QualName::new(t.schema(), t.name())));
-    let rules = cat.rules_calling(f.oid).into_iter().filter(|r| rule_stays(r)).map(Reader::Rule);
-    policies.chain(rules).map(|r| (r, on.clone())).collect()
-}
-
-/// The DETAIL lines for what depends on the relation, type, function or extension `oid`, those in `dropping`
+/// The DETAIL lines for what depends on the relation, type or extension `oid`, those in `dropping`
 /// aside.
 pub(crate) fn user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName]) -> Vec<String> {
     more_user_lines(cat, oid, dropping, &mut Vec::new())
@@ -227,9 +217,6 @@ pub(crate) fn more_user_lines(cat: &Catalog, oid: Oid, dropping: &[QualName], se
         let mut out = crate::rowtype_deps::drop_lines(cat, oid, rel.name(), &going);
         out.extend(lines(cat, &readers, dropping));
         return out;
-    }
-    if let Some(f) = cat.function_by_oid(oid) {
-        return lines(cat, &unseen(of_function(cat, f, dropping), seen), dropping);
     }
     let mut out = Vec::new();
     let types = crate::extensions::types_of(cat, oid);
@@ -275,10 +262,6 @@ pub(crate) fn drop_users(
     env: &SessionEnv,
     state: &StatementState,
 ) -> SqlResult<()> {
-    if let Some(f) = txn.catalog().function_by_oid(oid) {
-        let readers = of_function(txn.catalog(), f, dropping);
-        return drop_all(txn, &readers, dropping, dropped, env, state);
-    }
     let Some(rel) = txn.catalog().relation_by_oid(oid) else {
         return crate::typeddl::drop_dependents(txn, oid, dropping, dropped, env, state);
     };

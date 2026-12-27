@@ -507,3 +507,25 @@ fn extended_protocol_parse_reports_the_new_positions() {
     assert_eq!(extended(&mut c, "SELECT a, count(*) FROM pt", "42803"), Some(8));
     assert_eq!(extended(&mut c, "SELECT a FROM pt WHERE a", "42804"), Some(24));
 }
+
+/// The function is stored with its schema; the errors are about what was written.
+#[test]
+fn stored_calls_of_a_function_found_through_the_search_path() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA e2; CREATE FUNCTION e2.zz(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; \
+         CREATE TABLE q (i int); SET search_path = public, e2",
+    )
+    .expect("setup");
+    for (sql, code, message, at) in [
+        ("CREATE TABLE n (i int DEFAULT zz('x'::text, 1))", "42883", "function zz(text, integer) does not exist", "zz("),
+        ("CREATE INDEX ON q (zz(i, 2))", "42883", "function zz(integer, integer) does not exist", "zz("),
+        ("ALTER TABLE q ADD CHECK (zz(i))", "42804", "argument of CHECK must be type boolean, not type integer", "no position"),
+        ("CREATE INDEX ON q ((zz(i) AND true))", "42804", "argument of AND must be type boolean, not type integer", "zz("),
+    ] {
+        let e = expect_code(c.batch_execute(sql), code);
+        assert_eq!(crate::support::message(&e), message, "{sql}");
+        let expected = sql.find(at).and_then(|p| u32::try_from(p + 1).ok());
+        assert_eq!(original(&e), expected, "{sql}");
+    }
+}

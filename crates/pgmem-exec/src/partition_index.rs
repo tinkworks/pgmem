@@ -220,6 +220,10 @@ fn define(
     if partitioned.is_none() {
         return Ok((oid, true));
     }
+    // The partitions' own indexes are compared with this one as it is stored.
+    crate::usertypes::qualify_shared_in_table(txn, def.oid);
+    let (def, idx) =
+        txn.catalog().index_by_oid(oid).map(|(t, i)| ((*t).clone(), i.clone())).ok_or_else(|| SqlError::internal("index vanished"))?;
     let mut valid = !ci.only || partitions.is_empty();
     if !ci.only {
         for p in partitions {
