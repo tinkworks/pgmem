@@ -32,6 +32,9 @@ pub struct StatementState {
     pub deferred: RefCell<Vec<(Oid, String)>>,
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
+    /// While a CASCADE drops a dependent column or constraint (`ddl::drop_dependent`): one that is
+    /// already gone is skipped without the NOTICE of an `IF EXISTS` the user wrote.
+    pub quiet_skips: std::cell::Cell<bool>,
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
     /// key belongs to another partition.
     pub moved_rows: RefCell<Option<Moves>>,

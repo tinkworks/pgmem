@@ -54,6 +54,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `jsonb -> 0`, `-> -1` and `->> 0` read a scalar as an array of one element. `chr` of a negative number fails with `22023`, and `sqrt(0::numeric)` has PostgreSQL's scale.
   - `ROLLUP`, `CUBE` and `GROUPING SETS` take an element that starts with a parenthesis, such as `ROLLUP ((a)::text)`.
   - `ALTER COLUMN ... SET / DROP DEFAULT` is refused for identity and generated columns, and `ALTER COLUMN ... TYPE` for partition key columns and columns a generated column uses. `pg_constraint.conkey` is NULL for a `CHECK` that uses no column. Messages about missing foreign key columns follow PostgreSQL.
+- The NOTICEs of `IF [NOT] EXISTS` (#456) carry PostgreSQL's SQLSTATE: `42P07` for a relation that already exists, `42P06` for a schema, `42710` for an extension or statistics object. They had `00000`. `DROP DATABASE IF EXISTS` sends `00000`, not `42P06`.
+  - `ALTER TABLE ... DROP COLUMN IF EXISTS`, `DROP CONSTRAINT IF EXISTS` and `ALTER COLUMN ... DROP EXPRESSION IF EXISTS` send their NOTICE. They sent none.
+  - `DROP COLUMN` of a system column fails with `0A000`, also with `IF EXISTS`.
+  - `ALTER COLUMN ... DROP EXPRESSION` works on a table with a child that inherits the column through two parents. It failed with `55000`.
 - Malformed input that ended more than its statement (#440), found by fuzzing:
   - An array parameter in binary format that claims more elements than it holds could abort the whole process (`memory allocation of ... bytes failed`). Arrays past PostgreSQL's size limit fail with `54000`, and one with an empty dimension is `{}`.
   - `''::jsonpath`, and a path of only blanks or only a mode, closed the connection. They fail with `22P02` and `42601`. A path that ends early is reported `at end of jsonpath input`, not at its last token.
