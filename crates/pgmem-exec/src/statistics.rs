@@ -4,7 +4,7 @@
 
 use crate::bind::Binder;
 use crate::session::{Notice, QueryResult, SessionEnv};
-use pgmem_catalog::{Catalog, StatisticsDef, TableDef};
+use pgmem_catalog::{Catalog, QualName, StatisticsDef, TableDef};
 use pgmem_ir as ir;
 use pgmem_storage::Txn;
 use pgmem_types::{SqlError, SqlResult, Type, code};
@@ -27,6 +27,12 @@ fn message(tag: &str, severity: &'static str, code: &'static str, text: String) 
 /// Types without a default btree operator class cannot be used in statistics.
 fn has_btree_opclass(t: &Type) -> bool {
     !matches!(t.base(), Type::Json | Type::JsonPath | Type::AclItem)
+}
+
+/// The statistics object's name, with its schema when the search path does not find it.
+pub(crate) fn display_name(catalog: &Catalog, name: &QualName) -> String {
+    let found = lookup(catalog, &ir::ObjectName(vec![name.name.clone()])).ok().flatten();
+    if found.is_some_and(|f| f.schema == name.schema) { name.name.clone() } else { format!("{}.{}", name.schema, name.name) }
 }
 
 /// Resolves a statistics object name (qualified, or through the search path).

@@ -186,12 +186,8 @@ pub fn execute_ddl(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &Sessi
         bind::own_type::canonicalize(ct, binder.catalog);
     }
     crate::usertypes::canonicalize_type_names(&mut canonical, binder.catalog);
-    let qualified = crate::usertypes::qualify_stored_calls(&mut canonical, binder.catalog);
-    execute_canonical(&canonical, txn, binder, env, state)
-        .map_err(|e| qualified.iter().fold(e, |e, f| e.unqualify_function(&f.schema, &f.name)))
-}
-
-fn execute_canonical(stmt: &Statement, txn: &mut Txn, binder: &Binder, env: &SessionEnv, state: &StatementState) -> SqlResult<QueryResult> {
+    crate::usertypes::qualify_stored_functions(&mut canonical, binder.catalog);
+    let stmt = &canonical;
     crate::ext_alter::check_member_drop(stmt, txn.catalog())?;
     match stmt {
         Statement::Comment { target, name, text } => {
@@ -1503,6 +1499,9 @@ fn schema_members(cat: &Catalog, schema: &str) -> Vec<(pgmem_catalog::Oid, Strin
         let args = f.input_types().iter().map(pgmem_types::Type::name).collect::<Vec<_>>().join(",");
         found.push((f.oid, format!("function {}({args})", qual(&f.name))));
     }
+    for e in cat.extensions().filter(|e| e.schema == schema) {
+        found.push((e.oid, format!("extension {}", e.name)));
+    }
     // Those of the schema's own tables go with the tables.
     let elsewhere = |st: &pgmem_catalog::StatisticsDef| cat.table_by_oid(st.table).is_none_or(|t| t.schema != schema);
     for st in cat.statistics().filter(|st| st.schema == schema && elsewhere(st)) {
@@ -1559,6 +1558,13 @@ fn schema_users(
     for (oid, _) in members.iter().filter(|(oid, _)| cat.type_by_oid(*oid).is_some()) {
         crate::typeddl::listed_objects(cat, *oid, dropping, &mut listed);
     }
+    for (oid, _) in &members {
+        crate::typeddl::with_extension(*oid, || {
+            for ty in crate::extensions::types_of(cat, *oid) {
+                crate::typeddl::listed_objects(cat, ty.oid(), dropping, &mut listed);
+            }
+        });
+    }
     for (oid, member) in members.into_iter().rev() {
         let mut lines = vec![format!("{member} depends on schema {schema}")];
         let before = seen.len();
@@ -1595,6 +1601,12 @@ pub(crate) fn drop_schema_cascade(
     let (_, silent, used) = schema_users(txn.catalog(), env, schema, dropping);
     for (oid, member) in schema_members(txn.catalog(), schema).into_iter().rev() {
         let mut dropped = vec![member];
+        let extension = txn.catalog().extensions().find(|e| e.oid == oid).map(|e| e.name.clone());
+        if let Some(name) = extension {
+            dropped.extend(crate::extensions::drop_one(&name, true, dropping, txn, env, state)?);
+            groups.push(dropped);
+            continue;
+        }
         crate::readers::drop_users(txn, oid, dropping, &mut dropped, env, state)?;
         if !used.contains(&oid) {
             groups.push(dropped);

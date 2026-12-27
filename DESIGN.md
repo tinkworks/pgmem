@@ -199,7 +199,7 @@ along. `CREATE TABLE`, `VIEW` and `SEQUENCE` also wait for a rename of their sch
 follows a renamed schema, at READ COMMITTED: before the merge each side's catalog gets the schema
 names the other gave (`Catalog::follow_schemas`).
 
-Stored expressions name a user function with its schema (`usertypes::qualify_stored_calls`), so they mean
+Stored expressions name a user function with its schema (`usertypes::qualify_stored_functions`), so they mean
 the same one under any `search_path`. What `DROP` finds and what is locked come from one place, the references `pg_depend` lists
 (`catalog_views/depend.rs`), for functions.
 

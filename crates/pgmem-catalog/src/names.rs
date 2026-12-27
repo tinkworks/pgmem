@@ -2,6 +2,7 @@
 //! names the unique indexes there keep apart, and the rows two transactions cannot both update.
 //! Another open transaction that has one of them makes the statement wait.
 
+use crate::merge::{extension_functions, extension_type_names};
 use crate::{Catalog, Grant, GrantObject, Oid, QualName, TypeDefKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -83,6 +84,8 @@ impl Catalog {
         let mut out = Vec::new();
         for (k, e) in self.extensions.iter().filter(|(k, e)| other.extensions.get(*k) != Some(e)) {
             out.push((one("pg_extension_name_index", k.clone(), "extname", k.clone()), e.oid));
+            out.extend(extension_type_names(k).map(|n| (self.type_name_entry(&e.schema, &n), e.oid)));
+            out.extend(extension_functions(k).map(|(_, n, args)| (self.function_name_entry(&e.schema, n, args), e.oid)));
         }
         for r in differing(&self.roles, &other.roles) {
             out.push((one("pg_authid_rolname_index", r.name.clone(), "rolname", r.name.clone()), r.oid));
@@ -117,9 +120,7 @@ impl Catalog {
         }
         for f in differing(&self.functions, &other.functions) {
             let args = f.input_types().iter().map(|t| t.oid().to_string()).collect::<Vec<_>>().join(" ");
-            let key = format!("{}.{}({args})", f.schema, f.name);
-            let values = format!("{}, {args}, {}", f.name, ns(&f.schema));
-            out.push((one("pg_proc_proname_args_nsp_index", key, "proname, proargtypes, pronamespace", values), f.oid));
+            out.push((self.function_name_entry(&f.schema, &f.name, &args), f.oid));
         }
         for c in differing(&self.casts, &other.casts) {
             let (from, to) = (c.source.oid(), c.target.oid());
@@ -147,6 +148,16 @@ impl Catalog {
     /// The `pg_type` entry of a type or row type name.
     pub fn type_name_entry(&self, schema: &str, name: &str) -> CatalogName {
         self.name_entry(TYPE_NAME_INDEX, "typname, typnamespace", schema, name)
+    }
+
+    /// The `pg_proc` entry of a function; `args` are the OIDs of its input types.
+    fn function_name_entry(&self, schema: &str, name: &str, args: &str) -> CatalogName {
+        let ns = self.namespace_oid(schema).unwrap_or(0);
+        CatalogName {
+            index: "pg_proc_proname_args_nsp_index",
+            key: format!("{schema}.{name}({args})"),
+            shown: format!("(proname, proargtypes, pronamespace)=({name}, {args}, {ns})"),
+        }
     }
 
     fn name_entry(&self, index: &'static str, columns: &str, schema: &str, name: &str) -> CatalogName {

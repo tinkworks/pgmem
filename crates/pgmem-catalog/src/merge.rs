@@ -25,7 +25,8 @@
 //!   again). Every other change of a domain, enum or composite type reaches its users, who hold its
 //!   OID, as if they had been created after it;
 //! - rows stored under another definition of a type (`Txn::refreshed_catalog`);
-//! - a merge in which a name is no longer unique in its namespace, or a type contains itself.
+//! - a merge in which a name is no longer unique in its namespace (the types and functions of installed
+//!   extensions count, under the extension's schema), or a type contains itself.
 //!
 //! Before that, at READ COMMITTED, each side's catalog gets the schema names the other side gave
 //! ([`Catalog::follow_schemas`]), so a renamed schema is not a change here.
@@ -310,6 +311,72 @@ fn builtin_type(ty: &Type) -> bool {
     }
 }
 
+/// The functions pgmem implements for extensions, recorded from PostgreSQL 18 (one tab-separated
+/// row each; `pgmem-exec` reads the full row, the merge only the extension, name and argument
+/// types).
+pub const EXTENSION_PROCS: &str = include_str!("pg_extension_procs.tsv");
+
+/// The OID of the first function in [`EXTENSION_PROCS`]; each row has the next one. A user function
+/// with such an OID is the extension's own, redefined by `CREATE OR REPLACE FUNCTION`.
+pub const EXTENSION_PROC_OID_BASE: Oid = 90_200;
+
+/// The types extensions provide, as (extension, `pg_type.typname`); their array types are
+/// `_typname`.
+pub const EXTENSION_TYPE_NAMES: &[(&str, &str)] = &[("citext", "citext"), ("hstore", "hstore")];
+
+/// The types and functions of the extensions installed in `cat`: (schema, type name) with the
+/// array type names, and (schema, name, argument types) for the functions.
+struct ExtensionObjects {
+    types: Vec<(String, String)>,
+    functions: Vec<(String, String, Vec<Type>)>,
+}
+
+/// The names of the types extension `ext` provides, array types included.
+pub(crate) fn extension_type_names(ext: &str) -> impl Iterator<Item = String> {
+    EXTENSION_TYPE_NAMES.iter().filter(move |(e, _)| *e == ext).flat_map(|(_, n)| [(*n).to_owned(), format!("_{n}")])
+}
+
+/// The functions extension `ext` provides: OID, name, and argument type OIDs separated by spaces.
+pub(crate) fn extension_functions(ext: &str) -> impl Iterator<Item = (Oid, &'static str, &'static str)> {
+    EXTENSION_PROCS.lines().zip(EXTENSION_PROC_OID_BASE..).filter_map(move |(line, oid)| {
+        let mut f = line.split('\t');
+        (f.next()? == ext).then_some(())?;
+        Some((oid, f.next()?, f.nth(10)?))
+    })
+}
+
+/// The names of the types and functions extension `ext` provides, as stored expressions call them.
+fn extension_names(ext: &str) -> impl Iterator<Item = String> {
+    extension_type_names(ext).chain(extension_functions(ext).map(|(_, name, _)| name.to_owned()))
+}
+
+/// How [`Refs`] shows a column, argument or domain of a type of extension `ext`: the type itself,
+/// which follows the extension to another schema but does not outlive it.
+fn extension_type_refs(ext: &str) -> impl Iterator<Item = String> {
+    let types = EXTENSION_TYPE_NAMES.iter().filter(move |(e, _)| *e == ext);
+    types.filter_map(|(_, n)| Type::from_sql_name(n)).map(|t| format!("{t:?}"))
+}
+
+fn extension_objects(cat: &Catalog) -> ExtensionObjects {
+    let mut out = ExtensionObjects { types: Vec::new(), functions: Vec::new() };
+    for e in cat.extensions.values() {
+        out.types.extend(extension_type_names(&e.name).map(|n| (e.schema.clone(), n)));
+        for (oid, name, args) in extension_functions(&e.name) {
+            // Redefined: it is among the catalog's own functions.
+            if cat.functions.contains_key(&oid) {
+                continue;
+            }
+            let args = args.split(' ').filter_map(|o| o.parse().ok()).map(|o| Type::from_oid(o).unwrap_or(Type::Unknown));
+            out.functions.push((e.schema.clone(), name.to_owned(), args.collect()));
+        }
+    }
+    // Arguments with no `Type` (`internal`, `cstring`) collapse to one; the extension does not
+    // collide with itself.
+    out.functions.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    out.functions.dedup();
+    out
+}
+
 /// What an added object's expressions may refer to.
 struct Closed<'a> {
     /// Names of user functions: a call of one is not built in.
@@ -542,13 +609,20 @@ fn only_closed_additions(base: &Catalog, cur: &Catalog) -> bool {
     let (Some(new_tables), Some(new_sequences)) = (added_only(b_tables, c_tables), added_only(b_sequences, c_sequences)) else {
         return false;
     };
+    // The types and functions of the installed extensions (the base's too) are not built in.
+    let extension_objects = extension_objects(cur);
     let closed = Closed {
-        functions: c_functions.values().map(|f| f.name.as_str()).collect(),
+        functions: c_functions
+            .values()
+            .map(|f| f.name.as_str())
+            .chain(extension_objects.functions.iter().map(|(_, n, _)| n.as_str()))
+            .collect(),
         types: c_types
             .values()
             .map(|t| t.name.as_str())
             .chain(c_tables.keys().map(|k| k.name.as_str()))
             .chain(c_views.keys().map(|k| k.name.as_str()))
+            .chain(extension_objects.types.iter().map(|(_, n)| n.as_str()))
             .collect(),
         sequences: new_sequences.iter().map(|k| k.name.as_str()).collect(),
     };
@@ -646,6 +720,7 @@ impl Touched {
         for (b, _) in replaced(&base.extensions, &side.extensions) {
             out.oids.insert(b.oid);
             out.names.insert(b.name.clone());
+            out.names.extend(extension_names(&b.name).chain(extension_type_refs(&b.name)));
         }
         out.owners(base, side);
         let triggers = changed(&base.triggers, &side.triggers).chain(changed(&side.triggers, &base.triggers));
@@ -1154,7 +1229,15 @@ impl Gone {
             g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| Some(n.name.as_str())));
         }
         for (b, now) in replaced(&base.extensions, &side.extensions) {
-            g.object(b.oid, &b.name, now.filter(|n| n.oid == b.oid).map(|n| Some(n.name.as_str())));
+            let still = now.filter(|n| n.oid == b.oid);
+            g.object(b.oid, &b.name, still.map(|n| Some(n.name.as_str())));
+            // Its functions are called by name, so a call does not follow them.
+            if still.is_none_or(|n| n.schema != b.schema) {
+                g.names.extend(extension_names(&b.name));
+            }
+            if still.is_none() {
+                g.names.extend(extension_type_refs(&b.name));
+            }
         }
         g
     }
@@ -1887,6 +1970,15 @@ impl Catalog {
         for f in self.functions.values() {
             ok &= seen.insert(format!("fn {}.{}{:?}", f.schema, f.name, f.input_types()));
         }
+        // The types and functions of installed extensions live in the extension's schema.
+        let ext = extension_objects(self);
+        // An array type makes way for a type of its name, so it takes none.
+        for (schema, name) in ext.types.iter().filter(|(_, n)| !n.starts_with('_')) {
+            ok &= add(&mut types, schema, name);
+        }
+        for (schema, name, args) in &ext.functions {
+            ok &= seen.insert(format!("fn {schema}.{name}{args:?}"));
+        }
         for s in self.statistics.values() {
             ok &= seen.insert(format!("stat {}.{}", s.schema, s.name));
         }
@@ -2166,5 +2258,41 @@ mod tests {
         });
         assert!(rebase(&owner, &base, &dropped).is_none());
         assert!(rebase(&dropped, &base, &owner).is_none());
+    }
+
+    #[test]
+    fn an_extension_goes_or_moves_only_without_new_users_of_its_members() {
+        let base = changed(&Catalog::new(), |c| {
+            let oid = c.alloc_oid();
+            let (name, schema, version) = ("citext".to_owned(), "public".to_owned(), "1.6".to_owned());
+            c.put_extension(super::super::ExtensionDef { oid, name, schema, version });
+        });
+        let with_table = |ty: Type, default: Option<&str>| {
+            changed(&base, |c| {
+                let mut t = TableDef::empty("public", "t");
+                t.oid = c.alloc_oid();
+                let mut column = ColumnDef::new("c", ty.clone());
+                column.default = default.map(|ty| pgmem_ir::Expr::TypedString { ty: pgmem_ir::TypeName::simple(ty), value: "x".into() });
+                t.columns.push(column);
+                c.create_table(t).expect("a new table");
+            })
+        };
+        let dropped = changed(&base, |c| {
+            c.drop_extension("citext");
+        });
+        let moved = changed(&base, |c| {
+            let mut e = c.extension("citext").expect("the extension").clone();
+            e.schema = "pg_catalog".into();
+            c.put_extension(e);
+        });
+        let (column, array) = (with_table(Type::CiText, None), with_table(Type::array_of(Type::CiText), None));
+        let (named, unrelated) = (with_table(Type::Text, Some("citext")), with_table(Type::Text, None));
+        // (theirs, merges with a drop, with a move): a column holds the type itself, an expression its name.
+        for (table, drop, moves) in [(&column, false, true), (&array, false, true), (&named, false, false), (&unrelated, true, true)] {
+            assert_eq!(rebase(&dropped, &base, table).is_some(), drop);
+            assert_eq!(rebase(table, &base, &dropped).is_some(), drop);
+            assert_eq!(rebase(&moved, &base, table).is_some(), moves);
+            assert_eq!(rebase(table, &base, &moved).is_some(), moves);
+        }
     }
 }

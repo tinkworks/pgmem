@@ -151,6 +151,7 @@ pub(crate) fn drop_event_triggers(names: &[String], if_exists: bool, txn: &mut T
     Ok(result)
 }
 
+/// An event trigger as dependency messages name it.
 pub(crate) fn describe(t: &EventTriggerDef) -> String {
     format!("event trigger {}", t.name)
 }
