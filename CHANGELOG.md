@@ -278,6 +278,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Add entries unde
   - `pg_trigger_depth()` exists.
   - `ALTER TABLE ONLY ... ENABLE / DISABLE TRIGGER` leaves the partitions' triggers alone, and `ENABLE REPLICA / ALWAYS TRIGGER ALL` is a syntax error.
   - `pg_get_triggerdef` quotes `UPDATE OF` columns, and `information_schema.triggers.action_condition` has no extra parentheses.
+- `TRUNCATE ... CASCADE` sends its `truncate cascades to table` notices, and locks and empties the tables, in PostgreSQL's order (#457): the tables that reference the named ones, by OID, then those that reference these, and so on. It took them by name. Without `CASCADE`, the error names the first referencing table by OID too.
 - `SELECT ... FOR KEY SHARE` locks a row whose key stayed the same, also when another transaction has updated the row and committed since the snapshot, as in PostgreSQL. At `REPEATABLE READ` and `SERIALIZABLE` it failed with `40001`; at `READ COMMITTED` the statement ran again and returned the new version.
 - `INSERT ... ON CONFLICT DO UPDATE` fires the `UPDATE` triggers, as in PostgreSQL: the row-level ones, `BEFORE` and `AFTER`, for each row it updates, with `OLD` and `NEW`, and the statement-level ones even when it updates none. `UPDATE OF` looks at the columns `DO UPDATE` sets. It fired none of them, and fired the `AFTER INSERT` row triggers for the rows it updated.
 - A statement-level trigger's `WHEN` condition is evaluated; the trigger always fired.
