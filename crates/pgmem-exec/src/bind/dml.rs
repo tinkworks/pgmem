@@ -477,7 +477,7 @@ impl Binder<'_> {
                 }
                 ir::SelectItem::FieldStar(expr) => {
                     let (e, t) = self.bind_expr(expr, &rctx)?;
-                    let fields = super::expr::expand_fields(e, &t)?;
+                    let fields = super::expr::expand_fields(self, e, &t)?;
                     if let Some(items) = self.function_items.borrow_mut().as_mut() {
                         let cols = fields.iter().map(|(_, name, ty)| ScopeCol::new(None, name.clone(), ty.clone()));
                         items.insert(super::expr_key(expr), cols.collect());

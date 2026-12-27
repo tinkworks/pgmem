@@ -692,7 +692,7 @@ impl Session {
             crate::dml::check_foreign_keys(&def, &rows.iter().map(|r| (None, r)).collect::<Vec<_>>(), txn, Some(&name), ck)?;
             // Rows whose parent this transaction deleted: another one may be deleting them.
             let mut met = std::collections::HashSet::new();
-            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con)? {
+            while let Some((id, violation)) = crate::ddl::fk_orphan(txn, &def, con, false)? {
                 if txn.lock_found(oid, id, RowLockMode::KeyShare)? || !met.insert(id) {
                     return Err(violation);
                 }

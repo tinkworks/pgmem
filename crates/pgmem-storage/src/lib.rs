@@ -511,6 +511,7 @@ impl Database {
             catalog_base_version: 0,
             catalog_base: None,
             changes: HashMap::new(),
+            unchecked: std::cell::Cell::new(false),
             frozen: None,
             cursor_read: None,
             savepoints: Vec::new(),
@@ -631,6 +632,10 @@ fn reached_limit(seq: &SequenceDef) -> SqlError {
     SqlError::new("2200H", format!("nextval: reached {bound}"))
 }
 
+fn concurrent_schema_change() -> SqlError {
+    SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change")
+}
+
 /// What a statement reads: see [`Txn::snapshot`].
 #[derive(Clone)]
 pub struct Snapshot {
@@ -713,6 +718,7 @@ struct Savepoint {
     catalog_base_version: u64,
     catalog_base: Option<Arc<Catalog>>,
     changes: HashMap<Oid, TableChanges>,
+    unchecked: bool,
     /// `seq_undo` length when the savepoint was set.
     seq_undo: usize,
 }
@@ -804,6 +810,9 @@ pub struct Txn {
     /// ([`Txn::refresh_catalog`]).
     catalog_base: Option<Arc<Catalog>>,
     changes: HashMap<Oid, TableChanges>,
+    /// A constraint was checked against rows others have changed since ([`Txn::scan_to_check`]): COMMIT
+    /// fails.
+    unchecked: std::cell::Cell<bool>,
     /// The changes reads see while a statement with data-modifying WITH queries runs: all its
     /// parts read the snapshot from the statement's start ([`Txn::freeze_reads`]).
     frozen: Option<HashMap<Oid, TableChanges>>,
@@ -878,6 +887,7 @@ impl Txn {
                 catalog_base_version: self.catalog_base_version,
                 catalog_base: self.catalog_base.clone(),
                 changes: self.changes.clone(),
+                unchecked: self.unchecked.clone(),
                 frozen: None,
                 cursor_read: None,
                 savepoints: Vec::new(),
@@ -967,6 +977,8 @@ impl Txn {
             _ => self.stmt_dirty = true,
         }
         self.changes = std::mem::take(&mut fork.changes);
+        // A check that ran next to the copy noted it only here.
+        self.unchecked.set(self.unchecked.get() || fork.unchecked.get());
         self.catalog = fork.catalog.take();
         self.catalog_base_version = fork.catalog_base_version;
         self.catalog_base = fork.catalog_base.take();
@@ -1139,10 +1151,7 @@ impl Txn {
                 .into_iter()
                 .all(|(side, other)| !other.redefines_types(base) || check(base, side, merged))
         };
-        merged
-            .and_then(|mut merged| valid(&mut merged).then_some(merged))
-            .map(Some)
-            .ok_or_else(|| SqlError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"))
+        merged.and_then(|mut merged| valid(&mut merged).then_some(merged)).map(Some).ok_or_else(concurrent_schema_change)
     }
 
     fn refresh_catalog(&mut self, cur: &DbState) -> SqlResult<()> {
@@ -1420,6 +1429,7 @@ impl Txn {
             catalog_base_version: self.catalog_base_version,
             catalog_base: self.catalog_base.clone(),
             changes: self.changes.clone(),
+            unchecked: self.unchecked.get(),
             seq_undo: self.seq_undo.entries.len(),
         });
     }
@@ -1440,6 +1450,7 @@ impl Txn {
         self.catalog_base_version = sp.catalog_base_version;
         self.catalog_base = sp.catalog_base;
         self.changes = sp.changes;
+        self.unchecked.set(sp.unchecked);
         self.seq_undo.undo_to(sp.seq_undo);
         self.savepoints.truncate(idx + 1);
         self.stmt_dirty = true;
@@ -1493,6 +1504,9 @@ impl Txn {
             let cur = db.current();
             // Another transaction may have committed DDL since the last statement.
             self.refresh_catalog(&cur)?;
+            if self.unchecked.get() {
+                return Err(concurrent_schema_change());
+            }
             let catalog = self.catalog.as_ref().unwrap_or(&cur.catalog);
             for (oid, ch) in &self.changes {
                 let Some(def) = catalog.table_by_oid(*oid) else {
@@ -1902,6 +1916,30 @@ impl Txn {
     /// whatever its isolation level.
     pub fn scan_current(&self, table: Oid) -> Vec<(RowId, Row)> {
         scan_with(&self.db.current(), &self.changes, table)
+    }
+
+    /// The rows DDL checks against a new constraint, index or partition bound: the newest committed ones
+    /// at every isolation level, as in PostgreSQL, since the snapshot of a stricter level may lack rows
+    /// that would break it. The caller's relation lock keeps writers out until this transaction ends.
+    /// Rows laid out by a definition this transaction's catalog does not have are left to its COMMIT,
+    /// which fails with `40001`; until then it gets those of its snapshot. A check that reads several
+    /// `tables` gets all of them from the same state: half of each may break a rule that neither breaks.
+    pub fn scan_to_check(&self, tables: &[Oid]) -> Vec<Vec<(RowId, Row)>> {
+        let cur = self.db.current();
+        let stricter = self.isolation != Isolation::ReadCommitted;
+        let other_layout = stricter && tables.iter().any(|t| cur.catalog.row_layout_changed(&self.base.catalog, *t));
+        let changed = |t: &Oid| cur.tables.get(t).map(Arc::as_ptr) != self.base.tables.get(t).map(Arc::as_ptr);
+        // `tables` cannot name a partition others added since, but its rows had to be checked too.
+        let arrived = |t: &Oid| {
+            let had = self.base.catalog.partition_descendants(*t);
+            let new = cur.catalog.partition_descendants(*t).into_iter().filter(|p| !had.iter().any(|h| h.oid == p.oid));
+            new.map(|p| p.oid).any(|p| cur.tables.get(&p).is_some_and(|d| !d.rows.is_empty()))
+        };
+        if other_layout && tables.iter().any(|t| changed(t) || arrived(t)) {
+            self.unchecked.set(true);
+        }
+        let scan = |t: &Oid| if stricter && !other_layout { scan_with(&cur, self.read_changes(), *t) } else { self.scan(*t) };
+        tables.iter().map(scan).collect()
     }
 
     /// [`Txn::scan_current`], keeping the rows whose columns `cols` hold `key`.
